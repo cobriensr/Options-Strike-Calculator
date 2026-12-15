@@ -1,0 +1,330 @@
+# Analyze prompt: correct the flow accuracy figures to the December rescore
+
+**Goal:** the analyze prompt, its worked examples and the trading-workflow guide stop quoting the April flow-accuracy figures, which were scored on the sign of NCP alone, and state the December 2026 rescore instead. Claims the rescore contradicts are removed. The rule logic and the weights don't change.
+
+Status: draft rev 3, 2026-12-14. Two adversarial reviews (the cap); the author findings of both are settled below. Q4 and Q6 wait on the owner.
+
+- **Scope:** the owner chose it on 2026-12-14 from three options: "numbers plus the false claims, weights untouched". The fuller rework of the prompt stays with the owner (memory `analyze-prompt-owner-rework`).
+- **Frame:** the owner approved the 156-day frame for these numbers after seeing it beside the 22-day labeled frame. That settles Q7 of the flow-sign spec (`2026-12-14-flow-sign-readers.md`), which left that choice to the owner.
+- **Worktree:** `.worktrees/rule8-rescore`, branch `fix/rule8-rescore`.
+
+## Background
+
+The flow-sign spec fixed the readers so that a UW premium source's side is the sign of NCP − NPP. The rescore under the fixed rule:
+
+- **Frame:** 156 trading days, 2026-02-11 to 2026-12-11 (eda's `load_data_eda`). Each source is read at 9:00 AM CT (checkpoint t1, 10:00 ET) and checked against whether SPX settled above or below its open.
+- **Intervals:** Wilson 95%.
+- **Up-day rate:** SPX settled up on 56% of the 156 days, so a source that called "up" every day would have scored 56%. Each figure is compared with that, not with 50%.
+- **Where it lives:** the local report `docs/tmp/flow-sign-rescore-2026-12-14.md` in the main checkout (`F:/dev/strike-calculator`). It is git-ignored and holds aggregates only. A second copy sits in the `flow-sign` worktree's `docs/tmp/`.
+
+| Source | Prompt today (36 days, April, NCP alone) | Rescore (156 days, NCP − NPP) |
+|---|---|---|
+| Market Tide | 61% | 96/156 = 62% [54–69] |
+| QQQ Net Flow | 61%, "highest directional accuracy" | 87/156 = 56% [48–63] |
+| SPY Net Flow | 47% | 87/156 = 56% [48–63] |
+| SPY ETF Tide | 59% | 25/45 = 56% [41–69] |
+| QQQ ETF Tide | 59% | 28/45 = 62% [48–75] |
+| 0DTE Index | 50% | 21/43 = 49% [35–63] |
+| SPX Net Flow | 31%, anti-signal | 63/156 = 40% [33–48], the same under both rules |
+
+- **ETF Tides:** they score on only 45 days. On 111 days both NCP and NPP are stored as zero (memory `flow-data-live-bugs`, F15), and the fixed rule makes no call on those days.
+- **VIX:** the rescore does not split by VIX. It loads from Neon, which was asleep when this spec was written.
+
+## Decisions
+
+1. **Numbers and false claims only.** Every accuracy figure in the two prompts, the three worked examples and the guide changes to the rescore or is cut. The figures are stated once, with their frame, in Rule 8, and the other prompt passages refer to Rule 8. These claims are deleted:
+   - "highest directional accuracy", "highest-tier reliable source", "second-strongest reliable source";
+   - "4 reliable sources" and "Four reliable sources" in the entry example (C5, C6);
+   - "almost always right", "almost always more reliable";
+   - "consistently reliable";
+   - "consensus … ~61%";
+   - the pair ranking "(61% + 61%)" and "Market Tide + QQQ is the strongest pair";
+   - "ML-validated", in all four places it appears. Each place now names the set it meant: criterion 2's sources (E10, E12–E14). It doesn't say "the Rule 8 sources", because Rule 8 includes SPX Net Flow, which criterion 2 says not to rely on.
+2. **Each figure is compared with 56%, in plain words.** "No better than always calling up" is the comparison. The prompt doesn't claim that a source "adds no direction", because one constant call over one sample doesn't show that. Rule 8 also says the 56% is a yardstick for the figures, not a lean for today's direction: the prompt has never stated an up-day rate before, and a model weighing PCS against CCS on mixed flow could read it as one.
+3. **Unchanged:**
+   - the weights (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), including the copy in the opening `Apply Rule 8 weighting (…)` line;
+   - the VIX 25+ exception and Rule 10's override;
+   - the NCP-only close triggers;
+   - the "ANTI-SIGNAL" term;
+   - every instruction about what to do with a source, including "do not use for direction" on SPY Net Flow and the 0DTE Index, "When Market Tide and QQQ Net Flow agree: HIGH confidence", and "use them as a core signal" for the ETF Tides. Q4 asks the owner about the last two.
+4. **The SPX "at VIX < 25" qualifiers stay.** Rule 8 now says its figures cover all VIX levels together.
+5. **The worked examples lose their accuracy clauses and two "reliable" labels; nothing new is written in.** The four clauses and the word "reliable" in two places are cut, as on 2026-09-30 and 2026-12-07. Writing in the new figures would make the examples quote numbers their sessions never saw. Q5 offers the alternative.
+
+## Phase 1: the two prompts
+
+Every edit is a substring replacement in a template literal. Line numbers are as of `8d0fd6eaa` and are a guide only; match on the text.
+
+### `api/_lib/analyze-prompts.ts`, `SYSTEM_PROMPT_PART1`
+
+**E1. SPX Net Flow section (~154)**
+
+Old:
+> IMPORTANT — SPX Net Flow directional accuracy: Backtesting across 36 labeled days shows SPX Net Flow predicts settlement direction only 31% of the time (statistically significant anti-signal).
+
+New:
+> IMPORTANT — SPX Net Flow directional accuracy: Rescored on 156 trading days (see Rule 8), SPX Net Flow called the settlement direction only 40% of the time (95% interval 33–48%, below even a coin flip: an anti-signal).
+
+The sentence after it ("This is because SPX options are heavily institutional …") is unchanged.
+
+**E2. Same section (~157)**
+
+Old:
+> - Market Tide is almost always more reliable for direction (61% vs 31%).
+
+New:
+> - Market Tide has the better directional record (62% vs 40%; see Rule 8).
+
+The sentence after it ("Trust Market Tide over SPX in the default regime (VIX < 25).") is unchanged.
+
+**E3. Same section (~162)**
+
+Old:
+> SPY flow is closer to a coin flip (47%) for direction.
+
+New:
+> SPY flow scored 56% for direction, no better than always calling up (Rule 8).
+
+**E4. Delta flow section (~202)**
+
+Old:
+> SPX Net Flow is a known anti-signal for direction at VIX < 25 (31% accuracy).
+
+New:
+> SPX Net Flow is a known anti-signal for direction at VIX < 25 (40% accuracy; see Rule 8).
+
+**E5. Rule 8 (~664–677)**
+
+Replace everything from `Backtested directional accuracy across 36 labeled trading days` through the line `- SPX Net Flow: 31% accurate (ANTI-SIGNAL — systematically wrong on direction)` with:
+
+> Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. SPX settled up on 56% of those days, so a source that called "up" every day would have scored 56%; compare each figure with that, not with 50%. The 56% is a yardstick for these figures, not a lean for today's direction. The figures cover all VIX levels together; none is split by VIX.
+> - Market Tide: 62% (95% interval 54–69%) — the only source scored on all 156 days that beat 56%, though its interval still reaches below it
+> - QQQ Net Flow: 56% (48–63%) — no better than always calling up
+> - SPY Net Flow: 56% (48–63%) — no better than always calling up; do not use for direction
+> - SPY ETF Tide: 56% (41–69%) and QQQ ETF Tide: 62% (48–75%), scored on only 45 of the 156 days — too few days to judge
+> - 0DTE Index: 49% (35–63%), scored on only 43 of the 156 days — too few days to judge; do not use for direction
+> - SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: wrong on direction more often than right
+
+In the weighting list that follows:
+- `1. Market Tide (30%) — broad market context, consistently reliable` becomes `1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 156 days`.
+- `2. QQQ Net Flow (25%) — highest directional accuracy` becomes `2. QQQ Net Flow (25%)`.
+- In item 5, delete the sentence `When SPX Net Flow contradicts the other sources, the other sources are almost always right. ` and keep the sentences around it.
+
+The four `When …` lines after the list are unchanged (Q4).
+
+**E6. Rule 10 (~699)**
+
+Old:
+> SPX Net Flow is a confirmed anti-signal for settlement direction at VIX < 25 (31% accuracy across 36 labeled days).
+
+New:
+> SPX Net Flow is an anti-signal for settlement direction at VIX < 25 (40% accuracy across 156 days; see Rule 8).
+
+**E7. Rule 10 (~702)**
+
+Old:
+> The consensus sources are right ~61% of the time; SPX is right ~31% of the time.
+
+New:
+> SPX calls the settlement direction only 40% of the time (Rule 8).
+
+**E8. Rule 10, two-signal partial divergence (~709)**
+
+Old:
+> SPX is already weighted at 10% and has 31% directional accuracy — even partial disagreement from more reliable sources should override it. Flag as MODERATE confidence and note which sources are confirming — Market Tide + QQQ is the strongest pair (61% + 61%), Market Tide + SPY is weaker (61% + 47%).
+
+New:
+> SPX is already weighted at 10% and has 40% directional accuracy (Rule 8) — even partial disagreement from the other sources should override it. Flag as MODERATE confidence and note which sources are confirming.
+
+### `api/_lib/analyze-prompts.ts`, `SYSTEM_PROMPT_PART2`
+
+**E9. ETF Tide divergence (~1129)**
+
+Old:
+> Both SPY and QQQ ETF Tide have 59% directional accuracy — use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
+
+New:
+> Their directional accuracy can't be judged yet: they were scored on only 45 of 156 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
+
+**E10. directionalOpportunity criterion 2 (~1163)**
+
+Old:
+> 2. Directional flow agreement from ML-validated sources: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — ML validation across 36 sessions shows it predicts settlement direction only 31% of the time (anti-signal). The reliable directional sources are QQQ Net Flow (61%), Market Tide (61%), SPY ETF Tide (59%), QQQ ETF Tide (59%).
+
+New (the `…` part, "Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence.", is unchanged):
+> 2. Directional flow agreement: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) scored above the 56% that always calling up would have; QQQ Net Flow scored 56%, and the ETF Tides were scored on too few days to judge (Rule 8).
+
+The sentence after it changes one word. "This weighting applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." becomes "This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." The figure list that "This weighting" pointed back to is gone; the sentence still says that criterion 2's choice of sources doesn't change Rule 8.
+
+**E12. directionalOpportunity, recommendation format (~1170)**
+
+Old:
+> - Direction (LONG CALL vs LONG PUT) based on ML-validated flow sources + gamma acceleration
+
+New:
+> - Direction (LONG CALL vs LONG PUT) based on the criterion 2 flow sources + gamma acceleration
+
+**E13. directionalOpportunity, review-mode note (~1177)**
+
+Old:
+> [which ML-validated sources confirmed,
+
+New:
+> [which criterion 2 sources confirmed,
+
+**E14. Output schema example (~1398)**
+
+Old:
+> "entryTiming": "Now — ML-validated flow sources aligned for 2+ hours with no reversal signals",
+
+New:
+> "entryTiming": "Now — criterion 2 flow sources aligned for 2+ hours with no reversal signals",
+
+"Criterion 2" is the numbered item E10 edits, in the list "Populate directionalOpportunity ONLY when ALL of the following are met"; E13's own sentence already says "all 4 criteria above".
+
+(There is no E11 in this file; E11 is the plot prompt below.)
+
+### `api/_lib/plot-analysis-prompts.ts`, the `flow_reliability` analysis guidance
+
+**E11**
+
+Old:
+> (2) whether SPX Net Flow is still an anti-signal when scored on NCP - NPP; the live prompt weights it at 10% and gives it 31% accuracy, and both figures come from the older scoring on the sign of NCP alone, so a gap between them and this plot can be the change of method or of sample, not a change in the market, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), which came from the same NCP-alone scoring? If a low-weighted source is outperforming, the weights should be reconsidered,
+
+New:
+> (2) whether SPX Net Flow is still an anti-signal when scored on NCP - NPP; the live prompt gives it 40% accuracy, rescored on NCP - NPP over 156 days of settlement against the open, while this plot scores only the labeled days, so a gap between them can be the sample, not a change in the market, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? Those weights came from the older NCP-alone scoring and were kept when the accuracy figures were rescored. If a low-weighted source is outperforming, the weights should be reconsidered,
+
+Item (4) is unchanged. "Only the labeled days" holds: `plot_flow_reliability` in `ml/src/visualize.py` keeps the rows with a `settlement_direction`, which comes from the `day_labels` join in `load_data_viz`.
+
+### Phase 1 tests (same commit as the edits)
+
+- `api/__tests__/analyze-prompts.test.ts`:
+  - `DIRECTIONAL_CHECK_LINE` changes to the full E10 line.
+  - The comment above it ("The :1144 directional check is NOT changed by the range-risk work …") is rewritten. It now says the check's rule (Market Tide plus 2 of 3) is unchanged, and that its figures were rescored on 2026-12-14.
+  - The test `leaves the directional check exactly as it was` is renamed to `keeps the directional check's rule, with the rescored figures`. Its body and comment are unchanged.
+  - A new `describe` checks that the prompt (`PROMPT`, PART1 + PART2) contains none of these:
+    - the bare figures `31%`, `47%`, `59%`, `61%`. At `8d0fd6eaa` they occur in `analyze-prompts.ts` only on the lines E1–E10 rewrite, so a skipped edit (E4, say, or one line of E5) fails the test;
+    - `36 labeled`, `36 sessions`;
+    - `highest directional accuracy`, `consistently reliable`;
+    - `almost always right`, `almost always more reliable`, `strongest pair`;
+    - `ML-validated`.
+  - It also checks that the prompt contains the E5 frame sentence and each E5 source line.
+  - It checks that the weights are unchanged: the opening `Apply Rule 8 weighting (Market Tide 30%, QQQ Net Flow 25%, ETF Tide 20%, SPY 15%, SPX 10%)` line and the five weighting items' percentages.
+- `api/__tests__/plot-analysis-prompts.test.ts`:
+  - The test `flow_reliability guidance asks whether SPX Net Flow is still an anti-signal on NCP - NPP, and says the live 10% and 31% came from the NCP-alone scoring` is renamed to say the live 40% is the 156-day rescore. Its comment changes the same way. Its first `toContain` and its `not.toMatch(/confirmed/i)` are unchanged. Its second and third `toContain` become these E11 substrings:
+    - `the live prompt gives it 40% accuracy, rescored on NCP - NPP over 156 days of settlement against the open`;
+    - `while this plot scores only the labeled days, so a gap between them can be the sample, not a change in the market`.
+  - The test `flow_reliability guidance ties the Rule 8 weights to the same NCP-alone scoring` keeps its intent. Its `toContain` becomes `does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? Those weights came from the older NCP-alone scoring and were kept when the accuracy figures were rescored.`
+  - The test `pairs no Market Tide with a 61% figure …` is unchanged and must still pass.
+- Any other test that asserts a replaced string. Grep `api/__tests__` and `src` for each Old text before editing.
+
+### Phase 1 files
+
+- `api/_lib/analyze-prompts.ts`
+- `api/_lib/plot-analysis-prompts.ts`
+- `api/__tests__/analyze-prompts.test.ts`
+- `api/__tests__/plot-analysis-prompts.test.ts`
+
+## Phase 2: the worked examples and the guide
+
+### `api/_lib/analyze-calibration.ts`
+
+The examples are escaped JSON on lines 133 (`ENTRY_RAW`), 139 (`MIDDAY_RAW`) and 145 (`REVIEW_RAW`). Each cut below is plain text with no quote or backslash in it, so a substring replacement is safe. The `"signal"` and `"confidence"` of each note stay.
+
+| Cut | Example | Note | Old | New |
+|---|---|---|---|---|
+| C1 | entry | `qqqNetFlow` | ` QQQ has 61% directional accuracy — highest-tier reliable source confirming bearish.` | (nothing) |
+| C2 | midday | `qqqNetFlow` | ` 61% directional accuracy — second-strongest reliable source.` | (nothing) |
+| C3 | midday | `spyNetFlow` | ` SPY-specific flow is a coin flip (47% accuracy).` | (nothing) |
+| C4 | review | `spxNetFlow` | `Classic anti-signal confirmed again (31% directional accuracy).` | `Classic anti-signal confirmed again.` |
+| C5 | entry | `reasoning` | `Bearish flow consensus across 4 reliable sources (` | `Bearish flow consensus across 4 sources (` |
+| C6 | entry | an `observations` item | `Four reliable sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.` | `Four sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.` |
+
+C5 and C6 cut a reliability label from QQQ and the ETF Tides, which Rule 8 now calls no better than always calling up and too few days to judge. The example is the text the model copies most closely.
+
+After the cuts the notes read:
+- C1: "… sustained for 85 minutes with zero reversals."
+- C2: "… Monotonically bearish since open. Confirms bearish thesis."
+- C3: "… Tiny magnitudes, near-zero signal. Neither confirms nor contradicts."
+
+The `59% of 97-pt cone consumed` on line 133 is a cone figure, not a flow figure, and stays.
+
+The header comment gets a third entry after the 2026-12-07 one: `Redacted 2026-12-14: four flow-accuracy clauses were cut (entry and midday qqqNetFlow, midday spyNetFlow, review spxNetFlow), and "reliable" was cut from two entry sentences naming the flow sources. They quoted or leaned on the April NCP-alone figures (61%, 47%, 31%) that the prompt's Rule 8 replaced with the December rescore.`
+
+The entry example's "PUT CREDIT SPREAD is wrong-direction against all reliable flow signals." stays: there "reliable" excludes SPX Net Flow, which was bullish that session, and cutting the word would make the sentence false. The review example's "reliable signal" passages describe that session's behavior, not a source's track record, and stay too.
+
+### `api/__tests__/analyze-calibration.test.ts`
+
+A new `describe('calibration examples — no pre-rescore flow accuracy figures (2026-12-14)')`, in the pattern of the 2026-12-07 block:
+
+- `it.each(MODES)`: the example matches neither `/\d+% (directional )?accuracy/` nor `/reliable sources?\b/i`, and contains no `coin flip`. The second pattern covers C1, C2, C5 and C6.
+- `it.each` over the four cut notes: each keeps its signal and confidence, read through `rendered(mode).chartConfidence`. The values were read from the file at `8d0fd6eaa`:
+
+| Mode | Note | signal | confidence |
+|---|---|---|---|
+| entry | `qqqNetFlow` | CONFIRMS | HIGH |
+| midday | `qqqNetFlow` | CONFIRMS | HIGH |
+| midday | `spyNetFlow` | NEUTRAL | LOW |
+| review | `spxNetFlow` | BEARISH | HIGH |
+
+The existing 16-key parse check in the 2026-12-07 block still covers each example's shape.
+
+### `docs/TRADING_WORKFLOW.md`, Rule 8 and Rule 10 sections
+
+**W1 (~125)**
+
+Old:
+> The prompt cites backtested directional accuracy across 36 labeled trading days (as of April 2026): QQQ Net Flow 61%, Market Tide 61%, SPY and QQQ ETF Tide 59%, 0DTE Index 50%, SPY Net Flow 47%, SPX Net Flow 31% (an anti-signal at VIX < 25).
+
+New:
+> The prompt cites directional accuracy rescored in December 2026 on 156 trading days: each source's side at 9:00 AM CT (net call premium minus net put premium) against SPX's settlement versus its open. SPX settled up on 56% of those days, so 56% is the bar (a yardstick for the figures, not a lean for the day). Market Tide 62%; QQQ Net Flow and SPY Net Flow 56%; SPX Net Flow 40% (an anti-signal). The ETF Tides (56%, 62%) and the 0DTE Index (49%) were scored on only 43–45 days, too few to judge. The figures aren't split by VIX.
+
+**W2 (~141)**
+
+Old:
+> (MODERATE confidence if only two agree; Market Tide + QQQ is the strongest pair)
+
+New:
+> (MODERATE confidence if only two agree)
+
+The "Market Tide and QQQ agreeing = HIGH confidence" sentence at ~127 describes an instruction that stays (Decision 3) and is unchanged.
+
+### Phase 2 files
+
+- `api/_lib/analyze-calibration.ts`
+- `api/__tests__/analyze-calibration.test.ts`
+- `docs/TRADING_WORKFLOW.md`
+
+## Data, cost and placement
+
+No migration, env var, endpoint or data change.
+
+- **The analyze prompt and the calibration examples** sit in the cached system text (`stableSystemText` in `api/analyze.ts`). The first call after the deploy is a cache miss for each mode, and later calls hit again.
+- **The plot prompt** (`plot-analysis-prompts.ts`) is sent on its own by `api/ml/analyze-plots.ts` and affects only the next plot-analysis run.
+
+## Review and shipping
+
+- **Tier: Strict.** The owner reads this change before it ships, so each phase gets the `analyze-prompt-reviewer` agent, for cache placement and wording. It then gets the `code-reviewer` on Sonnet. Every fix is re-reviewed until it returns `pass`.
+- **Shipping:** both phases wait on `fix/rule8-rescore` until the owner has read the diff and said yes, the same hold the owner-read rule puts on trade math. They are pushed together, in one push. If Phase 1 shipped alone, the cached block would hold the entry example's "QQQ has 61% … highest-tier" beside Rule 8's 56%, and each mode would take a second cache miss. If the files change after the yes, ask again.
+
+## Open questions (defaults in bold)
+
+- **Q1.** The SPX "at VIX < 25" qualifiers keep a figure measured over all VIX levels. **Keep them, with Rule 8 saying the figures aren't split by VIX.** A VIX split of the rescore is a follow-up, run while Neon is awake. The alternative is to drop "at VIX < 25" from E4 and E6, the two new sentences that put it next to 40%.
+- **Q2.** The stored `flow_reliability` plot analysis, written this morning, says Rule 8's 31% came from NCP-alone scoring. After this ships that is out of date. **Leave it until analyze-plots next runs.** The alternative is to re-run analyze-plots now, at about $2–5.
+- **Q3.** E10 drops "ML-validated", and E12–E14 replace it with "criterion 2". **Name the set**: the ML findings no longer validate any of these sources. "The Rule 8 sources" was considered and rejected, because it would pull SPX Net Flow (35% weight and Rule 10's override at VIX 25+) into the direction of a directional long.
+- **Q4 (owner).** Three kept instructions now sit uneasily beside the new numbers:
+  - "When Market Tide and QQQ Net Flow agree: HIGH confidence in the flow direction." QQQ scored 56%, no better than always calling up.
+  - SPY and QQQ Net Flow scored the same, 87 of 156 days (56%, 48–63%). Yet SPY keeps "do not use for direction" at 15%, while QQQ stays at 25%, is a primary signal whose absence caps confidence (~1119), and sets direction in criterion 2.
+  - "Use [the ETF Tides] as a core signal", right after E9 says their accuracy can't be judged.
+
+  **Leave all three as they are**, because the approved scope keeps every instruction. Changing any of them changes how the model rates confidence, and that belongs to the owner's rework.
+- **Q5.** The worked examples: **cut the four clauses and the two labels** (Decision 5). The alternative is to write the new figures into them. That reads more naturally, but the examples would quote numbers their sessions never had.
+- **Q6 (owner).** The figures read each source at 9:00 AM CT but score it on settlement against the 8:30 open. So part of a source's "accuracy" can be the 8:30–9:00 move it has already seen. A trader entering at 9:00 needs settlement against the 9:00 price, and on that frame Market Tide's 62% may shrink. The April figures used the same frame, so this isn't new; but the prompt now states the frame as evidence. **Ship the figures with the frame stated as it is** (E5 already says "against whether SPX settled above or below its open"). Rescore against the 9:00 price as a follow-up, together with the VIX split, while Neon is awake. If that moves a figure, update Rule 8 then.
+
+## Out of scope
+
+- The weights, the VIX 25+ override, the NCP-only close triggers and their thresholds.
+- "When SPX Net Flow is not provided: no significant loss of signal quality" (Rule 8) and the missing-signal confidence caps (~1119).
+- The examples' other qualitative wording ("all reliable flow signals", "anti-signal confirmed"), and whether each example's reading of a source's side holds under NCP − NPP.
+- Active lessons, which sit outside the cached block, might still quote 31% or 61% and bring the old figures back beside the new Rule 8. A read-only check of the lessons table is a follow-up, after 05:00 CT, when Neon is awake.
+- The lessons system, and the fuller prompt rework.
+- The ETF tide zeros (F15), which decide whether the ETF Tide figures can ever be judged.
