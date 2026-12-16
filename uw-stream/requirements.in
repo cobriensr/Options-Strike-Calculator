@@ -11,7 +11,7 @@ pydantic-settings>=2.16.4
 # src/sentry_setup.py passes to init ("Unknown option"). The init is wrapped in
 # try/except, so a rebuild on 3.x would run with no Sentry, including the
 # must-reach alerts. Move to 3.x deliberately, after changing that call.
-sentry-sdk>=2.77.0,<3
+sentry-sdk>=2.78.0,<3
 python-dotenv>=1.0.0
 # Exact pin, 2026-12-15: orjson 3.13.0 has four open advisories with no fixed release
 # (PYSEC-2026-4403 to -4406). 3.10.5 predates the unchecked buffer writes that arrived
