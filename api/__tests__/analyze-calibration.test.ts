@@ -332,21 +332,25 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
   it.each(MODES)(
     '%s example labels no flow source a reliable source',
     (mode) => {
-      // Among the flow-source uses, only the review example's singular
-      // "reliable signal" passages stay: they describe that session's
-      // behavior (Market Tide OTM held up all day), not a source's track
-      // record, and they do not match. Only the "reliable source(s)" label is
-      // banned here; the plural "reliable signals" is banned below.
+      // Two kinds of flow-source "reliable" stay, both in the review
+      // example, and neither labels QQQ, SPY or the ETF Tides. One is its
+      // singular "reliable signal" passages, which describe that session's
+      // Market Tide OTM reading. The other is its lesson "Market Tide OTM is
+      // more reliable than All-In", which compares two views of one source.
+      // Only the "reliable source(s)" label is banned here; "reliable flow
+      // signals" and the like are banned below.
       expect(getCalibrationExample(mode)).not.toMatch(/reliable sources?\b/i);
     },
   );
 
   it.each(MODES)('%s example calls no flow signals reliable', (mode) => {
     // The entry example said "all reliable flow signals" and "0 reliable
-    // signals contradict" for every source but SPX Net Flow. The singular
-    // "reliable signal" in the review example does not match.
+    // signals contradict" for every source but SPX Net Flow. The pattern also
+    // covers "reliable flow source(s)" and "reliable flow signal". It does
+    // not match the review example's singular "reliable signal" passages or
+    // its "more reliable than All-In" lesson.
     expect(getCalibrationExample(mode)).not.toMatch(
-      /reliable (flow )?signals\b/i,
+      /reliable (flow (signals?|sources?)|signals)\b/i,
     );
   });
 
@@ -400,7 +404,7 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
     },
   );
 
-  it('entry keeps its source counts and the sentence that excludes SPX Net Flow', () => {
+  it('entry keeps its source counts and the passages that leave SPX Net Flow out of the count', () => {
     const example = getCalibrationExample('entry');
     expect(example).toContain('Bearish flow consensus across 4 sources (');
     expect(example).toContain(
@@ -408,13 +412,13 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
     );
     // Three passages used "reliable" to mean every source but SPX Net Flow,
     // which was bullish that session, so cutting only the word would make
-    // them false. They count the sources instead: the swap keeps SPX
-    // excluded and adds no claim.
+    // them false. All three now count sources and keep SPX Net Flow out of
+    // the count, and none adds a figure.
     expect(example).toContain(
       'PUT CREDIT SPREAD is wrong-direction against all 4 bearish flow sources.',
     );
     expect(example).toContain(
-      'SPX Net Flow alone contradicts (classed as hedging)',
+      '0 of the 4 sources contradict (SPX Net Flow classed as hedging)',
     );
     expect(example).toContain(
       'Not PCS because against all 4 bearish flow sources.',

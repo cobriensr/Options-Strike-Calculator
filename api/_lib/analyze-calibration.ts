@@ -168,7 +168,7 @@ Key reasoning chain:
 3. Periscope: dominant +10,000 positive gamma wall at 6600 = SESSION CEILING, aligned with #2 OI pin (10.2K) and $83.4M dark pool buyer at 6614 = TRIPLE structural resistance 41 pts above price.
 4. ALL-NEGATIVE charm pattern — but Lesson 1 directional cushion override applies: CCS benefits from bearish trending day because walls decaying above accelerate the trend AWAY from short calls.
 5. Structure: CCS. Not IC because 4-source bearish flow is too directional for neutral structure. Not PCS because against all 4 bearish flow sources.
-6. Confidence: HIGH — 4 primary flow signals confirm with widening divergence, SPX Net Flow alone contradicts (classed as hedging), historical base rate 100% across 9 similar sessions (VIX 21-32, GEX stop zone, Tuesday).
+6. Confidence: HIGH — 4 primary flow signals confirm with widening divergence, 0 of the 4 sources contradict (SPX Net Flow classed as hedging), historical base rate 100% across 9 similar sessions (VIX 21-32, GEX stop zone, Tuesday).
 7. Strikes: Call spread ceiling 12Δ → short call at 6625-6630 (25 pts above the +10,000 wall, 15 pts below upper cone), 25-pt wide spread with long at 6650-6655.
 
 Correct output:
