@@ -43,7 +43,7 @@
 - **Today's expiry is expected every trading day.** SPX, NDX and RUT list a same-day expiry every trading day. Checked 2026-12-15 against `strike_iv_snapshots` at 11:00 ET on every weekday from 11-10 to 12-15. SPXW, NDXP and RUTW each stored rows for that day's expiry on every day they stored anything.
   - So a today leg with no contracts during regular hours means data didn't come back.
   - The header comment "NDXP in particular may legitimately have no 0DTE listed on some sessions" is stale, and this task corrects it.
-  - A Friday leg with no contracts can be legitimate (holiday Fridays, 12-25 and 01-01) and doesn't count.
+  - A Friday leg with no contracts can be legitimate and doesn't count. As built: since "fix(strike-iv): Ask for the trading day before a holiday Friday" (2026-12-15), `buildExpirySet` asks for the trading day before a holiday Friday (12-24 for 12-25, 12-31 for 01-01), so this now covers only a Friday in a year `MARKET_CLOSED_DATES` doesn't list yet.
 - After `mapWithConcurrency`, for each result whose ticker is SPXW, NDXP or RUTW (`isCashIndexWeekly`), call `endCronPart('fetch-strike-iv', ticker, today, …)`:
 
 | Ticker result, during regular hours | Outcome |
