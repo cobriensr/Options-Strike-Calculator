@@ -1479,6 +1479,50 @@ describe('fetch-strike-iv handler', () => {
       ]);
     });
 
+    // A Friday that is a NYSE full holiday has no expiry: the weekly lists the
+    // trading day before it. The cron asks for that day instead, so those
+    // weeks keep their weekly. The calendar is `MARKET_CLOSED_DATES`.
+    it.each([
+      {
+        name: 'Christmas and New Year (a Friday each), from Wednesday 12-16',
+        at: '2026-12-16T15:30:00.000Z',
+        expiries: ['2026-12-16', '2026-12-18', '2026-12-24', '2026-12-31'],
+      },
+      {
+        // 12-24 is a half day, so it is a trading day and the Christmas
+        // substitute. It is also today, and is not asked for twice.
+        name: 'Christmas when today is that Thursday half day, 12-24',
+        at: '2026-12-24T15:30:00.000Z',
+        expiries: ['2026-12-24', '2026-12-31', '2027-01-08'],
+      },
+      {
+        name: 'Good Friday 2027, from Monday 03-22 (EDT)',
+        at: '2027-03-22T14:30:00.000Z',
+        expiries: ['2027-03-22', '2027-03-25', '2027-04-02', '2027-04-09'],
+      },
+    ])(
+      'asks for the trading day before a holiday Friday: $name',
+      async ({ at, expiries }) => {
+        vi.setSystemTime(new Date(at));
+        answerChains(() => undefined);
+
+        await runPastRetryWait();
+
+        for (const symbol of INDEX_SYMBOLS) {
+          expect(callsFor(symbol).map(([p]) => p)).toEqual(
+            expiries.map((day) => chainPath(symbol, day, day)),
+          );
+        }
+        // Every other ticker's one window runs to the last kept expiry.
+        expect(callsFor('SPY').map(([p]) => p)).toEqual([
+          chainPath('SPY', expiries[0]!, expiries.at(-1)!),
+        ]);
+        expect(vi.mocked(schwabFetch)).toHaveBeenCalledTimes(
+          14 + 3 * expiries.length,
+        );
+      },
+    );
+
     it('asks for the next expiry only once the previous one has answered', async () => {
       let release!: (answer: SchwabResult) => void;
       const firstLeg = new Promise<SchwabResult>((resolve) => {
@@ -2265,8 +2309,9 @@ describe('fetch-strike-iv handler', () => {
           outcome: 'ok',
         },
         {
-          // Not a failure: a Friday can have no listing (a holiday Friday), and
-          // today's expiry is the one that is expected every trading day.
+          // Not a failure: a Friday can have no listing (a holiday the
+          // calendar does not cover yet), and today's expiry is the one that
+          // is expected every trading day.
           name: 'rows with only a Friday expiry having no contracts',
           answer: ({ fromDate }) =>
             fromDate === '2026-05-08' ? EMPTY_LEG : undefined,

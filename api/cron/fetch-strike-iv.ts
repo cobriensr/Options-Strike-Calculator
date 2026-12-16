@@ -11,7 +11,9 @@
  * Per ticker, per run:
  *   1. Fetch the Schwab option chain for the expiries we keep: today plus
  *      the next 3 Fridays (a Friday "today" counts as the first of them, so
- *      a Friday keeps 3 expiries and any other weekday 4).
+ *      a Friday keeps 3 expiries and any other weekday 4). A Friday that is a
+ *      NYSE holiday has no weekly: it expires the trading day before, so that
+ *      day is kept in the Friday's place (`buildExpirySet`).
  *      SPXW/NDXP/RUTW are not separately queryable; the cron queries `$SPX`,
  *      `$NDX` and `$RUT` respectively and filters contract symbols to the
  *      desired weekly root after the fetch. Those three are asked for one
@@ -40,7 +42,9 @@
  * block the others. Each ticker runs independently and its errors are
  * captured to Sentry but not rethrown to the handler. An index expiry that
  * answers with no contracts is an empty leg, never a failure of the run: a
- * holiday Friday can legitimately have none. Today's expiry is different.
+ * Friday the holiday calendar does not cover (a year `MARKET_CLOSED_DATES` has
+ * not been entered for) can legitimately have none. Today's expiry is
+ * different.
  * SPX, NDX and RUT each list one every trading day (checked against
  * `strike_iv_snapshots` on 2026-12-15, for 11-10 to 12-15), so no contracts
  * for today during regular hours means the data did not come back. If every
@@ -119,6 +123,7 @@ import {
 } from '../_lib/constants.js';
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
 import { getETCloseUtcIso } from '../../src/utils/timezone.js';
+import { isHoliday, priorTradingDay } from '../../src/data/marketHours.js';
 import { Sentry } from '../_lib/sentry.js';
 import { isPastCashOpen } from '../_lib/cron-helpers.js';
 import {
@@ -194,9 +199,10 @@ interface SchwabChainResponse {
 // ── Date / expiry helpers ────────────────────────────────────
 
 /**
- * Given an ISO date string (YYYY-MM-DD), return the next N Fridays
- * (including today if today IS a Friday). `buildExpirySet` asks for 3 of
- * them, which bounds the expiries we keep.
+ * Given an ISO date string (YYYY-MM-DD), return the next N calendar Fridays
+ * (including today if today IS a Friday), holidays included. `buildExpirySet`
+ * asks for 3 of them, which bounds the expiries we keep, and moves a holiday
+ * one to the trading day before it.
  */
 function nextFridays(fromDate: string, count: number): string[] {
   const [y, m, d] = fromDate.split('-').map(Number);
@@ -215,12 +221,25 @@ function nextFridays(fromDate: string, count: number): string[] {
 
 /**
  * Build the sorted, deduped list of expiries we snapshot for: today (0DTE)
- * plus the next 3 Fridays. If today IS a Friday, today doubles as the first
- * of those Fridays, so a Friday gives exactly [today, next Friday,
- * Friday-after-that] and any other weekday gives 4 dates.
+ * plus the weeklies of the next 3 Fridays. If today IS a Friday, today
+ * doubles as the first of those Fridays, so a Friday gives exactly [today,
+ * next Friday, Friday-after-that] and any other weekday gives 4 dates.
+ *
+ * When a Friday is a NYSE full holiday (Good Friday, or Christmas and New
+ * Year's Day when they fall on one), the weekly expires the trading day
+ * before it, so that day stands in for the Friday. On that Thursday itself
+ * the stand-in is today, which the Set dedupes, leaving 3 dates. Half days
+ * are trading days and are left alone.
+ *
+ * The holidays come from `MARKET_CLOSED_DATES`, which lists only the years
+ * entered so far. Past them a holiday reads as a trading day and the Friday
+ * is asked for as is: an index leg for it answers with no contracts, an empty
+ * leg, never a failure.
  */
 function buildExpirySet(today: string): string[] {
-  const fridays = nextFridays(today, 3);
+  const fridays = nextFridays(today, 3).map((friday) =>
+    isHoliday(friday) ? priorTradingDay(friday) : friday,
+  );
   const set = new Set<string>([today, ...fridays]);
   return [...set].sort();
 }
@@ -703,9 +722,11 @@ async function fetchLeg(
   const perExpiry = isCashIndexWeekly(ticker);
 
   // A cash-index request names one expiry. Schwab answers a date with no
-  // expiry (a holiday Friday) with a chain that holds no
-  // contracts, whatever its `underlying` block says: an empty leg, never a
-  // bad spot. Every other ticker keeps the check below on any chain.
+  // expiry with a chain that holds no contracts, whatever its `underlying`
+  // block says: an empty leg, never a bad spot. `buildExpirySet` keeps a
+  // holiday Friday out of the request, so this is a Friday the holiday
+  // calendar does not cover. Every other ticker keeps the check below on any
+  // chain.
   if (perExpiry && !hasContracts(chain)) return { kind: 'no_contracts' };
 
   // Every IV and OTM bound below is a function of the spot. A chain
