@@ -782,23 +782,34 @@ describe('plot-analysis-prompts.ts', () => {
           },
         );
 
-        // The live prompt's SPX 40% figure is the December rescore (NCP - NPP,
-        // 156 days, settlement against the open), while this plot scores only the
-        // labeled days, so the guidance may not present the figure as a result
-        // this plot confirms.
-        it('flow_reliability guidance asks whether SPX Net Flow is still an anti-signal on NCP - NPP, and says the live 40% is the 156-day rescore', () => {
+        // The live prompt's SPX 45% figure is the December rescore (NCP - NPP,
+        // 152 days, settlement against SPX's 9:00 AM CT price), while this plot
+        // scores settlement against the open on the labeled days, so the
+        // guidance says the two differ by design and may not present the figure
+        // as a result this plot confirms.
+        it('flow_reliability guidance asks where SPX Net Flow lands, and says the live 45% is the 152-day 9:00 rescore', () => {
           const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
 
           expect(g).toContain(
-            'whether SPX Net Flow is still an anti-signal when scored on NCP - NPP',
+            "(2) where SPX Net Flow lands on this plot; this plot scores settlement direction against the open on the labeled days, while the live prompt scores each source against SPX's 9:00 AM CT price over 152 days (SPX Net Flow 45%, no better than chance), so the two figures differ by design: the open-based score also counts the 8:30–9:00 move that the 9:00 flow already reflects,",
           );
-          expect(g).toContain(
-            'the live prompt gives it 40% accuracy, rescored on NCP - NPP over 156 days of settlement against the open',
-          );
-          expect(g).toContain(
-            'while this plot scores only the labeled days, so a gap between them can be the sample, not a change in the market',
-          );
+          expect(g).not.toContain('still an anti-signal');
+          expect(g).not.toContain('156 days');
+          expect(g).not.toContain('40% accuracy');
           expect(g).not.toMatch(/confirmed/i);
+        });
+
+        // The plot's own color bands keep their label: the legend names the
+        // plot's thresholds, and point (4) asks about a flip between bands.
+        it('flow_reliability keeps its own "(<45%, anti-signal)" color band and the flip question', () => {
+          const block = plotBlock('flow_reliability');
+
+          expect(tagText(block, 'feature_context')).toContain(
+            'red (<45%, anti-signal)',
+          );
+          expect(tagText(block, 'analysis_guidance')).toContain(
+            'any source that flipped from useful to anti-signal or vice versa compared to previous runs',
+          );
         });
 
         // The Rule 8 weights were not rescored: the live prompt kept them from
