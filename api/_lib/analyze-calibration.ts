@@ -25,11 +25,11 @@
  *
  * Redacted 2026-12-14: four flow-accuracy clauses were cut (entry and midday
  * qqqNetFlow, midday spyNetFlow, review spxNetFlow), and "reliable" was cut
- * from two entry sentences naming the flow sources. On 2026-12-15 three more
- * entry passages that called the non-SPX flow sources "reliable" were
- * reworded to count them instead. They quoted or leaned on the April
- * NCP-alone figures (61%, 47%, 31%) that the prompt's Rule 8 replaced with
- * the December rescore.
+ * from two entry sentences naming the flow sources. They quoted or leaned on
+ * the April NCP-alone figures (61%, 47%, 31%) that the prompt's Rule 8
+ * replaced with the December rescore. On 2026-12-15 three more entry
+ * passages that called the non-SPX flow sources "reliable" were reworded to
+ * count them instead.
  *
  * To refresh: re-run the calibration query in docs/calibration-query.sql and
  * paste the resulting JSON array between the String.raw backticks below. Then
