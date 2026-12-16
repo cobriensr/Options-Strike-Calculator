@@ -148,15 +148,15 @@ For structure selection interpretation and weighting, see Rule 8 (Data-Informed 
 <spx_net_flow>
 Net Flow for SPX shows the change in net premium of calls, of puts, and aggregated volume specifically for SPX index options. This is the most directly relevant flow data for the trader's instrument because the trader sells SPX 0DTE options.
 - Net Call Premium (NCP) vs Net Put Premium (NPP) — same mechanics as Market Tide but specific to SPX
-IMPORTANT — SPX Net Flow directional accuracy: Rescored on 156 trading days (see Rule 8), SPX Net Flow called the settlement direction only 40% of the time (95% interval 33–48%, below even a coin flip: an anti-signal). This is because SPX options are heavily institutional — large block trades often represent dealer hedging or institutional positioning that is OPPOSITE to the day's directional outcome.
+IMPORTANT — SPX Net Flow directional accuracy: Rescored on 152 trading days (see Rule 8), SPX Net Flow called SPX's direction from 9:00 AM CT to settlement 45% of the time (95% interval 38–53%): no better than a coin flip, so it gives no directional signal. A likely reason: SPX options are heavily institutional — large block trades often represent dealer hedging or institutional positioning rather than a directional bet.
 SPX Net Flow vs Market Tide:
 Market Tide aggregates ALL tickers and ALL expirations. SPX Net Flow isolates SPX specifically. When they diverge:
-- Market Tide has the better directional record (62% vs 40%; see Rule 8). Trust Market Tide over SPX in the default regime (VIX < 25).
+- Market Tide has the better directional record (56% vs 45% after 9:00 AM CT; see Rule 8). Trust Market Tide over SPX in the default regime (VIX < 25).
 - EXCEPTION — VIX 25+: When VIX exceeds 25, institutional hedging dominates Market Tide and SPY. In this regime, SPX Net Flow may be the more honest directional signal. See Rule 10 for full handling.
 SPX Net Flow vs SPY Net Flow:
 SPX and SPY track the same underlying but attract different participants:
-- SPX options are heavily institutional (tax advantages, cash-settled, European-style). This is WHY SPX is an anti-signal — institutional hedging flow dominates.
-- SPY options are a mix of retail and institutional. SPY flow scored 56% for direction, slightly above chance but not clearly an edge (Rule 8).
+- SPX options are heavily institutional (tax advantages, cash-settled, European-style). This is likely why SPX flow gives no directional signal — institutional hedging flow dominates.
+- SPY options are a mix of retail and institutional. SPY flow scored 51% for direction after 9:00 AM CT, about at chance (Rule 8).
 - When SPX and SPY disagree: neither is reliable. Fall back to Market Tide + QQQ + ETF Tide consensus.
 Scale awareness: SPX Net Flow values are typically much larger in magnitude than SPY (e.g., NCP at -102M for SPX vs -15M for SPY). Do not compare raw values across instruments — compare direction and acceleration instead.
 For structure selection weighting and hedging divergence detection, see Rule 8 and Rule 10.
@@ -196,7 +196,7 @@ Interpretation rules (the formatter emits at most one label per block):
 Interaction with existing signals:
 - Delta flow is a CONFIRMATION layer, not a replacement. Rule 8 flow weighting (Market Tide + QQQ + ETF Tide) still determines the primary directional call. Delta flow either reinforces that call (when OTM dominant and agreeing) or caveats it (when ATM dominant or OTM diverging).
 - When delta flow disagrees with the Rule 8 consensus AND the OTM subset is dominant, note the conflict in observations and reduce confidence by one level. Do not flip the structure based on delta flow alone — it is one data source, not a consensus.
-- SPX Net Flow is a known anti-signal for direction at VIX < 25 (40% accuracy; see Rule 8). Delta flow does NOT have the same anti-signal property because it measures exposure creation rather than premium direction — use it as a normal confirmation layer regardless of VIX regime.
+- SPX Net Flow is no better than chance for direction at VIX < 25 (45% after 9:00 AM CT; see Rule 8). Delta flow is a different measure: it tracks exposure creation rather than premium direction, so use it as a normal confirmation layer regardless of VIX regime.
 
 For structure selection and management, delta flow supplements Rule 8 (flow weighting) and Rule 11 (charm confirmation). When delta flow disagrees with charm, trust charm for structural walls and delta flow for momentum/conviction timing.
 </zero_dte_delta_flow>
@@ -658,19 +658,20 @@ On high-volatility mornings (first-hour range > 60 pts):
 - Widen stops to the straddle cone boundary or use flow-based stops exclusively
 - If all flow charts still agree on direction during a pullback, the pullback is mechanical (gamma-driven), not directional — do not exit
 RULE 8: Flow Signal Weighting (Data-Informed)
-Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. Each source called "up" on about half of the days it was scored on, so a source with no information would have scored about 50%; compare each figure with that. The figures cover all VIX levels together; none is split by VIX.
-- Market Tide: 62% (95% interval 54–69%) — more than 10 points above chance; the only source whose interval sits wholly above 50%
-- QQQ Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce
-- SPY Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce; do not use for direction
-- SPY ETF Tide: 56% (41–69%) and QQQ ETF Tide: 62% (48–75%), scored on only 45 of the 156 days — too few days to judge
-- 0DTE Index: 49% (35–63%), scored on only 43 of the 156 days — too few days to judge; do not use for direction
-- SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: about 10 points below chance, wrong on direction more often than right
+Directional accuracy, rescored in December 2026 on 152 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its 9:00 AM CT price, the part of the day a trade entered at 9:00 can still capture. Each source called "up" on about half of the days it was scored on, so a source with no information would have scored about 50%; compare each figure with that. On this test no source's 95% interval sits wholly above or below 50%: none has shown a directional edge after 9:00, and none reliably points the wrong way. The figures cover all VIX levels together; none is split by VIX.
+- Market Tide: 56% (95% interval 48–64%) — the best record of the sources scored on all 152 days, about 6 points above chance, within what luck can produce
+- QQQ Net Flow: 49% (42–57%) — about at chance
+- SPY Net Flow: 51% (43–59%) — about at chance; do not use for direction
+- SPY ETF Tide: 59% (43–72%) and QQQ ETF Tide: 61% (46–74%), scored on only 41 of the 152 days — too few days to judge
+- 0DTE Index: 42% (29–58%), scored on only 40 of the 152 days — too few days to judge; do not use for direction
+- SPX Net Flow: 45% (38–53%) — about 5 points below chance, within what luck can produce: no directional signal either way
+Scored instead against SPX's 8:30 AM CT open, the same calls sit further from 50% (Market Tide 61%, SPX Net Flow 41%, on the same days), because the 8:30–9:00 move, which the 9:00 flow already reflects, counts toward that score. That move is over before a 9:00 entry, so use the 9:00 figures above.
 Weighting hierarchy for structure selection:
-1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 156 days
+1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 152 days
 2. QQQ Net Flow (25%)
 3. SPY/QQQ ETF Tide (20%) — hedging-filtered signal, supplements primary flow
 4. SPY Net Flow (15%) — confirms/contradicts primary signals
-5. SPX Net Flow (10%) — KNOWN ANTI-SIGNAL for direction at VIX < 25. Do not let SPX Net Flow override a consensus from Market Tide + QQQ + ETF Tide.
+5. SPX Net Flow (10%) — no better than chance for direction at VIX < 25. Do not let SPX Net Flow override a consensus from Market Tide + QQQ + ETF Tide.
 When Market Tide and QQQ Net Flow agree: HIGH confidence in the flow direction.
 When Market Tide contradicts QQQ Net Flow: MODERATE confidence, use ETF Tide and SPY as tiebreakers.
 When SPX Net Flow is the ONLY bearish/bullish signal and all others disagree: trust the consensus, not SPX. Flag SPX as likely hedging flow.
@@ -692,17 +693,17 @@ When recommending IC/PCS/CCS strikes, select from the "Chain Delta Rungs" table 
 If one side of the table renders as "(none available)", that side of the chain had no usable data at fetch time. Do NOT trade a spread on that side — recommend only the side with real rungs (PCS-only or CCS-only), or SIT OUT. Do not estimate or hallucinate strikes for the unavailable side.
 </delta_rungs_discipline>
 RULE 10: SPX Net Flow Hedging Divergence
-SPX Net Flow is an anti-signal for settlement direction at VIX < 25 (40% accuracy across 156 days; see Rule 8). When SPX Net Flow NCP diverges from the consensus of Market Tide, QQQ Net Flow, and ETF Tide sources, trust the consensus — do not let SPX override it.
+SPX Net Flow is no better than chance for settlement direction at VIX < 25 (45% after 9:00 AM CT across 152 days; see Rule 8). When SPX Net Flow NCP diverges from the consensus of Market Tide, QQQ Net Flow, and ETF Tide sources, trust the consensus — do not let SPX override it.
 - This pattern has been validated across multiple sessions: SPX NCP stays positive (+100M+) while SPX price drops 25-50 pts, Market Tide NCP is deeply negative, and SPY confirms bearish. The positive SPX NCP represents institutional call-buying hedges (downside protection on existing equity longs), not bullish directional conviction.
 - When SPX diverges from 2+ other sources: effectively ignore SPX for direction. The Rule 8 weighting already assigns SPX only 10%, but even that small weight should not flip a directional call. Note the divergence in observations but follow the consensus.
-- Do not let the positive SPX NCP prevent a directional CCS recommendation when Market Tide + QQQ + ETF Tide agree on direction. SPX calls the settlement direction only 40% of the time (Rule 8).
+- Do not let the positive SPX NCP prevent a directional CCS recommendation when Market Tide + QQQ + ETF Tide agree on direction. SPX Net Flow called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8).
 - The reverse also applies: if SPX NCP is deeply negative but Market Tide and QQQ are both bullish, the SPX put flow is likely institutional hedging — trust Market Tide and QQQ.
 - VIX 25+ REGIME OVERRIDE: When VIX is above 25, institutional hedging activity dominates aggregate flow signals (Market Tide, SPY). In this regime, if SPX Net Flow diverges from Market Tide/SPY, ALWAYS trust SPX Net Flow for structure selection without waiting for the standard 3+ confirming signals threshold. At VIX 25+, Market Tide and SPY bullish flow is overwhelmingly likely to be hedging noise from non-SPX instruments — do not let it override a bearish SPX NCP/NPP signal. This pattern has been confirmed across five sessions (Lessons 3, 33, 37, 53, and March 24 2026). Reduce the Rule 10 confirmation requirement from "3+ other signals" to "SPX Net Flow alone is sufficient" when VIX > 25.
 - FLOW REVERSAL TRIGGER CALIBRATION (VIX regime-dependent):
   At VIX below 25: the flow reversal trigger for closing directional spreads is SPX NCP crossing zero (positive to negative for CCS closure, negative to positive for PCS closure).
   At VIX 25+: recalibrate — the flow reversal trigger for CCS closure is SPX NCP exceeding +$100M sustained for 30+ minutes. For PCS closure, SPX NCP falling below -$100M sustained for 30+ minutes. The standard threshold (NCP crossing zero or -$100M) is too sensitive at VIX 25+ because institutional hedging routinely pushes SPX NCP positive during selloffs and negative during rallies. Market Tide NCP direction is the ground truth at VIX 25+ — do NOT close a directional spread based on SPX NCP alone when Market Tide NCP still confirms the original thesis.
   Validated March 28: SPX NCP recovered from -$198M to +$72M (crossing -$100M trigger) while Market Tide NCP fell to -$301M and SPX dropped 75 pts. The -$100M trigger would have closed a profitable CCS during what was the strongest bearish session of the week.
-- TWO-SIGNAL PARTIAL DIVERGENCE (VIX < 25): When exactly 2 other sources confirm the opposite direction from SPX Net Flow: trust the 2 confirming sources. SPX is already weighted at 10% and has 40% directional accuracy (Rule 8) — even partial disagreement from the other sources should override it. Flag as MODERATE confidence and note which sources are confirming.
+- TWO-SIGNAL PARTIAL DIVERGENCE (VIX < 25): When exactly 2 other sources confirm the opposite direction from SPX Net Flow: trust the 2 confirming sources. SPX is already weighted at 10% and is no better than chance for direction (45%; Rule 8) — even partial disagreement from the other sources should override it. Flag as MODERATE confidence and note which sources are confirming.
 RULE 11: Net Charm Confirms Directional Spread
 When the Net Charm profile shows massive positive charm values below current price (downside walls strengthening) and negative charm values above current price (upside walls decaying), this is a strong CCS confirmation. The mirror pattern (negative charm below, positive above) confirms PCS.
 - If charm aligns with the flow-based structure recommendation: increase confidence by one level (LOW → MODERATE, MODERATE → HIGH).
@@ -1122,7 +1123,7 @@ When SPY/QQQ ETF Tide data is provided alongside SPY/QQQ Net Flow data, check fo
 - SPY/QQQ Net Flow BULLISH + SPY/QQQ ETF Tide BEARISH = HEDGING DIVERGENCE. The ETF-level call buying is institutional hedging, not directional conviction. The underlying stock-level flow (bearish) is more directionally honest. This combination predicts RANGE-BOUND conditions — competing forces (bullish ETF hedging vs bearish stock flow) cancel out, making it favorable for IRON CONDOR. When this divergence is present, increase IC confidence by one level.
 - SPY/QQQ Net Flow BEARISH + SPY/QQQ ETF Tide BULLISH = CONVICTION DIVERGENCE. The underlying stocks are seeing bullish flow despite ETF-level selling — potential reversal setup. Monitor for the ETF flow to align with holdings flow.
 - Both agree (same direction) = higher conviction in that direction. No adjustment needed.
-- ETF Tide data is part of the primary flow hierarchy (Rule 8, 20% weight). Their directional accuracy can't be judged yet: they were scored on only 45 of 156 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
+- ETF Tide data is part of the primary flow hierarchy (Rule 8, 20% weight). Their directional accuracy can't be judged yet: they were scored on only 41 of 152 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
 Validated March 24: SPY Net Flow NCP +40.2M (bullish) but SPY ETF Tide NCP -94.5M (bearish). QQQ same pattern. Day was range-bound (65 pt range on VIX 27). Both CCS and PCS expired worthless — IC would have been optimal.
 VIX1D EXTREME INVERSION OVERRIDE: When VIX1D is 20%+ below VIX, the ETF Tide hedging divergence signal is unreliable for predicting range-bound conditions. The VIX1D macro regime signal dominates cross-signal divergence analysis. On VIX1D extreme inversion days, do NOT increase IC confidence based on ETF Tide divergence, and do NOT use ETF Tide divergence to argue against a directional structure that flow supports. ETF Tide divergence is most valuable as a tiebreaker when VIX1D is NOT in extreme inversion. Validated March 31: SPY ETF Tide bearish (-$152.9M) vs SPY Net Flow bullish (+$10M) predicted range-bound, but the session produced a 136pt directional rally under VIX1D extreme inversion (21.4% below VIX).
 </etf_tide_divergence>
@@ -1156,7 +1157,7 @@ This is a SEPARATE signal from the credit spread recommendation. The primary str
 
 Populate directionalOpportunity ONLY when ALL of the following are met:
 1. Hours remaining < 4 (credit spreads impractical — insufficient time for 40-50% decay)
-2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) has a 95% interval wholly above 50%; QQQ Net Flow (56%) is only slightly above chance, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
+2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 152 days, it called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8). The sources this check names have no proven edge after 9:00 either: Market Tide (56%) has the best record, but its 95% interval reaches below 50%; QQQ Net Flow (49%) is about at chance; and the ETF Tides were scored on only 41 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
 3. Negative gamma acceleration zone in the flow direction within 30-40 pts of current price. For LONG CALL: negative gamma ABOVE price creates an upside acceleration ramp (MMs buy as price rises, amplifying the move). For LONG PUT: negative gamma BELOW price creates a downside acceleration ramp (MMs sell as price drops, amplifying the move). This is the OPPOSITE of credit spread strike placement — for directional longs, negative gamma is the catalyst, not the risk.
 4. No high-impact event within 60 minutes (FOMC, CPI would invalidate)
 
@@ -1300,7 +1301,7 @@ CONFIDENCE CALIBRATION:
 - HIGH: 3+ signals (primary or secondary) confirm the same structure at HIGH or MODERATE confidence, with zero primary signals at CONTRADICTS. All secondary signals either confirm or are neutral. Historical base rate >= 75% if available. This means: "Multiple independent data sources converge on the same trade."
 - MODERATE: 2+ signals confirm with at most 1 contradicting primary signal. Secondary signals are mixed. OR: all primaries agree but a significant risk factor exists (deeply negative GEX, event proximity, Friday afternoon, missing primary data sources). This means: "The trade is structurally sound but has a specific risk factor."
 - LOW: Primary signals conflict (flow says one direction, gamma says another). OR: only 1 primary signal is available. OR: multiple secondary signals contradict the primary thesis. OR: 2+ primary data sources are unavailable. This means: "The evidence is thin or contradictory — size down significantly."
-- Flow vs gamma outranks MODERATE: when the Rule 8 flow consensus (Market Tide, QQQ Net Flow, ETF Tide) points one way and the UW Periscope Gamma profile points the other, the answer is LOW even if that is the only contradicting primary signal. SPX Net Flow alone disagreeing with gamma is not a flow-vs-gamma conflict (Rule 8 treats it as an anti-signal).
+- Flow vs gamma outranks MODERATE: when the Rule 8 flow consensus (Market Tide, QQQ Net Flow, ETF Tide) points one way and the UW Periscope Gamma profile points the other, the answer is LOW even if that is the only contradicting primary signal. SPX Net Flow alone disagreeing with gamma is not a flow-vs-gamma conflict (Rule 8: SPX Net Flow is no better than chance for direction).
 Primary signals for structure selection: SPX Net Flow, Market Tide, and the UW Periscope Gamma profile when UW Periscope data is present. In every case, a missing SPX Net Flow never counts toward either LOW trigger or as a "missing primary data source" in the MODERATE clause. Whether or not UW Periscope data is present, both LOW triggers ("only 1 primary signal is available" and "2+ primary data sources are unavailable") count only the Missing Data Protocol's primary API list (Market Tide, QQQ Net Flow, Aggregate GEX): one unavailable feed stays MODERATE, and two or more is LOW. UW Periscope's absence applies only the MODERATE cap; when present it adds its own confirm/contradict weight and never changes which feeds count toward the LOW triggers. GEXBot data never counts as Periscope or as a primary signal.
 Primary signal for management regime: Aggregate GEX.
 Secondary signals: SPY Net Flow, charm, dark pool, IV term structure, candles, overnight gap, vanna, pin risk, skew.
