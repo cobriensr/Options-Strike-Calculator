@@ -426,11 +426,7 @@ async function planH5Day(
 // ── The command ────────────────────────────────────────────
 
 type DayStatus =
-  | 'would-write'
-  | 'written'
-  | 'unchanged'
-  | 'stranded'
-  | 'failed';
+  'would-write' | 'written' | 'unchanged' | 'stranded' | 'failed';
 
 interface DayResult {
   status: DayStatus;

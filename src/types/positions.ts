@@ -31,9 +31,7 @@ export interface OpenLeg {
 
 /** Discriminator for grouped vertical / IC positions. */
 export type SpreadType =
-  | 'PUT_CREDIT_SPREAD'
-  | 'CALL_CREDIT_SPREAD'
-  | 'IRON_CONDOR';
+  'PUT_CREDIT_SPREAD' | 'CALL_CREDIT_SPREAD' | 'IRON_CONDOR';
 
 /** A grouped vertical spread (PCS or CCS). */
 export interface Spread {

@@ -18,10 +18,7 @@ import type { PositionLeg } from './db.js';
 // ── Types ────────────────────────────────────────────────────
 
 export type SpreadType =
-  | 'CALL CREDIT SPREAD'
-  | 'PUT CREDIT SPREAD'
-  | 'IRON CONDOR'
-  | 'SINGLE';
+  'CALL CREDIT SPREAD' | 'PUT CREDIT SPREAD' | 'IRON CONDOR' | 'SINGLE';
 
 export interface Spread {
   type: SpreadType;

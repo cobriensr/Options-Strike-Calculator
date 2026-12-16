@@ -70,7 +70,7 @@ type Raw = Record<string, unknown>;
 async function load(): Promise<Fire[]> {
   const PAGE = 40_000;
   const fires: Fire[] = [];
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const page = (await sql`
       SELECT id, underlying_symbol, date, trigger_time_ct AS ts, option_type, strike,
              peak_ceiling_pct, realized_trail30_10_pct, realized_tier50_holdeod_pct,

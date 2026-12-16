@@ -148,9 +148,7 @@ const SETTLEMENTS_READ = 11;
 
 /** `[precision, scale]` of a NUMERIC column, else 'integer' or 'text'. */
 type ColumnType =
-  | readonly [precision: number, scale: number]
-  | 'integer'
-  | 'text';
+  readonly [precision: number, scale: number] | 'integer' | 'text';
 
 export interface Column {
   name: string;

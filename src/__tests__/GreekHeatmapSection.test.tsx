@@ -173,8 +173,7 @@ describe('GreekHeatmapSection', () => {
     fireEvent.change(select, { target: { value: 'TSLA' } });
     expect(select.value).toBe('TSLA');
     const lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { ticker: string }
-      | undefined;
+      { ticker: string } | undefined;
     expect(lastCall?.ticker).toBe('TSLA');
   });
 
@@ -195,8 +194,7 @@ describe('GreekHeatmapSection', () => {
     ) as HTMLInputElement;
     fireEvent.change(dateInput, { target: { value: '2026-04-01' } });
     const lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { date?: string; enabled: boolean }
-      | undefined;
+      { date?: string; enabled: boolean } | undefined;
     expect(lastCall?.date).toBe('2026-04-01');
     // Polling disabled when viewing a historical date.
     expect(lastCall?.enabled).toBe(false);
@@ -562,8 +560,7 @@ describe('GreekHeatmapSection', () => {
   it('gates polling on marketOpen + viewing-today', () => {
     render(<GreekHeatmapSection marketOpen={false} />);
     const firstCall = mockUseGreekHeatmap.mock.calls[0]?.[0] as
-      | { enabled: boolean }
-      | undefined;
+      { enabled: boolean } | undefined;
     expect(firstCall?.enabled).toBe(false);
   });
 
@@ -607,8 +604,7 @@ describe('GreekHeatmapSection', () => {
     // step lands at 16:29Z.
     fireEvent.click(screen.getByRole('button', { name: /previous minute/i }));
     const lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { at?: string; enabled: boolean }
-      | undefined;
+      { at?: string; enabled: boolean } | undefined;
     expect(lastCall?.at).toBe('2026-05-15T16:29:00.000Z');
     expect(lastCall?.enabled).toBe(false);
     // The chip flips to its visible "Scrubbed" text, still with no aria-label.
@@ -622,14 +618,12 @@ describe('GreekHeatmapSection', () => {
     fireEvent.click(screen.getByRole('button', { name: /previous minute/i }));
     // Mid-scrub: polling disabled.
     let lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { at?: string; enabled: boolean }
-      | undefined;
+      { at?: string; enabled: boolean } | undefined;
     expect(lastCall?.enabled).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: /jump to live/i }));
     // After Jump to live: at undefined, polling re-enabled.
     lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { at?: string; enabled: boolean }
-      | undefined;
+      { at?: string; enabled: boolean } | undefined;
     expect(lastCall?.at).toBeUndefined();
     expect(lastCall?.enabled).toBe(true);
   });
@@ -641,8 +635,7 @@ describe('GreekHeatmapSection', () => {
     fireEvent.click(screen.getByRole('button', { name: /previous minute/i }));
     fireEvent.click(screen.getByRole('button', { name: /next minute/i }));
     const lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { at?: string; enabled: boolean }
-      | undefined;
+      { at?: string; enabled: boolean } | undefined;
     expect(lastCall?.at).toBeUndefined();
     expect(lastCall?.enabled).toBe(true);
   });
@@ -664,8 +657,7 @@ describe('GreekHeatmapSection', () => {
       // fixture's intradayRange [13:30Z, 16:30Z], so no clamp.
       fireEvent.change(timeInput, { target: { value: '10:00' } });
       const lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-        | { at?: string; enabled: boolean }
-        | undefined;
+        { at?: string; enabled: boolean } | undefined;
       expect(lastCall?.at).toBe('2026-05-15T15:00:00.000Z');
       expect(lastCall?.enabled).toBe(false);
     } finally {
@@ -677,16 +669,14 @@ describe('GreekHeatmapSection', () => {
     render(<GreekHeatmapSection marketOpen={true} />);
     fireEvent.click(screen.getByRole('button', { name: /previous minute/i }));
     let lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { at?: string }
-      | undefined;
+      { at?: string } | undefined;
     expect(lastCall?.at).toBe('2026-05-15T16:29:00.000Z');
     const dateInput = screen.getByLabelText(
       /heatmap expiry date/i,
     ) as HTMLInputElement;
     fireEvent.change(dateInput, { target: { value: '2026-04-01' } });
     lastCall = mockUseGreekHeatmap.mock.calls.at(-1)?.[0] as
-      | { at?: string }
-      | undefined;
+      { at?: string } | undefined;
     // Date change should have reset scrubbedAt back to null → at undefined.
     expect(lastCall?.at).toBeUndefined();
   });

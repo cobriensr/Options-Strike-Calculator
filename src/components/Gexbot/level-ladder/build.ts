@@ -440,17 +440,17 @@ function strikeRow(
   const shorts = [...(shortsHere ?? [])].sort(byExposure);
   const levels = levelsHere ?? [];
   const chips: LadderChip[] = [
-    ...shorts.map(
-      (v): LadderChip => ({
-        kind: 'short',
-        side: v.side,
-        source: v.source,
-        label: CHIP_LABEL[v.source][v.side],
-      }),
-    ),
-    ...levels.map(
-      (l): LadderChip => ({ kind: 'level', id: l.def.id, label: l.def.label }),
-    ),
+    ...shorts.map((v): LadderChip => ({
+      kind: 'short',
+      side: v.side,
+      source: v.source,
+      label: CHIP_LABEL[v.source][v.side],
+    })),
+    ...levels.map((l): LadderChip => ({
+      kind: 'level',
+      id: l.def.id,
+      label: l.def.label,
+    })),
   ];
   const lead = shorts[0];
   let detail: string | null = null;

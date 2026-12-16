@@ -15,9 +15,7 @@ import type {
 } from '../../types/spread-legs.js';
 export type { OptionType };
 export type LotteryMode =
-  | 'A_intraday_0DTE'
-  | 'B_multi_day_DTE1_3'
-  | 'OUT_OF_UNIVERSE';
+  'A_intraday_0DTE' | 'B_multi_day_DTE1_3' | 'OUT_OF_UNIVERSE';
 export type TimeOfDay = 'AM_open' | 'MID' | 'LUNCH' | 'PM';
 
 /** Realized exit policies surfaced by the LotteryRow chip selector. */

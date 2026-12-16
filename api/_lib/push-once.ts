@@ -51,8 +51,7 @@ import { redis } from './redis.js';
 import { Sentry } from './sentry.js';
 
 export type PushOnceOutcome =
-  | { claimed: false }
-  | { claimed: true; result: FanOutResult };
+  { claimed: false } | { claimed: true; result: FanOutResult };
 
 /**
  * Fenced release, as a STATIC script: delete the claim only if it still

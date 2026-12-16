@@ -74,10 +74,13 @@ function bars(
 
 /** `count` quiet bars at `price`: open = close, high +1, low −1. */
 function flat(count: number, price = 6000, volume = 100): Row[] {
-  return Array.from(
-    { length: count },
-    (): Row => [price, price + 1, price - 1, price, volume],
-  );
+  return Array.from({ length: count }, (): Row => [
+    price,
+    price + 1,
+    price - 1,
+    price,
+    volume,
+  ]);
 }
 
 function withRow(rows: readonly Row[], index: number, row: Row): Row[] {
@@ -507,9 +510,14 @@ describe('buildCashWindow contracts', () => {
   });
 
   it('names the canonical one-digit contract for a two-digit spelling', () => {
-    const rows = flat(15).map(
-      (r): Row => [r[0], r[1], r[2], r[3], r[4], 'ESH27'],
-    );
+    const rows = flat(15).map((r): Row => [
+      r[0],
+      r[1],
+      r[2],
+      r[3],
+      r[4],
+      'ESH27',
+    ]);
     expect(okWindow(window15(bars(DATE, OPEN, rows))).contract).toBe('ESH7');
   });
 
@@ -789,8 +797,7 @@ interface ParityFixture {
     date: string;
     bars: FixtureBar[];
     expect:
-      | { ok: true; labels: CashSessionLabels }
-      | { ok: false; reason: Refusal };
+      { ok: true; labels: CashSessionLabels } | { ok: false; reason: Refusal };
   }>;
   summaries: Array<{
     name: string;
@@ -941,9 +948,11 @@ const status = (r: { ok: true } | { ok: false; reason: Refusal }): string =>
 /** A build whose every window and whose labels were refused for `reason`. */
 const refusedEverywhere = (date: string, reason: Refusal): DayAnalogBuild => ({
   date,
-  windows: ANALOG_WINDOW_MINUTES.map(
-    (nMinutes): WindowResult => ({ ok: false, nMinutes, reason }),
-  ),
+  windows: ANALOG_WINDOW_MINUTES.map((nMinutes): WindowResult => ({
+    ok: false,
+    nMinutes,
+    reason,
+  })),
   labels: { ok: false, reason },
 });
 

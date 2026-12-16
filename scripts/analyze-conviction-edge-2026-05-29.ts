@@ -365,7 +365,7 @@ function analyzeSystem(name: string, groups: Group[]): string {
 
   console.log('Loading lottery_finder_fires …');
   const lfRows: RawRow[] = [];
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const page = (await sql`
       SELECT id, underlying_symbol, date, trigger_time_ct AS ts, option_type, strike,
              mkt_tide_diff, direction_gated, peak_ceiling_pct,
@@ -384,7 +384,7 @@ function analyzeSystem(name: string, groups: Group[]): string {
 
   console.log('Loading silent_boom_alerts …');
   const sbRows: RawRow[] = [];
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const page = (await sql`
       SELECT id, underlying_symbol, date, bucket_ct AS ts, option_type, strike,
              mkt_tide_diff, direction_gated, peak_ceiling_pct,

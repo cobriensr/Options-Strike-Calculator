@@ -58,10 +58,7 @@ export interface Slice2Result {
 }
 
 export type SignalReason =
-  | 'no_tickets'
-  | 'top3_mixed'
-  | 's2_below_60'
-  | 'window_not_complete';
+  'no_tickets' | 'top3_mixed' | 's2_below_60' | 'window_not_complete';
 
 export interface SignalFired {
   fired: true;

@@ -272,7 +272,7 @@ export interface SessionSpan {
  */
 export function sessionSpans(fromMs: number, toMs: number): SessionSpan[] {
   const spans: SessionSpan[] = [];
-  for (let start = fromMs; start < toMs; ) {
+  for (let start = fromMs; start < toMs;) {
     const end = Math.min(toMs, (Math.floor(start / HOUR_MS) + 1) * HOUR_MS);
     const at = new Date(start);
     if (isFuturesMarketOpen(at)) {

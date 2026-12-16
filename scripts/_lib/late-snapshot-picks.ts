@@ -1221,8 +1221,7 @@ const NEVER_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
 /** Whether a failed `fetch` never sent the request (see `NEVER_SENT`). */
 function neverSent(err: unknown): boolean {
   const cause = (err as { cause?: unknown } | null)?.cause as
-    | { code?: unknown; errors?: Array<{ code?: unknown }> }
-    | undefined;
+    { code?: unknown; errors?: Array<{ code?: unknown }> } | undefined;
   const codes = [
     cause?.code,
     ...(cause?.errors ?? []).map((e) => e.code),

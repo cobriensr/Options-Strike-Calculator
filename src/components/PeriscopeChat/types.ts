@@ -9,19 +9,12 @@
 
 export type PeriscopeMode = 'pre_trade' | 'intraday' | 'debrief';
 export type PeriscopeBias =
-  | 'long-only'
-  | 'short-only'
-  | 'fade-only'
-  | 'two-sided'
-  | 'no-trade';
+  'long-only' | 'short-only' | 'fade-only' | 'two-sided' | 'no-trade';
 export type PeriscopeConfidence = 'low' | 'medium' | 'high';
 export type PeriscopeSpotSource = 'db_exact' | 'db_snapped';
 export type PeriscopeImageKind = 'chart' | 'gex' | 'charm';
 export type PeriscopeImageMediaType =
-  | 'image/png'
-  | 'image/jpeg'
-  | 'image/gif'
-  | 'image/webp';
+  'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 
 /** A staged image awaiting submission. */
 export interface UploadedPeriscopeImage {

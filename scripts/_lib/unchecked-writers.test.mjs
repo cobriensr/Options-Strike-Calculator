@@ -257,7 +257,7 @@ function findCandidates(files) {
       { reasons, transitive: false },
     ]),
   );
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [file, edges] of imports) {
       if (candidates.has(file)) continue;

@@ -178,13 +178,9 @@ const ETF_TIDE_DELTA_THRESHOLD = 50_000_000;
 
 export type DarkPoolVelocityClassification = 'SURGE' | 'DROUGHT' | 'NORMAL';
 export type GexIntradayClassification =
-  | 'STRENGTHENING'
-  | 'WEAKENING'
-  | 'STABLE';
+  'STRENGTHENING' | 'WEAKENING' | 'STABLE';
 export type WhaleFlowClassification =
-  | 'AGGRESSIVE_CALL_BIAS'
-  | 'AGGRESSIVE_PUT_BIAS'
-  | 'BALANCED';
+  'AGGRESSIVE_CALL_BIAS' | 'AGGRESSIVE_PUT_BIAS' | 'BALANCED';
 export type EtfTideClassification =
   | 'SPY_LEADING_BULL'
   | 'QQQ_LEADING_BEAR'

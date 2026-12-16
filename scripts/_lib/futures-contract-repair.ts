@@ -711,10 +711,7 @@ const pickedValue = (u: PlannedUpdate, field: Field): number | null =>
   u.changes.find((c) => c.field === field)?.to ?? null;
 
 export type DeleteReason =
-  | 'junk_window'
-  | 'archive_no_rebuild'
-  | 'tick_excursion'
-  | 'thin_root';
+  'junk_window' | 'archive_no_rebuild' | 'tick_excursion' | 'thin_root';
 
 export interface PlannedDelete {
   symbol: string;
@@ -1497,16 +1494,16 @@ interface BackupEntry {
 /** One JSONL line per row about to change; the line count is checked back. */
 function writeBackup(workDir: string, days: DayPlan[]): string {
   const entries: BackupEntry[] = days.flatMap((d) => [
-    ...d.updates.map(
-      (u): BackupEntry => ({
-        op: 'update',
-        reason: `${u.span}_span`,
-        row: u.row,
-      }),
-    ),
-    ...d.deletes.map(
-      (x): BackupEntry => ({ op: 'delete', reason: x.reason, row: x.row }),
-    ),
+    ...d.updates.map((u): BackupEntry => ({
+      op: 'update',
+      reason: `${u.span}_span`,
+      row: u.row,
+    })),
+    ...d.deletes.map((x): BackupEntry => ({
+      op: 'delete',
+      reason: x.reason,
+      row: x.row,
+    })),
   ]);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const path = join(workDir, `backup-${stamp}.jsonl`);
@@ -1659,9 +1656,7 @@ export interface MarkerStamp {
 }
 
 export type MarkerState =
-  | { state: 'none' }
-  | { state: 'done' }
-  | { state: 'stale'; reason: string };
+  { state: 'none' } | { state: 'done' } | { state: 'stale'; reason: string };
 
 /**
  * 'done' only when the marker was written for this Phase 1 run and these bars.

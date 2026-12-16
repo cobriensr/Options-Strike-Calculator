@@ -304,8 +304,7 @@ export async function getPreviousRecommendation(
 
   // Include key management rules
   const mgmt = fullResponse.managementRules as
-    | Record<string, unknown>
-    | undefined;
+    Record<string, unknown> | undefined;
   if (mgmt) {
     if (mgmt.profitTarget)
       lines.push(`Profit target: ${String(mgmt.profitTarget)}`);
@@ -348,8 +347,7 @@ export async function getPreviousRecommendation(
 
   // Include strike guidance
   const strikes = fullResponse.strikeGuidance as
-    | Record<string, unknown>
-    | undefined;
+    Record<string, unknown> | undefined;
   if (strikes) {
     if (strikes.putStrikeNote)
       lines.push(`Put strike guidance: ${String(strikes.putStrikeNote)}`);

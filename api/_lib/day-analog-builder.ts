@@ -154,8 +154,7 @@ export interface CashSessionLabels {
 }
 
 export type LabelResult =
-  | { ok: true; labels: CashSessionLabels }
-  | { ok: false; reason: Refusal };
+  { ok: true; labels: CashSessionLabels } | { ok: false; reason: Refusal };
 
 const MS_PER_MINUTE = 60_000;
 
@@ -425,13 +424,11 @@ export async function buildDayAnalogWindows(
   if (anchorMs === null) {
     return {
       date,
-      windows: ANALOG_WINDOW_MINUTES.map(
-        (nMinutes): WindowResult => ({
-          ok: false,
-          nMinutes,
-          reason: 'not_trading_day',
-        }),
-      ),
+      windows: ANALOG_WINDOW_MINUTES.map((nMinutes): WindowResult => ({
+        ok: false,
+        nMinutes,
+        reason: 'not_trading_day',
+      })),
       labels: { ok: false, reason: 'not_trading_day' },
     };
   }
@@ -456,11 +453,10 @@ export async function buildDayAnalogWindows(
 
   return {
     date,
-    windows: ANALOG_WINDOW_MINUTES.map(
-      (nMinutes): WindowResult =>
-        incomplete(nMinutes)
-          ? { ok: false, nMinutes, reason: 'incomplete' }
-          : buildCashWindow(date, nMinutes, series),
+    windows: ANALOG_WINDOW_MINUTES.map((nMinutes): WindowResult =>
+      incomplete(nMinutes)
+        ? { ok: false, nMinutes, reason: 'incomplete' }
+        : buildCashWindow(date, nMinutes, series),
     ),
     labels: incomplete(sessionMinutes)
       ? { ok: false, reason: 'incomplete' }

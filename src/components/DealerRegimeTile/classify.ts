@@ -26,10 +26,7 @@
  */
 
 export type DealerRegimeState =
-  | 'long-γ'
-  | 'short-γ'
-  | 'transition'
-  | 'uncertain';
+  'long-γ' | 'short-γ' | 'transition' | 'uncertain';
 
 export interface DealerRegimeInput {
   spot: number;
@@ -134,9 +131,7 @@ export function classify(
  * read the underlying numbers.
  */
 export type DealerRegimeUncertainReason =
-  | 'no-data'
-  | 'low-confidence'
-  | 'stale';
+  'no-data' | 'low-confidence' | 'stale';
 
 export function classifyUncertainReason(
   input: DealerRegimeInput,

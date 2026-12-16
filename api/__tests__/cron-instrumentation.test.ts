@@ -269,8 +269,7 @@ function getCheckInCalls(): Array<{
 }> {
   return fetchMock.mock.calls.map(([url, init]) => {
     const initObj = init as
-      | { body?: string; headers?: Record<string, string> }
-      | undefined;
+      { body?: string; headers?: Record<string, string> } | undefined;
     const rawBody = initObj?.body;
     return {
       url: String(url),

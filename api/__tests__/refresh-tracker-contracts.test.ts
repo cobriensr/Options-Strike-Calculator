@@ -745,8 +745,7 @@ describe('refresh-tracker-contracts handler', () => {
     // Sentry alert is actionable.
     const captureArgs = mockSentryCapture.mock.calls[0]!;
     const opts = captureArgs[1] as
-      | { tags?: Record<string, string> }
-      | undefined;
+      { tags?: Record<string, string> } | undefined;
     expect(opts?.tags).toMatchObject({
       cron: 'refresh-tracker-contracts',
       occ_symbol: 'AMD   260605C00150000',

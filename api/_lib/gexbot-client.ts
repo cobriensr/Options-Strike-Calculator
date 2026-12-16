@@ -241,12 +241,7 @@ export function parseRetryAfterMs(
 }
 
 export type GexbotStatusClass =
-  | 'http-429'
-  | 'http-4xx'
-  | 'http-5xx'
-  | 'no-data'
-  | 'timeout'
-  | 'other';
+  'http-429' | 'http-4xx' | 'http-5xx' | 'no-data' | 'timeout' | 'other';
 
 /**
  * The vendor's normal "no snapshot yet" answers: maxchange returns 404 when

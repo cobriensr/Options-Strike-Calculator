@@ -43,8 +43,7 @@ function mockSqlReturning(rows: RawRow[]) {
 /** Reconstruct the raw SQL text the tagged template was invoked with. */
 function capturedSql(): string {
   const strings = lastTag.mock.calls[0]?.[0] as
-    | TemplateStringsArray
-    | undefined;
+    TemplateStringsArray | undefined;
   return strings ? strings.join('?') : '';
 }
 

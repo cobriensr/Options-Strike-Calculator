@@ -20,11 +20,7 @@ export type PeriscopeMode = 'pre_trade' | 'intraday' | 'debrief';
 
 /** Allowed bias enum values (mirrors DB CHECK constraint). */
 export type PeriscopeBias =
-  | 'long-only'
-  | 'short-only'
-  | 'fade-only'
-  | 'two-sided'
-  | 'no-trade';
+  'long-only' | 'short-only' | 'fade-only' | 'two-sided' | 'no-trade';
 
 /** Allowed confidence enum values (mirrors DB CHECK constraint). */
 export type PeriscopeConfidence = 'low' | 'medium' | 'high';
@@ -41,10 +37,7 @@ export type PeriscopeConfidence = 'low' | 'medium' | 'high';
  * `ml/src/compute_realized_outcomes.py` (the `realized_*` columns).
  */
 export type PeriscopeAnalysisStatus =
-  | 'in_progress'
-  | 'complete'
-  | 'failed'
-  | 'truncated';
+  'in_progress' | 'complete' | 'failed' | 'truncated';
 
 /** Concrete level anchors lifted from the playbook JSON. */
 export interface PeriscopeKeyLevels {

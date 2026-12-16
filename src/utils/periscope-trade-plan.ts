@@ -53,11 +53,7 @@ export type Regime =
   | 'no-data';
 
 export type Bias =
-  | 'long-only'
-  | 'short-only'
-  | 'two-sided'
-  | 'fade-only'
-  | 'no-trade';
+  'long-only' | 'short-only' | 'two-sided' | 'fade-only' | 'no-trade';
 
 export type Verdict = 'safe' | 'conditional' | 'avoid';
 

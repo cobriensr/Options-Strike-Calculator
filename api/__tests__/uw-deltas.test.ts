@@ -51,10 +51,7 @@ const FIXED_NOW = new Date('2026-04-20T15:00:00.000Z');
 const FIXED_NOW_MS = FIXED_NOW.getTime();
 
 type QueryKind =
-  | 'dark_pool_velocity'
-  | 'gex_intraday'
-  | 'whale_flow'
-  | 'etf_tide';
+  'dark_pool_velocity' | 'gex_intraday' | 'whale_flow' | 'etf_tide';
 
 function classify(strings: TemplateStringsArray): QueryKind {
   const joined = strings.join('');

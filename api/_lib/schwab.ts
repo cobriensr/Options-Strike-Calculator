@@ -325,8 +325,7 @@ function loggedOutMessage(state: 'missing' | 'refresh_expired'): string {
  * absent key: "the store is down" must not be reported as "logged out".
  */
 type StoredTokensRead =
-  | { ok: true; tokens: SchwabTokens | null }
-  | { ok: false; error: unknown };
+  { ok: true; tokens: SchwabTokens | null } | { ok: false; error: unknown };
 
 /**
  * @param client the default retrying client for a caller's first read;

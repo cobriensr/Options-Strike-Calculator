@@ -15,10 +15,7 @@
  */
 
 export type GexClassification =
-  | 'max-launchpad'
-  | 'fading-launchpad'
-  | 'sticky-pin'
-  | 'weakening-pin';
+  'max-launchpad' | 'fading-launchpad' | 'sticky-pin' | 'weakening-pin';
 
 export type Direction = 'ceiling' | 'floor' | 'atm';
 

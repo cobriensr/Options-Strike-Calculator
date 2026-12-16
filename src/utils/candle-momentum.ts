@@ -18,11 +18,7 @@ import type { SPXCandle } from '../types/spx-candle.js';
 // ── Signal classification ────────────────────────────────────────────────
 
 export type MomentumSignal =
-  | 'surge-up'
-  | 'drift-up'
-  | 'flat'
-  | 'drift-down'
-  | 'surge-down';
+  'surge-up' | 'drift-up' | 'flat' | 'drift-down' | 'surge-down';
 
 // ── Thresholds (named constants for easy tuning) ─────────────────────────
 

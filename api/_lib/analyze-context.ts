@@ -522,8 +522,7 @@ export async function buildAnalysisContext(
       return "UNKNOWN (this date's event list did not load; do not assume there are none)";
     }
     const events = context.events as
-      | Array<{ event: string; time: string; severity: string }>
-      | undefined;
+      Array<{ event: string; time: string; severity: string }> | undefined;
     if (!events || events.length === 0) return 'NONE';
     return events
       .map((e) => `${e.event} at ${e.time} [${e.severity}]`)

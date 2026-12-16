@@ -67,7 +67,7 @@ async function load(): Promise<Fire[]> {
   const out: Fire[] = [];
   const bool = (v: unknown): boolean | null => (v == null ? null : Boolean(v));
   const num = (v: unknown): number | null => (v == null ? null : Number(v));
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const page = (await sql`
       SELECT id, date,
              realized_trail30_10_pct, peak_ceiling_pct,

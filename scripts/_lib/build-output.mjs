@@ -59,7 +59,7 @@ function parseAttributes(text) {
  */
 function nextStartTag(text, lower, name, from) {
   const open = `<${name}`;
-  for (let pos = from; ; ) {
+  for (let pos = from; ;) {
     const start = lower.indexOf(open, pos);
     if (start === -1) return null;
     pos = start + open.length;
@@ -98,7 +98,7 @@ export function parseIndexHtml(html) {
 
   const scriptSrcs = [];
   const inlineScripts = [];
-  for (let pos = 0; ; ) {
+  for (let pos = 0; ;) {
     const tag = nextStartTag(text, lower, 'script', pos);
     if (tag === null) break;
     const close = lower.indexOf('</script', tag.end);
@@ -116,7 +116,7 @@ export function parseIndexHtml(html) {
   }
 
   const modulepreloads = [];
-  for (let pos = 0; ; ) {
+  for (let pos = 0; ;) {
     const tag = nextStartTag(text, lower, 'link', pos);
     if (tag === null) break;
     pos = tag.end;

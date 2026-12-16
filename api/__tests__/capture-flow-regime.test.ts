@@ -489,8 +489,7 @@ describe('capture-flow-regime previous-slot persistence', () => {
   /** The tagged-template SQL text of mockSql call `i`. */
   function sqlText(i: number): string {
     const strings = mockSql.mock.calls[i]?.[0] as
-      | TemplateStringsArray
-      | undefined;
+      TemplateStringsArray | undefined;
     return strings ? strings.join('?') : '';
   }
 

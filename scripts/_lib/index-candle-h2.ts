@@ -401,12 +401,7 @@ function clipReason(standing: readonly StandingRun[]): string {
 // ── The command ────────────────────────────────────────────
 
 type DayStatus =
-  | 'would-write'
-  | 'written'
-  | 'unchanged'
-  | 'skipped'
-  | 'stranded'
-  | 'failed';
+  'would-write' | 'written' | 'unchanged' | 'skipped' | 'stranded' | 'failed';
 
 interface DayResult {
   status: DayStatus;

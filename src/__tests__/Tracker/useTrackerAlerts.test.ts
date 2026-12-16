@@ -244,8 +244,7 @@ describe('useTrackerAlerts — toast onClick wiring', () => {
     });
     expect(show).toHaveBeenCalledTimes(1);
     const opts = show.mock.calls[0]?.[2] as
-      | { actionLabel?: string; onClick?: () => void }
-      | undefined;
+      { actionLabel?: string; onClick?: () => void } | undefined;
     expect(opts?.actionLabel).toBe('Open');
     expect(typeof opts?.onClick).toBe('function');
     // Fire the action — should call onSelectContract(42) and POST /ack.

@@ -30,11 +30,7 @@ import { getETDateStr, etWallClockToUtcIso } from '../../src/utils/timezone.js';
 // ── Public types ──────────────────────────────────────────────────────────
 
 export type WindowStatus =
-  | 'before_open'
-  | 'slice1'
-  | 'slice2'
-  | 'evaluating'
-  | 'closed';
+  'before_open' | 'slice1' | 'slice2' | 'evaluating' | 'closed';
 
 export interface PerTickerPayload {
   slice1: Slice1Result | null;

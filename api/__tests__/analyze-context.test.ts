@@ -4704,13 +4704,7 @@ describe('buildAnalysisContext: every source present', () => {
   };
 
   type Gone =
-    | 'iv'
-    | 'economic'
-    | 'analogs'
-    | 'range'
-    | 'candles'
-    | 'rungs'
-    | undefined;
+    'iv' | 'economic' | 'analogs' | 'range' | 'candles' | 'rungs' | undefined;
 
   const contextFor = (gone: Gone) => ({
     mode: 'midday',

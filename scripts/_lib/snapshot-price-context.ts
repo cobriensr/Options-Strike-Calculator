@@ -162,11 +162,7 @@ const LAST_REPLAY_DATE = '2026-11-18';
 // ── Types ───────────────────────────────────────────────────────────────────
 
 export type PriceColumn =
-  | 'spx_open'
-  | 'spx_high'
-  | 'spx_low'
-  | 'prev_close'
-  | 'overnight_gap';
+  'spx_open' | 'spx_high' | 'spx_low' | 'prev_close' | 'overnight_gap';
 
 /**
  * Which columns an update writes:
@@ -212,11 +208,7 @@ export interface DateHistory {
 }
 
 export type RowSkipReason =
-  | 'no-slot'
-  | 'before-open'
-  | 'bad-candles'
-  | 'open-mismatch'
-  | 'unchanged';
+  'no-slot' | 'before-open' | 'bad-candles' | 'open-mismatch' | 'unchanged';
 
 export type DateSkipReason =
   | 'not-a-trading-day'

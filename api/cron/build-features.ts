@@ -816,8 +816,7 @@ const wrappedCron = withCronInstrumentation(
         });
         featuresBuilt++;
         latestCompleteness = features.feature_completeness as
-          | number
-          | undefined;
+          number | undefined;
         if (noPick != null) noPickDates.push(noPick);
         if (dp === 'keep') dpKeptDates.push(dateStr);
         if (dp === 'read-failed') dpReadFailedDates.push(dateStr);

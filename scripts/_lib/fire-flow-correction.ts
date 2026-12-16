@@ -959,39 +959,35 @@ export async function loadDay(sql: Sql, date: string): Promise<FireRow[]> {
     npp: string;
   }>;
   return [
-    ...lottery.map(
-      (r): FireRow => ({
-        table: 'lottery',
-        id: r.id,
-        date,
-        ticker: r.ticker,
-        atMs: toMs(r.fire_at),
-        ncp: r.ncp,
-        npp: r.npp,
-        lottery: {
-          optionType: r.option_type,
-          tod: r.tod,
-          dte: r.dte,
-          volOi: r.vol_oi,
-          gamma: r.gamma,
-          askPct: r.ask_pct,
-          score: r.score,
-          scoreVersion: r.score_version,
-        },
-      }),
-    ),
-    ...silent.map(
-      (r): FireRow => ({
-        table: 'silentboom',
-        id: r.id,
-        date,
-        ticker: r.ticker,
-        atMs: toMs(r.fire_at),
-        ncp: r.ncp,
-        npp: r.npp,
-        lottery: null,
-      }),
-    ),
+    ...lottery.map((r): FireRow => ({
+      table: 'lottery',
+      id: r.id,
+      date,
+      ticker: r.ticker,
+      atMs: toMs(r.fire_at),
+      ncp: r.ncp,
+      npp: r.npp,
+      lottery: {
+        optionType: r.option_type,
+        tod: r.tod,
+        dte: r.dte,
+        volOi: r.vol_oi,
+        gamma: r.gamma,
+        askPct: r.ask_pct,
+        score: r.score,
+        scoreVersion: r.score_version,
+      },
+    })),
+    ...silent.map((r): FireRow => ({
+      table: 'silentboom',
+      id: r.id,
+      date,
+      ticker: r.ticker,
+      atMs: toMs(r.fire_at),
+      ncp: r.ncp,
+      npp: r.npp,
+      lottery: null,
+    })),
   ];
 }
 

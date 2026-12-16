@@ -17,8 +17,7 @@
 export type ExitNowReason = 'expired' | 'inverted' | 'expired_and_inverted';
 
 export type ExitNowResult =
-  | { active: true; reason: ExitNowReason }
-  | { active: false; reason: null };
+  { active: true; reason: ExitNowReason } | { active: false; reason: null };
 
 const EXIT_REASON_TOOLTIPS: Record<ExitNowReason, string> = {
   expired: 'Cohort P75 hold elapsed — historical median peak has passed.',

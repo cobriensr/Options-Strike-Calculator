@@ -16,10 +16,7 @@ import { isTradingDay, getMarketCloseHourET } from '../data/marketHours.js';
 import { getCTDateStr, getCTTime } from './timezone.js';
 
 export type Regime0dteSessionPhase =
-  | 'no-session'
-  | 'before-open'
-  | 'open'
-  | 'after-close';
+  'no-session' | 'before-open' | 'open' | 'after-close';
 
 /** 08:30 CT, in CT minutes after midnight. */
 const SESSION_OPEN_MIN_CT = 8 * 60 + 30;

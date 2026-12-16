@@ -2597,14 +2597,14 @@ describe('applying a plan file', () => {
       return `${clock} ${hour >= 12 ? 'PM' : 'AM'} CT`;
     };
     const count = WRITE_CHUNK + 1;
-    const first = Array.from(
-      { length: 261 },
-      (_, i): Seed => [LIVE_DATE, label(510 + i)],
-    );
-    const second = Array.from(
-      { length: count - 261 },
-      (_, i): Seed => [BACKTEST_DATE, label(510 + i)],
-    );
+    const first = Array.from({ length: 261 }, (_, i): Seed => [
+      LIVE_DATE,
+      label(510 + i),
+    ]);
+    const second = Array.from({ length: count - 261 }, (_, i): Seed => [
+      BACKTEST_DATE,
+      label(510 + i),
+    ]);
     await seed([...first, ...second]);
 
     const { applied } = await dryThenApply();

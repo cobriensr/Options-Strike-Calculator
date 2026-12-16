@@ -152,7 +152,7 @@ async function loadPaged(
   const kinds: Record<string, number> = {};
   let badStamp = 0;
   let pages = 0;
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const tp = Date.now();
     const page = await fetchPage(lastId);
     pages += 1;

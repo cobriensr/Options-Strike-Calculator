@@ -36,12 +36,7 @@ import { metrics } from './sentry.js';
 // ============================================================
 
 type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 /**
  * Repair UTF-8 bytes that were misinterpreted as Latin-1 by the dashboard

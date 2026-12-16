@@ -195,12 +195,7 @@ const STATE_FLUSH_MS = 2_000;
 
 /** Which write gave up: the `op` attribute of `cron.state_failed`. */
 type StateOp =
-  | 'start'
-  | 'end-ok'
-  | 'end-failed'
-  | 'end-counted'
-  | 'count'
-  | 'part';
+  'start' | 'end-ok' | 'end-failed' | 'end-counted' | 'count' | 'part';
 
 // The keys the watchdog reads or names in its events are exported; the
 // wrappers' own streak key stays private.

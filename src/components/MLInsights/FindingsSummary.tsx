@@ -61,8 +61,7 @@ const FindingsSummary = memo(function FindingsSummary({
     : undefined;
 
   const healthStatus = getNestedValue(findings ?? {}, 'health', 'status') as
-    | string
-    | null;
+    string | null;
 
   const healthColor =
     healthStatus === 'healthy'

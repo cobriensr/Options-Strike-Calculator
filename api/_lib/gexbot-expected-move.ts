@@ -49,10 +49,7 @@ const VENDOR_CLOCK_CLOSE_MIN_ET = 16 * 60;
  *   - `no_atm_iv`: the strike nearest spot has no quoted IV.
  */
 export type ExpectedMoveUnavailable =
-  | 'no_spot'
-  | 'no_dte'
-  | 'expired'
-  | 'no_atm_iv';
+  'no_spot' | 'no_dte' | 'expired' | 'no_atm_iv';
 
 export interface ExpectedMove {
   spot: number | null;

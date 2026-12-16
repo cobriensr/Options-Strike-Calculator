@@ -68,7 +68,7 @@ async function load(
 ): Promise<Group[]> {
   const PAGE = 40_000;
   const rows: RawRow[] = [];
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const todSel = hasTod ? sql`tod` : sql`NULL AS tod`;
     const page = (await sql`
       SELECT id, underlying_symbol, date, ${sql.unsafe(tsCol)} AS ts,

@@ -170,17 +170,17 @@ function formatCloseTime(hourET: number): string {
 }
 
 const ALL_HALF_DAYS: readonly HalfDayEntry[] = [
-  ...GOOD_FRIDAYS.map(
-    (date): HalfDayEntry => ({ date, type: 'closed', reason: 'Good Friday' }),
-  ),
-  ...[...EARLY_CLOSE_DATES].map(
-    ([date, hourET]): HalfDayEntry => ({
-      date,
-      type: 'early_close',
-      closeTime: formatCloseTime(hourET),
-      reason: EARLY_CLOSE_REASON_BY_MONTH[date.slice(5, 7)] ?? 'Early close',
-    }),
-  ),
+  ...GOOD_FRIDAYS.map((date): HalfDayEntry => ({
+    date,
+    type: 'closed',
+    reason: 'Good Friday',
+  })),
+  ...[...EARLY_CLOSE_DATES].map(([date, hourET]): HalfDayEntry => ({
+    date,
+    type: 'early_close',
+    closeTime: formatCloseTime(hourET),
+    reason: EARLY_CLOSE_REASON_BY_MONTH[date.slice(5, 7)] ?? 'Early close',
+  })),
 ].sort((x, y) => x.date.localeCompare(y.date));
 
 // ============================================================

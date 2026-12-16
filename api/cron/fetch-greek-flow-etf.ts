@@ -123,8 +123,7 @@ export default withCronInstrumentation(
     // mockUwFetch with mockResolvedValueOnce. Keep the order stable.
     type PhaseATask = { kind: 'all-dte' | 'expiry'; ticker: 'SPY' | 'QQQ' };
     type PhaseAOutcome =
-      | { ok: true; data: unknown[] }
-      | { ok: false; reason: unknown };
+      { ok: true; data: unknown[] } | { ok: false; reason: unknown };
     const phaseATasks: PhaseATask[] = [
       { kind: 'all-dte', ticker: 'SPY' },
       { kind: 'all-dte', ticker: 'QQQ' },

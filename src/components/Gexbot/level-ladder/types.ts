@@ -167,11 +167,7 @@ export const LADDER_LEVELS: readonly LadderLevelDef[] = [
  * market closed print one line saying why (`LadderLevels.line`).
  */
 export type LadderLevelsState =
-  | 'shown'
-  | 'stale'
-  | 'not_same_day'
-  | 'missing'
-  | 'unavailable';
+  'shown' | 'stale' | 'not_same_day' | 'missing' | 'unavailable';
 
 // ────────────────────────────────────────────────────────────
 // Short strikes and odds
@@ -380,11 +376,7 @@ export interface LadderLevels {
 
 /** Which result-line case applied (spec "Result line", first match wins). */
 export type LadderResultKind =
-  | 'no_spot'
-  | 'closed'
-  | 'no_short_strikes'
-  | 'no_expected_move'
-  | 'status';
+  'no_spot' | 'closed' | 'no_short_strikes' | 'no_expected_move' | 'status';
 
 export interface LadderResult {
   kind: LadderResultKind;

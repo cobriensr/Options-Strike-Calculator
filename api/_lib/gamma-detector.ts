@@ -84,11 +84,7 @@ export type SignalType = 'e1_long_call' | 'e5_long_put' | 'pcs_monday';
 export type ConfidenceTier = 'MAXIMUM' | 'HIGH' | 'MEDIUM';
 
 export type DowLabel =
-  | 'Monday'
-  | 'Tuesday'
-  | 'Wednesday'
-  | 'Thursday'
-  | 'Friday';
+  'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday';
 
 export interface Bar {
   /** Bar start timestamp (TIMESTAMPTZ from index_candles_1m.timestamp). */

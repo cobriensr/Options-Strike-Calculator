@@ -8,10 +8,7 @@
 export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
 
 export type ImageMediaType =
-  | 'image/jpeg'
-  | 'image/png'
-  | 'image/gif'
-  | 'image/webp';
+  'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
 
 // ============================================================
 // SYSTEM PROMPT

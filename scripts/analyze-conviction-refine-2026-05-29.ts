@@ -41,7 +41,7 @@ async function load(): Promise<Fire[][]> {
   const PAGE = 40_000;
   type Raw = Record<string, unknown>;
   const rows: Raw[] = [];
-  for (let lastId = 0; ; ) {
+  for (let lastId = 0; ;) {
     const page = (await sql`
       SELECT id, underlying_symbol, date, trigger_time_ct AS ts, option_type, strike,
              peak_ceiling_pct, tod, trigger_vol_to_oi_window,

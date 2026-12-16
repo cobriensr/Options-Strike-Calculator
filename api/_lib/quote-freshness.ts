@@ -41,10 +41,7 @@ export const MAX_QUOTE_AHEAD_MS = 2 * 60_000;
 const OPEN_GRACE_MS = 10 * 60_000;
 
 export type QuoteRefusal =
-  | 'no-quote-time'
-  | 'bad-entry-time'
-  | 'quote-from-future'
-  | 'stale-quote';
+  'no-quote-time' | 'bad-entry-time' | 'quote-from-future' | 'stale-quote';
 
 export type QuoteVerdict =
   | { ok: true; behindMs: number }

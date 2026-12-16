@@ -73,11 +73,7 @@ export type SilentBoomBurstColor = 'red' | 'yellow' | 'grey';
  * docs/superpowers/specs/silent-boom-ask-100-demote-2026-05-12.md
  */
 export type SilentBoomAskPctBand =
-  | '70-80'
-  | '80-90'
-  | '90-95'
-  | '95-99'
-  | '100';
+  '70-80' | '80-90' | '90-95' | '95-99' | '100';
 
 export interface SilentBoomOutcomes {
   peakCeilingPct: number | null;

@@ -31,9 +31,7 @@ type OpeningRange = NonNullable<IntradayResponse['openingRange']>;
  */
 export function currentOpeningRange(
   intraday:
-    | Pick<IntradayResponse, 'sessionDate' | 'openingRange'>
-    | null
-    | undefined,
+    Pick<IntradayResponse, 'sessionDate' | 'openingRange'> | null | undefined,
   etToday: string,
 ): OpeningRange | null {
   if (intraday?.sessionDate == null) return null;

@@ -967,8 +967,7 @@ export async function addOptionsVolumeFeatures(
       const rows: unknown[] = Array.isArray(reply) ? reply : [];
       const rowDated = (date: string) =>
         rows.find((row) => optionsVolumeRowDate(row) === date) as
-          | Record<string, unknown>
-          | undefined;
+          Record<string, unknown> | undefined;
       const returnedDates = rows.flatMap((row) => {
         const date = optionsVolumeRowDate(row);
         return date == null ? [] : [date];

@@ -70,10 +70,7 @@ const COMPOSITE_DENOM_MIN = 0.00001; // 0.1 bps
 // ── Types ─────────────────────────────────────────────────────
 
 export type CrossAssetRegime =
-  | 'RISK-ON'
-  | 'RISK-OFF'
-  | 'MIXED'
-  | 'MACRO-STRESS';
+  'RISK-ON' | 'RISK-OFF' | 'MIXED' | 'MACRO-STRESS';
 
 export interface CrossAssetRegimeResult {
   regime: CrossAssetRegime;

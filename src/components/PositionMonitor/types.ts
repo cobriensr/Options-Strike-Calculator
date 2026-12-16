@@ -49,12 +49,7 @@ export interface OrderLeg {
 
 /** Order status as reported by thinkorswim */
 export type OrderStatus =
-  | 'FILLED'
-  | 'CANCELED'
-  | 'REJECTED'
-  | 'EXPIRED'
-  | 'WORKING'
-  | string;
+  'FILLED' | 'CANCELED' | 'REJECTED' | 'EXPIRED' | 'WORKING' | string;
 
 /** A single order from Account Order History */
 export interface OrderEntry {
@@ -196,10 +191,7 @@ export interface ButterflyPosition {
 
 /** Outcome classification for a closed spread */
 export type ClosedSpreadOutcome =
-  | 'FULL_PROFIT'
-  | 'PARTIAL_PROFIT'
-  | 'LOSS'
-  | 'SCRATCH';
+  'FULL_PROFIT' | 'PARTIAL_PROFIT' | 'LOSS' | 'SCRATCH';
 
 /** A spread that was opened and closed on the same day */
 export interface ClosedSpread {

@@ -327,12 +327,7 @@ function faultLines(
 // ── The command ────────────────────────────────────────────
 
 type DayStatus =
-  | 'would-write'
-  | 'written'
-  | 'unchanged'
-  | 'skipped'
-  | 'stranded'
-  | 'failed';
+  'would-write' | 'written' | 'unchanged' | 'skipped' | 'stranded' | 'failed';
 
 interface DayResult {
   status: DayStatus;
@@ -418,20 +413,18 @@ async function planDay(
   }
   const highs = clips.filter((c) => c.after.high !== c.before.high).length;
   const lows = clips.filter((c) => c.after.low !== c.before.low).length;
-  const changed = clips.map(
-    ({ after }): HistoryIndexRow => ({
-      symbol,
-      date: day,
-      timestamp: new Date(after.ts).toISOString(),
-      open: after.open,
-      high: after.high,
-      low: after.low,
-      close: after.close,
-      volume: after.volume,
-      market_time: 'r',
-      source: 'etf_fit',
-    }),
-  );
+  const changed = clips.map(({ after }): HistoryIndexRow => ({
+    symbol,
+    date: day,
+    timestamp: new Date(after.ts).toISOString(),
+    open: after.open,
+    high: after.high,
+    low: after.low,
+    close: after.close,
+    volume: after.volume,
+    market_time: 'r',
+    source: 'etf_fit',
+  }));
   return {
     changed,
     highs,
