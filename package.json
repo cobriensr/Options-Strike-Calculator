@@ -100,7 +100,7 @@
     "@electric-sql/pglite": "^0.5.17",
     "@eslint/js": "^10.0.1",
     "@playwright/test": "^1.65.2",
-    "@sentry/vite-plugin": "^5.1.1",
+    "@sentry/vite-plugin": "^11.25.0",
     "@tailwindcss/vite": "^4.3.5",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.3",
