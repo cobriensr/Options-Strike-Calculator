@@ -51,9 +51,10 @@ const NO_API_MESSAGE =
 //    forbids path references.
 // Flat config replaces a rule's options instead of merging them, so a later
 // block that sets these rules for api/ files would switch part of the guard
-// off. Its block therefore sits after every other block that can match api/,
-// and scripts/_lib/eslint-api-guard.test.mjs checks the resolved config and
-// lints each form.
+// off. Its block therefore sits after every other block that can match api/
+// (the xlsx block that follows it repeats these selectors, see
+// XLSX_SELECTORS), and scripts/_lib/eslint-api-guard.test.mjs checks the
+// resolved config and lints each form.
 // A regex can't resolve a path, so the rule is a pattern: a `scripts` segment
 // whose previous segment, skipping `.` and empty ones, is `..`. Normalizing a
 // path cancels each `dir/..` pair and drops each `.`, so a named folder right
@@ -78,6 +79,27 @@ const NO_SCRIPTS_MESSAGE =
 const SCRIPTS_SPECIFIER = String.raw`^(?:.*/)?\.\./(?:\.?/)*scripts(?:/|$)`;
 // The same regex as an esquery attribute value, where `/` must be escaped.
 const SCRIPTS_SPECIFIER_ESQUERY = `/${SCRIPTS_SPECIFIER.replaceAll('/', '\\/')}/i`;
+const NO_SCRIPTS_SELECTORS = [
+  {
+    selector: `ImportExpression > Literal[value=${SCRIPTS_SPECIFIER_ESQUERY}]`,
+    message: NO_SCRIPTS_MESSAGE,
+  },
+  {
+    selector: `ImportExpression > TemplateLiteral[quasis.0.value.cooked=${SCRIPTS_SPECIFIER_ESQUERY}]`,
+    message: NO_SCRIPTS_MESSAGE,
+  },
+  {
+    // An import type, `typeof import('../../scripts/x.js')` or
+    // `import('../../scripts/x.js').T`: tsc resolves it, so it fails the
+    // Vercel build like an import does. The specifier is the node's
+    // `source`, a direct Literal child (typescript-eslint 8.60; the old
+    // `argument` wrapper is only a deprecated alias that is not traversed).
+    // Direct, so a scripts/ path in a type argument (a string literal type
+    // tsc never resolves) is not flagged.
+    selector: `TSImportType > Literal[value=${SCRIPTS_SPECIFIER_ESQUERY}]`,
+    message: NO_SCRIPTS_MESSAGE,
+  },
+];
 const noScriptsImportsFromApi = {
   'no-restricted-imports': [
     'error',
@@ -91,29 +113,93 @@ const noScriptsImportsFromApi = {
       ],
     },
   ],
-  'no-restricted-syntax': [
-    'error',
-    {
-      selector: `ImportExpression > Literal[value=${SCRIPTS_SPECIFIER_ESQUERY}]`,
-      message: NO_SCRIPTS_MESSAGE,
-    },
-    {
-      selector: `ImportExpression > TemplateLiteral[quasis.0.value.cooked=${SCRIPTS_SPECIFIER_ESQUERY}]`,
-      message: NO_SCRIPTS_MESSAGE,
-    },
-    {
-      // An import type, `typeof import('../../scripts/x.js')` or
-      // `import('../../scripts/x.js').T`: tsc resolves it, so it fails the
-      // Vercel build like an import does. The specifier is the node's
-      // `source`, a direct Literal child (typescript-eslint 8.60; the old
-      // `argument` wrapper is only a deprecated alias that is not traversed).
-      // Direct, so a scripts/ path in a type argument (a string literal type
-      // tsc never resolves) is not flagged.
-      selector: `TSImportType > Literal[value=${SCRIPTS_SPECIFIER_ESQUERY}]`,
-      message: NO_SCRIPTS_MESSAGE,
-    },
-  ],
+  'no-restricted-syntax': ['error', ...NO_SCRIPTS_SELECTORS],
 };
+
+// xlsx (SheetJS) stays write-only. audit-ci.jsonc allowlists two advisories
+// for xlsx 0.18.5, GHSA-4r6h-8v6p-xvw6 (prototype pollution) and
+// GHSA-5pgg-2g8v-p4x9 (ReDoS), on the argument that both need xlsx to parse an
+// attacker's file and this repo only writes them (owner decision, 2026-12-16:
+// keep 0.18.5, and enforce the argument here). These selectors fail non-test
+// code in src/, api/ and scripts/ that reaches a reading entry point.
+// scripts/_lib/eslint-xlsx-guard.test.mjs lints each form.
+//  - The entry points are `read` and `readFile` (the typed ones), plus what
+//    the package exports at run time without typing it: `readFileSync` (an
+//    alias of readFile), `parse_xlscfb` and `parse_zip` (parse a container
+//    into a workbook) and `CFB` (typed `any`; its `read` and `parse` parse a
+//    container). The DOM readers `utils.table_to_sheet`, `table_to_book` and
+//    `sheet_add_dom` are in too: they take a DOM table, but each cell's text
+//    goes through `fuzzynum`, whose regex 0.20.2 rewrote for CVE-2024-22363
+//    (the ReDoS), so they parse untrusted text. Left out:
+//    `utils.sheet_to_*` (convert a sheet already in memory), `stream.*`
+//    (output streams), `SSF` and `utils.format_cell` (number formats: 0.20.2
+//    also rewrote SSF's `closeparen`, but that runs on a cell's format string,
+//    and the exporters set none) and `set_fs`/`set_cptable`.
+//  - The package has no `exports` map, so a deep path such as `xlsx/xlsx.mjs`
+//    resolves too. The module regex matches `xlsx` and `xlsx/...`, not
+//    `xlsx-foo`. `\x2f` is a `/`: a bare `/` would end the regex, and
+//    `\x2f` skips the `\/` escaping that SCRIPTS_SPECIFIER_ESQUERY does.
+//  - A named import of an entry point, and a re-export of one, are flagged
+//    where they stand. Every other form is flagged by file: when a file loads
+//    xlsx in any way (a value import, `import('xlsx')`, or a call such as
+//    `require('xlsx')` that passes the module name, as a string or as a
+//    template literal with no substitution), each member access or
+//    destructured key that names an entry point is flagged, whatever the
+//    binding is called. That covers `XLSX.read(...)`, the binding of `await
+//    import('xlsx')`, `import * as X from 'xlsx'; X.read(...)` and
+//    `const { read } = await import('xlsx')`. It over-reaches on purpose: in
+//    a file that loads xlsx, a `read`, `readFile` or `readFileSync` member or
+//    destructured key is flagged even when it belongs to another object
+//    (`fs.readFileSync(...)`, `fsp.readFile(...)`, `const { readFileSync } =
+//    fs`). Move that code to another module. A type-only import or export
+//    (`import type`, `export type`) loads nothing and is skipped. An import
+//    whose specifiers are all inline types, `import { type WorkBook } from
+//    'xlsx'`, still counts as loading xlsx: use `import type` for types.
+//  - Limits: a specifier built at run time (a variable, or a template with a
+//    substitution), a computed key that is not a string literal
+//    (`X[name]`), and a file that gets xlsx only through another module's
+//    loader or re-exported namespace are not seen. This is a tripwire against
+//    a plain reader call, not a sandbox.
+// Flat config replaces a rule's options instead of merging them, and
+// no-restricted-syntax is already set for api/ by the scripts guard above, so
+// api/ non-test files get both lists in one block at the end of this file.
+const XLSX_READ_MESSAGE =
+  "xlsx is write-only here: its allowlisted advisories GHSA-4r6h-8v6p-xvw6 (prototype pollution) and GHSA-5pgg-2g8v-p4x9 (ReDoS) need xlsx to parse attacker-controlled input (a file, or the text of a DOM table), and audit-ci.jsonc accepts them only because no code reads any. Don't call a SheetJS reader (read, readFile, readFileSync, parse_xlscfb, parse_zip, CFB, utils.table_to_sheet, table_to_book, sheet_add_dom). In a file that loads xlsx, a read, readFile or readFileSync member of any other object, such as fs.readFileSync, trips this rule too: move that code to another module. To read spreadsheets, first move off xlsx 0.18.5 and drop the audit-ci.jsonc allowlist entries.";
+const XLSX_READERS = [
+  'read',
+  'readFile',
+  'readFileSync',
+  'parse_xlscfb',
+  'parse_zip',
+  'CFB',
+  'table_to_sheet',
+  'table_to_book',
+  'sheet_add_dom',
+];
+const XLSX_MODULE = String.raw`/^xlsx(?:\x2f|$)/`;
+const XLSX_READER = `/^(?:${XLSX_READERS.join('|')})$/`;
+const XLSX_FROM = `[source.value=${XLSX_MODULE}]`;
+// A template literal with no substitution that spells the module name, as the
+// `quasis` and `expressions` of the node at `path` (the node itself, or an
+// argument).
+const xlsxTemplate = (path: string) =>
+  `[${path}expressions.length=0][${path}quasis.0.value.cooked=${XLSX_MODULE}]`;
+// A file that loads xlsx at run time (a type-only import loads nothing): a
+// value import, import() or a call such as require(), each with the module
+// name as a string or as a plain template literal.
+const XLSX_FILE = `Program:has(:matches(ImportDeclaration${XLSX_FROM}[importKind!='type'], ImportExpression${XLSX_FROM}, ImportExpression > TemplateLiteral${xlsxTemplate('')}, CallExpression[arguments.0.value=${XLSX_MODULE}], CallExpression${xlsxTemplate('arguments.0.')}))`;
+const XLSX_SELECTORS = [
+  `ImportDeclaration${XLSX_FROM}[importKind!='type'] > ImportSpecifier[importKind!='type']:matches([imported.name=${XLSX_READER}], [imported.value=${XLSX_READER}])`,
+  `ExportNamedDeclaration${XLSX_FROM}[exportKind!='type'] > ExportSpecifier[exportKind!='type']:matches([local.name=${XLSX_READER}], [local.value=${XLSX_READER}])`,
+  `ExportAllDeclaration${XLSX_FROM}[exportKind!='type']`,
+  `${XLSX_FILE} MemberExpression[computed=false][property.name=${XLSX_READER}]`,
+  `${XLSX_FILE} MemberExpression[computed=true][property.value=${XLSX_READER}]`,
+  `${XLSX_FILE} ObjectPattern > Property[computed=false]:matches([key.name=${XLSX_READER}], [key.value=${XLSX_READER}])`,
+].map((selector) => ({ selector, message: XLSX_READ_MESSAGE }));
+// Test code may read what it wrote and mocks xlsx. By path, so a helper in a
+// __tests__ folder is exempt too. e2e/ needs no entry: no `files` pattern of
+// the xlsx blocks reaches it (the test pins that).
+const XLSX_EXEMPT = ['**/__tests__/**', '**/*.test.*', '**/*.spec.*'];
 const noApiImportsFromSrc = {
   'import-x/no-restricted-paths': [
     'error',
@@ -301,11 +387,32 @@ export default [
       'sonarjs/no-nested-functions': 'off',
     },
   },
-  // Keep this after every block that can match api/ (see the comment on
+  // Keep this after every block that can match api/, except the xlsx blocks
+  // below, which repeat these selectors (see the comment on
   // noScriptsImportsFromApi). prettier only switches formatting rules off.
   {
     files: ['api/**/*.ts'],
     rules: noScriptsImportsFromApi,
+  },
+  // The xlsx read guard (see XLSX_SELECTORS). Last, like the block above, and
+  // for the same reason: a later block that sets no-restricted-syntax for
+  // these files would replace it. api/ non-test files carry the scripts
+  // selectors too, because this block replaces the one above for them.
+  {
+    files: ['src/**/*.{ts,tsx}', 'scripts/**'],
+    ignores: XLSX_EXEMPT,
+    rules: { 'no-restricted-syntax': ['error', ...XLSX_SELECTORS] },
+  },
+  {
+    files: ['api/**/*.ts'],
+    ignores: XLSX_EXEMPT,
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_SCRIPTS_SELECTORS,
+        ...XLSX_SELECTORS,
+      ],
+    },
   },
   prettier,
 ];

@@ -15,11 +15,36 @@
     // ── xlsx (SheetJS) ────────────────────────────────────────────────────
     // Used WRITE-ONLY in this repo to generate downloadable .xlsx exports
     // (src/utils/export/exportPnLComparison.ts, exportBWBComparison.ts).
-    // Both CVEs require *parsing* attacker-controlled .xlsx input via
-    // XLSX.read / XLSX.readFile, code paths we never call. The ToS
-    // paperMoney CSV upload uses a hand-rolled parser at
+    // Both advisories need xlsx to parse attacker-controlled input, which
+    // this repo never gives it. Prototype pollution (GHSA-4r6h-8v6p-xvw6)
+    // fires "when reading specially crafted files": XLSX.read / readFile.
+    // GHSA-4r6h itself says workflows that "do not read arbitrary files (for
+    // example, exporting data to spreadsheet files) are unaffected".
+    // The ReDoS advisory (GHSA-5pgg-2g8v-p4x9, CVE-2024-22363) names no entry
+    // point. SheetJS 0.20.2 fixed it (CHANGELOG: "Reworked parsing methods to
+    // avoid slow regexes"): comparing 0.20.1 with 0.20.2 shows dozens of
+    // regexes rewritten. Most are in the readers: XLSX, XLS, ODS, HTML and DBF
+    // parsing, styles, themes, comments, charts, XML, MIME and base64. A few
+    // sit on write or in-memory paths, behind options our exporters never set:
+    // a cell hyperlink .l (write_ws_xml, write_ws_bin), a number format .z
+    // (SSF closeparen), book_append_sheet's roll argument, strip in
+    // sheet_to_csv and sheet_to_txt, and ODS output. src/utils/export sets no
+    // .l, no .z, no roll and no strip, and writes .xlsx only, so none of it is
+    // reachable. The DOM readers (table_to_sheet, table_to_book,
+    // sheet_add_dom) reach fuzzynum, one of the rewritten regexes.
+    // The ToS paperMoney CSV upload uses a hand-rolled parser at
     // api/_lib/csv-parser/parse.ts and does not touch xlsx.
     // No npm fix exists; SheetJS publishes patches at cdn.sheetjs.com only.
+    // Owner decision 2026-12-16: keep xlsx 0.18.5 and these two entries, with
+    // the write-only argument enforced by lint instead of only asserted here.
+    // ENFORCED BY: the XLSX_SELECTORS rule in eslint.config.ts (tested by
+    // scripts/_lib/eslint-xlsx-guard.test.mjs). It fails `npm run lint` when
+    // non-test code in src/, api/ or scripts/ uses a SheetJS reader: read,
+    // readFile, the untyped readFileSync, parse_xlscfb, parse_zip and CFB, or
+    // the DOM readers table_to_sheet, table_to_book and sheet_add_dom.
+    // It is a tripwire, not a sandbox: the limits are in that file's comment.
+    // To read spreadsheets, first move off 0.18.5 (the SheetJS CDN build) and
+    // delete these two entries, so audit-ci confirms the fix.
     "GHSA-4r6h-8v6p-xvw6", // Prototype Pollution in SheetJS
     "GHSA-5pgg-2g8v-p4x9", // SheetJS ReDoS
 
