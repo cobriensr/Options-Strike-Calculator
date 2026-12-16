@@ -315,6 +315,94 @@ describe('calibration examples — the IV percentile reads on 0-100 (2026-12-09)
   });
 });
 
+describe('calibration examples — no pre-rescore flow accuracy figures (2026-12-14)', () => {
+  // The examples quoted the April NCP-alone figures (61%, 47%, 31%) and called
+  // QQQ Net Flow and the ETF Tides "reliable". Rule 8 now states the December
+  // rescore, which puts QQQ Net Flow only slightly above chance and the ETF
+  // Tides at too few days to judge. The examples are the text the model copies
+  // most closely, so a stale figure there would sit beside Rule 8's own.
+  it.each(MODES)('%s example quotes no flow accuracy figure', (mode) => {
+    const example = getCalibrationExample(mode);
+    expect(example).not.toMatch(/\d+% (directional )?accuracy/);
+    expect(example).not.toContain('coin flip');
+  });
+
+  it.each(MODES)(
+    '%s example labels no flow source a reliable source',
+    (mode) => {
+      // "all reliable flow signals" and "reliable signal" describe a session's
+      // behavior and do not match: only the "reliable source(s)" label does.
+      expect(getCalibrationExample(mode)).not.toMatch(/reliable sources?\b/i);
+    },
+  );
+
+  it.each([
+    ['entry', 'qqqNetFlow', 'CONFIRMS', 'HIGH'],
+    ['midday', 'qqqNetFlow', 'CONFIRMS', 'HIGH'],
+    ['midday', 'spyNetFlow', 'NEUTRAL', 'LOW'],
+    ['review', 'spxNetFlow', 'BEARISH', 'HIGH'],
+  ] as const)(
+    '%s %s note keeps its signal and confidence after the cut',
+    (mode, key, signal, confidence) => {
+      const entry = rendered(mode).chartConfidence[key];
+      if (entry === undefined) throw new Error(`${mode}: no ${key}`);
+      expect({ signal: entry.signal, confidence: entry.confidence }).toEqual({
+        signal,
+        confidence,
+      });
+    },
+  );
+
+  it.each([
+    [
+      'entry',
+      'qqqNetFlow',
+      'sustained for 85 minutes with zero reversals.',
+      'QQQ has',
+    ],
+    [
+      'midday',
+      'qqqNetFlow',
+      'Monotonically bearish since open. Confirms bearish thesis.',
+      'directional accuracy',
+    ],
+    [
+      'midday',
+      'spyNetFlow',
+      'Tiny magnitudes, near-zero signal. Neither confirms nor contradicts.',
+      'SPY-specific',
+    ],
+    [
+      'review',
+      'spxNetFlow',
+      'Classic anti-signal confirmed again.',
+      'directional accuracy',
+    ],
+  ] as const)(
+    '%s %s note reads on from the cut with no gap or stray space',
+    (mode, key, tail, gone) => {
+      const entry = rendered(mode).chartConfidence[key];
+      if (entry === undefined) throw new Error(`${mode}: no ${key}`);
+      expect(entry.note).toContain(tail);
+      expect(entry.note).not.toContain(gone);
+      expect(entry.note).not.toMatch(/ {2}| \./);
+    },
+  );
+
+  it('entry keeps "four" and "4" sources in its reasoning and observation', () => {
+    const example = getCalibrationExample('entry');
+    expect(example).toContain('Bearish flow consensus across 4 sources (');
+    expect(example).toContain(
+      'Four sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.',
+    );
+    // The sentence that excludes SPX Net Flow stays: cutting "reliable" there
+    // would make it false, since SPX Net Flow was bullish that session.
+    expect(example).toContain(
+      'PUT CREDIT SPREAD is wrong-direction against all reliable flow signals.',
+    );
+  });
+});
+
 describe('calibration examples — UW Periscope was uploaded those days (D1 revised)', () => {
   // The examples model the Periscope Charm Override and Periscope walls as
   // decisive. Those are UW-only rules, so each example states that UW

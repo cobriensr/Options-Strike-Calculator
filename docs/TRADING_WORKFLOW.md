@@ -122,7 +122,7 @@ Never place stops AT negative gamma bars — MM delta hedging creates brief spik
 
 ### Rule 8: Flow Signal Weighting (Data-Informed)
 
-The prompt cites backtested directional accuracy across 36 labeled trading days (as of April 2026): QQQ Net Flow 61%, Market Tide 61%, SPY and QQQ ETF Tide 59%, 0DTE Index 50%, SPY Net Flow 47%, SPX Net Flow 31% (an anti-signal at VIX < 25).
+The prompt cites directional accuracy rescored in December 2026 on 156 trading days: each source's side at 9:00 AM CT (net call premium minus net put premium) against SPX's settlement versus its open. Each source called "up" on about half of the days it was scored on, so chance is about 50%. (SPX settled up on 56% of the days, but 56% is the score of a source that always calls up, which none of these does.) Market Tide 62%, more than 10 points above chance; QQQ Net Flow and SPY Net Flow 56%, slightly above chance but within what luck can produce; SPX Net Flow 40%, about 10 points below chance (an anti-signal). The ETF Tides (56%, 62%) and the 0DTE Index (49%) were scored on only 43–45 days, too few to judge. The figures aren't split by VIX.
 
 Weights: Market Tide 30%, QQQ Net Flow 25%, SPY/QQQ ETF Tide 20%, SPY Net Flow 15%, SPX Net Flow 10%. Market Tide and QQQ agreeing = HIGH confidence; when they contradict, MODERATE confidence with ETF Tide and SPY as tiebreakers. When SPX Net Flow is the only signal pointing one way, trust the consensus. Above VIX 25, SPX rises to 35% and Market Tide drops to 25% (see Rule 10).
 
@@ -138,7 +138,7 @@ A suggested delta more than 3Δ below the ceiling must be justified. When gamma 
 
 ### Rule 10: SPX Net Flow Hedging Divergence
 
-Below VIX 25, SPX Net Flow is an anti-signal: when it disagrees with Market Tide, QQQ and ETF Tide, follow them (MODERATE confidence if only two agree; Market Tide + QQQ is the strongest pair). Positive SPX NCP during a sell-off is institutional call-buying as a hedge, not bullish conviction; the reverse holds when SPX NCP is deeply negative while Market Tide and QQQ are bullish. At VIX 25+, institutional hedging distorts Market Tide and SPY, so trust SPX Net Flow alone for structure selection when it diverges from them.
+Below VIX 25, SPX Net Flow is an anti-signal: when it disagrees with Market Tide, QQQ and ETF Tide, follow them (MODERATE confidence if only two agree). Positive SPX NCP during a sell-off is institutional call-buying as a hedge, not bullish conviction; the reverse holds when SPX NCP is deeply negative while Market Tide and QQQ are bullish. At VIX 25+, institutional hedging distorts Market Tide and SPY, so trust SPX Net Flow alone for structure selection when it diverges from them.
 
 Close-on-reversal trigger for directional spreads: SPX NCP crossing zero below VIX 25. At VIX 25+, SPX NCP beyond ±$100M sustained for 30+ minutes, and never on SPX NCP alone while Market Tide NCP still confirms the thesis.
 
