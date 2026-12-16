@@ -10,10 +10,11 @@
  * `trade_volume_catchup`) fills the table from `ws_option_trades` after each
  * close. It replaced the `fetch-strike-trade-volume` cron, so earlier dates
  * are not comparable: the rollup writes about 12x the rows (Phase 0e,
- * 2026-12-14, 08:30-15:00 CT: 496,242 against 41,523). The cron caught 13.1%
- * of the tape's contracts across the 17 labels (6.0% for SPXW, 63.7% for
- * RUTW), so totals rise 7-8x overall and more on SPXW, and it kept 30-47
- * near-the-money strikes per label where the tape has 129-553. The SPXW,
+ * 2026-12-14, 08:30-15:00 CT: 496,242 against 41,523; see
+ * docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md).
+ * The cron caught 13.1% of the tape's contracts across the 17 labels (6.0%
+ * for SPXW, 63.7% for RUTW), so totals rise 7-8x overall and more on SPXW,
+ * and it kept 30-47 strikes per label where the tape has 129-553. The SPXW,
  * NDXP and RUTW labels cover the weekly roots only: the websocket carries no
  * SPX-, NDX- or RUT-root trades.
  *
@@ -25,9 +26,9 @@
  *   2. **Single-key mode**: `?ticker=SPY&strike=705&side=put&since=<ISO>` →
  *      returns one strike's time series since `since`.
  *
- * Note: `strike_trade_volume` aggregates across expiries (UW's
- * flow-per-strike-intraday endpoint shape) — there is no `expiry`
- * filter parameter.
+ * Note: `strike_trade_volume` has no `expiry` column, so there is no `expiry`
+ * filter parameter. The rollup combines expiries, as the REST endpoint the
+ * cron read (UW's flow-per-strike-intraday) did.
  */
 
 import { getDb, withDbRetry } from './_lib/db.js';
