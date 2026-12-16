@@ -188,11 +188,13 @@ const rendered = (mode: string) => {
   );
 };
 
-const ivTermStructure = (mode: string) => {
-  const entry = rendered(mode).chartConfidence.ivTermStructure;
-  if (entry === undefined) throw new Error(`${mode}: no ivTermStructure`);
+const chartEntry = (mode: string, key: string) => {
+  const entry = rendered(mode).chartConfidence[key];
+  if (entry === undefined) throw new Error(`${mode}: no ${key}`);
   return entry;
 };
+
+const ivTermStructure = (mode: string) => chartEntry(mode, 'ivTermStructure');
 
 describe('calibration examples — no raw ES-SPX basis reading (2026-12-07)', () => {
   // ES trades +10 to +60 pts above SPX by its carry, and the prompt now reads
@@ -330,8 +332,11 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
   it.each(MODES)(
     '%s example labels no flow source a reliable source',
     (mode) => {
-      // "all reliable flow signals" and "reliable signal" describe a session's
-      // behavior and do not match: only the "reliable source(s)" label does.
+      // Two other "reliable" uses stay, for different reasons, and do not
+      // match. Entry's "all reliable flow signals" is a source-set label kept
+      // because it excludes SPX Net Flow, which was bullish that session.
+      // Review's "reliable signal" passages describe that session's behavior.
+      // Only the "reliable source(s)" label is banned.
       expect(getCalibrationExample(mode)).not.toMatch(/reliable sources?\b/i);
     },
   );
@@ -344,12 +349,7 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
   ] as const)(
     '%s %s note keeps its signal and confidence after the cut',
     (mode, key, signal, confidence) => {
-      const entry = rendered(mode).chartConfidence[key];
-      if (entry === undefined) throw new Error(`${mode}: no ${key}`);
-      expect({ signal: entry.signal, confidence: entry.confidence }).toEqual({
-        signal,
-        confidence,
-      });
+      expect(chartEntry(mode, key)).toMatchObject({ signal, confidence });
     },
   );
 
@@ -381,15 +381,17 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
   ] as const)(
     '%s %s note reads on from the cut with no gap or stray space',
     (mode, key, tail, gone) => {
-      const entry = rendered(mode).chartConfidence[key];
-      if (entry === undefined) throw new Error(`${mode}: no ${key}`);
-      expect(entry.note).toContain(tail);
-      expect(entry.note).not.toContain(gone);
-      expect(entry.note).not.toMatch(/ {2}| \./);
+      const { note } = chartEntry(mode, key);
+      expect(note).toContain(tail);
+      expect(note).not.toContain(gone);
+      // A cut at the end of a note (entry's) leaves a trailing space, which
+      // the double-space check below cannot see.
+      expect(note).toBe(note.trim());
+      expect(note).not.toMatch(/ {2}| \./);
     },
   );
 
-  it('entry keeps "four" and "4" sources in its reasoning and observation', () => {
+  it('entry keeps its source counts and the sentence that excludes SPX Net Flow', () => {
     const example = getCalibrationExample('entry');
     expect(example).toContain('Bearish flow consensus across 4 sources (');
     expect(example).toContain(
