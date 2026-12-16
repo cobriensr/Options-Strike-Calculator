@@ -5,6 +5,18 @@
  * for the retired IV-anomaly detector's bid-side-surge exit signal; the
  * data is kept for future research, and no UI reads it today.
  *
+ * Writer: from the 2026-12-17 session on, the uw-stream rollup
+ * (`uw-stream/src/rollups.py`, passes `trade_volume_evening` and
+ * `trade_volume_catchup`) fills the table from `ws_option_trades` after each
+ * close. It replaced the `fetch-strike-trade-volume` cron, so earlier dates
+ * are not comparable: the rollup writes about 12x the rows (Phase 0e,
+ * 2026-12-14, 08:30-15:00 CT: 496,242 against 41,523). The cron caught 13.1%
+ * of the tape's contracts across the 17 labels (6.0% for SPXW, 63.7% for
+ * RUTW), so totals rise 7-8x overall and more on SPXW, and it kept 30-47
+ * near-the-money strikes per label where the tape has 129-553. The SPXW,
+ * NDXP and RUTW labels cover the weekly roots only: the websocket carries no
+ * SPX-, NDX- or RUT-root trades.
+ *
  * Two modes:
  *   1. **Bulk mode** (default): `?ticker=SPY&since=<ISO>` → returns all
  *      (strike, side, ts) tape rows for the ticker since `since`, in one

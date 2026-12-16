@@ -486,6 +486,7 @@ As of 2026-10-29: 200 numbered migrations and about 90 live tables.
 | `ws_option_trades`    | Option trades for the Lottery universe    | uw-stream `option_trades:<T>`         | Per trade   |
 | `futures_bars`        | ES/NQ/RTY/CL/GC/ZN 1-min bars             | uw-stream `futures_trades`            | 1-minute    |
 | `flow_data`           | Net flow for SPY and QQQ                  | uw-stream `net_flow:<T>` rollup       | 5-minute    |
+| `strike_trade_volume` | Per-strike tape-side volume, 17 labels    | uw-stream `trade_volume_*` rollup     | 1-minute    |
 | `index_candles_1m`    | SPX + NDX 1-min candles (SPY/QQQ × ratio) | `fetch-spx-candles-1m` cron           | 1-minute    |
 | `gexbot_snapshots`    | GEXBot scalar snapshots                   | `fetch-gexbot-fast` cron              | 1-minute    |
 | `periscope_snapshots` | Periscope-style MM GEX by strike          | `populate-periscope-from-gexbot` cron | 10-minute   |
@@ -503,7 +504,7 @@ As of 2026-10-29: 200 numbered migrations and about 90 live tables.
 
 As of 2026-10-29: 79 cron handlers in `api/cron/` plus `/api/health`, on 87 schedules in `vercel.json` (some jobs have more than one).
 
-Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most run during market hours (13–21 UTC, Mon–Fri). Dark pool data no longer comes from a cron: uw-stream's `off_lit_trades` handler writes `dark_pool_prints` over the websocket. Neither do flow alerts: uw-stream's `flow-alerts` handler writes `ws_flow_alerts`, which the analyze prompt's whale-flow signal reads (SPXW, expiry from the ET date through the ET date + 1 day). The `flow_alerts` table is history from the retired `fetch-flow-alerts` cron. SPY and QQQ net flow (`spy_flow`, `qqq_flow` in `flow_data`) no longer come from a cron either: from the 2026-12-16 session the uw-stream net-flow rollup writes them from the websocket's `net_flow` channel, and `fetch-net-flow` fetches SPX only.
+Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most run during market hours (13–21 UTC, Mon–Fri). Dark pool data no longer comes from a cron: uw-stream's `off_lit_trades` handler writes `dark_pool_prints` over the websocket. Neither do flow alerts: uw-stream's `flow-alerts` handler writes `ws_flow_alerts`, which the analyze prompt's whale-flow signal reads (SPXW, expiry from the ET date through the ET date + 1 day). The `flow_alerts` table is history from the retired `fetch-flow-alerts` cron. SPY and QQQ net flow (`spy_flow`, `qqq_flow` in `flow_data`) no longer come from a cron either: from the 2026-12-16 session the uw-stream net-flow rollup writes them from the websocket's `net_flow` channel, and `fetch-net-flow` fetches SPX only. Per-strike tape-side volume (`strike_trade_volume`) no longer comes from the `fetch-strike-trade-volume` cron: from the 2026-12-17 session the uw-stream rollup (passes `trade_volume_evening` and `trade_volume_catchup`) fills it from `ws_option_trades` after each close, at about 12 times the rows the cron wrote.
 
 **Every 5 minutes (market hours):**
 
@@ -530,7 +531,6 @@ Every handler in `api/cron/` checks `CRON_SECRET` (with `bearerMatches`). Most r
 | `fetch-greek-flow-etf`         | Unusual Whales | `vega_flow_etf`        | SPY, QQQ delta + vega flow         |
 | `fetch-nope`                   | Unusual Whales | `nope_ticks`           | SPY NOPE                           |
 | `fetch-strike-iv`              | Schwab         | `strike_iv_snapshots`  | Per-strike implied volatility      |
-| `fetch-strike-trade-volume`    | Unusual Whales | `strike_trade_volume`  | Per-strike tape-side volume        |
 | `monitor-flow-ratio`           | Unusual Whales | `flow_ratio_monitor`   | Put/call flow ratio dynamics       |
 
 **Post-close and daily:**

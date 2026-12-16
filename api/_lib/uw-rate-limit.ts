@@ -38,7 +38,8 @@ import logger from './logger.js';
  *
  * History:
  *   - 100 → 115 on 2026-05-19, sized as headroom under UW's then-real
- *     120/min ceiling. Every-minute crons (fetch-strike-trade-volume,
+ *     120/min ceiling. Every-minute crons (fetch-strike-trade-volume
+ *     (retired 2026-12, now the uw-stream trade-volume rollup),
  *     fetch-greek-flow-etf, fetch-nope, fetch-flow-alerts (retired
  *     2026-12, now the uw-stream `flow-alerts` channel),
  *     enrich-lottery-outcomes) plus on-demand lottery-finder reads were
