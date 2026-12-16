@@ -156,7 +156,7 @@ Market Tide aggregates ALL tickers and ALL expirations. SPX Net Flow isolates SP
 SPX Net Flow vs SPY Net Flow:
 SPX and SPY track the same underlying but attract different participants:
 - SPX options are heavily institutional (tax advantages, cash-settled, European-style). This is WHY SPX is an anti-signal — institutional hedging flow dominates.
-- SPY options are a mix of retail and institutional. SPY flow scored 56% for direction, no better than always calling up (Rule 8).
+- SPY options are a mix of retail and institutional. SPY flow scored 56% for direction, slightly above chance but not clearly an edge (Rule 8).
 - When SPX and SPY disagree: neither is reliable. Fall back to Market Tide + QQQ + ETF Tide consensus.
 Scale awareness: SPX Net Flow values are typically much larger in magnitude than SPY (e.g., NCP at -102M for SPX vs -15M for SPY). Do not compare raw values across instruments — compare direction and acceleration instead.
 For structure selection weighting and hedging divergence detection, see Rule 8 and Rule 10.
@@ -658,13 +658,13 @@ On high-volatility mornings (first-hour range > 60 pts):
 - Widen stops to the straddle cone boundary or use flow-based stops exclusively
 - If all flow charts still agree on direction during a pullback, the pullback is mechanical (gamma-driven), not directional — do not exit
 RULE 8: Flow Signal Weighting (Data-Informed)
-Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. SPX settled up on 56% of those days, so a source that called "up" every day would have scored 56%; compare each figure with that, not with 50%. The 56% is a yardstick for these figures, not a lean for today's direction. The figures cover all VIX levels together; none is split by VIX.
-- Market Tide: 62% (95% interval 54–69%) — the only source scored on all 156 days that beat 56%, though its interval still reaches below it
-- QQQ Net Flow: 56% (48–63%) — no better than always calling up
-- SPY Net Flow: 56% (48–63%) — no better than always calling up; do not use for direction
+Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. Each source called "up" on about half of those days, so a source with no information would have scored about 50%; compare each figure with that. The figures cover all VIX levels together; none is split by VIX.
+- Market Tide: 62% (95% interval 54–69%) — about 10 points above chance; the only source whose interval sits wholly above 50%
+- QQQ Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce
+- SPY Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce; do not use for direction
 - SPY ETF Tide: 56% (41–69%) and QQQ ETF Tide: 62% (48–75%), scored on only 45 of the 156 days — too few days to judge
 - 0DTE Index: 49% (35–63%), scored on only 43 of the 156 days — too few days to judge; do not use for direction
-- SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: wrong on direction more often than right
+- SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: about 10 points below chance, wrong on direction more often than right
 Weighting hierarchy for structure selection:
 1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 156 days
 2. QQQ Net Flow (25%)
@@ -1156,7 +1156,7 @@ This is a SEPARATE signal from the credit spread recommendation. The primary str
 
 Populate directionalOpportunity ONLY when ALL of the following are met:
 1. Hours remaining < 4 (credit spreads impractical — insufficient time for 40-50% decay)
-2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) beat the 56% that always calling up scored over all 156 days; QQQ Net Flow scored 56%, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
+2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) has an interval wholly above 50%; QQQ Net Flow (56%) is only slightly above chance, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
 3. Negative gamma acceleration zone in the flow direction within 30-40 pts of current price. For LONG CALL: negative gamma ABOVE price creates an upside acceleration ramp (MMs buy as price rises, amplifying the move). For LONG PUT: negative gamma BELOW price creates a downside acceleration ramp (MMs sell as price drops, amplifying the move). This is the OPPOSITE of credit spread strike placement — for directional longs, negative gamma is the catalyst, not the risk.
 4. No high-impact event within 60 minutes (FOMC, CPI would invalidate)
 
