@@ -868,7 +868,8 @@ mark, so no `net_flow:` channel is needed.
   no SPX-root trade (NDXP and RUTW likewise no NDX- or RUT-root one). So today
   those three labels cover the weekly roots only; the monthly spellings are bound
   for the day UW stores them under the label. All 17 labels are in
-  `_LOTTERY_TICKERS`, so their `option_trades` channels are already joined.
+  `_LOTTERY_TICKERS` (a test fails if one leaves it), so their `option_trades`
+  channels are already joined.
 - **Which sessions.** `eligible_sessions(now)`: the trading days D with D ≥ today
   ET − `WS_OPTION_TRADES_RETENTION_DAYS` (2; a test fails if it drifts from the
   TypeScript constant) and close(D) + 30 min (`TRADE_VOLUME_SETTLE`) already
@@ -895,7 +896,15 @@ mark, so no `net_flow:` channel is needed.
   make the pass run again every 5 minutes. (3) The date is marked done, for both
   passes. A done date makes no more db calls, so a normal evening costs one probe
   and one write at 15:30 CT and nothing after, and the next morning's catch-up
-  finds the date done. The done set drops dates older than today ET − 2.
+  finds the date done. The done set drops dates older than today ET − 2. (4) The
+  transaction returns each statement's command tag, so the row count of every
+  label is known. A label whose tape was empty writes 0 rows and its insert still
+  succeeds, so the labels at 0 are looked up once more
+  (`TRADE_VOLUME_LABELS_WITH_ROWS_SQL`, one query for all of them): one that has
+  rows in the session after all (another writer's, which landed between the first
+  probe and the transaction) is only logged, and the labels still without rows are
+  one `trade_volume_empty_labels` alarm. That is the one extra query, and only on
+  a session with an empty label.
 - **Cost.** One statement per label ticker, as measured in Phase 0e (2026-12-14,
   496,242 rows for the regular session): SPXW, SPY and QQQ each run a parallel
   sequential scan of the table at about 2.6 to 2.9 s; the smaller labels use
@@ -904,6 +913,8 @@ mark, so no `net_flow:` channel is needed.
   scheduler runs the passes in turn, so a write delays the net-flow pass's next run
   by its length; the net-flow labels are written by about 15:05 CT, before the
   evening window opens, unless a feed outage holds them to the 17:00 CT sweep.
+  The 07:00 CT catch-up delays nothing: the net-flow pass is not active until the
+  08:30 CT open, so the catch-up is the only pass running at that hour.
 - **Alarms.** Sentry warnings through `fire_once`, so `component=rollups` routes
   them to the owner's email (workflow 6507899, which emails every event).
   - `trade_volume_failed`: a session's attempt raised. Once per pass and session
@@ -911,6 +922,11 @@ mark, so no `net_flow:` channel is needed.
     yesterday's session and an evening failure for today's are separate alarms.
     One session failing does not stop the next from being tried; the first error
     is raised after all have run.
+  - `trade_volume_empty_labels`: a session was written, and some label ticker has
+    no row in it (its insert wrote 0 and the follow-up lookup found none): a
+    channel not joined, a ticker UW spells another way, or the feed down. One
+    event per pass and session, not per label; its message lists the labels. The
+    pass still succeeds and the date is done, so this alarm is the only signal.
   - The raise then reaches the generic `rollup_failed` (once per pass and ET day),
     and after 15 minutes of failure `rollup_stuck`.
   - A deploy handoff can run a pass in two generations at once. The second's
@@ -918,7 +934,9 @@ mark, so no `net_flow:` channel is needed.
     transaction together, Postgres can abort one for a deadlock. That one raises,
     alarms, and the next slot finds the session written.
 - **Logs.** `rollups: trade volume rolled` per written session (the pass, the
-  date, the label count and the seconds the transaction took) and
+  date, the label count, the total rows, the rows of each label in `rows_by_label`
+  and the seconds the transaction took), `rollups: trade volume labels present`
+  when a label that wrote 0 was found full all the same (it lists them), and
   `rollups: trade volume already present` per session found with rows.
 - **First session after the push.** The REST cron wrote that day's rows, so the
   evening pass finds them, skips the date and still succeeds: that is when

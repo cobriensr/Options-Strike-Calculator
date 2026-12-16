@@ -510,8 +510,13 @@ async def execute(label: str, sql: str, *args: Any) -> str:
 
 async def execute_in_transaction(
     label: str, statements: Sequence[tuple[str, Sequence[object]]]
-) -> None:
+) -> list[str]:
     """Run every ``(sql, params)`` pair on one connection, in one transaction.
+
+    Returns the command tag of each statement, in statement order (``"INSERT 0 n"``
+    for an insert), from the attempt that committed: a caller that must know a
+    statement wrote nothing reads its row count there. A retried transaction
+    returns the retry's tags, never the rolled-back attempt's.
 
     The statements commit together or not at all: the first one that raises rolls
     back the ones before it, and the rest do not run. A transient failure retries
@@ -527,12 +532,11 @@ async def execute_in_transaction(
     the caller's; values only ever travel as ``params``.
     """
 
-    async def _attempt() -> None:
+    async def _attempt() -> list[str]:
         async with get_pool().acquire() as conn, conn.transaction():
-            for sql, params in statements:
-                await conn.execute(sql, *params)
+            return [await conn.execute(sql, *params) for sql, params in statements]
 
-    await _with_db_retry(label, _attempt)
+    return await _with_db_retry(label, _attempt)
 
 
 async def bulk_insert_ignore_conflict(

@@ -16,6 +16,7 @@ trade window, at the two hours the plan names: Saturday noon and Tuesday 02:00 C
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import heapq
 import itertools
 import logging
@@ -27,6 +28,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+import config
 import rollups
 from logger_setup import RateLimitedLogger
 from market_calendar import in_trade_window, session_bounds
@@ -2065,6 +2067,7 @@ async def test_no_alarm_after_close(start_clock, flow_db, events, day, close_hou
 _EVENING = "trade_volume_evening"
 _CATCHUP = "trade_volume_catchup"
 _TV_FAILED = "trade-volume rollup %s failed for session %s: %s"
+_TV_EMPTY = "trade-volume rollup %s wrote no rows for session %s, empty labels: %s"
 _FRIDAY = date(2026, 12, 11)
 _TUESDAY = date(2026, 12, 15)
 _API_DIR = Path(__file__).resolve().parents[2] / "api"
@@ -2085,13 +2088,20 @@ def _bounds(day: date) -> tuple[datetime, datetime]:
 
 
 class _TradeVolumeDb:
-    """``strike_trade_volume`` behind ``db.fetch`` (the probe) and ``db.execute_in_transaction``.
+    """``strike_trade_volume`` behind ``db.fetch`` (the probes) and ``db.execute_in_transaction``.
 
     ``rows`` holds (ticker, ts) of each row in the table. ``execute_in_transaction`` plays
-    what the 17 statements are meant to do, one row at the session open per label, once the
-    queued ``failures`` (one per call) and ``fail_always`` have not raised: a raise writes
-    nothing, as a rollback leaves nothing. ``calls`` is every db call in order, as
-    ("fetch", sql, args) or ("transaction", label, statements).
+    what the 17 statements are meant to do, one row at the session open per label (command
+    tag ``INSERT 0 1``), once the queued ``failures`` (one per call) and ``fail_always``
+    have not raised: a raise writes nothing, as a rollback leaves nothing.
+
+    A label in ``zero_labels`` writes nothing and answers ``INSERT 0 0``: its tape was
+    empty. If it is also in ``raced_labels`` its row is in the table all the same, as when
+    another writer got there between the first probe and the transaction. ``counts`` sets
+    the row count of a label that writes (default 1). ``calls`` is every db call in
+    order, as ("fetch", sql, args) or ("transaction", label, statements).
+    ``fail_probe`` makes the first (is the session written) probe raise, and
+    ``fail_labels_probe`` the follow-up one (which labels have rows).
     """
 
     def __init__(self) -> None:
@@ -2102,18 +2112,26 @@ class _TradeVolumeDb:
         self.failures: list[Exception] = []
         self.fail_always: Exception | None = None
         self.fail_probe: Exception | None = None
+        self.fail_labels_probe: Exception | None = None
+        self.zero_labels: set[str] = set()
+        self.raced_labels: set[str] = set()
+        self.counts: dict[str, int] = {}
         self.clock: Callable[[], datetime] | None = None
 
     async def fetch(self, _label: str, sql: str, *args):
         self.calls.append(("fetch", sql, args))
-        assert sql == rollups.TRADE_VOLUME_PRESENT_SQL, f"an unexpected read: {sql!r}"
-        if self.fail_probe is not None:
-            raise self.fail_probe
         tickers, open_utc, close_utc = args
-        hit = any(t in tickers and open_utc <= ts < close_utc for t, ts in self.rows)
-        return [{"present": 1}] if hit else []
+        in_session = {t for t, ts in self.rows if open_utc <= ts < close_utc}
+        if sql == rollups.TRADE_VOLUME_PRESENT_SQL:
+            if self.fail_probe is not None:
+                raise self.fail_probe
+            return [{"present": 1}] if in_session & set(tickers) else []
+        assert sql == rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL, f"an unexpected read: {sql!r}"
+        if self.fail_labels_probe is not None:
+            raise self.fail_labels_probe
+        return [{"label": t} for t in tickers if t in in_session]
 
-    async def execute_in_transaction(self, label: str, statements) -> None:
+    async def execute_in_transaction(self, label: str, statements) -> list[str]:
         statements = [(sql, tuple(params)) for sql, params in statements]
         self.calls.append(("transaction", label, statements))
         self.transactions.append(statements)
@@ -2123,10 +2141,18 @@ class _TradeVolumeDb:
             raise self.fail_always
         if self.failures:
             raise self.failures.pop(0)
+        statuses = []
         for sql, params in statements:
             assert sql == rollups.TRADE_VOLUME_INSERT_SQL, f"an unexpected write: {sql!r}"
             label_ticker, _underlyings, open_utc, _close, _roots = params
+            if label_ticker in self.zero_labels:
+                statuses.append("INSERT 0 0")
+                if label_ticker in self.raced_labels:
+                    self.rows.append((label_ticker, open_utc))
+                continue
             self.rows.append((label_ticker, open_utc))
+            statuses.append(f"INSERT 0 {self.counts.get(label_ticker, 1)}")
+        return statuses
 
     @property
     def fetches(self) -> list[tuple]:
@@ -2168,6 +2194,13 @@ def test_retention_days_matches_ts():
     assert int(match.group(1)) == rollups.WS_OPTION_TRADES_RETENTION_DAYS
 
 
+def test_the_labels_are_within_the_lottery_universe():
+    # The ``option_trades_lottery`` shorthand joins ``option_trades:<ticker>`` for each of
+    # these tickers (``config.Settings.channels``). A label outside the set has no tape
+    # unless WS_CHANNELS names its channel, and would roll empty every day.
+    assert set(rollups.STRIKE_TRADE_VOLUME_ROOTS) <= config._LOTTERY_TICKERS
+
+
 def test_the_sweep_cutoff_formula_has_not_changed():
     # ``eligible_sessions`` is a model of this formula. If it changes, so does the model.
     src = _api_source("cron/cleanup-ws-option-trades.ts")
@@ -2194,7 +2227,9 @@ def test_eligible_sessions_friday_read_sat_sun_mon():
     # Saturday and Sunday and gone from Monday 00:00 ET.
     assert _FRIDAY in rollups.eligible_sessions(_ct(12, 12))  # Saturday noon CT
     assert _FRIDAY in rollups.eligible_sessions(_ct(13, 12))  # Sunday noon CT
-    assert _FRIDAY not in rollups.eligible_sessions(_ct(14, 0, 1))  # just past Monday ET midnight
+    # 23:01 CT on Sunday is 00:01 ET on Monday, the minute after the sweep's cutoff.
+    assert _FRIDAY not in rollups.eligible_sessions(_ct(13, 23, 1))
+    assert _FRIDAY in rollups.eligible_sessions(_ct(13, 22, 59))  # 22:59 CT is 23:59 ET: whole
     assert rollups.eligible_sessions(_ct(14, 7)) == []  # Monday morning: Friday gone, Monday open
     assert rollups.eligible_sessions(_ct(12, 12)) == [date(2026, 12, 10), _FRIDAY]
 
@@ -2240,15 +2275,16 @@ def test_every_trade_volume_sql_param_is_cast():
     queries = {
         "insert": rollups.TRADE_VOLUME_INSERT_SQL,
         "present": rollups.TRADE_VOLUME_PRESENT_SQL,
+        "labels with rows": rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL,
     }
     for name, sql in queries.items():
         assert re.findall(r"\$\d+(?!\d)(?!::)", sql) == [], f"{name} has an uncast parameter"
     insert = _flat(rollups.TRADE_VOLUME_INSERT_SQL)
     for cast in ("$1::text", "$2::text[]", "$3::timestamptz", "$4::timestamptz", "$5::text[]"):
         assert cast in insert
-    present = _flat(rollups.TRADE_VOLUME_PRESENT_SQL)
-    for cast in ("$1::text[]", "$2::timestamptz", "$3::timestamptz"):
-        assert cast in present
+    for probe in (rollups.TRADE_VOLUME_PRESENT_SQL, rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL):
+        for cast in ("$1::text[]", "$2::timestamptz", "$3::timestamptz"):
+            assert cast in _flat(probe)
 
 
 def test_insert_has_canceled_false_and_on_conflict_do_nothing():
@@ -2290,6 +2326,19 @@ def test_the_probe_looks_for_any_label_ticker_inside_the_session():
     assert "ticker = ANY($1::text[])" in sql
     assert "ts >= $2::timestamptz AND ts < $3::timestamptz" in sql
     assert sql.endswith("LIMIT 1")
+
+
+def test_the_follow_up_probe_names_the_labels_that_have_rows_inside_the_session():
+    sql = _flat(rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL)
+
+    # One round trip for every empty label: the label list is unnested, each label asked
+    # about with an EXISTS (served by the (ticker, ts DESC) index, ending at the first hit).
+    assert "FROM unnest($1::text[]) AS t(label)" in sql
+    assert "WHERE EXISTS (" in sql
+    assert "FROM strike_trade_volume s WHERE s.ticker = t.label" in sql
+    # The session is [open, close), as for the insert and the first probe.
+    assert "s.ts >= $2::timestamptz AND s.ts < $3::timestamptz" in sql
+    assert sql.startswith("SELECT t.label")
 
 
 # ---- the windows --------------------------------------------------------
@@ -2334,6 +2383,30 @@ def test_the_trade_volume_passes_ask_for_no_early_wake(name):
     # Each wakes on the UTC minute and keeps its own five-minute cadence.
     now = _ct(14, 15, 30)
     assert _tv_passes()[name].next_wake(now) >= now + timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [_ct(12, 12), _ct(15, 2)],
+    ids=["Saturday 12:00 CT", "Tuesday 02:00 CT"],
+)
+async def test_the_real_trade_volume_passes_are_silent_outside_their_windows(
+    start_clock, fresh, events, spawn, tv_db, start
+):
+    # The same hours as ``test_heartbeat_silent_when_no_pass_active``, with the real passes
+    # in place of the stub: neither is active, so no db call is made and the heartbeat has
+    # no pass to call stuck, for twice the stuck limit.
+    clock = start_clock(start)
+    passes = _tv_passes()
+    assert not any(p.is_active(start) for p in passes.values())
+
+    task = spawn(run_rollups(None))
+    await clock.run_for(2 * ROLLUP_STUCK_S)
+
+    assert tv_db.calls == []
+    assert events == []
+    assert fresh.rollup_last_success == {}
+    assert not task.done()
 
 
 # ---- what a pass writes -------------------------------------------------
@@ -2653,3 +2726,225 @@ async def test_a_probe_that_raises_surfaces_and_writes_nothing(start_clock, even
 
     assert tv_db.transactions == []
     assert [kw["params"][:2] for t, kw in events if t == _TV_FAILED] == [(_EVENING, "2026-12-14")]
+
+
+async def test_the_throttle_keys_of_the_failure_log_come_from_a_small_closed_set(
+    monkeypatch, start_clock, events, tv_db
+):
+    # ``RateLimitedLogger`` never evicts a key, so a key with the date in it would grow by a
+    # key a day for as long as the process runs. The key carries how many days back the
+    # session is instead (0 to the retention window), and the date goes in ``extra``.
+    keys: list[str] = []
+    dates: list[str] = []
+
+    def _record(**kw) -> None:
+        keys.append(kw["key"])
+        dates.append(kw["extra"]["date"])
+
+    monkeypatch.setattr(rollups.rate_limited_log, "warning", _record)
+    tv_db.fail_always = RuntimeError("insert broke")
+    passes = _tv_passes()
+
+    for day in range(1, 29):  # four weeks of mornings and evenings, weekends included
+        for pass_name, now in (
+            (_CATCHUP, datetime(2026, 12, day, 7, 0, tzinfo=_CT)),
+            (_EVENING, datetime(2026, 12, day, 15, 30, tzinfo=_CT)),
+        ):
+            start_clock(now)
+            # A run that finds a session fails, and one that finds none (a weekend's evening,
+            # a Monday's morning) does not: the failure is the point, either way is fine.
+            with contextlib.suppress(RuntimeError):
+                await passes[pass_name].run(now)
+
+    allowed = {
+        f"{name}:{back}"
+        for name in (_EVENING, _CATCHUP)
+        for back in range(rollups.WS_OPTION_TRADES_RETENTION_DAYS + 1)
+    }
+    assert len(set(dates)) > 10  # the dates did vary
+    assert keys
+    assert set(keys) <= allowed
+
+
+# ---- a label that rolls empty is alarmed, once a pass and session --------
+
+
+def _rolled_line(records: list[logging.LogRecord]) -> logging.LogRecord:
+    (line,) = [r for r in records if r.getMessage() == "rollups: trade volume rolled"]
+    return line
+
+
+async def test_the_rolled_line_carries_the_row_count_of_every_label_and_the_total(
+    start_clock, events, tv_db, service_log_records
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    tv_db.counts = {"SPY": 5000, "MU": 7}
+
+    await _tv_passes()[_EVENING].run(now)
+
+    line = _rolled_line(service_log_records)
+    expected = dict.fromkeys(rollups.STRIKE_TRADE_VOLUME_ROOTS, 1) | {"SPY": 5000, "MU": 7}
+    assert line.rows_by_label == expected
+    assert list(line.rows_by_label) == list(rollups.STRIKE_TRADE_VOLUME_ROOTS)
+    assert line.rows == 5000 + 7 + 15
+    assert line.labels == 17
+    assert line.date == "2026-12-14"
+    # Every label wrote: nothing to look up, and nothing to alarm.
+    assert [c[0] for c in tv_db.calls] == ["fetch", "transaction"]
+    assert events == []
+
+
+async def test_one_empty_label_that_the_probe_confirms_alarms_once_naming_it(
+    start_clock, fresh, events, tv_db, service_log_records
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    tv_db.zero_labels = {"SNDK"}  # its tape was empty: it wrote 0 rows
+    evening = _tv_passes()[_EVENING]
+
+    await evening.run(now)  # the pass itself returns: the write worked
+
+    (empty,) = _only(events, _TV_EMPTY)
+    assert empty[1]["level"] == "warning"
+    assert empty[1]["tags"] == {
+        "component": "rollups",
+        "alert": "trade_volume_empty_labels",
+        "source": _EVENING,
+    }
+    assert empty[1]["params"] == (_EVENING, "2026-12-14", "SNDK")
+    assert len(events) == 1
+    # One follow-up probe, for the one label alone, over the session's regular hours.
+    (follow_up,) = [c for c in tv_db.fetches if c[1] == rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL]
+    assert follow_up[2] == (["SNDK"], *_bounds(_DAY))
+    # The log shows the count it is: 0 for SNDK, 1 for the other 16.
+    line = _rolled_line(service_log_records)
+    assert line.rows_by_label["SNDK"] == 0
+    assert line.rows == 16
+
+    # The date is done either way: the next slot makes no db call and no second alarm.
+    calls = len(tv_db.calls)
+    await evening.run(_ct(14, 15, 35))
+    assert len(tv_db.calls) == calls
+    assert len(events) == 1
+    assert ("trade_volume_empty_labels", _EVENING, _DAY) in rollups._fired
+
+
+async def test_every_label_empty_and_confirmed_is_one_alarm_naming_all_17(
+    start_clock, events, tv_db, service_log_records
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    tv_db.zero_labels = set(rollups.STRIKE_TRADE_VOLUME_ROOTS)  # the whole feed was down
+
+    await _tv_passes()[_EVENING].run(now)
+
+    (empty,) = _only(events, _TV_EMPTY)  # one event, not one for each label
+    assert len(events) == 1
+    name, session, labels = empty[1]["params"]
+    assert (name, session) == (_EVENING, "2026-12-14")
+    assert labels.split(", ") == list(rollups.STRIKE_TRADE_VOLUME_ROOTS)
+    (follow_up,) = [c for c in tv_db.fetches if c[1] == rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL]
+    assert follow_up[2] == (list(rollups.STRIKE_TRADE_VOLUME_ROOTS), *_bounds(_DAY))
+    line = _rolled_line(service_log_records)
+    assert line.rows == 0
+    assert set(line.rows_by_label.values()) == {0}
+
+
+async def test_labels_that_the_probe_finds_present_are_not_alarmed(
+    start_clock, events, tv_db, service_log_records
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    # Another writer's rows for these two landed after the first probe: the inserts
+    # found their keys taken and wrote 0, and the labels are full all the same.
+    tv_db.zero_labels = {"MU", "TSM"}
+    tv_db.raced_labels = {"MU", "TSM"}
+    evening = _tv_passes()[_EVENING]
+
+    await evening.run(now)
+
+    assert events == []
+    assert [c[0] for c in tv_db.calls] == ["fetch", "transaction", "fetch"]
+    # An info line says so, so the zeros in the rolled line are explained in the log.
+    (info,) = [
+        r for r in service_log_records if r.getMessage() == "rollups: trade volume labels present"
+    ]
+    assert info.levelno == logging.INFO
+    assert info.rollup == _EVENING
+    assert info.date == "2026-12-14"
+    assert info.labels_present == ["TSM", "MU"]  # in label order
+    # And the date is done.
+    calls = len(tv_db.calls)
+    await evening.run(_ct(14, 15, 35))
+    assert len(tv_db.calls) == calls
+
+
+async def test_only_the_labels_still_empty_after_the_probe_are_named(start_clock, events, tv_db):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    tv_db.zero_labels = {"MU", "TSM", "SNDK"}
+    tv_db.raced_labels = {"MU"}
+
+    await _tv_passes()[_EVENING].run(now)
+
+    (empty,) = _only(events, _TV_EMPTY)
+    assert empty[1]["params"][2] == "TSM, SNDK"  # in label order; MU was written by the other
+    (follow_up,) = [c for c in tv_db.fetches if c[1] == rollups.TRADE_VOLUME_LABELS_WITH_ROWS_SQL]
+    assert follow_up[2][0] == ["TSM", "SNDK", "MU"]  # the three that wrote 0, in label order
+
+
+async def test_each_session_with_an_empty_label_gets_its_own_alarm(start_clock, events, tv_db):
+    now = _ct(12, 7)  # Saturday: Thursday's session, then Friday's
+    start_clock(now)
+    tv_db.zero_labels = {"MU"}
+    catchup = _tv_passes()[_CATCHUP]
+
+    await catchup.run(now)
+    await catchup.run(_ct(12, 7, 5))  # a later slot: both are done, nothing more
+
+    assert [kw["params"] for t, kw in events if t == _TV_EMPTY] == [
+        (_CATCHUP, "2026-12-10", "MU"),
+        (_CATCHUP, "2026-12-11", "MU"),
+    ]
+    assert {k for k in rollups._fired if k[0] == "trade_volume_empty_labels"} == {
+        ("trade_volume_empty_labels", _CATCHUP, date(2026, 12, 10)),
+        ("trade_volume_empty_labels", _CATCHUP, _FRIDAY),
+    }
+
+
+async def test_the_catchup_does_not_alarm_a_session_the_evening_already_alarmed(
+    start_clock, events, tv_db
+):
+    tv_db.zero_labels = {"MU"}
+    passes = _tv_passes()
+    start_clock(_ct(14, 15, 30))
+    await passes[_EVENING].run(_ct(14, 15, 30))
+    assert len(_only(events, _TV_EMPTY)) == 1
+
+    start_clock(_ct(15, 7))
+    await passes[_CATCHUP].run(_ct(15, 7))  # Monday is done: no write, so no second alarm
+
+    assert len(_only(events, _TV_EMPTY)) == 1
+
+
+async def test_a_follow_up_probe_that_raises_surfaces_and_the_date_stays_done(
+    start_clock, events, tv_db, service_log_records
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    tv_db.zero_labels = {"MU"}
+    tv_db.fail_labels_probe = ConnectionError("neon is down")
+    evening = _tv_passes()[_EVENING]
+
+    with pytest.raises(ConnectionError, match="neon is down"):
+        await evening.run(now)
+
+    # The write committed, so the date is done and is not written again; the failure is
+    # alarmed by name, and the counts that the probe would have sorted out are in the log.
+    assert [kw["params"][:2] for t, kw in events if t == _TV_FAILED] == [(_EVENING, "2026-12-14")]
+    assert _only(events, _TV_EMPTY) == []
+    assert _rolled_line(service_log_records).rows_by_label["MU"] == 0
+    calls = len(tv_db.calls)
+    await evening.run(_ct(14, 15, 35))
+    assert len(tv_db.calls) == calls

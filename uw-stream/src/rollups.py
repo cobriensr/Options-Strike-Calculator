@@ -923,6 +923,22 @@ WHERE ticker = ANY($1::text[])
 LIMIT 1
 """
 
+# Which of the label tickers in $1 have a row in a session ($2 the open, $3 the close). It
+# sorts the labels whose insert wrote 0 rows: a label with rows (another writer's, which
+# got there between the presence probe and the transaction) is full, one without had an
+# empty tape. One round trip for all of them: each label is an EXISTS, which the same
+# index serves and which ends at its first hit.
+TRADE_VOLUME_LABELS_WITH_ROWS_SQL = """
+SELECT t.label
+FROM unnest($1::text[]) AS t(label)
+WHERE EXISTS (
+    SELECT 1
+    FROM strike_trade_volume s
+    WHERE s.ticker = t.label
+      AND s.ts >= $2::timestamptz AND s.ts < $3::timestamptz
+)
+"""
+
 # One statement writes one label ticker's session: $1 the label ticker, $2 the underlyings
 # and $5 the OCC roots (the label's one root set twice), $3 the session open, $4 the close.
 # ``ws_option_trades`` has no root column: the root is the OCC symbol less its last 15
@@ -1011,6 +1027,11 @@ class _TradeVolume:
     any row is skipped whole. That keeps the REST cron's rows on the cutover day and makes
     a rerun harmless.
 
+    A label whose tape is empty writes 0 rows and its insert still succeeds. The row
+    count of each label is read from the transaction's command tags and logged; the
+    labels with 0 are looked up once more, and those still without rows are alarmed as one
+    ``trade_volume_empty_labels`` event for the pass and session (``_alarm_empty_labels``).
+
     In-process state, keyed by session date and bounded (R1):
 
     - ``_done``: (pass name, date) of each session found with rows, written by that pass
@@ -1093,7 +1114,7 @@ class _TradeVolume:
                     kind="trade_volume_failed",
                     message="trade-volume rollup failed for a session",
                     extra={"rollup": name, "date": day.isoformat(), **_error_fields(exc)},
-                    key=f"{name}:{day.isoformat()}",
+                    key=f"{name}:{(_today_et(now) - day).days}",
                 )
                 fire_once(
                     "trade_volume_failed",
@@ -1134,14 +1155,66 @@ class _TradeVolume:
             statements.append(
                 (TRADE_VOLUME_INSERT_SQL, (label, members, open_utc, close_utc, members))
             )
-        await db.execute_in_transaction("rollups:trade_volume_insert", statements)
+        statuses = await db.execute_in_transaction("rollups:trade_volume_insert", statements)
         self._done.add((name, day))
+        rows_by_label = {
+            label: db._parse_insert_status(status)
+            for label, status in zip(STRIKE_TRADE_VOLUME_ROOTS, statuses, strict=True)
+        }
         log.info(
             "rollups: trade volume rolled",
             extra={
                 "rollup": name,
                 "date": day.isoformat(),
                 "labels": len(statements),
+                "rows": sum(rows_by_label.values()),
+                "rows_by_label": rows_by_label,
                 "elapsed_s": round(asyncio.get_running_loop().time() - started, 1),
             },
         )
+        empty = [label for label, rows in rows_by_label.items() if rows == 0]
+        if empty:
+            await self._alarm_empty_labels(name, day, bounds, empty)
+
+    async def _alarm_empty_labels(
+        self, name: str, day: date, bounds: _Bounds, empty: list[str]
+    ) -> None:
+        """Alarm on the labels that wrote 0 rows and are still without rows in the session.
+
+        A label with an empty tape (its channel not joined, a ticker UW spells another way,
+        the feed down) writes nothing and the insert still succeeds, so nothing else would
+        say so. One follow-up probe finds which of ``empty`` have rows after all (another
+        writer's, ahead of this transaction): those are logged, and the rest are one
+        ``trade_volume_empty_labels`` alarm for the session, not one event a label. The
+        date was marked done before this: the write committed, and the next slot has
+        nothing to write. A probe that raises propagates, and ``_run`` alarms it by name.
+        """
+        open_utc, close_utc = bounds
+        rows = await db.fetch(
+            "rollups:trade_volume_labels",
+            TRADE_VOLUME_LABELS_WITH_ROWS_SQL,
+            empty,
+            open_utc,
+            close_utc,
+        )
+        present = {row["label"] for row in rows}
+        if present:
+            log.info(
+                "rollups: trade volume labels present",
+                extra={
+                    "rollup": name,
+                    "date": day.isoformat(),
+                    "labels_present": [label for label in empty if label in present],
+                },
+            )
+        still_empty = [label for label in empty if label not in present]
+        if still_empty:
+            fire_once(
+                "trade_volume_empty_labels",
+                name,
+                day,
+                "trade-volume rollup %s wrote no rows for session %s, empty labels: %s",
+                name,
+                day.isoformat(),
+                ", ".join(still_empty),
+            )

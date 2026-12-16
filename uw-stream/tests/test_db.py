@@ -373,6 +373,8 @@ class _TxnPool:
     ``log`` holds, in order, ``("acquire",)``, ``("begin",)``, ``("execute", sql, params)``,
     and ``("commit",)`` or ``("rollback",)``. ``failures`` is consumed one per ``execute``
     call, across attempts: an exception instance is raised, None lets the call through.
+    A call that goes through answers ``"INSERT 0 n"`` with n its place in the whole log of
+    executes (1 for the first, across attempts), so a status shows which call produced it.
     """
 
     def __init__(self, *failures: BaseException | None) -> None:
@@ -402,7 +404,7 @@ class _TxnPool:
         failure = self._failures.pop(0) if self._failures else None
         if failure is not None:
             raise failure
-        return "INSERT 0 1"
+        return f"INSERT 0 {len(self.executed())}"
 
     def executed(self) -> list[tuple]:
         return [entry for entry in self.log if entry[0] == "execute"]
@@ -416,9 +418,10 @@ async def test_execute_in_transaction_runs_every_statement_in_one_transaction():
     pool = _TxnPool()
     db._pool = pool
 
-    result = await db.execute_in_transaction("label", _THREE)
+    statuses = await db.execute_in_transaction("label", _THREE)
 
-    assert result is None
+    # Each statement's command tag, in statement order: the caller reads its row counts.
+    assert statuses == ["INSERT 0 1", "INSERT 0 2", "INSERT 0 3"]
     assert pool.log == [
         ("acquire",),
         ("begin",),
@@ -456,13 +459,15 @@ async def test_execute_in_transaction_rolls_back_on_error():
 async def test_execute_in_transaction_retries_the_whole_transaction(instant_retries):
     """A connection torn down between the statements rolls the transaction back, and the
     retry starts over on a fresh connection from the first statement, not from the one
-    that failed: the statements before it were rolled back with it.
+    that failed: the statements before it were rolled back with it. The statuses are the
+    committed attempt's alone (executes 3 to 5), not the rolled-back one's (execute 1).
     """
     pool = _TxnPool(None, asyncpg.InterfaceError("connection is closed"))
     db._pool = pool
 
-    await db.execute_in_transaction("label", _THREE)
+    statuses = await db.execute_in_transaction("label", _THREE)
 
+    assert statuses == ["INSERT 0 3", "INSERT 0 4", "INSERT 0 5"]
     assert pool.log == [
         ("acquire",),
         ("begin",),
