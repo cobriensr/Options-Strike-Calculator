@@ -359,3 +359,137 @@ async def test_a_cancelled_close_clears_the_pool_and_propagates_the_cancellation
     pool.close.assert_awaited_once_with()
     assert db._pool is None
     assert not any("pool closed" in r.getMessage() for r in service_log_records)
+
+
+# ``execute_in_transaction`` runs several statements as one unit, for the trade-volume
+# rollup: one session's 17 inserts commit together or not at all. The pool double
+# below keeps a log of what asyncpg would be asked, in order, with a transaction that
+# commits or rolls back the way asyncpg's does.
+
+
+class _TxnPool:
+    """``acquire()`` and ``conn.transaction()`` as ``execute_in_transaction`` uses them.
+
+    ``log`` holds, in order, ``("acquire",)``, ``("begin",)``, ``("execute", sql, params)``,
+    and ``("commit",)`` or ``("rollback",)``. ``failures`` is consumed one per ``execute``
+    call, across attempts: an exception instance is raised, None lets the call through.
+    """
+
+    def __init__(self, *failures: BaseException | None) -> None:
+        self.log: list[tuple] = []
+        self._failures = list(failures)
+
+    @asynccontextmanager
+    async def acquire(self):
+        self.log.append(("acquire",))
+        conn = MagicMock()
+        conn.execute = self._execute
+        conn.transaction = self._transaction
+        yield conn
+
+    @asynccontextmanager
+    async def _transaction(self):
+        self.log.append(("begin",))
+        try:
+            yield
+        except BaseException:
+            self.log.append(("rollback",))
+            raise
+        self.log.append(("commit",))
+
+    async def _execute(self, sql: str, *params) -> str:
+        self.log.append(("execute", sql, params))
+        failure = self._failures.pop(0) if self._failures else None
+        if failure is not None:
+            raise failure
+        return "INSERT 0 1"
+
+    def executed(self) -> list[tuple]:
+        return [entry for entry in self.log if entry[0] == "execute"]
+
+
+_THREE = [("INSERT a", ("x", 1)), ("INSERT b", ("y",)), ("INSERT c", ())]
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_runs_every_statement_in_one_transaction():
+    pool = _TxnPool()
+    db._pool = pool
+
+    result = await db.execute_in_transaction("label", _THREE)
+
+    assert result is None
+    assert pool.log == [
+        ("acquire",),
+        ("begin",),
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("execute", "INSERT c", ()),
+        ("commit",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_rolls_back_on_error():
+    """A statement that fails leaves the transaction rolled back, never committed, and
+    the later statements are not run. A genuine error (not a connection one) is not
+    retried: the error reaches the caller after one attempt.
+    """
+    failure = RuntimeError("syntax error at or near")
+    pool = _TxnPool(None, failure)
+    db._pool = pool
+
+    with pytest.raises(RuntimeError) as caught:
+        await db.execute_in_transaction("label", _THREE)
+
+    assert caught.value is failure
+    assert pool.log == [
+        ("acquire",),
+        ("begin",),
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("rollback",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_retries_the_whole_transaction(instant_retries):
+    """A connection torn down between the statements rolls the transaction back, and the
+    retry starts over on a fresh connection from the first statement, not from the one
+    that failed: the statements before it were rolled back with it.
+    """
+    pool = _TxnPool(None, asyncpg.InterfaceError("connection is closed"))
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE)
+
+    assert pool.log == [
+        ("acquire",),
+        ("begin",),
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("rollback",),
+        ("acquire",),
+        ("begin",),
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("execute", "INSERT c", ()),
+        ("commit",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_surfaces_the_last_error_when_retries_run_out(
+    instant_retries,
+):
+    errors = [asyncpg.InterfaceError(f"connection is closed {n}") for n in range(3)]
+    pool = _TxnPool(*errors)
+    db._pool = pool
+
+    with pytest.raises(asyncpg.InterfaceError) as caught:
+        await db.execute_in_transaction("label", _THREE)
+
+    assert caught.value is errors[-1]
+    assert [entry for entry in pool.log if entry[0] == "acquire"] == [("acquire",)] * 3
+    assert [entry for entry in pool.log if entry[0] == "commit"] == []
+    assert len(pool.executed()) == 3  # one first statement per attempt, each failing at once

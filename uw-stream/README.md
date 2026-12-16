@@ -259,7 +259,8 @@ Single asyncio process:
 11. **Rollups** (`src/rollups.py`): a scheduler loop and a heartbeat watch over
     one list of passes, each a SQL rollup from a `ws_*` table into a legacy
     table. The list holds the net-flow pass (see Rollups, below) when a
-    `net_flow:` channel is joined, and nothing else yet. The
+    `net_flow:` channel is joined, then the two trade-volume passes, which are
+    always there. The
     scheduler wakes on each UTC minute boundary, or earlier (never sooner than
     a second) when an active pass asks, and runs every active pass once; a
     success is recorded in `state.rollup_last_success`, which `/metrics` shows
@@ -760,7 +761,8 @@ run a pass at once, and the second writes nothing. A pass runs only inside its
 own hours, so Neon is not woken between 18:00 and 05:00 CT. Spec:
 `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. The
 scheduler, the heartbeat and the three generic alarms are described in
-Architecture, item 11. Today there is one pass.
+Architecture, item 11. Today there are three passes: `net_flow`, then
+`trade_volume_evening` and `trade_volume_catchup`.
 
 **Net flow into `flow_data` (pass `net_flow`, SPY and QQQ).** It writes the rows
 the REST cron `fetch-net-flow` wrote, from the websocket ticks in
@@ -838,6 +840,97 @@ without one, `build_passes` leaves it out and the service logs
   gap alarm can in theory fire falsely when the other daemon generation of a deploy
   handoff writes the earlier label from a tick this statement's snapshot did not
   yet hold.
+
+**Trade volume into `strike_trade_volume` (passes `trade_volume_evening` and
+`trade_volume_catchup`).** They write the rows the REST cron
+`fetch-strike-trade-volume` wrote, from the tape in `ws_option_trades`, once a
+session is over. Both are always built: they read the tape, not the net-flow
+mark, so no `net_flow:` channel is needed.
+
+- **The rows.** One row per label ticker, strike, side (`call` or `put`) and
+  minute of the regular session. `bid_side_vol` and `ask_side_vol` are the summed
+  `size` of the trades whose `side` is `bid` and `ask`; `mid_vol` is the total
+  less both, so it includes `no_side`; `total_vol` is the sum. Expiries are
+  combined. `ts` is the trade's minute, and the session runs from the 09:30 ET
+  open up to but not including the close. A canceled trade is left out
+  (`canceled = FALSE`; the websocket sends no cancels today). The conflict
+  target is the table's unique index (`uniq_strike_trade_volume_key`). No
+  migration and no new setting.
+- **The 17 label tickers and their roots.** `STRIKE_TRADE_VOLUME_ROOTS` is the
+  17 `STRIKE_IV_TICKERS` of `api/_lib/constants.ts`; a test fails if the two
+  drift. Each label has a root set, bound twice in its statement: as the
+  `ws_option_trades.ticker` values and as the OCC roots (the symbol less its last
+  15 characters, as `ws_option_trades` has no root column). A ticker is its own
+  root, except `SPXW` → {SPX, SPXW}, `NDXP` → {NDX, NDXP} and `RUTW` → {RUT,
+  RUTW}, because the REST paths covered every option on the underlying. What
+  production holds (Phase 0e, 2026-12-14): the weekly roots are stored under the
+  tickers `SPXW`, `NDXP` and `RUTW`, and the `option_trades:SPXW` channel carried
+  no SPX-root trade (NDXP and RUTW likewise no NDX- or RUT-root one). So today
+  those three labels cover the weekly roots only; the monthly spellings are bound
+  for the day UW stores them under the label. All 17 labels are in
+  `_LOTTERY_TICKERS`, so their `option_trades` channels are already joined.
+- **Which sessions.** `eligible_sessions(now)`: the trading days D with D ≥ today
+  ET − `WS_OPTION_TRADES_RETENTION_DAYS` (2; a test fails if it drifts from the
+  TypeScript constant) and close(D) + 30 min (`TRADE_VOLUME_SETTLE`) already
+  passed. The cleanup cron deletes the rows before ET midnight of today − 2, so a
+  session is whole while D ≥ today − 2: Friday's is eligible on Saturday and
+  Sunday and not on Monday. A pass never reads a session the sweep has begun on,
+  and never one still in progress (the insert keeps its first value for good, so a
+  half-full session would stay half full).
+- **Hours.** `trade_volume_evening` runs on a trading day from close + 30 min
+  (15:30 CT; 12:30 CT on an early close) until 17:30 CT, and works on that day's
+  session. `trade_volume_catchup` runs every day, weekends included, from 07:00 to
+  07:30 CT, before the open and so never against market-hours inserts, and works on
+  every eligible session: what a failed evening, or a restart that fell across it,
+  left. Both wake on the UTC minute. A pass that failed tries again at the next
+  5-minute slot (`TRADE_VOLUME_RETRY_S`); in the minutes between it raises the same
+  failure again without a db call, so those minutes are not counted as successes.
+- **What a run does, per session.** (1) One probe: does `strike_trade_volume` have
+  any row for any of the 17 label tickers in a regular-session minute
+  (`TRADE_VOLUME_PRESENT_SQL`, served by `idx_strike_trade_volume_ticker_ts`)? If
+  so, the session is skipped whole: the REST cron's rows on the cutover day stay,
+  and a rerun is harmless. (2) If not, all 17 statements, one per label ticker, run
+  in one transaction (`db.execute_in_transaction`, retried as a whole), so a
+  session is written whole or not at all, and a ticker with no trades does not
+  make the pass run again every 5 minutes. (3) The date is marked done, for both
+  passes. A done date makes no more db calls, so a normal evening costs one probe
+  and one write at 15:30 CT and nothing after, and the next morning's catch-up
+  finds the date done. The done set drops dates older than today ET − 2.
+- **Cost.** One statement per label ticker, as measured in Phase 0e (2026-12-14,
+  496,242 rows for the regular session): SPXW, SPY and QQQ each run a parallel
+  sequential scan of the table at about 2.6 to 2.9 s; the smaller labels use
+  `ws_option_trades_ticker_executed_idx`. The statements run one after another
+  inside the transaction, and `command_timeout` (30 s) applies to each. The
+  scheduler runs the passes in turn, so a write delays the net-flow pass's next run
+  by its length; the net-flow labels are written by about 15:05 CT, before the
+  evening window opens, unless a feed outage holds them to the 17:00 CT sweep.
+- **Alarms.** Sentry warnings through `fire_once`, so `component=rollups` routes
+  them to the owner's email (workflow 6507899, which emails every event).
+  - `trade_volume_failed`: a session's attempt raised. Once per pass and session
+    date, filed under the date being written, not today's: a catch-up failure for
+    yesterday's session and an evening failure for today's are separate alarms.
+    One session failing does not stop the next from being tried; the first error
+    is raised after all have run.
+  - The raise then reaches the generic `rollup_failed` (once per pass and ET day),
+    and after 15 minutes of failure `rollup_stuck`.
+  - A deploy handoff can run a pass in two generations at once. The second's
+    inserts find the first's keys and do nothing; if both are inside their
+    transaction together, Postgres can abort one for a deadlock. That one raises,
+    alarms, and the next slot finds the session written.
+- **Logs.** `rollups: trade volume rolled` per written session (the pass, the
+  date, the label count and the seconds the transaction took) and
+  `rollups: trade volume already present` per session found with rows.
+- **First session after the push.** The REST cron wrote that day's rows, so the
+  evening pass finds them, skips the date and still succeeds: that is when
+  `trade_volume_evening` first appears in `rollup_last_success` on the minute
+  line. The first session the rollup writes is the next one: compare each label
+  ticker's row count with 0e's (within ±25%), and spot-check one strike's minute
+  against `ws_option_trades`.
+- **Not covered.** No test runs the SQL against Postgres; the explicit casts, and
+  the first session's compare, stand in for it. A session written while the tape
+  was incomplete (uw-stream down for part of it) stays as written: to refill one
+  inside the retention window, delete its `strike_trade_volume` rows and restart
+  the service, since the done set is in process.
 
 ## Environment
 

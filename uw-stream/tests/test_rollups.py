@@ -22,13 +22,14 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import rollups
 from logger_setup import RateLimitedLogger
-from market_calendar import in_trade_window
+from market_calendar import in_trade_window, session_bounds
 from rollups import ROLLUP_STUCK_S, RollupPass, build_passes, fire_once, run_rollups
 from state import State
 
@@ -307,13 +308,22 @@ def test_fire_once_keeps_the_set_bounded_over_many_sessions(start_clock, events)
 
 
 # ----------------------------------------------------------------------
-# build_passes: the net-flow pass is there when a mark is given (Task 8);
-# the trade-volume passes come in Task 12
+# build_passes: the net-flow pass is there when a mark is given (Task 8); the two
+# trade-volume passes (Task 12) are always there
 # ----------------------------------------------------------------------
 
 
 def test_build_passes_has_the_net_flow_pass_when_a_mark_is_given():
-    assert [p.name for p in build_passes(lambda: None)] == ["net_flow"]
+    assert [p.name for p in build_passes(lambda: None)] == [
+        "net_flow",
+        "trade_volume_evening",
+        "trade_volume_catchup",
+    ]
+
+
+def test_build_passes_builds_the_trade_volume_passes_without_a_mark():
+    # They read the tape, not the net-flow handler, so no mark is no reason to leave them out.
+    assert [p.name for p in build_passes(None)] == ["trade_volume_evening", "trade_volume_catchup"]
 
 
 # ----------------------------------------------------------------------
@@ -1863,13 +1873,14 @@ async def test_scheduler_wakes_every_5s_while_a_label_waits_and_writes_it(
 
 
 async def test_net_flow_off_when_no_mark(start_clock, fresh, events, spawn, flow_db):
-    assert [p.name for p in build_passes(None)] == []
+    assert "net_flow" not in [p.name for p in build_passes(None)]
     clock = start_clock(_MONDAY_10_CT)
 
     spawn(run_rollups(None))
     await clock.run_for(ROLLUP_STUCK_S + 5 * _MINUTE)
 
-    # No pass, so no run, and no heartbeat alarm for a pass that never succeeds.
+    # No net-flow pass, and the trade-volume passes have no window open at 10:00 CT: so no
+    # run, and no heartbeat alarm for a pass that never succeeds.
     assert flow_db.calls == []
     assert fresh.rollup_last_success == {}
     assert events == []
@@ -2039,3 +2050,606 @@ async def test_no_alarm_after_close(start_clock, flow_db, events, day, close_hou
     await net_flow.run(_et(close_hour, 30, day=day))
 
     assert events == []
+
+
+# ----------------------------------------------------------------------
+# Trade volume into strike_trade_volume (Task 12): the roots, the sessions a pass may
+# write, and the two passes
+#
+# The passes read through ``rollups.db.fetch`` (the presence probe) and write through
+# ``rollups.db.execute_in_transaction``, which ``tv_db`` replaces with an in-memory
+# stand-in for ``strike_trade_volume``. No SQL runs, so the tests that name the SQL text
+# pin what a stand-in cannot: the casts, ``canceled``, the conflict clause, the bounds.
+# ----------------------------------------------------------------------
+
+_EVENING = "trade_volume_evening"
+_CATCHUP = "trade_volume_catchup"
+_TV_FAILED = "trade-volume rollup %s failed for session %s: %s"
+_FRIDAY = date(2026, 12, 11)
+_TUESDAY = date(2026, 12, 15)
+_API_DIR = Path(__file__).resolve().parents[2] / "api"
+
+
+def _api_source(relative: str) -> str:
+    """A TypeScript file under api/, or a skip where api/ is absent (the Docker build context)."""
+    path = _API_DIR / relative
+    if not path.is_file():
+        pytest.skip(f"{path} not present (partial checkout)")
+    return path.read_text(encoding="utf-8")
+
+
+def _bounds(day: date) -> tuple[datetime, datetime]:
+    bounds = session_bounds(day)
+    assert bounds is not None, f"{day} is not a trading day"
+    return bounds
+
+
+class _TradeVolumeDb:
+    """``strike_trade_volume`` behind ``db.fetch`` (the probe) and ``db.execute_in_transaction``.
+
+    ``rows`` holds (ticker, ts) of each row in the table. ``execute_in_transaction`` plays
+    what the 17 statements are meant to do, one row at the session open per label, once the
+    queued ``failures`` (one per call) and ``fail_always`` have not raised: a raise writes
+    nothing, as a rollback leaves nothing. ``calls`` is every db call in order, as
+    ("fetch", sql, args) or ("transaction", label, statements).
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[tuple[str, datetime]] = []
+        self.calls: list[tuple] = []
+        self.transactions: list[list[tuple[str, tuple]]] = []
+        self.transaction_at: list[datetime] = []
+        self.failures: list[Exception] = []
+        self.fail_always: Exception | None = None
+        self.fail_probe: Exception | None = None
+        self.clock: Callable[[], datetime] | None = None
+
+    async def fetch(self, _label: str, sql: str, *args):
+        self.calls.append(("fetch", sql, args))
+        assert sql == rollups.TRADE_VOLUME_PRESENT_SQL, f"an unexpected read: {sql!r}"
+        if self.fail_probe is not None:
+            raise self.fail_probe
+        tickers, open_utc, close_utc = args
+        hit = any(t in tickers and open_utc <= ts < close_utc for t, ts in self.rows)
+        return [{"present": 1}] if hit else []
+
+    async def execute_in_transaction(self, label: str, statements) -> None:
+        statements = [(sql, tuple(params)) for sql, params in statements]
+        self.calls.append(("transaction", label, statements))
+        self.transactions.append(statements)
+        if self.clock is not None:
+            self.transaction_at.append(self.clock())
+        if self.fail_always is not None:
+            raise self.fail_always
+        if self.failures:
+            raise self.failures.pop(0)
+        for sql, params in statements:
+            assert sql == rollups.TRADE_VOLUME_INSERT_SQL, f"an unexpected write: {sql!r}"
+            label_ticker, _underlyings, open_utc, _close, _roots = params
+            self.rows.append((label_ticker, open_utc))
+
+    @property
+    def fetches(self) -> list[tuple]:
+        return [c for c in self.calls if c[0] == "fetch"]
+
+
+@pytest.fixture
+def tv_db(monkeypatch) -> _TradeVolumeDb:
+    fake = _TradeVolumeDb()
+    monkeypatch.setattr(rollups.db, "fetch", fake.fetch)
+    monkeypatch.setattr(rollups.db, "execute_in_transaction", fake.execute_in_transaction)
+    return fake
+
+
+def _tv_passes() -> dict[str, RollupPass]:
+    """Both trade-volume passes of one ``build_passes`` call, so they share their state."""
+    return {p.name: p for p in build_passes(None)}
+
+
+# ---- the roots, and what the TypeScript side says ----------------------
+
+
+def test_roots_drift_matches_strike_iv_tickers():
+    src = _api_source("_lib/constants.ts")
+    match = re.search(r"STRIKE_IV_TICKERS\s*=\s*\[(.*?)\]", src, re.DOTALL)
+    assert match, "STRIKE_IV_TICKERS array not found in the TS file"
+    body = re.sub(r"//[^\n]*", "", match.group(1))
+    ts_labels = re.findall(r"'([A-Z0-9]+)'", body)
+
+    assert len(ts_labels) == 17
+    assert set(rollups.STRIKE_TRADE_VOLUME_ROOTS) == set(ts_labels)
+
+
+def test_retention_days_matches_ts():
+    src = _api_source("_lib/constants.ts")
+    match = re.search(r"WS_OPTION_TRADES_RETENTION_DAYS\s*=\s*(\d+)\s*;", src)
+    assert match, "WS_OPTION_TRADES_RETENTION_DAYS not found in the TS file"
+
+    assert int(match.group(1)) == rollups.WS_OPTION_TRADES_RETENTION_DAYS
+
+
+def test_the_sweep_cutoff_formula_has_not_changed():
+    # ``eligible_sessions`` is a model of this formula. If it changes, so does the model.
+    src = _api_source("cron/cleanup-ws-option-trades.ts")
+
+    assert "(($1::date - INTERVAL '${WS_OPTION_TRADES_RETENTION_DAYS} days') " in src
+    assert "AT TIME ZONE 'America/New_York')" in src
+    assert "executed_at < ${CUTOFF_SQL}" in src
+
+
+def test_each_label_folds_its_weekly_root_with_the_monthly_one():
+    roots = rollups.STRIKE_TRADE_VOLUME_ROOTS
+    folded = {"SPXW": {"SPX", "SPXW"}, "NDXP": {"NDX", "NDXP"}, "RUTW": {"RUT", "RUTW"}}
+
+    assert len(roots) == 17
+    for label, label_roots in roots.items():
+        assert label_roots == frozenset(folded.get(label, {label}))
+
+
+# ---- the sessions a pass may write --------------------------------------
+
+
+def test_eligible_sessions_friday_read_sat_sun_mon():
+    # The sweep deletes rows before ET midnight of today - 2: Friday's session is whole on
+    # Saturday and Sunday and gone from Monday 00:00 ET.
+    assert _FRIDAY in rollups.eligible_sessions(_ct(12, 12))  # Saturday noon CT
+    assert _FRIDAY in rollups.eligible_sessions(_ct(13, 12))  # Sunday noon CT
+    assert _FRIDAY not in rollups.eligible_sessions(_ct(14, 0, 1))  # just past Monday ET midnight
+    assert rollups.eligible_sessions(_ct(14, 7)) == []  # Monday morning: Friday gone, Monday open
+    assert rollups.eligible_sessions(_ct(12, 12)) == [date(2026, 12, 10), _FRIDAY]
+
+
+def test_eligible_sessions_agree_with_the_sweeps_cutoff():
+    """Hour by hour over three weeks, with a half day and a holiday in them: a session is
+    eligible exactly when the sweep has not touched it and its close + 30 min has passed.
+    """
+
+    def swept_before(today: date) -> datetime:
+        cutoff_date = today - timedelta(days=rollups.WS_OPTION_TRADES_RETENTION_DAYS)
+        return datetime.combine(cutoff_date, time.min, tzinfo=_ET).astimezone(UTC)
+
+    first = datetime(2026, 12, 7, tzinfo=_CT)
+    for hour in range(21 * 24):
+        now = first + timedelta(hours=hour)
+        today = now.astimezone(_ET).date()
+        expected = []
+        for back in range(6, -1, -1):  # wider than the window, so a wrong bound shows
+            day = today - timedelta(days=back)
+            bounds = session_bounds(day)
+            if bounds is None:
+                continue
+            if bounds[0] >= swept_before(today) and bounds[1] + timedelta(minutes=30) <= now:
+                expected.append(day)
+        assert rollups.eligible_sessions(now) == expected, now
+
+
+def test_a_session_is_eligible_from_thirty_minutes_after_its_close():
+    close = _bounds(_DAY)[1]
+    assert rollups.eligible_sessions(close + timedelta(minutes=30, seconds=-1)) == []
+    assert rollups.eligible_sessions(close + timedelta(minutes=30)) == [_DAY]
+
+    half_close = _bounds(_HALF_DAY)[1]  # 13:00 ET
+    assert _HALF_DAY not in rollups.eligible_sessions(half_close + timedelta(minutes=29))
+    assert rollups.eligible_sessions(half_close + timedelta(minutes=30))[-1] == _HALF_DAY
+
+
+# ---- the SQL ------------------------------------------------------------
+
+
+def test_every_trade_volume_sql_param_is_cast():
+    queries = {
+        "insert": rollups.TRADE_VOLUME_INSERT_SQL,
+        "present": rollups.TRADE_VOLUME_PRESENT_SQL,
+    }
+    for name, sql in queries.items():
+        assert re.findall(r"\$\d+(?!\d)(?!::)", sql) == [], f"{name} has an uncast parameter"
+    insert = _flat(rollups.TRADE_VOLUME_INSERT_SQL)
+    for cast in ("$1::text", "$2::text[]", "$3::timestamptz", "$4::timestamptz", "$5::text[]"):
+        assert cast in insert
+    present = _flat(rollups.TRADE_VOLUME_PRESENT_SQL)
+    for cast in ("$1::text[]", "$2::timestamptz", "$3::timestamptz"):
+        assert cast in present
+
+
+def test_insert_has_canceled_false_and_on_conflict_do_nothing():
+    sql = _flat(rollups.TRADE_VOLUME_INSERT_SQL)
+
+    assert "AND canceled = FALSE" in sql
+    assert sql.endswith("ON CONFLICT (ticker, strike, side, ts) DO NOTHING")
+    assert "DO UPDATE" not in sql
+
+
+def test_insert_is_the_specs_statement():
+    sql = _flat(rollups.TRADE_VOLUME_INSERT_SQL)
+
+    assert sql.startswith(
+        "INSERT INTO strike_trade_volume "
+        "(ticker, strike, side, ts, bid_side_vol, ask_side_vol, mid_vol, total_vol) "
+        "SELECT $1::text, strike, CASE option_type WHEN 'C' THEN 'call' ELSE 'put' END, "
+        "date_trunc('minute', executed_at),"
+    )
+    # An explicit NULL into a NOT NULL DEFAULT 0 column raises: the sums are coalesced.
+    assert "COALESCE(SUM(size) FILTER (WHERE side = 'bid'), 0)" in sql
+    assert "COALESCE(SUM(size) FILTER (WHERE side = 'ask'), 0)" in sql
+    # mid_vol keeps the cron's definition, total - ask - bid, so it includes no_side.
+    assert (
+        "SUM(size) - COALESCE(SUM(size) FILTER (WHERE side = 'ask'), 0) "
+        "- COALESCE(SUM(size) FILTER (WHERE side = 'bid'), 0), SUM(size) FROM ws_option_trades"
+    ) in sql
+    assert "WHERE ticker = ANY($2::text[])" in sql
+    # The session is [open, close): a trade at the close belongs to no regular-session minute.
+    assert "executed_at >= $3::timestamptz AND executed_at < $4::timestamptz" in sql
+    assert "left(option_chain, length(option_chain) - 15) = ANY($5::text[])" in sql
+    assert "GROUP BY 2, 3, 4" in sql
+
+
+def test_the_probe_looks_for_any_label_ticker_inside_the_session():
+    sql = _flat(rollups.TRADE_VOLUME_PRESENT_SQL)
+
+    assert "FROM strike_trade_volume" in sql
+    assert "ticker = ANY($1::text[])" in sql
+    assert "ts >= $2::timestamptz AND ts < $3::timestamptz" in sql
+    assert sql.endswith("LIMIT 1")
+
+
+# ---- the windows --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("at", "active"),
+    [
+        (_ct(14, 15, 29), False),  # close 15:00 CT + 30 min not yet
+        (_ct(14, 15, 30), True),
+        (datetime(2026, 12, 14, 17, 29, 59, tzinfo=_CT), True),
+        (_ct(14, 17, 30), False),  # 17:30 CT: the window is over
+        (_ct(14, 7, 0), False),
+        (_ct(12, 16, 0), False),  # a Saturday
+        (_ct(25, 16, 0), False),  # Christmas
+        (_ct(24, 12, 29), False),  # the half day closes 12:00 CT: 12:30 CT is the first minute
+        (_ct(24, 12, 30), True),
+    ],
+)
+def test_the_evening_pass_runs_on_trading_days_from_close_plus_30_min_to_1730_ct(at, active):
+    assert _tv_passes()[_EVENING].is_active(at) is active
+
+
+@pytest.mark.parametrize(
+    ("at", "active"),
+    [
+        (_ct(15, 6, 59), False),
+        (_ct(15, 7, 0), True),
+        (datetime(2026, 12, 15, 7, 29, 59, tzinfo=_CT), True),
+        (_ct(15, 7, 30), False),
+        (_ct(15, 10, 0), False),
+        (_ct(12, 7, 0), True),  # a Saturday: every day
+        (_ct(25, 7, 15), True),  # Christmas
+    ],
+)
+def test_the_catchup_pass_runs_every_day_from_0700_to_0730_ct(at, active):
+    assert _tv_passes()[_CATCHUP].is_active(at) is active
+
+
+@pytest.mark.parametrize("name", [_EVENING, _CATCHUP])
+def test_the_trade_volume_passes_ask_for_no_early_wake(name):
+    # Each wakes on the UTC minute and keeps its own five-minute cadence.
+    now = _ct(14, 15, 30)
+    assert _tv_passes()[name].next_wake(now) >= now + timedelta(hours=1)
+
+
+# ---- what a pass writes -------------------------------------------------
+
+
+async def test_root_folding_and_underlyings_params(start_clock, tv_db):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+
+    await _tv_passes()[_EVENING].run(now)
+
+    (statements,) = tv_db.transactions
+    open_utc, close_utc = _bounds(_DAY)
+    by_label = {params[0]: params for _sql, params in statements}
+    assert by_label["SPXW"] == ("SPXW", ["SPX", "SPXW"], open_utc, close_utc, ["SPX", "SPXW"])
+    assert by_label["NDXP"] == ("NDXP", ["NDX", "NDXP"], open_utc, close_utc, ["NDX", "NDXP"])
+    assert by_label["RUTW"] == ("RUTW", ["RUT", "RUTW"], open_utc, close_utc, ["RUT", "RUTW"])
+    assert by_label["SPY"] == ("SPY", ["SPY"], open_utc, close_utc, ["SPY"])
+    # $2 (the underlyings) and $5 (the roots) are the one set, for every label.
+    for label, (_l, underlyings, _o, _c, roots) in by_label.items():
+        assert underlyings == roots == sorted(rollups.STRIKE_TRADE_VOLUME_ROOTS[label])
+
+
+async def test_one_transaction_per_date_with_17_statements(start_clock, tv_db):
+    now = _ct(12, 7)  # Saturday: Thursday and Friday are both still inside the window
+    start_clock(now)
+
+    await _tv_passes()[_CATCHUP].run(now)
+
+    assert [c[0] for c in tv_db.calls] == ["fetch", "transaction", "fetch", "transaction"]
+    assert len(tv_db.transactions) == 2
+    for statements, day in zip(tv_db.transactions, [date(2026, 12, 10), _FRIDAY], strict=True):
+        assert len(statements) == 17
+        assert [params[0] for _sql, params in statements] == list(rollups.STRIKE_TRADE_VOLUME_ROOTS)
+        assert {sql for sql, _params in statements} == {rollups.TRADE_VOLUME_INSERT_SQL}
+        assert {params[2:4] for _sql, params in statements} == {_bounds(day)}
+    assert {c[1] for c in tv_db.calls if c[0] == "transaction"} == {"rollups:trade_volume_insert"}
+
+
+async def test_the_probe_names_every_label_ticker_and_the_regular_session(start_clock, tv_db):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+
+    await _tv_passes()[_EVENING].run(now)
+
+    ((_kind, _sql, args),) = tv_db.fetches
+    assert args == (list(rollups.STRIKE_TRADE_VOLUME_ROOTS), *_bounds(_DAY))
+
+
+@pytest.mark.parametrize("hour", [7, 10])
+async def test_catchup_never_writes_todays_session(start_clock, tv_db, hour):
+    now = _ct(15, hour)  # Tuesday: the session under way, Monday's is the one to catch up
+    start_clock(now)
+    passes = _tv_passes()
+
+    await passes[_CATCHUP].run(now)
+    await passes[_EVENING].run(now)
+
+    (statements,) = tv_db.transactions
+    assert {params[2] for _sql, params in statements} == {_bounds(_DAY)[0]}
+    assert _bounds(_TUESDAY)[0] not in {params[2] for _s, params in statements}
+
+
+async def test_the_evening_pass_writes_only_todays_session(start_clock, tv_db):
+    # Monday's was missed, and it is the catch-up pass's to write the next morning.
+    now = _ct(15, 15, 30)
+    start_clock(now)
+
+    await _tv_passes()[_EVENING].run(now)
+
+    (statements,) = tv_db.transactions
+    assert {params[2:4] for _sql, params in statements} == {_bounds(_TUESDAY)}
+
+
+async def test_the_evening_pass_on_a_half_day_writes_with_the_early_close(start_clock, tv_db):
+    now = _ct(24, 12, 30)
+    start_clock(now)
+
+    await _tv_passes()[_EVENING].run(now)
+
+    (statements,) = tv_db.transactions
+    assert {params[2:4] for _sql, params in statements} == {_bounds(_HALF_DAY)}
+    assert _bounds(_HALF_DAY)[1] == _et(13, day=_HALF_DAY)
+
+
+# ---- a date with rows is skipped whole, and not asked about again --------
+
+
+async def test_date_with_any_row_is_skipped_whole(start_clock, fresh, spawn, tv_db):
+    clock = start_clock(_ct(14, 15, 30))
+    # One row, for one label, in one regular-session minute: the cutover day's REST rows.
+    tv_db.rows = [("MU", _bounds(_DAY)[0] + timedelta(hours=3))]
+
+    spawn(run_rollups(None))
+    await clock.run_for(3600)
+
+    assert [c[0] for c in tv_db.calls] == ["fetch"]  # the probe, once; no write, no second look
+    assert tv_db.transactions == []
+    assert fresh.rollup_last_success[_EVENING] == _ct(14, 16, 30)  # it ran, and succeeded
+
+
+@pytest.mark.parametrize(
+    "offset", [timedelta(minutes=-90), timedelta(0)], ids=["before the open", "at the close"]
+)
+async def test_a_row_outside_the_regular_session_does_not_count(start_clock, tv_db, offset):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    open_utc, close_utc = _bounds(_DAY)
+    # The REST cron ran from 07:00 CT, so rows before the open exist. A row stamped at the
+    # close is no regular-session minute either (the session is [open, close)).
+    stamp = open_utc + offset if offset < timedelta(0) else close_utc
+    tv_db.rows = [("SPY", stamp)]
+
+    await _tv_passes()[_EVENING].run(now)
+
+    assert len(tv_db.transactions) == 1
+
+
+async def test_done_date_is_not_queried_again(start_clock, fresh, events, spawn, tv_db):
+    clock = start_clock(_ct(14, 15, 30))
+
+    spawn(run_rollups(None))
+    await clock.run_for(2 * 3600)  # to 17:30 CT
+
+    # One probe and one write at 15:30 and then nothing, to the end of the window; the
+    # runs in between do no work and still count as a success.
+    assert [c[0] for c in tv_db.calls] == ["fetch", "transaction"]
+    assert fresh.rollup_last_success[_EVENING] == _ct(14, 17, 29)
+    assert events == []
+
+
+async def test_a_date_the_evening_wrote_is_not_asked_about_by_the_catchup(start_clock, tv_db):
+    start_clock(_ct(14, 15, 30))
+    passes = _tv_passes()
+    await passes[_EVENING].run(_ct(14, 15, 30))
+    calls_after_the_write = len(tv_db.calls)
+
+    start_clock(_ct(15, 7))
+    await passes[_CATCHUP].run(_ct(15, 7))  # Monday is eligible, and done
+
+    assert len(tv_db.calls) == calls_after_the_write
+
+
+async def test_a_date_the_evening_found_present_is_not_asked_about_by_the_catchup(
+    start_clock, tv_db
+):
+    start_clock(_ct(14, 15, 30))
+    tv_db.rows = [("SPY", _bounds(_DAY)[0] + timedelta(hours=2))]
+    passes = _tv_passes()
+    await passes[_EVENING].run(_ct(14, 15, 30))
+    assert len(tv_db.calls) == 1
+
+    start_clock(_ct(15, 7))
+    await passes[_CATCHUP].run(_ct(15, 7))
+
+    assert len(tv_db.calls) == 1
+    assert tv_db.transactions == []
+
+
+async def test_state_older_than_the_retention_window_is_evicted(start_clock, tv_db):
+    passes = _tv_passes()
+    state = passes[_EVENING].run.__self__
+    start_clock(_ct(14, 15, 30))
+    await passes[_EVENING].run(_ct(14, 15, 30))  # Monday, by the evening pass
+    start_clock(_ct(16, 7))
+    await passes[_CATCHUP].run(_ct(16, 7))  # Wednesday: Monday still counts, Tuesday is written
+    assert {day for _pass, day in state._done} == {_DAY, _TUESDAY}
+    fetches_before = len(tv_db.fetches)
+
+    start_clock(_ct(17, 7))
+    await passes[_CATCHUP].run(_ct(17, 7))  # Thursday: today - 2 is Tuesday
+
+    # Monday is evicted and Tuesday, the oldest session kept, is not asked about again.
+    assert {day for _pass, day in state._done} == {_TUESDAY, date(2026, 12, 16)}
+    assert len(tv_db.fetches) == fetches_before + 1  # only Wednesday's probe
+
+
+# ---- failure: retried every five minutes, alarmed once per session ---------
+
+
+async def test_evening_retries_until_1730_ct(start_clock, fresh, events, spawn, tv_db):
+    clock = start_clock(_ct(14, 15, 30))
+    tv_db.clock = lambda: clock.now
+    tv_db.fail_always = ConnectionError("neon is down")
+
+    spawn(run_rollups(None))
+    await clock.run_for(2 * 3600 + 10 * 60)  # to 17:40 CT
+
+    # One attempt every five minutes from 15:30, the last at 17:25: the window ends at 17:30.
+    expected = [_ct(14, 15, 30) + timedelta(minutes=5 * k) for k in range(24)]
+    assert expected[-1] == _ct(14, 17, 25)
+    assert tv_db.transaction_at == expected
+    # A failing pass is not counted a success in the minutes between attempts either, so the
+    # heartbeat sees it: the session's alarm, the pass's alarm and the heartbeat's, each once.
+    assert fresh.rollup_last_success == {}
+    assert [t for t, _kw in events].count(_TV_FAILED) == 1
+    assert [t for t, _kw in events].count(_FAILED) == 1
+    assert [t for t, _kw in events].count(_STUCK) == 1
+    assert len(events) == 3
+
+
+async def test_a_failed_attempt_is_not_a_success_until_one_works(
+    start_clock, fresh, events, spawn, tv_db
+):
+    clock = start_clock(_ct(14, 15, 30))
+    tv_db.clock = lambda: clock.now
+    tv_db.failures = [ConnectionError("neon is down")]  # the 15:30 attempt only
+
+    spawn(run_rollups(None))
+    await clock.run_for(4 * _MINUTE)  # to 15:34, the attempt failed and the minutes since too
+    assert fresh.rollup_last_success == {}
+
+    await clock.run_for(2 * _MINUTE)  # to 15:36: the 15:35 attempt wrote the session
+
+    assert tv_db.transaction_at == [_ct(14, 15, 30), _ct(14, 15, 35)]
+    assert fresh.rollup_last_success[_EVENING] == _ct(14, 15, 36)
+    assert len(tv_db.rows) == 17
+
+
+async def test_one_attempt_per_five_minute_slot(start_clock, tv_db):
+    start_clock(_ct(14, 15, 30))
+    tv_db.fail_always = ConnectionError("neon is down")
+    evening = _tv_passes()[_EVENING]
+
+    with pytest.raises(ConnectionError):
+        await evening.run(_ct(14, 15, 30))
+    calls = len(tv_db.calls)
+    for minute in (31, 34):
+        with pytest.raises(ConnectionError, match="neon is down"):
+            await evening.run(_ct(14, 15, minute))  # the slot's failure again, with no db call
+    assert len(tv_db.calls) == calls
+
+    with pytest.raises(ConnectionError):
+        await evening.run(_ct(14, 15, 35))  # the next slot tries again
+    assert len(tv_db.calls) > calls
+
+    # A process that starts mid-slot tries at once.
+    restarted = _tv_passes()[_EVENING]
+    before = len(tv_db.calls)
+    with pytest.raises(ConnectionError):
+        await restarted.run(_ct(14, 15, 42))
+    assert len(tv_db.calls) > before
+
+
+async def test_failed_pass_alarms(start_clock, fresh, events, spawn, tv_db):
+    clock = start_clock(_ct(14, 15, 30))
+    tv_db.fail_always = RuntimeError("insert broke")
+
+    spawn(run_rollups(None))
+    await clock.run_for(2 * _MINUTE)
+
+    (failed,) = _only(events, _FAILED)
+    assert failed[1]["tags"] == {
+        "component": "rollups",
+        "alert": "rollup_failed",
+        "source": _EVENING,
+    }
+    assert failed[1]["params"][0] == _EVENING
+    assert str(failed[1]["params"][1]) == "insert broke"
+    (session_failed,) = _only(events, _TV_FAILED)
+    assert session_failed[1]["tags"] == {
+        "component": "rollups",
+        "alert": "trade_volume_failed",
+        "source": _EVENING,
+    }
+    assert session_failed[1]["params"][:2] == (_EVENING, "2026-12-14")
+    assert str(session_failed[1]["params"][2]) == "insert broke"
+    assert fresh.rollup_last_success == {}
+
+
+async def test_the_alarm_is_filed_under_the_session_being_written(start_clock, events, tv_db):
+    tv_db.fail_always = RuntimeError("insert broke")
+    passes = _tv_passes()
+
+    start_clock(_ct(15, 7))  # Tuesday morning: the catch-up pass works on Monday, D-1
+    with pytest.raises(RuntimeError):
+        await passes[_CATCHUP].run(_ct(15, 7))
+    start_clock(_ct(15, 15, 30))  # Tuesday evening: the evening pass works on Tuesday, D
+    with pytest.raises(RuntimeError):
+        await passes[_EVENING].run(_ct(15, 15, 30))
+
+    assert {k for k in rollups._fired if k[0] == "trade_volume_failed"} == {
+        ("trade_volume_failed", _CATCHUP, _DAY),
+        ("trade_volume_failed", _EVENING, _TUESDAY),
+    }
+    assert [kw["params"][:2] for t, kw in events if t == _TV_FAILED] == [
+        (_CATCHUP, "2026-12-14"),
+        (_EVENING, "2026-12-15"),
+    ]
+
+
+async def test_a_date_that_fails_does_not_stop_the_next_one(start_clock, events, tv_db):
+    now = _ct(12, 7)  # Saturday: Thursday, then Friday
+    start_clock(now)
+    tv_db.failures = [RuntimeError("thursday broke")]
+    catchup = _tv_passes()[_CATCHUP]
+
+    with pytest.raises(RuntimeError, match="thursday broke"):
+        await catchup.run(now)
+
+    assert len(tv_db.transactions) == 2  # Friday was still tried, and written
+    assert len(tv_db.rows) == 17
+    assert [kw["params"][1] for t, kw in events if t == _TV_FAILED] == ["2026-12-10"]
+
+    await catchup.run(_ct(12, 7, 5))  # the next slot: only Thursday is left
+    assert len(tv_db.transactions) == 3
+    assert len(tv_db.rows) == 34
+
+
+async def test_a_probe_that_raises_surfaces_and_writes_nothing(start_clock, events, tv_db):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    tv_db.fail_probe = ConnectionError("neon is down")
+
+    with pytest.raises(ConnectionError, match="neon is down"):
+        await _tv_passes()[_EVENING].run(now)
+
+    assert tv_db.transactions == []
+    assert [kw["params"][:2] for t, kw in events if t == _TV_FAILED] == [(_EVENING, "2026-12-14")]

@@ -508,6 +508,33 @@ async def execute(label: str, sql: str, *args: Any) -> str:
     return await _with_db_retry(label, _attempt)
 
 
+async def execute_in_transaction(
+    label: str, statements: Sequence[tuple[str, Sequence[object]]]
+) -> None:
+    """Run every ``(sql, params)`` pair on one connection, in one transaction.
+
+    The statements commit together or not at all: the first one that raises rolls
+    back the ones before it, and the rest do not run. A transient failure retries
+    the whole transaction on a fresh connection (acquire, ``BEGIN``, every
+    statement), never one statement alone: the statements before the failure were
+    rolled back with it, so a retry that resumed at the failed one would commit a
+    partial set. The statements must therefore converge when replayed (an
+    ``ON CONFLICT DO NOTHING`` insert is that), because an attempt that committed
+    before its reply was lost is run again.
+
+    Each statement gets the pool's ``command_timeout`` on its own, so a long
+    transaction is bounded per statement, not as a whole. ``sql`` is a constant of
+    the caller's; values only ever travel as ``params``.
+    """
+
+    async def _attempt() -> None:
+        async with get_pool().acquire() as conn, conn.transaction():
+            for sql, params in statements:
+                await conn.execute(sql, *params)
+
+    await _with_db_retry(label, _attempt)
+
+
 async def bulk_insert_ignore_conflict(
     table: str,
     columns: list[str],

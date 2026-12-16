@@ -2,9 +2,10 @@
 
 ``run_rollups`` runs a scheduler loop and a heartbeat watch over one list of
 ``RollupPass`` objects, built once at start by ``build_passes``. A pass that is off
-is in neither loop, so the heartbeat cannot alarm on it. Today the list holds the
-net-flow pass (see "Net flow into flow_data" at the end of this module), and only when
-a ``net_flow:`` channel is joined; the two trade-volume passes arrive in a later task.
+is in neither loop, so the heartbeat cannot alarm on it. The list holds the net-flow
+pass (see "Net flow into flow_data" below), and only when a ``net_flow:`` channel is
+joined, then the two trade-volume passes (see "Trade volume into strike_trade_volume"
+at the end of this module), which are always there.
 
 A pass is three callables and a name. ``is_active(now)`` says whether the pass has a
 window open, ``run(now)`` does one pass of its work, and ``next_wake(now)`` asks for a
@@ -98,11 +99,13 @@ class RollupPass:
 
 
 def build_passes(net_flow_mark: Callable[[], datetime | None] | None) -> list[RollupPass]:
-    """The passes this process runs: the net-flow pass, when a mark is given.
+    """The passes this process runs: the net-flow pass when a mark is given, then the two
+    trade-volume passes.
 
     The net-flow pass reads ``net_flow_mark`` (None means no ``net_flow:`` channel is
-    joined, and then it is left out). The trade-volume passes will always be built.
-    ``run_rollups`` calls this once.
+    joined, and then it is left out). The trade-volume passes read the tape in
+    ``ws_option_trades``, not the mark, so they are always built. ``run_rollups`` calls
+    this once.
     """
     passes: list[RollupPass] = []
     if net_flow_mark is not None:
@@ -115,6 +118,7 @@ def build_passes(net_flow_mark: Callable[[], datetime | None] | None) -> list[Ro
                 next_wake=net_flow.next_wake,
             )
         )
+    passes.extend(_TradeVolume().passes())
     return passes
 
 
@@ -360,8 +364,8 @@ async def run_rollups(net_flow_mark: Callable[[], datetime | None] | None) -> No
 
     ``net_flow_mark`` reads how far the net-flow handler has written
     (``NetFlowHandler.flushed_through``), or is None when no ``net_flow:`` channel is
-    joined: then there is nothing to roll up, ``build_passes`` leaves the net-flow pass
-    out, and this logs that once. The other passes still run.
+    joined: then the net-flow pass has nothing to read, ``build_passes`` leaves it out,
+    and this logs that once. The trade-volume passes still run.
 
     A TaskGroup, so a cancel stops both loops. Neither loop raises (see the module
     docstring), so the group never has an exception to propagate.
@@ -841,3 +845,303 @@ class _NetFlowPass:
                 newest_resolved.isoformat(),
                 should_be_written.isoformat(),
             )
+
+
+# ----------------------------------------------------------------------
+# Trade volume into strike_trade_volume
+#
+# The REST cron ``fetch-strike-trade-volume`` wrote one ``strike_trade_volume`` row per
+# (label ticker, strike, side, minute) from UW's per-strike endpoint. These two passes
+# write the rows from the websocket tape in ``ws_option_trades`` once a session is over,
+# so the cron can stop. Spec: "Trade volume -> strike_trade_volume" in
+# docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md.
+# ----------------------------------------------------------------------
+
+# The root set behind each ``strike_trade_volume`` label: the 17 ``STRIKE_IV_TICKERS`` of
+# api/_lib/constants.ts, which ``test_roots_drift_matches_strike_iv_tickers`` holds equal.
+# The statement binds this one set twice, as the underlyings (``ws_option_trades.ticker``)
+# and as the OCC roots, so it is right whichever spelling UW stores. The three index labels
+# fold the monthly root in with the weekly one, because the REST cron's paths covered every
+# option on the underlying. Measured in production on 2026-12-14 (Phase 0e): the weekly
+# roots are stored under the tickers SPXW, NDXP and RUTW, and the ``option_trades:SPXW``
+# channel carried no SPX-root trade (NDXP and RUTW likewise no NDX- or RUT-root one). So
+# today those three labels cover the weekly roots only; the monthly spellings are bound for
+# the day UW stores them under the label.
+STRIKE_TRADE_VOLUME_ROOTS: dict[str, frozenset[str]] = {
+    "SPY": frozenset({"SPY"}),
+    "SPXW": frozenset({"SPX", "SPXW"}),
+    "NDXP": frozenset({"NDX", "NDXP"}),
+    "RUTW": frozenset({"RUT", "RUTW"}),
+    "QQQ": frozenset({"QQQ"}),
+    "IWM": frozenset({"IWM"}),
+    "SMH": frozenset({"SMH"}),
+    "NVDA": frozenset({"NVDA"}),
+    "TSLA": frozenset({"TSLA"}),
+    "META": frozenset({"META"}),
+    "MSFT": frozenset({"MSFT"}),
+    "GOOGL": frozenset({"GOOGL"}),
+    "NFLX": frozenset({"NFLX"}),
+    "TSM": frozenset({"TSM"}),
+    "SNDK": frozenset({"SNDK"}),
+    "MSTR": frozenset({"MSTR"}),
+    "MU": frozenset({"MU"}),
+}
+
+# Days of ``ws_option_trades`` the cleanup cron keeps: WS_OPTION_TRADES_RETENTION_DAYS in
+# api/_lib/constants.ts, which ``test_retention_days_matches_ts`` holds equal. The sweep
+# deletes the rows before ET midnight of (today ET minus this many calendar days)
+# (``CUTOFF_SQL`` in api/cron/cleanup-ws-option-trades.ts). So a session dated D is whole
+# while D >= today ET minus this, and is being pruned after: it must not be written then,
+# or a half-pruned session would be frozen half full. A Friday session is whole on
+# Saturday and Sunday, and gone from Monday 00:00 ET.
+WS_OPTION_TRADES_RETENTION_DAYS = 2
+
+# A session is written from its close plus this. The insert keeps the first value for good,
+# so a session still in progress, or whose last prints have not landed, must wait.
+TRADE_VOLUME_SETTLE = timedelta(minutes=30)
+# The evening pass runs on a trading day from close + ``TRADE_VOLUME_SETTLE`` until this (CT).
+TRADE_VOLUME_EVENING_END_CT = time(17, 30)
+# The catch-up pass runs every day, weekends included, from the first of these to the
+# second (CT): before the open, so never against market-hours inserts.
+TRADE_VOLUME_CATCHUP_START_CT = time(7, 0)
+TRADE_VOLUME_CATCHUP_END_CT = time(7, 30)
+# A pass that failed tries again in the next slot of this many seconds: its retry cadence.
+TRADE_VOLUME_RETRY_S = 300
+
+TRADE_VOLUME_EVENING = "trade_volume_evening"
+TRADE_VOLUME_CATCHUP = "trade_volume_catchup"
+
+# The label tickers in ``strike_trade_volume`` for one session: $1 the label tickers, $2 the
+# session open, $3 the close. A row for any of them in a regular-session minute means the
+# session is written, or was written by the REST cron. ``idx_strike_trade_volume_ticker_ts``
+# (ticker, ts DESC) serves it, and a hit ends the scan.
+TRADE_VOLUME_PRESENT_SQL = """
+SELECT 1 AS present
+FROM strike_trade_volume
+WHERE ticker = ANY($1::text[])
+  AND ts >= $2::timestamptz AND ts < $3::timestamptz
+LIMIT 1
+"""
+
+# One statement writes one label ticker's session: $1 the label ticker, $2 the underlyings
+# and $5 the OCC roots (the label's one root set twice), $3 the session open, $4 the close.
+# ``ws_option_trades`` has no root column: the root is the OCC symbol less its last 15
+# characters (YYMMDD, C or P, the 8-digit strike). ``mid_vol`` is total - ask - bid, as the
+# cron had it, so it includes ``no_side``. Expiries are combined, as UW's endpoint combined
+# them. The COALESCEs are needed: an explicit NULL into a NOT NULL DEFAULT 0 column raises,
+# it does not take the default. ``GROUP BY 2, 3, 4`` is strike, side and minute. The
+# conflict target is the unique index ``uniq_strike_trade_volume_key``.
+TRADE_VOLUME_INSERT_SQL = """
+INSERT INTO strike_trade_volume
+    (ticker, strike, side, ts, bid_side_vol, ask_side_vol, mid_vol, total_vol)
+SELECT $1::text, strike,
+       CASE option_type WHEN 'C' THEN 'call' ELSE 'put' END,
+       date_trunc('minute', executed_at),
+       COALESCE(SUM(size) FILTER (WHERE side = 'bid'), 0),
+       COALESCE(SUM(size) FILTER (WHERE side = 'ask'), 0),
+       SUM(size) - COALESCE(SUM(size) FILTER (WHERE side = 'ask'), 0)
+                 - COALESCE(SUM(size) FILTER (WHERE side = 'bid'), 0),
+       SUM(size)
+FROM ws_option_trades
+WHERE ticker = ANY($2::text[])
+  AND executed_at >= $3::timestamptz AND executed_at < $4::timestamptz
+  AND canceled = FALSE
+  AND left(option_chain, length(option_chain) - 15) = ANY($5::text[])
+GROUP BY 2, 3, 4
+ON CONFLICT (ticker, strike, side, ts) DO NOTHING
+"""
+
+_Bounds = tuple[datetime, datetime]
+
+
+def _eligible(now: datetime) -> dict[date, _Bounds]:
+    """The sessions a trade-volume pass may write at ``now``, oldest first, with their bounds.
+
+    A trading day D with D >= today ET minus ``WS_OPTION_TRADES_RETENTION_DAYS`` (the sweep
+    has not started on it) and its close plus ``TRADE_VOLUME_SETTLE`` passed. The close is
+    the real one, 13:00 ET on a half day. Today's session is in it only once it is over.
+    """
+    today = _today_et(now)
+    sessions: dict[date, _Bounds] = {}
+    for back in range(WS_OPTION_TRADES_RETENTION_DAYS, -1, -1):
+        day = today - timedelta(days=back)
+        bounds = session_bounds(day)
+        if bounds is not None and bounds[1] + TRADE_VOLUME_SETTLE <= now:
+            sessions[day] = bounds
+    return sessions
+
+
+def eligible_sessions(now: datetime) -> list[date]:
+    """The ET dates of the sessions ``_eligible`` finds at ``now``, oldest first."""
+    return list(_eligible(now))
+
+
+def _evening_is_active(now: datetime) -> bool:
+    """A trading day, from its close + ``TRADE_VOLUME_SETTLE`` until 17:30 CT."""
+    day = _today_et(now)
+    bounds = session_bounds(day)
+    if bounds is None:
+        return False
+    end = datetime.combine(day, TRADE_VOLUME_EVENING_END_CT, tzinfo=_CT)
+    return bounds[1] + TRADE_VOLUME_SETTLE <= now < end
+
+
+def _catchup_is_active(now: datetime) -> bool:
+    """Every day, from 07:00 CT until 07:30 CT."""
+    day = now.astimezone(_CT).date()
+    start = datetime.combine(day, TRADE_VOLUME_CATCHUP_START_CT, tzinfo=_CT)
+    end = datetime.combine(day, TRADE_VOLUME_CATCHUP_END_CT, tzinfo=_CT)
+    return start <= now < end
+
+
+def _no_early_wake(now: datetime) -> datetime:
+    """Both passes keep to the scheduler's UTC minute, and their own slot cadence inside it."""
+    return now + _NO_EARLY_WAKE
+
+
+class _TradeVolume:
+    """The state the two trade-volume passes share, and the two ``RollupPass`` entries.
+
+    The evening pass writes today's session once it is over. The catch-up pass writes any
+    session still inside the retention window that has no rows: what an evening that
+    failed, or a restart or a deploy that fell across it, left. For each session a pass
+    has no record of, it asks whether the session has any row, and if not writes all 17
+    label tickers in one transaction (``db.execute_in_transaction``). The insert keeps
+    the first value for good, so a session is written whole or not at all, and one with
+    any row is skipped whole. That keeps the REST cron's rows on the cutover day and makes
+    a rerun harmless.
+
+    In-process state, keyed by session date and bounded (R1):
+
+    - ``_done``: (pass name, date) of each session found with rows, written by that pass
+      or already present. A date in it is not asked about again by either pass (a session
+      the evening wrote costs the morning's catch-up no db call), so after the write the
+      evening makes no db call until 17:30 CT. Evicted by date, below today ET minus
+      ``WS_OPTION_TRADES_RETENTION_DAYS``: no pass may write an older session.
+    - ``_failed``: by pass name, the slot and the first error of its last attempt, while
+      that attempt failed. One entry a pass.
+
+    A failed pass tries again at the next ``TRADE_VOLUME_RETRY_S`` slot. In the minutes
+    between, a run raises the failure again without a db call, so the minutes are not
+    counted as successes: the pass reads as failing to the heartbeat until an attempt
+    works, and ``state.rollup_last_success`` shows it only after one has.
+
+    A uw-stream deploy handoff can run the same pass in two generations at once. The
+    second's writes find the first's keys and do nothing; if both are inside their
+    transaction at once, Postgres can abort one for a deadlock. That one raises, alarms,
+    and the next slot finds the session written.
+    """
+
+    def __init__(self) -> None:
+        self._done: set[tuple[str, date]] = set()
+        self._failed: dict[str, tuple[int, Exception]] = {}
+
+    def passes(self) -> list[RollupPass]:
+        return [
+            RollupPass(
+                name=TRADE_VOLUME_EVENING,
+                is_active=_evening_is_active,
+                run=self._run_evening,
+                next_wake=_no_early_wake,
+            ),
+            RollupPass(
+                name=TRADE_VOLUME_CATCHUP,
+                is_active=_catchup_is_active,
+                run=self._run_catchup,
+                next_wake=_no_early_wake,
+            ),
+        ]
+
+    async def _run_evening(self, now: datetime) -> None:
+        today = _today_et(now)
+        sessions = {day: bounds for day, bounds in _eligible(now).items() if day == today}
+        await self._run(TRADE_VOLUME_EVENING, now, sessions)
+
+    async def _run_catchup(self, now: datetime) -> None:
+        await self._run(TRADE_VOLUME_CATCHUP, now, _eligible(now))
+
+    def _is_done(self, day: date) -> bool:
+        return any(done_day == day for _name, done_day in self._done)
+
+    def _evict(self, today: date) -> None:
+        oldest = today - timedelta(days=WS_OPTION_TRADES_RETENTION_DAYS)
+        self._done = {key for key in self._done if key[1] >= oldest}
+
+    async def _run(self, name: str, now: datetime, sessions: dict[date, _Bounds]) -> None:
+        """Write each of ``sessions`` that has no record of rows; raise the first error after all.
+
+        A session whose attempt fails does not stop the next one, and is alarmed under its
+        own date (``trade_volume_failed``): the date written, not today's, so a D-1
+        catch-up failure and a D evening failure are different alarms.
+        """
+        self._evict(_today_et(now))
+        pending = {day: bounds for day, bounds in sessions.items() if not self._is_done(day)}
+        if not pending:
+            self._failed.pop(name, None)
+            return
+        slot = int(now.timestamp()) // TRADE_VOLUME_RETRY_S
+        failed = self._failed.get(name)
+        if failed is not None and failed[0] == slot:
+            raise failed[1]
+        errors: list[Exception] = []
+        for day, bounds in pending.items():
+            try:
+                await self._roll_day(name, day, bounds)
+            except Exception as exc:
+                rate_limited_log.warning(
+                    scope="rollups",
+                    kind="trade_volume_failed",
+                    message="trade-volume rollup failed for a session",
+                    extra={"rollup": name, "date": day.isoformat(), **_error_fields(exc)},
+                    key=f"{name}:{day.isoformat()}",
+                )
+                fire_once(
+                    "trade_volume_failed",
+                    name,
+                    day,
+                    "trade-volume rollup %s failed for session %s: %s",
+                    name,
+                    day.isoformat(),
+                    exc,
+                )
+                errors.append(exc)
+        if errors:
+            self._failed[name] = (slot, errors[0])
+            raise errors[0]
+        self._failed.pop(name, None)
+
+    async def _roll_day(self, name: str, day: date, bounds: _Bounds) -> None:
+        """One session: skip it if it has rows, else write all 17 label tickers at once."""
+        open_utc, close_utc = bounds
+        started = asyncio.get_running_loop().time()
+        present = await db.fetch(
+            "rollups:trade_volume_present",
+            TRADE_VOLUME_PRESENT_SQL,
+            list(STRIKE_TRADE_VOLUME_ROOTS),
+            open_utc,
+            close_utc,
+        )
+        if present:
+            self._done.add((name, day))
+            log.info(
+                "rollups: trade volume already present",
+                extra={"rollup": name, "date": day.isoformat()},
+            )
+            return
+        statements: list[tuple[str, tuple[object, ...]]] = []
+        for label, roots in STRIKE_TRADE_VOLUME_ROOTS.items():
+            members = sorted(roots)
+            statements.append(
+                (TRADE_VOLUME_INSERT_SQL, (label, members, open_utc, close_utc, members))
+            )
+        await db.execute_in_transaction("rollups:trade_volume_insert", statements)
+        self._done.add((name, day))
+        log.info(
+            "rollups: trade volume rolled",
+            extra={
+                "rollup": name,
+                "date": day.isoformat(),
+                "labels": len(statements),
+                "elapsed_s": round(asyncio.get_running_loop().time() - started, 1),
+            },
+        )
