@@ -2836,8 +2836,9 @@ async def test_every_label_empty_and_confirmed_is_one_alarm_naming_all_17(
     now = _ct(14, 15, 30)
     start_clock(now)
     tv_db.zero_labels = set(rollups.STRIKE_TRADE_VOLUME_ROOTS)  # the whole feed was down
+    evening = _tv_passes()[_EVENING]
 
-    await _tv_passes()[_EVENING].run(now)
+    await evening.run(now)
 
     (empty,) = _only(events, _TV_EMPTY)  # one event, not one for each label
     assert len(events) == 1
@@ -2849,6 +2850,12 @@ async def test_every_label_empty_and_confirmed_is_one_alarm_naming_all_17(
     line = _rolled_line(service_log_records)
     assert line.rows == 0
     assert set(line.rows_by_label.values()) == {0}
+    # A session with no row at all is done too, as the ``_done`` docstring says: the next
+    # slot makes no db call and no second alarm.
+    calls = len(tv_db.calls)
+    await evening.run(_ct(14, 15, 35))
+    assert len(tv_db.calls) == calls
+    assert len(_only(events, _TV_EMPTY)) == 1
 
 
 async def test_labels_that_the_probe_finds_present_are_not_alarmed(

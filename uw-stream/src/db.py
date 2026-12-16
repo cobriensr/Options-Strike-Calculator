@@ -359,7 +359,7 @@ def _chunked_rows(
         yield rows[start : start + max_per_chunk]
 
 
-def _parse_insert_status(status: str | None) -> int:
+def parse_insert_status(status: str | None) -> int:
     """Pull the row count out of asyncpg's ``"INSERT 0 N"`` status string.
 
     asyncpg returns the SQL command-tag as a str like ``"INSERT 0 247"``
@@ -603,7 +603,7 @@ async def _insert_chunks_with_retry(
             for chunk in _chunked_rows(rows, len(columns)):
                 sql, flat_params = _build_multi_row_insert(table, columns, chunk, suffix=suffix)
                 status = await conn.execute(sql, *flat_params)
-                total_inserted += _parse_insert_status(status)
+                total_inserted += parse_insert_status(status)
         return total_inserted
 
     return await _with_db_retry(label, _attempt)

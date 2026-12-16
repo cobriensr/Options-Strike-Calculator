@@ -1034,11 +1034,13 @@ class _TradeVolume:
 
     In-process state, keyed by session date and bounded (R1):
 
-    - ``_done``: (pass name, date) of each session found with rows, written by that pass
-      or already present. A date in it is not asked about again by either pass (a session
-      the evening wrote costs the morning's catch-up no db call), so after the write the
-      evening makes no db call until 17:30 CT. Evicted by date, below today ET minus
-      ``WS_OPTION_TRADES_RETENTION_DAYS``: no pass may write an older session.
+    - ``_done``: (pass name, date) of each session written by that pass or already
+      present. A session whose 17 labels all wrote 0 rows is written too: it is in the
+      set (and alarmed) with no rows in the table. A date in it is not asked about again
+      by either pass (a session the evening wrote costs the morning's catch-up no db
+      call), so after the write the evening makes no db call until 17:30 CT. Evicted by
+      date, below today ET minus ``WS_OPTION_TRADES_RETENTION_DAYS``: no pass may write
+      an older session.
     - ``_failed``: by pass name, the slot and the first error of its last attempt, while
       that attempt failed. One entry a pass.
 
@@ -1158,7 +1160,7 @@ class _TradeVolume:
         statuses = await db.execute_in_transaction("rollups:trade_volume_insert", statements)
         self._done.add((name, day))
         rows_by_label = {
-            label: db._parse_insert_status(status)
+            label: db.parse_insert_status(status)
             for label, status in zip(STRIKE_TRADE_VOLUME_ROOTS, statuses, strict=True)
         }
         log.info(

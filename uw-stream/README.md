@@ -922,17 +922,18 @@ mark, so no `net_flow:` channel is needed.
     yesterday's session and an evening failure for today's are separate alarms.
     One session failing does not stop the next from being tried; the first error
     is raised after all have run.
-  - `trade_volume_empty_labels`: a session was written, and some label ticker has
-    no row in it (its insert wrote 0 and the follow-up lookup found none): a
-    channel not joined, a ticker UW spells another way, or the feed down. One
-    event per pass and session, not per label; its message lists the labels. The
-    pass still succeeds and the date is done, so this alarm is the only signal.
   - The raise then reaches the generic `rollup_failed` (once per pass and ET day),
     and after 15 minutes of failure `rollup_stuck`.
   - A deploy handoff can run a pass in two generations at once. The second's
     inserts find the first's keys and do nothing; if both are inside their
     transaction together, Postgres can abort one for a deadlock. That one raises,
     alarms, and the next slot finds the session written.
+  - `trade_volume_empty_labels`: not a failure. A session was written, and some
+    label ticker has no row in it (its insert wrote 0 and the follow-up lookup
+    found none): a channel not joined, a ticker UW spells another way, or the feed
+    down. One event per pass and session, not per label; its message lists the
+    labels. The pass still succeeds and the date is done, so this alarm is the
+    only signal.
 - **Logs.** `rollups: trade volume rolled` per written session (the pass, the
   date, the label count, the total rows, the rows of each label in `rows_by_label`
   and the seconds the transaction took), `rollups: trade volume labels present`

@@ -27,11 +27,11 @@ from db import (
     MAX_INSERT_PARAMS,
     _build_multi_row_insert,
     _chunked_rows,
-    _parse_insert_status,
     bulk_insert_ignore_conflict,
     bulk_upsert_if_newer,
     bulk_upsert_replace,
     is_transient_db_error,
+    parse_insert_status,
 )
 
 # ----------------------------------------------------------------------
@@ -148,28 +148,28 @@ class TestChunkedRows:
 
 
 # ----------------------------------------------------------------------
-# _parse_insert_status
+# parse_insert_status
 # ----------------------------------------------------------------------
 
 
 class TestParseInsertStatus:
     def test_normal_status(self):
-        assert _parse_insert_status("INSERT 0 247") == 247
+        assert parse_insert_status("INSERT 0 247") == 247
 
     def test_zero_status(self):
-        assert _parse_insert_status("INSERT 0 0") == 0
+        assert parse_insert_status("INSERT 0 0") == 0
 
     def test_none_returns_zero(self):
-        assert _parse_insert_status(None) == 0
+        assert parse_insert_status(None) == 0
 
     def test_empty_returns_zero(self):
-        assert _parse_insert_status("") == 0
+        assert parse_insert_status("") == 0
 
     def test_unrelated_command_returns_zero(self):
-        assert _parse_insert_status("UPDATE 5") == 0
+        assert parse_insert_status("UPDATE 5") == 0
 
     def test_malformed_returns_zero(self):
-        assert _parse_insert_status("INSERT 0 not_a_number") == 0
+        assert parse_insert_status("INSERT 0 not_a_number") == 0
 
 
 # ----------------------------------------------------------------------
