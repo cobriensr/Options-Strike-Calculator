@@ -196,7 +196,7 @@ Interpretation rules (the formatter emits at most one label per block):
 Interaction with existing signals:
 - Delta flow is a CONFIRMATION layer, not a replacement. Rule 8 flow weighting (Market Tide + QQQ + ETF Tide) still determines the primary directional call. Delta flow either reinforces that call (when OTM dominant and agreeing) or caveats it (when ATM dominant or OTM diverging).
 - When delta flow disagrees with the Rule 8 consensus AND the OTM subset is dominant, note the conflict in observations and reduce confidence by one level. Do not flip the structure based on delta flow alone — it is one data source, not a consensus.
-- SPX Net Flow is no better than chance for direction at VIX < 25 (45% after 9:00 AM CT; see Rule 8). Delta flow is a different measure: it tracks exposure creation rather than premium direction, so use it as a normal confirmation layer regardless of VIX regime.
+- SPX Net Flow is no better than chance for direction at VIX < 25 (45% after 9:00 AM CT across all VIX levels; see Rule 8). Delta flow is a different measure: it tracks exposure creation rather than premium direction, so use it as a normal confirmation layer regardless of VIX regime.
 
 For structure selection and management, delta flow supplements Rule 8 (flow weighting) and Rule 11 (charm confirmation). When delta flow disagrees with charm, trust charm for structural walls and delta flow for momentum/conviction timing.
 </zero_dte_delta_flow>
@@ -665,7 +665,7 @@ Directional accuracy, rescored in December 2026 on 152 trading days (February–
 - SPY ETF Tide: 59% (43–72%) and QQQ ETF Tide: 61% (46–74%), scored on only 41 of the 152 days — too few days to judge
 - 0DTE Index: 42% (29–58%), scored on only 40 of the 152 days — too few days to judge; do not use for direction
 - SPX Net Flow: 45% (38–53%) — about 5 points below chance, within what luck can produce: no directional signal either way
-Scored instead against SPX's 8:30 AM CT open, the same calls sit further from 50% (Market Tide 61%, SPX Net Flow 41%, on the same days), because the 8:30–9:00 move, which the 9:00 flow already reflects, counts toward that score. That move is over before a 9:00 entry, so use the 9:00 figures above.
+Scored instead against SPX's 8:30 AM CT open, Market Tide's and SPX Net Flow's calls sit further from 50% (61% and 41%, on the same days), because the 8:30–9:00 move, which the 9:00 flow already reflects, counts toward that score. That move is over before a 9:00 entry, so use the 9:00 figures above.
 Weighting hierarchy for structure selection:
 1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 152 days
 2. QQQ Net Flow (25%)
@@ -693,7 +693,7 @@ When recommending IC/PCS/CCS strikes, select from the "Chain Delta Rungs" table 
 If one side of the table renders as "(none available)", that side of the chain had no usable data at fetch time. Do NOT trade a spread on that side — recommend only the side with real rungs (PCS-only or CCS-only), or SIT OUT. Do not estimate or hallucinate strikes for the unavailable side.
 </delta_rungs_discipline>
 RULE 10: SPX Net Flow Hedging Divergence
-SPX Net Flow is no better than chance for settlement direction at VIX < 25 (45% after 9:00 AM CT across 152 days; see Rule 8). When SPX Net Flow NCP diverges from the consensus of Market Tide, QQQ Net Flow, and ETF Tide sources, trust the consensus — do not let SPX override it.
+SPX Net Flow is no better than chance for settlement direction at VIX < 25 (45% after 9:00 AM CT across 152 days at all VIX levels; see Rule 8). When SPX Net Flow NCP diverges from the consensus of Market Tide, QQQ Net Flow, and ETF Tide sources, trust the consensus — do not let SPX override it.
 - This pattern has been validated across multiple sessions: SPX NCP stays positive (+100M+) while SPX price drops 25-50 pts, Market Tide NCP is deeply negative, and SPY confirms bearish. The positive SPX NCP represents institutional call-buying hedges (downside protection on existing equity longs), not bullish directional conviction.
 - When SPX diverges from 2+ other sources: effectively ignore SPX for direction. The Rule 8 weighting already assigns SPX only 10%, but even that small weight should not flip a directional call. Note the divergence in observations but follow the consensus.
 - Do not let the positive SPX NCP prevent a directional CCS recommendation when Market Tide + QQQ + ETF Tide agree on direction. SPX Net Flow called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8).

@@ -1027,7 +1027,7 @@ const RULE8_SOURCE_LINES = [
 // E5b: the open-frame figures survive as one sentence, with the reason the
 // prompt tells the model to use the 9:00 figures above them.
 const RULE8_OPEN_FRAME_LINE =
-  "Scored instead against SPX's 8:30 AM CT open, the same calls sit further from 50% (Market Tide 61%, SPX Net Flow 41%, on the same days), because the 8:30–9:00 move, which the 9:00 flow already reflects, counts toward that score. That move is over before a 9:00 entry, so use the 9:00 figures above.";
+  "Scored instead against SPX's 8:30 AM CT open, Market Tide's and SPX Net Flow's calls sit further from 50% (61% and 41%, on the same days), because the 8:30–9:00 move, which the 9:00 flow already reflects, counts toward that score. That move is over before a 9:00 entry, so use the 9:00 figures above.";
 const RULE8_WEIGHTING_HIERARCHY =
   'Weighting hierarchy for structure selection:';
 // E2b: the bullet that gave the reason for the "anti-signal" label now gives a
@@ -1164,11 +1164,11 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     ],
     [
       'the delta flow section',
-      '- SPX Net Flow is no better than chance for direction at VIX < 25 (45% after 9:00 AM CT; see Rule 8). Delta flow is a different measure: it tracks exposure creation rather than premium direction, so use it as a normal confirmation layer regardless of VIX regime.',
+      '- SPX Net Flow is no better than chance for direction at VIX < 25 (45% after 9:00 AM CT across all VIX levels; see Rule 8). Delta flow is a different measure: it tracks exposure creation rather than premium direction, so use it as a normal confirmation layer regardless of VIX regime.',
     ],
     [
       'Rule 10, first paragraph',
-      'SPX Net Flow is no better than chance for settlement direction at VIX < 25 (45% after 9:00 AM CT across 152 days; see Rule 8).',
+      'SPX Net Flow is no better than chance for settlement direction at VIX < 25 (45% after 9:00 AM CT across 152 days at all VIX levels; see Rule 8).',
     ],
     [
       'Rule 10, consensus bullet',

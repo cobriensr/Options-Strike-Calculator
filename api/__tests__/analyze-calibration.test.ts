@@ -447,10 +447,13 @@ describe('calibration examples — SPX Net Flow is not called an anti-signal (20
     });
   });
 
+  // K2 and K6 sit under "Key signals that predicted the outcome" and "What
+  // worked", so a bare "pointed the wrong way" there would read as a signal to
+  // fade. They say it was correctly discounted, as K5 says it was ignored.
   it.each([
     [
       'K2, item (5) of the review',
-      '(5) SPX Net Flow pointed the wrong way (NCP -$60.6M while SPX rallied 30+ pts — institutional hedging, not direction).',
+      '(5) SPX Net Flow pointed the wrong way and was correctly discounted (NCP -$60.6M while SPX rallied 30+ pts — institutional hedging, not direction).',
     ],
     [
       'K3, lesson title',
@@ -462,7 +465,7 @@ describe('calibration examples — SPX Net Flow is not called an anti-signal (20
     ],
     [
       'K6, template item (e)',
-      '(e) SPX Net Flow pointed the wrong way (NCP -$60.6M while SPX rallied 30+ pts = institutional hedging).',
+      '(e) SPX Net Flow pointed the wrong way and was correctly discounted (NCP -$60.6M while SPX rallied 30+ pts = institutional hedging).',
     ],
   ])(
     'review example says the flow pointed the wrong way, %s',
@@ -473,11 +476,10 @@ describe('calibration examples — SPX Net Flow is not called an anti-signal (20
 
   it('review spxNetFlow note opens on the wrong-way read and keeps its signal (K4)', () => {
     const { note, signal, confidence } = chartEntry('review', 'spxNetFlow');
-    expect(
-      note.startsWith(
-        'Pointed the wrong way: NCP stayed negative all day (trough -$60.6M at 1:25 PM, recovered to -$3.5M by close).',
-      ),
-    ).toBe(true);
+    const opening =
+      'Pointed the wrong way: NCP stayed negative all day (trough -$60.6M at 1:25 PM, recovered to -$3.5M by close).';
+    // Compared as text, so a failure prints the note it got.
+    expect(note.slice(0, opening.length)).toBe(opening);
     expect({ signal, confidence }).toEqual({
       signal: 'BEARISH',
       confidence: 'HIGH',
