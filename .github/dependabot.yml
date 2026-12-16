@@ -113,6 +113,14 @@ updates:
       # sentry-sdk>=2.0.0,<3 (3.0 rejects the include_local_variables option).
       - dependency-name: 'sentry-sdk'
         update-types: ['version-update:semver-major']
+      # orjson==3.10.5 (3.13.0 has four open advisories; move by hand to the first fixed release).
+      - dependency-name: 'orjson'
+        update-types:
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
 
   - package-ecosystem: 'uv'
     directory: '/nightly'

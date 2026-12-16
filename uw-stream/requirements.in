@@ -13,7 +13,10 @@ pydantic-settings>=2.16.4
 # must-reach alerts. Move to 3.x deliberately, after changing that call.
 sentry-sdk>=2.77.0,<3
 python-dotenv>=1.0.0
-orjson>=3.10.0
+# Exact pin, 2026-12-15: orjson 3.13.0 has four open advisories with no fixed release
+# (PYSEC-2026-4403 to -4406). 3.10.5 predates the unchecked buffer writes that arrived
+# in 3.10.6 (commit c369ea448). Move to the first orjson release that fixes all four.
+orjson==3.10.5
 # The Periscope R2 archive (src/archive.py); same floor as nightly.
 boto3>=1.44.19,<2
 # Windows has no system IANA tz database; CI and python:3.12-slim (Linux) do.

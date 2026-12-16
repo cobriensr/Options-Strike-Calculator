@@ -34,7 +34,7 @@ multidict==7.2.1
     # via
     #   aiohttp
     #   yarl
-orjson==3.13.0
+orjson==3.10.5
     # via -r requirements.in
 propcache==0.5.4
     # via
