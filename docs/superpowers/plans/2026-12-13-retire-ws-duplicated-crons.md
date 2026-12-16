@@ -425,7 +425,8 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
     2. Wait for the Railway build. Its pipeline minute line must show `net_flow` in `rollup_last_success`: the pass finds that day's labels present and succeeds.
     3. Only then cherry-pick and push Task 9. If the Railway build failed, Task 9 waits, and the cron keeps writing SPY and QQQ.
   - `scripts/` is not in the nightly watch paths (`nightly/README.md`).
-- [ ] **Step 5b: Morning check on the first session (main session), about 08:45 CT.** `spy_flow` and `qqq_flow` rows exist for today, through the 08:35 CT label. If they don't, revert Task 9 at once, so the cron writes them again, and tell the owner. The analyze prompt and the features read these rows all session.
+- [x] **Step 5b: Morning check on the first session (main session), about 08:45 CT.** `spy_flow` and `qqq_flow` rows exist for today, through the 08:35 CT label. If they don't, revert Task 9 at once, so the cron writes them again, and tell the owner. The analyze prompt and the features read these rows all session.
+  - Done late, at 17:05 CT on 2026-12-16, and passed: 103 labels each for `spy_flow` and `qqq_flow`, 06:30–15:00 CT, none all-zero. `created_at` is the label plus 90 s in market hours and plus 300 s before 08:25 CT, which is what the rollup sets (`NET_FLOW_CUTOFF`, and one label step for whole-window labels). On 2026-12-15 the cron's pre-market rows landed 690–7,290 s after their labels.
 - [ ] **Step 6: First two sessions (main session), 15:00–18:00 CT.** Compare the live rows with the labels rebuilt from `net_flow_per_ticker_history`.
   - Compare the 08:30–14:55 CT labels only. The history table holds 08:30–14:59 CT ticks, so the labels before 08:30 CT and the close label have no reference (Task 0, 0a).
   - Judge against the 0a gate if the rebuilt labels passed it in 0a. If they didn't, use the gap 0a measured between them and the REST rows as the allowance (spec, Phase 0a "Build the reference that outlives the cutover"), and show the owner both numbers.
@@ -495,10 +496,19 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - `test_insert_has_canceled_false_and_on_conflict_do_nothing`.
   - `test_execute_in_transaction_rolls_back_on_error`, with the `test_db.py` fake pool.
   - `test_every_sql_param_is_cast`, as in Task 8.
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `pytest tests/test_rollups.py tests/test_db.py -q`. Expected: FAIL.
-- [ ] **Step 3: Implement** to the interfaces above.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Fill strike_trade_volume from ws_option_trades after each close`. Hold the push for Task 13's evening.
+- [x] **Step 2: Run the tests and confirm they fail.** Run `pytest tests/test_rollups.py tests/test_db.py -q`. Expected: FAIL.
+- [x] **Step 3: Implement** to the interfaces above.
+- [x] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Fill strike_trade_volume from ws_option_trades after each close`. Hold the push for Task 13's evening.
+- **As built (Task 12, 2026-12-16).** Commits `725232cef`, fix `4f8bce065` and fix `c1f0ddcd8`, on main as `4c31dfa27`, `493d806fd` and `d70251314`, pushed 17:07 CT 2026-12-16. Where it differs from the interfaces above:
+  - `execute_in_transaction` returns `list[str]`, the status tags of the attempt that committed, not `None`. The review found that a label writing 0 rows would otherwise pass as a clean success, and nothing else watches `strike_trade_volume` once Task 13 lands (R4).
+  - Labels whose INSERT wrote 0 rows get one follow-up query, `TRADE_VOLUME_LABELS_WITH_ROWS_SQL`. Any label still without rows raises one `trade_volume_empty_labels` alarm per pass and session date that lists them all. The date is marked done either way, because a rerun can't fill an empty tape.
+  - A failed pass raises `trade_volume_failed`, keyed on the session date it was writing, so a catch-up failure and an evening failure don't share a key.
+  - The presence check is one `ticker = ANY(…)` query over the 17 labels (`TRADE_VOLUME_PRESENT_SQL`), not one per label.
+  - `build_passes` adds both passes whether or not `net_flow_mark` is set; they don't read it.
+  - `db._parse_insert_status` became the public `parse_insert_status`.
+  - Pre-push EXPLAIN on production, 2026-12-15's session: the presence query is an Index Only Scan on `idx_strike_trade_volume_ticker_ts` (2.6 ms), the follow-up query uses the same index for each label (25 ms), and the INSERT plans with no type error.
+  - Deploy `f06d0563`: all 9 shards rejoined (352 channels). The evening pass found 2026-12-16's cron rows, logged `trade volume already present`, and appeared in `rollup_last_success` at 17:09 CT.
 
 ### Task 13: Delete `fetch-strike-trade-volume` (Phase 5b)
 
@@ -510,14 +520,20 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
 - Modify (comments): `api/_lib/uw-rate-limit.ts`, `docs/ARCHITECTURE.md`
 - Modify, if it has landed: the cron-monitor trim's job table (Global Constraints)
 
-- [ ] **Step 1: Make the edits.** Run `npx vitest run api/__tests__/cron-schedules.test.ts api/__tests__/endpoint-strike-trade-volume.test.ts`. Expected: PASS.
-- [ ] **Step 2: Verify, review, commit and push.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-strike-trade-volume; uw-stream rolls up the tape`.
+- [x] **Step 1: Make the edits.** Run `npx vitest run api/__tests__/cron-schedules.test.ts api/__tests__/endpoint-strike-trade-volume.test.ts`. Expected: PASS.
+- [x] **Step 2: Verify, review, commit and push.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-strike-trade-volume; uw-stream rolls up the tape`.
   - Push Task 12 after 15:00 CT. Push Task 13 only once the Railway minute line shows `trade_volume_evening` in `rollup_last_success`. On the push evening the pass finds that day's rows present (the cron wrote them) and succeeds.
   - Delete the monitor that evening.
 - [ ] **Step 3: First-day check (main session), on the first session after the push, 15:30–18:00 CT.**
   - The push evening has no rollup rows to check yet: the cron wrote that day, and the evening pass only fills a date with no rows. The first rollup-written date is the next session, from its close + 30 min.
   - Compare row counts per label ticker with 0e's, within ±25%, and spot-check one strike-minute against `ws_option_trades`.
   - If the rollup is wrong, revert Task 13 and tell the owner.
+- **As built (Task 13, 2026-12-16).** Commits `3fee7d3c6`, `660204175`, `98145dd21` and fix `d6b986111`, on main as `b61cd9ac2`, `1ec67b32f`, `e53d77b25` and `dcffdbdc2`. They were pushed at 17:10 CT 2026-12-16, a minute after Task 12's pass showed in `rollup_last_success`. Vercel production was READY at 17:29 CT, and the `fetch-strike-trade-volume` Sentry monitor was deleted at 17:30 CT.
+  - `api/_lib/cron-jobs.ts` derives its list from `vercel.json`, so it needed no edit. The pins moved instead: `cron-jobs.test.ts` from 82 to 81 jobs, and `crontab.test.ts` from 90 to 89.
+  - The cron-monitor trim's job table hasn't landed, so it needed no edit.
+  - The `api/strike-trade-volume.ts` docstring gives 0e's measured figures: totals rise about 7–8× overall, not the 4–6× this task's file list expected, and the table holds about 12× the rows. It names 2026-12-17 as the first session the rollup writes.
+  - The fix commit only reworded comments: it dropped "near-the-money", cited the spec for 0e, and said the table has no `expiry` column.
+  - The revert unit is `1ec67b32f` plus `b61cd9ac2`.
 
 ### Task 14: NDXP and RUTW heatmap labels (after 0f)
 
