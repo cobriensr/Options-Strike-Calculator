@@ -345,7 +345,7 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
 
   it.each(MODES)('%s example calls no flow signals reliable', (mode) => {
     // The entry example said "all reliable flow signals" and "0 reliable
-    // signals contradict" for every source but SPX Net Flow. The pattern also
+    // signals contradict" for the four confirming flow sources. The pattern also
     // covers "reliable flow source(s)" and "reliable flow signal". It does
     // not match the review example's singular "reliable signal" passages or
     // its "more reliable than All-In" lesson.
@@ -388,7 +388,7 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
     [
       'review',
       'spxNetFlow',
-      'Classic anti-signal confirmed again.',
+      'Pointed the wrong way: NCP stayed negative all day',
       'directional accuracy',
     ],
   ] as const)(
@@ -410,10 +410,10 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
     expect(example).toContain(
       'Four sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.',
     );
-    // Three passages used "reliable" to mean every source but SPX Net Flow,
-    // which was bullish that session, so cutting only the word would make
-    // them false. All three now count sources and keep SPX Net Flow out of
-    // the count, and none adds a figure.
+    // Three passages used "reliable" to mean the four confirming flow
+    // sources, while SPX Net Flow was bullish that session, so cutting only
+    // the word would make them false. All three now count sources and keep
+    // SPX Net Flow out of the count, and none adds a figure.
     expect(example).toContain(
       'PUT CREDIT SPREAD is wrong-direction against all 4 bearish flow sources.',
     );
@@ -423,6 +423,65 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
     expect(example).toContain(
       'Not PCS because against all 4 bearish flow sources.',
     );
+  });
+});
+
+describe('calibration examples — SPX Net Flow is not called an anti-signal (2026-12-15)', () => {
+  // Scored against SPX's 9:00 AM CT price, Rule 8 finds SPX Net Flow no better
+  // than chance, so the label comes out. The six passages that used it keep
+  // their day's facts: on each of those days SPX Net Flow's NCP - NPP leaned
+  // against the move, and the passages now say it pointed the wrong way.
+  it.each(MODES)('%s example never says anti-signal', (mode) => {
+    expect(getCalibrationExample(mode)).not.toMatch(/anti-signal/i);
+  });
+
+  // The entry example held none, so it has no row below.
+  it('midday spxNetFlow says the flow pointed the wrong way that day (K1)', () => {
+    const { note, signal, confidence } = chartEntry('midday', 'spxNetFlow');
+    expect(note).toContain(
+      'SPX price dropped 36 pts from open while NCP surged — it pointed the wrong way. Assigned 10% weight, effectively ignored.',
+    );
+    expect({ signal, confidence }).toEqual({
+      signal: 'BULLISH',
+      confidence: 'LOW',
+    });
+  });
+
+  it.each([
+    [
+      'K2, item (5) of the review',
+      '(5) SPX Net Flow pointed the wrong way (NCP -$60.6M while SPX rallied 30+ pts — institutional hedging, not direction).',
+    ],
+    [
+      'K3, lesson title',
+      'SPX NET FLOW POINTED THE WRONG WAY: SPX NCP was negative (-$60.6M peak at 1:25 PM) while SPX rallied 30+ pts.',
+    ],
+    [
+      'K5, flowReversalSignal',
+      'SPX Net Flow kept pointing the wrong way (NCP negative, NPP +$110M) — correctly ignored per Rule 10.',
+    ],
+    [
+      'K6, template item (e)',
+      '(e) SPX Net Flow pointed the wrong way (NCP -$60.6M while SPX rallied 30+ pts = institutional hedging).',
+    ],
+  ])(
+    'review example says the flow pointed the wrong way, %s',
+    (_where, text) => {
+      expect(getCalibrationExample('review')).toContain(text);
+    },
+  );
+
+  it('review spxNetFlow note opens on the wrong-way read and keeps its signal (K4)', () => {
+    const { note, signal, confidence } = chartEntry('review', 'spxNetFlow');
+    expect(
+      note.startsWith(
+        'Pointed the wrong way: NCP stayed negative all day (trough -$60.6M at 1:25 PM, recovered to -$3.5M by close).',
+      ),
+    ).toBe(true);
+    expect({ signal, confidence }).toEqual({
+      signal: 'BEARISH',
+      confidence: 'HIGH',
+    });
   });
 });
 
