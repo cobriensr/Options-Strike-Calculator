@@ -76,7 +76,7 @@ describe('cronCrontabs', () => {
       const job = jobOf(path);
       if (job != null) want.set(job, [...(want.get(job) ?? []), schedule]);
     }
-    expect(want.size).toBe(82);
+    expect(want.size).toBe(81);
     for (const [job, schedules] of want) {
       expect(cronCrontabs(job), job).toEqual(schedules);
     }
@@ -84,7 +84,7 @@ describe('cronCrontabs', () => {
 });
 
 describe('cronJobNames', () => {
-  it('covers the 82 jobs in vercel.json, once each, in vercel.json order', () => {
+  it('covers the 81 jobs in vercel.json, once each, in vercel.json order', () => {
     const want = [
       ...new Set(
         vercelCrons.flatMap(({ path }) => {
@@ -94,8 +94,8 @@ describe('cronJobNames', () => {
       ),
     ];
     const names = cronJobNames();
-    expect(names).toHaveLength(82);
-    expect(new Set(names).size).toBe(82);
+    expect(names).toHaveLength(81);
+    expect(new Set(names).size).toBe(81);
     expect(names).toEqual(want);
   });
 
@@ -189,13 +189,13 @@ describe('cronAlertThreshold', () => {
     expect(cronAlertThreshold('cron-watchdog')).toBe(2);
   });
 
-  it('is 3, 2 or 1 for every job, with the counts after fetch-flow-alerts left (36 / 3 / 43)', () => {
+  it('is 3, 2 or 1 for every job, with the counts after fetch-strike-trade-volume left (35 / 3 / 43)', () => {
     const counts = new Map<number, number>();
     for (const job of cronJobNames()) {
       const threshold = cronAlertThreshold(job);
       counts.set(threshold, (counts.get(threshold) ?? 0) + 1);
     }
-    expect(Object.fromEntries(counts)).toEqual({ 3: 36, 2: 3, 1: 43 });
+    expect(Object.fromEntries(counts)).toEqual({ 3: 35, 2: 3, 1: 43 });
   });
 });
 

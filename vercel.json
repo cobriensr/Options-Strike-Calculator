@@ -142,10 +142,6 @@
       "schedule": "* 13-21 * * 1-5"
     },
     {
-      "path": "/api/cron/fetch-strike-trade-volume",
-      "schedule": "* 13-21 * * 1-5"
-    },
-    {
       "path": "/api/cron/embed-yesterday",
       "schedule": "0 7 * * 2-6"
     },

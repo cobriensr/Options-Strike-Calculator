@@ -541,12 +541,6 @@ export const SCHEDULE_MAP: Record<string, CronMonitorConfig> = {
     maxRuntime: DEFAULT_MAX_RUNTIME,
     failureIssueThreshold: HIGH_FREQ_FAILURE_THRESHOLD,
   },
-  'fetch-strike-trade-volume': {
-    schedule: '* 13-21 * * 1-5',
-    checkinMargin: DEFAULT_MARGIN,
-    maxRuntime: DEFAULT_MAX_RUNTIME,
-    failureIssueThreshold: HIGH_FREQ_FAILURE_THRESHOLD,
-  },
   'reconcile-greek-flow-etf': {
     schedule: '0 22 * * 1-5',
     checkinMargin: DEFAULT_MARGIN,
