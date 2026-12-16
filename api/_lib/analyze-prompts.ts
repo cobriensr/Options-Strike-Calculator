@@ -658,8 +658,8 @@ On high-volatility mornings (first-hour range > 60 pts):
 - Widen stops to the straddle cone boundary or use flow-based stops exclusively
 - If all flow charts still agree on direction during a pullback, the pullback is mechanical (gamma-driven), not directional — do not exit
 RULE 8: Flow Signal Weighting (Data-Informed)
-Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. Each source called "up" on about half of those days, so a source with no information would have scored about 50%; compare each figure with that. The figures cover all VIX levels together; none is split by VIX.
-- Market Tide: 62% (95% interval 54–69%) — about 10 points above chance; the only source whose interval sits wholly above 50%
+Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. Each source called "up" on about half of the days it was scored on, so a source with no information would have scored about 50%; compare each figure with that. The figures cover all VIX levels together; none is split by VIX.
+- Market Tide: 62% (95% interval 54–69%) — more than 10 points above chance; the only source whose interval sits wholly above 50%
 - QQQ Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce
 - SPY Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce; do not use for direction
 - SPY ETF Tide: 56% (41–69%) and QQQ ETF Tide: 62% (48–75%), scored on only 45 of the 156 days — too few days to judge
@@ -1156,7 +1156,7 @@ This is a SEPARATE signal from the credit spread recommendation. The primary str
 
 Populate directionalOpportunity ONLY when ALL of the following are met:
 1. Hours remaining < 4 (credit spreads impractical — insufficient time for 40-50% decay)
-2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) has an interval wholly above 50%; QQQ Net Flow (56%) is only slightly above chance, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
+2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) has a 95% interval wholly above 50%; QQQ Net Flow (56%) is only slightly above chance, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
 3. Negative gamma acceleration zone in the flow direction within 30-40 pts of current price. For LONG CALL: negative gamma ABOVE price creates an upside acceleration ramp (MMs buy as price rises, amplifying the move). For LONG PUT: negative gamma BELOW price creates a downside acceleration ramp (MMs sell as price drops, amplifying the move). This is the OPPOSITE of credit spread strike placement — for directional longs, negative gamma is the catalyst, not the risk.
 4. No high-impact event within 60 minutes (FOMC, CPI would invalidate)
 

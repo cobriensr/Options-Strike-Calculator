@@ -2,7 +2,7 @@
 
 **Goal:** the analyze prompt, its worked examples and the trading-workflow guide stop quoting the April flow-accuracy figures, which were scored on the sign of NCP alone, and state the December 2026 rescore instead. Claims the rescore contradicts are removed. The rule logic and the weights don't change.
 
-Status: draft rev 5, 2026-12-15. Two adversarial reviews (the cap); the author findings of both are settled below. Phase 1 is committed on the branch (`dee70b3bf`, fix round 1 `ce5ed04c6`). Rev 5 records the owner's 2026-12-15 decision to compare each figure with chance, about 50%, instead of 56% (Decision 2), which follows from the Q7 lean check. Q4 and Q6 wait on the owner, with their defaults in use.
+Status: draft rev 6, 2026-12-15. Two adversarial reviews (the cap); the author findings of both are settled below. Phase 1 is committed on the branch (`dee70b3bf`, fix rounds `ce5ed04c6` and `3c0afa408`). Rev 5 records the owner's 2026-12-15 decision to compare each figure with chance, about 50%, instead of 56% (Decision 2), which follows from the Q7 lean check. Rev 6 takes the wording findings of the fix round 2 reviews. Q4 and Q6 wait on the owner, with their defaults in use.
 
 - **Scope:** the owner chose it on 2026-12-14 from three options: "numbers plus the false claims, weights untouched". The fuller rework of the prompt stays with the owner (memory `analyze-prompt-owner-rework`).
 - **Frame:** the owner approved the 156-day frame for these numbers after seeing it beside the 22-day labeled frame. That settles Q7 of the flow-sign spec (`2026-12-14-flow-sign-readers.md`), which left that choice to the owner.
@@ -14,7 +14,7 @@ The flow-sign spec fixed the readers so that a UW premium source's side is the s
 
 - **Frame:** 156 trading days, 2026-02-11 to 2026-12-11 (eda's `load_data_eda`). Each source is read at 9:00 AM CT (checkpoint t1, 10:00 ET) and checked against whether SPX settled above or below its open.
 - **Intervals:** Wilson 95%.
-- **Chance:** SPX settled up on 56% of the 156 days, but no source called "up" every day. Each called up on 47–57% of its days, so a call with no information would have scored about 50% for every source (Q7, Decision 2). Each figure is compared with that.
+- **Chance:** SPX settled up on 56% of the 156 days, but no source called "up" every day. Each called up on 47–57% of the days it was scored on, so a call with no information would have scored about 50% for every source (Q7, Decision 2). Each figure is compared with that.
 - **Where it lives:** the local report `docs/tmp/flow-sign-rescore-2026-12-14.md` in the main checkout (`F:/dev/strike-calculator`). It is git-ignored and holds aggregates only. A second copy sits in the `flow-sign` worktree's `docs/tmp/`.
 
 | Source       | Prompt today (36 days, April, NCP alone) | Rescore (156 days, NCP − NPP)                   |
@@ -41,9 +41,9 @@ The flow-sign spec fixed the readers so that a UW premium source's side is the s
    - the pair ranking "(61% + 61%)" and "Market Tide + QQQ is the strongest pair";
    - "ML-validated", in all four places it appears. Each place now points at the set it meant, criterion 2's sources: E10 and E13 drop the word, E12 says "criterion 2", and E14 names the sources. None says "the Rule 8 sources", because Rule 8 includes SPX Net Flow, which criterion 2 says not to rely on.
 2. **Each figure is compared with chance, about 50%, in plain words.** The owner chose this on 2026-12-15, after the Q7 lean check.
-   - **Why 50%:** a call with no information, from a source that calls "up" on a share u of days, scores u × p + (1 − u) × (1 − p), where p is the up-day rate. Every source called up on 47–57% of its days, so every source's bar is between 49.7% and 50.6%.
+   - **Why 50%:** a call with no information, from a source that calls "up" on a share u of days, scores u × p + (1 − u) × (1 − p), where p is the up-day rate. Every source called up on 47–57% of the days it was scored on, so every source's bar is between 49.7% and 50.6%. These shares and bars come from the Q7 run, 158 days to 2026-12-15, not the 156-day frame of the figures. Two days move a full-coverage source's share by about 1 point at most and an ETF Tide's by about 3; the worst case, QQQ ETF Tide at 60% up-calls on a 53% up-day rate, still gives a bar of 50.6%.
    - **Why not 56%:** revs 3 and 4 compared each figure with 56%, the score of a source that calls up every day. None of these sources does that, so 56% was the wrong bar. It made QQQ and SPY Net Flow read as no information, when both sit about 6 points above chance (Fisher p 0.15, not significant).
-   - **Wording:** Market Tide is "about 10 points above chance"; QQQ and SPY Net Flow are "slightly above chance, within what luck can produce"; SPX Net Flow is "about 10 points below chance". The prompt doesn't claim that a source "adds no direction", because one sample doesn't show that.
+   - **Wording:** Market Tide is "more than 10 points above chance" (+10.1 on the 158-day run, about +10.9 on the 156-day frame; rev 6, because "about 10" beside a printed 62% and a stated 50% reads as understating 12); QQQ and SPY Net Flow are "slightly above chance, within what luck can produce"; SPX Net Flow is "about 10 points below chance". The prompt doesn't claim that a source "adds no direction", because one sample doesn't show that.
    - **No up-day rate in the prompt.** With 56% no longer the bar, the prompt doesn't state it, and rev 3's clause "a yardstick for these figures, not a lean for today's direction" goes with it. A model weighing PCS against CCS on mixed flow could read a stated up-day rate as a lean.
 3. **Unchanged:**
    - the weights (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%), including the copy in the opening `Apply Rule 8 weighting (…)` line;
@@ -108,16 +108,16 @@ New:
 
 Replace everything from `Backtested directional accuracy across 36 labeled trading days` through the line `- SPX Net Flow: 31% accurate (ANTI-SIGNAL — systematically wrong on direction)` with:
 
-> Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. Each source called "up" on about half of those days, so a source with no information would have scored about 50%; compare each figure with that. The figures cover all VIX levels together; none is split by VIX.
+> Directional accuracy, rescored in December 2026 on 156 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its open. Each source called "up" on about half of the days it was scored on, so a source with no information would have scored about 50%; compare each figure with that. The figures cover all VIX levels together; none is split by VIX.
 >
-> - Market Tide: 62% (95% interval 54–69%) — about 10 points above chance; the only source whose interval sits wholly above 50%
+> - Market Tide: 62% (95% interval 54–69%) — more than 10 points above chance; the only source whose interval sits wholly above 50%
 > - QQQ Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce
 > - SPY Net Flow: 56% (48–63%) — slightly above chance, within what luck can produce; do not use for direction
 > - SPY ETF Tide: 56% (41–69%) and QQQ ETF Tide: 62% (48–75%), scored on only 45 of the 156 days — too few days to judge
 > - 0DTE Index: 49% (35–63%), scored on only 43 of the 156 days — too few days to judge; do not use for direction
 > - SPX Net Flow: 40% (33–48%) — ANTI-SIGNAL: about 10 points below chance, wrong on direction more often than right
 
-(Rev 5: revs 3 and 4 compared each figure with 56%, the score of always calling up, and Rule 8 said the 56% was "a yardstick, not a lean". Decision 2 gives the change. "The only source whose interval sits wholly above 50%" holds across all seven: QQQ ETF Tide's interval starts at 48%.)
+(Rev 5: revs 3 and 4 compared each figure with 56%, the score of always calling up, and Rule 8 said the 56% was "a yardstick, not a lean". Decision 2 gives the change. "The only source whose interval sits wholly above 50%" holds across all seven: QQQ ETF Tide's interval starts at 48%. Rev 6: rev 5's frame said "about half of those days", which reads as the 156 days, while the ETF Tides and the 0DTE Index were scored on only 43–45 of them; and Market Tide's "about 10" became "more than 10" (Decision 2).)
 
 In the weighting list that follows:
 
@@ -177,9 +177,9 @@ Old:
 
 New (the `…` part, "Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence.", is unchanged):
 
-> 2. Directional flow agreement: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) has an interval wholly above 50%; QQQ Net Flow (56%) is only slightly above chance, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8).
+> 2. Directional flow agreement: … NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 156 days, it calls the settlement direction only 40% of the time (anti-signal; Rule 8). Of the sources this check names, only Market Tide (62%) has a 95% interval wholly above 50%; QQQ Net Flow (56%) is only slightly above chance, and the ETF Tides were scored on only 45 days, too few to judge (Rule 8).
 
-(Rev 4: the first wording said "only Market Tide (62%) scored above the 56%". That was false, because the check also names QQQ ETF Tide, which Rule 8 prints at 62% on 45 days. Both Phase 1 reviews caught it. Rev 5: rev 4's "beat the 56% that always calling up scored over all 156 days" could be read with "over all 156 days" attached to the 56%, which left it false again; the prompt review caught that. Rev 5 drops the 56% comparison (Decision 2) and states a fact that holds for every source the check names, ETF Tides included.)
+(Rev 4: the first wording said "only Market Tide (62%) scored above the 56%". That was false, because the check also names QQQ ETF Tide, which Rule 8 prints at 62% on 45 days. Both Phase 1 reviews caught it. Rev 5: rev 4's "beat the 56% that always calling up scored over all 156 days" could be read with "over all 156 days" attached to the 56%, which left it false again; the prompt review caught that. Rev 5 drops the 56% comparison (Decision 2) and states a fact that holds for every source the check names, ETF Tides included. Rev 6 adds "95%", because the nearest mention of the interval's level is in Rule 8, about 500 lines earlier.)
 
 The sentence after it changes one word. "This weighting applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." becomes "This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged." The figure list that "This weighting" pointed back to is gone; the sentence still says that criterion 2's choice of sources doesn't change Rule 8.
 
@@ -245,7 +245,7 @@ Item (4) is unchanged. "Only the labeled days" holds: `plot_flow_reliability` in
     - `highest directional accuracy`, `consistently reliable`;
     - `almost always right`, `almost always more reliable`, `strongest pair`;
     - `ML-validated`;
-    - (rev 5) `always calling up` and `settled up on 56%`, so the 56% yardstick of revs 3 and 4 can't come back.
+    - (rev 5) `always calling up`, `settled up on 56%` and `yardstick`, so the 56% bar of revs 3 and 4 and their "a yardstick for these figures, not a lean" clause can't come back anywhere in the prompt. These three are this rescore's own retired wording, not pre-rescore claims, so they sit in their own `it.each`, titled `does not bring back the 56% always-up bar: "%s"` (rev 6).
   - It also checks that the prompt contains the E5 frame sentence and each E5 source line.
   - It checks that the weights are unchanged: the opening `Apply Rule 8 weighting (Market Tide 30%, QQQ Net Flow 25%, ETF Tide 20%, SPY 15%, SPX 10%)` line and the five weighting items' percentages.
 - `api/__tests__/plot-analysis-prompts.test.ts`:
@@ -318,7 +318,7 @@ Old:
 
 New:
 
-> The prompt cites directional accuracy rescored in December 2026 on 156 trading days: each source's side at 9:00 AM CT (net call premium minus net put premium) against SPX's settlement versus its open. Each source called "up" on about half of those days, so chance is about 50%. (SPX settled up on 56% of the days, but 56% is the score of a source that always calls up, which none of these does.) Market Tide 62%, about 10 points above chance; QQQ Net Flow and SPY Net Flow 56%, slightly above chance but within what luck can produce; SPX Net Flow 40%, about 10 points below chance (an anti-signal). The ETF Tides (56%, 62%) and the 0DTE Index (49%) were scored on only 43–45 days, too few to judge. The figures aren't split by VIX.
+> The prompt cites directional accuracy rescored in December 2026 on 156 trading days: each source's side at 9:00 AM CT (net call premium minus net put premium) against SPX's settlement versus its open. Each source called "up" on about half of the days it was scored on, so chance is about 50%. (SPX settled up on 56% of the days, but 56% is the score of a source that always calls up, which none of these does.) Market Tide 62%, more than 10 points above chance; QQQ Net Flow and SPY Net Flow 56%, slightly above chance but within what luck can produce; SPX Net Flow 40%, about 10 points below chance (an anti-signal). The ETF Tides (56%, 62%) and the 0DTE Index (49%) were scored on only 43–45 days, too few to judge. The figures aren't split by VIX.
 
 **W2 (~141)**
 
@@ -369,7 +369,8 @@ No migration, env var, endpoint or data change.
 - **Q7 (settled 2026-12-15).** The question: is SPX Net Flow's 40% below the bar set by its own lean mix? A call with no information, from a source that calls "up" on a share u of days, scores u × 56% + (1 − u) × 44%. If SPX leaned down on most mornings, its bar would be near 44%, and 40% might be no real anti-signal.
   - **Run:** a read-only script (`lean_check.py` in the session scratchpad) ran at 16:58 CT on 2026-12-15 over 158 days (2026-02-11 to 2026-12-15). Report: `docs/tmp/flow-lean-check-2026-12-15.md` in the main checkout, git-ignored, aggregates only.
   - **SPX:** it leaned up on exactly half its days (79 up, 79 down), so its bar is 50.0%. It hit 41%, 9.5 points below (Fisher p 0.025, BH q 0.087 across the seven sources, odds ratio 0.46). The anti-signal holds, and mirrors Market Tide (+10.1 points, p 0.015, q 0.087, odds ratio 2.32). The "anti-signal" wording in E1, E4–E7 and E10 stays.
-  - **Every source:** called up on 47–57% of its days, so every bar is 49.7–50.6%. That made 56% the wrong yardstick, and the owner changed Decision 2.
+  - **Every source:** called up on 47–57% of the days it was scored on, so every bar is 49.7–50.6%. That made 56% the wrong yardstick, and the owner changed Decision 2. These shares come from this 158-day run, not the 156-day frame of Rule 8's figures; Decision 2 bounds the difference.
+  - **Significance, for the record:** after the BH correction across seven sources, Market Tide and SPX both have q 0.087, and QQQ and SPY Net Flow 0.212. The prompt makes no significance claim for Market Tide or SPX; it says "within what luck can produce" only for QQQ and SPY, whose intervals include 50%.
 
 ## Out of scope
 
