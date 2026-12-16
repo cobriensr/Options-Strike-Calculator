@@ -52,7 +52,7 @@ The flow-sign spec fixed the readers so that a UW premium source's side is the s
    - the "ANTI-SIGNAL" term;
    - every instruction about what to do with a source, including "do not use for direction" on SPY Net Flow and the 0DTE Index, "When Market Tide and QQQ Net Flow agree: HIGH confidence", and "use them as a core signal" for the ETF Tides. Q4 asks the owner about the last two.
 4. **The SPX "at VIX < 25" qualifiers stay.** Rule 8 now says its figures cover all VIX levels together.
-5. **The worked examples lose their accuracy clauses and two "reliable" labels; nothing new is written in.** The four clauses and the word "reliable" in two places are cut, as on 2026-09-30 and 2026-12-07. Writing in the new figures would make the examples quote numbers their sessions never saw. Q5 offers the alternative.
+5. **The worked examples lose their accuracy clauses and two "reliable" labels; nothing new is written in.** The four clauses and the word "reliable" in two places are cut, as on 2026-09-30 and 2026-12-07. Writing in the new figures would make the examples quote numbers their sessions never saw. Q5 offers the alternative. (Q8, owner, 2026-12-15: three more entry passages that called the non-SPX sources "reliable" are reworded to count them, C7–C9. They gain no figure and no claim.)
 
 ## Phase 1: the two prompts
 
@@ -288,15 +288,26 @@ After the cuts the notes read:
 
 The `59% of 97-pt cone consumed` on line 133 is a cone figure, not a flow figure, and stays.
 
-The header comment gets a third entry after the 2026-12-07 one: `Redacted 2026-12-14: four flow-accuracy clauses were cut (entry and midday qqqNetFlow, midday spyNetFlow, review spxNetFlow), and "reliable" was cut from two entry sentences naming the flow sources. They quoted or leaned on the April NCP-alone figures (61%, 47%, 31%) that the prompt's Rule 8 replaced with the December rescore.`
+The header comment gets a third entry after the 2026-12-07 one: `Redacted 2026-12-14: four flow-accuracy clauses were cut (entry and midday qqqNetFlow, midday spyNetFlow, review spxNetFlow), and "reliable" was cut from two entry sentences naming the flow sources. They quoted or leaned on the April NCP-alone figures (61%, 47%, 31%) that the prompt's Rule 8 replaced with the December rescore.` After Q8 its last sentence gains a clause, so the entry reads: `… and "reliable" was cut from two entry sentences naming the flow sources. On 2026-12-15 three more entry passages that called the non-SPX flow sources "reliable" were reworded to count them instead. They quoted or leaned on …` (the rest unchanged).
 
-The entry example's "PUT CREDIT SPREAD is wrong-direction against all reliable flow signals." stays: there "reliable" excludes SPX Net Flow, which was bullish that session, and cutting the word would make the sentence false. The review example's "reliable signal" passages describe that session's behavior, not a source's track record, and stay too.
+~~The entry example's "PUT CREDIT SPREAD is wrong-direction against all reliable flow signals." stays.~~ Superseded by Q8 (owner, 2026-12-15): the entry example's three "reliable … signals" passages count the sources instead. "Reliable" there stood for "every flow source but SPX Net Flow", and cutting only the word would make the sentence false. The swap keeps SPX excluded and adds no claim; the entry example's own `chartConfidence` gives SPX Net Flow BULLISH, SPY Net Flow NEUTRAL, and Market Tide and QQQ bearish.
+
+| Swap | Where                                             | Old                                                  | New                                                   |
+| ---- | ------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------- |
+| C7   | entry template prose, item 5 (`Structure: CCS`)   | `Not PCS because against all reliable flow signals.` | `Not PCS because against all 4 bearish flow sources.` |
+| C8   | entry template prose, item 6 (`Confidence: HIGH`) | `0 reliable signals contradict`                      | `SPX Net Flow alone contradicts (classed as hedging)` |
+| C9   | `ENTRY_RAW`, `structureRationale`                 | `wrong-direction against all reliable flow signals.` | `wrong-direction against all 4 bearish flow sources.` |
+
+C7 and C9 both end in "against all reliable flow signals.", so each Old string keeps its leading words; check that each occurs exactly once. C9 sits in the escaped JSON and has no quote or backslash. "(classed as hedging)" restates the entry note's own classification of SPX; whether that classification agrees with Rule 10's VIX 25+ override is out of scope (see "Out of scope").
+
+The review example's "reliable signal" passages (all singular) describe that session's behavior, not a source's track record, and stay. So do the gamma-wall "less reliable" notes and the review lesson "MARKET TIDE OTM IS MORE RELIABLE THAN ALL-IN", which are not about flow sources' accuracy.
 
 ### `api/__tests__/analyze-calibration.test.ts`
 
 A new `describe('calibration examples — no pre-rescore flow accuracy figures (2026-12-14)')`, in the pattern of the 2026-12-07 block:
 
 - `it.each(MODES)`: the example matches neither `/\d+% (directional )?accuracy/` nor `/reliable sources?\b/i`, and contains no `coin flip`. The second pattern covers C1, C2, C5 and C6.
+- (Q8) `it.each(MODES)`: the example doesn't match `/reliable (flow )?signals\b/i`, which covers C7–C9 and passes on the review example's singular "reliable signal" passages. The entry source-count test's third assertion pins C9's new sentence, `PUT CREDIT SPREAD is wrong-direction against all 4 bearish flow sources.`, and a fourth pins C8's `SPX Net Flow alone contradicts (classed as hedging)`. The comment in the `reliable sources?` test names what stays and why: the review example's singular "reliable signal" passages describe that session.
 - `it.each` over the four cut notes: each keeps its signal and confidence, read through `rendered(mode).chartConfidence`. The values were read from the file at `8d0fd6eaa`:
 
 | Mode   | Note         | signal   | confidence |
@@ -372,11 +383,16 @@ No migration, env var, endpoint or data change.
   - **Every source:** called up on 47–57% of the days it was scored on, so every bar is 49.7–50.6%. That made 56% the wrong yardstick, and the owner changed Decision 2. These shares come from this 158-day run, not the 156-day frame of Rule 8's figures; Decision 2 bounds the difference.
   - **Significance, for the record:** after the BH correction across seven sources, Market Tide and SPX both have q 0.087, and QQQ and SPY Net Flow 0.212. The prompt makes no significance claim for Market Tide or SPX beyond their unadjusted 95% intervals, which sit wholly above and wholly below 50%; it says "within what luck can produce" only for QQQ and SPY, whose intervals include 50%.
 
+- **Q8 (owner, raised 2026-12-15 by the Phase 2 prompt review).** The entry example still labels QQQ and the two ETF Tides "reliable" in three places. The spec named only the last: the template prose "Not PCS because against all reliable flow signals." and "0 reliable signals contradict", and `structureRationale`'s "PUT CREDIT SPREAD is wrong-direction against all reliable flow signals.". In each, "reliable" stands for "every source but SPX Net Flow", which Rule 8 now rates as slightly above chance (QQQ) or too few days to judge (the ETF Tides). C5 and C6 cut the same label for that reason. The proposed swap counts sources instead and adds no claim, e.g. "…wrong-direction against all four bearish flow sources" and "0 of the 4 sources contradict (SPX NCP classed as hedging)". **Settled 2026-12-15: the owner chose the swap.** It is C7–C9 in Phase 2.
+
 ## Out of scope
 
 - The weights, the VIX 25+ override, the NCP-only close triggers and their thresholds.
 - "When SPX Net Flow is not provided: no significant loss of signal quality" (Rule 8) and the missing-signal confidence caps (~1119).
-- The examples' other qualitative wording ("all reliable flow signals", "anti-signal confirmed"), and whether each example's reading of a source's side holds under NCP − NPP.
+- The examples' other qualitative wording ("anti-signal confirmed"), and whether each example's reading of a source's side holds under NCP − NPP.
 - Active lessons, which sit outside the cached block, might still quote 31% or 61% and bring the old figures back beside the new Rule 8. A read-only check of the lessons table is a follow-up, after 05:00 CT, when Neon is awake.
 - The lessons system, and the fuller prompt rework.
 - The ETF tide zeros (F15), which decide whether the ETF Tide figures can ever be judged.
+- Found by the Phase 2 prompt review and confirmed by the `verifier` on 2026-12-15, both older than this change and left for the owner's rework:
+  - **VIX 25+ is contradictory in the prompt.** Rule 8's exception (SPX weight 35% above VIX 25) and Rule 10's override ("ALWAYS trust SPX Net Flow" when it diverges) say to trust SPX. Three other lines say to follow the consensus or Market Tide with no VIX limit: Rule 8's "When SPX Net Flow is the ONLY bearish/bullish signal … trust the consensus", Rule 10's hedging-divergence pattern, and "Market Tide NCP direction is the ground truth at VIX 25+". The entry and midday examples (VIX 26.52 and 26.78) side with the second group, giving SPX 0% and 10% weight. The entry note also cites a "4+ other sources" Rule 10 test that the prompt doesn't contain.
+  - **The midday `qqqNetFlow` note** says NCP "deepened from -$20.3M at entry" to -$19.9M, which is shallower, and calls the path "Monotonically bearish" after a dip to -$23.7M. The CONFIRMS/HIGH call still holds. The text came in with the April refresh (`f1f83646f`).

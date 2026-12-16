@@ -332,14 +332,23 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
   it.each(MODES)(
     '%s example labels no flow source a reliable source',
     (mode) => {
-      // Two other "reliable" uses stay, for different reasons, and do not
-      // match. Entry's "all reliable flow signals" is a source-set label kept
-      // because it excludes SPX Net Flow, which was bullish that session.
-      // Review's "reliable signal" passages describe that session's behavior.
-      // Only the "reliable source(s)" label is banned.
+      // Among the flow-source uses, only the review example's singular
+      // "reliable signal" passages stay: they describe that session's
+      // behavior (Market Tide OTM held up all day), not a source's track
+      // record, and they do not match. Only the "reliable source(s)" label is
+      // banned here; the plural "reliable signals" is banned below.
       expect(getCalibrationExample(mode)).not.toMatch(/reliable sources?\b/i);
     },
   );
+
+  it.each(MODES)('%s example calls no flow signals reliable', (mode) => {
+    // The entry example said "all reliable flow signals" and "0 reliable
+    // signals contradict" for every source but SPX Net Flow. The singular
+    // "reliable signal" in the review example does not match.
+    expect(getCalibrationExample(mode)).not.toMatch(
+      /reliable (flow )?signals\b/i,
+    );
+  });
 
   it.each([
     ['entry', 'qqqNetFlow', 'CONFIRMS', 'HIGH'],
@@ -397,10 +406,18 @@ describe('calibration examples — no pre-rescore flow accuracy figures (2026-12
     expect(example).toContain(
       'Four sources (Market Tide, QQQ, SPY ETF Tide, QQQ ETF Tide) all confirm bearish.',
     );
-    // The sentence that excludes SPX Net Flow stays: cutting "reliable" there
-    // would make it false, since SPX Net Flow was bullish that session.
+    // Three passages used "reliable" to mean every source but SPX Net Flow,
+    // which was bullish that session, so cutting only the word would make
+    // them false. They count the sources instead: the swap keeps SPX
+    // excluded and adds no claim.
     expect(example).toContain(
-      'PUT CREDIT SPREAD is wrong-direction against all reliable flow signals.',
+      'PUT CREDIT SPREAD is wrong-direction against all 4 bearish flow sources.',
+    );
+    expect(example).toContain(
+      'SPX Net Flow alone contradicts (classed as hedging)',
+    );
+    expect(example).toContain(
+      'Not PCS because against all 4 bearish flow sources.',
     );
   });
 });
