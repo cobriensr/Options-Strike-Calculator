@@ -13,7 +13,8 @@
  *      the next 3 Fridays (a Friday "today" counts as the first of them, so
  *      a Friday keeps 3 expiries and any other weekday 4). A Friday that is a
  *      NYSE holiday has no weekly: it expires the trading day before, so that
- *      day is kept in the Friday's place (`buildExpirySet`).
+ *      day is kept in the Friday's place (`buildExpirySet`). On the Thursday
+ *      before a holiday Friday that day is today, so it keeps 3, not 4.
  *      SPXW/NDXP/RUTW are not separately queryable; the cron queries `$SPX`,
  *      `$NDX` and `$RUT` respectively and filters contract symbols to the
  *      desired weekly root after the fetch. Those three are asked for one
@@ -25,7 +26,7 @@
  *      window (12 trading days): $SPX 9.6 MB, $NDX 8.7 MB, $RUT 5.3 MB. The
  *      502s came on windows of 13 to 15 trading days, so the limit is an
  *      estimate, roughly 10 to 12 MB, not a measured figure. Every other
- *      ticker takes one window, today to the last kept Friday, because an ETF
+ *      ticker takes one window, today to the last kept expiry, because an ETF
  *      stays far under that: the same night, over a 17-trading-day window,
  *      QQQ came to 5.4 MB, SPY 5.0 MB and IWM 2.6 MB. A single-day request
  *      for a date with no listed expiry (12-25) answers HTTP 200 with no
@@ -90,7 +91,8 @@
  * Cron cadence: `* 13-21 * * 1-5` — every minute during market hours.
  * Volume budget: the 14 single-window tickers make 1 request/min each and the
  * 3 index tickers one per kept expiry, so 23 requests/min on a Friday (3
- * each) and 26 on Mon–Thu (4 each, 12 instead of 3), 1,380 to 1,560 an
+ * each) and at most 26 on Mon–Thu (4 each, 12 instead of 3; 23 on the
+ * Thursday before a holiday Friday, which keeps 3), 1,380 to 1,560 an
  * hour before retries, still well under the per-app rate limit. A chain
  * fetch that answers 429 is retried once after a 1–2 s jittered wait
  * (`fetchChain`), so a bad minute adds at most one extra request per fetch.
@@ -766,7 +768,7 @@ async function runTicker(
     const perExpiry = isCashIndexWeekly(ticker);
     // A cash-index ticker asks for each kept expiry on its own. Every other
     // ticker takes one window with inclusive bounds, today to the last kept
-    // Friday.
+    // expiry (a Friday, or the Thursday standing in for a holiday Friday).
     const legs: Leg[] = perExpiry
       ? expiries.map((expiry) => ({
           fromDate: expiry,

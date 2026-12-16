@@ -142,6 +142,7 @@ import type { SchwabErrorCode } from '../_lib/schwab-fetch.js';
 import { Sentry } from '../_lib/sentry.js';
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
 import { getETCloseUtcIso } from '../../src/utils/timezone.js';
+import { isHoliday } from '../../src/data/marketHours.js';
 
 /** The cron's own captureMessage calls, without the wrapper's cron_health event. */
 const ownMessages = () =>
@@ -1479,6 +1480,30 @@ describe('fetch-strike-iv handler', () => {
       ]);
     });
 
+    /**
+     * Run the cron at `at` and expect each cash index to be asked for exactly
+     * `expiries`, one single-day window each, and every other ticker for one
+     * window from the first to the last of them.
+     */
+    async function expectExpiriesAskedAt(at: string, expiries: string[]) {
+      vi.setSystemTime(new Date(at));
+      answerChains(() => undefined);
+
+      await runPastRetryWait();
+
+      for (const symbol of INDEX_SYMBOLS) {
+        expect(callsFor(symbol).map(([p]) => p)).toEqual(
+          expiries.map((day) => chainPath(symbol, day, day)),
+        );
+      }
+      expect(callsFor('SPY').map(([p]) => p)).toEqual([
+        chainPath('SPY', expiries[0]!, expiries.at(-1)!),
+      ]);
+      expect(vi.mocked(schwabFetch)).toHaveBeenCalledTimes(
+        14 + 3 * expiries.length,
+      );
+    }
+
     // A Friday that is a NYSE full holiday has no expiry: the weekly lists the
     // trading day before it. The cron asks for that day instead, so those
     // weeks keep their weekly. The calendar is `MARKET_CLOSED_DATES`.
@@ -1503,25 +1528,23 @@ describe('fetch-strike-iv handler', () => {
     ])(
       'asks for the trading day before a holiday Friday: $name',
       async ({ at, expiries }) => {
-        vi.setSystemTime(new Date(at));
-        answerChains(() => undefined);
-
-        await runPastRetryWait();
-
-        for (const symbol of INDEX_SYMBOLS) {
-          expect(callsFor(symbol).map(([p]) => p)).toEqual(
-            expiries.map((day) => chainPath(symbol, day, day)),
-          );
-        }
-        // Every other ticker's one window runs to the last kept expiry.
-        expect(callsFor('SPY').map(([p]) => p)).toEqual([
-          chainPath('SPY', expiries[0]!, expiries.at(-1)!),
-        ]);
-        expect(vi.mocked(schwabFetch)).toHaveBeenCalledTimes(
-          14 + 3 * expiries.length,
-        );
+        await expectExpiriesAskedAt(at, expiries);
       },
     );
+
+    it('asks for the calendar Friday as is in a year the holiday calendar does not cover', async () => {
+      // Needs a later year once 2029 holidays are entered in MARKET_CLOSED_DATES.
+      expect(isHoliday('2029-03-30')).toBe(false);
+
+      // Good Friday 2029-03-30 reads as a trading day, so it is asked for
+      // itself and, as any listing-less Friday, would answer with no contracts.
+      await expectExpiriesAskedAt('2029-03-26T14:30:00.000Z', [
+        '2029-03-26',
+        '2029-03-30',
+        '2029-04-06',
+        '2029-04-13',
+      ]);
+    });
 
     it('asks for the next expiry only once the previous one has answered', async () => {
       let release!: (answer: SchwabResult) => void;
