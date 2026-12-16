@@ -209,7 +209,7 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
 
 Work in a worktree branch, `worktree-whale-flow-ws`.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - `it('sums call and put premium from ws_flow_alerts by option_type C/P')`: the SQL text contains `FROM ws_flow_alerts` and `option_type`, and the bound params include `SPXW_ALERT_TICKER`.
   - In the pglite file, `it('returns null when every row carries a different ticker label')`: rows inserted under the wrong label give null. A mock can't catch a wrong label, so this one needs real SQL.
   - In the new pglite file, against rows inserted into `ws_flow_alerts`:
@@ -218,13 +218,14 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
     - `it('ignores rows outside the session window')`.
     - Set the session to `America/Chicago`, as the precedent does, so nothing depends on Neon's UTC.
   - Keep the existing classification tests as they are.
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `npx vitest run api/__tests__/uw-deltas.test.ts api/__tests__/uw-deltas-whale-flow-pglite.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement.** The query follows the spec's "Flow alerts reader (Phase 2)" section. Check its plan with `EXPLAIN` through the read-only MCP, 05:00–18:00 CT. Then make the deletions and edits in the Files list.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run `npx vitest run api/__tests__/uw-deltas.test.ts api/__tests__/uw-deltas-whale-flow-pglite.test.ts api/__tests__/analyze-context.test.ts api/__tests__/cron-schedules.test.ts`. Expected: PASS.
-- [ ] **Step 5: Verify, review, commit on the branch, and hold.**
+- [x] **Step 2: Run the tests and confirm they fail.** Run `npx vitest run api/__tests__/uw-deltas.test.ts api/__tests__/uw-deltas-whale-flow-pglite.test.ts`. Expected: FAIL.
+- [x] **Step 3: Implement.** The query follows the spec's "Flow alerts reader (Phase 2)" section. Check its plan with `EXPLAIN` through the read-only MCP, 05:00–18:00 CT. Then make the deletions and edits in the Files list.
+- [x] **Step 4: Run the tests and confirm they pass.** Run `npx vitest run api/__tests__/uw-deltas.test.ts api/__tests__/uw-deltas-whale-flow-pglite.test.ts api/__tests__/analyze-context.test.ts api/__tests__/cron-schedules.test.ts`. Expected: PASS.
+- [x] **Step 5: Verify, review, commit on the branch, and hold.**
   - Run `npm run review`. Review tier Strict, re-reviewed until `pass`.
   - The main session sends the owner-read message. It includes the measured change in the whale-flow numbers from 0b.
   - After the owner's yes, cherry-pick to `main` and push after 15:00 CT. Delete the `fetch-flow-alerts` Sentry monitor that evening.
+- **As built (Task 6, 2026-12-15).** Built on `worktree-whale-flow-ws` as `ca4494215..3f95b129b`; Strict review and the `analyze-prompt-reviewer` both passed. The reader's `EXPLAIN` ran 247 ms on 2026-12-15 (a BitmapAnd of `ticker_created_idx` and `expiry_strike_idx`). Ruling 17 took 0b's bound, "≤ ET date + 1 calendar day", so a Monday-expiry alert on a Friday is excluded, not counted. The owner said yes on 2026-12-15 and asked to ship that night. The six commits were rebased onto main (`418877c85..1bee7f560`). The only conflict was the `docs/ARCHITECTURE.md` cron-intro sentence, where Task 9's net-flow sentence and this task's flow-alerts sentence now both stand. The full gate passed on the rebased tree, and every non-doc file matched `3f95b129b`. Pushed 21:03:33 CT, timed to Ruling 14 for the uw-stream redeploy: Railway `fb278c54` came up with all nine shards acked, and Vercel `dpl_GUah8CvU` was READY at 21:16 CT. The `fetch-flow-alerts` Sentry monitor was deleted at 21:20 CT. 2026-12-16 is the first session in which nothing writes `flow_alerts`; that table is now frozen history.
 
 ### Task 7a: Calendar session bounds and the net-flow write mark (uw-stream)
 
