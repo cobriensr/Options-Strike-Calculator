@@ -132,7 +132,7 @@
     "typescript-eslint": "^8.58.2",
     "vite": "^7.3.8",
     "vite-plugin-pwa": "^1.2.0",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   },
   "allowScripts": {
     "@sentry/cli@2.58.6": true,
