@@ -626,7 +626,15 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
     ax.set_ylim(0, 110)
     ax.set_ylabel("Accuracy (%)")
     ax.set_title("Flow Signal Reliability by VIX Regime", fontsize=13, pad=15)
-    ax.legend(fontsize=9, loc="upper right", title="VIX Regime")
+    # Outside the axes, to the right: a corner inside could sit on a tall bar
+    # or its label, whatever the day's accuracies are. tight_layout makes room.
+    ax.legend(
+        fontsize=9,
+        loc="upper left",
+        bbox_to_anchor=(1.01, 1.0),
+        borderaxespad=0,
+        title="VIX Regime",
+    )
 
     fig.tight_layout()
     save(fig, "flow_by_vix.png")

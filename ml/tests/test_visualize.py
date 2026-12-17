@@ -1026,6 +1026,85 @@ def _vix_labels(saved) -> list[str]:
     return saved["flow_by_vix.png"]["texts"][0]
 
 
+@pytest.fixture()
+def drawn(monkeypatch):
+    """The figure each plot handed to `save`, with the renderer that drew it,
+    by file name.
+
+    Drawing gives every artist a window extent. `save` closes the figure and
+    drops its canvas, but the artists and the renderer stay usable, so a test
+    can measure them after the call. The real `save` still runs, into the tmp
+    PLOT_DIR.
+    """
+    import visualize
+
+    figures: dict[str, tuple[plt.Figure, Any]] = {}
+    original = visualize.save
+
+    def spy(fig, name):
+        fig.canvas.draw()
+        figures[name] = (fig, fig.canvas.get_renderer())
+        original(fig, name)
+
+    monkeypatch.setattr(visualize, "save", spy)
+    return figures
+
+
+def _vix_today_df() -> pd.DataFrame:
+    """Shaped like the 2026-12-16 render: "25+" has too few days to draw a bar,
+    and in "20-25" SPX Flow, the right-most source, has a tall bar (7 of 9 days
+    right, 78%) beside three short ones (4 of 9, 44%). The other buckets are
+    100%."""
+    vix = [12.0] * 4 + [17.0] * 4 + [22.0] * 9 + [30.0] * 2
+    df = _with_flow(4.0, 1.0, "UP", vix=vix)
+    # "20-25" is days 8-16, all settled UP. A put-heavy day is a wrong down call.
+    for prefix, wrong in (("mt", 5), ("qqq", 5), ("spy_etf", 5), ("spx", 2)):
+        df.loc[df.index[8 : 8 + wrong], f"{prefix}_npp_t1"] = 9.0
+    return df
+
+
+class TestFlowByVixLegendClearsTheChart:
+    """The legend must not cover a bar or the accuracy printed above it,
+    whatever the bars are: a tall bar can sit in any corner of the axes."""
+
+    @pytest.mark.parametrize(
+        ("df", "drawn_bars"),
+        [
+            (_vix_today_df(), 12),
+            (_with_flow(4.0, 1.0, "UP", vix=_VIX_FOUR_EACH), 16),
+        ],
+        ids=["tall-spx-20-25-bar", "every-bar-at-100"],
+    )
+    def test_the_legend_overlaps_no_bar_and_no_accuracy_label(
+        self, drawn, df, drawn_bars
+    ):
+        from visualize import plot_flow_by_vix
+
+        plot_flow_by_vix(df)
+
+        fig, renderer = drawn["flow_by_vix.png"]
+        (ax,) = fig.axes
+        legend = ax.get_legend()
+        assert [text.get_text() for text in legend.get_texts()] == [
+            "Coin flip (50%)",
+            *_VIX_BUCKETS,
+        ]
+        # Every scored bar is drawn with its label, so the check below is not
+        # looking at nothing. A bar of zero height is an empty bucket.
+        bars = [patch for patch in ax.patches if patch.get_height() > 0]
+        assert len(bars) == len(ax.texts) == drawn_bars
+
+        box = legend.get_window_extent(renderer)
+        covered = [
+            artist.get_text()
+            if hasattr(artist, "get_text")
+            else f"bar at {artist.get_height():.0f}%"
+            for artist in [*bars, *ax.texts]
+            if box.overlaps(artist.get_window_extent(renderer))
+        ]
+        assert covered == []
+
+
 class TestPlotFlowByVix:
     def test_creates_png(self, tmp_path):
         from visualize import plot_flow_by_vix
