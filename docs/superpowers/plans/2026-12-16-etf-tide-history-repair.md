@@ -1,6 +1,6 @@
 # ETF tide history repair (2026-12-16)
 
-Status: rev 3, 2026-12-16. Two adversarial reviews (the cap), and every author finding is settled.
+Status: rev 3, 2026-12-16. Two adversarial reviews (the cap), and every author finding is settled. **DONE 2026-12-17 02:09 CT: Phases A–D built, pushed and run on production; every check passed (see "As built" under Phases C and D).**
 
 - Rev 1 moved the early start-labelled rows to window-end labels; rev 2 replaces them (decision D1).
 - Rev 3 adds:
@@ -197,6 +197,21 @@ Two tools, one per kind of column.
 4. Check that no ETF column is still 0 on a date whose repaired `flow_data` has a row at that checkpoint.
 
 `day_labels` rows exist only on dates with a `mode = 'review'` analysis (`extractLabelsForDate`). The tool updates the rows that exist and creates none.
+
+**As built and run (2026-12-17).**
+
+- **The code.** `scripts/repair-etf-features.ts`, with its logic in `scripts/_lib/etf-feature-repair.ts`, computes through `flowCheckpointValues`, now exported from `api/_lib/build-features-flow.ts`. The build calls the same function, so the two can't diverge.
+  - Each apply chunk is one DO block, guarded on the before-values, which raises unless every row was updated.
+  - The backup holds both the before- and after-values, so the undo guards on the after-values.
+  - `repair-flow-sign.ts` gained `--allow-night`.
+  - Pushed as `cc790f0cc..27a3ad7db`.
+- **The overnight runs, approved by the owner on 2026-12-16.**
+  - **Phase C.** The dry run counted 42,598 rows. The apply at 07:11:08Z deleted all 42,598 in one transaction. The refill of 02-11 → 11-06 took 187 of 187 days and stored 29,172 rows. `--check` found all 214 days 02-11 → 12-16 exact, with 33,312 keys.
+  - **Raw columns.** The dry run found 187 rows to refill, all dated 02-11 → 11-06, and 27 unchanged, all after 11-06. Before the repair, 120 of those 187 rows held zeros and 34 held NULLs. The apply wrote 187 of 187, and a new dry run found 0 to refill.
+  - **Derived columns.** `repair-flow-sign --include-drift` applied 2026-11-06 first (1 row), then the rest with `--all` (160 rows: 157 `training_features`, 3 `day_labels`). A new dry run planned 0 rows.
+  - **Step 4.** Of 1,712 ETF cells (214 dates × 8 columns), 0 are zero and 0 are NULL.
+- **The backups.** Every backup and plan file is copied to the main checkout at `docs/tmp/etf-tide-repair-2026-12-17/`, because removing the worktree deletes its ignored files.
+- **The look-ahead the labels caused.** Before the repair, the 10:00 ET features held the bucket that STARTS at 10:00. On 02-11, SPY's `ncp_t1` was UW's 10:04 minute, 41,593,672. The repaired value is the 09:59 minute, 42,239,872.
 
 **Not here:**
 
