@@ -684,6 +684,34 @@ async def test_a_time_stop_with_nothing_dropped_samples_the_first_unresolved_row
     assert context["sample"] == str((len(h.written),))  # the first row not written
 
 
+async def test_a_time_stop_before_any_sub_call_failed_reports_the_first_calls_error(reports, clock):
+    """No bad row: only the whole batch fails, and its left half writes but takes the
+    limit's 30 s. The split stops on the time with no row-data error of its own (its
+    stop error is None), nothing dropped and rows 2 and 3 unresolved, so the capture
+    falls back to the first call's error and the sample is the first unresolved row."""
+    h = _Rows()
+    h.fail_from = 4  # only the whole batch fails
+
+    async def the_left_half_takes_30_seconds(seqs: list[int]) -> None:
+        if seqs == [0, 1]:
+            clock.t += base_mod.SPLIT_TIME_LIMIT_S
+
+    h.on_call = the_left_half_takes_30_seconds
+
+    await h._safe_flush(_rows(4))
+
+    assert h.calls == [[0, 1, 2, 3], [0, 1]]  # no call for [2, 3]
+    assert h.written == [0, 1]
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (4, 2, 2)
+    exc, context = _split_failure(reports, cooldown=True)
+    assert exc is h.raised_for([0, 1, 2, 3])  # the first call's error
+    assert context["stop_reason"] == "time"
+    assert context["split_calls"] == 1
+    assert context["lost_rows"] == 2
+    assert context["sample"] == str((2,))  # the first row left unresolved
+
+
 async def test_a_split_that_writes_every_row_reports_recovered(reports):
     h = _Rows()
     h.fail_from = 8  # only the whole batch fails

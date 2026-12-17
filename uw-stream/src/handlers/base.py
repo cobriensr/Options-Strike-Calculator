@@ -88,11 +88,11 @@ SPLIT_CALL_BUDGET = 64
 
 # How long ``Handler._isolate_bad_rows`` may go on starting sub-calls, counted from its
 # start (D3; owner decision, open question 10). Healthy Neon answers a call in 50-300 ms,
-# so the full 65 calls take 1-20 s and this binds only when Neon is slow: at 5 s a call a
-# split would hold its writer for about 5 minutes while the queue fills and drop-oldest
-# evicts. Checked between calls, so a sub-call already running finishes: one call can
-# carry a split past this by up to its own retries and ``command_timeout`` (about 92 s).
-# A bound, not a knob.
+# so the full 65 calls take about 3-20 s and this binds only when Neon is slow: at 5 s a
+# call, a split would hold its writer for about 5 minutes while the queue fills and
+# drop-oldest evicts. Checked between calls, so a sub-call already running finishes: one
+# call can carry a split past this by up to its own retries and ``command_timeout``
+# (about 92 s). A bound, not a knob.
 SPLIT_TIME_LIMIT_S = 30.0
 
 # After a split that dropped every row, ran out of budget or ran out of time, the handler
@@ -119,7 +119,10 @@ class SplitOutcome:
     ``SPLIT_TIME_LIMIT_S`` had passed since it started, ``error`` on an error that is not
     row data, ``shutdown`` once ``_stopping`` was set. ``stop_error`` is the error that
     stopped it: that error, or for ``budget`` and ``time`` the last row-data error before
-    the budget or the time ran out. ``dropped`` and ``unresolved`` keep arrival order.
+    the budget or the time ran out. It is None for ``done`` and ``shutdown``, and for a
+    ``time`` stop when no sub-call had failed yet (the slow one wrote its rows); the
+    caller then falls back to the first dropped row's error, else to the first call's.
+    ``dropped`` and ``unresolved`` keep arrival order.
     """
 
     written: int = 0

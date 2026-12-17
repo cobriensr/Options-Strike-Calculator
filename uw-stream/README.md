@@ -198,8 +198,8 @@ Single asyncio process:
      64, extra calls; one bad row in a 500-row batch costs about 18, so two in
      a 5,000-row batch fit), `time` (`SPLIT_TIME_LIMIT_S`, 30 s, had passed
      since the split began, which means Neon is slow: on a healthy Neon all 65
-     calls take 1 to 20 s. The check sits between calls, so the call running
-     at 30 s finishes, and the split can end later), `error` (an error that is
+     calls take about 3 to 20 s. The check sits between calls, so the call
+     running at 30 s finishes, and the split can end later), `error` (an error that is
      not about the rows, a timeout or a deadlock, stopped it) or `shutdown`
      (the process is stopping: a split already running stops at its next call,
      and none starts). The rows it had not reached count in `lost_rows`. When
