@@ -1,0 +1,83 @@
+/**
+ * The net-flow label grid: the (label, cutoff) pairs one session's `spy_flow`
+ * and `qqq_flow` rows are written on, and where the running total starts.
+ *
+ * The live writer is uw-stream's `rollups.py`; this module is its TypeScript
+ * twin, so an after-close repair in `api/` rebuilds rows on the same grid.
+ * `_label_grid`, `NET_FLOW_SOURCES`, `NET_FLOW_SESSION_START` and the
+ * `NET_FLOW_*` times there are the reference. The shared fixture
+ * `api/__tests__/fixtures/net-flow-label-grid.json` pins the two together:
+ * `api/__tests__/net-flow-labels.test.ts` and `uw-stream/tests/test_rollups.py`
+ * both assert it, so a rule changed on one side fails a test. A change to the
+ * grid runs both suites and regenerates the fixture.
+ */
+import {
+  getMarketCloseHourET,
+  isTradingDay,
+} from '../../src/data/marketHours.js';
+import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
+
+/** The `flow_data` source each ticker is summed into: twin of `rollups.NET_FLOW_SOURCES`. */
+export const NET_FLOW_SOURCES: Readonly<Record<string, string>> = {
+  SPY: 'spy_flow',
+  QQQ: 'qqq_flow',
+};
+
+/** Where the running total starts: ET midnight, not the 09:30 open (`rollups.NET_FLOW_SESSION_START`). */
+export const NET_FLOW_SESSION_START = 'et_midnight' as const;
+
+export interface NetFlowGridLabel {
+  /** The label as a UTC instant, from `toISOString()`. */
+  label: string;
+  /** How far past the label the ticks summed into it run, in seconds. */
+  cutoffS: number;
+}
+
+// The first label of a session, 07:30 ET: `NET_FLOW_FIRST_LABEL`.
+const FIRST_LABEL_MIN = 7 * 60 + 30;
+// Labels sit five minutes apart: `_LABEL_STEP`.
+const LABEL_STEP_MIN = 5;
+// A label whose window closed by the cron's first live run, 09:26 ET, holds its
+// whole window: `NET_FLOW_FIRST_LIVE_RUN`.
+const FIRST_LIVE_RUN_MIN = 9 * 60 + 26;
+// Every other label's cutoff: `NET_FLOW_CUTOFF`, 90 s.
+const CUTOFF_S = 90;
+// A whole-window label's cutoff is one label step.
+const WHOLE_WINDOW_CUTOFF_S = LABEL_STEP_MIN * 60;
+
+/** ET wall-clock minute of `date` as a UTC ISO string; throws on a malformed date. */
+function etIso(date: string, etMinutes: number): string {
+  const iso = etWallClockToUtcIso(date, etMinutes);
+  if (iso == null) throw new Error(`net-flow-labels: malformed date: ${date}`);
+  return iso;
+}
+
+/**
+ * Every (label, cutoff) of `date`'s session, from 07:30 ET through the close
+ * label every five minutes, so a half day ends at its early close. Empty on a
+ * weekend, a holiday or a malformed date. Twin of `rollups._label_grid`.
+ */
+export function netFlowLabelGrid(date: string): NetFlowGridLabel[] {
+  const closeHourEt = getMarketCloseHourET(date);
+  // The close hour is null on a holiday; isTradingDay adds the weekend and malformed-date cases.
+  if (closeHourEt == null || !isTradingDay(date)) return [];
+  const closeMin = closeHourEt * 60;
+  const grid: NetFlowGridLabel[] = [];
+  for (let m = FIRST_LABEL_MIN; m <= closeMin; m += LABEL_STEP_MIN) {
+    const wholeWindow = m + LABEL_STEP_MIN <= FIRST_LIVE_RUN_MIN;
+    grid.push({
+      label: etIso(date, m),
+      cutoffS: wholeWindow ? WHOLE_WINDOW_CUTOFF_S : CUTOFF_S,
+    });
+  }
+  return grid;
+}
+
+/**
+ * Where `date`'s running total starts, ET midnight as a UTC ISO string
+ * (`NET_FLOW_SESSION_START` is `et_midnight`). Twin of `rollups._session_start`.
+ * Throws on a malformed date.
+ */
+export function netFlowSessionStartIso(date: string): string {
+  return etIso(date, 0);
+}
