@@ -72,7 +72,6 @@
     "zod": "^4.6.6"
   },
   "overrides": {
-    "@opentelemetry/instrumentation-http": "0.214.0",
     "@sentry/bundler-plugin-core": {
       "glob": "^14.0.6"
     },
