@@ -151,7 +151,7 @@
 - [x] **Step 6: Verify.** `npx vitest run api/__tests__/net-flow-labels.test.ts` PASS, then `npm run review` PASS.
 - [x] **Step 7: Commit.** `feat(net-flow): Port the net-flow label grid to TypeScript with a parity fixture`.
 
-- **As built (2026-12-17 02:20–02:35 CT).** Commits `bf5798b7a` and `9d336eac7` (fix round: a non-trading day throws for the ET session start; the parity test is named). The fixture is generated from `netFlowLabelGrid`; the hand pins and Task 2's pytest are the independent checks. The reviewer ran the real `_label_grid` against the fixture: 0 mismatches over 12 pairs.
+- **As built (2026-12-17 02:20–02:35 CT).** Commits `9ddd2759e` and `f30f9701e` (fix round: a non-trading day throws for the ET session start; the parity test is named). The fixture is generated from `netFlowLabelGrid`; the hand pins and Task 2's pytest are the independent checks. The reviewer ran the real `_label_grid` against the fixture: 0 mismatches over 12 pairs.
 
 **Review tier:** Full. **Ships with:** Task 2, after 15:06 CT, once Task 0's gate passed.
 
@@ -176,7 +176,7 @@
 - [x] **Step 4: Verify.** `ruff check src/ tests/ conftest.py`, `ruff format --check src/ tests/ conftest.py`, full `pytest` from `uw-stream/`, then `npm run review`.
 - [x] **Step 5: Commit.** `test(uw-stream): Pin the net-flow label grid to the shared fixture`.
 
-- **As built (2026-12-17 02:37–02:46 CT).** Commit `e6846f6b6`: 15 parity tests; full uw-stream pytest 3,026 passed; ruff clean. Light review: pass.
+- **As built (2026-12-17 02:37–02:46 CT).** Commit `672edafbb`: 15 parity tests; full uw-stream pytest 3,026 passed; ruff clean. Light review: pass.
 
 **Review tier:** Light. **Ships with:** Task 1, after 15:06 CT (redeploys uw-stream).
 
@@ -386,7 +386,7 @@ Test helpers: `const at = (et: string) => Date.parse(`2026-12-15T${et}-05:00`)`;
 - [x] **Step 5: Commit.** `feat(net-flow): Classify short minutes and compute the repaired net-flow labels`.
 - [x] **Step 6 (main session): Replay Task 0 through the module.** `npx tsx docs/tmp/net-flow-repair/replay.ts` reads Task 0's saved files and runs `summarizeRest` → `classifyShortMinutes` → `repairedValues` → `decideRepair` per ticker-session. Every session's short-minute counts, trip decision and largest change must equal `phase0-<run date>.md`. A difference stops the plan before Task 4 until it is explained (scratch port or module wrong).
 
-- **As built (2026-12-17 05:34–06:04 CT).** Commits `9d6d10774` and `4daa45334` (fix round: the header defines a label's cutoff; `toCents` throws `RangeError` past `Number.MAX_SAFE_INTEGER` cents; other-day ticks from malformed or duplicate rows pinned). 91 tests. Step 6 replay over all 60 ticker-sessions, on both commits: 0 mismatches with `phase0-2026-12-17.md`; the trips are QQQ 11-17 and QQQ 12-07, as in Task 0.
+- **As built (2026-12-17 05:34–06:04 CT).** Commits `dff125d7b` and `2a4ba64aa` (fix round: the header defines a label's cutoff; `toCents` throws `RangeError` past `Number.MAX_SAFE_INTEGER` cents; other-day ticks from malformed or duplicate rows pinned). 91 tests. Step 6 replay over all 60 ticker-sessions, on both commits: 0 mismatches with `phase0-2026-12-17.md`; the trips are QQQ 11-17 and QQQ 12-07, as in Task 0.
 
 **Review tier:** Full. **Ships with:** Tasks 4 and 5.
 
@@ -453,7 +453,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
 - [x] **Step 4: Run** the test (PASS), then `npm run review` (PASS).
 - [x] **Step 5: Commit.** `feat(net-flow): Read the websocket buckets, gaps and stored labels for the repair`.
 
-- **As built (2026-12-17 06:06–06:29 CT).** Commits `4fb55c22d` and `874ec3746` (fix round: the header names the indexes from production EXPLAINs; volumes must be integers). The websocket read is byte-identical to Phase 0's statement and runs as an Index Only Scan on `ws_net_flow_per_ticker_cov_uq` (~10,700 rows for SPY 12-16); the stored-label read is an Index Scan Backward on `idx_flow_data_date_source_ts_desc` (~62 rows). 32 pglite tests.
+- **As built (2026-12-17 06:06–06:29 CT).** Commits `60007d00e` and `bad2f62d0` (fix round: the header names the indexes from production EXPLAINs; volumes must be integers). The websocket read is byte-identical to Phase 0's statement and runs as an Index Only Scan on `ws_net_flow_per_ticker_cov_uq` (~10,700 rows for SPY 12-16); the stored-label read is an Index Scan Backward on `idx_flow_data_date_source_ts_desc` (~62 rows). 32 pglite tests.
 
 **Review tier:** Full. **Ships with:** Tasks 3 and 5.
 
@@ -561,7 +561,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
 - [x] **Step 3: Implement** the seven changes above.
 - [x] **Step 4: Run** the file (PASS), then `npm run review` (PASS).
 - [x] **Step 5: Commit.** `feat(net-flow): Evaluate the net-flow repair after the close, report only`.
-- **As built (2026-12-17 06:30–07:09 CT).** Commits `0e15f351d` and `a0488085a`. The fix round pins a REST answer that `summarizeRest` cannot read to `failed` for that source, not a failed run; it also adds the exact cutoff-plus-15-minute early-close case and makes the first test loop over `NET_FLOW_SOURCES`. 45 tests at that build (15 existing, unchanged); the file has 55 after the later rounds (the ship-review wave and the two owner decisions). The four evaluations run one after another, the previous day's first (SPY previous, QQQ previous, SPY today, QQQ today). The run message carries one `net-flow repair:` prefix. While Neon is down, the previous day's two REST fetches still run, and a ticker with no rows is not counted as a store failure. A Neon blip on the repair's own reads (plan review 1, finding 6, below) was built as written (`failed`, with an error email) until the owner answered on 2026-12-17 at 08:46 CT (silent, and stop after the first failure), then amended at 12:06 CT ("yes, build it with yesterday's checks first"). It is built so: a `TransientDbError` from a repair read is `neon_unavailable` and stops the run's later checks, with `stopped early: Neon unavailable` closing the run message. Today's is silent and no problem. A previous-day check lost to Neon (its own blip, an earlier blip, or the history store's skip) is a problem, so the run is `partial`, and one `net_flow_repair_unchecked` message names every lost source. A plain read failure is unchanged: `failed`, with its own alert, and the later checks still run.
+- **As built (2026-12-17 06:30–07:09 CT).** Commits `9133b4565` and `deac23b20`. The fix round pins a REST answer that `summarizeRest` cannot read to `failed` for that source, not a failed run; it also adds the exact cutoff-plus-15-minute early-close case and makes the first test loop over `NET_FLOW_SOURCES`. 45 tests at that build (15 existing, unchanged); the file has 55 after the later rounds (the ship-review wave and the two owner decisions). The four evaluations run one after another, the previous day's first (SPY previous, QQQ previous, SPY today, QQQ today). The run message carries one `net-flow repair:` prefix. While Neon is down, the previous day's two REST fetches still run, and a ticker with no rows is not counted as a store failure. A Neon blip on the repair's own reads (plan review 1, finding 6, below) was built as written (`failed`, with an error email) until the owner answered on 2026-12-17 at 08:46 CT (silent, and stop after the first failure), then amended at 12:06 CT ("yes, build it with yesterday's checks first"). It is built so: a `TransientDbError` from a repair read is `neon_unavailable` and stops the run's later checks, with `stopped early: Neon unavailable` closing the run message. Today's is silent and no problem. A previous-day check lost to Neon (its own blip, an earlier blip, or the history store's skip) is a problem, so the run is `partial`, and one `net_flow_repair_unchecked` message names every lost source. A plain read failure is unchanged: `failed`, with its own alert, and the later checks still run.
 
 **Review tier:** Full. **Ships with:** Tasks 3 and 4, one push after 15:00 CT. **After the push (main session):** watch the next scheduled run's response metadata (Vercel log or Axiom `parse_json(meta)`) for all four `netFlowRepair` entries.
 
