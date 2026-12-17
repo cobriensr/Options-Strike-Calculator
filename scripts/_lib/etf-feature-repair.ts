@@ -102,7 +102,6 @@ export const WRITE_CHUNK = WRITE_BATCH;
 const WINDOW_DAYS = 31;
 /** A report line names at most this many rows or dates. */
 const LISTED = 6;
-const IsoDate = /^\d{4}-\d{2}-\d{2}$/;
 
 // ── The eight columns ───────────────────────────────────────────────────────
 
@@ -562,7 +561,9 @@ export function applyBlock(rows: readonly PlanRow[]): string {
   if (rows.length === 0) throw new Error('an apply block has no rows');
   const seen = new Set<string>();
   for (const { date } of rows) {
-    if (!IsoDate.test(date)) throw new Error(`not a date for SQL: "${date}"`);
+    if (!DateText.safeParse(date).success) {
+      throw new Error(`not a date for SQL: "${date}"`);
+    }
     if (seen.has(date))
       throw new Error(`an apply block repeats a date: ${date}`);
     seen.add(date);
@@ -956,7 +957,7 @@ Options:
   --until <D>        last date to cover, YYYY-MM-DD (required; before today ET:
                      today's rows are still being written)
   --plan-out <f>     where the dry run writes the plan (never overwrites)
-  --plan <f>         the plan --apply writes
+  --plan <f>         the dry-run plan to carry out
   --apply            write: with --plan and --backup-out, or with --undo-file
   --backup-out <f>   where --apply writes the backup (never overwrites)
   --undo-file <f>    restore a backup

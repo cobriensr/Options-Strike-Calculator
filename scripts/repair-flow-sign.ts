@@ -34,9 +34,9 @@
  * restores a backup, each row only where it still holds the repaired values, and
  * refuses a backup written for another database.
  *
- * Run it from 05:00 to 18:00 CT only: it refuses from 18:00 to 05:00 CT, when
- * Neon sleeps, unless `--allow-night` is given. That flag is for an
- * owner-approved overnight run, which wakes Neon on purpose.
+ * Run it from 05:00 to 18:00 CT: it refuses from 18:00 to 05:00 CT, when Neon
+ * sleeps, unless `--allow-night` is given. That flag is for an owner-approved
+ * overnight run, which wakes Neon on purpose.
  *
  * A "Redis not configured" log line at start is expected: the env file loads
  * after the imports, and this script never uses Redis.

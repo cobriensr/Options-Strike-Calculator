@@ -1043,9 +1043,9 @@ export interface RunOptions {
   backupDir: string;
   /**
    * Run 18:00 to 05:00 CT too, when Neon sleeps. For an owner-approved overnight
-   * run only; absent means the guard stays on.
+   * run only; false keeps the guard on.
    */
-  allowNight?: boolean;
+  allowNight: boolean;
 }
 
 /** A table and a date: one row of a plan. */
@@ -1150,7 +1150,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
     );
   }
   const now = new Date();
-  refuseOvernight(now, opts.allowNight === true);
+  refuseOvernight(now, opts.allowNight);
   // The plan is named by its absolute path in every message and result, however
   // it was typed.
   const reviewedFile = opts.planFile == null ? null : resolve(opts.planFile);
@@ -1318,10 +1318,10 @@ export interface UndoResult {
 export async function runUndo(opts: {
   file: string;
   apply: boolean;
-  /** Run 18:00 to 05:00 CT too (owner-approved); absent means the guard stays on. */
-  allowNight?: boolean;
+  /** Run 18:00 to 05:00 CT too (owner-approved); false keeps the guard on. */
+  allowNight: boolean;
 }): Promise<UndoResult> {
-  refuseOvernight(new Date(), opts.allowNight === true);
+  refuseOvernight(new Date(), opts.allowNight);
   const parsed = readFileAs(opts.file, BackupSchema, 'backup');
   requireSameDatabase(opts.file, parsed.database);
   const base = {
@@ -1395,11 +1395,11 @@ dry run is given --include-drift); or skipped (no flow_data rows for the date, o
 for the label no stored settlement_direction). Values are written exactly, not
 COALESCE: a computed NULL becomes NULL.
 
-Run it from 05:00 to 18:00 CT only: it refuses from 18:00 to 05:00 CT, when Neon
+Run it from 05:00 to 18:00 CT: it refuses from 18:00 to 05:00 CT, when Neon
 sleeps, unless --allow-night is given. A run over more than one date needs
---until, set to the last session
-before the build switched to NCP - NPP. A --date or --until of today or later is
-refused, because today's flow_data still changes.
+--until, set to the last session before the build switched to NCP - NPP. A
+--date or --until of today or later is refused, because today's flow_data still
+changes.
 
 The dry run is the default: it reads the database DATABASE_URL points at
 (production, in .env.local) and writes nothing to it. It prints the counts of

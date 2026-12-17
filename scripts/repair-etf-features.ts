@@ -11,7 +11,10 @@
  *
  *   npx tsx scripts/repair-etf-features.ts --until 2026-12-16 --plan-out docs/tmp/etf-tide-repair/features-plan.json
  *   npx tsx scripts/repair-etf-features.ts --apply --plan docs/tmp/etf-tide-repair/features-plan.json --backup-out docs/tmp/etf-tide-repair/features-backup.json
- *   npx tsx scripts/repair-flow-sign.ts --include-drift ...    # the derived columns, from the new raw ones
+ *   npx tsx scripts/repair-flow-sign.ts --include-drift ...    # the derived columns, from the same repaired flow_data rows
+ *
+ * To roll back, only if needed:
+ *
  *   npx tsx scripts/repair-etf-features.ts --undo-file docs/tmp/etf-tide-repair/features-backup.json --apply   # puts the eight columns back as they were
  *
  * The dry run READS the database DATABASE_URL points at (production, in

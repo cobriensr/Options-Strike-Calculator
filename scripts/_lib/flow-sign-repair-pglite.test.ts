@@ -385,6 +385,7 @@ function options(over: Partial<RunOptions> = {}): RunOptions {
     planFile: null,
     all: false,
     backupDir: dir,
+    allowNight: false,
     ...over,
   };
 }
@@ -750,10 +751,18 @@ describe('the overnight guard (18:00 to 05:00 CT)', () => {
       vi.setSystemTime(new Date(instant));
 
       await expect(
-        runUndo({ file: applied.backupFile as string, apply: true }),
+        runUndo({
+          file: applied.backupFile as string,
+          apply: true,
+          allowNight: false,
+        }),
       ).rejects.toThrow(/Refusing to run between 18:00 and 05:00 CT/);
       await expect(
-        runUndo({ file: applied.backupFile as string, apply: false }),
+        runUndo({
+          file: applied.backupFile as string,
+          apply: false,
+          allowNight: false,
+        }),
       ).rejects.toThrow(/Refusing to run between 18:00 and 05:00 CT/);
 
       expect(getDbSpy).not.toHaveBeenCalled();
@@ -1302,7 +1311,11 @@ describe('a database error while writing', () => {
         : null;
 
     await expect(
-      runUndo({ file: applied.backupFile as string, apply: true }),
+      runUndo({
+        file: applied.backupFile as string,
+        apply: true,
+        allowNight: false,
+      }),
     ).rejects.toThrow(
       /connection reset by peer\. The undo did not complete: the rows are restored in one transaction, so none of them was restored by it\. Run the same command again\./,
     );
@@ -1323,6 +1336,7 @@ describe('an undo', () => {
     const counted = await runUndo({
       file: applied.backupFile as string,
       apply: false,
+      allowNight: false,
     });
 
     expect(counted).toMatchObject({ apply: false, rows: 7, restored: 0 });
@@ -1339,6 +1353,7 @@ describe('an undo', () => {
     const undone = await runUndo({
       file: applied.backupFile as string,
       apply: true,
+      allowNight: false,
     });
 
     expect(undone).toMatchObject({
@@ -1354,6 +1369,7 @@ describe('an undo', () => {
     const twice = await runUndo({
       file: applied.backupFile as string,
       apply: true,
+      allowNight: false,
     });
     expect(twice.restored).toBe(0);
     expect(twice.changedSince).toHaveLength(7);
@@ -1372,6 +1388,7 @@ describe('an undo', () => {
     const undone = await runUndo({
       file: applied.backupFile as string,
       apply: true,
+      allowNight: false,
     });
 
     expect(undone).toMatchObject({
@@ -1401,11 +1418,19 @@ describe('an undo', () => {
     const written = await tables();
 
     await expect(
-      runUndo({ file: applied.backupFile as string, apply: true }),
+      runUndo({
+        file: applied.backupFile as string,
+        apply: true,
+        allowNight: false,
+      }),
     ).rejects.toThrow(`was written for the database ${OTHER_DATABASE}`);
     // A count is refused too: the file is not this database's.
     await expect(
-      runUndo({ file: applied.backupFile as string, apply: false }),
+      runUndo({
+        file: applied.backupFile as string,
+        apply: false,
+        allowNight: false,
+      }),
     ).rejects.toThrow(`was written for the database ${OTHER_DATABASE}`);
 
     expect(getDbSpy).not.toHaveBeenCalled();
@@ -1416,9 +1441,9 @@ describe('an undo', () => {
     const bogus = join(dir, 'bogus.json');
     writeFileSync(bogus, '{"rows":[]}');
 
-    await expect(runUndo({ file: bogus, apply: true })).rejects.toThrow(
-      /is not a backup this script wrote/,
-    );
+    await expect(
+      runUndo({ file: bogus, apply: true, allowNight: false }),
+    ).rejects.toThrow(/is not a backup this script wrote/);
   });
 });
 
@@ -1487,7 +1512,7 @@ describe('the files it names', () => {
         runRepair(options({ planFile: 'bogus.json' })),
       ).rejects.toThrow(`${bogus} is not a dry-run plan this script wrote`);
       await expect(
-        runUndo({ file: 'bogus.json', apply: true }),
+        runUndo({ file: 'bogus.json', apply: true, allowNight: false }),
       ).rejects.toThrow(`${bogus} is not a backup this script wrote`);
 
       writeFileSync(
@@ -1530,7 +1555,11 @@ describe('the files it names', () => {
         JSON.stringify({ ...planJson(backup), database: OTHER_DATABASE }),
       );
       await expect(
-        runUndo({ file: join('plans', name ?? ''), apply: false }),
+        runUndo({
+          file: join('plans', name ?? ''),
+          apply: false,
+          allowNight: false,
+        }),
       ).rejects.toThrow(`${backup} was written for the database`);
     } finally {
       vi.mocked(process.cwd).mockRestore();
