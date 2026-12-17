@@ -320,9 +320,10 @@ describe('calibration examples — the IV percentile reads on 0-100 (2026-12-09)
 describe('calibration examples — no pre-rescore flow accuracy figures (2026-12-14)', () => {
   // The examples quoted the April NCP-alone figures (61%, 47%, 31%) and called
   // QQQ Net Flow and the ETF Tides "reliable". Rule 8 now states the December
-  // rescore, which puts QQQ Net Flow only slightly above chance and the ETF
-  // Tides at too few days to judge. The examples are the text the model copies
-  // most closely, so a stale figure there would sit beside Rule 8's own.
+  // rescore, which puts QQQ Net Flow and the ETF Tides a few points either side
+  // of chance, within luck, and leaves only the 0DTE Index at too few days to
+  // judge. The examples are the text the model copies most closely, so a stale
+  // figure there would sit beside Rule 8's own.
   it.each(MODES)('%s example quotes no flow accuracy figure', (mode) => {
     const example = getCalibrationExample(mode);
     expect(example).not.toMatch(/\d+% (directional )?accuracy/);

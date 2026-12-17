@@ -1051,8 +1051,9 @@ describe('analyze system prompt — the flow accuracy figures are the December r
   it.each([
     '31%',
     '47%',
-    // Bare "59%" and "61%" are real 9:00 figures now (SPY and QQQ ETF Tide,
-    // and the open-frame Market Tide), so only the April phrasings stay out.
+    // Bare "59%" and "61%" are not banned: 59% is the top of SPY Net Flow's
+    // interval (43–59%) and 61% is the open-frame Market Tide figure (E5b), so
+    // only the April phrasings stay out.
     '59% accurate',
     '61% accurate',
     '59% directional accuracy',
