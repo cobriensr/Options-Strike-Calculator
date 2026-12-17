@@ -90,12 +90,20 @@ class RollupPass:
 
     ``name`` keys ``state.rollup_last_success`` and the heartbeat's bookkeeping, so it
     is unique across the list ``build_passes`` returns.
+
+    ``own_failure_alarm`` marks a pass that sends its own alarm, with the detail of what
+    failed, before its ``run`` raises (the trade-volume passes send ``trade_volume_failed``
+    per session). ``_run_pass`` then logs the failure but sends no ``rollup_failed`` on
+    top of it: one failure is one email. The success stays unrecorded either way, so the
+    heartbeat's ``rollup_stuck`` is still the escalation after ``ROLLUP_STUCK_S`` of
+    failing.
     """
 
     name: str
     is_active: Callable[[datetime], bool]
     run: Callable[[datetime], Awaitable[None]]
     next_wake: Callable[[datetime], datetime]
+    own_failure_alarm: bool = False
 
 
 def build_passes(net_flow_mark: Callable[[], datetime | None] | None) -> list[RollupPass]:
@@ -214,7 +222,10 @@ async def _sleep_until(target: datetime) -> None:
 async def _run_pass(rollup: RollupPass, now: datetime) -> None:
     """Run one pass; a success is recorded, a failure is logged and sent once per session.
 
-    The failure does not end the loop, or skip the passes after this one.
+    The failure does not end the loop, or skip the passes after this one. A pass with its
+    own failure alarm (``RollupPass.own_failure_alarm``) is logged but not sent as
+    ``rollup_failed``: it has already alarmed, and ``rollup_stuck`` escalates a failure that
+    lasts. No success is recorded for it either.
     """
     try:
         await rollup.run(now)
@@ -226,14 +237,15 @@ async def _run_pass(rollup: RollupPass, now: datetime) -> None:
             extra={"rollup": rollup.name, **_error_fields(exc)},
             key=rollup.name,
         )
-        fire_once(
-            "rollup_failed",
-            rollup.name,
-            _today_et(now),
-            "rollup pass %s failed: %s",
-            rollup.name,
-            exc,
-        )
+        if not rollup.own_failure_alarm:
+            fire_once(
+                "rollup_failed",
+                rollup.name,
+                _today_et(now),
+                "rollup pass %s failed: %s",
+                rollup.name,
+                exc,
+            )
         return
     state.rollup_last_success[rollup.name] = now
 
@@ -1055,18 +1067,22 @@ class _TradeVolume:
         self._failed: dict[str, tuple[int, Exception]] = {}
 
     def passes(self) -> list[RollupPass]:
+        # Both file ``trade_volume_failed`` per session before they raise, so the generic
+        # ``rollup_failed`` is left out (``RollupPass.own_failure_alarm``).
         return [
             RollupPass(
                 name=TRADE_VOLUME_EVENING,
                 is_active=_evening_is_active,
                 run=self._run_evening,
                 next_wake=_no_early_wake,
+                own_failure_alarm=True,
             ),
             RollupPass(
                 name=TRADE_VOLUME_CATCHUP,
                 is_active=_catchup_is_active,
                 run=self._run_catchup,
                 next_wake=_no_early_wake,
+                own_failure_alarm=True,
             ),
         ]
 

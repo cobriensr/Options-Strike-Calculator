@@ -162,7 +162,11 @@ async def spawn():
 
 
 class _Probe:
-    """A fake pass that records its runs; ``fail`` makes each run raise it."""
+    """A fake pass that records its runs; ``fail`` makes each run raise it.
+
+    ``own_failure_alarm`` marks a pass that files its own failure alarm before it raises
+    (the trade-volume passes do), so ``_run_pass`` does not add ``rollup_failed``.
+    """
 
     def __init__(
         self,
@@ -171,11 +175,13 @@ class _Probe:
         active: Callable[[datetime], bool] = lambda _now: True,
         fail: Exception | None = None,
         next_wake: Callable[[datetime], datetime] = lambda now: now + timedelta(days=1),
+        own_failure_alarm: bool = False,
     ) -> None:
         self.runs: list[datetime] = []
         self.fail = fail
         self._active = active
         self._next_wake = next_wake
+        self._own_failure_alarm = own_failure_alarm
         self.name = name
 
     async def _run(self, now: datetime) -> None:
@@ -190,6 +196,7 @@ class _Probe:
             is_active=self._active,
             run=self._run,
             next_wake=self._next_wake,
+            own_failure_alarm=self._own_failure_alarm,
         )
 
 
@@ -321,6 +328,18 @@ def test_build_passes_has_the_net_flow_pass_when_a_mark_is_given():
         "trade_volume_evening",
         "trade_volume_catchup",
     ]
+
+
+def test_only_the_trade_volume_passes_file_their_own_failure_alarm():
+    # _TradeVolume._run alarms trade_volume_failed before it raises; _NetFlowPass.run does
+    # not (it raises, and rollup_failed is its alarm).
+    flags = {p.name: p.own_failure_alarm for p in build_passes(lambda: None)}
+
+    assert flags == {
+        "net_flow": False,
+        "trade_volume_evening": True,
+        "trade_volume_catchup": True,
+    }
 
 
 def test_build_passes_builds_the_trade_volume_passes_without_a_mark():
@@ -555,6 +574,48 @@ async def test_failed_pass_alarms_once_per_session_and_loop_continues(
     name, exc = kwargs["params"]
     assert (name, str(exc), type(exc)) == ("failing", "boom", RuntimeError)
     assert not task.done()
+
+
+async def test_a_pass_with_its_own_failure_alarm_does_not_also_send_rollup_failed(
+    monkeypatch, start_clock, fresh, events, spawn, service_log_records
+):
+    # A pass that files its own alarm before it raises (the trade-volume passes) would
+    # otherwise send two emails for one failure. The flag is on the pass, not its name.
+    clock = start_clock(_MONDAY_10_CT)
+    own = _Probe("own", fail=RuntimeError("boom own"), own_failure_alarm=True)
+    plain = _Probe("plain", fail=RuntimeError("boom plain"))
+    monkeypatch.setattr(rollups, "build_passes", lambda _mark: [own.rollup_pass, plain.rollup_pass])
+
+    spawn(run_rollups(None))
+    await clock.run_for(5 * _MINUTE)
+
+    assert len(own.runs) == len(plain.runs) == 6
+    # A failing pass without its own alarm still gets rollup_failed, and only it.
+    ((_template, kwargs),) = _only(events, _FAILED)
+    assert kwargs["params"][0] == "plain"
+    # The failure is still logged, with its traceback, and still not a success.
+    lines = [r for r in service_log_records if r.getMessage() == "rollup pass failed"]
+    assert sorted(r.rollup for r in lines) == ["own", "plain"]
+    assert fresh.rollup_last_success == {}
+
+
+async def test_a_pass_with_its_own_failure_alarm_still_escalates_to_rollup_stuck(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    # Skipping rollup_failed leaves the success unrecorded, so the heartbeat still
+    # escalates once the pass has been active for ROLLUP_STUCK_S without one.
+    clock = start_clock(_MONDAY_10_CT)
+    own = _Probe("own", fail=RuntimeError("boom own"), own_failure_alarm=True)
+    monkeypatch.setattr(rollups, "build_passes", lambda _mark: [own.rollup_pass])
+
+    spawn(run_rollups(None))
+    await clock.run_for(ROLLUP_STUCK_S)  # 15 minutes in: not yet over the limit
+    assert _only(events, _STUCK) == []
+
+    await clock.run_for(_MINUTE)
+    ((_template, kwargs),) = _only(events, _STUCK)
+    assert kwargs["params"] == ("own", ROLLUP_STUCK_S)
+    assert _only(events, _FAILED) == []
 
 
 async def test_failed_pass_alarms_again_on_the_next_session(
@@ -2600,12 +2661,13 @@ async def test_evening_retries_until_1730_ct(start_clock, fresh, events, spawn, 
     assert expected[-1] == _ct(14, 17, 25)
     assert tv_db.transaction_at == expected
     # A failing pass is not counted a success in the minutes between attempts either, so the
-    # heartbeat sees it: the session's alarm, the pass's alarm and the heartbeat's, each once.
+    # heartbeat sees it: the session's alarm, then the heartbeat's, each once. The pass files
+    # its own alarm, so ``rollup_failed`` is not sent on top of it.
     assert fresh.rollup_last_success == {}
     assert [t for t, _kw in events].count(_TV_FAILED) == 1
-    assert [t for t, _kw in events].count(_FAILED) == 1
+    assert [t for t, _kw in events].count(_FAILED) == 0
     assert [t for t, _kw in events].count(_STUCK) == 1
-    assert len(events) == 3
+    assert len(events) == 2
 
 
 async def test_a_failed_attempt_is_not_a_success_until_one_works(
@@ -2658,14 +2720,8 @@ async def test_failed_pass_alarms(start_clock, fresh, events, spawn, tv_db):
     spawn(run_rollups(None))
     await clock.run_for(2 * _MINUTE)
 
-    (failed,) = _only(events, _FAILED)
-    assert failed[1]["tags"] == {
-        "component": "rollups",
-        "alert": "rollup_failed",
-        "source": _EVENING,
-    }
-    assert failed[1]["params"][0] == _EVENING
-    assert str(failed[1]["params"][1]) == "insert broke"
+    # One failure is one alarm: the session's own, with no ``rollup_failed`` on top of it.
+    assert _only(events, _FAILED) == []
     (session_failed,) = _only(events, _TV_FAILED)
     assert session_failed[1]["tags"] == {
         "component": "rollups",

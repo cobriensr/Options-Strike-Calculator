@@ -269,7 +269,8 @@ Single asyncio process:
     15 minutes (`ROLLUP_STUCK_S`) without a success. It is silent while no pass
     is active. Each alarm (`rollup_failed`, `rollup_stuck`,
     `rollup_loop_failed`) goes out once per ET session, for each pass (and, for
-    `rollup_loop_failed`, each loop). Neither loop can end: a failure is
+    `rollup_loop_failed`, each loop). A pass that files its own failure alarm
+    (the trade-volume passes) skips `rollup_failed`. Neither loop can end: a failure is
     logged (one line a pass a minute, with its traceback) and the loop goes on,
     because the death of a background task exits the service. A pass whose
     `is_active` raises counts as inactive. One whose `next_wake` raises still
@@ -922,8 +923,10 @@ mark, so no `net_flow:` channel is needed.
     yesterday's session and an evening failure for today's are separate alarms.
     One session failing does not stop the next from being tried; the first error
     is raised after all have run.
-  - The raise then reaches the generic `rollup_failed` (once per pass and ET day),
-    and after 15 minutes of failure `rollup_stuck`.
+  - The pass files this alarm itself (`RollupPass.own_failure_alarm`), so the raise
+    is logged but does not also send the generic `rollup_failed`: one failure, one
+    email. The pass's success stays unrecorded, so `rollup_stuck` is the escalation,
+    once per pass and ET day, after 15 minutes of failure.
   - A deploy handoff can run a pass in two generations at once. The second's
     inserts find the first's keys and do nothing; if both are inside their
     transaction together, Postgres can abort one for a deadlock. That one raises,
