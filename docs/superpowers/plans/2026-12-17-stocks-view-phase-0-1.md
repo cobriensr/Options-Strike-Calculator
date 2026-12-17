@@ -1,0 +1,2616 @@
+# Stocks View, Phases 0 and 1: Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Run Phase 0's probes, then ship Phase 1. Phase 1 is an owner-only `#stocks` view. The owner types a ticker and gets the universe verdict and the core numbers, each with its state, formula, inputs and percentiles. The core numbers are the building blocks B1–B17, the valuation multiples, quality and profitability, growth and the basics of financial strength.
+
+**Architecture:**
+
+- The engine lives in `src/utils/stocks/`. It is pure, and the browser and the server share it.
+- The I/O lives in `api/_lib/stocks/`. It covers FMP, EDGAR, FRED and Schwab, plus an R2 raw cache and Redis.
+- Two owner-only GET endpoints return inputs only. The browser runs `computeAll`, and runs it again when the quote ticks or a setting changes.
+
+**Tech Stack:** TypeScript, React 19, Vite, Tailwind 4, Vercel Functions on Node 24, Zod v4, `@upstash/redis`, `@aws-sdk/client-s3` (for R2), vitest and Playwright.
+
+**Spec:** `docs/superpowers/specs/2026-12-16-stocks-view-design.md` (the design) and `docs/superpowers/specs/2026-12-16-stocks-view-metrics.md` (the catalog). Executors read both. Where they disagree, the design spec wins.
+
+**Scope.** This plan covers Phases 0 and 1 only. Phases 2 to 9 each get their own plan once the phase before has written its "As found" results to the design spec. The probes settle the field names, signs, endpoint paths and symbol forms those phases build on, so a plan written now would guess at them.
+
+## Global Constraints
+
+Every task's requirements include these.
+
+**Auth and endpoints**
+
+- Every stocks endpoint is owner-only. Each one uses `withDbReader('/api/stocks/<name>', 'stocks_<name>', 'owner', handler, { rateLimit: 0 })`, and the handler calls `rejectIfRateLimited` itself:
+  - The limits are `'stocks-lookup', 10` and `'stocks-quote', 30`.
+  - On a reject the handler calls `done({ status: 429 })` and returns.
+  - Why `rateLimit: 0`: the wrapper never limits the owner (spec Constraints, "Rate limits for the owner").
+- Each endpoint path goes into the `protect` array in `src/main.tsx` as `{ path: '/api/stocks/<name>', method: 'GET' }`: single quotes, `path` before `method`. `api/__tests__/botid-protect-sync.test.ts` fails otherwise.
+- Every response sets `Cache-Control: no-store`. The handler calls `done({ status })` before it writes the JSON.
+
+**Data sources and the lookup path**
+
+- No Neon in the lookup path. Lookups read and write only Redis, R2 and the outside APIs.
+- No analyst data. Two rules:
+  - `fmp-client.ts` refuses the catalog's banned endpoints: `/analyst-estimates`, price targets, `/grades*`, `/ratings-*`, the DCF endpoints, `/esg-ratings`, TipRanks, `/market-risk-premium` and their bulk files.
+  - It deletes `epsEstimated`, `revenueEstimated`, `forwardPriceToEarningsGrowthRatio` and `priceToFairValue` from every record before returning it.
+- US-dollar reporters only until Phase 9. The universe rule refuses the rest, as symbols and as peers.
+- All UW and Schwab traffic goes through `uwFetch` and `schwabFetch`. Phase 1's product code makes no UW calls at all.
+
+**Metric values and states**
+
+- A blank input is never 0. Every metric returns a `MetricState`: `'ok' | 'na' | 'stale' | 'missing' | 'disputed' | 'unavailable' | 'not_built'`.
+  - `unavailable` means the source failed. Its `reason` names the source.
+  - `not_built` names the phase, as in "arrives in P3".
+- A value undefined by the arithmetic gets state `na` with the condition as its reason. Examples: a P/E on negative earnings, or ROIC on negative capital ("n/a, negative capital"). The page never shows `Infinity` or `NaN`. Plan call: the spec's states have no separate "undefined".
+
+**Code rules**
+
+- Relative imports in `api/` and in `src/utils/**` carry `.js` extensions. Every JSON import in code that `api/` compiles carries `with { type: 'json' }`.
+- New env vars go into four places in the same commit as the code that reads them: the code, `api/_lib/env.ts` (a new `stocksSchema` merged into `envSchema`), the table in `docs/ENVIRONMENT.md` and `.env.example`.
+  - Claude may edit `.env.example`, because the env guard lets it through.
+  - Claude never edits `.env`, `.env.local` or any other `.env*` file.
+- R1: module state in `api/` is bounded. The only module-level state these modules add is the EDGAR limiter's single `{ second, count }` pair.
+- R4: every fetch path has tests for an upstream error, a malformed payload and a store failure, and each test asserts how the failure surfaces.
+
+**Tests and fixtures**
+
+- Tests never open a network connection: `src/__tests__/net-guard.ts` blocks every non-loopback socket. They also never touch Redis, R2 or Blob for real.
+  - Mock `fetch` with `vi.stubGlobal('fetch', …)`.
+  - Mock `../_lib/redis.js` and `../_lib/r2.js` with `vi.mock`.
+  - Mock `@aws-sdk/client-s3` only in `r2.test.ts`.
+- Fixtures are synthetic: hand-made numbers shaped like FMP's records. No recorded FMP payload is ever committed, because of FMP's personal licence.
+  - The universe `cases.json` holds classification flags only (`isEtf`, `exchange`, `sicCode`, forms and dates), never a financial figure.
+  - Probe output goes to the gitignored `docs/tmp/stocks-research/probe-out/`.
+
+**Constants (spec "Settings and constants")**
+
+| Constant                        | Value                                                                                                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| EDGAR rate                      | 8 requests a second across all instances; 4 per instance if Redis is down                                                                         |
+| FMP concurrency                 | 10 per lookup                                                                                                                                     |
+| Raw cache freshness             | 12 h                                                                                                                                              |
+| Refetch while FMP lags a filing | at most once every 5 min                                                                                                                          |
+| Newer-filing match              | `reportDate` more than 7 days after FMP's newest `date`                                                                                           |
+| Split-jump match                | within 20% of the factor                                                                                                                          |
+| Split test                      | only for factors ≥ 1.5 (or ≤ 1/1.5)                                                                                                               |
+| Recent-switcher window          | 5 years                                                                                                                                           |
+| Price refresh                   | 60 s while `marketOpen`                                                                                                                           |
+| Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s           |
+| `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                            |
+| Settings defaults               | hurdle 10%, margin of safety 25%                                                                                                                  |
+| Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request |
+| Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                       |
+| Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                         |
+| Peer fetch cap                  | at most 28 companies' FMP data per lookup (the 20 nearest plus 8 replacements), about 246 FMP calls in the worst case                             |
+
+**Coverage floors** (`vite.config.ts`, do not lower): `api/_lib/**` 95/98, endpoints 96/96, `src/utils/**` 96/98, `src/hooks/**` 94/97, `src/components/**` 87/94.
+
+**No owner reads in scope.** This plan creates no file under `valuation/`, `options/` or `forecast/`, and touches no auth or migration code. Phase 1's rows are plain ratios (spec Constraints: "Plain ratios (P/E, margins) are not trade math").
+
+**Workflow**
+
+- Phase 0 works in the main checkout (`F:\dev\strike-calculator`). Its probes are standalone scripts, and only the main checkout has `.env.local`; Claude may not create one in a worktree.
+- From Task 1 on, work in the worktree `.worktrees/stocks-p1` on the branch `stocks-p1`. A script that needs `.env.local` (Tasks 6, 25 and 33) is written in the worktree, landed on `main` with the part it needs, and run from the main checkout.
+- Commit per task. At the end of each part (0, 1a … 1f), once the review passes, land the work on `main` and push.
+  - Phase 1 touches no Railway path, so push timing doesn't matter.
+  - Pushing deploys Vercel. Every endpoint is owner-only, and the tab appears only after 1e.
+- One implementer at a time.
+
+## Owner gates
+
+- **G0, before Task 0.1.** The owner adds two lines to `.env.local`:
+  - `SEC_USER_AGENT`, a name and a contact email.
+  - `FMP_API_KEY`, FMP's free Basic key.
+- **G1, before Task 6 (the 1a probes).** The owner:
+  - buys FMP Ultimate, month to month;
+  - replaces `FMP_API_KEY` in `.env.local` with the Ultimate key;
+  - sets `FMP_API_KEY` and `SEC_USER_AGENT` on Vercel for Production and Preview.
+- **G2, Task 25.** Two writes to the shared R2 bucket wait for the owner's yes, because the `r2-storage` skill says to ask before deleting or overwriting anything in the bucket, and `gexbot-eod/` objects can't be fetched again:
+  - **The lifecycle rule.** The script's dry run prints the bucket's whole lifecycle configuration before and after the merge. The owner reads it, and only then does the script run with `--apply`. If the token can't write lifecycle rules, the owner adds the `stocks/raw/` 2-day rule in the Cloudflare dashboard instead.
+  - **One `--apply` run of the purge,** on a seeded test object and Redis key, so its delete path has run once before it's needed.
+  - Task 25 doesn't pass until the rule is in place and `--check` passes.
+- **Stop rule.** Stop and ask the owner before going on if any of these happens:
+  - A Phase 0 or 1a probe contradicts something the spec relies on. Examples: FMP's cash-flow signs are mixed within a field; FMP's `capitalLeaseObligations*` include operating leases (Task 0.5); forced `tool_choice` doesn't return 400; EDGAR blocks Vercel's IPs.
+  - The R2 lifecycle can't be set.
+  - The measured lookup exceeds 3 MB.
+
+## Review Focus
+
+The inputs most likely to bite the owner. Each item names the task whose tests own it:
+
+1. **A ticker typed in another form** (`brk.b`, `BRK/B`, `ko`): it becomes `BRK-B` and `KO` and looks up normally. A ticker that fails the pattern gets a plain message, not a fetch. Task 1 and Task 32.
+2. **A symbol FMP doesn't know**, where `/profile` returns `[]`: refused with "XYZ wasn't found at FMP.", not a 500. Task 11.
+3. **A young company with 2 years of history.** Every 3-, 5- and 10-year row shows `missing` with the reason "needs N years; has 2", N being that row's window. No row computes on a short window, and none shows NaN. Tasks 19 and 20.
+4. **Zero or negative denominators** (negative equity, negative EBIT, zero revenue): state `na` with the condition, never `Infinity`. Tasks 16, 17 and 18.
+5. **A lookup while the long price history is unavailable.** The own-history rows (1.16, 15.3's percentiles) show `unavailable` naming FMP. Today's multiples still compute from the quote. Task 15 and Task 23.
+
+## File map
+
+| File                                                                                                                   | Responsibility                                                                      | Task       |
+| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------- |
+| `scripts/_probe-stocks-*.ts`                                                                                           | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts) | 0.1–0.4, 6 |
+| `src/utils/stocks/symbols.ts`                                                                                          | Canonical symbol and per-vendor forms (browser and server)                          | 1          |
+| `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                      | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas  | 2          |
+| `api/_lib/stocks/edgar-rate.ts`                                                                                        | Shared 8/s EDGAR limiter                                                            | 3          |
+| `api/_lib/stocks/edgar-client.ts`                                                                                      | `submissions` projection, Redis 1 h                                                 | 4          |
+| `src/utils/stocks/types.ts`, `result.ts`                                                                               | Shared types and state constructors                                                 | 7          |
+| `scripts/_lib/json-import-attributes.mjs`                                                                              | JSON-import scope check                                                             | 7          |
+| `src/utils/stocks/company-type.ts`, `company-types.json`, `applicability.ts`                                           | 10.0 and the §18 matrix                                                             | 8          |
+| `src/utils/stocks/universe/{rule,cases}.json`, `evaluate.ts`                                                           | The universe rule, pure                                                             | 9          |
+| `api/_lib/r2.ts` (+`r2GetObject`), `api/_lib/stocks/raw-cache.ts`                                                      | R2 raw cache                                                                        | 10         |
+| `api/_lib/stocks/security.ts`                                                                                          | Gathers the rule's facts and applies it                                             | 11         |
+| `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`             | Normalization                                                                       | 12, 13     |
+| `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                  | Row registry, the computer registry and `computeAll`                                | 15         |
+| `src/utils/stocks/metrics/*.ts`                                                                                        | Building blocks and the Phase 1 rows                                                | 14, 16–20  |
+| `src/utils/stocks/peer-figures.ts`                                                                                     | A peer's ranked figures through `computeAll` (server side)                          | 19         |
+| `api/_lib/stocks/rates.ts`, `market.ts`, `peers.ts`, `lookup.ts`                                                       | I/O and orchestration                                                               | 21–24      |
+| `api/stocks/lookup.ts`, `api/stocks/quote.ts`                                                                          | Endpoints                                                                           | 24         |
+| `api/_lib/stocks/r2-maintenance.ts`, `scripts/stocks-purge-fmp.ts`, `scripts/stocks-r2-lifecycle.ts`                   | Licence purge, lifecycle rule; the tested merge and key selection                   | 25         |
+| `src/hooks/useViewMode.ts`, `ViewToggle.tsx`, `App.tsx`, `AppHeader/index.tsx`                                         | Third view                                                                          | 26         |
+| `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts` | Fetching and route state                                                            | 27         |
+| `src/components/Stocks/*`                                                                                              | The view                                                                            | 28–31      |
+| `e2e/stocks.spec.ts`                                                                                                   | Owner-path E2E                                                                      | 32         |
+
+---
+
+## Phase 0: probes (no product code)
+
+Each probe:
+
+- loads `.env.local` with `import { config } from 'dotenv'; config({ path: '.env.local' })`;
+- runs from the repo root with `npx tsx scripts/<name>.ts`;
+- prints counts and shapes and never prints a key (redact `apikey=` in every logged URL);
+- writes raw output to `docs/tmp/stocks-research/probe-out/<probe>/`, which is gitignored.
+
+Commit only the script.
+
+### Task 0.1: FMP probe on the Basic key
+
+**Files:** Create `scripts/_probe-stocks-fmp.ts`
+
+- [ ] **Step 1: Write the probe.** Base `https://financialmodelingprep.com/stable/`. Pick the symbols from what the Basic key covers: AAPL, MSFT, JPM, KO, NVDA and WMT, plus an ADR if Basic covers one. For each, call these endpoints: `profile`, `sec-profile`, `income-statement`, `balance-sheet-statement` and `cash-flow-statement` (each with `period=annual` and `period=quarter`), `splits`, `dividends`, `quote`, `historical-price-eod/full`, `earnings`, `company-screener`, `stock-peers`, `financial-statement-symbol-list`, `treasury-rates`, `historical-employee-count` (for 3.27), `enterprise-values` (annual and quarter, for its per-period `numberOfShares`) and `shares-float` (for today's `outstandingShares`). The catalog's B2 names these two as FMP's point-in-time share counts; `/profile` carries none. For each endpoint print:
+  - the HTTP status;
+  - the top-level type and the record count;
+  - the first record's keys;
+  - every field that is `0`, and every field that is `null`;
+  - for the cash-flow statement, the sign (`+`, `-`, `0` or `null`) of each field in the catalog's B11 sign list across every record. The list is `capitalExpenditure`, `investmentsInPropertyPlantAndEquipment`, `commonDividendsPaid`, `preferredDividendsPaid`, `netDividendsPaid`, `commonStockRepurchased`, `acquisitionsNet`, `incomeTaxesPaid`, `interestPaid`, `netStockIssuance`, `netDebtIssuance`, `shortTermNetDebtIssuance`, `longTermNetDebtIssuance`, `changeInWorkingCapital` and the three section totals.
+
+  Also print:
+  - whether `/profile` carries `cik`, and the `/quote` field names (the spec's quote shows the day's change);
+  - the `period` labels in each quarterly statement set, and whether it has a `Q4` row dated at the fiscal-year end (Task 24's refetch rule depends on it);
+  - for AAPL and WMT, the latest annual `capitalLeaseObligationsCurrent` and `capitalLeaseObligationsNonCurrent`, for Task 0.5 to compare with EDGAR's lease tags;
+  - for `shortTermInvestments`, `longTermInvestments`, `acquisitionsNet` and `stockBasedCompensation`, each record where the field is 0, with `cashAndShortTermInvestments` and `cashAndCashEquivalents` beside the first;
+  - for JPM, the latest annual and quarterly `revenue`, `costOfRevenue`, `grossProfit`, `operatingIncome`, `totalCurrentAssets` and `totalCurrentLiabilities`: what FMP fills in for a bank, which Task 12 marks `na` whatever it is;
+  - for NVDA, `shares-float`'s date field, to see how current FMP keeps the count (Task 13 uses it only when it is dated after a split);
+  - in the statement records, every value field that is `null` in any record, so Task 2's schemas take null where FMP sends it.
+
+- [ ] **Step 2: Run it.** `npx tsx scripts/_probe-stocks-fmp.ts`. Expected: one block per symbol and endpoint. A 402 or 403 means the Basic key doesn't cover that endpoint; record which ones.
+- [ ] **Step 3: Commit.** `git add -- scripts/_probe-stocks-fmp.ts && git commit -m "chore(stocks): Add the Phase 0 FMP probe"`, with the Co-Authored-By line.
+
+### Task 0.2: UW and Schwab probe
+
+**Files:** Create `scripts/_probe-stocks-uw-schwab.ts`
+
+- [ ] **Step 1: Write the probe.** Load the `unusual-whales-api` skill first. Call through `uwFetch` and `schwabFetch` so the shared caps apply, one call each.
+  - **UW.** Call each of the catalog's 13 "UW calls per lookup" paths for AAPL: `/shorts/{t}/interest-float/v2`, `/shorts/{t}/data`, `/etfs/{t}/exposure`, `/shorts/{t}/volume-and-ratio`, `/stock/{t}/options-volume`, `/option-trades/flow-alerts?ticker_symbol=`, `/congress/recent-trades?ticker=`, `/stock/{t}/interpolated-iv`, `/stock/{t}/volatility/term-structure`, `/stock/{t}/volatility/context`, `/stock/{t}/option-contracts`, `/seasonality/{t}/monthly` and `/seasonality/{t}/year-month`.
+    - For each, print the status, the field names and the `x-uw-*` usage headers.
+    - Find the endpoint that lists optionable underlyings, using UW's `llms.txt` docs index, and print its shape.
+  - **Schwab.**
+    - Call `/quotes?symbols=BRK/B,BRK.B,BRK-B,BF/B,BF.B,BF-B&fields=quote` and print which forms come back and which land under `errors`.
+    - Call `/chains?symbol=AAPL&contractType=ALL&fromDate=<+7d>&toDate=<+120d>&strikeCount=20` once and print the response size and its top-level keys (this is for Phase 4).
+  - **UW symbol forms.** Call UW with BRK-B in each form and print which one works.
+- [ ] **Step 2: Run it.** `npx tsx scripts/_probe-stocks-uw-schwab.ts`. Expected: one block per call. UW REST is safe from the dev box; the one-machine rule covers only the websocket.
+- [ ] **Step 3: Commit,** as in 0.1: `chore(stocks): Add the Phase 0 UW and Schwab probe`.
+
+### Task 0.3: EDGAR probe
+
+**Files:** Create `scripts/_probe-stocks-edgar.ts`
+
+- [ ] **Step 1: Write the probe.**
+  - **Request rules.** Send `User-Agent: process.env.SEC_USER_AGENT` and `Accept-Encoding: gzip`, with 125 ms between requests (8 a second).
+  - **Filers.** AAPL (CIK 320193), JPM (19617), PGR (80661), O (726728), DUK, XOM, CRM, WMT, TD, and one company with an S-1 in the last 12 months. Name the IPO in the output.
+  - **For each filer:**
+    - the `submissions` JSON size, the oldest `recent` date, the `filings.files` count with each file's `filingFrom` and `filingTo`, `stateOfIncorporation` and `sic`;
+    - the latest 10-K's `FilingSummary.xml` R-file list;
+    - whether a heading regex can extract Items 1, 1A, 3, 7, 7A, 8 and 9A from its primary document. Print the length found per item, and save each section to `probe-out/edgar/{cik}/{accession}/{item}.txt` for Task 0.4;
+    - from `companyfacts`, whether each parity tag in the spec's table exists for the latest period.
+  - **The readers' other inputs,** for AAPL, JPM and O only, saved beside the sections for Task 0.4:
+    - the prior year's 10-K Item 1A (the risk-factor reader compares the two years);
+    - the EX-99.1 exhibit of the latest 4 8-Ks carrying Item 2.02 (the earnings releases the MD&A reader reads);
+    - the latest DEF 14A's "Compensation Discussion and Analysis" section;
+    - from `submissions`, the 24-month list of 8-K items, `S-3`, `S-3ASR` and `424B5` filings, and `UPLOAD` and `CORRESP` letters (the governance reader's lists).
+  - **Leases.** For AAPL and WMT, the latest period's `FinanceLeaseLiability`, `FinanceLeaseLiabilityCurrent`, `FinanceLeaseLiabilityNoncurrent`, `OperatingLeaseLiability`, `OperatingLeaseLiabilityCurrent` and `OperatingLeaseLiabilityNoncurrent` from `companyfacts`. The catalog's B4 asks Phase 0 to settle what FMP's lease fields hold.
+  - **Time zone.** For AAPL, set `acceptanceDateTime` beside the "Accepted" time on its filing index page.
+  - **Ticker form.** From `https://www.sec.gov/files/company_tickers.json`, print the entries for BRK-B and BF-B. Task 1's `toEdgarTicker` uses EDGAR's form, and Task 11 looks CIKs up in this file.
+  - **First filing.** For JPM and FERG, the oldest `filingFrom` among `filings.files` (else the oldest `recent` row). Task 4 reads a young CIK's pages in full.
+  - **Paging.** For JPM, page `filings.files` back 24 months and print how many pages that took.
+- [ ] **Step 2: Run it.** `npx tsx scripts/_probe-stocks-edgar.ts`. Expected: one block per filer, and no 403. A 403 means `SEC_USER_AGENT` is missing or malformed.
+- [ ] **Step 3: Commit:** `chore(stocks): Add the Phase 0 EDGAR probe`.
+
+### Task 0.4: Claude, Ken French and FRED probes
+
+**Files:** Create `scripts/_probe-stocks-claude.ts` and `scripts/_probe-stocks-fred.ts`
+
+- [ ] **Step 1: Write the Claude probe.** Load the `claude-api` skill first.
+  - **Readers.** On the AAPL, JPM and O inputs saved by 0.3, run five of the spec's six readers ("Claude pipeline"), with draft prompts. Each reader is `claude-opus-5-5` with `output_config: { effort: 'medium', format: <JSON schema> }`, adaptive thinking and streaming. Each reads:
+    - **Risk factors:** this year's and last year's Item 1A, with a code-made paragraph diff.
+    - **MD&A:** Item 7 and the 4 earnings-release exhibits.
+    - **Notes:** Item 8's notes and Item 3.
+    - **Governance and events:** the 8-K item list, Item 9A, the proxy's compensation section, the shelf list and the comment-letter list.
+    - **Business and moat:** Item 1.
+    - **Earnings call** needs an FMP transcript, which the Basic key doesn't cover. Its cost is estimated from the MD&A reader's cost per input token at a 20,000-token transcript, recorded as an estimate, and measured in Phase 5.
+  - **Synthesis.** Run one call on `claude-fable-5-2` with `effort: 'high'`, the same `format`, and the beta client with `betas: ['server-side-fallback-2026-07-01']` and `fallbacks: 'default'`. This confirms that `format` and `fallbacks` work in one request.
+  - **The 400 check.** Make one call with `tool_choice: { type: 'any' }` and expect a 400.
+  - **Output.** For each call, print `usage`, latency and dollars (Opus 5.5 at $4/$20 per million tokens in and out; Fable 5.2 at $8/$40).
+  - **Budget.** About $6–12 in all (three runs at the spec's $2–4 each).
+- [ ] **Step 2: Write the FRED probe.**
+  - **With the key.** Fetch `DGS10` through `https://api.stlouisfed.org/fred/series/observations` with `FRED_API_KEY`.
+  - **Without the key.** Fetch `https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10`, and confirm which parameter sets the start date (try `cosd`).
+  - **Print** each one's first and last rows, and how a holiday "." looks.
+- [ ] **Step 3: Read Ken French's data library.** Read the page (WebFetch on `https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html`) and record the breakpoint file layout and the terms of use. No script.
+- [ ] **Step 4: Run both scripts.** `npx tsx scripts/_probe-stocks-claude.ts` and `npx tsx scripts/_probe-stocks-fred.ts`.
+- [ ] **Step 5: Commit:** `chore(stocks): Add the Phase 0 Claude and FRED probes`.
+
+### Task 0.5: Record "As found" (Phase 0)
+
+**Files:** Modify `docs/superpowers/specs/2026-12-16-stocks-view-design.md`, adding a new `## As found` section at the end with the subsection `### Phase 0 (date)`.
+
+- [ ] **Step 1: Write the findings with Edit, not Write,** so the spec gate treats the change as a status edit. Record:
+  - **FMP:** each endpoint path that worked, with its fields. The cash-flow sign table (field, then FMP's sign); a field whose sign varies between records is a stop. Zero and null behaviour. Whether `/profile` carries `cik`. The `/quote` fields, including the day's change. Whether `/treasury-rates` works on Basic. Also:
+    - **Zeros.** The fields that hold real zeros, each checked against a total where one exists. These join `OFTEN_ZERO_FIELDS` (Task 12).
+    - **Q4 rows.** Whether the quarterly sets carry a `Q4` row dated at the fiscal-year end.
+    - **Leases.** Whether FMP's `capitalLeaseObligations*` match EDGAR's finance-lease tags or include the operating-lease ones. Including operating leases is a stop: B4 and B6 assume finance leases only.
+    - **Shares.** The `enterprise-values` `numberOfShares` and `shares-float` `outstandingShares` fields, and how far back the per-period counts go.
+  - **UW:** each of the 13 paths (works, its fields, or 404), the optionable-list endpoint, the `x-uw-*` headers, and the UW form of BRK-B.
+  - **Schwab:** its symbol form, and the chain's size at 20 strikes.
+  - **EDGAR:** what was found, including the `acceptanceDateTime` time zone and JPM's page count.
+  - **Claude:** usage, cost and latency for each reader and the synthesis, with the earnings-call reader marked as an estimate; whether the 400 was confirmed; whether `format` and `fallbacks` worked together.
+  - **FRED:** the keyless parameter for the start date.
+  - **Ken French:** the file layout and terms.
+- [ ] **Step 2: Check each finding against the spec,** using the Stop rule in "Owner gates". Bring any contradiction to the owner before Phase 1.
+- [ ] **Step 3: Commit:** `docs(spec): Record the stocks Phase 0 probe results`.
+
+---
+
+## Phase 1a: clients and the 1a probes
+
+### Task 1: `symbols.ts`
+
+**Files:**
+
+- Create `src/utils/stocks/symbols.ts`. The browser's lookup box and the server both use it, and ESLint forbids `src/` from importing `api/`.
+- Test: `src/__tests__/stocks/symbols.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** As found, Phase 0, for each vendor's symbol form.
+- **Produces:**
+
+```ts
+export const SYMBOL_PATTERN = /^[A-Z][A-Z0-9.-]{0,9}$/; // spec, the lookup box
+export function canonicalSymbol(input: string): string | null; // trims, uppercases, '.' or '/' class separators → '-'; null if it fails the pattern
+export function toSchwabSymbol(canonical: string): string;
+export function toUwSymbol(canonical: string): string;
+export function toEdgarTicker(canonical: string): string;
+```
+
+- [ ] **Step 1: Write the failing tests.**
+
+```ts
+it.each([
+  ['ko', 'KO'],
+  [' brk.b ', 'BRK-B'],
+  ['BRK/B', 'BRK-B'],
+  ['bf-b', 'BF-B'],
+])('canonicalSymbol(%j) is %j', (input, out) =>
+  expect(canonicalSymbol(input)).toBe(out),
+);
+it.each(['', '1ABC', 'TOOLONGSYMBOL1', 'KO$'])('rejects %j', (s) =>
+  expect(canonicalSymbol(s)).toBeNull(),
+);
+it('converts BRK-B to each vendor form found in Phase 0', () => {
+  expect(toSchwabSymbol('BRK-B')).toBe(/* As found */);
+  expect(toUwSymbol('BRK-B')).toBe(/* As found */);
+  expect(toEdgarTicker('BRK-B')).toBe(/* As found */);
+});
+```
+
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/symbols.test.ts`. Expected: FAIL, because the module doesn't exist yet.
+- [ ] **Step 3: Implement** the four functions with the forms from As found.
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit.** Run `npm run review`. Then `git add -- src/utils/stocks/symbols.ts src/__tests__/stocks/symbols.test.ts && git commit` with `feat(stocks): Add the canonical symbol and vendor forms`.
+
+### Task 2: `fmp-client.ts` and `FMP_API_KEY`
+
+**Files:**
+
+- Create `api/_lib/stocks/fmp-client.ts` and `api/_lib/stocks/fmp-schemas.ts`
+- Test: `api/__tests__/stocks-fmp-client.test.ts`
+- Modify `api/_lib/env.ts`, `docs/ENVIRONMENT.md`, `.env.example`
+
+**Interfaces:**
+
+- **Consumes:** nothing from earlier tasks. It doesn't use `withRetry` (`api/_lib/uw-fetch.ts`), whose comment says interactive endpoints should not: its retries and backoff can hold one call for about a minute. The client retries once on its own, after 500 ms, on a 429, a 5xx or a network error. A timeout isn't retried, because it has already cost 10 s.
+- **Produces:**
+
+```ts
+export const FMP_BASE = 'https://financialmodelingprep.com/stable/';
+export const FMP_LOOKUP_CONCURRENCY = 10;
+export const FMP_TIMEOUT_MS = 10_000;
+export const FMP_ANALYST_FIELDS = [
+  'epsEstimated',
+  'revenueEstimated',
+  'forwardPriceToEarningsGrowthRatio',
+  'priceToFairValue',
+] as const;
+export type FmpEndpoint =
+  | 'profile'
+  | 'sec-profile'
+  | 'income-statement'
+  | 'balance-sheet-statement'
+  | 'cash-flow-statement'
+  | 'splits'
+  | 'dividends'
+  | 'quote'
+  | 'historical-price-eod/full'
+  | 'earnings'
+  | 'company-screener'
+  | 'stock-peers'
+  | 'financial-statement-symbol-list'
+  | 'treasury-rates'
+  | 'historical-employee-count'
+  | 'enterprise-values'
+  | 'shares-float';
+export class FmpError extends Error {
+  readonly endpoint: FmpEndpoint;
+} // every FMP failure; callers catch this one class
+export class FmpHttpError extends FmpError {
+  readonly status: number;
+} // message: `FMP ${status} ${endpoint}`
+export class FmpPayloadError extends FmpError {
+  readonly issues: string[];
+}
+export class FmpUnreachableError extends FmpError {
+  readonly reason: 'timeout' | 'network';
+} // message: `FMP ${reason} ${endpoint}`
+export interface FmpSession {
+  get(
+    endpoint: FmpEndpoint,
+    params: Record<string, string | number | boolean>,
+  ): Promise<unknown[]>;
+}
+export function createFmpSession(): FmpSession; // one per lookup; holds its own limiter of FMP_LOOKUP_CONCURRENCY
+
+// fmp-schemas.ts
+export const FMP_RECORD_SCHEMAS: Record<FmpEndpoint, z.ZodType>; // z.looseObject per endpoint
+export function parseRecords<T>(endpoint: FmpEndpoint, records: unknown[]): T[]; // any bad record → FmpPayloadError naming the endpoint and the field
+export function partitionRecords<T>(
+  endpoint: FmpEndpoint,
+  records: unknown[],
+): { valid: T[]; invalid: { raw: unknown; issues: string[] }[] };
+```
+
+**Notes:**
+
+- **Who checks a record.** The client checks only that the body is an array of objects, and strips `FMP_ANALYST_FIELDS` from each object. It doesn't check records against their schemas, because what to do with a bad record differs by caller:
+  - The statements (Task 12) and the screener (Task 23) call `partitionRecords`, keep the good records, and decide about the bad ones themselves.
+  - Every other caller calls `parseRecords`, which throws on any bad record.
+- Each endpoint's schema in `FMP_RECORD_SCHEMAS` is a Zod `z.looseObject` holding the fields the catalog reads, as Phase 0 found them.
+  - **Required fields are only the ones a record means nothing without.** For a statement: `date`, `period`, `acceptedDate`, `filingDate` and `reportedCurrency`. Every value field is `z.number().nullable().optional()`. A null or absent value is not a malformed record: Task 12 turns it into `missing` ("FMP sent no value"). Otherwise one null R&D figure in a recent quarter would fail every lookup of that company with a 502.
+  - A value of the wrong type, such as a string where a number belongs, is still malformed.
+- **Errors.** Every failure is an `FmpError`: an HTTP status, a malformed body, a timeout or a network error. A caller that catches `FmpError` can't miss one, so none escapes as a bare 500.
+- The paths come from As found. A path outside `FmpEndpoint` can't be typed. A runtime guard also checks the URL against the banned list and throws before fetching.
+- The env var: add `FMP_API_KEY: z.string().min(1).optional()` to a new `stocksSchema`, merged into `envSchema`. Read it with `requireEnv('FMP_API_KEY')`.
+  - `docs/ENVIRONMENT.md` row: ``| `FMP_API_KEY` | Stocks view (Vercel; Railway `nightly` from Phase 2) |``.
+  - `.env.example`: a "Stocks view" banner and `FMP_API_KEY=`.
+
+- [ ] **Step 1: Write the failing tests.** Stub `fetch` with `vi.stubGlobal`. Use fake timers for the retry backoff.
+
+```ts
+it('strips analyst fields at the boundary', async () => {
+  fetchReturns([{ symbol: 'KO', date: '2026-10-21', epsEstimated: 0.7, revenueEstimated: 1e10 }]);
+  const [row] = (await createFmpSession().get('earnings', { symbol: 'KO' })) as Record<string, unknown>[];
+  expect(row).not.toHaveProperty('epsEstimated');
+  expect(row).not.toHaveProperty('revenueEstimated');
+  expect(row.date).toBe('2026-10-21');
+});
+it('refuses a banned endpoint before fetching', async () => {
+  await expect(createFmpSession().get('analyst-estimates' as never, {})).rejects.toThrow(/banned/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+it('retries a 429 once, then throws FmpHttpError 429', ...);  // two 429s → status 429, two fetches
+it('throws FmpHttpError on a 500 after one retry', ...);
+it('a network error retries once, then throws FmpUnreachableError network', ...); // fetch rejects TypeError twice
+it('a timeout throws FmpUnreachableError timeout after 10 s, with no retry', ...);  // fake timers; one fetch
+it('every failure is an FmpError', ...);                       // the four kinds above
+it('throws FmpPayloadError when profile is not an array', ...); // body {}
+it('passes a record with a bad field through; parseRecords then throws naming the field', ...);
+it('partitionRecords keeps the good records and lists the bad ones with their issues', ...);
+it('a statement record with a null or absent value field is valid; a string in a value field is not', ...);
+it('a statement record without acceptedDate is invalid', ...);
+it('never puts the key in an error or a log line', ...);        // FMP_API_KEY='SECRETKEY' appears in no message or logger call
+it('runs at most 10 requests at once per session', ...);         // 25 gets with held promises, peak in-flight 10
+it('throws a named error when FMP_API_KEY is unset', ...);
+```
+
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-fmp-client.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement** the client, the record schemas, the env schema group, the doc row and the `.env.example` lines.
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit.** `npm run review`, then commit the six files with `feat(stocks): Add the FMP client with the analyst-field strip`.
+
+### Task 3: `edgar-rate.ts`
+
+**Files:**
+
+- Create `api/_lib/stocks/edgar-rate.ts`
+- Test: `api/__tests__/stocks-edgar-rate.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** `limiterRedis` and `isRedisConfigured`.
+- **Produces:**
+
+```ts
+export const EDGAR_RATE_PER_SECOND = 8;
+export const EDGAR_FALLBACK_PER_INSTANCE = 4;
+export async function acquireEdgarSlot(): Promise<void>; // resolves when a request may go
+```
+
+**Behaviour:**
+
+- `limiterRedis.pipeline().incr(k).expire(k, 2).exec()` with `k = stocks:edgar:rate:{epochSecond}`.
+- At a count of 8 or less, the call returns. Above 8, it waits until the next second and tries again.
+- When Redis throws, or isn't configured, it falls back to one module-level `{ second, count }` pair with a limit of 4 a second.
+
+- [ ] **Step 1: Write the failing tests** with fake timers:
+  - `allows 8 in one second, then waits for the next`: the 9th call resolves only after the clock crosses the second.
+  - `falls back to 4 a second when Redis throws`.
+  - `falls back when Redis is not configured`.
+  - `keeps one second of state` (R1): after two seconds, the module holds a single pair.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-edgar-rate.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the shared EDGAR rate limiter`.
+
+### Task 4: `edgar-client.ts` (the `submissions` projection) and `SEC_USER_AGENT`
+
+**Files:**
+
+- Create `api/_lib/stocks/edgar-client.ts`
+- Test: `api/__tests__/stocks-edgar-client.test.ts`
+- Modify `api/_lib/env.ts`, `docs/ENVIRONMENT.md`, `.env.example`
+
+**Interfaces:**
+
+- **Consumes:** `acquireEdgarSlot` (Task 3) and `limiterRedis`.
+- **Produces:**
+
+```ts
+export class EdgarNotConfiguredError extends Error {}
+export class EdgarHttpError extends Error {
+  readonly status: number;
+} // message `EDGAR ${status} ${path}`
+export interface FilingRow {
+  form: string;
+  filingDate: string;
+  reportDate: string | null;
+  accession: string;
+  items: string[];
+  primaryDocument: string;
+  acceptanceDateTime: string;
+}
+export type WatchedForm = '10-K' | '10-Q' | 'DEF 14A' | '20-F' | '40-F';
+export interface SubmissionsProjection {
+  cik: string;
+  name: string;
+  sic: string | null;
+  sicDescription: string | null;
+  stateOfIncorporation: string | null;
+  exchanges: string[];
+  tickers: string[];
+  windowMonths: 24 | 60;
+  filings: FilingRow[];
+  firstFilingDate: string | null; // the CIK's first filing: the oldest filingFrom in filings.files, else the oldest recent row
+  latestByForm: Partial<Record<WatchedForm, FilingRow>>;
+  fetchedAt: string;
+}
+export function isUsIncorporation(code: string | null): boolean; // the 50 states, DC, PR and US territories; blank → false
+export async function getSubmissionsProjection(
+  cik: string,
+): Promise<SubmissionsProjection>;
+```
+
+**Behaviour:**
+
+- **Fetching.** Fetch `https://data.sec.gov/submissions/CIK{10-digit}.json`.
+  - The window is 24 months. It is 60 months when `isUsIncorporation` is false; a blank code reads 60 too. Plan call: a blank state is treated as foreign, the safe side.
+  - Page through each `filings.files` entry whose `filingTo` is on or after the window's start, newest first. Every request goes through `acquireEdgarSlot`.
+  - **A young CIK is read in full.** When `firstFilingDate` is within the last 5 years, every `filings.files` page is read, whatever the window. A redomiciled company's successor files its 8-K12B under its new CIK, at the start of that CIK's history. So reading a young CIK in full finds the 8-K12B at any age up to 5 years, and a CIK older than 5 years can't hold a successor's 8-K12B from the last 5. A young CIK has few pages. Plan call: a successor that reuses an existing registrant's CIK, which is rare, is missed outside the window.
+- **The rows read** are all of `recent`, plus the pages read. `recent` can reach further back than the window, and the universe rule needs those older rows: an 8-K12B up to 5 years old, or a 20-F or 40-F.
+- **The rows kept.** `filings` keeps every 8-K row read (Phase 5's governance reader reads their items), and the newest row of each other form. Every check the rule makes is "a form filed within N years", which the newest row answers. This keeps the cached value small: JPMorgan's `recent` block alone is 4.65 MB, mostly 424B2 and FWP rows.
+  - `latestByForm` comes from every row read, so `recent` older than the window still counts.
+  - Amendments (`/A`) don't count for 10-K or 10-Q.
+  - An 8-K's `items` is split on `,`.
+- **Caching.** Cache in Redis under `stocks:edgar:sub:v1:{cik}` for 3,600 s.
+  - The cached value is validated with Zod on read.
+  - A read error, or an invalid cached value, fetches fresh.
+  - A write error is logged at `warn` and dropped.
+- **The env var.** Add `SEC_USER_AGENT` to `stocksSchema`, with its doc row and `.env.example` line. When it is unset, the client throws `EdgarNotConfiguredError` before fetching.
+- **Timeout.** 10 s per request.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `pages filings.files for a filer whose 24 months span recent and a page`. The fixture is JPM-shaped, with `recent` back to 2025-12-16 on a "today" of 2026-12-17. The test asserts:
+    - the page with `filingTo` 2025-12-15 is fetched;
+    - a page ending 2024-01-01 is not;
+    - rows from both appear.
+  - `reads 60 months for a company incorporated outside the US`, with `stateOfIncorporation: 'L2'`.
+  - `keeps the latest 10-K, 10-Q, DEF 14A, 20-F and 40-F from every row read, ignoring /A`.
+  - `splits 8-K items`, so `'2.02,9.01'` becomes `['2.02', '9.01']`.
+  - `throws EdgarNotConfiguredError when SEC_USER_AGENT is unset, before fetching`.
+  - `throws EdgarHttpError on 403 and on 503`.
+  - `throws on a malformed payload`.
+  - `serves the Redis copy, and falls through to a fetch on a Redis read error`.
+  - `fetches fresh when the cached value fails its schema`.
+  - `keeps recent's rows older than the window`.
+  - `sets firstFilingDate from the oldest filingFrom`.
+  - `a CIK first filing 3 years ago has every page read, and an 8-K12B 30 months old is kept`.
+  - `a JPM-shaped CIK reads only its 24-month window`.
+  - `keeps one row per form apart from 8-Ks`: 3,000 424B2 and FWP rows become one of each, and 40 8-K rows stay 40.
+  - `a 404 throws EdgarHttpError with status 404`.
+  - `logs and continues when the Redis write fails`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-edgar-client.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the EDGAR submissions projection`.
+
+### Task 5: Land 1a's code
+
+- [ ] **Step 1:** Land Tasks 1–4 on `main` and push. `npm run review` must have passed on the worktree head.
+
+### Task 6: The 1a probes (after G1)
+
+**Files:**
+
+- Create `scripts/_probe-stocks-universe.ts`
+- Create a temporary `api/stocks/edgar-probe.ts`, on the branch `probe/stocks-edgar` only. It is never merged.
+- Modify the design spec's As found section.
+
+- [ ] **Step 1: Write the universe probe.** It runs on the Ultimate key.
+  - **For each symbol in the 1a test set:** SPY, one ETN, one baby bond, ARCC, one closed-end fund, one SPAC, one royalty trust, one MLP, one preferred, one warrant, TD, ENB, SHOP, MDT, TSM, FERG, one recent IPO, and one recent spin-off. The probe picks the unnamed ones and names them in its output. It prints:
+    - the profile and sec-profile flags: `isEtf`, `isFund`, `isAdr`, `isActivelyTrading`, `exchange`, `country`, `sicCode`, `cik` and `companyName`;
+    - the latest quarterly income statement's `reportedCurrency`;
+    - the symbol's row in `/financial-statement-symbol-list`;
+    - from `getSubmissionsProjection`: `sic`, `stateOfIncorporation`, `exchanges`, and the forms with dates over 5 years.
+  - **Splits.**
+    - For NVDA (10-for-1, 2024-06-10), AAPL (4-for-1, 2020-08-31) and WMT (3-for-1, 2024-02-26): print the quarterly `weightedAverageShsOutDil` with each record's `acceptedDate`, around the split.
+    - Print NVDA's `/dividends` `dividend` before the split.
+    - For TR and CBSH: print `/splits` with `splitType`, and diluted shares around each stock dividend.
+  - **Share basis.** For BRK-B and GOOGL: print `weightedAverageShsOutDil`, `enterprise-values` `numberOfShares`, `shares-float` `outstandingShares` and profile `marketCap` against price × shares.
+  - **Price basis.** NVDA's `historical-price-eod/full` close for the week around 2024-06-10, to confirm FMP's close is split-adjusted (`DailyClose.close`, Task 7).
+  - **Company screener.** Find the path and filters that select by industry, a market-cap range and the exchanges. Print a row's fields.
+  - **Transcripts and 13F.** The endpoint paths and their fields, recorded for Phases 2 and 5.
+  - **Benchmarks.** The dividend-adjusted close field (for Phase 2's benchmarks).
+  - **Industry names.** FMP's industry names for one REIT and one asset manager.
+  - **Old records.** For KO, JPM and WMT, in records dated before 2001: count the null or missing `acceptedDate`, `filingDate` and `reportedCurrency` values, and the records `partitionRecords` puts in `invalid` (Task 2's statement schemas).
+  - **Duplicates.** Any two records in one statement set with the same `date` and `period`, and their `acceptedDate`s.
+  - **Employees.** `historical-employee-count` for KO: its fields and its oldest year.
+- [ ] **Step 2: Commit it, land it on `main`, then run it from the main checkout.** `npx tsx scripts/_probe-stocks-universe.ts`. Save the output to `probe-out/universe/`.
+- [ ] **Step 3: Check EDGAR from a Vercel preview.**
+  - On the branch `probe/stocks-edgar`, add `api/stocks/edgar-probe.ts`. It is `withDbReader(…, 'public', …)` with no parameters and calls `getSubmissionsProjection('0000320193')`. It returns `{ ok, status, ms, rows }` and no other data.
+  - Push the branch. Read the preview URL with `get_access_to_vercel_url` or the owner's browser.
+  - Record the result, then delete the branch, both locally and on the remote.
+  - A 403 or a timeout is a stop.
+- [ ] **Step 4: Record "As found, Phase 1a"** in the design spec with Edit:
+  - each test-set symbol's flags, and which field catches it;
+  - the split and dividend findings, including whether FMP's `dividend` is already split-adjusted, and the stock-dividend rule;
+  - the share basis;
+  - the screener path and fields;
+  - the industry names;
+  - the MLP signal, or "none found", which puts the label fallback in force;
+  - the ETN, baby-bond, preferred and warrant signals;
+  - the FERG 8-K12B check;
+  - the old-record counts, and the employee-count fields;
+  - the preview's EDGAR result.
+- [ ] **Step 5: Commit:** `docs(spec): Record the stocks Phase 1a probe results`.
+
+---
+
+## Phase 1b: the universe rule and normalization
+
+### Task 7: Types, state constructors and the JSON-import scope check
+
+**Files:**
+
+- Create `src/utils/stocks/types.ts` and `src/utils/stocks/result.ts`
+- Modify `api/_lib/stocks/edgar-client.ts` (import `WatchedForm` from `types.ts`)
+- Test: `src/__tests__/stocks/result.test.ts`
+- Create `scripts/_lib/json-import-attributes.mjs` and its test `scripts/_lib/json-import-attributes.test.mjs`
+
+**Interfaces (produced, used by every later task):**
+
+```ts
+// types.ts
+export type MetricState =
+  'ok' | 'na' | 'stale' | 'missing' | 'disputed' | 'unavailable' | 'not_built';
+export type Phase =
+  | 'P1'
+  | 'P2'
+  | 'P3'
+  | 'P4'
+  | 'P5'
+  | 'P6'
+  | 'P7'
+  | 'P8'
+  | 'P9'
+  | 'Later'
+  | 'deferred'
+  | 'paper'; // waits until its source is checked (see the Phase 1c intro)
+export type Unit =
+  | 'x'
+  | 'pct'
+  | 'usd'
+  | 'usd_per_share'
+  | 'days'
+  | 'months'
+  | 'years'
+  | 'count'
+  | 'ratio';
+export interface MetricInput {
+  label: string;
+  value: number | string | null;
+  source: string;
+  asOf: string | null;
+}
+export interface MetricFigure {
+  key: string;
+  label: string;
+  value: number | null;
+  unit: Unit;
+  state: MetricState;
+  reason?: string;
+}
+export interface MetricResult {
+  id: string;
+  value: number | null;
+  unit: Unit;
+  state: MetricState;
+  reason?: string;
+  text?: string; // categorical rows (10.0): the value in words
+  inputs: MetricInput[];
+  formulaId: string;
+  figures?: MetricFigure[]; // rows that show several figures (3.1 with/without goodwill, 1.6 P/B and P/TBV): value = the headline
+  ranks?: Record<FigureKey, FigureRank>; // only on the rank rows: 1.16 (own history), 1.17, 1.20, 3.14 and 3.26 (peers); Task 19
+  evidence?: string;
+}
+export type FigureKey = string; // a row id (that row's value) or '{rowId}:{figure key}' (one of its figures); Phase 1c intro
+export interface OwnHistory {
+  series: { date: string; value: number }[];
+  pct5y: number | null;
+  pct10y: number | null;
+  min: number;
+  median: number;
+  max: number;
+  z: number;
+}
+export interface PeerRank {
+  percentile: number;
+  median: number;
+  n: number;
+  label: string; // "vs N peers", plus the basis labels
+}
+export interface FigureRank {
+  own?: OwnHistory | null;
+  peers?: PeerRank | null;
+  reason?: string; // why a null rank is null, e.g. "unavailable: FRED DFII10 timed out"
+}
+export type Block<T> =
+  | { status: 'ok'; data: T; source: string; asOf: string }
+  | { status: 'unavailable'; source: string; reason: string };
+export type NormValue =
+  | { kind: 'value'; v: number }
+  | { kind: 'missing'; reason: string }
+  | { kind: 'na'; reason: string };
+export interface StatementPeriod {
+  date: string;
+  period: 'FY' | 'Q1' | 'Q2' | 'Q3' | 'Q4';
+  fiscalYear: number;
+  acceptedDate: string;
+  filingDate: string;
+  reportedCurrency: string;
+  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13)
+}
+export interface StockSettings {
+  hurdleRate: number;
+  marginOfSafety: number;
+  dcfEdits: Record<string, unknown>;
+}
+export const DEFAULT_SETTINGS: StockSettings; // { hurdleRate: 0.10, marginOfSafety: 0.25, dcfEdits: {} }
+export interface Quote {
+  symbol: string;
+  price: number;
+  change: number | null; // the day's change: Schwab netChange, FMP change
+  time: string;
+  source: 'schwab' | 'fmp';
+}
+export interface DailyClose {
+  date: string;
+  close: number; // FMP's split-adjusted close (As found 1a confirms); not dividend-adjusted
+}
+export interface DividendPayment {
+  exDate: string;
+  paymentDate: string | null;
+  amount: number; // per share, on today's share basis (Task 13)
+}
+export interface SharesOutstanding {
+  count: number; // class-converted (share-classes.json)
+  asOf: string;
+  source: string; // 'FMP shares-float', or for a peer 'FMP screener market cap ÷ price'
+}
+export interface PeerFigures {
+  symbol: string;
+  name: string;
+  price: number;
+  marketCap: number;
+  values: Record<FigureKey, number | null>; // PEER_FIGURES → the figure when its row (or figure) is ok, else null
+}
+```
+
+**Shared types.** The browser engine can't import from `api/`, so every type both sides read is declared in `types.ts`. That covers `CompanyType`, `CompanyTypeResult`, `RefusalCode`, `WatchedForm`, `SecurityRecord`, `NormalizedStatements`, `SplitEvent`, `PeerInputs`, `PeerFigures`, `PeerSet`, `FigureKey`, `OwnHistory`, `PeerRank`, `FigureRank`, `StockInputs`, `Curve`, `MacroHistory`, `DividendPayment`, `DailyClose`, `SharesOutstanding`, `LookupResponse` and `LookupResult`.
+
+- A later task that shows one of these in its Interfaces block imports it from `types.ts` and doesn't declare it again. The block's field list is the spec for its fields.
+- `StockInputs` is exactly this. Every task uses these slot names:
+
+```ts
+export interface StockInputs {
+  security: SecurityRecord;
+  statements: NormalizedStatements;
+  splits: SplitEvent[];
+  sharesOutstanding: SharesOutstanding | null; // null when shares-float fails; B2 falls back (Task 14)
+  dividends: Block<DividendPayment[]>;
+  priceHistory: Block<DailyClose[]>;
+  peers: Block<PeerSet>;
+  rates: Block<Curve>;
+  macro: Block<MacroHistory>;
+  employees: Block<{ date: string; count: number }[]>;
+  nextEarningsDate: string | null;
+}
+```
+
+- Task 4 declared `WatchedForm` in `edgar-client.ts` before `types.ts` existed. This task moves it, so modify `api/_lib/stocks/edgar-client.ts` to import it from `types.ts`.
+
+```ts
+// result.ts
+export function ok(
+  id: string,
+  value: number,
+  unit: Unit,
+  inputs: MetricInput[],
+  extra?: Partial<MetricResult>,
+): MetricResult;
+export function na(id: string, reason: string): MetricResult;
+export function missing(
+  id: string,
+  reason: string,
+  inputs?: MetricInput[],
+): MetricResult;
+export function unavailable(
+  id: string,
+  source: string,
+  reason: string,
+): MetricResult; // reason "unavailable: {source} {reason}"
+export function notBuilt(id: string, phase: Phase): MetricResult;
+// reason "arrives in {phase}" for P1–P9; 'Later' → "arrives in a later phase";
+// 'deferred' → "deferred: kept for a later spec" (the catalog's meaning); 'paper' → "waits until its source is checked"
+export function safeDivide(
+  n: NormValue,
+  d: NormValue,
+  whenNonPositive: string,
+): NormValue; // never Infinity/NaN
+```
+
+**The JSON check** (`json-import-attributes.mjs`):
+
+```js
+export function jsonImportsMissingAttribute(sourceText, fileName) // → string[] of offending specifiers
+export function apiCompiledFiles(root)                            // api/**/*.ts (no tests) + every src file the api graph reaches,
+                                                                  // via relativeValueImports/resolveRelative from scripts/_lib/value-imports.mjs
+```
+
+- [ ] **Step 1: Write the failing tests.**
+  - `result.test.ts`:
+    - each constructor sets its state;
+    - `notBuilt('2.6', 'P3').reason === 'arrives in P3'`, and the `'Later'`, `'deferred'` and `'paper'` wordings;
+    - `unavailable('7.1', 'FMP dividends', 'timed out').reason === 'unavailable: FMP dividends timed out'`;
+    - `safeDivide` turns a zero denominator into `{ kind: 'na', reason }`, and a missing input into `missing`.
+  - `json-import-attributes.test.mjs` (in the `// @vitest-environment node` style of `eslint-api-src-scope.test.mjs`):
+    - fixtures that flag `import a from './a.json'`, `export { default } from './a.json'` and `import('./a.json')`;
+    - fixtures that pass `import a from './a.json' with { type: 'json' }` and `import type`;
+    - a live check that `apiCompiledFiles(process.cwd())` has no offender;
+    - a live check that the result doesn't include `src/components/FlowRegimeBadge/classify.ts`, which is browser-only and imports JSON without the attribute.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/result.test.ts` and `npm run test:scripts -- scripts/_lib/json-import-attributes.test.mjs`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the engine types, state constructors and the JSON-import check`.
+
+### Task 8: Company type (10.0) and the §18 applicability matrix
+
+**Files:**
+
+- Create `src/utils/stocks/company-types.json`, `src/utils/stocks/company-type.ts` and `src/utils/stocks/applicability.ts`
+- Test: `src/__tests__/stocks/company-type.test.ts` and `src/__tests__/stocks/applicability.test.ts`
+
+**Interfaces:**
+
+```ts
+export type CompanyType =
+  | 'bank'
+  | 'insurer'
+  | 'lender_broker'
+  | 'fee_financial'
+  | 'reit'
+  | 'utility'
+  | 'general';
+export interface CompanyTypeResult {
+  type: CompanyType;
+  label?: string;
+} // label "from SIC; FMP's sector differs"
+export function classifyCompany(i: {
+  sic: string | null;
+  fmpSector: string | null;
+  fmpIndustry: string | null;
+}): CompanyTypeResult;
+export interface CompanyTraits {
+  unprofitable: boolean;
+  recentIpo: boolean;
+}
+export function notApplicableReason(
+  rowId: string,
+  type: CompanyType,
+  traits: CompanyTraits,
+): string | null;
+```
+
+**Data:**
+
+- `company-types.json` is the catalog §18 code list, copied exactly:
+  - bank: 6021, 6022, 6029, 6035, 6036, 6099;
+  - insurer: 6311, 6321, 6331, 6351, 6361, 6399;
+  - lender_broker: 6111, 6141, 6153, 6159, 6162, 6163, 6172, 6199, 6211, 6221;
+  - fee_financial: 6200, 6282, 6411;
+  - REIT: 6798;
+  - utility: 4911, 4923, 4924, 4931, 4932, 4941.
+- **REIT, the second route:** any SIC from 6500 to 6599 whose FMP industry contains `REIT`.
+- **The 6211 exception:** a 6211 filer whose FMP industry is the asset-management name from As found 1a is `fee_financial`.
+- Every other code, a blank one included, is `general`.
+
+**The matrix:**
+
+- `notApplicableReason` encodes §18's "Do not compute" column for each type, with ranges expanded (`1.8–1.12` covers 1.8, 1.9, 1.10, 1.11 and 1.12).
+- **§19's extra rows.** §19 marks more rows `n/a` for banks and insurers than §18 lists, and the Safety tab and the Summary must agree. The matrix adds them:
+  - bank: 1.24, 2.8, 2.20, 3.7, 4.9 to 4.11, 6.12, 6.13, and the Altman, Beneish, Sloan-accruals, G-score and Piotroski rows (by their catalog ids);
+  - insurer: 1.24, 2.20 and 4.9 to 4.11, plus the bank's rows wherever §19's insurer cell reads "The same" (items 2 and 7: 2.8, 6.12 and 6.13);
+  - lender_broker: the bank's list. §18 treats lenders and brokers "As banks", and §19 has no column for them, so they take the bank's. Plan call: GS, SCHW and AXP get P/E and P/TBV in Summary item 3, and no interest coverage, whose interest expense is an operating cost for a broker-dealer;
+  - FCF per share in item 7 is a series of 5.1, not a row, so Task 20 shows that figure `na` for banks, lenders and brokers, and insurers.
+- It also covers the unprofitable and recent-IPO rows.
+- The reason names the "Use instead" rows, e.g. `"n/a for banks: use P/TBV against ROTCE (10.9)"`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `6022 → bank`.
+  - `6311 → insurer`.
+  - `6324 → general (health plans left off)`.
+  - `4922 → general (pipelines left off)`.
+  - `6798 → reit`.
+  - `6512 with industry 'REIT - Retail' → reit`.
+  - `6211 with the asset-management industry → fee_financial`, and `6211 otherwise → lender_broker`.
+  - `blank SIC → general`.
+  - `6022 with FMP sector 'Technology' → bank with label`.
+  - Applicability:
+    - bank: `1.8`, `4.13`, `3.16` and `4.10` give reasons, and `1.1` gives null;
+    - §19's rows: a bank's `4.9`, `1.24` and `3.7` give reasons; an insurer's `4.9` and `1.24` give reasons, and its `3.7` gives null;
+    - lender_broker matches bank on `1.8`, and on §19's `4.9` and `3.7`;
+    - fee_financial: `3.16` gives a reason, and `1.8` gives null;
+    - REIT: `1.1`, `1.7` and `1.9` give reasons;
+    - utility: `1.7` gives a reason;
+    - an unprofitable general company: `1.1` and `1.4` give reasons.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/company-type.test.ts src/__tests__/stocks/applicability.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement them,** importing the JSON `with { type: 'json' }`.
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add company types and the section 18 matrix`.
+
+### Task 9: The universe rule, as data plus a pure evaluator
+
+**Files:**
+
+- Create `src/utils/stocks/universe/rule.json`, `src/utils/stocks/universe/cases.json` and `src/utils/stocks/universe/evaluate.ts`
+- Test: `src/__tests__/stocks/universe-evaluate.test.ts`
+
+**Interfaces:**
+
+```ts
+export interface UniverseFacts {
+  symbol: string;
+  fmp: {
+    isEtf: boolean | null;
+    isFund: boolean | null;
+    isAdr: boolean | null;
+    isActivelyTrading: boolean | null;
+    exchange: string | null;
+    country: string | null;
+    sicCode: string | null;
+    companyName: string | null;
+  } | null; // null = FMP knows no such symbol
+  reportedCurrency: string | null;
+  currencySource: 'statement' | 'symbol-list' | null;
+  edgar:
+    | {
+        status: 'ok';
+        sic: string | null;
+        stateOfIncorporation: string | null;
+        exchanges: string[];
+        filings: { form: string; filingDate: string }[];
+        windowMonths: 24 | 60;
+      }
+    | { status: 'unconfigured' }
+    | { status: 'unreachable' }
+    | { status: 'no_filer' };
+}
+export type RefusalCode =
+  | 'not_found'
+  | 'etf'
+  | 'fund'
+  | 'not_active'
+  | 'exchange'
+  | 'cant_confirm'
+  | 'sic'
+  | 'currency'
+  | 'adr'
+  | 'etn_or_note'
+  | 'preferred_warrant_right_unit'
+  | 'foreign_filer'
+  | 'recent_switcher'
+  | 'otc'
+  | 'mlp'
+  | 'edgar_unconfigured'
+  | 'edgar_unavailable'
+  | 'no_sec_filer'
+  | 'no_periodic_report';
+export type UniverseVerdict =
+  | { accepted: true; labels: string[]; banners: string[] }
+  | { accepted: false; code: RefusalCode; message: string };
+export function evaluateUniverse(
+  facts: UniverseFacts,
+  today: string,
+): UniverseVerdict;
+```
+
+**`rule.json`** holds:
+
+- `exchanges: ["NYSE","NASDAQ","AMEX"]`
+- `excludedSic: ["6722","6726","6770","6792"]`
+- `fundForms: ["N-2","N-2/A","N-2ASR","N-CSR","N-CSRS","N-PORT","N-54A"]`
+- `foreignForms: ["20-F","40-F","6-K","F-1"]`
+- `foreignAnnualForms: ["20-F","40-F"]`
+- `ipoFormPrefixes: ["S-1","S-11","424B","10-12B","10-12G"]`
+- `ipoWindowMonths: 12`
+- `recentSwitcherYears: 5`
+- `redomicileForm: "8-K12B"`
+- `currency: "USD"`
+- `namePatterns` (the ETN and baby-bond patterns, or As found's structured signal)
+- `mlp`: As found's signal, or `{ "mode": "label" }`
+
+**The message text.** Code substitutes the symbol, the currency, the form, the exchange and the window; `{symbol}` below marks the place. The first eight are copied exactly from the spec. The rest are plan calls, because the spec's catch-all ("{symbol} is a {kind}; this page covers stocks only.") reads wrong for them. For a foreign filer, for example, it would say the page never covers the company, though decision 13 brings foreign filers in Phase 9.
+
+| Code                                                                | Message                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `etf`                                                               | `"{symbol} is an ETF; this page covers stocks only."`                                                                                                                                                                                                                                           |
+| `cant_confirm`                                                      | `"Can't confirm {symbol} is a common stock: FMP gives no {field} for it."`                                                                                                                                                                                                                      |
+| `currency`                                                          | `"{symbol} reports in {CUR}; foreign reporters come in a later phase."`                                                                                                                                                                                                                         |
+| `adr`                                                               | `"ADRs come in a later phase."`                                                                                                                                                                                                                                                                 |
+| `recent_switcher`                                                   | `"{symbol} filed foreign annual reports ({form}) until {year}; recent switchers come in a later phase."`                                                                                                                                                                                        |
+| `edgar_unconfigured`                                                | `"EDGAR not configured"`                                                                                                                                                                                                                                                                        |
+| `edgar_unavailable`                                                 | `"Can't confirm {symbol} files US reports while EDGAR is unavailable; try again later."`                                                                                                                                                                                                        |
+| `not_found`                                                         | `"{symbol} wasn't found at FMP."`                                                                                                                                                                                                                                                               |
+| `no_sec_filer`                                                      | `"Can't confirm {symbol} files with the SEC: EDGAR has no filer for it."`                                                                                                                                                                                                                       |
+| `foreign_filer`                                                     | `"{symbol} files as a foreign issuer ({form}); foreign filers come in a later phase."` `{form}` is the newest foreign form found, so a 6-K-only or F-1-only filer reads right too                                                                                                               |
+| `not_active`                                                        | `"{symbol} isn't actively trading."`                                                                                                                                                                                                                                                            |
+| `exchange`                                                          | `"{symbol} trades on {exchange}; this page covers NYSE, NASDAQ and AMEX listings only."`                                                                                                                                                                                                        |
+| `otc`                                                               | `"{symbol} trades over the counter; this page covers exchange-listed stocks only."`                                                                                                                                                                                                             |
+| `no_periodic_report`                                                | `"{symbol} has filed no 10-K or 10-Q in the last {windowMonths} months."` A US filer with neither, no IPO form and no foreign form would otherwise be accepted with empty statements                                                                                                            |
+| `fund`, `sic`, `etn_or_note`, `preferred_warrant_right_unit`, `mlp` | The spec's `"{symbol} is a {kind}; this page covers stocks only."`, where `{kind}` is "fund", "blank-check company" (SIC 6770), "royalty trust" (6792), "fund or trust" (6722, 6726), "exchange-traded note or bond", "preferred share, warrant, right or unit" or "master limited partnership" |
+
+The labels and banners:
+
+- banner: `"Universe check partial: EDGAR unavailable."`
+- label: `"Recent IPO: no periodic report yet; most numbers unavailable"`
+- label: `"redomiciled within 5 years; the predecessor's filings aren't checked"`
+- The 8-K12B and foreign-form checks read every row in `facts.edgar.filings`, not only the window's rows. No label says how far back they reached: Task 4 reads a young CIK in full, and only a young CIK can hold a successor's 8-K12B. A "reaches back" label would have shown on every large bank, whose `recent` block covers about a year.
+
+**`cases.json`** holds one case per 1a test-set symbol, using As found's facts (flags and forms only), plus these edges:
+
+- a 40-F 4 years before `today` refuses;
+- a 40-F 6 years before passes;
+- a recent IPO with no statements and no symbol-list row is accepted with only the IPO label;
+- EDGAR unconfigured;
+- EDGAR unreachable with a US country, and with a non-US one;
+- a blank SIC with N-2 forms (ARCC);
+- FERG's 8-K12B gets the label;
+- a US-incorporated filer whose 8-K12B is 28 months old, older than the 24-month window but still in `recent`, gets the label;
+- a JPM-shaped filer (rows back 24 months, no 8-K12B) gets no redomicile label;
+- EDGAR `no_filer` refuses with `no_sec_filer`;
+- a US filer with no 10-K, 10-Q, IPO form or foreign form in its window refuses with `no_periodic_report`;
+- a 20-F filer refuses with the `foreign_filer` wording, naming the later phase;
+- a 6-K-only filer refuses with "files as a foreign issuer (6-K)".
+
+Each case is `{ name, facts, today, expected }`.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```ts
+import cases from '../../utils/stocks/universe/cases.json' with { type: 'json' };
+it.each(cases)('$name', ({ facts, today, expected }) => expect(evaluateUniverse(facts, today)).toEqual(expected));
+it('refuses SPY with the spec wording', () =>
+  expect(evaluateUniverse(spyFacts, '2026-12-17')).toEqual({ accepted: false, code: 'etf', message: 'SPY is an ETF; this page covers stocks only.' }));
+it('holds SHOP as a recent switcher (40-F filed 2024-02-13)', () =>
+  expect(evaluateUniverse(shopFacts, '2026-12-17')).toMatchObject({ accepted: false, code: 'recent_switcher',
+    message: 'SHOP filed foreign annual reports (40-F) until 2024; recent switchers come in a later phase.' }));
+it('accepts MDT, a long-time 10-K filer incorporated abroad', ...);
+it('refuses TD for its currency before any EDGAR check', ...); // "TD reports in CAD; foreign reporters come in a later phase."
+it('fails closed when exchange is null', ...);                   // code cant_confirm, message names "exchange"
+```
+
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/universe-evaluate.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it,** in the spec's order: layer 1, then layer 2. The SIC exclusion runs on both FMP's and EDGAR's codes. A blank SIC passes.
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the universe rule as data with its case table`.
+
+### Task 10: `r2GetObject` and the raw cache
+
+**Files:**
+
+- Modify `api/_lib/r2.ts` and `api/__tests__/r2.test.ts`. Add `GetObjectCommand` to the `@aws-sdk/client-s3` mock.
+- Create `api/_lib/stocks/raw-cache.ts`
+- Test: `api/__tests__/stocks-raw-cache.test.ts`
+
+**Interfaces:**
+
+```ts
+// r2.ts
+export async function r2GetObject(
+  key: string,
+  opts?: { timeoutMs?: number },
+): Promise<{ body: Uint8Array; metadata: Record<string, string> } | null>;
+// null on NoSuchKey/404; other errors throw; timeoutMs aborts the send (default R2_TIMEOUT_MS, 120 s)
+// raw-cache.ts
+export const RAW_MAX_AGE_MS = 12 * 3600_000;
+export const REFETCH_MIN_GAP_MS = 5 * 60_000;
+export const RAW_GET_TIMEOUT_MS = 5_000;
+export function rawKey(
+  symbol: string,
+  endpoint: string,
+  period: 'annual' | 'quarter' | 'none',
+  limit: number | null,
+): string;
+// stocks/raw/{symbol}/{endpoint}-{period}-{limit, or "all"}.json.gz
+export interface RawEntry<T> {
+  data: T;
+  fetchedAt: number;
+  refetchedAt: number | null;
+}
+export async function getRaw<T>(key: string): Promise<RawEntry<T> | null>; // miss, R2 error (logged warn) or bad gzip → null
+export async function putRaw<T>(
+  key: string,
+  data: T,
+  refetchedAt: number | null,
+): Promise<void>; // errors logged warn, never thrown
+```
+
+**Storage.**
+
+- Bodies are gzipped with `node:zlib` `gzipSync` and stored with `contentType: 'application/gzip'` and no `Content-Encoding`, so R2 returns the gzip bytes unchanged.
+- **The limit is part of the key.** A peer's 8 quarters and a subject's 120 are different objects, so a peer fetch never stands in for a later lookup of that company.
+- `getRaw` reads with `RAW_GET_TIMEOUT_MS`, so a stalled R2 read costs 5 s, not 120.
+- The metadata keys are `fetched-at` and `refetched-at` in epoch ms. S3 lowercases metadata keys; these are the spec's `fetchedAt` and `refetchedAt`.
+- The `_lists` key for `/financial-statement-symbol-list` is `stocks/raw/_lists/financial-statement-symbol-list.json.gz`, with a 24 h age. `getRaw` returns `fetchedAt`, and callers judge age themselves.
+
+- [ ] **Step 1: Write the failing tests.**
+  - In `r2.test.ts`:
+    - `r2GetObject returns body and metadata`;
+    - `returns null on NoSuchKey`;
+    - `throws on other errors`;
+    - `aborts after timeoutMs`.
+  - In the raw-cache test:
+    - `round-trips data with fetchedAt`;
+    - `returns null when R2 get throws, and logs`;
+    - `swallows and logs a put failure`;
+    - `rawKey builds stocks/raw/KO/income-statement-quarter-120.json.gz, and a different key for limit 8`;
+    - `returns null on bad gzip and on bad JSON, and logs`;
+    - `gives up a stalled get after 5 s` (fake timers).
+- [ ] **Step 2: Run them.** `npx vitest run api/__tests__/r2.test.ts api/__tests__/stocks-raw-cache.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement them.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add r2GetObject and the raw FMP cache`.
+
+### Task 11: `security.ts`
+
+**Files:**
+
+- Create `api/_lib/stocks/security.ts`
+- Test: `api/__tests__/stocks-security.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** `FmpSession` (Task 2), `getSubmissionsProjection` and the EDGAR errors (Task 4), `evaluateUniverse` (Task 9), `classifyCompany` (Task 8) and `getRaw`/`putRaw` (Task 10).
+- **Produces:**
+
+```ts
+export interface SecurityRecord {
+  symbol: string;
+  name: string;
+  cik: string | null;
+  exchange: string;
+  sector: string | null;
+  industry: string | null;
+  country: string | null;
+  companyType: CompanyTypeResult;
+  labels: string[];
+  banners: string[];
+}
+export type SecurityResult =
+  | {
+      kind: 'accepted';
+      security: SecurityRecord;
+      projection: SubmissionsProjection | null;
+      reuse: {
+        profile: unknown;
+        secProfile: unknown;
+        latestQuarterIncome: unknown | null;
+      };
+    }
+  | { kind: 'refused'; code: RefusalCode; message: string };
+export class SecurityInputsError extends Error {
+  readonly source: string;
+} // FMP failed: the lookup fails (spec "When a source fails")
+export async function resolveSecurity(
+  symbol: string,
+  fmp: FmpSession,
+  today: string,
+): Promise<SecurityResult>;
+```
+
+**Behaviour:**
+
+- **Fetching.** `profile` comes first, because it carries the CIK. Then, in parallel: `sec-profile`, the quarterly `income-statement` with `limit: 1`, and the projection by CIK.
+  - The CIK comes from the profile's `cik`, if As found confirms the field. Otherwise it comes from EDGAR's `company_tickers.json`, cached in R2 for 24 h under `stocks/edgar/company-tickers.json.gz`.
+  - With no CIK from either source, the fact is `edgar: { status: 'no_filer' }`.
+- **Currency fallback.** With no statement, `reportedCurrency` comes from the symbol-list row, through the raw cache at 24 h.
+- **EDGAR's outcomes** map to the fact's status. Every error the projection can throw maps to one, so none escapes as a 500:
+  - `EdgarNotConfiguredError` → `unconfigured`;
+  - `EdgarHttpError` 404 → `no_filer`, since EDGAR has no such filer;
+  - any other `EdgarHttpError`, a network error, a timeout or a malformed payload → `unreachable`.
+  - A 403 and a malformed payload are also logged at `error`, because they mean the user agent was refused or EDGAR's format changed. The rest log at `warn`.
+- **The company type.** `classifyCompany` takes EDGAR's `sic`, falling back to FMP `sec-profile`'s `sicCode`. With EDGAR down, a bank still classifies as a bank, so it never gets EV multiples or a current ratio.
+- **FMP failures:** any `FmpError` (HTTP, payload, timeout or network) on any of the three FMP calls throws `SecurityInputsError`.
+
+- [ ] **Step 1: Write the failing tests.** Mock `fmp`, the EDGAR client and the raw cache with `vi.mock`.
+  - `FMP 429 on profile → SecurityInputsError naming FMP profile`.
+  - `FMP malformed sec-profile → SecurityInputsError`.
+  - `FMP timeout on profile → SecurityInputsError`.
+  - `EDGAR 503 → JPM is still a bank, from FMP's sicCode`.
+  - `empty profile → refused not_found "XYZ wasn't found at FMP."`.
+  - `SEC_USER_AGENT unset → refused "EDGAR not configured"`.
+  - `EDGAR 503, country US → accepted with the partial banner`.
+  - `EDGAR 503, country CA → refused with the spec wording`.
+  - `EDGAR 403 → unreachable and logged at error`.
+  - `ECONNRESET → unreachable, with the partial banner for a US company`.
+  - `malformed projection → unreachable, logged at error`.
+  - `EDGAR 404 → refused no_sec_filer`.
+  - `no CIK from profile or company_tickers → refused no_sec_filer`.
+  - `reportedCurrency CAD → refused currency`.
+  - `recent IPO with no statements takes the symbol-list currency`.
+  - `recent IPO with no symbol-list row passes under the IPO label only`.
+  - `a 40-F 4 years ago refuses`, and `6 years ago passes`.
+  - `a 6022 filer gets companyType bank`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-security.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Resolve a symbol and apply the universe rule`.
+
+### Task 12: `statements.ts`, part 1: the zero rule, signs and semi-annual detection
+
+**Files:**
+
+- Create `api/_lib/stocks/statement-fields.ts` and `api/_lib/stocks/statements.ts`
+- Test: `api/__tests__/stocks-statements.test.ts`
+
+**Interfaces:**
+
+```ts
+// statement-fields.ts: the lists the rules read
+export const GOING_CONCERN_FIELDS: readonly string[]; // revenue, totalAssets, weightedAverageShsOutDil, weightedAverageShsOut, netCashProvidedByOperatingActivities, totalLiabilities
+export const OFTEN_ZERO_FIELDS: readonly string[]; // goodwill, intangibleAssets, preferredStock, minorityInterest, researchAndDevelopmentExpenses, commonStockRepurchased, commonDividendsPaid, preferredDividendsPaid, inventory, shortTermDebt, longTermDebt, capitalLeaseObligationsCurrent, capitalLeaseObligationsNonCurrent, longTermInvestments, acquisitionsNet, stockBasedCompensation; plus the fields As found 0.5 shows hold real zeros
+export const FINANCIAL_NA_FIELDS: readonly string[]; // costOfRevenue, grossProfit, operatingIncome, totalCurrentAssets, totalCurrentLiabilities
+export const NO_CLASSIFIED_BALANCE_SHEET: readonly CompanyType[]; // bank, insurer, lender_broker, reit (catalog finding 3; §18)
+export const OUTFLOW_SIGN: Readonly<Record<string, 1 | -1>>; // from As found: -1 where FMP reports an outflow negative
+// statements.ts
+export interface RawStatementSet {
+  income: unknown[];
+  balance: unknown[];
+  cashFlow: unknown[];
+  enterpriseValues: unknown[] | null; // null when that call failed
+} // one period kind, FMP records
+export interface NormalizedStatements {
+  annual: StatementPeriod[];
+  quarterly: StatementPeriod[];
+  semiAnnual: boolean;
+  notes: string[];
+}
+export function normalizeStatements(
+  annual: RawStatementSet,
+  quarter: RawStatementSet,
+  companyType: CompanyType,
+  opts: { filesTenQ: boolean }, // EDGAR's projection has a 10-Q; true when EDGAR is unavailable, since Phase 1 accepts only US filers
+): NormalizedStatements;
+```
+
+**Behaviour:**
+
+- **Records.** Each statement's records go through `partitionRecords` (Task 2). The good ones are joined per period on `date` and `period`, and periods are ordered oldest first.
+- **Duplicates.** When two records share `date` and `period`, the one with the later `acceptedDate` wins (FMP's restatement), and `notes` gets `"FMP sent two {period} {date} records; kept the later filing"`.
+- **Share counts per period.** Each period's `values.numberOfShares` comes from the `enterpriseValues` record with the same `date`: FMP's point-in-time count (catalog B2). With no such record, or with `enterpriseValues: null`, it is `missing` ("no point-in-time share count from FMP"), and Task 14 falls back.
+- **Fields that don't exist for the type.** For a company type in `NO_CLASSIFIED_BALANCE_SHEET`, every `FINANCIAL_NA_FIELDS` field is `na` ("n/a for {type}: no such line in its statements, catalog finding 3"), whatever FMP sends, zero or not. Catalog finding 3 says these lines "must not be attempted, whatever FMP's `totalCurrentAssets` or `ebit` show"; FMP fills them for banks with figures of its own. So a bank's gross margin (3.5), EBIT-margin stability (3.6), EBIT ÷ EV (1.13) and EBIT growth (5.1) are `na`, never a number. This runs before the zero rule. Probe 0.1 prints JPM's values, and As found records them.
+- Every period passes the zero rule, not just the latest. The rule's cases:
+
+| Field                                                                                              | A zero becomes                                                                                                                                               |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A going-concern field                                                                              | `missing` ("reported as 0")                                                                                                                                  |
+| `interestExpense` while debt lines sum above 0                                                     | `missing` ("0 while the company has debt")                                                                                                                   |
+| `capitalExpenditure` or `depreciationAndAmortization` while `propertyPlantEquipmentNet` is above 0 | `missing`                                                                                                                                                    |
+| `costOfRevenue`, when `grossProfit` equals `revenue` for a non-financial company                   | `missing`                                                                                                                                                    |
+| `shortTermInvestments`, checked against the total                                                  | the value 0 when `cashAndShortTermInvestments` equals `cashAndCashEquivalents`; otherwise `missing`. A company with none keeps its net debt (B5) and EV (B6) |
+| An often-zero field                                                                                | the value 0                                                                                                                                                  |
+| Any other field                                                                                    | `missing` ("reported as 0; unchecked"), as the catalog's source tag X says. A field joins `OFTEN_ZERO_FIELDS` only when a probe shows it holds real zeros    |
+
+- **Malformed records.** A record `partitionRecords` puts in `invalid`, or one that lacks `acceptedDate`, `filingDate` or `reportedCurrency`, throws `FmpPayloadError` when its `date` falls within the latest 12 quarters or 3 fiscal years. An older one is dropped, and `notes` gets `"Dropped N malformed FMP records, the newest dated {date}"`. One bad 1996 record can't fail every lookup of an old company. A bad record with no readable `date` counts as recent.
+
+- Outflows: an outflow value is multiplied by its `OUTFLOW_SIGN`, so every outflow is a positive amount. The net fields and the section totals keep "positive = cash in".
+- **Semi-annual.** `semiAnnual` is true when the quarterly records of the last two fiscal years have only `Q2` and `Q4` and `opts.filesTenQ` is false. A 10-Q filer with those gaps isn't semi-annual: FMP is missing quarters. Its TTM figures are then `missing` ("FMP lacks {period} {fiscalYear}"), never half a year's figures doubled into a P/E.
+
+- [ ] **Step 1: Write the failing tests,** one per case of the zero rule:
+  - `Apple-style interestExpense 0 with debt → missing`;
+  - `revenue 0 → missing`;
+  - `capex 0 with PP&E → missing`;
+  - `costOfRevenue 0 with gross = revenue, non-financial → missing`;
+  - `bank costOfRevenue 0 → na`;
+  - `a bank's operatingIncome of 5,000 and grossProfit = revenue → both na` (a nonzero value is na too);
+  - `a lender_broker's and a REIT's totalCurrentAssets → na whatever its value`;
+  - `goodwill 0 → 0`;
+  - `the rule applies to an old period, not just the latest`.
+
+  Then the rest:
+  - one sign test per field in `OUTFLOW_SIGN`, e.g. a raw capex of −500 normalizes to +500;
+  - `changeInWorkingCapital keeps its sign`;
+  - `Q2 and Q4 only, filesTenQ false → semiAnnual`;
+  - `Q2 and Q4 only, filesTenQ true → not semiAnnual, and a note names the missing quarters`;
+  - `periods are joined on date and period, oldest first`;
+  - `a 0 in a field no list names → missing "reported as 0; unchecked"` (a general company's `accountPayables`);
+  - `shortTermInvestments 0 with cashAndShortTermInvestments = cash → 0; with them differing → missing`;
+  - `a malformed record in the last 12 quarters throws; an older one is dropped with the note`;
+  - `two records for one period → the later acceptedDate wins, with the note`;
+  - `a null researchAndDevelopmentExpenses in the latest quarter → missing "FMP sent no value", and nothing throws`;
+  - `numberOfShares joins from enterpriseValues by date; enterpriseValues null → missing`.
+
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-statements.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Normalize FMP statements: zero rule, signs, semi-annual`.
+
+### Task 13: Splits, share classes and dividend payments
+
+**Files:**
+
+- Create `api/_lib/stocks/splits.ts` and `src/utils/stocks/share-classes.json`
+- Modify `api/_lib/stocks/statements.ts`
+- Test: `api/__tests__/stocks-splits.test.ts` and `api/__tests__/stocks-dividends.test.ts`
+
+**Interfaces:**
+
+```ts
+export const SPLIT_JUMP_TOLERANCE = 0.2;
+export const SPLIT_TEST_MIN_FACTOR = 1.5;
+export interface SplitEvent {
+  date: string;
+  factor: number;
+} // numerator ÷ denominator; 10 for NVDA 2024-06-10
+export interface ShareRecord {
+  key: string;
+  acceptedDate: string;
+  dilutedShares: number | null;
+}
+export interface SplitAdjustment {
+  factorByKey: Record<string, number>;
+  labels: string[];
+}
+export function detectSplitAdjustment(
+  records: ShareRecord[], // one series: the annual records, or the quarterly ones, never both
+  splits: SplitEvent[],
+  todayShares: { count: number; asOf: string | null } | null,
+  // FMP shares-float outstandingShares and its date, before class conversion like the records at this step;
+  // for a peer, { count: marketCap ÷ price, asOf: null }, since the screener doesn't say how current its count is
+  today: string,
+): SplitAdjustment;
+export function adjustDividendPayments(
+  payments: { date: string; dividend: number; paymentDate: string | null }[],
+  splits: SplitEvent[],
+): DividendPayment[];
+// statements.ts gains:
+export function applyShareAdjustments(
+  s: NormalizedStatements,
+  adj: SplitAdjustment,
+  classRatio: number | null,
+): NormalizedStatements;
+```
+
+**The detection rule.** The signature doesn't determine it, so it is spelled out here. It runs once on the annual series and once on the quarterly series, because FMP can restate one and not the other. Over one merged list, an unrestated annual record next to restated quarters would look like a jump and multiply quarters already restated. The two results merge into one `factorByKey`, since keys don't overlap.
+
+```text
+splits: ignore date > today; keep |ln factor| ≥ ln 1.5 for the jump test; smaller factors → label
+        "small split's adjustment unchecked" (unless As found 1a set a rule for them)
+records: sorted by acceptedDate; pairs = adjacent (r[i], r[i+1]); after the last record filed before the split,
+         the "after" side is the first record filed on or after the split date, else todayShares, but only when
+         todayShares.asOf is on or after the split date. A count from before the split, or of unknown date, can't
+         tell restated records from unrestated ones: with no record filed since the split, that is
+         "split adjustment unchecked: no share count dated after the {date} split yet", nothing applied
+for each split (oldest first):
+  matches(pair) = ratio within 20% of factor AND |ln ratio − ln factor| < |ln ratio|
+  noJump(pair)  = |ratio − 1| ≤ 0.2
+  scan every pair whose later record was filed within 3 years before the split, plus the pair across it
+  (the bound keeps an old merger that doubled the share count from matching a 2-for-1 split):
+    the last pair that matches → every record at or before its earlier side gets × factor
+    none matches and the pair across the split is noJump → already restated, nothing applied
+    otherwise → label "split adjustment unchecked", nothing applied
+```
+
+**Share classes.** `share-classes.json` is `{ "BRK-B": { "ratio": 1500, "note": "Class B is 1/1,500 of a Class A share" } }`, with the BRK-A form as As found 1a decides. Every share count is multiplied by `ratio` when one applies.
+
+**Which counts.** `applyShareAdjustments` scales every share count a period holds: `weightedAverageShsOut`, `weightedAverageShsOutDil` and `numberOfShares` (Task 12).
+
+**Dividends.** `adjustDividendPayments` divides each payment dated before a split by that split's factor, unless As found 1a says FMP's `dividend` is already adjusted. In that case it passes the payment through, and the test says why.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `NVDA: quarters filed before 2024-06-10 with ~2.5B diluted shares then ~25B → earlier records × 10`.
+  - `restated history (no jump at the split) → nothing applied`.
+  - `WMT: FY ended 2024-01-31 filed 2024-03-15 already post-split; ordered by acceptedDate the jump falls between Q3 and the 10-K → earlier quarters × 3`.
+  - `partial restatement: the jump sits two quarters before the split → only records before it × factor`.
+  - `ratio 1.5 at a 2-for-1 → "split adjustment unchecked"`.
+  - `a 3% stock dividend (factor 1.03) → "small split's adjustment unchecked", nothing applied`.
+  - `a split dated after today is ignored`.
+  - `a share-doubling merger 6 years before a restated 2-for-1 split doesn't match`.
+  - `no record filed since the split → compares with today's shares when their asOf is after the split`.
+  - `NVDA the day after a 10-for-1, statements unrestated and shares-float still dated before the split → "split adjustment unchecked", not "already restated"`.
+  - `a peer's todayShares (asOf null) with no record since the split → unchecked`.
+  - `quarterly records restated and annual ones not → only the annual records are adjusted`.
+  - `numberOfShares is scaled with the weighted averages`.
+  - `BRK-B counts × 1,500`.
+  - Dividends: `a $0.40 payment before a 10-for-1 → $0.04`, or the As found pass-through case.
+- [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-splits.test.ts api/__tests__/stocks-dividends.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement them.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Detect unadjusted splits, convert share classes, adjust payments`. Then land 1b on `main` and push.
+
+---
+
+## Phase 1c: the engine
+
+The rows each task computes are listed by catalog id. Each row computes its Formula cell exactly as the catalog states it, over the normalized inputs. A row with several figures returns the headline as `value` and the others in `figures`.
+
+**Formulas the catalog doesn't vouch for.** A P1 row whose catalog entry says `unverified`, "from memory" or "read the paper before coding" is checked against its source first (catalog Appendix B). Record the source and any correction in the catalog row with Edit. A form that can't be confirmed ships as `notBuilt(id, 'paper')`, which reads "waits until its source is checked". Tasks 16 and 17 name the ones known so far.
+
+Every row file exports `ROWS: Record<string, RowDef>`, and `metrics/index.ts` (Task 15) merges them into `ROW_DEFS`; each of Tasks 16–20 adds its file there. A row names the inputs it needs, so `computeAll` can mark it `unavailable` with the failed source before calling it:
+
+```ts
+export interface RowContext {
+  inputs: StockInputs;
+  quote: Quote | null;
+  settings: StockSettings;
+  blocks: BuildingBlocks; // Task 14's computed blocks, memoized once per computeAll
+  traits: CompanyTraits;
+}
+export type Need =
+  | 'quote'
+  | 'dividends'
+  | 'priceHistory'
+  | 'peers'
+  | 'rates'
+  | 'macro'
+  | 'employees';
+export interface RowDef {
+  compute: (ctx: RowContext) => MetricResult;
+  needs: Need[]; // the statements are always present, so they aren't a need
+}
+```
+
+**Where these live, and no import cycles.** `RowContext`, `Need` and `RowDef` live in `src/utils/stocks/metrics/row-def.ts`, which Task 15 creates. `scripts/_lib/import-cycles.test.mjs` fails the gate on any new import cycle among the files of `src/` and `api/`. `compute.ts` imports `metrics/index.ts`, and that imports every row file. So no file under `metrics/` may value-import `compute.ts`, `metrics/index.ts` or `peer-figures.ts` (Task 19); `import type` is fine, since it is erased.
+
+**Figure keys.** Own history and peer ranks work on figures, not rows. Summary item 3 ranks figures that aren't a row's headline: P/FCF after SBC inside 1.7, and a bank's P/TBV inside 1.6. A `FigureKey` (Task 7) is a row id, meaning that row's `value`, or `{rowId}:{key}`, meaning the figure with that `key` in its `figures`. The rows the ranks read use exactly these figure keys:
+
+| Row  | Figure keys                                                       |
+| ---- | ----------------------------------------------------------------- |
+| 1.6  | `pb`, `ptbv`                                                      |
+| 1.7  | `pfcf`, `fcfYield`, `pfcfAfterSbc`, `fcfYieldAfterSbc`            |
+| 1.13 | `ey` (EPS ÷ price), `ebitEv`                                      |
+| 1.20 | `ebitEv`, `roc` (EBIT ÷ (net working capital + net fixed assets)) |
+| 3.12 | `rdToSales`, alongside its other figures                          |
+| 15.3 | `fcf` (FCF yield − DFII10), `earnings` (earnings yield − DFII10)  |
+
+### Task 14: Building blocks B1–B17
+
+**Files:**
+
+- Create `src/utils/stocks/metrics/building-blocks.ts` and `src/utils/stocks/metrics/series.ts`
+- Test: `src/__tests__/stocks/building-blocks.test.ts`
+
+**Interfaces:**
+
+```ts
+export interface BuildingBlocks {
+  ttm(field: string): NormValue; // B1: 4 quarters, or 2 halves when semiAnnual; balances = latest quarter
+  avg(field: string): NormValue; // (begin + end) ÷ 2
+  sharesPointInTime(period?: StatementPeriod): NormValue; // B2, see "Point-in-time shares" below
+  sharesDilutedPeriod: NormValue;
+  sharesBasicPeriod: NormValue; // B2, class-converted
+  epsDiluted(period?: StatementPeriod): NormValue; // (netIncome − preferredDividendsPaid) ÷ weightedAverageShsOutDil
+  bookValuePerShare(period?: StatementPeriod): NormValue; // totalStockholdersEquity ÷ sharesPointInTime(period)
+  dividendsPerShare(period?: StatementPeriod): NormValue; // commonDividendsPaid ÷ weightedAverageShsOut
+  marketCap: NormValue;
+  totalDebt: NormValue & { noDebt?: boolean };
+  netDebt: NormValue;
+  netDebtExLongTermSecurities: NormValue;
+  ev: NormValue;
+  ebit: NormValue;
+  ebitda: NormValue;
+  taxRate: NormValue;
+  nopat: NormValue;
+  fcf: NormValue;
+  fcfAfterSbc: NormValue;
+  fcff: NormValue;
+  investedCapitalOperating: NormValue;
+  investedCapitalFinancing: NormValue;
+  excessCash: NormValue;
+}
+export const OPERATING_CASH_SHARE = 0.02; // B15
+export const TAX_RATE_CLAMP = [0, 0.35] as const; // B9
+export function buildBlocks(
+  inputs: StockInputs,
+  quote: Quote | null,
+): BuildingBlocks;
+export function blockResults(
+  b: BuildingBlocks,
+  inputs: StockInputs,
+): Record<string, MetricResult>; // B1–B17 rows for the Data tab; computeAll (Task 15) merges them into its map
+export function buildTraits(
+  inputs: StockInputs,
+  b: BuildingBlocks,
+): CompanyTraits;
+// unprofitable: TTM net income to common ≤ 0 AND the latest fiscal year's ≤ 0. Both must agree, so one
+//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead
+// recentIpo: security.labels holds the recent-IPO label
+```
+
+The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled "on restated figures".
+
+**Point-in-time shares** (catalog B2's FMP sources):
+
+- **Today** (market cap, today's BVPS): `inputs.sharesOutstanding` (FMP `shares-float`). Without it, the latest quarter's `numberOfShares`. Without that, the latest quarter's `weightedAverageShsOutDil`, with the input labeled "weighted average of the latest quarter; lags buybacks".
+- **A past period** (BVPS history): that period's `numberOfShares`, else its `weightedAverageShsOutDil` with the same label.
+- Every count is class-converted (Task 13) before use.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `TTM sums four quarters`.
+  - `semi-annual TTM sums Q2 + Q4 and never four quarters`.
+  - `BRK-B market cap: 1.4M A-equivalent shares × 1,500 × price`.
+  - `market cap uses shares-float; without it numberOfShares; without that the weighted average, labeled "lags buybacks"`.
+  - `a past period's BVPS divides by that period's numberOfShares`.
+  - `EPS rebuilt: (100 − 5) ÷ 19 = 5`.
+  - `DPS = commonDividendsPaid ÷ basic weighted shares, not diluted`.
+  - `no debt: every debt and finance-lease line 0 and interest 0 → totalDebt 0 with noDebt, netDebt = −cash`.
+  - `EBIT falls back to incomeBeforeTax + interestExpense when operatingIncome is missing`.
+  - `a bank's EBIT and EBITDA are na: operatingIncome is na for it (Task 12), and the fallback is for missing only`.
+  - `tax rate: 5-year median 0.42 clamps to 0.35`.
+  - `excess cash leaves 2% of revenue`.
+  - `FCF = CFO − capex with capex positive`.
+  - `EV adds no operating-lease liability`.
+  - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; the IPO label → recentIpo`.
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add building blocks B1 to B17`.
+
+### Task 15: The catalog registry and `computeAll`
+
+**Files:**
+
+- Create `src/utils/stocks/catalog.json`, `src/utils/stocks/catalog.ts`, `src/utils/stocks/compute.ts`, `src/utils/stocks/metrics/row-def.ts` (the Phase 1c intro's types) and `src/utils/stocks/metrics/index.ts` (the registry: `export const ROW_DEFS: Record<string, RowDef>`, empty until Tasks 16–20 add each file's `ROWS`)
+- Test: `src/__tests__/stocks/catalog.test.ts` and `src/__tests__/stocks/compute.test.ts`
+
+**Interfaces:**
+
+```ts
+export interface CatalogRow {
+  id: string;
+  name: string;
+  group: string;
+  tab: Tab;
+  phase: Phase;
+  tier: 'core' | 'ext' | 'dropped' | 'deferred';
+  formula: string;
+}
+export type Tab =
+  | 'Summary'
+  | 'Value'
+  | 'Business'
+  | 'Safety'
+  | 'Dividend'
+  | 'Options'
+  | 'Owners'
+  | 'Filings'
+  | 'Context'
+  | 'Models'
+  | 'Data';
+export const CATALOG: readonly CatalogRow[];
+export function catalogRow(id: string): CatalogRow | undefined;
+export type MetricMap = Record<string, MetricResult>;
+export function computeAll(
+  inputs: StockInputs,
+  quote: Quote | null,
+  settings: StockSettings,
+): MetricMap;
+```
+
+**`catalog.json`:**
+
+- One entry per id in the metrics doc: 441 numbered rows plus B1–B17.
+- `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase.
+- `tab` comes from "Groups by tab".
+- `formula` is the Formula cell as plain text.
+- Generate it once with a scratch script (not committed), then check the phases against each Phase line by hand.
+
+**`computeAll`'s order:**
+
+1. Build the blocks, and the traits with `buildTraits` (Task 14).
+2. For each catalog row that isn't dropped: apply `notApplicableReason`, then the row's `needs`, then its computer. `10.0` is computed here: its `text` is the security's company type, with the label when SIC and FMP's sector disagree.
+3. A row whose phase is later than P1 returns `notBuilt(phase)`.
+4. Deferred rows return `notBuilt('deferred')`.
+
+**Needs.** For each of a row's `needs`: with `quote` null, the row is `unavailable('quote', 'no price yet')`; with a block marked `unavailable`, the row is `unavailable` with that block's `source` and `reason`. The first need that fails decides.
+
+- [ ] **Step 1: Write the failing tests:**
+  - In `catalog.test.ts`, which uses the real registry:
+    - `catalog ids equal the ids in the metrics doc's group tables`. Read the doc with `fs`.
+      - Take only lines under `## Shared building blocks` and under the group headings `## 1.` to `## 24.`.
+      - Read only tables whose header row's first cell is `Id`. That leaves out Damodaran's rating-band tables in 4g, whose first cells include `4.25` (checked: reading every table there counts 4.25 twice), and the shapes under the score and pack tables.
+      - Keep a row when its first cell is `B<n>` (in the building-blocks section) or `<g>.<n>`, where `<g>` is that section's group number.
+      - Expect 441 numbered ids plus B1–B17, with no id twice. (This reading was run on the catalog on 2026-12-17 and gives exactly that.)
+      - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
+    - `9 rows are dropped and 8 deferred`.
+    - `every row has a tab from Groups by tab`.
+    - `every P1 row has a computer` (`it.todo` until Task 20).
+  - In `compute.test.ts`, which mocks the registry with `vi.mock('../../utils/stocks/metrics/index.js', …)`. The factory gives fake `1.1` (needs `quote`, value = price ÷ 10), `1.16` (needs `priceHistory`) and `3.5` (needs nothing). This is a mock at the module boundary (R3), and the module exists from this task on:
+    - `10.0 shows the company type, with the label when FMP's sector differs`.
+    - `2.6 is not_built "arrives in P3"`.
+    - `a bank's 1.8 is na before its computer runs`.
+    - `a new quote changes 1.1 but not 3.5`.
+    - `priceHistory unavailable → 1.16 unavailable naming FMP; 1.1 still ok`.
+    - `quote null → 1.1 unavailable "no price yet"`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/catalog.test.ts src/__tests__/stocks/compute.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.** `ROW_DEFS` stays empty until Tasks 16–20 fill it. The "every P1 row has a computer" test stays `it.todo` until Task 20 turns it on.
+- [ ] **Step 4: Run them again.** Expected: PASS, apart from the todo.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the catalog registry and computeAll`.
+
+### Task 16: Quality and profitability (group 3, P1 rows)
+
+**Files:**
+
+- Create `src/utils/stocks/metrics/quality.ts`
+- Test: `src/__tests__/stocks/quality.test.ts`
+
+**Rows:**
+
+- Computed: 3.1 (both figures plus the "leases capitalized (ROIC only)" figure; the WACC spread is `not_built` P3), 3.2 to 3.13, 3.16 to 3.23, 3.24 (the unstandardized level only; the standardized form is `not_built` P7, as the catalog says), 3.25, 3.27 (from the `employees` block, `unavailable` when it is) and 3.29.
+- Elsewhere: 3.14 and 3.26 are Task 19's.
+- 3.12's figures include `rdToSales` (R&D ÷ revenue), which 3.26's top-third cut ranks (Phase 1c intro, "Figure keys").
+- `not_built`: 3.15 (P5) and 3.28 (P3).
+- `R_AND_D_LIFE_YEARS` for 3.2 defaults to 5 for every industry until a later phase sets values by industry. Plan call: the spec leaves the industry table open.
+- **Produces** `ownerEarningsRange(ctx): { a: NormValue; b: NormValue; c: NormValue }` (3.16), which Task 17 uses for 1.24.
+
+- [ ] **Step 0: Check the unverified forms** (Phase 1c intro): 3.23 and 3.29, which the catalog gives "from memory", plus any other row in this task that it marks `unverified`.
+- [ ] **Step 1: Write the failing tests,** one case per row with hand-checked numbers, plus each row's n/a or `missing` branch. These cases are required:
+  - `3.1 with and without goodwill on average capital; negative capital → na "n/a, negative capital"`.
+  - `3.5 bank with FMP's grossProfit = revenue → na, not 100%` (grossProfit is na for a bank whatever FMP sends, Task 12).
+  - `3.6 bank → na, not an EBIT-margin stability`.
+  - `3.6 needs 10 years: 6 years → missing "needs 10 years; has 6"`.
+  - `3.7 CFO ÷ NI over 1, 3 and 5 years`.
+  - `3.16 shows three estimates and their range`.
+  - `3.17 is missing when interest expense is missing (finding 2)`.
+  - `3.18 is missing when a balance-sheet item is missing, never zero-filled`.
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/quality.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the quality and profitability rows`.
+
+### Task 17: Valuation multiples (group 1, P1 rows)
+
+**Files:**
+
+- Create `src/utils/stocks/metrics/valuation-multiples.ts`. This is plain ratios, not `valuation/`.
+- Test: `src/__tests__/stocks/valuation-multiples.test.ts`
+
+**Rows:**
+
+- Computed: 1.1, 1.4 (labeled "on history"), 1.5 to 1.13, 1.14 (real EPS deflated with `CPIAUCSL` from `inputs.macro`), 1.18, 1.23, 1.24 (from 3.16's range), 1.25, 1.26, 1.27, 1.28 and 1.29.
+- Elsewhere: 1.16, 1.17 and 1.20 are Task 19's.
+- `not_built`: 1.2 (P5), 1.15 (P3), 1.19 (P3), 1.21 (P5), 1.22 (P2), 1.30 (P3), 1.31 (P2), 1.32 (P2) and 1.33 (P2).
+- 1.3 is a tombstone and is skipped.
+
+- [ ] **Step 0: Check the unverified forms** (Phase 1c intro). They are 1.27, whose catalog row says "read the paper before coding" because the net-debt sign is in doubt; 1.28's NNWC weights; and any other row in this task the catalog marks `unverified`.
+- [ ] **Step 1: Write the failing tests:**
+  - `1.1: price 150, TTM NI 100, preferred 0, diluted 10 → 15`.
+  - `1.1 with TTM NI −20 → na "undefined: earnings are negative; see 1.13"`.
+  - `1.6 shows P/B and P/TBV as figures pb and ptbv; negative equity → na`.
+  - `1.7's figures pfcf, fcfYield, pfcfAfterSbc and fcfYieldAfterSbc`.
+  - `1.13's figures ey and ebitEv; a bank's ebitEv is na`.
+  - `1.8 EV ÷ TTM EBITDA`.
+  - `1.13 earnings yield is defined when earnings are negative`.
+  - `1.14 with 6 years of EPS → missing "needs 7 years; has 6"`.
+  - `1.14 deflates each year's EPS by CPIAUCSL`.
+  - `1.24 shows the range from 3.16's estimators`.
+  - `1.28 needs a classified balance sheet: bank → na`.
+  - `computeAll with the real rows: a new quote changes 1.1 and leaves 3.5 alone` (Task 15 tested the mechanism on fakes).
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/valuation-multiples.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the valuation multiples`.
+
+### Task 18: Financial-strength basics (4g) and 15.3
+
+**Files:**
+
+- Create `src/utils/stocks/metrics/strength.ts` and `src/utils/stocks/metrics/macro-rows.ts`
+- Test: `src/__tests__/stocks/strength.test.ts`
+
+**Rows:**
+
+- Computed: 4.9, 4.10 (the lease-adjusted figure shows `missing` "no FMP field for operating lease liabilities" until the parity source lands), 4.13, 4.14 (core only when FCF is negative), 4.15, 4.22, 4.23 and 4.24.
+- 15.3 is computed in `macro-rows.ts`.
+- Every other row in group 4 is `not_built` with its phase.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `4.9 with interestExpense missing (the Apple case) → missing, with the reason naming finding 2`.
+  - `4.9 EBIT 85 ÷ interest 10 → 8.5`.
+  - `4.10 net debt ÷ EBITDA; bank → na`.
+  - `4.13 a bank's current ratio → na`.
+  - `4.14 burn from the last two quarters, annualized ÷ 12`.
+  - `4.23 years to repay = net debt ÷ FCF`.
+  - `15.3's figures fcf = FCF yield − DFII10 and earnings = earnings yield − DFII10`.
+  - `15.3 for a bank: fcf is na, earnings computes`.
+  - `15.3 with rates unavailable → unavailable naming FRED`.
+  - `4.9 for a bank or a lender_broker → na` (the matrix, Task 8).
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/strength.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the financial-strength basics and 15.3`.
+
+### Task 19: Own history (1.16, B17) and peer ranks (1.17, 1.20, 3.14, 3.26)
+
+**Files:**
+
+- Create `src/utils/stocks/metrics/history.ts` (1.16) and `src/utils/stocks/metrics/peer-rank.ts` (1.17, 1.20, 3.14 and 3.26, and the pure ranking helpers)
+- Create `src/utils/stocks/peer-figures.ts` (`computePeerFigures`). It sits outside `metrics/` because it calls `computeAll` (Phase 1c intro, "no import cycles").
+- Test: `src/__tests__/stocks/history.test.ts`, `src/__tests__/stocks/peer-rank.test.ts` and `src/__tests__/stocks/peer-figures.test.ts`
+
+**Interfaces:**
+
+```ts
+// history.ts
+export const HISTORY_FIGURES: readonly FigureKey[] = [
+  '1.1',
+  '1.5',
+  '1.6:pb',
+  '1.6:ptbv',
+  '1.7:pfcf',
+  '1.7:pfcfAfterSbc',
+  '1.8',
+  '1.9',
+  '1.10',
+  '15.3:fcf',
+  '15.3:earnings',
+]; // ranked on the yield form, so loss years stay in the sample
+export function sessionDateFor(acceptedDate: string): string;
+// NY time; at or after that day's close (getMarketCloseHourET in src/data/marketHours.ts: 16:00, or 13:00 on a half day) → the next calendar day.
+// EARLY_CLOSE_DATES covers 2025–2028 only, so an older half day reads as a 16:00 close: a filing accepted between
+// 13:00 and 16:00 that day joins that day's close, one session early. Plan call: rare, and one day in a daily series.
+export function firstCloseOnOrAfter(
+  closes: DailyClose[],
+  date: string,
+): DailyClose | null;
+export function ownHistory(key: FigureKey, ctx: RowContext): OwnHistory | null; // null when the series can't be built
+// peer-rank.ts
+export const PEER_FIGURES: readonly FigureKey[] = [
+  '1.1',
+  '1.5',
+  '1.6:pb',
+  '1.6:ptbv',
+  '1.7:pfcf',
+  '1.7:pfcfAfterSbc',
+  '1.7:fcfYield',
+  '1.8',
+  '1.9',
+  '1.10',
+  '1.13:ey',
+  '1.13:ebitEv',
+  '1.20:roc',
+  '3.1',
+  '3.6',
+  '3.7',
+  '3.9',
+  '3.12:rdToSales',
+  '4.9',
+  '4.10',
+]; // every figure a peer rank reads. Each one's row needs at most 'quote', and 11 fiscal years and 8 quarters compute it
+export const PEER_RANK_BASIS: Readonly<Record<FigureKey, FigureKey>> = {
+  '15.3:fcf': '1.7:fcfYield',
+  '15.3:earnings': '1.13:ey',
+};
+// 15.3 can't be computed for a peer, which has no rates. DFII10 is the same number for every company, so ranking
+// the yield gives 15.3's rank exactly
+export function figureValue(results: MetricMap, key: FigureKey): number | null; // null unless that row or figure is ok
+export function peerPercentile(
+  subject: number,
+  peers: number[], // inputs.peers.data.peers[i].values[key], nulls left out
+): { percentile: number; median: number; n: number };
+// peer-figures.ts
+export function computePeerFigures(
+  peer: PeerInputs,
+  companyType: CompanyType,
+): Record<FigureKey, number | null>;
+// Runs on the server (Task 23). It builds the peer's StockInputs from its statements, its price as the quote,
+// sharesOutstanding = marketCap ÷ price and every block unavailable ("not fetched for peers"), runs computeAll,
+// and reads each PEER_FIGURES key with figureValue
+```
+
+**The rank rows.** Each carries its ranks in `ranks` (Task 7), keyed by figure:
+
+- **1.16** (needs `priceHistory`): one entry per `HISTORY_FIGURES` key that applies to the company type, with `own` from `ownHistory`. A key whose row is `na` for the type is left out, so a bank ranks `1.6:ptbv` and `15.3:earnings`, never `1.9`. A `15.3` key with `macro` unavailable gets `own: null` and the reason, and the other keys still rank. Its `value` is the years of history the series spans.
+- **1.17** (needs `peers`): the same keys, with `peers`. The subject's figure comes from `figureValue`, and each peer's from `values[key]`. A `15.3` key ranks through `PEER_RANK_BASIS`, and its label adds "ranked on FCF yield (the real 10-year is the same for every peer)", or "earnings yield" for `15.3:earnings`. Its `value` is N, the peer count.
+- **1.20** (needs `quote`): its figures `ebitEv` and `roc` compute for any company, a peer included. With the peers block ok, `ranks` holds their ranks. Without it, the figures stay and `ranks` gives the reason. Its `value` is `ebitEv`. The catalog marks 1.20 `unverified`, so the Phase 1c intro's check applies, and a 1.20 that ships as `notBuilt(id, 'paper')` leaves `1.20:roc` null for peers.
+- **3.14** (needs `peers`): the ranks of 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10 against the peers, as a table. Its `value` is the count of legs ranked.
+- **3.26** computes its five-lag slopes for any company. With the peers block ok, it ranks `3.12:rdToSales`. Outside the top third it is `na` ("n/a: R&D ÷ sales is outside the top third of N peers"). Inside it, the row shows its slopes. Without peers, the slopes show and the reason reads "top-third cut unavailable: {peers reason}".
+
+**How a history series is built (the owner chose daily, 2026-12-17):**
+
+- One point per trading day: that day's close against the TTM figures in force that day. Those are the figures from the newest statement whose session date (`sessionDateFor(acceptedDate)`) is on or before the day; a statement whose session date isn't a trading day takes effect at `firstCloseOnOrAfter`. Five years is about 1,260 points.
+- Not chosen: one point per quarterly statement (about 20 points in 5 years), which misses a selloff in the middle of a quarter.
+- The series is labeled "on restated figures".
+- 15.3's point subtracts that week's `DFII10` from `inputs.macro`.
+- **The series don't depend on the quote.** `ownHistory` memoizes each key's series per `inputs` object in a module-level `WeakMap`, so a 60 s quote tick recomputes only today's point and the percentiles. An entry goes when its inputs object does (R1).
+
+**The peer labels:**
+
+- Every peer figure says `"vs N peers"`.
+- In Phase 1, `inputs.peers` labels it "screened on FMP data only".
+
+- [ ] **Step 1: Write the failing tests:**
+  - In `history.test.ts`:
+    - `acceptedDate 2024-11-01 16:05:00 joins the next session's close`.
+    - `acceptedDate 15:59:59 joins the same day's close`.
+    - `a 14:00 filing on a half day in EARLY_CLOSE_DATES joins the next session's close`.
+    - `the daily series steps to a statement's figures on its session date, not before`.
+    - `a Saturday acceptance joins Monday's close` (the first close on or after).
+    - `percentile rank within 5 and 10 years on the yield form, a loss year included`.
+    - `fewer than 8 quarters → null and the row shows missing`.
+    - `1.16 ranks 1.7:pfcfAfterSbc on FCF after SBC, not plain FCF`.
+    - `a bank's 1.16 ranks 1.6:ptbv and 15.3:earnings, and leaves out 1.9 and 15.3:fcf`.
+    - `15.3's keys with macro unavailable → own null with the reason naming FRED; the other keys still rank`.
+    - `a new quote on the same inputs reuses the cached series`.
+  - In `peer-rank.test.ts`:
+    - `peer percentile and median with n; a peer whose figure is null is left out of n`.
+    - `figureValue reads a row's value for a bare id and a figure for rowId:key, and null when it isn't ok`.
+    - `every PEER_FIGURES key's row needs nothing beyond the quote` (the real registry).
+    - `1.17 ranks 15.3:fcf through 1.7:fcfYield, with the basis label`.
+    - `a bank's 1.17 ranks 1.6:ptbv, not P/B`.
+    - `1.20 keeps ebitEv and roc when peers are unavailable, and its ranks give the reason`.
+    - `3.14 ranks 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10`.
+    - `3.26 outside the peers' top third by rdToSales → na; inside it → its slopes`.
+    - `1.17's label carries "vs 12 peers" and "screened on FMP data only"`.
+  - In `peer-figures.test.ts`:
+    - `computePeerFigures returns every PEER_FIGURES key, and null for one whose row isn't ok`.
+    - `a peer's figures use its price as the quote and marketCap ÷ price as its shares`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/history.test.ts src/__tests__/stocks/peer-rank.test.ts src/__tests__/stocks/peer-figures.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement them.**
+- [ ] **Step 4: Run them again.** Expected: PASS. The gate's import-cycle test must pass too.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add own-history and peer ranks`.
+
+### Task 20: Growth (group 5, P1 rows), and turning on the P1 completeness test
+
+**Files:**
+
+- Create `src/utils/stocks/metrics/growth.ts`
+- Test: `src/__tests__/stocks/growth.test.ts`
+- Modify `src/__tests__/stocks/catalog.test.ts`
+
+**Rows:**
+
+- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS, DPS and BVPS rebuilt per B2), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
+  - 5.8 uses its payout inline (`commonDividendsPaid ÷ netIncome`), since 7.8 is P2.
+  - 5.1's FCF-per-share series is `na` for a bank, lender_broker or insurer (§19 item 7; Task 8).
+- `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.16 (P2).
+
+- [ ] **Step 1: Write the failing tests:**
+  - `5.1 CAGR: 100 → 161.05 over 5 years = 10%`.
+  - `5.1 with 2 years of history → 3-, 5- and 10-year all missing "needs N years; has 2"`.
+  - `5.1 on a negative start value → na`.
+  - `5.3 per-share minus total`.
+  - `5.5 flags years with acquisitions above 5% of revenue`.
+  - `5.7 compares the same quarter a year earlier; semi-annual compares halves`.
+  - `5.1 for a bank: the FCF-per-share series is na, EPS and BVPS compute`.
+- [ ] **Step 2:** Turn the todo into `it('every P1 row has a computer', …)` in `catalog.test.ts`.
+- [ ] **Step 3: Run them.** `npx vitest run src/__tests__/stocks`. Expected: FAIL.
+- [ ] **Step 4: Implement it.**
+- [ ] **Step 5: Run them again.** Expected: PASS.
+- [ ] **Step 6: Gate and commit:** `feat(stocks): Add the growth rows and check every P1 row is computed`. Then land 1c on `main` and push.
+
+---
+
+## Phase 1d: I/O, endpoints and scripts
+
+### Task 21: `rates.ts`, the curve and the `macro` history
+
+**Files:**
+
+- Create `api/_lib/stocks/rates.ts`
+- Test: `api/__tests__/stocks-rates.test.ts`
+
+**Interfaces:**
+
+```ts
+export const CURVE_SERIES = [
+  'DGS1MO',
+  'DGS3MO',
+  'DGS6MO',
+  'DGS1',
+  'DGS2',
+  'DGS10',
+  'DFII10',
+  'T10Y2Y',
+  'T10Y3M',
+  'VIXCLS',
+] as const;
+export const WEEKLY_HISTORY_SERIES = [
+  'DGS3MO',
+  'DGS10',
+  'DFII10',
+  'T10YIE',
+  'DFF',
+  'VIXCLS',
+  'DAAA',
+  'DCOILWTICO',
+  'DHHNGSP',
+  'BAMLH0A0HYM2',
+] as const;
+export const MONTHLY_SERIES = ['CPIAUCSL'] as const;
+export const QUARTERLY_SERIES = ['GDPDEF', 'GNPDEF'] as const;
+export interface Curve {
+  points: Record<string, { value: number; date: string }>;
+  source: 'fred' | 'fred-csv' | 'fmp';
+}
+type Series = { date: string; value: number }[];
+export interface MacroHistory {
+  weekly: Record<string, Series>;
+  monthly: Record<string, Series>;
+  quarterly: Record<string, Series>;
+  source: 'fred' | 'fred-csv';
+}
+export async function getCurve(fmp: FmpSession): Promise<Block<Curve>>;
+export async function getMacroHistory(): Promise<Block<MacroHistory>>;
+```
+
+**Behaviour:**
+
+- **Source.** With `FRED_API_KEY`, use `/fred/series/observations` (JSON). Without it, use `fredgraph.csv` with As found's start-date parameter. Both use a 20 s timeout.
+- **Missing values.** Each series takes its last valid observation; "." is skipped.
+- **Weekly history.** Fetch daily from 20 years ago, then keep the last valid value of each week ending Friday. Monthly and quarterly series are kept as they come.
+- **The curve's fallback.** It falls back to FMP `treasury-rates` (`month1` to `year30`). `DFII10`, `T10Y2Y`, `T10Y3M` and `VIXCLS` are then absent, so the rows that read them show `unavailable` naming FRED.
+- **Caching.**
+  - The curve sits in Redis under `stocks:rates:v1` for 3,600 s.
+  - The history sits in R2 under `stocks/macro/fred.json.gz` for 24 h, read through `getRaw`/`putRaw` keyed outside `stocks/raw/`. FRED data is public.
+- **Failure.** When everything fails, the result is a `Block` marked `unavailable`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `uses the JSON API when FRED_API_KEY is set`.
+  - `uses the keyless CSV when it is not`.
+  - `skips "." holiday values`.
+  - `downsamples to weekly last-of-week`.
+  - `falls back to FMP treasury-rates, with source fmp and no DFII10`.
+  - `serves Redis within 1 h; a Redis error fetches fresh`.
+  - `returns unavailable when FRED and FMP both fail`.
+  - `a malformed FRED payload counts as a failure`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-rates.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Treasury curve and the FRED macro history`.
+
+### Task 22: `market.ts`, the quote and the long history
+
+**Files:**
+
+- Create `api/_lib/stocks/market.ts`
+- Test: `api/__tests__/stocks-market.test.ts`
+
+**Interfaces:**
+
+```ts
+export async function getQuote(symbol: string, fmp: FmpSession): Promise<Quote>; // throws QuoteUnavailableError when both fail
+export class QuoteUnavailableError extends Error {
+  readonly sources: string[];
+}
+export async function getLongHistory(
+  symbol: string,
+  fmp: FmpSession,
+): Promise<Block<DailyClose[]>>; // FMP historical-price-eod/full, 30 years, raw cache 12 h
+```
+
+**Behaviour:**
+
+- **Schwab first.** Call `schwabFetch('/quotes?symbols=' + encodeURIComponent(toSchwabSymbol(symbol)) + '&fields=quote')` and read `lastPrice`, `netChange` and `tradeTime`.
+- **FMP fallback.** Any `ok: false` falls back to FMP `quote` (`price`, `change`, `timestamp`; As found 0.1 confirms the names). That includes `SCHWAB_TOKEN_EXPIRED`, which also increments `metrics.increment('stocks.quote_schwab_logged_out')`. So does a symbol listed under `errors`. The result carries `source: 'fmp'`.
+- A missing change is `null`; a missing price fails that source.
+- **Phase 1 scope.** Phase 1 has no Schwab daily bars and no UW calls. The long history is FMP's (spec, the `P` source tag). Plan call: nothing in Phase 1 reads Schwab bars.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `Schwab quote → source schwab, with change from netChange`.
+  - `SCHWAB_TOKEN_EXPIRED → FMP quote, source fmp`.
+  - `symbol under errors → FMP`.
+  - `a malformed Schwab quote (no lastPrice) → FMP`.
+  - `both fail → QuoteUnavailableError`.
+  - `long history through the raw cache`.
+  - `long history FMP 500 → unavailable block`.
+  - `malformed history → unavailable`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-market.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the quote with the FMP fallback and the long history`.
+
+### Task 23: `peers.ts`
+
+**Files:**
+
+- Create `api/_lib/stocks/peers.ts`
+- Test: `api/__tests__/stocks-peers.test.ts`
+
+**Interfaces:**
+
+```ts
+export const PEER_MIN = 8;
+export const PEER_MAX = 20;
+export const PEER_BANDS = [
+  [0.25, 4],
+  [0.1, 10],
+] as const;
+export interface PeerInputs {
+  symbol: string;
+  name: string;
+  price: number;
+  marketCap: number;
+  normalized: NormalizedStatements; // split-adjusted; server-side only, never sent to the browser
+}
+export interface PeerSet {
+  peers: PeerFigures[]; // Task 7: each peer's PEER_FIGURES values from computePeerFigures (Task 19)
+  basis: string;
+  labels: string[];
+}
+export async function selectPeers(
+  subject: {
+    symbol: string;
+    industry: string | null;
+    sector: string | null;
+    marketCap: number;
+    companyType: CompanyType;
+  },
+  fmp: FmpSession,
+): Promise<Block<PeerSet>>;
+```
+
+**Behaviour:**
+
+- **The subject's market cap** for the bands is the profile's `marketCap`. It only picks peers; the page's B3 comes from the engine.
+- **Candidates.** Call the screener, with As found 1a's path and filters, for the industry within 0.25–4× and on NYSE, NASDAQ and AMEX. A malformed screener row is skipped, not fatal.
+  - The subject is never its own peer: drop its symbol, and any candidate with its CIK (when the screener row carries one, As found 1a) or else its `companyName`. That also drops a share-class twin, such as GOOG for GOOGL.
+  - Twins among the candidates collapse the same way: the nearer one stays.
+- **Order of work, which bounds the calls.**
+  - Rank every candidate by `|ln(cap ÷ subjectCap)|` first.
+  - Then walk the ranked list. Check layer 1 from the screener row, or with a profile call when As found says the screener lacks the flags. Fetch the statements and splits of each candidate that passes, until 20 are fetched. A profile check is made only on a candidate the walk reaches, so a 300-company industry costs no more than a small one.
+  - Drop any non-USD reporter, and keep walking in batches of 5 until 8 USD peers remain or the list runs out.
+  - **The cap.** At most 28 companies are touched in one lookup: the 20 nearest plus 8 replacements, each costing up to 8 FMP calls (a profile, the split list and six statements). With the subject's 22 or so, the worst case is about 246 calls, so 10 lookups a minute stay under FMP's 3,000 (the spec budgets about 224).
+- **Widening.** With fewer than 8 peers, widen to 0.1–10×, then use the sector in place of the industry, then FMP `stock-peers` (`basis: 'same exchange only'`). The cap covers every round.
+- **Peers' statements.** 11 fiscal years and 8 quarters, through the raw cache. The limit is in the key (Task 10), so these never stand in for a lookup of the peer itself. Normalize them with `normalizeStatements` under the subject's company type, with `filesTenQ: true` and `enterpriseValues: null`. Plan call: peers share the subject's industry.
+- **Peers' splits.** Each peer's `/splits` comes through the raw cache (12 h). `detectSplitAdjustment` runs on each series with `todayShares = { count: marketCap ÷ price, asOf: null }`, then `applyShareAdjustments`. A peer that split within its 8 quarters gets the same correction as a subject, so its per-share figures aren't off by the split factor.
+- **A peer that fails is dropped.** It is left out, and the next nearest candidate takes its place, counting toward the 28, when:
+  - its statements or splits fetch throws an `FmpError`;
+  - `normalizeStatements` throws on a malformed recent record;
+  - or its split adjustment comes back "unchecked". A peer carries figures only, with no label to warn of a wrong share basis, so a peer split nothing has been filed since is left out.
+  - The labels gain `"{N} peers dropped: FMP data malformed or unavailable"` when N > 0. One bad peer never makes the whole block `unavailable`.
+- **Figures, not statements.** For each kept peer, `computePeerFigures(peer, subject.companyType)` (Task 19) runs here on the server, and the `PeerSet` carries only the resulting `PeerFigures`. A peer's statements would cost about 125 KB each in the response; its figures cost about 1 KB. The browser still computes each percentile from the peer set (spec: "computed in the browser from the peer set").
+- **The figures peers rank on.** `PEER_FIGURES` (Task 19) lists only figures that 11 years and 8 quarters can compute. 3.6's 10-year stability and 3.7's 3- and 5-year sums are on it; a row needing more stays off.
+- **Labels.** Always `"screened on FMP data only"` in Phase 1.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `5 in band → widens to 0.1–10×`.
+  - `still short → sector, then stock-peers with "same exchange only"`.
+  - `an ETF candidate is dropped`.
+  - `a CAD reporter is dropped`.
+  - `fetches statements for the 20 nearest only, then the next 5 when CAD reporters leave fewer than 8`.
+  - `never touches more than 28 companies, profile checks included`.
+  - `the subject is not its own peer, and GOOG is dropped as GOOGL's twin`.
+  - `a 300-candidate industry makes profile calls only for the candidates the walk reaches`.
+  - `a malformed screener row is skipped`.
+  - `a peer whose recent statement is malformed is dropped, the next nearest is fetched, and the label counts it`.
+  - `a peer whose statements time out is dropped the same way`.
+  - `a peer's unrestated 2-for-1 split inside its 8 quarters is adjusted before its figures are computed`.
+  - `a peer whose split nothing has been filed since is dropped and replaced`.
+  - `the block carries PeerFigures and no statements`.
+  - `screener 500 → falls back to stock-peers`.
+  - `both fail → unavailable block`.
+  - `label always present`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-peers.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Select peers with the minimum and widening rules`.
+
+### Task 24: The lookup orchestrator and the two endpoints
+
+**Files:**
+
+- Create `api/_lib/stocks/lookup.ts`, `api/stocks/lookup.ts` and `api/stocks/quote.ts`
+- Modify `src/main.tsx` (two `protect` entries)
+- Test: `api/__tests__/stocks-lookup-build.test.ts` and `api/__tests__/endpoint-stocks.test.ts`
+
+**Interfaces:**
+
+```ts
+export interface LookupResponse {
+  // declared in src/utils/stocks/types.ts (Task 7), so the hook's schema can check it
+  status: 'ok';
+  symbol: string;
+  security: SecurityRecord;
+  inputs: StockInputs;
+  quote: Quote | null;
+  notes: string[];
+  filings: {
+    latest: Partial<
+      Record<WatchedForm, { accession: string; reportDate: string | null }>
+    >;
+  };
+  nextEarningsDate: string | null;
+  inputsVersion: string;
+}
+export type LookupResult =
+  | LookupResponse
+  | { status: 'refused'; symbol: string; code: RefusalCode; message: string };
+export class LookupFailedError extends Error {
+  readonly source: string;
+}
+export async function buildLookup(
+  symbol: string,
+  today: string,
+): Promise<LookupResult>;
+```
+
+**Steps in `buildLookup`, per the spec's "The lookup flow":**
+
+1. Call `resolveSecurity`. A refusal returns at once.
+2. Fetch in parallel:
+   - **Fresh every time:** splits, dividends, `earnings` (keeping `date` only) and `shares-float`.
+   - **Through the raw cache:** annual and quarterly statements and `enterprise-values` (the annual `limit` is 30, the quarterly 120), and the long history.
+   - **The rest:** `getQuote`, `getCurve`, `getMacroHistory`, `selectPeers`, and `historical-employee-count` as the `employees` block.
+   - A quote failure leaves `quote: null`, and the page waits for the 60 s refresh. The lookup still succeeds.
+   - A `shares-float` failure leaves `sharesOutstanding: null`, and an `enterprise-values` failure passes `enterpriseValues: null`. Both fall back as Task 14 says, with a note naming the source.
+   - **Raw-cache writes don't hold the response.** An uncached lookup writes about 150 objects to R2, the peers' included. Each `putRaw` is handed to `waitUntil` from `@vercel/functions` (as `api/_lib/cron-instrumentation.ts` does), so the response goes out first and Fluid Compute keeps the function alive until the writes finish.
+3. **The refetch rule.**
+   - Each period set is judged on its own. `/A` filings are excluded throughout.
+   - **Each statement is judged on its own too.** "The newest `date`" below is the newest of one statement (income, balance sheet or cash flow), and each statement's raw key is refetched while it lags. FMP can post the income statement before the cash flow: judged on the set's newest date, the first one to arrive would stop the refetching, and TTM FCF would stay `missing` or mix old and new quarters for up to 12 h.
+   - `enterprise-values` is refetched with its period set but never counted as lagging. A late EV posting would otherwise refetch every 5 minutes, and its missing period already falls back (Task 14).
+     - **The quarterly set** is refetched when the latest 10-Q has a `reportDate` more than 7 days after the newest `date` in the quarterly set. The latest 10-K counts too only when As found 0.5 shows FMP's quarterly sets carry a `Q4` row dated at the fiscal-year end. Without such rows, a 10-K would look unposted until the next 10-Q, and the set would refetch every 5 minutes for months.
+     - **The annual set** is refetched when the latest 10-K's `reportDate` is more than 7 days after the newest `date` in the annual set. A 10-Q never refetches it.
+   - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`.
+   - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
+   - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
+4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `adjustDividendPayments`.
+5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
+6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 4 adds the chain's as-of time.
+
+**The failure split** (spec "When a source fails"):
+
+- `LookupFailedError` is thrown when the statements fail (any `FmpError`, or a malformed record within the latest 12 quarters or 3 fiscal years), the split list fails, or `SecurityInputsError` is raised. Its `source` names the FMP endpoint.
+- Dividends, the long history, peers, the rates and the macro history degrade to a `Block` marked `unavailable`.
+- A Redis outage means the lookup answers uncached.
+- An R2 get failure means a refetch from FMP. An R2 put failure is logged, and the answer is still returned.
+
+**The endpoints:**
+
+- `GET /api/stocks/lookup?symbol=`:
+  - `canonicalSymbol` fails → 400 `{ error: 'invalid_symbol' }`;
+  - a refusal → 200 with the `LookupResult`;
+  - `LookupFailedError` → 502 `{ error: 'lookup_failed', source, message }`.
+- `GET /api/stocks/quote?symbol=`:
+  - success → 200 `{ symbol, price, change, time, source }`;
+  - an invalid symbol → 400;
+  - `QuoteUnavailableError` → 502 `{ error: 'quote_unavailable' }`.
+- Both are `withDbReader(…, 'owner', …, { rateLimit: 0 })` with the in-handler limits from Global Constraints, and both send `Cache-Control: no-store`.
+- Both compute `today` as the New York calendar date.
+- `protect` gains `{ path: '/api/stocks/lookup', method: 'GET' }` and `{ path: '/api/stocks/quote', method: 'GET' }`.
+
+- [ ] **Step 1: Write the failing tests.**
+  - **Build tests,** with the modules mocked:
+    - `refetches when EDGAR shows a 10-Q FMP hasn't posted, then stops once it has`;
+    - `with the new quarter in the income statement but not the cash flow, keeps refetching the cash flow`;
+    - `a lagging enterprise-values set alone doesn't refetch`;
+    - `with no Q4 rows in As found, a new 10-K doesn't refetch the quarterly set`;
+    - `a 52-week period ending 4 days off FMP's date does not refetch`;
+    - `refetches at most once in 5 minutes while FMP lags`;
+    - `a 10-Q newer than the last fiscal year doesn't refetch the annual set or add a note`;
+    - `a refused result echoes the symbol`;
+    - `quote failure → quote null, lookup ok`;
+    - `employees failure → employees unavailable`;
+    - `a split after fetchedAt refetches`;
+    - `a split dated next month is ignored`;
+    - `statements 500 → LookupFailedError naming FMP statements`;
+    - `a malformed statement record from last quarter → LookupFailedError naming FMP statements`;
+    - `a statements timeout → LookupFailedError, so the endpoint answers 502, not 500`;
+    - `splits 500 → LookupFailedError`;
+    - `shares-float fails → sharesOutstanding null, with a note; the lookup succeeds`;
+    - `the response carries 30 annual periods and the latest 48 quarters out of 120`;
+    - `a full-size synthetic response is under 2 MB serialized`: 30 annual and 48 quarterly periods of 114 fields each, 20 peers' figures, 30 years of daily closes and 20 years of the weekly macro series. This measures the body before Task 33 does it for real;
+    - `raw-cache puts go to waitUntil, and buildLookup resolves while they are pending` (`vi.mock('@vercel/functions')`);
+    - `dividends 500 → dividends block unavailable, the rest ok`;
+    - `peers failure → peers unavailable`;
+    - `Redis down → answers uncached`;
+    - `R2 get throws → refetches from FMP`;
+    - `R2 put throws → logged, answer returned`;
+    - `inputsVersion changes when a fetchedAt changes`.
+  - **Endpoint tests,** following the `endpoint-zero-gamma.test.ts` pattern, with `guardOwnerEndpoint` and `rejectIfRateLimited` mocked through `../_lib/auth-helpers.js`:
+    - `guest → 401 and buildLookup not called`;
+    - `public → 401`;
+    - `rate limited → 429 and done({status:429})`;
+    - `invalid symbol → 400`;
+    - `refused → 200 with the message`;
+    - `LookupFailedError → 502 naming the source`;
+    - `quote ok → 200 with the source`;
+    - `quote both fail → 502`;
+    - `every response sets no-store`;
+    - `rejectIfRateLimited called with 'stocks-lookup', 10 and 'stocks-quote', 30`.
+- [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-lookup-build.test.ts api/__tests__/endpoint-stocks.test.ts api/__tests__/botid-protect-sync.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the lookup and quote endpoints`.
+
+### Task 25: The licence purge and the R2 lifecycle rule
+
+**Files:**
+
+- Modify `api/_lib/r2.ts` and `api/__tests__/r2.test.ts`
+- Create `api/_lib/stocks/r2-maintenance.ts`, with its test `api/__tests__/stocks-r2-maintenance.test.ts`
+- Create `scripts/stocks-purge-fmp.ts` and `scripts/stocks-r2-lifecycle.ts`, thin wrappers over `r2-maintenance.ts`
+- Edit the key layout in `.claude/skills/r2-storage/SKILL.md` in the main checkout. It is gitignored (`.gitignore`'s `.claude/skills/*`), so it isn't committed and doesn't exist in the worktree.
+
+**Interfaces:**
+
+```ts
+export async function r2ListKeys(prefix: string): Promise<string[]>; // ListObjectsV2, paged
+export async function r2DeleteKeys(keys: string[]): Promise<number>; // DeleteObjects in batches of 1,000
+// r2-maintenance.ts: the logic both scripts rest on, so it is tested
+export const RAW_LIFECYCLE_RULE_ID = 'stocks-raw-2d';
+export const PURGE_R2_PREFIXES = ['stocks/raw/'] as const;
+export function buildRawLifecycleRule(): LifecycleRule;
+// exactly { ID: 'stocks-raw-2d', Status: 'Enabled', Filter: { Prefix: 'stocks/raw/' }, Expiration: { Days: 2 } }
+export function assertScopedRule(rule: LifecycleRule): void;
+// throws unless Filter.Prefix is a non-empty string starting with 'stocks/', and there is no top-level Prefix.
+// A rule with an empty filter applies to the whole bucket: it would expire every fulltape/ and gexbot-eod/ object in 2 days
+export function mergeLifecycleRules(
+  existing: LifecycleRule[] | null,
+  rule: LifecycleRule,
+): LifecycleRule[];
+// calls assertScopedRule(rule) first; null = NoSuchLifecycleConfiguration; replaces a rule with the same ID;
+// every other rule comes back deep-equal to what it was, in order
+export function selectPurgeKeys(keys: string[]): string[]; // only keys under PURGE_R2_PREFIXES
+```
+
+**The purge script.** It is a dry run by default, and `--apply` deletes.
+
+- **It deletes** every key under `stocks/raw/` and every Redis key matching `stocks:*`, via `SCAN` and `UNLINK` in batches.
+- **It prints** counts only.
+- **It leaves alone** `stocks/filings/`, `stocks/panel/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/`, `stocks/edgar/` and `iv-daily/`. A comment lists them, so each later phase adds its own prefix in its own commit.
+
+**The lifecycle script.**
+
+- It reads the bucket's lifecycle with `GetBucketLifecycleConfiguration` and merges in `buildRawLifecycleRule()` with `mergeLifecycleRules`.
+- **Never write a rule set without merging.** The bucket is shared with the Full Tape and GEXBot archives, and a bare put would delete their rules.
+- **By default it is a dry run.** It prints the whole configuration before and after the merge, as JSON, and writes nothing.
+- **With `--apply`** (gate G2: only after the owner has read the dry run), it writes the merged set with `PutBucketLifecycleConfiguration`. Then it reads the configuration back and exits 1 unless `stocks-raw-2d` is there with `Filter.Prefix` `stocks/raw/` and every other rule is unchanged.
+- `--check` only reads: it prints the configuration and exits 1 when `stocks-raw-2d` is missing or its `Filter.Prefix` isn't `stocks/raw/`.
+
+- [ ] **Step 1: Write the failing tests** in `r2.test.ts`:
+  - `r2ListKeys pages through continuation tokens`;
+  - `r2DeleteKeys batches at 1,000`;
+  - `r2DeleteKeys reports per-key errors`.
+  - In `stocks-r2-maintenance.test.ts`:
+    - `buildRawLifecycleRule has exactly the expected shape` (`toStrictEqual`, so a stray top-level `Prefix` fails);
+    - `assertScopedRule throws on an empty filter, an empty prefix, a top-level Prefix and a prefix outside stocks/`;
+    - `mergeLifecycleRules refuses an unscoped rule`;
+    - `no lifecycle configuration → just the new rule`;
+    - `an existing stocks-raw-2d is replaced, not duplicated`;
+    - `other rules come back deep-equal, in order`;
+    - `selectPurgeKeys keeps stocks/raw/ keys and leaves stocks/macro/, stocks/edgar/ and fulltape/ keys alone`.
+- [ ] **Step 2: Run them.** `npx vitest run api/__tests__/r2.test.ts api/__tests__/stocks-r2-maintenance.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it,** with the two scripts. Then, in the main checkout, add the skill's key-layout rows for `stocks/raw/`, `stocks/macro/` and `stocks/edgar/`, each with its lifetime.
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the FMP licence purge and the raw-cache lifecycle rule`. Then land 1d on `main` and push. The scripts need the production R2 and Redis keys in `.env.local`, which only the main checkout has, so Steps 6 and 7 run there, after the landing.
+- [ ] **Step 6: Dry-run the lifecycle script in the main checkout, then gate G2.** `npx tsx scripts/stocks-r2-lifecycle.ts`. Show the owner the printed before and after configurations, and wait for a yes. Then run it with `--apply`. Expected: the read-back passes. If the put returns AccessDenied, the owner adds the rule in the Cloudflare dashboard instead. Either way, finish with `--check`, which must exit 0.
+- [ ] **Step 7: Run the purge in the main checkout.** First `npx tsx scripts/stocks-purge-fmp.ts` (dry run). Expected: counts are printed and nothing is deleted. Then, with the owner's yes from G2, test the delete path once:
+  - put a test object `stocks/raw/_purge-test/x.json.gz` and a Redis key `stocks:purge-test`;
+  - run with `--apply`;
+  - confirm both are gone, and that a `fulltape/` key listed before the run is still there.
+  - At this point `stocks/raw/` and `stocks:*` hold only caches, which rebuild on the next lookup.
+
+---
+
+## Phase 1e: the view shell
+
+### Task 26: The third view
+
+**Files:**
+
+- Modify `src/hooks/useViewMode.ts`, `src/components/ViewToggle.tsx`, `src/App.tsx` and `src/components/AppHeader/index.tsx`
+- Create `src/components/Stocks/StocksView.tsx` (a shell rendering `<main id="stocks-main" aria-label="Stocks">`)
+- Test: modify `src/__tests__/useViewMode.test.ts`, `src/__tests__/ViewToggle.test.tsx` and `src/__tests__/AppHeader.test.tsx`
+
+**Interfaces:**
+
+- **Produces:** `ViewMode = 'calculator' | 'alerts' | 'stocks'`, and `StocksView({ marketOpen }: { marketOpen: boolean })`.
+
+**Behaviour:**
+
+- **`useViewMode`.**
+  - `readViewFromHash` maps `stocks` only when `checkIsOwner()`; anyone else gets `'calculator'`.
+  - `setView('stocks')` pushes `'#stocks'`.
+  - The `?…` suffix is kept.
+- **`ViewToggle`.** It filters `VIEWS` so that `{ value: 'stocks', label: 'Stocks', short: 'Stocks' }` shows only when `checkIsOwner()`.
+- **`App.tsx`.**
+  - `isAlerts` becomes `const isStocks = view === 'stocks'` alongside it.
+  - The shell class: stocks takes the calculator's `min-h-dvh`.
+  - The skip link: stocks targets `#stocks-main` with the text "Skip to stocks".
+  - The body: stocks renders `<StocksView marketOpen={liveMarketOpen} />`.
+  - `BackToTop` shows on stocks; the page is long.
+  - `StocksView` is `lazy(() => import('./components/Stocks/StocksView').then((m) => ({ default: m.StocksView })).catch(handleStaleChunk))`, inside `ErrorBoundary` and `Suspense` with `SkeletonSection`.
+- **`AppHeader`.** The span around `AccessKeyButton` (`view === 'alerts' ? undefined : 'lg:hidden'`) treats stocks like alerts: the view has no sidebar, so the header's Access Key button is the canonical one.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `useViewMode`:
+    - `reads stocks for the owner`;
+    - `a non-owner at #stocks gets calculator` (`vi.mock('../utils/auth')` with `checkIsOwner` false);
+    - `parses #stocks?symbol=KO`;
+    - `setView('stocks') pushes #stocks`.
+  - `ViewToggle`:
+    - `shows Stocks for the owner`;
+    - `hides Stocks for a guest`;
+    - `onViewChange('stocks')`;
+    - the short-label loop gains `['Stocks', 'Stocks']`.
+  - `AppHeader`: `stocks view shows the canonical Access Key button`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/useViewMode.test.ts src/__tests__/ViewToggle.test.tsx src/__tests__/AppHeader.test.tsx`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run them again.** Expected: PASS. Then run `npm run build`. Expected: `check-build-output` passes, because `lightweight-charts` stays out of the first-paint chunks.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the owner-only Stocks view to the switcher`.
+
+### Task 27: Route state and fetching hooks
+
+**Files:**
+
+- Create `src/hooks/useStocksRoute.ts`, `src/hooks/stock-lookup-schema.ts`, `src/hooks/useStockLookup.ts`, `src/hooks/useStockQuote.ts` and `src/hooks/useStockMetrics.ts`
+- Test: `src/__tests__/stocks/stock-hooks.test.ts`
+- Modify `src/constants/index.ts` (`POLL_INTERVALS.STOCK_QUOTE: 60_000`)
+
+**Interfaces:**
+
+```ts
+export function useStocksRoute(): {
+  symbol: string | null; // canonicalSymbol of the URL's value, so #stocks?symbol=ko reads 'KO'
+  invalidSymbol: string | null; // the URL's value when canonicalSymbol rejects it; the view shows the hint
+  tab: Tab;
+  setSymbol(s: string): void;
+  setTab(t: Tab): void;
+};
+// reads and writes #stocks?symbol=KO&tab=dividend with history.replaceState. The URL holds the tab in lowercase,
+// mapped to Tab; tab defaults to 'Summary'
+export const lookupResponseSchema = z.discriminatedUnion('status', [
+  /* ok, refused */
+]);
+// built without a type annotation, so z.infer keeps its shape; a type test checks
+// expectTypeOf<z.infer<typeof lookupResponseSchema>>().toExtend<LookupResult>()
+// (toExtend, not toMatchTypeOf, which expect-type 1.2 deprecated; 1.4.0 is installed)
+export function useStockLookup(symbol: string | null): {
+  status: 'idle' | 'loading' | 'ok' | 'refused' | 'error';
+  data: LookupResponse | null;
+  refusal: { code: RefusalCode; message: string } | null;
+  error: { message: string; source?: string } | null;
+  retry(): void;
+};
+export function useStockQuote(
+  symbol: string | null,
+  marketOpen: boolean,
+): { quote: Quote | null; error: string | null };
+export function useStockMetrics(
+  lookup: LookupResponse | null,
+  quote: Quote | null,
+  settings: StockSettings,
+): MetricMap | null;
+// useMemo(computeAll); uses the polled quote when its symbol equals lookup.symbol, else lookup.quote
+```
+
+**Behaviour:**
+
+- **`useStockLookup`.**
+  - It aborts the fetch for the previous symbol, and ignores any response whose `symbol` doesn't match the current symbol, a refusal included.
+  - An HTTP error throws an `Error` with a numeric `.status`.
+  - On a schema failure it calls `captureUnlessAuth`, once per symbol through `claimReport`, then throws `INVALID_SHAPE_ERROR`.
+- **`useStockQuote`.** It fetches once when the symbol is set, then `usePolling(fn, POLL_INTERVALS.STOCK_QUOTE, [symbol != null, marketOpen])`. It aborts on unmount.
+  - On a symbol change it clears `quote` to `null` at once and drops any response for the old symbol. Without that, viewing KO and then PEP while the quote endpoint fails would price PEP's P/E with KO's last price.
+- **Settings** live in `usePersistedState('stocks:settings:v1', DEFAULT_SETTINGS)`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `route: reads symbol and tab from #stocks?symbol=KO&tab=dividend; setSymbol replaces the hash`.
+  - `route: #stocks?symbol=ko and ?symbol=brk.b read KO and BRK-B, so the lookup's echoed symbol matches`.
+  - `route: ?symbol=1ABC gives symbol null and invalidSymbol '1ABC'`.
+  - `quote: a symbol change clears the old quote, even when the new symbol's fetch fails`.
+  - `metrics: a quote for another symbol is ignored in favour of lookup.quote`.
+  - `lookup: idle → loading → ok`.
+  - `refused → refusal message`.
+  - `502 → error naming the source, retry refetches`.
+  - `schema failure → error and one Sentry capture`.
+  - `a symbol change aborts the first fetch and drops its late response`.
+  - `quote: polls every 60 s only while marketOpen; no poll when closed; cleans up on unmount`.
+  - `metrics recompute when the quote changes and when settings change`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/stock-hooks.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement them.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the stocks route, lookup and quote hooks`. Then land 1e on `main` and push.
+
+---
+
+## Phase 1f: the page
+
+Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for these tasks. Use the semantic tokens (`bg-surface`, `text-primary`, `border-edge`, `text-danger`, `text-caution`) and `SectionBox`. Each tab body is `lazy(…).catch(handleStaleChunk)` inside `ErrorBoundary label` and `Suspense` with `SkeletonSection`.
+
+### Task 28: The lookup box, the header and the tab bar
+
+**Files:**
+
+- Create `src/components/Stocks/LookupBox.tsx`, `src/components/Stocks/StockHeader.tsx` and `src/components/Stocks/StockTabs.tsx`
+- Modify `src/components/Stocks/StocksView.tsx`
+- Test: `src/__tests__/stocks/stocks-shell.test.tsx`
+
+**Behaviour:**
+
+- **`LookupBox`** has a labelled input "Ticker". It uppercases as the owner types. On submit it calls `canonicalSymbol(v)` (Task 1). `null` shows "Enter a ticker like KO or BRK-B" and makes no fetch; anything else goes to `setSymbol`. It takes the route's `invalidSymbol` too, and shows the same hint for a bad deep link.
+- **`StockHeader`** shows:
+  - the name and sector;
+  - the price and the day's change, with the time and source;
+  - the market cap (B3);
+  - the next earnings date;
+  - the next ex-dividend date;
+  - the data freshness, from each block's `asOf`;
+  - the universe labels and banners;
+  - the refetch notes.
+    The Claude progress slot reads "Filing analysis arrives in P5".
+- **`StockTabs`** is an ARIA `tablist` with all 11 tabs, driven by `useStocksRoute`.
+- **States.**
+  - A refusal shows its message in a `role="status"` region.
+  - A failure shows its source with a Retry button.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `typing ko and pressing Enter looks up KO`.
+  - `brk.b, BRK/B and " ko " become BRK-B, BRK-B and KO`.
+  - `1ABC shows the hint and no fetch`.
+  - `an invalidSymbol from the route shows the hint`.
+  - `header shows the price source and time`.
+  - `a refusal renders its message`.
+  - `a failure shows Retry and the source`.
+  - `the tablist has 11 tabs and arrow keys move between them`.
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/stocks-shell.test.tsx`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the lookup box, header and tabs`.
+
+### Task 29: The metric row, the drawer and the settings menu
+
+**Files:**
+
+- Create `src/components/Stocks/MetricRow.tsx`, `src/components/Stocks/MetricDrawer.tsx`, `src/components/Stocks/PercentileBar.tsx` and `src/components/Stocks/SettingsMenu.tsx`
+- Test: `src/__tests__/stocks/metric-drawer.test.tsx`
+
+**Behaviour:**
+
+- **`MetricRow`** shows the value formatted by its `unit`, or a state badge with its reason: `n/a`, `stale`, `missing`, `disputed`, `unavailable` with Retry, or `not built yet` with "arrives in P3". It is a button, and Enter or Space opens the drawer.
+- **`MetricDrawer`** is a dialog built on `useFocusTrap`. It shows:
+  - the formula (`catalogRow(id).formula`);
+  - each input with its source and as-of date;
+  - for each of the row's figure keys that 1.16's or 1.17's `ranks` holds: the own-history sparkline, as hand-rolled SVG, and the peer percentile, as a `PercentileBar` with "vs N peers" and the label;
+  - the state and its reason;
+  - `figures`.
+    Escape closes it, and focus returns to the row.
+- **`SettingsMenu`** (⚙) holds the hurdle rate and the margin of safety as percentages. The DCF edits read "arrive in P3".
+
+- [ ] **Step 1: Write the failing tests:**
+  - `ok value formats by unit`.
+  - `each state renders its badge and reason`.
+  - `not_built reads "arrives in P3"`.
+  - `Enter opens the drawer; Escape closes it and returns focus`.
+  - `drawer lists inputs with sources and dates`.
+  - `percentile bar text says "vs 12 peers"`.
+  - `changing the hurdle updates settings`.
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/metric-drawer.test.tsx`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add metric rows, the metric drawer and settings`.
+
+### Task 30: The Summary tab, the Data tab and the group tabs
+
+**Files:**
+
+- Create `src/components/Stocks/tabs/SummaryTab.tsx`, `src/components/Stocks/tabs/DataTab.tsx`, `src/components/Stocks/tabs/GroupTab.tsx` and `src/components/Stocks/summary-items.ts`
+- Test: `src/__tests__/stocks/stocks-tabs.test.tsx`
+
+**Interfaces:**
+
+```ts
+export interface SummaryItem {
+  n: number;
+  title: string;
+  phase: Phase;
+  rowIds: string[];
+  bankRowIds?: string[]; // banks and lender_brokers (Task 8)
+  insurerRowIds?: string[];
+  rankKeys?: FigureKey[]; // item 3 only: the figures its bars rank
+  bankRankKeys?: FigureKey[];
+  insurerRankKeys?: FigureKey[];
+}
+export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10, with the bank and insurer substitutions in §19's table
+// item 3: rankKeys ['1.9', '1.7:pfcfAfterSbc', '15.3:fcf']; bankRankKeys ['1.1', '1.6:ptbv', '15.3:earnings'];
+// insurerRankKeys ['1.1', '1.6:pb', '15.3:earnings']
+```
+
+**Behaviour:**
+
+- **`SummaryTab`** renders the 10 items in order.
+  - Items 3, 4, 6 and 7 compute in Phase 1, as does 1.24 inside item 1.
+  - Every other item, and every later-phase part, shows `not built yet` naming its phase.
+  - A bank, lender_broker or insurer uses §19's Phase 1 substitutions: P/E and P/TBV or P/B in item 3, ROE with DuPont in item 4, and EPS and book value per share in item 7. Other items show `n/a` with their reasons.
+  - Item 3 draws one pair of `PercentileBar`s per rank key: own history from `results['1.16'].ranks[key].own`, peers from `results['1.17'].ranks[key].peers`. A null rank shows its `reason`, never a blank bar.
+- **`GroupTab`** renders the catalog rows for its tab with `MetricRow`. It serves Value, Business, Safety, Dividend, Options, Owners, Filings, Context and Models. Plan call: the spec's 1f names only the Summary and Data tabs, but the P1 rows in groups 1, 3, 4 and 5 live on Value, Business and Safety. One generic tab shows them, and every later row there reads `not built yet`.
+- **`DataTab`** shows:
+  - B1–B17;
+  - the universe verdict's labels;
+  - each block's source and as-of date, with `unavailable` blocks named;
+  - the notes;
+  - "on restated figures" where it applies.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `summary shows items 3, 4, 6, 7 computed and 1, 2, 5, 8, 9, 10 not built with phases`.
+  - `a bank's item 3 shows P/E and P/TBV, and item 4 ROE with DuPont`.
+  - `a lender_broker (SIC 6211) gets the bank's item 3, and item 6 shows n/a for interest coverage`.
+  - `a general company's item 3 bar for P/FCF after SBC reads 1.16's and 1.17's ranks for 1.7:pfcfAfterSbc`.
+  - `item 3's 15.3 peer bar says "vs 12 peers" with the FCF-yield basis label`.
+  - `GroupTab Value lists 1.1 ok and 2.6 "arrives in P3"`.
+  - `Data tab names an unavailable block's source`.
+  - `Data tab shows "on restated figures"`.
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/stocks-tabs.test.tsx`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Summary, Data and group tabs`.
+
+### Task 31: Wire the view together
+
+**Files:**
+
+- Modify `src/components/Stocks/StocksView.tsx`
+- Test: `src/__tests__/stocks/stocks-view.test.tsx`
+
+- [ ] **Step 1: Write the failing test.** `StocksView` composes:
+  - `useStocksRoute`;
+  - `useStockLookup`;
+  - `useStockQuote(symbol, marketOpen)`;
+  - `useStockMetrics` with the persisted settings;
+  - the header, the tabs and the active tab.
+
+  The test renders the view with a mocked fetch serving a synthetic lookup. It asserts that a quote tick changes the Value tab's 1.1 row without a second lookup fetch. (1.1 is on the Summary only for banks and insurers.)
+
+- [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/stocks-view.test.tsx`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Wire the Stocks view to its hooks`.
+
+### Task 32: E2E on the owner path
+
+**Files:**
+
+- Create `e2e/stocks.spec.ts` and `e2e/fixtures/stocks-lookup-ko.json` (synthetic numbers)
+
+**Setup:** the `tracker.spec.ts` pattern:
+
+- an owner `sc-hint` cookie, as in `e2e/tracker.spec.ts`;
+- a catch-all `route.abort()` on `**/api/**`, registered first;
+- `route.fulfill` for `**/api/stocks/lookup**` (KO is ok, SPY is the ETF refusal) and for `**/api/stocks/quote**`;
+- `emulateMedia({ reducedMotion: 'reduce' })`.
+
+- [ ] **Step 1: Write the specs:**
+  - `the Stocks button opens #stocks`.
+  - `#stocks?symbol=KO deep-links to KO's Summary`.
+  - `typing KO renders the header and Summary`.
+  - `SPY shows "SPY is an ETF; this page covers stocks only."`.
+  - `a metric opens with Enter and closes with Escape, focus restored`.
+  - `axe scan of each of the 11 tabs has no violations`, scoped as in `options-alerts.spec.ts`.
+- [ ] **Step 2: Run them.** `npm run test:e2e -- e2e/stocks.spec.ts`. Expected: PASS.
+- [ ] **Step 3: Gate and commit:** `test(stocks): Add the owner-path E2E for the Stocks view`.
+
+### Task 33: Measure and record, then land Phase 1
+
+**Files:**
+
+- Create `scripts/_probe-stocks-lookup-size.ts`
+- Modify the design spec's As found section
+
+- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, and the count of FMP calls.
+  - Expected: under 2 MB, and a cached time under 1 s.
+  - Past 3 MB is a stop. Bring it to the owner before splitting the long history out.
+- [ ] **Step 2: Check the production FRED path.** Run `vercel env ls production` (read-only) and look for `FRED_API_KEY`. Record which path production uses.
+- [ ] **Step 3: Check Vercel's response limit.** Re-read the 4.5 MB limit on Vercel's limits page with `search_vercel_documentation`, and record it.
+- [ ] **Step 4: Record "As found, Phase 1"** with Edit: the sizes and times, the FRED path, the Vercel limit, and any deviation from this plan.
+- [ ] **Step 5: Commit and land.** `docs(spec): Record the stocks Phase 1 measurements`. Land 1f on `main` and push. Then the owner checks `theta-options.com/#stocks` with a real ticker.
+
+---
+
+## Plan calls
+
+These are this plan's calls, not the spec's. The owner may override any of them.
+
+- **Phase 1 fetches only what Phase 1's rows and header need.** Insider trades, 13F, transcripts and UW data join the lookup in the phase that first reads them.
+  - The spec's Phase 1 failure-split test names insider trades. Here the same rule is tested on dividends, peers and the long history (Task 24).
+- **The quote has no Schwab daily bars in Phase 1.** Nothing reads them yet.
+- **A blank state of incorporation is treated as foreign**, so a blank code reads 60 months of filings.
+- **Peers' statements run through our engine**, not FMP's `-ttm` ratios, so peer percentiles compare like with like. Peers take the subject's company type, and get the same split correction as a subject. A peer whose split adjustment comes back unchecked is dropped, since its figures carry no label.
+- **Peers' figures are computed on the server**, and the response carries only those figures. The browser still ranks the subject against them. Sending 20 peers' statements would put the response near Vercel's 4.5 MB cap.
+- **The response carries the latest 48 quarters**, not the cache's 120. No Phase 1 row reads further back.
+- **A peer whose data fails is dropped and replaced**, with a count in the labels. One bad peer doesn't blank the peer block.
+- **Point-in-time shares come from FMP's `shares-float` and `enterprise-values`.** When FMP has neither, the weighted average is used, labeled "lags buybacks".
+- **Refusal messages for the codes the spec doesn't word** (Task 9's table): foreign filer, not active, exchange, OTC, and a US filer with no 10-K or 10-Q in its window (`no_periodic_report`, a new code).
+- **Half days before 2025 read as full days** in the session-date rule, because `EARLY_CLOSE_DATES` starts in 2025. A filing made on an older half-day afternoon joins that day's close, one session early.
+- **Raw-cache writes are handed to `waitUntil`**, so an uncached lookup answers before its R2 writes finish.
+- **An arithmetically undefined value is `na`** with its condition as the reason.
+- **One generic group tab** shows the P1 rows on Value, Business and Safety. The spec's 1f lists only Summary and Data.
+- **3.2's R&D life is 5 years for every industry** until a later phase sets values by industry.
+- **R2 raw bodies are stored gzipped**, as `application/gzip` with no `Content-Encoding`.
+- **A 0 in a field no list names is `missing`** until a probe shows the field holds real zeros.
+- **A malformed FMP record older than 12 quarters or 3 fiscal years is dropped** with a note. A newer one fails the lookup.
+- **"Unprofitable" (§18) means a loss in the TTM figures and in the latest fiscal year.**
+- **A symbol EDGAR has no filer for is refused**, with wording the spec doesn't fix: "Can't confirm {symbol} files with the SEC: EDGAR has no filer for it."
+- **The lookup path fails fast.** The FMP client retries once on its own, not through `withRetry`. FMP and EDGAR time out at 10 s, R2 reads at 5 s.
+- **Peers carry 11 fiscal years and 8 quarters**, and the figures they're ranked on are limited to what that can compute. A lookup touches at most 28 companies (the 20 nearest plus 8 replacements), about 246 FMP calls in the worst case.
+- **Ranks work on figures, not rows** (Phase 1c intro, "Figure keys"). Summary item 3 ranks P/FCF after SBC and a bank's P/TBV, which are figures inside 1.7 and 1.6.
+- **15.3 is ranked against peers through FCF yield and earnings yield.** A peer has no rates, and the real 10-year is the same number for every company, so the ranks come out the same. The bar's label says so.
+- **Lenders and brokers take the bank's column in §19**, as §18's "As banks" implies: P/E and P/TBV in item 3, no interest coverage in item 6.
+- **Banks, insurers, lenders and brokers, and REITs never get FMP's gross profit, operating income or current assets and liabilities**, whatever FMP sends (catalog finding 3). For a REIT that also makes EV/EBITDA (1.8), net debt ÷ EBITDA (4.10) and interest coverage (4.9) `na` until the REIT pack (P2) brings EBITDAre.
+- **Right after a split, with no filing since and a share count dated before the split, the adjustment is "unchecked"**, not "already restated". The page shows the label rather than assume FMP restated.
+- **A young CIK is read in full** for the redomicile check, and the "reaches back" label is dropped. A successor that reuses an older CIK is missed outside the window.
+- **The lookup response carries the first quote**, so the header has a price before the first 60 s refresh.
+- **Formulas the catalog doesn't vouch for** (1.27, 1.28, 3.23, 3.29, and any other P1 row it marks so) are checked against their source before they're coded. One that can't be confirmed reads "waits until its source is checked".
+- **Own-history percentiles use a daily series** (each day's close against the figures in force that day). The owner chose this on 2026-12-17.
+- **Fixtures are synthetic**, and `cases.json` holds classification flags only.
