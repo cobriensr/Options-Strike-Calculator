@@ -974,8 +974,7 @@ export type CronStatus = 'success' | 'partial' | 'error' | 'skipped';
  * Three-way status demotion shared by crons that fan out into N
  * independent legs and need to collapse "how many failed" into a single
  * `CronStatus`. Single source of truth for the rule that was previously
- * hand-copied across handlers (fetch-greek-flow-etf,
- * fetch-gex-strike-expiry-etfs, …):
+ * hand-copied across handlers (fetch-greek-flow-etf, …):
  *
  *   - `total === 0`     → 'success' — there was no real work to do, so an
  *      empty run is not a failure (a quiet window, all-skipped legs, etc.).

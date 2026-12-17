@@ -12,11 +12,12 @@
  * morning of every monthly expiry the front-month roll has near-zero OI
  * in the ATM window — `loadLatestSnapshot` consistently rejected the
  * snapshot and the Dealer Regime tile rendered "no data" for NDX nearly
- * every session. NDX remains in the `ZeroGammaTicker` type because
- * `getPrimaryExpiry('NDX', ...)` is still called by
- * `fetch-gex-strike-expiry-etfs` (Strike Battle Map path). `db-gex-strike-expiry`
- * stopped calling it: the websocket writes NDX's same-day expiry, so that
- * reader binds the requested date.
+ * every session. NDX remains in the `ZeroGammaTicker` type, but nothing calls
+ * `getPrimaryExpiry('NDX', ...)` any more: its last caller, the REST cron
+ * that wrote NDX rows for the Strike Battle Map, was retired on 2026-12-16
+ * (uw-stream writes those rows). `db-gex-strike-expiry` had stopped calling
+ * it earlier: the websocket writes NDX's same-day expiry, so that reader
+ * binds the requested date. The type and the NDX branch stay.
  *
  * See docs/superpowers/specs/cross-asset-zero-gamma-2026-04-28.md.
  */
