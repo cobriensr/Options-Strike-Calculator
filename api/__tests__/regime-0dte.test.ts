@@ -399,6 +399,71 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
     ).toBe(true);
   });
 
+  it('a half day has no midday re-measure: a deep-negative midday profile is ignored and confirms nothing', () => {
+    // On a half day gex_strike_0dte has no profile at or after 12:30 CT, so the
+    // 'midday' read is the ~12:00 CT latest profile, not a midday reading.
+    const input = {
+      nowCtMin: 900, // the cron's as-of time, three hours past the half-day close
+      openProfile: deepNegProfile, // gate lean_down from the open
+      middayProfile: deepNegProfile, // deep negative: -3e10 in band
+      currentProfile: null,
+      putIv: [],
+      candles30: [],
+    };
+
+    const half = evaluateRegime0dte({ ...input, closeCtMin: HALF_DAY_CLOSE });
+
+    expect(half.triggers.middayDeepNeg).toEqual({
+      fired: false,
+      atCtMin: null,
+      gexMid: null,
+    });
+    expect(half.gate).toBe('lean_down');
+    // Nothing else confirms the downside, so the lean_down note stays unconfirmed.
+    expect(half.note).toContain('up-ambush risk');
+  });
+
+  it('the same deep-negative midday profile on a normal day still fires and confirms the downside', () => {
+    const s = evaluateRegime0dte({
+      nowCtMin: 900,
+      closeCtMin: NORMAL_CLOSE,
+      openProfile: deepNegProfile,
+      middayProfile: deepNegProfile,
+      currentProfile: null,
+      putIv: [],
+      candles30: [],
+    });
+
+    expect(s.triggers.middayDeepNeg.fired).toBe(true);
+    expect(s.triggers.middayDeepNeg.atCtMin).toBe(900);
+    expect(s.triggers.middayDeepNeg.gexMid).toBeCloseTo(-3e10, 0);
+    expect(s.note).toBe('downside confirmed by intraday trigger(s)');
+  });
+
+  it.each([
+    // The midday re-measure needs a close after MIDDAY_AFTER_MIN (750).
+    { closeCtMin: 720, computed: false }, // 12:00 CT, a half day
+    { closeCtMin: REGIME_0DTE.MIDDAY_AFTER_MIN, computed: false }, // 12:30 CT
+    { closeCtMin: REGIME_0DTE.MIDDAY_AFTER_MIN + 1, computed: true }, // 12:31 CT
+    { closeCtMin: NORMAL_CLOSE, computed: true },
+  ])(
+    'midday re-measure at closeCtMin $closeCtMin is computed: $computed',
+    ({ closeCtMin, computed }) => {
+      const s = evaluateRegime0dte({
+        nowCtMin: 900,
+        closeCtMin,
+        openProfile: deepNegProfile,
+        middayProfile: deepNegProfile,
+        currentProfile: null,
+        putIv: [],
+        candles30: [],
+      });
+
+      expect(s.triggers.middayDeepNeg.fired).toBe(computed);
+      expect(s.triggers.middayDeepNeg.gexMid == null).toBe(!computed);
+    },
+  );
+
   it('middayDeepNeg does NOT fire when the midday profile recovered to positive', () => {
     const recoveredMidday = {
       strikes: [

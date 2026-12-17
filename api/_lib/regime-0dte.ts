@@ -213,8 +213,15 @@ export function evaluateRegime0dte(input: Regime0dteInput): Regime0dteState {
 
   // Midday re-measure: net GEX in-band around the MIDDAY spot on the MIDDAY
   // profile. Drives the middayDeepNeg trigger after 12:30 CT.
+  //
+  // A day that closes by 12:30 CT has no midday re-measure. On a half day
+  // (close 12:00 CT) `gex_strike_0dte` has no profile at or after 12:30 CT, so
+  // `getGexStrikes(date, 'midday')` falls back to the ~12:00 CT latest profile,
+  // which is not a midday reading. Ignore it: `gexMid` stays null, so
+  // `middayFired` is false and nothing is stored as the midday GEX.
+  const hasMiddaySession = closeCtMin > REGIME_0DTE.MIDDAY_AFTER_MIN;
   const gexMid =
-    middayProfile && middayProfile.spot != null
+    hasMiddaySession && middayProfile && middayProfile.spot != null
       ? gexNear(middayProfile.strikes, middayProfile.spot)
       : null;
 

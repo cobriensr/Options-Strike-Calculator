@@ -308,6 +308,32 @@ describe('capture-regime-0dte cron', () => {
     expect(params[9]).toBeNull(); // iv_break_mag_pct
   });
 
+  it('stores no midday reading on a half day, even when the fallback profile is deep negative', async () => {
+    // 2026-11-27 closes at 12:00 CT, so no profile exists at or after 12:30 CT
+    // and getGexStrikes(date, 'midday') returns the ~12:00 CT latest profile.
+    // The mock hands back a deep-negative one: it must not become gex_mid, and
+    // midday_deep_neg stays false (on DATE above, the same profile gives true).
+    mockCronGuard.mockReturnValue({ apiKey: '', today: '2026-11-27' });
+    mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
+      Promise.resolve(deepNegByAnchor(d, a)),
+    );
+    mockGetPutIvSeries.mockResolvedValue(deepNegIv());
+    mockGetCandles30.mockResolvedValue(deepNegCandles());
+    mockFetchDayOhlc.mockResolvedValue(ohlcResult());
+    mockSql.mockResolvedValueOnce([]); // drift-guard trailing gex_open
+    mockSql.mockResolvedValueOnce([]); // the UPSERT
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+    const params = (mockSql.mock.calls[1] ?? []).slice(1);
+    expect(params[0]).toBe('2026-11-27'); // date
+    expect(params[1]).toBe('lean_down'); // gate is open-anchored, unchanged
+    expect(params[3]).toBeNull(); // gex_mid
+    expect(params[10]).toBe(false); // midday_deep_neg
+  });
+
   it('skips the upsert on an empty-data day (no candles, thin open profile)', async () => {
     // Both anchors resolve empty → open profile under MIN_STRIKES → guard fires.
     mockGetGexStrikes.mockResolvedValue({ strikes: [], spot: null });
