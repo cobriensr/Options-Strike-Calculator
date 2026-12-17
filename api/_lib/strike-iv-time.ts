@@ -1,7 +1,10 @@
 /**
- * Time to expiry for the strike-IV inversion, shared by `fetch-strike-iv` (the
- * live cron) and, from Phase 2, `scripts/_lib/strike-iv-half-day.ts` (the
- * half-day repair), so both use the same arithmetic.
+ * Time to expiry for the strike-IV inversion, used by `fetch-strike-iv` (the
+ * live cron). The half-day repair, `scripts/_lib/strike-iv-half-day.ts`, imports
+ * only the two constants below. It keeps its own `yearsBetween` (the same year
+ * and 60 s floor, for a run that started before the close, where this function
+ * returns null from the close on), and a test in `strike-iv-half-day.test.ts`
+ * checks that the IVs it stores equal the ones this function gives.
  *
  * T runs to the expiry's real cash close: 16:00 ET on a normal day, 13:00 ET on
  * a half day (`sessionCloseMs`, from the market calendar). Counting every

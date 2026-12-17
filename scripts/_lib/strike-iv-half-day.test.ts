@@ -338,12 +338,14 @@ describe('planGroup', () => {
   });
 
   // Near the close the quotes are expiring ones (mid 0.075 to 0.175 on a 0.05
-  // tick, IV stored to 5 places and about 0.013), so the recovered run start
-  // is loose: about +-3 s through 12:58 ET, +-12 s at 12:59 and +-35 s from
-  // 13:00 on. The delete decision does not use it: it reads the insert's own
-  // minute, which is the run's scheduled minute (a production read of every
-  // 11-27 insert from 12:54 to 13:05 ET shows each `ts` 5 to 13 s past its
-  // minute). The correction uses the start clamped into [that minute, ts].
+  // tick, IV stored to 5 places and about 0.013). The recovered run start
+  // depends on that IV and is loose in principle there: a synthetic simulation
+  // with tiny IVs put it at tens of seconds off (on 11-27's production rows it
+  // landed within about 2 s, even at the close). The delete decision does not
+  // use it: it reads the insert's own minute, which is the run's scheduled
+  // minute (a production read of every 11-27 insert from 12:54 to 13:05 ET
+  // shows each `ts` 5 to 13 s past its minute). The correction uses the start
+  // clamped into [that minute, ts].
   describe('a run whose insert is in or after the real close minute', () => {
     /** An expiring-quote group: the run starts at `clock` + 0.4 s, the insert lands `insertAfterMs` later. */
     const expiringAt = (clock: string, insertAfterMs: number): Group => {
@@ -547,6 +549,44 @@ describe('planGroup', () => {
       expect(plan.runStartMs).toBeGreaterThan(g.tsMs);
       expect(plan.usedStartMs).toBe(g.tsMs);
     });
+
+    // The repair keeps its own `yearsBetween` (the cron's function is null from
+    // the close on), so pin it to `strikeIvTimeToExpiryYears`: the IV it stores
+    // for a start is the IV the live cron stores for a run that started there.
+    it.each([
+      {
+        name: 'a morning run',
+        make: (): Group =>
+          group(
+            rawRun({
+              nowMs: at1127('14:30:04'),
+              code: 'old',
+              tsMs: at1127('14:30:09'),
+            }),
+          ),
+      },
+      {
+        name: 'a run at 12:57 ET, with minutes left',
+        make: (): Group => expiringGroup('17:57:04', 5000),
+      },
+      {
+        name: 'a run at 12:59 ET, where T is floored at 60 s',
+        make: (): Group => expiringGroup('17:59:04', 5000),
+      },
+    ])(
+      'stores the IV the cron stores for the clamped start: $name',
+      ({ make }) => {
+        const g = make();
+        const plan = planGroup(g);
+        if (plan.kind !== 'update') throw new Error(`got ${plan.kind}`);
+        expect(plan.updates).toHaveLength(10);
+        for (const [i, update] of plan.updates.entries()) {
+          const cron = ivAt(g.rows[i] as RawRow, plan.usedStartMs);
+          // equal to the 5 places the column keeps
+          expect(Math.abs(Number(update.ivMid) - cron)).toBeLessThan(1e-5);
+        }
+      },
+    );
   });
 
   describe('an insert in the minutes around the close that is long past its minute', () => {

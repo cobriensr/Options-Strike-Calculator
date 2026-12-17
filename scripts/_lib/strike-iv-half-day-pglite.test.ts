@@ -447,6 +447,69 @@ describe('the dry run', () => {
       /largest seconds past the minute of any ts, 2026-12-24: 1\.5 s \(SPXW ts 09:10:01 CT\)/,
     );
   });
+
+  describe('the groups the clamp moved', () => {
+    const CLAMP_LINE =
+      /groups whose clamped start differs from the recovered start by more than 1 s: .*$/m;
+
+    it('prints 0 when every recovered start is inside its insert minute and stamp', async () => {
+      // as in production: a run starts about :04 past its minute and inserts a few seconds later
+      const morning = A + 4000;
+      const nearClose = at1127('17:59:04');
+      await seed([
+        ...seedRun({ nowMs: morning, tsMs: morning + 5000, code: 'old' }),
+        ...expiringRun({
+          nowMs: nearClose,
+          tsMs: nearClose + 5000,
+          ticker: 'SPY',
+        }),
+      ]);
+
+      expect(await dryRun()).toBe(0);
+
+      const line = lines(log).match(CLAMP_LINE)?.[0];
+      expect(line).toMatch(/ 1 s: 0$/);
+    });
+
+    it('counts the groups it moved by more than 1 s and names the largest move', async () => {
+      const nearClose = at1127('17:59:00') + 400;
+      await seed([
+        // moved 0.7 s: not counted, the move has to exceed 1 s
+        ...seedRun({
+          nowMs: A + 400,
+          tsMs: A + 1500,
+          code: 'old',
+          ticker: 'IWM',
+        }),
+        // moved about 21 s: recovered a 20 s earlier start than the minute
+        ...seedRun({
+          nowMs: A - 20_000,
+          tsMs: A + 1500,
+          code: 'old',
+          ticker: 'SPY',
+        }),
+        // moved about 39 s: IVs 0.2% high put the recovered start after the stamp
+        ...expiringRun({
+          nowMs: nearClose,
+          tsMs: nearClose + 5000,
+          ticker: 'QQQ',
+          ivBias: 0.002,
+        }),
+      ]);
+
+      expect(await dryRun()).toBe(0);
+
+      expect(lines(log).match(CLAMP_LINE)?.[0]).toMatch(
+        / 1 s: 2, largest move 3\d\.\d s \(QQQ ts 11:59:05 CT\)$/,
+      );
+    });
+
+    it('prints the line when the run applies', async () => {
+      await scene();
+      expect(await apply()).toBe(0);
+      expect(lines(log)).toMatch(CLAMP_LINE);
+    });
+  });
 });
 
 // ── The apply ───────────────────────────────────────────────────────────────

@@ -34,10 +34,12 @@
  *                   at max(close - ts, 60 s) (a Phase 1 insert that landed at
  *                   or after the close still recovers);
  *     neither       otherwise: listed, left alone.
- *   The recovered start is loose near the close, where a small old IV (about
- *   0.012, stored to 5 places) leaves T_row good to only about +-3 s through
- *   12:58 ET, +-12 s at 12:59 and +-35 s from 13:00. So it only classifies a
- *   group, and does not decide a delete.
+ *   The recovered start depends on the stored IV (5 places), so it is loose in
+ *   principle near the close, where a small old IV (about 0.012) is a coarse
+ *   input: a synthetic simulation with tiny IVs put it at tens of seconds off.
+ *   On 11-27's production rows it landed within about 2 s, even at the close.
+ *   The delete decision does not use it: it classifies a group, and clamped
+ *   (below) it sets T for a corrected one.
  *
  *   An old group is corrected at its start clamped into [the minute of ts, ts]
  *   (the cron starts at its scheduled minute and inserts after it): new iv_mid
@@ -46,11 +48,14 @@
  *   not solve stays as it is and is listed, and if more than 10% of a group's
  *   rows would stay the whole group is left alone. An old group is deleted when
  *   the insert's own minute, floor(ts / 1 min), is at or after the real close:
- *   the insert follows the run start by 5 to 13 s (a production read of every
- *   11-27 insert from 12:54 to 13:05 ET), so that is the run's scheduled
- *   minute. A group stamped within 10 minutes of the close and more than 45 s
- *   past its minute may not belong to it (a slow run): it is listed as an
- *   anomaly and left alone.
+ *   each ts lands 5 to 13 s past its minute (a production read of every 11-27
+ *   insert from 12:54 to 13:05 ET), so that minute is the run's scheduled
+ *   one. On 11-27 the recovered run start sat at about :03 to :06 past the
+ *   minute, and the insert came 0.7 to 8 s after it. A group stamped within
+ *   10 minutes of the close and more than 45 s past its minute may not belong
+ *   to it (a slow run): it is listed as an anomaly and left alone. The report
+ *   counts the groups whose clamp moved the recovered start by more than 1 s,
+ *   and names the largest move: 0 means the clamp changed no start.
  *
  * WRITES
  *   UPDATE ... FROM unnest by id with absolute values computed here, never
@@ -120,6 +125,8 @@ const AMBIGUOUS_NEAR_CLOSE_MS = 10 * MINUTE_MS;
 const AMBIGUOUS_PAST_MINUTE_MS = 45_000;
 /** The dry run lists every group stamped this close to the real close. */
 const NEAR_CLOSE_LISTED_MS = 2 * MINUTE_MS;
+/** The report counts a group whose clamp moved the recovered start by more than this. */
+const CLAMP_MOVE_REPORTED_MS = 1000;
 /** More than this share of a group's rows left unchanged leaves the whole group alone. */
 const MAX_UNCHANGED_PERCENT = 10;
 /** The solver's own cap on an IV; a scaled bid or ask above it is stored as null. */
@@ -860,6 +867,14 @@ interface PastMinute {
   label: string;
 }
 
+interface ClampMoves {
+  /** Groups with a recovered start whose clamp moved it by more than 1 s. */
+  groups: number;
+  /** The largest such move, in ms, and the group it was. */
+  largestMs: number;
+  label: string;
+}
+
 interface Report {
   /** Per `ticker expiry`, in the order read. */
   counts: Map<string, Map<Kind, Tally>>;
@@ -871,6 +886,8 @@ interface Report {
   nearClose: string[];
   /** Per expiry: the ts that landed furthest past its minute. */
   pastMinute: Map<string, PastMinute>;
+  /** How far the clamp moved a recovered start: the owner should see none. */
+  clampMoves: ClampMoves;
   /** The first and the last group of each kind, as one line each. */
   samples: Map<Kind, string[]>;
 }
@@ -881,6 +898,7 @@ const newReport = (): Report => ({
   rowAnomalies: [],
   nearClose: [],
   pastMinute: new Map(),
+  clampMoves: { groups: 0, largestMs: 0, label: '' },
   samples: new Map(),
 });
 
@@ -1001,6 +1019,22 @@ function record(report: Report, plan: Plan): void {
     });
   }
 
+  // The clamp is built for a recovery error, so a real start should sit inside
+  // [the insert's minute, ts] and the clamp should move nothing: count the
+  // groups it would move, in any class that recovered a start.
+  const recovered = recoveredStartMs(plan);
+  if (recovered != null) {
+    const moveMs = Math.abs(clampStartMs(group.tsMs, recovered) - recovered);
+    if (moveMs > CLAMP_MOVE_REPORTED_MS) {
+      const moves = report.clampMoves;
+      moves.groups += 1;
+      if (moveMs > moves.largestMs) {
+        moves.largestMs = moveMs;
+        moves.label = `${group.ticker} ts ${ctStamp(group.tsMs)}`;
+      }
+    }
+  }
+
   // Near the real close, in any class: the groups the delete rule is about.
   const closeMs = sessionCloseMs(group.expiry);
   if (
@@ -1108,6 +1142,19 @@ function printReport(report: Report): void {
         `${widest.seconds.toFixed(1)} s (${widest.label})`,
     );
   }
+  // The correction clamps a recovered start into [the insert's minute, ts]:
+  // 0 here means the clamp changed no start.
+  const {
+    groups: movedGroups,
+    largestMs,
+    label: movedLabel,
+  } = report.clampMoves;
+  console.log(
+    'groups whose clamped start differs from the recovered start by more than 1 s: ' +
+      (movedGroups === 0
+        ? '0'
+        : `${movedGroups}, largest move ${(largestMs / 1000).toFixed(1)} s (${movedLabel})`),
+  );
   if (report.nearClose.length > 0) {
     console.log(
       `groups stamped within 2 minutes of the close (${report.nearClose.length}):`,
