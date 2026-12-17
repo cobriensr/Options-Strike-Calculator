@@ -531,12 +531,14 @@ class TestFilters:
         handler._transform(p)
         assert handler._pending_alerts == []
 
-    def test_spxw_fires_when_underlying_symbol_is_spx(self, handler, base_payload):
-        """Regression for the silent-SPXW bug: UW reports
-        ``underlying_symbol="SPX"`` (the cash index) on SPXW option
-        payloads. The handler MUST guard on the OCC root parsed from
-        option_chain ("SPXW…" → "SPXW"), not on that field — otherwise
-        every SPXW tick is rejected and the alert path is silently dead.
+    def test_spxw_fires_even_if_underlying_symbol_says_spx(self, handler, base_payload):
+        """Defensive case, not what production sends: production stores
+        ``underlying_symbol="SPXW"`` on SPXW option payloads (Phase 0e,
+        2026-12-14). This feeds the cash-index label "SPX" anyway, because
+        the handler MUST guard on the OCC root parsed from option_chain
+        ("SPXW…" → "SPXW"), not on that field — otherwise a payload that
+        said "SPX" would reject every SPXW tick and silently kill the
+        alert path.
         """
         p = _payload(
             base_payload,

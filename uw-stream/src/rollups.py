@@ -522,10 +522,15 @@ def ready(
     The insert keeps the first value for good, so a label written early stays wrong.
     Either:
 
-    - (a) the ticker's newest stored tick is ``SETTLE_S`` past the cutoff. The handler
-      stores in order, so a stored tick past the cutoff means the earlier ones are
-      stored too. The caller caps the tick at the clock (``_read_newest_tick``), so a
-      stamp ahead of the clock does not count; or
+    - (a) the ticker's newest stored tick is ``SETTLE_S`` past the cutoff. Per daemon
+      generation, the handler stores in order, so a stored tick past the cutoff means the
+      earlier ones are stored too. That does not hold across a deploy handoff:
+      ``main._shutdown`` releases the WS lease (step 1b) before it drains the handlers
+      (step 2), so the new generation can store a tick past the cutoff while the old
+      one's drain still holds earlier ones, and a label read in that moment can freeze
+      short (see "Deploy handoff" in the README's net-flow section). The caller caps the
+      tick at the clock (``_read_newest_tick``), so a stamp ahead of the clock does not
+      count; or
     - (b) the wall clock is ``MAX_WAIT_S`` past the cutoff, and the net-flow handler has
       written a row stamped at or past the cutoff (``mark``), or it is past
       ``NET_FLOW_FINAL_SWEEP_CT``. That covers a quiet ticker and the close label. The mark
@@ -549,6 +554,9 @@ def _final_sweep(label: datetime) -> datetime:
 
 def _session_start(day: date, open_utc: datetime) -> datetime:
     """Where ``day``'s running total starts, as a UTC instant."""
+    # Keep the ``rth_open`` branch although nothing selects it today: ``NET_FLOW_SESSION_START``
+    # is "et_midnight" (Phase 0a's fit for SPY and QQQ), so only a test reaches it. The plan's
+    # Task 11 (SPX net flow) refits ``$session_start`` for SPX and may pick it.
     if NET_FLOW_SESSION_START == "rth_open":
         return open_utc
     return datetime.combine(day, time.min, tzinfo=_ET).astimezone(UTC)

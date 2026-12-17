@@ -841,6 +841,22 @@ without one, `build_passes` leaves it out and the service logs
   gap alarm can in theory fire falsely when the other daemon generation of a deploy
   handoff writes the earlier label from a tick this statement's snapshot did not
   yet hold.
+- **Deploy handoff.** Rule (a) of "When a label is ready" relies on the handler
+  storing ticks in order, which holds per daemon generation. `main._shutdown`
+  releases the WS lease (step 1b) before it drains the handlers (step 2), so the
+  new generation can store a tick past a label's cutoff while the old one's drain
+  still holds earlier ticks of that label. A label read in that moment freezes
+  short, because the insert keeps its first value. A push after 15:00 CT makes the
+  overlap rare: the labels are normally all resolved by about 15:05 CT, and the pass
+  then makes no more database calls for the day. The residual risk is a label
+  written during an overlap, which stays short. Nothing repairs it by itself: the
+  `fetch-net-flow` cron fetches SPX only, the REST backfill skips `spy_flow` and
+  `qqq_flow` from `WS_ROLLUP_CUTOVER` on, and the insert is `DO NOTHING`. By hand:
+  delete the short row from `flow_data`, then restart uw-stream after the close
+  (15:00 CT, a restart drops the live feed) and before the pass ends at 17:30 CT.
+  The new process reads what is
+  present and writes every missing label from the stored ticks, which by then hold
+  all of them.
 
 **Trade volume into `strike_trade_volume` (passes `trade_volume_evening` and
 `trade_volume_catchup`).** They write the rows the REST cron

@@ -316,15 +316,18 @@ class IntervalBAHandler(OptionTradesHandler):
         """Update rolling state for one tick; queue alert if it fires."""
         chain: str = row[_C["option_chain"]]
         # Guard on the OCC ROOT (authoritative contract identity), NOT the
-        # underlying-symbol-derived ``ticker`` column. UW reports
-        # ``underlying_symbol`` as the cash index ("SPX") on SPXW option
-        # payloads — so a row[ticker]-based guard would reject every SPXW
-        # tick and SILENTLY disable the entire SPXW alert path (raw ticks
-        # still write, /metrics stays green, _observe swallows exceptions,
-        # and interval_ba_enabled defaults False — so the silence is
-        # invisible). The OCC root parsed from option_chain
-        # ("SPXW260512C..." → "SPXW") is the value that actually matches
-        # this subclass's _TICKER. (A row only exists when
+        # underlying-symbol-derived ``ticker`` column. Production stores
+        # ``SPXW`` for SPXW option payloads (``underlying_symbol`` is "SPXW";
+        # measured 2026-12-14, Phase 0e of the retire-ws-crons plan), so the
+        # ticker column would match today. An earlier version of this comment
+        # said UW sends the cash index ("SPX") there. The root guard holds
+        # whichever spelling UW sends, and a ticker-based guard would, if UW
+        # ever sent "SPX", reject every SPXW tick and SILENTLY disable the
+        # entire SPXW alert path (raw ticks still write, /metrics stays
+        # green, _observe swallows exceptions, and interval_ba_enabled
+        # defaults False — so the silence is invisible). The OCC root parsed
+        # from option_chain ("SPXW260512C..." → "SPXW") is the value that
+        # actually matches this subclass's _TICKER. (A row only exists when
         # OptionTradesHandler._transform parsed the OCC, so chain[:-15] is
         # guaranteed to be the root.) Still defends against a future
         # routing change landing the wrong universe's ticks here.
@@ -669,8 +672,9 @@ def _occ_root(symbol: str) -> str:
     Symbols reaching here already parsed cleanly in
     ``OptionTradesHandler._transform`` (the row would be None otherwise),
     so the slice is safe. This is the authoritative contract identity:
-    "SPXW260512C07360000" → "SPXW" even when the payload's
-    ``underlying_symbol`` says "SPX".
+    "SPXW260512C07360000" → "SPXW" whatever the payload's
+    ``underlying_symbol`` says. Production stores "SPXW" there (Phase 0e,
+    2026-12-14); a payload that said "SPX" would give the same root.
     """
     return symbol[:-15]
 
