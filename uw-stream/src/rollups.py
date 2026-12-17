@@ -987,11 +987,6 @@ def _eligible(now: datetime) -> dict[date, _Bounds]:
     return sessions
 
 
-def eligible_sessions(now: datetime) -> list[date]:
-    """The ET dates of the sessions ``_eligible`` finds at ``now``, oldest first."""
-    return list(_eligible(now))
-
-
 def _evening_is_active(now: datetime) -> bool:
     """A trading day, from its close + ``TRADE_VOLUME_SETTLE`` until 17:30 CT."""
     day = _today_et(now)

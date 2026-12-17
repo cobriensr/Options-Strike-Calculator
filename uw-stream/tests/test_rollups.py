@@ -2202,7 +2202,7 @@ def test_the_labels_are_within_the_lottery_universe():
 
 
 def test_the_sweep_cutoff_formula_has_not_changed():
-    # ``eligible_sessions`` is a model of this formula. If it changes, so does the model.
+    # ``_eligible`` is a model of this formula. If it changes, so does the model.
     src = _api_source("cron/cleanup-ws-option-trades.ts")
 
     assert "(($1::date - INTERVAL '${WS_OPTION_TRADES_RETENTION_DAYS} days') " in src
@@ -2225,13 +2225,13 @@ def test_each_label_folds_its_weekly_root_with_the_monthly_one():
 def test_eligible_sessions_friday_read_sat_sun_mon():
     # The sweep deletes rows before ET midnight of today - 2: Friday's session is whole on
     # Saturday and Sunday and gone from Monday 00:00 ET.
-    assert _FRIDAY in rollups.eligible_sessions(_ct(12, 12))  # Saturday noon CT
-    assert _FRIDAY in rollups.eligible_sessions(_ct(13, 12))  # Sunday noon CT
+    assert _FRIDAY in rollups._eligible(_ct(12, 12))  # Saturday noon CT
+    assert _FRIDAY in rollups._eligible(_ct(13, 12))  # Sunday noon CT
     # 23:01 CT on Sunday is 00:01 ET on Monday, the minute after the sweep's cutoff.
-    assert _FRIDAY not in rollups.eligible_sessions(_ct(13, 23, 1))
-    assert _FRIDAY in rollups.eligible_sessions(_ct(13, 22, 59))  # 22:59 CT is 23:59 ET: whole
-    assert rollups.eligible_sessions(_ct(14, 7)) == []  # Monday morning: Friday gone, Monday open
-    assert rollups.eligible_sessions(_ct(12, 12)) == [date(2026, 12, 10), _FRIDAY]
+    assert _FRIDAY not in rollups._eligible(_ct(13, 23, 1))
+    assert _FRIDAY in rollups._eligible(_ct(13, 22, 59))  # 22:59 CT is 23:59 ET: whole
+    assert list(rollups._eligible(_ct(14, 7))) == []  # Monday morning: Friday gone, Monday open
+    assert list(rollups._eligible(_ct(12, 12))) == [date(2026, 12, 10), _FRIDAY]
 
 
 def test_eligible_sessions_agree_with_the_sweeps_cutoff():
@@ -2255,17 +2255,17 @@ def test_eligible_sessions_agree_with_the_sweeps_cutoff():
                 continue
             if bounds[0] >= swept_before(today) and bounds[1] + timedelta(minutes=30) <= now:
                 expected.append(day)
-        assert rollups.eligible_sessions(now) == expected, now
+        assert list(rollups._eligible(now)) == expected, now
 
 
 def test_a_session_is_eligible_from_thirty_minutes_after_its_close():
     close = _bounds(_DAY)[1]
-    assert rollups.eligible_sessions(close + timedelta(minutes=30, seconds=-1)) == []
-    assert rollups.eligible_sessions(close + timedelta(minutes=30)) == [_DAY]
+    assert list(rollups._eligible(close + timedelta(minutes=30, seconds=-1))) == []
+    assert list(rollups._eligible(close + timedelta(minutes=30))) == [_DAY]
 
     half_close = _bounds(_HALF_DAY)[1]  # 13:00 ET
-    assert _HALF_DAY not in rollups.eligible_sessions(half_close + timedelta(minutes=29))
-    assert rollups.eligible_sessions(half_close + timedelta(minutes=30))[-1] == _HALF_DAY
+    assert _HALF_DAY not in rollups._eligible(half_close + timedelta(minutes=29))
+    assert list(rollups._eligible(half_close + timedelta(minutes=30)))[-1] == _HALF_DAY
 
 
 # ---- the SQL ------------------------------------------------------------

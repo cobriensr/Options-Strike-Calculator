@@ -870,7 +870,7 @@ mark, so no `net_flow:` channel is needed.
   for the day UW stores them under the label. All 17 labels are in
   `_LOTTERY_TICKERS` (a test fails if one leaves it), so their `option_trades`
   channels are already joined.
-- **Which sessions.** `eligible_sessions(now)`: the trading days D with D ≥ today
+- **Which sessions.** `_eligible(now)`: the trading days D with D ≥ today
   ET − `WS_OPTION_TRADES_RETENTION_DAYS` (2; a test fails if it drifts from the
   TypeScript constant) and close(D) + 30 min (`TRADE_VOLUME_SETTLE`) already
   passed. The cleanup cron deletes the rows before ET midnight of today − 2, so a
