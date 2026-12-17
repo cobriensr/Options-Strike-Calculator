@@ -74,7 +74,7 @@ class TestLotteryShorthand:
 
     def test_shorthand_expands_to_per_ticker_channels(self):
         channels = _settings("option_trades_lottery").channels
-        # Universe is V3 + EXTENDED (set-deduped) — ~50 tickers.
+        # Universe is V3 + EXTENDED (set-deduped) — 86 tickers on 2026-12-17.
         assert len(channels) >= 40
         assert all(c.startswith("option_trades:") for c in channels)
         # Sorted for stable order — assert SNDK, SPY, META all present.
@@ -109,7 +109,7 @@ class TestNetFlowLotteryShorthand:
 
     def test_shorthand_expands_to_per_ticker_channels(self):
         channels = _settings("net_flow_lottery").channels
-        # Universe is V3 + EXTENDED (set-deduped) — ~50 tickers.
+        # Universe is V3 + EXTENDED (set-deduped) — 86 tickers on 2026-12-17.
         assert len(channels) >= 40
         assert all(c.startswith("net_flow:") for c in channels)
 
@@ -139,7 +139,7 @@ class TestGexStrikeExpiryLotteryShorthand:
 
     def test_shorthand_expands_to_per_ticker_channels(self):
         channels = _settings("gex_strike_expiry_lottery").channels
-        # Universe is V3 + EXTENDED (set-deduped) — ~50 tickers.
+        # Universe is V3 + EXTENDED (set-deduped) — 86 tickers on 2026-12-17.
         assert len(channels) >= 40
         assert all(c.startswith("gex_strike_expiry:") for c in channels)
         tickers = [c.removeprefix("gex_strike_expiry:") for c in channels]

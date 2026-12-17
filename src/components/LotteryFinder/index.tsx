@@ -99,10 +99,10 @@ const LEGACY_HIGH_CONVICTION_LS_KEY = 'lottery.highConvictionOnly';
  * × 100 — `volToOiWindow × openInterest` reconstructs in-window
  * contract volume; multiplying by entry.price × 100 yields a $-premium
  * estimate. We drop SB's $100K floor to $50K because the LF universe
- * (~50 mega-cap names) trades cheaper contracts on average than
- * SPX/SPXW. Single-leg gating is dropped because multi-leg share is
- * not in the LF payload; the score tier already filters for conviction.
- * Client-side filter.
+ * (86 tickers on 2026-12-17, mostly single names and ETFs) trades
+ * cheaper contracts on average than SPX/SPXW. Single-leg gating is
+ * dropped because multi-leg share is not in the LF payload; the score
+ * tier already filters for conviction. Client-side filter.
  */
 const AGGRESSIVE_PREMIUM_MIN_USD = 50_000;
 const AGGRESSIVE_PREMIUM_MAX_DTE = 3;
@@ -1530,8 +1530,9 @@ export function LotteryFinderSection({
 
       {/* Row 6 (conditional): Ticker chips — top tickers in the
             current result set, click to scope to one ticker. Universe
-            is ~50 tickers; we show only those actually present so the
-            user can spot the dominant tickers of the day at a glance. */}
+            is 86 tickers (2026-12-17); we show only those actually
+            present so the user can spot the dominant tickers of the day
+            at a glance. */}
       {(topTickers.length > 0 || tickerFilter) && (
         <div className="flex flex-wrap items-center gap-1.5">
           <span className={SECTION_LABEL}>ticker</span>

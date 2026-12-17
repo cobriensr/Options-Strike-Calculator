@@ -141,8 +141,9 @@ export type LotteryMinTier = 'tier1' | 'tier2';
 
 /**
  * Per-ticker reliability stats joined from `lottery_ticker_stats`.
- * `null` when no stats row exists for the ticker (rare — universe is
- * ~50 tickers and the seed covers all of them).
+ * `null` when no stats row exists for the ticker. The table was seeded
+ * once (51 tickers) and the refit only updates existing rows, so tickers
+ * added to the universe later have none: 35 of 86 on 2026-12-17.
  */
 export interface LotteryTickerStats {
   nFires: number;

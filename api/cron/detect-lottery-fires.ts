@@ -2,7 +2,7 @@
  * GET /api/cron/detect-lottery-fires
  *
  * Runs the v4 trigger detector on the rolling per-tick stream in
- * ws_option_trades for the Lottery Finder universe (~50 tickers).
+ * ws_option_trades for the Lottery Finder universe (86 tickers on 2026-12-17).
  * Each qualifying fire is enriched with the per-fire discriminators
  * (RE-LOAD, cheap-call-PM, mode, flow_quad, tod), a macro-context
  * snapshot at fire time and its anchor print's exchange leg kind, then
