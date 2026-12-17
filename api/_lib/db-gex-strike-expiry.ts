@@ -329,8 +329,15 @@ function scalePercent(value: RawNumeric): number | null {
  * The SPX fallback to `gex_strike_0dte` widens the same way (`rest_latest`
  * over UNIQUE (date, timestamp, strike) from migration #47). It keeps the
  * narrow `GROUP BY` form: that key does not lead with strike, and the path
- * serves only pre-cutover SPX history. `ws_count` counts strikes with any
- * websocket row in the session; any such row means no REST fallback.
+ * serves only SPX days before the websocket and websocket outages.
+ *
+ * `ws_count` counts the strikes whose latest websocket row is inside the
+ * 35-minute window. While it is zero, SPX reads `gex_strike_0dte` only: an
+ * outage of more than 35 minutes flips the ladder to the fresh legacy rows,
+ * and the stale websocket strikes (the quiet ones too) stay off it. Once any
+ * strike has a websocket row in the window, the websocket serves alone, with
+ * its quiet strikes. The other tickers have no fallback, so their quiet
+ * strikes always stay.
  */
 export async function getLatestGexPerStrikeWithDeltas(
   opts: FetchOpts,
@@ -363,13 +370,16 @@ export async function getLatestGexPerStrikeWithDeltas(
   // `net_gamma::numeric` cast on the LAG ratio keeps division in the
   // numeric domain (Postgres integer division otherwise truncates).
   //
-  // Historical fallback: SPX/NDX subscriptions only landed on the WS
+  // Legacy fallback: SPX/NDX subscriptions only landed on the WS
   // daemon recently, so for any pre-cutover trading day the WS table
-  // is empty. The legacy `gex_strike_0dte` cron has been populating
-  // SPX 0DTE history all along, so we UNION ALL it under a gate:
-  //   - `ws_count.n = 0`  → only fall through when WS has no rows
-  //     for this (ticker, expiry) in the session. Prevents
-  //     double-counting once the WS daemon catches up to the same minute.
+  // is empty, and a websocket outage empties its 35-minute window the same
+  // way. The legacy `gex_strike_0dte` table has been populated all along (the
+  // `fetch-gex-0dte` cron still writes it), so we UNION ALL it under a gate:
+  //   - `ws_count.n = 0`  → only fall through when no strike has a WS row in
+  //     the 35-minute window. A websocket quiet for 35 minutes hands SPX to
+  //     the fresher legacy rows, and its quiet strikes stay off the ladder
+  //     while they do. Prevents double-counting once the WS daemon is live
+  //     again.
   //   - `ticker = 'SPX'`  → the legacy table is SPX-only (no ticker
   //     column). Forcing this in the WHERE keeps SPY/QQQ/NDX queries
   //     from accidentally pulling SPX rows.
@@ -451,8 +461,13 @@ export async function getLatestGexPerStrikeWithDeltas(
       ) r
       WHERE s.strike IS NOT NULL
     ),
+    -- Strikes with a websocket row inside the 35-minute window. Zero means
+    -- the websocket is quiet, which for SPX hands the ladder to the legacy
+    -- table.
     ws_count AS (
-      SELECT COUNT(*) AS n FROM ws_latest
+      SELECT COUNT(*) AS n
+      FROM ws_latest
+      WHERE ts_minute >= (SELECT lag_from FROM bounds)
     ),
     ws_series AS (
       -- The 35-minute window, full width: the rows LAG() looks at.
@@ -481,7 +496,10 @@ export async function getLatestGexPerStrikeWithDeltas(
         AND ts_minute <= (SELECT at_ts FROM bounds)
       UNION ALL
       -- Quiet strikes: the latest row of each strike whose latest minute is
-      -- before the window, already fetched in ws_latest.
+      -- before the window, already fetched in ws_latest. For SPX they are
+      -- left out while the websocket is quiet (ws_count = 0): the legacy
+      -- rows serve then, and a stale websocket strike must not sit next to
+      -- them.
       SELECT
         ${ticker}::text AS ticker,
         l.expiry, l.strike, l.ts_minute, l.price,
@@ -500,6 +518,7 @@ export async function getLatestGexPerStrikeWithDeltas(
         (COALESCE(l.call_gamma_oi, 0) + COALESCE(l.put_gamma_oi, 0)) AS net_gamma
       FROM ws_latest l
       WHERE l.ts_minute < (SELECT lag_from FROM bounds)
+        AND (${ticker} <> 'SPX' OR (SELECT n FROM ws_count) > 0)
     ),
     rest_latest AS (
       SELECT strike, MAX(timestamp) AS ts_minute

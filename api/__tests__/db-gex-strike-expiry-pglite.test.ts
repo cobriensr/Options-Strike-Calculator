@@ -677,6 +677,17 @@ describe.each(SESSION_TIME_ZONES)(
         expect(live.call_gamma_oi).toBe(444);
       });
 
+      it('keeps every strike of a ticker with no fallback when all of them are quiet', async () => {
+        // At 20:00 the window starts 19:25, after the last SPY row (19:00).
+        const rows = await latest('SPY', at('20:00'));
+
+        expect(strikesOf(rows)).toEqual([
+          600, 601, 602, 603, 604, 606, 608, 611,
+        ]);
+        for (const row of rows) expect(deltasOf(row)).toEqual(NULL_DELTAS);
+        expect(rowOf(rows, 600).ts_minute).toBe(at('19:00'));
+      });
+
       it('keeps a quiet strike on the ladder of an earlier minute', async () => {
         // At 18:50 the window starts 18:15, so 602 (18:10) is 40 minutes old.
         const quiet = rowOf(await latest('SPY', at('18:50')), 602);
@@ -686,7 +697,7 @@ describe.each(SESSION_TIME_ZONES)(
       });
     });
 
-    describe('SPX falls back to gex_strike_0dte only when WS holds no session row', () => {
+    describe('SPX falls back to gex_strike_0dte when WS has no row in the 35-minute window', () => {
       it('returns the legacy rows, session-wide, when WS has none', async () => {
         const rows = await latest('SPX');
 
@@ -728,17 +739,55 @@ describe.each(SESSION_TIME_ZONES)(
         expect(fresh).toEqual(old);
       });
 
-      it('leaves the legacy rows out when WS holds any row of the session, however old', async () => {
-        await seedWs([{ strike: 5900, ts: at('14:00'), net: 10 }], 'SPX');
+      it('falls back to the legacy rows when every websocket row is older than the window', async () => {
+        // A websocket outage: the last SPX rows are 5 and 1 hours old, while
+        // the legacy cron kept writing up to 19:00Z (window [18:25, 19:00]).
+        await seedWs(
+          [
+            { strike: 5900, ts: at('14:00'), net: 10 },
+            { strike: 5905, ts: at('18:00'), net: 20 },
+          ],
+          'SPX',
+        );
 
         const rows = await latest('SPX');
 
-        // The 14:00Z websocket row gates the legacy table off, so the
-        // 19:00Z legacy rows do not appear next to it.
-        expect(strikesOf(rows)).toEqual([5900]);
+        // The legacy ladder, whole: no stale websocket strike next to it.
+        expect(strikesOf(rows)).toEqual([6000, 6005]);
+        expect(rowOf(rows, 6000).ts_minute).toBe(at('19:00'));
+        expect(rowOf(rows, 6000).call_gamma_oi).toBe(1350);
+      });
+
+      it('keeps the websocket, quiet strikes included, while one strike has a row in the window', async () => {
+        await seedWs(
+          [
+            { strike: 5900, ts: at('14:00'), net: 10 },
+            { strike: 5905, ts: at('18:55'), net: 20 },
+          ],
+          'SPX',
+        );
+
+        const rows = await latest('SPX');
+
+        // 5900 is 5 hours old, but the websocket is live, so it stays on the
+        // ladder with null deltas and the legacy rows stay out.
+        expect(strikesOf(rows)).toEqual([5900, 5905]);
         expect(rowOf(rows, 5900).ts_minute).toBe(at('14:00'));
         expect(deltasOf(rowOf(rows, 5900))).toEqual(NULL_DELTAS);
+        expect(rowOf(rows, 5905).ts_minute).toBe(at('18:55'));
       });
+
+      it.each([
+        { minute: '18:25', source: 'websocket', strikes: [5900] },
+        { minute: '18:24', source: 'legacy', strikes: [6000, 6005] },
+      ])(
+        'serves the $source rows when the websocket row is at $minute, as the window starts 18:25',
+        async ({ minute, strikes }) => {
+          await seedWs([{ strike: 5900, ts: at(minute), net: 10 }], 'SPX');
+
+          expect(strikesOf(await latest('SPX'))).toEqual(strikes);
+        },
+      );
 
       it('still falls back to the legacy rows at an `at` before the first websocket row', async () => {
         // The websocket's only SPX row is 18:55, after the anchor, so as of
