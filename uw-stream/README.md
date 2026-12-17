@@ -196,14 +196,18 @@ Single asyncio process:
      unresolved, cut to 500 characters). `stop_reason` says why it stopped:
      `done` (it reached every row), `budget` (it spent `SPLIT_CALL_BUDGET`,
      64, extra calls; one bad row in a 500-row batch costs about 18, so two in
-     a 5,000-row batch fit), `error` (an error that is not about the rows, a
-     timeout or a deadlock, stopped it) or `shutdown` (the process is
-     stopping: a split already running stops at its next call, and none starts).
-     The rows it had not reached count in `lost_rows`. When it wrote every row
-     it sends no exception, only an info line, `flush split recovered`, with
-     `batch_size` and `split_calls`. A split that dropped every row, or ended on
-     the budget, also turns splitting off for that handler for
-     `SPLIT_COOLDOWN_S`, 60 s, and its report carries `cooldown_s` (60.0). The
+     a 5,000-row batch fit), `time` (`SPLIT_TIME_LIMIT_S`, 30 s, had passed
+     since the split began, which means Neon is slow: on a healthy Neon all 65
+     calls take 1 to 20 s. The check sits between calls, so the call running
+     at 30 s finishes, and the split can end later), `error` (an error that is
+     not about the rows, a timeout or a deadlock, stopped it) or `shutdown`
+     (the process is stopping: a split already running stops at its next call,
+     and none starts). The rows it had not reached count in `lost_rows`. When
+     it wrote every row it sends no exception, only an info line,
+     `flush split recovered`, with `batch_size` and `split_calls`. A split that
+     dropped every row, or ended on the budget or the time, also turns
+     splitting off for that handler for `SPLIT_COOLDOWN_S`, 60 s, and its
+     report carries `cooldown_s` (60.0). The
      cost: for those 60 s a failed batch is lost whole as before, even one with
      a single bad row, and its `flush failed` Sentry context has only
      `batch_size`, so lost batches right after a report with `cooldown_s` are
@@ -1371,7 +1375,9 @@ How to read the shared handler's entry on the minute line at the open:
   is the number to watch for a slow Neon. A split (`isolate_bad_rows`) is one
   flush too: the first `_flush` call and the split's sub-calls, run back to
   back on one writer and timed together with the batch's rows counted once,
-  so it can run past 92 s, and a high `flush_max_s` that comes with a
+  so it can run past 92 s: the first call's time, plus the split, which starts
+  no sub-call after 30 s (`SPLIT_TIME_LIMIT_S`) but lets the one running
+  finish. A high `flush_max_s` that comes with a
   `flush failed` or `flush split recovered` log line carrying `split_calls`
   is a split, not a slow Neon.
 - `dropped` is 0 when nothing was evicted. Anything above 0 on `option_trades`

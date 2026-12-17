@@ -267,6 +267,15 @@ def _rows(n: int) -> list[tuple]:
     return [(seq,) for seq in range(n)]
 
 
+def _each_call_takes(h: _Recording, clock: SimpleNamespace, seconds: float) -> None:
+    """Make every ``_flush`` call of ``h``, the first included, take ``seconds`` by ``clock``."""
+
+    async def take(_seqs: list[int]) -> None:
+        clock.t += seconds
+
+    h.on_call = take
+
+
 def _assert_todays_failure(reports, h: Handler, exc: BaseException, batch_size: int) -> None:
     """Today's report of a failed flush: the whole batch lost, one capture, one log line."""
     assert reports.captured == [(exc, {"tags": _TAGS, "context": {"batch_size": batch_size}})]
@@ -322,8 +331,10 @@ async def _cancel(task: asyncio.Task) -> None:
 
 
 def test_the_owner_numbers():
-    """Spec D3, open questions 2 and 9: 64 extra calls, then 60 s without splitting."""
+    """Spec D3, open questions 2, 9 and 10: 64 extra calls, 30 s of them, then 60 s without
+    splitting."""
     assert base_mod.SPLIT_CALL_BUDGET == 64
+    assert base_mod.SPLIT_TIME_LIMIT_S == 30.0
     assert base_mod.SPLIT_COOLDOWN_S == 60.0
     assert Handler.isolate_bad_rows is False
 
@@ -600,6 +611,79 @@ async def test_a_budget_stop_with_nothing_dropped_samples_the_first_unresolved_r
     assert context["sample"] == str((len(h.written),))  # the first row not written
 
 
+async def test_a_slow_split_stops_on_the_time_limit_and_counts_the_rest_lost(reports, clock):
+    """Rows 0 and 7 are bad and each call takes 5 s. The split's own clock starts when
+    the helper does, after the first call: its sixth sub-call ends at 30 s, so the two
+    halves of [4, 5, 6, 7] are never tried. Row 0 was dropped before the stop, and the
+    last row-data error is the one of [4, 5, 6, 7], not the dropped row's."""
+    h = _Rows()
+    h.bad = {0, 7}
+    _each_call_takes(h, clock, 5.0)
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [
+        list(range(8)),  # the first call, before the split's clock starts
+        [0, 1, 2, 3],
+        [0, 1],
+        [0],  # dropped
+        [1],
+        [2, 3],
+        [4, 5, 6, 7],  # fails; 30 s are spent, so no call for [4, 5] or [6, 7]
+    ]
+    assert h.written == [1, 2, 3]
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (8, 3, 5)
+    exc, context = _split_failure(reports, cooldown=True)
+    assert exc is h.raised_for([4, 5, 6, 7])  # the last row-data error, not row 0's
+    assert exc is not h.raised_for([0])
+    assert context["stop_reason"] == "time"
+    assert context["split_calls"] == 6
+    assert context["lost_rows"] == 5  # row 0 dropped, rows 4 to 7 left unresolved
+    assert context["sample"] == str((0,))  # the first row dropped
+
+
+async def test_a_split_under_the_time_limit_goes_on(reports, clock):
+    """The same rows and calls as the slow split above, at 2 s a call: ten sub-calls end
+    at 20 s, so the split reaches every row and loses only the two bad ones."""
+    h = _Rows()
+    h.bad = {0, 7}
+    _each_call_takes(h, clock, 2.0)
+
+    await h._safe_flush(_rows(8))
+
+    assert len(h.calls) == 11  # the first call and ten sub-calls
+    assert h.written == [1, 2, 3, 4, 5, 6]
+    exc, context = _split_failure(reports)  # no cooldown: not every row dropped, no stop
+    assert exc is h.raised_for([0])  # the first dropped row's error
+    assert context["stop_reason"] == "done"
+    assert context["split_calls"] == 10
+    assert context["lost_rows"] == 2
+    assert context["sample"] == str((0,))
+
+
+async def test_a_time_stop_with_nothing_dropped_samples_the_first_unresolved_row(reports, clock):
+    """Every sub-call of two rows or more fails but a single row writes, and each call
+    takes 1 s, so the split writes a prefix and stops on the time, long before the
+    budget: nothing is dropped, and the first lost row is where the writing stopped, not
+    row 0. The first call's 1 s does not count: the split's clock starts after it."""
+    h = _Rows()
+    h.fail_from = 2
+    _each_call_takes(h, clock, 1.0)
+
+    await h._safe_flush(_rows(100))
+
+    assert h.written == list(range(len(h.written)))  # a prefix, in arrival order
+    assert 0 < len(h.written) < 100
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (len(h.written), 100 - len(h.written))
+    exc, context = _split_failure(reports, cooldown=True)
+    assert exc is h.raised[-1][1]  # the last row-data error before the time ran out
+    assert context["stop_reason"] == "time"
+    assert context["split_calls"] == 30  # one a second, the limit's 30 s
+    assert context["sample"] == str((len(h.written),))  # the first row not written
+
+
 async def test_a_split_that_writes_every_row_reports_recovered(reports):
     h = _Rows()
     h.fail_from = 8  # only the whole batch fails
@@ -714,6 +798,26 @@ async def test_a_budget_stop_with_rows_written_turns_splitting_off_for_60_second
     assert await _calls_for_one_flush(h, 500) == 1 + base_mod.SPLIT_CALL_BUDGET
 
 
+async def test_a_time_stop_with_rows_written_turns_splitting_off_for_60_seconds(reports, clock):
+    h = _Rows()
+    h.bad = {0, 7}
+    _each_call_takes(h, clock, 5.0)  # the time limit stops it after six sub-calls
+
+    await h._safe_flush(_rows(8))
+
+    _, context = _split_failure(reports, cooldown=True)
+    assert context["stop_reason"] == "time"
+    assert state.handler(h.name).write_count > 0  # it wrote rows, and still stops splitting
+
+    ended = clock.t  # the cooldown runs from the end of the split
+    h.on_call = None
+    clock.t = ended + 59.0
+    assert await _calls_for_one_flush(h, 8) == 1  # no split: lost whole, as today
+
+    clock.t = ended + 60.0
+    assert await _calls_for_one_flush(h, 8) == 11  # the first call and ten sub-calls
+
+
 @pytest.mark.parametrize("make_error", _NOT_ROW_DATA)
 async def test_a_split_stopped_by_a_non_row_data_error_starts_no_cooldown(
     reports, clock, make_error
@@ -753,18 +857,25 @@ async def test_a_split_stopped_by_shutdown_starts_no_cooldown(reports, clock):
     assert await _calls_for_one_flush(h, 4) == 7
 
 
-@pytest.mark.parametrize("n", [4, 500], ids=["every-row-dropped", "budget-stop"])
-async def test_a_split_that_starts_the_cooldown_carries_cooldown_s(reports, clock, n):
+@pytest.mark.parametrize(
+    ("n", "stop"),
+    [(4, "done"), (500, "budget"), (8, "time")],
+    ids=["every-row-dropped", "budget-stop", "time-stop"],
+)
+async def test_a_split_that_starts_the_cooldown_carries_cooldown_s(reports, clock, n, stop):
     """An operator reading the event learns the next 60 s of failed batches are lost
     unsplit: those events carry only ``batch_size``, and this one is where it is said."""
     h = _Rows()
-    h.bad = set(range(n))  # 4: all dropped, 500: the budget runs out first
+    h.bad = set(range(n))  # 4: all dropped, 500: the budget runs out first, 8: see below
+    if stop == "time":
+        _each_call_takes(h, clock, 10.0)  # three sub-calls: row 0 is dropped, the rest left
 
     await h._safe_flush(_rows(n))
 
     _, context = _split_failure(reports, cooldown=True)
-    assert context["stop_reason"] == ("done" if n == 4 else "budget")
+    assert context["stop_reason"] == stop
     assert context["cooldown_s"] == base_mod.SPLIT_COOLDOWN_S == 60.0
+    h.on_call = None
     assert await _calls_for_one_flush(h, n) == 1  # and the cooldown did start
 
 
@@ -849,6 +960,89 @@ async def test_the_helper_stops_on_the_budget_with_the_last_error(reports):
     assert outcome.dropped[0] == (0,)
     assert outcome.dropped + outcome.unresolved == rows  # nothing written, all in order
     assert outcome.written == 0
+
+
+async def test_the_helper_stops_on_the_time_limit_with_the_last_error(reports, clock):
+    h = _Rows()
+    raised: list[BaseException] = []
+
+    async def every_row_bad_and_slow(_part: list[tuple]) -> int:
+        clock.t += 10.0
+        raised.append(_exc.DataError("invalid input"))
+        raise raised[-1]
+
+    rows = _rows(100)
+    outcome = await h._isolate_bad_rows(rows, every_row_bad_and_slow)
+
+    assert outcome.stop_reason == "time"
+    assert outcome.calls == len(raised) == 3  # 30 s, long before the budget's 64
+    assert outcome.stop_error is raised[-1]
+    assert outcome.dropped == []  # the left edge was still being halved
+    assert outcome.first_dropped_error is None
+    assert outcome.unresolved == rows  # nothing written, all in order
+    assert outcome.written == 0
+
+
+@pytest.mark.parametrize(
+    ("first_call_s", "stop", "calls", "written"),
+    [
+        (base_mod.SPLIT_TIME_LIMIT_S - 0.001, "done", [[0, 1], [2, 3]], 4),
+        (base_mod.SPLIT_TIME_LIMIT_S, "time", [[0, 1]], 2),
+        (base_mod.SPLIT_TIME_LIMIT_S + 0.001, "time", [[0, 1]], 2),
+    ],
+    ids=["just-under-the-limit", "exactly-the-limit", "just-over-the-limit"],
+)
+async def test_the_helper_stops_once_the_time_limit_is_reached(
+    reports, clock, first_call_s, stop, calls, written
+):
+    """The limit is spent when the clock reads it, not only past it, as the budget is
+    when its count reaches it. The first sub-call takes ``first_call_s``, so that is the
+    time elapsed at the check before the second."""
+    h = _Rows()
+    made: list[list[int]] = []
+
+    async def write(rows: list[tuple]) -> int:
+        made.append([row[0] for row in rows])
+        if len(made) == 1:
+            clock.t += first_call_s
+        return len(rows)
+
+    outcome = await h._isolate_bad_rows(_rows(4), write)
+
+    assert made == calls
+    assert (outcome.stop_reason, outcome.written) == (stop, written)
+    assert outcome.unresolved == _rows(4)[written:]
+    assert outcome.stop_error is None  # no row-data error came before it
+
+
+async def test_the_helper_checks_shutdown_before_the_time_limit(reports, clock):
+    h = _Rows()
+
+    async def write(rows: list[tuple]) -> int:
+        clock.t += base_mod.SPLIT_TIME_LIMIT_S  # the limit is reached...
+        h._stopping = True  # ...as shutdown begins
+        return len(rows)
+
+    outcome = await h._isolate_bad_rows(_rows(4), write)
+
+    assert outcome.stop_reason == "shutdown"
+    assert outcome.unresolved == _rows(4)[2:]
+
+
+async def test_the_helper_checks_the_budget_before_the_time_limit(reports, clock):
+    h = _Rows()
+    made = 0
+
+    async def every_row_bad(_part: list[tuple]) -> int:
+        nonlocal made
+        made += 1
+        if made == base_mod.SPLIT_CALL_BUDGET:
+            clock.t += base_mod.SPLIT_TIME_LIMIT_S  # the limit is reached with the last call
+        raise _exc.DataError("invalid input")
+
+    outcome = await h._isolate_bad_rows(_rows(100), every_row_bad)
+
+    assert (outcome.stop_reason, outcome.calls) == ("budget", base_mod.SPLIT_CALL_BUDGET)
 
 
 async def test_the_helper_checks_for_shutdown_before_each_sub_call(reports):

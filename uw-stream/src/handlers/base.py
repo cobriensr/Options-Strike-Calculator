@@ -86,15 +86,24 @@ TICK_REPORT_INTERVAL_S = 600.0
 # 65 calls instead of 2N - 1. A bound, not a knob.
 SPLIT_CALL_BUDGET = 64
 
-# After a split that dropped every row or ran out of budget, the handler counts its
-# failed flushes lost without splitting them for this long (D3's cooldown). A failure
-# that hits every row, or a share of every batch, then costs one full split a minute
-# per writer: two on option_trades (``flush_concurrency`` 2), where both flush tasks can
-# pass the cooldown check before either split ends and starts it.
+# How long ``Handler._isolate_bad_rows`` may go on starting sub-calls, counted from its
+# start (D3; owner decision, open question 10). Healthy Neon answers a call in 50-300 ms,
+# so the full 65 calls take 1-20 s and this binds only when Neon is slow: at 5 s a call a
+# split would hold its writer for about 5 minutes while the queue fills and drop-oldest
+# evicts. Checked between calls, so a sub-call already running finishes: one call can
+# carry a split past this by up to its own retries and ``command_timeout`` (about 92 s).
+# A bound, not a knob.
+SPLIT_TIME_LIMIT_S = 30.0
+
+# After a split that dropped every row, ran out of budget or ran out of time, the handler
+# counts its failed flushes lost without splitting them for this long (D3's cooldown). A
+# failure that hits every row, or a share of every batch, then costs one full split a
+# minute per writer: two on option_trades (``flush_concurrency`` 2), where both flush
+# tasks can pass the cooldown check before either split ends and starts it.
 SPLIT_COOLDOWN_S = 60.0
 
 # Why ``Handler._isolate_bad_rows`` stopped: ``done`` when it reached every row.
-SplitStop = Literal["done", "budget", "error", "shutdown"]
+SplitStop = Literal["done", "budget", "time", "error", "shutdown"]
 
 
 @dataclass(slots=True)
@@ -106,10 +115,11 @@ class SplitOutcome:
     rows that failed with a row-data error and ``first_dropped_error`` the first of their
     errors, None when the input's one row was dropped without a call (its error is the
     caller's). ``unresolved`` holds the rows it never wrote because it stopped early:
-    ``stop_reason`` ``budget`` after ``SPLIT_CALL_BUDGET`` calls, ``error`` on an error
-    that is not row data, ``shutdown`` once ``_stopping`` was set. ``stop_error`` is the
-    error that stopped it: that error, or for ``budget`` the last row-data error before
-    the budget ran out. ``dropped`` and ``unresolved`` keep arrival order.
+    ``stop_reason`` ``budget`` after ``SPLIT_CALL_BUDGET`` calls, ``time`` once
+    ``SPLIT_TIME_LIMIT_S`` had passed since it started, ``error`` on an error that is not
+    row data, ``shutdown`` once ``_stopping`` was set. ``stop_error`` is the error that
+    stopped it: that error, or for ``budget`` and ``time`` the last row-data error before
+    the budget or the time ran out. ``dropped`` and ``unresolved`` keep arrival order.
     """
 
     written: int = 0
@@ -675,7 +685,8 @@ class Handler(ABC):
         ``_isolate_bad_rows`` with nothing counted, as in ``_safe_flush``.
 
         The cooldown (D3) starts when the split dropped every row (then no sub-call
-        succeeded, whatever count a success returns) or ran out of budget. A split
+        succeeded, whatever count a success returns), ran out of budget or ran out of
+        time (Neon is slow, and another split would hold the writer again). A split
         stopped by an error that is not row data, or by shutdown, never starts it: that
         is the database's state or the process's, not the rows'. A split that starts it
         adds ``cooldown_s`` to its report, so an operator can tell why later batches are
@@ -688,7 +699,7 @@ class Handler(ABC):
         metrics.write_count += outcome.written
         metrics.lost_rows += lost
         self._record_flush(len(rows), ended - started)
-        cooldown = outcome.stop_reason == "budget" or len(outcome.dropped) == len(rows)
+        cooldown = outcome.stop_reason in ("budget", "time") or len(outcome.dropped) == len(rows)
         if cooldown:
             self._split_cooldown_until = ended + SPLIT_COOLDOWN_S
         if lost == 0:
@@ -698,10 +709,10 @@ class Handler(ABC):
             )
             return
         # Report the error that stopped the split, else the first dropped row's, else the
-        # first call's: a shutdown stop with nothing dropped. The sample is the first row
-        # dropped, else the first one left unresolved: lost is above 0 here, so when none
-        # was dropped, some row is unresolved. Not the batch's first row, which a sub-call
-        # may have written.
+        # first call's: a shutdown stop with nothing dropped, or a time stop before any
+        # sub-call failed. The sample is the first row dropped, else the first one left
+        # unresolved: lost is above 0 here, so when none was dropped, some row is
+        # unresolved. Not the batch's first row, which a sub-call may have written.
         error = outcome.stop_error or outcome.first_dropped_error or first_error
         sample = outcome.dropped[0] if outcome.dropped else outcome.unresolved[0]
         context: dict[str, int | float | str] = {
@@ -715,7 +726,7 @@ class Handler(ABC):
             # Says the cooldown has begun: the failed batches of the next SPLIT_COOLDOWN_S
             # are lost whole, and their events carry only ``batch_size``. Always reported,
             # since a split that starts it lost rows: it dropped every row, or the budget
-            # ran out with rows left.
+            # or the time ran out with rows left.
             context["cooldown_s"] = SPLIT_COOLDOWN_S
         capture_exception(
             error,
@@ -738,10 +749,13 @@ class Handler(ABC):
         upsert, the ``futures_blocks`` reported-at tie rule and ``net_flow``'s
         ``flushed_through`` mark rely on. A subset that fails with a row-data error is
         halved again, and a single row that does is dropped. Anything else stops the
-        split: an error that is not row data, ``SPLIT_CALL_BUDGET`` calls made, or
-        shutdown (``_stopping``, checked before each call, so a split cannot hold a
-        drain past its deadline). A ``CancelledError``, or any error raised while the
-        task is being cancelled, is re-raised at once.
+        split: an error that is not row data, or one of three checks made before each
+        call, in this order: shutdown (``_stopping``, so a split cannot hold a drain past
+        its deadline), ``SPLIT_CALL_BUDGET`` calls made, and ``SPLIT_TIME_LIMIT_S`` passed
+        since the helper started. The time is read only between calls, so a call already
+        running finishes, and can carry the split past the limit by up to its own retries
+        and ``command_timeout``. A ``CancelledError``, or any error raised while the task
+        is being cancelled, is re-raised at once.
 
         It does no accounting and leaves the cooldown alone: the caller counts the
         ``SplitOutcome`` and decides. ``_safe_flush`` passes ``self._flush`` as
@@ -751,7 +765,8 @@ class Handler(ABC):
         if len(rows) == 1:
             outcome.dropped.append(rows[0])
             return outcome
-        last_error: Exception | None = None  # the latest row-data error, for a budget stop
+        started = time.monotonic()  # the time limit runs from here
+        last_error: Exception | None = None  # the latest row-data error, for a budget/time stop
         half = len(rows) // 2
         stack = [(half, len(rows)), (0, half)]  # (start, end) ranges, leftmost on top
         while stack:
@@ -760,6 +775,9 @@ class Handler(ABC):
                 break
             if outcome.calls >= SPLIT_CALL_BUDGET:
                 outcome.stop_reason, outcome.stop_error = "budget", last_error
+                break
+            if time.monotonic() - started >= SPLIT_TIME_LIMIT_S:
+                outcome.stop_reason, outcome.stop_error = "time", last_error
                 break
             start, end = stack.pop()
             part = rows[start:end]
