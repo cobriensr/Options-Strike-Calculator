@@ -114,7 +114,8 @@ const SOURCE_LIST = SOURCES.map((s) => `'${s}'`).join(', ');
 
 // ── The calendar ────────────────────────────────────────────────────────────
 
-function addDays(date: string, days: number): string {
+/** `date` shifted by `days` calendar days (the ETF feature repair shares it). */
+export function addDays(date: string, days: number): string {
   const parsed = parseIsoDate(date);
   if (parsed === null) throw new Error(`not a calendar date: "${date}"`);
   parsed.setUTCDate(parsed.getUTCDate() + days);
@@ -278,11 +279,12 @@ export function expectedKeySets(opts: {
  * owner approved an overnight run (`--allow-night`): Neon sleeps then, and a
  * query wakes it. The crons' hours are `isMarketHoursCt`'s (backfill-cli.mjs;
  * weekdays only, holidays are not known) and the night's are `neonAsleep`'s.
+ * The ETF feature repair (etf-feature-repair.ts) takes both windows from here.
  */
 export function refuseWindow(now: Date, allowNight: boolean): void {
   if (isMarketHoursCt(now)) {
     throw new Error(
-      'Refusing to run 08:15–15:30 CT on a weekday: the live crons write flow_data then. Run it after the close. Nothing was read or written.',
+      'Refusing to run 08:15–15:30 CT on a weekday: the live crons write flow_data and training_features then. Run it after the close. Nothing was read or written.',
     );
   }
   if (!allowNight && neonAsleep(now)) {
