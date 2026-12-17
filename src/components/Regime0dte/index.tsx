@@ -5,7 +5,9 @@
  *
  *   - a graded gate chip (calm / big_move / lean_down, plus a visually
  *     distinct dashed "no read" chip for the `unknown` state) + honest note
- *   - TriggerLights      — the three down-only confirmation triggers
+ *   - TriggerLights      — the three down-only confirmation triggers (the
+ *                          IV-break and midday lights carry a "half day" tag on
+ *                          an early-close day, when they cannot fire)
  *   - GammaProfileMini   — net-GEX-by-strike profile with flip + spot markers
  *   - IvSparkline        — morning put-IV series with the break dot
  *   - CandleStrip        — 30-min SPX candle squares with the persistence divider
@@ -29,6 +31,7 @@
 
 import { useMemo } from 'react';
 
+import { isHalfDay } from '../../data/marketHours.js';
 import { useRegime0dte } from '../../hooks/useRegime0dte.js';
 import { getAccessMode } from '../../utils/auth.js';
 import { regime0dteSessionPhase } from '../../utils/regime-0dte-window.js';
@@ -178,7 +181,9 @@ function RegimePanel({
         </p>
       </div>
 
-      <TriggerLights triggers={triggers} />
+      {/* The payload's own date, which is the day the backend graded: the same
+          date it took the close from (`closeCtMinFor`). Not the clock. */}
+      <TriggerLights triggers={triggers} halfDay={isHalfDay(data.date)} />
 
       <div className="grid gap-4 sm:grid-cols-2">
         <div>

@@ -8,20 +8,39 @@
  *   - mostly-red     — ≥4 red / ≤1 green 30-min candles by 11:00 CT
  *   - IV-break       — put-IV exceeded the morning-range high by >2%
  *   - midday-deep-neg — net GEX still deep-negative after 12:30 CT
+ *
+ * On a half day (close 12:00 CT) the IV-break window is empty and there is no
+ * midday re-measure, so those two lights cannot fire. An unlit light would then
+ * read as "calm", so each carries a "half day" tag saying it is off. Mostly-red
+ * works on a half day: its candles end at 11:00 CT.
  */
 
 import { memo } from 'react';
 import type { Regime0dteTriggers } from '../../hooks/useRegime0dte';
+import { SrHint } from '../ui/SrHint.js';
 import { formatCtMin } from './format';
+
+/** Why a light is off on a half day: the tag's hover text and its screen-reader hint. */
+const IV_BREAK_HALF_DAY_NOTE =
+  'off on a half day: the short session leaves no IV-break window';
+const MIDDAY_HALF_DAY_NOTE =
+  'off on a half day: the session closes before the midday re-measure';
 
 interface LightSpec {
   key: string;
   label: string;
   fired: boolean;
   atCtMin: number | null;
+  /** Set on a half day for a light that cannot fire then: why it is off. */
+  offOnHalfDay?: string;
 }
 
-function Light({ label, fired, atCtMin }: Omit<LightSpec, 'key'>) {
+function Light({
+  label,
+  fired,
+  atCtMin,
+  offOnHalfDay,
+}: Omit<LightSpec, 'key'>) {
   const dotClass = fired
     ? 'bg-amber-400 shadow-[0_0_6px_1px_rgba(251,191,36,0.6)]'
     : 'bg-slate-700';
@@ -39,6 +58,15 @@ function Light({ label, fired, atCtMin }: Omit<LightSpec, 'key'>) {
             {formatCtMin(atCtMin)}
           </span>
         )}
+        {offOnHalfDay != null && (
+          <span
+            className="relative ml-1.5 rounded border border-slate-600 px-1 py-px font-sans text-[9px] font-semibold tracking-wide text-slate-400 uppercase"
+            title={offOnHalfDay}
+          >
+            half day
+            <SrHint>{offOnHalfDay}</SrHint>
+          </span>
+        )}
       </span>
     </div>
   );
@@ -46,9 +74,11 @@ function Light({ label, fired, atCtMin }: Omit<LightSpec, 'key'>) {
 
 interface TriggerLightsProps {
   triggers: Regime0dteTriggers;
+  /** The payload's date is an early-close day: tag the lights that cannot fire. */
+  halfDay?: boolean;
 }
 
-function TriggerLightsImpl({ triggers }: TriggerLightsProps) {
+function TriggerLightsImpl({ triggers, halfDay = false }: TriggerLightsProps) {
   const lights: LightSpec[] = [
     {
       key: 'mostlyRed',
@@ -61,12 +91,14 @@ function TriggerLightsImpl({ triggers }: TriggerLightsProps) {
       label: 'IV-break',
       fired: triggers.ivBreak.fired,
       atCtMin: triggers.ivBreak.atCtMin,
+      offOnHalfDay: halfDay ? IV_BREAK_HALF_DAY_NOTE : undefined,
     },
     {
       key: 'middayDeepNeg',
       label: 'midday-deep-neg',
       fired: triggers.middayDeepNeg.fired,
       atCtMin: triggers.middayDeepNeg.atCtMin,
+      offOnHalfDay: halfDay ? MIDDAY_HALF_DAY_NOTE : undefined,
     },
   ];
 
@@ -77,7 +109,12 @@ function TriggerLightsImpl({ triggers }: TriggerLightsProps) {
     >
       {lights.map((l) => (
         <li key={l.key}>
-          <Light label={l.label} fired={l.fired} atCtMin={l.atCtMin} />
+          <Light
+            label={l.label}
+            fired={l.fired}
+            atCtMin={l.atCtMin}
+            offOnHalfDay={l.offOnHalfDay}
+          />
         </li>
       ))}
     </ul>

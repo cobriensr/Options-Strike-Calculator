@@ -2,7 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 
 import Regime0dte from '../components/Regime0dte';
-import { genericElementsWithAriaLabel, srHintText } from './helpers/aria';
+import {
+  genericElementsWithAriaLabel,
+  srHintText,
+  titledGenericsWithoutHint,
+} from './helpers/aria';
 import type { Regime0dteResponse } from '../hooks/useRegime0dte';
 import { getAccessMode, type AccessMode } from '../utils/auth';
 import { ctWallClockToUtcIso } from '../utils/timezone';
@@ -154,6 +158,69 @@ describe('TriggerLights', () => {
     ).not.toThrow();
     expect(screen.getByText('IV-break')).toBeInTheDocument();
   });
+
+  // On a half day the IV-break window is empty and there is no midday
+  // re-measure, so those two lights cannot fire. An unfired light would read as
+  // "calm", so each says it is off. Mostly-red works on a half day: its candles
+  // end at 11:00 CT, before the 12:00 CT close.
+  describe('on a half day', () => {
+    const IV_BREAK_NOTE =
+      'off on a half day: the short session leaves no IV-break window';
+    const MIDDAY_NOTE =
+      'off on a half day: the session closes before the midday re-measure';
+
+    const lightOf = (label: string): HTMLElement => {
+      const item = screen.getByText(label).closest('li');
+      if (item == null) throw new Error(`no light for ${label}`);
+      return item;
+    };
+
+    it('tags the IV-break and midday lights and says why they are off', () => {
+      const { container } = render(
+        <TriggerLights triggers={EMPTY_TRIGGERS} halfDay />,
+      );
+
+      const ivBreakTag = within(lightOf('IV-break')).getByText('half day');
+      expect(srHintText(ivBreakTag)).toBe(IV_BREAK_NOTE);
+      expect(ivBreakTag).toHaveAttribute('title', IV_BREAK_NOTE);
+
+      const middayTag = within(lightOf('midday-deep-neg')).getByText(
+        'half day',
+      );
+      expect(srHintText(middayTag)).toBe(MIDDAY_NOTE);
+      expect(middayTag).toHaveAttribute('title', MIDDAY_NOTE);
+
+      // mostly-red is unaffected
+      expect(
+        within(lightOf('mostly-red')).queryByText('half day'),
+      ).not.toBeInTheDocument();
+      expect(screen.getAllByText('half day')).toHaveLength(2);
+
+      // not colour or hover alone: no aria-label on a bare span, no title-only text
+      expect(genericElementsWithAriaLabel(container)).toEqual([]);
+      expect(titledGenericsWithoutHint(container)).toEqual([]);
+    });
+
+    it('tags a light even when it holds a fired time', () => {
+      render(<TriggerLights triggers={FIRED_TRIGGERS} halfDay />);
+      const ivBreak = lightOf('IV-break');
+      expect(within(ivBreak).getByText('half day')).toBeInTheDocument();
+      expect(within(ivBreak).getByText('10:53')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['no halfDay prop', <TriggerLights key="a" triggers={EMPTY_TRIGGERS} />],
+      [
+        'halfDay false',
+        <TriggerLights key="b" triggers={EMPTY_TRIGGERS} halfDay={false} />,
+      ],
+    ])('shows nothing extra on a normal day: %s', (_name, element) => {
+      const { container } = render(element);
+      expect(screen.queryByText('half day')).not.toBeInTheDocument();
+      expect(container).not.toHaveTextContent(/half day/i);
+      expect(container.querySelector('[title]')).toBeNull();
+    });
+  });
 });
 
 const LEAN_DOWN_DATA: Regime0dteResponse = {
@@ -253,6 +320,73 @@ describe('Regime0dte panel shell', () => {
       screen.getByLabelText(/put-implied-volatility series/i),
     ).toBeInTheDocument();
     expect(screen.getByLabelText(/30-minute SPX candles/i)).toBeInTheDocument();
+  });
+
+  describe('the half-day tags on the trigger lights', () => {
+    const lights = (): HTMLElement =>
+      screen.getByLabelText(/Down-side confirmation triggers/i);
+
+    it.each([
+      ['2026-11-27', 'the day after Thanksgiving'],
+      ['2026-12-24', 'Christmas Eve'],
+    ])('tags the IV-break and midday lights on %s, %s', (date) => {
+      mockHook({
+        isWindowOpen: true,
+        displayData: { ...LEAN_DOWN_DATA, date },
+      });
+      render(<Regime0dte />);
+
+      const tags = within(lights()).getAllByText('half day');
+      expect(tags).toHaveLength(2);
+      expect(
+        within(
+          within(lights()).getByText('IV-break').closest('li') as HTMLElement,
+        ).getByText('half day'),
+      ).toBeInTheDocument();
+      expect(
+        within(
+          within(lights())
+            .getByText('midday-deep-neg')
+            .closest('li') as HTMLElement,
+        ).getByText('half day'),
+      ).toBeInTheDocument();
+      expect(
+        within(
+          within(lights()).getByText('mostly-red').closest('li') as HTMLElement,
+        ).queryByText('half day'),
+      ).not.toBeInTheDocument();
+    });
+
+    it('shows no tag on a normal day', () => {
+      mockHook({
+        isWindowOpen: true,
+        displayData: { ...LEAN_DOWN_DATA, date: '2026-06-08' },
+      });
+      render(<Regime0dte />);
+      expect(lights()).toBeInTheDocument();
+      expect(screen.queryByText('half day')).not.toBeInTheDocument();
+    });
+
+    it("follows the payload's date, not the clock", () => {
+      // the clock says half day, the payload is a normal day: no tag
+      setCt('2026-11-27', 10, 0);
+      mockHook({
+        isWindowOpen: true,
+        displayData: { ...LEAN_DOWN_DATA, date: '2026-06-08' },
+      });
+      const { unmount } = render(<Regime0dte />);
+      expect(screen.queryByText('half day')).not.toBeInTheDocument();
+      unmount();
+
+      // the clock says a normal day, the payload is a half day: tags
+      setCt('2026-06-08', 10, 0);
+      mockHook({
+        isWindowOpen: true,
+        displayData: { ...LEAN_DOWN_DATA, date: '2026-12-24' },
+      });
+      render(<Regime0dte />);
+      expect(screen.getAllByText('half day')).toHaveLength(2);
+    });
   });
 
   it('does not mask a trigger that fires within the same as-of minute (content-keyed memo)', () => {
