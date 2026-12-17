@@ -1016,6 +1016,12 @@ _FITS: list[tuple[str, object]] = [
     ("underlying_price", Decimal("99999999.99")),
     ("underlying_price", Decimal("99999999.994")),
     ("underlying_price", Decimal("-99999999.994")),
+    # asyncpg's NUMERIC encoder takes an exponent down to -0x3FFF (16383), and Postgres
+    # rounds such a value to zero.
+    ("underlying_price", Decimal("1E-16383")),
+    ("underlying_price", Decimal("-1E-16383")),
+    ("strike", Decimal("12345E-16383")),
+    ("ask_premium", Decimal("1E-16383")),
     # Postgres stores NaN in a NUMERIC column with a typmod, quiet or signaling.
     ("strike", Decimal("NaN")),
     ("ratio_pct", Decimal("NaN")),
@@ -1051,6 +1057,14 @@ _DOES_NOT_FIT: list[tuple[str, object]] = [
     ("underlying_price", Decimal("Infinity")),
     # Too wide for Decimal.quantize's 28-digit context: the check must not raise.
     ("underlying_price", Decimal("1E+400")),
+    # Round to 0.00, which the column holds, but asyncpg's NUMERIC encoder raises
+    # ValueError("exponent is too small") for an exponent below -0x3FFF, and the alert
+    # insert then fails as a DataError. One past the encoder's floor, and far past it.
+    ("underlying_price", Decimal("1E-16384")),
+    ("underlying_price", Decimal("1E-20000")),
+    ("top_trade_premium", Decimal("-1E-20000")),
+    ("ask_premium", Decimal("1E-20000")),
+    ("strike", Decimal("12345E-16384")),
     ("trade_count", _INT32_MAX + 1),
     ("trade_count", _INT32_MIN - 1),
     ("top_trade_size", _INT32_MAX + 1),
@@ -1070,12 +1084,14 @@ _NOT_NULL_BAD: list[tuple[str, object]] = [
     ("ratio_pct", Decimal("1000.00")),
     ("ask_premium", Decimal("1E+12")),
     ("total_premium", Decimal("Infinity")),
+    ("total_premium", Decimal("1E-20000")),
     ("trade_count", _INT32_MAX + 1),
 ]
 _NULLABLE_BAD: list[tuple[str, object]] = [
     ("top_trade_premium", Decimal("-Infinity")),
     ("top_trade_size", _INT32_MAX + 1),
     ("underlying_price", Decimal("99999999.995")),
+    ("underlying_price", Decimal("1E-20000")),
 ]
 
 
@@ -1828,17 +1844,23 @@ def _stage(handler, count: int) -> list[tuple]:
 
 
 def _asyncpg_rejects(rows: list[tuple]) -> None:
-    """Raise what asyncpg 0.32 raises when it cannot encode a NUMERIC argument.
+    """Raise what asyncpg 0.32 raises when its encoder cannot take an argument.
 
-    ``numeric_encode_binary`` (pgproto/codecs/numeric.pyx) raises ``ValueError`` for a
-    Decimal whose exponent is below -0x3FFF, and ``_encode_bind_msg``
-    (protocol/prepared_stmt.pyx) wraps an encoder error that is not an ``InterfaceError``
-    as ``asyncpg.exceptions.DataError``, SQLSTATE 22000, with the encoder's exception as
-    ``__cause__``. ``Decimal('1E-20000')`` quantizes to 0.00, so the bounds check lets it
-    through and only this encoder rejects it.
+    ``_encode_bind_msg`` (protocol/prepared_stmt.pyx) wraps an encoder error that is not an
+    ``InterfaceError`` as ``asyncpg.exceptions.DataError``, SQLSTATE 22000, with the
+    encoder's exception as ``__cause__``. Two encoders are emulated:
+
+    * ``numeric_encode_binary`` (pgproto/codecs/numeric.pyx) raises ``ValueError`` for a
+      Decimal whose exponent is below -0x3FFF. The bounds check treats such a value as not
+      fitting, so a row that reaches the insert never trips this one; it stays here to
+      prove that a row the check missed would still be isolated.
+    * ``text_encode`` encodes a ``str`` as UTF-8, which raises ``UnicodeEncodeError`` for a
+      lone surrogate. The bounds check looks only at the numeric columns, so a row with
+      such a string reaches the insert and only this encoder rejects it.
     """
     for row in rows:
         for value in row:
+            cause: Exception | None = None
             if (
                 isinstance(value, Decimal)
                 and value.is_finite()
@@ -1847,6 +1869,14 @@ def _asyncpg_rejects(rows: list[tuple]) -> None:
                 cause = ValueError(
                     "cannot encode Decimal value into numeric: exponent is too small"
                 )
+            else:
+                for text in value if isinstance(value, list) else [value]:
+                    if isinstance(text, str):
+                        try:
+                            text.encode("utf-8")
+                        except UnicodeEncodeError as exc:
+                            cause = exc
+            if cause is not None:
                 raise asyncpg.exceptions.DataError(
                     f"invalid input for query argument $1: {value!r} ({cause})"
                 ) from cause
@@ -1861,12 +1891,13 @@ class _AlertDb:
     then ``on_alert_call`` runs (it may block, raise or change the handler), then the
     encoder check, then a call holding a chain in ``bad`` raises a fresh row-data
     ``DataError``, kept in ``raised``. One that returns commits its chains, in order, to
-    ``committed``.
+    ``committed`` (and the rows to ``committed_rows``).
     """
 
     def __init__(self, monkeypatch) -> None:
         self.calls: list[list[str]] = []
         self.committed: list[str] = []
+        self.committed_rows: list[tuple] = []
         self.bad: set[str] = set()
         self.on_alert_call: Callable[[list[str]], Awaitable[None]] | None = None
         self.raised: list[tuple[list[str], BaseException]] = []
@@ -1898,6 +1929,7 @@ class _AlertDb:
             self.raised.append((chains, exc))
             raise
         self.committed.extend(chains)
+        self.committed_rows.extend(rows)
         return len(rows)
 
     def raised_for(self, chains: list[str]) -> BaseException:
@@ -2355,36 +2387,228 @@ class TestAlertFlush:
             )
         ]
 
-    def test_a_tiny_underlying_price_passes_the_bounds_check_and_is_queued_as_it_is(
+    def test_a_tiny_underlying_price_is_nulled_and_the_alert_is_kept(
         self, handler, base_payload, reports
     ):
+        """asyncpg's encoder rejects ``Decimal('1E-20000')`` ("exponent is too small"), so
+        the bounds check treats it like any other nullable value the database cannot take."""
         handler._transform(_alert_tick(base_payload, underlying_price="1E-20000"))
 
         (row,) = handler._pending_alerts
-        assert row[_AI["underlying_price"]] == Decimal("1E-20000")
-        assert reports == []  # no bounds report: Postgres would store it as 0.00
+        assert row[_AI["underlying_price"]] is None
+        assert len(reports) == 1
+        assert reports[0][1]["context"] == {
+            "option_chain": "SPXW260512C07360000",
+            "columns": {"underlying_price": "1E-20000"},
+            "outcome": "kept with those columns NULL",
+        }
+
+    async def test_a_tiny_underlying_price_alert_is_committed_with_it_null_and_pushed_once(
+        self, handler, base_payload, alert_db, notified, alert_reports
+    ):
+        handler._transform(_alert_tick(base_payload, underlying_price="1E-20000"))
+        (alert,) = handler._pending_alerts
+
+        assert await handler._flush([("a",)]) == 1
+
+        assert alert_db.calls == [[_chain(alert)]]  # one insert: the encoder takes the row
+        (committed,) = alert_db.committed_rows
+        assert committed[_AI["underlying_price"]] is None
+        assert notified == [_chain(alert)]
+        assert handler._pending_alerts == []
+        assert alert_reports.captured == []
 
     async def test_an_alert_the_encoder_rejects_but_the_bounds_check_passes_is_isolated(
         self, handler, alert_db, notified, alert_reports
     ):
-        """``Decimal('1E-20000')`` rounds to 0.00, which fits NUMERIC(10, 2), but asyncpg's
-        encoder raises ``ValueError("exponent is too small")`` for the original, and asyncpg
-        wraps that as a ``DataError``, a row-data error. Only that alert is lost."""
-        alerts = [_alert(0), _alert(1, underlying_price=Decimal("1E-20000")), _alert(2)]
+        """The bounds check looks at the numeric columns only. A lone surrogate in
+        ``confluence_tickers`` (TEXT[]) passes it, and asyncpg's text encoder raises
+        ``UnicodeEncodeError`` for it, which asyncpg wraps as a ``DataError``, a row-data
+        error. Only that alert is lost."""
+        alerts = [_alert(0), _alert(1, confluence_tickers=["\ud800"]), _alert(2)]
         chains = [_chain(a) for a in alerts]
         handler._pending_alerts = list(alerts)
         assert interval_ba_mod._out_of_range_columns(alerts[1]) == {}  # the bounds check passes it
 
         await handler._flush([("a",)])
 
+        assert alert_db.calls == [chains, chains[:1], chains[1:], [chains[1]], [chains[2]]]
         assert alert_db.committed == [chains[0], chains[2]]
         assert notified == [chains[0], chains[2]]
         exc, context = _the_alert_report(alert_reports, handler)
         assert exc is alert_db.raised_for([chains[1]])
         assert isinstance(exc, asyncpg.exceptions.DataError)
-        assert "exponent is too small" in str(exc.__cause__)
+        assert isinstance(exc.__cause__, UnicodeEncodeError)
         assert (context["dropped"], context["requeued"]) == (1, 0)
         assert context["sample"] == str(alerts[1])[:500]
+
+    async def test_a_numeric_the_encoder_rejects_on_a_row_the_bounds_check_missed_is_isolated(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        """A row staged without ``_bounded_alert_row`` (the check is the only gate) holding
+        ``Decimal('1E-20000')`` fails the insert on its numeric encoder: the split drops it."""
+        alerts = [_alert(0), _alert(1, underlying_price=Decimal("1E-20000"))]
+        chains = [_chain(a) for a in alerts]
+        handler._pending_alerts = list(alerts)
+
+        await handler._flush([("a",)])
+
+        assert alert_db.committed == [chains[0]]
+        assert notified == [chains[0]]
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert "exponent is too small" in str(exc.__cause__)
+        assert (context["dropped"], context["requeued"]) == (1, 0)
+
+    async def test_three_alerts_the_handler_staged_lose_only_the_one_the_database_rejects(
+        self, handler, base_payload, alert_db, notified, alert_reports
+    ):
+        for strike in (7360, 7365, 7370):
+            handler._transform(
+                _alert_tick(base_payload, option_chain=f"SPXW260512C{strike:05d}000")
+            )
+        alerts = list(handler._pending_alerts)
+        chains = [_chain(a) for a in alerts]
+        assert chains == [f"SPXW260512C{s:05d}000" for s in (7360, 7365, 7370)]
+        alert_reports.infos.clear()  # the "alert queued" lines _transform logged
+        alert_db.bad = {chains[1]}
+
+        assert await handler._flush([("a",)]) == 1
+
+        assert alert_db.committed == [chains[0], chains[2]]
+        assert notified == [chains[0], chains[2]]
+        assert handler._pending_alerts == []
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is alert_db.raised_for([chains[1]])
+        assert (context["dropped"], context["requeued"]) == (1, 0)
+
+    # ------------------------------------------------------------------
+    # The push after a commit. Nothing that runs once the insert has
+    # committed may make the write look failed: a raise there would put the
+    # committed alerts back, and the next flush would push them again.
+    # ------------------------------------------------------------------
+    @pytest.fixture
+    def failing_push(self, notified, monkeypatch) -> Callable[..., None]:
+        """Make ``build_payload`` or ``schedule_notify`` raise for the chains it names.
+
+        ``fails`` maps a chain to the exception that push raises. The real ``build_payload``
+        and the ``notified`` recorder handle every other chain.
+        """
+        real_build, real_schedule = interval_ba_mod.build_payload, interval_ba_mod.schedule_notify
+
+        def install(*, fails_in: str, fails: dict[str, BaseException]) -> None:
+            def build(row, columns, **kwargs):
+                if fails_in == "build_payload" and _chain(row) in fails:
+                    raise fails[_chain(row)]
+                return real_build(row, columns, **kwargs)
+
+            def schedule(payload):
+                chain = payload["tag"].removeprefix("interval-ba-")
+                if fails_in == "schedule_notify" and chain in fails:
+                    raise fails[chain]
+                real_schedule(payload)
+
+            monkeypatch.setattr(interval_ba_mod, "build_payload", build)
+            monkeypatch.setattr(interval_ba_mod, "schedule_notify", schedule)
+
+        return install
+
+    @pytest.mark.parametrize("fails_in", ["build_payload", "schedule_notify"])
+    async def test_a_push_that_fails_after_the_commit_is_reported_and_the_rest_still_push(
+        self, handler, alert_db, notified, alert_reports, failing_push, fails_in
+    ):
+        alerts = _stage(handler, 3)
+        chains = [_chain(a) for a in alerts]
+        boom = ValueError("the second alert's push")
+        failing_push(fails_in=fails_in, fails={chains[1]: boom})
+
+        assert await handler._flush([("a",)]) == 1
+
+        assert alert_db.committed == chains  # the insert stands
+        assert notified == [chains[0], chains[2]]  # the other two still pushed
+        assert handler._pending_alerts == []  # nothing put back
+        ((exc, kwargs),) = alert_reports.captured
+        assert exc is boom
+        assert kwargs["tags"] == {
+            "component": "handler",
+            "channel": handler.name,
+            "stage": "alert_notify",
+        }
+        assert kwargs["context"] == {"alerts": 3, "failed": 1, "sample": str(alerts[1])[:500]}
+        assert alert_reports.errors == []  # and no "alert flush failed"
+        # The next flush has nothing to insert or push.
+        await handler._flush([("b",)])
+        assert alert_db.calls == [chains]
+        assert notified == [chains[0], chains[2]]
+        assert len(alert_reports.captured) == 1
+
+    async def test_two_failed_pushes_make_one_report_naming_the_first(
+        self, handler, alert_db, notified, alert_reports, failing_push
+    ):
+        alerts = _stage(handler, 3)
+        chains = [_chain(a) for a in alerts]
+        first, last = ValueError("first push"), RuntimeError("last push")
+        failing_push(fails_in="schedule_notify", fails={chains[0]: first, chains[2]: last})
+
+        await handler._flush([("a",)])
+
+        assert notified == [chains[1]]
+        ((exc, kwargs),) = alert_reports.captured
+        assert exc is first
+        assert kwargs["context"] == {"alerts": 3, "failed": 2, "sample": str(alerts[0])[:500]}
+
+    async def test_a_failed_push_inside_a_split_does_not_stop_it(
+        self, handler, alert_db, notified, alert_reports, failing_push
+    ):
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[2]}
+        boom = ValueError("the first alert's push")
+        failing_push(fails_in="schedule_notify", fails={chains[0]: boom})
+
+        await handler._flush([("a",)])
+
+        assert alert_db.calls == [chains, chains[:2], chains[2:], [chains[2]], [chains[3]]]
+        assert alert_db.committed == [chains[0], chains[1], chains[3]]
+        assert notified == [chains[1], chains[3]]
+        assert [kw["tags"]["stage"] for _, kw in alert_reports.captured] == [
+            "alert_notify",
+            "alert_flush",
+        ]
+        notify, flush = alert_reports.captured
+        assert notify[0] is boom
+        assert notify[1]["context"] == {"alerts": 2, "failed": 1, "sample": str(alerts[0])[:500]}
+        assert (flush[1]["context"]["dropped"], flush[1]["context"]["requeued"]) == (1, 0)
+        assert handler._pending_alerts == []
+
+    async def test_a_cancel_raised_by_the_push_goes_up_unreported(
+        self, handler, alert_db, notified, alert_reports, failing_push
+    ):
+        alerts = _stage(handler, 3)
+        failing_push(fails_in="build_payload", fails={_chain(alerts[1]): asyncio.CancelledError()})
+
+        with pytest.raises(asyncio.CancelledError):
+            await handler._flush([("a",)])
+
+        assert alert_reports.captured == []
+
+    async def test_an_ordinary_error_the_push_raises_while_the_task_is_cancelled_goes_up(
+        self, handler, alert_db, notified, alert_reports, monkeypatch
+    ):
+        """A cancel can surface as an ordinary exception (asyncpg's ``InterfaceError`` as it
+        unwinds), so an exception seen while the task is being cancelled is the cancel."""
+        _stage(handler, 2)
+
+        def cancel_then_fail(row, columns, **kwargs):
+            asyncio.current_task().cancel()
+            raise ValueError("push unwinding")
+
+        monkeypatch.setattr(interval_ba_mod, "build_payload", cancel_then_fail)
+        flush = asyncio.create_task(handler._flush([("a",)]))
+
+        with pytest.raises(ValueError, match="push unwinding"):
+            await flush
+
+        assert alert_reports.captured == []
 
     async def test_the_first_alert_insert_still_runs_once_shutdown_has_begun(
         self, handler, alert_db, notified

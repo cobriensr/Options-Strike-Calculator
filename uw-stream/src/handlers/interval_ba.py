@@ -105,6 +105,7 @@ _ALERT_CONFLICT_COLS = ["option_chain", "bucket_start"]
 # What Postgres accepts in each checked ``interval_ba_alerts`` column, as migration
 # #144 made them (no later migration changes them). A row that breaks one fails
 # the alert INSERT on every flush, so ``_observe`` checks it before queueing.
+# asyncpg's NUMERIC encoder adds one limit of its own, ``_NUMERIC_MIN_EXPONENT``.
 _ALERT_NUMERIC_BOUNDS: dict[str, tuple[int, int]] = {
     "strike": (10, 3),
     "ratio_pct": (5, 2),
@@ -122,6 +123,11 @@ _INT32_MAX = 2**31 - 1
 _ALERT_NULLABLE_BOUND_COLUMNS = frozenset(
     {"top_trade_premium", "top_trade_size", "underlying_price"},
 )
+# asyncpg's NUMERIC encoder (``numeric_encode_binary``, asyncpg/pgproto/codecs/
+# numeric.pyx) raises ``ValueError("exponent is too small")`` for a Decimal with an
+# exponent below ``-MAX_DSCALE`` (-0x3FFF), and asyncpg wraps that as a ``DataError``.
+# ``Decimal("1E-20000")`` is such a value, though Postgres would round it to 0.00.
+_NUMERIC_MIN_EXPONENT = -0x3FFF
 
 # Symmetric window for cross-symbol confluence detection. A SPY fire
 # tagged ``+SPXW`` means SPXW fired same-direction within this many
@@ -624,12 +630,15 @@ class IntervalBAHandler(OptionTradesHandler):
     async def _flush(self, rows: list[tuple]) -> int:
         """Write the raw ticks, then the alerts staged since the last flush.
 
-        The raw-tick write goes up as it always did: an exception puts the alerts
-        back and is re-raised, and ``_safe_flush`` splits a row-data error in the
-        ticks like any other handler's (``isolate_bad_rows``). The alert write is
-        different (spec D6, ``_flush_alerts``): a failure of it never makes this
-        raise, because the ticks have committed by then, and ``_safe_flush`` would
-        count them lost. It returns the raw-tick count whatever happens to the alerts.
+        The raw-tick write goes up as it always did: an ordinary exception puts the
+        alerts back and is re-raised (an ``InterfaceError`` raised as a cancel unwinds
+        is one), and ``_safe_flush`` splits a row-data error in the ticks like any other
+        handler's (``isolate_bad_rows``). A bare ``CancelledError`` there does not put
+        them back: that cancel is the drain deadline and the process is ending. The
+        alert write is different (spec D6, ``_flush_alerts``): a failure of it never
+        makes this raise, because the ticks have committed by then, and ``_safe_flush``
+        would count them lost. It returns the raw-tick count whatever happens to the
+        alerts.
         """
         # Detach the alert buffer up front so a concurrent _observe (which
         # appends to self._pending_alerts) can keep staging fresh fires
@@ -647,8 +656,10 @@ class IntervalBAHandler(OptionTradesHandler):
             # After the raw ticks, so a database that is down spends one retry
             # budget on this flush, not two; before the alert insert, so the
             # record is there whatever the alert write does. It swallows its own
-            # failures but not a cancel, which lands in the except below like
-            # any other raise: the alert rows go back in the buffer.
+            # failures but not a cancel. One that surfaces as an ordinary exception
+            # (asyncpg's InterfaceError) lands in the except below and the alert rows
+            # go back in the buffer; a bare CancelledError does not (the except takes
+            # Exception only): that cancel is the drain deadline, the process is ending.
             await _record_live_settings_once()
         except Exception:
             self._requeue_alerts(pending)
@@ -676,8 +687,12 @@ class IntervalBAHandler(OptionTradesHandler):
         during a tick cooldown must still run or the bad alert would wedge again.
 
         A cancel, or any exception raised while this task is being cancelled, puts back
-        the alerts not yet written and goes on up, as the raw-tick path does. The ones
-        a committed subset covers were pushed and are not put back.
+        the alerts not yet written and goes on up. This differs from the raw-tick path,
+        which puts alerts back for an ordinary exception only: there a bare
+        ``CancelledError`` is the drain deadline and the process is ending, so nothing
+        is put back. Here the catch is ``BaseException``, so the unwritten alerts go
+        back however the cancel surfaces. The ones a committed subset covers were
+        pushed and are not put back.
         """
         written: set[int] = set()  # id() of each alert whose subset committed and was pushed
         try:
@@ -724,6 +739,13 @@ class IntervalBAHandler(OptionTradesHandler):
 
         The one write the plain insert and the split's sub-calls share. The push runs
         only after the insert commits, so a row is never pushed for a failed insert.
+
+        Nothing after the commit may make the write look failed: a raise here would put
+        the committed alerts back (or have the split read it as a bad row) and the next
+        flush would push them again. So a row whose push raises is recorded and the loop
+        goes on, and one ``capture_exception`` (``stage=alert_notify``) names the first
+        failure and how many rows failed. A cancel, or an exception raised while this
+        task is being cancelled, is not recorded: it goes up.
         """
         # _ALERT_CONFLICT_COLS makes a retry idempotent (ON CONFLICT DO NOTHING),
         # so a partial success followed by a retry won't double-insert.
@@ -745,15 +767,31 @@ class IntervalBAHandler(OptionTradesHandler):
         # returns None for solo fires — those rows still land in
         # the DB and the in-app feed, but don't ping the phone.
         confluence_only = bool(settings.interval_ba_push_confluence_only)
+        failed: list[tuple[Exception, tuple]] = []
         for row in rows:
-            payload = build_payload(
-                row,
-                _ALERT_COLUMNS,
-                confluence_only=confluence_only,
+            try:
+                payload = build_payload(
+                    row,
+                    _ALERT_COLUMNS,
+                    confluence_only=confluence_only,
+                )
+                if payload is not None:
+                    schedule_notify(payload)
+            except Exception as exc:
+                if (task := asyncio.current_task()) is not None and task.cancelling():
+                    raise
+                failed.append((exc, row))
+        if failed:
+            first_error, first_row = failed[0]
+            capture_exception(
+                first_error,
+                tags={"component": "handler", "channel": self.name, "stage": "alert_notify"},
+                context={
+                    "alerts": len(rows),
+                    "failed": len(failed),
+                    "sample": str(first_row)[:500],
+                },
             )
-            if payload is None:
-                continue
-            schedule_notify(payload)
         return inserted
 
     def _settle_failed_alerts(
@@ -952,7 +990,8 @@ def _out_of_range_columns(row: tuple) -> dict[str, Any]:
 
     In ``_ALERT_COLUMNS`` order. ``None`` is skipped: in a nullable column it is
     valid, and the builder never gives one to a NOT NULL column. Checks only what
-    Postgres would reject; nothing else about a value is judged here.
+    Postgres, or asyncpg's encoder on the way to it, would reject; nothing else about
+    a value is judged here.
     """
     bad: dict[str, Any] = {}
     for name, value in zip(_ALERT_COLUMNS, row, strict=True):
@@ -982,10 +1021,17 @@ def _fits_numeric(value: Any, precision: int, scale: int) -> bool:
     checked before the rounding too: a value that wide would overflow
     ``quantize``'s 28-digit context, and rounding can never bring a value past the
     limit back under it.
+
+    A finite value with an exponent below ``_NUMERIC_MIN_EXPONENT`` does not fit
+    either, though it would round to zero: asyncpg's encoder never sends it, so the
+    insert fails with a ``DataError`` before Postgres sees the value.
     """
     number = Decimal(value)
     if number.is_nan():
         return True
+    exponent = number.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < _NUMERIC_MIN_EXPONENT:
+        return False
     limit = Decimal(1).scaleb(precision - scale)
     if abs(number) >= limit:
         return False
