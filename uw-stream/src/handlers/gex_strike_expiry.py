@@ -263,28 +263,26 @@ class GexStrikeExpiryHandler(Handler):
         # so existing rows for the same (ticker, expiry, strike, minute)
         # must be overwritten with the latest values, not skipped.
         #
-        # Sort rows by the conflict key BEFORE insert. The REST-side cron
-        # `/api/cron/fetch-gex-strike-expiry-etfs` (which writes to the
-        # same table on overlapping minutes) sorts its rows by numeric
-        # strike before insert. Without a matching sort here the two
-        # writers acquire row locks in different orders → AB-BA deadlock,
-        # surfaced as `NeonDbError: deadlock detected` (Sentry issue 4G)
-        # on the cron and `asyncpg.protocol.bind_execute_many`
-        # DeadlockDetectedError (issue 4M) on this side. Canonicalizing
-        # the order here makes Postgres acquire locks in the same
-        # sequence regardless of which writer arrives first.
+        # Sort rows by the conflict key BEFORE insert. A multi-row
+        # INSERT ... ON CONFLICT DO UPDATE takes its row locks in
+        # tuple-list order, so two such statements that touch overlapping
+        # keys in different orders deadlock (AB-BA). That happened between
+        # this handler and the REST cron that used to write the same table
+        # on overlapping minutes: `NeonDbError: deadlock detected` (Sentry
+        # issue 4G) on the cron and `asyncpg.protocol.bind_execute_many`
+        # DeadlockDetectedError (issue 4M) on this side. The cron was
+        # retired on 2026-12-16 and this handler is now the only
+        # multi-row writer of the table. The manual backfill script
+        # (scripts/backfill-gex-strike-expiry.mjs) upserts one row per
+        # statement, so it holds one row lock at a time and cannot form a
+        # cycle. So the sort no longer guards a live conflict. It stays as
+        # the lock-order contract for the next writer that batches rows
+        # for this table: it costs one sort of at most one batch, and the
+        # tests pin it.
         #
-        # WHY the orders are compatible even though the keys differ: the
-        # cron UPSERTs ONE (ticker, expiry) per transaction sorted by
-        # numeric strike. This handler can batch multiple (ticker, expiry)
-        # groups, but within any single contended group the tuple sort
-        # below reduces to strike order — and `strike` is a Decimal, which
-        # sorts numerically, identical to the cron's `Number.parseFloat`
-        # order. So for any set of rows BOTH writers touch, both acquire
-        # locks strike-ascending. INVARIANT: keep `strike` as a sort
-        # component on BOTH sides, and keep the cron's transactions scoped
-        # to a single (ticker, expiry). If the cron ever batches multiple
-        # tickers/expiries per transaction, revisit this together.
+        # `strike` is a Decimal, which sorts numerically, so the order is
+        # (ticker, expiry, numeric strike, minute). INVARIANT: any other
+        # multi-row writer to this table sorts by the same key.
         #
         # WS arrival order (the original `rows` ordering) carries no
         # data semantics — UPSERT is "last write wins per (ticker,

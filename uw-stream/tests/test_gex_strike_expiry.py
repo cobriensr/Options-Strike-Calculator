@@ -372,13 +372,14 @@ class TestHelperFunctions:
 
 
 class TestFlushSortsByConflictKey:
-    """The REST cron `/api/cron/fetch-gex-strike-expiry-etfs` writes to
-    the same table with rows sorted by strike. Without a matching sort
-    here, two concurrent writers acquire row locks in different orders
-    and Postgres throws DeadlockDetected (Sentry 4G/4M).
+    """`_flush` sorts each batch by the conflict key before handing it to
+    db.bulk_upsert_replace.
 
-    Verify that `_flush` canonicalizes lock-acquisition order before
-    handing the batch to db.bulk_upsert_replace.
+    The sort was added against an AB-BA deadlock with the REST cron that
+    once wrote the same table on overlapping minutes (Sentry 4G/4M). That
+    cron was retired on 2026-12-16 and this handler is now the table's
+    only multi-row writer, so the sort stays as the lock-order contract
+    for any writer that batches rows for it. These tests keep pinning it.
     """
 
     @pytest.mark.asyncio
@@ -426,15 +427,12 @@ class TestFlushSortsByConflictKey:
         (N separate prepared-statement runs) with a single multi-row
         INSERT per chunk. Under multi-row INSERT, Postgres acquires
         row locks in tuple-list order *deterministically* — so the
-        pre-flush sort here is now load-bearing for deadlock
-        prevention against the REST-side cron writer
-        (`/api/cron/fetch-gex-strike-expiry-etfs`).
-
-        If this sort is removed or weakened, the AB-BA deadlock that
-        Sentry issues 4G / 4M tracked will resurface immediately the
-        first time the cron and the WS handler land on overlapping
-        minutes. Failing this test is a hard signal that the deadlock
-        contract is broken.
+        pre-flush sort here is the lock-order contract for the table.
+        The REST cron that once raced this handler is retired, but a
+        writer that batches overlapping keys in another order would
+        bring back the AB-BA deadlock that Sentry issues 4G / 4M
+        tracked. Failing this test is a hard signal that the contract
+        is broken.
         """
         handler = GexStrikeExpiryHandler()
         ts = datetime(2026, 5, 7, 19, 30, 0, tzinfo=UTC)
