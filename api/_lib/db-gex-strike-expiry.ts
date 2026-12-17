@@ -6,11 +6,13 @@
  * ticker + expiry, optionally as of a specific minute for the
  * historical scrubber, with per-strike Δ% over the 1/5/10/15/30m
  * windows pre-computed." A 35-minute lookback CTE feeds `LAG()` window
- * functions so the Battle Map's Δ% columns populate on first paint
- * (no client-side ring-buffer warmup), then `DISTINCT ON (strike)`
- * collapses to the latest row per strike. That latest row comes from the
- * whole ET session, not the 35 minutes, so a quiet strike stays on the
- * ladder with null Δ% (see `getLatestGexPerStrikeWithDeltas`).
+ * functions, so a response carries Δ% with no client-side ring-buffer
+ * warmup. No panel reads those fields today: `useGexStrikeExpiry` types
+ * them, and neither the Strike Battle Map nor GEX Landscape renders them.
+ * Then `DISTINCT ON (strike)` collapses to the latest row per strike. That
+ * latest row comes from the whole ET session, not the 35 minutes, so a
+ * quiet strike stays on the ladder with null Δ% (see
+ * `getLatestGexPerStrikeWithDeltas`).
  *
  * Ingestion is daemon-owned (uw-stream UPSERTs every WS push); this
  * module is read-only.
@@ -153,9 +155,10 @@ export interface GexStrikeExpiryRow {
 /**
  * Same row shape as `GexStrikeExpiryRow` plus per-strike Δ% (percent,
  * not ratio — e.g. `5` means +5%) over the 1m / 5m / 10m / 15m / 30m
- * lookback windows. Computed server-side via SQL `LAG()` windows so the
- * GEX Landscape's Δ% columns populate immediately on page load instead
- * of waiting on a client-side ring-buffer warmup.
+ * lookback windows. Computed server-side via SQL `LAG()` windows, so a
+ * consumer needs no client-side ring-buffer warmup. No panel reads these
+ * fields today: `useGexStrikeExpiry` carries them, and neither the Strike
+ * Battle Map nor GEX Landscape renders them.
  *
  * Each delta is `null` when there is no comparable prior row inside the
  * lookback window (e.g. early in the session, or after a producer gap).
@@ -262,8 +265,8 @@ function scalePercent(value: RawNumeric): number | null {
 /**
  * Latest GEX row per strike for a (ticker, expiry), augmented with
  * per-strike Δ% over the 1m / 5m / 10m / 15m / 30m windows. Computed
- * via SQL `LAG()` so the Strike Battle Map's Δ% columns populate on
- * first paint instead of waiting on a client-side buffer warmup.
+ * via SQL `LAG()`, so a consumer needs no client-side buffer warmup. No
+ * panel reads the Δ% fields today (see `GexStrikeExpiryRowWithDeltas`).
  *
  * Two windows, both ending at the anchor `at_ts`: `at` when given, else the
  * newest minute stored (NOW() when nothing is stored).
@@ -271,13 +274,17 @@ function scalePercent(value: RawNumeric): number | null {
  *     strike UW has not resent for hours keeps its last row, so a quiet
  *     strike stays on the ladder. Rows before ET midnight are another
  *     session and never count.
- *   - Δ%: only the 35 minutes before `at_ts`. `LAG()` runs over the rows in
- *     that window, so no delta reaches back past it. A strike whose latest
- *     row is older than 35 minutes is returned with its values and all five
- *     deltas null: it has no row in the window, so its LAG partition holds
- *     that one row.
+ *   - Δ%: only the 35 minutes before `at_ts`, and never before ET midnight.
+ *     `LAG()` runs over the rows in that window, so no delta reaches back
+ *     past it. A strike whose latest row is older than the window is
+ *     returned with its values and all five deltas null: it has no row in
+ *     the window, so its LAG partition holds that one row. For an anchor in
+ *     the first 35 minutes after ET midnight the window starts at midnight,
+ *     so the previous evening is neither a latest row nor a lag partner.
  * A dense strike (a row every minute) gets the same deltas as when the
- * latest row also came from the 35-minute window.
+ * latest row also came from the 35-minute window, except for an anchor in
+ * those first 35 minutes, where the earlier form read back into the
+ * previous evening.
  *
  * `at` (used by the historical scrubber) bounds both windows from above, so
  * scrubbing back returns rows and deltas as they were at that minute.
@@ -352,12 +359,14 @@ export async function getLatestGexPerStrikeWithDeltas(
   // of `at_ts`, through `at_ts`) picks each strike's latest row: in
   // `ws_latest`, a skip-scan over the strikes plus one index probe each (see
   // the docstring), and in `rest_latest`, which reads only
-  // (strike, timestamp). The 35-minute window (`lag_from` through `at_ts`)
-  // is the only place `LAG()` looks: 35 minutes covers the largest delta
-  // (30m) plus a small buffer absorbed by minor producer jitter.
+  // (strike, timestamp). The window (`window_from` through `at_ts`) is the
+  // only place `LAG()` looks: the 35 minutes before `at_ts` cover the largest
+  // delta (30m) plus a small buffer absorbed by minor producer jitter, and
+  // `window_from` never reaches back past `session_from`, so an anchor just
+  // after ET midnight does not pull in the previous evening.
   // `ws_series` / `rest_series` hold the full-width rows of that window,
   // plus the latest row of each strike whose latest minute is before
-  // `lag_from` (the quiet strikes).
+  // `window_from` (the quiet strikes).
   // A quiet strike has no row in the window, so it is alone in its LAG
   // partition and its deltas come out NULL. `LAG()` then operates over
   // per-strike partitions sorted ascending, and `DISTINCT ON (strike)`
@@ -422,10 +431,15 @@ export async function getLatestGexPerStrikeWithDeltas(
     bounds AS (
       SELECT
         at_ts,
-        at_ts - INTERVAL '35 minutes' AS lag_from,
-        date_trunc('day', at_ts AT TIME ZONE 'America/New_York')
-          AT TIME ZONE 'America/New_York' AS session_from
-      FROM effective_at
+        session_from,
+        GREATEST(at_ts - INTERVAL '35 minutes', session_from) AS window_from
+      FROM (
+        SELECT
+          at_ts,
+          date_trunc('day', at_ts AT TIME ZONE 'America/New_York')
+            AT TIME ZONE 'America/New_York' AS session_from
+        FROM effective_at
+      ) e
     ),
     -- Skip-scan over the strikes of (ticker, expiry): the smallest strike,
     -- then each next strike above the last, one unique-index probe a step.
@@ -467,7 +481,7 @@ export async function getLatestGexPerStrikeWithDeltas(
     ws_count AS (
       SELECT COUNT(*) AS n
       FROM ws_latest
-      WHERE ts_minute >= (SELECT lag_from FROM bounds)
+      WHERE ts_minute >= (SELECT window_from FROM bounds)
     ),
     ws_series AS (
       -- The 35-minute window, full width: the rows LAG() looks at.
@@ -492,7 +506,7 @@ export async function getLatestGexPerStrikeWithDeltas(
       FROM ws_gex_strike_expiry
       WHERE ticker = ${ticker}
         AND expiry = ${expiry}::date
-        AND ts_minute >= (SELECT lag_from FROM bounds)
+        AND ts_minute >= (SELECT window_from FROM bounds)
         AND ts_minute <= (SELECT at_ts FROM bounds)
       UNION ALL
       -- Quiet strikes: the latest row of each strike whose latest minute is
@@ -517,7 +531,7 @@ export async function getLatestGexPerStrikeWithDeltas(
         l.put_vanna_ask_vol, l.put_vanna_bid_vol,
         (COALESCE(l.call_gamma_oi, 0) + COALESCE(l.put_gamma_oi, 0)) AS net_gamma
       FROM ws_latest l
-      WHERE l.ts_minute < (SELECT lag_from FROM bounds)
+      WHERE l.ts_minute < (SELECT window_from FROM bounds)
         AND (${ticker} <> 'SPX' OR (SELECT n FROM ws_count) > 0)
     ),
     rest_latest AS (
@@ -558,7 +572,7 @@ export async function getLatestGexPerStrikeWithDeltas(
       WHERE ${ticker} = 'SPX'
         AND (SELECT n FROM ws_count) = 0
         AND date = ${expiry}::date
-        AND timestamp >= (SELECT lag_from FROM bounds)
+        AND timestamp >= (SELECT window_from FROM bounds)
         AND timestamp <= (SELECT at_ts FROM bounds)
       UNION ALL
       SELECT
@@ -593,7 +607,7 @@ export async function getLatestGexPerStrikeWithDeltas(
           AND timestamp = l.ts_minute
         LIMIT 1
       ) g
-      WHERE l.ts_minute < (SELECT lag_from FROM bounds)
+      WHERE l.ts_minute < (SELECT window_from FROM bounds)
     ),
     combined AS (
       SELECT * FROM ws_series

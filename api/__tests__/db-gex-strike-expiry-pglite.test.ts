@@ -166,6 +166,9 @@ const REST_SPX: FixtureRow[] = [
   { strike: 6005, ts: at('18:00'), net: 700 },
   // 23:30 ET on the previous day: not this session.
   { strike: 6010, ts: at('04:30'), net: 800 },
+  // 23:50 ET on the previous day: not this session, though it falls inside
+  // the 35 minutes before a 05:10Z anchor.
+  { strike: 6020, ts: at('04:50'), net: 900 },
 ];
 
 /**
@@ -613,6 +616,48 @@ describe.each(SESSION_TIME_ZONES)(
           expect(strikesOf(rows)).toEqual([701, 702]);
         },
       );
+
+      it.each(MIDNIGHT_DAYS)(
+        'does not carry the previous evening into the Δ window of an anchor just after midnight in $label',
+        async ({ date, midnight }) => {
+          const stamp = (offsetMinutes: number) =>
+            new Date(
+              Date.parse(`${date}T${midnight}:00.000Z`) +
+                offsetMinutes * MINUTE,
+            ).toISOString();
+          // 700 has only a row from yesterday evening, 701 only one from
+          // today, 702 one of each. All fall in the 35 minutes before the
+          // anchor (midnight + 10 minutes), so only the session bound keeps
+          // yesterday's rows out.
+          await holder.pg.query(
+            `INSERT INTO ws_gex_strike_expiry
+               (ticker, expiry, strike, ts_minute, call_gamma_oi)
+             VALUES ('SPY', $1::date, 700, $2::timestamptz, 100),
+                    ('SPY', $1::date, 701, $3::timestamptz, 200),
+                    ('SPY', $1::date, 702, $2::timestamptz, 300),
+                    ('SPY', $1::date, 702, $3::timestamptz, 330)`,
+            [date, stamp(-10), stamp(5)],
+          );
+
+          const rows = await latest('SPY', stamp(10), date);
+
+          expect(strikesOf(rows)).toEqual([701, 702]);
+          expect(rowOf(rows, 702).ts_minute).toBe(stamp(5));
+          // Nothing earlier in the session to lag against.
+          expect(deltasOf(rowOf(rows, 702))).toEqual(NULL_DELTAS);
+        },
+      );
+
+      it('leaves yesterday evening out of the legacy and websocket windows alike for SPX', async () => {
+        // Anchor 05:10Z, 10 minutes after ET midnight. The websocket's only
+        // SPX row (04:50Z) and the legacy table's 6020 (04:50Z) are both in
+        // the 35 minutes before it, and both are yesterday's session.
+        await seedWs([{ strike: 5900, ts: at('04:50'), net: 10 }], 'SPX');
+
+        const rows = await latest('SPX', at('05:10'));
+
+        expect(rows).toEqual([]);
+      });
     });
 
     describe('`at` bounds the latest row and the Δ window from above', () => {
