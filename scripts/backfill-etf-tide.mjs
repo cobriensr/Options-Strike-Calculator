@@ -6,23 +6,21 @@
  * Whales /market/{SPY,QQQ}/etf-tide?date=, for a range of finished ET trading
  * days. Two UW requests a day.
  *
- * DO NOT RUN THIS for spy_etf_tide or qqq_etf_tide, on any day, until it
- * adopts the window-END label (spec P2.1,
- * docs/superpowers/specs/live-data-integrity-2026-11-06.md). From the deploy of
- * that fix (planned 2026-11-09)
- * api/cron/fetch-etf-tide.ts stamps a closed 5-minute bucket at its END (the
- * 09:30-09:35 bucket at 09:35) and upserts it. This script still stamps the
- * window START (09:30) and is DO NOTHING, so its rows would interleave with
- * the live ones under a second convention, and the unique key would not catch
- * it.
- *
- * What it does today, as fetch-etf-tide.ts did before that change: UW sends
- * one cumulative row a minute; the last row of each 5-minute window is kept,
- * stamped at the window START, ON CONFLICT (date, timestamp, source) DO
- * NOTHING (the unique key of migration #4). A re-run only adds what is
- * missing. Differences from the old script: the rows are put in time order
- * before the last of a window is picked, and a row whose premium is not a
- * number is left out and counted ("dropped") instead of being stored as 0.
+ * What it does, by the rule of the live api/cron/fetch-etf-tide.ts (closedBucketsOf
+ * in api/_lib/closed-buckets.ts; spec P2.1,
+ * docs/superpowers/specs/live-data-integrity-2026-11-06.md; owner decision D2,
+ * 2026-12-16): UW sends one cumulative row a minute for the session. A 5-minute
+ * bucket's value is its LAST minute's (09:34 for the 09:30-09:35 bucket), and
+ * the row is stamped at the bucket END (09:35; the last regular bucket at
+ * 16:00, the last half-day one at 13:00). A bucket whose last minute is absent
+ * or unusable gets no row: an earlier minute is never put in its place. Only
+ * rows from 09:30 ET up to the close (16:00 ET, 13:00 ET on an early-close day)
+ * count. The rows are put in time order first. ON CONFLICT (date, timestamp,
+ * source) DO NOTHING (the unique key of migration #4), logged to
+ * flow_data_revisions, so a re-run only adds what is missing and a refill of
+ * history lands on the same keys the live cron writes. The mapping also builds
+ * `missingBuckets` (the END-label timestamps of the session buckets that got no
+ * row); this script does not print it.
  *
  * Which days: --from and --to are required, inclusive, NYSE trading days from
  * src/data/marketHours.ts (holidays skipped). --to must be before today (ET):
@@ -37,9 +35,10 @@
  * that otherwise has rows is named in a "partly empty days" line at the end of
  * the summary: listed, not failed, exit code unchanged.
  *
- * Rows left out and counted ("dropped"): a row for another ET day, or with a
- * premium or net volume that is not a number or does not fit its column (ncp
- * and npp DECIMAL(14,2), net_volume INTEGER). A ticker whose rows are all
+ * Rows left out and counted ("dropped"): a row for another ET day, before 09:30
+ * ET or at or after the close, or with a premium or net volume that is not a
+ * number or does not fit its column (ncp and npp DECIMAL(14,2), net_volume
+ * INTEGER). A ticker whose rows are all
  * unusable for the day (UW answered another ET day), or that has ten or more
  * rows with every premium zero, fails the day (`malformed`) and writes
  * nothing for that ticker; the day's other ticker still writes. A database

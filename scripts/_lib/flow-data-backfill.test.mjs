@@ -12,6 +12,8 @@ const { neonMock, sqlQuery } = vi.hoisted(() => ({
 }));
 vi.mock('@neondatabase/serverless', () => ({ neon: neonMock }));
 
+import { closedBuckets } from '../../api/_lib/closed-buckets.js';
+import { etWallClockToUtcIso } from '../../src/utils/timezone.ts';
 import {
   DayFailure,
   runDays,
@@ -71,6 +73,42 @@ function tideRows(n, date = D1, overrides = {}) {
     net_volume: 23558 + i,
     ...overrides,
   }));
+}
+
+/** UTC ms of 09:30 ET on `date`, whichever side of daylight time it falls on. */
+const etOpenMs = (date) => Date.parse(etWallClockToUtcIso(date, 9 * 60 + 30));
+
+/**
+ * One UW ETF-tide row, `minute` minutes after 09:30 ET on `date` (a negative
+ * minute is before the open). The values name the minute: ncp is 100 a
+ * minute, npp -10 a minute, net_volume the minute itself.
+ */
+function etfMinute(date, minute, overrides = {}) {
+  return {
+    date: `${date}T00:00:00.000Z`,
+    timestamp: iso(etOpenMs(date) + minute * 60_000),
+    net_call_premium: String(100 * (minute + 1)),
+    net_put_premium: String(-10 * (minute + 1)),
+    net_volume: minute,
+    ...overrides,
+  };
+}
+
+/**
+ * `n` ETF-tide rows, one on the last minute of each 5-minute bucket from 09:30
+ * ET (09:34, 09:39, ...): the rows the live writer stores a row for. The
+ * market-tide fixture `tideRows` sits on each bucket's FIRST minute, which the
+ * ETF rule leaves without a row.
+ */
+function etfBucketRows(n, date = D1, overrides = {}) {
+  return Array.from({ length: n }, (_, i) =>
+    etfMinute(date, 5 * i + 4, {
+      net_call_premium: '660338.0000',
+      net_put_premium: '-547564.0000',
+      net_volume: 23558 + i,
+      ...overrides,
+    }),
+  );
 }
 
 /** `n` UW net-prem-ticks, five minutes apart from 13:30Z (EDT). */
@@ -155,6 +193,16 @@ describe('toMarketTideRows', () => {
       timestamp: `2026-08-12T14:${minute}:00.000Z`,
       ...overrides,
     })[0];
+
+  /**
+   * The same rows four minutes later: the last minute of each 5-minute bucket
+   * the `at` rows start, which is the minute the ETF tide stores a bucket from.
+   */
+  const onBucketLastMinute = (rows) =>
+    rows.map((row) => ({
+      ...row,
+      timestamp: iso(Date.parse(row.timestamp) + 4 * 60_000),
+    }));
 
   it('maps UW rows to flow_data rows: the asked date, the source, numbers, UW timestamps as sent', () => {
     const { rows, dropped } = toMarketTideRows(D1, 'market_tide', tideRows(2));
@@ -244,10 +292,13 @@ describe('toMarketTideRows', () => {
       [999_999_999_999.99, -999_999_999_999.99],
     ]);
     expect(dropped).toBe(4);
-    // The ETF tide shares the rule.
-    expect(toEtfTideRows(D1, 'spy_etf_tide', uw)).toMatchObject({
-      dropped: 4,
-    });
+    // The ETF tide shares the value rule, on the rows moved to the last minute
+    // of their buckets (the only minute it stores a row for).
+    const etf = toEtfTideRows(D1, 'spy_etf_tide', onBucketLastMinute(uw));
+    expect(etf.dropped).toBe(4);
+    expect(etf.rows.map((r) => [r.ncp, r.npp])).toEqual([
+      [999_999_999_999.99, -999_999_999_999.99],
+    ]);
   });
 
   it('rounds a premium to a cent before it checks the range, as Postgres does: .994 fits, .995 rounds up past the end', () => {
@@ -265,7 +316,7 @@ describe('toMarketTideRows', () => {
     ];
 
     const market = toMarketTideRows(D1, 'market_tide', uw);
-    const etf = toEtfTideRows(D1, 'spy_etf_tide', uw);
+    const etf = toEtfTideRows(D1, 'spy_etf_tide', onBucketLastMinute(uw));
 
     for (const { rows, dropped } of [market, etf]) {
       expect(rows.map((r) => [r.ncp, r.npp])).toEqual([
@@ -333,58 +384,375 @@ describe('toMarketTideRows', () => {
 // ── ETF tide rows ──────────────────────────────────────────
 
 describe('toEtfTideRows', () => {
-  /** One-minute rows from 13:30Z, `volumeAt(i)` the net volume of minute i. */
-  function minuteRows(n, volumeAt = (i) => i) {
-    const open = Date.parse(`${D1}T13:30:00Z`);
-    return Array.from({ length: n }, (_, i) => ({
-      date: `${D1}T00:00:00.000Z`,
-      timestamp: iso(open + i * 60_000),
-      net_call_premium: String(100 * (i + 1)),
-      net_put_premium: String(-10 * (i + 1)),
-      net_volume: volumeAt(i),
-    }));
-  }
+  // 2026-11-27 is the day after Thanksgiving: an early close at 13:00 ET, and
+  // EST (UTC-5), so 09:30 ET is 14:30Z and the close is 18:00Z.
+  const HALF_DAY = '2026-11-27';
+  // Thanksgiving is a closed day: the live writer reads a forced run's close as 16:00.
+  const CLOSED_DAY = '2026-11-26';
 
-  it('keeps the last row of each 5-minute window, stamped at the window start', () => {
-    // Minutes 0-4 are one window, 5-9 the next, 10 starts a third.
-    const { rows, dropped } = toEtfTideRows(D1, 'spy_etf_tide', minuteRows(11));
+  /** The one-minute rows for minutes [from, to) after 09:30 ET on `date`. */
+  const minutes = (date, from, to) =>
+    Array.from({ length: to - from }, (_, i) => etfMinute(date, from + i));
+  const asTuples = (rows) =>
+    rows.map((r) => [r.timestamp, r.ncp, r.npp, r.net_volume]);
+
+  it('stamps a bucket at its END from its last minute: the 09:30-09:35 bucket at 09:35, and a bucket without its last minute gets no row', () => {
+    // Minutes 0-4 are one bucket, 5-9 the next, 10 starts a third (cut short).
+    const { rows, dropped, missingBuckets } = toEtfTideRows(
+      D1,
+      'spy_etf_tide',
+      minutes(D1, 0, 11),
+    );
 
     expect(dropped).toBe(0);
-    expect(rows.map((r) => [r.timestamp, r.ncp, r.npp, r.net_volume])).toEqual([
-      ['2026-08-12T13:30:00.000Z', 500, -50, 4],
-      ['2026-08-12T13:35:00.000Z', 1000, -100, 9],
-      ['2026-08-12T13:40:00.000Z', 1100, -110, 10],
+    expect(asTuples(rows)).toEqual([
+      ['2026-08-12T13:35:00.000Z', 500, -50, 4],
+      ['2026-08-12T13:40:00.000Z', 1000, -100, 9],
     ]);
     expect(
       rows.every((r) => r.date === D1 && r.source === 'spy_etf_tide'),
     ).toBe(true);
+    // The third bucket (minute 10 alone) and every later one are missing.
+    expect(missingBuckets).toHaveLength(78 - 2);
+    expect(missingBuckets[0]).toBe('2026-08-12T13:45:00.000Z');
   });
 
-  it('puts the rows in time order before it picks the last of a window, whatever order UW sent them in', () => {
-    const shuffled = minuteRows(5).reverse();
-    const [row] = toEtfTideRows(D1, 'spy_etf_tide', shuffled).rows;
-    // Minute 4 is the last of the window, though UW sent it first.
-    expect(row.net_volume).toBe(4);
+  it('gives a normal day 78 rows from 09:35 ET to 16:00 ET, none dropped, none missing', () => {
+    const { rows, dropped, missingBuckets } = toEtfTideRows(
+      D1,
+      'qqq_etf_tide',
+      minutes(D1, 0, 390),
+    );
+
+    expect(rows).toHaveLength(78);
+    expect(rows[0].timestamp).toBe('2026-08-12T13:35:00.000Z'); // 09:35 ET
+    expect(rows.at(-1).timestamp).toBe('2026-08-12T20:00:00.000Z'); // 16:00 ET
+    // The last regular bucket holds minutes 385-389: its last is minute 389.
+    expect(asTuples(rows.slice(-1))).toEqual([
+      ['2026-08-12T20:00:00.000Z', 39000, -3900, 389],
+    ]);
+    expect(dropped).toBe(0);
+    expect(missingBuckets).toEqual([]);
   });
 
-  it('leaves out a row whose premium is not a number instead of storing a 0', () => {
-    const uw = minuteRows(5);
-    uw[4].net_call_premium = 'n/a';
+  it('gives an early-close day 42 rows ending at 13:00 ET, and drops and counts the minutes after the close', () => {
+    // 210 session minutes, then 13:00-13:09 ET.
+    const { rows, dropped, missingBuckets } = toEtfTideRows(
+      HALF_DAY,
+      'spy_etf_tide',
+      minutes(HALF_DAY, 0, 220),
+    );
 
-    const { rows, dropped } = toEtfTideRows(D1, 'qqq_etf_tide', uw);
+    expect(rows).toHaveLength(42);
+    expect(rows[0].timestamp).toBe('2026-11-27T14:35:00.000Z'); // 09:35 ET
+    expect(rows.at(-1).timestamp).toBe('2026-11-27T18:00:00.000Z'); // 13:00 ET
+    expect(rows.at(-1).net_volume).toBe(209);
+    expect(dropped).toBe(10);
+    expect(missingBuckets).toEqual([]);
+  });
 
+  it('reads a closed day as a regular 16:00 close, as the live writer does', () => {
+    const { rows } = toEtfTideRows(
+      CLOSED_DAY,
+      'spy_etf_tide',
+      minutes(CLOSED_DAY, 0, 390),
+    );
+    expect(rows).toHaveLength(78);
+    expect(rows.at(-1).timestamp).toBe('2026-11-26T21:00:00.000Z'); // 16:00 EST
+  });
+
+  it('drops and counts the minutes before 09:30 ET and at or after the close, and keeps them out of the first and last buckets', () => {
+    // 09:29 and 09:25 ET, then the session, then 16:00 and 16:07 ET.
+    const uw = [
+      etfMinute(D1, -1),
+      etfMinute(D1, -5),
+      ...minutes(D1, 0, 390),
+      etfMinute(D1, 390),
+      etfMinute(D1, 397),
+    ];
+
+    const { rows, dropped, missingBuckets } = toEtfTideRows(
+      D1,
+      'spy_etf_tide',
+      uw,
+    );
+
+    expect(dropped).toBe(4);
+    expect(rows).toHaveLength(78);
+    expect(rows[0].net_volume).toBe(4);
+    expect(rows.at(-1).net_volume).toBe(389);
+    expect(missingBuckets).toEqual([]);
+  });
+
+  it('puts the rows in time order first: the same rows whatever order UW sent them in', () => {
+    const sorted = minutes(D1, 0, 390);
+    const scrambled = [
+      ...sorted.slice(200).reverse(),
+      ...sorted.slice(0, 200).reverse(),
+    ];
+
+    expect(toEtfTideRows(D1, 'spy_etf_tide', scrambled)).toEqual(
+      toEtfTideRows(D1, 'spy_etf_tide', sorted),
+    );
+    // Minute 4 is the last of the first bucket, though UW sent it near the end.
+    expect(
+      toEtfTideRows(D1, 'spy_etf_tide', scrambled).rows[0].net_volume,
+    ).toBe(4);
+  });
+
+  it.each([
+    ['a null premium', { net_call_premium: null }],
+    ['a premium that is not a number', { net_put_premium: 'n/a' }],
+    ['a premium outside DECIMAL(14,2)', { net_call_premium: '1e13' }],
+    ['a volume that is not a whole number', { net_volume: 12.5 }],
+    ['a volume outside INTEGER', { net_volume: 2_147_483_648 }],
+  ])(
+    'gives a bucket whose last minute has %s no row, never the earlier good minutes, and lists it as missing',
+    (_name, bad) => {
+      // Minutes 0-3 are good; minute 4 is the bucket's last and is bad.
+      const uw = [...minutes(D1, 0, 4), etfMinute(D1, 4, bad)];
+
+      const { rows, dropped, missingBuckets } = toEtfTideRows(
+        D1,
+        'spy_etf_tide',
+        uw,
+      );
+
+      expect(rows).toEqual([]);
+      expect(dropped).toBe(1);
+      expect(missingBuckets[0]).toBe('2026-08-12T13:35:00.000Z');
+    },
+  );
+
+  it('gives a bucket whose last minute is absent no row, never an earlier minute, and counts nothing for the minutes it did get', () => {
+    // Minutes 0-3 only for the first bucket; the second is whole.
+    const uw = [...minutes(D1, 0, 4), ...minutes(D1, 5, 10)];
+
+    const { rows, dropped, missingBuckets } = toEtfTideRows(
+      D1,
+      'spy_etf_tide',
+      uw,
+    );
+
+    expect(asTuples(rows)).toEqual([
+      ['2026-08-12T13:40:00.000Z', 1000, -100, 9],
+    ]);
+    expect(dropped).toBe(0);
+    expect(missingBuckets.slice(0, 2)).toEqual([
+      '2026-08-12T13:35:00.000Z',
+      '2026-08-12T13:45:00.000Z',
+    ]);
+  });
+
+  it('counts a bad value in an earlier minute but still stores the bucket from its good last minute', () => {
+    const uw = minutes(D1, 0, 5).map((row, i) =>
+      i === 2 ? { ...row, net_call_premium: 'n/a' } : row,
+    );
+
+    const { rows, dropped, missingBuckets } = toEtfTideRows(
+      D1,
+      'spy_etf_tide',
+      uw,
+    );
+
+    expect(asTuples(rows)).toEqual([['2026-08-12T13:35:00.000Z', 500, -50, 4]]);
     expect(dropped).toBe(1);
-    // Minute 3 is now the last good row of the window.
-    expect(rows).toHaveLength(1);
-    expect(rows[0].ncp).toBe(400);
-    expect(rows[0].net_volume).toBe(3);
+    expect(missingBuckets).not.toContain('2026-08-12T13:35:00.000Z');
   });
 
-  it('leaves out a row from another ET day', () => {
-    const uw = [...minuteRows(2), ...tideRows(1, D2)];
+  it('takes the later of two rows for the same minute before it checks a value: a bad later copy rejects the bucket, a good later copy stores it', () => {
+    const good = etfMinute(D1, 4);
+    const bad = etfMinute(D1, 4, { net_call_premium: null });
+
+    const badLast = toEtfTideRows(D1, 'spy_etf_tide', [good, bad]);
+    const goodLast = toEtfTideRows(D1, 'spy_etf_tide', [bad, good]);
+
+    expect(badLast.rows).toEqual([]);
+    expect(badLast.missingBuckets[0]).toBe('2026-08-12T13:35:00.000Z');
+    expect(asTuples(goodLast.rows)).toEqual([
+      ['2026-08-12T13:35:00.000Z', 500, -50, 4],
+    ]);
+    // Both copies are rows of the session; the bad one is counted either way.
+    expect(badLast.dropped).toBe(1);
+    expect(goodLast.dropped).toBe(1);
+  });
+
+  it('stores an absent net_volume as NULL, not 0', () => {
+    const uw = [
+      ...minutes(D1, 0, 4),
+      etfMinute(D1, 4, { net_volume: undefined }),
+    ];
+    expect(toEtfTideRows(D1, 'spy_etf_tide', uw).rows[0].net_volume).toBeNull();
+  });
+
+  it('lists every bucket of the session as missing when UW sent no rows: 78 on a normal day, 42 on an early close', () => {
+    const normal = toEtfTideRows(D1, 'spy_etf_tide', []);
+    const half = toEtfTideRows(HALF_DAY, 'spy_etf_tide', []);
+
+    expect(normal.rows).toEqual([]);
+    expect(normal.dropped).toBe(0);
+    expect(normal.missingBuckets).toHaveLength(78);
+    expect(normal.missingBuckets[0]).toBe('2026-08-12T13:35:00.000Z');
+    expect(normal.missingBuckets.at(-1)).toBe('2026-08-12T20:00:00.000Z');
+    expect(half.missingBuckets).toHaveLength(42);
+    expect(half.missingBuckets.at(-1)).toBe('2026-11-27T18:00:00.000Z');
+  });
+
+  it('lists the missing buckets oldest first, with the rows oldest first beside them', () => {
+    // A hole at minutes 10-14 (third bucket), the rest of the first hour whole.
+    const uw = [...minutes(D1, 0, 10), ...minutes(D1, 15, 60)];
+
+    const { rows, missingBuckets } = toEtfTideRows(D1, 'spy_etf_tide', uw);
+
+    expect(missingBuckets.slice(0, 1)).toEqual(['2026-08-12T13:45:00.000Z']);
+    expect(rows.map((r) => r.timestamp)).toEqual(
+      [...rows.map((r) => r.timestamp)].sort(),
+    );
+    expect(missingBuckets).toEqual([...missingBuckets].sort());
+    expect(rows.length + missingBuckets.length).toBe(78);
+  });
+
+  it('leaves out a row from another ET day and counts it', () => {
+    const uw = [...minutes(D1, 0, 5), ...etfBucketRows(1, D2)];
     const { rows, dropped } = toEtfTideRows(D1, 'spy_etf_tide', uw);
     expect(rows).toHaveLength(1);
     expect(dropped).toBe(1);
+  });
+
+  it('leaves out a row whose timestamp does not parse and counts it', () => {
+    const uw = [...minutes(D1, 0, 5), { ...etfMinute(D1, 2), timestamp: 'x' }];
+    const { rows, dropped } = toEtfTideRows(D1, 'spy_etf_tide', uw);
+    expect(rows).toHaveLength(1);
+    expect(dropped).toBe(1);
+  });
+
+  it('throws on a date that is not an ET calendar date, instead of listing no buckets', () => {
+    expect(() => toEtfTideRows('2026-13-45', 'spy_etf_tide', [])).toThrow(
+      'malformed ET date',
+    );
+  });
+
+  describe('parity with the live writer (closedBuckets in api/_lib/closed-buckets.ts)', () => {
+    /**
+     * One fixture holding every case: a bucket with no rows, a bucket without
+     * its last minute, a bad last minute of each kind, an absent and a null
+     * net_volume, a bad EARLIER minute, a minute sent twice, rows before the
+     * open and from the close on, a row from another day, an unparseable one,
+     * and an order UW would not send. The cases sit in the first 120 minutes,
+     * which both a regular and an early-close day have.
+     */
+    function parityRows(date, sessionMinutes) {
+      const skip = new Set([20, 21, 22, 23, 24, 39]);
+      const overrides = new Map([
+        [54, { net_call_premium: null }],
+        [64, { net_put_premium: 'n/a' }],
+        [74, { net_volume: undefined }],
+        [79, { net_volume: null }],
+        [84, { net_volume: 12.5 }],
+        [92, { net_call_premium: 'n/a' }],
+        [114, { net_call_premium: '1e13' }],
+        [119, { net_volume: 2_147_483_648 }],
+      ]);
+      const rows = [];
+      for (let minute = 0; minute < sessionMinutes; minute++) {
+        if (!skip.has(minute)) {
+          rows.push(etfMinute(date, minute, overrides.get(minute)));
+        }
+      }
+      rows.push(
+        // a minute sent twice with different values: the later one wins in both
+        etfMinute(date, 104, { net_call_premium: '777' }),
+        etfMinute(date, -1),
+        etfMinute(date, -4),
+        etfMinute(date, sessionMinutes),
+        etfMinute(date, sessionMinutes + 1),
+        etfMinute(date, sessionMinutes + 7),
+        // 09:34 ET the day before
+        {
+          ...etfMinute(date, 4),
+          timestamp: iso(etOpenMs(date) - 86_400_000 + 4 * 60_000),
+        },
+        { ...etfMinute(date, 1), timestamp: 'yesterday' },
+      );
+      // A fixed scramble: 7919 is not a multiple of the prime 1009, so the keys differ.
+      return rows
+        .map((row, i) => ({ row, key: (i * 7919) % 1009 }))
+        .sort((a, b) => a.key - b.key)
+        .map(({ row }) => row);
+    }
+
+    // The buckets (of minutes 5k..5k+4) the fixture leaves without a row.
+    const MISSING_BUCKETS = [4, 7, 10, 12, 16, 22, 23];
+
+    it.each([
+      ['a regular day', D1, 390],
+      ['an early-close day', HALF_DAY, 210],
+      ['a closed day', CLOSED_DAY, 390],
+    ])(
+      'stores the keys and values closedBuckets stores on %s, and lists what it leaves out',
+      (_name, date, sessionMinutes) => {
+        const uw = parityRows(date, sessionMinutes);
+        // 17:00 ET: past the close and its 90 s lag, on the same ET date.
+        const now = new Date(etWallClockToUtcIso(date, 17 * 60));
+
+        const live = closedBuckets(uw, now).buckets.map((b) => [
+          b.timestamp,
+          b.ncp,
+          b.npp,
+          b.netVolume,
+        ]);
+        const { rows, missingBuckets } = toEtfTideRows(
+          date,
+          'spy_etf_tide',
+          uw,
+        );
+
+        expect(asTuples(rows)).toEqual(live);
+        // The fixture really has the cases it names.
+        expect(rows).toHaveLength(sessionMinutes / 5 - MISSING_BUCKETS.length);
+        expect(missingBuckets).toEqual(
+          MISSING_BUCKETS.map((k) =>
+            iso(etOpenMs(date) + (5 * k + 5) * 60_000),
+          ),
+        );
+        // A minute sent twice: the later one in the order sent wins, in both.
+        const twice = uw.filter(
+          (r) => r.timestamp === etfMinute(date, 104).timestamp,
+        );
+        expect(twice.map((r) => r.net_call_premium).sort()).toEqual([
+          '10500',
+          '777',
+        ]);
+        expect(rows.find((r) => r.net_volume === 104).ncp).toBe(
+          Number(twice.at(-1).net_call_premium),
+        );
+        // An absent and a null net_volume are NULL, in both.
+        expect(rows.filter((r) => r.net_volume === null)).toHaveLength(2);
+      },
+    );
+
+    it.each([
+      ['a good copy, then a bad one', ['good', 'bad'], 0],
+      ['a bad copy, then a good one', ['bad', 'good'], 1],
+    ])(
+      'agrees with closedBuckets when a last minute is sent twice: %s',
+      (_name, order, stored) => {
+        const copies = {
+          good: etfMinute(D1, 4),
+          bad: etfMinute(D1, 4, { net_call_premium: null }),
+        };
+        const uw = order.map((name) => copies[name]);
+        const now = new Date(etWallClockToUtcIso(D1, 17 * 60));
+
+        const live = closedBuckets(uw, now).buckets;
+        const { rows } = toEtfTideRows(D1, 'spy_etf_tide', uw);
+
+        expect(live).toHaveLength(stored);
+        expect(asTuples(rows)).toEqual(
+          live.map((b) => [b.timestamp, b.ncp, b.npp, b.netVolume]),
+        );
+      },
+    );
   });
 });
 
@@ -652,9 +1020,15 @@ const CASES = [
       'https://api.unusualwhales.com/api/market/QQQ/etf-tide?date=2026-08-12',
     ],
     itemOf: (url) => /market\/([A-Z]+)\/etf-tide/.exec(url)[1],
-    answer: (n, date) => tideRows(n, date),
+    // On each bucket's last minute, so every bucket is stored (the ETF rule
+    // leaves a bucket without its last minute out); the other two cases keep
+    // their rows five minutes apart.
+    answer: (n, date) => etfBucketRows(n, date),
     zero: (n, date) =>
-      tideRows(n, date, { net_call_premium: '0', net_put_premium: '0.0000' }),
+      etfBucketRows(n, date, {
+        net_call_premium: '0',
+        net_put_premium: '0.0000',
+      }),
   },
   {
     name: 'net flow',

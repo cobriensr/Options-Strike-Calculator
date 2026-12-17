@@ -10,10 +10,9 @@
  *
  * Each is a spec: the items a day fans out over, the UW URL for an item, the
  * script's User-Agent, and `toRows`, which maps UW's answer to flow_data rows
- * the way the live crons do (fetch-flow.ts, fetch-net-flow.ts; fetch-etf-tide.ts
- * did before the deploy of the live-data-integrity P0.1 fix, planned
- * 2026-11-09, see the ETF_TIDE warning below). The CLI, the day loop and the
- * failure bookkeeping are
+ * the way the live crons do (fetch-flow.ts, fetch-net-flow.ts, and
+ * fetch-etf-tide.ts through api/_lib/closed-buckets.ts; see the ETF_TIDE note
+ * below). The CLI, the day loop and the failure bookkeeping are
  * backfill-cli.mjs's; the UW GET is uw-day-fetch.mjs's. What is here is the
  * flow_data part: the row mapping, the table's key, the day worker and the
  * script runner.
@@ -31,21 +30,39 @@
  * counted as `fenced`) and only SPX is fetched. Earlier dates are backfilled
  * as before.
  *
- * ETF_TIDE: do not run it for spy_etf_tide or qqq_etf_tide, on any day, until
- * toEtfTideRows adopts the window-END label (spec P2.1,
- * docs/superpowers/specs/live-data-integrity-2026-11-06.md). From the deploy of
- * that fix (planned 2026-11-09)
- * the live fetch-etf-tide cron (and fetch-zero-dte-flow for zero_dte_index)
- * stamps a closed bucket at its END and upserts it. toEtfTideRows still
- * stamps the window START and these writes are DO NOTHING, so a backfilled
- * day would hold two conventions at once.
+ * ETF_TIDE: toEtfTideRows applies the live fetch-etf-tide cron's rule
+ * (closedBucketsOf in api/_lib/closed-buckets.ts), so a refill of history
+ * writes the same keys and values the cron writes (spec P2.1,
+ * docs/superpowers/specs/live-data-integrity-2026-11-06.md; owner decision D2,
+ * 2026-12-16: the window-END label; plan
+ * docs/superpowers/plans/2026-12-16-etf-tide-history-repair.md, Phase A):
+ *   - only the session's rows count: 09:30 ET up to the close (16:00 ET, or
+ *     13:00 ET on an early-close day);
+ *   - a bucket's value is its LAST minute's, and a bucket gets a row only if
+ *     that minute is there and usable. An earlier minute is never put in its
+ *     place, and the bucket is listed in the `missingBuckets` the mapping
+ *     returns;
+ *   - the row is stamped at the bucket END: the 09:30-09:35 bucket at 09:35,
+ *     the last regular one at 16:00, the last half-day one at 13:00.
+ * The writes stay DO NOTHING, logged to flow_data_revisions. The zero_dte_index
+ * and zero_dte_greek_flow backfills (the two inline scripts that use
+ * sampleFiveMinuteRows) still stamp the window START: they stay held, see the
+ * DO NOT RUN notes in those scripts.
  *
  * Plan: docs/superpowers/plans/2026-11-05-summer-gap-phase3-retrofits.md (P3.2).
  */
 
 import { neon } from '@neondatabase/serverless';
 
-import { getETDateStr } from '../../src/utils/timezone.ts';
+import {
+  CASH_OPEN_MIN_ET,
+  getMarketCloseHourET,
+} from '../../src/data/marketHours.ts';
+import {
+  etWallClockToUtcIso,
+  getETDateStr,
+  getETTotalMinutes,
+} from '../../src/utils/timezone.ts';
 import {
   DayFailure,
   EXIT_BAD_ARGS,
@@ -94,6 +111,9 @@ export function loggedFlowDataTarget(writer) {
 // ── Row mapping ────────────────────────────────────────────
 
 const FIVE_MIN_MS = 300_000;
+const MINUTE_MS = 60_000;
+/** 16:00 ET, in ET minutes after midnight: the close of a regular day. */
+const REGULAR_CLOSE_MIN_ET = 16 * 60;
 
 /**
  * The 5-minute rows of one day's UW ticks, for the two older scripts that
@@ -197,15 +217,16 @@ function flowRow(date, ms, source, ncp, npp, netVolume) {
 /**
  * One market-tide or ETF-tide row as numbers: `{ ms, ncp, npp, netVolume }`, or
  * null when it can't be stored as it is. The premiums must be numbers (the
- * old etf script and, before the P0.1 deploy (planned 2026-11-09), the live
- * ETF cron turn a bad one into a 0, which is then stored as data).
- * `net_volume` may be absent, which is stored as NULL (the live ETF cron
- * stored 0 before that deploy and stores NULL too after it; the readers print
- * a NULL as N/A); a volume that is
+ * old etf script and, before the live-data-integrity P0.1 fix, the live ETF
+ * cron turned a bad one into a 0, which was then stored as data).
+ * `net_volume` may be absent, which is stored as NULL (the live closed-bucket
+ * writer stores NULL too; before the P0.1 fix the ETF cron stored 0; the
+ * readers print a NULL as N/A); a volume that is
  * there must be a whole number inside the INTEGER column's range, and the
  * premiums must fit DECIMAL(14,2), or the row is left out and counted instead
  * of failing the whole INSERT. UW sends tide values already added up, so one
- * bad value spoils only its own row.
+ * bad value spoils only its own row. api/_lib/closed-buckets.ts has the same
+ * rule (its tideValues).
  */
 function tideValues(row) {
   const ms = Date.parse(row.timestamp);
@@ -265,24 +286,98 @@ export function toMarketTideRows(date, source, uwRows) {
 }
 
 /**
- * UW ETF-tide rows (one a minute, cumulative) → flow_data rows, as
- * fetch-etf-tide.ts stored them before the P0.1 deploy (planned 2026-11-09):
- * the last row of each 5-minute window, stamped at the window START. The live
- * cron then stamps the window END and upserts (see the ETF_TIDE warning at the top of the file:
- * do not run this for ETF tide until it does too). The rows are put in time
- * order first, so "last" is the
- * latest minute whatever order UW sent them in. `{ rows, dropped }`: `dropped`
- * counts the UW rows left out as unusable (another ET day, a bad value); the
- * rest collapse into the 5-minute rows.
+ * ET minute of day the session ends at on ET day `date`: 16:00, or 13:00 on an
+ * early-close day. A closed day gets the regular 16:00, as the live writer's
+ * sessionCloseMinutes (api/_lib/closed-buckets.ts) does.
+ */
+function sessionCloseMinutes(date) {
+  const closeHour = getMarketCloseHourET(date);
+  return closeHour === null ? REGULAR_CLOSE_MIN_ET : closeHour * 60;
+}
+
+/**
+ * True when the instant `ms` (NaN when a timestamp did not parse) is on ET day
+ * `date`, at or after 09:30 ET and before the ET minute `closeMinutes`.
+ */
+function isInSession(ms, date, closeMinutes) {
+  if (!Number.isFinite(ms) || !isOnEtDay(ms, date)) return false;
+  const minutes = getETTotalMinutes(new Date(ms));
+  return minutes >= CASH_OPEN_MIN_ET && minutes < closeMinutes;
+}
+
+/**
+ * UW ETF-tide rows (one a minute, cumulative) → flow_data rows, by the rule of
+ * the live fetch-etf-tide cron (closedBucketsOf in api/_lib/closed-buckets.ts,
+ * re-implemented here: that file's relative `.js` imports do not resolve under
+ * plain node, which runs the script). A test holds the two to the same keys and
+ * values. For the finished ET day `date`:
+ *   - a UW row counts only if its own timestamp parses, falls on `date`, and
+ *     is at or after 09:30 ET and before the session close (16:00 ET, or 13:00
+ *     ET on an early-close day);
+ *   - the rows are put in time order, and the LATEST row of each epoch-aligned
+ *     5-minute bucket is the bucket's (ET offsets are whole hours), whatever
+ *     order UW sent them in and before any value check;
+ *   - the bucket gets a row only if that row IS the bucket's last minute and
+ *     its values are usable (tideValues). An earlier minute is never put in
+ *     its place: the last minute may only be late, or never come;
+ *   - the row is stamped at the bucket END: the 09:30-09:35 bucket at 09:35,
+ *     the last regular one at 16:00, the last half-day one at 13:00.
+ *
+ * `{ rows, dropped, missingBuckets }`, rows oldest first. `dropped` counts the
+ * UW rows left out as unusable (a timestamp that does not parse, a bad value in
+ * any minute) or outside the session (another ET day, before 09:30 ET, at or
+ * after the close). A usable minute that is not its bucket's last collapses
+ * into the bucket's row, or into nothing when the bucket gets none, and is
+ * counted nowhere. `missingBuckets` is the END-label ISO timestamp, oldest
+ * first, of every bucket of the session grid [09:30, close) that got no row: no
+ * UW rows in it, its last minute absent, or its last minute unusable. A full
+ * regular day gives `[]` and 78 rows; no UW rows at all give 78 missing
+ * buckets (42 on an early-close day).
+ *
+ * Throws on a `date` that is not an ET calendar date.
  */
 export function toEtfTideRows(date, source, uwRows) {
-  const { usable, dropped } = usableTideRows(date, uwRows);
-  const byWindow = new Map();
-  for (const values of usable) byWindow.set(windowStart(values.ms), values);
-  const rows = [...byWindow.entries()].map(([ms, v]) =>
-    flowRow(date, ms, source, v.ncp, v.npp, v.netVolume),
-  );
-  return { rows, dropped };
+  const closeMinutes = sessionCloseMinutes(date);
+  const openIso = etWallClockToUtcIso(date, CASH_OPEN_MIN_ET);
+  const closeIso = etWallClockToUtcIso(date, closeMinutes);
+  if (openIso === null || closeIso === null) {
+    throw new Error(`toEtfTideRows: malformed ET date "${date}"`);
+  }
+
+  let dropped = 0;
+  const session = [];
+  for (const row of uwRows) {
+    const ms = Date.parse(row.timestamp);
+    if (!isInSession(ms, date, closeMinutes)) {
+      dropped++;
+      continue;
+    }
+    const values = tideValues(row);
+    if (values === null) dropped++;
+    session.push({ ms, values });
+  }
+  session.sort((a, b) => a.ms - b.ms);
+
+  const lastOfBucket = new Map();
+  for (const entry of session) lastOfBucket.set(windowStart(entry.ms), entry);
+
+  const rows = [];
+  const missingBuckets = [];
+  const closeMs = Date.parse(closeIso);
+  for (let start = Date.parse(openIso); start < closeMs; start += FIVE_MIN_MS) {
+    const end = start + FIVE_MIN_MS;
+    const last = lastOfBucket.get(start);
+    const values =
+      last !== undefined && last.ms >= end - MINUTE_MS ? last.values : null;
+    if (values === null) {
+      missingBuckets.push(new Date(end).toISOString());
+    } else {
+      rows.push(
+        flowRow(date, end, source, values.ncp, values.npp, values.netVolume),
+      );
+    }
+  }
+  return { rows, dropped, missingBuckets };
 }
 
 /**
