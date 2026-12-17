@@ -67,6 +67,10 @@ class NetFlowHandler(Handler):
     Single shared instance across all per-ticker subscriptions.
     """
 
+    # Safe to flush a subset again: a DO NOTHING insert, then ``flushed_through`` moves
+    # forward, so halves in order behave as two batches.
+    isolate_bad_rows = True
+
     def __init__(self) -> None:
         # Channel name is descriptive — the daemon registers this same
         # instance for every net_flow:<TICKER> entry in the channel→

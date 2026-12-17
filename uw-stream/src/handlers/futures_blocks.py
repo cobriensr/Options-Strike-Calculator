@@ -136,6 +136,9 @@ class FuturesBlocksHandler(NightHoldHandler):
     """
 
     name = "futures_blocks"
+    # Safe to flush a subset again: by day an upsert-if-newer, at night ``_hold`` keeps
+    # the rows and returns 0.
+    isolate_bad_rows = True
 
     def __init__(self) -> None:
         super().__init__(name="futures_blocks")

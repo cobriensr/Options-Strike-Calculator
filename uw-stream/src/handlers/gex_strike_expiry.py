@@ -104,6 +104,10 @@ class GexStrikeExpiryHandler(Handler):
     fragmenting per ticker.
     """
 
+    # Safe to flush a subset again: it dedupes inside the call, then upserts with the
+    # last write winning, so halves in order give the same rows as one batch.
+    isolate_bad_rows = True
+
     def __init__(self) -> None:
         super().__init__(name="gex_strike_expiry")
         # Today's ET date and its ISO string, refreshed by ``enqueue`` once the
