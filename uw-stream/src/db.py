@@ -134,11 +134,15 @@ _CONNECTION_RETRY_BACKOFF_S: Final[tuple[float, ...]] = (0.5, 1.0, 2.0, 4.0)
 # What ``connection_retry_only()`` raises at once even though
 # ``is_transient_db_error`` calls it transient. ``TimeoutError``: asyncpg's
 # ``command_timeout`` (30 s) fired, and a second one overruns the drain deadline.
-# ``ValueError`` and ``TypeError``: asyncpg's client-side ``DataError`` is an
-# ``InterfaceError`` (transient by class) and a ``ValueError``, raised when a bound
-# value cannot be encoded, which no retry fixes. ``TypeError`` is a bug in the
-# caller's row, never a connection fault. No class in ``_TRANSIENT_DB_EXC`` is a
-# ``TypeError`` today, so that entry guards against a future widening of it.
+# ``ValueError`` and ``TypeError``: a bad value, which no retry fixes. A
+# ``ValueError`` that is also an ``InterfaceError`` (``asyncpg.exceptions._base.DataError``
+# and ``ClientConfigurationError``) is transient by class. asyncpg 0.32's bind-encode
+# failure is not one of them: it raises ``asyncpg.exceptions.DataError``, a
+# ``PostgresError`` (SQLSTATE 22000, the encoder's exception as ``__cause__``) that is
+# not in ``_TRANSIENT_DB_EXC``, so it is not transient and is raised at once anyway.
+# ``TypeError`` is a bug in the caller's row, never a connection fault. No class in
+# ``_TRANSIENT_DB_EXC`` is a ``TypeError`` today, so that entry guards against a future
+# widening of it.
 _NEVER_RETRIED_CONNECTION_ONLY: Final[tuple[type[BaseException], ...]] = (
     TimeoutError,
     ValueError,
@@ -164,9 +168,11 @@ def connection_retry_only() -> Iterator[None]:
       deadline still has room.
     - A ``TimeoutError`` is raised at once, because a second 30 s
       ``command_timeout`` would only overrun the drain deadline. So is a
-      ``ValueError`` or ``TypeError``: asyncpg's client-side ``DataError``
-      (``InterfaceError`` + ``ValueError``) is an encode error, and retrying it
-      cannot succeed.
+      ``ValueError`` or ``TypeError``: a bad value, which retrying cannot fix.
+      asyncpg 0.32's bind-encode failure is ``asyncpg.exceptions.DataError`` (a
+      ``PostgresError``, SQLSTATE 22000, the encoder's exception as ``__cause__``).
+      It is not transient, because it is not in ``_TRANSIENT_DB_EXC``, so it is
+      raised at once as well.
     - It takes precedence over ``single_attempt()``: a block nested in both retries.
     """
     token = _connection_retry_only.set(True)
@@ -206,6 +212,31 @@ def is_transient_db_error(exc: BaseException) -> bool:
     if isinstance(exc, aiohttp.ClientError):
         return False
     return isinstance(exc, _TRANSIENT_DB_EXC)
+
+
+def is_row_data_error(exc: BaseException) -> bool:
+    """Return True iff ``exc`` says the rows of a write are bad, not the statement.
+
+    Only a Postgres error whose SQLSTATE is in class 22 (data exception: a value out
+    of range, an untranslatable character, asyncpg's client-side ``DataError`` 22000),
+    class 23 (integrity constraint violation: not-null, check, unique) or is exactly
+    54000 (program limit exceeded, which covers an index row that is too large). A
+    batch that fails this way may hold good rows beside the bad one. The subclasses of
+    54000 (54001, 54011, 54023) are statement-wide and stay out, as does everything
+    that fails every row alike: resources (53xxx), a statement timeout (57014), a
+    read-only transaction (25006), an undefined table or column (42xxx) and a deadlock
+    (40P01). A timeout, a ``ValueError`` or a ``TypeError`` is not a Postgres error.
+
+    It reads the SQLSTATE text, never a list of classes: asyncpg maps a code it has no
+    class for to ``UnknownPostgresError``, which carries the real code on the instance
+    and ``None`` on the class.
+    """
+    if not isinstance(exc, asyncpg.exceptions.PostgresError):
+        return False
+    sqlstate = exc.sqlstate
+    if not isinstance(sqlstate, str):
+        return False
+    return sqlstate.startswith(("22", "23")) or sqlstate == "54000"
 
 
 async def _with_db_retry[T](
