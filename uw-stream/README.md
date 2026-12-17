@@ -541,8 +541,10 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   is due at once, so the last night write is at 05:00, not 05:03, and
   per-minute writes are back from 05:00.
 - **A failed write.** A transient database error (`db.is_transient_db_error`,
-  after the db layer's own retries; but a `ValueError` or `TypeError`, which
-  includes asyncpg's client-side `DataError`, is never transient) keeps the
+  after the db layer's own retries; but a `ValueError` or `TypeError` is never
+  transient, and neither is asyncpg's client-side bind-encode failure,
+  `asyncpg.exceptions.DataError`, a `PostgresError` with SQLSTATE 22000 that is
+  not in the transient set) keeps the
   rows held and retries 60 s later, day or night: an outage is retried once
   a minute, not on every tick. It counts in `held_retries` and logs a
   rate-limited `held_write_retry` warning, and adds nothing to `lost_rows`

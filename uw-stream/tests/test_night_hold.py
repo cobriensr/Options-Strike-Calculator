@@ -448,12 +448,27 @@ async def test_a_non_db_exception_counts_as_non_transient(handler, clock, report
     assert metrics.write_count == 1
 
 
-async def test_an_asyncpg_data_error_is_not_retried(handler, clock, reports):
-    # asyncpg's client-side DataError (a value the codec cannot encode) is an
-    # InterfaceError, which is_transient_db_error calls transient, and a
-    # ValueError. Retrying it every minute all night cannot succeed.
-    error = asyncpg_base.DataError("bad value")
-    assert db.is_transient_db_error(error)
+@pytest.mark.parametrize(
+    ("error", "transient_by_class"),
+    [
+        # What asyncpg 0.32 raises for a value the codec cannot encode: a
+        # PostgresError (SQLSTATE 22000), neither an InterfaceError nor a
+        # ValueError, so it is not in _TRANSIENT_DB_EXC and is_transient_db_error
+        # calls it non-transient on its own.
+        (asyncpg.exceptions.DataError("bad value"), False),
+        # asyncpg 0.32 never raises this one. It is an InterfaceError, so
+        # is_transient_db_error calls it transient, and a ValueError, which
+        # _is_transient_write_error checks first. The case is what keeps that check
+        # tested: nothing asyncpg raises today needs it.
+        (asyncpg_base.DataError("bad value"), True),
+    ],
+    ids=["exceptions.DataError", "_base.DataError"],
+)
+async def test_an_asyncpg_data_error_is_not_retried(
+    handler, clock, reports, error, transient_by_class
+):
+    # Retrying it every minute all night could not succeed.
+    assert db.is_transient_db_error(error) is transient_by_class
     await _hold_at(handler, clock, _NIGHT_START, 1, 2)
     handler._write_rows.side_effect = error
     metrics = state.handler(handler.name)

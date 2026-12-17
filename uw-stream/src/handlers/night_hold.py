@@ -31,10 +31,11 @@ two once an hour):
   minutes after they first came due send one Sentry warning. There is no age
   cap on held rows: every error is retried (at most once a minute) or dropped.
 - Any other failure drops the rows into ``lost_rows`` and reports it. That is a
-  ``ValueError`` or ``TypeError`` (asyncpg's client-side ``DataError`` is both an
-  ``InterfaceError``, transient by class, and a ``ValueError``: a value the codec
-  cannot encode, which no retry fixes), a non-DB bug, or a server error. The
-  12:00 UTC ``backfill-futures-gaps`` run repairs a dropped hour.
+  ``ValueError`` or ``TypeError``, asyncpg's client-side ``DataError`` (a value the codec
+  cannot encode, which no retry fixes: ``asyncpg.exceptions.DataError``, a
+  ``PostgresError`` with SQLSTATE 22000 and the encoder's exception as ``__cause__``,
+  not transient because it is not in ``db._TRANSIENT_DB_EXC``), a non-DB bug, or a
+  server error. The 12:00 UTC ``backfill-futures-gaps`` run repairs a dropped hour.
 - At shutdown ``_drain_inner`` writes everything held, day or night, under
   ``db.connection_retry_only()`` because the compute may still be waking.
   A failure there drops the rows: there is no later slot.
@@ -64,10 +65,13 @@ STUCK_WARNING_S: Final = 1800.0
 def _is_transient_write_error(exc: Exception) -> bool:
     """True for a failure a retry in a minute can fix.
 
-    ``ValueError`` and ``TypeError`` come first: asyncpg's client-side ``DataError``
-    subclasses both ``InterfaceError`` and ``ValueError``, so ``is_transient_db_error``
-    calls it transient, but a value the codec cannot encode fails the same way every
-    time.
+    ``ValueError`` and ``TypeError`` come first: a ``ValueError`` that is also an
+    ``InterfaceError`` (``asyncpg.exceptions._base.DataError``, which asyncpg 0.32
+    never raises) is transient to ``is_transient_db_error`` by class, yet a bad value
+    fails the same way every time. asyncpg 0.32's bind-encode failure is
+    ``asyncpg.exceptions.DataError`` instead: a ``PostgresError`` (SQLSTATE 22000, the
+    encoder's exception as ``__cause__``) that is not in ``_TRANSIENT_DB_EXC``, so
+    ``is_transient_db_error`` already calls it non-transient.
     """
     if isinstance(exc, (ValueError, TypeError)):
         return False

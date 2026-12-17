@@ -879,9 +879,36 @@ class TestConnectionRetryOnly:
 
     @pytest.mark.asyncio
     async def test_connection_retry_only_does_not_retry_an_asyncpg_data_error(self):
-        """asyncpg's client-side ``DataError`` is an ``InterfaceError`` (transient
-        by class) and a ``ValueError``: the encode error of a bad bound value,
-        which a retry cannot fix."""
+        """asyncpg's bind-encode failure is ``asyncpg.exceptions.DataError``, a
+        ``PostgresError`` (SQLSTATE 22000) that is neither an ``InterfaceError`` nor a
+        ``ValueError``. It is not in ``_TRANSIENT_DB_EXC``, so it is not transient and
+        the bad bound value is raised at once, as a retry cannot fix it."""
+        conn = MagicMock()
+        conn.execute = AsyncMock(side_effect=asyncpg.exceptions.DataError("bad value"))
+        pool = self._pool_acquiring(conn, "ok", "ok")
+
+        assert not is_transient_db_error(asyncpg.exceptions.DataError("bad value"))
+        with (
+            patch("db.get_pool", return_value=pool),
+            patch("db.asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            db.connection_retry_only(),
+            pytest.raises(asyncpg.exceptions.DataError),
+        ):
+            await self._insert()
+
+        assert conn.execute.await_count == 1
+        sleep_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_base_data_error_is_still_transient_but_not_retried_under_connection_retry_only(
+        self,
+    ):
+        """``asyncpg.exceptions._base.DataError`` is an ``InterfaceError`` and a
+        ``ValueError``. asyncpg 0.32 never raises it, but it is still handled as
+        before: ``is_transient_db_error`` calls it transient (it is an
+        ``InterfaceError``), and ``connection_retry_only`` raises it at once (it is a
+        ``ValueError``). It is the only class that reaches the ``ValueError`` entry of
+        ``_NEVER_RETRIED_CONNECTION_ONLY``."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=asyncpg.exceptions._base.DataError("bad value"))
         pool = self._pool_acquiring(conn, "ok", "ok")
