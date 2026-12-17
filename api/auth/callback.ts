@@ -167,9 +167,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // no-referrer is not redundant with the header: vercel.json sends
       // Referrer-Policy strict-origin-when-cross-origin site-wide, and that
       // policy still sends the full URL on a same-origin navigation. The meta
-      // refresh and the "Click here" link both are one, so without this tag
-      // the app would load with this callback URL, OAuth code and state
-      // included, as its referrer.
+      // refresh and the "Click here" link are both same-origin navigations,
+      // so without this tag the app would load with this callback URL, OAuth
+      // code and state included, as its referrer.
       res.status(200).send(`
     <!DOCTYPE html>
     <html>
