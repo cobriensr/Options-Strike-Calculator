@@ -3839,8 +3839,13 @@ describe('fetch-strike-iv handler', () => {
       );
     });
 
-    it('stores nothing for the expired contract after the close, logs no inversion failure for it, and keeps the later expiries', async () => {
-      const { rows, body } = await runSpxwAt('2026-11-27T18:02:00.000Z');
+    it('stores nothing for the expired contract in the close minute, keeps the later expiries, and counts the index run clean', async () => {
+      // 13:00:30 ET is inside isPastCashOpen (it runs through the close
+      // minute), and 30 s past the 13:00:00 close, so the 11-27 leg has no time
+      // to expiry. Its contracts passed the filters and none became a row: an
+      // empty leg, which counts as present, so the later expiries' rows make
+      // the run good and no failure is counted.
+      const { rows, body } = await runSpxwAt('2026-11-27T18:00:30.000Z');
 
       expect(rows.filter((r) => r.expiry === HALF_DAY)).toEqual([]);
       // A put and a call for each later expiry.
@@ -3859,31 +3864,27 @@ describe('fetch-strike-iv handler', () => {
         skipped: false,
       });
       expect(body.status).toBe('success');
-    });
-
-    it('reports no index streak and files no alert after the close', async () => {
-      await runSpxwAt('2026-11-27T18:02:00.000Z');
-
-      // isPastCashOpen is true only through the close minute, so the tracker
-      // stays silent: the expired leg is neither a failure nor a streak.
-      expect(endCronPart).not.toHaveBeenCalled();
-      expect(ownMessages()).toEqual([]);
-    });
-
-    it("counts SPXW clean in the close minute, when today's expiry has expired and stores nothing", async () => {
-      // 13:00:00 ET: nowMs equals the close, so the 11-27 leg stores no row,
-      // while isPastCashOpen is still true. Its contracts passed the filters
-      // and none became a row: an empty leg, which counts as present, so the
-      // later expiries' rows make the run good.
-      const { rows } = await runSpxwAt('2026-11-27T18:00:00.000Z');
-
-      expect(rows.some((r) => r.expiry === HALF_DAY)).toBe(false);
       expect(endCronPart).toHaveBeenCalledWith(
         'fetch-strike-iv',
         'SPXW',
         HALF_DAY,
         'ok',
       );
+      expect(ownMessages()).toEqual([]);
+    });
+
+    it('stores nothing for the expired contract after the close, logs no inversion failure for it, and makes no streak call', async () => {
+      // 13:02 ET is past the close minute, so isPastCashOpen is false and the
+      // index tracker does not run: the expired leg is neither a failure nor
+      // a streak.
+      const { rows } = await runSpxwAt('2026-11-27T18:02:00.000Z');
+
+      expect(rows.filter((r) => r.expiry === HALF_DAY)).toEqual([]);
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        INVERSION_WARN,
+      );
+      expect(endCronPart).not.toHaveBeenCalled();
       expect(ownMessages()).toEqual([]);
     });
 
