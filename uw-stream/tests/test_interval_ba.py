@@ -1387,20 +1387,22 @@ class TestObserveChecksTheAlertRow:
         assert handler._pending_alerts[0][_AI["underlying_price"]] is None
         assert len(reports) == 1
 
-    def test_a_size_past_int32_is_nulled_and_the_alert_is_kept(
+    def test_a_size_past_int32_is_rejected_before_it_can_become_an_alert(
         self,
         handler,
         base_payload,
         reports,
     ):
         # 0.01 x 3,000,000,000 x 100 = $3e9: inside NUMERIC(14, 2), size past INTEGER.
-        handler._transform(_alert_tick(base_payload, price="0.01", size=3_000_000_000))
-        assert len(handler._pending_alerts) == 1
-        row = handler._pending_alerts[0]
-        assert row[_AI["top_trade_size"]] is None
-        assert row[_AI["total_premium"]] == Decimal("3000000000.00")
-        assert len(reports) == 1
-        assert reports[0][1]["context"]["columns"] == {"top_trade_size": "3000000000"}
+        # ws_option_trades.size is INTEGER NOT NULL, and the raw-tick parse bounds it,
+        # so the frame is rejected in `OptionTradesHandler._transform` before any alert
+        # logic runs: no tick, no alert, nothing reported. It used to reach the alert
+        # with `top_trade_size` NULLed; that column's own bound is still checked on
+        # `_bounded_alert_row` above.
+        row = handler._transform(_alert_tick(base_payload, price="0.01", size=3_000_000_000))
+        assert row is None
+        assert handler._pending_alerts == []
+        assert reports == []
 
     def test_a_rejected_alert_is_still_recorded_for_confluence(
         self,

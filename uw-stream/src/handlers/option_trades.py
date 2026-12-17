@@ -40,7 +40,7 @@ from config import settings
 from handlers.base import Handler
 from logger_setup import log, rate_limited_log
 from state import state
-from utils import occ_parser, timestamps
+from utils import numbers, occ_parser, timestamps
 
 _TABLE = "ws_option_trades"
 # Must stay in sync with the ws_option_trades_trade_id_uq unique index in
@@ -301,7 +301,9 @@ class OptionTradesHandler(Handler):
             return None
 
         price = _to_decimal(payload.get("price"))
-        size = _to_int(payload.get("size"))
+        # ws_option_trades.size is INTEGER NOT NULL: a size that is not a number
+        # or does not fit comes back None and is rejected below.
+        size = numbers.to_int(payload.get("size"), bits=32)
         if price is None or price <= 0 or size is None or size <= 0:
             # Non-positive trade fields are unusable — the v4 detector
             # filters them out anyway (`price > 0` upstream), so reject
@@ -310,7 +312,14 @@ class OptionTradesHandler(Handler):
                 scope="option_trades",
                 kind="non_positive_price_or_size",
                 message="option_trades non-positive price/size",
-                extra={"symbol": symbol, "price": str(price), "size": size},
+                # `size` is None for a value the column cannot hold, so the raw one
+                # rides along: it is what shows a units change.
+                extra={
+                    "symbol": symbol,
+                    "price": str(price),
+                    "size": size,
+                    "raw_size": payload.get("size"),
+                },
             )
             return None
 
@@ -330,7 +339,8 @@ class OptionTradesHandler(Handler):
             side,
             _to_decimal(_first(payload, "implied_volatility", "iv")),
             _to_decimal(payload.get("delta")),
-            _to_int(_first(payload, "open_interest", "oi")),
+            # INTEGER, nullable: a value that does not fit is written as NULL.
+            numbers.to_int(_first(payload, "open_interest", "oi"), bits=32),
             _to_bool(payload.get("canceled")) or False,
             payload,  # raw_payload — full original dict
         )
@@ -361,7 +371,9 @@ class OptionTradesHandler(Handler):
 # Type coercion helpers — mirrors handlers/flow_alerts.py. Duplicated
 # here rather than imported to keep each handler self-contained; the
 # helpers are short and trivial enough that the duplication beats a
-# shared module that both files would have to import.
+# shared module that both files would have to import. The exception is
+# integer parsing, which is bounded to a column's type and so lives once,
+# in utils/numbers.py.
 # ----------------------------------------------------------------------
 
 
@@ -412,15 +424,6 @@ def _to_decimal(v: Any) -> Decimal | None:
         return None
     try:
         return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
-
-
-def _to_int(v: Any) -> int | None:
-    if v is None or v == "":
-        return None
-    try:
-        return int(Decimal(str(v)))
     except (InvalidOperation, ValueError):
         return None
 

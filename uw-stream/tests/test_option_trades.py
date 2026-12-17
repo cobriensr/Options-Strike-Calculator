@@ -25,7 +25,6 @@ from handlers.option_trades import (
     _derive_side,
     _to_bool,
     _to_decimal,
-    _to_int,
     _to_uuid,
 )
 from state import state
@@ -261,24 +260,111 @@ class TestToDecimal:
         assert _to_decimal("not-a-number") is None
 
 
-class TestToInt:
-    """Type coercion for integer columns (size, open_interest)."""
+_INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
 
-    def test_empty_string_returns_none(self):
-        assert _to_int("") is None
+# What a size or open interest can arrive as that Postgres INTEGER cannot hold:
+# the two infinities (a string, since orjson rejects a bare one; the old helper
+# raised OverflowError on them), a float infinity, one past each edge of int32,
+# and a string far past it.
+_NOT_AN_INTEGER_COLUMN_VALUE = [
+    "Infinity",
+    "-Infinity",
+    float("inf"),
+    _INT32_MAX + 1,
+    str(_INT32_MAX + 1),
+    _INT32_MIN - 1,
+    "1e10",
+    "1e400",
+]
 
-    def test_none_returns_none(self):
-        assert _to_int(None) is None
 
-    def test_numeric_string_parses(self):
-        assert _to_int("1450") == 1450
+class TestIntegerColumns:
+    """`size` and `open_interest` land in ws_option_trades INTEGER columns.
 
-    def test_decimal_string_truncates_via_decimal(self):
-        # Goes through Decimal("1450.0") → int, so a float-shaped string parses.
-        assert _to_int("1450.0") == 1450
+    `size` is NOT NULL, so a value the column cannot hold rejects the frame at
+    ``_transform`` through ``non_positive_price_or_size``, as an unparseable one
+    does. `open_interest` is nullable, so one the column cannot hold writes the
+    row with NULL there, with no log line, as an unparseable one does. Neither
+    raises. Before this, an infinity escaped as OverflowError and an out-of-range
+    int went on to fail the bind at flush.
+    """
 
-    def test_garbage_string_returns_none(self):
-        assert _to_int("not-a-number") is None
+    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    def test_a_size_the_column_cannot_hold_rejects_the_frame(self, handler, payload, bad):
+        payload["size"] = bad
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+
+    def test_the_rejection_log_keeps_what_was_sent_as_size(self, handler, payload):
+        # The parsed size is None for a value the column cannot hold, so the raw
+        # one rides along: otherwise a units change would reject every trade with
+        # nothing in the log to show why.
+        payload["size"] = _INT32_MAX + 1
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_size"] == _INT32_MAX + 1
+
+    def test_the_largest_int32_size_is_kept(self, handler, payload, col_idx):
+        payload["size"] = _INT32_MAX
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["size"]] == _INT32_MAX
+
+    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    def test_an_open_interest_the_column_cannot_hold_is_written_as_null(
+        self, handler, payload, col_idx, bad
+    ):
+        payload["open_interest"] = bad
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx["open_interest"]] is None
+        # The rest of the row is untouched.
+        assert row[col_idx["size"]] == 25
+        assert row[col_idx["price"]] == Decimal("0.55")
+        assert mock_log.warning.call_count == 0
+
+    def test_the_oi_spelling_is_bounded_too(self, handler, payload, col_idx):
+        del payload["open_interest"]
+        payload["oi"] = "Infinity"
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["open_interest"]] is None
+
+    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    def test_an_open_interest_at_an_int32_edge_is_kept(self, handler, payload, col_idx, edge):
+        payload["open_interest"] = edge
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["open_interest"]] == edge
+
+    @pytest.mark.parametrize("handler_cls", [OptionTradesHandler, SPXWIntervalBAHandler])
+    @pytest.mark.parametrize("field", ["size", "open_interest"])
+    def test_an_infinity_does_not_reach_the_exception_report(self, payload, handler_cls, field):
+        # `_add_row` reports anything `_transform` raises, to Sentry, and drops the
+        # frame. An infinity must be handled before that: no report for a value
+        # that is merely unusable. (Interval B/A runs the same parse first.)
+        h = handler_cls()
+        payload[field] = "Infinity"
+
+        with patch("handlers.base.capture_exception") as capture:
+            h._add_row(payload)
+
+        capture.assert_not_called()
+        # size is NOT NULL, so its frame is dropped; open_interest's still lands.
+        assert len(h._batch) == (0 if field == "size" else 1)
 
 
 class TestToBool:
