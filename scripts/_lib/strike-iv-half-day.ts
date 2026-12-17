@@ -9,9 +9,10 @@
  * WHAT WENT WRONG
  *   `fetch-strike-iv` solved every row's IV with the time left to 16:00 ET.
  *   On an early-close day the option expires at 13:00 ET, so a row stored on
- *   2026-11-27 holds sigma_true x sqrt(T_true / T_used), too low by up to a
- *   third. Phase 1 fixed the cron (`strikeIvTimeToExpiryYears`); this repairs
- *   the rows it had already written.
+ *   2026-11-27 holds sigma_true x sqrt(T_true / T_used): 26% to 93% too low
+ *   (x0.74 at 09:25 ET, x0.5 at noon, x0.07 at 12:59). Phase 1 fixed the cron
+ *   (`strikeIvTimeToExpiryYears`); this repairs the rows it had already
+ *   written.
  *
  * WHICH ROWS (owner decision 3, 2026-12-16)
  *   Only rows written on the half day itself: `expiry` is an early-close day
@@ -33,12 +34,23 @@
  *                   at max(close - ts, 60 s) (a Phase 1 insert that landed at
  *                   or after the close still recovers);
  *     neither       otherwise: listed, left alone.
- *   An old group is corrected at its recovered start: new iv_mid is the solve
- *   at the real T; iv_bid and iv_ask scale by sqrt(T_used / T_true), above 5
- *   becoming null; a row whose new iv_mid does not solve stays as it is and is
- *   listed, and if more than 10% of a group's rows would stay the whole group
- *   is left alone. An old group whose run was scheduled at or after the real
- *   close (floor((start + 15 s) / 1 min)) is deleted.
+ *   The recovered start is loose near the close, where a small old IV (about
+ *   0.012, stored to 5 places) leaves T_row good to only about +-3 s through
+ *   12:58 ET, +-12 s at 12:59 and +-35 s from 13:00. So it only classifies a
+ *   group, and does not decide a delete.
+ *
+ *   An old group is corrected at its start clamped into [the minute of ts, ts]
+ *   (the cron starts at its scheduled minute and inserts after it): new iv_mid
+ *   is the solve at the real T from that start; iv_bid and iv_ask scale by
+ *   sqrt(T_used / T_true), above 5 becoming null; a row whose new iv_mid does
+ *   not solve stays as it is and is listed, and if more than 10% of a group's
+ *   rows would stay the whole group is left alone. An old group is deleted when
+ *   the insert's own minute, floor(ts / 1 min), is at or after the real close:
+ *   the insert follows the run start by 5 to 13 s (a production read of every
+ *   11-27 insert from 12:54 to 13:05 ET), so that is the run's scheduled
+ *   minute. A group stamped within 10 minutes of the close and more than 45 s
+ *   past its minute may not belong to it (a slow run): it is listed as an
+ *   anomaly and left alone.
  *
  * WRITES
  *   UPDATE ... FROM unnest by id with absolute values computed here, never
@@ -70,7 +82,6 @@ import { getDb, withDbRetry } from '../../api/_lib/db.js';
 import {
   STRIKE_IV_MIN_T_MS,
   STRIKE_IV_YEAR_MS,
-  strikeIvTimeToExpiryYears,
 } from '../../api/_lib/strike-iv-time.js';
 import { EARLY_CLOSE_DATES, isHalfDay } from '../../src/data/marketHours.js';
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
@@ -102,9 +113,13 @@ const USAGE =
 const TABLE_FIRST_DATE = '2026-04-13';
 /** A recovered run start this close to `ts` marks the close it was solved against. */
 const RUN_START_TOLERANCE_MS = 15 * 60_000;
-/** A cron run starts at most this far ahead of the minute it was scheduled for. */
-const SCHEDULE_ROUNDING_MS = 15_000;
 const MINUTE_MS = 60_000;
+/** A group stamped this close to the real close, and long past its minute, is ambiguous. */
+const AMBIGUOUS_NEAR_CLOSE_MS = 10 * MINUTE_MS;
+/** An insert is normally 5 to 13 s past its minute; more than this may belong to another one. */
+const AMBIGUOUS_PAST_MINUTE_MS = 45_000;
+/** The dry run lists every group stamped this close to the real close. */
+const NEAR_CLOSE_LISTED_MS = 2 * MINUTE_MS;
 /** More than this share of a group's rows left unchanged leaves the whole group alone. */
 const MAX_UNCHANGED_PERCENT = 10;
 /** The solver's own cap on an IV; a scaled bid or ask above it is stored as null. */
@@ -181,7 +196,10 @@ export interface UnchangedRow {
 export interface UpdatePlan {
   kind: 'update';
   group: Group;
+  /** The run start recovered from the stored rows (loose near the close). */
   runStartMs: number;
+  /** The recovered start clamped into [the minute of ts, ts]: what T is taken from. */
+  usedStartMs: number;
   /** sqrt(T_used / T_true): what the bid and ask IV were scaled by. */
   factor: number;
   updates: RowUpdate[];
@@ -213,9 +231,20 @@ export interface TooManyUnchangedPlan {
   unchanged: UnchangedRow[];
 }
 
+/** An old group stamped near the close and long past its minute: left alone. */
+export interface AmbiguousMinutePlan {
+  kind: 'ambiguous-minute';
+  group: Group;
+  runStartMs: number;
+}
+
 export type WritePlan = UpdatePlan | DeletePlan;
 export type Plan =
-  WritePlan | AlreadyRightPlan | NeitherPlan | TooManyUnchangedPlan;
+  | WritePlan
+  | AlreadyRightPlan
+  | NeitherPlan
+  | TooManyUnchangedPlan
+  | AmbiguousMinutePlan;
 
 /** Whole groups, all updates or all deletes, one SQL statement. */
 export type Statement =
@@ -377,6 +406,27 @@ function scaleIv(stored: string | null, factor: number): string | null {
   return scaled == null ? null : formatIv(scaled);
 }
 
+/** The start of the minute `ms` falls in. */
+const minuteOf = (ms: number): number => Math.floor(ms / MINUTE_MS) * MINUTE_MS;
+
+/**
+ * Years from a start before `toMs` to `toMs`, at least 60 s: the cron's T
+ * (`strikeIvTimeToExpiryYears`, which is null from the close on) for a run
+ * that started before it.
+ */
+const yearsBetween = (fromMs: number, toMs: number): number =>
+  Math.max(toMs - fromMs, STRIKE_IV_MIN_T_MS) / STRIKE_IV_YEAR_MS;
+
+/**
+ * The run start the correction is taken from: the recovered one clamped into
+ * [the minute of `tsMs`, `tsMs`]. The cron starts at its scheduled minute (a
+ * few seconds after it, at most) and inserts after it starts, so a start
+ * outside that span is recovery error.
+ */
+export function clampStartMs(tsMs: number, recoveredMs: number): number {
+  return Math.min(Math.max(recoveredMs, minuteOf(tsMs)), tsMs);
+}
+
 /** What to do with one (ticker, ts) group: see the header. */
 export function planGroup(group: Group): Plan {
   const c = classifyGroup(group);
@@ -386,10 +436,17 @@ export function planGroup(group: Group): Plan {
   }
 
   const { runStartMs, closeMs, close16Ms } = c;
-  const scheduledMs =
-    Math.floor((runStartMs + SCHEDULE_ROUNDING_MS) / MINUTE_MS) * MINUTE_MS;
-  const tTrue = strikeIvTimeToExpiryYears(group.expiry, runStartMs);
-  if (scheduledMs >= closeMs || tTrue == null) {
+  // The insert's own minute is the run's scheduled minute, so it decides the
+  // delete. A stamp long past its minute, near the close, may not be one.
+  const insertMinuteMs = minuteOf(group.tsMs);
+  if (
+    Math.abs(group.tsMs - closeMs) <= AMBIGUOUS_NEAR_CLOSE_MS &&
+    group.tsMs - insertMinuteMs > AMBIGUOUS_PAST_MINUTE_MS
+  ) {
+    return { kind: 'ambiguous-minute', group, runStartMs };
+  }
+
+  if (insertMinuteMs >= closeMs) {
     return {
       kind: 'delete',
       group,
@@ -404,8 +461,11 @@ export function planGroup(group: Group): Plan {
     };
   }
 
-  const tUsed =
-    Math.max(close16Ms - runStartMs, STRIKE_IV_MIN_T_MS) / STRIKE_IV_YEAR_MS;
+  // The insert's minute is before the close (and a close is on a whole minute),
+  // so the stamp and the clamped start are too: T is the cron's own.
+  const usedStartMs = clampStartMs(group.tsMs, runStartMs);
+  const tTrue = yearsBetween(usedStartMs, closeMs);
+  const tUsed = yearsBetween(usedStartMs, close16Ms);
   const factor = Math.sqrt(tUsed / tTrue);
   const updates: RowUpdate[] = [];
   const unchanged: UnchangedRow[] = [];
@@ -448,7 +508,15 @@ export function planGroup(group: Group): Plan {
   if (unchanged.length * 100 > group.rows.length * MAX_UNCHANGED_PERCENT) {
     return { kind: 'too-many-unchanged', group, runStartMs, unchanged };
   }
-  return { kind: 'update', group, runStartMs, factor, updates, unchanged };
+  return {
+    kind: 'update',
+    group,
+    runStartMs,
+    usedStartMs,
+    factor,
+    updates,
+    unchanged,
+  };
 }
 
 // ============================================================
@@ -760,6 +828,7 @@ const KINDS: readonly Kind[] = [
   'already-right',
   'neither',
   'too-many-unchanged',
+  'ambiguous-minute',
 ];
 
 const KIND_LABEL: Record<Kind, string> = {
@@ -768,6 +837,17 @@ const KIND_LABEL: Record<Kind, string> = {
   'already-right': 'already right',
   neither: 'neither (anomaly)',
   'too-many-unchanged': 'old, too many unchanged (anomaly)',
+  'ambiguous-minute': 'old, ambiguous minute (anomaly)',
+};
+
+/** What the run does with a group of each kind, for the list of groups near the close. */
+const DECISION: Record<Kind, string> = {
+  update: 'corrected',
+  delete: 'deleted',
+  'already-right': 'left alone (already right)',
+  neither: 'left alone (neither)',
+  'too-many-unchanged': 'left alone (too many unchanged)',
+  'ambiguous-minute': 'left alone (ambiguous minute)',
 };
 
 interface Tally {
@@ -775,18 +855,32 @@ interface Tally {
   rows: number;
 }
 
+interface PastMinute {
+  seconds: number;
+  label: string;
+}
+
 interface Report {
   /** Per `ticker expiry`, in the order read. */
   counts: Map<string, Map<Kind, Tally>>;
-  /** One line per anomaly group, and per unchanged row of a corrected group. */
-  anomalies: string[];
+  /** One line per group the run leaves whole and alone (all printed). */
+  groupAnomalies: string[];
+  /** One line per unchanged row of a corrected group (the first MAX_LISTED printed). */
+  rowAnomalies: string[];
+  /** Every group stamped within 2 minutes of the real close, in any class. */
+  nearClose: string[];
+  /** Per expiry: the ts that landed furthest past its minute. */
+  pastMinute: Map<string, PastMinute>;
   /** The first and the last group of each kind, as one line each. */
   samples: Map<Kind, string[]>;
 }
 
 const newReport = (): Report => ({
   counts: new Map(),
-  anomalies: [],
+  groupAnomalies: [],
+  rowAnomalies: [],
+  nearClose: [],
+  pastMinute: new Map(),
   samples: new Map(),
 });
 
@@ -802,6 +896,13 @@ const CT_STAMP = new Intl.DateTimeFormat('en-US', {
 const ctStamp = (ms: number): string =>
   Number.isFinite(ms) ? `${CT_STAMP.format(new Date(ms))} CT` : 'unreadable ts';
 
+/** The same to a tenth of a second: `11:59:05.4 CT`. */
+const ctStampTenths = (ms: number): string => {
+  if (!Number.isFinite(ms)) return 'unreadable ts';
+  const tenth = Math.floor((((ms % 1000) + 1000) % 1000) / 100);
+  return `${CT_STAMP.format(new Date(ms))}.${tenth} CT`;
+};
+
 const orNull = (value: string | null): string => value ?? 'null';
 
 function groupLabel(group: Group): string {
@@ -815,7 +916,9 @@ function sampleLine(plan: Plan): string {
     case 'update': {
       const u = plan.updates[Math.floor(plan.updates.length / 2)] as RowUpdate;
       return (
-        `${head} run start ${ctStamp(plan.runStartMs)} id ${u.id} ${u.side} ${u.strike}: ` +
+        `${head} recovered start ${ctStamp(plan.runStartMs)}, ` +
+        `clamped start ${ctStamp(plan.usedStartMs)}, ` +
+        `id ${u.id} ${u.side} ${u.strike}: ` +
         `iv_mid ${orNull(u.oldIvMid)} -> ${u.ivMid}, ` +
         `iv_bid ${orNull(u.oldIvBid)} -> ${orNull(u.ivBid)}, ` +
         `iv_ask ${orNull(u.oldIvAsk)} -> ${orNull(u.ivAsk)}, ` +
@@ -825,22 +928,23 @@ function sampleLine(plan: Plan): string {
     case 'delete': {
       const d = plan.deletes[Math.floor(plan.deletes.length / 2)] as RowDelete;
       return (
-        `${head} run start ${ctStamp(plan.runStartMs)} id ${d.id} ${d.row.side} ${d.row.strike}: ` +
+        `${head} recovered start ${ctStamp(plan.runStartMs)} id ${d.id} ${d.row.side} ${d.row.strike}: ` +
         `iv_mid ${orNull(d.oldIvMid)} -> deleted`
       );
     }
     case 'already-right':
-    case 'too-many-unchanged': {
+    case 'too-many-unchanged':
+    case 'ambiguous-minute': {
       const r = plan.group.rows[0] as RawRow;
       return (
-        `${head} run start ${ctStamp(plan.runStartMs)} id ${r.id} ${r.side} ${r.strike}: ` +
+        `${head} recovered start ${ctStamp(plan.runStartMs)} id ${r.id} ${r.side} ${r.strike}: ` +
         `iv_mid ${orNull(r.iv_mid)} (left as it is)`
       );
     }
     case 'neither': {
       const r = plan.group.rows[0] as RawRow;
       return (
-        `${head} run start not recovered id ${r.id} ${r.side} ${r.strike}: ` +
+        `${head} recovered start none id ${r.id} ${r.side} ${r.strike}: ` +
         `iv_mid ${orNull(r.iv_mid)} (left as it is)`
       );
     }
@@ -851,14 +955,34 @@ function sampleLine(plan: Plan): string {
   }
 }
 
+/** The recovered start of a plan, or null when none was recovered. */
+const recoveredStartMs = (plan: Plan): number | null =>
+  plan.kind === 'neither' ? null : plan.runStartMs;
+
+/** A line of the list of groups stamped near the real close: both starts and the decision. */
+function nearCloseLine(plan: Plan): string {
+  const { group } = plan;
+  const recovered = recoveredStartMs(plan);
+  const startText =
+    recovered == null
+      ? 'recovered start none, clamped start none'
+      : `recovered start ${ctStampTenths(recovered)}, ` +
+        `clamped start ${ctStampTenths(clampStartMs(group.tsMs, recovered))}`;
+  return (
+    `${group.ticker} ${group.expiry} ts ${ctStampTenths(group.tsMs)}, ` +
+    `${group.rows.length} rows, ${startText} -> ${DECISION[plan.kind]}`
+  );
+}
+
 function record(report: Report, plan: Plan): void {
-  const key = `${plan.group.ticker} ${plan.group.expiry}`;
+  const { group } = plan;
+  const key = `${group.ticker} ${group.expiry}`;
   const byKind = report.counts.get(key) ?? new Map<Kind, Tally>();
   report.counts.set(key, byKind);
   const tally = byKind.get(plan.kind) ?? { groups: 0, rows: 0 };
   byKind.set(plan.kind, tally);
   tally.groups += 1;
-  tally.rows += plan.group.rows.length;
+  tally.rows += group.rows.length;
 
   // First and last of each kind: spread over the day for a hand check.
   const samples = report.samples.get(plan.kind) ?? [];
@@ -867,19 +991,44 @@ function record(report: Report, plan: Plan): void {
   if (samples.length < 2) samples.push(line);
   else samples[1] = line;
 
-  const label = groupLabel(plan.group);
+  // How far past its minute each insert lands: the delete rule rests on it.
+  const seconds = (group.tsMs - minuteOf(group.tsMs)) / 1000;
+  const widest = report.pastMinute.get(group.expiry);
+  if (widest == null || seconds > widest.seconds) {
+    report.pastMinute.set(group.expiry, {
+      seconds,
+      label: `${group.ticker} ts ${ctStamp(group.tsMs)}`,
+    });
+  }
+
+  // Near the real close, in any class: the groups the delete rule is about.
+  const closeMs = sessionCloseMs(group.expiry);
+  if (
+    closeMs != null &&
+    Math.abs(group.tsMs - closeMs) <= NEAR_CLOSE_LISTED_MS
+  ) {
+    report.nearClose.push(nearCloseLine(plan));
+  }
+
+  const label = groupLabel(group);
   if (plan.kind === 'neither') {
-    report.anomalies.push(
-      `${label}: ${plan.group.rows.length} rows, run start not recovered, left alone`,
+    report.groupAnomalies.push(
+      `${label}: ${group.rows.length} rows, run start not recovered, left alone`,
     );
   } else if (plan.kind === 'too-many-unchanged') {
-    report.anomalies.push(
-      `${label}: ${plan.unchanged.length} of ${plan.group.rows.length} rows would stay unchanged, ` +
+    report.groupAnomalies.push(
+      `${label}: ${plan.unchanged.length} of ${group.rows.length} rows would stay unchanged, ` +
         'group left alone',
+    );
+  } else if (plan.kind === 'ambiguous-minute') {
+    report.groupAnomalies.push(
+      `${label}: ${group.rows.length} rows, stamped ` +
+        `${((group.tsMs - minuteOf(group.tsMs)) / 1000).toFixed(1)} s past its minute ` +
+        'within 10 minutes of the close, left alone',
     );
   } else if (plan.kind === 'update') {
     for (const row of plan.unchanged) {
-      report.anomalies.push(
+      report.rowAnomalies.push(
         `${label}: id ${row.id} ${row.side} ${row.strike} left unchanged (${row.reason})`,
       );
     }
@@ -928,16 +1077,42 @@ function printReport(report: Report): void {
     );
   }
 
-  if (report.anomalies.length === 0) {
+  if (report.groupAnomalies.length === 0 && report.rowAnomalies.length === 0) {
     console.log('anomalies: none');
-  } else {
-    console.log(`anomalies (${report.anomalies.length}), left alone:`);
-    for (const line of report.anomalies.slice(0, MAX_LISTED)) {
+  }
+  // Every group the run leaves alone is printed: each one is a decision to read.
+  if (report.groupAnomalies.length > 0) {
+    console.log(
+      `group anomalies (${report.groupAnomalies.length}), whole group left alone:`,
+    );
+    for (const line of report.groupAnomalies) console.log(`  ${line}`);
+  }
+  // Only the per-row lines are capped: there can be one per row.
+  if (report.rowAnomalies.length > 0) {
+    console.log(
+      `unchanged rows in corrected groups (${report.rowAnomalies.length}), left as they are:`,
+    );
+    for (const line of report.rowAnomalies.slice(0, MAX_LISTED)) {
       console.log(`  ${line}`);
     }
-    if (report.anomalies.length > MAX_LISTED) {
-      console.log(`  and ${report.anomalies.length - MAX_LISTED} more`);
+    if (report.rowAnomalies.length > MAX_LISTED) {
+      console.log(`  and ${report.rowAnomalies.length - MAX_LISTED} more`);
     }
+  }
+
+  // The delete rule reads the insert's own minute: show how far past it the
+  // stamps land, and every group stamped near the real close.
+  for (const [expiry, widest] of report.pastMinute) {
+    console.log(
+      `largest seconds past the minute of any ts, ${expiry}: ` +
+        `${widest.seconds.toFixed(1)} s (${widest.label})`,
+    );
+  }
+  if (report.nearClose.length > 0) {
+    console.log(
+      `groups stamped within 2 minutes of the close (${report.nearClose.length}):`,
+    );
+    for (const line of report.nearClose) console.log(`  ${line}`);
   }
 
   console.log(
@@ -1009,6 +1184,8 @@ async function apply(
     if (!rollbackReady) {
       await mkdir(dirname(rollbackFile), { recursive: true });
       rollbackReady = true;
+      // Before the first statement, so a run that dies still shows the path.
+      console.log(`rollback file: ${rollbackFile}`);
     }
     await appendFile(rollbackFile, rollbackLines(statement, number), 'utf8');
 
@@ -1019,7 +1196,7 @@ async function apply(
       throw new Error(
         `statement ${number} (${statement.kind}, ${statement.rows} rows) failed: ${errorMessage(err)}. ` +
           `${statementsDone} statements before it were applied (${rowsChanged} rows changed); ` +
-          'none after it ran. Run again to finish.',
+          `none after it ran. Rollback file: ${rollbackFile}. Run again to finish.`,
         { cause: err },
       );
     }

@@ -143,6 +143,81 @@ export function seedRun(options: RunOptions): SeedRow[] {
   return rows;
 }
 
+/** The mids of an expiring run, per strike a side: on a 0.05 tick they sit on a 0.025 grid. */
+const EXPIRING_MIDS = [0.175, 0.15, 0.125, 0.1, 0.075] as const;
+/** Half a tick: the bid and ask sit this far either side of the mid. */
+const HALF_TICK = 0.025;
+
+export interface ExpiringRunOptions {
+  /** When the cron run started. */
+  nowMs: number;
+  /** When the insert landed (the stored `ts`). */
+  tsMs: number;
+  expiry?: string;
+  ticker?: string;
+  spot?: number;
+  /**
+   * Scales the stored IVs by 1 + this. At 4 hours of T a 0.2% bias moves the
+   * run start recovered from them by about a minute, which is the error the
+   * recovery has near the close; 0 leaves it good to a few seconds.
+   */
+  ivBias?: number;
+}
+
+/**
+ * One cron run of the old code a minute or so from the close, quoted the way a
+ * near-expiry contract is: the mid is 0.075 to 0.175 on a 0.05 tick, and the
+ * bid and ask sit a tick apart around it. The stored IV is the mid inverted
+ * with the time to 16:00 ET, so it is small (about 0.012) and rounded to 5
+ * places, which is what makes a recovered run start loose here. (With r = 0 any
+ * price between intrinsic and the spot inverts, so the quotes need no
+ * volatility behind them.)
+ */
+export function expiringRun(options: ExpiringRunOptions): SeedRow[] {
+  const {
+    nowMs,
+    tsMs,
+    expiry = HALF_DAY,
+    ticker = 'SPXW',
+    spot = 6800,
+    ivBias = 0,
+  } = options;
+  const close16 = Date.parse(getETCloseUtcIso(expiry) as string);
+  const tOld =
+    Math.max(close16 - nowMs, STRIKE_IV_MIN_T_MS) / STRIKE_IV_YEAR_MS;
+
+  const rows: SeedRow[] = [];
+  for (const [i, mid] of EXPIRING_MIDS.entries()) {
+    for (const side of ['put', 'call'] as const) {
+      // Further from the spot, cheaper: 1.5 points out for 0.175, 2.3 for 0.075.
+      const offset = 1.5 + i * 0.2;
+      const strike = side === 'call' ? spot + offset : spot - offset;
+      const stored = (price: number): string | null => {
+        const iv = impliedVolatility(price, spot, strike, tOld, side);
+        return iv == null ? null : (iv * (1 + ivBias)).toFixed(5);
+      };
+      const ivMid = stored(mid);
+      // The cron drops a row whose mid IV does not solve; so does the fixture.
+      if (ivMid == null) continue;
+      rows.push({
+        ticker,
+        strike: strike.toFixed(2),
+        side,
+        expiry,
+        spot: spot.toFixed(4),
+        ivMid,
+        ivBid: stored(Number((mid - HALF_TICK).toFixed(3))),
+        ivAsk: stored(Number((mid + HALF_TICK).toFixed(3))),
+        midPrice: mid.toFixed(4),
+        oi: 100,
+        volume: 10,
+        ts: tsText(tsMs, 123),
+      });
+    }
+  }
+  return rows;
+}
+
 /** The raw row `readGroups` would return for a seeded row, with a given id. */
 export function toRaw(row: SeedRow, id: number): RawRow {
   return {

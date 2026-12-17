@@ -13,21 +13,28 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { STRIKE_IV_MIN_T_MS } from '../../api/_lib/strike-iv-time.js';
+import {
+  STRIKE_IV_MIN_T_MS,
+  strikeIvTimeToExpiryYears,
+} from '../../api/_lib/strike-iv-time.js';
+import { impliedVolatility } from '../../src/utils/black-scholes.js';
 import {
   CHRISTMAS_EVE,
   CLOSE_13,
   CLOSE_16,
   HALF_DAY,
   at1127,
+  expiringRun,
   rawRun,
   seedRun,
+  toRaw,
 } from './strike-iv-half-day-test-helpers.js';
 import {
   buildDeleteStatement,
   buildGroup,
   buildUpdateStatement,
   classifyGroup,
+  clampStartMs,
   dayBoundsIso,
   defaultRollbackPath,
   halfDayDates,
@@ -124,6 +131,29 @@ describe('recoverRunStart', () => {
   it('returns null for a row stamped at or after the close it is measured against', () => {
     const rows = rawRun({ nowMs: MORNING, code: 'old' });
     expect(recoverRunStart(rows, CLOSE_16 + 1000, CLOSE_16, 0)).toBeNull();
+  });
+});
+
+describe('clampStartMs', () => {
+  const ts = at1127('17:59:08');
+  const minute = at1127('17:59:00');
+
+  it.each([
+    {
+      name: 'before the minute of the stamp',
+      recovered: minute - 2700,
+      want: minute,
+    },
+    {
+      name: 'in the minute of the stamp, before it',
+      recovered: minute + 3000,
+      want: minute + 3000,
+    },
+    { name: 'exactly at the minute', recovered: minute, want: minute },
+    { name: 'exactly at the stamp', recovered: ts, want: ts },
+    { name: 'after the stamp', recovered: ts + 4000, want: ts },
+  ])('keeps a start $name in [minute, ts]', ({ recovered, want }) => {
+    expect(clampStartMs(ts, recovered)).toBe(want);
   });
 });
 
@@ -307,41 +337,282 @@ describe('planGroup', () => {
     expect(plan.unchanged).toHaveLength(2);
   });
 
-  describe('a run scheduled at or after the real close', () => {
-    // Near the close a far strike prices at zero, so these runs use a 0.5 point
-    // step. The recovered start is good to a few seconds there, so the cases
-    // keep clear of the 15 s rounding edge.
+  // Near the close the quotes are expiring ones (mid 0.075 to 0.175 on a 0.05
+  // tick, IV stored to 5 places and about 0.013), so the recovered run start
+  // is loose: about +-3 s through 12:58 ET, +-12 s at 12:59 and +-35 s from
+  // 13:00 on. The delete decision does not use it: it reads the insert's own
+  // minute, which is the run's scheduled minute (a production read of every
+  // 11-27 insert from 12:54 to 13:05 ET shows each `ts` 5 to 13 s past its
+  // minute). The correction uses the start clamped into [that minute, ts].
+  describe('a run whose insert is in or after the real close minute', () => {
+    /** An expiring-quote group: the run starts at `clock` + 0.4 s, the insert lands `insertAfterMs` later. */
+    const expiringAt = (clock: string, insertAfterMs: number): Group => {
+      const startMs = at1127(clock) + 400;
+      return group(
+        expiringRun({ nowMs: startMs, tsMs: startMs + insertAfterMs }).map(
+          (row, i) => toRaw(row, i + 1),
+        ),
+      );
+    };
+    /** The same, with the insert stamped at an exact instant. */
+    const stampedAt = (startClock: string, tsClock: string): Group =>
+      group(
+        expiringRun({
+          nowMs: at1127(startClock),
+          tsMs: at1127(tsClock),
+        }).map((row, i) => toRaw(row, i + 1)),
+      );
+
     it.each([
       {
-        name: 'the 12:59:58 ET close-minute run',
-        at: '17:59:58',
+        name: 'the 12:59:00.4 ET run, inserted 5 s later',
+        at: '17:59:00',
+        after: 5000,
+        want: 'update',
+      },
+      {
+        name: 'the 12:59:00.4 ET run, inserted 10 s later',
+        at: '17:59:00',
+        after: 10_000,
+        want: 'update',
+      },
+      {
+        name: 'the 12:58:00.4 ET run, inserted 8 s later',
+        at: '17:58:00',
+        after: 8000,
+        want: 'update',
+      },
+      {
+        name: 'the 13:00:00.4 ET run, inserted 5 s later',
+        at: '18:00:00',
+        after: 5000,
         want: 'delete',
       },
-      { name: 'a run 40 s before the close', at: '17:59:20', want: 'update' },
-      { name: 'the 12:58 run', at: '17:58:00', want: 'update' },
-    ])('$name is a $want', ({ at, want }) => {
-      const plan = planGroup(oldGroup(at1127(at), 0.5));
-      expect(plan.kind).toBe(want);
+      {
+        name: 'the 13:00:00.4 ET run, inserted 10 s later',
+        at: '18:00:00',
+        after: 10_000,
+        want: 'delete',
+      },
+      {
+        name: 'the 13:01:00.4 ET run, inserted 5 s later',
+        at: '18:01:00',
+        after: 5000,
+        want: 'delete',
+      },
+    ])('$name is a $want', ({ at, after, want }) => {
+      expect(planGroup(expiringAt(at, after)).kind).toBe(want);
+    });
+
+    it.each([
+      {
+        name: 'a 12:59 run whose start is recovered two minutes late',
+        at: '17:59:00',
+        bias: 0.004,
+        want: 'update',
+      },
+      {
+        name: 'a 13:00 run whose start is recovered a minute early',
+        at: '18:00:00',
+        bias: -0.002,
+        want: 'delete',
+      },
+    ])(
+      'decides on the insert minute, not the recovered start: $name is a $want',
+      ({ at, bias, want }) => {
+        const startMs = at1127(at) + 400;
+        const g = group(
+          expiringRun({
+            nowMs: startMs,
+            tsMs: startMs + 5000,
+            ivBias: bias,
+          }).map((row, i) => toRaw(row, i + 1)),
+        );
+        // the premise: recovery is off by about a minute, across the close
+        const c = classifyGroup(g);
+        if (c.class !== 'old') throw new Error(`got ${c.class}`);
+        expect(Math.abs(c.runStartMs - startMs)).toBeGreaterThan(30_000);
+
+        const plan = planGroup(g);
+        expect(plan.kind).toBe(want);
+        // a corrected group never takes its T from a start after its stamp
+        if (plan.kind === 'update') expect(plan.usedStartMs).toBe(g.tsMs);
+      },
+    );
+
+    it('deletes an insert stamped exactly at the close, and corrects one stamped a second before it in the same minute', () => {
+      expect(planGroup(stampedAt('17:59:57', '18:00:00')).kind).toBe('delete');
+      // 12:59:44 is in the 12:59 minute and not past the 45 s mark: corrected
+      expect(planGroup(stampedAt('17:59:40', '17:59:44')).kind).toBe('update');
     });
 
     it('lists every row of a deleted group with its old mid IV and its full row', () => {
-      const rows = rawRun({
-        nowMs: at1127('17:59:58'),
-        code: 'old',
-        step: 0.5,
-      });
-      expect(rows.length).toBeGreaterThan(0);
-      const plan = planGroup(group(rows));
+      const g = expiringAt('18:00:00', 6000);
+      const plan = planGroup(g);
       if (plan.kind !== 'delete') throw new Error(`got ${plan.kind}`);
-      expect(plan.deletes.map((d) => d.id)).toEqual(rows.map((r) => r.id));
-      const first = plan.deletes[0];
-      expect(first).toEqual({
-        id: (rows[0] as RawRow).id,
-        oldIvMid: (rows[0] as RawRow).iv_mid,
+      expect(plan.deletes).toHaveLength(10);
+      expect(plan.deletes.map((d) => d.id)).toEqual(g.rows.map((r) => r.id));
+      expect(plan.deletes[0]).toEqual({
+        id: (g.rows[0] as RawRow).id,
+        oldIvMid: (g.rows[0] as RawRow).iv_mid,
         ticker: 'SPXW',
         expiry: HALF_DAY,
-        row: rows[0],
+        row: g.rows[0],
       });
+    });
+  });
+
+  describe('the correction of a run in the last minutes', () => {
+    /** The IV the live cron stores for a row of a run that started at `startMs`. */
+    const ivAt = (row: RawRow, startMs: number): number =>
+      impliedVolatility(
+        Number(row.mid_price),
+        Number(row.spot),
+        Number(row.strike),
+        strikeIvTimeToExpiryYears(HALF_DAY, startMs) as number,
+        row.side as 'call' | 'put',
+      ) as number;
+
+    const expiringGroup = (
+      startClock: string,
+      insertAfterMs: number,
+    ): Group => {
+      const startMs = at1127(startClock) + 400;
+      return group(
+        expiringRun({ nowMs: startMs, tsMs: startMs + insertAfterMs }).map(
+          (row, i) => toRaw(row, i + 1),
+        ),
+      );
+    };
+
+    it.each([
+      {
+        name: '12:59:00.4 ET, where T is floored at 60 s',
+        at: '17:59:00',
+        after: 5000,
+      },
+      { name: '12:58:00.4 ET, where it is not', at: '17:58:00', after: 8000 },
+    ])(
+      'clamps the recovered start into the insert minute and the stamp, for the run at $name',
+      ({ at, after }) => {
+        const g = expiringGroup(at, after);
+        const plan = planGroup(g);
+        if (plan.kind !== 'update') throw new Error(`got ${plan.kind}`);
+
+        const minuteMs = Math.floor(g.tsMs / 60_000) * 60_000;
+        // The recovered start falls before the minute the run was scheduled for ...
+        expect(plan.runStartMs).toBeLessThan(minuteMs);
+        // ... so the correction uses the minute, never a start before it.
+        expect(plan.usedStartMs).toBe(minuteMs);
+        expect(plan.factor).toBeCloseTo(
+          Math.sqrt(
+            (CLOSE_16 - minuteMs) /
+              Math.max(CLOSE_13 - minuteMs, STRIKE_IV_MIN_T_MS),
+          ),
+          6,
+        );
+
+        // Every new mid IV lies between what a start at the minute and a start
+        // at the stamp give (the cron's own bounds), to the 5 stored places.
+        expect(plan.updates).toHaveLength(10);
+        for (const [i, update] of plan.updates.entries()) {
+          const row = g.rows[i] as RawRow;
+          const bounds = [ivAt(row, minuteMs), ivAt(row, g.tsMs)];
+          expect(Number(update.ivMid)).toBeGreaterThanOrEqual(
+            Math.min(...bounds) - 1e-5,
+          );
+          expect(Number(update.ivMid)).toBeLessThanOrEqual(
+            Math.max(...bounds) + 1e-5,
+          );
+          // not the value an unclamped start (which is earlier) would store
+          expect(Number(update.ivMid)).not.toBeCloseTo(
+            ivAt(row, plan.runStartMs),
+            4,
+          );
+        }
+      },
+    );
+
+    it('clamps a recovered start that falls after the stamp down to the stamp', () => {
+      // the quotes were priced for a start at 12:58:30 ET, but the row is
+      // stamped at 12:58:22: no start after the insert is possible
+      const g = group(
+        expiringRun({
+          nowMs: at1127('17:58:30') + 400,
+          tsMs: at1127('17:58:22'),
+        }).map((row, i) => toRaw(row, i + 1)),
+      );
+      const plan = planGroup(g);
+      if (plan.kind !== 'update') throw new Error(`got ${plan.kind}`);
+      expect(plan.runStartMs).toBeGreaterThan(g.tsMs);
+      expect(plan.usedStartMs).toBe(g.tsMs);
+    });
+  });
+
+  describe('an insert in the minutes around the close that is long past its minute', () => {
+    // More than 45 s past its minute, the insert may not belong to the minute
+    // it landed in (a slow run), so the group is listed and left alone.
+    it.each([
+      {
+        name: 'a 12:59 run stamped 12:59:50',
+        start: '17:59:44',
+        ts: '17:59:50',
+        want: 'ambiguous-minute',
+      },
+      {
+        name: 'a 13:00 run stamped 13:00:50',
+        start: '18:00:44',
+        ts: '18:00:50',
+        want: 'ambiguous-minute',
+      },
+      {
+        name: 'a 12:52 run stamped 12:52:50, 7 minutes out',
+        start: '17:52:44',
+        ts: '17:52:50',
+        want: 'ambiguous-minute',
+      },
+      {
+        name: 'a 12:49 run stamped 12:49:50, over 10 minutes out',
+        start: '17:49:44',
+        ts: '17:49:50',
+        want: 'update',
+      },
+      {
+        name: 'a 13:07 run stamped 13:07:50, 7 minutes after',
+        start: '18:07:44',
+        ts: '18:07:50',
+        want: 'ambiguous-minute',
+      },
+      {
+        name: 'a 13:12 run stamped 13:12:50, over 10 minutes after',
+        start: '18:12:44',
+        ts: '18:12:50',
+        want: 'delete',
+      },
+      {
+        name: 'a 12:59 run stamped exactly 45 s past its minute',
+        start: '17:59:40',
+        ts: '17:59:45',
+        want: 'update',
+      },
+      {
+        name: 'a 12:59 run stamped 45.1 s past its minute',
+        start: '17:59:40',
+        ts: '17:59:45.1',
+        want: 'ambiguous-minute',
+      },
+    ])('$name is $want', ({ start, ts, want }) => {
+      const g = group(
+        expiringRun({ nowMs: at1127(start), tsMs: at1127(ts) }).map((row, i) =>
+          toRaw(row, i + 1),
+        ),
+      );
+      const plan = planGroup(g);
+      expect(plan.kind).toBe(want);
+      if (plan.kind === 'ambiguous-minute') {
+        expect(plan.group).toBe(g);
+        expect(Number.isFinite(plan.runStartMs)).toBe(true);
+      }
     });
   });
 
@@ -370,6 +641,7 @@ const updatePlan = (size: number): UpdatePlan => ({
   kind: 'update',
   group: emptyGroup,
   runStartMs: MORNING,
+  usedStartMs: MORNING,
   factor: 1.3,
   updates: Array.from({ length: size }, (_, i) => ({
     id: String(i + 1),

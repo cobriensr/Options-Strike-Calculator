@@ -48,9 +48,15 @@ vi.mock('../../api/_lib/db.js', () => ({
 
 import { applyMigration } from '../../api/__tests__/pglite-migrations';
 import {
+  STRIKE_IV_MIN_T_MS,
+  STRIKE_IV_YEAR_MS,
+} from '../../api/_lib/strike-iv-time.js';
+import { impliedVolatility } from '../../src/utils/black-scholes.js';
+import {
   CHRISTMAS_EVE,
   HALF_DAY,
   at1127,
+  expiringRun,
   seedRun,
   type RunOptions,
   type SeedRow,
@@ -236,18 +242,18 @@ const inGroup = (row: Stored, ticker: string, tsPrefix: string): boolean =>
 //
 //   SPY   old run 08:30 CT                          corrected  (spot 600, 0.5 steps)
 //   SPXW  old run 08:30 CT, 09:30 CT, 11:58 CT      corrected  (11:58 CT = 17:58Z)
-//   SPXW  old run 11:59:58 CT, the close-minute run  deleted    (17:59:58Z)
+//   SPXW  old run 12:00:00.4 CT, inserted 12:00:06  deleted    (the close minute, 18:00Z)
 //   SPXW  expiry 11-30, written on 11-27            not the half day's expiry
 //   SPXW  expiry 11-27, written on 11-26            not written on the half day
 //   SPXW  expiry 12-24, fixed run on 12-24          already right
 const A = at1127('14:30:00');
 const B = at1127('15:30:00');
 const D = at1127('17:58:00');
-const C = at1127('17:59:58');
+const C = at1127('18:00:00') + 400;
 const SPXW_A = oldRun({ nowMs: A });
 const SPXW_B = oldRun({ nowMs: B });
 const SPXW_D = oldRun({ nowMs: D, step: 0.5 });
-const SPXW_C = oldRun({ nowMs: C, step: 0.5 });
+const SPXW_C = oldRun({ nowMs: C, tsMs: C + 6000, step: 0.5 });
 const SPY_A = oldRun({ nowMs: A, ticker: 'SPY', spot: 600, step: 0.5 });
 const OTHER_EXPIRY = seedRun({
   nowMs: A,
@@ -311,22 +317,22 @@ describe('the dry run', () => {
     expect(out).toMatch(/DRY-RUN: nothing written/);
   });
 
-  it('shows two hand-check rows per class: ts, run start, old and new IVs, factor', async () => {
+  it('shows two hand-check rows per class: ts, recovered and clamped start, old and new IVs, factor', async () => {
     await scene();
     await dryRun();
     const out = lines(log);
 
     const corrected = out.split('\n').filter((l) => l.includes('[corrected]'));
     expect(corrected).toHaveLength(2);
-    // the first group of the day: 08:30:01 CT stamp, run start 08:30:00 CT
+    // the first group of the day: 08:30:01 CT stamp, both starts 08:30:00 CT
     expect(corrected[0]).toMatch(
-      /SPY 2026-11-27 ts 08:30:01 CT run start 08:30:0\d CT id \d+ (call|put) [\d.]+: iv_mid 0\.\d{5} -> 0\.\d{5}, iv_bid 0\.\d{5} -> 0\.\d{5}, iv_ask 0\.\d{5} -> 0\.\d{5}, factor 1\.3\d{3}/,
+      /SPY 2026-11-27 ts 08:30:01 CT recovered start 08:30:0\d CT, clamped start 08:30:0\d CT, id \d+ (call|put) [\d.]+: iv_mid 0\.\d{5} -> 0\.\d{5}, iv_bid 0\.\d{5} -> 0\.\d{5}, iv_ask 0\.\d{5} -> 0\.\d{5}, factor 1\.3\d{3}/,
     );
     // the last: the 11:58 CT run
     expect(corrected[1]).toMatch(/SPXW 2026-11-27 ts 11:58:01 CT/);
 
     expect(out).toMatch(
-      /\[deleted\] SPXW 2026-11-27 ts 11:59:59 CT .*-> deleted/,
+      /\[deleted\] SPXW 2026-11-27 ts 12:00:06 CT .*-> deleted/,
     );
     expect(out).toMatch(
       /\[already right\] SPXW 2026-12-24 ts 09:10:01 CT .*\(left as it is\)/,
@@ -345,6 +351,101 @@ describe('the dry run', () => {
     expect(rows).toEqual(expect.arrayContaining([10, 30]));
     expect(out).not.toMatch(/2026-11-30/);
     expect(out).not.toMatch(/ts 09:00:0\d CT/); // 11-26 15:00Z is 09:00 CT
+  });
+
+  it('lists the groups stamped within 2 minutes of the close, in every class, with both starts and the decision', async () => {
+    const start = at1127('17:59:00') + 400;
+    await seed([
+      // corrected: the 12:59 run, inserted 5 s later
+      ...expiringRun({ nowMs: start, tsMs: start + 5000, ticker: 'SPXW' }),
+      // deleted: the 13:00 run
+      ...expiringRun({
+        nowMs: start + 60_000,
+        tsMs: start + 65_000,
+        ticker: 'SPY',
+      }),
+      // already right: the fixed code's 12:59 run
+      ...seedRun({
+        nowMs: start,
+        code: 'fixed',
+        tsMs: start + 5000,
+        step: 0.5,
+        ticker: 'QQQ',
+      }),
+      // neither: priced for a 12:30 start, stamped 29 minutes later
+      ...seedRun({
+        nowMs: at1127('17:30:00'),
+        code: 'old',
+        tsMs: start + 6000,
+        ticker: 'IWM',
+      }),
+      // ambiguous: a 13:00 run stamped 50 s into its minute
+      ...expiringRun({
+        nowMs: at1127('18:00:44'),
+        tsMs: at1127('18:00:50'),
+        ticker: 'NVDA',
+      }),
+      // 117 s before the close: in the list; 125 s before it: not
+      ...seedRun({
+        nowMs: at1127('17:58:01'),
+        code: 'old',
+        tsMs: at1127('17:58:03'),
+        step: 0.5,
+        ticker: 'TSLA',
+      }),
+      ...seedRun({
+        nowMs: at1127('17:57:53'),
+        code: 'old',
+        tsMs: at1127('17:57:55'),
+        step: 0.5,
+        ticker: 'META',
+      }),
+      // far from the close: not in the list
+      ...seedRun({ nowMs: A, code: 'old', ticker: 'MU' }),
+    ]);
+
+    expect(await dryRun()).toBe(0);
+    const out = lines(log);
+
+    expect(out).toMatch(/groups stamped within 2 minutes of the close \(6\):/);
+    const near = out
+      .split('\n')
+      .filter((l) => /, \d+ rows, recovered start .* -> /.test(l));
+    expect(near).toHaveLength(6);
+    expect(near.some((l) => l.includes('TSLA'))).toBe(true);
+    expect(near.some((l) => l.includes('META'))).toBe(false);
+    // ts to a tenth of a second, row count, both starts, then the decision
+    expect(near.find((l) => l.includes('SPXW'))).toMatch(
+      /SPXW 2026-11-27 ts 11:59:05\.4 CT, 10 rows, recovered start 11:58:5\d\.\d CT, clamped start 11:59:00\.0 CT -> corrected$/,
+    );
+    expect(near.find((l) => l.includes('SPY'))).toMatch(
+      /SPY 2026-11-27 ts 12:00:05\.4 CT, 10 rows, recovered start 12:00:0\d\.\d CT, clamped start 12:00:0\d\.\d CT -> deleted$/,
+    );
+    expect(near.find((l) => l.includes('QQQ'))).toMatch(
+      /QQQ 2026-11-27 ts 11:59:05\.4 CT, \d+ rows, recovered start 11:5[89]:\d\d\.\d CT, clamped start 11:59:0\d\.\d CT -> left alone \(already right\)$/,
+    );
+    expect(near.find((l) => l.includes('IWM'))).toMatch(
+      /IWM 2026-11-27 ts 11:59:06\.4 CT, \d+ rows, recovered start none, clamped start none -> left alone \(neither\)$/,
+    );
+    expect(near.find((l) => l.includes('NVDA'))).toMatch(
+      /NVDA 2026-11-27 ts 12:00:50\.0 CT, 10 rows, recovered start 12:00:\d\d\.\d CT, clamped start 12:00:\d\d\.\d CT -> left alone \(ambiguous minute\)$/,
+    );
+    // the 08:30 CT group is far from the close
+    expect(near.some((l) => l.includes('MU'))).toBe(false);
+  });
+
+  it('prints the largest number of seconds a ts lands past its minute, per half day', async () => {
+    await scene();
+    await dryRun();
+    const out = lines(log);
+    // the scene stamps its runs 1.5 s after the start, except the close-minute
+    // run, inserted 6.4 s past its minute (12:00:06.4 CT)
+    expect(out).toMatch(
+      /largest seconds past the minute of any ts, 2026-11-27: 6\.4 s \(SPXW ts 12:00:06 CT\)/,
+    );
+    expect(out).toMatch(
+      /largest seconds past the minute of any ts, 2026-12-24: 1\.5 s \(SPXW ts 09:10:01 CT\)/,
+    );
   });
 });
 
@@ -392,9 +493,9 @@ describe('--apply', () => {
       expect(row.iv_mid).not.toBe(old.iv_mid);
     }
 
-    // the close-minute run is gone
+    // the close-minute run (inserted 12:00:06 CT) is gone
     expect(
-      after.filter((r) => inGroup(r, 'SPXW', '2026-11-27T17:59:59')),
+      after.filter((r) => inGroup(r, 'SPXW', '2026-11-27T18:00:06')),
     ).toEqual([]);
 
     // everything else is bit for bit what it was
@@ -469,6 +570,55 @@ describe('--apply', () => {
     expect(gone.expiry).toBe(HALF_DAY);
   });
 
+  it('prints the rollback file path before the first statement runs', async () => {
+    await scene();
+    let printedBeforeFirstWrite = false;
+    hooks.beforeWrite = (n) => {
+      if (n === 1) {
+        printedBeforeFirstWrite = lines(log)
+          .split('\n')
+          .includes(`rollback file: ${rollback}`);
+      }
+    };
+
+    await apply();
+
+    expect(printedBeforeFirstWrite).toBe(true);
+  });
+
+  it('with realistic expiring quotes, corrects the 12:59 run within the clamped bound and deletes the 13:00 run', async () => {
+    // mid 0.075-0.175 on a 0.05 tick, IV stored to 5 places: the recovered
+    // start of the 12:59 run falls before its minute, so only the clamp keeps
+    // T at the 60 s the live cron would have used.
+    const start = at1127('17:59:00') + 400;
+    const first = expiringRun({ nowMs: start, tsMs: start + 5000 });
+    const second = expiringRun({ nowMs: start + 60_000, tsMs: start + 70_000 });
+    await seed([...first, ...second]);
+
+    expect(await apply()).toBe(0);
+
+    expect(writes).toEqual([
+      { kind: 'UPDATE', rows: 10 },
+      { kind: 'DELETE', rows: 10 },
+    ]);
+    const after = await table();
+    expect(after).toHaveLength(10);
+    const mids = new Map(
+      first.map((r) => [`${r.strike}|${r.side}`, r.midPrice]),
+    );
+    for (const row of after) {
+      const want = impliedVolatility(
+        Number(mids.get(`${row.strike}|${row.side}`)),
+        6800,
+        Number(row.strike),
+        STRIKE_IV_MIN_T_MS / STRIKE_IV_YEAR_MS,
+        row.side as 'call' | 'put',
+      );
+      expect(row.iv_mid).toBe((want as number).toFixed(5));
+      expect(row.ts.startsWith('2026-11-27T17:59:05')).toBe(true);
+    }
+  });
+
   it('is a no-op the second time: the corrected rows classify as already right', async () => {
     await scene();
     await apply();
@@ -532,7 +682,7 @@ describe('--apply', () => {
   it('does not delete a row whose mid IV changed since the read', async () => {
     await scene();
     const victim = (await table()).find((r) =>
-      inGroup(r, 'SPXW', '2026-11-27T17:59:59'),
+      inGroup(r, 'SPXW', '2026-11-27T18:00:06'),
     ) as Stored;
     hooks.beforeWrite = async (n) => {
       if (n === 2) {
@@ -569,7 +719,7 @@ describe('anomalies', () => {
     expect(out).toMatch(
       /SPXW 2026-11-27\s+neither \(anomaly\)\s+groups\s+1\s+rows\s+10\b/,
     );
-    expect(out).toMatch(/anomalies \(1\), left alone:/);
+    expect(out).toMatch(/group anomalies \(1\), whole group left alone:/);
     expect(out).toMatch(
       /SPXW 2026-11-27 ts 08:50:00 CT: 10 rows, run start not recovered, left alone/,
     );
@@ -589,12 +739,91 @@ describe('anomalies', () => {
 
     expect(writes).toEqual([{ kind: 'UPDATE', rows: 9 }]);
     const out = lines(log);
-    expect(out).toMatch(/anomalies \(1\), left alone:/);
+    expect(out).toMatch(
+      /unchanged rows in corrected groups \(1\), left as they are:/,
+    );
+    expect(out).not.toMatch(/group anomalies/);
     expect(out).toMatch(/left unchanged \(the new mid IV is null or above 5\)/);
     const stored = await table();
     expect(
       stored.filter((r) => r.iv_mid === (run[4] as SeedRow).ivMid),
     ).toHaveLength(1);
+  });
+
+  it('lists an insert long past its minute near the close, and leaves it alone', async () => {
+    // a 12:59 run stamped 12:59:50: its minute is not safe to read
+    const odd = expiringRun({
+      nowMs: at1127('17:59:44'),
+      tsMs: at1127('17:59:50'),
+    });
+    await seed(odd);
+    const before = await table();
+
+    expect(await dryRun()).toBe(0);
+    const out = lines(log);
+    expect(out).toMatch(
+      /SPXW 2026-11-27\s+old, ambiguous minute \(anomaly\)\s+groups\s+1\s+rows\s+10\b/,
+    );
+    expect(out).toMatch(/group anomalies \(1\), whole group left alone:/);
+    expect(out).toMatch(
+      /SPXW 2026-11-27 ts 11:59:50 CT: 10 rows, stamped 50\.0 s past its minute within 10 minutes of the close, left alone/,
+    );
+    expect(out).toMatch(/--apply would send 0 UPDATE and 0 DELETE/);
+
+    expect(await apply()).toBe(0);
+    expect(writes).toEqual([]);
+    expect(await table()).toEqual(before);
+  });
+
+  it('prints every group-level anomaly and caps only the per-row lines', async () => {
+    // 45 groups priced for a run 20 minutes before their stamp: neither
+    const neither = Array.from({ length: 45 }, (_, i) =>
+      seedRun({
+        nowMs: A,
+        code: 'old',
+        tsMs: A + 20 * 60_000 + i * 1000,
+        ticker: 'SPXW',
+      }),
+    ).flat();
+    // 45 corrected groups, each with one row that stays unchanged
+    const corrected = Array.from({ length: 45 }, (_, i) => {
+      const run = seedRun({
+        nowMs: B + i * 30_000,
+        code: 'old',
+        ticker: 'SPY',
+        spot: 600,
+        step: 0.5,
+      });
+      run[4] = { ...(run[4] as SeedRow), midPrice: '0.0000' };
+      return run;
+    }).flat();
+    await seed([...neither, ...corrected]);
+
+    expect(await dryRun()).toBe(0);
+    const out = lines(log);
+
+    expect(out).toMatch(/group anomalies \(45\), whole group left alone:/);
+    const groupLines = out
+      .split('\n')
+      .filter((l) =>
+        /^ {2}SPXW 2026-11-27 ts .*run start not recovered/.test(l),
+      );
+    expect(groupLines).toHaveLength(45);
+    // no "and N more" under the group-level list
+    const groupSection = out.slice(
+      out.indexOf('group anomalies'),
+      out.indexOf('unchanged rows in corrected groups'),
+    );
+    expect(groupSection).not.toMatch(/and \d+ more/);
+
+    expect(out).toMatch(
+      /unchanged rows in corrected groups \(45\), left as they are:/,
+    );
+    const rowLines = out
+      .split('\n')
+      .filter((l) => /^ {2}SPY 2026-11-27 ts .*left unchanged/.test(l));
+    expect(rowLines).toHaveLength(40);
+    expect(out).toMatch(/ {2}and 5 more/);
   });
 });
 
@@ -667,6 +896,8 @@ describe('failures', () => {
     expect(err).toMatch(
       /1 statements before it were applied \(496 rows changed\); none after it ran/,
     );
+    // the failed run's error says where the rollback file is
+    expect(err).toContain(`Rollback file: ${rollback}`);
     // only the first statement's rows were corrected
     const stored = await table();
     const corrected = stored.filter(
