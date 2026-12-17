@@ -395,18 +395,29 @@ async function runSchwab(): Promise<void> {
 log(`Stocks view Phase 0 probe: UW + Schwab, ${new Date().toISOString()}`);
 log(`output dir: ${OUT_DIR}`);
 
-try {
-  const apiKey = process.env.UW_API_KEY;
-  if (apiKey) {
+// Each section has its own try/catch, so a throw in one (a failed write of a
+// raw response, say) cannot skip the other. A throw in either sets exit code 1.
+let exitCode = 0;
+
+const apiKey = process.env.UW_API_KEY;
+if (apiKey) {
+  try {
     await runUw(apiKey);
-  } else {
-    log('\nUW_API_KEY is not set: skipping the Unusual Whales section');
+  } catch (err) {
+    exitCode = 1;
+    log(`\nUW SECTION ABORTED: ${errorText(err)}`);
   }
+} else {
+  log('\nUW_API_KEY is not set: skipping the Unusual Whales section');
+}
+
+try {
   await runSchwab();
 } catch (err) {
-  log(`\nPROBE ABORTED: ${errorText(err)}`);
+  exitCode = 1;
+  log(`\nSCHWAB SECTION ABORTED: ${errorText(err)}`);
 }
 
 writeFileSync(join(OUT_DIR, 'run.log'), `${printed.join('\n')}\n`);
 console.log(`\nrun log: ${join(OUT_DIR, 'run.log')}`);
-process.exit(0);
+process.exit(exitCode);
