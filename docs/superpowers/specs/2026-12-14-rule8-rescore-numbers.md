@@ -419,6 +419,82 @@ K2 and K6 sit under "Key signals that predicted the outcome" and "What worked". 
   - Comment fix: the comments that say "every source but SPX Net Flow" now say "the four confirming flow sources".
 - Any test that pins E11's old point (2) is re-pinned to the new text.
 
+## Phase 4: the ETF Tides after the history repair, and the flow_reliability chart (owner decision 2026-12-17)
+
+The ETF tide history repair (`docs/superpowers/plans/2026-12-16-etf-tide-history-repair.md`, done 2026-12-17) refilled SPY and QQQ ETF Tide from 2026-02-11 to 2026-11-06 and corrected the 8 raw ETF feature columns. Phase 3 scored the two ETF Tides on only 41 days, because the other days held zeros. On 2026-12-17 the owner asked for the ETF lines to be rescored and the chart relabelled in one pass ("yes, do the rescore and chart relabel together"). Worktree `.worktrees/rule8-etf`, branch `fix/rule8-etf-rescore`.
+
+### The rescore
+
+- **Same script and day set as Phase 3:** frame B over the 152 days to 2026-12-15 that have a 9:00 CT SPX price. Report: `docs/tmp/flow-rescore-900-etf-2026-12-17.md` in the main checkout (git-ignored, aggregates only).
+- **Frame check:** the five sources the repair didn't touch reproduce Phase 3's hits exactly: Market Tide 85/152, SPX Net Flow 69/152, SPY Net Flow 78/152, QQQ Net Flow 75/152, 0DTE Index 17/40.
+- **SPY ETF Tide:** 85/152 = 56% (Wilson 95% interval 48.0–63.6%), 5.9 points over its chance bar; Fisher p 0.19.
+- **QQQ ETF Tide:** 88/152 = 58% (49.9–65.4%), 7.9 points over its bar; Fisher p 0.074. Across the seven sources, BH q is 0.45 for both ETF Tides.
+- **By side:** each ETF Tide is right about as often when it leans up as when it leans down: SPY 41/74 = 55% and 44/78 = 56%; QQQ 42/73 = 58% and 46/79 = 58%.
+- **Sensitivity, recorded here and not in the prompt (as Phase 3 did):** scored against the 9:05 CT price, SPY ETF Tide is 58% and QQQ ETF Tide 61% (53–69%, p 0.009, q 0.064). Against the 8:30 open, 58% and 61% (QQQ q 0.041). So QQQ ETF Tide sits on the edge: a 5-minute shift in the start price moves its interval wholly above 50%.
+- **By VIX (frame B):** below 25, SPY 72/126 = 57% and QQQ 73/126 = 58%; at 25 and up, 8/15 and 10/15, too few days to judge.
+
+Rulings:
+
+- **Ruling: keep the 152-day set** rather than extend it through 2026-12-16. Extending it would move every other Rule 8 figure and every pinned sentence for one more day. Cost if wrong: the ETF figures leave out one day.
+- **Ruling: print QQQ ETF Tide's interval as 50–65% and say it just touches 50%.** Its lower bound is 49.9%. With that clause, Rule 8's frame sentence ("no source's 95% interval sits wholly above or below 50%") stays true and readable. Cost if wrong: a reader takes the rounded 50% as a clear edge, which the clause is there to stop.
+- **Ruling: no separate adversarial spec review for this phase.** It extends a twice-reviewed spec with figures and wording only, and the Strict tier (below) puts the `analyze-prompt-reviewer` and the `code-reviewer` on every line before the owner reads the diff. Cost if wrong: a wording flaw reaches the owner's read instead of being caught first.
+
+### Phase 4a: the flow_reliability chart and its plot guidance
+
+**Why:** the regenerated flow_reliability write-up of 2026-12-16 recommended fading SPX Net Flow at 45%, though it noted the interval includes 50%. The chart pushes it there: the legend calls every bar under 45% "Anti-signal (<45%)", and the footer lists every source under 40% after "Fade:" and every source at 55% or more after "Trust:", with or without a star.
+
+`ml/src/visualize.py`, `plot_flow_reliability`:
+
+- **Colors stay** (green at 55% or more, gray 45–55%, red under 45%, by the point estimate). The legend labels become `Above chance (55%+)`, `Near chance (45–55%)` and `Below chance (under 45%)`.
+- **The footer** no longer says "Trust" or "Fade". It names only sources whose interval excludes 50%, as `95% interval above 50%: <names>` and `95% interval below 50%: <names>` (each part only when it has a name), and always ends with `* = 95% interval excludes 50%. A bar without * is within chance, whatever its color.` The `< 0.40` cut goes away.
+- The docstring says the colors follow the point estimate and only the star marks a difference from chance.
+
+`api/_lib/plot-analysis-prompts.ts`:
+
+- **`SRC_FLOW_RELIABILITY`**: sync the legend and footer lines with the code above (the block's footer comment now quotes `Trust: X, Y | Fade: Z`). Add a "Last synced" line for this change to the DRIFT RISK header comment.
+- **The flow_reliability description**: replace `Sources are colored green (>55%, useful), gray (45-55%, coin flip), or red (<45%, anti-signal). An asterisk (*) marks sources where the CI excludes 50% (statistically significant).` with `Sources are colored by their point estimate alone: green (55% or more, above chance), gray (45-55%, near chance) or red (under 45%, below chance). An asterisk (*) marks sources whose 95% CI excludes 50%; a bar without one is within what luck can produce, whatever its color.`
+- **Guidance point (1)**: `(1) which sources are statistically significant — only those with * should be trusted for directional calls, and a source below 50% without * is chance, not a signal to fade,`
+- **Guidance point (4)**: `(4) any source that moved to another color band compared to previous runs; runs before 2026-12-14 scored the sign of NCP alone, and runs before 2026-12-17 scored the SPY and QQQ ETF Tides on fewer days, because their stored history held zeros, so a move against those runs may be the method or the data, not the market.` Points (2) and (3) are unchanged: (2) quotes SPX Net Flow's 45% on 152 days, which Phase 4 doesn't move.
+- **flow_by_vix guidance point (4)**: after `flag any bar where the implied CI overlaps 50%`, add `; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade`. Why: the 2026-12-16 flow_by_vix write-up called the other sources "anti-signals" at VIX 20 and up on buckets of a few days.
+
+Tests (same commit):
+
+- `ml/tests/test_visualize.py`: the three new legend labels; a footer with no "Trust" or "Fade"; a source at 42% whose interval includes 50% is not named in the footer; a starred source below 50% is named after `95% interval below 50%:`.
+- `api/__tests__/plot-analysis-prompts.test.ts`: re-pin the test that keeps `red (<45%, anti-signal)` and `flipped from useful to anti-signal` to the new description and point (4); pin the new point (1) clause and the flow_by_vix clause; the flow_reliability block (description, guidance and source) contains no `anti-signal`, `Trust:` or `Fade:`.
+
+### Phase 4b: the ETF Tide figures in the analyze prompt
+
+Each item replaces the whole line or sentence it names. Every other Phase 3 line stays, including the frame sentence, E5b and the weights.
+
+`api/_lib/analyze-prompts.ts`:
+
+- **E5, Market Tide line**: `- Market Tide: 56% (95% interval 48–64%) — about 6 points above chance, within what luck can produce`. Why: "the best record of the sources scored on all 152 days" is now false; QQQ ETF Tide scored 58% on the same days.
+- **E5, the ETF line** becomes two lines, in its place (after SPY Net Flow, before the 0DTE Index):
+  - `- QQQ ETF Tide: 58% (50–65%) — the best record of the seven, about 8 points above chance; its interval just touches 50%, so luck can't be ruled out`
+  - `- SPY ETF Tide: 56% (48–64%) — about 6 points above chance, within what luck can produce`
+- **Weighting item 1**: `1. Market Tide (30%) — broad market context`. Same reason as the Market Tide line.
+- **E9** (ETF Tide section): replace `Their directional accuracy can't be judged yet: they were scored on only 41 of 152 days (Rule 8).` with `Scored on all 152 days, SPY ETF Tide called SPX's direction after 9:00 AM CT 56% of the time and QQQ ETF Tide 58%: a few points above chance, within what luck can produce (Rule 8).` The sentences around it are unchanged.
+- **E10** (directionalOpportunity criterion 2): replace its middle sentence with `The sources this check names have no proven edge after 9:00 either: QQQ ETF Tide (58%), Market Tide (56%) and SPY ETF Tide (56%) sit a few points above chance, but none has a 95% interval wholly above 50%; QQQ Net Flow (49%) is about at chance (Rule 8).` Its first and last sentences are unchanged.
+
+`docs/TRADING_WORKFLOW.md`, **W1**: replace `The ETF Tides (59%, 61%) and the 0DTE Index (42%) were scored on only 40–41 days, too few to judge.` with `SPY ETF Tide 56% and QQQ ETF Tide 58%, rescored after their stored history was repaired, also sit a few points above chance, within luck. The 0DTE Index (42%) was scored on only 40 days, too few to judge.`
+
+Tests (same commit), `api/__tests__/analyze-prompts.test.ts`:
+
+- Re-pin `RULE8_SOURCE_LINES` (the Market Tide line and the two ETF lines, in prompt order), `DIRECTIONAL_CHECK_LINE`, the E9 pin and any pin of weighting item 1.
+- Ban the retired text: `'41 of the 152 days'`, `'41 of 152 days'`, `'scored on only 41 days'`, `'59% (43–72%)'`, `'61% (46–74%)'`, `"can't be judged yet"`, `'the best record of the sources scored on all 152 days'`, `'the best directional record of the sources scored on all 152 days'`.
+
+Q4's item "Use [the ETF Tides] as a core signal, right after E9 says their accuracy can't be judged" no longer applies: E9 now gives figures in line with Market Tide's. The other Q4 items stand.
+
+### Review, shipping and the regeneration
+
+- **Tier: Strict** for 4b (`analyze-prompt-reviewer`, then the `code-reviewer` on Sonnet, every fix re-reviewed until `pass`); Full for 4a (`code-reviewer`). Both are held on the branch until the owner has read the diff, then pushed together.
+- **After the push and the Vercel deploy** (the plot guidance is read by the deployed `api/ml/analyze-plots.ts`), with Neon awake (05:05–17:30 CT):
+  1. Run the ML pipeline (`make all` in `ml/`), which writes `ml/plots/*.png`, `ml/findings.json` and the `ml_findings` row.
+  2. Upload `ml/plots/*.png` to Blob `ml-plots/latest/`, as the `ml-pipeline.yml` "Upload plots to Vercel Blob" step does.
+  3. Trigger `POST /api/ml/analyze-plots` with `CRON_SECRET`, as on 2026-12-16 (about $3).
+  4. Commit `ml/plots/*.png` and `ml/findings.json`.
+  5. Read the new flow_reliability and flow_by_vix write-ups: neither should recommend fading a source whose interval includes 50%.
+
 ## Data, cost and placement
 
 No migration, env var, endpoint or data change.
