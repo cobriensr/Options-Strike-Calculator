@@ -187,7 +187,30 @@ Single asyncio process:
      retries; ON CONFLICT dedup skips don't count. When a handler that
      sets `isolate_bad_rows` splits a batch that failed on bad rows, only
      the rows the split dropped or left unresolved count in `lost_rows`;
-     the rows it wrote count in `write_count`. `dupes_dropped` counts the
+     the rows it wrote count in `write_count`.
+
+     A split that loses rows sends one Sentry exception (tag `stage=flush`)
+     and one `flush failed` log line, both with `batch_size`, `lost_rows`,
+     `split_calls` (the extra `_flush` calls it made), `stop_reason` and
+     `sample` (the first row it dropped, else the first row it left
+     unresolved, cut to 500 characters). `stop_reason` says why it stopped:
+     `done` (it reached every row), `budget` (it spent `SPLIT_CALL_BUDGET`,
+     64, extra calls; one bad row in a 500-row batch costs about 18, so two in
+     a 5,000-row batch fit), `error` (an error that is not about the rows, a
+     timeout or a deadlock, stopped it) or `shutdown` (the process is
+     stopping: a split already running stops at its next call, and none starts).
+     The rows it had not reached count in `lost_rows`. When it wrote every row
+     it sends no exception, only an info line, `flush split recovered`, with
+     `batch_size` and `split_calls`. A split that dropped every row, or ended on
+     the budget, also turns splitting off for that handler for
+     `SPLIT_COOLDOWN_S`, 60 s, and its report carries `cooldown_s` (60.0). The
+     cost: for those 60 s a failed batch is lost whole as before, even one with
+     a single bad row, and its `flush failed` Sentry context has only
+     `batch_size`, so lost batches right after a report with `cooldown_s` are
+     the cooldown at work. On `option_trades`, which runs two flush tasks, both
+     can split before either starts the cooldown.
+
+     `dupes_dropped` counts the
      second copies of a trade that the mirror sockets deliver and the
      option-trade handlers drop before their queue. It is not backpressure,
      so it never reaches `drop_count` or the drop reporter. `single_copy`
