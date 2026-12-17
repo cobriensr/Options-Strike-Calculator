@@ -907,8 +907,9 @@ class TestConnectionRetryOnly:
         ``ValueError``. asyncpg 0.32 never raises it, but it is still handled as
         before: ``is_transient_db_error`` calls it transient (it is an
         ``InterfaceError``), and ``connection_retry_only`` raises it at once (it is a
-        ``ValueError``). It is the only class that reaches the ``ValueError`` entry of
-        ``_NEVER_RETRIED_CONNECTION_ONLY``."""
+        ``ValueError``). It is one of two classes (with ``ClientConfigurationError``,
+        also an ``InterfaceError`` and a ``ValueError``) that reach the ``ValueError``
+        entry of ``_NEVER_RETRIED_CONNECTION_ONLY``."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=asyncpg.exceptions._base.DataError("bad value"))
         pool = self._pool_acquiring(conn, "ok", "ok")
