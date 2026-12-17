@@ -437,8 +437,8 @@ describe('every vercel.json crontab', () => {
   const schedules = cfg.crons.map((c) => c.schedule);
   const at = new Date('2026-12-14T15:00:00Z');
 
-  it('has the 89 crontabs left after fetch-strike-trade-volume went', () => {
-    expect(schedules).toHaveLength(89);
+  it('has the 88 crontabs left after fetch-strike-trade-volume and the ETF per-strike GEX cron went', () => {
+    expect(schedules).toHaveLength(88);
   });
 
   it.each([...new Set(schedules)])(

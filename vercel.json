@@ -282,10 +282,6 @@
       "schedule": "0 23 * * 2-6"
     },
     {
-      "path": "/api/cron/fetch-gex-strike-expiry-etfs",
-      "schedule": "* 13-21 * * 1-5"
-    },
-    {
       "path": "/api/cron/fetch-gexbot-fast",
       "schedule": "30-59 13 * * 1-5"
     },
@@ -379,7 +375,6 @@
     "api/cron/audit-takeit-calibration.ts": { "maxDuration": 60 },
     "api/cron/enrich-lottery-outcomes.ts": { "maxDuration": 300 },
     "api/cron/enrich-silent-boom-outcomes.ts": { "maxDuration": 300 },
-    "api/cron/fetch-gex-strike-expiry-etfs.ts": { "maxDuration": 60 },
     "api/cron/rollup-ws-gex-strike-expiry.ts": { "maxDuration": 300 },
     "api/cron/fetch-gexbot-fast.ts": { "maxDuration": 60 },
     "api/cron/fetch-gexbot-strikes.ts": { "maxDuration": 60 },

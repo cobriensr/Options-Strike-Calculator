@@ -458,12 +458,6 @@ export const SCHEDULE_MAP: Record<string, CronMonitorConfig> = {
     maxRuntime: DEFAULT_MAX_RUNTIME,
     failureIssueThreshold: HIGH_FREQ_FAILURE_THRESHOLD,
   },
-  'fetch-gex-strike-expiry-etfs': {
-    schedule: '* 13-21 * * 1-5',
-    checkinMargin: DEFAULT_MARGIN,
-    maxRuntime: DEFAULT_MAX_RUNTIME,
-    failureIssueThreshold: HIGH_FREQ_FAILURE_THRESHOLD,
-  },
   'fetch-greek-exposure': {
     schedule: '0,5,10,15,20,25,30,35,40,45,50,55 13-21 * * 1-5',
     checkinMargin: DEFAULT_MARGIN,
