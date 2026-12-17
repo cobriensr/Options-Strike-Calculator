@@ -36,9 +36,12 @@ it is non-null and above 0:
   I    A per-minute series of the median IV of 0DTE put trades within 5 points
        of their own spot, 0 < IV < 3, carried forward at most 5 minutes. The
        reference high is the series maximum over minutes 08:30-10:00; the break
-       is the first minute in 10:00-12:30 above 1.02 x it. A value labeled m
-       covers [m:00, m+1:00), so a break at m is known at m+1:00. Missing for the
-       day when the reference window holds no value.
+       is the first minute in 10:00-12:30 above 1.02 x it. On an early-close day
+       (EARLY_CLOSE_CT) the window ends 150 minutes before the 12:00 CT close,
+       ahead of its 10:00 start: there is none and no break, and the reference
+       high is still reported. A value labeled m covers [m:00, m+1:00), so a
+       break at m is known at m+1:00. Missing for the day when the reference
+       window holds no value.
   V    The Cboe VIX1D daily OPEN, downloaded once to `<data-dir>/vix1d.csv`.
 
 G buckets, terciles and the frozen cuts belong to Phase 4: this file stores G_raw
