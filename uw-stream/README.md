@@ -32,24 +32,33 @@ Duplicate channels are dropped, so an explicit `gex_strike_expiry:SPY`
 next to `gex_strike_expiry_lottery` is subscribed once.
 
 **Production (Railway, checked 2026-10-29, `futures_blocks` added
-2026-12-07, `net_flow:SPX` added 2026-12-14)** sets `WS_CHANNELS` to
-`flow-alerts, off_lit_trades, option_trades_lottery,
-gex_strike_expiry:SPY, gex_strike_expiry:QQQ, gex_strike_expiry:SPX,
-gex_strike_expiry:NDX, net_flow_lottery, net_flow:SPX,
-gex_strike_expiry_lottery, futures_trades, futures_blocks,
-periscope:SPX`, with `INTERVAL_BA_ENABLED=true` and
-`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That expands to 266 channels: 86
+2026-12-07, `net_flow:SPX` added 2026-12-14, `gex_strike_expiry:RUT` added
+2026-12-16)** sets `WS_CHANNELS` to `flow-alerts, off_lit_trades,
+option_trades_lottery, gex_strike_expiry:SPY, gex_strike_expiry:QQQ,
+gex_strike_expiry:SPX, gex_strike_expiry:NDX, gex_strike_expiry:RUT,
+net_flow_lottery, net_flow:SPX, gex_strike_expiry_lottery, futures_trades,
+futures_blocks, periscope:SPX`, with `INTERVAL_BA_ENABLED=true` and
+`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That expands to 267 channels: 86
 `option_trades`, 87 `net_flow` (the 86 Lottery tickers plus `net_flow:SPX`,
-which the universe lacks: it holds SPXW, not SPX), 88 `gex_strike_expiry`
-(SPX and NDX are not in the Lottery universe either), `periscope:SPX` and
+which the universe lacks: it holds SPXW, not SPX), 89 `gex_strike_expiry`
+(SPX, NDX and RUT are not in the Lottery universe either), `periscope:SPX` and
 the four global channels. They run on 9 sockets: 7, plus 2 mirror sockets
 that join the 86 `option_trades` channels a second time (see
 Architecture).
 
+`gex_strike_expiry:RUT` is there because UW files an index weekly's GEX
+under its root (SPXW under SPX, NDXP under NDX, RUTW under RUT), and the
+handler stores the payload's `ticker`, not the channel suffix. SPX and NDX
+rows exist only because those two roots are joined by name. The
+`gex_strike_expiry:RUTW` channel (in the Lottery universe) is joined and
+acked, yet `ws_gex_strike_expiry` has never held a row under `RUTW` or `RUT`
+(measured 2026-12-14). The Greek Heatmap reads RUTW under `RUT`
+(`GEX_STORED_TICKER` in `api/_lib/db-greek-heatmap.ts`).
+
 `periscope:SPX` goes last in `WS_CHANNELS`, and it is appended there only
 when the Periscope capture is switched on (spec
 `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`). Until
-then there is no Periscope socket: 265 channels on 8 sockets, 6 plus 2
+then there is no Periscope socket: 266 channels on 8 sockets, 6 plus 2
 mirrors. Add it only after the handler is deployed (never before: a build
 that does not know the token rejects it at boot).
 
@@ -85,7 +94,7 @@ Single asyncio process:
    | `conn0` | `option_trades:AAOI` … `option_trades:OKLO`             | 45    |
    | `conn1` | `option_trades:ORCL` … `option_trades:XOM`, 4 globals   | 45    |
    | `conn2` | the first 45 `gex_strike_expiry` (SPY, QQQ, SPX, NDX …) | 45    |
-   | `conn3` | the other 43 `gex_strike_expiry`                        | 43    |
+   | `conn3` | the other 44 `gex_strike_expiry`                        | 44    |
    | `conn4` | `net_flow:AAOI` … `net_flow:OKLO`                       | 45    |
    | `conn5` | `net_flow:ORCL` … `net_flow:XOM`, `net_flow:SPX`        | 42    |
    | `conn6` | `periscope:SPX`, alone                                  | 1     |

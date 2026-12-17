@@ -20,11 +20,12 @@ FULL_LOTTERY = (
 
 # Production WS_CHANNELS (Railway, checked 2026-10-29, plus futures_blocks, which is
 # in production since 2026-12-07, plus net_flow:SPX, the channel the 2026-12-14 change
-# joins; see README "Channels"). It is the list WITHOUT periscope:SPX, the channel
-# the Periscope tests add.
+# joins, plus gex_strike_expiry:RUT, the channel the 2026-12-16 change joins: UW files
+# RUTW's GEX under the root RUT; see README "Channels"). It is the list WITHOUT
+# periscope:SPX, the channel the Periscope tests add.
 PRODUCTION = (
     "flow-alerts,off_lit_trades,option_trades_lottery,gex_strike_expiry:SPY,"
-    "gex_strike_expiry:QQQ,gex_strike_expiry:SPX,gex_strike_expiry:NDX,"
+    "gex_strike_expiry:QQQ,gex_strike_expiry:SPX,gex_strike_expiry:NDX,gex_strike_expiry:RUT,"
     "net_flow_lottery,net_flow:SPX,gex_strike_expiry_lottery,futures_trades,futures_blocks"
 )
 
@@ -138,8 +139,8 @@ class TestRedundantOptionTradeShards:
 
     def test_off_gives_todays_six_shards_exactly(self):
         shards = _settings(PRODUCTION).channel_shards
-        assert [len(s) for s in shards] == [45, 45, 45, 43, 45, 42]
-        # conn0-conn5: option_trades 45 + 41 (+ the 4 globals), gex 45 + 43,
+        assert [len(s) for s in shards] == [45, 45, 45, 44, 45, 42]
+        # conn0-conn5: option_trades 45 + 41 (+ the 4 globals), gex 45 + 44,
         # net_flow 45 + 42 (README, Architecture).
         families = [{c.split(":", 1)[0] for c in s if ":" in c} for s in shards]
         assert families == [
@@ -152,6 +153,10 @@ class TestRedundantOptionTradeShards:
         ]
         assert {"flow-alerts", "off_lit_trades", "futures_trades", "futures_blocks"} <= set(
             shards[1]
+        )
+        # RUT joins by name beside SPX and NDX: UW stores RUTW's GEX under the root.
+        assert {"gex_strike_expiry:SPX", "gex_strike_expiry:NDX", "gex_strike_expiry:RUT"} <= set(
+            shards[2]
         )
 
     def test_on_appends_two_mirrors_after_the_unchanged_six(self):
