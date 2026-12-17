@@ -6,8 +6,10 @@
  *
  * Background. Each label (every 5 minutes, 07:30 ET to the close) holds the
  * running net call premium (`ncp`), net put premium (`npp`) and net volume
- * from ET midnight up to the label's cutoff. uw-stream sums the websocket
- * ticks into it. When the websocket drops ticks (a feed gap, a restart), the
+ * from ET midnight up to the label's cutoff. A label's cutoff is the instant
+ * its running total stops: 90 seconds after the label time, or 5 minutes after
+ * it for a label whose five-minute window closes by 09:26 ET. uw-stream sums
+ * the websocket ticks into it. When the websocket drops ticks (a feed gap, a restart), the
  * stored label stays low for the rest of the day. UW's REST `net-prem-ticks`
  * answer carries one total per minute and does not drop ticks, so REST is the
  * check, and the stand-in for the minutes the websocket missed.
@@ -28,7 +30,7 @@
  *     websocket in the next is replaced once, not twice.
  *  4. `repairedValues`: each label's repaired value R. The websocket's ticks,
  *     except that a short minute is replaced by REST's total for it, once the
- *     label's cutoff is past the end of that minute. A label never takes in
+ *     label's cutoff is at or after the end of that minute. A label never takes in
  *     flow from after its own cutoff.
  *  5. `decideRepair`: compare R with what is stored. Nothing is written unless
  *     the day "trips": a label has an R but no stored row, or some label is off
@@ -176,8 +178,17 @@ const MONEY_RE = /^(-?)(\d+)(?:\.(\d+))?$/;
  */
 export function toCents(value: unknown): number {
   let text = '';
-  if (typeof value === 'number') text = String(value);
-  else if (typeof value === 'string') text = value.trim();
+  if (typeof value === 'number') {
+    // A number this large prints in exponent form (1e+21), which the pattern
+    // below would read as 0 instead of throwing.
+    if (
+      Number.isFinite(value) &&
+      Math.abs(value) * 100 > Number.MAX_SAFE_INTEGER
+    ) {
+      throw new RangeError(`net-flow-repair: amount out of range: ${value}`);
+    }
+    text = String(value);
+  } else if (typeof value === 'string') text = value.trim();
   const match = MONEY_RE.exec(text);
   if (match == null) return 0;
   const [, sign, whole = '0', fraction = ''] = match;
@@ -276,8 +287,9 @@ export function summarizeRest(
 
 /**
  * The span one repair reads: from ET midnight (where every running total
- * starts) to the end of the minute that holds the last label's cutoff, plus
- * that cutoff itself. Throws on an empty grid (a day with no session).
+ * starts) to the end of the minute that holds the close label's cutoff. It also
+ * returns that cutoff (`closeCutoffMs`), the instant the last label's running
+ * total stops. Throws on an empty grid (a day with no session).
  */
 export function repairWindow(
   grid: readonly NetFlowGridLabel[],
@@ -299,8 +311,9 @@ export function repairWindow(
 /**
  * The minutes the websocket under-counted, as sorted minute starts. Only
  * minutes from `startMs` up to (not including) `closeCutoffMs` are looked at.
- * A minute REST has no flow for counts as all zeros, and is never short on its
- * own: with nothing to put in its place, there is nothing to repair with.
+ * A minute REST has no flow for counts as all zeros. It can never start a
+ * short run, because REST has nothing to put in its place, but it can join one
+ * through the neighbors rule below, and is then replaced with zeros.
  *
  * Short means all three: REST has flow in it, the websocket's total differs
  * from REST's in any of the four fields, and a silent stretch of
@@ -463,6 +476,10 @@ export function decideRepair(a: {
   stored: readonly StoredLabel[];
 }): RepairDecision {
   const storedByMs = new Map(a.stored.map((s) => [s.labelMs, s]));
+  // The day's largest R in each column, over every grid label with an R,
+  // stored or not. A label with no stored row trips the day on its own, so
+  // counting it here cannot change what gets written; it keeps this the day's
+  // largest R, as the spec words it.
   let largestNcpAbs = 0;
   let largestNppAbs = 0;
   for (const g of a.grid) {

@@ -85,6 +85,7 @@ describe('toCents', () => {
     ['0.995', 100],
     [' 7.5 ', 750],
     [0.1 + 0.2, 30],
+    [1e-7, 0],
     [null, 0],
     [undefined, 0],
     ['', 0],
@@ -104,6 +105,10 @@ describe('toCents', () => {
   it('throws a RangeError past the safe integer range, and not at it', () => {
     expect(() => toCents('100000000000000')).toThrow(RangeError);
     expect(() => toCents(100000000000000)).toThrow(RangeError);
+    // A number this large prints as 1e+21, which must not slip through as 0.
+    expect(() => toCents(1e21)).toThrow(RangeError);
+    expect(() => toCents(-1e21)).toThrow(RangeError);
+    expect(() => toCents(Number.MAX_VALUE)).toThrow(RangeError);
     expect(toCents('90071992547409.91')).toBe(Number.MAX_SAFE_INTEGER);
     expect(() => toCents('90071992547409.92')).toThrow(RangeError);
     expect(() => toCents('-90071992547409.92')).toThrow(RangeError);
@@ -244,6 +249,29 @@ describe('summarizeRest', () => {
     expect(
       summarizeRest([tick('2026-12-15T15:00:00Z')], DAY).otherDay,
     ).toBeNull();
+  });
+
+  it('reads the date of a malformed or a duplicate tick too', () => {
+    // Only the malformed tick is dated another day.
+    const malformed = summarizeRest(
+      [
+        tick('2026-12-15T15:00:00Z'),
+        tick('not a time', '0', '0', 0, 0, '2026-12-14'),
+      ],
+      DAY,
+    );
+    expect(malformed.malformed).toBe(1);
+    expect(malformed.otherDay).toBe('2026-12-14');
+    // Only the duplicate is dated another day.
+    const duplicate = summarizeRest(
+      [
+        tick('2026-12-15T15:00:00Z'),
+        tick('2026-12-15T15:00:00Z', '0', '0', 0, 0, '2026-12-13'),
+      ],
+      DAY,
+    );
+    expect(duplicate.duplicates).toBe(1);
+    expect(duplicate.otherDay).toBe('2026-12-13');
   });
 
   it('reports the earliest and latest kept tape_time', () => {
@@ -803,6 +831,23 @@ describe('decideRepair', () => {
       ],
     });
     expect(nppSmall.tripped).toBe(true);
+  });
+
+  it('a missing label holding the day’s largest R sets the floor, and trips the day itself', () => {
+    const d = decide({
+      repaired: [
+        ['10:00:00', val(usd(100_000))],
+        ['10:05:00', val(usd(50_000))],
+      ],
+      stored: [stored('10:05:00', usd(50_000) - 99_999)],
+    });
+    // 10:05 is off by 999.99, under 1% of 100,000.00 (the missing label's R)...
+    expect(d.missing).toBe(1);
+    expect(d.largestNcp).toEqual({ label: labelAt('10:05:00'), cents: 99_999 });
+    // ...so the day trips on the missing label alone, and 10:05 is written with it.
+    expect(d.tripped).toBe(true);
+    expect(d.inserts.map((i) => i.label)).toEqual([labelAt('10:00:00')]);
+    expect(d.updates.map((u) => u.label)).toEqual([labelAt('10:05:00')]);
   });
 
   it('a tripped day updates every differing label, below the floor and volume-only included', () => {
