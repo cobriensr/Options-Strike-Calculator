@@ -508,6 +508,20 @@ Q4's item "Use [the ETF Tides] as a core signal, right after E9 says their accur
   4. Commit `ml/plots/*.png` and `ml/findings.json`.
   5. Read the new flow_reliability and flow_by_vix write-ups: neither should recommend fading a source whose interval includes 50%.
 
+**As built (2026-12-17).**
+
+- 4a, 4b and the review fixes were pushed together, `cbe086a4d..d7b67c8f7` (4a aa2dadb60, 4b 3ca794de8), after the owner read the diff, and Vercel deployed them.
+- The regeneration and the flow_by_vix legend fix were pushed as `d89bc6a96..72fb0f0e2`. The legend now sits outside the axes (5558ffc7f), and 72fb0f0e2 holds the findings and 14 plots.
+- Step 1 ran health, eda, cluster, visualize and early. pin_analysis failed on a dropped Neon connection, and its rerun used about 140 GB of memory, so it was stopped and filed as its own task. nope and flow read no ETF data and were not rerun.
+- Step 2 uploaded only the 14 changed carousel plots.
+- Step 3 ran at 15:29 CT. 25 of 27 write-ups refreshed; correlations and range_by_regime failed and kept their 12-16 text.
+- Step 5: flow_reliability passes. flow_by_vix recommends no fade, but it misread two bars (SPX Flow at VIX 20–25 is 78%; SPY ETF there is 44%) and called its advice "statistically validated" at p ≈ 0.26.
+- The plot guidance was tightened and pushed as `107a5fbb6`, `41bba9d0f`:
+  - read every number off its own bar label;
+  - check each group before writing "across all";
+  - call nothing validated unless p<0.05 or a 95% interval excludes the baseline.
+- Step 3 runs again on 2026-12-18, inside 05:05–11:30 CT.
+
 ## Data, cost and placement
 
 No migration, env var, endpoint or data change.
