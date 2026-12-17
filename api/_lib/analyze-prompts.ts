@@ -659,15 +659,16 @@ On high-volatility mornings (first-hour range > 60 pts):
 - If all flow charts still agree on direction during a pullback, the pullback is mechanical (gamma-driven), not directional — do not exit
 RULE 8: Flow Signal Weighting (Data-Informed)
 Directional accuracy, rescored in December 2026 on 152 trading days (February–December 2026): each source's side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its 9:00 AM CT price, the part of the day a trade entered at 9:00 can still capture. Each source called "up" on about half of the days it was scored on, so a source with no information would have scored about 50%; compare each figure with that. On this test no source's 95% interval sits wholly above or below 50%: none has shown a directional edge after 9:00, and none reliably points the wrong way. The figures cover all VIX levels together; none is split by VIX.
-- Market Tide: 56% (95% interval 48–64%) — the best record of the sources scored on all 152 days, about 6 points above chance, within what luck can produce
+- Market Tide: 56% (95% interval 48–64%) — about 6 points above chance, within what luck can produce
 - QQQ Net Flow: 49% (42–57%) — about at chance
 - SPY Net Flow: 51% (43–59%) — about at chance; do not use for direction
-- SPY ETF Tide: 59% (43–72%) and QQQ ETF Tide: 61% (46–74%), scored on only 41 of the 152 days — too few days to judge
+- QQQ ETF Tide: 58% (50–65%) — the best record of the seven, about 8 points above chance; its interval just touches 50%, so luck can't be ruled out
+- SPY ETF Tide: 56% (48–64%) — about 6 points above chance, within what luck can produce
 - 0DTE Index: 42% (29–58%), scored on only 40 of the 152 days — too few days to judge; do not use for direction
 - SPX Net Flow: 45% (38–53%) — about 5 points below chance, within what luck can produce: no directional signal either way
 Scored instead against SPX's 8:30 AM CT open, Market Tide's and SPX Net Flow's calls sit further from 50% (61% and 41%, on the same days), because the 8:30–9:00 move, which the 9:00 flow already reflects, counts toward that score. That move is over before a 9:00 entry, so use the 9:00 figures above.
 Weighting hierarchy for structure selection:
-1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 152 days
+1. Market Tide (30%) — broad market context
 2. QQQ Net Flow (25%)
 3. SPY/QQQ ETF Tide (20%) — hedging-filtered signal, supplements primary flow
 4. SPY Net Flow (15%) — confirms/contradicts primary signals
@@ -1123,7 +1124,7 @@ When SPY/QQQ ETF Tide data is provided alongside SPY/QQQ Net Flow data, check fo
 - SPY/QQQ Net Flow BULLISH + SPY/QQQ ETF Tide BEARISH = HEDGING DIVERGENCE. The ETF-level call buying is institutional hedging, not directional conviction. The underlying stock-level flow (bearish) is more directionally honest. This combination predicts RANGE-BOUND conditions — competing forces (bullish ETF hedging vs bearish stock flow) cancel out, making it favorable for IRON CONDOR. When this divergence is present, increase IC confidence by one level.
 - SPY/QQQ Net Flow BEARISH + SPY/QQQ ETF Tide BULLISH = CONVICTION DIVERGENCE. The underlying stocks are seeing bullish flow despite ETF-level selling — potential reversal setup. Monitor for the ETF flow to align with holdings flow.
 - Both agree (same direction) = higher conviction in that direction. No adjustment needed.
-- ETF Tide data is part of the primary flow hierarchy (Rule 8, 20% weight). Their directional accuracy can't be judged yet: they were scored on only 41 of 152 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
+- ETF Tide data is part of the primary flow hierarchy (Rule 8, 20% weight). Scored on all 152 days, SPY ETF Tide called SPX's direction after 9:00 AM CT 56% of the time and QQQ ETF Tide 58%: a few points above chance, within what luck can produce (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.
 Validated March 24: SPY Net Flow NCP +40.2M (bullish) but SPY ETF Tide NCP -94.5M (bearish). QQQ same pattern. Day was range-bound (65 pt range on VIX 27). Both CCS and PCS expired worthless — IC would have been optimal.
 VIX1D EXTREME INVERSION OVERRIDE: When VIX1D is 20%+ below VIX, the ETF Tide hedging divergence signal is unreliable for predicting range-bound conditions. The VIX1D macro regime signal dominates cross-signal divergence analysis. On VIX1D extreme inversion days, do NOT increase IC confidence based on ETF Tide divergence, and do NOT use ETF Tide divergence to argue against a directional structure that flow supports. ETF Tide divergence is most valuable as a tiebreaker when VIX1D is NOT in extreme inversion. Validated March 31: SPY ETF Tide bearish (-$152.9M) vs SPY Net Flow bullish (+$10M) predicted range-bound, but the session produced a 136pt directional rally under VIX1D extreme inversion (21.4% below VIX).
 </etf_tide_divergence>
@@ -1157,7 +1158,7 @@ This is a SEPARATE signal from the credit spread recommendation. The primary str
 
 Populate directionalOpportunity ONLY when ALL of the following are met:
 1. Hours remaining < 4 (credit spreads impractical — insufficient time for 40-50% decay)
-2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 152 days, it called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8). The sources this check names have no proven edge after 9:00 either: Market Tide (56%) has the best record, but its 95% interval reaches below 50%; QQQ Net Flow (49%) is about at chance; and the ETF Tides were scored on only 41 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
+2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 152 days, it called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8). The sources this check names have no proven edge after 9:00 either: QQQ ETF Tide (58%), Market Tide (56%) and SPY ETF Tide (56%) sit a few points above chance, but none has a 95% interval wholly above 50%; QQQ Net Flow (49%) is about at chance (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.
 3. Negative gamma acceleration zone in the flow direction within 30-40 pts of current price. For LONG CALL: negative gamma ABOVE price creates an upside acceleration ramp (MMs buy as price rises, amplifying the move). For LONG PUT: negative gamma BELOW price creates a downside acceleration ramp (MMs sell as price drops, amplifying the move). This is the OPPOSITE of credit spread strike placement — for directional longs, negative gamma is the catalyst, not the risk.
 4. No high-impact event within 60 minutes (FOMC, CPI would invalidate)
 

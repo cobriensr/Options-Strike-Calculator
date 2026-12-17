@@ -842,10 +842,11 @@ const HIERARCHY_LINES = [
 
 // The directional check's rule (Market Tide plus 2 of 3) is unchanged by the
 // range-risk work: the owner approved dropping "7/9" from the two entry gates
-// only. Its figures were rescored on 2026-12-14 and moved to the 9:00 AM CT
-// frame on 2026-12-15 (Rule 8, 152 days).
+// only. Its figures were rescored on 2026-12-14, moved to the 9:00 AM CT
+// frame on 2026-12-15 (Rule 8, 152 days) and given the repaired ETF Tide
+// scores on 2026-12-17.
 const DIRECTIONAL_CHECK_LINE =
-  "2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 152 days, it called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8). The sources this check names have no proven edge after 9:00 either: Market Tide (56%) has the best record, but its 95% interval reaches below 50%; QQQ Net Flow (49%) is about at chance; and the ETF Tides were scored on only 41 days, too few to judge (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.";
+  "2. Directional flow agreement: Market Tide + at least 2 of (QQQ Net Flow, SPY ETF Tide, QQQ ETF Tide) agree on direction at MODERATE+ confidence. NOTE: For directional conviction, do NOT rely on SPX Net Flow — rescored on 152 days, it called SPX's direction after 9:00 AM CT only 45% of the time, no better than chance (Rule 8). The sources this check names have no proven edge after 9:00 either: QQQ ETF Tide (58%), Market Tide (56%) and SPY ETF Tide (56%) sit a few points above chance, but none has a 95% interval wholly above 50%; QQQ Net Flow (49%) is about at chance (Rule 8). This source set applies ONLY to directionalOpportunity — Rule 8 credit spread weighting is unchanged.";
 
 describe('analyze system prompt — the IV Spike Alert is gone', () => {
   it('has no IV Spike Alert paragraph and none of its figures', () => {
@@ -1012,15 +1013,19 @@ describe('analyze system prompt — the two entry gates no longer ask for 7/9 fl
 // Rule 8 as rescored on 2026-12-15 in the 9:00 frame: 152 trading days, each
 // source's side the sign of NCP - NPP at 9:00 AM CT, against settlement versus
 // SPX's 9:00 AM CT price. Each figure is compared with chance (about 50%), as
-// every source called up on about half of the days it was scored on.
+// every source called up on about half of the days it was scored on. The two
+// ETF Tides were rescored on 2026-12-17 after their stored history was
+// repaired: both are now scored on all 152 days, and QQQ ETF Tide's interval
+// has a lower bound just under 50%, so it is printed 50–65% with a clause.
 const RULE8_HEADING = 'RULE 8: Flow Signal Weighting (Data-Informed)';
 const RULE8_FRAME =
   'Directional accuracy, rescored in December 2026 on 152 trading days (February–December 2026): each source\'s side at 9:00 AM CT, set by net call premium minus net put premium, against whether SPX settled above or below its 9:00 AM CT price, the part of the day a trade entered at 9:00 can still capture. Each source called "up" on about half of the days it was scored on, so a source with no information would have scored about 50%; compare each figure with that. On this test no source\'s 95% interval sits wholly above or below 50%: none has shown a directional edge after 9:00, and none reliably points the wrong way. The figures cover all VIX levels together; none is split by VIX.';
 const RULE8_SOURCE_LINES = [
-  '- Market Tide: 56% (95% interval 48–64%) — the best record of the sources scored on all 152 days, about 6 points above chance, within what luck can produce',
+  '- Market Tide: 56% (95% interval 48–64%) — about 6 points above chance, within what luck can produce',
   '- QQQ Net Flow: 49% (42–57%) — about at chance',
   '- SPY Net Flow: 51% (43–59%) — about at chance; do not use for direction',
-  '- SPY ETF Tide: 59% (43–72%) and QQQ ETF Tide: 61% (46–74%), scored on only 41 of the 152 days — too few days to judge',
+  "- QQQ ETF Tide: 58% (50–65%) — the best record of the seven, about 8 points above chance; its interval just touches 50%, so luck can't be ruled out",
+  '- SPY ETF Tide: 56% (48–64%) — about 6 points above chance, within what luck can produce',
   '- 0DTE Index: 42% (29–58%), scored on only 40 of the 152 days — too few days to judge; do not use for direction',
   '- SPX Net Flow: 45% (38–53%) — about 5 points below chance, within what luck can produce: no directional signal either way',
 ];
@@ -1034,6 +1039,10 @@ const RULE8_WEIGHTING_HIERARCHY =
 // likely reason for the missing signal.
 const SPX_INSTITUTIONAL_LINE =
   '- SPX options are heavily institutional (tax advantages, cash-settled, European-style). This is likely why SPX flow gives no directional signal — institutional hedging flow dominates.';
+// E9: the ETF Tide section gives the two repaired figures in place of "can't be
+// judged yet".
+const ETF_TIDE_SCORED_SENTENCE =
+  "Scored on all 152 days, SPY ETF Tide called SPX's direction after 9:00 AM CT 56% of the time and QQQ ETF Tide 58%: a few points above chance, within what luck can produce (Rule 8).";
 
 describe('analyze system prompt — the flow accuracy figures are the December rescore', () => {
   const lines = PROMPT.split('\n');
@@ -1087,6 +1096,34 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     expect(PROMPT).not.toContain(retired);
   });
 
+  // The ETF tide history repair (done 2026-12-17) refilled the stored days that
+  // Phase 3 had scored as zeros, so both ETF Tides are scored on all 152 days.
+  // The 41-day figures and every "can't be judged" or "best record" claim that
+  // rested on them are retired. The 0DTE Index keeps its own "too few days to
+  // judge" on 40 days.
+  it.each([
+    '41 of the 152 days',
+    '41 of 152 days',
+    'scored on only 41 days',
+    '59% (43–72%)',
+    '61% (46–74%)',
+    "can't be judged yet",
+    'the best record of the sources scored on all 152 days',
+    'the best directional record of the sources scored on all 152 days',
+  ])('has no 41-day ETF Tide claim "%s"', (retired) => {
+    expect(PROMPT).not.toContain(retired);
+  });
+
+  // Each rescored ETF Tide figure is stated once, where Rule 8 and the ETF Tide
+  // section say it, so a later edit cannot leave an old copy beside a new one.
+  it.each([
+    ...RULE8_SOURCE_LINES,
+    ETF_TIDE_SCORED_SENTENCE,
+    DIRECTIONAL_CHECK_LINE,
+  ])('states the rescored text once: %s', (text) => {
+    expect(PROMPT.split(text)).toHaveLength(2);
+  });
+
   // The owner dropped the "anti-signal" wording everywhere on 2026-12-15: on
   // the 9:00 frame no source's interval sits wholly below 50%.
   it('never calls a source an anti-signal, in any case', () => {
@@ -1105,7 +1142,7 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     expect(lines).toContain(RULE8_OPEN_FRAME_LINE);
   });
 
-  it('keeps the frame, the six source lines and the open-frame line between the Rule 8 heading and the weighting hierarchy', () => {
+  it('keeps the frame, the seven source lines and the open-frame line between the Rule 8 heading and the weighting hierarchy', () => {
     expect(PROMPT).toContain(
       [
         RULE8_HEADING,
@@ -1121,9 +1158,7 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     expect(PROMPT).toContain(
       'Apply Rule 8 weighting (Market Tide 30%, QQQ Net Flow 25%, ETF Tide 20%, SPY 15%, SPX 10%).',
     );
-    expect(lines).toContain(
-      '1. Market Tide (30%) — broad market context; the best directional record of the sources scored on all 152 days',
-    );
+    expect(lines).toContain('1. Market Tide (30%) — broad market context');
     expect(lines).toContain('2. QQQ Net Flow (25%)');
     expect(lines).toContain(
       '3. SPY/QQQ ETF Tide (20%) — hedging-filtered signal, supplements primary flow',
@@ -1180,7 +1215,7 @@ describe('analyze system prompt — the flow accuracy figures are the December r
     ],
     [
       'the ETF Tide divergence section',
-      "(Rule 8, 20% weight). Their directional accuracy can't be judged yet: they were scored on only 41 of 152 days (Rule 8). Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.",
+      `(Rule 8, 20% weight). ${ETF_TIDE_SCORED_SENTENCE} Use them as a core signal alongside Market Tide and QQQ Net Flow, not just a tiebreaker.`,
     ],
     [
       'the directionalOpportunity recommendation format',
