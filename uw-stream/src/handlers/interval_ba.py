@@ -525,25 +525,38 @@ class IntervalBAHandler(OptionTradesHandler):
         nullable context column (``_ALERT_NULLABLE_BOUND_COLUMNS``) is written as
         NULL and the alert is kept; a bad value in any NOT NULL column means the
         alert is not queued (today that row would fail the INSERT on every flush,
-        so it is never written or pushed either). Either way one Sentry warning
-        names every bad column. A bad value is a data problem, not an exception.
+        so it is never written or pushed either). Either way one report names every
+        bad column. A bad value is a data problem, not an exception.
+
+        The report is a Sentry warning when the handler is enabled. A disabled
+        handler's alerts are never written (``_flush`` drops them), so Sentry would
+        only hear about a row that was never going to land: it gets a log line with
+        the same fields instead. ``capture_message`` writes its own log line, so the
+        enabled path adds none.
         """
         bad = _out_of_range_columns(row)
         if not bad:
             return row
         kept = bad.keys() <= _ALERT_NULLABLE_BOUND_COLUMNS
-        capture_message(
+        message = (
             "uw-stream interval_ba alert kept with out-of-range columns set to NULL"
             if kept
-            else "uw-stream interval_ba alert not queued: a required column is out of range",
-            level="warning",
-            tags={"component": "handler", "channel": self.name, "stage": "alert_bounds"},
-            context={
-                "option_chain": row[_ALERT_COLUMNS.index("option_chain")],
-                "columns": {name: str(value)[:100] for name, value in bad.items()},
-                "outcome": "kept with those columns NULL" if kept else "not queued",
-            },
+            else "uw-stream interval_ba alert not queued: a required column is out of range"
         )
+        report = {
+            "option_chain": row[_ALERT_COLUMNS.index("option_chain")],
+            "columns": {name: str(value)[:100] for name, value in bad.items()},
+            "outcome": "kept with those columns NULL" if kept else "not queued",
+        }
+        if self._enabled:
+            capture_message(
+                message,
+                level="warning",
+                tags={"component": "handler", "channel": self.name, "stage": "alert_bounds"},
+                context=report,
+            )
+        else:
+            log.warning(message, extra={"channel": self.name, **report})
         if not kept:
             return None
         return tuple(

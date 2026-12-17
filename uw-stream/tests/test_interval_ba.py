@@ -1093,6 +1093,23 @@ def reports(monkeypatch) -> list[tuple[str, dict]]:
     return captured
 
 
+@pytest.fixture
+def warning_logs(monkeypatch) -> list[tuple[str, dict]]:
+    """Every ``log.warning`` line the Interval B/A module writes, as (message, extra).
+
+    The project logger sets ``propagate=False``, so ``caplog`` never sees it. The real
+    ``capture_message`` writes its own log line; ``reports`` replaces it, so a line seen
+    here is one the handler wrote itself.
+    """
+    captured: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        interval_ba_mod.log,
+        "warning",
+        lambda message, *_args, **kwargs: captured.append((message, kwargs.get("extra", {}))),
+    )
+    return captured
+
+
 class TestOutOfRangeColumns:
     def test_a_valid_row_has_no_bad_column(self):
         assert interval_ba_mod._out_of_range_columns(_alert_row()) == {}
@@ -1122,8 +1139,20 @@ class TestOutOfRangeColumns:
         assert list(bad) == ["strike", "trade_count", "underlying_price"]
 
 
+@pytest.fixture
+def enabled_handler() -> SPXWIntervalBAHandler:
+    """A handler that writes its alerts. The ``handler`` fixture is disabled by default."""
+    handler = SPXWIntervalBAHandler()
+    handler._enabled = True
+    return handler
+
+
 class TestBoundedAlertRow:
     """``_bounded_alert_row``: the row to queue (or None) and its one report."""
+
+    @pytest.fixture
+    def handler(self, enabled_handler) -> SPXWIntervalBAHandler:
+        return enabled_handler
 
     def test_a_valid_row_is_returned_as_it_is_with_no_report(self, handler, reports):
         row = _alert_row()
@@ -1140,7 +1169,11 @@ class TestBoundedAlertRow:
     ):
         assert handler._bounded_alert_row(_alert_row(**{column: value})) is None
         assert len(reports) == 1
-        _message, kwargs = reports[0]
+        message, kwargs = reports[0]
+        # Sentry groups issues by this text: a dropped alert and a NULLed one must
+        # not share an issue.
+        assert "not queued" in message
+        assert "set to NULL" not in message
         assert kwargs["level"] == "warning"
         assert kwargs["tags"] == {
             "component": "handler",
@@ -1164,7 +1197,9 @@ class TestBoundedAlertRow:
         kept = handler._bounded_alert_row(_alert_row(**{column: value}))
         assert kept == _alert_row(**{column: None})
         assert len(reports) == 1
-        _message, kwargs = reports[0]
+        message, kwargs = reports[0]
+        assert "set to NULL" in message
+        assert "not queued" not in message
         assert kwargs["level"] == "warning"
         assert kwargs["tags"]["stage"] == "alert_bounds"
         assert kwargs["context"] == {
@@ -1172,6 +1207,17 @@ class TestBoundedAlertRow:
             "columns": {column: str(value)},
             "outcome": "kept with those columns NULL",
         }
+
+    def test_an_enabled_handler_leaves_the_log_line_to_capture_message(
+        self,
+        handler,
+        reports,
+        warning_logs,
+    ):
+        """``capture_message`` writes its own log line, so the handler adds no second one."""
+        handler._bounded_alert_row(_alert_row(ask_premium=Decimal("1E+12")))
+        assert len(reports) == 1
+        assert warning_logs == []
 
     @pytest.mark.parametrize(
         "column",
@@ -1249,6 +1295,10 @@ def _alert_tick(base: dict, **fields: object) -> dict:
 
 
 class TestObserveChecksTheAlertRow:
+    @pytest.fixture
+    def handler(self, enabled_handler) -> SPXWIntervalBAHandler:
+        return enabled_handler
+
     def test_a_premium_past_the_column_is_reported_once_and_never_queued(
         self,
         handler,
@@ -1384,6 +1434,66 @@ class TestObserveChecksTheAlertRow:
         assert row[_AI["total_premium"]] == Decimal("300000.00")
         assert row[_AI["underlying_price"]] == Decimal("7355.00")
         assert reports == []
+
+
+class TestDisabledHandlerAlertBounds:
+    """A disabled handler's alerts are never written (``_flush`` drops them), so a bad
+    one is logged, not sent to Sentry. The queue-or-skip decision is the same."""
+
+    def test_the_handler_fixture_is_disabled(self, handler):
+        assert handler._enabled is False
+
+    def test_a_bad_not_null_column_is_logged_and_skipped_with_no_capture(
+        self,
+        handler,
+        reports,
+        warning_logs,
+    ):
+        assert handler._bounded_alert_row(_alert_row(ask_premium=Decimal("1E+12"))) is None
+        assert reports == []
+        assert len(warning_logs) == 1
+        message, extra = warning_logs[0]
+        assert "not queued" in message
+        assert extra == {
+            "channel": "option_trades:SPXW",
+            "option_chain": "SPXW260512C07360000",
+            "columns": {"ask_premium": "1E+12"},
+            "outcome": "not queued",
+        }
+
+    def test_a_bad_nullable_column_is_logged_nulled_and_kept_with_no_capture(
+        self,
+        handler,
+        reports,
+        warning_logs,
+    ):
+        kept = handler._bounded_alert_row(_alert_row(underlying_price=Decimal("Infinity")))
+        assert kept == _alert_row(underlying_price=None)
+        assert reports == []
+        assert len(warning_logs) == 1
+        message, extra = warning_logs[0]
+        assert "set to NULL" in message
+        assert extra["columns"] == {"underlying_price": "Infinity"}
+        assert extra["outcome"] == "kept with those columns NULL"
+
+    def test_a_valid_row_logs_nothing_and_sends_nothing(self, handler, reports, warning_logs):
+        row = _alert_row()
+        assert handler._bounded_alert_row(row) is row
+        assert reports == []
+        assert warning_logs == []
+
+    def test_through_observe_a_rejected_alert_is_logged_not_sent(
+        self,
+        handler,
+        base_payload,
+        reports,
+        warning_logs,
+    ):
+        handler._transform(_alert_tick(base_payload, price="5000000", size=2000))
+        assert handler._pending_alerts == []
+        assert reports == []
+        assert len(warning_logs) == 1
+        assert warning_logs[0][1]["outcome"] == "not queued"
 
 
 # ----------------------------------------------------------------------
