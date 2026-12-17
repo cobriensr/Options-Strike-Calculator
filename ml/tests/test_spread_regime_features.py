@@ -408,15 +408,23 @@ def minute_clock(minute_of_day: int, sec: int = 15) -> str:
     return f"{minute_of_day // 60:02d}:{minute_of_day % 60:02d}:{sec:02d}"
 
 
-def iv_day(values: dict[int, float], default: float = 0.20, last: int = 750):
+def iv_day(
+    values: dict[int, float],
+    default: float = 0.20,
+    last: int = 750,
+    day: str = DAY,
+):
     """One put per minute from 08:30 to `last`, IV `values` overriding `default`."""
     return frame(
-        [iv_put(minute_clock(m), values.get(m, default)) for m in range(510, last + 1)]
+        [
+            iv_put(minute_clock(m), values.get(m, default), day=day)
+            for m in range(510, last + 1)
+        ]
     )
 
 
-def iv_read(day: pd.DataFrame) -> dict:
-    return features.put_iv_break(features.put_iv_series(day))
+def iv_read(day_frame: pd.DataFrame, day: str = DAY) -> dict:
+    return features.put_iv_break(features.put_iv_series(day_frame), day)
 
 
 def test_i_breaks_at_a_known_minute_and_is_known_one_minute_later():
@@ -530,7 +538,7 @@ def test_i_carries_a_value_forward_five_minutes_then_leaves_the_rest_missing():
     assert series.loc[606:620].isna().all()  # the gap beyond five minutes
     assert series.loc[621] == pytest.approx(0.25)
     # The break is the first real value that clears 0.204, never a gap minute.
-    out = features.put_iv_break(series)
+    out = features.put_iv_break(series, DAY)
     assert (out["i_break_minute"], out["i_known_at"]) == ("10:21", "10:22")
 
 
@@ -558,6 +566,46 @@ def test_i_is_missing_for_the_day_when_the_reference_window_is_empty():
 
 def test_i_is_missing_when_there_are_no_puts_at_all():
     assert iv_read(frame(spot_print(0, 7000.0)))["i_missing"] is True
+
+
+# The live panel's window ends IVBREAK_WIN_END_BEFORE_CLOSE (150) minutes before
+# the day's real close. On a half day (12:00 CT close) that is 09:30 CT, before
+# the 10:00 start, so the day has no window and no break.
+EARLY_CLOSE_DAYS = sorted(extract.EARLY_CLOSE_CT)
+
+
+@pytest.mark.parametrize("day", EARLY_CLOSE_DAYS)
+@pytest.mark.parametrize("break_minute", [601, 660, 719])
+def test_i_has_no_break_window_on_an_early_close_day(day, break_minute):
+    # IV jumps from 0.21 (reference high at 09:10) to 0.30 at `break_minute`: that
+    # would fire on a full day, but a half day closes before the window opens.
+    out = iv_read(iv_day({550: 0.21, break_minute: 0.30}, day=day), day)
+
+    assert out["i_break_minute"] is None and out["i_known_at"] is None
+    # The reference high is still read from the real 08:30-10:00 session.
+    assert out["i_ref_hi"] == pytest.approx(0.21)
+    assert out["i_missing"] is False
+
+
+@pytest.mark.parametrize("break_minute", [601, 660, 719])
+def test_i_still_breaks_at_the_same_minute_on_a_full_day(break_minute):
+    out = iv_read(iv_day({550: 0.21, break_minute: 0.30}, day=DAY), DAY)
+
+    assert out["i_break_minute"] == f"{break_minute // 60:02d}:{break_minute % 60:02d}"
+    assert out["i_known_at"] == (
+        f"{(break_minute + 1) // 60:02d}:{(break_minute + 1) % 60:02d}"
+    )
+
+
+def test_day_row_carries_the_early_close_window_into_the_stored_reading():
+    break_at_11 = {550: 0.21, 660: 0.30}
+    half, full = EARLY_CLOSE_DAYS[0], DAY
+
+    half_row = features.day_row(half, iv_day(break_at_11, day=half))
+    full_row = features.day_row(full, iv_day(break_at_11, day=full))
+
+    assert half_row["i_break_minute"] is None and half_row["i_known_at"] is None
+    assert (full_row["i_break_minute"], full_row["i_known_at"]) == ("11:00", "11:01")
 
 
 # ── Settlement, close and the day's range ───────────────────────────────────
@@ -2305,12 +2353,15 @@ def test_the_reading_constants_match_the_live_panel():
     assert features.I_REF == (const("IVBREAK_REF_START"), const("IVBREAK_REF_END"))
     # The live window ends IVBREAK_WIN_END_BEFORE_CLOSE minutes before the day's
     # real close. `features.I_WINDOW` is the full-day window (close 15:00 CT =
-    # CLOSE_MIN); the early-close days are handled on their own in this package
-    # (EARLY_CLOSE_CT), where the live panel has no window.
-    assert features.I_WINDOW == (
-        const("IVBREAK_WIN_START"),
-        const("CLOSE_MIN") - const("IVBREAK_WIN_END_BEFORE_CLOSE"),
+    # CLOSE_MIN); `put_iv_break` shortens it from the day's own close, so an
+    # early-close day (EARLY_CLOSE_CT) has none, as on the live panel.
+    assert features.I_WINDOW[0] == const("IVBREAK_WIN_START")
+    assert features.I_WINDOW[1] == const("CLOSE_MIN") - const(
+        "IVBREAK_WIN_END_BEFORE_CLOSE"
     )
+    assert features.I_WIN_END_BEFORE_CLOSE == const("IVBREAK_WIN_END_BEFORE_CLOSE")
+    close = extract.FULL_DAY_CLOSE_CT
+    assert close.hour * 60 + close.minute == const("CLOSE_MIN")
     assert features.R_MAX_GREEN == const("MOSTLY_RED_MAX_GREEN")
     assert features.R_MIN_RED == const("MOSTLY_RED_MIN_RED")
     assert features.R_END_MIN == const("PERSIST_END_MIN")

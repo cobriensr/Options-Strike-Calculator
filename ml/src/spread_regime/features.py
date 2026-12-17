@@ -68,7 +68,7 @@ import os
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time
 from pathlib import Path
 
 import duckdb
@@ -122,7 +122,10 @@ R_MAX_GREEN = 1
 R_MIN_RED = 4
 
 I_REF = (510, 600)  # reference window, minute labels 08:30-10:00 inclusive
-I_WINDOW = (600, 750)  # break window, minute labels 10:00-12:30 inclusive
+I_WINDOW = (600, 750)  # full-day break window, minute labels 10:00-12:30 inclusive
+# The live window ends this many minutes before the day's real close, so a half
+# day (12:00 CT) ends at 09:30, before the 10:00 start: no window, no break.
+I_WIN_END_BEFORE_CLOSE = 150
 I_REL = 1.02
 I_STRIKE_POINTS = 5.0  # strikes within 5 points of the trade's own spot
 I_IV_MAX = 3.0  # keep 0 < IV < 3
@@ -395,8 +398,19 @@ def put_iv_series(day: pd.DataFrame) -> pd.Series:
     return series.ffill(limit=I_CARRY_MINUTES)
 
 
-def put_iv_break(series: pd.Series) -> dict:
-    """I: the reference high and the first break minute, from `put_iv_series`."""
+def _close_ct(day_str: str) -> time:
+    """The day's real close, CT: 12:00 on an early-close day, else 15:00."""
+    return EARLY_CLOSE_CT.get(day_str, FULL_DAY_CLOSE_CT)
+
+
+def put_iv_break(series: pd.Series, day_str: str) -> dict:
+    """I: the reference high and the first break minute, from `put_iv_series`.
+
+    The break window ends `I_WIN_END_BEFORE_CLOSE` minutes before `day_str`'s
+    close, as the live panel does. A day whose close leaves that end before the
+    window start (an early close) has no window and so no break; its reference
+    high is still read from the session.
+    """
     ref_hi = series.loc[I_REF[0] : I_REF[1]].max()
     if pd.isna(ref_hi):
         return {
@@ -405,7 +419,9 @@ def put_iv_break(series: pd.Series) -> dict:
             "i_known_at": None,
             "i_missing": True,
         }
-    window = series.loc[I_WINDOW[0] : I_WINDOW[1]]
+    close = _close_ct(day_str)
+    window_end = close.hour * 60 + close.minute - I_WIN_END_BEFORE_CLOSE
+    window = series.loc[I_WINDOW[0] : window_end]
     hits = window.index[(window > ref_hi * I_REL).to_numpy()]
     first = int(hits[0]) if len(hits) else None
     return {
@@ -422,7 +438,7 @@ def settlement(day: pd.DataFrame, day_str: str) -> dict:
     S is the last spot before the close: 15:00, or the early close. The day's
     open, high and low cover the session up to the same moment.
     """
-    close = EARLY_CLOSE_CT.get(day_str, FULL_DAY_CLOSE_CT)
+    close = _close_ct(day_str)
     spots = spot_rows(day)
     before = spots.loc[_minute_of_day(spots) < close.hour * 60 + close.minute]
     prices = before["underlying_price"]
@@ -667,7 +683,7 @@ def day_row(day_str: str, frame: pd.DataFrame) -> dict:
         "s0": s0,
         **gamma_at_open(frame, s0),
         **mostly_red(frame),
-        **put_iv_break(put_iv_series(frame)),
+        **put_iv_break(put_iv_series(frame), day_str),
         **settlement(frame, day_str),
         "vix1d_open": NAN,
         **old_study_port(frame),
