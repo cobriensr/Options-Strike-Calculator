@@ -1,11 +1,11 @@
 # Net-flow repair for `spy_flow` and `qqq_flow` after a websocket gap
 
-**Status:** design, 2026-12-16; revised 2026-12-17 after spec reviews 1 and 2. Owner approved approach A on 2026-12-16 at 23:36 CT ("yes, go with the cron repair and the RUTW fix").
+**Status:** design, 2026-12-16; revised 2026-12-17 after spec reviews 1 and 2, and after the owner's answer to open question 6 (00:50 CT, "yes, re-check the previous trading day"). Owner approved approach A on 2026-12-16 at 23:36 CT ("yes, go with the cron repair and the RUTW fix").
 **Parent:** `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. Its open question 2, "Gap repair", defaulted to no repair job; the owner reversed that on 2026-12-16.
 
 ## Goal
 
-After each close, rebuild the day's `spy_flow` and `qqq_flow` labels in `flow_data`. The rebuild uses the websocket ticks, plus UW's REST minute ticks for the minutes the websocket missed. It corrects the day's labels whenever a gap moved one of them by at least `REPAIR_FLOOR` (1% of the day's largest value in that column), so one uw-stream outage no longer leaves the rest of that session's net flow low for good. A gap below the floor is recorded in the run's metadata but not repaired.
+After each close, rebuild the `spy_flow` and `qqq_flow` labels in `flow_data` for that day and for the previous trading day. The rebuild uses the websocket ticks, plus UW's REST minute ticks for the minutes the websocket missed. It corrects the day's labels whenever a gap moved one of them by at least `REPAIR_FLOOR` (1% of the day's largest value in that column), so one uw-stream outage no longer leaves the rest of that session's net flow low for good. A gap below the floor is recorded in the run's metadata but not repaired.
 
 ## Why
 
@@ -28,7 +28,7 @@ What reads these two sources:
 
 - **A (chosen): repair inside the existing `fetch-net-flow-history` cron.**
   - It already fetches UW REST `/stock/{ticker}/net-prem-ticks?date=` for SPY and QQQ every weekday after the close.
-  - Reusing that response means no new UW calls, no new cron and no new Sentry monitor.
+  - Reusing today's responses means no new cron and no new Sentry monitor. The previous-day re-check adds two UW calls a day (open question 6).
   - Cost: a TypeScript copy of the pass's label rules, pinned to the Python ones by a shared-fixture parity test.
 - **B (rejected): repair inside uw-stream.** It would need a UW REST client and a new after-close job in the websocket daemon. It also fails when the daemon itself is down, which is exactly the case being repaired.
 - **C (rejected): a manual script.** The owner wants automation (memory `feedback_automate_dont_operate`).
@@ -43,6 +43,26 @@ What reads these two sources:
 - On an early-close day, the close label is 12:00 CT.
 - So when the cron runs, every label of a healthy day is already present.
 
+**Two days per run (owner, 2026-12-17, open question 6).** Each run repairs two days, each on its own:
+
+- **Today.** That is the cron's ET date (`getETDateStr`).
+- **The previous trading day.** That is `priorTradingDay(today)` in `src/data/marketHours.ts`, which skips weekends and full-day holidays and counts half days. On a Monday that is the Friday before. On a holiday's run it is the day before the holiday.
+
+The previous day was already checked by its own run, so on a healthy day this second pass writes nothing and sends nothing. It catches a day whose own repair didn't happen:
+
+- UW's REST fetch failed after its retries;
+- the write was rejected;
+- Vercel skipped the run.
+
+Such a day is repaired the next afternoon, with no one acting. A day whose run and next-day re-check both fail stays wrong. Both failures email.
+
+**Build-features after a next-day repair (author's call; memory `feedback_always_backfill`).** Build-features' daily run rebuilds today only (`build-features.ts`, `mode = 'daily'`), so by the time a next-day repair lands, the previous day's `training_features` and `day_labels` rows were already built from the short values. Phase 3 closes this in build-features:
+
+- Its daily run also rebuilds the previous trading day when `flow_data_revisions` holds a row for that day with `writer = 'fetch-net-flow-history'` and `seen_at` on or after today's ET midnight.
+- It rebuilds through the same per-date path a `?date=` run takes (`buildFeaturesForDate`, `upsertFeatures`, `extractLabelsForDate`).
+- Its 21:45 UTC run comes 20 minutes after this cron's 21:25 UTC run in both seasons.
+- A day not repaired adds one small read and no rebuild.
+
 The repair runs after the cron's per-ticker history work, and the two parts are independent:
 
 - Today a rejected history insert rejects the whole run. `storeRows` sits outside the try in `fetchAndStore`, and `mapWithConcurrency` is a `Promise.all`. In that case the repair would never run.
@@ -53,21 +73,25 @@ The repair runs after the cron's per-ticker history work, and the two parts are 
 
 **Too early to repair.** The cron runs with `{ marketHours: false }`, so a manual run (the Vercel "Run" button, or a curl with `CRON_SECRET`) passes the guard at any hour. Before the close, that would insert every later label holding the morning's running total, and the pass's `DO NOTHING` would then keep them.
 
-- So the repair runs only when `now ≥ the close label's cutoff + REPAIR_START_DELAY` (15 minutes: 15:16:30 CT on a full day, 12:16:30 CT on an early close).
-- Earlier, it is skipped. The metadata says `before close`, and no alert is sent. The history work runs as before.
+- So today's repair runs only when `now ≥ the close label's cutoff + REPAIR_START_DELAY` (15 minutes: 15:16:30 CT on a full day, 12:16:30 CT on an early close).
+- Earlier, today's repair is skipped. The metadata says `before close`, and no alert is sent. The history work runs as before.
+- The previous day's repair runs at any hour, because all of its labels are already in the past.
 - By the scheduled 15:25 CT run, the delay has passed, the pass's readiness wait (`MAX_WAIT_S`) is long over, and REST's last needed minute (15:01) is complete.
 
 ### Inputs
 
+Each input is per day: today, or the previous trading day.
+
 1. **REST minutes.**
-   - These are the SPY and QQQ responses the cron already fetches, taken before `isInSessionCT` drops the ticks outside 08:30–14:59 CT.
+   - **Today:** the SPY and QQQ responses the cron already fetches, taken before `isInSessionCT` drops the ticks outside 08:30–14:59 CT.
+   - **The previous trading day:** two more fetches of the same endpoint, `/stock/{SPY,QQQ}/net-prem-ticks?date=<previous trading day>`. They go through the same UW client and the same in-flight cap of 3 (`mapWithConcurrency`), after the history fetches. These responses feed only the repair: the history table is not written for that day (see "Not in scope").
    - Each tick is one minute's delta, stamped at the minute's start (`tape_time`). Phase 0a matched these stamps to `date_trunc('minute', ts)` on the websocket ticks.
    - **Duplicates.** A repeated `tape_time` keeps its first tick, as the history insert's `ON CONFLICT DO NOTHING` does. The duplicates are counted in the metadata, never summed.
    - **Bad ticks.** A null or unparseable premium counts as 0, as in `parseRow`. A tick with an unparseable `tape_time` is dropped, as in `fetchAndStore`.
 2. **Websocket ticks.** One read-only query per ticker, over `ws_net_flow_per_ticker`, from ET midnight to the end of the minute that holds the close label's cutoff (15:02:00 CT on a full day). It returns:
    - Sums of `net_call_prem`, `net_put_prem`, `net_call_vol` and `net_put_vol` per 30-second bucket. Every cutoff (label + 90 s or label + 300 s) lies on a 30-second boundary, so bucket sums give exact label values without moving about 30,000 ticks per ticker into the function. Two buckets add up to a minute's sums.
    - Every no-tick stretch of at least `SHORT_GAP_S` (below): its start and end. The query takes the stretches from the gaps between consecutive ticks; the read window's start and end count as ticks.
-3. **Stored labels.** The `flow_data` rows for (today, source): `timestamp`, `ncp`, `npp`, `net_volume`, `created_at`.
+3. **Stored labels.** The `flow_data` rows for (day, source): `timestamp`, `ncp`, `npp`, `net_volume`, `created_at`.
 
 **Precision.** Premium sums and comparisons are done in integer cents, parsed exactly from the NUMERIC strings Neon returns. Volumes stay integers. `ncp` and `npp` are `DECIMAL(14,2)` and the tick columns are `NUMERIC(18,2)`, so cents are exact. A day's sums stay far below 2^53 cents. "Differs" always means differs in cents.
 
@@ -160,40 +184,42 @@ One statement per source, with batched arrays (R5; at most about 110 labels). It
      - Why the seed joins the updated rows: a second run, which updates nothing, seeds nothing. And a value the pass writes between the repair's read and its write is the value that gets seeded.
   2. **Log the new row.** Append the row as written, with `writer = 'fetch-net-flow-history'`; `is_first` is true for an insert.
 
-### Order of the checks, per source
+### Order of the checks, per source and day
 
-0. **Too early.** Before the close label's cutoff plus `REPAIR_START_DELAY`, skip silently (see "When it runs").
-1. **Empty grid.** On a non-trading day, skip silently. This comes first, so a holiday whose `?date=` answer holds another day's ticks raises no alert. The metadata still records the REST response's tick count and its first and last `tape_time` (see Alerting).
-2. **REST fetch failed.** Skip. The cron has already captured the failure.
+0. **Too early (today only).** Before the close label's cutoff plus `REPAIR_START_DELAY`, skip silently (see "When it runs").
+1. **Empty grid (today only).** On a non-trading day, skip silently. This comes first, so a holiday whose `?date=` answer holds another day's ticks raises no alert. The metadata still records the REST response's tick count and its first and last `tape_time` (see Alerting). The previous trading day never has an empty grid.
+2. **REST fetch failed.**
+   - **Today:** skip. The cron has already captured the failure through the history part.
+   - **The previous day:** the history part never sees this fetch, so it fails the repair: alert `net_flow_repair_failed` and count it `partial`.
 3. **No REST ticks.** Skip and alert (`net_flow_repair_skipped`).
-4. **A REST tick dated another day.** Skip and alert (`net_flow_repair_skipped`). This is a payload change.
+4. **A REST tick dated another day than the one requested.** Skip and alert (`net_flow_repair_skipped`). This is a payload change.
 5. **Otherwise,** read, classify, compute and decide.
 
 ### Alerting
 
 The Vercel app and uw-stream share one Sentry project: the 2026-11-18 auth-alert test hit project 4511060900642816 from a Vercel cron path and from uw-stream. Workflow 6507899, "uw-stream: rollup alarms (every event)", was read back on 2026-12-17. It triggers on every event, has one filter (`tagged_event` `component eq rollups`, with no environment or service condition) and sends email. So no new rule is needed.
 
-Every alert is one message per source, tagged `component=rollups`, `alert=<kind>` and `source=<spy_flow|qqq_flow>`:
+Every alert is one message per source and day, tagged `component=rollups`, `alert=<kind>`, `source=<spy_flow|qqq_flow>` and `repair_day=<today|previous>`:
 
 - **`net_flow_repaired`**: the repair wrote rows. The message names:
-  - the date;
+  - the date, and for the previous day, that it was the next-day re-check;
   - the labels inserted and updated;
   - the short minutes: their count, and the first and last, in CT;
   - the largest change in `ncp` and in `npp`, each with its label;
   - whether any change came without a short minute.
 - **`net_flow_repair_would_write`**: Phase 2 only. Same text, plus "report only; nothing written".
-- **`net_flow_repair_failed`**: a read or a write was rejected. The cron returns `partial`, with a message that names the source.
+- **`net_flow_repair_failed`**: a read or a write was rejected, or the previous day's REST fetch failed (check 2). The cron returns `partial`, with a message that names the source and the day.
 - **`net_flow_repair_skipped`**: checks 3 and 4 above.
 
 An alert reports what the statement did. `net_flow_repaired` is built from the write's `RETURNING` rows, not from the decision. So a second run of the same day, which writes nothing, sends nothing.
 
 **Status.** The run's status is the worse of the history part's and the repair's (`error` > `partial` > `success`).
 
-- A repair that fails or is skipped by check 3 or 4 counts as `partial`.
-- A skip by check 0, 1 or 2 counts as `success` for the repair. Check 2's fetch failure is already `partial` through the history part.
+- A repair that fails, or is skipped by check 3 or 4, counts as `partial`. So does the previous day's failed fetch (check 2).
+- A skip by check 0 or 1 counts as `success` for the repair, and so does today's skip by check 2: that fetch failure is already `partial` through the history part.
 - The run's message names each part that wasn't `success`.
 
-The cron's metadata gains, per source:
+The cron's metadata gains, per source and day:
 
 - the short-minute count;
 - the pre-open short-minute count;
@@ -204,8 +230,9 @@ The cron's metadata gains, per source:
 
 ### Not in scope
 
-- **Days before ship.** The cron repairs today only. Phase 0 lists the short minutes on every session since the cutover (2026-12-16). If one has some, the owner decides.
-- **A `?date=` override** for re-running a past day (see open question 6).
+- **Days before ship.** The cron repairs today and the previous trading day only, so its first run also covers the session before it. Phase 0 lists the short minutes on every session since the cutover (2026-12-16). If an earlier one has some, the owner decides.
+- **The previous day's history rows.** The re-check fetches only SPY and QQQ for the previous day, so it doesn't re-store `net_flow_per_ticker_history`. When Vercel skips a run, no cron stores that day's history for any of the ~50 tickers, as today; `scripts/backfill-net-prem-ticks.mjs --from --to` fills it by hand. Re-storing it automatically would take the full ~50-call fetch a second time each day. That gap predates this spec.
+- **A `?date=` override** for re-running an older day (see open question 6).
 - **`spx_flow`** (see Parity).
 
 ## Phases
@@ -264,7 +291,8 @@ The repair runs in full every day but writes nothing.
 - What it measures live, on top of Phase 0's history:
   - the rule on same-day REST answers fetched at 15:25 CT, not days later;
   - what UW's `date` field and holiday answers look like on the day itself (the metadata records them on every run);
-  - whether the REST minutes reach the close cutoff by run time.
+  - whether the REST minutes reach the close cutoff by run time;
+  - that the previous-day re-check would write nothing on a day its own run already evaluated, so a fetch a day later doesn't restate enough to trip.
 
 **Code:**
 
@@ -272,8 +300,9 @@ The repair runs in full every day but writes nothing.
 - The two reads live in `api/_lib/net-flow-repair-store.ts`.
 - `api/cron/fetch-net-flow-history.ts` changes:
   - it keeps the raw SPY and QQQ responses;
+  - it fetches SPY and QQQ for the previous trading day;
   - it catches each ticker's history write (see "When it runs");
-  - it runs the repair for each source and folds the results into status, message and metadata.
+  - it runs the repair for each source on both days and folds the results into status, message and metadata.
 
 **Tests:**
 
@@ -300,7 +329,12 @@ The repair runs in full every day but writes nothing.
   - a rejected repair read gives `partial` with `net_flow_repair_failed` (R4);
   - one ticker's rejected history insert gives `partial` while the repair still runs, with one Sentry capture for the run;
   - history inserts that all fail with `TransientDbError` are rethrown after the repair has run;
-  - a run before the close cutoff plus `REPAIR_START_DELAY` skips the repair and still stores history;
+  - a run before the close cutoff plus `REPAIR_START_DELAY` skips today's repair, still runs the previous day's, and still stores history;
+  - the previous trading day comes from `priorTradingDay`: a Monday run re-checks the Friday before, and a holiday's run re-checks the day before the holiday;
+  - the previous day's fetches use `?date=<previous trading day>` and write no history rows;
+  - a failed previous-day fetch gives `partial` with `net_flow_repair_failed` for that day only, and today's repair still runs;
+  - a healthy previous day writes nothing and sends no alert;
+  - alerts carry `repair_day` and name the date;
   - the run's status is the worse of the two parts.
 
 **Push:** review tier Full; push after 15:00 CT.
@@ -310,6 +344,10 @@ The repair runs in full every day but writes nothing.
 Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus the owner's yes (below).
 
 - **Code.** Add the write (the upsert and the revisions CTE in `net-flow-repair-store.ts`) and call it from the cron. `net_flow_repair_would_write` becomes `net_flow_repaired`.
+- **Build-features.** `api/cron/build-features.ts`: the daily run adds the previous trading day when a net-flow repair of it landed today (see "Build-features after a next-day repair"). Tests in its cron test file:
+  - a revision row for the previous day seen today adds that day to the run;
+  - a revision seen yesterday, or one by another writer, adds nothing;
+  - a rejected revisions read still builds today, and the run reports it by name (R4).
 - **Tests.** In `api/__tests__/net-flow-repair-store-pglite.test.ts`:
   - an insert stamps `created_at = label + cutoff`;
   - an update leaves `created_at` alone;
@@ -329,7 +367,8 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
   - review tier Strict, re-reviewed until `pass`;
   - held on a worktree branch until the owner says yes;
   - before that yes, one message: what changes, one example, what goes wrong if it's mistaken, and the diff. What changes:
-    - on an outage day, `spy_flow` and `qqq_flow` labels from the gap on are corrected at 15:25 CT (16:25 under daylight time);
+    - on an outage day, `spy_flow` and `qqq_flow` labels from the gap on are corrected at 15:25 CT (16:25 under daylight time), or the next afternoon if that run couldn't do it;
+    - the first live run also corrects the session before it, if that session trips;
     - the original values stay in `flow_data_revisions`;
     - every correction emails.
 - **Push.** After the yes, push after 15:00 CT.
@@ -342,12 +381,12 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
 
 ## Data dependencies
 
-- **Tables:** `flow_data` (written in Phase 3), `flow_data_revisions` (appended in Phase 3), `ws_net_flow_per_ticker` (read).
+- **Tables:** `flow_data` (written in Phase 3), `flow_data_revisions` (appended in Phase 3; read by build-features), `ws_net_flow_per_ticker` (read), `training_features` and `day_labels` (rebuilt for a repaired previous day in Phase 3).
 - **Unchanged:** `vercel.json`.
 - **Changed:** `.github/workflows/ci.yml`, one filter line.
 - **None needed:** no migration and no new environment variable.
 - **Constants:** `SHORT_GAP_S` and `REPAIR_FLOOR` are module constants (R7), confirmed by Phase 0 and Phase 2.
-- **UW REST:** no new calls.
+- **UW REST:** two more calls a day, SPY and QQQ for the previous trading day. They share the cron's in-flight cap of 3.
 
 ## Open questions
 
@@ -357,12 +396,11 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
 3. **Log the original value in `flow_data_revisions`.** Author's default: yes, seeded once, on the first change, as P0.7 intends for every rewritten source.
 4. **Email a day whose short minutes stay under the floor.** Author's default: no; metadata only. Under the per-column floor, a gap whose effect stays below 1% of the day's largest value is never repaired and never emailed. For example, on QQQ 12-07 a one-minute crash costing 200k (floor ≤ 267k) would stay low for the rest of the session.
 5. **Sessions between the cutover and ship.** Author's default: Phase 0 lists them; if one has short minutes, the owner decides.
-6. **Owner: a day whose 15:25 CT repair can't run stays wrong.** This happens when UW's REST fetch fails after its retries, the write is rejected, or Vercel skips the run. It needs a uw-stream gap and a repair failure on the same day, and the failure emails. The ways out:
+6. ~~**Owner: a day whose 15:25 CT repair can't run stays wrong.**~~ **Settled 2026-12-17, 00:50 CT: (b), each run also re-checks the previous trading day** ("yes, re-check the previous trading day"). See "Two days per run". The options were:
    - (a) accept it: the owner can press "Run" in Vercel before ET midnight;
    - (b) each run also re-checks the previous trading day: 2 more UW calls and 2 more reads a day. It is idempotent, so a correct day writes nothing, and a failed day is repaired the next afternoon with no one acting;
    - (c) a second daily slot. It doubles the history cron's ~50 UW calls and needs a second Sentry schedule;
    - (d) a `?date=` override, which still needs someone to act.
-   - Author's recommendation: (b).
 
 ## Constants
 
