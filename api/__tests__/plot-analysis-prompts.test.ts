@@ -799,16 +799,49 @@ describe('plot-analysis-prompts.ts', () => {
           expect(g).not.toMatch(/confirmed/i);
         });
 
-        // The plot's own color bands keep their label: the legend names the
-        // plot's thresholds, and point (4) asks about a flip between bands.
-        it('flow_reliability keeps its own "(<45%, anti-signal)" color band and the flip question', () => {
+        // The chart's colors follow the point estimate alone and only the star
+        // marks a difference from chance (docs/superpowers/specs/
+        // 2026-12-14-rule8-rescore-numbers.md, Phase 4a). The 2026-12-16
+        // write-up recommended fading SPX Net Flow at 45% because the legend
+        // called every bar under 45% an "anti-signal", so no color band, and no
+        // point of the guidance, says "useful", "anti-signal" or "fade" for a
+        // bar without a star.
+        it('flow_reliability describes its colors by point estimate and the star by the 95% CI, and asks about a move between bands', () => {
           const block = plotBlock('flow_reliability');
 
           expect(tagText(block, 'feature_context')).toContain(
-            'red (<45%, anti-signal)',
+            'Sources are colored by their point estimate alone: green (55% or more, above chance), gray (45-55%, near chance) or red (under 45%, below chance). An asterisk (*) marks sources whose 95% CI excludes 50%; a bar without one is within what luck can produce, whatever its color.',
           );
           expect(tagText(block, 'analysis_guidance')).toContain(
-            'any source that flipped from useful to anti-signal or vice versa compared to previous runs',
+            '(4) any source that moved to another color band compared to previous runs; runs before 2026-12-14 scored the sign of NCP alone, and runs before 2026-12-17 scored the SPY and QQQ ETF Tides on fewer days, because their stored history held zeros, so a move against those runs may be the method or the data, not the market.',
+          );
+        });
+
+        it('flow_reliability guidance says only starred sources are trusted for direction, and that a bar below 50% without a star is chance, not a fade', () => {
+          const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
+
+          expect(g).toContain(
+            '(1) which sources are statistically significant — only those with * should be trusted for directional calls, and a source below 50% without * is chance, not a signal to fade,',
+          );
+        });
+
+        it('flow_reliability block (source, description and guidance) has no anti-signal, Trust: or Fade:', () => {
+          const block = plotBlock('flow_reliability');
+
+          expect(block).not.toMatch(/anti-signal/i);
+          expect(block).not.toContain('Trust:');
+          expect(block).not.toContain('Fade:');
+          expect(block).not.toContain('flipped from useful');
+        });
+
+        it('flow_reliability source quotes the legend and footer visualize.py draws', () => {
+          const code = tagText(plotBlock('flow_reliability'), 'source_code');
+
+          expect(code).toContain(
+            '# Legend: "Above chance (55%+)", "Near chance (45–55%)", "Below chance (under 45%)"',
+          );
+          expect(code).toContain(
+            '# Footer: "95% interval above 50%: X, Y | 95% interval below 50%: Z | * = 95% interval excludes 50%. A bar without * is within chance, whatever its color."',
           );
         });
 
@@ -900,11 +933,28 @@ describe('plot-analysis-prompts.ts', () => {
           expect(context).not.toContain('15-20 VIX to near-50%');
         });
 
-        it('flow_reliability guidance says a flip against earlier runs may be the method change', () => {
+        it('flow_reliability guidance dates the two method and data changes that can move a bar against earlier runs', () => {
           const g = tagText(plotBlock('flow_reliability'), 'analysis_guidance');
 
           expect(g).toContain(
-            'compared to previous runs; runs before this change scored the sign of NCP alone, so a flip against those runs may be the method change',
+            'runs before 2026-12-14 scored the sign of NCP alone',
+          );
+          expect(g).toContain(
+            'runs before 2026-12-17 scored the SPY and QQQ ETF Tides on fewer days, because their stored history held zeros',
+          );
+          expect(g).toContain(
+            'a move against those runs may be the method or the data, not the market.',
+          );
+          expect(g).not.toContain('runs before this change');
+        });
+
+        // The 2026-12-16 flow_by_vix write-up called the other sources
+        // "anti-signals" at VIX 20 and up, on buckets of a few days.
+        it('flow_by_vix guidance says a bar below 50% whose interval overlaps 50% is chance, not a fade', () => {
+          const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+          expect(g).toContain(
+            'flag any bar where the implied CI overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5)',
           );
         });
       });

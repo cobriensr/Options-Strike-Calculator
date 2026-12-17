@@ -808,6 +808,132 @@ class TestFlowReliabilityScoresNcpMinusNpp:
             plot_flow_reliability(df)
 
 
+# ── flow_reliability: a colour is not a verdict ──────────────
+#
+# The bars are coloured by the point estimate alone (green at 55% or more, gray
+# 45-55%, red under 45%). Only the star says a source differs from chance, so
+# the legend and the footer speak of chance and of the interval, and never say
+# "useful", "anti-signal", "Trust" or "Fade".
+
+_STAR_NOTE = (
+    "* = 95% interval excludes 50%. A bar without * is within chance, "
+    "whatever its color."
+)
+
+
+def _flow_with_hits(right: dict[str, int], days: int = 50) -> pd.DataFrame:
+    """`days` days that all settled UP, with each source's calls set by `right`.
+
+    A source in `right` called up on that many days and down on the rest, so
+    that many were right; a source not in it called up every day (all right).
+    """
+    df = _with_flow([4.0] * days, [1.0] * days, ["UP"] * days)
+    for prefix, hits in right.items():
+        df[f"{prefix}_ncp_t1"] = [4.0] * hits + [1.0] * (days - hits)
+        df[f"{prefix}_npp_t1"] = [1.0] * hits + [4.0] * (days - hits)
+    return df
+
+
+def _mixed_chance_df() -> pd.DataFrame:
+    """50 days: one source clearly below 50%, two inside chance, four clearly above.
+
+    SPX Net Flow 5/50 = 10% (interval wholly below 50%: starred, red)
+    QQQ Net Flow 21/50 = 42% (interval 29-56%: inside chance, red)
+    SPY Net Flow 30/50 = 60% (interval 46-72%: inside chance, green)
+    the other four 50/50 = 100% (interval wholly above 50%: starred, green)
+    """
+    return _flow_with_hits({"spx": 5, "qqq": 21, "spy": 30})
+
+
+def _inside_chance_df() -> pd.DataFrame:
+    """10 days, every source right on 5 of them: 50%, nothing starred."""
+    return _with_flow([4.0] * 5 + [1.0] * 5, [1.0] * 5 + [4.0] * 5, "UP")
+
+
+class TestFlowReliabilityDoesNotCallChanceAFade:
+    def test_the_legend_names_the_colours_by_chance(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_mixed_chance_df())
+
+        assert saved["flow_reliability.png"]["artists"][0]["legend"] == [
+            "Above chance (55%+)",
+            "Near chance (45–55%)",
+            "Below chance (under 45%)",
+        ]
+
+    @pytest.mark.parametrize(
+        "make_df", [_mixed_chance_df, _inside_chance_df], ids=["mixed", "inside"]
+    )
+    def test_nothing_the_chart_shows_says_trust_fade_or_anti_signal(
+        self, saved, make_df
+    ):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(make_df())
+
+        shown = " ".join(_all_text(saved["flow_reliability.png"]))
+        assert not re.search(r"trust|fade|anti-signal|useful", shown, re.I)
+
+    def test_a_footer_with_no_starred_source_is_only_the_star_note(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_inside_chance_df())
+
+        assert saved["flow_reliability.png"]["fig_texts"] == [_STAR_NOTE]
+
+    def test_the_footer_names_each_starred_source_under_its_side(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_mixed_chance_df())
+
+        # Bars run from the lowest accuracy up, ties in source order.
+        assert saved["flow_reliability.png"]["fig_texts"] == [
+            "95% interval above 50%: SPY ETF Tide, QQQ ETF Tide, Market Tide, "
+            "0DTE Index  |  95% interval below 50%: SPX Net Flow  |  " + _STAR_NOTE
+        ]
+
+    def test_a_source_inside_chance_is_not_named_whatever_its_colour(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_mixed_chance_df())
+
+        (footer,) = saved["flow_reliability.png"]["fig_texts"]
+        # QQQ Net Flow is red at 42% and SPY Net Flow green at 60%, and neither
+        # interval excludes 50%.
+        assert "QQQ Net Flow" not in footer
+        assert "SPY Net Flow" not in footer
+
+    def test_a_starred_source_below_50_is_named_after_the_below_label(self, saved):
+        from visualize import plot_flow_reliability
+
+        plot_flow_reliability(_flow_with_hits({"spx": 5}))
+
+        (footer,) = saved["flow_reliability.png"]["fig_texts"]
+        assert "  |  95% interval below 50%: SPX Net Flow  |  " in footer
+        assert footer.startswith("95% interval above 50%: ")
+        assert footer.endswith(_STAR_NOTE)
+
+    def test_the_colour_follows_the_point_estimate_and_only_the_star_marks_chance(
+        self, saved
+    ):
+        from matplotlib.colors import to_hex
+
+        from visualize import COLORS, plot_flow_reliability
+
+        plot_flow_reliability(_mixed_chance_df())
+
+        info = saved["flow_reliability.png"]
+        fills = [fill for _height, fill in info["artists"][0]["bars"]]
+        bar_labels = [text for text in info["texts"][0] if "(n=" in text]
+        seen = dict(zip(info["yticks"][0], zip(fills, bar_labels, strict=True)))
+
+        assert seen["SPX Net Flow"] == (to_hex(COLORS["red"]), " 10% (n=50)*")
+        assert seen["QQQ Net Flow"] == (to_hex(COLORS["red"]), " 42% (n=50)")
+        assert seen["SPY Net Flow"] == (to_hex(COLORS["green"]), " 60% (n=50)")
+        assert seen["Market Tide"] == (to_hex(COLORS["green"]), " 100% (n=50)*")
+
+
 class TestFlowReliabilityChartMatchesTheSavedFindings:
     """Claude's plot analysis reads flow_reliability.png next to the findings
     eda.save_findings stores, so the two must count the same days."""

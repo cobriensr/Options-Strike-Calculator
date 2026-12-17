@@ -378,6 +378,10 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
 
     A source's call is the sign of NCP - NPP (`flow_hits`), the same count
     eda.save_findings stores as flow_reliability.
+
+    The colors follow the point estimate alone (green at 55% or more, gray from
+    45% to 55%, red under 45%). Only the star marks a source whose 95% interval
+    excludes 50%; a bar without one is within chance, whatever its color.
     """
     has_flow = df[df["settlement_direction"].notna()].copy()
 
@@ -420,15 +424,19 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
 
     ci_errors = []
     sig_markers = []
-    for _label, acc, n in results:
+    above_names = []
+    below_names = []
+    for label, acc, n in results:
         correct_count = int(round(acc * n))
         lo, hi = proportion_confint(correct_count, n, method="wilson")
         ci_errors.append([acc - lo, hi - acc])
-        # Significant if CI doesn't contain 0.50
+        # Starred only if the CI excludes 0.50, on whichever side
         if hi < 0.50:
             sig_markers.append("*")
+            below_names.append(label)
         elif lo > 0.50:
             sig_markers.append("*")
+            above_names.append(label)
         else:
             sig_markers.append("")
 
@@ -471,26 +479,25 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
 
     # Legend
     patches = [
-        mpatches.Patch(color=COLORS["green"], label="Useful (>55%)"),
-        mpatches.Patch(color=COLORS["gray"], label="Coin flip (45-55%)"),
-        mpatches.Patch(color=COLORS["red"], label="Anti-signal (<45%)"),
+        mpatches.Patch(color=COLORS["green"], label="Above chance (55%+)"),
+        mpatches.Patch(color=COLORS["gray"], label="Near chance (45–55%)"),
+        mpatches.Patch(color=COLORS["red"], label="Below chance (under 45%)"),
     ]
     ax.legend(handles=patches, loc="lower right", fontsize=9)
 
-    # Action footer
-    useful_names = [r[0] for r in results if r[1] >= 0.55]
-    anti_names = [r[0] for r in results if r[1] < 0.40]
+    # Footer: names only the sources whose interval excludes 50%
     footer_parts = []
-    if useful_names:
-        footer_parts.append(f"Trust: {', '.join(useful_names)}")
-    if anti_names:
-        footer_parts.append(f"Fade: {', '.join(anti_names)}")
-    if footer_parts:
-        footer = (
-            "  |  ".join(footer_parts)
-            + "  |  * = statistically significant (CI excludes 50%)"
-        )
-        fig.text(0.5, -0.04, footer, ha="center", fontsize=8, color="#888")
+    if above_names:
+        footer_parts.append(f"95% interval above 50%: {', '.join(above_names)}")
+    if below_names:
+        footer_parts.append(f"95% interval below 50%: {', '.join(below_names)}")
+    footer_parts.append(
+        "* = 95% interval excludes 50%. A bar without * is within chance, "
+        "whatever its color."
+    )
+    fig.text(
+        0.5, -0.04, "  |  ".join(footer_parts), ha="center", fontsize=8, color="#888"
+    )
 
     fig.tight_layout()
     save(fig, "flow_reliability.png")
