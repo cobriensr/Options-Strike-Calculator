@@ -26,6 +26,9 @@
  * fetches and no history rows. The history part and the repair are
  * independent: a rejected history insert is recorded per ticker and the
  * repair still runs, except after a transient Neon failure, which skips it.
+ * A transient Neon failure on one of the repair's own reads is silent: that
+ * check and every later one are `neon_unavailable`, with no alert. A plain
+ * read failure is `failed`, with an alert, and the later checks still run.
  * The run's status is the worse of the two parts.
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
@@ -385,6 +388,11 @@ interface RepairResult {
   alert: RepairAlert | null;
   /** Why the run is partial (the run message's reason), or null when the outcome is no problem. */
   problem: string | null;
+  /**
+   * One of this check's own reads was rejected with a `TransientDbError`: the
+   * run stops its later checks. Not a problem, and never an alert.
+   */
+  neonBlip: boolean;
 }
 
 /** The REST counts every report carries; zeros and nulls when there was no answer. */
@@ -417,7 +425,10 @@ function problemAlert(
  * too early, REST fetch failed, no REST ticks, a tick dated another day, then
  * the reads and the decision. It reads and reports; it writes nothing. A throw
  * anywhere in it (a rejected read, a malformed row, an out-of-range amount) is
- * the `failed` outcome with an error alert, never a throw out of the run.
+ * the `failed` outcome with an error alert, never a throw out of the run. The
+ * one exception is a read rejected with a `TransientDbError`, a Neon blip that
+ * outlasted the read's retries: that is `neon_unavailable` with no alert and no
+ * problem, and `neonBlip` tells the run to skip its later checks.
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the three silent checks (Neon down, holiday, too early) come first, so
@@ -431,7 +442,10 @@ async function evaluateRepair(a: {
   date: string;
   /** UW's answer for `date`, before any session filter; null when the fetch failed. */
   raw: NetPremTick[] | null;
-  /** A history insert failed with a TransientDbError: Neon's reads would only wait out the same outage. */
+  /**
+   * A history insert, or an earlier check's read, failed with a
+   * TransientDbError: this check's reads would only wait out the same outage.
+   */
   neonDown: boolean;
   nowMs: number;
 }): Promise<RepairResult> {
@@ -456,6 +470,7 @@ async function evaluateRepair(a: {
     report: { date, outcome, ...restFields(summary), ...extra },
     alert,
     problem,
+    neonBlip: false,
   });
   const failed = (err: unknown): RepairResult => {
     const message = err instanceof Error ? err.message : String(err);
@@ -560,6 +575,13 @@ async function evaluateRepair(a: {
         : null,
     );
   } catch (err) {
+    if (err instanceof TransientDbError) {
+      logger.warn(
+        { err, source, date, day },
+        'fetch-net-flow-history: net-flow repair read hit a Neon outage',
+      );
+      return { ...done('neon_unavailable'), neonBlip: true };
+    }
     return failed(err);
   }
 }
@@ -607,6 +629,12 @@ function sendRepairAlert(
  * its alerts sent. `results` holds the history part's answers, which carry
  * today's raw REST bodies. The previous day's two fetches go through the same
  * in-flight cap of 3 as the history fetches.
+ *
+ * The checks run one after another (SPY today, SPY previous, QQQ today, QQQ
+ * previous). The first read rejected with a `TransientDbError` stops the rest:
+ * that check and every later one is `neon_unavailable` with no read, the way
+ * a failed history insert stops them all up front. The stop is a per-run local,
+ * and it is not a problem: the run's status comes from the problems alone.
  */
 async function runRepair(a: {
   apiKey: string;
@@ -626,6 +654,10 @@ async function runRepair(a: {
   const nowMs = Date.now();
   const reports: Record<string, Record<RepairDay, RepairReport>> = {};
   const problems: string[] = [];
+  // Set by the first check whose own read hits a Neon blip; later checks see it
+  // as `neonDown`. An object, not a `let`, so the read after the loop is not
+  // narrowed to the initial `false`.
+  const stop = { neonBlip: false };
   for (const [index, [ticker, source]] of sources.entries()) {
     const evaluate = async (
       day: RepairDay,
@@ -638,9 +670,10 @@ async function runRepair(a: {
         day,
         date,
         raw,
-        neonDown: a.neonDown,
+        neonDown: a.neonDown || stop.neonBlip,
         nowMs,
       });
+      if (result.neonBlip) stop.neonBlip = true;
       if (result.alert != null) sendRepairAlert(result.alert, source, day);
       if (result.problem != null) {
         problems.push(`${source} ${date} ${day}: ${result.problem}`);
@@ -660,8 +693,11 @@ async function runRepair(a: {
   let message: string | undefined;
   if (a.neonDown) {
     message = 'net-flow repair skipped: Neon unavailable';
-  } else if (problems.length > 0) {
-    message = `net-flow repair: ${problems.join(', ')}`;
+  } else if (problems.length > 0 || stop.neonBlip) {
+    const items = stop.neonBlip
+      ? [...problems, 'stopped early: Neon unavailable']
+      : problems;
+    message = `net-flow repair: ${items.join(', ')}`;
   }
   return {
     status: problems.length > 0 ? 'partial' : 'success',
@@ -765,7 +801,7 @@ export default withCronInstrumentation(
     // The repair is independent of the history part: a rejected insert does
     // not stop it, and its failure does not change the history results. It is
     // skipped only after a transient Neon failure (its reads would wait out
-    // the same outage).
+    // the same outage); a blip on its own reads stops its remaining checks.
     const repair = await runRepair({
       apiKey,
       today,

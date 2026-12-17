@@ -16,6 +16,7 @@ import {
 } from '../_lib/net-flow-labels.js';
 import type { StoredLabel, WsDayRead } from '../_lib/net-flow-repair.js';
 import { TransientDbError } from '../_lib/transient-db-error.js';
+import logger from '../_lib/logger.js';
 
 const {
   mockSql,
@@ -1007,6 +1008,120 @@ describe('fetch-net-flow-history', () => {
           alertContext('net_flow_repair_failed', 'spy_flow', 'today'),
         ],
       ]);
+    });
+
+    it('a Neon blip on the first check is silent, stops the later checks and leaves the run a success', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      const blip = new TransientDbError(new Error('fetch failed'));
+      // The first check is spy_flow today, and its first read is the websocket's.
+      mockReadWs.mockRejectedValueOnce(blip);
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(res._status).toBe(200);
+      for (const source of SOURCES) {
+        for (const day of DAYS) {
+          const report = json.netFlowRepair[source][day];
+          expect(report.outcome).toBe('neon_unavailable');
+          expect(report).not.toHaveProperty('error');
+          // The REST counts are recorded as on any other outcome.
+          expect(report.restTicks).toBe(1);
+        }
+      }
+      // Nothing is read after the first check's rejected read.
+      expect(mockReadWs).toHaveBeenCalledTimes(1);
+      expect(mockReadWs).toHaveBeenCalledWith(
+        'SPY',
+        expect.any(String),
+        expect.any(String),
+      );
+      expect(mockReadStored).not.toHaveBeenCalled();
+      expect(repairAlerts()).toHaveLength(0);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      // One warning names the check and the error.
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { err: blip, source: 'spy_flow', date: TODAY, day: 'today' },
+        expect.stringContaining('Neon'),
+      );
+      expect(json.status).toBe('success');
+      expect(json.message).toBe(
+        'net-flow repair: stopped early: Neon unavailable',
+      );
+      // The history rows were stored all the same.
+      expect(mockSql).toHaveBeenCalledTimes(json.tickers);
+    });
+
+    it('a Neon blip on the third check (qqq_flow today) leaves the first two as they were', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      mockReadStored.mockImplementation(
+        async (date: string, source: string) => {
+          if (source === 'qqq_flow' && date === TODAY) {
+            throw new TransientDbError(new Error('fetch failed'));
+          }
+          return primedStoredRead(date);
+        },
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.spy_flow.previous.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.qqq_flow.today.outcome).toBe(
+        'neon_unavailable',
+      );
+      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe(
+        'neon_unavailable',
+      );
+      // spy today, spy previous and qqq today read; qqq previous did not.
+      expect(mockReadWs).toHaveBeenCalledTimes(3);
+      expect(mockReadStored).toHaveBeenCalledTimes(3);
+      expect(mockReadStored).not.toHaveBeenCalledWith(PREVIOUS, 'qqq_flow');
+      expect(repairAlerts()).toHaveLength(0);
+      expect(json.status).toBe('success');
+      expect(json.message).toBe(
+        'net-flow repair: stopped early: Neon unavailable',
+      );
+    });
+
+    it('a plain read failure is reported, then a Neon blip on the next check stops the rest', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      // spy_flow today fails with a plain error; spy_flow previous then hits a blip.
+      mockReadWs
+        .mockRejectedValueOnce(new Error('ws read rejected'))
+        .mockRejectedValueOnce(new TransientDbError(new Error('fetch failed')));
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(json.netFlowRepair.spy_flow.today).toMatchObject({
+        outcome: 'failed',
+        error: 'ws read rejected',
+      });
+      expect(json.netFlowRepair.spy_flow.previous.outcome).toBe(
+        'neon_unavailable',
+      );
+      expect(json.netFlowRepair.qqq_flow.today.outcome).toBe(
+        'neon_unavailable',
+      );
+      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe(
+        'neon_unavailable',
+      );
+      expect(mockReadWs).toHaveBeenCalledTimes(2);
+      expect(mockReadStored).not.toHaveBeenCalled();
+      // The plain failure alerts once; the blip adds nothing.
+      expect(repairAlerts()).toEqual([
+        [
+          expect.stringContaining('ws read rejected'),
+          alertContext('net_flow_repair_failed', 'spy_flow', 'today'),
+        ],
+      ]);
+      expect(json.status).toBe('partial');
+      expect(json.message).toBe(
+        `net-flow repair: spy_flow ${TODAY} today: repair failed, stopped early: Neon unavailable`,
+      );
     });
 
     it('a REST answer the repair cannot read gives failed for that source, not a failed run', async () => {
