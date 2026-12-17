@@ -579,3 +579,38 @@ Each table gets its own map, because 0f measures `ws_gex_strike_expiry`'s labels
   - RUTW has no GEX rows under any label, so it gets no entry and stays open.
   - 0d found `SPXW`, `NDXP` and `RUTW` stored as-is in `ws_net_flow_per_ticker`, and `net_flow_per_ticker_history` holds the same labels, so Step 2 changed nothing.
   - Commits `031a3349c` (`fix(gex): Read the NDXP heatmap from its stored NDX label`) and `e9eab9bfb` (comment fix from the Full review, which passed with one minor).
+
+### Task 15: Join `gex_strike_expiry:RUT`; read RUTW under `RUT` (owner yes, 2026-12-16 23:36 CT)
+
+**Why.** `ws_gex_strike_expiry` has never held a row under `RUTW` or `RUT`, although `gex_strike_expiry:RUTW` is joined (lottery expansion) and acked.
+
+- `GexStrikeExpiryHandler._transform` stores the payload's `ticker`, not the channel suffix.
+- UW's docs (`docs/unusual-whales-openapi.yaml`, the `greeks` channel) fold index weeklies into the root: SPXW under SPX, NDXP under NDX, RUTW under RUT.
+- SPX and NDX rows exist only because `gex_strike_expiry:SPX` and `:NDX` are joined by name. Nothing joins `:RUT`.
+
+**Files:**
+
+- Modify: `uw-stream/tests/test_channel_shards.py`.
+  - `PRODUCTION` gains `gex_strike_expiry:RUT` right after `gex_strike_expiry:NDX`.
+  - `test_off_gives_todays_six_shards_exactly` pins `[45, 45, 45, 44, 45, 42]`, and its comment's "gex 45 + 43" becomes "45 + 44".
+  - Check every other pinned length in the file against the new list.
+- Modify: `uw-stream/README.md`: the production `WS_CHANNELS` list, the conn3 row (43 → 44) and the `gex_strike_expiry` channel count.
+- Modify: `api/_lib/db-greek-heatmap.ts`.
+  - `RUTW: 'RUT'` goes into both `GEX_STORED_TICKER` and `STRIKE_EXPOSURES_STORED_TICKER`. The rollup copies labels as stored and relabels only `SPX`, so archive rows will be `RUT` too.
+  - Replace the "RUTW has no entry" comment with the root-folding reason.
+- Test: `api/__tests__/greek-heatmap.test.ts`. The `it.each` 'passes RUTW through unchanged on the %s branch' becomes 'reads RUTW under its stored label RUT on the %s branch', expecting `'RUT'`.
+
+- [ ] **Step 1: Change the pin and the heatmap test. Run them and confirm they fail.** Run `.venv/Scripts/python -m pytest tests/test_channel_shards.py -q` from `uw-stream/`, and `npx vitest run api/__tests__/greek-heatmap.test.ts`. Expected: FAIL.
+- [ ] **Step 2: Implement.** Add the two map entries and the comment, and make the README match. uw-stream code doesn't change: the channel list is the Railway variable, and the test pins it. Run both commands. Expected: PASS.
+- [ ] **Step 3: Verify, review and commit.** Run `npm run review` plus ruff; review tier Full. Make two commits:
+  - `chore(uw-stream): Join gex_strike_expiry:RUT` (test and README);
+  - `fix(gex): Read the RUTW heatmap from its stored RUT label` (api).
+- [ ] **Step 4: Set the variable and push (main session).**
+  - Set Railway `WS_CHANNELS` through stdin with `--skip-deploys` to the new `PRODUCTION` plus `,periscope:SPX` (Task 10's method).
+  - Push at HH:03:30 CT after 18:00, or after 15:00 CT.
+  - Check the deploy: shard sizes `[45,45,45,44,45,42,1,45,41]`, every shard acked, and `gex_strike_expiry:RUT` in the startup channel list.
+- [ ] **Step 5: First session after the push (main session, read-only SQL, after 09:30 CT).**
+  - Confirm `ws_gex_strike_expiry` has rows under `RUT` for today's expiry.
+  - The handler keeps only `expiry == today ET`. Before calling the RUT channel silent, check that `ws_option_trades` has RUTW trades expiring today: with no same-day RUT expiry, an empty table is expected.
+  - If RUT trades today but no RUT GEX rows land, UW's root channel is silent too: report it to the owner.
+  - The api commit can't hide rows, because nothing is stored under `RUTW`.

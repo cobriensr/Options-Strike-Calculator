@@ -574,5 +574,5 @@ Open after day 1:
 - ~~The 0a cutoff, 60 s or 90 s.~~ Settled 2026-12-14: the owner chose 90 s.
 - Whether Phase 5 runs one statement over all 17 labels instead of one per label, given the sequential scans (before Task 12).
 - ~~The QQQ put correlation goes to the owner with sessions 2 and 3's numbers if it still misses. NDX needs an exemption from the pairing test.~~ Settled 2026-12-16, 18:48 CT: the owner accepted the QQQ misses and the NDX exemption and retired the ETF cron (Task 5).
-- RUTW GEX: no rows under any label; cause unknown.
+- RUTW GEX: no rows under any label. Likely cause (2026-12-16): UW files RUTW under the root `RUT`, and nothing joins `gex_strike_expiry:RUT`. Plan Task 15 joins it and reads RUTW under `RUT`.
 - NDXP heatmap history on a third Friday: the read takes the newest `NDX` row per strike for that expiry. Since 12-08 only the rollup writes `NDX` rows, each with its own day's expiry, and expiry 2026-11-20 has rows from 11-20 only, so nothing older mixes in. A rerun of `scripts/backfill-strike-exposure.mjs` (NDX monthly) would bring earlier-day rows back.
