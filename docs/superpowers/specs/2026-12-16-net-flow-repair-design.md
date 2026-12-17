@@ -58,7 +58,10 @@ Such a day is repaired the next afternoon, with no one acting. A day whose run a
 
 **Build-features after a next-day repair (author's call; memory `feedback_always_backfill`).** Build-features' daily run rebuilds today only (`build-features.ts`, `mode = 'daily'`), so by the time a next-day repair lands, the previous day's `training_features` and `day_labels` rows were already built from the short values. Phase 3 closes this in build-features:
 
-- Its daily run also rebuilds the previous trading day when `flow_data_revisions` holds a row for that day with `writer = 'fetch-net-flow-history'` and `seen_at` on or after today's ET midnight.
+- Its daily run also rebuilds the previous trading day when `flow_data_revisions` holds a row for that day with `writer = 'fetch-net-flow-history'` and `seen_at` on or after the ET midnight that ends that day.
+  - The bound is that midnight, not today's: a repair made on a holiday's run (Thanksgiving re-checking the Wednesday) lands a day before the next build-features run, which still names the Wednesday as its previous trading day.
+  - The day's own same-day repair, seen before that midnight, is left out, because build-features already ran after it that day.
+  - Known limit, accepted: a repair made by a manual run after build-features' last daily run of that day (21:45 UTC) is also seen before that midnight, so it is not rebuilt. Rerun build-features with `?date=` for that day.
 - It rebuilds through the same per-date path a `?date=` run takes (`buildFeaturesForDate`, `upsertFeatures`, `extractLabelsForDate`).
 - Its 21:45 UTC run comes 20 minutes after this cron's 21:25 UTC run in both seasons.
 - A day not repaired adds one small read and no rebuild.
@@ -66,7 +69,9 @@ Such a day is repaired the next afternoon, with no one acting. A day whose run a
 The repair runs after the cron's per-ticker history work, and the two parts are independent:
 
 - Today a rejected history insert rejects the whole run. `storeRows` sits outside the try in `fetchAndStore`, and `mapWithConcurrency` is a `Promise.all`. In that case the repair would never run.
-- This spec changes that. A history write that fails is caught and recorded per ticker, without a Sentry capture per ticker. After the repair has run:
+- This spec changes that. A history write that fails is caught and recorded per ticker, without a Sentry capture per ticker.
+- **A Neon outage stops early (plan review, 2026-12-17).** Each store retries for about 33 s (`withDbRetry(…, 2, 10_000)` in `storeRows`), so a hung Neon across ~50 tickers at concurrency 3 would run about 560 s, past the function's 300 s limit, and nothing after it would run. So after the first store rejection that is a `TransientDbError`, later tickers don't try to store and are recorded as transient failures. The repair is then skipped for both days (`neon_unavailable`, silent): its reads would only wait out the same outage, and the next run's re-check covers today.
+- After the repair (or its skip):
   - if every recorded failure is a `TransientDbError`, the first one is rethrown, so the wrapper's db-timeout path (a warning plus `cron.db_timeout`) handles a Neon outage as it does today;
   - otherwise one Sentry capture names the failed tickers and the first error, and the status follows `deriveCronStatus` (`partial`, or `error` when every ticker failed).
 - A repair failure leaves the history results alone.
@@ -159,7 +164,7 @@ Compute R for every grid label that has one, and compare it with the stored row 
 The day **trips** when either:
 
 - a grid label with an R is missing from `flow_data`; or
-- some label's R and S differ by at least `REPAIR_FLOOR` in `ncp` or in `npp`. The floor is per column: 1% of the day's largest absolute R `ncp` for the `ncp` comparison, and the same for `npp` (owner, 2026-12-17).
+- some label's R and S differ by at least `REPAIR_FLOOR` in `ncp` or in `npp`. The floor is per column: 1% of the day's largest absolute R `ncp` for the `ncp` comparison, and the same for `npp` (owner, 2026-12-17). The difference must also be nonzero, so a column whose largest value is 0 never trips on equal values.
 
 When the day trips:
 
@@ -186,8 +191,10 @@ One statement per source, with batched arrays (R5; at most about 110 labels). It
 
 ### Order of the checks, per source and day
 
-0. **Too early (today only).** Before the close label's cutoff plus `REPAIR_START_DELAY`, skip silently (see "When it runs").
-1. **Empty grid (today only).** On a non-trading day, skip silently. This comes first, so a holiday whose `?date=` answer holds another day's ticks raises no alert. The metadata still records the REST response's tick count and its first and last `tape_time` (see Alerting). The previous trading day never has an empty grid.
+Before these, for all four (both sources, both days): when a history store failed with a `TransientDbError`, the repair is skipped silently (`neon_unavailable`; see "A Neon outage stops early").
+
+0. **Empty grid (today only).** On a non-trading day, skip silently. This comes first, so a holiday whose `?date=` answer holds another day's ticks raises no alert, and because the next check needs the close label, which an empty grid lacks. The metadata still records the REST response's tick count and its first and last `tape_time` (see Alerting). The previous trading day never has an empty grid.
+1. **Too early (today only).** Before the close label's cutoff plus `REPAIR_START_DELAY`, skip silently (see "When it runs").
 2. **REST fetch failed.**
    - **Today:** skip. The cron has already captured the failure through the history part.
    - **The previous day:** the history part never sees this fetch, so it fails the repair: alert `net_flow_repair_failed` and count it `partial`.
@@ -253,7 +260,7 @@ Read-only. It runs the exact live rule on history.
 
 **Data.** Every session where `ws_net_flow_per_ticker` has SPY and QQQ and UW serves the date: at least the 30 sessions back from 2026-12-16, plus every session since then.
 
-**The rule, whole day (06:30 CT through the close cutoff).**
+**The rule, whole day (classified from ET midnight through the close cutoff, as the shipped module does; minutes before 06:30 CT reported on their own line).**
 
 - Run the short-minute rule, neighbors included, with the fetched REST minutes.
 - Compare R with S, where S is:
@@ -279,7 +286,7 @@ Read-only. It runs the exact live rule on history.
 - Create the fixture, a vitest (`api/__tests__/net-flow-labels.test.ts`) and a pytest (`uw-stream/tests/test_net_flow_grid_parity.py`).
 - Add the fixture to CI's `uw_stream` filter.
 - In the parent plan, add the SPX follow-on line to Task 11.
-- No behavior changes. The uw-stream test file triggers a uw-stream redeploy (`uw-stream/railway.toml` watches `uw-stream/**`), so push it after 15:00 CT.
+- No behavior changes. The uw-stream test file triggers a uw-stream redeploy (`uw-stream/railway.toml` watches `uw-stream/**`), so push it after 15:06 CT, once the pass has written the close label (its cutoff is 15:01:30 CT).
 
 ### Phase 2: the repair, report-only
 
@@ -328,7 +335,7 @@ The repair runs in full every day but writes nothing.
   - a holiday stays silent;
   - a rejected repair read gives `partial` with `net_flow_repair_failed` (R4);
   - one ticker's rejected history insert gives `partial` while the repair still runs, with one Sentry capture for the run;
-  - history inserts that all fail with `TransientDbError` are rethrown after the repair has run;
+  - a history insert that fails with `TransientDbError` stops the later stores, skips the repair for both days (`neon_unavailable`) and is rethrown;
   - a run before the close cutoff plus `REPAIR_START_DELAY` skips today's repair, still runs the previous day's, and still stores history;
   - the previous trading day comes from `priorTradingDay`: a Monday run re-checks the Friday before, and a holiday's run re-checks the day before the holiday;
   - the previous day's fetches use `?date=<previous trading day>` and write no history rows;
@@ -344,9 +351,9 @@ The repair runs in full every day but writes nothing.
 Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus the owner's yes (below).
 
 - **Code.** Add the write (the upsert and the revisions CTE in `net-flow-repair-store.ts`) and call it from the cron. `net_flow_repair_would_write` becomes `net_flow_repaired`.
-- **Build-features.** `api/cron/build-features.ts`: the daily run adds the previous trading day when a net-flow repair of it landed today (see "Build-features after a next-day repair"). Tests in its cron test file:
-  - a revision row for the previous day seen today adds that day to the run;
-  - a revision seen yesterday, or one by another writer, adds nothing;
+- **Build-features.** `api/cron/build-features.ts`: the daily run adds the previous trading day when a net-flow repair of it landed after that day ended (see "Build-features after a next-day repair"). Tests:
+  - a revision of the previous day seen at or after the ET midnight that ends it adds that day, including one made on a holiday's run;
+  - one seen before that midnight (its own same-day repair), or one by another writer, adds nothing;
   - a rejected revisions read still builds today, and the run reports it by name (R4).
 - **Tests.** In `api/__tests__/net-flow-repair-store-pglite.test.ts`:
   - an insert stamps `created_at = label + cutoff`;
@@ -360,18 +367,18 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
   - `net_flow_repaired` counts the rows the statement returned, and a run that writes nothing sends no alert.
 - **Docs.**
   - The cron's header comment.
-  - `uw-stream/README.md`: what happens after an outage. Railway watches `uw-stream/**`, so this commit is pushed after 15:00 CT.
+  - `uw-stream/README.md`: what happens after an outage. Railway watches `uw-stream/**`, so this commit is pushed after 15:06 CT.
   - The parent spec's open question 2, now answered by this spec.
   - Memory `project_cron_ws_audit_2026_12_13`, section "If uw-stream loses part of a session".
 - **Owner read.** Phase 3 rewrites `spy_flow` and `qqq_flow` values that the analyze prompt and the charts show the owner. So it is treated as an owner read (CLAUDE.md, "Owner reads"), though the parent plan gave the live pass only a notice:
   - review tier Strict, re-reviewed until `pass`;
   - held on a worktree branch until the owner says yes;
-  - before that yes, one message: what changes, one example, what goes wrong if it's mistaken, and the diff. What changes:
+  - before that yes, one message: what changes, one example, what goes wrong if it's mistaken, the diff, and the whole of `api/_lib/net-flow-repair.ts` with its rules in plain words. That module computes the values Phase 3 writes but ships in Phase 2 under a Full review, so the owner reads it here. What changes:
     - on an outage day, `spy_flow` and `qqq_flow` labels from the gap on are corrected at 15:25 CT (16:25 under daylight time), or the next afternoon if that run couldn't do it;
     - the first live run also corrects the session before it, if that session trips;
     - the original values stay in `flow_data_revisions`;
     - every correction emails.
-- **Push.** After the yes, push after 15:00 CT.
+- **Push.** After the yes, push after 15:06 CT (the README redeploys uw-stream).
 
 ### Phase 4: first live week with writes (read-only)
 
