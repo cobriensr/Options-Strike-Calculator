@@ -689,7 +689,9 @@ describe('the two configs together', () => {
   // here would put this file in the spawn list. e2e/ holds Playwright specs,
   // run by `npm run test:e2e`; the Python trees run pytest; `.worktrees/` (a
   // dot folder, which tinyglobby skips anyway) holds copies of this repo that
-  // the main folder carries.
+  // the main folder carries. `docs/tmp/` is the gitignored scratch folder (sdd
+  // archives, probe output), so a test file there is never committed and no
+  // config should collect it.
   it('leave no test file that neither config collects', () => {
     const everyFile = filesOf({
       include: configDefaults.include,
@@ -701,6 +703,7 @@ describe('the two configs together', () => {
         'uw-stream/**',
         'nightly/**',
         '.worktrees/**',
+        'docs/tmp/**',
       ],
     });
     const collected = [...APP.testFiles, ...SCRIPTS.testFiles].sort(byName);
