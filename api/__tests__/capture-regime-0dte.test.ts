@@ -28,6 +28,9 @@
  *   - Empty-data day (no candles / thin open profile): no UPSERT, clean exit.
  *   - Drift guard: warns (logger + Sentry) when GATE_DEEP_NEG diverges from the
  *     trailing 12th percentile of gex_open; silent when in line.
+ *   - Failure modes: a rejected UPSERT, drift-guard SELECT or source read
+ *     answers 500, reaches Sentry and Axiom as an error, and never reports
+ *     success.
  *
  * Task 7 of docs/superpowers/plans/2026-06-07-regime-0dte-panel.md
  */
@@ -91,6 +94,7 @@ import handler, {
 import { mockRequest, mockResponse } from './helpers';
 import { Sentry } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
+import { reportCronRun } from '../_lib/axiom.js';
 import { REGIME_0DTE } from '../_lib/regime-0dte.js';
 import type { GexAnchor } from '../_lib/regime-0dte-queries.js';
 
@@ -191,8 +195,11 @@ beforeEach(() => {
   mockGetCandles30.mockReset();
   mockFetchDayOhlc.mockReset();
   vi.mocked(Sentry.captureMessage).mockClear();
+  vi.mocked(Sentry.captureException).mockClear();
   vi.mocked(logger.warn).mockClear();
   vi.mocked(logger.info).mockClear();
+  vi.mocked(logger.error).mockClear();
+  vi.mocked(reportCronRun).mockClear();
 });
 
 describe('capture-regime-0dte cron', () => {
@@ -469,6 +476,85 @@ describe('capture-regime-0dte cron', () => {
 
     expect(res._json).toMatchObject({ status: 'success' });
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  // withCronInstrumentation turns a throw from the handler into a 500
+  // `{ job, error }` body, Sentry.captureException(err), logger.error and an
+  // error-status Axiom run (reportThrownError, then the catch in
+  // instrumentedCron). withDbRetry is a passthrough in this file, so each case
+  // rejects the underlying call itself.
+  describe('when a database call rejects', () => {
+    const DB_DOWN = new Error('connection lost');
+
+    it.each<{ label: string; arrange: () => void; sqlCalls: number }>([
+      {
+        label: 'the UPSERT',
+        arrange: () => {
+          mockSql.mockResolvedValueOnce([]); // drift-guard trailing gex_open
+          mockSql.mockRejectedValueOnce(DB_DOWN); // the UPSERT
+        },
+        sqlCalls: 2,
+      },
+      {
+        label: 'the drift-guard SELECT, so no UPSERT is attempted',
+        arrange: () => {
+          mockSql.mockRejectedValueOnce(DB_DOWN);
+        },
+        sqlCalls: 1,
+      },
+      {
+        label: 'a source-table read, so no SQL runs at all',
+        arrange: () => {
+          mockGetPutIvSeries.mockRejectedValue(DB_DOWN);
+        },
+        sqlCalls: 0,
+      },
+    ])(
+      'answers 500, captures the error and reports an error run when $label rejects',
+      async ({ arrange, sqlCalls }) => {
+        mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
+          Promise.resolve(deepNegByAnchor(d, a)),
+        );
+        mockGetPutIvSeries.mockResolvedValue(deepNegIv());
+        mockGetCandles30.mockResolvedValue(deepNegCandles());
+        mockFetchDayOhlc.mockResolvedValue(ohlcResult());
+        arrange();
+
+        const res = mockResponse();
+        await handler(mockRequest({ method: 'GET' }), res);
+
+        // Not a 200 with a success status: the wrapper answers the failure.
+        expect(res._status).toBe(500);
+        expect(res._json).toEqual({
+          job: 'capture-regime-0dte',
+          error: 'Internal error',
+        });
+        expect(mockSql).toHaveBeenCalledTimes(sqlCalls);
+        // The error reaches Sentry and the logs by name, once.
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(DB_DOWN);
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.objectContaining({ err: DB_DOWN }),
+          'capture-regime-0dte error',
+        );
+        // Axiom gets an error run, never a success one.
+        expect(reportCronRun).toHaveBeenCalledWith(
+          'capture-regime-0dte',
+          expect.objectContaining({
+            status: 'error',
+            message: 'connection lost',
+          }),
+        );
+        expect(reportCronRun).not.toHaveBeenCalledWith(
+          'capture-regime-0dte',
+          expect.objectContaining({ status: 'success' }),
+        );
+        expect(logger.info).not.toHaveBeenCalledWith(
+          expect.anything(),
+          'capture-regime-0dte completed',
+        );
+      },
+    );
   });
 });
 
