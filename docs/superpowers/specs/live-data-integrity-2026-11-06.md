@@ -371,6 +371,7 @@ Tier 0 must be live before **Mon 2026-11-09 09:25 ET**. Each phase is ≤5 files
   - `oi_changes`: delete the 29 copied days (F21).
   - `vol_*`: delete the holiday rows.
   - `cone_levels`: recompute or delete the 2 bad rows.
+  - **Status note, 2026-12-17 (ETF tide history repair, Phase D).** The refilled ETF tide rows (Phases A to C of `docs/superpowers/plans/2026-12-16-etf-tide-history-repair.md`) leave two kinds of `training_features` columns stale, and each kind has its own tool. The 8 raw ETF columns (`spy_etf_ncp_t1`, `spy_etf_npp_t1`, `spy_etf_ncp_t2`, `spy_etf_npp_t2` and the four `qqq_etf_*` twins) get `scripts/repair-etf-features.ts`: it writes the values the build computes from the repaired `flow_data` rows, NULL included, because the build's upsert COALESCEs and cannot clear a stale value. The derived columns (`flow_agreement_*`, `etf_tide_divergence_*`, `day_labels.flow_was_directional`, `label_completeness`) get `scripts/repair-flow-sign.ts --include-drift`, run after the raw tool (plan Phase D). The fire ETF diffs (`lottery_finder_fires.spy_etf_diff` / `qqq_etf_diff`) stay open: they wait on open question 3 (Take-It).
 - **P2.5 Summer `flow_data`** (P3.2 of the summer plan). Write with the label rule once open question 1 is answered. The value check of all 33 days through the backfill code is done and clean (`runs/p32-uw-summer.log`).
 
 **Tier 3: owner decisions** (open questions below).
