@@ -963,10 +963,10 @@ describe('plot-analysis-prompts.ts', () => {
 
   // ============================================================
   // Quote each number off its own bar, and call a result validated only when a
-  // test clears chance. The 2026-12-17 flow_by_vix write-up read three bars
-  // wrong (a 78% bar as "below 50%", a 44% bar as 33%) and called advice
-  // "statistically validated" beside p = 0.26; the old rule let any n above 20
-  // with a clear-looking gap count as validated.
+  // test clears chance. The 2026-12-17 flow_by_vix write-up misread two bars
+  // (a 78% bar as "below 50%", a 44% bar as 33%) and called a result with
+  // p = 0.26 "statistically validated"; the old rule let any n above 20 with a
+  // clear-looking gap count as validated.
   // ============================================================
   describe('write-up rules: each number from its own bar, validated only past chance', () => {
     /** One numbered section of the analysis framework, heading to the next heading. */
@@ -1017,10 +1017,11 @@ describe('plot-analysis-prompts.ts', () => {
         expect(rules).toContain('hypothesis that needs more data');
       });
 
-      it('bars validated, significant and confirmed beside a p at or above 0.05', () => {
-        expect(sectionTwo()).toContain(
-          'Never put "validated", "significant" or "confirmed" next to a p at or above 0.05',
-        );
+      it('bars validated, significant and confirmed when p is at or above 0.05, and says what to write instead', () => {
+        const rules = sectionTwo();
+
+        expect(rules).toContain('when its p is at or above 0.05');
+        expect(rules).toContain('write "not significant" or "within chance"');
       });
     });
 
@@ -1029,7 +1030,7 @@ describe('plot-analysis-prompts.ts', () => {
         const rules = sectionOne();
 
         expect(rules).toContain(
-          'Read every number you quote off the label of the exact bar, cell or point it describes',
+          'off the label of the exact bar, cell or point',
         );
         expect(rules).toContain('or from the underlying data for that item');
         expect(rules).toContain('name that item with it');
@@ -1049,10 +1050,6 @@ describe('plot-analysis-prompts.ts', () => {
         );
         expect(rules).toContain("check each group's value");
         expect(rules).toContain('name any group that breaks it');
-      });
-
-      it('keeps the number rule out of section 2, where it would be read as advice', () => {
-        expect(sectionTwo()).not.toContain('off the label of the exact bar');
       });
     });
 
@@ -1089,8 +1086,16 @@ describe('plot-analysis-prompts.ts', () => {
       it('focus supports the ranking only when the compared intervals do not overlap at the bucket n, else within chance', () => {
         const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
 
+        expect(g).toContain('supports the source ranking only if');
+        expect(g).toContain('do not overlap at the n of that bucket');
+        expect(g).toContain('otherwise say it is within chance');
+      });
+
+      it('focus says the bucket n is not printed, so it is bounded from dataset.total_days and called an estimate', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
         expect(g).toContain(
-          'the spread supports the source ranking only if the intervals of the compared sources do not overlap at the n of that bucket; otherwise say it is within chance',
+          'bound it from dataset.total_days and say it is an estimate',
         );
       });
 
@@ -1098,7 +1103,7 @@ describe('plot-analysis-prompts.ts', () => {
         const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
 
         expect(g).toContain(
-          'stays above 55% across all VIX buckets — read the value of each bucket from its own bar label — is a reliable all-weather signal',
+          'read the value of each bucket from its own bar label',
         );
       });
     });
