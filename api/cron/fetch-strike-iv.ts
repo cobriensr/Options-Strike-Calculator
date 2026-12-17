@@ -936,10 +936,13 @@ const JOB = 'fetch-strike-iv';
  * `failedExpiries`". A today leg whose contracts all fall to the filters is
  * in neither list (it is an empty leg, not a failed one or one with no
  * contracts), so it counts as present: near the close far strikes can lose
- * their bids. Every other result is failed: any failure reason, `empty_chain`
- * of either kind (no contracts at all, or contracts the filters dropped on
- * every expiry: during regular hours no IV landed in both cases), or rows
- * stored while today's expiry answered with no contracts.
+ * their bids. In the close minute (`nowMs >= close`) the expiring contract's
+ * rows are skipped by design, so its leg is empty and counts as present: the
+ * alert's correctness depends on that. Every other result is failed: any
+ * failure reason, `empty_chain` of either kind (no contracts at all, or
+ * contracts the filters dropped on every expiry: during regular hours no IV
+ * landed in both cases), or rows stored while today's expiry answered with no
+ * contracts.
  *
  * The `reason` and `failedExpiries` tests overlap today, because a failure on
  * any expiry sets both. Each stays, so a result that carries one without the

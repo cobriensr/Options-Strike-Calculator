@@ -118,9 +118,10 @@ vi.mock('../_lib/cron-state.js', async (importOriginal) => {
   return { ...actual, endCronPart: vi.fn() };
 });
 
-// Two pure helpers wrapped so a test can feed the cron a value the real
-// function never returns. Each defaults to the real function (R3: module
-// boundary, nothing added to production code).
+// Two pure helpers wrapped so a test can feed the cron a result the real
+// function would not give for that input, such as a null T before the close.
+// Each defaults to the real function (R3: module boundary, nothing added to
+// production code).
 vi.mock('../_lib/strike-iv-time.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../_lib/strike-iv-time.js')>();
