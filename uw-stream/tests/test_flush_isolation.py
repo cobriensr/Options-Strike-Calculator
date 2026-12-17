@@ -36,6 +36,12 @@ import pytest
 import db
 import handlers
 import handlers.base as base_mod
+from channel_registry import (
+    EXACT_CHANNEL_NAMES,
+    PREFIX_CHANNEL_NAMES,
+    handler_class_for_channel,
+)
+from config import _LOTTERY_TICKERS
 from db import is_row_data_error
 from handlers.base import Handler
 from handlers.flow_alerts import _COLUMNS as _FLOW_ALERT_COLUMNS
@@ -897,6 +903,25 @@ def _handler_classes() -> dict[str, type[Handler]]:
     return found
 
 
+def _registered_handler_names() -> set[str]:
+    """Dotted names of every class ``channel_registry`` can give ``main._build_handlers``.
+
+    The registry keeps no list of its per-ticker channels, so this asks it about the
+    channels a deployment can name: each exact name, and each prefix with every ticker
+    the three shorthands expand over (``_LOTTERY_TICKERS``, which holds SPY, SPXW and
+    QQQ, the ones it routes to Interval B/A classes by exact name) and SPX, the ticker
+    ``periscope:`` takes.
+    """
+    channels = set(EXACT_CHANNEL_NAMES)
+    channels |= {
+        f"{prefix}{ticker}"
+        for prefix in PREFIX_CHANNEL_NAMES
+        for ticker in _LOTTERY_TICKERS | {"SPX"}
+    }
+    classes = (handler_class_for_channel(channel) for channel in channels)
+    return {f"{cls.__module__}.{cls.__qualname__}" for cls in classes}
+
+
 def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
     found = _handler_classes()
 
@@ -904,6 +929,20 @@ def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
     gone = sorted(_ISOLATE_TABLE.keys() - found.keys())
     assert not new, f"choose isolate_bad_rows for {new} and add a row, with a reason (D2)"
     assert not gone, f"{gone} are in the table but are no longer concrete handlers: drop the rows"
+
+    # The scan reads ``src/handlers/`` and goes no deeper, so a handler defined anywhere
+    # else would escape it. The registry is what ``main`` builds handlers from: whatever
+    # it can return must be among the classes found above.
+    registered = _registered_handler_names()
+    # The exact-name entries are the ones no public list reaches: a guard that the
+    # enumeration still gets to them.
+    interval_ba = {f"handlers.interval_ba.{t}IntervalBAHandler" for t in ("SPY", "SPXW", "QQQ")}
+    assert interval_ba <= registered, "the enumeration no longer reaches the exact-name entries"
+    outside = sorted(registered - found.keys())
+    assert not outside, (
+        f"{outside} can be built from channel_registry but are abstract or sit outside "
+        "src/handlers/, where the isolate_bad_rows table cannot see them (D2)"
+    )
 
 
 @pytest.mark.parametrize("name", sorted(_ISOLATE_TABLE))
