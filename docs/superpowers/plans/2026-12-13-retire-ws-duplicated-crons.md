@@ -153,8 +153,9 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
   - This narrows what the handlers accept: an int, a finite float, or a string of digits. A fractional string such as `"1726670327692.5"` is now rejected, and the row falls back to `end_time` or is dropped. UW sends integer milliseconds, so this is the intended reading; add one test that pins it.
 - [x] **Step 4: Run the tests and confirm they pass.** Run the full `pytest` from `uw-stream/`. Expected: PASS.
 - [x] **Step 5: Verify, review and commit.** Run `npm run review` plus ruff; review tier Full. Commit `fix(uw-stream): Reject implausible epoch timestamps on flow alerts and net flow`. Push after 15:00 CT.
-- [ ] **Step 6: Backfill.** If 0b found 1970 `created_at` rows, the owner runs the one-off UPDATE from the spec, setting `created_at` from `raw_payload` `end_time`. Hand-check two rows first (memory `feedback_spot_check_backfill_output`).
-  - Waiting on the owner. The UPDATE is `docs/tmp/retire-ws-crons/flow-alerts-1970-backfill.sql` in the main checkout.
+- [x] **Step 6: Backfill.** If 0b found 1970 `created_at` rows, the owner runs the one-off UPDATE from the spec, setting `created_at` from `raw_payload` `end_time`. Hand-check two rows first (memory `feedback_spot_check_backfill_output`).
+  - The owner approved it 2026-12-16 23:17 CT ("let's fix the stuff that needs to be fixed that you called out"). The runner is `docs/tmp/retire-ws-crons/run-1970-backfill.mjs` in the main checkout; it runs the UPDATE from `flow-alerts-1970-backfill.sql` as one guarded statement, all rows or none.
+  - **As built (2026-12-17, 05:07–05:10 CT).** The dry run found 408 rows dated 1970, all 408 fixable. Both spot rows matched the hand check from 12-14: BMY id 3452731 at 12:31:51 CT, and HOOD id 3457352 at 13:26:42 CT, each about 10 s before `received_at`. `--apply` updated 408 rows and left 0 dated 1970. Read back afterwards, both spot rows held those times, and no December row is stamped more than 5 minutes after `received_at`.
 - **As built (Task 3, 2026-12-13).** Commits `e520f8261..d55c1003d`, on main as `0e8db4a55`, `59cadff93` and `72b508ece`, pushed 22:25 CT 2026-12-13. Review tier Full, with one fix round for minor findings only.
 
 ### Task 5: Delete `fetch-gex-strike-expiry-etfs` (Phase 1b; gate: 0c passes)
