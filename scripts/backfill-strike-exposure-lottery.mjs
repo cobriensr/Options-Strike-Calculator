@@ -57,6 +57,7 @@ const UW_BASE = 'https://api.unusualwhales.com/api';
 // the recurring cron already covers them at much finer cadence.
 const RECURRING_CRON_COVERED = new Set(['SPX', 'NDX', 'SPY', 'QQQ']);
 
+// NDXP and RUTW rows are stored under their own labels, but the Greek Heatmap history reads them as NDX and RUT.
 const LOTTERY_TICKERS = [
   'AAOI',
   'AAPL',

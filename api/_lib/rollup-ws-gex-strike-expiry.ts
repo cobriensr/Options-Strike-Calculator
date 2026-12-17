@@ -57,7 +57,8 @@
  *
  * NDX is not remapped: the NDXP channel's rows land here as `NDX`, so the
  * heatmap's history branch reads NDXP under `NDX`
- * (`STRIKE_EXPOSURES_STORED_TICKER` in `db-greek-heatmap.ts`).
+ * (`STRIKE_EXPOSURES_STORED_TICKER` in `db-greek-heatmap.ts`). Its RUTW read
+ * under `RUT` rests on the same fact, that `RUT` is not remapped either.
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
