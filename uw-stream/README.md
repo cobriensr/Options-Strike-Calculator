@@ -1169,7 +1169,11 @@ Per `handlers` row:
   `write_attempted`. `flush_seconds` is the time spent inside those calls. Where
   two flushes run at once (the shared `option_trades` handler, see Queue size
   and writers) their times add, so it can grow by more than a minute in a
-  minute.
+  minute. After a split (`isolate_bad_rows`), one flush is the first `_flush`
+  call plus the split's sub-calls, timed together and counted once with the
+  batch's rows, so a high `interval_flush_max_s` that comes with a
+  `flush failed` or `flush split recovered` log line carrying `split_calls`
+  is a split, not a slow Neon.
 - `interval_flush_max_s`: the longest single flush since the last minute line.
 - `interval_batch_max`: the most rows passed to one flush since the last
   minute line. A backlog take can exceed the normal batch size, up to
@@ -1237,7 +1241,10 @@ How to read a late-data minute:
 
 - A handler's `flush_max_s` is high, `loop_lag_max_s` is near 0 and
   `pool_in_use_max` is below the pool size: the write itself was slow, so
-  Neon or the network. Check `pool_size_min` first (next bullet).
+  Neon or the network. Check `pool_size_min` first (next bullet). If that
+  handler logged `flush failed` or `flush split recovered` with
+  `split_calls` in the minute, the long flush was a split (`isolate_bad_rows`):
+  many writes timed as one flush, not a slow Neon.
 - A `pool_size_min` below `pool_size_max` in a minute where a handler entry
   shows `flushes` above 0, once the pool is warm (not in the first minutes
   after a deploy, and not after a stretch of more than 300 s with no flushes,
@@ -1338,7 +1345,12 @@ How to read the shared handler's entry on the minute line at the open:
   retries can run about 92 s. So `flush_s` above 60 plus `flush_max_s` can
   only come from two writers; a value under that line shows nothing either
   way. It is not a stall by itself: `flush_max_s`, the longest single flush,
-  is the number to watch for a slow Neon.
+  is the number to watch for a slow Neon. A split (`isolate_bad_rows`) is one
+  flush too: the first `_flush` call and the split's sub-calls, run back to
+  back on one writer and timed together with the batch's rows counted once,
+  so it can run past 92 s, and a high `flush_max_s` that comes with a
+  `flush failed` or `flush split recovered` log line carrying `split_calls`
+  is a split, not a slow Neon.
 - `dropped` is 0 when nothing was evicted. Anything above 0 on `option_trades`
   is trades lost to the queue cap, and a `component=backpressure` Sentry
   warning follows within a minute.

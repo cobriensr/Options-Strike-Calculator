@@ -124,7 +124,12 @@ class HandlerMetrics:
     (retries and backoff inside it included) and counts it whether it returned
     or raised; a flush cut short by a cancel is not counted. ``flush_rows`` is
     the rows passed to ``_flush``, so for ``futures_trades`` it counts prints
-    (like ``write_attempted``), not the bars written.
+    (like ``write_attempted``), not the bars written. After a split
+    (``isolate_bad_rows``) one flush is the first ``_flush`` call plus the
+    split's sub-calls, timed together and counted once with the batch's rows,
+    so a long ``interval_flush_max_s`` that comes with a ``flush failed`` or
+    ``flush split recovered`` log line carrying ``split_calls`` is a split, not
+    a slow Neon.
 
     The ``interval_*`` fields are high-water marks since the last reset: the
     per-minute pipeline reporter reads them and sets them back to 0, so they
