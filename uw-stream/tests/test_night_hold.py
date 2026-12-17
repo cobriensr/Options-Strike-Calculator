@@ -482,13 +482,15 @@ async def test_an_asyncpg_data_error_is_not_retried(
 ):
     # Retrying it every minute all night could not succeed.
     assert db.is_transient_db_error(error) is transient_by_class
-    await _hold_at(handler, clock, _NIGHT_START, 1, 2)
+    # One row: a held write of more than one row now splits on a row-data error (the
+    # Phase 2 tests at the end of this file cover that path).
+    await _hold_at(handler, clock, _NIGHT_START, 1)
     handler._write_rows.side_effect = error
     metrics = state.handler(handler.name)
 
     await _tick(handler, clock, _at(7, 3))
 
-    assert metrics.lost_rows == 2
+    assert metrics.lost_rows == 1
     assert metrics.held_retries == 0
     assert handler._retry_at is None
     assert len(reports.exceptions) == 1
@@ -928,6 +930,27 @@ async def test_the_final_held_write_never_splits(handler, clock, reports):
     handler._after_held_write.assert_awaited_once()
 
 
+async def test_the_final_flag_alone_refuses_the_split(handler, clock, reports):
+    """The drain sets ``_stopping`` before its final write, which refuses a split by
+    itself. ``final`` refuses it on its own too: a final write made with ``_stopping``
+    still False drops the rows whole."""
+    writes = _Writes(bad={2})
+    handler._write_rows = writes
+    await _hold_at(handler, clock, _NIGHT_START, 1, 2, 3, 4)
+    assert handler._stopping is False
+
+    await handler._write_held(final=True)
+
+    assert writes.calls == [[1, 2, 3, 4]]
+    assert state.handler(handler.name).lost_rows == 4
+    assert reports.exceptions == [
+        (
+            writes.raised_for([1, 2, 3, 4]),
+            {"tags": _held_tags(handler), "context": {"held_rows": 4, "final": True}},
+        )
+    ]
+
+
 async def test_a_one_row_held_write_takes_todays_path(handler, clock, reports):
     """A split needs more than one row (D4's rule, kept for the night): one bad held row
     is dropped with today's report, after one call."""
@@ -945,6 +968,39 @@ async def test_a_one_row_held_write_takes_todays_path(handler, clock, reports):
             {"tags": _held_tags(handler), "context": {"held_rows": 1, "final": False}},
         )
     ]
+    handler._after_held_write.assert_awaited_once()
+
+
+async def test_a_held_write_that_fails_once_shutdown_has_begun_takes_todays_path(
+    handler, clock, reports
+):
+    """No split once shutdown has begun (D4's rule, kept for the night): ``_take_backlog``
+    can set ``_stopping`` just before ``run`` ticks a held write that is not the final
+    one. A row-data error there drops the rows whole, with today's report, and starts no
+    cooldown. A split already running when shutdown begins stops at its next call
+    instead (``test_a_split_stopped_by_shutdown_drops_the_rest``)."""
+    writes = _Writes(bad={2})
+    handler._write_rows = writes
+    await _hold_at(handler, clock, _NIGHT_START, 1, 2, 3, 4)
+    handler._stopping = True
+
+    await _tick(handler, clock, _at(7, 3))
+
+    assert writes.calls == [[1, 2, 3, 4]]
+    metrics = state.handler(handler.name)
+    assert (metrics.write_count, metrics.lost_rows, metrics.held_retries) == (0, 4, 0)
+    first = writes.raised_for([1, 2, 3, 4])
+    assert reports.exceptions == [
+        (first, {"tags": _held_tags(handler), "context": {"held_rows": 4, "final": False}})
+    ]
+    assert reports.error_logs == [
+        (
+            "held write failed; rows dropped",
+            {"channel": handler.name, "rows": 4, "final": False, "err": str(first)},
+        )
+    ]
+    assert handler._split_cooldown_until is None
+    assert handler._held == []
     handler._after_held_write.assert_awaited_once()
 
 

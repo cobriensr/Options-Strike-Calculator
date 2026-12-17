@@ -843,7 +843,9 @@ class TestNightMode:
 
     @pytest.mark.asyncio
     async def test_non_transient_failure_drops_blocks_into_lost_rows(self, night_handler, clock):
-        await night_handler._flush(_frames_to_rows(night_handler, _fut(), _fut(trade_id=2)))
+        # One block: a held write of more than one row now splits on a row-data error
+        # (that path is covered by tests/test_night_hold.py's Phase 2 tests).
+        await night_handler._flush(_frames_to_rows(night_handler, _fut()))
         clock[0] = _SLOT
         metrics = state.handler("futures_blocks")
         err = asyncpg.exceptions.NumericValueOutOfRangeError("numeric field overflow")
@@ -861,7 +863,7 @@ class TestNightMode:
             "channel": "futures_blocks",
             "stage": "held_write",
         }
-        assert metrics.lost_rows == 2  # block rows, one per held block
+        assert metrics.lost_rows == 1  # block rows, one per held block
         assert metrics.held_retries == 0
         assert metrics.write_count == 0
         assert night_handler._held == []

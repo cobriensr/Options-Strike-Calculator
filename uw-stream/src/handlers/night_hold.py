@@ -34,16 +34,18 @@ two once an hour):
   cap on held rows: every error is retried (at most once a minute) or dropped.
 - A row-data failure (``db.is_row_data_error``: one bad row, say a value the codec
   cannot encode, which raises ``asyncpg.exceptions.DataError``, a ``PostgresError`` with
-  SQLSTATE 22000 and the encoder's exception as ``__cause__``) of more than one row, out
-  of the split's cooldown, is split before anything is dropped (spec
+  SQLSTATE 22000 and the encoder's exception as ``__cause__``) of more than one row,
+  before shutdown has begun and out of the split's cooldown, is split before anything
+  is dropped (spec
   ``2026-12-16-uw-stream-flush-bad-row-isolation``, D5): ``Handler._isolate_bad_rows``
   writes the rows again in halves, in order, and only the rows that still fail are
   dropped into ``lost_rows`` and reported. A split that a transient error stops keeps
   the rows it did not reach for the retry above. One stopped by the call budget, the
   time limit, shutdown or any other error drops them too.
 - Any other failure drops the rows into ``lost_rows`` and reports it. That is a
-  ``ValueError`` or ``TypeError``, a row-data failure of one row or during the
-  cooldown (no retry fixes it, and ``DataError`` is not transient because it is not in
+  ``ValueError`` or ``TypeError``, a row-data failure of one row, after shutdown has
+  begun or during the cooldown (no retry fixes it, and ``DataError`` is not transient
+  because it is not in
   ``db._TRANSIENT_DB_EXC``), a non-DB bug, or a server error. The 12:00 UTC
   ``backfill-futures-gaps`` run repairs a dropped hour.
 - At shutdown ``_drain_inner`` writes everything held, day or night, under
@@ -168,10 +170,13 @@ class NightHoldHandler(Handler):
         1. A task that is being cancelled re-raises with nothing counted, as
            ``Handler._safe_flush`` does: what the write raised is the cancel unwinding,
            and the drain deadline event already reported the rows still held.
-        2. A row-data error (``db.is_row_data_error``) on more than one row, out of the
-           handler's split cooldown and never when ``final``, is split
-           (``_split_held``). The split does not read ``isolate_bad_rows``: that flag is
-           about calling ``_flush`` again, and ``_write_rows`` has its own contract.
+        2. A row-data error (``db.is_row_data_error``) on more than one row is split
+           (``_split_held``), unless the write is ``final``, shutdown has begun
+           (``_stopping``, as in ``Handler._may_split``: ``_take_backlog`` can set it
+           just before ``run`` ticks this write) or the handler's split cooldown is
+           running. A split already running when shutdown begins stops at its next
+           call. The split does not read ``isolate_bad_rows``: that flag is about
+           calling ``_flush`` again, and ``_write_rows`` has its own contract.
         3. A transient failure (never when ``final``) keeps the rows, schedules the
            retry and returns before ``_after_held_write``.
         4. Any other failure drops the rows.
@@ -189,6 +194,7 @@ class NightHoldHandler(Handler):
                     not final
                     and len(rows) > 1
                     and db.is_row_data_error(exc)
+                    and not self._stopping
                     and not self._split_cooldown_active()
                 ):
                     # Only note the error here. The split runs below, outside this block,
