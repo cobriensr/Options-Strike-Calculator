@@ -343,8 +343,10 @@ type RepairOutcome =
 /**
  * What one source's check on one day found: one entry of the run's
  * `netFlowRepair` metadata, `netFlowRepair[source][day]`. Every outcome
- * records the REST counts (zeros and nulls when the fetch failed); the fields
- * from `shortMinutes` on are present only on `evaluated`.
+ * records the REST counts (zeros and nulls when the fetch failed, or when
+ * reading the answer threw). The fields from `shortMinutes` through
+ * `changedWithoutShort` are present only on `evaluated`; `error` only on
+ * `failed`.
  */
 interface RepairReport {
   date: string;

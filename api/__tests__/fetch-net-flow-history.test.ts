@@ -10,6 +10,7 @@ import {
 import { isTradingDay, priorTradingDay } from '../../src/data/marketHours.js';
 import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
 import {
+  NET_FLOW_SOURCES,
   netFlowLabelGrid,
   netFlowSessionStartIso,
 } from '../_lib/net-flow-labels.js';
@@ -744,9 +745,18 @@ describe('fetch-net-flow-history', () => {
       expect(res._status).toBe(200);
       expect(json.status).toBe('success');
       expect(json).not.toHaveProperty('message');
-      for (const source of SOURCES) {
+      // Every source the net-flow map names, not a hard-coded pair: a source
+      // whose ticker the cron does not fetch would read as a silent
+      // `fetch_failed` today, and fails here.
+      const named = Object.values(NET_FLOW_SOURCES);
+      const reports: Partial<Record<string, Record<Day, RepairReport>>> =
+        json.netFlowRepair;
+      expect(Object.keys(reports).sort()).toEqual([...named].sort());
+      for (const source of named) {
+        const days = reports[source];
+        if (days == null) throw new Error(`test: no report for ${source}`);
         for (const day of DAYS) {
-          expect(json.netFlowRepair[source][day]).toMatchObject({
+          expect(days[day]).toMatchObject({
             date: day === 'today' ? TODAY : PREVIOUS,
             outcome: 'evaluated',
             restTicks: 1,
@@ -763,19 +773,19 @@ describe('fetch-net-flow-history', () => {
             largestNpp: null,
             changedWithoutShort: false,
           });
+          expect(mockReadStored).toHaveBeenCalledWith(
+            day === 'today' ? TODAY : PREVIOUS,
+            source,
+          );
         }
       }
+      expect(mockReadStored).toHaveBeenCalledTimes(named.length * DAYS.length);
       expect(json.netFlowRepair.spy_flow.today.restFirst).toBe(
         healthyIso(TODAY),
       );
       expect(json.netFlowRepair.qqq_flow.previous.restLast).toBe(
         healthyIso(PREVIOUS),
       );
-      expect(mockReadStored).toHaveBeenCalledTimes(4);
-      expect(mockReadStored).toHaveBeenCalledWith(TODAY, 'spy_flow');
-      expect(mockReadStored).toHaveBeenCalledWith(TODAY, 'qqq_flow');
-      expect(mockReadStored).toHaveBeenCalledWith(PREVIOUS, 'spy_flow');
-      expect(mockReadStored).toHaveBeenCalledWith(PREVIOUS, 'qqq_flow');
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
     });
 
@@ -985,6 +995,59 @@ describe('fetch-net-flow-history', () => {
       ]);
     });
 
+    it('a REST answer the repair cannot read gives failed for that source, not a failed run', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      // 99999999999999999999.00 is past Number.MAX_SAFE_INTEGER cents, so
+      // `toCents` throws a RangeError inside `summarizeRest`, which the cron
+      // runs inside the evaluation's try. The history part reads it as the
+      // float 1e20 and stores it as before.
+      answerByTicker(
+        TODAY,
+        {
+          QQQ: [
+            {
+              ...restTick(TODAY, healthyIso(TODAY)),
+              net_call_premium: '99999999999999999999.00',
+            },
+          ],
+        },
+        [restTick(TODAY, healthyIso(TODAY))],
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(res._status).toBe(200);
+      // `summarizeRest` threw, so there is no summary to count: REST counts
+      // are zeros and nulls, as for a failed fetch.
+      expect(json.netFlowRepair.qqq_flow.today).toMatchObject({
+        date: TODAY,
+        outcome: 'failed',
+        restTicks: 0,
+        restDuplicates: 0,
+        restMisaligned: 0,
+        restMalformed: 0,
+        restFirst: null,
+        restLast: null,
+      });
+      expect(json.netFlowRepair.qqq_flow.today.error).toMatch(/out of range/);
+      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe('evaluated');
+      expect(repairAlerts()).toEqual([
+        [
+          expect.stringMatching(/qqq_flow 2026-12-15 .*out of range/),
+          alertContext('net_flow_repair_failed', 'qqq_flow', 'today'),
+        ],
+      ]);
+      expect(json.status).toBe('partial');
+      expect(json.message).toBe(
+        `net-flow repair: qqq_flow ${TODAY} today: repair failed`,
+      );
+      expect(mockReadStored).not.toHaveBeenCalledWith(TODAY, 'qqq_flow');
+      // The history rows were stored all the same.
+      expect(mockSql).toHaveBeenCalledTimes(json.tickers);
+    });
+
     it("one ticker's rejected history insert gives partial, the repair still runs, and the run captures once", async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       const rejected = new Error('insert rejected');
@@ -1127,8 +1190,10 @@ describe('fetch-net-flow-history', () => {
     });
 
     it.each([
-      ['18:16:00Z', 'before_close'],
-      ['18:17:00Z', 'evaluated'],
+      ['18:16:00.000Z', 'before_close'],
+      // The close label's cutoff (18:01:30Z) plus 15 min: "now >= start".
+      ['18:16:30.000Z', 'evaluated'],
+      ['18:17:00.000Z', 'evaluated'],
     ])(
       "an early close starts today's repair at 12:16:30 CT: at %s today is %s",
       async (clock, outcome) => {
