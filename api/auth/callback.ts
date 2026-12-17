@@ -164,7 +164,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       done({ status: 200 });
       res.setHeader('Content-Type', 'text/html');
       const safeUrl = encodeURI(appUrl);
-      // no-referrer: without it the refresh and the "Click here" link would send this callback URL, with its OAuth code and state, as the app's referrer.
+      // no-referrer is not redundant with the header: vercel.json sends
+      // Referrer-Policy strict-origin-when-cross-origin site-wide, and that
+      // policy still sends the full URL on a same-origin navigation. The meta
+      // refresh and the "Click here" link both are one, so without this tag
+      // the app would load with this callback URL, OAuth code and state
+      // included, as its referrer.
       res.status(200).send(`
     <!DOCTYPE html>
     <html>

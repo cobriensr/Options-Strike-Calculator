@@ -337,6 +337,8 @@ describe('GET /api/auth/callback', () => {
     });
 
     it('declares it before the meta refresh that navigates to the app', async () => {
+      // Position is inert at today's 3 s delay; a shorter refresh must not
+      // fire before the policy is declared.
       const html = await successHtml();
 
       const noReferrerAt = html.indexOf(
