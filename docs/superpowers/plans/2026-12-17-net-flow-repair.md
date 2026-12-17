@@ -56,7 +56,7 @@
 - [x] **Step 4: Run the rule.** `phase0-rule.mjs` ports the spec's "Label grid", "Short minutes" (neighbors included), "Repaired value R" and "Which labels are written" over the saved files, classifying from ET midnight through the close cutoff exactly as Task 3's `classifyShortMinutes` will (so Task 3's replay can match it), and reporting minutes from 06:30 CT on separately with any earlier ones counted on their own line. S is the plain websocket recompute before the cutover and the stored row from 2026-12-16 on (spec Phase 0).
 - [x] **Step 5: Write `phase0-<run date>.md`.** Per ticker-session: short minutes split pre-open (before 08:30 CT), regular and close minute; whether the day trips under the per-column floor, and under the shared floor for reference; the largest label change. Edge shifts: of the minutes where a full websocket minute differs from REST, how many come in adjacent pairs with opposite differences. What UW's `date` field and full-day coverage look like for past dates.
 - [x] **Step 6: Apply the gate and hand it to the owner.** Pass: 12-07 trips for QQQ under the per-column floor (SPY reported), and no other session trips unless a known uw-stream outage explains it (the ledger, memory or the Railway deploy log). Any other trip, pre-open included, stops the plan here: the rule or `REPAIR_FLOOR` goes back to the owner with the numbers. Send the result, pass or fail, before Task 3 starts.
-- **As built (Task 0, 2026-12-17 05:23–05:50 CT): PASS.** 30 sessions (2026-11-04 to 12-16), 60 ticker-sessions, all evaluated. Every session had SPY and QQQ ticks, so none was dropped. Report: `docs/tmp/net-flow-repair/phase0-2026-12-17.md` in the main checkout (gitignored). Saved inputs: `ws/` (60 files) and `stored/` (12-16 only).
+- **As built (Task 0, 2026-12-17 05:23–05:31 CT): PASS.** 30 sessions (2026-11-04 to 12-16), 60 ticker-sessions, all evaluated. Every session had SPY and QQQ ticks, so none was dropped. Report: `docs/tmp/net-flow-repair/phase0-2026-12-17.md` in the main checkout (gitignored). Saved inputs: `ws/` (60 files) and `stored/` (12-16 only).
   - `read-ws.mjs` made 62 reads, each inside a `readOnly: true` transaction, after the `CREATE TEMP TABLE` probe was rejected.
   - **Two trips under the per-column floor.**
     - **QQQ 12-07 (expected).** 1 short minute (10:07 CT, a 33 s silence), 59 labels over the floor from 10:10 CT; largest change ncp −476,284 and npp +159,490, both at 10:10. SPY 12-07 has the same short minute but does not trip: largest change ncp −199,859, npp −213,028.
@@ -92,7 +92,7 @@
   export function netFlowSessionStartIso(date: string): string; // ET midnight as UTC ISO; throws on a malformed date
   ```
 
-- [ ] **Step 1: Write the failing test.** `// @vitest-environment node`. It reads the fixture with `new URL('./fixtures/net-flow-label-grid.json', import.meta.url)`, the way `futures-contracts.test.ts` reads `futures-roll-cases.json`.
+- [x] **Step 1: Write the failing test.** `// @vitest-environment node`. It reads the fixture with `new URL('./fixtures/net-flow-label-grid.json', import.meta.url)`, the way `futures-contracts.test.ts` reads `futures-roll-cases.json`.
   - `it('maps every fixture source to its ticker, both ways')`: `Object.fromEntries(Object.entries(fx.sources).map(([s, e]) => [e.ticker, s]))` `toEqual(NET_FLOW_SOURCES)`.
   - `it('starts every source at the fixture session start')`: each `e.sessionStart` is `NET_FLOW_SESSION_START`.
   - `it('covers the six spec days for every source')`: `Object.keys(e.days).sort()` equals `['2026-10-30','2026-11-02','2026-11-27','2026-12-15','2026-12-25','2027-03-15']`.
@@ -134,8 +134,8 @@
     );
     expect(() => netFlowSessionStartIso('2026-13-01')).toThrow();
     ```
-- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/net-flow-labels.test.ts`. Expected: FAIL, module not found.
-- [ ] **Step 3: Implement `net-flow-labels.ts`.** The grid rule, ported from `_label_grid` in `uw-stream/src/rollups.py`:
+- [x] **Step 2: Run it.** `npx vitest run api/__tests__/net-flow-labels.test.ts`. Expected: FAIL, module not found.
+- [x] **Step 3: Implement `net-flow-labels.ts`.** The grid rule, ported from `_label_grid` in `uw-stream/src/rollups.py`:
   ```ts
   if (!isTradingDay(date)) return [];
   const closeMin = getMarketCloseHourET(date)! * 60; // non-null once isTradingDay holds
@@ -146,10 +146,12 @@
   }
   ```
   Module constants (unexported) name 07:30, 5, 09:26, 90 and 300 after their Python twins. The header comment says the fixture pins this module to `_label_grid` and `NET_FLOW_SOURCES`, so a rule changed on one side fails a test.
-- [ ] **Step 4: Write the fixture.** Shape: `{ "_comment": "<which tests read it, and that a change runs both suites>", "sources": { "spy_flow": { "ticker": "SPY", "sessionStart": "et_midnight", "days": { "<day>": [["<label ISO>", <cutoffS>], ...] } }, "qqq_flow": { ... } } }`, the six days for each source. Generate the `days` arrays once with a one-off `npx tsx -e` over `netFlowLabelGrid`; the Step 1 pins and Task 2's pytest are the independent checks (a TS mistake fails Task 2, and Tasks 1 and 2 ship together).
-- [ ] **Step 5: Add the Task 11 follow-on line** to Task 11 Step 2 of the parent plan, after its first sub-bullet: "Adding SPX to `NET_FLOW_SOURCES` fails `api/__tests__/fixtures/net-flow-label-grid.json` until the net-flow repair follows (`docs/superpowers/plans/2026-12-17-net-flow-repair.md`): add `spx_flow` to the fixture and to `NET_FLOW_SOURCES` in `api/_lib/net-flow-labels.ts`, with its own cutoff and session start if the refit gives them, and add `SPX` to `fetch-net-flow-history`'s REST fetch, which fetches `SPXW`, not `SPX`." Use Edit (a content line in an existing plan, not a new doc).
-- [ ] **Step 6: Verify.** `npx vitest run api/__tests__/net-flow-labels.test.ts` PASS, then `npm run review` PASS.
-- [ ] **Step 7: Commit.** `feat(net-flow): Port the net-flow label grid to TypeScript with a parity fixture`.
+- [x] **Step 4: Write the fixture.** Shape: `{ "_comment": "<which tests read it, and that a change runs both suites>", "sources": { "spy_flow": { "ticker": "SPY", "sessionStart": "et_midnight", "days": { "<day>": [["<label ISO>", <cutoffS>], ...] } }, "qqq_flow": { ... } } }`, the six days for each source. Generate the `days` arrays once with a one-off `npx tsx -e` over `netFlowLabelGrid`; the Step 1 pins and Task 2's pytest are the independent checks (a TS mistake fails Task 2, and Tasks 1 and 2 ship together).
+- [x] **Step 5: Add the Task 11 follow-on line** to Task 11 Step 2 of the parent plan, after its first sub-bullet: "Adding SPX to `NET_FLOW_SOURCES` fails `api/__tests__/fixtures/net-flow-label-grid.json` until the net-flow repair follows (`docs/superpowers/plans/2026-12-17-net-flow-repair.md`): add `spx_flow` to the fixture and to `NET_FLOW_SOURCES` in `api/_lib/net-flow-labels.ts`, with its own cutoff and session start if the refit gives them, and add `SPX` to `fetch-net-flow-history`'s REST fetch, which fetches `SPXW`, not `SPX`." Use Edit (a content line in an existing plan, not a new doc).
+- [x] **Step 6: Verify.** `npx vitest run api/__tests__/net-flow-labels.test.ts` PASS, then `npm run review` PASS.
+- [x] **Step 7: Commit.** `feat(net-flow): Port the net-flow label grid to TypeScript with a parity fixture`.
+
+- **As built (2026-12-17 02:20–02:35 CT).** Commits `bf5798b7a` and `9d336eac7` (fix round: a non-trading day throws for the ET session start; the parity test is named). The fixture is generated from `netFlowLabelGrid`; the hand pins and Task 2's pytest are the independent checks. The reviewer ran the real `_label_grid` against the fixture: 0 mismatches over 12 pairs.
 
 **Review tier:** Full. **Ships with:** Task 2, after 15:06 CT, once Task 0's gate passed.
 
@@ -164,15 +166,17 @@
 
 - Consumes: the fixture from Task 1; `rollups._label_grid`, `rollups.NET_FLOW_SOURCES`, `rollups.NET_FLOW_SESSION_START`.
 
-- [ ] **Step 1: Write the test.** Module docstring names the fixture and the TS twin. `_FIXTURE = Path(__file__).resolve().parents[2] / "api/__tests__/fixtures/net-flow-label-grid.json"`, as `test_futures_front_month.py` does.
+- [x] **Step 1: Write the test.** Module docstring names the fixture and the TS twin. `_FIXTURE = Path(__file__).resolve().parents[2] / "api/__tests__/fixtures/net-flow-label-grid.json"`, as `test_futures_front_month.py` does.
   - `test_fixture_sources_match_net_flow_sources`: `{e["ticker"]: s for s, e in fx["sources"].items()} == rollups.NET_FLOW_SOURCES`.
   - `test_fixture_session_start_matches`: every `e["sessionStart"] == rollups.NET_FLOW_SESSION_START`.
   - `test_fixture_has_the_six_days`: each source's days are the six spec dates (an emptied fixture fails, not runs zero cases).
   - `@pytest.mark.parametrize` over (source, day), `test_label_grid_matches_fixture`: `[(label, int(cutoff.total_seconds())) for label, cutoff in rollups._label_grid(date.fromisoformat(day))] == [(datetime.fromisoformat(iso), s) for iso, s in e["days"][day]]` (Python 3.12 parses the `…000Z` form).
-- [ ] **Step 2: Run it.** From `uw-stream/`: `F:/dev/strike-calculator/uw-stream/.venv/Scripts/python -m pytest tests/test_net_flow_grid_parity.py -v`. Expected: PASS. A FAIL means Task 1's TS rule differs from Python: fix Task 1 (Python is the live writer), regenerate the fixture, re-run both suites.
-- [ ] **Step 3: Add the CI filter line** under `uw_stream:` in `.github/workflows/ci.yml`, after `'api/__tests__/fixtures/futures-roll-cases.json'`, with the same style of comment: `uw-stream/tests/test_net_flow_grid_parity.py` asserts this file against `_label_grid`, so an edit to it alone must run this job.
-- [ ] **Step 4: Verify.** `ruff check src/ tests/ conftest.py`, `ruff format --check src/ tests/ conftest.py`, full `pytest` from `uw-stream/`, then `npm run review`.
-- [ ] **Step 5: Commit.** `test(uw-stream): Pin the net-flow label grid to the shared fixture`.
+- [x] **Step 2: Run it.** From `uw-stream/`: `F:/dev/strike-calculator/uw-stream/.venv/Scripts/python -m pytest tests/test_net_flow_grid_parity.py -v`. Expected: PASS. A FAIL means Task 1's TS rule differs from Python: fix Task 1 (Python is the live writer), regenerate the fixture, re-run both suites.
+- [x] **Step 3: Add the CI filter line** under `uw_stream:` in `.github/workflows/ci.yml`, after `'api/__tests__/fixtures/futures-roll-cases.json'`, with the same style of comment: `uw-stream/tests/test_net_flow_grid_parity.py` asserts this file against `_label_grid`, so an edit to it alone must run this job.
+- [x] **Step 4: Verify.** `ruff check src/ tests/ conftest.py`, `ruff format --check src/ tests/ conftest.py`, full `pytest` from `uw-stream/`, then `npm run review`.
+- [x] **Step 5: Commit.** `test(uw-stream): Pin the net-flow label grid to the shared fixture`.
+
+- **As built (2026-12-17 02:37–02:46 CT).** Commit `e6846f6b6`: 15 parity tests; full uw-stream pytest 3,026 passed; ruff clean. Light review: pass.
 
 **Review tier:** Light. **Ships with:** Task 1, after 15:06 CT (redeploys uw-stream).
 
@@ -344,7 +348,7 @@
 
 Test helpers: `const at = (et: string) => Date.parse(`2026-12-15T${et}-05:00`)`; `GRID = netFlowLabelGrid('2026-12-15')`; `bucket(et, ncpCents, …)`; `rest(map)`.
 
-- [ ] **Step 1: Write the failing tests** (`// @vitest-environment node`):
+- [x] **Step 1: Write the failing tests** (`// @vitest-environment node`):
   - `toCents` / `centsToText` table: `'123.45'→12345`, `'-0.01'→-1`, `'500'→50000`, `1.5→150`, `'0.285'→29`, `'-0.285'→-29`, `null→0`, `''→0`, `'n/a'→0`, `'12abc'→0`; `toCents('100000000000000')` throws `RangeError`; `centsToText(12345)==='123.45'`, `(-1)==='-0.01'`, `(0)==='0.00'`.
   - `summarizeRest`: `'keeps the first tick of a repeated tape_time and counts the rest'`; `'treats …T15:00:00Z and …T15:00:00.000Z as one tape_time'` (duplicates 1, minutes.size 1); `'sums two different instants in one minute and counts the second misaligned'` (`…T15:00:00Z` and `…T15:00:30Z`: duplicates 0, misaligned 1, minute 15:00 holds both premiums); `'counts a null or unparseable premium as 0'`; `'drops a missing, null or unparseable tape_time and counts it malformed'`; `'reports the first date that is not the requested day'` (`otherDay === '2026-12-14'`; a tick with no `date` gives `'(missing)'`); `'reports the earliest and latest kept tape_time'`.
   - `repairWindow`: 2026-12-15 → `{ startIso: '2026-12-15T05:00:00.000Z', endIso: '2026-12-15T21:02:00.000Z', closeCutoffMs: Date.parse('2026-12-15T21:01:30Z') }`; 2026-11-27 → end `'2026-11-27T18:02:00.000Z'`; `repairWindow([], d)` throws.
@@ -376,11 +380,13 @@ Test helpers: `const at = (et: string) => Date.parse(`2026-12-15T${et}-05:00`)`;
     - `'ignores a stored label off the grid and leaves a stored label with no R alone'`.
   - `shortMinuteCounts`: one minute each at 07:00, 10:00 and 16:01 ET → `{ total: 3, preOpen: 1, regular: 1, closeMinute: true }`.
   - `repairAlertText`: for `day: 'previous'` and kind would-write the text contains `'2026-12-15'`, `'next-day re-check'`, `'1 inserted, 2 updated'`, the first and last short minute in CT, both largest changes with their CT labels, and `'report only; nothing written'`; with `changedWithoutShort` it contains `'without a short minute'`.
-- [ ] **Step 2: Run** `npx vitest run api/__tests__/net-flow-repair.test.ts`. Expected: FAIL, module not found.
-- [ ] **Step 3: Implement `api/_lib/net-flow-repair.ts`** to the rules above. No I/O, no Sentry, no db import. Header comment: what it decides, the spec path, and that `toCents` is the one place money is parsed.
-- [ ] **Step 4: Run the test** (PASS), then `npm run review` (PASS).
-- [ ] **Step 5: Commit.** `feat(net-flow): Classify short minutes and compute the repaired net-flow labels`.
-- [ ] **Step 6 (main session): Replay Task 0 through the module.** `npx tsx docs/tmp/net-flow-repair/replay.ts` reads Task 0's saved files and runs `summarizeRest` → `classifyShortMinutes` → `repairedValues` → `decideRepair` per ticker-session. Every session's short-minute counts, trip decision and largest change must equal `phase0-<run date>.md`. A difference stops the plan before Task 4 until it is explained (scratch port or module wrong).
+- [x] **Step 2: Run** `npx vitest run api/__tests__/net-flow-repair.test.ts`. Expected: FAIL, module not found.
+- [x] **Step 3: Implement `api/_lib/net-flow-repair.ts`** to the rules above. No I/O, no Sentry, no db import. Header comment: what it decides, the spec path, and that `toCents` is the one place money is parsed.
+- [x] **Step 4: Run the test** (PASS), then `npm run review` (PASS).
+- [x] **Step 5: Commit.** `feat(net-flow): Classify short minutes and compute the repaired net-flow labels`.
+- [x] **Step 6 (main session): Replay Task 0 through the module.** `npx tsx docs/tmp/net-flow-repair/replay.ts` reads Task 0's saved files and runs `summarizeRest` → `classifyShortMinutes` → `repairedValues` → `decideRepair` per ticker-session. Every session's short-minute counts, trip decision and largest change must equal `phase0-<run date>.md`. A difference stops the plan before Task 4 until it is explained (scratch port or module wrong).
+
+- **As built (2026-12-17 05:34–06:04 CT).** Commits `9d6d10774` and `4daa45334` (fix round: the header defines a label's cutoff; `toCents` throws `RangeError` past `Number.MAX_SAFE_INTEGER` cents; other-day ticks from malformed or duplicate rows pinned). 91 tests. Step 6 replay over all 60 ticker-sessions, on both commits: 0 mismatches with `phase0-2026-12-17.md`; the trips are QQQ 11-17 and QQQ 12-07, as in Task 0.
 
 **Review tier:** Full. **Ships with:** Tasks 4 and 5.
 
@@ -431,7 +437,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
 
 `readStoredLabels` selects `(extract(epoch FROM timestamp) * 1000)::float8 AS label_ms, ncp::text, npp::text, net_volume` from `flow_data WHERE date = $1::date AND source = $2::text`, and maps `ncp`/`npp` through `toCents` (null stays null).
 
-- [ ] **Step 1: Write the failing pglite test.** Harness as `flow-bucket-store-pglite.test.ts`: `vi.mock('../_lib/db.js', () => ({ getDb: () => holder.sql, withDbRetry: (fn) => fn() }))`; `applyMigration(pg, 121)` (`ws_net_flow_per_ticker`), `4` and `48` (`flow_data`); `SET TimeZone = 'America/Chicago'` (nothing may depend on the session zone); `TRUNCATE` in `beforeEach`. Insert ticks with `raw_payload '{}'`.
+- [x] **Step 1: Write the failing pglite test.** Harness as `flow-bucket-store-pglite.test.ts`: `vi.mock('../_lib/db.js', () => ({ getDb: () => holder.sql, withDbRetry: (fn) => fn() }))`; `applyMigration(pg, 121)` (`ws_net_flow_per_ticker`), `4` and `48` (`flow_data`); `SET TimeZone = 'America/Chicago'` (nothing may depend on the session zone); `TRUNCATE` in `beforeEach`. Insert ticks with `raw_payload '{}'`.
   - `readWsNetFlow`:
     - `'sums each 30-s bucket in exact cents'`: ticks 10:00:05 (0.10), 10:00:25 (0.20), 10:00:31 (0.30) ET on SPY → buckets `[{ startMs: at('10:00:00'), ncp: 30, … }, { startMs: at('10:00:30'), ncp: 30, … }]`; call and put volumes summed separately.
     - `'reads [start, end): a tick at start is in, a tick at end is out, another ticker is out'`.
@@ -442,10 +448,12 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
   - `readStoredLabels`:
     - `'returns the date and source asked for, in cents, with label_ms'`.
     - `'keeps a NULL ncp, npp or net_volume as null'`.
-- [ ] **Step 2: Run** `npx vitest run api/__tests__/net-flow-repair-store-pglite.test.ts`. Expected: FAIL, module not found.
-- [ ] **Step 3: Implement** the two reads. The statement text must be the one Task 0's `read-ws.mjs` ran (copy it), so the replay and production read the same thing. Header comment: what each read returns, the index it uses, that the two writes come in Phase 3.
-- [ ] **Step 4: Run** the test (PASS), then `npm run review` (PASS).
-- [ ] **Step 5: Commit.** `feat(net-flow): Read the websocket buckets, gaps and stored labels for the repair`.
+- [x] **Step 2: Run** `npx vitest run api/__tests__/net-flow-repair-store-pglite.test.ts`. Expected: FAIL, module not found.
+- [x] **Step 3: Implement** the two reads. The statement text must be the one Task 0's `read-ws.mjs` ran (copy it), so the replay and production read the same thing. Header comment: what each read returns, the index it uses, that the two writes come in Phase 3.
+- [x] **Step 4: Run** the test (PASS), then `npm run review` (PASS).
+- [x] **Step 5: Commit.** `feat(net-flow): Read the websocket buckets, gaps and stored labels for the repair`.
+
+- **As built (2026-12-17 06:06–06:29 CT).** Commits `4fb55c22d` and `874ec3746` (fix round: the header names the indexes from production EXPLAINs; volumes must be integers). The websocket read is byte-identical to Phase 0's statement and runs as an Index Only Scan on `ws_net_flow_per_ticker_cov_uq` (~10,700 rows for SPY 12-16); the stored-label read is an Index Scan Backward on `idx_flow_data_date_source_ts_desc` (~62 rows). 32 pglite tests.
 
 **Review tier:** Full. **Ships with:** Tasks 3 and 5.
 
@@ -518,7 +526,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
 - The four `formatToParts`-stub tests (`'drops a tick whose formatted CT time has %s'`) stub every `Intl.DateTimeFormat`, which breaks `etWallClockToUtcIso` in the grid. Narrow the stub: return the test's parts only when `this.resolvedOptions().timeZone === 'America/Chicago'`, `timeZoneName` is unset and `weekday` is unset (the formatter `isInSessionCT` builds; `weekday` keeps out `ctFormatter` in `src/utils/timezone.ts`, which `getCTTime` and so `repairAlertText` use), and call the original otherwise.
 - New-test dates: `TODAY = '2026-12-15'`, `PREVIOUS = '2026-12-14'`, `AFTER_CLOSE = new Date('2026-12-15T22:00:00Z')` (16:00 CT), `BEFORE_CLOSE = new Date('2026-12-15T21:15:00Z')` (15:15 CT), set with `vi.setSystemTime` and `mockCronGuard.mockReturnValue({ apiKey: 'test-key', today: TODAY })`.
 
-- [ ] **Step 1: Write the failing tests** (spec Phase 2 list, plus Review Focus 1, 2 and 5):
+- [x] **Step 1: Write the failing tests** (spec Phase 2 list, plus Review Focus 1, 2 and 5):
   - `'evaluates both sources on both days and records it in the metadata'`: after close, both days primed → `netFlowRepair.spy_flow.today.outcome === 'evaluated'`, `…previous.outcome === 'evaluated'`, `tripped false`, `mockReadStored` called with `(TODAY,'spy_flow')`, `(TODAY,'qqq_flow')`, `(PREVIOUS,'spy_flow')`, `(PREVIOUS,'qqq_flow')`; no `captureMessage`; `status 'success'`.
   - `'a failed SPY fetch skips spy_flow today and still evaluates qqq_flow'`: today's SPY path rejects → `spy_flow.today.outcome 'fetch_failed'`, no repair alert, `qqq_flow.today.outcome 'evaluated'`, `status 'partial'`, `message` exactly `` `1 of ${tickers} tickers failed` ``.
   - `'a REST tick dated another day gives net_flow_repair_skipped'` and `'a trading day with no REST ticks gives net_flow_repair_skipped'`: tags `{ component: 'rollups', alert: 'net_flow_repair_skipped', source: 'qqq_flow', repair_day: 'today' }`, `status 'partial'`, message names `qqq_flow 2026-12-15 today`.
@@ -539,10 +547,11 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
   - `'a healthy previous day writes nothing and sends no alert'`.
   - `'a day that trips emails net_flow_repair_would_write naming the date and the re-check'`: previous day primed with one stored label 476,000.00 short on a day whose max ncp is 26,700,000.00 → one `captureMessage` with tags `{ component: 'rollups', alert: 'net_flow_repair_would_write', source: 'qqq_flow', repair_day: 'previous' }`, text containing `'2026-12-14'`, `'next-day re-check'` and `'report only; nothing written'`; metadata `tripped true`, `wouldUpdate 1`.
   - `'the run's status is the worse of the two parts'`: history success + repair partial → `'partial'`; every history fetch failing + repair partial → `'error'`.
-- [ ] **Step 2: Run** `npx vitest run api/__tests__/fetch-net-flow-history.test.ts`. Expected: the new tests FAIL; the existing ones still PASS on the old code once the harness changes are in.
-- [ ] **Step 3: Implement** the seven changes above.
-- [ ] **Step 4: Run** the file (PASS), then `npm run review` (PASS).
-- [ ] **Step 5: Commit.** `feat(net-flow): Evaluate the net-flow repair after the close, report only`.
+- [x] **Step 2: Run** `npx vitest run api/__tests__/fetch-net-flow-history.test.ts`. Expected: the new tests FAIL; the existing ones still PASS on the old code once the harness changes are in.
+- [x] **Step 3: Implement** the seven changes above.
+- [x] **Step 4: Run** the file (PASS), then `npm run review` (PASS).
+- [x] **Step 5: Commit.** `feat(net-flow): Evaluate the net-flow repair after the close, report only`.
+- **As built (2026-12-17 06:30–07:09 CT).** Commits `0e15f351d` and `a0488085a`. The fix round pins a REST answer that `summarizeRest` cannot read to `failed` for that source, not a failed run; it also adds the exact cutoff-plus-15-minute early-close case and makes the first test loop over `NET_FLOW_SOURCES`. 45 tests (15 existing, unchanged). The four evaluations run one after another. The run message carries one `net-flow repair:` prefix. While Neon is down, the previous day's two REST fetches still run, and a ticker with no rows is not counted as a store failure. A Neon blip on the repair's own reads (plan review 1, finding 6, below) is built as written: `failed`, with an error email, until the owner answers.
 
 **Review tier:** Full. **Ships with:** Tasks 3 and 4, one push after 15:00 CT. **After the push (main session):** watch the next scheduled run's response metadata (Vercel log or Axiom `parse_json(meta)`) for all four `netFlowRepair` entries.
 
