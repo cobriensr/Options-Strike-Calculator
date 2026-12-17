@@ -22,6 +22,16 @@
  * `missingBuckets` (the END-label timestamps of the session buckets that got no
  * row); this script does not print it.
  *
+ * DO NOT RUN IT for a day dated on or before 2026-11-06 until that day's old
+ * ETF tide rows have been deleted by the repair in
+ * docs/superpowers/plans/2026-12-16-etf-tide-history-repair.md (Phase C), and
+ * never for a day on that plan's protected-day list. Those days hold rows
+ * written before the P0.1 fix, under window-START labels (and, for the zero
+ * grid, the previous session's rows); DO NOTHING keeps them, so only the 16:00
+ * row would land beside them and the day would hold two conventions. Days from
+ * 2026-11-09 on are safe: their rows already use the END label, so a run only
+ * fills missing keys.
+ *
  * Which days: --from and --to are required, inclusive, NYSE trading days from
  * src/data/marketHours.ts (holidays skipped). --to must be before today (ET):
  * the live cron fills today (and notes that UW answers ?date=<today> with

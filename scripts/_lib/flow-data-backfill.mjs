@@ -44,6 +44,11 @@
  *     returns;
  *   - the row is stamped at the bucket END: the 09:30-09:35 bucket at 09:35,
  *     the last regular one at 16:00, the last half-day one at 13:00.
+ * Days dated on or before 2026-11-06 still hold ETF tide rows written under
+ * window-START labels, which DO NOTHING would keep: they wait for the delete
+ * in Phase C of the plan, and a protected day on its list is never refilled
+ * (see the header of scripts/backfill-etf-tide.mjs). Days from 2026-11-09 on
+ * already use the END label.
  * The writes stay DO NOTHING, logged to flow_data_revisions. The zero_dte_index
  * and zero_dte_greek_flow backfills (the two inline scripts that use
  * sampleFiveMinuteRows) still stamp the window START: they stay held, see the
