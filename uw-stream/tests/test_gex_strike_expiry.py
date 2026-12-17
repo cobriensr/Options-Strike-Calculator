@@ -299,6 +299,115 @@ class TestBadStampCount:
         assert _metrics().bad_stamps == 0
 
 
+# The strings ``Decimal`` parses to a non-finite value. Only the quoted form can
+# reach the handler: the router's ``orjson.loads`` rejects a bare NaN or
+# Infinity token, but a JSON string holding one is valid JSON.
+_NON_FINITE_STRIKES = ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "inf"]
+
+
+class TestNonFiniteStrike:
+    """A strike that is not a finite number is rejected like a missing one.
+
+    ``_flush`` sorts and dedupes on the strike. A NaN strike sharing a
+    (ticker, expiry) with another row raises ``decimal.InvalidOperation`` in the
+    sort, and an sNaN raises ``TypeError`` (unhashable) in the dedupe dict, even
+    alone. Either way ``_safe_flush`` lost the whole batch before any DB call.
+    """
+
+    @pytest.mark.parametrize("bad", _NON_FINITE_STRIKES)
+    def test_non_finite_strike_is_rejected_with_the_missing_strike_warning(
+        self, handler, payload, bad
+    ):
+        payload["strike"] = bad
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["scope"] == "gex_strike_expiry"
+        assert call.kwargs["kind"] == "missing_strike"
+        assert "non-finite" in call.kwargs["message"]
+        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_strike": bad}
+
+    @pytest.mark.parametrize("bad", _NON_FINITE_STRIKES)
+    def test_non_finite_strike_frame_adds_no_row_and_reports_nothing(self, handler, payload, bad):
+        payload["strike"] = bad
+
+        with patch("handlers.base.capture_exception") as mock_capture:
+            handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
+
+        assert handler._batch == []
+        mock_capture.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("5000", Decimal("5000")),
+            ("5000.5", Decimal("5000.5")),
+            ("-5", Decimal("-5")),
+            ("5E+3", Decimal("5000")),
+            (5000, Decimal("5000")),
+            (5000.5, Decimal("5000.5")),
+            ("0", Decimal("0")),  # falsy but finite: the check is not ``if not strike``
+        ],
+        ids=repr,
+    )
+    def test_finite_strike_still_parses_unchanged(self, handler, payload, col_idx, raw, expected):
+        payload["strike"] = raw
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx["strike"]] == expected
+
+    @pytest.mark.parametrize("field", ["price", "call_gamma_oi", "put_vanna_bid_vol"])
+    @pytest.mark.parametrize("bad", ["NaN", "Infinity"])
+    def test_non_finite_price_or_greek_is_still_stored_as_is(
+        self, handler, payload, col_idx, field, bad
+    ):
+        # Scope pin, not an endorsement: these columns are unconstrained NUMERIC,
+        # and whether a NaN or Infinity there should become NULL is a data change
+        # the owner has not decided. Only the strike (a conflict-key column the
+        # flush sorts on) is rejected.
+        payload[field] = bad
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        stored = row[col_idx[field]]
+        assert not stored.is_finite()
+        assert str(stored) == bad
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", _NON_FINITE_STRIKES)
+    async def test_one_bad_strike_does_not_cost_the_batch_its_good_rows(
+        self, handler, payload, col_idx, bad
+    ):
+        # Same ticker and expiry throughout, so the old code sorted and hashed the
+        # bad strike against its neighbours.
+        strikes: list = ["5000", "5005", bad, "5010", "5015", "5020"]
+        for strike in strikes:
+            handler._add_row({**payload, "strike": strike})
+
+        captured: list[list[tuple]] = []
+
+        def capture(**kwargs):
+            captured.append(list(kwargs["rows"]))
+
+        with patch("handlers.gex_strike_expiry.db") as mock_db:
+            mock_db.bulk_upsert_replace = AsyncMock(side_effect=capture)
+            await handler._flush(handler._batch)
+
+        assert len(captured) == 1
+        assert [r[col_idx["strike"]] for r in captured[0]] == [
+            Decimal("5000"),
+            Decimal("5005"),
+            Decimal("5010"),
+            Decimal("5015"),
+            Decimal("5020"),
+        ]
+
+
 class TestEmptyStringNumericQuirk:
     """UW emits ``""`` (empty string) on greek fields that aren't
     computable for the bar — see unusual-whales-websocket skill.

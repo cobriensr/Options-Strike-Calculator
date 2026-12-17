@@ -186,12 +186,19 @@ class GexStrikeExpiryHandler(Handler):
             )
             return None
 
+        # ``Decimal`` parses "NaN", "sNaN" and "Infinity", and ``_flush`` sorts
+        # and hashes on the strike: a NaN raises InvalidOperation in the sort and
+        # an sNaN raises TypeError in the dedupe dict, so one such frame costs the
+        # whole batch. ``is_finite`` runs before anything else touches the strike
+        # because comparing or hashing an sNaN raises. Only the strike is checked:
+        # ``_to_decimal`` also parses price and the Greek columns, where a
+        # non-finite value is stored as-is.
         strike = _to_decimal(payload.get("strike"))
-        if strike is None:
+        if strike is None or not strike.is_finite():
             rate_limited_log.warning(
                 scope="gex_strike_expiry",
                 kind="missing_strike",
-                message="gex_strike_expiry missing or unparseable strike",
+                message="gex_strike_expiry missing, unparseable or non-finite strike",
                 extra={"ticker": ticker, "raw_strike": payload.get("strike")},
             )
             return None
