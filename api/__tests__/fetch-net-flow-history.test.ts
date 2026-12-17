@@ -1086,6 +1086,42 @@ describe('fetch-net-flow-history', () => {
       );
     });
 
+    it('a Neon blip on the last check still shows in the run message', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      const blip = new TransientDbError(new Error('fetch failed'));
+      mockReadStored.mockImplementation(
+        async (date: string, source: string) => {
+          if (source === 'qqq_flow' && date === PREVIOUS) throw blip;
+          return primedStoredRead(date);
+        },
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      // The first three checks are as they were; the fourth, with no check left
+      // to skip, is `neon_unavailable` all the same.
+      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.spy_flow.previous.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.qqq_flow.today.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.qqq_flow.previous).toMatchObject({
+        date: PREVIOUS,
+        outcome: 'neon_unavailable',
+        restTicks: 1,
+      });
+      expect(mockReadStored).toHaveBeenCalledTimes(4);
+      expect(repairAlerts()).toHaveLength(0);
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(
+        { err: blip, source: 'qqq_flow', date: PREVIOUS, day: 'previous' },
+        expect.stringContaining('Neon'),
+      );
+      expect(json.status).toBe('success');
+      expect(json.message).toBe(
+        'net-flow repair: stopped early: Neon unavailable',
+      );
+    });
+
     it('a plain read failure is reported, then a Neon blip on the next check stops the rest', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       // spy_flow today fails with a plain error; spy_flow previous then hits a blip.
