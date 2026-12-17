@@ -1,0 +1,931 @@
+# Stocks view: a long-term stock research dashboard
+
+**Status:** draft, written 2026-12-16 at the end of a brainstorming session. Revised the same night after the first adversarial review (29 findings: 28 settled here, 1 answered by the owner as decision 13). Revised again after the second review (18 findings: 17 settled here, 1 answered by the owner as decision 14). Revised a third time, on 2026-12-17, after the final review; the owner answered its one owner question as decision 15. Then aligned with the metric catalog's own review (chain calls, history slots, share classes, small splits). Awaiting the owner's approval.
+**Companion:** `2026-12-16-stocks-view-metrics.md` (the metric catalog: every formula the page computes, with its inputs mapped to FMP fields). Where the two disagree, this spec wins.
+**Research behind it:** `docs/tmp/stocks-research/` (gitignored scratch: `codebase.md`, `edgar.md`, `vendors.md`, `fmp.md`, `in-house-sources.md`, `metrics.md`, `metrics-additions.md`, `ml-ideas.md`). This spec restates every fact it relies on. The catalog carries the formulas.
+
+## Goal
+
+A third top-level view, `#stocks`, where the owner types a ticker and gets a deep, fully traceable research dashboard for **long-term stock purchases**. It answers four questions:
+
+1. Buy or not.
+2. At what entry price.
+3. Whether to sell cash-secured puts to get in, and at which strikes.
+4. For a dividend payer, how the yield compares with risk-free rates and how safe the dividend is.
+
+## Why
+
+The owner trades 0DTE SPX in this app and wants the same rigor for long-term holdings: numbers computed from filings and prices rather than anyone's opinion, every number explainable, and Claude reading the filings a person would not have time to read.
+
+## Owner decisions (2026-12-16)
+
+These are settled. Don't reopen them in review or build.
+
+1. **Placement.** A third view in the existing hash switcher, beside Calculator and Options Alerts, at `theta-options.com/#stocks`.
+2. **Owner-only.** Guests and the public never see the tab, and every stocks endpoint is owner-only.
+3. **Scope is lookup only.** A ticker goes in and a dashboard comes out. Watchlists, alerts and awareness of the owner's holdings are out for now. Saved analyses must not block adding them later.
+4. **Deep is the point.** "Any and all" metrics, ratios and formulas used in stock research. More information is better than less.
+5. **No analyst opinion anywhere.** That rules out consensus estimates, estimate revisions, price targets, ratings and earnings surprise against consensus, plus anything built on them. Only calculable metrics are used.
+   - Market prices, option prices and filed financials are facts.
+   - Records of what people did with money are facts too: insider trades, 13F holdings, short interest.
+   - Management guidance may appear only as a quote, never as a model input.
+6. **Vendor: FMP (Financial Modeling Prep) Ultimate** ($139/mo month to month, $99/mo billed yearly). It is the only paid vendor. Alpha Vantage is dropped.
+   - Pay month to month while the page is being built.
+   - Probe first with FMP's free Basic key.
+7. **Stocks only.** No OTC, no ETFs, ETNs or funds of any kind.
+8. **ADRs.** Exchange-listed ADRs are included, in a phase after US companies. OTC ADRs are never included.
+9. **Collateral earns no interest.** Cash set aside for a cash-secured put earns nothing in the owner's account.
+10. **Keep account, interest and tax details out of the way.** Use simple defaults, add no settings for them, and ask no further questions about them.
+11. **ML may use FMP data despite FMP's licence**, as personal use. See "Licensing". Each model still takes its data from the source that gives an honest result.
+12. **The implied-volatility collector is part of this spec**, combined with the SPX IV capture spec (Phase 6), not built ahead of it.
+13. **Foreign companies listed directly, not as ADRs, wait for Phase 9 with the ADRs.** Examples: SHOP, ENB, TD, CNQ, SPOT. They file 20-F or 40-F, not 10-K, so they have no 10-K for Claude to read, no Form 4 insider trades, no 8-Ks and no proxy. They often report under IFRS in another currency, and their dividends carry home-country withholding. _Correction, 2026-12-17:_ SHOP and ENB now file 10-K. ENB still waits, because it reports in CAD (layer 1's currency check). SHOP waits under decision 15.
+14. **The IV collector never takes UW's 10th websocket connection permanently.** Phase 6a may borrow it for one measuring session. If the global IV channels are too heavy to share a connection with the SPX feeds, the collector falls back to per-ticker channels for a capped list and goes without skew.
+15. **Recent switchers wait too (2026-12-17).** A company that filed a foreign annual report (20-F or 40-F) in the last 5 years waits for Phase 9, even if it now files 10-K, 10-Q and Form 4 in US dollars. Shopify waits: its last 40-F was in February 2024. Companies incorporated abroad that have filed 10-Ks for longer are accepted now (Medtronic, Accenture, Linde).
+
+### Calls made by Claude, not confirmed by the owner
+
+- **Which security types count as stocks.**
+  - In: REITs.
+  - Out: BDCs (they are funds under the 1940 Act), SPACs, preferred shares, warrants, rights, units, exchange-traded notes and baby bonds, royalty trusts, MLPs and other partnerships (K-1 tax forms).
+- **Page layout:** a Summary first, then ten tabs (below).
+- **No Neon in the lookup path.**
+- **When a saved verdict counts as stale:** the price has moved 5% or more, or it is 7 days old, plus the other triggers listed under "Saved analyses and when they go stale".
+- **The metric engine runs in the browser as well as on the server,** so settings, DCF edits and price ticks recompute without a refetch.
+
+## Goals, non-goals, anti-goals
+
+### Goals
+
+- Every number on the page can be opened to show its formula, its inputs with sources and dates, its own history and its rank among peers.
+- A missing value is never shown as zero. Each value carries a **state**, and the page shows the state with its reason:
+  - **n/a:** doesn't apply to this kind of company.
+  - **stale:** the source stopped reporting it.
+  - **missing:** no source has it.
+  - **disputed:** FMP and the filing disagree.
+  - **not built yet:** a later phase computes it, named by phase. Without this state, a row the page can't compute yet would be shown as "missing", which wrongly says no source has it.
+- Numbers appear within seconds. Claude's reading fills in over 1–3 minutes.
+- Claude never does arithmetic. Every claim in its output cites a metric id or quotes a filing, and code checks both.
+
+### Non-goals (this spec)
+
+- Watchlists, alerts, portfolio awareness, saved screens.
+- Guest access.
+- Any security type excluded under decision 7.
+- Analyst data of any kind (decision 5).
+- A model that predicts stock returns. The research rejected it (`ml-ideas.md` X3): the best published models explain 0.33–0.40% of monthly returns (Gu, Kelly and Xiu), mostly from microcaps and distressed names the owner won't buy.
+- A "fraud score". The research rejected it (`ml-ideas.md` X1): base rate 0.7%, and the best published model's top-1% precision fell from 4.5% to 2.5% once a leak was fixed, below the older logistic model.
+- One combined "AI score".
+- Position sizing (catalog group 14). It needs a portfolio value, which decisions 3 and 10 rule out.
+
+### Anti-goals: any of these makes the page a failure even if it works
+
+- A number the owner can't trace to its inputs.
+- A verdict that states a figure code didn't compute.
+- A blank or failed input rendered as 0.
+- A "cheap" or "safe" label from a threshold that history shows carries no signal. Until Phase 7 tests them, every flag says "untested" beside it.
+- A verdict shown as current after the price, the option expiries or the settings it was built on have moved.
+- Showing data under UW's or FMP's licences to anyone but the owner.
+
+## Constraints
+
+- **Auth and licensing.**
+  - Unusual Whales data and anything computed from it must sit behind owner or guest auth (CLAUDE.md data-licensing rule). FMP's personal licence is stricter: owner only (`fmp.md` §5).
+  - So every stocks endpoint is **owner-only**:
+    - `GET` readers use `withDbReader(…, 'owner', …)` (`DbReaderAuth` in `api/_lib/request-scope.ts`).
+    - The `POST` uses `withRequestScope('POST', …)` with `guardOwnerEndpoint` (`api/_lib/auth-helpers.ts`).
+  - The frontend hides the tab unless `checkIsOwner()` (`src/utils/auth.ts`). That check is cosmetic; the server guard is the gate.
+- **Rate limits for the owner.** `withDbReader` skips its own rate limiter for the owner (`withDbReader`: `rateLimit > 0 && !isOwner(req) && …`). An owner-only route would therefore never be limited. Each stocks endpoint passes `rateLimit: 0` to the wrapper and calls `rejectIfRateLimited(req, res, '<name>', <limit>)` (`api/_lib/auth-helpers.ts`) itself, as `api/analyze.ts` does.
+  - **This departs from an owner decision.** `request-scope.ts` records that the owner is exempt from reader limits (owner decision, 2026-11-17, beside `READER_RATE_LIMITS`). The stocks routes limit the owner anyway because each uncached lookup spends about 224 FMP calls, and a runaway client loop would hit FMP's 3,000-a-minute cap in about 13 lookups. The owner sees this departure when approving the spec.
+- **Bot protection.** Each new endpoint path goes in the `protect` array in `src/main.tsx`. `api/__tests__/botid-protect-sync.test.ts` fails otherwise.
+- **Neon sleeps 18:00–05:00 CT** to save cost (memory `neon-overnight-sleep`), and a lookup at night must not wake it. Lookups read and write only Redis, R2 and the outside APIs. Neon is used only by work that already runs in its window.
+- **Websocket over REST (CLAUDE.md, owner rule).** It doesn't apply to on-demand lookups, which have no polling schedule. It does apply to the IV collector (Phase 6).
+- **UW's shared concurrency.** Every UW REST call goes through `uwFetch` and the account-wide 3-in-flight semaphore (`UW_CONCURRENCY_CAP` in `api/_lib/uw-concurrency.ts`, a Redis sorted set shared by every instance), which the intraday crons the owner trades on also use. A lookup makes about 13 UW calls, all inside the lookup (the catalog's groups 8, 9, 12 and 23 list them). The 60 s price refresh makes none.
+- **Owner reads (CLAUDE.md).** These modules hold the trade math and stop for the owner's read before they ship:
+  - intrinsic value and entry price (Phase 3), including every input that sets the discount rate: the adjusted beta, the credit-spread table behind the cost of debt, and the equity risk premium (they live in `valuation/` with it)
+  - all put and option math (Phase 4), including the option term rate's interpolation
+  - the volatility forecast and real-world odds (Phase 8)
+
+  Plain ratios (P/E, margins) are not trade math. Because the engine lives in `src/utils/stocks/`, these files also fall under the CLAUDE.md list "most of it is in `src/utils/`".
+
+- **The repo's Black-Scholes can't price a 30–90 day stock put.**
+  - `blackScholesPrice` and `impliedVolatility` (`src/utils/black-scholes.ts`) take no rate and no dividend, and `DEFAULTS.RISK_FREE_RATE` is unused (rate effectively 0).
+  - Phase 4 adds a new function with a rate `r` and a dividend yield `q`.
+  - It leaves the 0DTE functions untouched: same-day SPX pricing doesn't need `r` or `q`, and the existing callers keep their behavior.
+- **Code shared with `api/`.** `src/utils/**/*.ts` is already in `API_COMPILED_SRC` (`eslint.config.ts`), so the engine's relative imports need `.js` extensions, which ESLint enforces.
+  - **JSON imports need the import attribute.** Every JSON file the engine imports (`thresholds.json`, `rule.json`, below) is imported `with { type: 'json' }`, as `api/_lib/flow-regime.ts` imports `flow-regime-baseline.json`. No lint rule enforces it, and a bare JSON import passes dev and tests but can fail in the production Function under Node's ESM rules (inferred, not run).
+  - So Phase 1 adds a scope test that fails on a JSON import without the attribute in any `API_COMPILED_SRC` file.
+- **R1–R7** (CLAUDE.md) apply throughout. Specifically:
+  - R1: module-level caches in `api/` are bounded.
+  - R4: every fetch path has failure-mode tests.
+  - R6: the analyze lease (below) documents renew, fail and expire.
+  - R7: new env vars land in code, `env.ts`, `docs/ENVIRONMENT.md` and `.env.example` in one commit.
+
+## Approaches considered
+
+|                | Where the financial figures come from                                                                                                                                     | Cost                       | Trade-off                                                                                                                                                                                                                                                    |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **A (picked)** | Bought from one vendor (FMP Ultimate). Claude reads the filings from EDGAR. EDGAR also cross-checks the latest period. UW supplies options, IV, short interest and borrow | $99–139/mo                 | A vendor figure can be wrong. The EDGAR cross-check catches recent errors, not old history                                                                                                                                                                   |
+| B              | Parsed from EDGAR's raw XBRL by our own code; a vendor only for splits and transcripts                                                                                    | ~free                      | Every number traces to a filing, but this is the biggest build. Tags fragment and go stale, `companyfacts` missed the latest 10-Q for 3 of 21 sampled filers, CIKs change, splits aren't restated, and banks, REITs and foreign filers are thin (`edgar.md`) |
+| C              | Fiscal.ai + Finnhub Estimate-2 or Zacks + Alpha Vantage + Sharadar                                                                                                        | $360–420/mo, yearly prepay | Best quality, four integrations, no public price for Fiscal.ai. Its estimate products also conflict with decision 5                                                                                                                                          |
+
+The owner picked A with FMP Ultimate alone. EDGAR's as-filed bulk data still comes in for the universe-wide work (Phase 7), so B's strength (as-filed, survivorship-free figures) is used where it matters: anything tested on history.
+
+## Licensing
+
+- **FMP** (Terms of Service effective 2026-11-17, read on the live page 2026-12-16):
+  - Personal use, owner only. A per-ticker cache with an expiry is fine.
+  - A standing universe-wide archive is a grey zone (ADUP 4(b), 4(c)). So the universe work (Phases 7 and 8) reads FMP's universe data, reduces it to percentile tables and fitted coefficients, and keeps only those.
+  - Delete everything FMP-derived if the subscription ends: `scripts/stocks-purge-fmp.ts` does it. It starts in Phase 1 and grows with each phase that adds an FMP-derived store, in that phase's own commit:
+    - Phase 1: `stocks/raw/` and the Redis `stocks:*` keys.
+    - Phase 5: `stocks/analysis/` (its snapshots hold metric values built on FMP data).
+    - Phase 2: `stocks/universe/` (the universe list and, from Phases 7 and 8, the tables and coefficients fitted on FMP prices).
+    - Phases 7 and 8: any local `ml/` output built from FMP data.
+    - It leaves `stocks/filings/`, `stocks/panel/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/` and `iv-daily/` alone: they hold SEC, FRED, Ken French, Shiller and Damodaran, and UW data, not FMP's.
+  - Sending FMP data to an AI provider is allowed (AI Use Policy §2) if the provider doesn't train on inputs (§3(f)). Anthropic's Commercial Terms state "Anthropic may not train models on Customer Content from Services" (read 2026-12-16), so Claude may read FMP data.
+  - **AI Use Policy §1 forbids using FMP data to "train, fine-tune, … develop, benchmark, evaluate, calibrate" any model, your own included, and as ground truth.** The owner has decided to use FMP data for personal ML anyway (decision 11).
+  - The FMP agreement allows FMP to ask in writing how the data is used (ADUP 6). The owner accepts that risk.
+- **The ML source rule** (data quality, independent of licence):
+  - FMP keeps no first-filed values, recomputes derived fields retroactively (its changelog, December 2026), and doesn't document coverage of delisted companies (`fmp.md` §2–3).
+  - So anything tested on history (flag outcomes, base rates, distress, dividend cuts) uses **EDGAR's as-filed Financial Statement Data Sets** (2009 Q1 onward, every filer including later-delisted ones).
+  - FMP is fine for today's cross-section and for one live ticker's own history, labeled "on restated figures".
+- **SEC EDGAR** is public. It requires a declared `User-Agent` with a contact address, server-side only (no CORS), at most 10 requests a second across everything that calls it.
+- **Ken French's data library** (factor returns and breakpoint files) is free. Its terms of use haven't been read; Phase 0 reads them.
+- **UW**: as the app's existing rule.
+
+## Architecture
+
+### Where the code lives
+
+The engine is pure code shared by the server and the browser. The I/O stays in `api/`.
+
+| Folder                                 | What                                                                                                                                                                                                                                                                                                                                                                                                                     | Who runs it        |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
+| `src/utils/stocks/`                    | **The engine.** Pure functions, no I/O: `types.ts` (`StockInputs`, `MetricResult`, `MetricState`), `metrics/` (one file per catalog group), `valuation/` (**owner reads**), `options/` (**owner reads**), `forecast/` (Phase 8, **owner reads**), `flags/` (with `thresholds.json`), `universe/` (with `rule.json`), `analysis-keys.ts` (the reader input keys) and `compute.ts` (`computeAll(inputs, quote, settings)`) | Browser and server |
+| `api/_lib/stocks/`                     | **The I/O.** Vendor clients, the universe rule, normalization, caching, the Claude pipeline                                                                                                                                                                                                                                                                                                                              | Server only        |
+| `src/components/Stocks/`, `src/hooks/` | The view and its hooks                                                                                                                                                                                                                                                                                                                                                                                                   | Browser            |
+
+`MetricResult` is `{id, value, unit, state, reason?, inputs[], formulaId, history?, peerPercentile?, evidence?}`. `MetricState` is `'ok' | 'na' | 'stale' | 'missing' | 'disputed' | 'unavailable' | 'not_built'`.
+
+- `missing`: the source answered and has no value for this company.
+- `unavailable`: the source failed on this lookup (a 5xx, a timeout, a malformed payload). Its `reason` names the source ("unavailable: FMP insider trades timed out"), and the page offers a retry. Without it, an outage would read as "missing" and say the company doesn't report the figure.
+
+**Why both sides run the engine:**
+
+- In the browser, a settings change, a DCF edit or a price tick re-runs `computeAll` on the inputs already loaded. No refetch, and no 224-call lookup per edit.
+- **The exception is option math.** The put grid is computed at the option chain's own underlying price, not the ticking quote, because premiums and IV come from the chain. Mixing a 13:30 price with 08:45 premiums would make every cell inconsistent. The grid shows "chain as of {time} at ${spot}", has a **Refresh chain** button, and shows a banner when the live price has moved more than 1% from the chain's.
+- On the server, the analyze endpoint runs the same `computeAll` to build the payload Claude reads and the code checks. One implementation, so the page and the verdict can't disagree on a formula.
+
+### Frontend (`src/`)
+
+- **View switch:**
+  - `ViewMode` (`src/hooks/useViewMode.ts`) gains `'stocks'`.
+  - `readViewFromHash` maps `stocks` and keeps tolerating a `?…` suffix, so `#stocks?symbol=KO&tab=dividend` deep-links. `setView` pushes `#stocks`.
+  - `ViewToggle` (`src/components/ViewToggle.tsx`) appends `{ value: 'stocks', label: 'Stocks', short: 'Stocks' }` to `VIEWS`, shown only when `checkIsOwner()`.
+  - A non-owner landing on `#stocks` gets the calculator. The rule lives in `useViewMode`, so App doesn't branch on it.
+- **`App.tsx`:**
+  - Today it branches on `const isAlerts = view === 'alerts'` for the shell class, the skip link, the body and `{!isAlerts && <BackToTop />}`.
+  - Those binary ternaries become a three-way switch.
+  - `StocksView` is lazy-loaded (`lazy(() => import(…).catch(handleStaleChunk))`) so it stays out of the entry chunk.
+  - `scripts/check-build-output.mjs` must stay green, and `lightweight-charts` must not move into the entry preload.
+- **`src/components/Stocks/`:**
+  - The lookup box (symbol validated client-side as `^[A-Z][A-Z0-9.\-]{0,9}$`) and the header (name, sector, price and its time, market cap, next earnings, next ex-dividend, data freshness, Claude progress).
+  - The Call box: the latest verdict with its staleness banner.
+  - Tabs: **Summary, Value, Business, Safety, Dividend, Options, Owners, Filings, Context, Models, Data**. Each tab is its own lazy chunk under an `ErrorBoundary` with a `Suspense` skeleton. The catalog's "Groups by tab" table maps groups to tabs.
+  - The **metric drawer**: formula, inputs with source and as-of date, own-history sparkline, peer percentile, state and reason, and for a flag its evidence line.
+  - The Summary's rows are the catalog's §19, which has no forward P/E (decision 5).
+- **Fetching:**
+  - `useStockLookup(symbol)`: fetches the lookup once per symbol, validates it with Zod, and calls `captureUnlessAuth` on failure. It then runs `computeAll`, which re-runs on a settings change or a new quote.
+  - `useStockQuote(symbol)`: polls `/api/stocks/quote` every 60 s while `marketOpen`, with cleanup (CLAUDE.md polling rule). **Refresh chain** calls the same endpoint once with `chain=1` (Phase 4).
+  - `useStockAnalysis(symbol)`: reads `/api/stocks/analysis`, and starts and streams `/api/stocks/analyze`.
+    - It reads NDJSON **incrementally** with `res.body.getReader()`, a `TextDecoder` and line splitting, so reader progress shows as it arrives.
+    - `useChartAnalysis.ts` is not the model here: it buffers the whole body with `res.text()` and parses only the last line.
+    - On a 409 (a run already going), it polls `/api/stocks/analysis` every 10 s until the run lands or 15 minutes pass, with cleanup on unmount.
+- **Settings** (hurdle rate, margin of safety, DCF edits) live in `localStorage` and are applied by `computeAll` in the browser. When Claude runs, the browser sends them in the analyze request.
+- **Charts:** `lightweight-charts` for price and time series, hand-rolled SVG for bars and percentile bars. No new charting library.
+
+### Backend endpoints
+
+| Path                           | Method                                                 | Wrapper and limit                                                                                                                       | Returns                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/api/stocks/lookup?symbol=`   | GET                                                    | `withDbReader(…, 'owner', {rateLimit: 0})`; `rejectIfRateLimited(…, 'stocks-lookup', 10)` in the handler                                | The security record, the `StockInputs` bundle (normalized statements, prices, dividends, splits, ownership, peers' inputs, rates, option chain with its as-of time and spot), data-quality notes, the universe-check result, and `filings`: the latest accession for each form the readers watch, and the latest transcript date, so the browser can tell when a reader's inputs changed. No computed metrics: the browser computes them |
+| `/api/stocks/quote?symbol=`    | GET                                                    | `withDbReader(…, 'owner', {rateLimit: 0})`; `rejectIfRateLimited(…, 'stocks-quote', 30)`                                                | Last price, change, time and source. Schwab first (`schwabFetch`), FMP `/quote` if the Schwab login has lapsed. No UW. With `chain=1` (Phase 4), also the option chain with its as-of time and spot: Schwab, falling back to UW. The chain request is bounded (see `market.ts`), and it returns a new `inputsVersion` (see "Claude pipeline")                                                                                            |
+| `/api/stocks/analyze`          | POST `{symbol, settings, mode: 'full' \| 'synthesis'}` | `withRequestScope('POST', …)` + `guardOwnerEndpoint`; `rejectIfRateLimited(…, 'stocks-analyze', 3)`; `maxDuration` 780 in `vercel.json` | NDJSON stream: reader progress, findings, the verdict; a 30 s keep-alive ping as in `api/analyze.ts`. 409 if a run for the symbol is already going                                                                                                                                                                                                                                                                                       |
+| `/api/stocks/analysis?symbol=` | GET                                                    | `withDbReader(…, 'owner', {rateLimit: 0})`; `rejectIfRateLimited(…, 'stocks-analysis', 30)`                                             | The latest saved analysis with its snapshot, and `running: true` while a lease is held                                                                                                                                                                                                                                                                                                                                                   |
+
+`withDbReader` never opens a database connection (checked in review), so it fits these readers.
+
+Ten lookups a minute is the limit because each one costs about 224 FMP calls, and FMP's plan allows 3,000 a minute. A cached lookup costs about 10.
+
+### Backend modules (`api/_lib/stocks/`)
+
+| Module            | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `symbols.ts`      | One canonical symbol (FMP's form, e.g. `BRK-B`) and a converter per vendor: Schwab, UW, EDGAR's ticker map. Phase 0 verifies each vendor's form for `BRK-B`, `BF-B` and a symbol with a dot                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `fmp-client.ts`   | FMP stable API client: key from `FMP_API_KEY`, per-lookup concurrency 10, typed responses with Zod. **Strips analyst fields at the boundary:** `epsEstimated`, `revenueEstimated`, `forwardPriceToEarningsGrowthRatio`, `priceToFairValue`, and anything from the estimates, price-target, grade, rating or DCF endpoints (the catalog's "Analyst data kept out at ingest" has the full list). Never calls those endpoints                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `edgar-client.ts` | `submissions` (Phase 1), then `companyfacts`, the filing index, `FilingSummary.xml` and document text (Phase 2). `User-Agent` from `SEC_USER_AGENT`. Redis cache of the `submissions` projection (below) by CIK for 1 h                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `edgar-rate.ts`   | A rate limiter shared by every instance: a Redis counter per second (`stocks:edgar:rate:{epochSecond}`, `INCR` then `EXPIRE 2`), capped at 8, waiting for the next second when full. If Redis is down, each instance falls back to 4 a second in process. Two instances at 4 stay under SEC's 10                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `security.ts`     | Resolves a symbol to a security record and applies the **universe rule** (below). Refuses in plain words, e.g. "SPY is an ETF; this page covers stocks only."                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `statements.ts`   | Normalizes FMP statements (annual and quarterly) into `StockInputs`. See the normalization rules below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `edgar-check.ts`  | The parity check (below), Phase 2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `market.ts`       | The Schwab quote and daily bars (`schwabFetch`), FMP's long daily history, the UW chain, IV, term structure, short interest and borrow (`uwFetch`). Schwab can fail when the weekly login lapses: market fields then fall back to FMP and UW, with the source shown. **The chain request is bounded:** puts and calls (`contractType=ALL`: the catalog's skew, straddle and put-call parity rows need calls), expiries from about 7 days out (or from the first expiry after the next earnings date, if that's sooner) to about 120 (`fromDate`, `toDate`) and a strike window around spot (`strikeCount`, sized by measurement in Phase 4). An unbounded Schwab chain overflowed a ~10 MB response buffer for SPX on 2026-12-15 (`api/cron/fetch-strike-iv.ts`). Every chain fetched is stored in Redis for analyze (`stocks:chain:v1:{symbol}`) |
+| `rates.ts`        | The Treasury curve, and the FRED history for `StockInputs.macro` (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `french.ts`       | Ken French's factor and breakpoint files for `StockInputs.factors` (Phase 2)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `raw-cache.ts`    | The R2 cache of raw FMP responses (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `analysis/`       | The Claude pipeline, the lease and the saved-analysis records (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+
+`FMP_API_KEY` and `SEC_USER_AGENT` are new, both in Phase 1. `FRED_API_KEY` exists (`docs/ENVIRONMENT.md`; today `api/_lib/market-events.ts` uses it for release dates).
+
+### The lookup flow
+
+1. **Resolve the symbol** (`symbols.ts`) and apply the universe rule (`security.ts`).
+   - The rule fetches its own inputs first, in parallel: FMP `/profile` and `/sec-profile`, EDGAR's `submissions` projection (below), and the currency from the latest quarterly income statement (`limit=1`, its `reportedCurrency`).
+   - A company with no statements yet (a recent IPO) takes its currency from its row in FMP's `/financial-statement-symbol-list` (`reportingCurrency`, cached in R2 for 24 h). With no row there either, it can pass only under the recent-IPO label, which is safe because it has no statement figures to mix currencies.
+   - A refusal returns at once. Step 2 reuses these responses.
+2. **Fetch, in parallel:**
+   - **From FMP, fresh on every lookup:** quote, splits, dividends. They are cheap, and they change between filings.
+   - **From FMP, through the raw cache** (12 h): annual and quarterly statements for 30 years, insider trades, 13F summary, transcript list, the peer list and peers' TTM data, long daily history.
+   - **Market data and rates.**
+3. **Check the cached statements against EDGAR and the split list.** The cached statements are refetched from FMP when either of these holds:
+   - **A newer filing.** The latest 10-K or 10-Q in `submissions` (amendments don't count) covers a period ending more than 7 days after the newest period in the cached statements: EDGAR's `reportDate` against FMP's `date`, both period-end dates.
+     - **Why period ends, not times.** FMP's `acceptedDate` carries no time zone (it reads as New York time; `fmp.md`), so no step compares a clock time from one source with a clock time from the other.
+     - **Why 7 days.** It absorbs 52- and 53-week fiscal calendars, and quarters end about 91 days apart, so two neighboring periods can't be confused.
+     - **Why the data, not the cache's age.** FMP posts statements about 15 minutes after a filing (`fmp.md`). A refetch made in that gap returns the old set, and a fetch-time comparison would then call it fresh for 12 hours.
+     - While the two still differ, each lookup refetches again, at most once every 5 minutes (`refetchedAt` in the object's metadata).
+     - The header says "New {form} for the period ended {reportDate}; FMP hasn't posted it yet" until they match.
+   - **A newer split.** The fresh split list has a split dated after the cache's `fetchedAt` and on or before today. A split announced for a later date is ignored until that date.
+4. **Normalize** (`statements.ts`) and assemble `StockInputs`. Per-share history is restated here (see **Splits** below).
+5. **Return.** The browser runs `computeAll`.
+
+**When a source fails.** A lookup either fails as a whole or degrades one block, never guesses:
+
+- **The lookup fails** (an error page naming the source, with a retry) when it can't trust anything without the source: the universe rule's inputs (except an EDGAR outage, below), the statements, and the split list. Without the split list, every per-share history could be off by a split factor.
+- **A block degrades** (its rows show `unavailable` with the source named; the rest of the page works): dividends, insider trades, 13F, the transcript list, peers, the long daily history (own-history percentiles), market data and the chain (after their fallbacks), and the rates (after FRED's FMP fallback).
+- **EDGAR down** follows the universe rule's own handling ("When EDGAR is unavailable").
+
+**Size.** The research budget is about 224 FMP calls, 10–12 MB of vendor JSON and about 10 s for 30 years of everything (`fmp.md` §7). The normalized response is much smaller.
+
+- Target: under 2 MB uncompressed, measured in Phase 1 on five tickers.
+- Vercel caps a Function's response body at 4.5 MB (its limits page; re-check in Phase 1). If a measured response passes 3 MB, the long price history moves to its own request.
+- Whether to stream the header first is the builder's call, by measured latency.
+
+### The raw cache
+
+| What                                                          | Where | Key                                                                                                                                           | Lifetime                                                                                                                   |
+| ------------------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Raw FMP responses that change only with filings               | R2    | `stocks/raw/{symbol}/{endpoint}-{period}.json.gz` (`period` is `annual`, `quarter` or `none`), with `fetchedAt` and `refetchedAt` in metadata | Used while under 12 h old, and refetched early by lookup-flow step 3. Deleted by an R2 lifecycle rule after 2 days (below) |
+| FMP's `/financial-statement-symbol-list` (currency fallback)  | R2    | `stocks/raw/_lists/financial-statement-symbol-list.json.gz`                                                                                   | 24 h                                                                                                                       |
+| The `submissions` projection by CIK (below)                   | Redis | `stocks:edgar:sub:v1:{cik}`                                                                                                                   | 1 h                                                                                                                        |
+| The latest option chain (Phase 4)                             | Redis | `stocks:chain:v1:{symbol}`, with its as-of time and spot                                                                                      | 1 h. Analyze reads it (see "Claude pipeline")                                                                              |
+| `companyfacts` by CIK (Phase 2; several MB for a large filer) | R2    | `stocks/edgar/facts/{cik}.json.gz`                                                                                                            | 24 h, refetched early on a newer 10-K or 10-Q. Public data                                                                 |
+| Filing section text (Phase 5)                                 | R2    | `stocks/filings/{cik}/{accession}/{section}.txt`                                                                                              | Kept. Public data, and the readers re-read it on a re-run                                                                  |
+| Treasury curve                                                | Redis | `stocks:rates:v1`                                                                                                                             | 1 h                                                                                                                        |
+
+- Raw responses, not computed metrics, are cached. Every lookup recomputes from them, so there is no metrics cache to go stale on a split, a dividend change or a settings change.
+- R2 holds the raw responses because a 30-year statement set is close to 1 MB of JSON (`fmp.md` §7), too big to be comfortable as one Redis value.
+- **The raw cache must not grow into an archive.** A freshness check on read deletes nothing, and each lookup also writes about 20 peers' data, so over months `stocks/raw/` would become the standing FMP copy the Licensing section avoids.
+  - An R2 lifecycle rule deletes `stocks/raw/` objects 2 days after they were written.
+  - Phase 1d sets it with a one-time script through the S3 API's `PutBucketLifecycleConfiguration`, which R2 accepts, if the R2 token has bucket-settings permission. Otherwise it's a one-time **owner action** in the Cloudflare dashboard (`r2-storage` skill). The Phase 1d checklist doesn't pass until it's set.
+  - The purge script covers cancellation (see "Licensing" for what it deletes).
+- R1: no module-level cache in these modules except the per-instance EDGAR fallback counter.
+
+**The `submissions` projection.** A large filer's `submissions` JSON runs to several MB (JPMorgan's is 4.65 MB). Its `recent` block can also cover less than the 24 months the readers need: JPMorgan's reaches back only to 2025-12-16, and the rest sits in 73 further files listed under `filings.files`. So `edgar-client.ts`:
+
+- reads `recent`, then each `filings.files` page whose `filingTo` falls inside the last 24 months, newest first;
+- keeps one row per filing in that window: form, filing date, report date, accession, 8-K items, primary document;
+- also keeps, whatever their age, the latest 10-K, 10-Q, DEF 14A, 20-F and 40-F, and the company fields (CIK, SIC, exchanges, tickers, state of incorporation);
+- caches that projection in Redis, never the raw JSON.
+
+The universe rule, the refetch check, the 8-K flags and the readers' input keys all read the projection.
+
+### `statements.ts` normalization rules
+
+**A zero is checked before it counts as a value.** FMP returns 0 where a line wasn't reported: Apple's `interestExpense` shows 0, and a Chinese bank's `costOfRevenue` and `ebit` show 0 (`fmp.md` §8). The rules below apply to every period, not just the latest.
+
+| Kind of line                         | A 0 is read as                                                                                                                      | Examples                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Must be non-zero for a going concern | **missing**                                                                                                                         | revenue, total assets, shares outstanding, operating cash flow, total liabilities                                                                                                                                                                                                                                                                                                   |
+| Contradicted by another line         | **missing**                                                                                                                         | interest expense 0 while total debt > 0 (the Apple case); capex 0 or D&A 0 while net PP&E > 0; cost of revenue 0 while gross profit equals revenue, for a non-financial                                                                                                                                                                                                             |
+| Doesn't apply to the company type    | **n/a**                                                                                                                             | cost of revenue, gross profit, EBIT and current assets for banks and insurers (the catalog's section 18 gives the matrix). The company type comes from SIC (`submissions`) and FMP's sector and industry in Phase 1, through `src/utils/stocks/company-types.json` (the catalog's section 18 code list, other financials included); the catalog's XBRL tests (10.0) join in Phase 2 |
+| Often genuinely zero                 | **0**                                                                                                                               | goodwill, intangibles, preferred stock, noncontrolling interest, R&D, buybacks, dividends paid, inventory, each single debt line                                                                                                                                                                                                                                                    |
+| Total debt                           | **"no debt"** when every debt line and finance-lease line is 0 and interest expense is 0 or missing. Otherwise the sum of the lines | a debt-free company shows "no debt", and net debt is minus its cash                                                                                                                                                                                                                                                                                                                 |
+
+From Phase 2, the EDGAR parity check overrides these rules for its fields in the latest period.
+
+**Semi-annual reporters** have only Q2 and Q4 records. TTM sums the two halves; it never sums four quarters.
+
+**Cash-flow signs.** `statements.ts` turns every outflow field the catalog uses into a positive amount: capex, common and preferred dividends paid, net dividends paid, buybacks, acquisitions, debt repayment, income taxes paid and interest paid (the catalog's B11 lists them). Net fields and section totals keep "positive = cash in". FMP doesn't document the sign of each (`fmp.md`), so Phase 0 records each field's sign on the Basic-key symbols, and a test per field holds the rule. No formula guesses a sign.
+
+**Splits.** FMP's FAQ doesn't say whether old statement share counts are restated for later splits, or how soon after a split (`fmp.md`). So the rule reads the data itself instead of trusting a one-time probe:
+
+- **Detecting unadjusted records.** For each split, compare diluted weighted-average shares in the last record **filed** before the split's date with the first record filed on or after it. Records are ordered by `acceptedDate`, not by period end.
+  - **Why filing order.** Accounting rules (ASC 260) restate share counts for a split that happens after a period ends but before its report is issued. Walmart's 10-K for the year ended 2024-01-31 was filed after its 3-for-1 split of 2024-02-26, so it should already show post-split shares (Phase 1a checks). Ordering by period end would compare that 10-K with the next quarter, find no jump, and leave the earlier quarters unadjusted.
+  - If no record has been filed since the split, compare with today's share count from the profile.
+  - A share ratio within 20% of the split factor, and nearer the factor than 1 in log terms, means the earlier records are unadjusted, and the factor is applied to them.
+  - No jump (a ratio within 20% of 1) means FMP has already restated them.
+  - A jump that matches neither case (a ratio of 1.5 at a 2-for-1 split, say, in a quarter with a large acquisition paid in stock) applies no factor, and the history is labeled "split adjustment unchecked".
+  - **Every adjacent pair** of records filed before the split is scanned, not only the pair at the split. FMP may have restated only the recent comparatives and left older records as filed. The jump's position marks which records are unadjusted.
+  - **The test works only for factors of at least 1.5** (or at most 1/1.5 for a reverse split). A 10-for-1 jump between neighboring quarters can't come from buybacks or issuance; a 3% stock dividend or a 5-for-4 split can't be told apart from ordinary share changes.
+  - **Smaller factors** (stock dividends such as TR's or CBSH's, 5-for-4 splits): Phase 1a probes whether FMP's `/splits` lists them (its `splitType`) and whether old records are restated, and the rule for them follows the probe. Until then, such a name's per-share history carries the label "small split's adjustment unchecked".
+- **Per-share values are always rebuilt.** EPS and book value per share are computed by code from totals ÷ the adjusted share count, never taken from FMP's per-share fields. Dividends per share for payout, growth and history are common dividends paid ÷ basic weighted shares (catalog B2). So a mixed state can't leave one field adjusted and another not.
+- **Single dividend payments** come from FMP's `/dividends` record, because no total carries one payment. They feed the trailing and forward yield, Phase 4's `q` and the ex-dividend dates (catalog B2 lists the rows).
+  - Code applies the split list's factors to each payment's `dividend` by its ex-date. `adjDividend` isn't used, because FMP doesn't define it (`fmp.md`).
+  - The figure rebuilt from totals is their check.
+- Phase 1a tests the rule on NVDA (10-for-1, June 2024), AAPL (4-for-1, August 2020) and WMT (3-for-1, February 2024), and records on NVDA whether FMP's `dividend` field is already split-adjusted.
+
+**Share classes.** Where a company's share classes carry different economic weight, share counts are converted to the quoted class's units before any per-share figure or market cap.
+
+- The ratios live in `src/utils/stocks/share-classes.json`: Berkshire's Class B is 1/1,500 of a Class A share. Berkshire reports Class A-equivalent shares (about 1.4 million), so without the conversion BRK-B's P/E would read about 0.01.
+- Classes with equal economic weight (GOOGL and GOOG, META, BF-A and BF-B) need nothing.
+- EDGAR's cover-page share count (`dei:EntityCommonStockSharesOutstanding`) returns 404 for GOOGL and META and is stale for BRK (`edgar.md` §3.7). The parity check uses weighted-average diluted shares, which it already does.
+- Phase 1a probes FMP's share basis for BRK-B and GOOGL.
+
+**Currency.** Phases 1–8 cover companies that report in US dollars (the universe rule refuses the rest until Phase 9), so price-to-statement ratios never mix currencies. Phase 9 converts each statement figure at the period's rate before any ratio uses it.
+
+**Own history.** A ratio's history joins each statement to the first close on or after its `acceptedDate`, never the period end, which would look ahead. `acceptedDate` is parsed as New York time, so a filing accepted after the 16:00 close joins the next session's close. Because FMP overwrites restated periods, the series is labeled "on restated figures". Phase 7 brings first-filed values for US filers.
+
+### The universe rule (`security.ts`)
+
+A symbol is accepted only when every check below has a value and passes. **It fails closed:** a check that can't be evaluated because its field is absent refuses the symbol, saying so, e.g. "Can't confirm XYZ is a common stock: FMP gives no exchange for it."
+
+**Layer 1, FMP** (`/profile` and `/sec-profile`; both carry `isEtf`, `isFund`, `isAdr`, and `/sec-profile` carries `sicCode`):
+
+- `isEtf = false`, `isFund = false`, `isActivelyTrading = true`.
+- `exchange` is NYSE, NASDAQ or AMEX (NYSE American).
+- `sicCode` is not 6722 or 6726 (investment companies and offices), 6770 (blank checks, i.e. SPACs) or 6792 (oil royalty traders).
+  - SIC is the one field where a blank is an answer, not a gap: it matches no excluded code, so it passes here and in layer 2. The fund-forms check in layer 2 catches what a blank SIC would let through: ARCC, a BDC, has none in EDGAR.
+- **Reports in US dollars:** the statements' `reportedCurrency` is USD. Otherwise the symbol is refused until Phase 9: "XYZ reports in CAD; foreign reporters come in a later phase."
+  - This catches directly listed foreign companies (decision 13) without EDGAR.
+  - It also keeps every ratio in one currency.
+  - TD, RY, ENB and CNI report in CAD, so they are refused as symbols and left out as peers.
+  - SHOP passes this check, because it reports in USD. Layer 2's recent-switcher rule holds it (decision 15).
+- If `isAdr = true`: refused until Phase 9, with "ADRs come in a later phase."
+- **ETNs and baby bonds** have no flag in FMP's documented fields. Phase 1a looks up an ETN and a baby bond and records what catches them. If nothing structured does, a name pattern on `companyName` ("ETN", "Notes due", "% Senior Notes") refuses them.
+- **Preferreds, warrants, rights and units:** Phase 1a finds the field or symbol pattern that separates them from common stock.
+
+**Layer 2, EDGAR `submissions`** (from Phase 1):
+
+- **A domestic filer:** the filer's recent filings include a 10-K or 10-Q, or it is a **recent IPO**. A recent IPO has, in the last 12 months and with no 10-K or 10-Q yet, an S-1, S-11 or 424B prospectus, or a Form 10-12B or 10-12G registration (a spin-off). It is accepted with the label "Recent IPO: no periodic report yet; most numbers unavailable".
+- **Foreign filers:** a filer of 20-F, 40-F, 6-K or F-1 and no 10-K or 10-Q is refused until Phase 9 (decision 13). This catches the rare foreign filer that reports in US dollars.
+- **Recent switchers:** a 20-F or 40-F filed in the last 5 years refuses the symbol until Phase 9, even when 10-Ks have followed (decision 15): "SHOP filed foreign annual reports (40-F) until 2024; recent switchers come in a later phase."
+  - A company incorporated abroad that has filed 10-Ks for longer is accepted: Medtronic, Accenture and Linde are incorporated in Ireland and pass.
+  - **Phase 1:** for a company incorporated outside the US (EDGAR's `stateOfIncorporation`), the `submissions` projection reads `filings.files` back 5 years instead of 24 months.
+  - **From Phase 2:** `tickers.json` carries each CIK's last 20-F or 40-F date from the full bulk history, so a switcher that has since moved its incorporation to the US is caught too.
+  - **A redomicile under a new CIK** hides the predecessor's filings. A successor-issuer 8-K12B in the last 5 years gets the label "redomiciled within 5 years; the predecessor's filings aren't checked". Phase 1a checks Ferguson (FERG), reported to have moved to Delaware in 2024.
+- **Funds:** no N-2, N-2/A, N-2ASR, N-CSR, N-CSRS, N-PORT or N-54A in its filings (registered funds and BDCs). Phase 1a confirms this catches a BDC such as ARCC.
+- **Venue:** `exchanges` for the symbol isn't OTC only.
+- **Industry:** EDGAR's `sic` agrees with layer 1's exclusions.
+- **Partnerships (MLPs):**
+  - **Expected result: refused**, as Claude's call above, when Phase 1a finds a reliable field or form signal (for example the "units" share class).
+  - **Fallback, if it finds none:** a name ending "L.P." or "LP", or containing "Partners", gets a warning label instead. The Phase 1 test table then expects the label.
+
+**When EDGAR is unavailable:**
+
+- **`SEC_USER_AGENT` unset:** the lookup refuses with "EDGAR not configured". It's a one-time setup, asked when Phase 1 starts.
+- **EDGAR unreachable** (5xx or timeout):
+  - A symbol whose FMP `country` is US proceeds on layer 1 alone, with a banner "Universe check partial: EDGAR unavailable."
+  - A symbol whose `country` isn't US is refused: "Can't confirm XYZ files US reports while EDGAR is unavailable; try again later." Some 10-K filers are incorporated abroad (Linde, Medtronic, Accenture), so outside EDGAR outages, `country` is never a reason to refuse.
+
+**One rule, three languages' worth of users.**
+
+- **One definition.** The rule's data lives in `src/utils/stocks/universe/rule.json`: exchanges, excluded SIC codes, excluded forms, name patterns, the currency.
+- **Who applies it:**
+  - `security.ts` (TypeScript), per symbol at lookup.
+  - The weekly `stocks` step in `nightly/` (Python), for the whole universe.
+- **A parity test.** A shared fixture, `src/utils/stocks/universe/cases.json`, runs in vitest and pytest, so the two can't drift. Its cases are the Phase 1a test set plus each refusal message.
+- **The universe list.**
+  - **Producer:** the weekly `nightly` step writes `stocks/universe/tickers.json` to R2, with one row per accepted symbol (symbol, CIK, SIC, market cap, optionable, the date of its last 20-F or 40-F).
+  - **Its inputs:** FMP's `profile-bulk` (`isEtf`, `isFund`, `isAdr`, `exchange`, `country`, market cap); FMP's `/financial-statement-symbol-list` (`reportingCurrency`; `fmp.md`); and EDGAR's nightly bulk `submissions.zip` (forms, SIC, exchanges) for every filer at once.
+  - **`submissions.zip` is 1.59 GB.** The step downloads it to the container's temp disk, reads only the entries for CIKs that pass layer 1, and deletes it. Phase 2 measures its time and disk on Railway before it ships. If either doesn't fit nightly's budget, the step fetches per-CIK `submissions` for those CIKs instead, through the 8-a-second limiter (a few thousand CIKs, about 10 minutes; Phase 2 counts them).
+  - **`optionable`** comes from UW REST: Phase 0 finds the endpoint that lists which underlyings have listed options, and records it in "As found". If UW has none, the source is the OCC's public list of option underlyings.
+  - **Consumers:** the peer filter and the recent-switcher check (Phase 2), the IV handler (Phase 6) and the panel (Phase 7).
+  - **When it's built:** in Phase 2, so peers follow the same rule as lookups (below).
+
+**Peers.**
+
+- **Source.** FMP's own peer list covers only the same exchange (`fmp.md`), so KO's list would miss PEP. Instead, peers come from FMP's company screener filtered by industry, market cap between 0.25× and 4× the stock's, and NYSE, NASDAQ and AMEX together.
+- **Unconfirmed endpoint.** The screener isn't in the research notes, so Phase 1a confirms its path and fields. The fallback is FMP's peer list, labeled "same exchange only".
+- **Filtering.** From Phase 2, a candidate must be in `tickers.json`, so peers pass the same universe rule as lookups, decisions 13 and 15 included, with no per-peer EDGAR reads. In Phase 1, before the list exists, candidates pass layer 1 only, US-dollar reporting included, and the set is labeled "screened on FMP data only".
+- **At least 8 peers.** With fewer, the market-cap band widens to 0.1×–10×, then the sector replaces the industry, then FMP's own peer list is used, labeled "same exchange only". AAPL is the case: at 0.25×–4× of about $4T its industry has almost nobody.
+- **Labels.** The page always says "vs N peers", never "vs sector", until Phase 7.
+
+### The Treasury curve (`rates.ts`)
+
+- **FRED series:** `DGS1MO`, `DGS3MO`, `DGS6MO`, `DGS1`, `DGS2`, `DGS10`, `DFII10`, `T10Y2Y`, `T10Y3M`. From Phase 2, also the context rows' series: `T10YIE` (10-year breakeven inflation), `BAMLH0A0HYM2` (high-yield spread; FRED serves only recent years of ICE's series, enough for a current value) and `DFF` (fed funds).
+- **Holidays:** FRED returns "." on holidays, so each series takes its last valid observation.
+- **The rate for an option's term** is linear in days between the 1-, 3-, 6- and 12-month points, so a 45-day put gets a rate between the 1-month and 3-month yields. A term shorter than 1 month takes the 1-month yield. The interpolation is an engine function in `options/` (owner reads); `rates.ts` serves only the curve points.
+- **Fallback** if FRED fails: FMP `/treasury-rates` (`month1` through `year30`), with the source shown.
+- **Without `FRED_API_KEY`** (optional in `docs/ENVIRONMENT.md`), `rates.ts` reads FRED's keyless CSV download (`fredgraph.csv`), so the `macro` history has a path either way. Phase 1 confirms which one production uses.
+
+### Market and macro history (`StockInputs.macro`, `benchmarks`, `factors`)
+
+Several catalog rows need history the quote and the curve don't carry: percentiles of real yields, yield spreads over 20 years, betas, relative strength, factor loadings. Each has a slot in `StockInputs`:
+
+| Slot         | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Source and cache                                                                                                                    | From    |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `macro`      | The latest FRED values (the curve above, plus `VIXCLS`), and history: weekly samples over 20 years of `DGS3MO`, `DGS10`, `DFII10`, `T10YIE`, `DFF`, `VIXCLS`, `DAAA` (AAA corporate yield), `DCOILWTICO` and `DHHNGSP` (oil and gas spot prices); `BAMLH0A0HYM2` for the years FRED serves; monthly `CPIAUCSL`; quarterly `GDPDEF` and `GNPDEF`. Weekly samples keep it to about 200 KB                                                                                                                                                   | `rates.ts`. Latest values in Redis (`stocks:rates:v1`, 1 h), history in R2 (`stocks/macro/fred.json.gz`, 24 h). FRED data is public | Phase 1 |
+| `benchmarks` | Daily closes of SPY and the stock's sector SPDR ETF. `src/utils/stocks/sector-etfs.json` maps FMP's 11 sector names to XLK, XLV, XLF, XLY, XLP, XLE, XLI, XLB, XLRE, XLU and XLC. ETFs are refused as lookups, not as benchmarks. Each close comes with a dividend-adjusted close beside it, because the factor and beta rows (catalog 22.1) need total returns; the stock's own long history carries both too. FMP's split-only `close` is documented, the dividend-adjusted field or endpoint isn't (`fmp.md`), so Phase 1a confirms it | `market.ts`, FMP EOD through the raw cache (`stocks/raw/_index/`, 12 h)                                                             | Phase 2 |
+| `factors`    | Ken French's factor returns (five factors plus momentum, daily and monthly) and his breakpoint files                                                                                                                                                                                                                                                                                                                                                                                                                                      | `api/_lib/stocks/french.ts`: fetched on a miss, parsed, cached in R2 (`stocks/french/`, 7 days). Terms read in Phase 0              | Phase 2 |
+| `erp`        | Shiller's CAPE series and index earnings, and the S&P 500's dividends plus buybacks and index level, for the equity risk premium (catalog 2.2, 15.2, 15.10)                                                                                                                                                                                                                                                                                                                                                                               | `api/_lib/stocks/erp.ts`, R2 `stocks/erp/`, 7 days. Terms read in Phase 3                                                           | Phase 3 |
+
+- **VIX history** comes from FRED's `VIXCLS`. The repo's `public/vix-data.json` ends on 2026-03-06, and Neon is out of the lookup path.
+- A failure in any of these degrades its rows to `unavailable` (see "When a source fails").
+- Phase 1 measures the lookup's size with these slots in (target under 2 MB).
+
+### The parity check (`edgar-check.ts`, Phase 2)
+
+It compares FMP's figures for the latest filed period with the filing's XBRL.
+
+| Field               | XBRL tags, first found wins                                                                                                                                                 | FMP field                  |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Revenue             | `RevenueFromContractWithCustomerExcludingAssessedTax`, `Revenues`, `RevenueFromContractWithCustomerIncludingAssessedTax`, `SalesRevenueNet`, `RevenuesNetOfInterestExpense` | `revenue`                  |
+| Net income          | `NetIncomeLoss`                                                                                                                                                             | `netIncome`                |
+| Operating cash flow | `NetCashProvidedByUsedInOperatingActivities`                                                                                                                                | `operatingCashFlow`        |
+| Total assets        | `Assets`                                                                                                                                                                    | `totalAssets`              |
+| Total liabilities   | `Liabilities`                                                                                                                                                               | `totalLiabilities`         |
+| Diluted shares      | `WeightedAverageNumberOfDilutedSharesOutstanding` (the period's weighted average, not the cover-page count)                                                                 | `weightedAverageShsOutDil` |
+
+- **Total debt isn't checked:** no single tag carries it, and FMP computes its own (`fmp.md`).
+- **A missing tag** makes that field "not checked", never disputed.
+- **Fourth-quarter flows** are full year minus nine months, because a 10-K carries no three-month facts.
+- **Disputed** means a gap above 1% and above $1M. The page shows both values, and downstream metrics use the filing's value.
+- **A new filing FMP hasn't ingested** is flagged in the header. It's the same test as lookup step 3: a 10-K or 10-Q in `submissions` whose `reportDate` is more than 7 days after FMP's newest statement `date`.
+
+The catalog's Inputs column gives the FMP field and the XBRL tag for every row, so Phase 2 can widen the check.
+
+### Claude pipeline (`api/_lib/stocks/analysis/`)
+
+- **The same inputs the page shows.** Analyze builds `StockInputs` as the lookup does, from the R2 raw cache, never by fetching FMP again. It prices the put plan on the chain the page shows, read from Redis (`stocks:chain:v1:{symbol}`, written by every chain fetch).
+  - The lookup returns an `inputsVersion`: a hash of the raw objects' `fetchedAt` values and the chain's as-of time. **Refresh chain** returns a new one.
+  - The browser sends it with the analyze request. A mismatch returns 409 "The data changed since this page loaded; reload first." So the verdict is checked against the numbers the owner is looking at.
+  - The Call box shows the chain's as-of time and spot beside the put plan.
+- **Readers.** Run in parallel, each one call on `claude-opus-5-5`, `output_config.effort: 'medium'`, adaptive thinking (always on for this model). Each has a cached stable system prompt with the source text after the cache breakpoint. The catalog's group 16 maps its rows to these readers.
+  1. **Risk factors:** Item 1A this year against last year, with a code-made paragraph diff supplied.
+  2. **MD&A:** Item 7, or Part I Item 2 for a 10-Q. Tone, explanations, guidance quotes. Also the earnings releases (8-K Item 2.02 exhibits, the last 8–12 quarters): the non-GAAP reconciliation rows (catalog 16.10) and the metrics reported each period, so code can spot one redefined or dropped (16.17).
+  3. **Notes:** debt maturities and covenants, accounting-policy changes, non-GAAP reconciliation, pensions, leases, off-balance-sheet items, the related-party note (16.8), and legal proceedings: Item 3, 10-Q Part II Item 1 and the contingencies note (16.9).
+  4. **Governance and events:**
+     - 8-K items for 24 months, from the `submissions` projection: 1.03, 2.04, 2.05, 2.06, 3.01, 3.02, 4.01, 4.02, 5.02.
+     - Item 9A (material weakness), going-concern language, the auditor.
+     - The proxy's pay design (what the pay plan rewards) and its related-party section (16.8).
+     - Dilutive financing: shelf registrations (S-3, S-3ASR) and their 424B5 supplements (16.13).
+     - SEC comment letters, form types `UPLOAD` and `CORRESP` (16.16).
+  5. **Earnings call:** the latest FMP transcript. Management's answers in the Q&A, quoted guidance and its delivery record.
+  6. **Business and moat:** Item 1, plus segment data.
+- **Synthesis.** One call on `claude-fable-5-2`, `effort: 'high'`. Its input is the metric payload from `computeAll` (ids, values, states, flag verdict words; no raw statements), the settings, and the readers' findings. It writes:
+  - the verdict: Buy, Buy below a price, or Don't buy
+  - the entry price, chosen from the candidates code computed (the entry target, scenario values, put strikes)
+  - the put plan, chosen from the grid
+  - three to six reasons
+- **Structured output** through `output_config.format` (JSON schema).
+  - Forced `tool_choice` (`any` or `tool`) returns a 400 on Opus 5.5 and Fable 5.2. Source: the claude-api skill bundled with Claude Code 2.1.348 (model notes cached 2026-11-03). The repo's own older `.claude/skills/claude-api/SKILL.md` doesn't say this. So the existing `toolChoice` path in `runCachedAnthropicCall` (`api/_lib/anthropic-call.ts`) can't be used. Phase 0 confirms the 400 with one call.
+  - The installed SDK (1.17.0) has `OutputConfig.format`.
+  - Extend `runCachedAnthropicCall` with an `outputFormat` option.
+  - Citations are incompatible with `output_config.format`, so quotes are checked by code instead.
+- **Fallbacks.**
+  - Server-side `fallbacks: 'default'` exists only in the SDK's beta namespace (`BetaFallbacksParam`). `runCachedAnthropicCall` calls the non-beta `client.messages.stream`, so the extension uses the beta client with the `server-side-fallback-2026-07-01` header.
+  - It covers safety declines only. The existing client-side `fallbackModel` path stays for outages.
+  - Phase 0 confirms `output_config.format` and `fallbacks` work in the same request.
+- **Checks code runs on every response.**
+  - Every quote must be a substring of its source text after whitespace and quote-mark normalization. A failed quote is dropped and logged.
+  - Every metric id cited must exist in the payload.
+  - Every dollar or percent figure in the verdict text must equal a payload value, after formatting, within rounding. Otherwise the reason is dropped and the verdict is marked "partially verified".
+    - The payload for this check includes the settings (a "10% hurdle" is a payload value) and the chain cells the put plan cites.
+    - Figures inside a verified quote are exempt: the quote check already tied them to the filing, and "we expect 5% growth" is management's number, not a metric.
+  - A `refusal` stop reason is shown as such, not as an empty analysis.
+- **Model ids.** `claude-opus-5-5` and `claude-fable-5-2`, as literals at the call site, the way `api/analyze.ts` does today.
+- **Cost and latency.** Estimated $2–4 per full analysis and 1–3 minutes; a synthesis-only re-run is one Fable call. Phase 0 measures both on three real filings.
+
+### Saved analyses and when they go stale
+
+**What is stored** (R2, JSON):
+
+| Record              | Key                                                         | Contents                                                                                                                                                                                                              |
+| ------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A reader's findings | `stocks/analysis/{symbol}/readers/{reader}/{inputKey}.json` | Findings, quotes, model, usage. `inputKey` is a hash of the accessions and transcript date the reader read, computed by `analysis-keys.ts` (shared, so the browser computes the same key from the lookup's `filings`) |
+| A synthesis         | `stocks/analysis/{symbol}/synthesis/{runAt}.json`           | The verdict and reasons; the **snapshot** of every metric value it was checked against; the as-of price and time; the settings; the reader keys used; the option expiries it cites; model ids and usage               |
+| Pointer             | Redis `stocks:analysis:v1:{symbol}`                         | The latest synthesis key                                                                                                                                                                                              |
+
+A reader's findings are reused while its inputs are unchanged, so a re-run after a price move costs one synthesis call.
+
+**When the saved verdict is stale.** The browser checks these against the live page and shows a banner naming each one that applies:
+
+- the price has moved 5% or more from the as-of price, either way;
+- an expiry the put plan cites has passed;
+- the put plan was priced on a chain from an earlier trading session, so its premiums have decayed since;
+- **any** stored setting differs from the current settings: the hurdle rate, the margin of safety, or a DCF edit for this symbol. So changing the DCF growth from 7% to 3% marks a "Buy below $48" verdict stale once the recomputed entry target is $39;
+- a reader's inputs have changed: a new 10-K, 10-Q, proxy, transcript or earnings release; an 8-K carrying one of the governance reader's nine items (above); a new shelf or 424B5 supplement; or an SEC comment letter. An 8-K with only other items doesn't count;
+- the verdict is 7 days old.
+
+**How a stale verdict is shown.** It stays visible under its banner, with every figure labeled "at $X on {date}". Its figures were checked against its own snapshot, not against today's numbers. A **Re-run** button runs only the synthesis when no reader's inputs changed, otherwise the changed readers and then the synthesis. Nothing re-runs by itself.
+
+**Reproducible numbers.** The Monte Carlo range (Phase 3) is seeded from the symbol, the latest accession and the as-of date, so the same inputs give the same range, and a saved verdict's figures still match on re-check.
+
+### Analyze runs: one at a time per symbol
+
+A run takes a Redis lease before spending anything (R6):
+
+- **Take:** `SET stocks:analyze:lease:v1:{symbol} {startedAt}:{token} NX EX 900`, where `startedAt` is the epoch milliseconds and the token is a random UUID. 900 s is longer than the 780 s `maxDuration`, so a live run never loses its lease.
+- **Renew:** none. A run is bounded by `maxDuration`.
+- **Release:** deleted only if the stored value still equals the run's own `{startedAt}:{token}`, checked in a Lua script, as `api/_lib/uw-concurrency.ts` does its acquire. A slow run can't delete a later run's lease.
+- **Expire:** if the function dies, the key expires 900 s after it was taken, and a new run may start.
+- **Fail:** closed. If Redis errors, the analyze request returns 503 rather than risk two $2–4 runs.
+- **A second caller** gets 409 with the start time read from the stored value, and the browser polls `/api/stocks/analysis` (see Fetching).
+
+**The run finishes whatever the browser does.** The handler awaits the whole pipeline and stores the result before returning. Writes to a response the client has closed are skipped. A test aborts the client mid-stream and asserts the R2 write still happens.
+
+### The ML and universe pipeline (`ml/`, `nightly/`, R2)
+
+- **Where it runs.**
+  - The one-time historical builds run on the dev box from `ml/` (`ml/.venv`).
+  - The recurring steps are one weekly `stocks` step in the `nightly/` Railway cron. It runs after the Full Tape steps and with a time budget, so it can't delay them.
+  - Its files fall under nightly's watch paths and push windows (CLAUDE.md, Deployment).
+  - **Every file the step adds from outside `nightly/` goes into the image's file list.** That includes `rule.json`, `thresholds.json` and their fixtures. The list has six places that change together, listed in the header of `nightly/Dockerfile`.
+  - The step needs `FMP_API_KEY` and `SEC_USER_AGENT` set on the Railway `nightly` service as well as on Vercel.
+- **CI.** Each parity test's pytest half runs in the CI job that owns its Python, so a JSON edit runs it:
+  - The flag scorecard lives in `ml/`, so the `ml` job's path filter in `.github/workflows/ci.yml` gains `src/utils/stocks/flags/**` (Phase 2).
+  - The universe rule's Python lives in the `nightly` step, so the `nightly` job's filter gains `src/utils/stocks/universe/**` (Phase 2).
+- **The EDGAR as-filed panel** (Phase 7):
+  - DuckDB over the SEC Financial Statement Data Sets (quarterly zips, 2009 Q1 onward), keyed by CIK and `filed` date, filtered by the universe rule.
+  - It's the honest source for anything tested on history (licensing section).
+  - It feeds the flag scorecard, base rates and sector percentiles.
+  - The weekly step adds a new quarter when the SEC posts it and publishes small lookup tables to R2 (`stocks/panel/`).
+- **Universe prices** (Phases 7 and 8): FMP per-symbol daily history for the current universe, read by the weekly step and reduced to percentile tables and fitted coefficients (`stocks/universe/`). The raw rows are discarded (Licensing). Because the list is today's universe, it leaves out companies that died, and every output says so.
+- **Free outside data:**
+  - **Ken French's breakpoint files:** NYSE percentiles for size, book-to-market, operating profitability, investment, E/P, CF/P, D/P and prior returns, which give approximate universe percentiles without prices.
+  - **EDGAR `frames`:** one accounting concept for every filer in one period, which gives single-period medians by industry.
+
+  The catalog's "Rows that need the whole universe" says which rows use which.
+
+- **A lookup reads those tables from R2.** No ML runs in the lookup path except the volatility forecast (Phase 8), which is milliseconds of TypeScript on the ticker's own bars with coefficients read from R2.
+- **Sector percentiles before Phase 7:** computed in the browser from the peer set, labeled "vs N peers".
+
+### Flags: one definition, tested before they're trusted
+
+- **One definition.** Flag thresholds live once, in `src/utils/stocks/flags/thresholds.json`. The TypeScript engine and the Python scorecard in `ml/` both read it.
+- **A parity test.** A shared fixture of cases with expected results (`src/utils/stocks/flags/cases.json`) runs in both vitest and pytest, so the scorecard tests the same flags the page shows.
+- **Labels before and after Phase 7.**
+  - From Phase 2 until Phase 7, each flag shows "untested" beside it.
+  - From Phase 7, each flag shows its measured result with an interval, or is greyed out when there's no measurable lift.
+- **Published factors** (catalog groups 22 and 24) show their verdict word (Held, Weaker, Gone) beside them and are never summed into a score. Claude receives the verdict words, so it can't present a "Gone" effect as a reason to buy.
+
+## Phases
+
+Each phase ships on its own and leaves the page working. File lists name the main files; tests go beside each. The implementation plan (writing-plans) splits phases into tasks of about five files.
+
+### Phase 0: probes and measurements (no product code)
+
+Scripts under `scripts/` named `_probe-stocks-*.ts`, run with `npx tsx` as the existing probes are, each printing counts and shapes, never keys. Results go in an "As found" section of this spec.
+
+**Before Phase 0:** the owner adds `SEC_USER_AGENT` (a name and a contact email) to `.env.local` for the EDGAR probe. Claude doesn't edit `.env` files. Vercel gets it when Phase 1 starts.
+
+1. **FMP, with the free Basic key** (Basic covers about 87 symbols and 5 years, mostly large US companies):
+   - The response shape of every endpoint the lookup uses, on symbols Basic covers.
+   - How zeros, nulls and semi-annual reporters look.
+   - The ADR fields and the ADR ratio, if Basic covers an ADR.
+   - Anything Basic can't reach waits for Phase 1a, after Ultimate is bought (see "Probes in 1a"). That includes the universe test set, whose oddball symbols Basic is unlikely to cover, plus transcripts and 13F, which are Ultimate-only.
+2. **UW and Schwab with the live keys**, one call each:
+   - The fields `in-house-sources.md` lists as unprobed: chains with greeks, IV rank, term structure, historical skew, short interest and float, borrow fee.
+   - The `x-uw-*` usage headers.
+   - Each vendor's symbol form for `BRK-B` and `BF-B`.
+   - The UW endpoint that lists optionable underlyings, for the universe list's `optionable` column.
+   - Each of the catalog's 13 "UW calls per lookup" paths, which come from research notes and are unprobed.
+3. **EDGAR on 10 filers** (a mega-cap, a bank, an insurer, a REIT, a utility, an energy producer, a software company, a retailer, a recent IPO, a 40-F filer):
+   - `submissions` and `FilingSummary.xml` R-files.
+   - Item extraction for 1, 1A, 7, 7A, 8 and 9A.
+   - The parity-check tags.
+   - The time zone of `submissions`' `acceptanceDateTime`, against a filing index page's "Accepted" time. Until then it's `unverified`, and nothing compares it with an FMP time.
+   - Paging a large filer's `filings.files` (JPMorgan) for the `submissions` projection.
+4. **Claude:**
+   - The six readers and the synthesis on three filings, logging `usage` per call.
+   - One call confirming that forced `tool_choice` returns a 400.
+   - One call with `output_config.format` and `fallbacks` together.
+5. **Ken French's data library:** the breakpoint file layout and its terms of use.
+6. **The IV channels' volume** is measured in Phase 6a, on production, never from the dev box. One UW token connected from two machines drops production's sockets.
+
+### Phase 1: the tab and the core numbers
+
+Ultimate is bought, and the owner sets `SEC_USER_AGENT` on Vercel, when Phase 1 starts.
+
+| Part | What                                                                                                                                                                                   | Main files                                                                                                                                                              |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1a   | Probes in 1a (below); FMP client, symbol map, EDGAR `submissions` and the shared EDGAR limiter, env vars                                                                               | `api/_lib/stocks/fmp-client.ts`, `symbols.ts`, `edgar-client.ts`, `edgar-rate.ts`; `api/_lib/env.ts`, `docs/ENVIRONMENT.md`, `.env.example`                             |
+| 1b   | Universe rule and statement normalization; the JSON-import scope test                                                                                                                  | `api/_lib/stocks/security.ts`, `statements.ts`, `src/utils/stocks/types.ts`, `src/utils/stocks/universe/rule.json`, `cases.json`                                        |
+| 1c   | The engine for building blocks B1–B17, valuation multiples, quality and profitability, growth, financial-strength basics, own-history percentiles                                      | `src/utils/stocks/metrics/*.ts`, `compute.ts`                                                                                                                           |
+| 1d   | Lookup and quote endpoints, raw cache, rates, `r2GetObject` (its first reader is the raw cache), botid entries, the purge script. Owner action: the R2 lifecycle rule on `stocks/raw/` | `api/stocks/lookup.ts`, `api/stocks/quote.ts`, `api/_lib/stocks/raw-cache.ts`, `rates.ts`, `market.ts`, `api/_lib/r2.ts`, `src/main.tsx`, `scripts/stocks-purge-fmp.ts` |
+| 1e   | The view shell: hash route, owner-only toggle, lazy view, hooks                                                                                                                        | `src/hooks/useViewMode.ts`, `src/components/ViewToggle.tsx`, `src/App.tsx`, `src/components/Stocks/StocksView.tsx`, `src/hooks/useStockLookup.ts`, `useStockQuote.ts`   |
+| 1f   | Lookup box, header, Summary and Data tabs, metric drawer, the states including "not built yet", settings menu                                                                          | `src/components/Stocks/*`                                                                                                                                               |
+
+Several parts list more than five main files. The implementation plan splits them further.
+
+**Probes in 1a** (scripts as in Phase 0, run once Ultimate is bought, results added to "As found" before 1b starts):
+
+- **The universe test set**, recording which field catches each: SPY (ETF), an ETN, a baby bond, ARCC (BDC, blank SIC), a closed-end fund, a SPAC, a royalty trust, an MLP, a preferred, a warrant, TD (40-F filer reporting in CAD), ENB (10-K filer reporting in CAD), SHOP (10-K filer reporting in USD whose last 40-F was in 2024: refused as a recent switcher), MDT (incorporated in Ireland, 10-K filer for years: accepted), TSM (ADR), a recent IPO, a recent spin-off.
+- **The split rule** on NVDA, AAPL and WMT, and the `/dividends` adjustment on NVDA.
+- **A stock dividend** (TR or CBSH): does `/splits` list it, with what `splitType`, and are old records restated?
+- **FMP's share basis** for BRK-B and GOOGL ("Share classes").
+- **The company screener's** path and filters (peers).
+- **Transcripts and 13F.**
+- **One EDGAR request from a Vercel preview deployment** of 1a's `edgar-client.ts`, because SEC may treat cloud IPs differently from the dev box. It needs deployed code, so it can't run in Phase 0.
+
+**Tests:**
+
+- The endpoints' request and response shapes; the owner guard (a guest and a public visitor get 401 or 403); the in-handler rate limit.
+- The universe rule, as a table of the 1a test set (`cases.json`).
+- The refetch rule: a filing in `submissions` that FMP hasn't posted, then has; a 52-week fiscal period ending a few days off FMP's date (no refetch); a split after `fetchedAt`; a split announced for a later date (ignored).
+- The `submissions` projection: a filer whose 24 months span `recent` and a `filings.files` page.
+- The failure split: a statement fetch failure fails the lookup; an insider-trades failure leaves its rows `unavailable` and the rest of the page working.
+- The universe rule's currency step for a recent IPO with no statements.
+- The recent-switcher rule: a 40-F 4 years ago refuses; a 40-F 6 years ago passes; a US-incorporated filer skips the 5-year read.
+- The hooks' state transitions.
+- The metric tables.
+- The toggle hidden for a guest: a unit test with `vi.mock` of `src/utils/auth`. E2E can't cover it, because `getAccessMode()` returns `'owner'` whenever `import.meta.env.DEV` and Playwright runs the dev server (`e2e/tracker.spec.ts` notes this).
+- E2E, owner path: a lookup renders; an ETF is refused.
+
+### Phase 2: the full catalog
+
+- **The remaining catalog groups:**
+  - forensic scores with components, and the red-flag checklist (labeled "untested")
+  - capital allocation
+  - dividends against the Treasury curve
+  - risk
+  - ownership (FMP insider and 13F; UW short interest and borrow)
+  - earnings news against the company's own past (catalog group 20): first-filed values from `companyfacts`, never FMP's `/earnings` figures. The event session is the higher-volume one of two candidates: the session of the 8-K Item 2.02's acceptance, and the next. An 8-K may be filed hours after the release, and up to four business days later. FMP's `/earnings` `date`, an announcement date and not analyst data, bounds the choice: when the 8-K is accepted more than one session after it, the candidates become FMP's date's session and the next. With no FMP date the acceptance rule stands, labeled "event date from the 8-K filing only"
+  - earnings attributes over ten years (catalog group 21), labeled "on restated figures" until Phase 7
+  - context: sector packs, macro (with the added FRED series), entry timing, factor exposures and seasonality, with verdict words
+- **Plumbing:** the rest of `edgar-client.ts`, `edgar-check.ts`, 8-K item flags, the flag thresholds file and its fixture, and the CI `ml` path filter.
+- **The universe list:** the weekly `nightly` `stocks` step that writes `tickers.json` ("The universe rule"), with its pytest parity half and the CI `nightly` path filter. The peer filter and the recent-switcher check switch to it.
+- **Main files:** `src/utils/stocks/metrics/*`, `src/utils/stocks/flags/*`, `api/_lib/stocks/edgar-client.ts`, `edgar-check.ts`, the remaining tab components.
+
+### Phase 3: intrinsic value and the entry price (Owner reads)
+
+- DCF with adjustable inputs, run in the browser.
+- **Reverse DCF:** the growth the price needs, against the 5- and 10-year record.
+- **Leases as reported** (catalog 2.6): operating-lease rent is already inside EBIT under US GAAP, so the equity bridge subtracts no operating-lease liability. Subtracting it as well would value a lease-heavy restaurant chain about 25% low.
+- **Banks, insurers, and the lenders and brokers among other financials** (catalog §18), where the DCF doesn't apply: the base value is the catalog's 2.11 run on scenario ROE paths (bear, base and bull from the TTM ROE and its 3- and 5-year medians), and the entry target and the put grid's pass/fail read it. A default, confirmed at the owner read.
+- Earnings power value, dividend discount, residual income (financials), Graham.
+- The scenario range, the sensitivity grid, the seeded Monte Carlo range.
+- The entry target, and the expected return against the hurdle.
+- Growth inputs come only from the company's own history and the reverse DCF (decision 5).
+- **The equity risk premium** behind every discount rate (catalog 2.2): the implied premium from the S&P 500's trailing dividends plus buybacks, with the excess CAPE yield beside it.
+  - Sources: Shiller's CAPE data and Damodaran's implied-premium workbook, which carries the S&P cash returns. Phase 3 opens both and reads their terms before building on them. They reach the engine as `StockInputs.erp` (`api/_lib/stocks/erp.ts`, R2 `stocks/erp/`, 7 days).
+  - Until a source is in place, a fixed 5.0%, the middle of the usual 4.5–5.5% band, labeled "assumed". The owner confirms it, and the catalog's other Phase 3 defaults, at the Phase 3 owner read.
+- **Main files:** `src/utils/stocks/valuation/*`, the Value tab.
+
+### Phase 4: options and the put plan (Owner reads)
+
+- **The pricing function** with `r` (from `rates.ts`, interpolated to the expiry) and `q` (forward dividend yield). Its own tests and its own owner read.
+- **Time and volatility.** T runs from the chain's as-of time to 16:00 ET on the expiry date, in 365-day years. σ is backed out of each option's mid with our `r` and `q`, never taken from the vendor, so the grid's odds don't move when Schwab lapses and UW fills in.
+- **The put grid:** strikes × expiries from the Schwab chain, falling back to UW. It is computed at the chain's own spot and shows the chain's as-of time. **Refresh chain** refetches it through `/api/stocks/quote?chain=1` (see "Why both sides run the engine"). The chain request is bounded (`market.ts`); Phase 4 sizes its strike window by measuring a wide chain (e.g. TSLA's).
+- **Each cell shows:**
+  - premium
+  - **premium yield minus the T-bill yield** (collateral earns nothing, decision 9)
+  - basis if assigned against the value range
+  - risk-neutral odds in the money and of touch, labeled "risk-neutral"
+  - flags for an earnings date or ex-dividend date inside the expiry. A date not yet announced is labeled "projected" (ex-dividend) or "estimated" (FMP's earnings date)
+- **Also:**
+  - the ladder
+  - the put sale against buying now
+  - stress
+  - early-assignment risk
+- **Close or roll, and covered calls after assignment,** are typed what-ifs: the owner types the strike, expiry and premium, and nothing is stored (decision 3).
+- **No "sell" signal from IV above realized alone.** For single stocks the evidence doesn't support it (`ml-ideas.md` R2: Carr and Wu; Gao, Xing and Zhang).
+- **Main files:** `src/utils/stocks/options/*`, the Options tab.
+
+### Phase 5: Claude reads the filings
+
+- `/api/stocks/analyze` and `/api/stocks/analysis`, the lease, the saved records and the staleness checks.
+- The six readers and the synthesis, with the code checks.
+- The Call box, and the Filings tab with findings grouped by section and quotes linked to the source.
+- `runCachedAnthropicCall` gains `outputFormat` and beta `fallbacks`.
+- **Main files:** `api/stocks/analyze.ts`, `api/stocks/analysis.ts`, `api/_lib/stocks/analysis/*`, `api/_lib/anthropic-call.ts`, `src/hooks/useStockAnalysis.ts`, `vercel.json`.
+
+### Phase 6: implied-volatility collection (combined with the SPX IV capture spec)
+
+**What's known so far:**
+
+- UW's websocket has all-ticker channels:
+  - `interpolated_iv`: 9 fixed horizons, at most every ~5 s per ticker.
+  - `iv_term_structure`: one message per changed expiry.
+  - `risk_reversal_skew`: 25- and 10-delta. It is global only, sends large bursts about every 30 s from 04:00 to 16:00 ET, and UW drops frames a client can't keep up with.
+- `stock_screener` is out. UW's page for it (`https://api.unusualwhales.com/docs/websocket/stock-screener.md`) says "Keep this channel on its own connection", and uw-stream already uses 9 of the 10 connections the token allows.
+- All of uw-stream's shards feed one receive queue (`uw-stream/README.md`). So a burst on a shared shard can cost production's SPX frames.
+- uw-stream uses 9 of UW's 10 sockets, and `Settings()` fails at boot past 10 (`uw-stream/README.md`). The SPX IV spec rejected a permanent 10th socket because "that sits exactly at UW's cap and leaves no headroom", and folds its own IV channels onto conn5.
+- **Where there's room.** Every shard but one is within 3 channels of the 45 cap, and the SPX IV spec takes conn5's last free slots. The exception is conn6, which holds only `periscope:SPX` (`uw-stream/README.md`), so it has 44 free.
+  - The existing rule (`Settings.channel_shards` in `uw-stream/src/config.py`) folds the global channels **as one group** into the first shard that fits them all.
+  - Adding the three IV globals makes seven, and the only shard that fits seven is conn6. So "fold onto an existing shard" means conn6, beside Periscope, and today's four globals (`flow-alerts`, `off_lit_trades`, `futures_trades`, `futures_blocks`) move there from conn1 with them.
+  - Per-ticker IV joins are different: today's rule gives each per-ticker family its own shard, which would open new sockets. They need the SPX IV spec's change that folds a small per-ticker family onto a shard with room.
+
+**The universe list** (`tickers.json`) has been in place since Phase 2; 6b filters by it.
+
+**6a, measure, on the 10th socket for one session only.**
+
+- **Counting-only mode.** The 10th connection joins the three global channels and counts frames and bytes per channel. It drops them before the shared receive queue (today `Connector._connect_once` calls `put_nowait`), so nothing reaches the router.
+- **Automatic exit.** It leaves by itself if the receive queue's depth or the process's CPU passes a set level.
+- **Timing.** It runs for one session, pushed after 15:00 CT the day before (CLAUDE.md), and the owner is told before it runs.
+- **It ends.** After the session the 10th socket is released. 6a only measures; it doesn't decide where 6b lives.
+
+**6b, capture.** 6a's numbers decide where the capture lives:
+
+- **Light enough** (the receive queue's depth and CPU stay inside the levels the SPX feeds tolerate): the three global channels fold onto conn6 by the existing rule (above) and take **the normal path**, receive queue → router → handler, like every other channel.
+  - Periscope has no replay and no backfill, so it gets a guard: for the first week, the share of Periscope snapshots marked complete (`ws_periscope_snapshots.complete`) must be no lower than the week before. If it drops, the IV globals come off and 6b falls back to "too heavy".
+- **Too heavy:** per-ticker `interpolated_iv` and `iv_term_structure` joins for a capped list on conn6's spare room: 44 slots, so 22 names with both channels. Skew then has no source, because `risk_reversal_skew` is global only.
+- **Never a permanent 10th socket** (decision 14).
+
+**What 6b does with the frames:**
+
+- **The handler** keeps the latest value per (ticker, horizon or expiry, delta) in memory. It filters by `tickers.json`, read from R2 at start and once a day, plus the index tickers the SPX spec needs.
+- **Writes:** today's R2 snapshot (`iv-daily/{date}/…jsonl.gz`) is overwritten every 30 minutes, with a final write at 15:20 CT. Nothing goes to Neon.
+- **On a restart,** the handler reloads today's last snapshot from R2, so a redeploy loses at most 30 minutes.
+
+**6c, backfill `interpolated-iv` only.**
+
+- **Why only that endpoint:** term structure and skew are collected going forward only.
+- **The runner:** a one-time script, `scripts/backfill-stocks-iv.ts`, run from the dev box. REST from the dev box is safe; only the websocket token is limited to one machine.
+- **Rows land** in R2 `iv-daily/{date}/…` in 6b's format, marked `source: 'rest-backfill'`, so history and live capture read the same way.
+- **Which names:** the 500 largest optionable names by market cap in `tickers.json`.
+- **Size:** about 500 names × about 730 days is about 365,000 calls.
+- **Pacing.**
+  - It calls through `uwFetch`, so it shares two account-wide budgets with every cron: the 3-in-flight semaphore, and the per-minute budget (`UW_PER_MINUTE_CAP = 2000` in `api/_lib/uw-rate-limit.ts`). That budget throws as soon as it's spent.
+  - At UW's ~52 ms per call, 3 in flight would run about 3,400 calls a minute and spend it every minute, so crons would throw.
+  - The script paces itself to **500 calls a minute**, a quarter of the budget.
+  - It runs only **00:00–05:30 UTC**: 18:00–23:30 CT in winter (CST), 19:00–00:30 CT in summer (CDT). It writes only to R2, so Neon's overnight sleep doesn't matter. Before the first run, the builder confirms from `vercel.json` that no UW cron is scheduled in that window. Crons that call `uwFetch` outside market hours include `reconcile-greek-flow-etf` (22:00 UTC), `fetch-market-internals` (22:30 UTC) and `backfill-futures-gaps` (06:00 and 12:00 UTC).
+  - That's about 165,000 calls a night, so three nights in all.
+  - It is resumable from a progress marker in R2.
+  - Phase 0's usage headers confirm there's no daily cap in the way.
+- **The window:** a probe on 2026-12-16 found AAPL `interpolated-iv` (with an IV percentile) and `volatility/term-structure` for every date tried from 2024-12-16 to 2026-12-15. 2023-12-15 returned 403 "the earliest date currently available to this token is 2024-01-19". Whether that window rolls forward daily is unverified; re-probe on another day.
+- CLAUDE.md allows REST to fill history after the fact.
+
+**Combined with `2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md`:**
+
+- That spec is still a draft awaiting the owner's go-ahead. It plans per-ticker `iv_term_structure:SPX`, `iv_term_structure:SPXW` (on trial) and `interpolated_iv:SPX`, written to Neon each minute.
+- The global channels also carry SPX. So the two specs should share one handler: SPX rows go to that spec's Neon tables, and every universe ticker goes to the R2 snapshot.
+- Amend that spec when this phase starts, and keep its silence alarm and its A5 checks.
+- Whether `SPXW` arrives on the global channel is one of that spec's open trials.
+
+### Phase 7: the as-filed panel, the flag scorecard and base rates
+
+- **The panel:** see "The ML and universe pipeline".
+- **The flag scorecard (`ml-ideas.md` R1):**
+  - For each catalog flag, computed as first filed, count how often it fired and what followed.
+  - The outcomes are fact events from EDGAR: a dividend cut, 8-K 1.03, a forced delisting (8-K 3.01, Form 25), 8-K 4.02, going-concern language.
+  - Shown with Wilson intervals and Benjamini–Hochberg across all flag–outcome pairs.
+  - The thresholds in `thresholds.json` are frozen before the first run, and a re-tuned threshold is tested only on later years.
+  - A flag with no measurable lift is greyed out on the page.
+- **Base rates (R3):** for the reverse DCF's required growth, "of N similar firms since 2010, X% achieved it", with an interval, counting acquired and failed firms as outcomes. It uses a point-in-time guard like the `date < targetDate` filter in `api/_lib/analog-range-forecast.ts`.
+- **Sector percentiles** move from peers to the panel, `frames`, the French breakpoints and the universe tables, per the catalog's "Rows that need the whole universe".
+- **Claude labeling, one-off:**
+  - Labels where the structured data lacks them: 8-K 4.02 and dividend actions, and going-concern language in 10-K audit reports.
+  - Estimated a few hundred dollars at batch prices (`ml-ideas.md` §3).
+  - Measured on 20 filings before spending.
+
+### Phase 8: the volatility forecast and real-world odds (Owner reads)
+
+- **Where:** `src/utils/stocks/forecast/` (owner reads). The real-world columns of the put grid (catalog 13.5, 13.6, 13.24) stay in `options/` and read the forecast from there.
+- **The forecast:** a HAR forecast of 30-day realized volatility from the ticker's own daily bars, shrunk toward pooled coefficients, with a conformal band.
+- **The pooled fit:**
+  - Data: the universe price panel (FMP per-symbol daily history for the current universe, optionable names with a market cap of $1B or more, about 1,500, a count not yet checked).
+  - Where: fitted by the weekly nightly step.
+  - Output: coefficients and calibration published to R2.
+  - It leaves out companies that died, so the pooled tail understates failure, and the page says so.
+- **Real-world odds** that the put finishes in the money or is touched, beside the risk-neutral odds. They come from block-resampled own returns scaled to the forecast, with the pooled peer tail mixed in. Seeded, like the Monte Carlo.
+- **The fill odds** for a limit buy at the entry price within N trading days.
+- **Validation against IV** waits on Phase 6's history.
+
+### Phase 9: exchange-listed ADRs and foreign filers
+
+- **Universe:** ADRs, directly listed 20-F and 40-F filers (decision 13), recent switchers to the 10-K (decision 15; SHOP), and 10-K filers that report in another currency (ENB). OTC ADRs stay refused.
+- **The path branches on the annual form**, because each form carries different inputs:
+  - **10-K in another currency** (ENB): the full Phase 1–8 path plus currency conversion.
+  - **20-F** (most ADRs): IFRS line mapping and semi-annual reporting. Events come on 6-K, which carries no item codes, so the 8-K item flags and the governance reader's item list don't apply and the reader reads 6-K text instead. No Form 4 and no proxy. The readers read the 20-F's items: 3.D (risk factors), 4 (the business), 5 (the operating review) and 18 (the financial statements).
+  - **40-F** (Canadian companies under the multijurisdictional system): the annual report, statements and MD&A are exhibits to the 40-F, so the readers read the exhibits. Events come on 6-K. No Form 4.
+- **Data handling:**
+  - The ADR ratio applied to every per-share figure. A test fixture with a known ratio fails a P/E off by that ratio.
+  - Currency: each statement figure converted at its period's rate (see "Currency").
+- **Dividends:**
+  - Dividend yield shown **after the home country's treaty withholding**, from a country table: one number, with no account-type setting (decision 10).
+  - The table applies to the Phase 9 universe only. Long-time 10-K filers incorporated abroad, accepted before Phase 9 (decision 15: Medtronic, Accenture, Linde), show pre-tax yields like US companies.
+  - A depositary-fee note for ADRs.
+- **Coverage:**
+  - A "fewer checks available" label naming what the filer's form type lacks (above).
+  - The EDGAR-trained flags print "not covered" (`ml-ideas.md` §1.8).
+
+### Later, each if it earns its place (`ml-ideas.md` ranks 4–13)
+
+- A dividend-cut hazard model, kept only if it beats "a loss year or payout above 100%".
+- Text-based peers from 10-K Item 1.
+- A peer-implied multiple, shown as context, never as "fair value".
+- A filing-change score.
+- An earnings-direction model.
+- A distress hazard model.
+- Insider trades split into routine and opportunistic, as a rule.
+- Anomaly checks of FMP against EDGAR.
+- Earnings-move statistics.
+
+## Data dependencies
+
+| Kind          | Item                                                                                                                                                                                                                              | Status                                                                                                                                                                                            |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Env var       | `FMP_API_KEY`                                                                                                                                                                                                                     | New, Phase 1. Owner buys Ultimate when Phase 1 starts                                                                                                                                             |
+| Env var       | `SEC_USER_AGENT`                                                                                                                                                                                                                  | New, Phase 1. The owner supplies the value: a name and a contact email                                                                                                                            |
+| Env var       | `FRED_API_KEY`, `UW_API_KEY`, `ANTHROPIC_API_KEY`, Schwab, R2, Upstash                                                                                                                                                            | Exist                                                                                                                                                                                             |
+| Neon          | none                                                                                                                                                                                                                              | No migration in Phases 1–9                                                                                                                                                                        |
+| R2            | `stocks/raw/`, `stocks/filings/`, `stocks/analysis/`, `stocks/panel/`, `stocks/universe/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/`, `iv-daily/`                                                                          | New prefixes. Add them to the `r2-storage` skill's key layout                                                                                                                                     |
+| Redis         | `stocks:*`                                                                                                                                                                                                                        | New namespace                                                                                                                                                                                     |
+| External APIs | FMP stable API; SEC `data.sec.gov` (`submissions`, `companyfacts`, `frames`) and `www.sec.gov/Archives`; SEC Financial Statement Data Sets; FRED; Ken French's data library; UW REST and websocket; Schwab market data; Anthropic | Phase 3 adds Shiller's CAPE data and Damodaran's implied-premium workbook (the equity risk premium), each after reading its terms                                                                 |
+| Vercel        | `vercel.json` `maxDuration` for `api/stocks/analyze.ts`                                                                                                                                                                           | 780, as `api/analyze.ts`                                                                                                                                                                          |
+| Railway       | `nightly/` weekly `stocks` step (from Phase 2: the universe list; then Phases 7, 8); uw-stream IV handler (Phase 6)                                                                                                               | Pushed after 15:00 CT, outside nightly's run window. `FMP_API_KEY` and `SEC_USER_AGENT` set on the `nightly` service; new image files added in the six places `nightly/Dockerfile`'s header lists |
+| R2 lifecycle  | Delete `stocks/raw/` objects after 2 days                                                                                                                                                                                         | Phase 1d: a one-time S3-API script, or an owner action in the Cloudflare dashboard if the token can't set it                                                                                      |
+| CI            | The `ml` job's path filter gains `src/utils/stocks/flags/**`; the `nightly` job's gains `src/utils/stocks/universe/**` (`.github/workflows/ci.yml`)                                                                               | Phase 2                                                                                                                                                                                           |
+
+## Settings and constants
+
+Defaults, editable in the view's ⚙ menu, stored in `localStorage` and sent with each analyze request:
+
+- **Hurdle rate** 10% a year.
+- **Margin of safety** 25%.
+- **DCF inputs**, per symbol.
+
+Everything else is a named constant:
+
+| Constant                        | Value                                                             | Why                                                                                        |
+| ------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Collateral rate for puts        | 0%                                                                | Decision 9                                                                                 |
+| Taxes                           | none applied                                                      | Decision 10. Pre-tax figures everywhere, except foreign withholding on dividends (Phase 9) |
+| EDGAR rate                      | 8 req/s across all instances; 4 per instance if Redis is down     | SEC allows 10                                                                              |
+| FMP concurrency                 | 10 per lookup                                                     | Plan cap 3,000/min                                                                         |
+| Raw cache freshness             | 12 h, or until EDGAR shows a newer filing or a newer split        | Statements change with filings                                                             |
+| Refetch while FMP lags a filing | at most once every 5 min                                          | FMP posts about 15 min after a filing                                                      |
+| Split-jump match                | within 20% of the split factor                                    | A 10-for-1 jump can't come from buybacks                                                   |
+| Recent-switcher window          | a 20-F or 40-F within 5 years                                     | Decision 15                                                                                |
+| Chain-drift banner              | live price more than 1% from the chain's spot                     | Premiums are priced at the chain's spot                                                    |
+| Chain bounds                    | puts and calls, about 7–120 days out, a strike window around spot | An unbounded chain can overflow Schwab's response buffer                                   |
+| Newer-filing match              | `reportDate` more than 7 days after FMP's newest `date`           | Absorbs 52- and 53-week fiscal calendars                                                   |
+| IV backfill pace                | 500 calls/min, 00:00–05:30 UTC                                    | A quarter of the shared 2,000/min UW budget                                                |
+| Parity tolerance                | 1% and $1M                                                        | Above both, a vendor figure is "disputed"                                                  |
+| Verdict staleness               | price moved 5%; 7 days old; or another trigger listed above       | A verdict is built on a price                                                              |
+| Analyze lease                   | 900 s                                                             | Longer than `maxDuration` 780                                                              |
+| Price refresh                   | 60 s while `marketOpen`                                           | Polling rule                                                                               |
+| Lookup rate limit               | 10/min                                                            | About 224 FMP calls each                                                                   |
+| Quote and analysis rate limits  | 30/min each                                                       |                                                                                            |
+| Analyze rate limit              | 3/min                                                             | Matches `api/analyze.ts`                                                                   |
+
+## Open questions, with default picks
+
+1. **The borderline security types** (Claude's calls, above). Default: as listed.
+2. **The hurdle and margin-of-safety defaults.** Default: 10% and 25%.
+3. **Whether a price feed that includes dead companies is ever bought** (Sharadar Prices $299/yr, Norgate $630/yr, EODHD $199/yr; `ml-ideas.md` §1.3). Default: no. Universe price work carries the "leaves out companies that died" label.
+4. **The IV collector's ticker set** if it falls back to per-ticker channels. Default: the 22 largest optionable names by market cap in `tickers.json`, the most conn6's room allows.
+5. **Whether a combined price/IV/analysis "watch" ever returns.** Out of scope (decision 3). The saved-analysis store keeps that door open.
+
+## Testing
+
+- **TDD** for every pure function in `src/utils/stocks/`: input/output tables, including:
+  - every state, "unavailable" and "not built yet" included
+  - the semi-annual TTM rule
+  - each row of the zero rule
+  - the split rule: records before a split that are unadjusted (a 10× share jump), records FMP has already restated (no jump), and a record for a period that ended before the split but was filed after it (the WMT case: ordered by `acceptedDate`)
+  - per-share values rebuilt from totals, and single dividend payments adjusted by the split list
+  - a small split factor (a 3% stock dividend) left unadjusted and labeled, never applied by the jump test
+  - BRK-B's per-share figures and market cap in Class B units (the 1,500 ratio)
+  - the event session for an earnings 8-K filed after the close of the release day (the higher-volume session wins), and for one filed more than one session after FMP's date (FMP's date's session and the next)
+  - `acceptedDate` after 16:00 New York time joining the next session's close
+  - the seeded Monte Carlo giving the same range twice
+  - the put grid priced at the chain's spot, not the live quote
+  - an ADR-ratio fixture (Phase 9)
+- **Flags and the universe rule:** each shared fixture in vitest and pytest.
+- **The JSON-import scope test** fails on a JSON import without `with { type: 'json' }` in any `API_COMPILED_SRC` file.
+- **Endpoints:**
+  - The request and response shapes.
+  - The owner guard (a guest gets 401 or 403, a public visitor too) and each in-handler rate limit.
+  - R4 failure modes:
+    - FMP 429 or 500
+    - EDGAR 403 without a user agent, and EDGAR unreachable (the partial-check banner)
+    - `SEC_USER_AGENT` unset
+    - EDGAR unreachable with a non-US `country`: refused
+    - a non-USD `reportedCurrency`: refused as a symbol, left out as a peer
+    - a malformed FMP payload, failing the lookup for statements and leaving a degradable block `unavailable`
+    - a Schwab login lapse falling back to FMP prices
+    - a Redis outage: the lookup still answers uncached; analyze returns 503
+    - an R2 get failure: the lookup refetches from FMP
+    - an R2 put failure: the analysis still streams and the error is logged
+- **The Claude pipeline:**
+  - A mocked SDK returns structured JSON.
+  - Tests cover a hallucinated quote being dropped, a figure not in the payload being dropped, and a refusal being shown.
+  - A figure inside a verified quote kept; a settings figure ("10% hurdle") kept.
+  - Each staleness trigger, a DCF edit, a chain from an earlier session, and an 8-K with only unwatched items (no trigger) included.
+  - An `inputsVersion` mismatch returning 409.
+  - The lease: a second caller gets 409; a release with the wrong token deletes nothing; a client abort mid-stream still stores the result.
+- **E2E (Playwright)**, owner path only (see Phase 1):
+  - `#stocks?symbol=…` deep-links.
+  - An ETF is refused.
+  - The drawer opens and closes with the keyboard.
+  - An axe scan of each tab.
+- **Coverage floors** (`api/_lib` 95/98, endpoints 96/96, `src/utils` 96/98, `src/hooks` 94/97, `src/components` 87/94) apply to the new code.
+
+## What the builder decides
+
+- The exact file split inside `metrics/`.
+- Whether the lookup streams its header first, by measured latency.
+- The chart details.
+- The prompt text of each reader (prompt-engineering skill; the `analyze-prompt-reviewer` agent's cache-boundary rules apply).
+- The R2 object format for `iv-daily/`.
+- The CPU and queue-depth levels that make the 6a measurement leave, and the levels that count as "light enough" for 6b to share a shard.
