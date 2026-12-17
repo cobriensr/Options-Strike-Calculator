@@ -72,11 +72,16 @@ class HandlerMetrics:
     never counts. With ``drop_count`` it is the total the handler lost.
     When a handler that sets ``isolate_bad_rows`` splits a batch that failed
     on bad rows, only the rows the split dropped or left unresolved count
-    here; the rows its halves wrote count in ``write_count``.
-    For ``futures_trades`` it counts the prints in a failed day flush, which
-    overstates the bars actually lost, or the bars of a dropped held write (a
-    non-transient failure of the hourly night write, or a failed shutdown write),
-    so it can hold either unit.
+    here; the rows its halves wrote count in ``write_count``. A night-hold
+    write (``NightHoldHandler``) that failed on bad rows is split whatever
+    ``isolate_bad_rows`` says, and counts only the rows the split dropped,
+    plus the rows it left unresolved unless a transient error stopped it:
+    those go back to the front of the held rows for the retry and are not
+    counted. For ``futures_trades`` it counts the prints in a failed day
+    flush, which overstates the bars actually lost, or bars from the night
+    hold: a held write dropped whole (a failure that is neither transient nor
+    split, or a failed shutdown write) or the bars a split lost, so it can
+    hold either unit.
 
     ``held_rows``, ``held_since`` and ``held_retries`` are the gauges of a handler
     that holds rows overnight (``NightHoldHandler``); they stay 0, None and 0 for

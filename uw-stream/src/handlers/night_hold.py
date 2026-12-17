@@ -172,8 +172,9 @@ class NightHoldHandler(Handler):
            and the drain deadline event already reported the rows still held.
         2. A row-data error (``db.is_row_data_error``) on more than one row is split
            (``_split_held``), unless the write is ``final``, shutdown has begun
-           (``_stopping``, as in ``Handler._may_split``: ``_take_backlog`` can set it
-           just before ``run`` ticks this write) or the handler's split cooldown is
+           (``_stopping``, as in ``Handler._may_split``: ``_take_backlog`` or the drain
+           (``_drain_inner`` step 1) can set it before this write fails) or the
+           handler's split cooldown is
            running. A split already running when shutdown begins stops at its next
            call. The split does not read ``isolate_bad_rows``: that flag is about
            calling ``_flush`` again, and ``_write_rows`` has its own contract.

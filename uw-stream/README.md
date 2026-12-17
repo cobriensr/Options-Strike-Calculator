@@ -187,7 +187,11 @@ Single asyncio process:
      retries; ON CONFLICT dedup skips don't count. When a handler that
      sets `isolate_bad_rows` splits a batch that failed on bad rows, only
      the rows the split dropped or left unresolved count in `lost_rows`;
-     the rows it wrote count in `write_count`.
+     the rows it wrote count in `write_count`. A night-hold write (Night
+     mode, below) that failed on bad rows is split whatever
+     `isolate_bad_rows` says, and counts only the rows it dropped, plus the
+     rows it left unresolved unless a transient error stopped it: those go
+     back to the front of the held rows for the retry and are not counted.
 
      A split that loses rows sends one Sentry exception (tag `stage=flush`)
      and one `flush failed` log line, both with `batch_size`, `lost_rows`,
