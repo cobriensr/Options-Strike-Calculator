@@ -597,8 +597,9 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   transient error reports only the rows it dropped. A split that dropped
   every row, or ended on the budget or the time, starts the handler's 60 s
   split cooldown, shared with the flush split, and its report carries
-  `cooldown_s`. A single held row, the shutdown write and a write during
-  that cooldown are not split.
+  `cooldown_s`. A single held row, the shutdown write, a write that fails
+  once shutdown has begun and a write during that cooldown are not split:
+  they drop the rows as below.
 
   Any other failure drops the rows into `lost_rows` and sends a Sentry
   exception tagged `stage=held_write`, so one bad row cannot block every
