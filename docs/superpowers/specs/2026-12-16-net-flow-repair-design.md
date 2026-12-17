@@ -1,6 +1,6 @@
 # Net-flow repair for `spy_flow` and `qqq_flow` after a websocket gap
 
-**Status:** design, 2026-12-16; revised 2026-12-17 after spec reviews 1 and 2, and after the owner's answer to open question 6 (00:50 CT, "yes, re-check the previous trading day") and to open question 7 (08:46 CT, "yes, make it silent and stop after the first failure"). Owner approved approach A on 2026-12-16 at 23:36 CT ("yes, go with the cron repair and the RUTW fix").
+**Status:** design, 2026-12-16; revised 2026-12-17 after spec reviews 1 and 2, and after the owner's answer to open question 6 (00:50 CT, "yes, re-check the previous trading day") and to open question 7 (08:46 CT, "yes, make it silent and stop after the first failure"; 12:06 CT, "yes, build it with yesterday's checks first"). Owner approved approach A on 2026-12-16 at 23:36 CT ("yes, go with the cron repair and the RUTW fix").
 **Parent:** `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. Its open question 2, "Gap repair", defaulted to no repair job; the owner reversed that on 2026-12-16.
 
 ## Goal
@@ -54,7 +54,12 @@ The previous day was already checked by its own run, so on a healthy day this se
 - the write was rejected;
 - Vercel skipped the run.
 
-Such a day is repaired the next afternoon, with no one acting. A day whose run and next-day re-check both fail stays wrong. Both failures email.
+Such a day is repaired the next afternoon, with no one acting. A day whose run and next-day re-check both fail stays wrong, but never unseen. The rule is to stay quiet while a retry is still coming, and to email when the last chance is lost:
+
+- A Neon blip on a day's own check is silent, because the next run's re-check covers it.
+- A re-check that can't run always emails: a failed fetch or read, or Neon (`net_flow_repair_unchecked`, see "Alerting"). So a day never stays unchecked unseen.
+
+The previous day's checks run before today's, so a blip on a today check can't cost a previous-day check.
 
 **Build-features after a next-day repair (author's call; memory `feedback_always_backfill`).** Build-features' daily run rebuilds today only (`build-features.ts`, `mode = 'daily'`), so by the time a next-day repair lands, the previous day's `training_features` and `day_labels` rows were already built from the short values. Phase 3 closes this in build-features:
 
@@ -70,7 +75,7 @@ The repair runs after the cron's per-ticker history work, and the two parts are 
 
 - Today a rejected history insert rejects the whole run. `storeRows` sits outside the try in `fetchAndStore`, and `mapWithConcurrency` is a `Promise.all`. In that case the repair would never run.
 - This spec changes that. A history write that fails is caught and recorded per ticker, without a Sentry capture per ticker.
-- **A Neon outage stops early (plan review, 2026-12-17).** Each store retries for about 33 s (`withDbRetry(…, 2, 10_000)` in `storeRows`), so a hung Neon across the 86 tickers (`TICKERS` on 2026-12-17, the V3 and EXTENDED lottery universes joined) at concurrency 3, which is 29 rounds of up to three, would run about 950 s (29 x 33 s), past the function's 300 s limit, and nothing after it would run. So after the first store rejection that is a `TransientDbError`, later tickers don't try to store and are recorded as transient failures. The repair is then skipped for both days (`neon_unavailable`, silent): its reads would only wait out the same outage, and the next run's re-check covers today.
+- **A Neon outage stops early (plan review, 2026-12-17).** Each store retries for about 33 s (`withDbRetry(…, 2, 10_000)` in `storeRows`), so a hung Neon across the 86 tickers (`TICKERS` on 2026-12-17, the V3 and EXTENDED lottery universes joined) at concurrency 3, which is 29 rounds of up to three, would run about 950 s (29 x 33 s), past the function's 300 s limit, and nothing after it would run. So after the first store rejection that is a `TransientDbError`, later tickers don't try to store and are recorded as transient failures. The repair is then skipped for both days (`neon_unavailable`): its reads would only wait out the same outage. Today's skip is silent, because the next run's re-check covers today. The previous day's skip is not: that was its last look, so the run sends one `net_flow_repair_unchecked` message (see "Order of the checks").
 - After the repair (or its skip):
   - if every recorded failure is a `TransientDbError`, the first one is rethrown, so the wrapper's db-timeout path (a warning plus `cron.db_timeout`) handles a Neon outage as it does today;
   - otherwise one Sentry capture names the failed tickers and the first error, and the status follows `deriveCronStatus` (`partial`, or `error` when every ticker failed).
@@ -191,17 +196,20 @@ One statement per source, with batched arrays (R5; at most about 110 labels). It
 
 ### Order of the checks, per source and day
 
-Before these, for all four (both sources, both days): when a history store failed with a `TransientDbError`, the repair is skipped silently (`neon_unavailable`; see "A Neon outage stops early").
+**The order.** The previous trading day's checks run first, then today's: SPY previous, QQQ previous, SPY today, QQQ today (sources in `NET_FLOW_SOURCES` order within each pass). The metadata keeps its shape, `netFlowRepair[source] = { today, previous }`. Yesterday goes first because its check is that day's last look: tomorrow's run moves on a day, while tomorrow's run checks today again. So a blip on a today check can't cost a previous-day check.
+
+Before these, for all four (both sources, both days): when a history store failed with a `TransientDbError`, the repair is skipped (`neon_unavailable`; see "A Neon outage stops early").
 
 The same stop applies partway through the run, to the repair's own reads. When a read (`readWsNetFlow` or `readStoredLabels`) is rejected with a `TransientDbError`, a Neon blip that outlasted the read's retries:
 
-- That check is `neon_unavailable`: no alert, not a problem, the REST counts recorded as usual, and one `logger.warn` naming the source, date, day and error.
-- Every later check in the run is `neon_unavailable` without a read, and this test sits at the same place, first in the order. The checks run as SPY today, SPY previous, QQQ today, QQQ previous, so a blip on the third leaves the first two as they were and makes the third and fourth `neon_unavailable`.
-- A read rejected with anything else (a plain `Error`, a malformed row, an unreadable REST answer) is unchanged: `failed`, with an alert, and it does not stop the later checks.
-- The run message gains `stopped early: Neon unavailable` as its last item: `net-flow repair: stopped early: Neon unavailable` on its own, and `net-flow repair: <problems>, stopped early: Neon unavailable` after problems. The history-gate message, `net-flow repair skipped: Neon unavailable`, is unchanged. The stop item also appears when the blip lands on the last check, with no check left to skip, so the run message always shows a check that went unevaluated. The status follows the problems alone, so a stop alone leaves the run `success`.
+- That check is `neon_unavailable`: no per-source alert, the REST counts recorded as usual, and one `logger.warn` naming the source, date, day and error.
+- Every later check in the run is `neon_unavailable` without a read, and this test sits at the same place, first in the order. In the order above, a blip on the third check (SPY today) leaves the two previous-day checks as they were and makes the third and fourth `neon_unavailable`; a blip on the first makes all four `neon_unavailable`.
+- A read rejected with anything else (a plain `Error`, a malformed row, an unreadable REST answer) is unchanged: `failed`, with its own per-source alert, and it does not stop the later checks.
+- **A lost re-check emails once.** After the checks, every source whose previous-day check is `neon_unavailable`, whatever caused it (its own read blipped, an earlier check's blip stopped it, or the history store's `TransientDbError` skipped the whole repair), is a problem (`<source> <date> previous: not re-checked (Neon unavailable)`) and counts the repair `partial`. If there is at least one, the run sends ONE Sentry message, not one per source: kind `net_flow_repair_unchecked`, level `warning`, tags `component=rollups`, `alert=net_flow_repair_unchecked`, `repair_day=previous` and `source=<the lost sources joined with ",", in NET_FLOW_SOURCES order>`, fingerprint `['net-flow-repair', 'net_flow_repair_unchecked']`, and the text `net-flow repair: the next-day re-check of <date> did not run for <sources joined ", ">: Neon unavailable. <date> stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.` A previous day that ends `failed` or `fetch_failed` already alerts through its own path and is not added to it. Today's `neon_unavailable` stays silent and is no problem.
+- The run message: items are the problems, then `stopped early: Neon unavailable` as the last item when a blip stopped the repair: `net-flow repair: stopped early: Neon unavailable` on its own (a blip on a today check), `net-flow repair: <problems>, stopped early: Neon unavailable` after problems. The history-gate message, `net-flow repair skipped: Neon unavailable`, is unchanged, although the repair's status is now `partial` there (the lost re-checks are problems, and the message still goes out; the repair runs before the store failures' rethrow, so the rethrow can't cost it). The stop item also appears when the blip lands on the last check, with no check left to skip, so the run message always shows a check that went unevaluated. The status follows the problems alone, so a stop on a today check alone leaves the run `success`.
 - The history part is untouched: its rows are already stored when the repair runs.
 
-The owner decided this on 2026-12-17, 08:46 CT ("yes, make it silent and stop after the first failure"). See open question 7.
+The owner decided the silent blip and the early stop on 2026-12-17, 08:46 CT ("yes, make it silent and stop after the first failure"), and the order and the lost-re-check email at 12:06 CT ("yes, build it with yesterday's checks first"). See open question 7.
 
 0. **Empty grid (today only).** On a non-trading day, skip silently. This comes first, so a holiday whose `?date=` answer holds another day's ticks raises no alert, and because the next check needs the close label, which an empty grid lacks. The metadata still records the REST response's tick count and its first and last `tape_time` (see Alerting). The previous trading day never has an empty grid.
 1. **Too early (today only).** Before the close label's cutoff plus `REPAIR_START_DELAY`, skip silently (see "When it runs").
@@ -217,7 +225,7 @@ The owner decided this on 2026-12-17, 08:46 CT ("yes, make it silent and stop af
 
 The Vercel app and uw-stream share one Sentry project: the 2026-11-18 auth-alert test hit project 4511060900642816 from a Vercel cron path and from uw-stream. Workflow 6507899, "uw-stream: rollup alarms (every event)", was read back on 2026-12-17. It triggers on every event, has one filter (`tagged_event` `component eq rollups`, with no environment or service condition) and sends email. So no new rule is needed.
 
-Every alert is one message per source and day, tagged `component=rollups`, `alert=<kind>`, `source=<spy_flow|qqq_flow>` and `repair_day=<today|previous>`:
+Every alert but one is one message per source and day, tagged `component=rollups`, `alert=<kind>`, `source=<spy_flow|qqq_flow>` and `repair_day=<today|previous>`. The exception is `net_flow_repair_unchecked`, which is one message per run (see its bullet):
 
 - **`net_flow_repaired`**: the repair wrote rows. The message names:
   - the date, and for the previous day, that it was the next-day re-check;
@@ -226,15 +234,16 @@ Every alert is one message per source and day, tagged `component=rollups`, `aler
   - the largest change in `ncp` and in `npp`, each with its label;
   - whether any change came without a short minute.
 - **`net_flow_repair_would_write`**: Phase 2 only. Same text, plus "report only; nothing written".
-- **`net_flow_repair_failed`**: a read or a write was rejected, or the previous day's REST fetch failed (check 2). The cron returns `partial`, with a message that names the source and the day. A `TransientDbError` on a repair read never sends it, on either day: that is `neon_unavailable`, silent (see "Order of the checks").
+- **`net_flow_repair_failed`**: a read or a write was rejected, or the previous day's REST fetch failed (check 2). The cron returns `partial`, with a message that names the source and the day. A `TransientDbError` on a repair read never sends it, on either day: that is `neon_unavailable`. Today's is silent; a previous day's sends `net_flow_repair_unchecked` instead (see "Order of the checks").
 - **`net_flow_repair_skipped`**: checks 3 and 4 above.
+- **`net_flow_repair_unchecked`**: the previous day's re-check did not run because of Neon, for at least one source. The one alert that is per run, not per source and day: `source` joins the lost sources with `,`, `repair_day` is `previous`, the level is `warning`, and the fingerprint is `['net-flow-repair', 'net_flow_repair_unchecked']`, so one run's loss is one issue. The text names the date, the sources, that the date stays as its own run left it, and how to retry (run the cron again in Vercel before 23:00 CT, which is ET midnight). The previous day is its last look, which is why this one emails while today's `neon_unavailable` does not.
 
 An alert reports what the statement did. `net_flow_repaired` is built from the write's `RETURNING` rows, not from the decision. So a second run of the same day, which writes nothing, sends nothing.
 
 **Status.** The run's status is the worse of the history part's and the repair's (`error` > `partial` > `success`).
 
-- A repair that fails, or is skipped by check 3 or 4, counts as `partial`. So does the previous day's failed fetch (check 2).
-- A skip by check 0 or 1 counts as `success` for the repair, and so does today's skip by check 2: that fetch failure is already `partial` through the history part. So does `neon_unavailable`, and the run message says which case it was: `net-flow repair skipped: Neon unavailable` when a history store failed with a `TransientDbError` (the repair never ran), and `stopped early: Neon unavailable` as the last item of `net-flow repair: …` when a Neon blip hit one of the repair's own reads.
+- A repair that fails, or is skipped by check 3 or 4, counts as `partial`. So does the previous day's failed fetch (check 2). So does a previous-day check lost to Neon (`neon_unavailable`, whether its own read blipped, an earlier blip stopped it, or a history store's `TransientDbError` skipped the repair): it is a problem, with its own message item and the one `net_flow_repair_unchecked` alert.
+- A skip by check 0 or 1 counts as `success` for the repair, and so does today's skip by check 2: that fetch failure is already `partial` through the history part. So does today's `neon_unavailable`, and the run message says so: `stopped early: Neon unavailable` as the last item of `net-flow repair: …` when a Neon blip hit one of the repair's own reads. When a history store failed with a `TransientDbError` (the repair never ran) the message is `net-flow repair skipped: Neon unavailable`, and the status is `partial` from the lost previous-day re-checks.
 - The run's message names each part that wasn't `success`.
 
 The cron's metadata gains, per source and day:
@@ -348,8 +357,9 @@ The repair runs in full every day but writes nothing.
   - a holiday stays silent;
   - a repair read rejected with a plain (non-transient) error gives `partial` with `net_flow_repair_failed` (R4), and does not stop the later checks;
   - one ticker's rejected history insert gives `partial` while the repair still runs, with one Sentry capture for the run;
-  - a history insert that fails with `TransientDbError` stops the later stores, skips the repair for both days (`neon_unavailable`) and is rethrown;
-  - a `TransientDbError` from a repair read is silent and stops the later checks: on the first check all four are `neon_unavailable` with no read after it; on the third, the first two stay `evaluated`; on the last (QQQ previous), the first three stay `evaluated` and the run message still carries the stop; after a plain read failure (`failed`, one alert), a blip on the next check stops the rest, and the run is `partial` with the stop in its message;
+  - the reads go in the order SPY previous, QQQ previous, SPY today, QQQ today (asserted on the dates and tickers of the read mocks' calls);
+  - a history insert that fails with `TransientDbError` stops the later stores, skips the repair for both days (`neon_unavailable`), sends the one `net_flow_repair_unchecked` message naming both sources and the previous date, and is rethrown (the message goes out before the rethrow); mixed with a plain store failure, the run message stays `net-flow repair skipped: Neon unavailable`;
+  - a `TransientDbError` from a repair read stops the later checks, and whether it emails depends on the day: on the first check (SPY previous) all four are `neon_unavailable` with no read after it, one `net_flow_repair_unchecked` message names both sources, the run is `partial` and its message has both not-re-checked items, then `stopped early: Neon unavailable`; on the second (QQQ previous) the first stays `evaluated`, the message names `qqq_flow` only; on the third (SPY today) both previous checks stay `evaluated`, the two today checks are `neon_unavailable`, there is no alert and the run is `success` with the stop in its message; on the last (QQQ today) the first three stay `evaluated`, there is no alert and the run message still carries the stop; after a plain read failure on the first check (`failed`, its own alert), a blip on the second sends the unchecked message for `qqq_flow` only, and the run message reads `<failed item>, <not re-checked item>, stopped early: Neon unavailable`;
   - a run before the close cutoff plus `REPAIR_START_DELAY` skips today's repair, still runs the previous day's, and still stores history;
   - the previous trading day comes from `priorTradingDay`: a Monday run re-checks the Friday before, and a holiday's run re-checks the day before the holiday;
   - the previous day's fetches use `?date=<previous trading day>` and write no history rows;
@@ -423,6 +433,7 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
    - (c) a second daily slot. It doubles the history cron's 86 UW calls and needs a second Sentry schedule;
    - (d) a `?date=` override, which still needs someone to act.
 7. ~~**Owner: a Neon blip on the repair's own reads.**~~ **Settled 2026-12-17, 08:46 CT: silent, and the first one stops the rest of the run's checks** ("yes, make it silent and stop after the first failure"). Plan review 1, finding 6, had offered (c), no email for a `TransientDbError` on either day, and the whole-branch review had recommended the early stop. See "Order of the checks".
+   - **Follow-up, 2026-12-17, 12:06 CT: yesterday's checks run first, and a re-check lost to Neon emails once per run** ("yes, build it with yesterday's checks first"). Why: the previous day's check is that day's last look (tomorrow's run moves on a day), so a silent `neon_unavailable` there would leave the day unchecked for good, with no one told. Today's blip stays silent, because tomorrow's run re-checks today.
 
 ## Constants
 

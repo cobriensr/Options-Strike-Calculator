@@ -26,10 +26,14 @@
  * fetches and no history rows. The history part and the repair are
  * independent: a rejected history insert is recorded per ticker and the
  * repair still runs, except after a transient Neon failure, which skips it.
- * A transient Neon failure on one of the repair's own reads is silent: that
- * check and every later one are `neon_unavailable`, with no alert. A plain
- * read failure is `failed`, with an alert, and the later checks still run.
- * The run's status is the worse of the two parts.
+ * The previous day's checks run first, then today's. A transient Neon failure
+ * on one of the repair's own reads stops the repair: that check and every
+ * later one are `neon_unavailable`, with no read. Today's `neon_unavailable` is
+ * silent, because tomorrow's run checks today again. The previous day's is that
+ * day's last look, so each source lost that way (or to the skip above) is a
+ * problem, and the run sends one `net_flow_repair_unchecked` message for all of
+ * them. A plain read failure is `failed`, with its own alert, and the later
+ * checks still run. The run's status is the worse of the two parts.
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
  * Environment: UW_API_KEY, CRON_SECRET
@@ -390,7 +394,8 @@ interface RepairResult {
   problem: string | null;
   /**
    * One of this check's own reads was rejected with a `TransientDbError`: the
-   * run stops its later checks. Not a problem, and never an alert.
+   * run stops its later checks. The check itself has no alert and no problem;
+   * `runRepair` raises both for a previous-day check lost this way.
    */
   neonBlip: boolean;
 }
@@ -428,7 +433,9 @@ function problemAlert(
  * the `failed` outcome with an error alert, never a throw out of the run. The
  * one exception is a read rejected with a `TransientDbError`, a Neon blip that
  * outlasted the read's retries: that is `neon_unavailable` with no alert and no
- * problem, and `neonBlip` tells the run to skip its later checks.
+ * problem here, and `neonBlip` tells the run to skip its later checks. (Whether
+ * a previous day's `neon_unavailable` is then a problem, and alerts, is the
+ * run's call, in `runRepair`.)
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the three silent checks (Neon down, holiday, too early) come first, so
@@ -625,16 +632,51 @@ function sendRepairAlert(
 }
 
 /**
- * Today's and the previous trading day's repair check for each source, with
+ * The one message per run for previous-day checks that Neon cost. It is the
+ * only alert that is not per source and day: `lost` is every source whose
+ * previous-day check ended `neon_unavailable`, in `NET_FLOW_SOURCES` order, and
+ * the fingerprint carries no source, so the run's lost re-checks are one issue.
+ * The previous day's check is that day's last look: the next run moves on to
+ * its own previous day, so nothing re-checks it unless someone runs the cron
+ * again (before ET midnight, which is 23:00 CT).
+ */
+function sendUncheckedAlert(lost: readonly string[], date: string): void {
+  const kind: RepairAlertKind = 'net_flow_repair_unchecked';
+  Sentry.captureMessage(
+    `net-flow repair: the next-day re-check of ${date} did not run for ${lost.join(', ')}: Neon unavailable. ${date} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+    {
+      level: 'warning',
+      tags: {
+        component: 'rollups',
+        alert: kind,
+        source: lost.join(','),
+        repair_day: 'previous',
+      },
+      fingerprint: ['net-flow-repair', kind],
+    },
+  );
+}
+
+/**
+ * The previous trading day's and today's repair check for each source, with
  * its alerts sent. `results` holds the history part's answers, which carry
  * today's raw REST bodies. The previous day's two fetches go through the same
  * in-flight cap of 3 as the history fetches.
  *
- * The checks run one after another (SPY today, SPY previous, QQQ today, QQQ
- * previous). The first read rejected with a `TransientDbError` stops the rest:
- * that check and every later one is `neon_unavailable` with no read, the way
- * a failed history insert stops them all up front. The stop is a per-run local,
- * and it is not a problem: the run's status comes from the problems alone.
+ * The checks run one after another, the previous day's first (SPY, QQQ), then
+ * today's (SPY, QQQ). The first read rejected with a `TransientDbError` stops
+ * the rest: that check and every later one is `neon_unavailable` with no read,
+ * the way a failed history insert stops them all up front. The stop is a
+ * per-run local. Previous first, because that day's check is its last look
+ * (tomorrow's run moves on a day) while tomorrow's run checks today again, so a
+ * blip on a today check can no longer cost a previous-day check.
+ *
+ * So today's `neon_unavailable` is silent and no problem, and the run's status
+ * comes from the problems alone. Each source whose previous-day check ended
+ * `neon_unavailable`, whatever caused it (its own read, an earlier check's
+ * blip, or the history store's skip), is a problem, and one
+ * `net_flow_repair_unchecked` message names them all. This runs before the
+ * handler's `reportStoreFailures`, so a rethrow cannot cost the message.
  */
 async function runRepair(a: {
   apiKey: string;
@@ -652,43 +694,73 @@ async function runRepair(a: {
     fetchPreviousDay(a.apiKey, ticker, previous),
   );
   const nowMs = Date.now();
-  const reports: Record<string, Record<RepairDay, RepairReport>> = {};
   const problems: string[] = [];
   // Set by the first check whose own read hits a Neon blip; later checks see it
-  // as `neonDown`. An object, not a `let`, so the read after the loop is not
+  // as `neonDown`. An object, not a `let`, so the read after the loops is not
   // narrowed to the initial `false`.
   const stop = { neonBlip: false };
+  const evaluate = async (
+    ticker: string,
+    source: string,
+    day: RepairDay,
+    date: string,
+    raw: NetPremTick[] | null,
+  ): Promise<RepairReport> => {
+    const result = await evaluateRepair({
+      ticker,
+      source,
+      day,
+      date,
+      raw,
+      neonDown: a.neonDown || stop.neonBlip,
+      nowMs,
+    });
+    if (result.neonBlip) stop.neonBlip = true;
+    if (result.alert != null) sendRepairAlert(result.alert, source, day);
+    if (result.problem != null) {
+      problems.push(`${source} ${date} ${day}: ${result.problem}`);
+    }
+    return result.report;
+  };
+
+  // Yesterday first, then today (see above).
+  const checked: {
+    ticker: string;
+    source: string;
+    previous: RepairReport;
+  }[] = [];
   for (const [index, [ticker, source]] of sources.entries()) {
-    const evaluate = async (
-      day: RepairDay,
-      date: string,
-      raw: NetPremTick[] | null,
-    ): Promise<RepairReport> => {
-      const result = await evaluateRepair({
+    checked.push({
+      ticker,
+      source,
+      previous: await evaluate(
         ticker,
         source,
-        day,
-        date,
-        raw,
-        neonDown: a.neonDown || stop.neonBlip,
-        nowMs,
-      });
-      if (result.neonBlip) stop.neonBlip = true;
-      if (result.alert != null) sendRepairAlert(result.alert, source, day);
-      if (result.problem != null) {
-        problems.push(`${source} ${date} ${day}: ${result.problem}`);
-      }
-      return result.report;
-    };
-    const todayRaw = a.results.find((r) => r.ticker === ticker)?.raw ?? null;
-    reports[source] = {
-      today: await evaluate('today', a.today, todayRaw),
-      previous: await evaluate(
         'previous',
         previous,
         previousRaw[index] ?? null,
       ),
+    });
+  }
+  const reports: Record<string, Record<RepairDay, RepairReport>> = {};
+  for (const { ticker, source, previous: previousReport } of checked) {
+    const todayRaw = a.results.find((r) => r.ticker === ticker)?.raw ?? null;
+    reports[source] = {
+      today: await evaluate(ticker, source, 'today', a.today, todayRaw),
+      previous: previousReport,
     };
+  }
+
+  const lost = checked
+    .filter((c) => c.previous.outcome === 'neon_unavailable')
+    .map((c) => c.source);
+  if (lost.length > 0) {
+    sendUncheckedAlert(lost, previous);
+    for (const source of lost) {
+      problems.push(
+        `${source} ${previous} previous: not re-checked (Neon unavailable)`,
+      );
+    }
   }
   let message: string | undefined;
   if (a.neonDown) {
@@ -801,7 +873,9 @@ export default withCronInstrumentation(
     // The repair is independent of the history part: a rejected insert does
     // not stop it, and its failure does not change the history results. It is
     // skipped only after a transient Neon failure (its reads would wait out
-    // the same outage); a blip on its own reads stops its remaining checks.
+    // the same outage); a blip on its own reads stops its remaining checks. A
+    // previous-day check lost either way alerts once for the run, here, so the
+    // store-failure rethrow below cannot cost the message.
     const repair = await runRepair({
       apiKey,
       today,

@@ -64,7 +64,8 @@ export type RepairAlertKind =
   | 'net_flow_repaired'
   | 'net_flow_repair_would_write'
   | 'net_flow_repair_failed'
-  | 'net_flow_repair_skipped';
+  | 'net_flow_repair_skipped'
+  | 'net_flow_repair_unchecked';
 
 /** Premiums in cents, volumes as integers. */
 export interface MinuteSums {

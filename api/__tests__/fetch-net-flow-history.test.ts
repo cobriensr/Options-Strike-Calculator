@@ -307,6 +307,34 @@ function alertContext(kind: string, source: Source, day: Day) {
   };
 }
 
+/**
+ * The one message per run for previous-day checks that Neon cost, as
+ * `captureMessage` receives it: the text, then the context. `lost` is in
+ * `NET_FLOW_SOURCES` order; the `source` tag joins it with `,`, the text with
+ * `, `. Unlike every other alert it is not per source and day, so its
+ * fingerprint has no source.
+ */
+function uncheckedAlert(lost: readonly Source[], date: string) {
+  return [
+    `net-flow repair: the next-day re-check of ${date} did not run for ${lost.join(', ')}: Neon unavailable. ${date} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+    {
+      level: 'warning',
+      tags: {
+        component: 'rollups',
+        alert: 'net_flow_repair_unchecked',
+        source: lost.join(','),
+        repair_day: 'previous',
+      },
+      fingerprint: ['net-flow-repair', 'net_flow_repair_unchecked'],
+    },
+  ];
+}
+
+/** The run message's item for a previous-day check lost to Neon. */
+function notReChecked(source: Source): string {
+  return `${source} ${PREVIOUS} previous: not re-checked (Neon unavailable)`;
+}
+
 describe('fetch-net-flow-history', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -992,8 +1020,12 @@ describe('fetch-net-flow-history', () => {
 
     it('reports a rejection that is not an Error by its text', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
-      // The first stored read is spy_flow today's.
-      mockReadStored.mockRejectedValueOnce('stored read down');
+      // The stored reads go spy previous, qqq previous, then spy_flow today's:
+      // let the first two answer, and reject the third.
+      mockReadStored
+        .mockImplementationOnce(() => primedStoredRead(PREVIOUS))
+        .mockImplementationOnce(() => primedStoredRead(PREVIOUS))
+        .mockRejectedValueOnce('stored read down');
 
       const res = await runCron();
       const json = res._json as RunJson;
@@ -1010,10 +1042,37 @@ describe('fetch-net-flow-history', () => {
       ]);
     });
 
-    it('a Neon blip on the first check is silent, stops the later checks and leaves the run a success', async () => {
+    it('checks the previous day first: the reads go SPY previous, QQQ previous, SPY today, QQQ today', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(
+        mockReadWs.mock.calls.map(([ticker, startIso]) => [ticker, startIso]),
+      ).toEqual([
+        ['SPY', netFlowSessionStartIso(PREVIOUS)],
+        ['QQQ', netFlowSessionStartIso(PREVIOUS)],
+        ['SPY', netFlowSessionStartIso(TODAY)],
+        ['QQQ', netFlowSessionStartIso(TODAY)],
+      ]);
+      expect(mockReadStored.mock.calls).toEqual([
+        [PREVIOUS, 'spy_flow'],
+        [PREVIOUS, 'qqq_flow'],
+        [TODAY, 'spy_flow'],
+        [TODAY, 'qqq_flow'],
+      ]);
+      // The metadata keeps its shape: per source, `today` and `previous`.
+      expect(json.netFlowRepair.spy_flow.today.date).toBe(TODAY);
+      expect(json.netFlowRepair.qqq_flow.previous.date).toBe(PREVIOUS);
+      expect(repairAlerts()).toHaveLength(0);
+      expect(json.status).toBe('success');
+    });
+
+    it('a Neon blip on the first check (spy_flow previous) loses both re-checks, alerts once and stops the rest', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       const blip = new TransientDbError(new Error('fetch failed'));
-      // The first check is spy_flow today, and its first read is the websocket's.
+      // The first check is spy_flow previous, and its first read is the websocket's.
       mockReadWs.mockRejectedValueOnce(blip);
 
       const res = await runCron();
@@ -1033,31 +1092,69 @@ describe('fetch-net-flow-history', () => {
       expect(mockReadWs).toHaveBeenCalledTimes(1);
       expect(mockReadWs).toHaveBeenCalledWith(
         'SPY',
-        expect.any(String),
+        netFlowSessionStartIso(PREVIOUS),
         expect.any(String),
       );
       expect(mockReadStored).not.toHaveBeenCalled();
-      expect(repairAlerts()).toHaveLength(0);
+      // One message for the run, naming both sources, not one per source.
+      expect(repairAlerts()).toEqual([
+        uncheckedAlert(['spy_flow', 'qqq_flow'], PREVIOUS),
+      ]);
       expect(Sentry.captureException).not.toHaveBeenCalled();
       // One warning names the check and the error.
       expect(logger.warn).toHaveBeenCalledTimes(1);
       expect(logger.warn).toHaveBeenCalledWith(
-        { err: blip, source: 'spy_flow', date: TODAY, day: 'today' },
+        { err: blip, source: 'spy_flow', date: PREVIOUS, day: 'previous' },
         expect.stringContaining('Neon'),
       );
-      expect(json.status).toBe('success');
+      expect(json.status).toBe('partial');
       expect(json.message).toBe(
-        'net-flow repair: stopped early: Neon unavailable',
+        `net-flow repair: ${notReChecked('spy_flow')}, ${notReChecked('qqq_flow')}, stopped early: Neon unavailable`,
       );
       // The history rows were stored all the same.
       expect(mockSql).toHaveBeenCalledTimes(json.tickers);
     });
 
-    it('a Neon blip on the third check (qqq_flow today) leaves the first two as they were', async () => {
+    it('a Neon blip on the second check (qqq_flow previous) loses only that re-check', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      mockReadWs.mockImplementation(
+        async (ticker: string, startIso: string) => {
+          if (
+            ticker === 'QQQ' &&
+            startIso === netFlowSessionStartIso(PREVIOUS)
+          ) {
+            throw new TransientDbError(new Error('fetch failed'));
+          }
+          return primedWsRead(ticker, startIso);
+        },
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(json.netFlowRepair.spy_flow.previous.outcome).toBe('evaluated');
+      for (const report of [
+        json.netFlowRepair.qqq_flow.previous,
+        json.netFlowRepair.spy_flow.today,
+        json.netFlowRepair.qqq_flow.today,
+      ]) {
+        expect(report.outcome).toBe('neon_unavailable');
+      }
+      // spy previous read both; qqq previous read the websocket and stopped.
+      expect(mockReadWs).toHaveBeenCalledTimes(2);
+      expect(mockReadStored.mock.calls).toEqual([[PREVIOUS, 'spy_flow']]);
+      expect(repairAlerts()).toEqual([uncheckedAlert(['qqq_flow'], PREVIOUS)]);
+      expect(json.status).toBe('partial');
+      expect(json.message).toBe(
+        `net-flow repair: ${notReChecked('qqq_flow')}, stopped early: Neon unavailable`,
+      );
+    });
+
+    it("a Neon blip on the third check (spy_flow today) is silent: today's re-check comes tomorrow", async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       mockReadStored.mockImplementation(
         async (date: string, source: string) => {
-          if (source === 'qqq_flow' && date === TODAY) {
+          if (source === 'spy_flow' && date === TODAY) {
             throw new TransientDbError(new Error('fetch failed'));
           }
           return primedStoredRead(date);
@@ -1067,18 +1164,21 @@ describe('fetch-net-flow-history', () => {
       const res = await runCron();
       const json = res._json as RunJson;
 
-      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
       expect(json.netFlowRepair.spy_flow.previous.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.spy_flow.today.outcome).toBe(
+        'neon_unavailable',
+      );
       expect(json.netFlowRepair.qqq_flow.today.outcome).toBe(
         'neon_unavailable',
       );
-      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe(
-        'neon_unavailable',
-      );
-      // spy today, spy previous and qqq today read; qqq previous did not.
+      // Both previous checks and spy today read; qqq today did not.
       expect(mockReadWs).toHaveBeenCalledTimes(3);
-      expect(mockReadStored).toHaveBeenCalledTimes(3);
-      expect(mockReadStored).not.toHaveBeenCalledWith(PREVIOUS, 'qqq_flow');
+      expect(mockReadStored.mock.calls).toEqual([
+        [PREVIOUS, 'spy_flow'],
+        [PREVIOUS, 'qqq_flow'],
+        [TODAY, 'spy_flow'],
+      ]);
       expect(repairAlerts()).toHaveLength(0);
       expect(json.status).toBe('success');
       expect(json.message).toBe(
@@ -1086,12 +1186,12 @@ describe('fetch-net-flow-history', () => {
       );
     });
 
-    it('a Neon blip on the last check still shows in the run message', async () => {
+    it('a Neon blip on the last check (qqq_flow today) is silent and still shows in the run message', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       const blip = new TransientDbError(new Error('fetch failed'));
       mockReadStored.mockImplementation(
         async (date: string, source: string) => {
-          if (source === 'qqq_flow' && date === PREVIOUS) throw blip;
+          if (source === 'qqq_flow' && date === TODAY) throw blip;
           return primedStoredRead(date);
         },
       );
@@ -1101,11 +1201,11 @@ describe('fetch-net-flow-history', () => {
 
       // The first three checks are as they were; the fourth, with no check left
       // to skip, is `neon_unavailable` all the same.
-      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
       expect(json.netFlowRepair.spy_flow.previous.outcome).toBe('evaluated');
-      expect(json.netFlowRepair.qqq_flow.today.outcome).toBe('evaluated');
-      expect(json.netFlowRepair.qqq_flow.previous).toMatchObject({
-        date: PREVIOUS,
+      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
+      expect(json.netFlowRepair.qqq_flow.today).toMatchObject({
+        date: TODAY,
         outcome: 'neon_unavailable',
         restTicks: 1,
       });
@@ -1113,7 +1213,7 @@ describe('fetch-net-flow-history', () => {
       expect(repairAlerts()).toHaveLength(0);
       expect(Sentry.captureException).not.toHaveBeenCalled();
       expect(logger.warn).toHaveBeenCalledWith(
-        { err: blip, source: 'qqq_flow', date: PREVIOUS, day: 'previous' },
+        { err: blip, source: 'qqq_flow', date: TODAY, day: 'today' },
         expect.stringContaining('Neon'),
       );
       expect(json.status).toBe('success');
@@ -1122,9 +1222,9 @@ describe('fetch-net-flow-history', () => {
       );
     });
 
-    it('a plain read failure is reported, then a Neon blip on the next check stops the rest', async () => {
+    it('a plain read failure on the first check is reported, then a Neon blip on the second loses that re-check and stops the rest', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
-      // spy_flow today fails with a plain error; spy_flow previous then hits a blip.
+      // spy_flow previous fails with a plain error; qqq_flow previous then hits a blip.
       mockReadWs
         .mockRejectedValueOnce(new Error('ws read rejected'))
         .mockRejectedValueOnce(new TransientDbError(new Error('fetch failed')));
@@ -1132,31 +1232,31 @@ describe('fetch-net-flow-history', () => {
       const res = await runCron();
       const json = res._json as RunJson;
 
-      expect(json.netFlowRepair.spy_flow.today).toMatchObject({
+      expect(json.netFlowRepair.spy_flow.previous).toMatchObject({
         outcome: 'failed',
         error: 'ws read rejected',
       });
-      expect(json.netFlowRepair.spy_flow.previous.outcome).toBe(
-        'neon_unavailable',
-      );
-      expect(json.netFlowRepair.qqq_flow.today.outcome).toBe(
-        'neon_unavailable',
-      );
-      expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe(
-        'neon_unavailable',
-      );
+      for (const report of [
+        json.netFlowRepair.qqq_flow.previous,
+        json.netFlowRepair.spy_flow.today,
+        json.netFlowRepair.qqq_flow.today,
+      ]) {
+        expect(report.outcome).toBe('neon_unavailable');
+      }
       expect(mockReadWs).toHaveBeenCalledTimes(2);
       expect(mockReadStored).not.toHaveBeenCalled();
-      // The plain failure alerts once; the blip adds nothing.
+      // The plain failure alerts for itself; the lost re-check alerts once,
+      // for qqq_flow only (spy_flow previous ended `failed`, not lost).
       expect(repairAlerts()).toEqual([
         [
           expect.stringContaining('ws read rejected'),
-          alertContext('net_flow_repair_failed', 'spy_flow', 'today'),
+          alertContext('net_flow_repair_failed', 'spy_flow', 'previous'),
         ],
+        uncheckedAlert(['qqq_flow'], PREVIOUS),
       ]);
       expect(json.status).toBe('partial');
       expect(json.message).toBe(
-        `net-flow repair: spy_flow ${TODAY} today: repair failed, stopped early: Neon unavailable`,
+        `net-flow repair: spy_flow ${PREVIOUS} previous: repair failed, ${notReChecked('qqq_flow')}, stopped early: Neon unavailable`,
       );
     });
 
@@ -1285,7 +1385,11 @@ describe('fetch-net-flow-history', () => {
         restTicks: 0,
       });
       expect(json.netFlowRepair.qqq_flow.today).not.toHaveProperty('error');
-      expect(repairAlerts()).toHaveLength(0);
+      // No `net_flow_repair_failed` for the unreadable answer: the only message
+      // is the lost re-check of yesterday.
+      expect(repairAlerts()).toEqual([
+        uncheckedAlert(['spy_flow', 'qqq_flow'], PREVIOUS),
+      ]);
       expect(mockReadStored).not.toHaveBeenCalled();
     });
 
@@ -1309,7 +1413,7 @@ describe('fetch-net-flow-history', () => {
       expect(json.netFlowRepair.qqq_flow.today.outcome).toBe('evaluated');
     });
 
-    it('history inserts that fail with TransientDbError stop the later stores, skip the repair and are rethrown', async () => {
+    it('history inserts that fail with TransientDbError stop the later stores, skip the repair, alert once that yesterday was not re-checked and are rethrown', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       mockSql.mockRejectedValue(
         new TransientDbError(new Error('fetch failed')),
@@ -1329,10 +1433,14 @@ describe('fetch-net-flow-history', () => {
         expect.any(String),
         cronHealthEvent('fetch-net-flow-history', 'cron-db-timeout'),
       );
-      expect(repairAlerts()).toHaveLength(0);
+      // The repair runs before the rethrow, so its one message still goes out:
+      // the previous day's re-check did not run for either source.
+      expect(repairAlerts()).toEqual([
+        uncheckedAlert(['spy_flow', 'qqq_flow'], PREVIOUS),
+      ]);
     });
 
-    it('a Neon outage mixed with a plain store failure skips the repair, captures the plain one and reports both parts', async () => {
+    it('a Neon outage mixed with a plain store failure skips the repair, alerts once for yesterday, captures the plain failure and reports both parts', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
       const plain = new Error('insert rejected');
       mockSql
@@ -1371,7 +1479,10 @@ describe('fetch-net-flow-history', () => {
       expect(json.netFlowRepair.qqq_flow.previous.restTicks).toBe(1);
       expect(mockReadWs).not.toHaveBeenCalled();
       expect(mockReadStored).not.toHaveBeenCalled();
-      expect(repairAlerts()).toHaveLength(0);
+      // The skipped repair is the previous day's last look: one message.
+      expect(repairAlerts()).toEqual([
+        uncheckedAlert(['spy_flow', 'qqq_flow'], PREVIOUS),
+      ]);
     });
 
     it('a non-transient store failure lets the other stores and the repair run', async () => {
