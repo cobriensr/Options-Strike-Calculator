@@ -103,12 +103,16 @@ const CHAIN_STRIKE_WINDOW = 50; // ± strikes around ATM (100 total).
  * the archive has its own map below, and the net-flow table's labels are
  * measured separately.
  *
- * RUTW has no entry: measured 2026-12-14, `ws_gex_strike_expiry` and
- * `strike_exposures` held no rows for it under `RUTW` or `RUT`.
+ * RUTW folds into its root like the other two: UW files an index weekly's
+ * GEX under the root ticker (SPXW under SPX, NDXP under NDX, RUTW under RUT),
+ * and the handler stores the payload's `ticker`. uw-stream joins
+ * `gex_strike_expiry:RUT` by name so those rows can land (measured
+ * 2026-12-14: none had, under `RUTW` or `RUT`).
  */
 const GEX_STORED_TICKER: Readonly<Record<string, string>> = {
   SPXW: 'SPX',
   NDXP: 'NDX',
+  RUTW: 'RUT',
 };
 
 function storedGexTicker(ticker: string): string {
@@ -119,11 +123,12 @@ function storedGexTicker(ticker: string): string {
  * Panel ticker → the label `strike_exposures` (the archive the history branch
  * reads) stores it under, where the two differ. It is not the live table's
  * map: the rollup (`rollup-ws-gex-strike-expiry.ts`) relabels `SPX` as `SPXW`
- * on copy, so SPXW needs no entry here, but it leaves `NDX` as `NDX`, so
- * NDXP does. Only for `strike_exposures`.
+ * on copy, so SPXW needs no entry here, but it leaves `NDX` as `NDX` and `RUT`
+ * as `RUT`, so NDXP and RUTW do. Only for `strike_exposures`.
  */
 const STRIKE_EXPOSURES_STORED_TICKER: Readonly<Record<string, string>> = {
   NDXP: 'NDX',
+  RUTW: 'RUT',
 };
 
 function storedStrikeExposuresTicker(ticker: string): string {
@@ -149,9 +154,10 @@ export async function getGreekHeatmapSnapshot(
   // top-N / chain-windowing / regime math stays unchanged.
   //
   // Each table stores some panel tickers under another label: the live table
-  // holds the 0DTE SPX chain as 'SPX' (panel 'SPXW') and the NDXP chain as
-  // 'NDX'; the archive keeps 'SPXW' but also holds NDXP as 'NDX'. A separate
-  // map per table: GEX_STORED_TICKER and STRIKE_EXPOSURES_STORED_TICKER.
+  // holds the 0DTE SPX chain as 'SPX' (panel 'SPXW'), the NDXP chain as 'NDX'
+  // and the RUTW chain as 'RUT'; the archive keeps 'SPXW' but also holds NDXP
+  // as 'NDX' and RUTW as 'RUT'. A separate map per table: GEX_STORED_TICKER
+  // and STRIKE_EXPOSURES_STORED_TICKER.
   const gexTicker = storedGexTicker(ticker);
   const archiveTicker = storedStrikeExposuresTicker(ticker);
   // withDbRetry covers transient Neon HTTP failures (fetch failed,

@@ -864,8 +864,9 @@ describe('greek-heatmap endpoint', () => {
       }
     });
 
-    // RUTW was measured 2026-12-14 with no rows under 'RUTW' or 'RUT' in
-    // either table, so it has no map entry and binds as asked.
+    // UW's docs fold an index weekly into its root (RUTW under RUT), the handler
+    // stores the payload's ticker, and the rollup copies labels as stored (it
+    // relabels only SPX). So both tables hold the RUTW chain under 'RUT'.
     it.each([
       ['today', 'ws_gex_strike_expiry', undefined],
       [
@@ -874,7 +875,7 @@ describe('greek-heatmap endpoint', () => {
         new Date(Date.now() - 5 * 86_400_000).toISOString().slice(0, 10),
       ],
     ])(
-      'passes RUTW through unchanged on the %s branch (%s)',
+      'reads RUTW under its stored label RUT on the %s branch (%s)',
       async (_branch, table, date) => {
         mockSql.mockResolvedValue([]);
         const req = mockRequest({
@@ -887,8 +888,8 @@ describe('greek-heatmap endpoint', () => {
         const calls = callsAgainst(table);
         expect(calls).toHaveLength(2);
         for (const { values } of calls) {
-          expect(values[0]).toBe('RUTW');
-          expect(values).not.toContain('RUT');
+          expect(values[0]).toBe('RUT');
+          expect(values).not.toContain('RUTW');
         }
       },
     );
