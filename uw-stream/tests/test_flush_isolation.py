@@ -6,7 +6,8 @@ predicate that says an error belongs to the rows rather than to the statement or
 connection (D1); the split in ``Handler._safe_flush``, its helper
 ``Handler._isolate_bad_rows`` and its cooldown (D3, D4), driven through a test-local
 handler whose ``_flush`` fails on chosen rows; the per-handler opt-in (D2) closes the
-file: a table that pins every handler's value, and one split through a real handler.
+file: a table that pins every handler's value, and splits through real handlers, among
+them the two whose safety rests on more than DO NOTHING (GexStrikeExpiry, NetFlow).
 
 No real database. Every database error is a real asyncpg exception class, built as asyncpg
 builds it, so ``sqlstate`` is set the way it is in production: as a class attribute
@@ -25,6 +26,7 @@ import json
 import math
 import pkgutil
 from collections.abc import Awaitable, Callable
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -46,6 +48,10 @@ from db import is_row_data_error
 from handlers.base import Handler
 from handlers.flow_alerts import _COLUMNS as _FLOW_ALERT_COLUMNS
 from handlers.flow_alerts import FlowAlertsHandler
+from handlers.gex_strike_expiry import _COLUMNS as _GEX_COLUMNS
+from handlers.gex_strike_expiry import GexStrikeExpiryHandler
+from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
+from handlers.net_flow import NetFlowHandler
 from state import state
 
 _exc = asyncpg.exceptions
@@ -275,18 +281,25 @@ def _assert_todays_failure(reports, h: Handler, exc: BaseException, batch_size: 
     assert metrics.write_count == 0
 
 
-def _split_failure(reports, channel: str = _HANDLER) -> tuple[BaseException, dict]:
+def _split_failure(
+    reports, channel: str = _HANDLER, cooldown: bool = False
+) -> tuple[BaseException, dict]:
     """The one capture and the one ``flush failed`` line of a split that lost rows.
 
     Both carry the same context; returns the captured exception and that context.
     ``channel`` is the handler's name: the test-local one unless a real handler ran.
+    ``cooldown`` says the split started the cooldown: its context then also holds
+    ``cooldown_s``, the cooldown's length, and no other split's context does.
     """
     assert len(reports.captured) == 1
     assert reports.messages == []  # the one capture is the only Sentry event
     exc, kwargs = reports.captured[0]
     assert kwargs["tags"] == {**_TAGS, "channel": channel}
     context = kwargs["context"]
-    assert set(context) == {"batch_size", "lost_rows", "split_calls", "stop_reason", "sample"}
+    keys = {"batch_size", "lost_rows", "split_calls", "stop_reason", "sample"}
+    assert set(context) == keys | ({"cooldown_s"} if cooldown else set())
+    if cooldown:
+        assert context["cooldown_s"] == base_mod.SPLIT_COOLDOWN_S
     assert reports.errors == [("flush failed", {"channel": channel, **context, "err": str(exc)})]
     assert reports.infos == []
     return exc, context
@@ -384,7 +397,7 @@ async def test_every_row_bad_stops_at_the_budget_and_counts_the_rest_lost(report
     assert len(h.calls) == 1 + base_mod.SPLIT_CALL_BUDGET  # 65, not 2N - 1
     metrics = state.handler(h.name)
     assert (metrics.write_count, metrics.lost_rows) == (0, 500)
-    exc, context = _split_failure(reports)
+    exc, context = _split_failure(reports, cooldown=True)
     assert exc is h.raised[-1][1]  # the last error before the budget ran out
     assert context["stop_reason"] == "budget"
     assert context["split_calls"] == base_mod.SPLIT_CALL_BUDGET
@@ -521,7 +534,8 @@ async def test_a_bad_row_in_a_drain_slice_loses_the_slice_without_a_split(report
 
 async def test_a_shutdown_mid_split_stops_at_the_next_sub_call(reports):
     """Nothing dropped: the capture falls back to the first call's error, and the
-    sample to the batch's first row."""
+    sample to the first row left unresolved. Rows 0 and 1 were written, so the batch's
+    first row is not a lost one."""
     h = _Rows()
     h.bad = {3}
 
@@ -541,7 +555,49 @@ async def test_a_shutdown_mid_split_stops_at_the_next_sub_call(reports):
     assert context["stop_reason"] == "shutdown"
     assert context["split_calls"] == 1
     assert context["lost_rows"] == 2
-    assert context["sample"] == str((0,))
+    assert context["sample"] == str((2,))  # the first lost row; rows 0 and 1 were written
+
+
+async def test_an_error_stop_with_nothing_dropped_samples_the_first_unresolved_row(reports):
+    """No bad row at all: the whole batch fails once, its left half is written, and the
+    right half meets an error that is not row data. Nothing was dropped, so the sample is
+    the first row of the right half, not the batch's first, written one."""
+    h = _Rows()
+    h.fail_from = 8  # only the whole batch fails
+    error = TimeoutError("command_timeout")
+
+    async def fail_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            raise error
+
+    h.on_call = fail_the_right_half
+
+    await h._safe_flush(_rows(8))
+
+    assert h.written == [0, 1, 2, 3]
+    exc, context = _split_failure(reports)
+    assert exc is error
+    assert context["stop_reason"] == "error"
+    assert context["lost_rows"] == 4
+    assert context["sample"] == str((4,))
+
+
+async def test_a_budget_stop_with_nothing_dropped_samples_the_first_unresolved_row(reports):
+    """Every sub-call of two rows or more fails but a single row writes, so the split
+    works down the left edge and writes rows until the budget is spent: nothing is
+    dropped, and the first lost row is where the writing stopped, not row 0."""
+    h = _Rows()
+    h.fail_from = 2
+
+    await h._safe_flush(_rows(100))
+
+    assert h.written == list(range(len(h.written)))  # a prefix, in arrival order
+    assert 0 < len(h.written) < 100
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (len(h.written), 100 - len(h.written))
+    _, context = _split_failure(reports, cooldown=True)
+    assert context["stop_reason"] == "budget"
+    assert context["sample"] == str((len(h.written),))  # the first row not written
 
 
 async def test_a_split_that_writes_every_row_reports_recovered(reports):
@@ -628,6 +684,7 @@ async def test_an_all_dropped_split_turns_splitting_off_for_60_seconds(reports, 
 
     assert await _calls_for_one_flush(h, 4) == 7  # every row dropped, nothing succeeded
     assert state.handler(h.name).lost_rows == 4
+    _split_failure(reports, cooldown=True)  # its report says the cooldown has begun
 
     clock.t = 1_000.0 + 59.0
     reports.captured.clear()
@@ -646,7 +703,7 @@ async def test_a_budget_stop_with_rows_written_turns_splitting_off_for_60_second
 
     await h._safe_flush(_rows(500))
 
-    _, context = _split_failure(reports)
+    _, context = _split_failure(reports, cooldown=True)
     assert context["stop_reason"] == "budget"
     assert state.handler(h.name).write_count > 0  # it wrote rows, and still stops splitting
 
@@ -694,6 +751,45 @@ async def test_a_split_stopped_by_shutdown_starts_no_cooldown(reports, clock):
     h._stopping = False
     h.on_call = None
     assert await _calls_for_one_flush(h, 4) == 7
+
+
+@pytest.mark.parametrize("n", [4, 500], ids=["every-row-dropped", "budget-stop"])
+async def test_a_split_that_starts_the_cooldown_carries_cooldown_s(reports, clock, n):
+    """An operator reading the event learns the next 60 s of failed batches are lost
+    unsplit: those events carry only ``batch_size``, and this one is where it is said."""
+    h = _Rows()
+    h.bad = set(range(n))  # 4: all dropped, 500: the budget runs out first
+
+    await h._safe_flush(_rows(n))
+
+    _, context = _split_failure(reports, cooldown=True)
+    assert context["stop_reason"] == ("done" if n == 4 else "budget")
+    assert context["cooldown_s"] == base_mod.SPLIT_COOLDOWN_S == 60.0
+    assert await _calls_for_one_flush(h, n) == 1  # and the cooldown did start
+
+
+@pytest.mark.parametrize("stop", ["done", "error", "shutdown"])
+async def test_a_split_that_starts_no_cooldown_carries_no_cooldown_s(reports, clock, stop):
+    h = _Rows()
+    h.bad = {0}  # one bad row in four: dropped alone, so not every row is
+
+    async def end_the_split_early(seqs: list[int]) -> None:
+        if stop == "error" and seqs == [2, 3]:
+            raise TimeoutError("command_timeout")
+        if stop == "shutdown" and seqs == [0, 1]:
+            h._stopping = True
+
+    h.on_call = end_the_split_early
+
+    await h._safe_flush(_rows(4))
+
+    _, context = _split_failure(reports)
+    assert context["stop_reason"] == stop
+    assert "cooldown_s" not in context
+
+    h._stopping = False  # only to look: no shutdown ends in practice
+    h.on_call = None
+    assert await _calls_for_one_flush(h, 4) > 1  # the next failed batch splits
 
 
 # ----------------------------------------------------------------------
@@ -1002,3 +1098,148 @@ async def test_flow_alerts_loses_only_the_bad_alert_among_twenty_good_ones(repor
     assert context["sample"] == str(rows[13])[:500]
     assert context["split_calls"] == len(calls) - 1
     assert context["split_calls"] <= 2 * math.ceil(math.log2(21))  # 10
+
+
+# Two handlers are safe to split on more than a DO NOTHING insert: GexStrikeExpiry on a
+# last-write-wins upsert after its own dedupe, NetFlow on how ``flushed_through`` moves.
+# Each runs through the real handler with only ``db`` replaced, so a later change to its
+# ``_flush`` trips a test here.
+
+_GEX_DAY = date(2026, 12, 16)  # ``handlers.gex_strike_expiry._today_et``, pinned
+_GEX_TS_MS = int(datetime(2026, 12, 11, 14, 31, 30, tzinfo=UTC).timestamp() * 1000)
+
+
+async def test_gex_strike_expiry_split_leaves_the_last_good_write_per_key(reports, monkeypatch):
+    """Ten writes over four keys, two of them bad: the stored value per key is its last
+    good write.
+
+    The bad writes sit in the middle of key 5200's writes, so a later good write must win,
+    and last among key 5400's, so an earlier good write must survive: ``_flush`` dedupes
+    inside the call, keeping the last row, so a half whose last row for a key is the bad
+    one fails whole and is halved again. The fake upsert is Postgres's: it refuses two rows
+    of one key in a call (``CardinalityViolationError``, as ``ON CONFLICT DO UPDATE``
+    does) and keeps the last value written per key across calls. A NUL character in a
+    row's payload is what the JSONB column rejects (22P05).
+    """
+    monkeypatch.setattr("handlers.gex_strike_expiry._today_et", lambda: _GEX_DAY)
+    h = GexStrikeExpiryHandler()
+    # (strike, call_gamma_oi, bad), in arrival order.
+    writes = [
+        ("5100", "1", False),
+        ("5200", "1", False),
+        ("5200", "2", True),  # bad, with later writes to its key
+        ("5300", "1", False),
+        ("5100", "2", False),
+        ("5300", "2", False),
+        ("5200", "3", False),  # key 5200's last good write
+        ("5100", "3", False),
+        ("5400", "1", False),  # key 5400's last good write
+        ("5400", "2", True),  # bad, and the last write to its key
+    ]
+    rows = [
+        h._transform(
+            {
+                "ticker": "SPX",
+                "expiry": _GEX_DAY.isoformat(),
+                "timestamp": _GEX_TS_MS,
+                "strike": strike,
+                "call_gamma_oi": value,
+                "note": "a\x00b" if bad else "ab",
+            }
+        )
+        for strike, value, bad in writes
+    ]
+    assert None not in rows
+    key_at = [_GEX_COLUMNS.index(name) for name in ("ticker", "expiry", "strike", "ts_minute")]
+    value_at = _GEX_COLUMNS.index("call_gamma_oi")
+    payload_at = _GEX_COLUMNS.index("raw_payload")
+    stored: dict[tuple, str] = {}  # key -> the last value written
+    calls: list[int] = []  # rows each upsert call received
+
+    async def upsert(*, table, columns, rows, conflict_cols):
+        assert (table, columns, conflict_cols) == (
+            "ws_gex_strike_expiry",
+            _GEX_COLUMNS,
+            ["ticker", "expiry", "strike", "ts_minute"],
+        )
+        keys = [tuple(row[at] for at in key_at) for row in rows]
+        calls.append(len(rows))
+        if len(set(keys)) != len(keys):
+            raise _exc.CardinalityViolationError(
+                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+            )
+        if any("\x00" in row[payload_at]["note"] for row in rows):
+            raise _exc.UntranslatableCharacterError("unsupported Unicode escape sequence")
+        stored.update({key: str(row[value_at]) for key, row in zip(keys, rows, strict=True)})
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_upsert_replace", upsert)
+
+    await h._safe_flush(rows)
+
+    by_strike = {str(key[2]): value for key, value in stored.items()}
+    assert by_strike == {"5100": "3", "5200": "3", "5300": "2", "5400": "1"}
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.lost_rows) == (10, 2)  # only the two bad rows
+    _, context = _split_failure(reports, channel="gex_strike_expiry")
+    assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (10, 2, "done")
+    assert context["sample"] == str(rows[2])[:500]  # the first row dropped
+    assert len(calls) > 1  # it did split
+
+
+@pytest.mark.parametrize(
+    ("bad", "mark"),
+    [(7, 6), (3, 7)],
+    ids=["newest-row-dropped", "middle-row-dropped"],
+)
+async def test_net_flow_split_moves_the_mark_to_the_newest_row_written(
+    reports, monkeypatch, bad, mark
+):
+    """Eight ticks a second apart, one the insert refuses. ``flushed_through`` is the
+    stamp of the newest tick actually written. When the dropped tick is the newest, it
+    must not move the mark: the first call, which held it, failed and left the mark
+    alone, and so does the sub-call that drops it."""
+    h = NetFlowHandler()
+    first = datetime(2026, 12, 11, 14, 30, 0, tzinfo=UTC)
+    rows = [
+        h._transform(
+            {
+                "ticker": "SPY",
+                "net_call_prem": "1716.00",
+                # An integer column cannot hold this: asyncpg's bind refuses it (DataError).
+                "net_call_vol": 10**12 if i == bad else 6,
+                "net_put_prem": "1990.00",
+                "net_put_vol": 17,
+                "time": int((first + timedelta(seconds=i)).timestamp() * 1000),
+            }
+        )
+        for i in range(8)
+    ]
+    assert None not in rows
+    ts_at = _NET_FLOW_COLUMNS.index("ts")
+    vol_at = _NET_FLOW_COLUMNS.index("net_call_vol")
+    written: list[datetime] = []
+
+    async def insert(*, table, columns, rows, conflict_cols):
+        assert (table, columns, conflict_cols) == (
+            "ws_net_flow_per_ticker",
+            _NET_FLOW_COLUMNS,
+            ["ticker", "ts"],
+        )
+        if any(row[vol_at] > 2**31 - 1 for row in rows):
+            raise _exc.DataError("invalid input for query argument: value out of int32 range")
+        written.extend(row[ts_at] for row in rows)
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", insert)
+    assert h.flushed_through is None
+
+    await h._safe_flush(rows)
+
+    assert written == [row[ts_at] for i, row in enumerate(rows) if i != bad]  # arrival order
+    assert h.flushed_through == rows[mark][ts_at] == max(written)
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (8, 7, 1)
+    _, context = _split_failure(reports, channel="net_flow")
+    assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (8, 1, "done")
+    assert context["sample"] == str(rows[bad])[:500]

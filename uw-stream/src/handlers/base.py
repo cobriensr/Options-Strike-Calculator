@@ -88,7 +88,9 @@ SPLIT_CALL_BUDGET = 64
 
 # After a split that dropped every row or ran out of budget, the handler counts its
 # failed flushes lost without splitting them for this long (D3's cooldown). A failure
-# that hits every row, or a share of every batch, then costs one full split a minute.
+# that hits every row, or a share of every batch, then costs one full split a minute
+# per writer: two on option_trades (``flush_concurrency`` 2), where both flush tasks can
+# pass the cooldown check before either split ends and starts it.
 SPLIT_COOLDOWN_S = 60.0
 
 # Why ``Handler._isolate_bad_rows`` stopped: ``done`` when it reached every row.
@@ -675,7 +677,9 @@ class Handler(ABC):
         The cooldown (D3) starts when the split dropped every row (then no sub-call
         succeeded, whatever count a success returns) or ran out of budget. A split
         stopped by an error that is not row data, or by shutdown, never starts it: that
-        is the database's state or the process's, not the rows'.
+        is the database's state or the process's, not the rows'. A split that starts it
+        adds ``cooldown_s`` to its report, so an operator can tell why later batches are
+        lost whole.
         """
         outcome = await self._isolate_bad_rows(rows, self._flush)
         ended = time.monotonic()
@@ -684,7 +688,8 @@ class Handler(ABC):
         metrics.write_count += outcome.written
         metrics.lost_rows += lost
         self._record_flush(len(rows), ended - started)
-        if outcome.stop_reason == "budget" or len(outcome.dropped) == len(rows):
+        cooldown = outcome.stop_reason == "budget" or len(outcome.dropped) == len(rows)
+        if cooldown:
             self._split_cooldown_until = ended + SPLIT_COOLDOWN_S
         if lost == 0:
             log.info(
@@ -693,17 +698,25 @@ class Handler(ABC):
             )
             return
         # Report the error that stopped the split, else the first dropped row's, else the
-        # first call's: a shutdown stop with nothing dropped, whose sample is then the
-        # batch's first row.
+        # first call's: a shutdown stop with nothing dropped. The sample is the first row
+        # dropped, else the first one left unresolved: lost is above 0 here, so when none
+        # was dropped, some row is unresolved. Not the batch's first row, which a sub-call
+        # may have written.
         error = outcome.stop_error or outcome.first_dropped_error or first_error
-        sample = outcome.dropped[0] if outcome.dropped else rows[0]
-        context = {
+        sample = outcome.dropped[0] if outcome.dropped else outcome.unresolved[0]
+        context: dict[str, int | float | str] = {
             "batch_size": len(rows),
             "lost_rows": lost,
             "split_calls": outcome.calls,
             "stop_reason": outcome.stop_reason,
             "sample": str(sample)[:500],
         }
+        if cooldown:
+            # Says the cooldown has begun: the failed batches of the next SPLIT_COOLDOWN_S
+            # are lost whole, and their events carry only ``batch_size``. Always reported,
+            # since a split that starts it lost rows: it dropped every row, or the budget
+            # ran out with rows left.
+            context["cooldown_s"] = SPLIT_COOLDOWN_S
         capture_exception(
             error,
             tags={"component": "handler", "channel": self.name, "stage": "flush"},
