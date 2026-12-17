@@ -1,6 +1,11 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import {
+  EARLY_CLOSE_DATES,
+  MARKET_CLOSED_DATES,
+  isHalfDay,
+} from '../../src/data/marketHours.js';
+import {
   gexNear,
   gradeGate,
   flipStrike,
@@ -117,6 +122,35 @@ describe('IVBREAK_WIN_END_BEFORE_CLOSE', () => {
     expect(
       HALF_DAY_CLOSE - REGIME_0DTE.IVBREAK_WIN_END_BEFORE_CLOSE,
     ).toBeLessThan(REGIME_0DTE.IVBREAK_WIN_START);
+  });
+});
+
+// The panel tags the IV-break and midday lights "half day" for every date
+// `isHalfDay` accepts (src/components/Regime0dte/index.tsx). That is true only
+// while the evaluator really turns both lights off on those dates, and it is
+// today because every early close is 13:00 ET. A 14:00 ET close would give a
+// CT close of 780: the evaluator would keep both lights (the IV window would end
+// at 630, after its 600 start, and 780 is after 12:30), and the panel would
+// still tag them off. This fails first.
+describe('every early-close date turns the IV-break and midday lights off', () => {
+  const halfDays = [...EARLY_CLOSE_DATES.keys()].filter(
+    (date) => !MARKET_CLOSED_DATES.has(date),
+  );
+
+  it('has early-close dates to check', () => {
+    expect(halfDays.length).toBeGreaterThan(0);
+  });
+
+  it.each(halfDays)('%s', (date) => {
+    const closeCtMin = closeCtMinFor(date);
+    expect(isHalfDay(date)).toBe(true);
+    // no midday re-measure
+    expect(closeCtMin).toBeLessThanOrEqual(REGIME_0DTE.MIDDAY_AFTER_MIN);
+    // no IV-break window: `ivBreak` takes a point at its end minute, so the
+    // window is empty only when its end is before its start
+    expect(closeCtMin - REGIME_0DTE.IVBREAK_WIN_END_BEFORE_CLOSE).toBeLessThan(
+      REGIME_0DTE.IVBREAK_WIN_START,
+    );
   });
 });
 
