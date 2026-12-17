@@ -457,6 +457,19 @@ Rulings:
 - **Guidance point (4)**: `(4) any source that moved to another color band compared to previous runs; runs before 2026-12-14 scored the sign of NCP alone, and runs before 2026-12-17 scored the SPY and QQQ ETF Tides on fewer days, because their stored history held zeros, so a move against those runs may be the method or the data, not the market.` Points (2) and (3) are unchanged: (2) quotes SPX Net Flow's 45% on 152 days, which Phase 4 doesn't move.
 - **flow_by_vix guidance point (4)**: after `flag any bar where the implied CI overlaps 50%`, add `; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade`. Why: the 2026-12-16 flow_by_vix write-up called the other sources "anti-signals" at VIX 20 and up on buckets of a few days.
 
+Added after the Phase 4a review (same rule, its sibling copies):
+
+- **`plot_flow_reliability` colors** compare the percent as printed (rounded to a whole percent), so a bar printed "55%" is green and one printed "45%" is gray. Today a 54.6% bar prints "55%" but is gray, which contradicts the legend's "55%+".
+- **`ml/src/eda.py`, `flow_analysis` (section 4)**: the ratings become `ABOVE CHANCE *` (interval wholly above 50%), `BELOW CHANCE *` (wholly below) and `WITHIN CHANCE` (everything else), with no second star appended. The takeaway names only starred sources, as `Interval above 50%: <names or none>` and `Interval below 50%: <names or none>`, then `Any other source is within chance: not a signal to trust or fade.` The sentence `This directly validates Rule 10 (discount SPX flow when others disagree).` goes.
+- **`ml/src/eda.py`, the end-of-run flow summary**: it lists only sources whose Wilson 95% interval excludes 50%, as `- 95% interval above 50%: …` and `- 95% interval below 50%: …`, or `- No source's 95% interval excludes 50%.` The bare `pct >= 0.55` / `pct < 0.40` cuts, "Trust" and "Fade/Ignore" go.
+- **`ml/docs/PRESENTING-THE-DATA.md`** (each new text below is quoted whole; the inner backticks are part of it):
+  - the flow_reliability footer line becomes: **The footer** names only the sources whose 95% interval excludes 50%, as above or below 50%, and says a bar without \`*\` is within chance, whatever its color.
+  - the Action line becomes: **Action:** Check the starred sources first. Only a starred source differs from chance; a bar below 50% without \`*\` is chance, not a signal to fade.
+  - the "What's Working" line names "any flow source whose bar in \`flow_reliability.png\` carries a \`*\` above 50%" instead of "the flow sources marked USEFUL".
+- **`api/__tests__/analyze-calibration.test.ts`**: the test comment that still calls the ETF Tides too few days to judge follows the Phase 4b figures (comment only).
+
+Tests: `ml/tests/test_eda.py` re-pins the rating labels and checks that a source within chance is never named in either summary, a starred one is, and neither summary prints "Trust", "Fade" or "ANTI-SIGNAL"; `ml/tests/test_visualize.py` covers the rounded-percent color at 54.6% and 44.6%.
+
 Tests (same commit):
 
 - `ml/tests/test_visualize.py`: the three new legend labels; a footer with no "Trust" or "Fade"; a source at 42% whose interval includes 50% is not named in the footer; a starred source below 50% is named after `95% interval below 50%:`.
@@ -483,7 +496,7 @@ Tests (same commit), `api/__tests__/analyze-prompts.test.ts`:
 - Re-pin `RULE8_SOURCE_LINES` (the Market Tide line and the two ETF lines, in prompt order), `DIRECTIONAL_CHECK_LINE`, the E9 pin and any pin of weighting item 1.
 - Ban the retired text: `'41 of the 152 days'`, `'41 of 152 days'`, `'scored on only 41 days'`, `'59% (43–72%)'`, `'61% (46–74%)'`, `"can't be judged yet"`, `'the best record of the sources scored on all 152 days'`, `'the best directional record of the sources scored on all 152 days'`.
 
-Q4's item "Use [the ETF Tides] as a core signal, right after E9 says their accuracy can't be judged" no longer applies: E9 now gives figures in line with Market Tide's. The other Q4 items stand.
+Q4's item "Use [the ETF Tides] as a core signal, right after E9 says their accuracy can't be judged" no longer applies: E9 now gives figures in line with Market Tide's. The other Q4 items stand, and Phase 4 makes one of them easier to see: the ETF Tides (56% and 58%) share a 20% weight, while QQQ Net Flow (49%) keeps 25%, stays a primary signal whose absence caps confidence, and sets direction in criterion 2. That stays with the owner's rework.
 
 ### Review, shipping and the regeneration
 
