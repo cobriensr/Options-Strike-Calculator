@@ -59,7 +59,7 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import timestamps
+from utils import numbers, timestamps
 
 _TABLE = "dark_pool_prints"
 
@@ -182,7 +182,9 @@ class OffLitTradesHandler(Handler):
 
         # 6. Cast core numerics; reject if missing or non-positive
         price = _to_decimal(payload.get("price"))
-        size = _to_int(payload.get("size"))
+        # dark_pool_prints.size is INTEGER NOT NULL: a size that is not a number
+        # or does not fit comes back None and is rejected below.
+        size = numbers.to_int(payload.get("size"), bits=32)
         if price is None or size is None or price <= 0 or size <= 0:
             rate_limited_log.warning(
                 scope="off_lit_trades",
@@ -206,7 +208,9 @@ class OffLitTradesHandler(Handler):
             executed_at,
             price,
             size,
-            _to_int(payload.get("volume")),
+            # BIGINT, nullable: the only 64-bit column; a value that does not fit
+            # is written as NULL.
+            numbers.to_int(payload.get("volume"), bits=64),
             payload.get("type"),
             payload.get("trade_settlement"),
             payload.get("trade_code"),
@@ -214,8 +218,9 @@ class OffLitTradesHandler(Handler):
             payload.get("sale_cond_codes"),
             _to_decimal(payload.get("nbbo_bid")),
             _to_decimal(payload.get("nbbo_ask")),
-            _to_int(payload.get("nbbo_bid_quantity")),
-            _to_int(payload.get("nbbo_ask_quantity")),
+            # INTEGER, nullable: a value that does not fit is written as NULL.
+            numbers.to_int(payload.get("nbbo_bid_quantity"), bits=32),
+            numbers.to_int(payload.get("nbbo_ask_quantity"), bits=32),
             payload.get("sector"),
             _parse_date(payload.get("next_earnings_date")),
             _to_decimal(payload.get("avg30_volume")),
@@ -235,7 +240,8 @@ class OffLitTradesHandler(Handler):
 
 # ----------------------------------------------------------------------
 # Helpers — defensive coercion and session-window logic. Returning None
-# preserves "no value" semantics in Postgres for nullable columns.
+# preserves "no value" semantics in Postgres for nullable columns. Integers go
+# through utils/numbers.py, bounded to the column's type.
 # ----------------------------------------------------------------------
 
 
@@ -244,15 +250,6 @@ def _to_decimal(v: Any) -> Decimal | None:
         return None
     try:
         return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
-
-
-def _to_int(v: Any) -> int | None:
-    if v is None or v == "":
-        return None
-    try:
-        return int(Decimal(str(v)))
     except (InvalidOperation, ValueError):
         return None
 
