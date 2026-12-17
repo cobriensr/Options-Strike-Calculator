@@ -144,6 +144,77 @@ class TestRejection:
         assert handler._transform(payload) is None
 
 
+_INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
+
+# What a volume can arrive as that Postgres INTEGER cannot hold: the two
+# infinities (a string, since orjson rejects a bare one; the old helper raised
+# OverflowError on them), a float infinity, one past each edge of int32, and a
+# string far past it.
+_NOT_AN_INTEGER_COLUMN_VALUE = [
+    "Infinity",
+    "-Infinity",
+    float("inf"),
+    _INT32_MAX + 1,
+    str(_INT32_MAX + 1),
+    _INT32_MIN - 1,
+    "1e10",
+    "1e400",
+]
+
+
+class TestIntegerColumns:
+    """net_call_vol and net_put_vol land in INTEGER NOT NULL columns.
+
+    A value the column cannot hold rejects the frame at ``_transform`` through
+    ``missing_numeric_field``, as an unparseable one does, rather than raising
+    (an infinity) or failing the bind at flush (an out-of-range int).
+    """
+
+    @pytest.mark.parametrize("field", ["net_call_vol", "net_put_vol"])
+    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    def test_a_volume_the_column_cannot_hold_rejects_the_frame(self, handler, payload, field, bad):
+        payload[field] = bad
+
+        with patch("handlers.net_flow.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+        assert kinds == ["missing_numeric_field"]
+
+    def test_the_rejection_log_keeps_what_was_sent_as_the_volumes(self, handler, payload):
+        # The parsed volume is None for a value the column cannot hold, so the raw
+        # ones ride along, one per field so a swapped pair fails.
+        payload["net_call_vol"] = _INT32_MAX + 1
+        payload["net_put_vol"] = "Infinity"
+
+        with patch("handlers.net_flow.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_ncv"] == _INT32_MAX + 1
+        assert call.kwargs["extra"]["raw_npv"] == "Infinity"
+
+    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    def test_a_volume_at_an_int32_edge_is_kept(self, handler, payload, col_idx, edge):
+        payload["net_call_vol"] = edge
+        payload["net_put_vol"] = str(edge)
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["net_call_vol"]] == edge
+        assert row[col_idx["net_put_vol"]] == edge
+
+    def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
+        payload["net_call_vol"] = "Infinity"
+
+        with patch("handlers.base.capture_exception") as capture:
+            handler._add_row(payload)
+
+        capture.assert_not_called()
+        assert handler._batch == []
+
+
 # The zero that stands for "unset", a negative, one ms before 2000-01-01, and the
 # non-finite spellings the old helper raised OverflowError on (the last two).
 _IMPLAUSIBLE_STAMPS = [0, "0", -1, 946_684_799_999, float("inf"), "Infinity"]

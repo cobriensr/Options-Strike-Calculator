@@ -37,7 +37,7 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import timestamps
+from utils import numbers, timestamps
 
 _TABLE = "ws_net_flow_per_ticker"
 # Natural dedupe key — UW emits at most one tick per (ticker, ms).
@@ -137,8 +137,10 @@ class NetFlowHandler(Handler):
 
         net_call_prem = _to_decimal(payload.get("net_call_prem"))
         net_put_prem = _to_decimal(payload.get("net_put_prem"))
-        net_call_vol = _to_int(payload.get("net_call_vol"))
-        net_put_vol = _to_int(payload.get("net_put_vol"))
+        # INTEGER NOT NULL: a volume that is not a number or does not fit comes
+        # back None and rejects the row below.
+        net_call_vol = numbers.to_int(payload.get("net_call_vol"), bits=32)
+        net_put_vol = numbers.to_int(payload.get("net_put_vol"), bits=32)
         if (
             net_call_prem is None
             or net_put_prem is None
@@ -157,6 +159,10 @@ class NetFlowHandler(Handler):
                     "ncv": net_call_vol,
                     "npp": str(net_put_prem),
                     "npv": net_put_vol,
+                    # A volume is None for a value the column cannot hold, so the
+                    # raw ones ride along: they show a units change.
+                    "raw_ncv": payload.get("net_call_vol"),
+                    "raw_npv": payload.get("net_put_vol"),
                 },
             )
             return None
@@ -192,7 +198,8 @@ class NetFlowHandler(Handler):
 # Type coercion helpers — mirrors handlers/option_trades.py. Duplicated
 # rather than imported to keep handlers self-contained; the helpers are
 # trivial enough that the duplication beats a shared module both files
-# would have to import.
+# would have to import. The exception is integer parsing, which is bounded
+# to a column's type and so lives once, in utils/numbers.py.
 # ----------------------------------------------------------------------
 
 
@@ -201,14 +208,5 @@ def _to_decimal(v: Any) -> Decimal | None:
         return None
     try:
         return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
-
-
-def _to_int(v: Any) -> int | None:
-    if v is None or v == "":
-        return None
-    try:
-        return int(Decimal(str(v)))
     except (InvalidOperation, ValueError):
         return None

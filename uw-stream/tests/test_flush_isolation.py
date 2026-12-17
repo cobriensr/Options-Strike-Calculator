@@ -1458,8 +1458,7 @@ async def test_net_flow_split_moves_the_mark_to_the_newest_row_written(
             {
                 "ticker": "SPY",
                 "net_call_prem": "1716.00",
-                # An integer column cannot hold this: asyncpg's bind refuses it (DataError).
-                "net_call_vol": 10**12 if i == bad else 6,
+                "net_call_vol": 6,
                 "net_put_prem": "1990.00",
                 "net_put_vol": 17,
                 "time": int((first + timedelta(seconds=i)).timestamp() * 1000),
@@ -1470,6 +1469,10 @@ async def test_net_flow_split_moves_the_mark_to_the_newest_row_written(
     assert None not in rows
     ts_at = _NET_FLOW_COLUMNS.index("ts")
     vol_at = _NET_FLOW_COLUMNS.index("net_call_vol")
+    # An integer column cannot hold this: asyncpg's bind refuses it (DataError).
+    # `_transform` now bounds the volume, so the row is built by hand: it is what an
+    # insert is handed when some other cause makes it refuse one row of a batch.
+    rows[bad] = (*rows[bad][:vol_at], 10**12, *rows[bad][vol_at + 1 :])
     written: list[datetime] = []
 
     async def insert(*, table, columns, rows, conflict_cols):

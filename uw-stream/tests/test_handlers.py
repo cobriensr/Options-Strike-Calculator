@@ -28,7 +28,6 @@ from handlers.flow_alerts import (
     FlowAlertsHandler,
     _to_bool,
     _to_decimal,
-    _to_int,
     _to_uuid,
 )
 
@@ -123,6 +122,81 @@ class TestTransformRejection:
         row = handler._transform(payload)
         idx = {name: i for i, name in enumerate(_COLUMNS)}
         assert isinstance(row[idx["ws_alert_id"]], UUID)
+
+
+# ----------------------------------------------------------------------
+# Integer columns: all eleven are nullable INTEGER, so a value the column cannot
+# hold is written as NULL, quietly, and never rejects the alert or raises.
+# ----------------------------------------------------------------------
+
+_INTEGER_COLUMNS = [
+    "volume",
+    "total_size",
+    "open_interest",
+    "trade_count",
+    "expiry_count",
+    "ask_vol",
+    "bid_vol",
+    "no_side_vol",
+    "mid_vol",
+    "multi_vol",
+    "stock_multi_vol",
+]
+
+_INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
+
+# The two infinities (a string, since orjson rejects a bare one; the old helper
+# raised OverflowError on them), a float infinity, one past each edge of int32,
+# and a string far past it.
+_NOT_AN_INTEGER_COLUMN_VALUE = [
+    "Infinity",
+    "-Infinity",
+    float("inf"),
+    _INT32_MAX + 1,
+    str(_INT32_MAX + 1),
+    _INT32_MIN - 1,
+    "1e10",
+    "1e400",
+]
+
+
+class TestIntegerColumns:
+    @pytest.mark.parametrize("column", _INTEGER_COLUMNS)
+    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    def test_a_value_the_column_cannot_hold_is_written_as_null(self, handler, payload, column, bad):
+        payload[column] = bad
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        with patch("handlers.flow_alerts.rate_limited_log") as mock_log:
+            row = handler._transform(payload)
+
+        assert row is not None
+        assert row[idx[column]] is None
+        assert mock_log.warning.call_count == 0
+        # The other integer columns are untouched.
+        for other in _INTEGER_COLUMNS:
+            if other != column:
+                assert row[idx[other]] == payload.get(other)
+
+    @pytest.mark.parametrize("column", _INTEGER_COLUMNS)
+    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    def test_a_value_at_an_int32_edge_is_kept(self, handler, payload, column, edge):
+        payload[column] = edge
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        assert row[idx[column]] == edge
+
+    def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
+        payload["open_interest"] = "Infinity"
+
+        with patch("handlers.base.capture_exception") as capture:
+            handler._add_row(payload)
+
+        capture.assert_not_called()
+        assert len(handler._batch) == 1
 
 
 # ----------------------------------------------------------------------
@@ -370,20 +444,6 @@ class TestTypeCoercion:
     )
     def test_to_decimal(self, v, expected):
         assert _to_decimal(v) == expected
-
-    @pytest.mark.parametrize(
-        "v,expected",
-        [
-            (None, None),
-            ("", None),
-            (5, 5),
-            (5.7, 5),  # truncates via Decimal cast
-            ("5", 5),
-            ("not", None),
-        ],
-    )
-    def test_to_int(self, v, expected):
-        assert _to_int(v) == expected
 
     @pytest.mark.parametrize(
         "v,expected",

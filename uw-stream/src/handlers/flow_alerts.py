@@ -28,7 +28,7 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import occ_parser, ticker_classify, timestamps
+from utils import numbers, occ_parser, ticker_classify, timestamps
 
 _TABLE = "ws_flow_alerts"
 # Must stay in sync with the unique index in
@@ -186,21 +186,23 @@ class FlowAlertsHandler(Handler):
             _to_decimal(payload.get("underlying_price")),
             _to_decimal(payload.get("bid")),
             _to_decimal(payload.get("ask")),
-            _to_int(payload.get("volume")),
-            _to_int(payload.get("total_size")),
+            # The eleven count columns below are all INTEGER and nullable, so a
+            # value that does not fit is written as NULL; none rejects the alert.
+            numbers.to_int(payload.get("volume"), bits=32),
+            numbers.to_int(payload.get("total_size"), bits=32),
             _to_decimal(payload.get("total_premium")),
             _to_decimal(payload.get("total_ask_side_prem")),
             _to_decimal(payload.get("total_bid_side_prem")),
-            _to_int(payload.get("open_interest")),
+            numbers.to_int(payload.get("open_interest"), bits=32),
             _to_decimal(payload.get("volume_oi_ratio")),
-            _to_int(payload.get("trade_count")),
-            _to_int(payload.get("expiry_count")),
-            _to_int(payload.get("ask_vol")),
-            _to_int(payload.get("bid_vol")),
-            _to_int(payload.get("no_side_vol")),
-            _to_int(payload.get("mid_vol")),
-            _to_int(payload.get("multi_vol")),
-            _to_int(payload.get("stock_multi_vol")),
+            numbers.to_int(payload.get("trade_count"), bits=32),
+            numbers.to_int(payload.get("expiry_count"), bits=32),
+            numbers.to_int(payload.get("ask_vol"), bits=32),
+            numbers.to_int(payload.get("bid_vol"), bits=32),
+            numbers.to_int(payload.get("no_side_vol"), bits=32),
+            numbers.to_int(payload.get("mid_vol"), bits=32),
+            numbers.to_int(payload.get("multi_vol"), bits=32),
+            numbers.to_int(payload.get("stock_multi_vol"), bits=32),
             _to_bool(payload.get("has_multileg")),
             _to_bool(payload.get("has_sweep")),
             _to_bool(payload.get("has_floor")),
@@ -229,7 +231,8 @@ class FlowAlertsHandler(Handler):
 # Type coercion helpers. Everything below is defensive — UW can deliver
 # a numeric field as int, float, or string of a number depending on
 # which channel and which version of the wire format we're talking to.
-# Returning None preserves "no value" semantics in Postgres.
+# Returning None preserves "no value" semantics in Postgres. Integers go
+# through utils/numbers.py, bounded to the column's type.
 # ----------------------------------------------------------------------
 
 
@@ -238,16 +241,6 @@ def _to_decimal(v: Any) -> Decimal | None:
         return None
     try:
         return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
-
-
-def _to_int(v: Any) -> int | None:
-    if v is None or v == "":
-        return None
-    try:
-        # Round float-y inputs rather than blowing up.
-        return int(Decimal(str(v)))
     except (InvalidOperation, ValueError):
         return None
 
