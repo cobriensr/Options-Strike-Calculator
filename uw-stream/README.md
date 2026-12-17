@@ -218,6 +218,28 @@ Single asyncio process:
      the cooldown at work. On `option_trades`, which runs two flush tasks, both
      can split before either starts the cooldown.
 
+     The Interval B/A handlers' alert insert (`interval_ba_alerts`) reports on
+     its own, because the raw ticks have committed by then: a failed alert
+     insert never counts them in `lost_rows`. Three Sentry `stage` tags say
+     what happened. `alert_bounds` (a warning, one per alert) means a value
+     did not fit its column, and `outcome` says what was done: "kept with
+     those columns NULL" (`underlying_price`, `top_trade_premium` or
+     `top_trade_size` was bad, so the alert is written without it) or "not
+     queued" (any other column was bad, so the alert is lost, with its
+     columns listed). `alert_flush` (an exception, plus an
+     `alert flush failed` log line) means the insert failed: `alerts` (the
+     batch), `dropped` (the alerts the split gave up on, which are lost),
+     `requeued` (the alerts put back for the next flush), `sample` (the first
+     alert dropped, else the first put back, cut to 500 characters) and, when
+     a split ran, `split_calls` and `stop_reason` (as above). A database
+     error that is not about the rows is not split: every alert goes back.
+     The alert split never starts the `SPLIT_COOLDOWN_S` cooldown. A split
+     that wrote every alert sends only an info line,
+     `alert flush split recovered`. `alert_notify` (an exception) means
+     alerts were written but a push raised after the insert: `alerts`,
+     `failed` (how many pushes raised) and `sample` (the first one). The
+     other alerts still pushed, and none go back, so nothing is pushed twice.
+
      `dupes_dropped` counts the
      second copies of a trade that the mirror sockets deliver and the
      option-trade handlers drop before their queue. It is not backpressure,
