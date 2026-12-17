@@ -35,14 +35,17 @@
  * that otherwise has rows is named in a "partly empty days" line at the end of
  * the summary: listed, not failed, exit code unchanged.
  *
- * Rows left out and counted ("dropped"): a row for another ET day, before 09:30
- * ET or at or after the close, or with a premium or net volume that is not a
- * number or does not fit its column (ncp and npp DECIMAL(14,2), net_volume
- * INTEGER). A ticker whose rows are all
- * unusable for the day (UW answered another ET day), or that has ten or more
- * rows with every premium zero, fails the day (`malformed`) and writes
- * nothing for that ticker; the day's other ticker still writes. A database
- * error fails the day too: nothing is only warned about.
+ * Rows left out and counted ("dropped"): a row whose timestamp does not parse,
+ * a row for another ET day, before 09:30 ET or at or after the close, or with a
+ * premium or net volume that is not a number or does not fit its column (ncp
+ * and npp DECIMAL(14,2), net_volume INTEGER). A ticker fails the day
+ * (`malformed`) and writes nothing for that ticker (the day's other ticker
+ * still writes) when UW sent rows and none gives a stored row, which has two
+ * causes: UW answered another ET day (every row unusable for the day), or UW
+ * sent session rows but no 5-minute bucket has its last minute present and
+ * usable, so `dropped` may then be 0. It also fails when the ticker has ten or
+ * more rows with every premium zero. A database error fails the day too:
+ * nothing is only warned about.
  *
  * Refuses to start 08:15–15:30 CT on a weekday, and stops taking days
  * (exit 3) when that window opens mid-run: its calls skip the shared Redis

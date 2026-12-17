@@ -54,6 +54,7 @@
 
 import { neon } from '@neondatabase/serverless';
 
+import { MARKET_MINUTES } from '../../api/_lib/constants.ts';
 import {
   CASH_OPEN_MIN_ET,
   getMarketCloseHourET,
@@ -112,8 +113,6 @@ export function loggedFlowDataTarget(writer) {
 
 const FIVE_MIN_MS = 300_000;
 const MINUTE_MS = 60_000;
-/** 16:00 ET, in ET minutes after midnight: the close of a regular day. */
-const REGULAR_CLOSE_MIN_ET = 16 * 60;
 
 /**
  * The 5-minute rows of one day's UW ticks, for the two older scripts that
@@ -292,7 +291,7 @@ export function toMarketTideRows(date, source, uwRows) {
  */
 function sessionCloseMinutes(date) {
   const closeHour = getMarketCloseHourET(date);
-  return closeHour === null ? REGULAR_CLOSE_MIN_ET : closeHour * 60;
+  return closeHour === null ? MARKET_MINUTES.CLOSE : closeHour * 60;
 }
 
 /**
@@ -580,8 +579,11 @@ export function planFlowDays(argv) {
 /**
  * Fail an item whose answer looks like UW's mistake, not a quiet day. Without
  * this the day reads as healthy and DO NOTHING keeps the bad outcome for good:
- *   - UW sent rows and none is usable for `date` (it ignored `?date=` and
- *     answered another ET day: kept 0, dropped N, exit 0);
+ *   - UW sent rows and none is usable for `date`. Two causes: it ignored
+ *     `?date=` and answered another ET day (kept 0, dropped N, exit 0); or, for
+ *     ETF tide, it sent session rows but no 5-minute bucket has its last minute
+ *     present and usable (toEtfTideRows: kept 0, and `dropped` may be 0, since
+ *     the rows themselves were fine);
  *   - ALL_ZERO_MIN_ROWS or more rows and every premium is zero (the live cron
  *     alerts on this too; a finished session never has it).
  * Both are `malformed`: nothing is written for the item, and the day is re-run
