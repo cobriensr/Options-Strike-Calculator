@@ -58,9 +58,11 @@ export interface Regime0dteInput {
   nowCtMin: number; // minutes from CT midnight (e.g. 11:07 -> 667)
   // The day's real cash close in CT minutes (900 normal, 720 half day), from
   // `closeCtMinFor(date)`. The IV-break window ends a fixed time before it.
+  // A close at or before MIDDAY_AFTER_MIN also means no midday re-measure.
   closeCtMin: number;
   openProfile: ProfileSnapshot; // first-minute profile — THE GATE ANCHOR
-  middayProfile: ProfileSnapshot | null; // ~12:30 profile; null/ignored pre-12:30
+  // ~12:30 profile; null/ignored pre-12:30 and on a day that closes by 12:30 CT.
+  middayProfile: ProfileSnapshot | null;
   currentProfile: ProfileSnapshot | null; // latest minute (gexNearSpot info + viz); null pre-open
   putIv: IvPoint[]; // SPXW 0DTE nearest-ATM put IV series, today
   candles30: Candle30[]; // 30-min SPX candles, today, regular session

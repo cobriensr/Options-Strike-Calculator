@@ -229,8 +229,9 @@ export default withCronInstrumentation(
     // the midday deep-neg from the MIDDAY profile; currentProfile is null because
     // the scorecard records only the open/midday fields, never live gexNearSpot.
     // The as-of time stays 15:00 CT even on a half day; the day's real close
-    // (closeCtMin) only sets where the IV-break window ends, so a half day
-    // (12:00 CT) has none.
+    // (closeCtMin) sets where the IV-break window ends and whether there is a
+    // midday re-measure at all. A half day (12:00 CT) has neither, so gex_mid
+    // is stored null and midday_deep_neg false.
     const state = evaluateRegime0dte({
       nowCtMin: REGIME_0DTE.CLOSE_MIN,
       closeCtMin: closeCtMinFor(today),

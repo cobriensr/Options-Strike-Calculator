@@ -104,7 +104,8 @@ export default withDbReader(
     const state = evaluateRegime0dte({
       nowCtMin,
       // The IV-break window ends 150 minutes before the day's real close, so a
-      // half day (12:00 CT) has none.
+      // half day (12:00 CT) has none, and a day that closes by 12:30 CT has no
+      // midday re-measure.
       closeCtMin: closeCtMinFor(dateIso),
       openProfile,
       middayProfile,

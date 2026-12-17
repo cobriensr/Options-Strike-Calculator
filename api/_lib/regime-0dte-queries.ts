@@ -43,7 +43,8 @@ const ctMinExpr = (col: string) =>
  *     path wants the most recent minute.
  *   - `'open'`   → the MIN timestamp (the day's first GEX minute).
  *   - `'midday'` → the first timestamp whose CT minute-of-day ≥ 750 (12:30 CT);
- *     falls back to the latest minute when no such minute exists (short day).
+ *     falls back to the latest minute when no such minute exists (short day;
+ *     the evaluator ignores it when the day closes by 12:30 CT).
  *
  * The 0DTE gamma profile migrates with spot through the day, so the gate / GEX
  * fields must each be reconstructed from a TIME-CORRECT profile rather than the
@@ -97,7 +98,9 @@ export async function getGexStrikes(
           `;
 
   // For `'midday'`, fall back to the latest minute when no minute reached
-  // 12:30 CT (a short/early-close session). COALESCE keeps it a single query.
+  // 12:30 CT (a short/early-close session, or a normal day with a data gap).
+  // The evaluator ignores it when the day closes by 12:30 CT. COALESCE keeps it
+  // a single query.
   const fallbackTs =
     anchor === 'midday'
       ? sql`
