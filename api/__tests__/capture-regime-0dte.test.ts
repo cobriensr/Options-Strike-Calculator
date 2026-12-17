@@ -274,6 +274,33 @@ describe('capture-regime-0dte cron', () => {
     expect(sqlText).toContain('ON CONFLICT (date) DO UPDATE');
   });
 
+  it('records no IV break on a half day, though the series breaks inside the full-day window', async () => {
+    // 2026-11-27 closes at 12:00 CT, so the IV-break window ends 150 minutes
+    // before it, ahead of the 10:00 CT start. The same series that fires the
+    // break at 10:50 CT on DATE (above) fires nothing here; mostly_red, which
+    // this change does not touch, still does.
+    mockCronGuard.mockReturnValue({ apiKey: '', today: '2026-11-27' });
+    mockGetGexStrikes.mockImplementation((d: string, a: GexAnchor) =>
+      Promise.resolve(deepNegByAnchor(d, a)),
+    );
+    mockGetPutIvSeries.mockResolvedValue(deepNegIv());
+    mockGetCandles30.mockResolvedValue(deepNegCandles());
+    mockFetchDayOhlc.mockResolvedValue(ohlcResult());
+    mockSql.mockResolvedValueOnce([]); // drift-guard trailing gex_open
+    mockSql.mockResolvedValueOnce([]); // the UPSERT
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+    const params = (mockSql.mock.calls[1] ?? []).slice(1);
+    expect(params[0]).toBe('2026-11-27'); // date
+    expect(params[5]).toBe(true); // mostly_red, as on any day
+    expect(params[7]).toBe(false); // iv_break
+    expect(params[8]).toBeNull(); // iv_break_at
+    expect(params[9]).toBeNull(); // iv_break_mag_pct
+  });
+
   it('skips the upsert on an empty-data day (no candles, thin open profile)', async () => {
     // Both anchors resolve empty → open profile under MIN_STRIKES → guard fires.
     mockGetGexStrikes.mockResolvedValue({ strikes: [], spot: null });

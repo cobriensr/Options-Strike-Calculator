@@ -528,6 +528,61 @@ describe('--apply', () => {
   });
 });
 
+describe('a half day', () => {
+  // 2026-11-27 closes at 12:00 CT. CST: 08:31 CT is 14:31Z, 09:31 CT is 15:31Z.
+  // Its rows are seeded for this test only, so the other tests' day lists stay
+  // as they are.
+  const HALF_DAY = '2026-11-27';
+
+  it('records no IV break, though the put IV series breaks inside the full-day window', async () => {
+    await pg.exec(`
+      INSERT INTO gex_strike_0dte (date, timestamp)
+        VALUES ('${HALF_DAY}', '2026-11-27T14:31:00Z');
+      INSERT INTO strike_iv_snapshots (ticker, side, ts)
+        VALUES ('SPXW', 'put', '2026-11-27T15:31:00Z');
+      INSERT INTO index_candles_1m (symbol, market_time, date)
+        VALUES ('SPX', 'r', '${HALF_DAY}');
+    `);
+    try {
+      // The series of 07-23 above: a break at 10:20 CT, which that normal day
+      // records ("writes the columns the cron writes").
+      installScenarios({
+        [HALF_DAY]: {
+          netGex: -1e9,
+          putIv: [
+            { ctMin: 540, iv: 0.2 },
+            { ctMin: 620, iv: 0.21 },
+          ],
+        },
+      });
+
+      expect(await run('--from', HALF_DAY, '--to', HALF_DAY, '--apply')).toBe(
+        0,
+      );
+
+      const [row] = (
+        await pg.query<Record<string, unknown>>(
+          `SELECT date::text AS date, iv_break, iv_break_at,
+                  iv_break_mag_pct::float8 AS iv_break_mag_pct
+           FROM flow_regime_0dte_daily`,
+        )
+      ).rows;
+      expect(row).toEqual({
+        date: HALF_DAY,
+        iv_break: false,
+        iv_break_at: null,
+        iv_break_mag_pct: null,
+      });
+    } finally {
+      await pg.exec(`
+        DELETE FROM gex_strike_0dte WHERE date = '${HALF_DAY}';
+        DELETE FROM strike_iv_snapshots WHERE ts = '2026-11-27T15:31:00Z';
+        DELETE FROM index_candles_1m WHERE date = '${HALF_DAY}';
+      `);
+    }
+  });
+});
+
 describe('bad flags exit 2 before any SQL', () => {
   it.each([
     [

@@ -7,9 +7,14 @@ import {
   countCandles,
   ivBreak,
   evaluateRegime0dte,
+  closeCtMinFor,
   REGIME_0DTE,
   type GexStrike,
 } from '../_lib/regime-0dte';
+
+// The cash close in CT minutes: 15:00 on a normal day, 12:00 on a half day.
+const NORMAL_CLOSE = 900;
+const HALF_DAY_CLOSE = 720;
 
 const strikes = [
   { strike: 7400, netGex: -0.2 },
@@ -92,6 +97,29 @@ describe('countCandles', () => {
   });
 });
 
+describe('closeCtMinFor', () => {
+  it.each([
+    ['a normal EST day', '2026-12-16', 900],
+    ['a normal EDT day', '2026-04-24', 900],
+    ['the half day after Thanksgiving', '2026-11-27', 720],
+    ['the half day on Christmas Eve', '2026-12-24', 720],
+    // No data is read on a holiday; it falls back to the normal close.
+    ['a holiday', '2026-12-25', 900],
+  ])('is the CT close in minutes for %s', (_name, date, expected) => {
+    expect(closeCtMinFor(date)).toBe(expected);
+  });
+});
+
+describe('IVBREAK_WIN_END_BEFORE_CLOSE', () => {
+  it('ends the window 150 minutes before the close: 12:30 CT on a normal day, before the 10:00 CT start on a half day', () => {
+    expect(REGIME_0DTE.IVBREAK_WIN_END_BEFORE_CLOSE).toBe(150);
+    expect(NORMAL_CLOSE - REGIME_0DTE.IVBREAK_WIN_END_BEFORE_CLOSE).toBe(750);
+    expect(
+      HALF_DAY_CLOSE - REGIME_0DTE.IVBREAK_WIN_END_BEFORE_CLOSE,
+    ).toBeLessThan(REGIME_0DTE.IVBREAK_WIN_START);
+  });
+});
+
 describe('ivBreak', () => {
   const series = [
     { ctMin: 520, iv: 0.2 },
@@ -100,7 +128,7 @@ describe('ivBreak', () => {
     { ctMin: 650, iv: 0.25 }, // break at 650
   ];
   it('fires when IV exceeds morning range by >2% within the window', () => {
-    const r = ivBreak(series, 700);
+    const r = ivBreak(series, 700, NORMAL_CLOSE);
     expect(r.fired).toBe(true);
     expect(r.atCtMin).toBe(650);
   });
@@ -112,8 +140,54 @@ describe('ivBreak', () => {
           { ctMin: 800, iv: 0.9 },
         ],
         820,
+        NORMAL_CLOSE,
       ).fired,
     ).toBe(false);
+  });
+
+  describe('the window end follows the real close', () => {
+    // refHi 0.2 from the 08:40 CT point; one point at the break time under test.
+    const breakAt = (ctMin: number) => [
+      { ctMin: 520, iv: 0.2 },
+      { ctMin, iv: 0.3 },
+    ];
+
+    it.each([
+      ['11:00 CT', 660, true],
+      ['12:30 CT sharp, the last minute of the window', 750, true],
+      ['12:31 CT, a minute past the window', 751, false],
+      ['12:45 CT', 765, false],
+    ])(
+      'on a normal day a break at %s fires: %s',
+      (_name, ctMin, expectedFired) => {
+        expect(ivBreak(breakAt(ctMin), 800, NORMAL_CLOSE).fired).toBe(
+          expectedFired,
+        );
+      },
+    );
+
+    it('on a half day there is no window: a break at 11:00 CT does not fire, and refHi is still reported', () => {
+      const r = ivBreak(breakAt(660), 700, HALF_DAY_CLOSE);
+
+      expect(r).toEqual({
+        fired: false,
+        atCtMin: null,
+        magPct: null,
+        refHi: 0.2,
+      });
+    });
+
+    it('on a half day even a break at the first minute of the window (10:01 CT; 10:00 CT is still the reference range) does not fire', () => {
+      expect(ivBreak(breakAt(600), 720, HALF_DAY_CLOSE).refHi).toBe(0.3);
+      expect(ivBreak(breakAt(601), 720, HALF_DAY_CLOSE).fired).toBe(false);
+      expect(ivBreak(breakAt(601), 720, NORMAL_CLOSE).fired).toBe(true);
+    });
+
+    it('still ends the window at the live clock when that is earlier than the close-based end', () => {
+      // 11:00 CT is the clock: a break at 11:30 CT has not happened yet.
+      expect(ivBreak(breakAt(690), 660, NORMAL_CLOSE).fired).toBe(false);
+      expect(ivBreak(breakAt(690), 690, NORMAL_CLOSE).fired).toBe(true);
+    });
   });
 });
 
@@ -134,6 +208,7 @@ describe('evaluateRegime0dte', () => {
   it('lean_down (OPEN-anchored gate) + mostly_red on a crash-shaped day', () => {
     const s = evaluateRegime0dte({
       nowCtMin: 700,
+      closeCtMin: NORMAL_CLOSE,
       openProfile: openDeepNeg,
       middayProfile: null,
       // The CURRENT profile is anchored at the live (lower) spot 7450 — the
@@ -173,6 +248,7 @@ describe('evaluateRegime0dte', () => {
   it('gate is OPEN-anchored even when the CURRENT profile reads positive', () => {
     const s = evaluateRegime0dte({
       nowCtMin: 700,
+      closeCtMin: NORMAL_CLOSE,
       openProfile: openDeepNeg, // deep-neg at the open
       middayProfile: null,
       // Later in the day the profile flipped positive at the live spot — but the
@@ -197,6 +273,7 @@ describe('evaluateRegime0dte', () => {
   it('gexNearSpot falls back to the open read when currentProfile is null', () => {
     const s = evaluateRegime0dte({
       nowCtMin: 515,
+      closeCtMin: NORMAL_CLOSE,
       openProfile: openDeepNeg,
       middayProfile: null,
       currentProfile: null,
@@ -224,6 +301,7 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
   it('lean_down with no down-trigger yet -> up-ambush risk note', () => {
     const s = evaluateRegime0dte({
       nowCtMin: 620, // 10:20 CT: before 11:00 (mostlyRed) and 12:30 (midday)
+      closeCtMin: NORMAL_CLOSE,
       openProfile: deepNegProfile,
       middayProfile: null,
       currentProfile: deepNegProfile,
@@ -238,6 +316,38 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
     expect(s.triggers.ivBreak.fired).toBe(false);
     expect(s.triggers.middayDeepNeg.fired).toBe(false);
     expect(s.note).toContain('up-ambush risk');
+  });
+
+  it('a half day gets no IV-break confirmation: the series that confirms a normal day leaves lean_down unconfirmed', () => {
+    const input = {
+      nowCtMin: 700,
+      openProfile: deepNegProfile,
+      middayProfile: null,
+      currentProfile: deepNegProfile,
+      putIv: [
+        { ctMin: 520, iv: 0.2 },
+        { ctMin: 660, iv: 0.27 }, // 11:00 CT, 35% over the morning high
+      ],
+      candles30: [{ ctMin: 510, open: 7530, close: 7525 }],
+    };
+
+    const normal = evaluateRegime0dte({ ...input, closeCtMin: NORMAL_CLOSE });
+    const half = evaluateRegime0dte({ ...input, closeCtMin: HALF_DAY_CLOSE });
+
+    expect(normal.triggers.ivBreak).toMatchObject({
+      fired: true,
+      atCtMin: 660,
+    });
+    expect(normal.note).toBe('downside confirmed by intraday trigger(s)');
+    expect(half.triggers.ivBreak).toEqual({
+      fired: false,
+      atCtMin: null,
+      magPct: null,
+      refHi: 0.2,
+    });
+    expect(half.note).toContain('up-ambush risk');
+    // Only the IV-break trigger moves: the gate reads the same open profile.
+    expect(half.gate).toBe(normal.gate);
   });
 
   it('calm open gate -> mean-revert note, and the flip is read against the open spot', () => {
@@ -255,6 +365,7 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
     };
     const s = evaluateRegime0dte({
       nowCtMin: 620, // 10:20 CT, before any intraday trigger can arm
+      closeCtMin: NORMAL_CLOSE,
       openProfile: calmProfile,
       middayProfile: null,
       currentProfile: null,
@@ -270,6 +381,7 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
 
   it('middayDeepNeg fires only after 12:30 CT (mfo 750) from the MIDDAY profile', () => {
     const base = {
+      closeCtMin: NORMAL_CLOSE,
       openProfile: deepNegProfile,
       // midday re-measure is also deep-neg → trigger arms after 12:30.
       middayProfile: deepNegProfile,
@@ -300,6 +412,7 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
     };
     const s = evaluateRegime0dte({
       nowCtMin: 760, // after 12:30
+      closeCtMin: NORMAL_CLOSE,
       openProfile: deepNegProfile, // gate still lean_down from the open
       middayProfile: recoveredMidday,
       currentProfile: recoveredMidday,
@@ -321,6 +434,7 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
     ];
     const s = evaluateRegime0dte({
       nowCtMin: 645, // 10:45 CT, before 11:00
+      closeCtMin: NORMAL_CLOSE,
       openProfile: deepNegProfile,
       middayProfile: null,
       currentProfile: deepNegProfile,
@@ -333,6 +447,7 @@ describe('evaluateRegime0dte — edges + honesty line', () => {
   it('empty chain / null spot -> unknown gate, no throw', () => {
     const s = evaluateRegime0dte({
       nowCtMin: 515,
+      closeCtMin: NORMAL_CLOSE,
       openProfile: { strikes: [], spot: null },
       middayProfile: null,
       currentProfile: null,

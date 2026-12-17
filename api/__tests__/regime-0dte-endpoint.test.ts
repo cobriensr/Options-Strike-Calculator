@@ -211,6 +211,61 @@ describe('GET /api/regime-0dte', () => {
     });
   });
 
+  describe("the IV-break window follows the day's real close", () => {
+    // ROWS.iv breaks out of its 08:30-10:00 CT range at 10:50 CT (650): inside
+    // the 10:00-12:30 CT window of a normal day, and with no window at all on a
+    // half day, which closes at 12:00 CT.
+    const CASES: {
+      name: string;
+      now: string;
+      query: Record<string, string>;
+      fired: boolean;
+    }[] = [
+      {
+        name: 'a normal day, live (11:00 CT)',
+        now: '2026-06-06T16:00:00Z',
+        query: {},
+        fired: true,
+      },
+      {
+        name: 'a normal past day, replayed',
+        now: '2026-06-06T16:00:00Z',
+        query: { date: '2026-06-05' },
+        fired: true,
+      },
+      {
+        name: 'a half day, live (11:00 CT)',
+        now: '2026-11-27T17:00:00Z',
+        query: {},
+        fired: false,
+      },
+      {
+        name: 'a half day, replayed as of the close',
+        now: '2026-12-01T17:00:00Z',
+        query: { date: '2026-11-27' },
+        fired: false,
+      },
+    ];
+
+    it.each(CASES)(
+      '$name: ivBreak.fired is $fired',
+      async ({ now, query, fired }) => {
+        vi.setSystemTime(new Date(now));
+        const res = mockResponse();
+
+        await handler(mockRequest({ method: 'GET', query }), res);
+
+        expect(res._status).toBe(200);
+        const { triggers } = res._json as {
+          triggers: { ivBreak: Record<string, unknown> };
+        };
+        // The morning high is reported either way.
+        expect(triggers.ivBreak).toMatchObject({ fired, refHi: 0.2 });
+        expect(triggers.ivBreak.atCtMin).toBe(fired ? 650 : null);
+      },
+    );
+  });
+
   describe('request gates', () => {
     it('answers a non-GET with 405 before touching the guard or Neon', async () => {
       const res = mockResponse();

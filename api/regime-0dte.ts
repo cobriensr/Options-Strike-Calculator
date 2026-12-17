@@ -35,7 +35,11 @@ import { z } from 'zod';
 import { setCacheHeaders } from './_lib/api-helpers.js';
 import { withDbReader } from './_lib/request-scope.js';
 import { getCTDateStr, getCTTime } from '../src/utils/timezone.js';
-import { evaluateRegime0dte, REGIME_0DTE } from './_lib/regime-0dte.js';
+import {
+  closeCtMinFor,
+  evaluateRegime0dte,
+  REGIME_0DTE,
+} from './_lib/regime-0dte.js';
 import {
   getGexStrikes,
   getPutIvSeries,
@@ -99,6 +103,9 @@ export default withDbReader(
 
     const state = evaluateRegime0dte({
       nowCtMin,
+      // The IV-break window ends 150 minutes before the day's real close, so a
+      // half day (12:00 CT) has none.
+      closeCtMin: closeCtMinFor(dateIso),
       openProfile,
       middayProfile,
       currentProfile,

@@ -65,7 +65,11 @@
  */
 
 import { getDb, withDbRetry } from '../../api/_lib/db.js';
-import { evaluateRegime0dte, REGIME_0DTE } from '../../api/_lib/regime-0dte.js';
+import {
+  closeCtMinFor,
+  evaluateRegime0dte,
+  REGIME_0DTE,
+} from '../../api/_lib/regime-0dte.js';
 import {
   getGexStrikes,
   getPutIvSeries,
@@ -210,6 +214,7 @@ async function backfillDay(d: string): Promise<BackfillRow | null> {
 
   const state = evaluateRegime0dte({
     nowCtMin: REGIME_0DTE.CLOSE_MIN,
+    closeCtMin: closeCtMinFor(d),
     openProfile: openP,
     middayProfile: midP,
     currentProfile: null,

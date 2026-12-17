@@ -1,3 +1,5 @@
+import { getMarketCloseHourET } from '../../src/data/marketHours.js';
+
 // All GEX values are "net GEX within +/-1% of spot" in LIVE gex_strike_0dte units:
 // sum of (call_gamma_oi + put_gamma_oi) over the band. NOTE put_gamma_oi is stored
 // SIGNED-NEGATIVE, so net GEX = call + put (NOT call - put). Magnitudes are ~1e10.
@@ -11,7 +13,11 @@ export const REGIME_0DTE = {
   IVBREAK_REF_START: 510,
   IVBREAK_REF_END: 600, // 08:30–10:00 CT, minutes from midnight
   IVBREAK_WIN_START: 600,
-  IVBREAK_WIN_END: 750, // 10:00–12:30 CT
+  // The break window ends this many minutes before the day's real cash close, to
+  // leave out the 0DTE IV blowup into settlement: 12:30 CT on a normal day (close
+  // 15:00 CT). On a half day (close 12:00 CT) it ends at 09:30 CT, before the
+  // 10:00 CT start, so a half day has no window (owner decision 2026-12-16).
+  IVBREAK_WIN_END_BEFORE_CLOSE: 150,
   MOSTLY_RED_MAX_GREEN: 1,
   MOSTLY_RED_MIN_RED: 4,
   PERSIST_END_MIN: 660, // 11:00 CT
@@ -50,6 +56,9 @@ export interface ProfileSnapshot {
 
 export interface Regime0dteInput {
   nowCtMin: number; // minutes from CT midnight (e.g. 11:07 -> 667)
+  // The day's real cash close in CT minutes (900 normal, 720 half day), from
+  // `closeCtMinFor(date)`. The IV-break window ends a fixed time before it.
+  closeCtMin: number;
   openProfile: ProfileSnapshot; // first-minute profile — THE GATE ANCHOR
   middayProfile: ProfileSnapshot | null; // ~12:30 profile; null/ignored pre-12:30
   currentProfile: ProfileSnapshot | null; // latest minute (gexNearSpot info + viz); null pre-open
@@ -122,7 +131,31 @@ export function countCandles(c: Candle30[], untilCtMin: number) {
   };
 }
 
-export function ivBreak(series: IvPoint[], nowCtMin: number) {
+/**
+ * The day's real cash close in CT minutes from midnight, for `dateIso`
+ * (YYYY-MM-DD): 900 on a normal day, 720 on a half day. CT is always ET minus
+ * one hour, because both switch daylight time on the same dates. A holiday
+ * falls back to the normal 900: no data is read on one.
+ */
+export function closeCtMinFor(dateIso: string): number {
+  return (getMarketCloseHourET(dateIso) ?? 16) * 60 - 60;
+}
+
+/**
+ * First IV point inside the break window that exceeds the morning high by
+ * IVBREAK_REL. The window runs from IVBREAK_WIN_START to the earlier of the
+ * live clock and `closeCtMin - IVBREAK_WIN_END_BEFORE_CLOSE`; on a half day that
+ * end is before the start, so nothing can fire there.
+ */
+export function ivBreak(
+  series: IvPoint[],
+  nowCtMin: number,
+  closeCtMin: number,
+) {
+  const windowEnd = Math.min(
+    nowCtMin,
+    closeCtMin - REGIME_0DTE.IVBREAK_WIN_END_BEFORE_CLOSE,
+  );
   const ref = series.filter(
     (p) =>
       p.ctMin >= REGIME_0DTE.IVBREAK_REF_START &&
@@ -134,7 +167,7 @@ export function ivBreak(series: IvPoint[], nowCtMin: number) {
   for (const p of series) {
     if (
       p.ctMin >= REGIME_0DTE.IVBREAK_WIN_START &&
-      p.ctMin <= Math.min(nowCtMin, REGIME_0DTE.IVBREAK_WIN_END) &&
+      p.ctMin <= windowEnd &&
       p.iv > refHi * REGIME_0DTE.IVBREAK_REL
     ) {
       return {
@@ -151,6 +184,7 @@ export function ivBreak(series: IvPoint[], nowCtMin: number) {
 export function evaluateRegime0dte(input: Regime0dteInput): Regime0dteState {
   const {
     nowCtMin,
+    closeCtMin,
     openProfile,
     middayProfile,
     currentProfile,
@@ -197,7 +231,7 @@ export function evaluateRegime0dte(input: Regime0dteInput): Regime0dteState {
     green <= REGIME_0DTE.MOSTLY_RED_MAX_GREEN &&
     red >= REGIME_0DTE.MOSTLY_RED_MIN_RED;
 
-  const iv = ivBreak(putIv, nowCtMin);
+  const iv = ivBreak(putIv, nowCtMin, closeCtMin);
 
   const middayFired =
     nowCtMin >= REGIME_0DTE.MIDDAY_AFTER_MIN &&

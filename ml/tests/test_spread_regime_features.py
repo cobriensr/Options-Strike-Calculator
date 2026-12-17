@@ -2303,7 +2303,14 @@ def test_the_reading_constants_match_the_live_panel():
     assert features.G_MIN_STRIKES == const("MIN_STRIKES")
     assert features.I_REL == const("IVBREAK_REL")
     assert features.I_REF == (const("IVBREAK_REF_START"), const("IVBREAK_REF_END"))
-    assert features.I_WINDOW == (const("IVBREAK_WIN_START"), const("IVBREAK_WIN_END"))
+    # The live window ends IVBREAK_WIN_END_BEFORE_CLOSE minutes before the day's
+    # real close. `features.I_WINDOW` is the full-day window (close 15:00 CT =
+    # CLOSE_MIN); the early-close days are handled on their own in this package
+    # (EARLY_CLOSE_CT), where the live panel has no window.
+    assert features.I_WINDOW == (
+        const("IVBREAK_WIN_START"),
+        const("CLOSE_MIN") - const("IVBREAK_WIN_END_BEFORE_CLOSE"),
+    )
     assert features.R_MAX_GREEN == const("MOSTLY_RED_MAX_GREEN")
     assert features.R_MIN_RED == const("MOSTLY_RED_MIN_RED")
     assert features.R_END_MIN == const("PERSIST_END_MIN")

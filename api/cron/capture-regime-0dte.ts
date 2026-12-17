@@ -38,7 +38,11 @@ import {
   withCronInstrumentation,
   type CronResult,
 } from '../_lib/cron-instrumentation.js';
-import { evaluateRegime0dte, REGIME_0DTE } from '../_lib/regime-0dte.js';
+import {
+  closeCtMinFor,
+  evaluateRegime0dte,
+  REGIME_0DTE,
+} from '../_lib/regime-0dte.js';
 import {
   getGexStrikes,
   getPutIvSeries,
@@ -224,8 +228,12 @@ export default withCronInstrumentation(
     // trigger has seen the full session. The gate is OPEN-anchored (openProfile),
     // the midday deep-neg from the MIDDAY profile; currentProfile is null because
     // the scorecard records only the open/midday fields, never live gexNearSpot.
+    // The as-of time stays 15:00 CT even on a half day; the day's real close
+    // (closeCtMin) only sets where the IV-break window ends, so a half day
+    // (12:00 CT) has none.
     const state = evaluateRegime0dte({
       nowCtMin: REGIME_0DTE.CLOSE_MIN,
+      closeCtMin: closeCtMinFor(today),
       openProfile: openP,
       middayProfile: midP,
       currentProfile: null,

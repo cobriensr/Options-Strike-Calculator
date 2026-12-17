@@ -84,6 +84,7 @@ GATE_BAND_PCT   = 0.01    // ±1% of spot for the GEX gate window
 IVBREAK_REL     = 1.02    // IV must exceed morning-range high by >2%
 IVBREAK_REF_CT  = [08:30, 10:00]   // morning IV reference range
 IVBREAK_WIN_CT  = [10:00, 12:30]   // valid break window (later = EOD settlement blowup, ignore)
+                                   // Note: the window ends 2.5 h before the day's real close, so a half day has none (owner decision 2026-12-16).
 MOSTLY_RED      = green ≤ 1 AND red ≥ 4   // 30-min SPX candles 08:30–11:00 CT
 MIDDAY_AFTER_CT = 12:30   // midday gamma re-measure only after this
 MIN_STRIKES     = (impl-time floor for a valid gate, e.g. 5)
