@@ -121,7 +121,7 @@ These two lines are from the 2026-12-14 run. Each source's call is the sign of N
 - **BELOW CHANCE \*** = the 95% confidence interval is entirely below 50%. The source differs from chance, in the wrong direction.
 - **WITHIN CHANCE** = the interval still includes 50%. The point estimate (64%, 41%) can look good or bad, but it could be luck. Monitor as data grows.
 
-Only the starred ratings name a source. The `TAKEAWAY` line under the table lists the sources whose interval is above 50% and those whose interval is below it (`none` when a list is empty), then says that any other source is within chance: not a signal to trust or fade. The end-of-run Key Findings repeat this under `FLOW RELIABILITY (at T1)`, as `95% interval above 50%`, `95% interval below 50%`, or `No source's 95% interval excludes 50%.`
+Only the starred ratings name a source. The `TAKEAWAY` line under the table lists the sources whose interval is above 50% and those whose interval is below it (`none` when a list is empty), then says that any other source is within chance: not a signal to trust or fade. The end-of-run Key Findings repeat this under `FLOW RELIABILITY (at T1)` for five of the seven sources (SPX Net Flow, SPY ETF Tide, QQQ ETF Tide, Market Tide and QQQ Net Flow, not SPY Net Flow or 0DTE Index), as `95% interval above 50%`, `95% interval below 50%`, or `No source's 95% interval excludes 50%.`
 
 **Actions:**
 

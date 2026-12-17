@@ -1391,6 +1391,13 @@ class TestFlowSummariesNameOnlyStarredSources:
             re.MULTILINE,
         )
         assert "BELOW CHANCE" not in flow_out
+        # The takeaway lists no source under either heading, so a cut on the
+        # point estimate (38% < 40%) cannot put QQQ ETF Tide under "below".
+        assert (
+            "TAKEAWAY: Interval above 50%: none\n"
+            "            Interval below 50%: none\n"
+            f"            {_WITHIN_CHANCE_SENTENCE}"
+        ) in flow_out
         assert "QQQ ETF Tide" not in findings_out
         assert "  - No source's 95% interval excludes 50%.\n" in findings_out
         assert "95% interval below 50%" not in findings_out
