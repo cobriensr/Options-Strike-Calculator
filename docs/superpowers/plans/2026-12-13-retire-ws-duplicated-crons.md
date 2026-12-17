@@ -49,18 +49,19 @@
 
 Run each of 0a–0f as the spec's "Phase 0" section describes. Keep the scratch SQL in `docs/tmp/retire-ws-crons/`. Record each result, and the gate it decides, in the spec's Verification log with Edit (a status edit, so no re-review).
 
-- [ ] **0b, 0d, 0f.** Run on Monday 2026-12-14 after 09:00 CT. 0f needs the session to be under way.
-- [ ] **0e.** Run against one whole session: 15:00–18:00 CT on a session day against that day, or 05:00–08:30 CT Tue–Fri against the previous session.
+- [x] **0b, 0d, 0f.** Run on Monday 2026-12-14 after 09:00 CT. 0f needs the session to be under way.
+- [x] **0e.** Run against one whole session: 15:00–18:00 CT on a session day against that day, or 05:00–08:30 CT Tue–Fri against the previous session.
   - Not Monday morning against Friday. `CUTOFF_SQL` deletes rows before ET midnight of today − 2 days, so a session expires at ET midnight three calendar days later (`api/cron/cleanup-ws-option-trades.ts` header). Friday's session is gone at 00:00 ET Monday.
   - The earliest whole session is Mon 12-14, read 15:00–18:00 CT that day or 05:00–08:30 CT Tue 12-15.
-- [ ] **0a.** Run on Monday 2026-12-14. It sets, for Task 8:
+- [x] **0a.** Run on Monday 2026-12-14. It sets, for Task 8:
   - `NET_FLOW_CUTOFF`, `NET_FLOW_SESSION_START`, `SETTLE_S` and `MAX_WAIT_S`;
   - `NET_FLOW_FIRST_LABEL`: the earliest label the REST rows carry. The cron's gate opens at 09:25 ET, and its first run writes every earlier window UW returns.
   - Whether the labels before the first live run carry whole-window values, i.e. a cutoff of `L + 5 min`. Measure this on the REST rows.
   - It also gives the write-time difference for the Phase 3 notice.
   - **Limit of the history reference:** `net_flow_per_ticker_history` holds only 08:30–14:59 CT ticks (`isInSessionCT` in `api/cron/fetch-net-flow-history.ts`). So the labels rebuilt from it can't match REST for pre-open labels when `et_midnight` is chosen, nor for the close label. Compare the 08:30–14:55 CT labels only, and record that limit.
-- [ ] **0c.** Run on three sessions between 15:00 and 18:00 CT (Mon 12-14, Tue 12-15, Wed 12-16 at the earliest). It covers SPY, QQQ and NDX, plus the REST/websocket row pairs.
-- [ ] **Hand each gate result to the owner.** Pass or fail, with the numbers, before the task it unlocks starts.
+- [x] **0c.** Run on three sessions between 15:00 and 18:00 CT (Mon 12-14, Tue 12-15, Wed 12-16 at the earliest). It covers SPY, QQQ and NDX, plus the REST/websocket row pairs.
+- [x] **Hand each gate result to the owner.** Pass or fail, with the numbers, before the task it unlocks starts.
+- **As built (Task 0, 2026-12-14 to 2026-12-16).** 0a, 0b, 0d, 0e and 0f ran on 12-14; 0c ran on 12-14, 12-15 and 12-16. Result files for 0a, 0b, 0c (one per session) and 0e are in `docs/tmp/retire-ws-crons/` in the main checkout (not tracked). 0d and 0f are rows in the spec's Verification log, and the spec's "Phase 0 results" summarizes every check. On each of the three sessions one QQQ gamma-OI correlation missed 0.99 (the put on sessions 1 and 2, the call on session 3), and NDX couldn't be paired at all. The owner accepted both and retired the ETF cron (18:48 CT 12-16).
 
 ### Task 1: Ticker-label and NDX reader fixes (Phase 1a, no gate)
 
@@ -82,7 +83,7 @@ Run each of 0a–0f as the spec's "Phase 0" section describes. Keep the scratch 
   - `const GEX_STORED_TICKER: Readonly<Record<string, string>> = { SPXW: 'SPX' }` and `function storedGexTicker(ticker: string): string` (`GEX_STORED_TICKER[ticker] ?? ticker`), for `ws_gex_strike_expiry` only.
   - Task 14 adds NDXP and RUTW entries from 0f. It also adds a separate map for `ws_net_flow_per_ticker` from 0d, if needed: the two tables' labels are measured apart.
 
-- [ ] **Step 1: Write the failing tests.** In `greek-heatmap.test.ts`, following the `FROM ${table}` / `values` pattern of the existing SPY param tests:
+- [x] **Step 1: Write the failing tests.** In `greek-heatmap.test.ts`, following the `FROM ${table}` / `values` pattern of the existing SPY param tests:
   - `it('reads SPXW today from ws_gex_strike_expiry under the stored label SPX')`: the `ws_gex_strike_expiry` calls bind `'SPX'` in both the per-strike query and the range probe;
   - `it('keeps SPXW for the strike_exposures history branch')`: a past date binds `'SPXW'`;
   - `it('applies the SPX label when scrubbing today with at')`: with `at` set, the today query binds `'SPX'` (Review Focus 4).
@@ -91,17 +92,18 @@ Run each of 0a–0f as the spec's "Phase 0" section describes. Keep the scratch 
   - change `'aliases SPX → SPXW for ws_gex_strike_expiry lookups'` into `'reads SPX under its stored label SPX'`, expecting both calls' params to contain `'SPX'` and not `'SPXW'`;
   - add `it('reads NDX on the requested expiry, not the front monthly')`: for `{ ticker: 'NDX', expiry: '2026-12-11' }` the bound params contain `'2026-12-11'` and not `'2026-12-18'`.
 
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `npx vitest run api/__tests__/greek-heatmap.test.ts api/__tests__/endpoint-gex-strike-expiry.test.ts`. Expected: the new and changed tests FAIL.
-- [ ] **Step 3: Implement.**
+- [x] **Step 2: Run the tests and confirm they fail.** Run `npx vitest run api/__tests__/greek-heatmap.test.ts api/__tests__/endpoint-gex-strike-expiry.test.ts`. Expected: the new and changed tests FAIL.
+- [x] **Step 3: Implement.**
   - Apply `storedGexTicker(ticker)` to the two today-branch queries in `getGreekHeatmapSnapshot` only. `getGreekHeatmapNetFlow` waits for 0d.
   - Replace the NOTE comment with one line on the stored label.
   - Make `resolveStoredExpiry` return `requestedExpiry` for every ticker, or inline it. Drop the now-unused `getPrimaryExpiry` import if nothing else in the file uses it.
   - Delete `resolveStoredTicker` and bind `ticker` directly. The `ws_series` projection `${ticker}::text AS ticker` stays.
   - Update the header comment of `zero-gamma-tickers.ts` and the `rollup-ws-gex-strike-expiry.ts` comment that points at `resolveStoredTicker`, and flip the backfill script's guard.
-- [ ] **Step 4: Run the tests and confirm they pass.** Same command. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `fix(gex): Read websocket rows under UW's stored ticker label`, with footer `Spec: …retire-ws-duplicated-crons-design.md (Phase 1a)`.
+- [x] **Step 4: Run the tests and confirm they pass.** Same command. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `fix(gex): Read websocket rows under UW's stored ticker label`, with footer `Spec: …retire-ws-duplicated-crons-design.md (Phase 1a)`.
   - The main session cherry-picks it to `main` and pushes.
   - Then it tells the owner in one line that the SPXW heatmap's today view now shows data.
+- **As built (Task 1, 2026-12-13).** Commits `2d813fa87..f1678d575`, on main as `82f0c31ac`, `d29c01fa4` and `b288df023`, pushed 21:39 CT 2026-12-13. Review tier Full, with 2 minor findings fixed in `f1678d575`.
 
 ### Task 2: Strike Battle Map spot from the newest row (Phase 1a, owner read)
 
@@ -112,18 +114,19 @@ Run each of 0a–0f as the spec's "Phase 0" section describes. Keep the scratch 
 
 Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
 
-- [ ] **Step 1: Write the failing test.** `it('takes spot from the row with the newest ts_minute')`:
+- [x] **Step 1: Write the failing test.** `it('takes spot from the row with the newest ts_minute')`:
   - the mocked `useGexStrikeExpiry` returns SPY rows in strike-ascending order;
   - the lowest strike's row is 20 minutes older and has `price: 700.10`;
   - the newest row has `price: 702.40`;
   - the rendered header shows `spot 702.40`.
-- [ ] **Step 2: Run the test and confirm it fails.** Run `npx vitest run src/__tests__/components/StrikeBattleMap.test.tsx`. Expected: FAIL, showing `spot 700.10`.
-- [ ] **Step 3: Implement.** Spot becomes the `price` of the non-null-price row with the greatest `ts_minute`. Fix the comment to match. Rows with an equal `ts_minute` keep the first one.
-- [ ] **Step 4: Run the test and confirm it passes.** Same command. Expected: PASS.
-- [ ] **Step 5: Verify, review, commit on the branch, and hold.**
+- [x] **Step 2: Run the test and confirm it fails.** Run `npx vitest run src/__tests__/components/StrikeBattleMap.test.tsx`. Expected: FAIL, showing `spot 700.10`.
+- [x] **Step 3: Implement.** Spot becomes the `price` of the non-null-price row with the greatest `ts_minute`. Fix the comment to match. Rows with an equal `ts_minute` keep the first one.
+- [x] **Step 4: Run the test and confirm it passes.** Same command. Expected: PASS.
+- [x] **Step 5: Verify, review, commit on the branch, and hold.**
   - Run `npm run review`. Review tier Strict, on Sonnet, re-reviewed until `pass`.
   - Commit on the branch.
   - The main session sends the owner the owner-read message: today vs after, one example, what goes wrong if it's mistaken, and the diff. Cherry-pick to `main` only after the owner's yes.
+- **As built (Task 2, 2026-12-13).** Commits `cf089c200..af492c88e` on `worktree-battle-map-spot`, with a Strict re-review `pass`. The owner-read message went out at 22:08 CT and the owner said yes at 23:00 CT. On main as `603d3da70` and `facc8266e`, pushed 23:02 CT 2026-12-13.
 
 ### Task 3: uw-stream timestamp guard (Phase 2a)
 
@@ -139,18 +142,20 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
 
 - Consumes: `parse_timestamp(v: Any) -> datetime | None` from `uw-stream/src/utils/timestamps.py`. It returns None outside `[MIN_PLAUSIBLE_MS, now + MAX_FUTURE_SKEW_MS]`, and for `None`, bools, `""` and non-finite values.
 
-- [ ] **Step 1: Write the failing tests.** Parametrize `executed_at` over `0`, `"0"`, `0.0`, `-1`, `946684799999` (one ms before 2000-01-01), `float("inf")` and `"Infinity"`:
+- [x] **Step 1: Write the failing tests.** Parametrize `executed_at` over `0`, `"0"`, `0.0`, `-1`, `946684799999` (one ms before 2000-01-01), `float("inf")` and `"Infinity"`:
   - `test_flow_alert_implausible_executed_at_falls_back_to_end_time`: with a valid `end_time`, the row's `created_at` equals `end_time`;
   - `test_flow_alert_implausible_executed_at_and_end_time_is_rejected`: `_transform` returns None, and `rate_limited_log` records `kind="missing_executed_at"`;
   - `test_flow_alert_out_of_window_start_and_end_time_become_null`;
   - `test_net_flow_implausible_time_is_rejected`: for `time` = `0` and `"Infinity"`, `_transform` returns None with `kind="missing_time"` and raises nothing.
-- [ ] **Step 2: Run the tests and confirm they fail.** From `uw-stream/`, run `.venv/Scripts/python -m pytest tests -k "implausible or out_of_window" -q`. Expected: FAIL, with 1970 datetimes or an `OverflowError`.
-- [ ] **Step 3: Implement.** Both handlers parse every epoch field through `parse_timestamp`. `created_at = parse_timestamp(executed_at) or parse_timestamp(end_time)`, and only then the existing `missing_executed_at` rejection. Remove both `_ms_epoch_to_dt` copies.
+- [x] **Step 2: Run the tests and confirm they fail.** From `uw-stream/`, run `.venv/Scripts/python -m pytest tests -k "implausible or out_of_window" -q`. Expected: FAIL, with 1970 datetimes or an `OverflowError`.
+- [x] **Step 3: Implement.** Both handlers parse every epoch field through `parse_timestamp`. `created_at = parse_timestamp(executed_at) or parse_timestamp(end_time)`, and only then the existing `missing_executed_at` rejection. Remove both `_ms_epoch_to_dt` copies.
   - `parse_timestamp` rejects `Decimal`. If the existing tests feed `Decimal`, convert the input with `str(v)` first.
   - This narrows what the handlers accept: an int, a finite float, or a string of digits. A fractional string such as `"1726670327692.5"` is now rejected, and the row falls back to `end_time` or is dropped. UW sends integer milliseconds, so this is the intended reading; add one test that pins it.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run the full `pytest` from `uw-stream/`. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.** Run `npm run review` plus ruff; review tier Full. Commit `fix(uw-stream): Reject implausible epoch timestamps on flow alerts and net flow`. Push after 15:00 CT.
+- [x] **Step 4: Run the tests and confirm they pass.** Run the full `pytest` from `uw-stream/`. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.** Run `npm run review` plus ruff; review tier Full. Commit `fix(uw-stream): Reject implausible epoch timestamps on flow alerts and net flow`. Push after 15:00 CT.
 - [ ] **Step 6: Backfill.** If 0b found 1970 `created_at` rows, the owner runs the one-off UPDATE from the spec, setting `created_at` from `raw_payload` `end_time`. Hand-check two rows first (memory `feedback_spot_check_backfill_output`).
+  - Waiting on the owner. The UPDATE is `docs/tmp/retire-ws-crons/flow-alerts-1970-backfill.sql` in the main checkout.
+- **As built (Task 3, 2026-12-13).** Commits `e520f8261..d55c1003d`, on main as `0e8db4a55`, `59cadff93` and `72b508ece`, pushed 22:25 CT 2026-12-13. Review tier Full, with one fix round for minor findings only.
 
 ### Task 5: Delete `fetch-gex-strike-expiry-etfs` (Phase 1b; gate: 0c passes)
 
@@ -253,7 +258,7 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
 - Produces: `def session_bounds(day: date) -> tuple[datetime, datetime] | None`, UTC-aware. It returns (09:30 ET open, close), where close is 16:00 ET, or 13:00 ET on a date in `EARLY_CLOSE_DATES`. It returns None on weekends and `MARKET_CLOSED_DATES`.
 - Produces: `NetFlowHandler.flushed_through: datetime | None`, None at start. `_flush` raises it to the newest `ts` in `rows` after `db.bulk_insert_ignore_conflict` returns, and never lowers it. A flush that raises leaves it unchanged. It is one value, not per ticker, so it stays bounded (R1). The spec's readiness rule (b) explains why it replaces an idle check.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - `test_session_bounds_full_day`: 2026-12-11 gives 14:30Z–21:00Z.
   - `test_session_bounds_early_close`: 2026-12-24 closes at 18:00Z.
   - `test_session_bounds_holiday_and_weekend_none`: 2026-12-25 and 2026-12-12.
@@ -261,10 +266,11 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - `test_flushed_through_takes_newest_ts_after_a_successful_flush`: rows stamped 14:31:02Z and 14:30:58Z give 14:31:02Z.
   - `test_flushed_through_never_moves_back`: a later flush of older rows leaves it at 14:31:02Z.
   - `test_flushed_through_unchanged_when_the_flush_raises`.
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `pytest tests -k "session_bounds or flushed_through" -q`. Expected: FAIL.
-- [ ] **Step 3: Implement both.** The existing parity test against `src/data/marketHours.ts` must still pass. `ts` is the second element of a `NetFlowHandler` row (`_COLUMNS`); read its index from `_COLUMNS`, not a literal.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Add session bounds and the net-flow write mark`. It can go out with Task 7b.
+- [x] **Step 2: Run the tests and confirm they fail.** Run `pytest tests -k "session_bounds or flushed_through" -q`. Expected: FAIL.
+- [x] **Step 3: Implement both.** The existing parity test against `src/data/marketHours.ts` must still pass. `ts` is the second element of a `NetFlowHandler` row (`_COLUMNS`); read its index from `_COLUMNS`, not a literal.
+- [x] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Add session bounds and the net-flow write mark`. It can go out with Task 7b.
+- **As built (Task 7a, 2026-12-13).** Commits `72b508ece..b81163885`, review clean after 2 fix rounds (comment edits only). It shipped with Task 7b in the overnight uw-stream batch: main `0c47d7c62..5405bec5c`, pushed 00:16 CT 2026-12-14.
 
 ### Task 7b: The `run_rollups` task, with no passes yet (uw-stream)
 
@@ -314,7 +320,7 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - A wake a pass asks for is floored at `_MIN_WAKE_S = 1` s after now (the next UTC minute boundary has no floor), and every scheduler iteration ends in `asyncio.sleep(0)`. Without both, a `next_wake` that isn't ahead of the clock spun the loop about 2000 times before a sibling task ran.
   - `rollup_loop_failed` is filed per loop and pass: its source is `scheduler:<pass>` or `heartbeat:<pass>` when one pass's `is_active` or `next_wake` raised (`_report_loop_failure`), and the bare loop name when the whole iteration failed. The first pass to raise doesn't hide the next one for the rest of the session.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - `test_run_rollups_runs_active_pass_and_records_success`.
   - `test_failed_pass_alarms_once_per_session_and_loop_continues`.
   - `test_fire_once_alternating_sessions_fires_once_each`: calls for D, D−1, D, D−1 send two events.
@@ -330,10 +336,11 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
     - `test_rollups_task_crash_exits_like_other_background_tasks`, following the existing `run_drop_reporter` crash test;
     - `test_rollups_gets_the_net_flow_mark_when_net_flow_is_joined`, and `None` when it isn't.
   - `test_metrics_body_has_rollups_key`, and in `test_pipeline_stats.py`, `test_minute_line_has_rollup_last_success`.
-- [ ] **Step 2: Run the tests and confirm they fail.** Run `pytest tests/test_rollups.py tests/test_main.py -q`. Expected: FAIL (`ModuleNotFoundError: rollups`).
-- [ ] **Step 3: Implement** to the interfaces above.
-- [ ] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
-- [ ] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Add the rollups background task`. Push after 15:00 CT. With `build_passes` returning `[]`, it does nothing.
+- [x] **Step 2: Run the tests and confirm they fail.** Run `pytest tests/test_rollups.py tests/test_main.py -q`. Expected: FAIL (`ModuleNotFoundError: rollups`).
+- [x] **Step 3: Implement** to the interfaces above.
+- [x] **Step 4: Run the tests and confirm they pass.** Run the full `pytest`. Expected: PASS.
+- [x] **Step 5: Verify, review and commit.** Run the gate plus ruff; review tier Full. Commit `feat(uw-stream): Add the rollups background task`. Push after 15:00 CT. With `build_passes` returning `[]`, it does nothing.
+- **Shipped (Task 7b).** Commits `e80e8df62`, `cd69b1965`, `427f7f460`, `d0154308d` and `117cf8330`, review clean after 2 fix rounds. It went out with Task 7a in main `0c47d7c62..5405bec5c`, pushed 00:16 CT 2026-12-14.
 
 ### Task 8: Net-flow pass into `flow_data` (Phase 3a; gate: 0a passes)
 
@@ -456,15 +463,16 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - leave the `[45, 41]` in `test_on_appends_two_mirrors_after_the_unchanged_six` alone. It counts the option_trades mirror shards, which don't change.
 - Modify: `uw-stream/README.md` (the production list, the conn5 row 41 → 42, and "86 net_flow" → 87)
 
-- [ ] **Step 1: Add `net_flow:SPX` to `PRODUCTION` only. Run the test and confirm it fails.** Run `pytest tests/test_channel_shards.py -q`. Expected: FAIL in `test_off_gives_todays_six_shards_exactly`, with 42 against the pinned 41.
-- [ ] **Step 2: Update the pin and its comment. Run the test and confirm it passes.** Same command. Expected: PASS. Then make the README match. No code changes in this task: the test pins the production layout that the new variable will produce.
-- [ ] **Step 3: Verify, review and commit.** Run the gate plus ruff; review tier Light. Commit `chore(uw-stream): Join net_flow:SPX`.
-- [ ] **Step 4: Set the variable and push (main session, after 15:00 CT).**
+- [x] **Step 1: Add `net_flow:SPX` to `PRODUCTION` only. Run the test and confirm it fails.** Run `pytest tests/test_channel_shards.py -q`. Expected: FAIL in `test_off_gives_todays_six_shards_exactly`, with 42 against the pinned 41.
+- [x] **Step 2: Update the pin and its comment. Run the test and confirm it passes.** Same command. Expected: PASS. Then make the README match. No code changes in this task: the test pins the production layout that the new variable will produce.
+- [x] **Step 3: Verify, review and commit.** Run the gate plus ruff; review tier Light. Commit `chore(uw-stream): Join net_flow:SPX`.
+- [x] **Step 4: Set the variable and push (main session, after 15:00 CT).**
   - Set Railway `WS_CHANNELS` through the CLI with stdin, never printing the value (memory `feedback_railway_cli_sets_secrets`). Push the commit the same evening.
   - First check `railway variable set --help` for whether setting a variable redeploys by itself and how to skip that. Set it without a redeploy, then push, so the push's redeploy is the only drop of the feed. If the CLI can't skip it, set the variable after 15:00 CT and accept two redeploys.
   - The `net_flow` handler is already registered, so the variable-before-handler order (memory `project_uw_stream_ws_channels_deploy_order`) doesn't bind here.
   - Next session, confirm the join ack and `SPX` rows in `ws_net_flow_per_ticker`.
   - Tell the owner that conn5 is now at 42 of 45, and that the IV-capture spec's +3 would make it 45/45.
+- **As built (Task 10, 2026-12-14).** Review `pass` (Light). On main as `ad04b9cd6`. `WS_CHANNELS` was set through stdin with `--skip-deploys`, then pushed 16:42 CT 2026-12-14. Railway deploy `fab51578` joined all 9 sockets, and conn5 acked 42 of 42, so UW accepted `net_flow:SPX`. On 12-15 `ws_net_flow_per_ticker` held 14,128 `SPX` rows (14:30Z–21:59Z) next to 26,064 `SPXW`.
 
 ### Task 11: SPX net flow (Phase 4b; after 5 sessions of SPX ticks; owner sign-off)
 
@@ -497,7 +505,7 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
     - `trade_volume_catchup`: every day 07:00–07:30 CT, every 5 min.
   - A done set of `(pass, date)`, in process, the same shape as Task 8's. Once a date has rows (written, or found already present), neither pass queries it again. So a normal evening costs one query after the write, not one every 5 min until 17:30 CT. Evict dates older than today ET − `WS_OPTION_TRADES_RETENTION_DAYS` (R1).
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - `test_roots_drift_matches_strike_iv_tickers` and `test_retention_days_matches_ts`. Read `api/_lib/constants.ts` with a regex, skipping when `api/` is absent, as `test_interval_ba.py::test_multi_leg_codes_match_the_ts_list` does.
   - `test_root_folding_and_underlyings_params`.
   - `test_eligible_sessions_friday_read_sat_sun_mon`: Friday 12-11 is eligible on Saturday and Sunday and not on Monday, matching `CUTOFF_SQL`.

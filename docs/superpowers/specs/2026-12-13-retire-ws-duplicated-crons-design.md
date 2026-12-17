@@ -560,13 +560,19 @@ Day 1 ran on 2026-12-14. The full result files are in `docs/tmp/retire-ws-crons/
   - NDX cannot be paired: REST writes the front monthly expiry (12-18), the websocket today's.
   - Ask and bid volume pass (lowest QQQ put 0.954).
   - Minutes with a strike within ±20 points of spot missing: SPY 46.92%, QQQ 10.51%, both over `QUIET_STRIKE_DROP_MAX` as the spec words it (as a share of strike-minutes they are 1.87% and 0.62%). Ruling 15 takes the spec's reading, so Phase 1b widens the latest-row window to the session.
-  - Sessions 2 and 3: 12-15 and 12-16.
+- **0c, sessions 2 (12-15) and 3 (12-16).** Files `0c-session2-2026-12-15.md` and `0c-session3-2026-12-16.md`.
+  - Websocket rows on 389–390 of 390 minutes for all three tickers; median receive lag 15–33 s. Both pass.
+  - Gamma-OI correlation: SPY passes both sessions (lowest 0.99034). QQQ misses one side each session: the put at 0.98691 on 12-15, the call at 0.98226 on 12-16 (put 0.99200).
+  - A control on 12-16 (QQQ, the same 53 strikes, 1,711 pairs per group) shows timing explains part of the miss, not all of it. Pairs within 1 minute give put 0.99450 and call 0.98387; longer gaps give 0.98346 and 0.96282.
+  - NDX: 0 pairs both sessions. REST writes the 12-18 monthly and the websocket the same-day expiry. An NDX same-day expiry existed on each of the three sessions (Mon–Wed).
+  - Ask and bid volume pass both sessions (lowest 0.9927, on 12-15).
+  - Quiet-strike share of minutes is over 2% on every ticker and session (12-16: SPY 43.85%, QQQ 27.44%, NDX ±500 6.67%), so Task 5 Step 2 widened the window.
 - **0e, trade volume (Phase 5).** 496,242 rows in 08:30–15:00 CT, under `TRADE_VOLUME_ROWS_PER_DAY_ASK` (523,853 over the whole UTC day). EXPLAIN: SPXW 2.91 s, SPY 2.93 s and QQQ 2.57 s run a parallel sequential scan of the 13 GB heap and do not use `ws_option_trades_ticker_executed_idx`; NVDA and SMH use it. All are under `TRADE_VOLUME_STATEMENT_BAR`; without parallel workers the estimate is 8–9 s. REST wrote 41,908 rows that day.
 
 Open after day 1:
 
 - ~~The 0a cutoff, 60 s or 90 s.~~ Settled 2026-12-14: the owner chose 90 s.
 - Whether Phase 5 runs one statement over all 17 labels instead of one per label, given the sequential scans (before Task 12).
-- The QQQ put correlation goes to the owner with sessions 2 and 3's numbers if it still misses. NDX needs an exemption from the pairing test.
+- ~~The QQQ put correlation goes to the owner with sessions 2 and 3's numbers if it still misses. NDX needs an exemption from the pairing test.~~ Settled 2026-12-16, 18:48 CT: the owner accepted the QQQ misses and the NDX exemption and retired the ETF cron (Task 5).
 - RUTW GEX: no rows under any label; cause unknown.
 - NDXP heatmap history on a third Friday: the read takes the newest `NDX` row per strike for that expiry. Since 12-08 only the rollup writes `NDX` rows, each with its own day's expiry, and expiry 2026-11-20 has rows from 11-20 only, so nothing older mixes in. A rerun of `scripts/backfill-strike-exposure.mjs` (NDX monthly) would bring earlier-day rows back.
