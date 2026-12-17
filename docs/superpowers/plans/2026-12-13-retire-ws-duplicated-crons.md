@@ -177,13 +177,26 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
 - Modify: `docs/superpowers/specs/2026-12-12-cron-monitor-trim.md` (append to the status line that its counts predate these removals)
 - Modify, if it has landed: the cron-monitor trim's job table (Global Constraints)
 
-- [ ] **Step 1: Delete and edit as listed.** Then confirm nothing still names the job or the gate: `grep -rn "fetch-gex-strike-expiry-etfs\|isFuturesRthCt" api src uw-stream scripts docs/ARCHITECTURE.md vercel.json` should return no hits. The file lists come from a grep on 2026-12-13, so trust a fresh grep over them.
-- [ ] **Step 2 (only if 0c's quiet-strike share is over 2%): widen the window.** In `getLatestGexPerStrikeWithDeltas`, the latest-row window becomes the session, and the LAG window keeps 35 min.
+- [x] **Step 1: Delete and edit as listed.** Then confirm nothing still names the job or the gate: `grep -rn "fetch-gex-strike-expiry-etfs\|isFuturesRthCt" api src uw-stream scripts docs/ARCHITECTURE.md vercel.json` should return no hits. The file lists come from a grep on 2026-12-13, so trust a fresh grep over them.
+- [x] **Step 2 (only if 0c's quiet-strike share is over 2%): widen the window.** In `getLatestGexPerStrikeWithDeltas`, the latest-row window becomes the session, and the LAG window keeps 35 min.
   - Write the failing pglite test first: `it('keeps a strike whose last row is 50 minutes old')`. Its setup applies the migration that creates `gex_strike_0dte` as well as #111: the `rest_series` CTE reads `gex_strike_0dte` even when it is gated off. Run it, implement, and run it again.
   - This step ships with the rest of Task 5 (owner's choice, 2026-12-13). Give it its own commit, so it can be reverted alone. Task 5's owner notice says the ladder may now keep strikes whose last update is older than 35 minutes, with 0c's quiet-strike share.
-- [ ] **Step 3: Run the cron and helper tests.** Run `npx vitest run api/__tests__/cron-schedules.test.ts api/__tests__/api-helpers.test.ts`. Expected: PASS.
-- [ ] **Step 4: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-gex-strike-expiry-etfs; uw-stream writes the same rows`. Push after 15:00 CT.
+- [x] **Step 3: Run the cron and helper tests.** Run `npx vitest run api/__tests__/cron-schedules.test.ts api/__tests__/api-helpers.test.ts`. Expected: PASS.
+- [x] **Step 4: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-gex-strike-expiry-etfs; uw-stream writes the same rows`. Push after 15:00 CT.
 - [ ] **Step 5: Delete the Sentry monitor (main session).** Delete `fetch-gex-strike-expiry-etfs` the same evening with `sentry-cli`. If the CLI isn't authorized, ask the owner to delete it in the Sentry UI.
+
+- **As built (Task 5, 2026-12-16).**
+  - **Gate:** the owner said yes at 18:48 CT 2026-12-16 and accepted 0c as it stood. QQQ missed the 0.99 gamma-OI bar in all three sessions. NDX can't be paired: REST held the monthly expiry, WS the same-day one. SPY passed. The owner then asked to ship that night, and allowed the production EXPLAIN outside the 18:00–05:00 CT no-Neon-SQL window.
+  - **Step 2 query (Ruling 30):** a recursive skip-scan over the UNIQUE `(ticker, expiry, strike, ts_minute)` index, plus one LATERAL latest-row probe per strike. The first draft's `GROUP BY strike` used a bitmap heap scan over the whole session, 35K blocks and 2.06 s for NDX.
+  - **Production EXPLAIN of the final text:** NDX for the 2026-12-16 session ran 658 ms on a partly cold cache, 3,720 buffers, index paths only. That is 412 strikes, 150 of them quiet; SPY goes from 158 strikes to 175.
+  - **Fix rounds:**
+    - Ruling 34 kept the SPX REST fallback. `ws_count` counts only rows inside the window, and the window is `GREATEST(at − 35 min, ET midnight)`. While SPX falls back, the WS quiet strikes are left out.
+    - The other rounds were review minors: the Δ% comments now say no panel reads Δ%, and the pglite header was corrected.
+  - **Commits:** on main as `7a04c1ac5`, `361292630`, `ae43899fe`, `a274c0cfe`, `ac1e26eca`, `1f5af1c68`, `ba3d432d6`, `4dc721894` and `562917cad`, cherry-picked over `be4197ced`. Pushed 21:03:39 CT. Railway `cea397ec` came up with all nine shards acked (352 channels).
+  - **CI:** App Tests 1/4 lost a worker ("Worker exited unexpectedly") with every test green. The rerun passed.
+  - **Revert units (Ruling 35):**
+    - Step 2 alone = `7a04c1ac5` + `ba3d432d6` + `4dc721894` + `562917cad`, plus the `docs/ARCHITECTURE.md` clause "reads each strike's latest row from the whole ET session, with Δ% over the last 35 minutes only" from `ac1e26eca`.
+    - The retirement = `361292630` + `ae43899fe` + `a274c0cfe` + `ac1e26eca` + `1f5af1c68`.
 
 ### Task 6: Whale flow from `ws_flow_alerts`; delete `fetch-flow-alerts` (Phase 2b; gate: 0b passes, at least one session after Task 3; owner read)
 
