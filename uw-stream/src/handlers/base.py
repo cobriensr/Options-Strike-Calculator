@@ -39,10 +39,13 @@ import asyncio
 import contextlib
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Literal
 
 from bounded import run_bounded
 from config import settings
-from db import single_attempt
+from db import is_row_data_error, single_attempt
 from logger_setup import log
 from sentry_setup import capture_exception, capture_message
 from state import state
@@ -76,6 +79,46 @@ BLOCK_PUT_TIMEOUT_S = 0.05
 # hour. Every failure is still logged; this is only the Sentry rate.
 TICK_REPORT_INTERVAL_S = 600.0
 
+# Extra ``_flush`` calls one failed batch may spend finding its bad rows (see
+# ``Handler._isolate_bad_rows``; spec 2026-12-16-uw-stream-flush-bad-row-isolation, D3).
+# One bad row in N costs about 2·ceil(log2 N): 18 for a 500-row batch, 26 for 5,000, so
+# 64 covers two bad rows in the largest batch, and a failure that hits every row costs
+# 65 calls instead of 2N - 1. A bound, not a knob.
+SPLIT_CALL_BUDGET = 64
+
+# After a split that dropped every row or ran out of budget, the handler counts its
+# failed flushes lost without splitting them for this long (D3's cooldown). A failure
+# that hits every row, or a share of every batch, then costs one full split a minute.
+SPLIT_COOLDOWN_S = 60.0
+
+# Why ``Handler._isolate_bad_rows`` stopped: ``done`` when it reached every row.
+SplitStop = Literal["done", "budget", "error", "shutdown"]
+
+
+@dataclass(slots=True)
+class SplitOutcome:
+    """What ``Handler._isolate_bad_rows`` did with rows whose write failed.
+
+    ``written`` sums what the sub-calls returned (``len(subset)`` for a None), as
+    ``write_count`` counts: a DO NOTHING conflict counts 0. ``dropped`` holds the single
+    rows that failed with a row-data error and ``first_dropped_error`` the first of their
+    errors, None when the input's one row was dropped without a call (its error is the
+    caller's). ``unresolved`` holds the rows it never wrote because it stopped early:
+    ``stop_reason`` ``budget`` after ``SPLIT_CALL_BUDGET`` calls, ``error`` on an error
+    that is not row data, ``shutdown`` once ``_stopping`` was set. ``stop_error`` is the
+    error that stopped it: that error, or for ``budget`` the last row-data error before
+    the budget ran out. ``dropped`` and ``unresolved`` keep arrival order.
+    """
+
+    written: int = 0
+    dropped: list[tuple] = field(default_factory=list)
+    first_dropped_error: Exception | None = None
+    unresolved: list[tuple] = field(default_factory=list)
+    calls: int = 0
+    stop_reason: SplitStop = "done"
+    stop_error: Exception | None = None
+
+
 # Sentinel pushed into a handler's queue by ``drain()`` to wake the
 # consumer when it's parked in ``wait_for(queue.get())``. The consumer
 # checks for object identity (not equality) so any incoming dict from
@@ -98,6 +141,13 @@ class Handler(ABC):
     # ``_flush`` shares no mutable state between calls and its writes commit in
     # either order (``ON CONFLICT DO NOTHING`` on a source key does).
     flush_concurrency: int = 1
+
+    # Whether a flush that fails on bad rows is split so the rest are written. Then
+    # ``_safe_flush`` calls ``_flush`` again on halves of the failed batch, in order, down
+    # to single rows, and loses only the rows that still fail (``_isolate_bad_rows``).
+    # Same opt-in rule as ``flush_concurrency``: a subclass sets it True only when calling
+    # its ``_flush`` again on a subset of the same rows, in order, is safe.
+    isolate_bad_rows: bool = False
 
     def __init__(self, name: str) -> None:
         if self.flush_concurrency < 1:
@@ -146,6 +196,9 @@ class Handler(ABC):
         # then. Two scalars, touched only on the consumer task.
         self._tick_last_report: float | None = None
         self._tick_failures_not_sent: int = 0
+        # The split's cooldown (``_may_split``): the monotonic time until which a failed
+        # flush is counted lost without a split. None until a split first starts one.
+        self._split_cooldown_until: float | None = None
 
     # ------------------------------------------------------------------
     # Producer side — called by the router on every payload.
@@ -523,24 +576,37 @@ class Handler(ABC):
         when the subclass returns an int; otherwise it falls back to
         ``len(rows)`` so legacy subclasses without a return value are
         unaffected. A flush that raises adds ``len(rows)`` to
-        ``lost_rows``: those rows are not retried after this. The exception is
-        a task that is being cancelled: whatever the flush raised then is the
-        cancel unwinding, so it is re-raised and nothing is counted.
+        ``lost_rows``: those rows are not retried after this, unless the split
+        below takes them up. The exception is a task that is being cancelled:
+        whatever the flush raised then is the cancel unwinding, so it is
+        re-raised and nothing is counted.
 
         The flush stats (``flushes``, ``flush_rows``, ``flush_seconds`` and the
         interval maxima, see ``HandlerMetrics``) time the ``await
         self._flush(rows)`` alone, so retries and backoff inside it count and
         the failure bookkeeping below does not. They are recorded on success and
         on failure, and on neither when the task is being cancelled.
+
+        The split (``isolate_bad_rows``; spec
+        2026-12-16-uw-stream-flush-bad-row-isolation, D4): when ``_may_split``
+        holds (an opted-in handler, more than one row, a row-data error, no
+        shutdown, no cooldown), the batch is not lost whole. ``_flush_split``
+        writes it again in halves and counts what came of it: ``write_attempted``
+        still once, ``write_count`` what the halves wrote, ``lost_rows`` the rows
+        dropped or left unresolved, and one flush record timed over the first
+        call and the split. It reports one capture and one ``flush failed`` line
+        only when it lost rows. Every other failure takes the path above.
         """
         flush_s: float | None = None  # set once _flush has returned or raised
+        split_after: Exception | None = None  # a row-data error the split takes up
+        # Read before the try, so the split below can time the first call with it.
+        started = time.monotonic()
         try:
             # Inside the try so a hypothetical state.handler() failure
             # is caught by the same except — preserves the "flush wrapped
             # so a DB error never kills the drain loop" contract even if
             # the metrics surface ever grows beyond pure dict access.
             state.handler(self.name).write_attempted += len(rows)
-            started = time.monotonic()
             try:
                 inserted = await self._flush(rows)
             finally:
@@ -557,18 +623,157 @@ class Handler(ABC):
             # lost a second time (the deadline event already reported them).
             if (task := asyncio.current_task()) is not None and task.cancelling():
                 raise
-            if flush_s is not None:
-                self._record_flush(len(rows), flush_s)
-            state.handler(self.name).lost_rows += len(rows)
-            capture_exception(
-                exc,
-                tags={"component": "handler", "channel": self.name, "stage": "flush"},
-                context={"batch_size": len(rows)},
+            if self._may_split(rows, exc):
+                # Only note the error here. The split runs below, outside this
+                # block: an exception raised inside it would carry this batch-wide
+                # error as its ``__context__``, which Sentry sends with every event.
+                split_after = exc
+            else:
+                if flush_s is not None:
+                    self._record_flush(len(rows), flush_s)
+                state.handler(self.name).lost_rows += len(rows)
+                capture_exception(
+                    exc,
+                    tags={"component": "handler", "channel": self.name, "stage": "flush"},
+                    context={"batch_size": len(rows)},
+                )
+                log.error(
+                    "flush failed",
+                    extra={"channel": self.name, "batch_size": len(rows), "err": str(exc)},
+                )
+        if split_after is not None:
+            await self._flush_split(rows, split_after, started)
+
+    def _may_split(self, rows: list[tuple], exc: Exception) -> bool:
+        """Whether a failed flush of ``rows`` is split instead of lost whole (D4).
+
+        Only for a handler that opted in (``isolate_bad_rows``), a batch of more than
+        one row and a row-data error (``db.is_row_data_error``). Never once shutdown has
+        begun (``_stopping``): the drain writes its final slices under
+        ``DRAIN_DEADLINE_S``, and up to ``SPLIT_CALL_BUDGET`` more calls, each with its
+        own ``command_timeout``, could only push it past and lose the slices after. And
+        not during a cooldown. The clock is read last, and only once a split has set one.
+        """
+        return (
+            self.isolate_bad_rows
+            and len(rows) > 1
+            and is_row_data_error(exc)
+            and not self._stopping
+            and (
+                self._split_cooldown_until is None or time.monotonic() >= self._split_cooldown_until
             )
-            log.error(
-                "flush failed",
-                extra={"channel": self.name, "batch_size": len(rows), "err": str(exc)},
+        )
+
+    async def _flush_split(self, rows: list[tuple], first_error: Exception, started: float) -> None:
+        """Split a batch whose first write failed on row data, and count the outcome (D4).
+
+        ``first_error`` is that write's error and ``started`` the clock reading taken
+        before it, so one flush record covers the first call and the split. The counts
+        go in once, at the end. A cancel during the split passes up from
+        ``_isolate_bad_rows`` with nothing counted, as in ``_safe_flush``.
+
+        The cooldown (D3) starts when the split dropped every row (then no sub-call
+        succeeded, whatever count a success returns) or ran out of budget. A split
+        stopped by an error that is not row data, or by shutdown, never starts it: that
+        is the database's state or the process's, not the rows'.
+        """
+        outcome = await self._isolate_bad_rows(rows, self._flush)
+        ended = time.monotonic()
+        lost = len(outcome.dropped) + len(outcome.unresolved)
+        metrics = state.handler(self.name)
+        metrics.write_count += outcome.written
+        metrics.lost_rows += lost
+        self._record_flush(len(rows), ended - started)
+        if outcome.stop_reason == "budget" or len(outcome.dropped) == len(rows):
+            self._split_cooldown_until = ended + SPLIT_COOLDOWN_S
+        if lost == 0:
+            log.info(
+                "flush split recovered",
+                extra={"channel": self.name, "batch_size": len(rows), "split_calls": outcome.calls},
             )
+            return
+        # Report the error that stopped the split, else the first dropped row's, else the
+        # first call's: a shutdown stop with nothing dropped, whose sample is then the
+        # batch's first row.
+        error = outcome.stop_error or outcome.first_dropped_error or first_error
+        sample = outcome.dropped[0] if outcome.dropped else rows[0]
+        context = {
+            "batch_size": len(rows),
+            "lost_rows": lost,
+            "split_calls": outcome.calls,
+            "stop_reason": outcome.stop_reason,
+            "sample": str(sample)[:500],
+        }
+        capture_exception(
+            error,
+            tags={"component": "handler", "channel": self.name, "stage": "flush"},
+            context=context,
+        )
+        log.error("flush failed", extra={"channel": self.name, **context, "err": str(error)})
+
+    async def _isolate_bad_rows(
+        self,
+        rows: list[tuple],
+        write: Callable[[list[tuple]], Awaitable[int | None]],
+    ) -> SplitOutcome:
+        """Write ``rows`` again in halves, down to single rows, dropping those that fail (D3).
+
+        ``rows`` already failed one ``write`` with a row-data error, and that call is
+        not repeated: the split starts with the two halves, and a one-row input is
+        dropped at once. It works an explicit stack, depth first, left half before
+        right, so the rows it writes go in arrival order, which a last-write-wins
+        upsert, the ``futures_blocks`` reported-at tie rule and ``net_flow``'s
+        ``flushed_through`` mark rely on. A subset that fails with a row-data error is
+        halved again, and a single row that does is dropped. Anything else stops the
+        split: an error that is not row data, ``SPLIT_CALL_BUDGET`` calls made, or
+        shutdown (``_stopping``, checked before each call, so a split cannot hold a
+        drain past its deadline). A ``CancelledError``, or any error raised while the
+        task is being cancelled, is re-raised at once.
+
+        It does no accounting and leaves the cooldown alone: the caller counts the
+        ``SplitOutcome`` and decides. ``_safe_flush`` passes ``self._flush`` as
+        ``write``.
+        """
+        outcome = SplitOutcome()
+        if len(rows) == 1:
+            outcome.dropped.append(rows[0])
+            return outcome
+        last_error: Exception | None = None  # the latest row-data error, for a budget stop
+        half = len(rows) // 2
+        stack = [(half, len(rows)), (0, half)]  # (start, end) ranges, leftmost on top
+        while stack:
+            if self._stopping:
+                outcome.stop_reason = "shutdown"
+                break
+            if outcome.calls >= SPLIT_CALL_BUDGET:
+                outcome.stop_reason, outcome.stop_error = "budget", last_error
+                break
+            start, end = stack.pop()
+            part = rows[start:end]
+            outcome.calls += 1
+            try:
+                inserted = await write(part)
+            except Exception as exc:
+                if (task := asyncio.current_task()) is not None and task.cancelling():
+                    raise
+                if not is_row_data_error(exc):
+                    outcome.stop_reason, outcome.stop_error = "error", exc
+                    stack.append((start, end))  # not written: unresolved with the rest
+                    break
+                last_error = exc
+                if len(part) == 1:
+                    outcome.dropped.append(part[0])
+                    if outcome.first_dropped_error is None:
+                        outcome.first_dropped_error = exc
+                else:
+                    middle = (start + end) // 2
+                    stack.extend(((middle, end), (start, middle)))
+                continue
+            outcome.written += inserted if isinstance(inserted, int) else len(part)
+        # The ranges left are disjoint, leftmost on top: read from the top, they give
+        # the rows in arrival order.
+        outcome.unresolved = [row for start, end in reversed(stack) for row in rows[start:end]]
+        return outcome
 
     async def _safe_tick(self) -> None:
         """Run ``_on_tick`` wrapped so a failing tick never kills the consumer.

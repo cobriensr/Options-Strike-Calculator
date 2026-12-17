@@ -184,7 +184,10 @@ Single asyncio process:
      The three `held_*` fields are the rows a handler keeps overnight;
      they are explained under Night mode (futures), below.
      `lost_rows` counts the rows of flushes that failed after the DB
-     retries; ON CONFLICT dedup skips don't count. `dupes_dropped` counts the
+     retries; ON CONFLICT dedup skips don't count. When a handler that
+     sets `isolate_bad_rows` splits a batch that failed on bad rows, only
+     the rows the split dropped or left unresolved count in `lost_rows`;
+     the rows it wrote count in `write_count`. `dupes_dropped` counts the
      second copies of a trade that the mirror sockets deliver and the
      option-trade handlers drop before their queue. It is not backpressure,
      so it never reaches `drop_count` or the drop reporter. `single_copy`

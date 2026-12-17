@@ -3,10 +3,11 @@
 Spec: docs/superpowers/specs/2026-12-16-uw-stream-flush-bad-row-isolation.md.
 This file holds the pieces in the order they land: ``db.is_row_data_error``, the
 predicate that says an error belongs to the rows rather than to the statement or the
-connection (D1); the split in ``Handler._safe_flush`` and the per-handler opt-in
-follow.
+connection (D1); the split in ``Handler._safe_flush``, its helper
+``Handler._isolate_bad_rows`` and its cooldown (D3, D4), driven through a test-local
+handler whose ``_flush`` fails on chosen rows; the per-handler opt-in follows.
 
-No real database. Every error is a real asyncpg exception class, built as asyncpg
+No real database. Every database error is a real asyncpg exception class, built as asyncpg
 builds it, so ``sqlstate`` is set the way it is in production: as a class attribute
 for an error asyncpg raises client-side (``asyncpg.exceptions.DataError``), and as an
 instance attribute, copied from the server's ``C`` field, for an error read off the
@@ -15,11 +16,21 @@ wire (``PostgresError.new``).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import math
+from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
+
 import asyncpg.exceptions
 import asyncpg.exceptions._base
 import pytest
 
+import db
+import handlers.base as base_mod
 from db import is_row_data_error
+from handlers.base import Handler
+from state import state
 
 _exc = asyncpg.exceptions
 
@@ -121,3 +132,676 @@ def test_a_postgres_error_with_no_sqlstate_is_not_a_row_data_error():
     assert exc.sqlstate is None
 
     assert is_row_data_error(exc) is False
+
+
+# ----------------------------------------------------------------------
+# The split in Handler._safe_flush (D3, D4)
+# ----------------------------------------------------------------------
+
+_HANDLER = "flush-isolation-test"
+_TAGS = {"component": "handler", "channel": _HANDLER, "stage": "flush"}
+
+# Errors that are not row data: each fails every row alike, so none may start a split.
+_NOT_ROW_DATA = [
+    pytest.param(lambda: TimeoutError("command_timeout"), id="TimeoutError"),
+    pytest.param(
+        lambda: _exc.QueryCanceledError("canceling statement due to statement timeout"),
+        id="QueryCanceledError-57014",
+    ),
+    pytest.param(
+        lambda: _exc.DeadlockDetectedError("deadlock detected"), id="DeadlockDetected-40P01"
+    ),
+]
+
+
+@pytest.fixture
+def reports(monkeypatch):
+    """A clean handlers map; Sentry captures and log lines recorded, not sent.
+
+    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``, and
+    ``errors`` / ``infos`` every ``log.error`` / ``log.info`` call as ``(msg, extra)``.
+    """
+    saved = dict(state.handlers)
+    state.handlers.clear()
+    seen = SimpleNamespace(captured=[], errors=[], infos=[])
+    monkeypatch.setattr(
+        base_mod, "capture_exception", lambda exc, **kw: seen.captured.append((exc, kw))
+    )
+    monkeypatch.setattr(base_mod, "capture_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        base_mod.log, "error", lambda msg, *_a, **kw: seen.errors.append((msg, kw.get("extra")))
+    )
+    monkeypatch.setattr(
+        base_mod.log, "info", lambda msg, *_a, **kw: seen.infos.append((msg, kw.get("extra")))
+    )
+    yield seen
+    state.handlers.clear()
+    state.handlers.update(saved)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """``handlers.base``'s monotonic clock, at ``clock.t`` until the test moves it.
+
+    Only the module's own ``time`` name is replaced, so asyncio's clock is untouched,
+    and it gives a value on every read, however many the split takes.
+    """
+    now = SimpleNamespace(t=1_000.0)
+    monkeypatch.setattr(base_mod, "time", SimpleNamespace(monotonic=lambda: now.t))
+    return now
+
+
+class _Recording(Handler):
+    """``_flush`` writes each row's ``seq`` in order, or raises. Not opted in.
+
+    A call that holds a seq in ``bad`` raises a fresh ``asyncpg.exceptions.DataError``,
+    recorded in ``raised`` with the call's seqs. So does a call of ``fail_from`` rows or
+    more, though no row is bad: a statement that fails only for the batch as a whole.
+    ``on_call`` runs first on every call and may block, raise or set ``_stopping``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(name=_HANDLER)
+        self.bad: set[int] = set()
+        self.fail_from: int | None = None
+        self.returns_zero = False
+        self.on_call: Callable[[list[int]], Awaitable[None]] | None = None
+        self.calls: list[list[int]] = []
+        self.written: list[int] = []
+        self.raised: list[tuple[list[int], BaseException]] = []
+
+    def _transform(self, payload: dict) -> tuple | None:
+        return (payload["seq"],)
+
+    async def _flush(self, rows: list[tuple]) -> int:
+        seqs = [row[0] for row in rows]
+        self.calls.append(seqs)
+        if self.on_call is not None:
+            await self.on_call(seqs)
+        bad = [seq for seq in seqs if seq in self.bad]
+        if bad or (self.fail_from is not None and len(rows) >= self.fail_from):
+            exc = _exc.DataError(f"invalid input in rows {bad}")
+            self.raised.append((seqs, exc))
+            raise exc
+        self.written.extend(seqs)
+        return 0 if self.returns_zero else len(rows)
+
+    def raised_for(self, seqs: list[int]) -> BaseException:
+        """The error the call with exactly these seqs raised."""
+        (exc,) = [exc for call_seqs, exc in self.raised if call_seqs == seqs]
+        return exc
+
+
+class _Rows(_Recording):
+    """Opted in."""
+
+    isolate_bad_rows = True
+
+
+def _rows(n: int) -> list[tuple]:
+    return [(seq,) for seq in range(n)]
+
+
+def _assert_todays_failure(reports, h: Handler, exc: BaseException, batch_size: int) -> None:
+    """Today's report of a failed flush: the whole batch lost, one capture, one log line."""
+    assert reports.captured == [(exc, {"tags": _TAGS, "context": {"batch_size": batch_size}})]
+    assert reports.errors == [
+        ("flush failed", {"channel": _HANDLER, "batch_size": batch_size, "err": str(exc)})
+    ]
+    assert reports.infos == []
+    metrics = state.handler(h.name)
+    assert metrics.lost_rows == batch_size
+    assert metrics.write_attempted == batch_size
+    assert metrics.write_count == 0
+
+
+def _split_failure(reports) -> tuple[BaseException, dict]:
+    """The one capture and the one ``flush failed`` line of a split that lost rows.
+
+    Both carry the same context; returns the captured exception and that context.
+    """
+    assert len(reports.captured) == 1
+    exc, kwargs = reports.captured[0]
+    assert kwargs["tags"] == _TAGS
+    context = kwargs["context"]
+    assert set(context) == {"batch_size", "lost_rows", "split_calls", "stop_reason", "sample"}
+    assert reports.errors == [("flush failed", {"channel": _HANDLER, **context, "err": str(exc)})]
+    assert reports.infos == []
+    return exc, context
+
+
+async def _until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
+    """Poll until ``predicate()`` holds; fail with a plain message, not a hang."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            pytest.fail("condition not reached within the timeout")
+        await asyncio.sleep(0.005)
+
+
+async def _cancel(task: asyncio.Task) -> None:
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(BaseException):
+        await task
+
+
+def test_the_owner_numbers():
+    """Spec D3, open questions 2 and 9: 64 extra calls, then 60 s without splitting."""
+    assert base_mod.SPLIT_CALL_BUDGET == 64
+    assert base_mod.SPLIT_COOLDOWN_S == 60.0
+    assert Handler.isolate_bad_rows is False
+
+
+async def test_one_bad_row_in_the_middle_of_500_loses_only_that_row(reports):
+    h = _Rows()
+    h.bad = {250}
+    rows = [(seq, "x" * 600 if seq == 250 else "") for seq in range(500)]
+
+    await h._safe_flush(rows)
+
+    assert h.written == [seq for seq in range(500) if seq != 250]  # in arrival order
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (500, 499, 1)
+    assert (metrics.flushes, metrics.flush_rows) == (1, 500)  # one record for the lot
+    exc, context = _split_failure(reports)
+    assert exc is h.raised_for([250])  # the dropped row's own error
+    assert context["batch_size"] == 500
+    assert context["lost_rows"] == 1
+    assert context["stop_reason"] == "done"
+    assert context["sample"] == str(rows[250])[:500]
+    assert len(context["sample"]) == 500
+    assert context["split_calls"] == len(h.calls) - 1
+    assert context["split_calls"] <= 2 * math.ceil(math.log2(500))  # 18
+
+
+async def test_two_bad_rows_in_5000_are_both_dropped_within_the_budget(reports):
+    h = _Rows()
+    h.bad = {1234, 3777}
+
+    await h._safe_flush(_rows(5000))
+
+    assert h.written == [seq for seq in range(5000) if seq not in h.bad]
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (4998, 2)
+    exc, context = _split_failure(reports)
+    assert exc is h.raised_for([1234])  # the first dropped row's error
+    assert context["stop_reason"] == "done"
+    assert context["lost_rows"] == 2
+    assert context["sample"] == str((1234,))
+    assert context["split_calls"] == len(h.calls) - 1
+    assert context["split_calls"] <= base_mod.SPLIT_CALL_BUDGET
+
+
+async def test_a_split_writes_the_halves_left_before_right_in_arrival_order(reports):
+    h = _Rows()
+    h.bad = {5}
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [
+        [0, 1, 2, 3, 4, 5, 6, 7],  # the first call, not repeated by the split
+        [0, 1, 2, 3],
+        [4, 5, 6, 7],
+        [4, 5],
+        [4],
+        [5],  # dropped
+        [6, 7],
+    ]
+    assert h.written == [0, 1, 2, 3, 4, 6, 7]
+    _, context = _split_failure(reports)
+    assert context["split_calls"] == 6
+
+
+async def test_every_row_bad_stops_at_the_budget_and_counts_the_rest_lost(reports):
+    h = _Rows()
+    h.bad = set(range(500))
+
+    await h._safe_flush(_rows(500))
+
+    assert len(h.calls) == 1 + base_mod.SPLIT_CALL_BUDGET  # 65, not 2N - 1
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (0, 500)
+    exc, context = _split_failure(reports)
+    assert exc is h.raised[-1][1]  # the last error before the budget ran out
+    assert context["stop_reason"] == "budget"
+    assert context["split_calls"] == base_mod.SPLIT_CALL_BUDGET
+    assert context["lost_rows"] == 500
+    assert context["sample"] == str((0,))  # the first row dropped
+
+
+@pytest.mark.parametrize("make_error", _NOT_ROW_DATA)
+async def test_a_non_row_data_error_on_the_first_call_takes_todays_path(reports, make_error):
+    h = _Rows()
+    h.bad = {5}  # a bad row too: the error decides, not the rows
+    error = make_error()
+
+    async def fail(_seqs: list[int]) -> None:
+        raise error
+
+    h.on_call = fail
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [list(range(8))]  # no split
+    _assert_todays_failure(reports, h, error, 8)
+
+
+@pytest.mark.parametrize("make_error", _NOT_ROW_DATA)
+async def test_a_non_row_data_error_during_the_split_stops_it(reports, make_error):
+    h = _Rows()
+    h.bad = {0}
+    error = make_error()
+
+    async def fail_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            raise error
+
+    h.on_call = fail_the_right_half
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls[-1] == [4, 5, 6, 7]  # nothing after the error
+    assert h.written == [1, 2, 3]
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (3, 5)  # row 0 dropped, 4-7 unresolved
+    exc, context = _split_failure(reports)
+    assert exc is error  # the stopping error, over the dropped row's
+    assert context["stop_reason"] == "error"
+    assert context["lost_rows"] == 5
+    assert context["split_calls"] == 6
+    assert context["sample"] == str((0,))
+
+
+@pytest.mark.parametrize("as_error", [False, True], ids=["CancelledError", "InterfaceError"])
+async def test_a_cancel_mid_split_is_reraised_and_counts_nothing(reports, as_error):
+    """asyncpg can turn a cancel into InterfaceError mid-unwind; either way the split
+    re-raises at once and counts nothing, though its left half was written."""
+    h = _Rows()
+    h.bad = {3}
+    entered = asyncio.Event()
+
+    async def block_the_right_half(seqs: list[int]) -> None:
+        if seqs == [2, 3]:
+            entered.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                if as_error:
+                    raise _exc.InterfaceError("connection is closed") from None
+                raise
+
+    h.on_call = block_the_right_half
+    task = asyncio.create_task(h._safe_flush(_rows(4)))
+    await _until(lambda: entered.is_set() or task.done())
+    assert entered.is_set(), "the split never reached the right half"
+    assert h.written == [0, 1]
+
+    task.cancel()
+    with pytest.raises(_exc.InterfaceError if as_error else asyncio.CancelledError):
+        await task
+
+    metrics = state.handler(h.name)
+    assert metrics.write_attempted == 4  # bumped before the first call, as today
+    assert (metrics.write_count, metrics.lost_rows, metrics.flushes) == (0, 0, 0)
+    assert (reports.captured, reports.errors, reports.infos) == ([], [], [])
+
+
+async def test_a_one_row_batch_takes_todays_path(reports):
+    h = _Rows()
+    h.bad = {0}
+
+    await h._safe_flush(_rows(1))
+
+    assert h.calls == [[0]]
+    _assert_todays_failure(reports, h, h.raised_for([0]), 1)
+
+
+async def test_a_handler_that_has_not_opted_in_takes_todays_path(reports):
+    h = _Recording()  # the base default
+    h.bad = {2}
+
+    await h._safe_flush(_rows(4))
+
+    assert h.calls == [[0, 1, 2, 3]]
+    _assert_todays_failure(reports, h, h.raised_for([0, 1, 2, 3]), 4)
+
+
+async def test_a_row_data_error_while_stopping_takes_todays_path(reports):
+    h = _Rows()
+    h.bad = {1}
+    h._stopping = True  # shutdown has begun
+
+    await h._safe_flush(_rows(4))
+
+    assert h.calls == [[0, 1, 2, 3]]
+    _assert_todays_failure(reports, h, h.raised_for([0, 1, 2, 3]), 4)
+
+
+async def test_a_bad_row_in_a_drain_slice_loses_the_slice_without_a_split(reports):
+    h = _Rows()
+    h.bad = {2}
+    single_attempt: list[bool] = []
+
+    async def note_single_attempt(_seqs: list[int]) -> None:
+        single_attempt.append(db._single_attempt.get())
+
+    h.on_call = note_single_attempt
+    h._batch = _rows(4)
+    h._stopped.set()  # no consumer was started, so drain() must not wait for one
+
+    assert await h.drain() == 4
+
+    assert h.calls == [[0, 1, 2, 3]]
+    assert single_attempt == [True]  # the drain's final slice
+    _assert_todays_failure(reports, h, h.raised_for([0, 1, 2, 3]), 4)
+
+
+async def test_a_shutdown_mid_split_stops_at_the_next_sub_call(reports):
+    """Nothing dropped: the capture falls back to the first call's error, and the
+    sample to the batch's first row."""
+    h = _Rows()
+    h.bad = {3}
+
+    async def sigterm_lands(seqs: list[int]) -> None:
+        if seqs == [0, 1]:
+            h._stopping = True
+
+    h.on_call = sigterm_lands
+
+    await h._safe_flush(_rows(4))
+
+    assert h.calls == [[0, 1, 2, 3], [0, 1]]  # no call for [2, 3]
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (2, 2)
+    exc, context = _split_failure(reports)
+    assert exc is h.raised_for([0, 1, 2, 3])
+    assert context["stop_reason"] == "shutdown"
+    assert context["split_calls"] == 1
+    assert context["lost_rows"] == 2
+    assert context["sample"] == str((0,))
+
+
+async def test_a_split_that_writes_every_row_reports_recovered(reports):
+    h = _Rows()
+    h.fail_from = 8  # only the whole batch fails
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [list(range(8)), [0, 1, 2, 3], [4, 5, 6, 7]]
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (8, 8, 0)
+    assert (reports.captured, reports.errors) == ([], [])
+    assert reports.infos == [
+        ("flush split recovered", {"channel": _HANDLER, "batch_size": 8, "split_calls": 2})
+    ]
+
+
+async def test_a_split_whose_sub_calls_return_zero_is_recovered_and_starts_no_cooldown(reports):
+    """A DO NOTHING conflict returns 0 and still succeeds: recovered, no cooldown."""
+    h = _Rows()
+    h.fail_from = 4
+    h.returns_zero = True
+
+    await h._safe_flush(_rows(4))
+    await h._safe_flush(_rows(4))  # at once: a cooldown would refuse this split
+
+    assert len(h.calls) == 6  # two splits of three calls each
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (0, 0)
+    assert (reports.captured, reports.errors) == ([], [])
+    recovered = ("flush split recovered", {"channel": _HANDLER, "batch_size": 4, "split_calls": 2})
+    assert reports.infos == [recovered, recovered]
+
+
+async def test_the_split_runs_outside_the_except_block(reports):
+    """An error raised inside an ``except`` carries the handled error as
+    ``__context__``, and Sentry walks it: no sub-call's error may carry the first,
+    batch-wide one."""
+    h = _Rows()
+    h.bad = {2}
+
+    await h._safe_flush(_rows(4))
+
+    first = h.raised_for([0, 1, 2, 3])
+    exc, _ = _split_failure(reports)
+    assert exc is h.raised_for([2])
+    assert [seqs for seqs, _ in h.raised] == [[0, 1, 2, 3], [2, 3], [2]]
+    assert [e.__context__ for _, e in h.raised[1:]] == [None, None]
+    assert exc.__context__ is not first
+
+
+async def test_one_flush_record_covers_the_first_call_and_the_split(reports, clock):
+    h = _Rows()
+    h.bad = {5}
+
+    async def one_second(_seqs: list[int]) -> None:
+        clock.t += 1.0
+
+    h.on_call = one_second
+
+    await h._safe_flush(_rows(8))
+
+    assert len(h.calls) == 7
+    metrics = state.handler(h.name)
+    assert (metrics.flushes, metrics.flush_rows, metrics.interval_batch_max) == (1, 8, 8)
+    assert metrics.flush_seconds == pytest.approx(7.0)
+    assert metrics.interval_flush_max_s == pytest.approx(7.0)
+
+
+# ----------------------------------------------------------------------
+# The cooldown (D3)
+# ----------------------------------------------------------------------
+
+
+async def _calls_for_one_flush(h: _Recording, n: int) -> int:
+    before = len(h.calls)
+    await h._safe_flush(_rows(n))
+    return len(h.calls) - before
+
+
+async def test_an_all_dropped_split_turns_splitting_off_for_60_seconds(reports, clock):
+    h = _Rows()
+    h.bad = {0, 1, 2, 3}
+
+    assert await _calls_for_one_flush(h, 4) == 7  # every row dropped, nothing succeeded
+    assert state.handler(h.name).lost_rows == 4
+
+    clock.t = 1_000.0 + 59.0
+    reports.captured.clear()
+    reports.errors.clear()
+    assert await _calls_for_one_flush(h, 4) == 1  # no split: lost as today
+    assert reports.captured == [(h.raised[-1][1], {"tags": _TAGS, "context": {"batch_size": 4}})]
+    assert state.handler(h.name).lost_rows == 8
+
+    clock.t = 1_000.0 + 60.0
+    assert await _calls_for_one_flush(h, 4) == 7  # the cooldown is over
+
+
+async def test_a_budget_stop_with_rows_written_turns_splitting_off_for_60_seconds(reports, clock):
+    h = _Rows()
+    h.bad = set(range(0, 500, 7))  # a burst: more bad rows than the budget can isolate
+
+    await h._safe_flush(_rows(500))
+
+    _, context = _split_failure(reports)
+    assert context["stop_reason"] == "budget"
+    assert state.handler(h.name).write_count > 0  # it wrote rows, and still stops splitting
+
+    clock.t = 1_000.0 + 59.0
+    assert await _calls_for_one_flush(h, 500) == 1
+
+    clock.t = 1_000.0 + 60.0
+    assert await _calls_for_one_flush(h, 500) == 1 + base_mod.SPLIT_CALL_BUDGET
+
+
+@pytest.mark.parametrize("make_error", _NOT_ROW_DATA)
+async def test_a_split_stopped_by_a_non_row_data_error_starts_no_cooldown(
+    reports, clock, make_error
+):
+    h = _Rows()
+    h.bad = {0}
+
+    async def fail_the_right_half(seqs: list[int]) -> None:
+        if seqs == [2, 3]:
+            raise make_error()
+
+    h.on_call = fail_the_right_half
+    await h._safe_flush(_rows(4))  # [0, 1] splits, row 0 dropped, then [2, 3] fails
+    _, context = _split_failure(reports)
+    assert context["stop_reason"] == "error"
+
+    h.on_call = None
+    assert await _calls_for_one_flush(h, 4) == 5  # splits again at the same instant
+
+
+async def test_a_split_stopped_by_shutdown_starts_no_cooldown(reports, clock):
+    h = _Rows()
+    h.bad = {0, 1, 2, 3}
+
+    async def sigterm_lands(seqs: list[int]) -> None:
+        if seqs == [0]:
+            h._stopping = True
+
+    h.on_call = sigterm_lands
+    await h._safe_flush(_rows(4))
+    _, context = _split_failure(reports)
+    assert context["stop_reason"] == "shutdown"
+
+    # Only to look: no shutdown ends in practice, and while one runs nothing splits.
+    h._stopping = False
+    h.on_call = None
+    assert await _calls_for_one_flush(h, 4) == 7
+
+
+# ----------------------------------------------------------------------
+# The helper on its own: Handler._isolate_bad_rows (D3)
+# ----------------------------------------------------------------------
+
+
+async def test_the_helper_drops_a_one_row_input_without_another_call(reports):
+    h = _Rows()
+    calls: list[list[tuple]] = []
+
+    async def write(rows: list[tuple]) -> int:
+        calls.append(rows)
+        return len(rows)
+
+    outcome = await h._isolate_bad_rows([(7,)], write)
+
+    assert calls == []
+    assert outcome.dropped == [(7,)]
+    assert outcome.first_dropped_error is None  # it is the caller's first error
+    assert (outcome.written, outcome.unresolved, outcome.calls) == (0, [], 0)
+    assert (outcome.stop_reason, outcome.stop_error) == ("done", None)
+
+
+async def test_the_helper_leaves_what_it_did_not_reach_unresolved_in_arrival_order(reports):
+    """Stopped two levels down, the rows left sit in three ranges on the stack."""
+    h = _Rows()
+    outage = TimeoutError("command_timeout")
+
+    async def write(rows: list[tuple]) -> int:
+        if [row[0] for row in rows] == [0, 1]:
+            raise outage
+        raise _exc.DataError("invalid input")
+
+    outcome = await h._isolate_bad_rows(_rows(8), write)
+
+    assert (outcome.stop_reason, outcome.stop_error) == ("error", outage)
+    assert outcome.unresolved == _rows(8)
+    assert (outcome.written, outcome.dropped, outcome.calls) == (0, [], 2)
+
+
+async def test_the_helper_stops_on_the_budget_with_the_last_error(reports):
+    h = _Rows()
+    raised: list[tuple[int, BaseException]] = []  # (rows in the call, its error)
+
+    async def every_row_bad(rows: list[tuple]) -> int:
+        raised.append((len(rows), _exc.DataError("invalid input")))
+        raise raised[-1][1]
+
+    rows = _rows(100)
+    outcome = await h._isolate_bad_rows(rows, every_row_bad)
+
+    assert outcome.stop_reason == "budget"
+    assert outcome.calls == len(raised) == base_mod.SPLIT_CALL_BUDGET
+    assert outcome.stop_error is raised[-1][1]
+    assert outcome.first_dropped_error is next(exc for size, exc in raised if size == 1)
+    assert outcome.dropped[0] == (0,)
+    assert outcome.dropped + outcome.unresolved == rows  # nothing written, all in order
+    assert outcome.written == 0
+
+
+async def test_the_helper_checks_for_shutdown_before_each_sub_call(reports):
+    h = _Rows()
+    h._stopping = True
+    calls: list[list[tuple]] = []
+
+    async def write(rows: list[tuple]) -> int:
+        calls.append(rows)
+        return len(rows)
+
+    outcome = await h._isolate_bad_rows(_rows(4), write)
+
+    assert calls == []
+    assert (outcome.stop_reason, outcome.unresolved, outcome.calls) == ("shutdown", _rows(4), 0)
+
+
+async def test_the_helper_does_no_accounting_and_starts_no_cooldown(reports):
+    """Its caller counts and decides the cooldown; Interval B/A will reuse it (D6)."""
+    h = _Rows()
+
+    async def every_row_bad(_part: list[tuple]) -> int:
+        raise _exc.DataError("invalid input")
+
+    outcome = await h._isolate_bad_rows(_rows(4), every_row_bad)
+
+    assert (outcome.dropped, outcome.stop_reason) == (_rows(4), "done")  # all dropped
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (0, 0, 0)
+    assert metrics.flushes == 0
+    assert (reports.captured, reports.errors, reports.infos) == ([], [], [])
+
+    h.bad = {1}
+    assert await _calls_for_one_flush(h, 4) > 1  # _safe_flush still splits
+
+
+async def test_a_split_holds_one_writer_slot_while_the_other_slot_writes(monkeypatch, reports):
+    class _TwoWriters(_Rows):
+        flush_concurrency = 2
+
+    h = _TwoWriters()
+    h.bad = {1}
+    gate = asyncio.Event()
+
+    async def hold_the_split(seqs: list[int]) -> None:
+        if seqs == [0]:  # the split's first sub-call
+            await gate.wait()
+
+    h.on_call = hold_the_split
+    monkeypatch.setattr(h, "_batch_size", 2)
+    monkeypatch.setattr(h, "_batch_interval", 60.0)
+    run = asyncio.create_task(h.run())
+    try:
+        await h.enqueue({"seq": 0})
+        await h.enqueue({"seq": 1})
+        await _until(lambda: [0] in h.calls)  # batch (0, 1) failed; its split is waiting
+
+        await h.enqueue({"seq": 2})
+        await h.enqueue({"seq": 3})
+        await _until(lambda: h.written == [2, 3])  # the other writer took batch (2, 3)
+        assert state.handler(h.name).lost_rows == 0  # the split has not finished
+
+        gate.set()
+        await _until(lambda: state.handler(h.name).lost_rows == 1)
+    finally:
+        gate.set()
+        await _cancel(run)
+
+    assert h.calls == [[0, 1], [0], [2, 3], [1]]
+    assert h.written == [2, 3, 0]
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (4, 3, 1)
+    _, context = _split_failure(reports)
+    assert (context["batch_size"], context["sample"]) == (2, str((1,)))

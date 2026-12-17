@@ -70,6 +70,9 @@ class HandlerMetrics:
     ``lost_rows`` counts the rows of every flush that ultimately failed
     (``_flush`` raised once the db retries were spent), so a dedup skip
     never counts. With ``drop_count`` it is the total the handler lost.
+    When a handler that sets ``isolate_bad_rows`` splits a batch that failed
+    on bad rows, only the rows the split dropped or left unresolved count
+    here; the rows its halves wrote count in ``write_count``.
     For ``futures_trades`` it counts the prints in a failed day flush, which
     overstates the bars actually lost, or the bars of a dropped held write (a
     non-transient failure of the hourly night write, or a failed shutdown write),
