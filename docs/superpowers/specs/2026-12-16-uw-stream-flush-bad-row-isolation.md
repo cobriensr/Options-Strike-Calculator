@@ -63,13 +63,15 @@ A base helper, for example `Handler._isolate_bad_rows(rows, write)`. It does no 
 - **A single row** that fails with a row-data error is dropped.
 - **Any other error** during the split stops it. Rows not yet written stay unresolved. In `_safe_flush` they are counted lost, as today.
 - **Budget:** `SPLIT_CALL_BUDGET = 64` extra `_flush` calls per failed batch. One bad row in N costs about `2·ceil(log2 N)` extra calls: 18 for 500 rows, 26 for 5,000, so 64 covers two bad rows in the largest batch. When the budget runs out, what's left unresolved is counted lost, with its own stop reason. A failure that hits every row then costs at most 65 calls instead of 2N−1.
+- **Time:** `SPLIT_TIME_LIMIT_S = 30.0`, measured from the helper's start (owner decision, open question 10). Before each sub-call, after the shutdown and budget checks, the helper reads the clock. Past the limit it stops with stop reason `time`, and what's left is unresolved (counted lost). Its stop error is the last row-data error before it stopped, as for `budget`. On a healthy Neon (about 50–300 ms a call) the full 65 calls take 1–20 s, so the limit binds only when Neon is slow: at 5 s a call, a split would otherwise hold its writer for about 5 minutes while the queue fills and drop-oldest evicts. The check sits between calls, so a sub-call already running finishes: one call can carry the split past 30 s by up to its `command_timeout`.
 - **Cancel:** any `CancelledError`, and any exception while `asyncio.current_task().cancelling()` is true, is re-raised at once, and nothing is counted. This matches `_safe_flush` today. Rows an earlier half wrote are then missing from `write_count`. The drain-deadline event counts the whole batch, as it does today.
 - **Shutdown:** before each sub-call the helper checks `self._stopping`. If shutdown has begun, it stops with stop reason `shutdown`, and what's left is unresolved (counted lost). A split already running when SIGTERM lands then can't hold the consumer past the 30 s drain deadline.
 - **Written count:** the sum of the sub-calls' return values, as `write_count` counts today (rows the database took, so a DO NOTHING conflict counts 0). "Recovered" in D4 means nothing dropped and nothing unresolved, not a written count equal to the batch.
 - **Input:** the helper takes rows whose write has already failed once with a row-data error. It doesn't repeat that call. It starts with the two halves, and a one-row input is dropped at once.
 - **Cooldown:** after certain splits, the handler skips splitting for its failed flushes over the next 60 s and counts them lost as today (owner decision, open questions 2 and 9). "Succeeded" below means a sub-call returned without raising, whatever count it returned: a DO NOTHING conflict, a `bulk_upsert_if_newer` skip or a `_hold` all return 0 and still succeed. The cooldown starts when either holds:
   - the split ends with every row dropped and no sub-call succeeded. A failure that hits every row (a migration whose new NOT NULL or CHECK every row breaks is class 23, so D1 lets it through) then costs one full split per minute per writer, not 65 calls on every batch. Per writer: `OptionTradesHandler` runs two flush tasks (`flush_concurrency` 2), and both can pass the cooldown check before either split ends and starts it, so that handler can make two full splits in a cooldown cycle;
-  - the split stops on the budget (stop reason `budget`), whatever it wrote. A lasting partial failure (bad rows in a share of every batch) is then capped the same way. The cost, accepted by the owner: for 60 s after a burst that uses up the budget, a batch with one bad row loses the whole batch, as it does today.
+  - the split stops on the budget (stop reason `budget`), whatever it wrote. A lasting partial failure (bad rows in a share of every batch) is then capped the same way. The cost, accepted by the owner: for 60 s after a burst that uses up the budget, a batch with one bad row loses the whole batch, as it does today;
+  - the split stops on the time limit (stop reason `time`), whatever it wrote. A time stop means Neon is slow, and a split in the next 60 s would hold the writer again while the queue fills.
 
   A split stopped by a transient or other non-row-data error, or by shutdown, never starts the cooldown. That error is the database's state, not the rows'.
 
@@ -83,8 +85,8 @@ The path is unchanged unless all five hold: `isolate_bad_rows` is True, `len(row
 - `write_count += written` and `lost_rows += dropped + unresolved`, both applied once at the end.
 - One `_record_flush(len(rows), seconds)` covers the first call and the split.
 - When `dropped + unresolved > 0`: one `capture_exception` (tags `stage=flush`) and one `"flush failed"` log line, both with context `batch_size`, `lost_rows`, `split_calls`, `stop_reason` and a `str(...)[:500]` sample of a lost row (which one: below). When the split started the D3 cooldown, the context also holds `cooldown_s` (`SPLIT_COOLDOWN_S`). That event is the only place an operator learns that the next 60 s of failed batches are lost whole: those carry only `batch_size`. A split that starts the cooldown always lost rows, so the key always reaches a report; a split that doesn't start it carries no such key.
-  - The exception captured is, in order: the error that stopped the split, if one did (a non-row-data error, or the last error before the budget ran out); else the first dropped row's error; else the first call's error. The last case is a shutdown stop with nothing dropped: there's no other error.
-  - The sample is the first dropped row; else, when nothing was dropped (a stop on shutdown, an error or the budget), the first row left unresolved. That list is never empty then: the rows lost are the dropped plus the unresolved. The batch's first row is no sample: an earlier half may have written it.
+  - The exception captured is, in order: the error that stopped the split, if one did (a non-row-data error, or the last error before the budget or the time ran out); else the first dropped row's error; else the first call's error. The last case is a shutdown stop with nothing dropped: there's no other error.
+  - The sample is the first dropped row; else, when nothing was dropped (a stop on shutdown, an error, the budget or the time), the first row left unresolved. That list is never empty then: the rows lost are the dropped plus the unresolved. The batch's first row is no sample: an earlier half may have written it.
 - When the split writes every row (the first error didn't repeat on any subset): no capture, no `"flush failed"` log, and nothing added to `lost_rows`. One info log, `"flush split recovered"`, with `batch_size` and `split_calls`.
 
 A one-row batch, a handler that hasn't opted in, and every non-row-data error keep today's behavior exactly. Existing tests that assert one capture and one `"flush failed"` log (for example `TestFlushFailure::test_db_reject_is_surfaced_by_safe_flush`, one row) still pass unchanged.
@@ -112,11 +114,11 @@ The checks run in this order:
 
 After a split, dropped rows go to `lost_rows` and written rows to `write_count`. Rows left unresolved depend on why the split stopped:
 
-| Stop reason                                                    | Unresolved rows                                                                                                                                                       |
-| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| a transient error                                              | stay held (`_held = unresolved + _held[len(rows):]`). `_retry_held_write` runs, and the write returns before `_after_held_write`, the same as today's transient path. |
-| the budget, or an error that is neither transient nor row-data | dropped to `lost_rows`, the same as today's step 4                                                                                                                    |
-| shutdown (`_stopping`)                                         | dropped to `lost_rows`                                                                                                                                                |
+| Stop reason                                                                    | Unresolved rows                                                                                                                                                       |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a transient error                                                              | stay held (`_held = unresolved + _held[len(rows):]`). `_retry_held_write` runs, and the write returns before `_after_held_write`, the same as today's transient path. |
+| the budget, the time limit, or an error that is neither transient nor row-data | dropped to `lost_rows`, the same as today's step 4                                                                                                                    |
+| shutdown (`_stopping`)                                                         | dropped to `lost_rows`                                                                                                                                                |
 
 One capture, tagged `stage=held_write`, chosen by the same rule as D4.
 
@@ -135,7 +137,7 @@ One capture, tagged `stage=held_write`, chosen by the same rule as D4.
 - A single bad alert, including a one-alert list, is dropped: the helper's one-row rule. D4's `len(rows) > 1` condition applies only to `_safe_flush`.
 - Shutdown: the helper's `_stopping` check also stops an alert split. In the drain's final flush, a bad alert list is then re-queued and lost with the process, as today. The first plain insert still runs there, so good alerts are written and pushed, as today.
 - Single alerts that still fail are dropped and reported: one capture, tagged `stage=alert_flush`, with the dropped count and a sample row.
-- A non-row-data error (an outage), or the budget running out, stops the split. The unwritten alerts go back at the front of `_pending_alerts`, under the same `_PENDING_ALERTS_MAX` cap, and are reported with one capture tagged `stage=alert_flush`.
+- A non-row-data error (an outage), or the budget or the time limit running out, stops the split. The unwritten alerts go back at the front of `_pending_alerts`, under the same `_PENDING_ALERTS_MAX` cap, and are reported with one capture tagged `stage=alert_flush`.
 - In every case `_flush` returns the raw-tick count and does not re-raise for an alert failure. The raw ticks committed, so `lost_rows` no longer counts them. A cancel is the exception: it re-queues `pending` and re-raises, as today.
 
 **A bound check before queueing.** `_observe` checks each built alert row before it goes into `_pending_alerts`, and it checks only what Postgres would reject:
@@ -167,7 +169,7 @@ Each phase ships on its own, pushed after 15:00 CT and before 18:00 CT (night mo
 1. **Phase 1: the split in `_safe_flush`.** 15 files, past the soft five-file limit per phase. The exception is deliberate: ten of them are one-line opt-in flags, comments or docs, and shipping the flags apart from the helper would leave a release where they do nothing.
    - `uw-stream/src/db.py`: `is_row_data_error` and the D7 comments.
    - `uw-stream/src/handlers/night_hold.py`: the D7 comments only. Its behavior changes in Phase 2.
-   - `uw-stream/src/handlers/base.py`: `isolate_bad_rows`, the helper, `SPLIT_CALL_BUDGET`, and `_safe_flush`.
+   - `uw-stream/src/handlers/base.py`: `isolate_bad_rows`, the helper, `SPLIT_CALL_BUDGET`, `SPLIT_TIME_LIMIT_S`, and `_safe_flush`.
    - The six handler files: set `isolate_bad_rows = True`.
    - `interval_ba.py`: set it False explicitly, with a one-line reason.
    - `src/state.py`: the `lost_rows` docstring. `README.md`: what `lost_rows` counts, and the DataError note.
@@ -184,6 +186,7 @@ No real database: `uw-stream/conftest.py` stubs `asyncpg.connect` and `create_po
 - One bad row in the middle of 500: 499 written in order, 1 in `lost_rows`, one capture with `lost_rows=1` and the sample, and one `"flush failed"` log line.
 - Two bad rows in 5,000: both dropped, and the extra calls stay within the budget.
 - Every row bad: the split stops at the budget, everything left is counted lost, and the stop reason is `budget`.
+- A slow split: once `SPLIT_TIME_LIMIT_S` has passed since the helper started, it stops before the next sub-call with stop reason `time`, the rows left are counted lost, the stop error is the last row-data error, and the cooldown starts (`cooldown_s` in the report). A split still under the limit goes on.
 - Halves in order: an ordered fake records the sequence of rows written.
 - A non-row-data error before or during the split:
   - `TimeoutError`, `QueryCanceledError` (57014) and `DeadlockDetectedError` (40P01) before the split: no split, and the behavior is unchanged.
@@ -194,14 +197,14 @@ No real database: `uw-stream/conftest.py` stubs `asyncpg.connect` and `create_po
 - `_drain_inner` slices: a row-data error inside `single_attempt()` doesn't split, and the slice is counted lost as today.
 - A split that writes every row: no capture, no `"flush failed"` log, `lost_rows` unchanged.
 - The captured exception: the stopping error when one stopped the split, else the first dropped row's.
-- The sample: the first dropped row; with nothing dropped (a stop on shutdown, an error or the budget), the first row left unresolved, which is not the batch's first row when an earlier half wrote it.
-- `cooldown_s` in the report of a split that starts the cooldown (every row dropped, a `budget` stop), and in none that doesn't (rows dropped but not all, an error stop, a shutdown stop).
+- The sample: the first dropped row; with nothing dropped (a stop on shutdown, an error, the budget or the time), the first row left unresolved, which is not the batch's first row when an earlier half wrote it.
+- `cooldown_s` in the report of a split that starts the cooldown (every row dropped, a `budget` stop, a `time` stop), and in none that doesn't (rows dropped but not all, an error stop, a shutdown stop).
 - `is_row_data_error`: a table of the real asyncpg classes (22xxx, 23xxx, 54000 and its subclasses 54001, 54011 and 54023, 53xxx, 57014, 40P01, `TimeoutError`, `ValueError`, `TypeError`, `_base.DataError`). Also:
   - an `UnknownPostgresError` carrying a 22xxx or 23xxx sqlstate, built the way `PostgresMessage.new()` builds it, which is the case that made D1 check the SQLSTATE text;
   - a `PostgresError` whose `sqlstate` is None (an `UnknownPostgresError` built directly has none), which must return False, not raise.
 - The split runs outside `_safe_flush`'s `except`: a captured exception's `__context__` isn't the first, batch-wide error.
 - Shutdown during a steady-state split: the split stops at the next sub-call with stop reason `shutdown`.
-- The cooldown: an all-dropped split and a `budget` stop with rows written each turn off splitting for the next 60 s, and a split after that runs again. A split whose sub-calls all succeed but return 0 doesn't trigger it. A split stopped by a transient error or by shutdown doesn't trigger it.
+- The cooldown: an all-dropped split, a `budget` stop with rows written, and a `time` stop each turn off splitting for the next 60 s, and a split after that runs again. A split whose sub-calls all succeed but return 0 doesn't trigger it. A split stopped by a transient error or by shutdown doesn't trigger it.
 - A one-row input to the helper is dropped without another call.
 - A flush that fails with a row-data error while `_stopping` is True takes today's path: no split, one capture with the first call's error.
 - `tests/test_flush_stats.py`: its `_clock` is a finite iterator over `time.monotonic()`. The split path may read the clock more often, so a split test supplies enough ticks. The existing tests don't split and keep their tick counts.
@@ -215,7 +218,7 @@ No real database: `uw-stream/conftest.py` stubs `asyncpg.connect` and `create_po
 
 ## Data dependencies
 
-None. No migration, table, environment variable or API change. `SPLIT_CALL_BUDGET` is a module constant: a bound, not an operational knob (R7).
+None. No migration, table, environment variable or API change. `SPLIT_CALL_BUDGET` and `SPLIT_TIME_LIMIT_S` are module constants: bounds, not operational knobs (R7).
 
 ## Open questions (default picks)
 
@@ -238,3 +241,4 @@ None. No migration, table, environment variable or API change. `SPLIT_CALL_BUDGE
    - **Option A (as approved):** only "every row dropped". A short burst of bad rows never turns splitting off, but a lasting partial failure runs 65 calls a batch for as long as it lasts.
    - **Option B (the review's suggestion):** also start it when a split stops on the budget. That caps a lasting partial failure at one full split per minute per writer (two on `option_trades`, see D3). The cost: after a short burst that uses up the budget, the next 60 s of batches with one bad row lose the whole batch, as they do today.
    - **Decided 2026-12-16 (owner): option B.** The cooldown also starts on a `budget` stop (D3).
+10. **A time limit on a split** (raised by the final whole-branch review, 2026-12-16). The call budget bounds a split's calls, not its time. A row-data error that arrives while Neon is slow (several seconds a call) could hold a single-writer handler for minutes; its queue fills and drop-oldest evicts trades, which the drop reporter flags after the fact. With a limit, the rows the split hasn't reached (at most one batch) are counted lost instead. The cost if the limit is wrong: on a slow but healthy Neon, a split could stop early and lose rows it would have saved. **Decided 2026-12-16 (owner): add a 30 s limit, in Phase 1.** Stop reason `time`, which also starts the cooldown (D3).
