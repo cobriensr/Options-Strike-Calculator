@@ -16,15 +16,20 @@
  *   - A strike's latest row comes from the session: ET midnight of the anchor
  *     minute through the anchor, so a strike UW has not resent for hours
  *     stays on the ladder.
- *   - Δ% looks back only inside the 35 minutes before the anchor. A strike
- *     whose latest row is older than that has all five deltas null.
+ *   - Δ% looks back only inside the window, `GREATEST(anchor - 35 minutes,
+ *     ET midnight)` through the anchor (`window_from`). A strike whose latest
+ *     row is older than that has all five deltas null.
  *   - `at` bounds both the latest row and the Δ window from above.
- *   - SPX falls back to the legacy gex_strike_0dte table only when WS holds
- *     no row of the session.
+ *   - SPX falls back to the legacy gex_strike_0dte table when no strike has a
+ *     WS row in the window (`window_from` through the anchor). While it falls
+ *     back, the WS quiet strikes are left out. The other tickers have no
+ *     fallback and keep their quiet strikes.
  *
  * OLD_35_MINUTE_SQL is the statement as it stood before the session window
  * (e633c4055), kept verbatim as the reference: for every strike it returned,
- * the new statement must return the same row and the same deltas.
+ * the new statement must return the same row and the same deltas, for anchors
+ * at least 35 minutes after ET midnight. Before that the old window reached
+ * back into the previous evening, which the new one does not.
  *
  * The ET midnight is checked under two session time zones: UTC (Neon's) and
  * one that is neither UTC nor New York. A bound written without
