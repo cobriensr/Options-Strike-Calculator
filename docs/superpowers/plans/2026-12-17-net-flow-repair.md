@@ -486,7 +486,9 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
     restMalformed: number;
     restFirst: string | null;
     restLast: string | null;
+    restOtherDay: string | null; // the first tick `date` that is not the requested day
     shortMinutes?: number;
+    shortMinutesWithoutRest?: number; // short minutes REST has no row for
     preOpenShortMinutes?: number;
     closeMinuteShort?: boolean;
     tripped?: boolean;
@@ -501,7 +503,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
 
 **What changes in the cron:**
 
-1. **History part.** `fetchAndStore` keeps its fetch handling and now also returns `raw: NetPremTick[] | null` (null when the fetch failed) and `storeError: unknown` (null when the insert worked). `storeRows` moves inside a `try`; a rejection is recorded, not captured per ticker. **After the first store rejection that is a `TransientDbError`, later tickers skip `storeRows`** (a flag that is a local inside the handler, created per run and passed to `fetchAndStore`; never module state, which would outlive the request under Fluid Compute and stop every later run's stores, R1) and are recorded as transient store failures. Why: `storeRows` retries for about 33 s (`withDbRetry(…, 2, 10_000)`), so a hung Neon across ~50 tickers at concurrency 3 would take about 560 s and the function would be killed at its 300 s limit before the repair or the rethrow; with the flag, at most the 3 in-flight stores wait out their retries. `failedTickers` counts fetch and store failures together, so the message stays `` `${n} of ${TICKERS.length} tickers failed` `` and `deriveCronStatus(n, TICKERS.length)` gives `partial` or `error`.
+1. **History part.** `fetchAndStore` keeps its fetch handling and now also returns `raw: NetPremTick[] | null` (null when the fetch failed) and `storeError: unknown` (null when the insert worked). `storeRows` moves inside a `try`; a rejection is recorded, not captured per ticker. **After the first store rejection that is a `TransientDbError`, later tickers skip `storeRows`** (a flag that is a local inside the handler, created per run and passed to `fetchAndStore`; never module state, which would outlive the request under Fluid Compute and stop every later run's stores, R1) and are recorded as transient store failures. Why: `storeRows` retries for about 33 s (`withDbRetry(…, 2, 10_000)`), so a hung Neon across the 86 tickers (`TICKERS` on 2026-12-17) at concurrency 3, which is 29 rounds, would take about 950 s and the function would be killed at its 300 s limit before the repair or the rethrow; with the flag, at most the 3 in-flight stores wait out their retries. `failedTickers` counts fetch and store failures together, so the message stays `` `${n} of ${TICKERS.length} tickers failed` `` and `deriveCronStatus(n, TICKERS.length)` gives `partial` or `error`.
 2. **Previous-day fetch.** After the history `mapWithConcurrency`, `previous = priorTradingDay(today)` and a second `mapWithConcurrency(Object.keys(NET_FLOW_SOURCES), 3, …)` calls `withRetry(() => uwFetch(apiKey, `/stock/${t}/net-prem-ticks?date=${previous}`))`, catching to `null` with a `logger.warn` (no capture: check 2's alert is the capture). Nothing is stored for that day.
 3. **Repair, per source in `NET_FLOW_SOURCES`, for today then previous,** each in its own `try`; `nowMs = Date.now()`:
    - any history store failed with a `TransientDbError` → `neon_unavailable` for all four, silent (Neon is down; its reads would only wait out their own retries, and the next run's re-check covers today);

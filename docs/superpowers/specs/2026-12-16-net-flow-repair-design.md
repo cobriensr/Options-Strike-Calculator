@@ -70,7 +70,7 @@ The repair runs after the cron's per-ticker history work, and the two parts are 
 
 - Today a rejected history insert rejects the whole run. `storeRows` sits outside the try in `fetchAndStore`, and `mapWithConcurrency` is a `Promise.all`. In that case the repair would never run.
 - This spec changes that. A history write that fails is caught and recorded per ticker, without a Sentry capture per ticker.
-- **A Neon outage stops early (plan review, 2026-12-17).** Each store retries for about 33 s (`withDbRetry(…, 2, 10_000)` in `storeRows`), so a hung Neon across ~50 tickers at concurrency 3 would run about 560 s, past the function's 300 s limit, and nothing after it would run. So after the first store rejection that is a `TransientDbError`, later tickers don't try to store and are recorded as transient failures. The repair is then skipped for both days (`neon_unavailable`, silent): its reads would only wait out the same outage, and the next run's re-check covers today.
+- **A Neon outage stops early (plan review, 2026-12-17).** Each store retries for about 33 s (`withDbRetry(…, 2, 10_000)` in `storeRows`), so a hung Neon across the 86 tickers (`TICKERS` on 2026-12-17, the V3 and EXTENDED lottery universes joined) at concurrency 3, which is 29 rounds of up to three, would run about 950 s (29 x 33 s), past the function's 300 s limit, and nothing after it would run. So after the first store rejection that is a `TransientDbError`, later tickers don't try to store and are recorded as transient failures. The repair is then skipped for both days (`neon_unavailable`, silent): its reads would only wait out the same outage, and the next run's re-check covers today.
 - After the repair (or its skip):
   - if every recorded failure is a `TransientDbError`, the first one is rethrown, so the wrapper's db-timeout path (a warning plus `cron.db_timeout`) handles a Neon outage as it does today;
   - otherwise one Sentry capture names the failed tickers and the first error, and the status follows `deriveCronStatus` (`partial`, or `error` when every ticker failed).
@@ -230,15 +230,16 @@ The cron's metadata gains, per source and day:
 
 - the short-minute count;
 - the pre-open short-minute count;
+- how many short minutes have no row in REST's answer (`shortMinutesWithoutRest`, Phase 2): the minutes the neighbors rule fills with zeros, counted before anything writes;
 - labels inserted and updated (or "would" counts in Phase 2);
 - the largest difference;
 - whether the day tripped;
-- the REST tick count, duplicate count, and first and last `tape_time`. These are recorded on every run, holidays and skips included.
+- the REST tick count, duplicate count, first and last `tape_time`, and the first `date` on the answer that is not the requested day (`restOtherDay`, null when every tick has it). These are recorded on every run, holidays and skips included.
 
 ### Not in scope
 
 - **Days before ship.** The cron repairs today and the previous trading day only, so its first run also covers the session before it. Phase 0 lists the short minutes on every session since the cutover (2026-12-16). If an earlier one has some, the owner decides.
-- **The previous day's history rows.** The re-check fetches only SPY and QQQ for the previous day, so it doesn't re-store `net_flow_per_ticker_history`. When Vercel skips a run, no cron stores that day's history for any of the ~50 tickers, as today; `scripts/backfill-net-prem-ticks.mjs --from --to` fills it by hand. Re-storing it automatically would take the full ~50-call fetch a second time each day. That gap predates this spec.
+- **The previous day's history rows.** The re-check fetches only SPY and QQQ for the previous day, so it doesn't re-store `net_flow_per_ticker_history`. When Vercel skips a run, no cron stores that day's history for any of the 86 tickers, as today; `scripts/backfill-net-prem-ticks.mjs --from --to` fills it by hand. Re-storing it automatically would take the full 86-call fetch a second time each day. That gap predates this spec.
 - **A `?date=` override** for re-running an older day (see open question 6).
 - **`spx_flow`** (see Parity).
 
@@ -297,8 +298,9 @@ The repair runs in full every day but writes nothing.
   - emails `net_flow_repair_would_write` on a day that trips.
 - What it measures live, on top of Phase 0's history:
   - the rule on same-day REST answers fetched at 15:25 CT, not days later;
-  - what UW's `date` field and holiday answers look like on the day itself (the metadata records them on every run);
+  - what UW's `date` field and holiday answers look like on the day itself (the metadata records them on every run: `restOtherDay` holds the first date that is not the requested day);
   - whether the REST minutes reach the close cutoff by run time;
+  - how many short minutes REST has no row for (`shortMinutesWithoutRest`), which Phase 3 needs before anything writes;
   - that the previous-day re-check would write nothing on a day its own run already evaluated, so a fetch a day later doesn't restate enough to trip.
 
 **Code:**
@@ -406,7 +408,7 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
 6. ~~**Owner: a day whose 15:25 CT repair can't run stays wrong.**~~ **Settled 2026-12-17, 00:50 CT: (b), each run also re-checks the previous trading day** ("yes, re-check the previous trading day"). See "Two days per run". The options were:
    - (a) accept it: the owner can press "Run" in Vercel before ET midnight;
    - (b) each run also re-checks the previous trading day: 2 more UW calls and 2 more reads a day. It is idempotent, so a correct day writes nothing, and a failed day is repaired the next afternoon with no one acting;
-   - (c) a second daily slot. It doubles the history cron's ~50 UW calls and needs a second Sentry schedule;
+   - (c) a second daily slot. It doubles the history cron's 86 UW calls and needs a second Sentry schedule;
    - (d) a `?date=` override, which still needs someone to act.
 
 ## Constants

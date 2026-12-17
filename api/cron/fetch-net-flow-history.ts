@@ -235,8 +235,9 @@ interface TickerResult {
  * One run's note that Neon is down. `fetchAndStore` sets it on the first
  * insert that rejects with a `TransientDbError` and checks it before every
  * later insert. Why: an insert retries for about 33 s (`withDbRetry(…, 2,
- * 10_000)` in `storeRows`), so a hung Neon across ~50 tickers at concurrency 3
- * would take about 560 s, and the function would be killed at its 300 s limit
+ * 10_000)` in `storeRows`), so a hung Neon across the 86 tickers (`TICKERS`
+ * on 2026-12-17) at concurrency 3, 29 rounds of up to three, would take about
+ * 950 s (29 x 33 s), and the function would be killed at its 300 s limit
  * before the repair or the rethrow. With the note, at most the 3 inserts in
  * flight wait out their retries.
  *
@@ -268,7 +269,7 @@ async function fetchAndStore(
       'fetch-net-flow-history: UW fetch failed',
     );
     // Surface to Sentry — the prior version only logger.warned and
-    // returned a zero-stored tuple, so a UW outage across ~50 tickers
+    // returned a zero-stored tuple, so a UW outage across the 86 tickers
     // looked like a healthy zero-row run. This table feeds the nightly
     // tape pass's realized_flow_inversion_pct; silent zeros corrupt the
     // day's fires. Matches fetch-net-flow.ts.
@@ -344,9 +345,10 @@ type RepairOutcome =
  * What one source's check on one day found: one entry of the run's
  * `netFlowRepair` metadata, `netFlowRepair[source][day]`. Every outcome
  * records the REST counts (zeros and nulls when the fetch failed, or when
- * reading the answer threw). The fields from `shortMinutes` through
- * `changedWithoutShort` are present only on `evaluated`; `error` only on
- * `failed`.
+ * reading the answer threw). `restOtherDay` is the first tick `date` that is
+ * not the requested day, or null. The fields from `shortMinutes` through
+ * `changedWithoutShort` (`shortMinutesWithoutRest` among them) are present
+ * only on `evaluated`; `error` only on `failed`.
  */
 interface RepairReport {
   date: string;
@@ -357,7 +359,10 @@ interface RepairReport {
   restMalformed: number;
   restFirst: string | null;
   restLast: string | null;
+  restOtherDay: string | null;
   shortMinutes?: number;
+  /** Short minutes whose minute has no row in REST's answer: the neighbors rule fills them with zeros. */
+  shortMinutesWithoutRest?: number;
   preOpenShortMinutes?: number;
   closeMinuteShort?: boolean;
   tripped?: boolean;
@@ -391,6 +396,7 @@ function restFields(summary: RestSummary | null) {
     restMalformed: summary?.malformed ?? 0,
     restFirst: summary?.first ?? null,
     restLast: summary?.last ?? null,
+    restOtherDay: summary?.otherDay ?? null,
   };
 }
 
@@ -412,6 +418,11 @@ function problemAlert(
  * the reads and the decision. It reads and reports; it writes nothing. A throw
  * anywhere in it (a rejected read, a malformed row, an out-of-range amount) is
  * the `failed` outcome with an error alert, never a throw out of the run.
+ *
+ * Reading the REST answer is one of those throws, but it is caught early and
+ * held: the three silent checks (Neon down, holiday, too early) come first, so
+ * an answer the repair cannot read stays silent on a day the repair would not
+ * have looked at anyway. Only after them does the held error fail the day.
  */
 async function evaluateRepair(a: {
   ticker: string;
@@ -426,6 +437,16 @@ async function evaluateRepair(a: {
 }): Promise<RepairResult> {
   const { ticker, source, day, date, raw, neonDown, nowMs } = a;
   let summary: RestSummary | null = null;
+  // An answer that makes `summarizeRest` throw: held here, raised below only
+  // once the silent checks have passed.
+  let unreadable: { err: unknown } | null = null;
+  if (raw != null) {
+    try {
+      summary = summarizeRest(raw, date);
+    } catch (err) {
+      unreadable = { err };
+    }
+  }
   const done = (
     outcome: RepairOutcome,
     extra: Partial<RepairReport> = {},
@@ -436,8 +457,20 @@ async function evaluateRepair(a: {
     alert,
     problem,
   });
+  const failed = (err: unknown): RepairResult => {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.warn(
+      { err, source, date, day },
+      'fetch-net-flow-history: net-flow repair failed',
+    );
+    return done(
+      'failed',
+      { error: message },
+      problemAlert('net_flow_repair_failed', a, message),
+      'repair failed',
+    );
+  };
   try {
-    summary = raw == null ? null : summarizeRest(raw, date);
     if (neonDown) return done('neon_unavailable');
 
     const grid = netFlowLabelGrid(date);
@@ -450,6 +483,7 @@ async function evaluateRepair(a: {
       return done('before_close');
     }
 
+    if (unreadable != null) return failed(unreadable.err);
     if (summary == null) {
       // Today's fetch failure is already captured by the history part. The
       // previous day's fetch is not, so it fails the repair.
@@ -498,6 +532,8 @@ async function evaluateRepair(a: {
       'evaluated',
       {
         shortMinutes: counts.total,
+        shortMinutesWithoutRest: short.filter((m) => !summary.minutes.has(m))
+          .length,
         preOpenShortMinutes: counts.preOpen,
         closeMinuteShort: counts.closeMinute,
         tripped: decision.tripped,
@@ -524,17 +560,7 @@ async function evaluateRepair(a: {
         : null,
     );
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    logger.warn(
-      { err, source, date, day },
-      'fetch-net-flow-history: net-flow repair failed',
-    );
-    return done(
-      'failed',
-      { error: message },
-      problemAlert('net_flow_repair_failed', a, message),
-      'repair failed',
-    );
+    return failed(err);
   }
 }
 
@@ -689,9 +715,10 @@ export default withCronInstrumentation(
     const { apiKey, today } = ctx;
     await cronJitter();
 
-    // UW caps in-flight at 3; any higher reliably 429s. ~50 tickers at
-    // concurrency 3 → ~17 sequential rounds, each ~0.5–1 s, under 20 s
-    // in all.
+    // UW caps in-flight at 3; any higher reliably 429s. 86 tickers at
+    // concurrency 3 → 29 sequential rounds (`TICKERS.length` on 2026-12-17).
+    // At the ~0.5–1 s a round was estimated to take, that is about 15–30 s
+    // (an estimate, not a measurement), far inside the 300 s limit.
     const storeGate: StoreGate = { transientError: null };
     const results = await mapWithConcurrency(TICKERS, 3, (t) =>
       fetchAndStore(apiKey, t, today, storeGate),

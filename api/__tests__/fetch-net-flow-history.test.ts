@@ -138,7 +138,9 @@ interface RepairReport {
   restMalformed: number;
   restFirst: string | null;
   restLast: string | null;
+  restOtherDay: string | null;
   shortMinutes?: number;
+  shortMinutesWithoutRest?: number;
   preOpenShortMinutes?: number;
   closeMinuteShort?: boolean;
   tripped?: boolean;
@@ -159,6 +161,14 @@ interface RunJson {
 const restTick = (date: string, tapeTime: string) => ({
   ...makeTick(tapeTime),
   date,
+});
+
+// 99999999999999999999.00 is past Number.MAX_SAFE_INTEGER cents, so
+// `summarizeRest` throws a RangeError on it. The history part reads it as the
+// float 1e20 and stores it as before.
+const unreadableTick = (date: string, tapeTime: string) => ({
+  ...restTick(date, tapeTime),
+  net_call_premium: '99999999999999999999.00',
 });
 
 /** 10:03 ET of a trading day, as a UTC ISO string. */
@@ -763,7 +773,9 @@ describe('fetch-net-flow-history', () => {
             restDuplicates: 0,
             restMisaligned: 0,
             restMalformed: 0,
+            restOtherDay: null,
             shortMinutes: 0,
+            shortMinutesWithoutRest: 0,
             preOpenShortMinutes: 0,
             closeMinuteShort: false,
             tripped: false,
@@ -848,6 +860,7 @@ describe('fetch-net-flow-history', () => {
       expect(json.netFlowRepair.qqq_flow.today).toMatchObject({
         outcome: 'other_day',
         restTicks: 1,
+        restOtherDay: PREVIOUS,
       });
       expect(json.netFlowRepair.spy_flow.today.outcome).toBe('evaluated');
       expect(repairAlerts()).toEqual([
@@ -907,6 +920,7 @@ describe('fetch-net-flow-history', () => {
           restTicks: 2,
           restFirst: '2026-12-24T15:00:00.000Z',
           restLast: '2026-12-24T15:01:00.000Z',
+          restOtherDay: '2026-12-24',
         });
         expect(json.netFlowRepair[source].previous).toMatchObject({
           date: '2026-12-24',
@@ -997,10 +1011,8 @@ describe('fetch-net-flow-history', () => {
 
     it('a REST answer the repair cannot read gives failed for that source, not a failed run', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
-      // 99999999999999999999.00 is past Number.MAX_SAFE_INTEGER cents, so
-      // `toCents` throws a RangeError inside `summarizeRest`, which the cron
-      // runs inside the evaluation's try. The history part reads it as the
-      // float 1e20 and stores it as before.
+      // `toCents` throws a RangeError inside `summarizeRest`; the evaluation
+      // holds that error until its silent checks have passed, then fails.
       answerByTicker(
         TODAY,
         {
@@ -1046,6 +1058,84 @@ describe('fetch-net-flow-history', () => {
       expect(mockReadStored).not.toHaveBeenCalledWith(TODAY, 'qqq_flow');
       // The history rows were stored all the same.
       expect(mockSql).toHaveBeenCalledTimes(json.tickers);
+    });
+
+    it('a REST answer the repair cannot read stays silent on a holiday', async () => {
+      setUpDay('2026-12-25', new Date('2026-12-25T22:00:00Z'));
+      primeRest('2026-12-25', [
+        unreadableTick('2026-12-24', '2026-12-24T15:00:00.000Z'),
+      ]);
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(json.status).toBe('success');
+      expect(json).not.toHaveProperty('message');
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      for (const source of SOURCES) {
+        // No summary was read, so the REST counts are zeros and nulls.
+        expect(json.netFlowRepair[source].today).toMatchObject({
+          date: '2026-12-25',
+          outcome: 'holiday',
+          restTicks: 0,
+          restOtherDay: null,
+        });
+        expect(json.netFlowRepair[source].today).not.toHaveProperty('error');
+        expect(json.netFlowRepair[source].previous.outcome).toBe('evaluated');
+      }
+    });
+
+    it('a REST answer the repair cannot read stays silent before the close cutoff, and the previous day still runs', async () => {
+      setUpDay(TODAY, BEFORE_CLOSE);
+      answerByTicker(
+        TODAY,
+        { QQQ: [unreadableTick(TODAY, healthyIso(TODAY))] },
+        [restTick(TODAY, healthyIso(TODAY))],
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(json.netFlowRepair.qqq_flow.today).toMatchObject({
+        date: TODAY,
+        outcome: 'before_close',
+        restTicks: 0,
+      });
+      expect(json.netFlowRepair.qqq_flow.today).not.toHaveProperty('error');
+      expect(json.netFlowRepair.spy_flow.today.outcome).toBe('before_close');
+      for (const source of SOURCES) {
+        expect(json.netFlowRepair[source].previous.outcome).toBe('evaluated');
+      }
+      expect(repairAlerts()).toHaveLength(0);
+      expect(json.status).toBe('success');
+      expect(json).not.toHaveProperty('message');
+    });
+
+    it('a REST answer the repair cannot read does not hide a Neon outage', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      mockSql
+        .mockRejectedValueOnce(new TransientDbError(new Error('fetch failed')))
+        .mockRejectedValueOnce(new Error('insert rejected'));
+      answerByTicker(
+        TODAY,
+        { NDXP: [], QQQ: [unreadableTick(TODAY, healthyIso(TODAY))] },
+        [restTick(TODAY, healthyIso(TODAY))],
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(res._status).toBe(200);
+      expect(json.message).toBe(
+        `${json.tickers - 2} of ${json.tickers} tickers failed; net-flow repair skipped: Neon unavailable`,
+      );
+      expect(json.netFlowRepair.qqq_flow.today).toMatchObject({
+        outcome: 'neon_unavailable',
+        restTicks: 0,
+      });
+      expect(json.netFlowRepair.qqq_flow.today).not.toHaveProperty('error');
+      expect(repairAlerts()).toHaveLength(0);
+      expect(mockReadStored).not.toHaveBeenCalled();
     });
 
     it("one ticker's rejected history insert gives partial, the repair still runs, and the run captures once", async () => {
@@ -1295,6 +1385,7 @@ describe('fetch-net-flow-history', () => {
         restFirst: '2026-12-15T13:00:00.000Z',
         restLast: '2026-12-15T21:01:00.000Z',
         shortMinutes: 1,
+        shortMinutesWithoutRest: 0,
         closeMinuteShort: true,
         preOpenShortMinutes: 0,
         tripped: false,
@@ -1347,6 +1438,7 @@ describe('fetch-net-flow-history', () => {
       expect(json.netFlowRepair.spy_flow.today).toMatchObject({
         outcome: 'evaluated',
         shortMinutes: 1,
+        shortMinutesWithoutRest: 0,
         preOpenShortMinutes: 1,
         closeMinuteShort: false,
         tripped: true,
@@ -1364,6 +1456,55 @@ describe('fetch-net-flow-history', () => {
         ],
       ]);
       expect(repairAlerts()[0]?.[0]).toContain('25 inserted, 72 updated');
+      expect(json.status).toBe('success');
+    });
+
+    it('counts the short minutes REST has no row for, and nothing else changes', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      // SPY's flow is in 10:03 ET for REST but in 10:04 ET for the websocket,
+      // with a 40 s silence over 10:03. 10:03 is short (REST has flow there);
+      // 10:04 differs and sits next to it, so the neighbors rule adds it, and
+      // REST has no row for it.
+      const restMs = Date.parse(healthyIso(TODAY));
+      mockReadWs.mockImplementation(
+        async (ticker: string, startIso: string) => {
+          const read = await primedWsRead(ticker, startIso);
+          if (ticker !== 'SPY' || startIso !== netFlowSessionStartIso(TODAY)) {
+            return read;
+          }
+          return {
+            buckets: [
+              {
+                startMs: restMs + 60_000,
+                ncp: HEALTHY_NCP,
+                npp: HEALTHY_NPP,
+                callVol: HEALTHY_CALL_VOL,
+                putVol: HEALTHY_PUT_VOL,
+              },
+            ],
+            gaps: [{ startMs: restMs - 10_000, endMs: restMs + 30_000 }],
+          };
+        },
+      );
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      // REST's 10:03 flow stands in for both minutes, which is what the
+      // stored labels already hold: nothing to write.
+      expect(json.netFlowRepair.spy_flow.today).toMatchObject({
+        outcome: 'evaluated',
+        shortMinutes: 2,
+        shortMinutesWithoutRest: 1,
+        preOpenShortMinutes: 0,
+        closeMinuteShort: false,
+        tripped: false,
+        wouldInsert: 0,
+        wouldUpdate: 0,
+        changedWithoutShort: false,
+      });
+      expect(json.netFlowRepair.qqq_flow.today.shortMinutesWithoutRest).toBe(0);
+      expect(repairAlerts()).toHaveLength(0);
       expect(json.status).toBe('success');
     });
 
