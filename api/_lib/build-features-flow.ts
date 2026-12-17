@@ -153,6 +153,31 @@ export function flowWasDirectional(
 }
 
 /**
+ * One flow source's NCP and NPP at a checkpoint, from a day's rows: the
+ * source's candle nearest to `checkpointMinutes` (ET minutes after midnight)
+ * whose timestamp is on `dateStr` in ET, within `TOLERANCE_MINUTES`
+ * (`findNearestCandle`). Null when the source has no such candle. A candle
+ * with no NCP or NPP gives a null in that field, and a stored zero stays 0.
+ *
+ * The one place the build's per-source lookup lives: `engineerFlowFeatures`
+ * calls it for every source, and scripts/_lib/etf-feature-repair.ts calls it to
+ * recompute the stored ETF columns, so the two cannot diverge.
+ */
+export function flowCheckpointValues(
+  allFlowRows: FlowRow[],
+  dateStr: string,
+  source: string,
+  checkpointMinutes: number,
+): { ncp: number | null; npp: number | null } | null {
+  const candle = findNearestCandle(
+    allFlowRows.filter((r) => r.source === source),
+    checkpointMinutes,
+    dateStr,
+  );
+  return candle ? { ncp: num(candle.ncp), npp: num(candle.npp) } : null;
+}
+
+/**
  * Engineer flow checkpoint features.
  * Mutates `features` in place with per-source checkpoint values
  * and aggregated flow metrics.
@@ -171,23 +196,19 @@ export async function engineerFlowFeatures(
 
   for (const cp of CHECKPOINTS) {
     for (const fs of FLOW_SOURCES) {
-      const sourceRows = allFlowRows.filter((r) => r.source === fs.source);
-      const candle = findNearestCandle(sourceRows, cp.minutes, dateStr);
+      const values = flowCheckpointValues(
+        allFlowRows,
+        dateStr,
+        fs.source,
+        cp.minutes,
+      );
 
       if (fs.prefix === 'delta_flow') {
-        features[`${fs.prefix}_total_${cp.label}`] = candle
-          ? num(candle.ncp)
-          : null;
-        features[`${fs.prefix}_dir_${cp.label}`] = candle
-          ? num(candle.npp)
-          : null;
+        features[`${fs.prefix}_total_${cp.label}`] = values?.ncp ?? null;
+        features[`${fs.prefix}_dir_${cp.label}`] = values?.npp ?? null;
       } else {
-        features[`${fs.prefix}_ncp_${cp.label}`] = candle
-          ? num(candle.ncp)
-          : null;
-        features[`${fs.prefix}_npp_${cp.label}`] = candle
-          ? num(candle.npp)
-          : null;
+        features[`${fs.prefix}_ncp_${cp.label}`] = values?.ncp ?? null;
+        features[`${fs.prefix}_npp_${cp.label}`] = values?.npp ?? null;
       }
     }
 

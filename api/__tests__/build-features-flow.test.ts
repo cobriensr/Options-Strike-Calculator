@@ -7,11 +7,14 @@ import {
   computeFlowAgreement,
   countFlowSides,
   engineerFlowFeatures,
+  flowCheckpointValues,
   flowSide,
   flowWasDirectional,
 } from '../_lib/build-features-flow.js';
 import {
   AGREEMENT_SOURCES,
+  CHECKPOINTS,
+  FLOW_SOURCES,
   type FeatureRow,
   type FlowRow,
 } from '../_lib/build-features-types.js';
@@ -377,6 +380,112 @@ describe('per-source checkpoint values', () => {
       ),
     ).rejects.toThrow('connection lost');
     expect(sql).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── The checkpoint lookup the build and the ETF repair share ──
+
+describe('flowCheckpointValues', () => {
+  const ETF = 'spy_etf_tide';
+
+  it.each([
+    [
+      'a candle on the checkpoint',
+      [flow(ETF, '7.25', '3.50')],
+      { ncp: 7.25, npp: 3.5 },
+    ],
+    [
+      'a stored zero is a zero, not a missing value',
+      [flow(ETF, '0.00', '0.00')],
+      { ncp: 0, npp: 0 },
+    ],
+    [
+      'a null NPP stays null beside the NCP',
+      [flow(ETF, '7', null)],
+      { ncp: 7, npp: null },
+    ],
+    [
+      'an empty-string NCP reads as null',
+      [flow(ETF, '', '3')],
+      { ncp: null, npp: 3 },
+    ],
+    [
+      'a candle with no premium at all is still a candle',
+      [flow(ETF, null, null)],
+      { ncp: null, npp: null },
+    ],
+    ['no row at all', [], null],
+    [
+      'only other sources have a row',
+      [flow('qqq_etf_tide', '9', '9'), flow('market_tide', '8', '8')],
+      null,
+    ],
+    [
+      'the nearest of two candles within the tolerance (2 minutes beats 3)',
+      [
+        flow(ETF, '1', '1', '2026-04-15T14:03:00.000Z'),
+        flow(ETF, '2', '2', '2026-04-15T13:58:00.000Z'),
+      ],
+      { ncp: 2, npp: 2 },
+    ],
+    [
+      'a candle exactly 5 minutes away is in range',
+      [flow(ETF, '4', '4', '2026-04-15T14:05:00.000Z')],
+      { ncp: 4, npp: 4 },
+    ],
+    [
+      'a candle 6 minutes away is out of range',
+      [flow(ETF, '4', '4', '2026-04-15T14:06:00.000Z')],
+      null,
+    ],
+    [
+      'a candle on another ET date is not the day’s (the wrong-day copy)',
+      [flow(ETF, '4', '4', '2026-04-14T14:00:00.000Z')],
+      null,
+    ],
+  ])('%s', (_name, rows, want) => {
+    expect(flowCheckpointValues(rows, DATE, ETF, 600)).toEqual(want);
+  });
+
+  it('keeps the earlier of two candles that are equally near', () => {
+    const rows = [
+      flow(ETF, '1', '1', '2026-04-15T13:55:00.000Z'),
+      flow(ETF, '2', '2', '2026-04-15T14:05:00.000Z'),
+    ];
+
+    expect(flowCheckpointValues(rows, DATE, ETF, 600)).toEqual({
+      ncp: 1,
+      npp: 1,
+    });
+  });
+
+  it('is what engineerFlowFeatures stores, for every source at every checkpoint', async () => {
+    // One candle on each checkpoint (10:00 ET is 14:00Z in April), each with
+    // its own values, so a swapped source or checkpoint shows.
+    const t1Ms = Date.parse(T1);
+    const rows = FLOW_SOURCES.flatMap((fs, i) =>
+      CHECKPOINTS.map((cp, j) => {
+        const ncp = 100 * (i + 1) + j;
+        const at = new Date(t1Ms + (cp.minutes - 600) * 60_000).toISOString();
+        return flow(fs.source, String(ncp), String(-ncp - 0.5), at);
+      }),
+    );
+
+    const features = await engineer(rows);
+
+    expect(rows).toHaveLength(FLOW_SOURCES.length * CHECKPOINTS.length);
+    for (const cp of CHECKPOINTS) {
+      for (const fs of FLOW_SOURCES) {
+        const want = flowCheckpointValues(rows, DATE, fs.source, cp.minutes);
+        expect(want).not.toBeNull();
+        const [ncpKey, nppKey] =
+          fs.prefix === 'delta_flow'
+            ? [`delta_flow_total_${cp.label}`, `delta_flow_dir_${cp.label}`]
+            : [`${fs.prefix}_ncp_${cp.label}`, `${fs.prefix}_npp_${cp.label}`];
+        expect(features[ncpKey]).toBe(want?.ncp);
+        expect(features[nppKey]).toBe(want?.npp);
+      }
+    }
   });
 });
 
