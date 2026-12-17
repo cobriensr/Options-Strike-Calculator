@@ -3,7 +3,7 @@
 /**
  * Gate table for `isGexbotLiveCt()` — the GexBot capture window.
  *
- * Unlike the `isFuturesRthCt` cases in api-helpers.test.ts (which mock
+ * Unlike the `isMarketHours` cases in api-helpers.test.ts (which mock
  * the timezone + calendar modules), these run the REAL ET conversion and
  * market calendar against fixed UTC instants, so the DST regime and the
  * half-day / holiday lookups are exercised end to end.

@@ -106,44 +106,16 @@ export function isConeCalcWindow(): boolean {
 }
 
 /**
- * Futures-tied RTH window: 08:30–15:55 CT (== 09:30–16:55 ET).
- *
- * Wider than `isMarketHours()` on the close side (15:55 CT vs equity
- * close + 5 min = 15:05 CT) so futures-anchored crons keep capturing
- * through the futures settlement window. (GexBot crons use the narrower
- * `isGexbotLiveCt()` — GexBot itself stops updating at the cash close.)
- *
- * Holiday-aware via the same event calendar — returns false on closed
- * sessions. Early-close days still respect the 16:55 ET cap; this
- * matches the user's stated window regardless of equity early-close.
- */
-export function isFuturesRthCt(): boolean {
-  const now = new Date();
-  const day = getETDayOfWeek(now);
-  if (day === 0 || day === 6) return false;
-
-  const dateStr = getETDateStr(now);
-  const closeHour = getMarketCloseHourET(dateStr);
-  if (closeHour == null) return false; // holiday
-
-  const { hour, minute } = getETTime(now);
-  const totalMin = hour * 60 + minute;
-  const openMin = 9 * 60 + 30; // 09:30 ET = 08:30 CT
-  const closeMin = 16 * 60 + 55; // 16:55 ET = 15:55 CT
-  return totalMin >= openMin && totalMin <= closeMin;
-}
-
-/**
  * GexBot capture window: 09:30 ET through the day's cash close + 1 minute,
  * inclusive (16:01 ET normally, 13:01 ET on a half-day). Holiday- and
  * weekend-aware; DST-safe because it is evaluated in ET.
  *
- * Narrower than `isFuturesRthCt()` on purpose: GexBot freezes its snapshot
- * at the equity close (every key of a ticker keeps that ticker's last
- * pre-close source_timestamp afterwards: 15:59:59–16:00:01 ET across tickers,
- * SPX 15:59:59; production, 2026-11-23/24), so post-close fetches only
- * re-download a duplicate — and that hour produced 99.8% of the GexBot
- * TimeoutErrors.
+ * Narrower than the futures settlement window (09:30–16:55 ET) on purpose:
+ * GexBot freezes its snapshot at the equity close (every key of a ticker
+ * keeps that ticker's last pre-close source_timestamp afterwards:
+ * 15:59:59–16:00:01 ET across tickers, SPX 15:59:59; production,
+ * 2026-11-23/24), so post-close fetches only re-download a duplicate — and
+ * that hour produced 99.8% of the GexBot TimeoutErrors.
  * The extra minute keeps the close-minute snapshot despite cron jitter.
  */
 export function isGexbotLiveCt(): boolean {
@@ -161,10 +133,10 @@ export function isGexbotLiveCt(): boolean {
 
 /**
  * True when today (ET) is a regular trading day — Mon–Fri and not a market
- * holiday — regardless of the time of day. Unlike `isMarketHours` /
- * `isFuturesRthCt` it has no intraday window gate, so a post-session monitor
- * can ask "should there have been market data today?" without caring whether
- * the session is currently live. Early-close days count as trading days.
+ * holiday — regardless of the time of day. Unlike `isMarketHours` it has no
+ * intraday window gate, so a post-session monitor can ask "should there have
+ * been market data today?" without caring whether the session is currently
+ * live. Early-close days count as trading days.
  */
 export function isTradingDayET(): boolean {
   const now = new Date();
