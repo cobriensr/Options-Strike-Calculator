@@ -711,8 +711,10 @@ class IntervalBAHandler(OptionTradesHandler):
 
         None when the first insert committed. Else the first insert's error and the
         split's outcome, which is None when that error was not row data. ``written``
-        takes the ``id()`` of every alert whose subset the split committed (the plain
-        insert needs no entry: nothing awaits after it, so no cancel can find it done).
+        takes the ``id()`` of every alert whose subset the split committed. The plain
+        insert has no entry: a real cancel cannot arrive after it, because the push loop
+        awaits nothing. One that did would put the whole list back, and the retry's
+        insert is a no-op through ON CONFLICT.
         """
 
         async def write(subset: list[tuple]) -> int:

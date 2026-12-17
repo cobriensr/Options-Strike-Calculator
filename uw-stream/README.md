@@ -226,7 +226,9 @@ Single asyncio process:
      those columns NULL" (`underlying_price`, `top_trade_premium` or
      `top_trade_size` was bad, so the alert is written without it) or "not
      queued" (any other column was bad, so the alert is lost, with its
-     columns listed). `alert_flush` (an exception, plus an
+     columns listed). Only an enabled handler (`INTERVAL_BA_ENABLED=true`)
+     sends it to Sentry; a disabled one, the default, logs the same fields
+     as a warning line. `alert_flush` (an exception, plus an
      `alert flush failed` log line) means the insert failed: `alerts` (the
      batch), `dropped` (the alerts the split gave up on, which are lost),
      `requeued` (the alerts put back for the next flush), `sample` (the first
@@ -236,9 +238,10 @@ Single asyncio process:
      The alert split never starts the `SPLIT_COOLDOWN_S` cooldown. A split
      that wrote every alert sends only an info line,
      `alert flush split recovered`. `alert_notify` (an exception) means
-     alerts were written but a push raised after the insert: `alerts`,
-     `failed` (how many pushes raised) and `sample` (the first one). The
-     other alerts still pushed, and none go back, so nothing is pushed twice.
+     alerts were written but a push raised after the insert: `alerts` (the
+     rows of that insert, a split subset when a split ran), `failed` (how
+     many pushes raised) and `sample` (the first one). The other alerts still
+     pushed, and none go back, so nothing is pushed twice.
 
      `dupes_dropped` counts the
      second copies of a trade that the mirror sockets deliver and the

@@ -1855,7 +1855,7 @@ def _asyncpg_rejects(rows: list[tuple]) -> None:
     * ``numeric_encode_binary`` (pgproto/codecs/numeric.pyx) raises ``ValueError`` for a
       Decimal whose exponent is below -0x3FFF. The bounds check treats such a value as not
       fitting, so a row that reaches the insert never trips this one; it stays here to
-      prove that a row the check missed would still be isolated.
+      prove that a row staged without the check would still be isolated.
     * ``text_encode`` encodes a ``str`` as UTF-8, which raises ``UnicodeEncodeError`` for a
       lone surrogate. The bounds check looks only at the numeric columns, so a row with
       such a string reaches the insert and only this encoder rejects it.
@@ -2444,7 +2444,7 @@ class TestAlertFlush:
         assert (context["dropped"], context["requeued"]) == (1, 0)
         assert context["sample"] == str(alerts[1])[:500]
 
-    async def test_a_numeric_the_encoder_rejects_on_a_row_the_bounds_check_missed_is_isolated(
+    async def test_a_numeric_the_encoder_rejects_on_a_row_staged_without_the_bounds_check_is_isolated(
         self, handler, alert_db, notified, alert_reports
     ):
         """A row staged without ``_bounded_alert_row`` (the check is the only gate) holding
@@ -2592,6 +2592,9 @@ class TestAlertFlush:
             await handler._flush([("a",)])
 
         assert alert_reports.captured == []
+        # A real cancel cannot land here (the push loop awaits nothing). One that did
+        # puts the whole list back, committed alerts too: the retry's insert is a no-op.
+        assert handler._pending_alerts == alerts
 
     async def test_an_ordinary_error_the_push_raises_while_the_task_is_cancelled_goes_up(
         self, handler, alert_db, notified, alert_reports, monkeypatch
