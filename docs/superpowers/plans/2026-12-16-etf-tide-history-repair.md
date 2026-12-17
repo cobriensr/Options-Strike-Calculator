@@ -90,6 +90,12 @@ Asked before it starts: D2 (the label rule), because this phase builds it in.
     - the two `toEtfTideRows` tests whose fixture rows sit 5 minutes apart (about lines 248 and 268), which would return no rows now;
     - the `CASES` ETF entry (`answer: tideRows(n, date)`) used by `describe.each(CASES)('processFlowDay: $name')`, whose fixture must give each bucket its last minute.
 - Acceptance: `npm run test:scripts` and `npm run review` pass; code review (Full tier).
+- **As built (2026-12-16, pushed `a3fc5e25b`, `580ad7dbb`, `40443aec6`):**
+  - `toEtfTideRows` returns `{ rows, dropped, missingBuckets }`. `missingBuckets` lists the END-label ISO timestamps of the session buckets with no row. `processFlowDay` is unchanged and doesn't print them.
+  - The Full review returned `continue`, with two minor findings, both fixed. Its randomized parity check against `closedBuckets` ran 3,000 trials with 0 mismatches.
+  - A day where UW sends session rows but no bucket has a usable last minute now fails as `malformed`.
+  - **Deviation:** the ETF tide warning was narrowed, not lifted. Days dated on or before 2026-11-06 still hold window-START rows, and DO NOTHING would keep them beside a refill: only the 16:00 row would land. So the script header and the spec's two status notes hold those days until Phase C's delete, and hold the protected days for good.
+  - **For Phase B:** `dropped` mixes other-day, out-of-session and bad-value rows, so the wrong-day check counts other-ET-day rows from the raw UW answer. UW's `?date=` answer shape for old dates (one row a minute) is unchecked. If UW serves 5-minute rows there, every day fails `malformed`, so check it first.
 
 ### Phase B: dry run and value checks (read-only)
 
@@ -136,6 +142,25 @@ It writes its report and the protected-day list to `docs/tmp/etf-tide-repair/`. 
 
   A shortfall recorded in F passes. One not recorded fails and goes to the owner.
 - **Guards:** it refuses to run 18:00–05:00 CT, and on weekdays 08:15–15:30 CT.
+
+**As built (Task C, 2026-12-17).** Where the tool differs from the text above:
+
+- **Protection is per date, for both sources** (the brief's ruling). A protected date X keeps:
+  - every ETF row dated X;
+  - the rows dated on the trading day after X whose timestamp's ET date is X.
+- **Dry run flags:** it also takes `--shortfalls FILE` (Phase B's `shortfalls.json`) and writes the plan to `--plan-out`.
+- **`--allow-night`** lifts the 18:00–05:00 CT refusal, for the owner's overnight run of 2026-12-16. Nothing lifts the weekday 08:15–15:30 CT refusal.
+- **The delete's checks.** The DO block raises, and so rolls back, unless both of these match the backup:
+  - the deleted count;
+  - a hash of the deleted ids, so a row swapped in or out between the backup and the delete can't pass.
+- **A failed apply** counts again before it reports anything:
+  - the count is unchanged: the delete rolled back;
+  - the count is zero: the delete committed, so keep that backup;
+  - any other count: the state is unknown.
+
+  It never calls the backup unused.
+- **`--check` needs `--backup B`** as well as `--plan F`, because the apply time comes from B. It fails when the plan's `until` is earlier than the cutoff, because days it never read would otherwise pass.
+- **The refill.** The real run refills 02-11 → 11-06 only, per the owner's approval. Days after 11-06 keep their live rows, and `--check` still covers them.
 
 **The run, after the owner's yes:**
 
@@ -191,6 +216,10 @@ D2 is asked first, before Phase A, because Phase A builds the label rule in. D1 
 
   The condition is that Phase B shows UW serves the days and matches the stored rows (the backfilled days and the wrong-day sessions). Any day it can't serve becomes a protected day, kept as it is, with its own follow-up.
 - **D2, label rule (spec open question 1).** Window end, the spec's default. The live rows have used it since P0.1, and P2.5 (the summer days) waits on this answer. **Answered 2026-12-16 (owner): window end.**
+- **D1 and D3: answered 2026-12-16 23:17 CT (owner: "yes, delete and refill them").** The answer came with Phase B's report.
+  - **UW coverage:** 426 of 426 answers were complete, with 0 protected days and 0 shortfalls.
+  - **Parity:** 346 of 346 comparisons exact: 52 live, 240 wrong-day and 54 start-labelled.
+  - **What was approved:** deleting all 42,598 ETF rows dated on or before 11-06, then refilling 02-11 → 11-06.
 - **D3, value checks (spec P1.4).** The rule is that a full write waits for `scripts/check-data-integrity.ts` (P1.1), which was never built. Phase B's checks stand in for it here:
   - zeros, flat lines, other-day rows and copied days;
   - parity against the 26 live days, the 119 wrong-day sessions and the 27 start-labelled days;
