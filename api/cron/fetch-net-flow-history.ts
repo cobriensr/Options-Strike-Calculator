@@ -688,13 +688,22 @@ async function runRepair(a: {
   message: string | undefined;
   reports: Record<string, Record<RepairDay, RepairReport>>;
 }> {
-  const previous = priorTradingDay(a.today);
+  const previousDate = priorTradingDay(a.today);
   const sources = Object.entries(NET_FLOW_SOURCES);
   const previousRaw = await mapWithConcurrency(sources, 3, ([ticker]) =>
-    fetchPreviousDay(a.apiKey, ticker, previous),
+    fetchPreviousDay(a.apiKey, ticker, previousDate),
   );
   const nowMs = Date.now();
   const problems: string[] = [];
+  // One builder for every problem item: `<source> <date> <day>: <problem>`.
+  const addProblem = (
+    source: string,
+    date: string,
+    day: RepairDay,
+    problem: string,
+  ): void => {
+    problems.push(`${source} ${date} ${day}: ${problem}`);
+  };
   // Set by the first check whose own read hits a Neon blip; later checks see it
   // as `neonDown`. An object, not a `let`, so the read after the loops is not
   // narrowed to the initial `false`.
@@ -717,9 +726,7 @@ async function runRepair(a: {
     });
     if (result.neonBlip) stop.neonBlip = true;
     if (result.alert != null) sendRepairAlert(result.alert, source, day);
-    if (result.problem != null) {
-      problems.push(`${source} ${date} ${day}: ${result.problem}`);
-    }
+    if (result.problem != null) addProblem(source, date, day, result.problem);
     return result.report;
   };
 
@@ -737,17 +744,17 @@ async function runRepair(a: {
         ticker,
         source,
         'previous',
-        previous,
+        previousDate,
         previousRaw[index] ?? null,
       ),
     });
   }
   const reports: Record<string, Record<RepairDay, RepairReport>> = {};
-  for (const { ticker, source, previous: previousReport } of checked) {
+  for (const { ticker, source, previous } of checked) {
     const todayRaw = a.results.find((r) => r.ticker === ticker)?.raw ?? null;
     reports[source] = {
       today: await evaluate(ticker, source, 'today', a.today, todayRaw),
-      previous: previousReport,
+      previous,
     };
   }
 
@@ -755,10 +762,13 @@ async function runRepair(a: {
     .filter((c) => c.previous.outcome === 'neon_unavailable')
     .map((c) => c.source);
   if (lost.length > 0) {
-    sendUncheckedAlert(lost, previous);
+    sendUncheckedAlert(lost, previousDate);
     for (const source of lost) {
-      problems.push(
-        `${source} ${previous} previous: not re-checked (Neon unavailable)`,
+      addProblem(
+        source,
+        previousDate,
+        'previous',
+        'not re-checked (Neon unavailable)',
       );
     }
   }
