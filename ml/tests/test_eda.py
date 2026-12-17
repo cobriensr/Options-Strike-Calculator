@@ -1271,7 +1271,36 @@ def _inside_chance_df() -> pd.DataFrame:
     return _with_flow([4.0] * 5 + [1.0] * 5, [1.0] * 5 + [4.0] * 5, "UP")
 
 
-_RETIRED_FLOW_WORDS = r"Trust|Fade|TRUST|FADE|ANTI-SIGNAL|USEFUL|COIN FLIP|CONTRARIAN"
+def _low_estimate_inside_chance_df() -> pd.DataFrame:
+    """50 days, every source inside chance, QQQ ETF Tide at a low 38%.
+
+    QQQ ETF Tide 19/50 = 38% (interval 26-52%: includes 50%)
+    the other six 25/50 = 50% (interval 37-63%)
+
+    key_findings scores SPX, SPY ETF, QQQ ETF, Market Tide and QQQ Net Flow
+    (not SPY Net Flow or 0DTE Index), so QQQ ETF Tide is the one it would call
+    a source to fade if it cut on a point estimate such as `pct < 0.40`.
+    """
+    return _flow_with_hits(
+        {
+            "qqq_etf": 19,
+            "mt": 25,
+            "spx": 25,
+            "spy_etf": 25,
+            "qqq": 25,
+            "spy": 25,
+            "zero_dte": 25,
+        }
+    )
+
+
+# The one sentence in either summary that says "trust" and "fade": the
+# takeaway's pinned wording, which tells the reader to do neither.
+_WITHIN_CHANCE_SENTENCE = (
+    "Any other source is within chance: not a signal to trust or fade."
+)
+
+_RETIRED_FLOW_WORDS = r"Trust|Fade|ANTI-SIGNAL|USEFUL|COIN FLIP|CONTRARIAN"
 
 
 class TestFlowSummariesNameOnlyStarredSources:
@@ -1347,8 +1376,29 @@ class TestFlowSummariesNameOnlyStarredSources:
         assert "95% interval above 50%" not in out
         assert "95% interval below 50%" not in out
 
+    def test_a_low_estimate_inside_chance_is_not_listed_as_below_50(self, capsys):
+        df = _low_estimate_inside_chance_df()
+
+        flow_analysis(df)
+        flow_out = capsys.readouterr().out
+        key_findings(df)
+        findings_out = capsys.readouterr().out
+
+        # 38% is below 50%, but its interval (26-52%) includes it.
+        assert re.search(
+            r"^\s+QQQ ETF Tide\s+19/50 \(38%\)\s+CI \[\d+%-\d+%\]  WITHIN CHANCE$",
+            flow_out,
+            re.MULTILINE,
+        )
+        assert "BELOW CHANCE" not in flow_out
+        assert "QQQ ETF Tide" not in findings_out
+        assert "  - No source's 95% interval excludes 50%.\n" in findings_out
+        assert "95% interval below 50%" not in findings_out
+
     @pytest.mark.parametrize(
-        "make_df", [_mixed_chance_df, _inside_chance_df], ids=["mixed", "inside"]
+        "make_df",
+        [_mixed_chance_df, _inside_chance_df, _low_estimate_inside_chance_df],
+        ids=["mixed", "inside", "low-estimate"],
     )
     def test_neither_summary_prints_trust_fade_or_anti_signal(self, capsys, make_df):
         df = make_df()
@@ -1356,7 +1406,12 @@ class TestFlowSummariesNameOnlyStarredSources:
         flow_analysis(df)
         key_findings(df)
 
-        assert not re.search(_RETIRED_FLOW_WORDS, capsys.readouterr().out)
+        out = capsys.readouterr().out
+        # The takeaway's pinned sentence says "trust or fade" to tell the
+        # reader to do neither; every other word is searched in any case.
+        assert out.count(_WITHIN_CHANCE_SENTENCE) == 1
+        words_left = out.replace(_WITHIN_CHANCE_SENTENCE, "")
+        assert not re.search(_RETIRED_FLOW_WORDS, words_left, re.IGNORECASE)
 
 
 # ── The review grade is not analysed ──────────────────────────
