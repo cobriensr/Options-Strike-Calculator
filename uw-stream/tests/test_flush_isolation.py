@@ -6,8 +6,10 @@ predicate that says an error belongs to the rows rather than to the statement or
 connection (D1); the split in ``Handler._safe_flush``, its helper
 ``Handler._isolate_bad_rows`` and its cooldown (D3, D4), driven through a test-local
 handler whose ``_flush`` fails on chosen rows; the per-handler opt-in (D2) closes the
-file: a table that pins every handler's value, and splits through real handlers, among
-them the two whose safety rests on more than DO NOTHING (GexStrikeExpiry, NetFlow).
+file: a table that pins every handler's value, a pin of the night hold's two users,
+whose ``_write_rows`` a held write's split calls again (D5), and splits through real
+handlers, among them the two whose safety rests on more than DO NOTHING
+(GexStrikeExpiry, NetFlow).
 
 No real database. Every database error is a real asyncpg exception class, built as asyncpg
 builds it, so ``sqlstate`` is set the way it is in production: as a class attribute
@@ -52,6 +54,7 @@ from handlers.gex_strike_expiry import _COLUMNS as _GEX_COLUMNS
 from handlers.gex_strike_expiry import GexStrikeExpiryHandler
 from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
 from handlers.net_flow import NetFlowHandler
+from handlers.night_hold import NightHoldHandler
 from state import state
 
 _exc = asyncpg.exceptions
@@ -1269,6 +1272,32 @@ def test_each_handler_has_the_isolate_bad_rows_value_its_row_says(name):
 
     assert _handler_classes()[name].isolate_bad_rows is expected, (
         f"{name} must have isolate_bad_rows = {expected}: {reason}"
+    )
+
+
+# A held write that fails on row data is split by calling ``_write_rows`` again on halves
+# of the held rows, whatever ``isolate_bad_rows`` says (D5). So every NightHoldHandler
+# user's ``_write_rows`` must be safe to call again on a subset of the same rows, in order.
+# Each user here was checked against that, for the reason given.
+_NIGHT_HOLD_USERS: dict[str, str] = {
+    "handlers.futures_blocks.FuturesBlocksHandler": (
+        "one bulk_upsert_if_newer on reported_at: halves in order keep the newest row"
+    ),
+    "handlers.futures_trades.FuturesTradesHandler": (
+        "one DO NOTHING insert of completed bars; the prints were taken before the hold"
+    ),
+}
+
+
+def test_the_night_hold_users_are_the_two_whose_write_rows_may_be_split():
+    found = {name for name, cls in _handler_classes().items() if issubclass(cls, NightHoldHandler)}
+
+    assert found == _NIGHT_HOLD_USERS.keys(), (
+        f"the NightHoldHandler users changed: {sorted(found ^ _NIGHT_HOLD_USERS.keys())}. "
+        "A held write that fails on row data is split by calling _write_rows again on "
+        "halves of the held rows (D5), so check a new user's _write_rows against that "
+        "contract (safe to call again on a subset of the same rows, in order) before it "
+        "joins _NIGHT_HOLD_USERS, with the reason."
     )
 
 

@@ -211,8 +211,9 @@ class Handler(ABC):
         # then. Two scalars, touched only on the consumer task.
         self._tick_last_report: float | None = None
         self._tick_failures_not_sent: int = 0
-        # The split's cooldown (``_may_split``): the monotonic time until which a failed
-        # flush is counted lost without a split. None until a split first starts one.
+        # The split's cooldown (``_split_cooldown_active``): the monotonic time until which
+        # a failed flush, or a failed night-hold write, is counted lost without a split.
+        # None until a split first starts one.
         self._split_cooldown_until: float | None = None
 
     # ------------------------------------------------------------------
@@ -674,10 +675,37 @@ class Handler(ABC):
             and len(rows) > 1
             and is_row_data_error(exc)
             and not self._stopping
-            and (
-                self._split_cooldown_until is None or time.monotonic() >= self._split_cooldown_until
-            )
+            and not self._split_cooldown_active()
         )
+
+    def _split_cooldown_active(self) -> bool:
+        """Whether D3's cooldown is running, so a failed write is lost whole, not split.
+
+        The handler's one cooldown, read by ``_may_split`` and by the night hold's held
+        write (``NightHoldHandler._write_held``). The clock is read only once a split
+        has set one.
+        """
+        until = self._split_cooldown_until
+        return until is not None and time.monotonic() < until
+
+    def _start_split_cooldown_after(
+        self, outcome: SplitOutcome, row_count: int, now: float
+    ) -> bool:
+        """Start D3's cooldown when a split's outcome calls for one; return whether it did.
+
+        ``row_count`` is how many rows the split took and ``now`` the clock reading at its
+        end, from which the cooldown runs ``SPLIT_COOLDOWN_S``. It starts when the split
+        dropped every row (then no sub-call succeeded, whatever count a success
+        returns), ran out of budget or ran out of time (Neon is slow, and another split
+        would hold the writer again). A split stopped by an error that is not row data,
+        or by shutdown, never starts it: that is the database's state or the process's,
+        not the rows'. Such a stop always leaves rows unresolved, so the rule's other
+        case cannot hold either.
+        """
+        if outcome.stop_reason in ("budget", "time") or len(outcome.dropped) == row_count:
+            self._split_cooldown_until = now + SPLIT_COOLDOWN_S
+            return True
+        return False
 
     async def _flush_split(self, rows: list[tuple], first_error: Exception, started: float) -> None:
         """Split a batch whose first write failed on row data, and count the outcome (D4).
@@ -687,13 +715,9 @@ class Handler(ABC):
         go in once, at the end. A cancel during the split passes up from
         ``_isolate_bad_rows`` with nothing counted, as in ``_safe_flush``.
 
-        The cooldown (D3) starts when the split dropped every row (then no sub-call
-        succeeded, whatever count a success returns), ran out of budget or ran out of
-        time (Neon is slow, and another split would hold the writer again). A split
-        stopped by an error that is not row data, or by shutdown, never starts it: that
-        is the database's state or the process's, not the rows'. A split that starts it
-        adds ``cooldown_s`` to its report, so an operator can tell why later batches are
-        lost whole.
+        The split may start the cooldown (D3; the rule is in
+        ``_start_split_cooldown_after``). One that does adds ``cooldown_s`` to its
+        report, so an operator can tell why later batches are lost whole.
         """
         outcome = await self._isolate_bad_rows(rows, self._flush)
         ended = time.monotonic()
@@ -702,9 +726,7 @@ class Handler(ABC):
         metrics.write_count += outcome.written
         metrics.lost_rows += lost
         self._record_flush(len(rows), ended - started)
-        cooldown = outcome.stop_reason in ("budget", "time") or len(outcome.dropped) == len(rows)
-        if cooldown:
-            self._split_cooldown_until = ended + SPLIT_COOLDOWN_S
+        cooldown = self._start_split_cooldown_after(outcome, len(rows), ended)
         if lost == 0:
             log.info(
                 "flush split recovered",
@@ -762,7 +784,7 @@ class Handler(ABC):
 
         It does no accounting and leaves the cooldown alone: the caller counts the
         ``SplitOutcome`` and decides. ``_safe_flush`` passes ``self._flush`` as
-        ``write``.
+        ``write``, ``NightHoldHandler._split_held`` its ``_write_rows``.
         """
         outcome = SplitOutcome()
         if len(rows) == 1:

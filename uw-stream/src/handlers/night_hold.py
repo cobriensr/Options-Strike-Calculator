@@ -10,7 +10,9 @@ A subclass:
 - Calls ``_hold(rows)`` from ``_flush`` instead of writing, while ``_holding()``
   is true, and returns 0. In the day it writes as it always did.
 - Implements ``_write_rows(rows)``: one DB write, returning the rows the database
-  took. It must raise, not swallow, whatever fails.
+  took. It must raise, not swallow, whatever fails, and it must be safe to call again
+  on a subset of the same rows, in order: a held write that fails on row data is split
+  into such calls (below).
 - May implement ``_after_held_write()`` for state that is saved on the same
   slot (a tally). It runs after every slot or shutdown write that is not put
   back for a retry, whether or not any row was held. ``_mark_pending()`` makes
@@ -30,15 +32,24 @@ two once an hour):
   outage is retried once a minute and not on every 2 s tick. Rows still held 30
   minutes after they first came due send one Sentry warning. There is no age
   cap on held rows: every error is retried (at most once a minute) or dropped.
+- A row-data failure (``db.is_row_data_error``: one bad row, say a value the codec
+  cannot encode, which raises ``asyncpg.exceptions.DataError``, a ``PostgresError`` with
+  SQLSTATE 22000 and the encoder's exception as ``__cause__``) of more than one row, out
+  of the split's cooldown, is split before anything is dropped (spec
+  ``2026-12-16-uw-stream-flush-bad-row-isolation``, D5): ``Handler._isolate_bad_rows``
+  writes the rows again in halves, in order, and only the rows that still fail are
+  dropped into ``lost_rows`` and reported. A split that a transient error stops keeps
+  the rows it did not reach for the retry above. One stopped by the call budget, the
+  time limit, shutdown or any other error drops them too.
 - Any other failure drops the rows into ``lost_rows`` and reports it. That is a
-  ``ValueError`` or ``TypeError``, asyncpg's client-side ``DataError`` (a value the codec
-  cannot encode, which no retry fixes: ``asyncpg.exceptions.DataError``, a
-  ``PostgresError`` with SQLSTATE 22000 and the encoder's exception as ``__cause__``,
-  not transient because it is not in ``db._TRANSIENT_DB_EXC``), a non-DB bug, or a
-  server error. The 12:00 UTC ``backfill-futures-gaps`` run repairs a dropped hour.
+  ``ValueError`` or ``TypeError``, a row-data failure of one row or during the
+  cooldown (no retry fixes it, and ``DataError`` is not transient because it is not in
+  ``db._TRANSIENT_DB_EXC``), a non-DB bug, or a server error. The 12:00 UTC
+  ``backfill-futures-gaps`` run repairs a dropped hour.
 - At shutdown ``_drain_inner`` writes everything held, day or night, under
   ``db.connection_retry_only()`` because the compute may still be waking.
-  A failure there drops the rows: there is no later slot.
+  A failure there drops the rows, with no split: there is no later slot, and a split
+  could push the drain past its deadline.
 """
 
 from __future__ import annotations
@@ -51,7 +62,7 @@ from typing import Final
 
 import db
 import night_window
-from handlers.base import Handler
+from handlers.base import SPLIT_COOLDOWN_S, Handler
 from logger_setup import log, rate_limited_log
 from sentry_setup import capture_exception, capture_message
 from state import state
@@ -151,37 +162,51 @@ class NightHoldHandler(Handler):
     async def _write_held(self, *, final: bool = False) -> None:
         """Write the held rows, then run ``_after_held_write``.
 
-        A transient failure (never when ``final``) keeps the rows, schedules the
-        retry and returns before ``_after_held_write``. Any other failure drops the
-        rows. A task that is being cancelled re-raises with nothing counted, as
-        ``Handler._safe_flush`` does: what the write raised is the cancel unwinding,
-        and the drain deadline event already reported the rows still held.
+        A failed write is judged in D5's order (spec
+        2026-12-16-uw-stream-flush-bad-row-isolation):
+
+        1. A task that is being cancelled re-raises with nothing counted, as
+           ``Handler._safe_flush`` does: what the write raised is the cancel unwinding,
+           and the drain deadline event already reported the rows still held.
+        2. A row-data error (``db.is_row_data_error``) on more than one row, out of the
+           handler's split cooldown and never when ``final``, is split
+           (``_split_held``). The split does not read ``isolate_bad_rows``: that flag is
+           about calling ``_flush`` again, and ``_write_rows`` has its own contract.
+        3. A transient failure (never when ``final``) keeps the rows, schedules the
+           retry and returns before ``_after_held_write``.
+        4. Any other failure drops the rows.
         """
         rows = list(self._held)
         if rows:
             started = time.monotonic()
+            split_after: Exception | None = None  # a row-data error the split takes up
             try:
                 written = await self._write_rows(rows)
             except Exception as exc:
                 if (task := asyncio.current_task()) is not None and task.cancelling():
                     raise
-                if not final and _is_transient_write_error(exc):
+                if (
+                    not final
+                    and len(rows) > 1
+                    and db.is_row_data_error(exc)
+                    and not self._split_cooldown_active()
+                ):
+                    # Only note the error here. The split runs below, outside this block,
+                    # as in ``Handler._safe_flush``: an exception raised inside it would
+                    # carry this error as its ``__context__``, which Sentry sends with
+                    # every event.
+                    split_after = exc
+                elif not final and _is_transient_write_error(exc):
                     self._retry_held_write(exc, len(rows))
                     return
-                self._drop_held(exc, len(rows), final=final)
+                else:
+                    self._drop_held(exc, len(rows), final=final)
             else:
                 state.handler(self.name).write_count += written
                 self._release(len(rows))
-                log.info(
-                    "held rows written",
-                    extra={
-                        "channel": self.name,
-                        "rows": len(rows),
-                        "seconds": round(time.monotonic() - started, 3),
-                        # ``_retry_at`` is cleared only after ``_after_held_write``.
-                        "after_retry": self._retry_at is not None,
-                    },
-                )
+                self._log_held_written(len(rows), time.monotonic() - started)
+            if split_after is not None and not await self._split_held(rows, split_after, started):
+                return  # a transient error stopped the split: the rest wait for the retry
         try:
             await self._after_held_write()
         finally:
@@ -191,6 +216,105 @@ class NightHoldHandler(Handler):
             self._stuck_warned = False
             if self._held:  # rows held while the write awaited
                 self._mark_pending()
+
+    async def _split_held(self, rows: list[tuple], first_error: Exception, started: float) -> bool:
+        """Split a held write that failed on row data, and count the outcome (D5).
+
+        ``rows`` are the held rows the write took and ``first_error`` its error;
+        ``started`` is the clock reading taken before it. Written rows go to
+        ``write_count`` and dropped rows to ``lost_rows``. The rows the split did not
+        reach depend on why it stopped:
+
+        - A transient error (``_is_transient_write_error``): they stay held, in front of
+          any rows held while the write awaited, for ``_retry_held_write``. Returns
+          False, so ``_write_held`` returns before ``_after_held_write``, as on its own
+          transient path.
+        - The budget, the time limit, shutdown, or an error that is neither transient
+          nor row data: they are dropped into ``lost_rows`` too.
+
+        Otherwise every row was written or dropped. Every case but the transient stop
+        forgets ``rows`` and keeps the rows held meanwhile, and returns True.
+
+        The split shares ``Handler._safe_flush``'s cooldown: it may start it
+        (``_start_split_cooldown_after``), never on a transient or shutdown stop. Rows
+        lost make one capture (``stage=held_write``) and one error line, with D4's
+        error and sample: the error that stopped the split, else the first dropped
+        row's, else the first call's; the first row dropped, else the first left
+        unresolved. A transient stop loses only the rows already dropped, so its report
+        covers those alone, with the first dropped row's error, and with none dropped
+        the retry's warning is the only report. Nothing lost logs ``held rows
+        written`` with ``split_calls``. A cancel passes up from ``_isolate_bad_rows``
+        with nothing counted and the rows still held, as in ``_write_held``.
+        """
+        outcome = await self._isolate_bad_rows(rows, self._write_rows)
+        ended = time.monotonic()
+        stop_error = outcome.stop_error
+        retry_error = (
+            stop_error
+            if outcome.stop_reason == "error"
+            and stop_error is not None
+            and _is_transient_write_error(stop_error)
+            else None
+        )
+        lost = outcome.dropped if retry_error is not None else outcome.dropped + outcome.unresolved
+        metrics = state.handler(self.name)
+        metrics.write_count += outcome.written
+        metrics.lost_rows += len(lost)
+        cooldown = self._start_split_cooldown_after(outcome, len(rows), ended)
+        if retry_error is not None:
+            # The first len(rows) held rows are this write's; rows held while it awaited
+            # come after them and stay behind the ones kept.
+            self._held[: len(rows)] = outcome.unresolved
+            self._update_gauges()
+            error = outcome.first_dropped_error or first_error
+        else:
+            self._release(len(rows))
+            error = stop_error or outcome.first_dropped_error or first_error
+        if lost:
+            context: dict[str, int | float | str | bool] = {
+                "held_rows": len(rows),
+                "lost_rows": len(lost),
+                "split_calls": outcome.calls,
+                "stop_reason": outcome.stop_reason,
+                # The first row dropped, else the first left unresolved: ``lost`` lists
+                # the dropped rows first.
+                "sample": str(lost[0])[:500],
+                "final": False,
+            }
+            if cooldown:
+                # As in ``Handler._flush_split``: the failed writes of the next
+                # SPLIT_COOLDOWN_S are dropped whole, and only this report says why.
+                context["cooldown_s"] = SPLIT_COOLDOWN_S
+            capture_exception(
+                error,
+                tags={"component": "handler", "channel": self.name, "stage": "held_write"},
+                context=context,
+            )
+            log.error(
+                "held write failed; rows dropped",
+                extra={"channel": self.name, **context, "err": str(error)},
+            )
+        if retry_error is not None:
+            self._retry_held_write(retry_error, len(outcome.unresolved))
+            return False
+        if not lost:
+            self._log_held_written(len(rows), ended - started, split_calls=outcome.calls)
+        return True
+
+    def _log_held_written(
+        self, row_count: int, seconds: float, *, split_calls: int | None = None
+    ) -> None:
+        """Log the ``held rows written`` line, with ``split_calls`` when a split wrote them."""
+        extra: dict[str, str | int | float | bool] = {
+            "channel": self.name,
+            "rows": row_count,
+            "seconds": round(seconds, 3),
+            # ``_retry_at`` is cleared only after ``_after_held_write``.
+            "after_retry": self._retry_at is not None,
+        }
+        if split_calls is not None:
+            extra["split_calls"] = split_calls
+        log.info("held rows written", extra=extra)
 
     def _release(self, count: int) -> None:
         """Forget the first ``count`` held rows, which were written or dropped."""
@@ -245,7 +369,15 @@ class NightHoldHandler(Handler):
         self._release(row_count)
 
     async def _write_rows(self, rows: list[tuple]) -> int:
-        """Write ``rows`` in one DB call and return how many the database took."""
+        """Write ``rows`` in one DB call and return how many the database took.
+
+        It must raise, not swallow, whatever fails, and it must be safe to call again on
+        a subset of the same rows, in order: a held write that fails on row data is
+        split into such calls (``_split_held``). An idempotent write (``ON CONFLICT DO
+        NOTHING``, or an upsert keyed on the source) is. A subclass that joins
+        ``NightHoldHandler`` is checked against this before it joins the list in
+        tests/test_flush_isolation.py.
+        """
         raise NotImplementedError
 
     async def _after_held_write(self) -> None:
