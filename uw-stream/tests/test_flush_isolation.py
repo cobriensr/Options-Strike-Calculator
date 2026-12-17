@@ -5,7 +5,8 @@ This file holds the pieces in the order they land: ``db.is_row_data_error``, the
 predicate that says an error belongs to the rows rather than to the statement or the
 connection (D1); the split in ``Handler._safe_flush``, its helper
 ``Handler._isolate_bad_rows`` and its cooldown (D3, D4), driven through a test-local
-handler whose ``_flush`` fails on chosen rows; the per-handler opt-in follows.
+handler whose ``_flush`` fails on chosen rows; the per-handler opt-in (D2) closes the
+file: a table that pins every handler's value, and one split through a real handler.
 
 No real database. Every database error is a real asyncpg exception class, built as asyncpg
 builds it, so ``sqlstate`` is set the way it is in production: as a class attribute
@@ -18,18 +19,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
+import inspect
+import json
 import math
+import pkgutil
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import asyncpg.exceptions
 import asyncpg.exceptions._base
 import pytest
 
 import db
+import handlers
 import handlers.base as base_mod
 from db import is_row_data_error
 from handlers.base import Handler
+from handlers.flow_alerts import _COLUMNS as _FLOW_ALERT_COLUMNS
+from handlers.flow_alerts import FlowAlertsHandler
 from state import state
 
 _exc = asyncpg.exceptions
@@ -259,18 +269,19 @@ def _assert_todays_failure(reports, h: Handler, exc: BaseException, batch_size: 
     assert metrics.write_count == 0
 
 
-def _split_failure(reports) -> tuple[BaseException, dict]:
+def _split_failure(reports, channel: str = _HANDLER) -> tuple[BaseException, dict]:
     """The one capture and the one ``flush failed`` line of a split that lost rows.
 
     Both carry the same context; returns the captured exception and that context.
+    ``channel`` is the handler's name: the test-local one unless a real handler ran.
     """
     assert len(reports.captured) == 1
     assert reports.messages == []  # the one capture is the only Sentry event
     exc, kwargs = reports.captured[0]
-    assert kwargs["tags"] == _TAGS
+    assert kwargs["tags"] == {**_TAGS, "channel": channel}
     context = kwargs["context"]
     assert set(context) == {"batch_size", "lost_rows", "split_calls", "stop_reason", "sample"}
-    assert reports.errors == [("flush failed", {"channel": _HANDLER, **context, "err": str(exc)})]
+    assert reports.errors == [("flush failed", {"channel": channel, **context, "err": str(exc)})]
     assert reports.infos == []
     return exc, context
 
@@ -810,3 +821,145 @@ async def test_a_split_holds_one_writer_slot_while_the_other_slot_writes(monkeyp
     assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (4, 3, 1)
     _, context = _split_failure(reports)
     assert (context["batch_size"], context["sample"]) == (2, str((1,)))
+
+
+# ----------------------------------------------------------------------
+# The per-handler opt-in (D2)
+# ----------------------------------------------------------------------
+
+# Every concrete handler in src/handlers/, by dotted name, with the value of its
+# ``isolate_bad_rows`` and the reason for it. A split calls ``_flush`` again on a subset
+# of the same rows, so a handler is True only when that is safe. A new handler has to
+# choose: the test below fails until it has a row here.
+_ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
+    "handlers.flow_alerts.FlowAlertsHandler": (
+        True,
+        "DO NOTHING insert on ws_alert_id, no side effects",
+    ),
+    "handlers.off_lit_trades.OffLitTradesHandler": (
+        True,
+        "DO NOTHING insert, no side effects",
+    ),
+    "handlers.option_trades.OptionTradesHandler": (
+        True,
+        "sorted DO NOTHING insert on ws_trade_id; the dedupe lives in enqueue",
+    ),
+    "handlers.net_flow.NetFlowHandler": (
+        True,
+        "DO NOTHING insert, then flushed_through moves forward: halves in order act as two batches",
+    ),
+    "handlers.gex_strike_expiry.GexStrikeExpiryHandler": (
+        True,
+        "dedupes inside the call, then a last-write-wins upsert: halves in order",
+    ),
+    "handlers.futures_blocks.FuturesBlocksHandler": (
+        True,
+        "by day an upsert-if-newer; at night _hold keeps the rows and returns 0",
+    ),
+    "handlers.interval_ba.IntervalBAHandler": (
+        False,
+        "raw ticks, then the alert insert, re-queueing the alerts on any exception: a rejected "
+        "alert row would set off a split on every flush; opts in with D6 (Phase 3)",
+    ),
+    "handlers.interval_ba.SPYIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.interval_ba.SPXWIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.interval_ba.QQQIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.futures_trades.FuturesTradesHandler": (
+        False,
+        "takes prints: _ingest and _collect_completed move _emitted_through forward before "
+        "the INSERT, so a second call drops the same prints as late and returns 0",
+    ),
+    "handlers.periscope.PeriscopeHandler": (
+        False,
+        "folds frames into snapshot state, archives and alerts; _write already loses one "
+        "snapshot at a time",
+    ),
+}
+
+
+def _handler_classes() -> dict[str, type[Handler]]:
+    """Every concrete ``Handler`` subclass defined in ``src/handlers/``, by dotted name.
+
+    Imports each module there, so a handler no other import reached is still found,
+    then walks the subclasses. A class counts when its module is under ``handlers.``
+    and it is not abstract: that drops test doubles such as ``_Recording``, which live
+    in test modules, and the intermediate ``NightHoldHandler``.
+    """
+    for module in pkgutil.iter_modules(handlers.__path__):
+        importlib.import_module(f"handlers.{module.name}")
+    found: dict[str, type[Handler]] = {}
+    pending = list(Handler.__subclasses__())
+    while pending:
+        cls = pending.pop()
+        pending.extend(cls.__subclasses__())
+        if cls.__module__.startswith("handlers.") and not inspect.isabstract(cls):
+            found[f"{cls.__module__}.{cls.__qualname__}"] = cls
+    return found
+
+
+def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
+    found = _handler_classes()
+
+    new = sorted(found.keys() - _ISOLATE_TABLE.keys())
+    gone = sorted(_ISOLATE_TABLE.keys() - found.keys())
+    assert not new, f"choose isolate_bad_rows for {new} and add a row, with a reason (D2)"
+    assert not gone, f"{gone} are in the table but are no longer concrete handlers: drop the rows"
+
+
+@pytest.mark.parametrize("name", sorted(_ISOLATE_TABLE))
+def test_each_handler_has_the_isolate_bad_rows_value_its_row_says(name):
+    expected, reason = _ISOLATE_TABLE[name]
+
+    assert _handler_classes()[name].isolate_bad_rows is expected, (
+        f"{name} must have isolate_bad_rows = {expected}: {reason}"
+    )
+
+
+async def test_flow_alerts_loses_only_the_bad_alert_among_twenty_good_ones(reports, monkeypatch):
+    """End to end through the real handler: only ``db`` is replaced.
+
+    Twenty good alerts and one the table rejects, in the middle of the batch. The
+    insert raises asyncpg's ``DataError`` whenever the rows it gets hold that alert,
+    as a value the bind cannot encode would.
+    """
+    h = FlowAlertsHandler()
+    sample = json.loads(
+        (Path(__file__).parent / "fixtures" / "flow_alerts_sample.json").read_text()
+    )
+    ids = [UUID(int=n + 1) for n in range(21)]
+    rows = [h._transform({**sample, "id": str(alert_id)}) for alert_id in ids]
+    assert None not in rows
+    bad_id = ids[13]
+    id_at = _FLOW_ALERT_COLUMNS.index("ws_alert_id")
+    calls: list[list[UUID]] = []  # the alert ids each insert call received
+    written: list[UUID] = []
+    raised: list[tuple[list[UUID], BaseException]] = []
+
+    async def insert(*, table, columns, rows, conflict_cols):
+        assert (table, columns, conflict_cols) == (
+            "ws_flow_alerts",
+            _FLOW_ALERT_COLUMNS,
+            ["ws_alert_id"],
+        )
+        alert_ids = [row[id_at] for row in rows]
+        calls.append(alert_ids)
+        if bad_id in alert_ids:
+            raised.append((alert_ids, _exc.DataError("invalid input for the bad alert")))
+            raise raised[-1][1]
+        written.extend(alert_ids)
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", insert)
+
+    await h._safe_flush(rows)
+
+    assert written == [alert_id for alert_id in ids if alert_id != bad_id]  # arrival order
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (21, 20, 1)
+    exc, context = _split_failure(reports, channel="flow-alerts")
+    (own_error,) = [error for alert_ids, error in raised if alert_ids == [bad_id]]
+    assert exc is own_error  # the dropped alert's own error, not the batch-wide one
+    assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (21, 1, "done")
+    assert context["sample"] == str(rows[13])[:500]
+    assert context["split_calls"] == len(calls) - 1
+    assert context["split_calls"] <= 2 * math.ceil(math.log2(21))  # 10
