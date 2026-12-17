@@ -136,6 +136,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the flow_by_vix bars each carry a whole-percent accuracy label with no day
+//     count, and its legend (the VIX Regime colors and the "Coin flip (50%)"
+//     line) sits outside the axes, to the right (2026-12-17, plot_flow_by_vix in
+//     ml/src/visualize.py);
 //   - the flow_reliability legend reads "Above chance", "Near chance" and
 //     "Below chance", and its footer names only a source whose 95% interval
 //     excludes 50%, with no "Trust" or "Fade": the colors follow the point
@@ -549,7 +553,11 @@ const SRC_FLOW_BY_VIX = `def plot_flow_by_vix(df: pd.DataFrame) -> None:
     # premium). A day where they are equal, or either is missing, is not scored.
     # A bucket needs at least 3 scored days to draw a bar.
     # Each group of bars = one flow source, each bar = one VIX regime bucket
-    # Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+), legend titled "VIX Regime"
+    # Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+)
+    # Each drawn bar carries its accuracy as a whole-percent label above it, with no day
+    # count (the n of each bar is not on the chart)
+    # Legend: sits outside the axes, to the right, titled "VIX Regime" (the four colors)
+    # and with the "Coin flip (50%)" line as its own entry
     # Skips regime buckets with fewer than 3 scored days
     # Skips entirely if VIX is all-null
     # Y-axis: "Accuracy (%)" with 50% dashed reference line
@@ -780,6 +788,8 @@ Rules:
 - Always state sample sizes inline: "a source at 58% (k of n days)" not just "a source at 58%", with k and n taken from the data or the plot's labels
 - Always compare against the relevant baseline: the up-day rate when a direction call is shown, break-even (90% win rate at 9:1) when a trade's win rate is at issue, coin flip (50%)
 - When citing a correlation, state whether it is significant at the dataset's n: |r| must exceed about 2/sqrt(n) for p<0.05 (about 0.3 at n=40, about 0.16 at n=150)
+- Read every number you quote off the label of the exact bar, cell or point it describes, or from the underlying data for that item, and name that item with it: for a grouped chart, both the group and the bar (the source and its VIX bucket, for example)
+- Before you write that a pattern holds "across all", "in every" or "consistently", check each group's value and name any group that breaks it
 - Use the source code to confirm what was plotted. Do not describe visual elements you cannot verify against the code.
 
 2. HOW SHOULD I APPLY THIS TO MY TRADING?
@@ -788,7 +798,7 @@ Structure: Lead with the highest-priority actionable recommendation. Then provid
 Rules:
 - Every recommendation must name a concrete action: "set threshold at X", "reduce sizing to Nx", "add feature Y to Tier Z", "remove feature Z from prompt"
 - When recommending a threshold, compute the expected P&L impact: at 9:1 with $200 credit and $1,800 max loss, what does the accuracy at that threshold imply?
-- Distinguish between rules that are statistically validated (p<0.05 or n>20 with clear effect) and hypotheses that need more data
+- Call a result validated, significant or confirmed only when its test clears chance: p<0.05, or a 95% interval that excludes the baseline. A large n or a large-looking gap alone does not make it so. Anything else is a hypothesis that needs more data, and you call it that. Never put "validated", "significant" or "confirmed" next to a p at or above 0.05
 - Frame sizing recommendations in terms of the existing tiers: 2x for HIGH, 1x for MODERATE, 0x (SIT OUT) for below break-even
 
 3. WHAT SHOULD I WATCH OUT FOR?
@@ -917,7 +927,7 @@ ${plotRefBlock(
   'flow_by_vix',
   SRC_FLOW_BY_VIX,
   "Grouped bar chart comparing the top 4 flow sources' direction accuracy across VIX regime buckets. Each flow source is a group of 4 bars, one per VIX regime (the legend, titled VIX Regime, gives the colors). This reveals whether flow signals degrade in elevated volatility — for example, whether Market Tide accuracy drops in some VIX regime, which would justify down-weighting flow signals in high-vol sessions. The 50% dashed reference line marks coin-flip accuracy.",
-  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread validates the source ranking system, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days, and the plot prints no n per bar; at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
+  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets — read the value of each bucket from its own bar label — is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread supports the source ranking only if the intervals of the compared sources do not overlap at the n of that bucket; otherwise say it is within chance, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days, and the plot prints no n per bar; at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
 )}
 
 ${plotRefBlock(

@@ -962,6 +962,149 @@ describe('plot-analysis-prompts.ts', () => {
   });
 
   // ============================================================
+  // Quote each number off its own bar, and call a result validated only when a
+  // test clears chance. The 2026-12-17 flow_by_vix write-up read three bars
+  // wrong (a 78% bar as "below 50%", a 44% bar as 33%) and called advice
+  // "statistically validated" beside p = 0.26; the old rule let any n above 20
+  // with a clear-looking gap count as validated.
+  // ============================================================
+  describe('write-up rules: each number from its own bar, validated only past chance', () => {
+    /** One numbered section of the analysis framework, heading to the next heading. */
+    function frameworkSection(heading: string, next: string): string {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(heading);
+      expect(start, heading).toBeGreaterThan(-1);
+      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(next, start);
+      expect(end, next).toBeGreaterThan(start);
+      return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+    }
+
+    const sectionOne = () =>
+      frameworkSection(
+        '1. WHAT DOES THE DATA MEAN?',
+        '2. HOW SHOULD I APPLY THIS TO MY TRADING?',
+      );
+    const sectionTwo = () =>
+      frameworkSection(
+        '2. HOW SHOULD I APPLY THIS TO MY TRADING?',
+        '3. WHAT SHOULD I WATCH OUT FOR?',
+      );
+
+    describe('validated', () => {
+      it('no longer lets n>20 with a clear effect count as validated', () => {
+        expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+          'n>20 with clear effect',
+        );
+        expect(sectionTwo()).not.toMatch(/n\s*>\s*20/);
+        expect(sectionTwo()).not.toContain('Distinguish between rules');
+      });
+
+      it('calls a result validated, significant or confirmed only at p<0.05 or when a 95% interval excludes the baseline', () => {
+        const rules = sectionTwo();
+
+        expect(rules).toContain(
+          'validated, significant or confirmed only when its test clears chance',
+        );
+        expect(rules).toContain('p<0.05');
+        expect(rules).toContain('a 95% interval that excludes the baseline');
+      });
+
+      it('says a large n or a large-looking gap alone does not validate, and anything else is a hypothesis', () => {
+        const rules = sectionTwo();
+
+        expect(rules).toContain(
+          'A large n or a large-looking gap alone does not make it so',
+        );
+        expect(rules).toContain('hypothesis that needs more data');
+      });
+
+      it('bars validated, significant and confirmed beside a p at or above 0.05', () => {
+        expect(sectionTwo()).toContain(
+          'Never put "validated", "significant" or "confirmed" next to a p at or above 0.05',
+        );
+      });
+    });
+
+    describe('numbers', () => {
+      it('section 1 says to read every quoted number off the label of the exact bar, cell or point', () => {
+        const rules = sectionOne();
+
+        expect(rules).toContain(
+          'Read every number you quote off the label of the exact bar, cell or point it describes',
+        );
+        expect(rules).toContain('or from the underlying data for that item');
+        expect(rules).toContain('name that item with it');
+      });
+
+      it('section 1 names both the group and the bar for a grouped chart', () => {
+        expect(sectionOne()).toContain(
+          'for a grouped chart, both the group and the bar',
+        );
+      });
+
+      it('section 1 asks for a check of each group before "across all", "in every" or "consistently"', () => {
+        const rules = sectionOne();
+
+        expect(rules).toContain(
+          'holds "across all", "in every" or "consistently"',
+        );
+        expect(rules).toContain("check each group's value");
+        expect(rules).toContain('name any group that breaks it');
+      });
+
+      it('keeps the number rule out of section 2, where it would be read as advice', () => {
+        expect(sectionTwo()).not.toContain('off the label of the exact bar');
+      });
+    });
+
+    describe('flow_by_vix', () => {
+      /** The block's source code with each wrapped comment line joined. */
+      const code = () =>
+        tagText(plotBlock('flow_by_vix'), 'source_code').replace(
+          /\s*\n\s*#?\s*/g,
+          ' ',
+        );
+
+      it('source says each drawn bar carries a whole-percent accuracy label above it, with no day count', () => {
+        expect(code()).toContain(
+          'Each drawn bar carries its accuracy as a whole-percent label above it',
+        );
+        expect(code()).toContain('with no day count');
+      });
+
+      it('source puts the legend outside the axes, to the right, with the colors and the coin-flip line', () => {
+        const legend = code();
+
+        expect(legend).toContain('outside the axes, to the right');
+        expect(legend).toContain('titled "VIX Regime"');
+        expect(legend).toContain('"Coin flip (50%)"');
+      });
+
+      it('focus no longer says the spread validates the source ranking', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+        expect(g).not.toContain('validates the source ranking');
+        expect(g).not.toMatch(/validat/i);
+      });
+
+      it('focus supports the ranking only when the compared intervals do not overlap at the bucket n, else within chance', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+        expect(g).toContain(
+          'the spread supports the source ranking only if the intervals of the compared sources do not overlap at the n of that bucket; otherwise say it is within chance',
+        );
+      });
+
+      it('focus reads the value of each bucket from its own bar label before saying a source stays above 55%', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+        expect(g).toContain(
+          'stays above 55% across all VIX buckets — read the value of each bucket from its own bar label — is a reliable all-weather signal',
+        );
+      });
+    });
+  });
+
+  // ============================================================
   // The 10:00 CT feature groups: what the ML models read, and the end-of-day
   // or retired columns they replaced
   // (docs/superpowers/specs/2026-11-26-ml-morning-features-design.md)
