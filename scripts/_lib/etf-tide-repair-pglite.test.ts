@@ -706,8 +706,11 @@ describe('apply', () => {
     // The count was right (18), so this is the id check, and the re-count says rolled back.
     expect(error?.message).not.toContain('expected 18 rows, deleted');
     expect(error?.message).toMatch(
-      /The delete rolled back.*nothing was deleted/,
+      /The delete rolled back: the database still holds all 18 rows it was to delete\. The backup .*backup\.json holds the rows read just before the delete; keep it until a new dry run counts the same 18, and pass a new --backup-out to run again/,
     );
+    // The backup is not claimed to match what is in the table: the ids moved.
+    expect(error?.message).not.toContain('holds those same rows');
+    expect(error?.message).not.toContain('nothing was deleted');
     // Nothing was deleted by the block: one row out, one row in, the rest as it was.
     expect(await snapshot()).toHaveLength(before.length);
     // 02-11 held 6 rows; the hook took one and the rolled-back delete took none.
@@ -758,9 +761,10 @@ describe('apply', () => {
     }
 
     expect(error?.message).toMatch(
-      /^connection terminated unexpectedly\. The delete rolled back: the database still holds all 18 rows it was to delete, so nothing was deleted\. The backup .*backup\.json was written first/,
+      /^connection terminated unexpectedly\. The delete rolled back: the database still holds all 18 rows it was to delete\. The backup .*backup\.json holds the rows read just before the delete; keep it until a new dry run counts the same 18, and pass a new --backup-out to run again \(an existing file is never overwritten\)\.$/,
     );
-    expect(error?.message).toContain(`pass a new --backup-out`);
+    expect(error?.message).toContain(backupOut);
+    expect(error?.message).not.toContain('holds those same rows');
     expect(error?.message).not.toContain('unused');
     expect(error?.message).not.toContain('COMMITTED');
     expect(await snapshot()).toEqual(before);
@@ -1032,7 +1036,7 @@ describe('check', () => {
     const result = await check(planFile, backupFile);
 
     expect(result.failures).toEqual([
-      "2026-02-19 to 2026-11-06 is not checked: the plan's days end at 2026-02-18, and the delete covered every day through 2026-11-06. Dry-run with a later --until before the apply.",
+      "2026-02-19 to 2026-11-06 is not checked: the plan's days end at 2026-02-18, and the delete covered every day through 2026-11-06. Dry-run again with --until on or after 2026-11-06 (it only reads) and run --check with that plan and the same backup.",
     ]);
     expect(exitCodeOfCheck(result)).toBe(1);
   });
@@ -1104,6 +1108,22 @@ describe('check', () => {
 
     await expect(check(planFile, backupFile)).rejects.toThrow(
       /was written for the database/,
+    );
+
+    expect(getDbSpy).toHaveBeenCalledTimes(calls);
+  });
+
+  it('refuses a plan whose since was hand-edited later, in the check and in the apply, before any query: the early deleted days would go unchecked', async () => {
+    const { planFile, backupFile } = await refilled();
+    const calls = getDbSpy.mock.calls.length;
+    const plan = readJson(planFile);
+    writeFileSync(planFile, JSON.stringify({ ...plan, since: '2026-03-02' }));
+
+    await expect(check(planFile, backupFile)).rejects.toThrow(
+      /is not a dry-run plan this script wrote[\s\S]*"since"/,
+    );
+    await expect(apply(planFile)).rejects.toThrow(
+      /is not a dry-run plan this script wrote[\s\S]*"since"/,
     );
 
     expect(getDbSpy).toHaveBeenCalledTimes(calls);

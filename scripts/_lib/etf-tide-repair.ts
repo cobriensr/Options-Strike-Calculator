@@ -463,7 +463,8 @@ const PlanSchema = z.strictObject({
   createdAt: z.string(),
   database: z.string(),
   cutoff: z.literal(CUTOFF_DATE),
-  since: DateText,
+  /** Pinned like the cutoff: a later `since` would leave the early deleted days unchecked. */
+  since: z.literal(FIRST_DATE),
   until: DateText,
   total: z.number().int().nonnegative(),
   kept: z.number().int().nonnegative(),
@@ -505,7 +506,7 @@ const BackupSchema = z
   });
 
 const PLAN_NOTE =
-  'What a dry run would delete. `--apply --plan <this file> --backup-out <new file>` refuses unless this file was written for this database and the database still holds exactly `total` rows to delete, backs the rows up, then deletes them in one transaction that rolls back unless it deletes `total`. `--check --plan <this file> --backup <that backup>` verifies the refilled table against `expected`.';
+  'What a dry run would delete. `--apply --plan <this file> --backup-out <new file>` refuses unless this file was written for this database and the database still holds exactly `total` rows to delete, backs the rows up, then deletes them in one transaction that rolls back unless it deletes exactly `total` rows and they are the backed-up rows (the same ids). `--check --plan <this file> --backup <that backup>` verifies the refilled table against `expected`.';
 const BACKUP_NOTE =
   'Backup of the ETF tide rows a repair deleted: every column, as text. `--undo-file <this file> --apply` deletes the rows created after `startedAt` (the refill) and puts these rows back, id and created_at included.';
 
@@ -793,7 +794,7 @@ async function applyFailureText(
     recountError = err instanceof Error ? err.message : String(err);
   }
   if (left === total) {
-    return `${why}. The delete rolled back: the database still holds all ${total} rows it was to delete, so nothing was deleted. The backup ${backupFile} was written first and holds those same rows; an existing file is never overwritten, so pass a new --backup-out to run again.`;
+    return `${why}. The delete rolled back: the database still holds all ${total} rows it was to delete. The backup ${backupFile} holds the rows read just before the delete; keep it until a new dry run counts the same ${total}, and pass a new --backup-out to run again (an existing file is never overwritten).`;
   }
   if (left === 0) {
     return `${why}. The delete COMMITTED: the database now holds none of the ${total} rows it was to delete. ${backupFile} is the only backup of those rows: keep it, and use it for --check and --undo-file.`;
@@ -1054,7 +1055,7 @@ export async function runCheck(opts: CheckOptions): Promise<CheckResult> {
   // never reads the days in between, so a clean answer would say nothing of them.
   if (plan.until < plan.cutoff) {
     failures.push(
-      `${addDays(plan.until, 1)} to ${plan.cutoff} is not checked: the plan's days end at ${plan.until}, and the delete covered every day through ${plan.cutoff}. Dry-run with a later --until before the apply.`,
+      `${addDays(plan.until, 1)} to ${plan.cutoff} is not checked: the plan's days end at ${plan.until}, and the delete covered every day through ${plan.cutoff}. Dry-run again with --until on or after ${plan.cutoff} (it only reads) and run --check with that plan and the same backup.`,
     );
   }
   return {
