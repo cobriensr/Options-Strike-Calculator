@@ -13,15 +13,19 @@ import asyncio
 import copy
 import json
 import re
+import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import asyncpg
 import pytest
 
+import handlers.base as base_mod
 import memory_stats
 from config import settings
 from handlers import interval_ba as interval_ba_mod
@@ -36,6 +40,7 @@ from handlers.interval_ba import (
     _has_flag,
     _occ_root,
 )
+from state import state
 from utils import timestamps
 from utils.timestamps import MAX_FUTURE_SKEW_MS
 
@@ -1619,19 +1624,21 @@ class TestFlush:
         assert [c for c in alert_calls if c["table"] == "interval_ba_alerts"] == []
 
     @pytest.mark.asyncio
-    async def test_flush_requeues_alerts_when_alert_insert_fails(
+    async def test_an_alert_insert_outage_requeues_the_alerts_and_returns_the_raw_count(
         self,
         handler,
         base_payload,
         monkeypatch,
     ):
-        """Alert-only failure: raw ticks succeed, alert insert raises.
+        """Alert-only failure: raw ticks succeed, the alert insert hits an outage.
 
         AUD-M29: the alert rows must be RE-QUEUED (not dropped) so a
-        later flush retries them, and the raise must propagate so the
-        base class's _safe_flush captures it. self._fired must NOT be
-        cleared — the dedupe set is what suppresses re-firing; the
-        ON CONFLICT key is what makes the retry idempotent.
+        later flush retries them. The raw ticks committed, so ``_flush``
+        returns their count and does not raise (spec D6); it used to
+        re-raise, and ``_safe_flush`` then counted the committed ticks
+        lost. self._fired must NOT be cleared — the dedupe set is what
+        suppresses re-firing; the ON CONFLICT key is what makes the
+        retry idempotent.
         """
         handler._enabled = True
         handler._transform(
@@ -1648,24 +1655,29 @@ class TestFlush:
         staged = list(handler._pending_alerts)
         assert len(staged) == 1
 
-        async def raw_ok(*, table, columns, rows, conflict_cols):
+        # handlers.option_trades.db and handlers.interval_ba.db are the SAME
+        # module object, so one stand-in tells the writes apart by table. (Two
+        # patches would leave only the second: this test once failed the raw-tick
+        # write, not the alert insert, without saying so.)
+        async def insert(*, table, columns, rows, conflict_cols):
+            if table == "interval_ba_alerts":
+                raise RuntimeError("simulated alert insert failure")
             return len(rows)
 
-        async def alert_boom(*, table, columns, rows, conflict_cols):
-            raise RuntimeError("simulated alert insert failure")
-
+        monkeypatch.setattr("handlers.interval_ba.db.bulk_insert_ignore_conflict", insert)
+        captured: list[tuple[BaseException, dict]] = []
         monkeypatch.setattr(
-            "handlers.option_trades.db.bulk_insert_ignore_conflict",
-            raw_ok,
-        )
-        monkeypatch.setattr(
-            "handlers.interval_ba.db.bulk_insert_ignore_conflict",
-            alert_boom,
+            interval_ba_mod,
+            "capture_exception",
+            lambda exc, **kw: captured.append((exc, kw)),
         )
 
-        with pytest.raises(RuntimeError, match="simulated alert insert"):
-            await handler._flush([])
+        assert await handler._flush([("dummy",)]) == 1
 
+        # The outage is reported once, under its own stage.
+        assert len(captured) == 1
+        assert str(captured[0][0]) == "simulated alert insert failure"
+        assert captured[0][1]["tags"]["stage"] == "alert_flush"
         # Rows retained for retry — NOT dropped.
         assert handler._pending_alerts == staged
         # _fired still maps the bucket so a follow-up tick in the same
@@ -1783,6 +1795,639 @@ class TestFlush:
         assert handler._pending_alerts == []
         assert len(alert_inserts) == 1
         assert alert_inserts[0] == staged
+
+
+# ----------------------------------------------------------------------
+# The alert write (spec D6, "The fix"). The first alert insert is a plain
+# call. A row-data error from it hands the alerts to the base class's split
+# (Handler._isolate_bad_rows), which writes and pushes each subset once and
+# drops the alert that still fails; an outage, or a split that cannot finish,
+# puts the unwritten alerts back. Either way the raw ticks that committed are
+# not lost, and _flush does not raise.
+# ----------------------------------------------------------------------
+
+
+def _alert(n: int, **overrides: object) -> tuple:
+    """A valid alert row for contract ``n``, with a chain of its own so no two collide."""
+    return _alert_row(
+        option_chain=f"SPXW260512C{7000 + n:05d}000",
+        strike=Decimal(7000 + n),
+        **overrides,
+    )
+
+
+def _chain(row: tuple) -> str:
+    return row[_AI["option_chain"]]
+
+
+def _stage(handler, count: int) -> list[tuple]:
+    """Queue ``count`` valid alerts, as ``_observe`` does, and return them."""
+    alerts = [_alert(n) for n in range(count)]
+    handler._pending_alerts = list(alerts)
+    return alerts
+
+
+def _asyncpg_rejects(rows: list[tuple]) -> None:
+    """Raise what asyncpg 0.32 raises when it cannot encode a NUMERIC argument.
+
+    ``numeric_encode_binary`` (pgproto/codecs/numeric.pyx) raises ``ValueError`` for a
+    Decimal whose exponent is below -0x3FFF, and ``_encode_bind_msg``
+    (protocol/prepared_stmt.pyx) wraps an encoder error that is not an ``InterfaceError``
+    as ``asyncpg.exceptions.DataError``, SQLSTATE 22000, with the encoder's exception as
+    ``__cause__``. ``Decimal('1E-20000')`` quantizes to 0.00, so the bounds check lets it
+    through and only this encoder rejects it.
+    """
+    for row in rows:
+        for value in row:
+            if (
+                isinstance(value, Decimal)
+                and value.is_finite()
+                and value.as_tuple().exponent < -0x3FFF
+            ):
+                cause = ValueError(
+                    "cannot encode Decimal value into numeric: exponent is too small"
+                )
+                raise asyncpg.exceptions.DataError(
+                    f"invalid input for query argument $1: {value!r} ({cause})"
+                ) from cause
+
+
+class _AlertDb:
+    """Stands in for ``db.bulk_insert_ignore_conflict`` while an alert flush runs.
+
+    A write to another table (the live-settings row) succeeds. A raw-tick write holding a
+    key in ``bad_raw`` raises a row-data ``DataError``; one that returns goes to
+    ``raw_committed``. An alert insert is recorded in ``calls`` (the chains it was handed),
+    then ``on_alert_call`` runs (it may block, raise or change the handler), then the
+    encoder check, then a call holding a chain in ``bad`` raises a fresh row-data
+    ``DataError``, kept in ``raised``. One that returns commits its chains, in order, to
+    ``committed``.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        self.calls: list[list[str]] = []
+        self.committed: list[str] = []
+        self.bad: set[str] = set()
+        self.on_alert_call: Callable[[list[str]], Awaitable[None]] | None = None
+        self.raised: list[tuple[list[str], BaseException]] = []
+        self.bad_raw: set[str] = set()
+        self.raw_committed: list[str] = []
+        # handlers.interval_ba.db and handlers.option_trades.db are one module.
+        monkeypatch.setattr("handlers.interval_ba.db.bulk_insert_ignore_conflict", self)
+
+    async def __call__(self, *, table, columns, rows, conflict_cols):
+        if table == "ws_option_trades":
+            keys = [row[0] for row in rows]
+            if self.bad_raw.intersection(keys):
+                raise asyncpg.exceptions.DataError(f"invalid input in the ticks {keys}")
+            self.raw_committed.extend(keys)
+            return len(rows)
+        if table != "interval_ba_alerts":
+            return len(rows)
+        chains = [_chain(row) for row in rows]
+        self.calls.append(chains)
+        if self.on_alert_call is not None:
+            await self.on_alert_call(chains)
+        try:
+            _asyncpg_rejects(rows)
+            if self.bad.intersection(chains):
+                raise asyncpg.exceptions.DataError(
+                    f"invalid input in the alerts {sorted(self.bad.intersection(chains))}"
+                )
+        except asyncpg.exceptions.DataError as exc:
+            self.raised.append((chains, exc))
+            raise
+        self.committed.extend(chains)
+        return len(rows)
+
+    def raised_for(self, chains: list[str]) -> BaseException:
+        """The error the alert insert of exactly these chains raised."""
+        (exc,) = [exc for called, exc in self.raised if called == chains]
+        return exc
+
+
+@pytest.fixture
+def notified(monkeypatch) -> list[str]:
+    """The option chain of each push ``_flush`` schedules, in order. Every alert pushes."""
+    monkeypatch.setattr(settings, "interval_ba_push_confluence_only", False)
+    chains: list[str] = []
+    monkeypatch.setattr(
+        "handlers.interval_ba.schedule_notify",
+        lambda payload: chains.append(payload["tag"].removeprefix("interval-ba-")),
+    )
+    return chains
+
+
+@pytest.fixture
+def alert_reports(monkeypatch) -> SimpleNamespace:
+    """What the Interval B/A module sends to Sentry and the log, recorded and not sent.
+
+    ``captured`` holds each ``capture_exception`` call as ``(exc, kwargs)``, ``errors`` and
+    ``infos`` each ``log.error`` / ``log.info`` call as ``(message, extra)``.
+    """
+    seen = SimpleNamespace(captured=[], errors=[], infos=[])
+    monkeypatch.setattr(
+        interval_ba_mod, "capture_exception", lambda exc, **kw: seen.captured.append((exc, kw))
+    )
+    monkeypatch.setattr(
+        interval_ba_mod.log,
+        "error",
+        lambda msg, *_a, **kw: seen.errors.append((msg, kw.get("extra"))),
+    )
+    monkeypatch.setattr(
+        interval_ba_mod.log,
+        "info",
+        lambda msg, *_a, **kw: seen.infos.append((msg, kw.get("extra"))),
+    )
+    return seen
+
+
+@pytest.fixture
+def clock(monkeypatch) -> SimpleNamespace:
+    """``handlers.base``'s monotonic clock, at ``clock.t`` until a test moves it."""
+    now = SimpleNamespace(t=1_000.0)
+    monkeypatch.setattr(base_mod, "time", SimpleNamespace(monotonic=lambda: now.t))
+    return now
+
+
+def _the_alert_report(alert_reports, handler) -> tuple[BaseException, dict]:
+    """The one capture and the one error log line of a flush that dropped or put back alerts.
+
+    Both carry the same context and the same error. Returns the captured exception and
+    that context.
+    """
+    assert len(alert_reports.captured) == 1
+    exc, kwargs = alert_reports.captured[0]
+    assert kwargs["tags"] == {
+        "component": "handler",
+        "channel": handler.name,
+        "stage": "alert_flush",
+    }
+    context = kwargs["context"]
+    assert alert_reports.errors == [
+        ("alert flush failed", {"channel": handler.name, **context, "err": str(exc)})
+    ]
+    assert alert_reports.infos == []
+    return exc, context
+
+
+class TestAlertFlush:
+    @pytest.fixture
+    def handler(self, enabled_handler) -> SPXWIntervalBAHandler:
+        return enabled_handler
+
+    @pytest.fixture
+    def alert_db(self, monkeypatch) -> _AlertDb:
+        return _AlertDb(monkeypatch)
+
+    async def test_one_bad_alert_among_good_ones_is_the_only_one_lost(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[2]}
+
+        assert await handler._flush([("a",), ("b",)]) == 2  # the raw-tick count, no raise
+
+        assert alert_db.calls == [chains, chains[:2], chains[2:], [chains[2]], [chains[3]]]
+        assert alert_db.committed == [chains[0], chains[1], chains[3]]
+        assert notified == alert_db.committed  # each written alert once, the dropped one never
+        assert handler._pending_alerts == []
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is alert_db.raised_for([chains[2]])  # the dropped alert's own error
+        assert context == {
+            "alerts": 4,
+            "dropped": 1,
+            "requeued": 0,
+            "split_calls": 4,
+            "stop_reason": "done",
+            "sample": str(alerts[2])[:500],
+        }
+
+    @pytest.mark.parametrize("failure", ["a rejected alert row", "an outage"])
+    async def test_an_alert_failure_does_not_count_the_committed_raw_ticks_lost(
+        self, handler, alert_db, alert_reports, monkeypatch, failure
+    ):
+        alerts = _stage(handler, 2)
+        if failure == "an outage":
+
+            async def down(_chains: list[str]) -> None:
+                raise TimeoutError("command_timeout")
+
+            alert_db.on_alert_call = down
+        else:
+            alert_db.bad = {_chain(alerts[1])}
+        flush_reports: list[BaseException] = []
+        monkeypatch.setattr(
+            base_mod, "capture_exception", lambda exc, **kw: flush_reports.append(exc)
+        )
+        metrics = state.handler(handler.name)
+        before = (metrics.write_attempted, metrics.write_count, metrics.lost_rows)
+
+        await handler._safe_flush([("a",), ("b",), ("c",)])
+
+        assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (
+            before[0] + 3,
+            before[1] + 3,  # the three ticks the database took
+            before[2],  # and none counted lost
+        )
+        assert flush_reports == []  # nothing for the base class to report
+        assert len(alert_reports.captured) == 1  # the alert path reported it
+
+    async def test_a_one_alert_list_that_fails_on_row_data_is_dropped_with_the_plain_inserts_error(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        alert = _alert_row(option_chain="C" * 600)  # a row repr longer than the sample's 500
+        handler._pending_alerts = [alert]
+        alert_db.bad = {"C" * 600}
+
+        assert await handler._flush([("a",)]) == 1
+
+        assert alert_db.calls == [["C" * 600]]  # the plain insert only: the split makes no call
+        assert handler._pending_alerts == []
+        assert notified == []
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is alert_db.raised[0][1]  # the helper has no error of its own for it
+        assert context == {
+            "alerts": 1,
+            "dropped": 1,
+            "requeued": 0,
+            "split_calls": 0,
+            "stop_reason": "done",
+            "sample": str(alert)[:500],
+        }
+        assert len(context["sample"]) == 500
+
+    async def test_an_outage_on_the_first_alert_insert_requeues_the_alerts_ahead_of_newer_ones(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        alerts = _stage(handler, 3)
+        newer = _alert(9)
+        outage = TimeoutError("command_timeout")
+
+        async def down(_chains: list[str]) -> None:
+            handler._pending_alerts.append(newer)  # _observe stages a fire mid-insert
+            raise outage
+
+        alert_db.on_alert_call = down
+
+        assert await handler._flush([("a",), ("b",)]) == 2
+
+        assert alert_db.calls == [[_chain(a) for a in alerts]]  # an outage is not split
+        assert handler._pending_alerts == [*alerts, newer]
+        assert notified == []
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is outage
+        assert context == {
+            "alerts": 3,
+            "dropped": 0,
+            "requeued": 3,
+            "sample": str(alerts[0])[:500],  # the first one put back
+        }
+
+    async def test_the_requeued_alerts_keep_the_cap_and_the_newest(
+        self, handler, alert_db, alert_reports, monkeypatch
+    ):
+        monkeypatch.setattr(IntervalBAHandler, "_PENDING_ALERTS_MAX", 3)
+        alerts = _stage(handler, 3)
+        newer = [_alert(8), _alert(9)]
+
+        async def down(_chains: list[str]) -> None:
+            handler._pending_alerts.extend(newer)
+            raise TimeoutError("command_timeout")
+
+        alert_db.on_alert_call = down
+
+        await handler._flush([("a",)])
+
+        assert handler._pending_alerts == [alerts[2], *newer]  # the newest three, as before
+
+    @pytest.mark.parametrize("stop", ["outage", "budget", "time", "shutdown"])
+    async def test_a_split_that_cannot_finish_requeues_the_unwritten_alerts_in_order(
+        self, handler, alert_db, notified, alert_reports, clock, monkeypatch, stop
+    ):
+        # The full list and the right half fail on the last chain; the left half writes.
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[3]}
+        outage = TimeoutError("command_timeout")
+
+        async def down_on_the_right_half(called: list[str]) -> None:
+            if called == chains[2:]:
+                raise outage
+
+        async def slow_left_half(called: list[str]) -> None:
+            if called == chains[:2]:
+                clock.t += base_mod.SPLIT_TIME_LIMIT_S
+
+        async def shutdown_begins_with_the_left_half(called: list[str]) -> None:
+            if called == chains[:2]:
+                handler._stopping = True
+
+        if stop == "outage":
+            alert_db.on_alert_call = down_on_the_right_half
+        elif stop == "budget":
+            monkeypatch.setattr(base_mod, "SPLIT_CALL_BUDGET", 2)
+        elif stop == "time":
+            alert_db.on_alert_call = slow_left_half
+        else:
+            alert_db.on_alert_call = shutdown_begins_with_the_left_half
+
+        assert await handler._flush([("a",)]) == 1
+
+        assert alert_db.committed == chains[:2]  # the left half
+        assert notified == chains[:2]  # pushed once, and not put back
+        assert handler._pending_alerts == alerts[2:]  # the two unwritten ones, in order
+        exc, context = _the_alert_report(alert_reports, handler)
+        # The error is the one that stopped the split: the outage, or for the budget the
+        # last row-data error before it ran out. A stop with no error of its own (time,
+        # shutdown: no sub-call had failed yet) falls back to the first plain insert's.
+        if stop == "outage":
+            expected_error, split_calls = outage, 2
+        elif stop == "budget":
+            expected_error, split_calls = alert_db.raised_for(chains[2:]), 2
+        else:
+            expected_error, split_calls = alert_db.raised_for(chains), 1
+        assert exc is expected_error
+        assert context == {
+            "alerts": 4,
+            "dropped": 0,
+            "requeued": 2,
+            "split_calls": split_calls,
+            "stop_reason": "error" if stop == "outage" else stop,
+            "sample": str(alerts[2])[:500],  # the first one put back
+        }
+
+    async def test_a_split_that_drops_an_alert_and_then_stops_on_an_outage_reports_both(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[0]}
+        outage = TimeoutError("command_timeout")
+
+        async def down_on_the_right_half(called: list[str]) -> None:
+            if called == chains[2:]:
+                raise outage
+
+        alert_db.on_alert_call = down_on_the_right_half
+
+        await handler._flush([("a",)])
+
+        assert alert_db.committed == [chains[1]]
+        assert notified == [chains[1]]
+        assert handler._pending_alerts == alerts[2:]
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is outage  # the stop outranks the first dropped alert's error
+        assert context == {
+            "alerts": 4,
+            "dropped": 1,
+            "requeued": 2,
+            "split_calls": 4,
+            "stop_reason": "error",
+            "sample": str(alerts[0])[:500],  # the first dropped, not the first put back
+        }
+
+    @pytest.mark.parametrize(
+        "surfaces_as", [asyncio.CancelledError, asyncpg.InterfaceError], ids=["cancel", "unwind"]
+    )
+    async def test_a_cancel_during_the_first_alert_insert_requeues_the_alerts_and_reraises(
+        self, handler, alert_db, notified, alert_reports, surfaces_as
+    ):
+        """The drain deadline cancels a flush. asyncpg can unwind a cancelled query as an
+        ``InterfaceError``, an ordinary exception: it is still the cancel."""
+        alerts = _stage(handler, 2)
+        blocked = asyncio.Event()
+
+        async def block(_chains: list[str]) -> None:
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if surfaces_as is asyncpg.InterfaceError:
+                    raise asyncpg.InterfaceError("connection is closed") from None
+                raise
+
+        alert_db.on_alert_call = block
+        flush = asyncio.create_task(handler._flush([("a",)]))
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        flush.cancel()
+
+        with pytest.raises(surfaces_as):
+            await flush
+
+        assert handler._pending_alerts == alerts
+        assert notified == []
+        assert alert_reports.captured == []
+
+    @pytest.mark.parametrize(
+        "surfaces_as", [asyncio.CancelledError, asyncpg.InterfaceError], ids=["cancel", "unwind"]
+    )
+    async def test_a_cancel_during_the_split_requeues_only_the_unwritten_alerts_and_reraises(
+        self, handler, alert_db, notified, alert_reports, surfaces_as
+    ):
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[3]}
+        blocked = asyncio.Event()
+
+        async def block_on_the_right_half(called: list[str]) -> None:
+            if called != chains[2:]:
+                return
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if surfaces_as is asyncpg.InterfaceError:
+                    raise asyncpg.InterfaceError("connection is closed") from None
+                raise
+
+        alert_db.on_alert_call = block_on_the_right_half
+        flush = asyncio.create_task(handler._flush([("a",)]))
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        flush.cancel()
+
+        with pytest.raises(surfaces_as):
+            await flush
+
+        assert alert_db.committed == chains[:2]
+        assert notified == chains[:2]  # the left half was written and pushed...
+        assert handler._pending_alerts == alerts[2:]  # ...so only the rest goes back
+        assert alert_reports.captured == []
+
+    @pytest.mark.parametrize(
+        ("bad_tick", "ticks_written"),
+        [("a", ["b", "c", "d"]), ("c", ["a", "b", "d"])],
+        ids=["bad-tick-in-the-first-half", "bad-tick-in-the-second-half"],
+    )
+    async def test_a_split_over_a_raw_tick_failure_writes_and_notifies_each_alert_once(
+        self, handler, alert_db, notified, alert_reports, monkeypatch, bad_tick, ticks_written
+    ):
+        alerts = _stage(handler, 2)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad_raw = {bad_tick}
+        flush_reports: list[BaseException] = []
+        monkeypatch.setattr(
+            base_mod, "capture_exception", lambda exc, **kw: flush_reports.append(exc)
+        )
+        metrics = state.handler(handler.name)
+        lost_before = metrics.lost_rows
+
+        await handler._safe_flush([("a",), ("b",), ("c",), ("d",)])
+
+        assert alert_db.raw_committed == ticks_written
+        # One alert insert, by the first sub-call that committed its ticks: every sub-call
+        # takes the alerts a failed one put back, and one that fails never reaches the insert.
+        assert alert_db.calls == [chains]
+        assert alert_db.committed == chains
+        assert notified == chains
+        assert handler._pending_alerts == []
+        assert metrics.lost_rows == lost_before + 1  # the bad tick only
+        assert len(flush_reports) == 1
+        assert alert_reports.captured == []
+
+    async def test_an_alert_split_runs_during_a_raw_tick_cooldown_and_leaves_it_as_it_was(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        until = time.monotonic() + 3_600.0
+        handler._split_cooldown_until = until
+        alerts = _stage(handler, 3)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[1]}
+
+        await handler._flush([("a",)])
+
+        assert alert_db.committed == [chains[0], chains[2]]  # the split ran
+        assert notified == [chains[0], chains[2]]
+        assert handler._split_cooldown_until == until
+
+    @pytest.mark.parametrize("ending", ["every alert dropped", "budget", "time"])
+    async def test_an_alert_split_that_would_start_the_raw_tick_cooldown_does_not(
+        self, handler, alert_db, alert_reports, clock, monkeypatch, ending
+    ):
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = set(chains)
+        if ending == "budget":
+            monkeypatch.setattr(base_mod, "SPLIT_CALL_BUDGET", 2)
+        elif ending == "time":
+
+            async def every_call_takes_the_limit(_chains: list[str]) -> None:
+                clock.t += base_mod.SPLIT_TIME_LIMIT_S
+
+            alert_db.on_alert_call = every_call_takes_the_limit
+
+        await handler._flush([("a",)])
+
+        _, context = _the_alert_report(alert_reports, handler)
+        assert context["stop_reason"] == {"every alert dropped": "done"}.get(ending, ending)
+        assert handler._split_cooldown_until is None
+        # Raw-tick splitting is still on: a bad tick costs its own row, not the batch.
+        alert_db.bad_raw = {"b"}
+        alert_db.raw_committed.clear()
+        await handler._safe_flush([("a",), ("b",)])
+        assert alert_db.raw_committed == ["a"]
+
+    async def test_a_split_that_writes_every_alert_reports_nothing(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        """The first error did not repeat on any half: nothing was lost, so no capture."""
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+
+        async def reject_the_whole_list(called: list[str]) -> None:
+            if len(called) == 4:
+                raise asyncpg.exceptions.DataError("did not repeat on a half")
+
+        alert_db.on_alert_call = reject_the_whole_list
+
+        await handler._flush([("a",)])
+
+        assert alert_db.committed == chains
+        assert notified == chains
+        assert handler._pending_alerts == []
+        assert alert_reports.captured == []
+        assert alert_reports.errors == []
+        assert alert_reports.infos == [
+            (
+                "alert flush split recovered",
+                {"channel": handler.name, "alerts": 4, "split_calls": 2},
+            )
+        ]
+
+    def test_a_tiny_underlying_price_passes_the_bounds_check_and_is_queued_as_it_is(
+        self, handler, base_payload, reports
+    ):
+        handler._transform(_alert_tick(base_payload, underlying_price="1E-20000"))
+
+        (row,) = handler._pending_alerts
+        assert row[_AI["underlying_price"]] == Decimal("1E-20000")
+        assert reports == []  # no bounds report: Postgres would store it as 0.00
+
+    async def test_an_alert_the_encoder_rejects_but_the_bounds_check_passes_is_isolated(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        """``Decimal('1E-20000')`` rounds to 0.00, which fits NUMERIC(10, 2), but asyncpg's
+        encoder raises ``ValueError("exponent is too small")`` for the original, and asyncpg
+        wraps that as a ``DataError``, a row-data error. Only that alert is lost."""
+        alerts = [_alert(0), _alert(1, underlying_price=Decimal("1E-20000")), _alert(2)]
+        chains = [_chain(a) for a in alerts]
+        handler._pending_alerts = list(alerts)
+        assert interval_ba_mod._out_of_range_columns(alerts[1]) == {}  # the bounds check passes it
+
+        await handler._flush([("a",)])
+
+        assert alert_db.committed == [chains[0], chains[2]]
+        assert notified == [chains[0], chains[2]]
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is alert_db.raised_for([chains[1]])
+        assert isinstance(exc, asyncpg.exceptions.DataError)
+        assert "exponent is too small" in str(exc.__cause__)
+        assert (context["dropped"], context["requeued"]) == (1, 0)
+        assert context["sample"] == str(alerts[1])[:500]
+
+    async def test_the_first_alert_insert_still_runs_once_shutdown_has_begun(
+        self, handler, alert_db, notified
+    ):
+        handler._stopping = True
+        alerts = _stage(handler, 2)
+
+        await handler._flush([("a",)])
+
+        assert alert_db.committed == [_chain(a) for a in alerts]
+        assert notified == alert_db.committed
+
+    async def test_a_bad_alert_list_is_requeued_unsplit_once_shutdown_has_begun(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        handler._stopping = True
+        alerts = _stage(handler, 3)
+        chains = [_chain(a) for a in alerts]
+        alert_db.bad = {chains[1]}
+
+        await handler._flush([("a",)])
+
+        assert alert_db.calls == [chains]  # the plain insert; the split makes no call
+        assert notified == []
+        assert handler._pending_alerts == alerts
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is alert_db.raised_for(chains)
+        assert context["stop_reason"] == "shutdown"
+        assert (context["dropped"], context["requeued"], context["split_calls"]) == (0, 3, 0)
+
+    async def test_a_row_data_error_on_the_raw_ticks_requeues_the_alerts_and_reraises(
+        self, handler, alert_db, notified, alert_reports
+    ):
+        """The raw-tick write is unchanged: ``_safe_flush`` splits it, not this method."""
+        alerts = _stage(handler, 2)
+        alert_db.bad_raw = {"a"}
+
+        with pytest.raises(asyncpg.exceptions.DataError, match="invalid input in the ticks"):
+            await handler._flush([("a",), ("b",)])
+
+        assert handler._pending_alerts == alerts
+        assert alert_db.calls == []
+        assert alert_reports.captured == []
 
 
 # ----------------------------------------------------------------------

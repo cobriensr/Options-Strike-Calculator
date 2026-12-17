@@ -47,6 +47,7 @@ from zoneinfo import ZoneInfo
 import db
 import memory_stats
 from config import Settings, settings
+from handlers.base import SplitOutcome
 from handlers.option_trades import _COLUMNS as _RAW_COLUMNS
 from handlers.option_trades import OptionTradesHandler
 from handlers.recent_fires import lookup_confluence, record
@@ -222,10 +223,15 @@ class IntervalBAHandler(OptionTradesHandler):
     # would race on it.
     queue_size = None
     flush_concurrency = 1
-    # Not safe yet, so not inherited from ``OptionTradesHandler``: ``_flush`` re-queues
-    # the alert rows on any exception, so a rejected alert row would set off a split on
-    # every flush. It opts in with the alert-path split (spec D6, Phase 3).
-    isolate_bad_rows = False
+    # Safe to flush a subset again. The raw ticks are the inherited sorted DO NOTHING
+    # insert. ``_flush`` detaches the alert buffer on every call and puts it back before
+    # it raises, so in a split over a failed batch the first sub-call that commits its
+    # ticks writes and pushes the alerts once and no later one finds any. And the alert
+    # write settles its own failures (``_flush_alerts``, spec D6): a rejected alert row
+    # is dropped, not re-queued to fail again on every flush, so it can no longer set off
+    # a split of the raw ticks. Set explicitly: it is the value ``OptionTradesHandler``
+    # gives, and a pin test (``test_flush_isolation.py``) holds it.
+    isolate_bad_rows = True
 
     # Buckets older than this many windows are pruned per-chain on
     # every observe call. 3 = current + previous + one ahead-of-time
@@ -616,11 +622,20 @@ class IntervalBAHandler(OptionTradesHandler):
     # Flush — write raw ticks via super(), then any pending alert rows.
     # ------------------------------------------------------------------
     async def _flush(self, rows: list[tuple]) -> int:
+        """Write the raw ticks, then the alerts staged since the last flush.
+
+        The raw-tick write goes up as it always did: an exception puts the alerts
+        back and is re-raised, and ``_safe_flush`` splits a row-data error in the
+        ticks like any other handler's (``isolate_bad_rows``). The alert write is
+        different (spec D6, ``_flush_alerts``): a failure of it never makes this
+        raise, because the ticks have committed by then, and ``_safe_flush`` would
+        count them lost. It returns the raw-tick count whatever happens to the alerts.
+        """
         # Detach the alert buffer up front so a concurrent _observe (which
         # appends to self._pending_alerts) can keep staging fresh fires
         # while this flush is in flight. On the SUCCESS path the buffer
         # stays empty (minus whatever _observe added mid-flush); on the
-        # FAILURE path we re-prepend ``pending`` below so it retries.
+        # FAILURE path the alerts not written are put back (_requeue_alerts).
         pending = self._pending_alerts
         self._pending_alerts = []
         try:
@@ -635,57 +650,184 @@ class IntervalBAHandler(OptionTradesHandler):
             # failures but not a cancel, which lands in the except below like
             # any other raise: the alert rows go back in the buffer.
             await _record_live_settings_once()
-            if pending and self._enabled:
-                # If THIS insert raises, the same except re-queues the
-                # rows for the next flush. _ALERT_CONFLICT_COLS makes the
-                # retry idempotent (ON CONFLICT DO NOTHING), so a partial
-                # success followed by a retry won't double-insert.
-                await db.bulk_insert_ignore_conflict(
-                    table=_ALERT_TABLE,
-                    columns=_ALERT_COLUMNS,
-                    rows=pending,
-                    conflict_cols=_ALERT_CONFLICT_COLS,
-                )
-                # Fire-and-forget Web Push notification for each row
-                # written. Only reached on a clean insert, so a row is
-                # never notified twice across a failure+retry.
-                # See docs/superpowers/specs/interval-ba-push-v2-2026-05-12.md.
-                # schedule_notify no-ops silently when VERCEL_NOTIFY_URL or
-                # INTERNAL_NOTIFY_SECRET are unset, so this is safe to call
-                # regardless of v2 activation state. It also holds a strong
-                # ref to the task so the GC doesn't reap it mid-flight.
-                #
-                # Phase 4 confluence-only gate: when settings.interval_ba_
-                # push_confluence_only is True (default), build_payload
-                # returns None for solo fires — those rows still land in
-                # the DB and the in-app feed, but don't ping the phone.
-                confluence_only = bool(settings.interval_ba_push_confluence_only)
-                for row in pending:
-                    payload = build_payload(
-                        row,
-                        _ALERT_COLUMNS,
-                        confluence_only=confluence_only,
-                    )
-                    if payload is None:
-                        continue
-                    schedule_notify(payload)
         except Exception:
-            # A transient DB outage must NOT permanently drop alerts.
-            # Re-prepend the un-flushed ``pending`` rows AHEAD of anything
-            # _observe staged while we were awaiting, so the next flush
-            # retries them. Do NOT touch self._fired — the dedupe set must
-            # keep mapping these buckets so re-firing stays suppressed; it
-            # is the ON CONFLICT key, not _fired, that makes the retry
-            # idempotent. Bound the buffer so a multi-hour outage can't
-            # grow it without limit: keep the newest _PENDING_ALERTS_MAX
-            # rows (older re-queued alerts are the most likely already
-            # stale past their signal window).
-            requeued = pending + self._pending_alerts
-            if len(requeued) > self._PENDING_ALERTS_MAX:
-                requeued = requeued[-self._PENDING_ALERTS_MAX :]
-            self._pending_alerts = requeued
+            self._requeue_alerts(pending)
             raise
+        if pending and self._enabled:
+            await self._flush_alerts(pending)
         return inserted
+
+    async def _flush_alerts(self, pending: list[tuple]) -> None:
+        """Write and push ``pending`` alerts. A failed write is settled here, never raised.
+
+        The first insert is one plain call. What follows depends on its error:
+
+        - none: done;
+        - a row-data error (``db.is_row_data_error``): ``_isolate_bad_rows`` splits the
+          list, writing and pushing each subset that commits, so a row is pushed once,
+          after its own subset commits, and a single alert that still fails is dropped
+          (a one-alert list at once);
+        - anything else, an outage: the split does not start.
+
+        The alerts a split dropped, and those a stop left unwritten, are reported once
+        (``_settle_failed_alerts``). The split never reads or starts the handler's
+        raw-tick cooldown (``_split_cooldown_active``): that is about the load of the
+        tick writes, one bad alert must not turn their splitting off, and an alert split
+        during a tick cooldown must still run or the bad alert would wedge again.
+
+        A cancel, or any exception raised while this task is being cancelled, puts back
+        the alerts not yet written and goes on up, as the raw-tick path does. The ones
+        a committed subset covers were pushed and are not put back.
+        """
+        written: set[int] = set()  # id() of each alert whose subset committed and was pushed
+        try:
+            failure = await self._write_alerts_or_split(pending, written)
+        except BaseException:
+            self._requeue_alerts([row for row in pending if id(row) not in written])
+            raise
+        if failure is not None:
+            self._settle_failed_alerts(pending, *failure)
+
+    async def _write_alerts_or_split(
+        self, pending: list[tuple], written: set[int]
+    ) -> tuple[Exception, SplitOutcome | None] | None:
+        """Insert ``pending``; split it when the insert fails on row data.
+
+        None when the first insert committed. Else the first insert's error and the
+        split's outcome, which is None when that error was not row data. ``written``
+        takes the ``id()`` of every alert whose subset the split committed (the plain
+        insert needs no entry: nothing awaits after it, so no cancel can find it done).
+        """
+
+        async def write(subset: list[tuple]) -> int:
+            inserted = await self._write_alerts(subset)
+            written.update(id(row) for row in subset)
+            return inserted
+
+        try:
+            await self._write_alerts(pending)
+        except Exception as exc:
+            if (task := asyncio.current_task()) is not None and task.cancelling():
+                raise
+            first_error = exc
+        else:
+            return None
+        # The split runs outside the except block: an exception raised inside it would
+        # carry the first error as its ``__context__``, which Sentry sends with the
+        # event (``Handler._safe_flush`` does the same).
+        if not db.is_row_data_error(first_error):
+            return first_error, None
+        return first_error, await self._isolate_bad_rows(pending, write)
+
+    async def _write_alerts(self, rows: list[tuple]) -> int:
+        """Insert ``rows`` into ``interval_ba_alerts``, then push each one that qualifies.
+
+        The one write the plain insert and the split's sub-calls share. The push runs
+        only after the insert commits, so a row is never pushed for a failed insert.
+        """
+        # _ALERT_CONFLICT_COLS makes a retry idempotent (ON CONFLICT DO NOTHING),
+        # so a partial success followed by a retry won't double-insert.
+        inserted = await db.bulk_insert_ignore_conflict(
+            table=_ALERT_TABLE,
+            columns=_ALERT_COLUMNS,
+            rows=rows,
+            conflict_cols=_ALERT_CONFLICT_COLS,
+        )
+        # Fire-and-forget Web Push notification for each row written.
+        # See docs/superpowers/specs/interval-ba-push-v2-2026-05-12.md.
+        # schedule_notify no-ops silently when VERCEL_NOTIFY_URL or
+        # INTERNAL_NOTIFY_SECRET are unset, so this is safe to call
+        # regardless of v2 activation state. It also holds a strong
+        # ref to the task so the GC doesn't reap it mid-flight.
+        #
+        # Phase 4 confluence-only gate: when settings.interval_ba_
+        # push_confluence_only is True (default), build_payload
+        # returns None for solo fires — those rows still land in
+        # the DB and the in-app feed, but don't ping the phone.
+        confluence_only = bool(settings.interval_ba_push_confluence_only)
+        for row in rows:
+            payload = build_payload(
+                row,
+                _ALERT_COLUMNS,
+                confluence_only=confluence_only,
+            )
+            if payload is None:
+                continue
+            schedule_notify(payload)
+        return inserted
+
+    def _settle_failed_alerts(
+        self,
+        pending: list[tuple],
+        first_error: Exception,
+        outcome: SplitOutcome | None,
+    ) -> None:
+        """Put back the alerts a failed write did not reach, and report what it lost (D6).
+
+        With no split (``outcome`` None: the first insert hit an outage) every alert is
+        unwritten. After a split, the dropped ones are lost, and the ``unresolved`` ones,
+        which a stop (an outage, the budget, the time limit, shutdown) left unwritten, go
+        back at the front of ``_pending_alerts``, in arrival order. Written ones are done.
+
+        One ``capture_exception`` (``stage=alert_flush``) and one error log line say what
+        happened, when anything was dropped or put back: counts, and ``split_calls`` and
+        ``stop_reason`` when a split ran. ``requeued`` counts the alerts handed back, before
+        the ``_PENDING_ALERTS_MAX`` cap. The error is, in order, the one that stopped the
+        split, the first dropped alert's, then the first plain insert's (a one-alert list
+        is dropped with no error of its own, and a time or shutdown stop can come before
+        any sub-call failed). The sample is the first dropped alert, else the first put
+        back. A split that wrote every alert only logs that it did.
+        """
+        if outcome is None:
+            error, dropped, unwritten = first_error, [], pending
+        else:
+            dropped, unwritten = outcome.dropped, outcome.unresolved
+            error = outcome.stop_error or outcome.first_dropped_error or first_error
+            if not dropped and not unwritten:
+                log.info(
+                    "alert flush split recovered",
+                    extra={
+                        "channel": self.name,
+                        "alerts": len(pending),
+                        "split_calls": outcome.calls,
+                    },
+                )
+                return
+        self._requeue_alerts(unwritten)
+        context: dict[str, int | str] = {
+            "alerts": len(pending),
+            "dropped": len(dropped),
+            "requeued": len(unwritten),
+        }
+        if outcome is not None:
+            context["split_calls"] = outcome.calls
+            context["stop_reason"] = outcome.stop_reason
+        context["sample"] = str((dropped or unwritten)[0])[:500]
+        capture_exception(
+            error,
+            tags={"component": "handler", "channel": self.name, "stage": "alert_flush"},
+            context=context,
+        )
+        log.error(
+            "alert flush failed",
+            extra={"channel": self.name, **context, "err": str(error)},
+        )
+
+    def _requeue_alerts(self, unwritten: list[tuple]) -> None:
+        """Put ``unwritten`` back at the front of ``_pending_alerts`` for the next flush.
+
+        A transient DB outage must NOT permanently drop alerts. They go AHEAD of anything
+        _observe staged while we were awaiting, so the next flush retries them. Do NOT
+        touch self._fired — the dedupe set must keep mapping these buckets so re-firing
+        stays suppressed; it is the ON CONFLICT key, not _fired, that makes the retry
+        idempotent. Bound the buffer so a multi-hour outage can't grow it without limit:
+        keep the newest _PENDING_ALERTS_MAX rows (older re-queued alerts are the most
+        likely already stale past their signal window).
+        """
+        requeued = unwritten + self._pending_alerts
+        if len(requeued) > self._PENDING_ALERTS_MAX:
+            requeued = requeued[-self._PENDING_ALERTS_MAX :]
+        self._pending_alerts = requeued
 
     # ------------------------------------------------------------------
     # Internals exposed for tests.

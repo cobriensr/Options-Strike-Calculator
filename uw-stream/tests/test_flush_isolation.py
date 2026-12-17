@@ -1184,13 +1184,14 @@ _ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
         "by day an upsert-if-newer; at night _hold keeps the rows and returns 0",
     ),
     "handlers.interval_ba.IntervalBAHandler": (
-        False,
-        "raw ticks, then the alert insert, re-queueing the alerts on any exception: a rejected "
-        "alert row would set off a split on every flush; opts in with D6 (Phase 3)",
+        True,
+        "sorted DO NOTHING insert of the raw ticks; _flush detaches the alerts on every call, so "
+        "the first sub-call that commits its ticks writes and pushes them once; the alert write "
+        "splits its own row-data failures (D6) and never raises for one",
     ),
-    "handlers.interval_ba.SPYIntervalBAHandler": (False, "as IntervalBAHandler"),
-    "handlers.interval_ba.SPXWIntervalBAHandler": (False, "as IntervalBAHandler"),
-    "handlers.interval_ba.QQQIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.interval_ba.SPYIntervalBAHandler": (True, "as IntervalBAHandler"),
+    "handlers.interval_ba.SPXWIntervalBAHandler": (True, "as IntervalBAHandler"),
+    "handlers.interval_ba.QQQIntervalBAHandler": (True, "as IntervalBAHandler"),
     "handlers.futures_trades.FuturesTradesHandler": (
         False,
         "takes prints: _ingest and _collect_completed move _emitted_through forward before "
