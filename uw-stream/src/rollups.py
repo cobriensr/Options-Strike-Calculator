@@ -1056,7 +1056,7 @@ def _catchup_is_active(now: datetime) -> bool:
 
 
 def _no_early_wake(now: datetime) -> datetime:
-    """Both passes keep to the scheduler's UTC minute, and their own slot cadence inside it."""
+    """These passes keep to the scheduler's UTC minute, and their own slot cadence inside it."""
     return now + _NO_EARLY_WAKE
 
 
@@ -1291,8 +1291,10 @@ FLOW_ALERTS_WATCH = "flow_alerts_watch"
 # The owner's pick: a newest write older than this is a silent channel.
 FLOW_ALERTS_SILENT_S = 300
 # The watch opens this long after the session's open, so the first quarter hour, when the
-# channel may not have its first row yet, never counts. It closes at the session's close,
-# the early one on a half day.
+# channel may not have its first row yet, is not watched. The clock is not re-based at the
+# open: a process that has been up since yesterday, with no row in the five minutes before
+# 08:45 CT, alarms at 08:45 CT, the first minute of the window. It closes at the session's
+# close, the early one on a half day.
 FLOW_ALERTS_WATCH_AFTER_OPEN = timedelta(minutes=15)
 
 
