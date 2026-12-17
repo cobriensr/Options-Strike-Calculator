@@ -864,9 +864,10 @@ describe('greek-heatmap endpoint', () => {
       }
     });
 
-    // UW's docs fold an index weekly into its root (RUTW under RUT), the handler
-    // stores the payload's ticker, and the rollup copies labels as stored (it
-    // relabels only SPX). So both tables hold the RUTW chain under 'RUT'.
+    // RUTW is read under 'RUT' on the bet that UW serves its chain under the
+    // root, as it does SPXW and NDXP. Unconfirmed until the first session after
+    // uw-stream joins gex_strike_expiry:RUT. The rollup copies labels as stored
+    // (it relabels only SPX), so the archive would hold it under 'RUT' too.
     it.each([
       ['today', 'ws_gex_strike_expiry', undefined],
       [
