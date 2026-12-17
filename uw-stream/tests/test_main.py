@@ -27,6 +27,7 @@ import socket_stats
 import ws_lease
 from archive import ArchiveConfig
 from handlers.base import Handler
+from handlers.flow_alerts import FlowAlertsHandler
 from handlers.net_flow import NetFlowHandler
 from handlers.periscope import PeriscopeHandler
 
@@ -266,9 +267,9 @@ def _pipeline_leak_guard(monkeypatch):
         stats_started.append("run_pipeline_stats")
         await real_stats()
 
-    async def _tracking_rollups(net_flow_mark) -> None:
+    async def _tracking_rollups(net_flow_mark, flow_alerts_mark) -> None:
         rollups_started.append("run_rollups")
-        await real_rollups(net_flow_mark)
+        await real_rollups(net_flow_mark, flow_alerts_mark)
 
     async def _tracking_watchdog(connectors) -> None:
         watchdog_started.append("run_stuck_socket_watchdog")
@@ -1530,7 +1531,7 @@ async def test_run_starts_rollups_and_shutdown_cancels_it(_reset_notify_state, m
     _stub_pipeline(monkeypatch)
     events: list[str] = []
 
-    async def _recording_rollups(_mark) -> None:
+    async def _recording_rollups(_net_flow_mark, _flow_alerts_mark) -> None:
         events.append("started")
         try:
             await asyncio.sleep(3600)
@@ -1554,7 +1555,7 @@ async def test_rollups_task_crash_exits_like_other_background_tasks(
     # name, then exit 1, so Railway restarts a container whose rollups have died.
     _stub_pipeline(monkeypatch)
 
-    async def _crashing_rollups(_mark) -> None:
+    async def _crashing_rollups(_net_flow_mark, _flow_alerts_mark) -> None:
         raise RuntimeError("rollups boom")
 
     monkeypatch.setattr(main, "run_rollups", _crashing_rollups)
@@ -1583,7 +1584,7 @@ async def test_rollups_gets_the_net_flow_mark_when_net_flow_is_joined(
     monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
     received: list = []
 
-    async def _recording_rollups(mark) -> None:
+    async def _recording_rollups(mark, _flow_alerts_mark) -> None:
         received.append(mark)
         await asyncio.sleep(3600)
 
@@ -1608,7 +1609,56 @@ async def test_rollups_gets_no_net_flow_mark_when_net_flow_is_not_joined(
     monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
     received: list = []
 
-    async def _recording_rollups(mark) -> None:
+    async def _recording_rollups(mark, _flow_alerts_mark) -> None:
+        received.append(mark)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert received == [None]
+
+
+@pytest.mark.asyncio
+async def test_rollups_gets_the_flow_alerts_mark_when_flow_alerts_is_joined(
+    _reset_notify_state, _isolated_channel_handler_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    flow_alerts = FlowAlertsHandler()
+    # Handlers are keyed by channel; the mark finds the handler by type.
+    handlers = {"flow-alerts": flow_alerts, "net_flow:SPY": _QuietHandler(name="other")}
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(_net_flow_mark, mark) -> None:
+        received.append(mark)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    (mark,) = received
+    assert mark() is None
+    stamp = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+    flow_alerts.last_written_at = stamp
+    assert mark() == stamp  # the live attribute, not a value read at boot
+
+
+@pytest.mark.asyncio
+async def test_rollups_gets_no_flow_alerts_mark_when_flow_alerts_is_not_joined(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    # A handler under the "flow-alerts" key that is not a FlowAlertsHandler does not count.
+    handlers = {"flow-alerts": _QuietHandler(name="other")}
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(_net_flow_mark, mark) -> None:
         received.append(mark)
         await asyncio.sleep(3600)
 

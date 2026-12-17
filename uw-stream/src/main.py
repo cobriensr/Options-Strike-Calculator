@@ -34,6 +34,7 @@ from connector import Connector
 from db import close_pool, init_pool
 from drop_reporter import run_drop_reporter
 from handlers.base import DRAIN_DEADLINE_S, Handler
+from handlers.flow_alerts import FlowAlertsHandler
 from handlers.net_flow import NetFlowHandler
 from handlers.periscope import PeriscopeHandler
 from health import run_server
@@ -172,6 +173,18 @@ def _net_flow_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | None
     if net_flow is None:
         return None
     return lambda: net_flow.flushed_through
+
+
+def _flow_alerts_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | None] | None:
+    """When the flow-alerts handler last wrote a row, as a callable; None if no such channel.
+
+    The handler is found by type, as in ``_net_flow_mark``. The callable reads
+    ``last_written_at`` each time it is called: the live value, not one taken at boot.
+    """
+    flow_alerts = next((h for h in handlers.values() if isinstance(h, FlowAlertsHandler)), None)
+    if flow_alerts is None:
+        return None
+    return lambda: flow_alerts.last_written_at
 
 
 def _bind_periscope_reconnect(
@@ -445,7 +458,10 @@ async def _run() -> None:
             asyncio.create_task(run_subscription_watchdog(), name="subscription_watchdog"),
             asyncio.create_task(run_drop_reporter(), name="drop_reporter"),
             asyncio.create_task(run_pipeline_stats(), name="pipeline_stats"),
-            asyncio.create_task(run_rollups(_net_flow_mark(handlers)), name="rollups"),
+            asyncio.create_task(
+                run_rollups(_net_flow_mark(handlers), _flow_alerts_mark(handlers)),
+                name="rollups",
+            ),
             stuck_watchdog,
         ]
         # Spawn one drain task per UNIQUE handler instance — many channels

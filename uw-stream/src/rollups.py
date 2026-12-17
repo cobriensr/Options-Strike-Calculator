@@ -2,10 +2,11 @@
 
 ``run_rollups`` runs a scheduler loop and a heartbeat watch over one list of
 ``RollupPass`` objects, built once at start by ``build_passes``. A pass that is off
-is in neither loop, so the heartbeat cannot alarm on it. The list holds the net-flow
-pass (see "Net flow into flow_data" below), and only when a ``net_flow:`` channel is
-joined, then the two trade-volume passes (see "Trade volume into strike_trade_volume"
-at the end of this module), which are always there.
+is in neither loop, so the heartbeat cannot alarm on it. The list holds the flow-alerts
+watch (see "Flow-alerts watch" at the end of this module), only when a ``flow-alerts``
+channel is joined; the net-flow pass (see "Net flow into flow_data" below), only when a
+``net_flow:`` channel is joined; then the two trade-volume passes (see "Trade volume into
+strike_trade_volume" at the end of this module), which are always there.
 
 A pass is three callables and a name. ``is_active(now)`` says whether the pass has a
 window open, ``run(now)`` does one pass of its work, and ``next_wake(now)`` asks for a
@@ -106,16 +107,31 @@ class RollupPass:
     own_failure_alarm: bool = False
 
 
-def build_passes(net_flow_mark: Callable[[], datetime | None] | None) -> list[RollupPass]:
-    """The passes this process runs: the net-flow pass when a mark is given, then the two
-    trade-volume passes.
+def build_passes(
+    net_flow_mark: Callable[[], datetime | None] | None,
+    flow_alerts_mark: Callable[[], datetime | None] | None = None,
+) -> list[RollupPass]:
+    """The passes this process runs: the flow-alerts watch and the net-flow pass when their
+    marks are given, then the two trade-volume passes.
 
+    The flow-alerts watch reads ``flow_alerts_mark`` (the time the flow-alerts handler last
+    wrote a row; None means no ``flow-alerts`` channel is joined, and then it is left out).
     The net-flow pass reads ``net_flow_mark`` (None means no ``net_flow:`` channel is
     joined, and then it is left out). The trade-volume passes read the tape in
-    ``ws_option_trades``, not the mark, so they are always built. ``run_rollups`` calls
-    this once.
+    ``ws_option_trades``, not a mark, so they are always built. ``run_rollups`` calls this
+    once, and the watch counts its five minutes from the moment it is built.
     """
     passes: list[RollupPass] = []
+    if flow_alerts_mark is not None:
+        watch = _FlowAlertsWatch(flow_alerts_mark)
+        passes.append(
+            RollupPass(
+                name=FLOW_ALERTS_WATCH,
+                is_active=watch.is_active,
+                run=watch.run,
+                next_wake=_no_early_wake,
+            )
+        )
     if net_flow_mark is not None:
         net_flow = _NetFlowPass(net_flow_mark)
         passes.append(
@@ -371,20 +387,28 @@ async def _heartbeat_watch(passes: list[RollupPass]) -> None:
         await _sleep_until(_next_minute(now))
 
 
-async def run_rollups(net_flow_mark: Callable[[], datetime | None] | None) -> None:
+async def run_rollups(
+    net_flow_mark: Callable[[], datetime | None] | None,
+    flow_alerts_mark: Callable[[], datetime | None] | None = None,
+) -> None:
     """Run the scheduler and the heartbeat until cancelled. Never returns.
 
     ``net_flow_mark`` reads how far the net-flow handler has written
     (``NetFlowHandler.flushed_through``), or is None when no ``net_flow:`` channel is
     joined: then the net-flow pass has nothing to read, ``build_passes`` leaves it out,
-    and this logs that once. The trade-volume passes still run.
+    and this logs that once. ``flow_alerts_mark`` reads when the flow-alerts handler last
+    wrote a row (``FlowAlertsHandler.last_written_at``), or is None when no ``flow-alerts``
+    channel is joined: the watch is then left out and this logs that once. The trade-volume
+    passes still run.
 
     A TaskGroup, so a cancel stops both loops. Neither loop raises (see the module
     docstring), so the group never has an exception to propagate.
     """
     if net_flow_mark is None:
         log.info("rollups: no net_flow channel is joined, so the net-flow pass is off")
-    passes = build_passes(net_flow_mark)
+    if flow_alerts_mark is None:
+        log.info("rollups: no flow-alerts channel is joined, so the flow-alerts watch is off")
+    passes = build_passes(net_flow_mark, flow_alerts_mark)
     async with asyncio.TaskGroup() as group:
         group.create_task(_scheduler_loop(passes), name="rollups:scheduler")
         group.create_task(_heartbeat_watch(passes), name="rollups:heartbeat")
@@ -1244,4 +1268,70 @@ class _TradeVolume:
                 name,
                 day.isoformat(),
                 ", ".join(still_empty),
+            )
+
+
+# ----------------------------------------------------------------------
+# Flow-alerts watch
+#
+# ``ws_flow_alerts`` is the only source of whale flow (``computeWhaleFlowPositioning`` in
+# api/_lib/uw-deltas.ts reads it, and so does the analyze prompt). The ``flow-alerts``
+# channel shares a socket with option_trades channels, so when only it stops, the
+# stuck-socket watchdog stays quiet: ``subscription_watchdog`` catches a missing ack or a
+# NACK, not a channel that went silent after joining. This pass alarms on that.
+#
+# The clock is the time the handler last wrote a flow-alert row (``last_written_at``, set
+# after a flush returns), whatever the ticker. A ticker's own gaps are long (SPXW alone goes
+# quiet for up to five minutes), so a filter by ticker would be noisy. Production, 12-14 to
+# 12-16, 08:45 to 15:00 CT: the worst gap between rows of any ticker was 16 to 18 s
+# (p99.9 8 s), so five minutes is more than 17 times it.
+# ----------------------------------------------------------------------
+
+FLOW_ALERTS_WATCH = "flow_alerts_watch"
+# The owner's pick: a newest write older than this is a silent channel.
+FLOW_ALERTS_SILENT_S = 300
+# The watch opens this long after the session's open, so the first quarter hour, when the
+# channel may not have its first row yet, never counts. It closes at the session's close,
+# the early one on a half day.
+FLOW_ALERTS_WATCH_AFTER_OPEN = timedelta(minutes=15)
+
+
+class _FlowAlertsWatch:
+    """The flow-alerts watch: one ``RollupPass`` that alarms when no row has been written.
+
+    ``mark`` reads ``FlowAlertsHandler.last_written_at`` (None until its first flush). The
+    clock is the later of that and the start of this process: a deploy in mid-session starts
+    a fresh clock, and a write left from yesterday (or last Friday) is not a reason to alarm
+    at once. The pass runs on each UTC minute while the window is open, and alarms through
+    ``fire_once``, so at most once per session however long the channel stays silent. It
+    holds one datetime, so it has no state to evict (R1).
+
+    The pass records a success on every run it finishes, a silent channel included: what it
+    watches is the channel, and ``flow_alerts_silent`` is its alarm. A failure to read the
+    mark raises, and ``rollup_failed`` is its alarm, and ``rollup_stuck`` the escalation.
+    """
+
+    def __init__(self, mark: Callable[[], datetime | None]) -> None:
+        self._mark = mark
+        self._started = datetime.now(UTC)
+
+    def is_active(self, now: datetime) -> bool:
+        """A trading day, from its open + ``FLOW_ALERTS_WATCH_AFTER_OPEN`` until its close."""
+        bounds = session_bounds(_today_et(now))
+        if bounds is None:
+            return False
+        open_utc, close_utc = bounds
+        return open_utc + FLOW_ALERTS_WATCH_AFTER_OPEN <= now < close_utc
+
+    async def run(self, now: datetime) -> None:
+        last = self._mark()
+        since = self._started if last is None else max(last, self._started)
+        if now - since > timedelta(seconds=FLOW_ALERTS_SILENT_S):
+            fire_once(
+                "flow_alerts_silent",
+                "flow-alerts",
+                _today_et(now),
+                "flow-alerts has written no row for over %d s (newest write, or the start: %s)",
+                FLOW_ALERTS_SILENT_S,
+                since.isoformat(),
             )

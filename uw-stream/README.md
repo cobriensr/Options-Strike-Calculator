@@ -258,9 +258,10 @@ Single asyncio process:
     unless the four `R2_*` variables are set. See Periscope R2 archive.
 11. **Rollups** (`src/rollups.py`): a scheduler loop and a heartbeat watch over
     one list of passes, each a SQL rollup from a `ws_*` table into a legacy
-    table. The list holds the net-flow pass (see Rollups, below) when a
-    `net_flow:` channel is joined, then the two trade-volume passes, which are
-    always there. The
+    table, bar one that only watches. The list holds the flow-alerts watch (see
+    Rollups, below) when a `flow-alerts` channel is joined, the net-flow pass
+    when a `net_flow:` channel is joined, then the two trade-volume passes, which
+    are always there. The
     scheduler wakes on each UTC minute boundary, or earlier (never sooner than
     a second) when an active pass asks, and runs every active pass once; a
     success is recorded in `state.rollup_last_success`, which `/metrics` shows
@@ -762,8 +763,8 @@ run a pass at once, and the second writes nothing. A pass runs only inside its
 own hours, so Neon is not woken between 18:00 and 05:00 CT. Spec:
 `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. The
 scheduler, the heartbeat and the three generic alarms are described in
-Architecture, item 11. Today there are three passes: `net_flow`, then
-`trade_volume_evening` and `trade_volume_catchup`.
+Architecture, item 11. Today there are four passes: `flow_alerts_watch`, then
+`net_flow`, `trade_volume_evening` and `trade_volume_catchup`.
 
 **Net flow into `flow_data` (pass `net_flow`, SPY and QQQ).** It writes the rows
 the REST cron `fetch-net-flow` wrote, from the websocket ticks in
@@ -969,6 +970,43 @@ mark, so no `net_flow:` channel is needed.
   was incomplete (uw-stream down for part of it) stays as written: to refill one
   inside the retention window, delete its `strike_trade_volume` rows and restart
   the service, since the done set is in process.
+
+**Flow-alerts watch (pass `flow_alerts_watch`).** It writes nothing: it alarms when
+the `flow-alerts` channel goes quiet while its socket stays up. `ws_flow_alerts` is
+the only source of whale flow (`computeWhaleFlowPositioning` reads it, and so does
+the analyze prompt), and the channel shares `conn1` with option_trades channels, so
+the stuck-socket watchdog stays quiet when only flow-alerts stops, and
+`subscription_watchdog` catches only a missing ack or a NACK. It exists only when a
+`flow-alerts` channel is joined: without one, `build_passes` leaves it out and the
+service logs `rollups: no flow-alerts channel is joined, so the flow-alerts watch is
+off` once.
+
+- **The clock.** The time `FlowAlertsHandler.last_written_at` was set: the wall
+  clock after a flush returns. Rows of every ticker count, and a flush whose rows
+  the table already had (`ON CONFLICT DO NOTHING`) counts too: the channel delivered
+  them. A flush that raises leaves it alone. It is None until the first flush and
+  after a restart, so the pass counts from the later of that and the start of the
+  process (`FLOW_ALERTS_SILENT_S` of quiet is owed to a new process too). No filter
+  by ticker: SPXW alone goes quiet for up to 5 minutes, so one ticker's silence
+  would be noisy.
+- **The alarm.** `flow_alerts_silent`, source `flow-alerts`: the clock is more than
+  `FLOW_ALERTS_SILENT_S` (300 s) old. One event per ET session through `fire_once`,
+  however long the silence lasts, with the same tags as the net-flow alarms
+  (`component=rollups`, `alert`, `source`), so it reaches the owner's email through
+  workflow 6507899. Production, 12-14 to 12-16, 08:45 to 15:00 CT: the worst gap
+  between rows of any ticker was 16 to 18 s (p99.9 8 s), so 5 minutes is more than
+  17 times it.
+- **Hours.** A trading day, from the session open + 15 minutes
+  (`FLOW_ALERTS_WATCH_AFTER_OPEN`) until its close, taken from `session_bounds`: 08:45
+  to 15:00 CT, and to 12:00 CT on a half day. Never on a weekend or a holiday. A
+  channel that was already quiet at the open is alarmed at 08:45 CT, not before.
+- **Wakes.** Every UTC minute while active; it asks for no earlier wake. A success is
+  recorded on each run, a silent channel included: `flow_alerts_silent` is its
+  alarm, `rollup_failed` covers a failure to read the mark, and `rollup_stuck` is the
+  escalation, as for the other passes.
+- **Why a pass, not the heartbeat.** The framework already wakes each active pass
+  once a UTC minute, which is the cadence the watch needs. The heartbeat only
+  watches for passes with no success, so it would have needed a second clock.
 
 ## Environment
 
