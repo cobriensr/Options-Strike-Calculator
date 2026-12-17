@@ -92,7 +92,7 @@ Under `flush_concurrency` 2 (`OptionTradesHandler`), a split holds its writer sl
 
 **No split once shutdown has begun.** `Handler._drain_inner` writes its final slices inside `db.single_attempt()`, under `DRAIN_DEADLINE_S` (30 s) before Railway's SIGKILL. A split there adds up to 64 more calls, each with its own `command_timeout`, which can only push the drain past the deadline and lose the slices not yet started. So `_safe_flush` doesn't split while `self._stopping` is True, and a bad row in the drain loses its slice, as today.
 
-- `_stopping` is set in two places, both shutdown: `_drain_inner` step 1, and `run()`'s drain-of-queue loop when it meets `_STOP_SENTINEL`. It stays True for all of `_drain_inner`, so it covers the drain's final slices without reading the `single_attempt()` flag.
+- `_stopping` is set in two places, both shutdown: `_drain_inner` step 1, and `_take_backlog` (which `run()` calls to top up a full batch) when it meets `_STOP_SENTINEL`. It stays True for all of `_drain_inner`, so it covers the drain's final slices without reading the `single_attempt()` flag.
 - A flush that fails after SIGTERM but before the drain's final write (the consumer's in-flight batch) also takes today's path and today's report.
 
 ### D5. Night hold (Phase 2)
