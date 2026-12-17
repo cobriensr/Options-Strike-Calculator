@@ -52,8 +52,12 @@ export function sessionOpenMs(etDate: string): number | null {
   return tradingDayInstantMs(etDate, CASH_OPEN_MIN_ET);
 }
 
-/** Epoch ms of the cash close on etDate (13:00 ET on a half day), null off a trading day. */
-function sessionCloseMs(etDate: string): number | null {
+/**
+ * Epoch ms of the cash close on etDate (13:00 ET on a half day), null off a
+ * trading day. Also read by `strikeIvTimeToExpiryYears` (api/_lib/strike-iv-time.ts),
+ * which counts an expiry's time to its real close.
+ */
+export function sessionCloseMs(etDate: string): number | null {
   const closeHour = getMarketCloseHourET(etDate);
   return closeHour == null ? null : tradingDayInstantMs(etDate, closeHour * 60);
 }

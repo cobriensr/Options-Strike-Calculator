@@ -124,7 +124,7 @@ import {
   type StrikeIVTicker,
 } from '../_lib/constants.js';
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
-import { getETCloseUtcIso } from '../../src/utils/timezone.js';
+import { strikeIvTimeToExpiryYears } from '../_lib/strike-iv-time.js';
 import { isHoliday, priorTradingDay } from '../../src/data/marketHours.js';
 import { Sentry } from '../_lib/sentry.js';
 import { isPastCashOpen } from '../_lib/cron-helpers.js';
@@ -533,17 +533,20 @@ function extractRows(
         const mid = mark > 0 && mark >= bid && mark <= ask ? mark : midpoint;
         if (mid <= 0) continue;
 
-        // Time-to-expiry in YEARS. Use 4:00 PM ET settlement on the expiry
-        // date — this is DST-aware (20:00 UTC during EDT, 21:00 UTC during
-        // EST), matching the actual cash-session close. Near enough for
-        // IV inversion at the ±3% OTM band where vega is well-behaved.
-        // (For a 0DTE snapshot at 10:00 ET this gives T ≈ 6h/8760h ≈ 0.00068
-        // — the solver handles this regime cleanly down to its tail guards.)
-        const expiryCloseIso = getETCloseUtcIso(expiry);
-        if (!expiryCloseIso) continue;
-        const expiryMs = Date.parse(expiryCloseIso);
-        if (!Number.isFinite(expiryMs)) continue;
-        const T = Math.max(expiryMs - nowMs, 60_000) / (365 * 24 * 3600 * 1000);
+        // Time-to-expiry in YEARS, to the expiry's REAL cash close: 16:00 ET
+        // on a normal day (20:00 UTC in EDT, 21:00 UTC in EST), 13:00 ET on a
+        // half day. With r = 0 a price depends on sigma only through
+        // sigma * sqrt(T), so counting a half day to 16:00 ET stored an IV
+        // that was too low by sqrt(T_true / T_used): 0.74x at 09:25 ET on the
+        // day itself and 0.07x at 12:59 ET. Null once the close has been
+        // reached: the contract has expired, its price is a settlement, not a
+        // market, and the cron runs until 5 minutes after the close. That skip
+        // is silent on purpose: it would otherwise log one inversion warn per
+        // strike on every run after a close. (For a 0DTE snapshot at 10:00 ET
+        // this gives T ≈ 6h/8760h ≈ 0.00068 — the solver handles this regime
+        // cleanly down to its tail guards.)
+        const T = strikeIvTimeToExpiryYears(expiry, nowMs);
+        if (T == null) continue;
 
         const ivMid = impliedVolatility(mid, spot, strike, T, side);
         const ivBid = impliedVolatility(bid, spot, strike, T, side);

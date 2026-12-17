@@ -121,10 +121,13 @@ vi.mock('../_lib/cron-state.js', async (importOriginal) => {
 // Two pure helpers wrapped so a test can feed the cron a value the real
 // function never returns. Each defaults to the real function (R3: module
 // boundary, nothing added to production code).
-vi.mock('../../src/utils/timezone.js', async (importOriginal) => {
+vi.mock('../_lib/strike-iv-time.js', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('../../src/utils/timezone.js')>();
-  return { ...actual, getETCloseUtcIso: vi.fn(actual.getETCloseUtcIso) };
+    await importOriginal<typeof import('../_lib/strike-iv-time.js')>();
+  return {
+    ...actual,
+    strikeIvTimeToExpiryYears: vi.fn(actual.strikeIvTimeToExpiryYears),
+  };
 });
 
 vi.mock('../../src/utils/black-scholes.js', async (importOriginal) => {
@@ -141,7 +144,7 @@ import logger from '../_lib/logger.js';
 import type { SchwabErrorCode } from '../_lib/schwab-fetch.js';
 import { Sentry } from '../_lib/sentry.js';
 import { impliedVolatility } from '../../src/utils/black-scholes.js';
-import { getETCloseUtcIso } from '../../src/utils/timezone.js';
+import { strikeIvTimeToExpiryYears } from '../_lib/strike-iv-time.js';
 import { isHoliday } from '../../src/data/marketHours.js';
 
 /** The cron's own captureMessage calls, without the wrapper's cron_health event. */
@@ -3722,15 +3725,15 @@ describe('fetch-strike-iv handler', () => {
       expect(Sentry.captureException).not.toHaveBeenCalled();
     });
 
-    it.each([
-      ['no close time', null],
-      ['an unparseable close time', 'not-an-iso'],
-    ])('drops every strike when the expiry has %s', async (_label, close) => {
-      vi.mocked(getETCloseUtcIso).mockReturnValue(close);
+    it('drops every strike, with no inversion warn, when the expiry has no time to expiry', async () => {
+      vi.mocked(strikeIvTimeToExpiryYears).mockReturnValue(null);
 
       const { rows, body } = await runWithSpy(spyControlChain());
 
-      expect(getETCloseUtcIso).toHaveBeenCalledWith('2026-04-24');
+      expect(strikeIvTimeToExpiryYears).toHaveBeenCalledWith(
+        '2026-04-24',
+        MARKET_TIME.getTime(),
+      );
       expect(rows).toEqual([]);
       expect(mockSql.transaction).not.toHaveBeenCalled();
       expect(body.results.find((r) => r.ticker === 'SPY')).toMatchObject({
@@ -3762,6 +3765,134 @@ describe('fetch-strike-iv handler', () => {
         reason: 'empty_chain',
       });
       expect(mockSql.transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Time to expiry runs to the expiry's real close ────────
+
+  describe("time to expiry runs to the expiry's real close", () => {
+    // Friday 2026-11-27 is a half day: it closes at 13:00 ET, 18:00Z in EST.
+    // The cron keeps today and the next two Fridays: 11-27, 12-04 and 12-11.
+    const HALF_DAY = '2026-11-27';
+    const hoursToYears = (hours: number) =>
+      (hours * 3_600_000) / (365 * 24 * 3_600_000);
+
+    /** The put IV the real solver gives for `hours` to expiry; the fixture prices must invert. */
+    const putIvAt = (
+      price: number,
+      spot: number,
+      strike: number,
+      hours: number,
+    ): number => {
+      const iv = impliedVolatility(
+        price,
+        spot,
+        strike,
+        hoursToYears(hours),
+        'put',
+      );
+      if (iv == null) throw new Error('the fixture price does not invert');
+      return iv;
+    };
+    // spxwLeg prices every contract 20/24, so the mid is 22; the put is at
+    // 7050 under a spot of 7100.
+    const expectedPutIv = (hours: number) => putIvAt(22, 7100, 7050, hours);
+    const storedPutIv = (rows: InsertedRow[], expiry: string) =>
+      rows.find((r) => r.side === 'put' && r.expiry === expiry)?.ivMid;
+
+    /** Run the cron once at `at`, with an SPXW leg for each expiry asked of `$SPX`. */
+    async function runSpxwAt(at: string) {
+      vi.setSystemTime(new Date(at));
+      const rows = captureInserts();
+      answerChains(({ symbol, fromDate }) =>
+        symbol === '$SPX' ? spxwLeg(fromDate) : undefined,
+      );
+      const res = mockResponse();
+      await handler(authedReq(), res);
+      return {
+        rows: rows.filter((r) => r.ticker === 'SPXW'),
+        body: res._json as RunBody,
+      };
+    }
+
+    it("prices the half day's 0DTE put to the 13:00 ET close, 2 h from 11:00 ET", async () => {
+      const { rows } = await runSpxwAt('2026-11-27T16:00:00.000Z');
+
+      const stored = storedPutIv(rows, HALF_DAY);
+      expect(stored).toBeCloseTo(expectedPutIv(2), 10);
+      // Counted to 16:00 ET it would be 5 h away and store a far lower IV.
+      expect(stored).toBeGreaterThan(expectedPutIv(5) * 1.2);
+    });
+
+    it("prices a later normal day's put to its own 16:00 ET close", async () => {
+      const { rows } = await runSpxwAt('2026-11-27T16:00:00.000Z');
+
+      // 12-04 and 12-11 are EST days that close at 21:00Z, 5 h after this
+      // run's 16:00Z on a day 7 and 14 days out.
+      expect(storedPutIv(rows, '2026-12-04')).toBeCloseTo(
+        expectedPutIv(7 * 24 + 5),
+        10,
+      );
+      expect(storedPutIv(rows, '2026-12-11')).toBeCloseTo(
+        expectedPutIv(14 * 24 + 5),
+        10,
+      );
+    });
+
+    it('stores nothing for the expired contract after the close, logs no inversion failure for it, and keeps the later expiries', async () => {
+      const { rows, body } = await runSpxwAt('2026-11-27T18:02:00.000Z');
+
+      expect(rows.filter((r) => r.expiry === HALF_DAY)).toEqual([]);
+      // A put and a call for each later expiry.
+      expect(rows.map((r) => r.expiry).sort()).toEqual([
+        '2026-12-04',
+        '2026-12-04',
+        '2026-12-11',
+        '2026-12-11',
+      ]);
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        INVERSION_WARN,
+      );
+      expect(body.results.find((r) => r.ticker === 'SPXW')).toMatchObject({
+        rowsInserted: 4,
+        skipped: false,
+      });
+      expect(body.status).toBe('success');
+    });
+
+    it('reports no index streak and files no alert after the close', async () => {
+      await runSpxwAt('2026-11-27T18:02:00.000Z');
+
+      // isPastCashOpen is true only through the close minute, so the tracker
+      // stays silent: the expired leg is neither a failure nor a streak.
+      expect(endCronPart).not.toHaveBeenCalled();
+      expect(ownMessages()).toEqual([]);
+    });
+
+    it("counts SPXW clean in the close minute, when today's expiry has expired and stores nothing", async () => {
+      // 13:00:00 ET: nowMs equals the close, so the 11-27 leg stores no row,
+      // while isPastCashOpen is still true. Its contracts passed the filters
+      // and none became a row: an empty leg, which counts as present, so the
+      // later expiries' rows make the run good.
+      const { rows } = await runSpxwAt('2026-11-27T18:00:00.000Z');
+
+      expect(rows.some((r) => r.expiry === HALF_DAY)).toBe(false);
+      expect(endCronPart).toHaveBeenCalledWith(
+        'fetch-strike-iv',
+        'SPXW',
+        HALF_DAY,
+        'ok',
+      );
+      expect(ownMessages()).toEqual([]);
+    });
+
+    it('leaves a normal day before its close as it was: T runs to 16:00 ET', async () => {
+      // MARKET_TIME is Friday 2026-04-24, 10:30 ET (EDT): 5.5 h to the 20:00Z close.
+      const { rows } = await runWithSpy(spyControlChain());
+
+      const put = rows.find((r) => r.side === 'put' && r.strike === 705);
+      expect(put?.ivMid).toBeCloseTo(putIvAt(0.9, 710, 705, 5.5), 10);
     });
   });
 
