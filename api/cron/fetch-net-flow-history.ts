@@ -9,14 +9,30 @@
  * `realized_flow_inversion_pct` for the day's fires, a night after the
  * session. `enrich-lottery-outcomes` no longer reads this table.
  *
- * Schedule: 21:25 UTC Mon-Fri (16:25 CT, after the close). Idempotent via
- * ON CONFLICT (ticker, ts, source) DO NOTHING.
+ * Schedule: 21:25 UTC Mon-Fri: 15:25 CT in winter, 16:25 CT under daylight
+ * time, after the close either way. Idempotent via ON CONFLICT (ticker, ts,
+ * source) DO NOTHING.
  *
  * Phase 2 of docs/superpowers/specs/lottery-flow-inversion-automation-2026-05-05.md.
+ *
+ * Net-flow repair, report only. After the history part, the run also checks
+ * the `spy_flow` and `qqq_flow` labels (uw-stream's running net-premium
+ * totals) for today and for the previous trading day against UW's REST
+ * answer, and reports what a repair would write: the `netFlowRepair`
+ * metadata, and a `net_flow_repair_would_write` Sentry message for a day that
+ * trips. NOTHING IS WRITTEN; the writes come in a later phase, behind the
+ * owner's read. Today's check uses the same SPY and QQQ answers the history
+ * part fetched (before the session filter); the previous day costs two more
+ * fetches and no history rows. The history part and the repair are
+ * independent: a rejected history insert is recorded per ticker and the
+ * repair still runs, except after a transient Neon failure, which skips it.
+ * The run's status is the worse of the two parts.
+ * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
  * Environment: UW_API_KEY, CRON_SECRET
  */
 
+import { priorTradingDay } from '../../src/data/marketHours.js';
 import {
   cronJitter,
   mapWithConcurrency,
@@ -30,11 +46,33 @@ import {
   deriveCronStatus,
   withCronInstrumentation,
   type CronResult,
+  type CronStatus,
 } from '../_lib/cron-instrumentation.js';
 import {
   LOTTERY_V3_TICKERS,
   LOTTERY_EXTENDED_TICKERS,
 } from '../_lib/lottery-finder.js';
+import { NET_FLOW_SOURCES, netFlowLabelGrid } from '../_lib/net-flow-labels.js';
+import {
+  REPAIR_START_DELAY_MS,
+  classifyShortMinutes,
+  decideRepair,
+  repairAlertText,
+  repairWindow,
+  repairedValues,
+  shortMinuteCounts,
+  summarizeRest,
+} from '../_lib/net-flow-repair.js';
+import type {
+  RepairAlertKind,
+  RepairDay,
+  RestSummary,
+} from '../_lib/net-flow-repair.js';
+import {
+  readStoredLabels,
+  readWsNetFlow,
+} from '../_lib/net-flow-repair-store.js';
+import { TransientDbError } from '../_lib/transient-db-error.js';
 
 const SOURCE = 'rest';
 
@@ -182,12 +220,39 @@ interface TickerResult {
   failed: boolean;
   /** Ticks dropped because their `tape_time` did not parse. */
   malformed: number;
+  /** UW's whole answer, before the session filter; null when the fetch failed. */
+  raw: NetPremTick[] | null;
+  /**
+   * The insert's rejection, null when it worked or had nothing to store. A
+   * ticker that skipped its insert because Neon was already down carries the
+   * `TransientDbError` that said so. The run captures or rethrows these once,
+   * after the repair; the ticker's own failure is not captured here.
+   */
+  storeError: unknown;
+}
+
+/**
+ * One run's note that Neon is down. `fetchAndStore` sets it on the first
+ * insert that rejects with a `TransientDbError` and checks it before every
+ * later insert. Why: an insert retries for about 33 s (`withDbRetry(…, 2,
+ * 10_000)` in `storeRows`), so a hung Neon across ~50 tickers at concurrency 3
+ * would take about 560 s, and the function would be killed at its 300 s limit
+ * before the repair or the rethrow. With the note, at most the 3 inserts in
+ * flight wait out their retries.
+ *
+ * The handler creates it per run and passes it down: module state would
+ * outlive the request under Fluid Compute and stop every later run's inserts
+ * (R1).
+ */
+interface StoreGate {
+  transientError: TransientDbError | null;
 }
 
 async function fetchAndStore(
   apiKey: string,
   ticker: string,
   date: string,
+  gate: StoreGate,
 ): Promise<TickerResult> {
   let raw: NetPremTick[];
   try {
@@ -210,7 +275,15 @@ async function fetchAndStore(
     Sentry.captureException(err, {
       tags: { cron: 'fetch-net-flow-history', ticker },
     });
-    return { ticker, fetched: 0, stored: 0, failed: true, malformed: 0 };
+    return {
+      ticker,
+      fetched: 0,
+      stored: 0,
+      failed: true,
+      malformed: 0,
+      raw: null,
+      storeError: null,
+    };
   }
   // A tick whose tape_time is missing, null or unparseable is dropped on its
   // own; one bad tick must not fail the run (the formatter would throw on
@@ -226,8 +299,386 @@ async function fetchAndStore(
       kept.push(parseRow(r));
     }
   }
-  const stored = await storeRows(ticker, kept);
-  return { ticker, fetched: raw.length, stored, failed: false, malformed };
+  let stored = 0;
+  let storeError: unknown = null;
+  if (kept.length > 0 && gate.transientError != null) {
+    // Neon is already known to be down: record the same failure and skip the
+    // wait. A ticker with no rows has nothing to lose, so it is not a failure.
+    storeError = gate.transientError;
+  } else {
+    try {
+      stored = await storeRows(ticker, kept);
+    } catch (err) {
+      storeError = err;
+      logger.warn(
+        { err, ticker, date },
+        'fetch-net-flow-history: store failed',
+      );
+      if (err instanceof TransientDbError) gate.transientError ??= err;
+    }
+  }
+  return {
+    ticker,
+    fetched: raw.length,
+    stored,
+    failed: false,
+    malformed,
+    raw,
+    storeError,
+  };
+}
+
+// ── The net-flow repair, report only ───────────────────────
+
+type RepairOutcome =
+  | 'before_close'
+  | 'holiday'
+  | 'fetch_failed'
+  | 'no_rest_ticks'
+  | 'other_day'
+  | 'neon_unavailable'
+  | 'failed'
+  | 'evaluated';
+
+/**
+ * What one source's check on one day found: one entry of the run's
+ * `netFlowRepair` metadata, `netFlowRepair[source][day]`. Every outcome
+ * records the REST counts (zeros and nulls when the fetch failed); the fields
+ * from `shortMinutes` on are present only on `evaluated`.
+ */
+interface RepairReport {
+  date: string;
+  outcome: RepairOutcome;
+  restTicks: number;
+  restDuplicates: number;
+  restMisaligned: number;
+  restMalformed: number;
+  restFirst: string | null;
+  restLast: string | null;
+  shortMinutes?: number;
+  preOpenShortMinutes?: number;
+  closeMinuteShort?: boolean;
+  tripped?: boolean;
+  wouldInsert?: number;
+  wouldUpdate?: number;
+  largestNcp?: { label: string; cents: number } | null;
+  largestNpp?: { label: string; cents: number } | null;
+  changedWithoutShort?: boolean;
+  error?: string;
+}
+
+interface RepairAlert {
+  kind: RepairAlertKind;
+  text: string;
+}
+
+interface RepairResult {
+  report: RepairReport;
+  /** The one Sentry message this source and day sends, or null. */
+  alert: RepairAlert | null;
+  /** Why the run is partial (the run message's reason), or null when the outcome is no problem. */
+  problem: string | null;
+}
+
+/** The REST counts every report carries; zeros and nulls when there was no answer. */
+function restFields(summary: RestSummary | null) {
+  return {
+    restTicks: summary?.ticks ?? 0,
+    restDuplicates: summary?.duplicates ?? 0,
+    restMisaligned: summary?.misaligned ?? 0,
+    restMalformed: summary?.malformed ?? 0,
+    restFirst: summary?.first ?? null,
+    restLast: summary?.last ?? null,
+  };
+}
+
+function problemAlert(
+  kind: 'net_flow_repair_failed' | 'net_flow_repair_skipped',
+  a: { source: string; date: string; day: RepairDay },
+  detail: string,
+): RepairAlert {
+  const verb = kind === 'net_flow_repair_failed' ? 'failed' : 'skipped';
+  return {
+    kind,
+    text: `net-flow repair ${verb} ${a.source} ${a.date} (${a.day}): ${detail}`,
+  };
+}
+
+/**
+ * One source's check on one day, in the spec's order: Neon down, holiday,
+ * too early, REST fetch failed, no REST ticks, a tick dated another day, then
+ * the reads and the decision. It reads and reports; it writes nothing. A throw
+ * anywhere in it (a rejected read, a malformed row, an out-of-range amount) is
+ * the `failed` outcome with an error alert, never a throw out of the run.
+ */
+async function evaluateRepair(a: {
+  ticker: string;
+  source: string;
+  day: RepairDay;
+  date: string;
+  /** UW's answer for `date`, before any session filter; null when the fetch failed. */
+  raw: NetPremTick[] | null;
+  /** A history insert failed with a TransientDbError: Neon's reads would only wait out the same outage. */
+  neonDown: boolean;
+  nowMs: number;
+}): Promise<RepairResult> {
+  const { ticker, source, day, date, raw, neonDown, nowMs } = a;
+  let summary: RestSummary | null = null;
+  const done = (
+    outcome: RepairOutcome,
+    extra: Partial<RepairReport> = {},
+    alert: RepairAlert | null = null,
+    problem: string | null = null,
+  ): RepairResult => ({
+    report: { date, outcome, ...restFields(summary), ...extra },
+    alert,
+    problem,
+  });
+  try {
+    summary = raw == null ? null : summarizeRest(raw, date);
+    if (neonDown) return done('neon_unavailable');
+
+    const grid = netFlowLabelGrid(date);
+    if (day === 'today' && grid.length === 0) return done('holiday');
+    const window = repairWindow(grid, date);
+    if (
+      day === 'today' &&
+      nowMs < window.closeCutoffMs + REPAIR_START_DELAY_MS
+    ) {
+      return done('before_close');
+    }
+
+    if (summary == null) {
+      // Today's fetch failure is already captured by the history part. The
+      // previous day's fetch is not, so it fails the repair.
+      if (day === 'today') return done('fetch_failed');
+      const reason = 'REST fetch failed';
+      return done(
+        'fetch_failed',
+        {},
+        problemAlert('net_flow_repair_failed', a, reason),
+        reason,
+      );
+    }
+    if (summary.minutes.size === 0) {
+      const reason = 'no REST ticks';
+      return done(
+        'no_rest_ticks',
+        {},
+        problemAlert('net_flow_repair_skipped', a, reason),
+        reason,
+      );
+    }
+    if (summary.otherDay != null) {
+      const reason = `REST tick dated ${summary.otherDay}`;
+      return done(
+        'other_day',
+        {},
+        problemAlert('net_flow_repair_skipped', a, reason),
+        reason,
+      );
+    }
+
+    const ws = await readWsNetFlow(ticker, window.startIso, window.endIso);
+    const stored = await readStoredLabels(date, source);
+    const short = classifyShortMinutes({
+      rest: summary.minutes,
+      buckets: ws.buckets,
+      gaps: ws.gaps,
+      startMs: Date.parse(window.startIso),
+      closeCutoffMs: window.closeCutoffMs,
+    });
+    const repaired = repairedValues(grid, ws.buckets, summary.minutes, short);
+    const plain = repairedValues(grid, ws.buckets, summary.minutes, []);
+    const decision = decideRepair({ grid, repaired, plain, stored });
+    const counts = shortMinuteCounts(short, date, window.closeCutoffMs);
+    return done(
+      'evaluated',
+      {
+        shortMinutes: counts.total,
+        preOpenShortMinutes: counts.preOpen,
+        closeMinuteShort: counts.closeMinute,
+        tripped: decision.tripped,
+        wouldInsert: decision.inserts.length,
+        wouldUpdate: decision.updates.length,
+        largestNcp: decision.largestNcp,
+        largestNpp: decision.largestNpp,
+        changedWithoutShort: decision.changedWithoutShort,
+      },
+      decision.tripped
+        ? {
+            kind: 'net_flow_repair_would_write',
+            text: repairAlertText({
+              kind: 'net_flow_repair_would_write',
+              source,
+              date,
+              day,
+              inserted: decision.inserts.length,
+              updated: decision.updates.length,
+              short,
+              decision,
+            }),
+          }
+        : null,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.warn(
+      { err, source, date, day },
+      'fetch-net-flow-history: net-flow repair failed',
+    );
+    return done(
+      'failed',
+      { error: message },
+      problemAlert('net_flow_repair_failed', a, message),
+      'repair failed',
+    );
+  }
+}
+
+/**
+ * The previous trading day's `net-prem-ticks` answer for one ticker, or null
+ * when the fetch fails. Nothing is stored for that day, and the failure is not
+ * captured here: the repair's `net_flow_repair_failed` alert is the capture.
+ */
+async function fetchPreviousDay(
+  apiKey: string,
+  ticker: string,
+  date: string,
+): Promise<NetPremTick[] | null> {
+  try {
+    return await withRetry(() =>
+      uwFetch<NetPremTick>(
+        apiKey,
+        `/stock/${ticker}/net-prem-ticks?date=${date}`,
+      ),
+    );
+  } catch (err) {
+    logger.warn(
+      { err, ticker, date },
+      'fetch-net-flow-history: previous-day UW fetch failed',
+    );
+    return null;
+  }
+}
+
+function sendRepairAlert(
+  alert: RepairAlert,
+  source: string,
+  day: RepairDay,
+): void {
+  Sentry.captureMessage(alert.text, {
+    level: alert.kind === 'net_flow_repair_failed' ? 'error' : 'warning',
+    tags: { component: 'rollups', alert: alert.kind, source, repair_day: day },
+    fingerprint: ['net-flow-repair', alert.kind, source],
+  });
+}
+
+/**
+ * Today's and the previous trading day's repair check for each source, with
+ * its alerts sent. `results` holds the history part's answers, which carry
+ * today's raw REST bodies. The previous day's two fetches go through the same
+ * in-flight cap of 3 as the history fetches.
+ */
+async function runRepair(a: {
+  apiKey: string;
+  today: string;
+  results: readonly TickerResult[];
+  neonDown: boolean;
+}): Promise<{
+  status: CronStatus;
+  message: string | undefined;
+  reports: Record<string, Record<RepairDay, RepairReport>>;
+}> {
+  const previous = priorTradingDay(a.today);
+  const sources = Object.entries(NET_FLOW_SOURCES);
+  const previousRaw = await mapWithConcurrency(sources, 3, ([ticker]) =>
+    fetchPreviousDay(a.apiKey, ticker, previous),
+  );
+  const nowMs = Date.now();
+  const reports: Record<string, Record<RepairDay, RepairReport>> = {};
+  const problems: string[] = [];
+  for (const [index, [ticker, source]] of sources.entries()) {
+    const evaluate = async (
+      day: RepairDay,
+      date: string,
+      raw: NetPremTick[] | null,
+    ): Promise<RepairReport> => {
+      const result = await evaluateRepair({
+        ticker,
+        source,
+        day,
+        date,
+        raw,
+        neonDown: a.neonDown,
+        nowMs,
+      });
+      if (result.alert != null) sendRepairAlert(result.alert, source, day);
+      if (result.problem != null) {
+        problems.push(`${source} ${date} ${day}: ${result.problem}`);
+      }
+      return result.report;
+    };
+    const todayRaw = a.results.find((r) => r.ticker === ticker)?.raw ?? null;
+    reports[source] = {
+      today: await evaluate('today', a.today, todayRaw),
+      previous: await evaluate(
+        'previous',
+        previous,
+        previousRaw[index] ?? null,
+      ),
+    };
+  }
+  let message: string | undefined;
+  if (a.neonDown) {
+    message = 'net-flow repair skipped: Neon unavailable';
+  } else if (problems.length > 0) {
+    message = `net-flow repair: ${problems.join(', ')}`;
+  }
+  return {
+    status: problems.length > 0 ? 'partial' : 'success',
+    message,
+    reports,
+  };
+}
+
+/**
+ * Report the history inserts that failed, once for the run. When every one is
+ * a `TransientDbError` the first is rethrown, so the wrapper's db-timeout path
+ * (a warning and `cron.db_timeout`) handles a Neon outage as it always has.
+ * Otherwise one `captureException` names the failed tickers and the first
+ * error that is not transient: a `TransientDbError` is never captured (the
+ * wrapper's rule in `reportThrownError`).
+ */
+function reportStoreFailures(failures: readonly TickerResult[]): void {
+  if (failures.length === 0) return;
+  const errors = failures.map((f) => f.storeError);
+  const transient = errors.filter(
+    (e): e is TransientDbError => e instanceof TransientDbError,
+  );
+  const [firstTransient] = transient;
+  if (firstTransient != null && transient.length === errors.length) {
+    throw firstTransient;
+  }
+  Sentry.captureException(
+    errors.find((e) => !(e instanceof TransientDbError)),
+    {
+      tags: { cron: 'fetch-net-flow-history' },
+      extra: { storeFailedTickers: failures.map((f) => f.ticker) },
+    },
+  );
+}
+
+const STATUS_RANK: Record<CronStatus, number> = {
+  success: 0,
+  skipped: 0,
+  partial: 1,
+  error: 2,
+};
+
+/** The worse of two statuses: error, then partial, then success. */
+function worseStatus(a: CronStatus, b: CronStatus): CronStatus {
+  return STATUS_RANK[b] > STATUS_RANK[a] ? b : a;
 }
 
 export default withCronInstrumentation(
@@ -239,14 +690,19 @@ export default withCronInstrumentation(
     // UW caps in-flight at 3; any higher reliably 429s. ~50 tickers at
     // concurrency 3 → ~17 sequential rounds, each ~0.5–1 s, under 20 s
     // in all.
+    const storeGate: StoreGate = { transientError: null };
     const results = await mapWithConcurrency(TICKERS, 3, (t) =>
-      fetchAndStore(apiKey, t, today),
+      fetchAndStore(apiKey, t, today, storeGate),
     );
 
     const totalFetched = results.reduce((s, r) => s + r.fetched, 0);
     const totalStored = results.reduce((s, r) => s + r.stored, 0);
     const emptyTickers = results.filter((r) => r.fetched === 0).length;
-    const failedTickers = results.filter((r) => r.failed).length;
+    const storeFailures = results.filter((r) => r.storeError != null);
+    // A failed fetch and a failed insert both count: the ticker's day is
+    // missing from the table either way.
+    const failedTickers =
+      results.filter((r) => r.failed).length + storeFailures.length;
     const totalMalformed = results.reduce((s, r) => s + r.malformed, 0);
 
     // Every ticker failing is an error, some failing is partial (R4).
@@ -268,28 +724,47 @@ export default withCronInstrumentation(
     }
 
     // A failed ticker's status and message win over the malformed-tick ones.
-    const status =
+    const historyStatus: CronStatus =
       allMalformed && failureStatus === 'success' ? 'partial' : failureStatus;
-    let message: string | undefined;
+    let historyMessage: string | undefined;
     if (failedTickers > 0) {
-      message = `${failedTickers} of ${TICKERS.length} tickers failed`;
+      historyMessage = `${failedTickers} of ${TICKERS.length} tickers failed`;
     } else if (allMalformed) {
-      message = 'every UW tick had an unparseable tape_time';
+      historyMessage = 'every UW tick had an unparseable tape_time';
     }
 
+    // The repair is independent of the history part: a rejected insert does
+    // not stop it, and its failure does not change the history results. It is
+    // skipped only after a transient Neon failure (its reads would wait out
+    // the same outage).
+    const repair = await runRepair({
+      apiKey,
+      today,
+      results,
+      neonDown: storeGate.transientError != null,
+    });
+
+    // After the repair, so a rethrow cannot cost the repair its run.
+    reportStoreFailures(storeFailures);
+
+    const message = [historyMessage, repair.message]
+      .filter((m): m is string => m != null)
+      .join('; ');
     return {
-      status,
-      ...(message !== undefined && { message }),
+      status: worseStatus(historyStatus, repair.status),
+      ...(message !== '' && { message }),
       metadata: {
         tickers: TICKERS.length,
         totalFetched,
         totalStored,
         emptyTickers,
+        netFlowRepair: repair.reports,
       },
     };
   },
-  // Scheduled at 21:25 UTC = 17:25 ET = 80 min past the market-hours
-  // gate's 16:05 ET close-buffer. Disable the gate so the run actually
-  // happens (the cron snapshot's whole purpose is post-close persistence).
+  // Scheduled at 21:25 UTC, which is 16:25 ET in winter and 17:25 ET under
+  // daylight time: 20 to 80 min past the market-hours gate's 16:05 ET
+  // close-buffer. Disable the gate so the run actually happens (the cron
+  // snapshot's whole purpose is post-close persistence).
   { marketHours: false },
 );
