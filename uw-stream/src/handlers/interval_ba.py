@@ -329,10 +329,11 @@ class IntervalBAHandler(OptionTradesHandler):
         row = super()._transform(payload)
         if row is None:
             return row
-        # Side-effect bugs MUST NOT poison the raw-tick write path: a
-        # raised exception here would bubble up through Handler.run()
-        # and increment the channel's drop counter. Capture and swallow
-        # — alerts are non-critical, raw ticks are.
+        # Side-effect bugs MUST NOT poison the raw-tick write path: an
+        # exception that left this method would be caught by
+        # Handler._add_row, which reports it to Sentry and drops the frame,
+        # so the raw tick built above would never reach the batch. Capture
+        # and swallow here instead — alerts are non-critical, raw ticks are.
         try:
             self._observe(payload, row)
         except Exception as exc:  # pragma: no cover - defensive
