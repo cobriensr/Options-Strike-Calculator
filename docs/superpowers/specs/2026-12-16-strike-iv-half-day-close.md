@@ -87,6 +87,12 @@ With Phase 1b live a half day has no IV-break window, so every half day evaluate
 
 The owner said yes to both recommendations at 18:45 CT. Decision 1 is built into Phase 1 and Phase 2 above, decision 2 is Phase 1b.
 
+At 22:27 CT the owner said yes to the recommendations on 3, 4 and 5, and to pushing Phase 1 + 1b that night:
+
+- 3: Phase 2 corrects only the rows written on the half day itself.
+- 4: `TriggerLights` gets a "half day" label, built after the repair and live before 12-24.
+- 5: the midday guard ships as its own owner-read change after Phase 1 + 1b, not in the same push. 11-27's stored row did not fire (`midday_deep_neg = false`, read 22:30 CT; its `gex_mid` came from the 12:04 CT fallback profile), so no stored row is corrected.
+
 Not decided, and not changed by this work: on normal days the same post-close rows (15:00–15:05 CT, the expiring contract, T = 60 s) are already stored back to 2026-04-13. The IV-break window ends at 12:30 CT, before them, so they don't move the trigger. But the panel's IV sparkline (`IvSparkline.tsx`) draws every point `api/regime-0dte.ts` returns, and that is the whole `getPutIvSeries` with no window filter, so after 15:00 CT, and on any replayed past day, those points can stretch its y-axis. From Phase 1 on no new ones are written. Default: leave the old ones; deleting them is the owner's call if they ask.
 
 3. **How far back the repair reaches (asked 2026-12-16, after the second review).** Every row of the 11-27 and 12-24 expiries is off, but by very different amounts. The rows written on the half day itself are 1.4× to 13× too low, and they are the only rows anything live reads (`getPutIvSeries`: `expiry = date` and `ts` in that CT day). Rows written on earlier days are at most about 3% low (11-26 was a holiday, so the nearest are two days out; 12-24's rows from 12-16 are about 1% low), and nothing live reads them. Those are about 98% of the total: roughly 2.5–4 million rows, which is 5,000–8,000 statements, likely an hour or more of writes tonight, and the first large rewrite of an insert-only 31 GB table. Recommended: correct only the rows written on the half day itself, which is a few minutes of writes. That departs from the usual "always backfill" default, which is why it's asked. Default if unanswered: same-day rows only.
