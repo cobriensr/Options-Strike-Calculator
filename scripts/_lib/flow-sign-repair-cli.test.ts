@@ -159,6 +159,7 @@ describe('repair-flow-sign CLI', () => {
     expect(await runCli('--until', '2026-12-11')).toBe(0);
 
     expect(runRepair).toHaveBeenCalledTimes(1);
+    // No --allow-night: the overnight guard stays on.
     expect(runRepair).toHaveBeenCalledWith({
       date: null,
       since: null,
@@ -168,6 +169,7 @@ describe('repair-flow-sign CLI', () => {
       planFile: null,
       all: false,
       backupDir: BACKUP_DIR,
+      allowNight: false,
     });
     expect(runUndo).not.toHaveBeenCalled();
     expect(resolveEnvFile).toHaveBeenCalledWith(null, '.');
@@ -193,7 +195,7 @@ describe('repair-flow-sign CLI', () => {
     expect(exit).not.toHaveBeenCalled();
   });
 
-  it('forwards --date, --include-drift, --backup-dir and --env-file, and --since with --until', async () => {
+  it('forwards --date, --include-drift, --backup-dir, --allow-night and --env-file, and --since with --until', async () => {
     expect(
       await runCli(
         '--since',
@@ -203,6 +205,7 @@ describe('repair-flow-sign CLI', () => {
         '--include-drift',
         '--backup-dir',
         'out',
+        '--allow-night',
         '--env-file',
         'other/.env.local',
       ),
@@ -214,6 +217,7 @@ describe('repair-flow-sign CLI', () => {
         until: '2026-11-30',
         includeDrift: true,
         backupDir: 'out',
+        allowNight: true,
       }),
     );
     expect(resolveEnvFile).toHaveBeenCalledWith('other/.env.local', '.');
@@ -221,7 +225,11 @@ describe('repair-flow-sign CLI', () => {
     // One date needs no --until: it is the one-date-first run.
     expect(await runCli('--date', '2026-12-01')).toBe(0);
     expect(runRepair).toHaveBeenLastCalledWith(
-      expect.objectContaining({ date: '2026-12-01', until: null }),
+      expect.objectContaining({
+        date: '2026-12-01',
+        until: null,
+        allowNight: false,
+      }),
     );
   });
 
@@ -238,10 +246,13 @@ describe('repair-flow-sign CLI', () => {
       },
     });
 
-    expect(await runCli('--apply', '--plan', PLAN_FILE, '--all')).toBe(0);
+    expect(
+      await runCli('--apply', '--plan', PLAN_FILE, '--all', '--allow-night'),
+    ).toBe(0);
 
     // The dry run above pins the default, `all: false`. The plan carries the
-    // scope and the choice on drift, so the CLI forwards none of them.
+    // scope and the choice on drift, so the CLI forwards none of them. The
+    // overnight override is the run's own choice, so it is forwarded.
     expect(runRepair).toHaveBeenCalledWith({
       date: null,
       since: null,
@@ -251,6 +262,7 @@ describe('repair-flow-sign CLI', () => {
       planFile: PLAN_FILE,
       all: true,
       backupDir: BACKUP_DIR,
+      allowNight: true,
     });
     const out = printed(log);
     expect(out).toContain('Wrote 1 of 1 planned rows.');
@@ -288,12 +300,29 @@ describe('repair-flow-sign CLI', () => {
 
     expect(await runCli('--undo-file', BACKUP_FILE, '--apply')).toBe(1);
 
-    expect(runUndo).toHaveBeenCalledWith({ file: BACKUP_FILE, apply: true });
+    expect(runUndo).toHaveBeenCalledWith({
+      file: BACKUP_FILE,
+      apply: true,
+      allowNight: false,
+    });
     expect(runRepair).not.toHaveBeenCalled();
     const out = printed(log);
     expect(out).toContain('Restored 3 of 4 rows.');
     expect(out).toContain('day_labels 2026-12-01');
     expect(out).toContain(`Database: ${DATABASE}`);
+  });
+
+  it('forwards --allow-night to an undo, which is the owner-approved overnight run of a restore', async () => {
+    expect(
+      await runCli('--undo-file', BACKUP_FILE, '--apply', '--allow-night'),
+    ).toBe(0);
+
+    expect(runUndo).toHaveBeenCalledWith({
+      file: BACKUP_FILE,
+      apply: true,
+      allowNight: true,
+    });
+    expect(runRepair).not.toHaveBeenCalled();
   });
 
   it('prints the usage for --help, and exits 0 without loading env or running', async () => {
@@ -308,23 +337,17 @@ describe('repair-flow-sign CLI', () => {
     expect(runUndo).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [[], /needs --until/],
-    [
-      ['--include-drift', '--plan', PLAN_FILE],
-      /--include-drift belongs to a dry run/,
-    ],
-  ])(
-    'rejects %j with exit 1 before loading any env or touching the database',
-    async (args, message) => {
-      expect(await runCli(...args)).toBe(1);
+  // One bad combination is enough here, to show the CLI exits 1 before it loads
+  // an env file. Which combinations are bad is parseArgs's, in
+  // flow-sign-repair.test.ts (`--include-drift` with `--plan` is there too).
+  it('rejects a dry run with no --until: exit 1 before loading any env or touching the database', async () => {
+    expect(await runCli()).toBe(1);
 
-      expect(printed(error)).toMatch(message);
-      expect(config).not.toHaveBeenCalled();
-      expect(runRepair).not.toHaveBeenCalled();
-      expect(runUndo).not.toHaveBeenCalled();
-    },
-  );
+    expect(printed(error)).toMatch(/needs --until/);
+    expect(config).not.toHaveBeenCalled();
+    expect(runRepair).not.toHaveBeenCalled();
+    expect(runUndo).not.toHaveBeenCalled();
+  });
 
   it('exits 1 with the run’s message, and no report, when the run fails', async () => {
     runRepair.mockRejectedValue(

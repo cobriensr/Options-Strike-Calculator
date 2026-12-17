@@ -59,8 +59,10 @@
  * The overnight guard. The tool refuses to run from 18:00 to 05:00 CT, when Neon
  * sleeps and a query would wake it (the hours are `NIGHT_START_HOUR_CT` and
  * `NIGHT_END_HOUR_CT` in api/_lib/futures-night.ts, mirrored by
- * uw-stream/src/night_window.py). `neonAsleep` takes the instant; the runs read
- * the clock once.
+ * uw-stream/src/night_window.py), unless `--allow-night` is given: an
+ * owner-approved overnight run wakes Neon on purpose (the owner approved one on
+ * 2026-12-16 for the ETF tide history repair). Without the flag nothing changes.
+ * `neonAsleep` takes the instant; the runs read the clock once.
  *
  * The run. A dry run is the default: it reads the database and writes a plan
  * file under the backup directory and nothing to the database. `--apply --plan F`
@@ -747,10 +749,10 @@ export function neonAsleep(instant: Date): boolean {
   return hour >= NIGHT_START_HOUR_CT || hour < NIGHT_END_HOUR_CT;
 }
 
-function refuseOvernight(now: Date): void {
-  if (neonAsleep(now)) {
+function refuseOvernight(now: Date, allowNight: boolean): void {
+  if (!allowNight && neonAsleep(now)) {
     throw new Error(
-      'Refusing to run between 18:00 and 05:00 CT: Neon sleeps overnight and a query would wake it. Run it in daytime. Nothing was read or written.',
+      'Refusing to run between 18:00 and 05:00 CT: Neon sleeps overnight and a query would wake it. Run it in daytime, or pass --allow-night for an owner-approved overnight run. Nothing was read or written.',
     );
   }
 }
@@ -1039,6 +1041,11 @@ export interface RunOptions {
    */
   all: boolean;
   backupDir: string;
+  /**
+   * Run 18:00 to 05:00 CT too, when Neon sleeps. For an owner-approved overnight
+   * run only; absent means the guard stays on.
+   */
+  allowNight?: boolean;
 }
 
 /** A table and a date: one row of a plan. */
@@ -1143,7 +1150,7 @@ export async function runRepair(opts: RunOptions): Promise<RunResult> {
     );
   }
   const now = new Date();
-  refuseOvernight(now);
+  refuseOvernight(now, opts.allowNight === true);
   // The plan is named by its absolute path in every message and result, however
   // it was typed.
   const reviewedFile = opts.planFile == null ? null : resolve(opts.planFile);
@@ -1311,8 +1318,10 @@ export interface UndoResult {
 export async function runUndo(opts: {
   file: string;
   apply: boolean;
+  /** Run 18:00 to 05:00 CT too (owner-approved); absent means the guard stays on. */
+  allowNight?: boolean;
 }): Promise<UndoResult> {
-  refuseOvernight(new Date());
+  refuseOvernight(new Date(), opts.allowNight === true);
   const parsed = readFileAs(opts.file, BackupSchema, 'backup');
   requireSameDatabase(opts.file, parsed.database);
   const base = {
@@ -1362,6 +1371,7 @@ export interface CliArgs {
   planFile: string | null;
   undoFile: string | null;
   backupDir: string;
+  allowNight: boolean;
   envFile: string | null;
   help: boolean;
 }
@@ -1386,7 +1396,8 @@ for the label no stored settlement_direction). Values are written exactly, not
 COALESCE: a computed NULL becomes NULL.
 
 Run it from 05:00 to 18:00 CT only: it refuses from 18:00 to 05:00 CT, when Neon
-sleeps. A run over more than one date needs --until, set to the last session
+sleeps, unless --allow-night is given. A run over more than one date needs
+--until, set to the last session
 before the build switched to NCP - NPP. A --date or --until of today or later is
 refused, because today's flow_data still changes.
 
@@ -1419,6 +1430,9 @@ Options:
   --dry-run          the default, said aloud; contradicts --apply
   --undo-file <f>    restore a backup (with --apply; without it, only counts)
   --backup-dir <d>   where the plan and the backup go (default ${BACKUP_DIR})
+  --allow-night      run 18:00 to 05:00 CT too. For an owner-approved overnight
+                     run only: it wakes Neon on purpose (without it the run is
+                     refused then)
   --env-file <path>  .env.local to load (default: the nearest one up the tree)
   --help, -h         print this and exit`;
 
@@ -1433,6 +1447,7 @@ export function parseArgs(argv: readonly string[]): CliArgs {
     planFile: null,
     undoFile: null,
     backupDir: BACKUP_DIR,
+    allowNight: false,
     envFile: null,
     help: false,
   };
@@ -1456,6 +1471,9 @@ export function parseArgs(argv: readonly string[]): CliArgs {
         break;
       case '--include-drift':
         args.includeDrift = true;
+        break;
+      case '--allow-night':
+        args.allowNight = true;
         break;
       case '--date':
         args.date = checkDate(flag, next);

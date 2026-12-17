@@ -762,6 +762,37 @@ describe('the overnight guard (18:00 to 05:00 CT)', () => {
     },
   );
 
+  it('names --allow-night in its refusal, and an explicit allowNight: false still refuses', async () => {
+    await seed();
+    vi.setSystemTime(new Date('2026-12-15T05:30:00Z')); // 23:30 CST
+
+    await expect(runRepair(options({ allowNight: false }))).rejects.toThrow(
+      /Refusing to run between 18:00 and 05:00 CT: Neon sleeps overnight and a query would wake it\. Run it in daytime, or pass --allow-night for an owner-approved overnight run\. Nothing was read or written\./,
+    );
+
+    expect(getDbSpy).not.toHaveBeenCalled();
+    expect(statements).toEqual([]);
+  });
+
+  it('lets --allow-night through at 23:30 CT: a dry run, an apply of that plan and an undo all run', async () => {
+    await seed();
+    const before = await tables();
+    vi.setSystemTime(new Date('2026-12-15T05:30:00Z')); // 23:30 CST
+
+    const { planFile } = await dryRun({ allowNight: true });
+    const applied = await applyOf(planFile, { allowNight: true });
+    expect(await tables()).toEqual(repaired());
+    const undone = await runUndo({
+      file: applied.backupFile as string,
+      apply: true,
+      allowNight: true,
+    });
+
+    expect(applied.applied).toMatchObject({ planned: 7, written: 7 });
+    expect(undone.restored).toBe(7);
+    expect(await tables()).toEqual(before);
+  });
+
   it('runs at 05:00 CT and at 17:59 CT', async () => {
     await seed();
     vi.setSystemTime(new Date('2026-12-15T11:00:00Z')); // 05:00 CST

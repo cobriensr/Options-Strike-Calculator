@@ -909,9 +909,22 @@ describe('parseArgs', () => {
       planFile: null,
       undoFile: null,
       backupDir: 'docs/tmp/flow-sign-repair',
+      allowNight: false,
       envFile: null,
       help: false,
     });
+  });
+
+  it('reads --allow-night with a dry run, an apply and an undo', () => {
+    expect(parseArgs(['--until', '2026-12-11', '--allow-night'])).toMatchObject(
+      { allowNight: true },
+    );
+    expect(
+      parseArgs(['--apply', '--plan', 'p.json', '--allow-night']),
+    ).toMatchObject({ allowNight: true, apply: true });
+    expect(
+      parseArgs(['--undo-file', 'b.json', '--apply', '--allow-night']),
+    ).toMatchObject({ allowNight: true, undoFile: 'b.json' });
   });
 
   it('reads the scope, --include-drift, --backup-dir and --env-file', () => {
@@ -982,6 +995,10 @@ describe('parseArgs', () => {
       /--include-drift belongs to a dry run/,
     ],
     [
+      ['--include-drift', '--plan', 'p.json'],
+      /--include-drift belongs to a dry run/,
+    ],
+    [
       ['--undo-file', 'b.json', '--include-drift'],
       /--undo-file restores a backup/,
     ],
@@ -1010,6 +1027,12 @@ describe('parseArgs', () => {
     expect(USAGE).toContain('--until');
     expect(USAGE).toContain('18:00 to 05:00 CT');
     expect(USAGE).toContain('--include-drift');
+  });
+
+  it('documents --allow-night as the owner-approved overnight override, with its reason', () => {
+    expect(USAGE).toMatch(
+      /--allow-night\s+run 18:00 to 05:00 CT too[\s\S]*wakes Neon on purpose/,
+    );
   });
 });
 

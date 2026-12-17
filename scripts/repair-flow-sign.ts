@@ -35,7 +35,8 @@
  * refuses a backup written for another database.
  *
  * Run it from 05:00 to 18:00 CT only: it refuses from 18:00 to 05:00 CT, when
- * Neon sleeps.
+ * Neon sleeps, unless `--allow-night` is given. That flag is for an
+ * owner-approved overnight run, which wakes Neon on purpose.
  *
  * A "Redis not configured" log line at start is expected: the env file loads
  * after the imports, and this script never uses Redis.
@@ -73,7 +74,11 @@ async function main(): Promise<number> {
   // a URL that cannot connect can parse so that part of the password lands in
   // its host.
   if (args.undoFile != null) {
-    const undone = await runUndo({ file: args.undoFile, apply: args.apply });
+    const undone = await runUndo({
+      file: args.undoFile,
+      apply: args.apply,
+      allowNight: args.allowNight,
+    });
     console.log(`Database: ${undone.database}`);
     console.log(formatUndoReport(undone));
     return exitCodeOfUndo(undone);
@@ -87,6 +92,7 @@ async function main(): Promise<number> {
     planFile: args.planFile,
     all: args.all,
     backupDir: args.backupDir,
+    allowNight: args.allowNight,
   });
   console.log(`Database: ${result.database}`);
   console.log(formatReport(result));
