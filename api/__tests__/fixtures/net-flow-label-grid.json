@@ -1,5 +1,5 @@
 {
-  "_comment": "Pins the TypeScript label grid (api/_lib/net-flow-labels.ts) to uw-stream/src/rollups.py _label_grid, NET_FLOW_SOURCES and NET_FLOW_SESSION_START. Read by api/__tests__/net-flow-labels.test.ts and uw-stream/tests/test_rollups.py: change a grid rule, a source or a session start on one side and both suites must change with this file. Each day lists [label as UTC ISO, cutoff in seconds]; the 2026-12-25 holiday has no labels.",
+  "_comment": "Pins the TypeScript label grid (api/_lib/net-flow-labels.ts) to uw-stream/src/rollups.py _label_grid, NET_FLOW_SOURCES and NET_FLOW_SESSION_START. Read by api/__tests__/net-flow-labels.test.ts and uw-stream/tests/test_net_flow_grid_parity.py: change a grid rule, a source or a session start on one side and both suites must change with this file. Each day lists [label as UTC ISO, cutoff in seconds]; the 2026-12-25 holiday has no labels.",
   "sources": {
     "spy_flow": {
       "ticker": "SPY",

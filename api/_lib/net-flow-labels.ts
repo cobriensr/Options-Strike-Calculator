@@ -7,7 +7,7 @@
  * `_label_grid`, `NET_FLOW_SOURCES`, `NET_FLOW_SESSION_START` and the
  * `NET_FLOW_*` times there are the reference. The shared fixture
  * `api/__tests__/fixtures/net-flow-label-grid.json` pins the two together:
- * `api/__tests__/net-flow-labels.test.ts` and `uw-stream/tests/test_rollups.py`
+ * `api/__tests__/net-flow-labels.test.ts` and `uw-stream/tests/test_net_flow_grid_parity.py`
  * both assert it, so a rule changed on one side fails a test. A change to the
  * grid runs both suites and regenerates the fixture.
  */
@@ -45,10 +45,15 @@ const CUTOFF_S = 90;
 // A whole-window label's cutoff is one label step.
 const WHOLE_WINDOW_CUTOFF_S = LABEL_STEP_MIN * 60;
 
-/** ET wall-clock minute of `date` as a UTC ISO string; throws on a malformed date. */
-function etIso(date: string, etMinutes: number): string {
-  const iso = etWallClockToUtcIso(date, etMinutes);
-  if (iso == null) throw new Error(`net-flow-labels: malformed date: ${date}`);
+/**
+ * ET wall-clock minute of a trading `date` as a UTC ISO string; throws on any
+ * other date (weekend, holiday, malformed). `etWallClockToUtcIso` reads the UTC
+ * offset at noon, so a DST-change Sunday would get a midnight an hour off.
+ */
+function tradingDayEtIso(date: string, etMinutes: number): string {
+  const iso = isTradingDay(date) ? etWallClockToUtcIso(date, etMinutes) : null;
+  if (iso == null)
+    throw new Error(`net-flow-labels: not a trading day: ${date}`);
   return iso;
 }
 
@@ -66,7 +71,7 @@ export function netFlowLabelGrid(date: string): NetFlowGridLabel[] {
   for (let m = FIRST_LABEL_MIN; m <= closeMin; m += LABEL_STEP_MIN) {
     const wholeWindow = m + LABEL_STEP_MIN <= FIRST_LIVE_RUN_MIN;
     grid.push({
-      label: etIso(date, m),
+      label: tradingDayEtIso(date, m),
       cutoffS: wholeWindow ? WHOLE_WINDOW_CUTOFF_S : CUTOFF_S,
     });
   }
@@ -76,8 +81,10 @@ export function netFlowLabelGrid(date: string): NetFlowGridLabel[] {
 /**
  * Where `date`'s running total starts, ET midnight as a UTC ISO string
  * (`NET_FLOW_SESSION_START` is `et_midnight`). Twin of `rollups._session_start`.
- * Throws on a malformed date.
+ * Throws on a date that is not a trading day: a weekend, a holiday or a
+ * malformed date. A trading day never falls on a DST change, so its ET
+ * midnight is exact; a DST-change Sunday's would be an hour off.
  */
 export function netFlowSessionStartIso(date: string): string {
-  return etIso(date, 0);
+  return tradingDayEtIso(date, 0);
 }

@@ -10,7 +10,7 @@ import {
 } from '../_lib/net-flow-labels.js';
 
 // The fixture pins this module to `_label_grid` and `NET_FLOW_SOURCES` in
-// uw-stream/src/rollups.py: uw-stream/tests/test_rollups.py reads the same file.
+// uw-stream/src/rollups.py: uw-stream/tests/test_net_flow_grid_parity.py reads the same file.
 interface FixtureSource {
   ticker: string;
   sessionStart: string;
@@ -118,7 +118,21 @@ describe('netFlowSessionStartIso', () => {
     );
   });
 
-  it('throws on a malformed date', () => {
-    expect(() => netFlowSessionStartIso('2026-13-01')).toThrow();
+  it('throws on a malformed date, naming it', () => {
+    expect(() => netFlowSessionStartIso('2026-13-01')).toThrow(
+      'not a trading day: 2026-13-01',
+    );
+  });
+
+  // etWallClockToUtcIso reads the UTC offset at noon, so on a DST-change
+  // Sunday its midnight is an hour off. Only a trading day gets an answer.
+  it.each([
+    ['2026-11-01', 'DST ends'],
+    ['2027-03-14', 'DST starts'],
+    ['2026-12-25', 'holiday'],
+  ])('throws on %s (%s), naming it', (day) => {
+    expect(() => netFlowSessionStartIso(day)).toThrow(
+      `not a trading day: ${day}`,
+    );
   });
 });
