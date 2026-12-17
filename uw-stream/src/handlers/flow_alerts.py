@@ -87,6 +87,8 @@ class FlowAlertsHandler(Handler):
     """flow-alerts channel → ws_flow_alerts table."""
 
     name = "flow-alerts"
+    # Safe to flush a subset again: one DO NOTHING insert, no side effects.
+    isolate_bad_rows = True
 
     def __init__(self) -> None:
         super().__init__(name="flow-alerts")

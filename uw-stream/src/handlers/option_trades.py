@@ -123,6 +123,9 @@ class OptionTradesHandler(Handler):
     # maximum of 10 leaves room for it. The Interval B/A subclasses set both
     # back to the defaults (handlers/interval_ba.py).
     flush_concurrency = 2
+    # Safe to flush a subset again: one sorted DO NOTHING insert, and the dedupe lives
+    # in ``enqueue``. The Interval B/A subclasses set it back to False (interval_ba.py).
+    isolate_bad_rows = True
 
     def __init__(self, name: str = "option_trades") -> None:
         # Channel name is descriptive — the daemon registers this same

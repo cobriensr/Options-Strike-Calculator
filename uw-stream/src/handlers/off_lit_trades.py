@@ -118,6 +118,8 @@ class OffLitTradesHandler(Handler):
     """off_lit_trades global firehose → dark_pool_prints table (filtered)."""
 
     name = "off_lit_trades"
+    # Safe to flush a subset again: one DO NOTHING insert, no side effects.
+    isolate_bad_rows = True
 
     def __init__(self) -> None:
         super().__init__(name="off_lit_trades")

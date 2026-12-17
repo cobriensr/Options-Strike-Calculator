@@ -201,6 +201,10 @@ class IntervalBAHandler(OptionTradesHandler):
     # would race on it.
     queue_size = None
     flush_concurrency = 1
+    # Not safe yet, so not inherited from ``OptionTradesHandler``: ``_flush`` re-queues
+    # the alert rows on any exception, so a rejected alert row would set off a split on
+    # every flush. It opts in with the alert-path split (spec D6, Phase 3).
+    isolate_bad_rows = False
 
     # Buckets older than this many windows are pruned per-chain on
     # every observe call. 3 = current + previous + one ahead-of-time
