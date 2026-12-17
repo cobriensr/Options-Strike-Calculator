@@ -158,16 +158,19 @@ _NOT_ROW_DATA = [
 def reports(monkeypatch):
     """A clean handlers map; Sentry captures and log lines recorded, not sent.
 
-    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``, and
+    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``,
+    ``messages`` every ``capture_message`` call as ``(msg, kwargs)``, and
     ``errors`` / ``infos`` every ``log.error`` / ``log.info`` call as ``(msg, extra)``.
     """
     saved = dict(state.handlers)
     state.handlers.clear()
-    seen = SimpleNamespace(captured=[], errors=[], infos=[])
+    seen = SimpleNamespace(captured=[], messages=[], errors=[], infos=[])
     monkeypatch.setattr(
         base_mod, "capture_exception", lambda exc, **kw: seen.captured.append((exc, kw))
     )
-    monkeypatch.setattr(base_mod, "capture_message", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        base_mod, "capture_message", lambda msg, **kw: seen.messages.append((msg, kw))
+    )
     monkeypatch.setattr(
         base_mod.log, "error", lambda msg, *_a, **kw: seen.errors.append((msg, kw.get("extra")))
     )
@@ -245,6 +248,7 @@ def _rows(n: int) -> list[tuple]:
 def _assert_todays_failure(reports, h: Handler, exc: BaseException, batch_size: int) -> None:
     """Today's report of a failed flush: the whole batch lost, one capture, one log line."""
     assert reports.captured == [(exc, {"tags": _TAGS, "context": {"batch_size": batch_size}})]
+    assert reports.messages == []  # the one capture is the only Sentry event
     assert reports.errors == [
         ("flush failed", {"channel": _HANDLER, "batch_size": batch_size, "err": str(exc)})
     ]
@@ -261,6 +265,7 @@ def _split_failure(reports) -> tuple[BaseException, dict]:
     Both carry the same context; returns the captured exception and that context.
     """
     assert len(reports.captured) == 1
+    assert reports.messages == []  # the one capture is the only Sentry event
     exc, kwargs = reports.captured[0]
     assert kwargs["tags"] == _TAGS
     context = kwargs["context"]
@@ -444,7 +449,7 @@ async def test_a_cancel_mid_split_is_reraised_and_counts_nothing(reports, as_err
     metrics = state.handler(h.name)
     assert metrics.write_attempted == 4  # bumped before the first call, as today
     assert (metrics.write_count, metrics.lost_rows, metrics.flushes) == (0, 0, 0)
-    assert (reports.captured, reports.errors, reports.infos) == ([], [], [])
+    assert (reports.captured, reports.messages, reports.errors, reports.infos) == ([], [], [], [])
 
 
 async def test_a_one_row_batch_takes_todays_path(reports):
@@ -531,7 +536,7 @@ async def test_a_split_that_writes_every_row_reports_recovered(reports):
     assert h.calls == [list(range(8)), [0, 1, 2, 3], [4, 5, 6, 7]]
     metrics = state.handler(h.name)
     assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (8, 8, 0)
-    assert (reports.captured, reports.errors) == ([], [])
+    assert (reports.captured, reports.messages, reports.errors) == ([], [], [])
     assert reports.infos == [
         ("flush split recovered", {"channel": _HANDLER, "batch_size": 8, "split_calls": 2})
     ]
@@ -549,7 +554,7 @@ async def test_a_split_whose_sub_calls_return_zero_is_recovered_and_starts_no_co
     assert len(h.calls) == 6  # two splits of three calls each
     metrics = state.handler(h.name)
     assert (metrics.write_count, metrics.lost_rows) == (0, 0)
-    assert (reports.captured, reports.errors) == ([], [])
+    assert (reports.captured, reports.messages, reports.errors) == ([], [], [])
     recovered = ("flush split recovered", {"channel": _HANDLER, "batch_size": 4, "split_calls": 2})
     assert reports.infos == [recovered, recovered]
 
@@ -761,7 +766,7 @@ async def test_the_helper_does_no_accounting_and_starts_no_cooldown(reports):
     metrics = state.handler(h.name)
     assert (metrics.write_attempted, metrics.write_count, metrics.lost_rows) == (0, 0, 0)
     assert metrics.flushes == 0
-    assert (reports.captured, reports.errors, reports.infos) == ([], [], [])
+    assert (reports.captured, reports.messages, reports.errors, reports.infos) == ([], [], [], [])
 
     h.bad = {1}
     assert await _calls_for_one_flush(h, 4) > 1  # _safe_flush still splits
