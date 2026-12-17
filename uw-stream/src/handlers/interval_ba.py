@@ -40,7 +40,7 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -52,7 +52,7 @@ from handlers.option_trades import OptionTradesHandler
 from handlers.recent_fires import lookup_confluence, record
 from logger_setup import log
 from notify import build_payload, schedule_notify
-from sentry_setup import capture_exception
+from sentry_setup import capture_exception, capture_message
 
 # Hot-path lookup: column name → tuple index in the raw-tick row built
 # by OptionTradesHandler._transform. Evaluated at import so _observe is
@@ -100,6 +100,27 @@ _ALERT_COLUMNS: list[str] = [
     "confluence_tickers",
 ]
 _ALERT_CONFLICT_COLS = ["option_chain", "bucket_start"]
+
+# What Postgres accepts in each checked ``interval_ba_alerts`` column, as migration
+# #144 made them (no later migration changes them). A row that breaks one fails
+# the alert INSERT on every flush, so ``_observe`` checks it before queueing.
+_ALERT_NUMERIC_BOUNDS: dict[str, tuple[int, int]] = {
+    "strike": (10, 3),
+    "ratio_pct": (5, 2),
+    "ask_premium": (14, 2),
+    "total_premium": (14, 2),
+    "top_trade_premium": (14, 2),
+    "underlying_price": (10, 2),
+}
+_ALERT_INT32_COLUMNS = frozenset({"trade_count", "top_trade_size"})
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+# The nullable context columns among them. A bad value here is written as NULL and
+# the alert is kept: the premiums and ratio that made it fire are sound. A bad value
+# in any other checked column (all NOT NULL) means the alert is not queued.
+_ALERT_NULLABLE_BOUND_COLUMNS = frozenset(
+    {"top_trade_premium", "top_trade_size", "underlying_price"},
+)
 
 # Symmetric window for cross-symbol confluence detection. A SPY fire
 # tagged ``+SPXW`` means SPXW fired same-direction within this many
@@ -474,6 +495,13 @@ class IntervalBAHandler(OptionTradesHandler):
             underlying_price=row[_C["underlying_price"]],
             confluence_tickers=confluence,
         )
+        # After the confluence record above: a fire stays recorded for the other
+        # tickers whatever this row's check says, and its bucket is already in
+        # ``_fired``, so a rejected alert does not fire again.
+        checked_row = self._bounded_alert_row(alert_row)
+        if checked_row is None:
+            return
+        alert_row = checked_row
         self._pending_alerts.append(alert_row)
         log.info(
             "interval_ba alert queued"
@@ -488,6 +516,38 @@ class IntervalBAHandler(OptionTradesHandler):
                 "trade_count": len(bucket),
                 "enabled": self._enabled,
             },
+        )
+
+    def _bounded_alert_row(self, row: tuple) -> tuple | None:
+        """``row`` as it may be queued, or None when it must not be.
+
+        A row inside every column's range comes back as it is. A bad value in a
+        nullable context column (``_ALERT_NULLABLE_BOUND_COLUMNS``) is written as
+        NULL and the alert is kept; a bad value in any NOT NULL column means the
+        alert is not queued (today that row would fail the INSERT on every flush,
+        so it is never written or pushed either). Either way one Sentry warning
+        names every bad column. A bad value is a data problem, not an exception.
+        """
+        bad = _out_of_range_columns(row)
+        if not bad:
+            return row
+        kept = bad.keys() <= _ALERT_NULLABLE_BOUND_COLUMNS
+        capture_message(
+            "uw-stream interval_ba alert kept with out-of-range columns set to NULL"
+            if kept
+            else "uw-stream interval_ba alert not queued: a required column is out of range",
+            level="warning",
+            tags={"component": "handler", "channel": self.name, "stage": "alert_bounds"},
+            context={
+                "option_chain": row[_ALERT_COLUMNS.index("option_chain")],
+                "columns": {name: str(value)[:100] for name, value in bad.items()},
+                "outcome": "kept with those columns NULL" if kept else "not queued",
+            },
+        )
+        if not kept:
+            return None
+        return tuple(
+            None if name in bad else value for name, value in zip(_ALERT_COLUMNS, row, strict=True)
         )
 
     def _prune_fired_if_needed(self, latest_bucket_epoch: int) -> None:
@@ -729,6 +789,69 @@ def _build_alert_row(
         top_tick.is_floor if top_tick is not None else None,
         underlying_price,
         confluence_tickers,
+    )
+
+
+def _out_of_range_columns(row: tuple) -> dict[str, Any]:
+    """The columns of an alert row ``interval_ba_alerts`` would reject, with their values.
+
+    In ``_ALERT_COLUMNS`` order. ``None`` is skipped: in a nullable column it is
+    valid, and the builder never gives one to a NOT NULL column. Checks only what
+    Postgres would reject; nothing else about a value is judged here.
+    """
+    bad: dict[str, Any] = {}
+    for name, value in zip(_ALERT_COLUMNS, row, strict=True):
+        if value is None:
+            continue
+        bound = _ALERT_NUMERIC_BOUNDS.get(name)
+        if bound is not None:
+            fits = _fits_numeric(value, *bound)
+        elif name in _ALERT_INT32_COLUMNS:
+            fits = _fits_int32(value)
+        else:
+            continue
+        if not fits:
+            bad[name] = value
+    return bad
+
+
+def _fits_numeric(value: Any, precision: int, scale: int) -> bool:
+    """True iff Postgres stores ``value`` in a ``NUMERIC(precision, scale)`` column.
+
+    ``NaN`` fits: Postgres stores it in a NUMERIC column that has a typmod.
+    ``Infinity`` and ``-Infinity`` do not (SQLSTATE 22003); they are past the limit
+    below. A finite value fits when it still has at most ``precision - scale``
+    integer digits after rounding to ``scale`` places, half away from zero as
+    Postgres rounds NUMERIC input, so 99,999,999.994 fits ``NUMERIC(10, 2)`` and
+    99,999,999.995 does not. As ``futures_blocks._opt_number`` does, the limit is
+    checked before the rounding too: a value that wide would overflow
+    ``quantize``'s 28-digit context, and rounding can never bring a value past the
+    limit back under it.
+    """
+    number = Decimal(value)
+    if number.is_nan():
+        return True
+    limit = Decimal(1).scaleb(precision - scale)
+    if abs(number) >= limit:
+        return False
+    rounded = number.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+    return abs(rounded) < limit
+
+
+def _fits_int32(value: Any) -> bool:
+    """True iff Postgres stores ``value`` in an ``INTEGER`` column.
+
+    INTEGER has no NaN or infinity, and a float or Decimal must be a whole number
+    (stricter than asyncpg, whose int4 encoder truncates a fraction; the builder
+    only gives ints, so this never fires today).
+    """
+    if isinstance(value, int):
+        return _INT32_MIN <= value <= _INT32_MAX
+    number = Decimal(value)
+    return (
+        number.is_finite()
+        and number == number.to_integral_value()
+        and _INT32_MIN <= number <= _INT32_MAX
     )
 
 

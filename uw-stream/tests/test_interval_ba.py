@@ -964,6 +964,429 @@ class TestAlertRowShape:
 
 
 # ----------------------------------------------------------------------
+# Bound check before queueing (spec D6, "A bound check before queueing").
+# An alert row Postgres rejects fails the alert INSERT on every flush, so
+# _observe checks each built row against the interval_ba_alerts column
+# types (migration #144) before it is queued, and only what Postgres would
+# reject.
+# ----------------------------------------------------------------------
+
+_VALID_ALERT: dict[str, object] = {
+    "option_chain": "SPXW260512C07360000",
+    "ticker": "SPXW",
+    "option_type": "C",
+    "strike": Decimal("7360.000"),
+    "expiry": date(2026, 5, 12),
+    "bucket_start": datetime(2026, 5, 12, 17, 5, tzinfo=UTC),
+    "bucket_end": datetime(2026, 5, 12, 17, 10, tzinfo=UTC),
+    "fired_at": datetime(2026, 5, 12, 17, 6, 23, tzinfo=UTC),
+    "ratio_pct": Decimal("100.00"),
+    "ask_premium": Decimal("408480.00"),
+    "total_premium": Decimal("408480.00"),
+    "trade_count": 1,
+    "top_trade_premium": Decimal("408480.00"),
+    "top_trade_size": 888,
+    "top_trade_executed_at": datetime(2026, 5, 12, 17, 6, 23, tzinfo=UTC),
+    "top_trade_is_sweep": True,
+    "top_trade_is_floor": False,
+    "underlying_price": Decimal("7355.00"),
+    "confluence_tickers": [],
+}
+
+# Postgres numeric(p, s) and integer limits, written as the migration has them.
+_INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
+
+# (column, value) pairs the column holds. Rounding is to the column's scale,
+# half away from zero, so a value past the last one can still fit.
+_FITS: list[tuple[str, object]] = [
+    ("strike", Decimal("9999999.999")),
+    ("strike", Decimal("9999999.9994")),
+    ("ratio_pct", Decimal("999.99")),
+    ("ratio_pct", Decimal("999.994")),
+    ("ask_premium", Decimal("999999999999.99")),
+    ("ask_premium", Decimal("999999999999.994")),
+    ("total_premium", Decimal("-999999999999.99")),
+    ("top_trade_premium", Decimal("999999999999.99")),
+    ("underlying_price", Decimal("99999999.99")),
+    ("underlying_price", Decimal("99999999.994")),
+    ("underlying_price", Decimal("-99999999.994")),
+    # Postgres stores NaN in a NUMERIC column with a typmod, quiet or signaling.
+    ("strike", Decimal("NaN")),
+    ("ratio_pct", Decimal("NaN")),
+    ("ask_premium", Decimal("NaN")),
+    ("total_premium", Decimal("NaN")),
+    ("top_trade_premium", Decimal("NaN")),
+    ("underlying_price", Decimal("NaN")),
+    ("underlying_price", Decimal("sNaN")),
+    ("trade_count", _INT32_MAX),
+    ("trade_count", _INT32_MIN),
+    ("top_trade_size", _INT32_MAX),
+    ("top_trade_size", _INT32_MIN),
+]
+
+# (column, value) pairs the column rejects.
+_DOES_NOT_FIT: list[tuple[str, object]] = [
+    ("strike", Decimal("10000000.000")),
+    ("strike", Decimal("9999999.9995")),
+    ("ratio_pct", Decimal("1000.00")),
+    ("ratio_pct", Decimal("999.995")),
+    ("ask_premium", Decimal("1000000000000.00")),
+    ("ask_premium", Decimal("999999999999.995")),
+    ("total_premium", Decimal("-1000000000000.00")),
+    ("total_premium", Decimal("Infinity")),
+    ("total_premium", Decimal("-Infinity")),
+    ("top_trade_premium", Decimal("1E+12")),
+    ("top_trade_premium", Decimal("Infinity")),
+    ("top_trade_premium", Decimal("-Infinity")),
+    # 99,999,999.995 passes the raw tick's NUMERIC(12, 4) and rounds up past
+    # the alert's NUMERIC(10, 2).
+    ("underlying_price", Decimal("99999999.995")),
+    ("underlying_price", Decimal("-99999999.995")),
+    ("underlying_price", Decimal("Infinity")),
+    # Too wide for Decimal.quantize's 28-digit context: the check must not raise.
+    ("underlying_price", Decimal("1E+400")),
+    ("trade_count", _INT32_MAX + 1),
+    ("trade_count", _INT32_MIN - 1),
+    ("top_trade_size", _INT32_MAX + 1),
+    ("top_trade_size", _INT32_MIN - 1),
+    # Postgres INTEGER has no NaN or infinity, and a fraction is not an integer.
+    ("trade_count", float("nan")),
+    ("trade_count", float("inf")),
+    ("trade_count", Decimal("NaN")),
+    ("trade_count", Decimal("sNaN")),
+    ("top_trade_size", float("-inf")),
+    ("top_trade_size", 1.5),
+]
+
+# One bad value per column, split by whether the column is NOT NULL.
+_NOT_NULL_BAD: list[tuple[str, object]] = [
+    ("strike", Decimal("10000000.000")),
+    ("ratio_pct", Decimal("1000.00")),
+    ("ask_premium", Decimal("1E+12")),
+    ("total_premium", Decimal("Infinity")),
+    ("trade_count", _INT32_MAX + 1),
+]
+_NULLABLE_BAD: list[tuple[str, object]] = [
+    ("top_trade_premium", Decimal("-Infinity")),
+    ("top_trade_size", _INT32_MAX + 1),
+    ("underlying_price", Decimal("99999999.995")),
+]
+
+
+def _alert_row(**overrides: object) -> tuple:
+    """A valid alert row in ``_ALERT_COLUMNS`` order, with ``overrides`` applied."""
+    values = {**_VALID_ALERT, **overrides}
+    assert values.keys() == set(_ALERT_COLUMNS), "an override names no alert column"
+    return tuple(values[name] for name in _ALERT_COLUMNS)
+
+
+@pytest.fixture
+def reports(monkeypatch) -> list[tuple[str, dict]]:
+    """Every ``capture_message`` the Interval B/A module makes, as (message, kwargs)."""
+    captured: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        interval_ba_mod,
+        "capture_message",
+        lambda message, **kwargs: captured.append((message, kwargs)),
+    )
+    return captured
+
+
+class TestOutOfRangeColumns:
+    def test_a_valid_row_has_no_bad_column(self):
+        assert interval_ba_mod._out_of_range_columns(_alert_row()) == {}
+
+    @pytest.mark.parametrize(("column", "value"), _FITS)
+    def test_a_value_the_column_holds_is_not_reported(self, column, value):
+        assert interval_ba_mod._out_of_range_columns(_alert_row(**{column: value})) == {}
+
+    @pytest.mark.parametrize(("column", "value"), _DOES_NOT_FIT)
+    def test_a_value_the_column_rejects_is_reported_with_its_value(self, column, value):
+        bad = interval_ba_mod._out_of_range_columns(_alert_row(**{column: value}))
+        assert list(bad) == [column]
+        assert bad[column] is value
+
+    @pytest.mark.parametrize(("column", "_value"), _NULLABLE_BAD)
+    def test_none_in_a_nullable_column_is_not_reported(self, column, _value):
+        assert interval_ba_mod._out_of_range_columns(_alert_row(**{column: None})) == {}
+
+    def test_every_bad_column_is_listed_in_column_order(self):
+        bad = interval_ba_mod._out_of_range_columns(
+            _alert_row(
+                underlying_price=Decimal("Infinity"),
+                strike=Decimal("10000000.000"),
+                trade_count=_INT32_MAX + 1,
+            ),
+        )
+        assert list(bad) == ["strike", "trade_count", "underlying_price"]
+
+
+class TestBoundedAlertRow:
+    """``_bounded_alert_row``: the row to queue (or None) and its one report."""
+
+    def test_a_valid_row_is_returned_as_it_is_with_no_report(self, handler, reports):
+        row = _alert_row()
+        assert handler._bounded_alert_row(row) is row
+        assert reports == []
+
+    @pytest.mark.parametrize(("column", "value"), _NOT_NULL_BAD)
+    def test_a_bad_not_null_column_is_reported_and_not_queued(
+        self,
+        handler,
+        reports,
+        column,
+        value,
+    ):
+        assert handler._bounded_alert_row(_alert_row(**{column: value})) is None
+        assert len(reports) == 1
+        _message, kwargs = reports[0]
+        assert kwargs["level"] == "warning"
+        assert kwargs["tags"] == {
+            "component": "handler",
+            "channel": "option_trades:SPXW",
+            "stage": "alert_bounds",
+        }
+        assert kwargs["context"] == {
+            "option_chain": "SPXW260512C07360000",
+            "columns": {column: str(value)},
+            "outcome": "not queued",
+        }
+
+    @pytest.mark.parametrize(("column", "value"), _NULLABLE_BAD)
+    def test_a_bad_nullable_column_is_written_as_null_and_the_alert_is_kept(
+        self,
+        handler,
+        reports,
+        column,
+        value,
+    ):
+        kept = handler._bounded_alert_row(_alert_row(**{column: value}))
+        assert kept == _alert_row(**{column: None})
+        assert len(reports) == 1
+        _message, kwargs = reports[0]
+        assert kwargs["level"] == "warning"
+        assert kwargs["tags"]["stage"] == "alert_bounds"
+        assert kwargs["context"] == {
+            "option_chain": "SPXW260512C07360000",
+            "columns": {column: str(value)},
+            "outcome": "kept with those columns NULL",
+        }
+
+    @pytest.mark.parametrize(
+        "column",
+        ["ask_premium", "total_premium", "top_trade_premium", "underlying_price"],
+    )
+    def test_a_nan_numeric_is_queued_unchanged_with_no_report(self, handler, reports, column):
+        row = _alert_row(**{column: Decimal("NaN")})
+        assert handler._bounded_alert_row(row) is row
+        assert reports == []
+
+    @pytest.mark.parametrize("infinity", [Decimal("Infinity"), Decimal("-Infinity")])
+    @pytest.mark.parametrize("column", ["ask_premium", "total_premium"])
+    def test_an_infinite_premium_is_reported_and_not_queued(
+        self,
+        handler,
+        reports,
+        column,
+        infinity,
+    ):
+        assert handler._bounded_alert_row(_alert_row(**{column: infinity})) is None
+        assert len(reports) == 1
+
+    def test_one_report_lists_every_bad_column_and_a_not_null_one_blocks_the_queue(
+        self,
+        handler,
+        reports,
+    ):
+        row = _alert_row(
+            ask_premium=Decimal("1E+12"),
+            total_premium=Decimal("1E+12"),
+            underlying_price=Decimal("Infinity"),
+        )
+        assert handler._bounded_alert_row(row) is None
+        assert len(reports) == 1
+        context = reports[0][1]["context"]
+        assert context["columns"] == {
+            "ask_premium": "1E+12",
+            "total_premium": "1E+12",
+            "underlying_price": "Infinity",
+        }
+        assert context["outcome"] == "not queued"
+
+    def test_several_bad_nullable_columns_are_all_nulled_by_one_report(self, handler, reports):
+        row = _alert_row(
+            top_trade_size=_INT32_MAX + 1,
+            underlying_price=Decimal("Infinity"),
+        )
+        kept = handler._bounded_alert_row(row)
+        assert kept == _alert_row(top_trade_size=None, underlying_price=None)
+        assert len(reports) == 1
+        assert list(reports[0][1]["context"]["columns"]) == ["top_trade_size", "underlying_price"]
+
+    def test_a_reported_value_is_cut_to_100_characters(self, handler, reports):
+        assert handler._bounded_alert_row(_alert_row(trade_count=10**200)) is None
+        shown = reports[0][1]["context"]["columns"]["trade_count"]
+        assert shown == str(10**200)[:100]
+        assert len(shown) == 100
+
+
+def _alert_tick(base: dict, **fields: object) -> dict:
+    """A SPXW ask print at 12:06:20 CT that clears both gates on its own.
+
+    2.50 x 1,200 x 100 = $300K, above the $250K floor. ``fields`` replace payload
+    keys (``price``, ``size``, ``underlying_price``...).
+    """
+    payload = _payload(
+        base,
+        executed_at_ms=_BUCKET_ANCHOR_MS + 80_000,
+        price="2.50",
+        size=1200,
+        tags=["ask_side", "bullish"],
+    )
+    payload.update(fields)
+    return payload
+
+
+class TestObserveChecksTheAlertRow:
+    def test_a_premium_past_the_column_is_reported_once_and_never_queued(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        # 5,000,000 x 2,000 x 100 = 1e12, one past NUMERIC(14, 2).
+        handler._transform(_alert_tick(base_payload, price="5000000", size=2000))
+        assert handler._pending_alerts == []
+        assert len(reports) == 1
+        context = reports[0][1]["context"]
+        assert context["option_chain"] == "SPXW260512C07360000"
+        assert context["outcome"] == "not queued"
+        assert set(context["columns"]) == {"ask_premium", "total_premium", "top_trade_premium"}
+
+    def test_underlying_price_just_past_the_column_is_nulled_and_the_alert_is_kept(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        control = SPXWIntervalBAHandler()
+        control._transform(_alert_tick(base_payload, underlying_price="99999999.994"))
+        handler._transform(_alert_tick(base_payload, underlying_price="99999999.995"))
+
+        assert len(handler._pending_alerts) == 1
+        row = handler._pending_alerts[0]
+        assert row[_AI["underlying_price"]] is None
+        # Everything else is what the valid control carried, fired_at aside.
+        (control_row,) = control._pending_alerts
+        for name in _ALERT_COLUMNS:
+            if name not in {"underlying_price", "fired_at"}:
+                assert row[_AI[name]] == control_row[_AI[name]], name
+        assert len(reports) == 1
+        assert reports[0][1]["context"] == {
+            "option_chain": "SPXW260512C07360000",
+            "columns": {"underlying_price": "99999999.995"},
+            "outcome": "kept with those columns NULL",
+        }
+
+    def test_underlying_price_that_rounds_down_into_the_column_is_unchanged(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        handler._transform(_alert_tick(base_payload, underlying_price="99999999.994"))
+        assert handler._pending_alerts[0][_AI["underlying_price"]] == Decimal("99999999.994")
+        assert reports == []
+
+    def test_a_nan_underlying_price_is_queued_unchanged(self, handler, base_payload, reports):
+        handler._transform(_alert_tick(base_payload, underlying_price="NaN"))
+        assert len(handler._pending_alerts) == 1
+        assert handler._pending_alerts[0][_AI["underlying_price"]].is_nan()
+        assert reports == []
+
+    def test_an_infinite_underlying_price_is_nulled_and_the_alert_is_kept(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        handler._transform(_alert_tick(base_payload, underlying_price="Infinity"))
+        assert len(handler._pending_alerts) == 1
+        assert handler._pending_alerts[0][_AI["underlying_price"]] is None
+        assert len(reports) == 1
+
+    def test_a_size_past_int32_is_nulled_and_the_alert_is_kept(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        # 0.01 x 3,000,000,000 x 100 = $3e9: inside NUMERIC(14, 2), size past INTEGER.
+        handler._transform(_alert_tick(base_payload, price="0.01", size=3_000_000_000))
+        assert len(handler._pending_alerts) == 1
+        row = handler._pending_alerts[0]
+        assert row[_AI["top_trade_size"]] is None
+        assert row[_AI["total_premium"]] == Decimal("3000000000.00")
+        assert len(reports) == 1
+        assert reports[0][1]["context"]["columns"] == {"top_trade_size": "3000000000"}
+
+    def test_a_rejected_alert_is_still_recorded_for_confluence(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        handler._transform(_alert_tick(base_payload, price="5000000", size=2000))
+        assert handler._pending_alerts == []
+
+        # SPY fires a same-direction alert next: it finds SPXW in the registry.
+        spy = SPYIntervalBAHandler()
+        spy_alert = _fire_one_alert(
+            spy,
+            base_payload,
+            chain="SPY260512C00580000",
+            underlying_symbol="SPY",
+        )
+        assert spy_alert[_AI["confluence_tickers"]] == ["SPXW"]
+
+    def test_a_rejected_alerts_bucket_does_not_fire_again(self, handler, base_payload, reports):
+        handler._transform(_alert_tick(base_payload, price="5000000", size=2000))
+        assert len(reports) == 1
+
+        # A second ask print in the same bucket: dedupe holds, nothing new.
+        handler._transform(_alert_tick(base_payload))
+        assert handler._pending_alerts == []
+        assert len(reports) == 1
+
+    def test_a_rejected_alert_does_not_stop_the_next_contract_from_alerting(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        handler._transform(_alert_tick(base_payload, price="5000000", size=2000))
+        handler._transform(_alert_tick(base_payload, option_chain="SPXW260512C07370000"))
+        assert [r[_AI["option_chain"]] for r in handler._pending_alerts] == [
+            "SPXW260512C07370000",
+        ]
+        assert len(reports) == 1
+
+    def test_a_valid_alert_is_queued_as_before_with_no_report(
+        self,
+        handler,
+        base_payload,
+        reports,
+    ):
+        handler._transform(_alert_tick(base_payload))
+        assert len(handler._pending_alerts) == 1
+        row = handler._pending_alerts[0]
+        assert row[_AI["total_premium"]] == Decimal("300000.00")
+        assert row[_AI["underlying_price"]] == Decimal("7355.00")
+        assert reports == []
+
+
+# ----------------------------------------------------------------------
 # Flush — pending alerts drain via db.bulk_insert_ignore_conflict and
 # the buffer clears even on success.
 # ----------------------------------------------------------------------
