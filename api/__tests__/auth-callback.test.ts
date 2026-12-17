@@ -308,6 +308,47 @@ describe('GET /api/auth/callback', () => {
     expect(res._body).not.toContain('7 days');
   });
 
+  // The 3 s refresh and the "Click here" link are same-origin navigations,
+  // and the site-wide Referrer-Policy (strict-origin-when-cross-origin) sends
+  // the full URL on those: the app would load with the callback URL, OAuth
+  // code and state included, as document.referrer. The page-level tag stops it.
+  describe('success page referrer', () => {
+    async function successHtml(): Promise<string> {
+      process.env.OWNER_SECRET = 'my-secret';
+      process.env.APP_URL = 'https://myapp.vercel.app';
+      vi.mocked(storeInitialTokens).mockResolvedValue({ success: true });
+
+      const res = mockResponse();
+      await handler(
+        mockRequest({
+          query: { code: 'auth-code-123', state: 'valid-state' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(200);
+      return res._body;
+    }
+
+    it('tells the browser to send no referrer', async () => {
+      const html = await successHtml();
+
+      expect(html).toContain('<meta name="referrer" content="no-referrer"');
+    });
+
+    it('declares it before the meta refresh that navigates to the app', async () => {
+      const html = await successHtml();
+
+      const noReferrerAt = html.indexOf(
+        '<meta name="referrer" content="no-referrer"',
+      );
+      const refreshAt = html.indexOf('http-equiv="refresh"');
+      expect(refreshAt).toBeGreaterThan(-1);
+      expect(noReferrerAt).toBeGreaterThan(-1);
+      expect(noReferrerAt).toBeLessThan(refreshAt);
+    });
+  });
+
   it('keeps Secure in production even when APP_URL points at localhost', async () => {
     process.env.OWNER_SECRET = 'my-secret';
     process.env.APP_URL = 'http://localhost:3000';

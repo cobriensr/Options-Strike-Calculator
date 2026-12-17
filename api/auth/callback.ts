@@ -164,10 +164,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       done({ status: 200 });
       res.setHeader('Content-Type', 'text/html');
       const safeUrl = encodeURI(appUrl);
+      // no-referrer: without it the refresh and the "Click here" link would send this callback URL, with its OAuth code and state, as the app's referrer.
       res.status(200).send(`
     <!DOCTYPE html>
     <html>
     <head>
+      <meta name="referrer" content="no-referrer" />
       <title>Auth Complete</title>
       <meta http-equiv="refresh" content="3;url=${safeUrl}" />
     </head>
