@@ -40,6 +40,7 @@ vi.mock('../_lib/db.js', () => ({
   withDbRetry: mocks.withDbRetry,
 }));
 
+import { BUCKET_S } from '../_lib/net-flow-repair.js';
 import {
   readStoredLabels,
   readWsNetFlow,
@@ -114,6 +115,12 @@ describe('readWsNetFlow', () => {
       { startMs: at('10:00:00'), ncp: 30, npp: -15, callVol: 12, putVol: 2 },
       { startMs: at('10:00:30'), ncp: 30, npp: 25, callVol: -1, putVol: 9 },
     ]);
+    // The statement's hard-coded 30 is BUCKET_S: if either changes without the
+    // other, the buckets are no longer BUCKET_S seconds apart.
+    const [first, second] = buckets;
+    expect(second?.startMs).toBe(
+      (first?.startMs ?? Number.NaN) + BUCKET_S * 1000,
+    );
   });
 
   it('puts a tick at :29.999 in the earlier bucket and one at :30.000 in the later', async () => {
@@ -314,6 +321,16 @@ describe('readWsNetFlow', () => {
         /call_vol/,
       ],
       ['a bucket put_vol of text', { ...BUCKET, put_vol: '4' }, /put_vol/],
+      [
+        'a bucket call_vol that is not an integer',
+        { ...BUCKET, call_vol: 1.5 },
+        /call_vol is not an integer: 1\.5/,
+      ],
+      [
+        'a bucket put_vol that is not an integer',
+        { ...BUCKET, put_vol: 1.5 },
+        /put_vol is not an integer: 1\.5/,
+      ],
       ['a gap start_ms that is null', { ...GAP, start_ms: null }, /start_ms/],
       ['a gap end_ms of text', { ...GAP, end_ms: 'later' }, /end_ms/],
     ])('%s', async (_name, bad, message) => {
@@ -481,6 +498,11 @@ describe('readStoredLabels', () => {
       ['an ncp that is a number', { ...LABEL, ncp: 1 }, /ncp/],
       ['an npp that is a number', { ...LABEL, npp: 2 }, /npp/],
       ['a net_volume of text', { ...LABEL, net_volume: '3' }, /net_volume/],
+      [
+        'a net_volume that is not an integer',
+        { ...LABEL, net_volume: 1.5 },
+        /net_volume is not an integer: 1\.5/,
+      ],
     ])('%s', async (_name, bad, message) => {
       answerWith([LABEL, bad]);
 

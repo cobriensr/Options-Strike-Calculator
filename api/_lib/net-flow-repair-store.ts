@@ -17,17 +17,23 @@
  * The websocket read filters on `ticker = X AND ts >= start AND ts < end`, one
  * ticker-day at a time. The covering unique index `ws_net_flow_per_ticker_cov_uq
  * (ticker, ts) INCLUDE (net_call_prem, net_put_prem, net_call_vol, net_put_vol)`
- * (migration #210) serves it as an index-only scan. The stored read uses
- * `idx_flow_data_date_source (date, source)` (migration #4).
+ * (migration #210) serves it: EXPLAIN on production on 2026-12-17 (SPY, the
+ * 2026-12-16 window) gave an Index Only Scan using that index. The stored read
+ * filters on `(date, source)` and orders by `timestamp`; production serves it
+ * from `idx_flow_data_date_source_ts_desc` (migration #40,
+ * `flow_data(date, source, timestamp DESC)`), scanned backward: EXPLAIN on
+ * production on 2026-12-17 (`qqq_flow`, 2026-12-16) read about 62 rows that way.
  *
  * Both statements are positional ($1...) and every parameter carries an
  * explicit cast. `WS_NET_FLOW_SQL` is the text Phase 0's replay ran
  * (docs/tmp/net-flow-repair/read-ws.mjs), so the replay and production read
- * the same thing. Nothing in the statements depends on the session time zone.
+ * the same thing. Neither statement depends on the session time zone as long
+ * as the window bounds carry an offset (see `readWsNetFlow`).
  *
  * A row that does not have the shape the statement promises (an unknown
- * `kind`, a value that is not a finite number) throws an Error that names the
- * column; no row is skipped. A read that is skipped would show as a clean day.
+ * `kind`, a value that is not a finite number, a volume that is not an
+ * integer) throws an Error that names the column; no row is skipped. A read
+ * that is skipped would show as a clean day.
  *
  * The two writes (insert and update of the repaired labels) come in Phase 3.
  */
@@ -43,7 +49,10 @@ import type {
 /**
  * One row per 30-second bucket (`kind` 'bucket') and one per no-tick stretch
  * of at least $4 seconds (`kind` 'gap'). $1 ticker, $2 start, $3 end,
- * $4 the shortest stretch in seconds. `ts` is exclusive at the end.
+ * $4 the shortest stretch in seconds. `ts` is exclusive at the end. The `30`
+ * and `30000` in the bucket expression are `BUCKET_S` (net-flow-repair.ts) in
+ * seconds and in ms; the text stays as the replay ran it, so a change to
+ * `BUCKET_S` has to change the statement too (a test pins the two together).
  */
 const WS_NET_FLOW_SQL = `
 WITH t AS (
@@ -90,6 +99,17 @@ function finiteNumber(row: Row, column: string, where: string): number {
   return value;
 }
 
+/** A volume column: the statement sums or stores integers, so 1.5 is a bad row. */
+function integer(row: Row, column: string, where: string): number {
+  const value = row[column];
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new Error(
+      `net-flow-repair-store: ${where}: ${column} is not an integer: ${shown(value)}`,
+    );
+  }
+  return value;
+}
+
 function text(row: Row, column: string, where: string): string {
   const value = row[column];
   if (typeof value !== 'string') {
@@ -100,12 +120,12 @@ function text(row: Row, column: string, where: string): string {
   return value;
 }
 
-function nullableNumber(
+function nullableInteger(
   row: Row,
   column: string,
   where: string,
 ): number | null {
-  return row[column] == null ? null : finiteNumber(row, column, where);
+  return row[column] == null ? null : integer(row, column, where);
 }
 
 function nullableCents(row: Row, column: string, where: string): number | null {
@@ -114,8 +134,14 @@ function nullableCents(row: Row, column: string, where: string): number | null {
 
 /**
  * The websocket's buckets and no-tick stretches for `ticker` over
- * `[startIso, endIso)`, each sorted by start. Premiums are integer cents.
- * Throws on a rejected query and on a row of an unexpected shape.
+ * `[startIso, endIso)`, each sorted by start. Premiums are integer cents and
+ * volumes integers. Throws on a rejected query and on a row of an unexpected
+ * shape.
+ *
+ * `startIso` and `endIso` must be ISO instants that carry an offset or `Z`
+ * (such as `Date#toISOString()` output). The statement casts them with
+ * `::timestamptz`, which reads a string with no offset in the session zone, so
+ * a bare `2026-12-16T05:00:00` would shift the window by the zone's offset.
  */
 export async function readWsNetFlow(
   ticker: string,
@@ -137,8 +163,8 @@ export async function readWsNetFlow(
         startMs: finiteNumber(row, 'start_ms', where),
         ncp: toCents(text(row, 'ncp', where)),
         npp: toCents(text(row, 'npp', where)),
-        callVol: finiteNumber(row, 'call_vol', where),
-        putVol: finiteNumber(row, 'put_vol', where),
+        callVol: integer(row, 'call_vol', where),
+        putVol: integer(row, 'put_vol', where),
       });
     } else if (row.kind === 'gap') {
       gaps.push({
@@ -177,7 +203,7 @@ export async function readStoredLabels(
       labelMs: finiteNumber(row, 'label_ms', where),
       ncp: nullableCents(row, 'ncp', where),
       npp: nullableCents(row, 'npp', where),
-      netVolume: nullableNumber(row, 'net_volume', where),
+      netVolume: nullableInteger(row, 'net_volume', where),
     };
   });
 }
