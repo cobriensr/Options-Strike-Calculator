@@ -272,8 +272,9 @@ and ml/src/eda.py with seaborn's higher-level statistical features:
 4. Improve flow_reliability.png: replace the horizontal bar chart with a
    seaborn pointplot showing accuracy as points with Wilson CI error bars,
    sorted by accuracy. Add a horizontal reference line at 0.5 with
-   label "coin flip". Use markers: circle for USEFUL, X for ANTI-SIGNAL,
-   diamond for inconclusive.
+   label "coin flip". Use markers: circle for ABOVE CHANCE *, X for
+   BELOW CHANCE *, diamond for WITHIN CHANCE (a starred rating means the
+   Wilson 95% interval excludes 50%).
 
 Use seaborn's set_theme(style="whitegrid", context="paper") for all new
 plots. Save to ml/plots/ following existing naming conventions.

@@ -111,22 +111,23 @@ The **Charm + GEX interaction** table is especially valuable. It shows which com
 **How to read it:**
 
 ```text
-  Market Tide          14/22 (64%)  CI [43%-80%]  USEFUL (ns)
-  SPX Net Flow          9/22 (41%)  CI [23%-61%]  CONTRARIAN (ns)
+  Market Tide          14/22 (64%)  CI [43%-80%]  WITHIN CHANCE
+  SPX Net Flow          9/22 (41%)  CI [23%-61%]  WITHIN CHANCE
 ```
 
-These two lines are from the 2026-12-14 run. Each source's call is the sign of NCP − NPP at 10:00 ET (09:00 CT), scored against the settlement direction on the 22 labeled days. On those days no source's interval excludes 50%. Runs before 2026-12-14 read NCP alone; their SPY Net Flow "25% anti-signal" does not survive the NCP − NPP reading (it scores 50%).
+These two lines are from the 2026-12-14 run. Each source's call is the sign of NCP − NPP at 10:00 ET (09:00 CT), scored against the settlement direction on the 22 labeled days. On those days no source's interval excludes 50%, so neither line is starred. Runs before 2026-12-14 read NCP alone; their SPY Net Flow "25% anti-signal" does not survive the NCP − NPP reading (it scores 50%).
 
-- **USEFUL \*** = the confidence interval is entirely above 50%. Statistically significant signal.
-- **ANTI-SIGNAL \*** = the CI is entirely below 50%. The source is reliably wrong -- fade it.
-- **(ns)** = "not significant" -- the observed accuracy is above/below 50% but the CI still includes 50%. Could be chance. Monitor as data grows.
+- **ABOVE CHANCE \*** = the 95% confidence interval is entirely above 50%. The source differs from chance, in the right direction.
+- **BELOW CHANCE \*** = the 95% confidence interval is entirely below 50%. The source differs from chance, in the wrong direction.
+- **WITHIN CHANCE** = the interval still includes 50%. The point estimate (64%, 41%) can look good or bad, but it could be luck. Monitor as data grows.
+
+Only the starred ratings name a source. The `TAKEAWAY` line under the table lists the sources whose interval is above 50% and those whose interval is below it (`none` when a list is empty), then says that any other source is within chance: not a signal to trust or fade. The end-of-run Key Findings repeat this under `FLOW RELIABILITY (at T1)`, as `95% interval above 50%`, `95% interval below 50%`, or `No source's 95% interval excludes 50%.`
 
 **Actions:**
 
-- **USEFUL \*** sources: weight these heavily in directional analysis
-- **ANTI-SIGNAL \*** sources: either ignore or use as a contrarian indicator
-- **COIN FLIP** sources: don't use for directional conviction
-- **(ns)** sources: promising but unproven -- keep tracking
+- **ABOVE CHANCE \*** sources: can be weighed for direction.
+- **BELOW CHANCE \*** sources: point the wrong way on that sample. Don't lean on them for direction.
+- **WITHIN CHANCE** sources: neither trusted nor faded. Don't take directional conviction from them, and keep tracking.
 
 `eda.py` also prints three end-of-day sections after these (5 Dark Pool Signal, 6 Options Volume & Premium, 7 IV & PCR Dynamics); `ml/README.md` describes them.
 
@@ -371,7 +372,7 @@ When sharing these results with another trader, follow this structure:
 
 **3. What's Not Working (1 minute)**
 
-> Show `flow_reliability.png`. Point to the bars at or below 50%, and to the error bars that cross the 50% line: in the 2026-12-14 run every source's interval crosses it, so none is a proven signal or anti-signal yet.
+> Show `flow_reliability.png`. Point to the error bars that cross the 50% line: in the 2026-12-14 run every source's interval crosses it, so none carries a `*` and every source is within chance, whether its bar sits above or below 50%.
 
 **4. What We Don't Know Yet (1 minute)**
 
@@ -398,7 +399,7 @@ When documenting findings for future reference:
 ## Key Findings
 
 1. [Rule name] is [CONFIRMED/NOT CONFIRMED] (Cohen's d = X, [size])
-2. [Flow source] is [USEFUL/ANTI-SIGNAL] (p = X, CI [lo%-hi%])
+2. [Flow source] is [ABOVE CHANCE */BELOW CHANCE */WITHIN CHANCE] (CI [lo%-hi%])
 3. Clusters [are/are not] meaningful (permutation p = X)
 
 ## Actionable Changes
