@@ -183,7 +183,7 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
   - This step ships with the rest of Task 5 (owner's choice, 2026-12-13). Give it its own commit, so it can be reverted alone. Task 5's owner notice says the ladder may now keep strikes whose last update is older than 35 minutes, with 0c's quiet-strike share.
 - [x] **Step 3: Run the cron and helper tests.** Run `npx vitest run api/__tests__/cron-schedules.test.ts api/__tests__/api-helpers.test.ts`. Expected: PASS.
 - [x] **Step 4: Verify, review and commit.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-gex-strike-expiry-etfs; uw-stream writes the same rows`. Push after 15:00 CT.
-- [ ] **Step 5: Delete the Sentry monitor (main session).** Delete `fetch-gex-strike-expiry-etfs` the same evening with `sentry-cli`. If the CLI isn't authorized, ask the owner to delete it in the Sentry UI.
+- [x] **Step 5: Delete the Sentry monitor (main session).** Delete `fetch-gex-strike-expiry-etfs` the same evening with `sentry-cli`. If the CLI isn't authorized, ask the owner to delete it in the Sentry UI.
 
 - **As built (Task 5, 2026-12-16).**
   - **Gate:** the owner said yes at 18:48 CT 2026-12-16 and accepted 0c as it stood. QQQ missed the 0.99 gamma-OI bar in all three sessions. NDX can't be paired: REST held the monthly expiry, WS the same-day one. SPY passed. The owner then asked to ship that night, and allowed the production EXPLAIN outside the 18:00–05:00 CT no-Neon-SQL window.
@@ -194,6 +194,7 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
     - The other rounds were review minors: the Δ% comments now say no panel reads Δ%, and the pglite header was corrected.
   - **Commits:** on main as `7a04c1ac5`, `361292630`, `ae43899fe`, `a274c0cfe`, `ac1e26eca`, `1f5af1c68`, `ba3d432d6`, `4dc721894` and `562917cad`, cherry-picked over `be4197ced`. Pushed 21:03:39 CT. Railway `cea397ec` came up with all nine shards acked (352 channels).
   - **CI:** App Tests 1/4 lost a worker ("Worker exited unexpectedly") with every test green. The rerun passed.
+  - **Vercel:** Vercel never processed the 562917cad push: no commit status and no deployment. The next push, `8f91253db` (this note), built against the last deployed SHA `be4197ced`, so it carried Task 5. Vercel `dpl_BPGhqV6G` was READY at 21:42 CT. The `fetch-gex-strike-expiry-etfs` Sentry monitor was deleted at 21:43 CT (`pending_deletion`).
   - **Revert units (Ruling 35):**
     - Step 2 alone = `7a04c1ac5` + `ba3d432d6` + `4dc721894` + `562917cad`, plus the `docs/ARCHITECTURE.md` clause "reads each strike's latest row from the whole ET session, with Δ% over the last 35 minutes only" from `ac1e26eca`.
     - The retirement = `361292630` + `ae43899fe` + `a274c0cfe` + `ac1e26eca` + `1f5af1c68`.
