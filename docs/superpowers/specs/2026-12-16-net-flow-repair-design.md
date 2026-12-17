@@ -195,6 +195,7 @@ Before these, for all four (both sources, both days): when a history store faile
 
 0. **Empty grid (today only).** On a non-trading day, skip silently. This comes first, so a holiday whose `?date=` answer holds another day's ticks raises no alert, and because the next check needs the close label, which an empty grid lacks. The metadata still records the REST response's tick count and its first and last `tape_time` (see Alerting). The previous trading day never has an empty grid.
 1. **Too early (today only).** Before the close label's cutoff plus `REPAIR_START_DELAY`, skip silently (see "When it runs").
+   - **An answer the repair cannot read** (`summarizeRest` throws, e.g. an amount past `Number.MAX_SAFE_INTEGER` cents) fails the repair here, after the silent checks above: alert `net_flow_repair_failed` and count it `partial`. On a holiday, before the delay or while Neon is down it stays silent. Its REST counts are zeros, since no summary was read.
 2. **REST fetch failed.**
    - **Today:** skip. The cron has already captured the failure through the history part.
    - **The previous day:** the history part never sees this fetch, so it fails the repair: alert `net_flow_repair_failed` and count it `partial`.
