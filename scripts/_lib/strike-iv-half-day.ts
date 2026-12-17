@@ -51,11 +51,12 @@
  *   each ts lands 5 to 13 s past its minute (a production read of every 11-27
  *   insert from 12:54 to 13:05 ET), so that minute is the run's scheduled
  *   one. On 11-27 the recovered run start sat at about :03 to :06 past the
- *   minute, and the insert came 0.7 to 8 s after it. A group stamped within
- *   10 minutes of the close and more than 45 s past its minute may not belong
- *   to it (a slow run): it is listed as an anomaly and left alone. The report
- *   counts the groups whose clamp moved the recovered start by more than 1 s,
- *   and names the largest move: 0 means the clamp changed no start.
+ *   minute, and the insert came about 1 to 6 s after it near the close. A
+ *   group stamped within 10 minutes of the close and more than 45 s past its
+ *   minute may not belong to it (a slow run): it is listed as an anomaly and
+ *   left alone. The report counts the groups whose clamp moved the recovered
+ *   start by more than 1 s, and names the largest move: 0 means no start
+ *   moved by more than 1 s.
  *
  * WRITES
  *   UPDATE ... FROM unnest by id with absolute values computed here, never
@@ -1020,8 +1021,8 @@ function record(report: Report, plan: Plan): void {
   }
 
   // The clamp is built for a recovery error, so a real start should sit inside
-  // [the insert's minute, ts] and the clamp should move nothing: count the
-  // groups it would move, in any class that recovered a start.
+  // [the insert's minute, ts] and no start should move by more than 1 s: count
+  // the groups it would move, in any class that recovered a start.
   const recovered = recoveredStartMs(plan);
   if (recovered != null) {
     const moveMs = Math.abs(clampStartMs(group.tsMs, recovered) - recovered);
@@ -1143,7 +1144,7 @@ function printReport(report: Report): void {
     );
   }
   // The correction clamps a recovered start into [the insert's minute, ts]:
-  // 0 here means the clamp changed no start.
+  // 0 here means no start moved by more than 1 s.
   const {
     groups: movedGroups,
     largestMs,
