@@ -957,12 +957,18 @@ WHERE EXISTS (
 # characters (YYMMDD, C or P, the 8-digit strike). ``mid_vol`` is total - ask - bid, as the
 # cron had it, so it includes ``no_side``. Expiries are combined, as UW's endpoint combined
 # them. The COALESCEs are needed: an explicit NULL into a NOT NULL DEFAULT 0 column raises,
-# it does not take the default. ``GROUP BY 2, 3, 4`` is strike, side and minute. The
-# conflict target is the unique index ``uniq_strike_trade_volume_key``.
+# it does not take the default. ``GROUP BY 2, 3, 4`` is strike, side and minute, by select-list
+# position, so the strike grouped on is the rounded one: ``ws_option_trades.strike`` is
+# NUMERIC(10,3) and ``strike_trade_volume.strike`` NUMERIC(10,2), so two strikes that differ
+# only in the third decimal are one row here. (Grouped on the raw strike they would be two
+# groups, collide on the unique key after the insert rounds them, and DO NOTHING would drop
+# the second one's volume.) Keep the position: ``GROUP BY strike`` would name the table's raw
+# column, and the rounded expression has no name of its own to group by. The conflict target
+# is the unique index ``uniq_strike_trade_volume_key``.
 TRADE_VOLUME_INSERT_SQL = """
 INSERT INTO strike_trade_volume
     (ticker, strike, side, ts, bid_side_vol, ask_side_vol, mid_vol, total_vol)
-SELECT $1::text, strike,
+SELECT $1::text, round(strike, 2),
        CASE option_type WHEN 'C' THEN 'call' ELSE 'put' END,
        date_trunc('minute', executed_at),
        COALESCE(SUM(size) FILTER (WHERE side = 'bid'), 0),

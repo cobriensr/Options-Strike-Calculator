@@ -2362,7 +2362,8 @@ def test_insert_is_the_specs_statement():
     assert sql.startswith(
         "INSERT INTO strike_trade_volume "
         "(ticker, strike, side, ts, bid_side_vol, ask_side_vol, mid_vol, total_vol) "
-        "SELECT $1::text, strike, CASE option_type WHEN 'C' THEN 'call' ELSE 'put' END, "
+        "SELECT $1::text, round(strike, 2), "
+        "CASE option_type WHEN 'C' THEN 'call' ELSE 'put' END, "
         "date_trunc('minute', executed_at),"
     )
     # An explicit NULL into a NOT NULL DEFAULT 0 column raises: the sums are coalesced.
@@ -2378,6 +2379,47 @@ def test_insert_is_the_specs_statement():
     assert "executed_at >= $3::timestamptz AND executed_at < $4::timestamptz" in sql
     assert "left(option_chain, length(option_chain) - 15) = ANY($5::text[])" in sql
     assert "GROUP BY 2, 3, 4" in sql
+
+
+def _select_items(sql: str) -> list[str]:
+    """The top-level items of the statement's SELECT list, split on commas outside brackets."""
+    head = _flat(sql).split(" SELECT ", 1)[1].split(" FROM ", 1)[0]
+    items: list[str] = []
+    depth = 0
+    current = ""
+    for char in head:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        if char == "," and depth == 0:
+            items.append(current.strip())
+            current = ""
+        else:
+            current += char
+    items.append(current.strip())
+    return items
+
+
+def test_insert_rounds_the_strike_to_the_target_column_and_groups_on_the_rounded_value():
+    # ws_option_trades.strike is NUMERIC(10,3), strike_trade_volume.strike NUMERIC(10,2).
+    # Two strikes that differ only in the third decimal would be two groups, then collide on
+    # the unique key (ticker, strike, side, ts) once the insert rounds them, and
+    # ON CONFLICT DO NOTHING would drop the second group's volume. Rounding in the SELECT
+    # and grouping on the rounded value makes them one row.
+    items = _select_items(rollups.TRADE_VOLUME_INSERT_SQL)
+    sql = _flat(rollups.TRADE_VOLUME_INSERT_SQL)
+
+    assert items[1] == "round(strike, 2)"
+    # GROUP BY takes select-list positions: 2, 3, 4 are the rounded strike, side and minute.
+    assert "GROUP BY 2, 3, 4" in sql
+    assert [items[n - 1] for n in (2, 3, 4)] == [
+        "round(strike, 2)",
+        "CASE option_type WHEN 'C' THEN 'call' ELSE 'put' END",
+        "date_trunc('minute', executed_at)",
+    ]
+    # No raw strike column is left in the select list or among the grouped items.
+    assert "strike" not in [item for item in items if not item.startswith("round(")]
 
 
 def test_the_probe_looks_for_any_label_ticker_inside_the_session():
