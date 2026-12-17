@@ -580,10 +580,30 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   rate-limited `held_write_retry` warning, and adds nothing to `lost_rows`
   and sends no Sentry exception. Rows still held 30 minutes after they first
   came due send one Sentry warning (`uw-stream held rows not written for 30
-  min`, tag `stage=held_write`). Any other failure drops the rows into
-  `lost_rows` and sends a Sentry exception tagged `stage=held_write`, so
-  one bad row cannot block every later write. A failed tally save never
-  makes the write due again: it waits for the next slot.
+  min`, tag `stage=held_write`).
+
+  A row-data error (`db.is_row_data_error`: SQLSTATE class 22 or 23, or
+  54000, such as that `DataError`) on more than one held row is split first,
+  as a failed flush is (above): the rows are written again in halves, in
+  order, and only the rows that still fail are dropped into `lost_rows`, so
+  one bad row costs that row, not the hour. A split that a transient error
+  stops keeps the rows it had not reached held, ahead of any held since, for
+  the 60 s retry. One that stops on the call budget, the time limit,
+  shutdown or any other error drops them into `lost_rows` too. Rows a split
+  loses send one Sentry exception tagged `stage=held_write` and one
+  `held write failed; rows dropped` log line, both with `held_rows`,
+  `lost_rows`, `split_calls`, `stop_reason`, `sample` (the first row dropped,
+  else the first not reached) and `final` (false); a split stopped by a
+  transient error reports only the rows it dropped. A split that dropped
+  every row, or ended on the budget or the time, starts the handler's 60 s
+  split cooldown, shared with the flush split, and its report carries
+  `cooldown_s`. A single held row, the shutdown write and a write during
+  that cooldown are not split.
+
+  Any other failure drops the rows into `lost_rows` and sends a Sentry
+  exception tagged `stage=held_write`, so one bad row cannot block every
+  later write. A failed tally save never makes the write due again: it
+  waits for the next slot.
 - **`/metrics` fields.** Every `handlers` row carries `held_rows` (rows held
   now), `held_since` (the ISO UTC time the oldest of them was held, null
   while none) and `held_retries` (cumulative count of held writes put back
@@ -593,14 +613,16 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   bars for `futures_trades` and blocks for `futures_blocks`, as it does by
   day. Each hourly write logs one info line, `held rows written`, with the
   row count, the seconds it took and `after_retry`, true when a transient
-  failure had held that write back.
+  failure had held that write back, plus `split_calls` when a split wrote
+  every row after a row-data error.
 - **Shutdown.** The drain writes everything held, day or night, after the
   base drain's final flush (at night that flush only holds, so this write
   sends its bars too), then saves the tally. This write retries a connection
   error for up to about 20 s (`db.connection_retry_only()`: sleeps of 0.5,
   1, 2, then 4 s), because the compute may still be waking from suspend; a
   `TimeoutError`, a `ValueError` or a `TypeError` is not retried. A write
-  that still fails drops the rows into `lost_rows` and reports it. If the
+  that still fails drops the rows into `lost_rows` and reports it, with no
+  split: a split could push the drain past its deadline. If the
   drain hits its 30 s deadline, the Sentry event reports the held rows
   (`held_rows`, added to its `lost_rows`), and the cancelled write counts
   nothing a second time.
