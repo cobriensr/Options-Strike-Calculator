@@ -49,7 +49,6 @@ import {
 } from '../_lib/closed-buckets.js';
 import {
   isConeCalcWindow,
-  isFuturesRthCt,
   isGexbotLiveCt,
   isMarketHours,
   isTradingDayET,
@@ -166,7 +165,6 @@ function firesOnWeekday(crontab: string, day: number): boolean {
 const NAMED_GATES: Record<string, () => boolean> = {
   isMarketHours: () => isMarketHours(),
   isGexbotLiveCt,
-  isFuturesRthCt,
   isConeCalcWindow,
   isTradingDayET,
 };
@@ -824,7 +822,6 @@ describe('DST: gated crons reach the same ET window in both regimes', () => {
         'fetch-strike-exposure', // default gate via its own cronGuard call
         'capture-flow-regime', // explicit marketHours: true
         'fetch-gexbot-fast', // timeCheck: isGexbotLiveCt
-        'fetch-gex-strike-expiry-etfs', // timeCheck: isFuturesRthCt
         'compute-cone', // timeCheck: isConeCalcWindow (one slot per regime)
         'fetch-market-internals', // timeCheck: isTradingDayET
       ]),
