@@ -240,6 +240,18 @@ describe('isMarketHoursCt and marketHoursRefusal', () => {
     }
   });
 
+  it('tests the instant it is given, not the clock', () => {
+    // The clock is mid-session on a Thursday; the instants are not.
+    atTime(MID_SESSION);
+    expect(isMarketHoursCt(new Date('2026-10-31T15:00:00Z'))).toBe(false);
+    expect(isMarketHoursCt(new Date('2026-10-29T13:14:00Z'))).toBe(false);
+    expect(isMarketHoursCt(new Date('2026-10-29T20:30:00Z'))).toBe(false);
+    // The clock is outside the window; the instant is inside it.
+    atTime('2026-10-29T13:14:00Z');
+    expect(isMarketHoursCt(new Date(MID_SESSION))).toBe(true);
+    expect(isMarketHoursCt()).toBe(false);
+  });
+
   it('lets --allow-market-hours through inside the window', () => {
     atTime(MID_SESSION);
     expect(marketHoursRefusal({ allowMarketHours: true })).toBeNull();

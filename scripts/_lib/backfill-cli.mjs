@@ -166,10 +166,13 @@ const GUARD_END_MIN = 15 * 60 + 30;
  * concurrent slots, and a 429 there opens detect-lottery-fires' candle
  * breaker. Holidays aren't known here; the flag covers them.
  * (scripts/_lib/trading-days.mjs only does dates, not time of day.)
+ *
+ * `instant` (a Date, default now) is the moment to test, for a tool that
+ * checks the clock once and reuses it.
  */
-export function isMarketHoursCt() {
+export function isMarketHoursCt(instant = new Date()) {
   const parts = Object.fromEntries(
-    CT_CLOCK.formatToParts(new Date()).map((p) => [p.type, p.value]),
+    CT_CLOCK.formatToParts(instant).map((p) => [p.type, p.value]),
   );
   if (parts.weekday === 'Sat' || parts.weekday === 'Sun') return false;
   const minute = Number(parts.hour) * 60 + Number(parts.minute);

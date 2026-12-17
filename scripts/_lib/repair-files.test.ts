@@ -29,6 +29,7 @@ import {
   readFileAs,
   scopeLabel,
   writeNewFile,
+  writeNewFileAt,
 } from './repair-files.js';
 
 const NOW = new Date('2026-12-14T09:08:07.123Z');
@@ -108,6 +109,36 @@ describe('writeNewFile', () => {
     expect(caught).toBeInstanceOf(Error);
     expect((caught as NodeJS.ErrnoException).code).toBe('ENOENT');
     expect((caught as Error).message).not.toContain('Refusing to overwrite');
+  });
+});
+
+// ── writeNewFileAt ──────────────────────────────────────────────────────────
+
+describe('writeNewFileAt', () => {
+  it('writes the payload at exactly the path named, creating its folder, and returns it absolute', () => {
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+
+    const file = writeNewFileAt('a/b/plan.json', { rows: [1] });
+
+    expect(file).toBe(join(dir, 'a', 'b', 'plan.json'));
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ rows: [1] });
+  });
+
+  it('refuses to overwrite a file, names it, and leaves its content untouched', () => {
+    const file = join(dir, 'backup.json');
+    writeNewFileAt(file, { run: 1 });
+    let caught: unknown;
+
+    try {
+      writeNewFileAt(file, { run: 2 });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect((caught as Error).message).toBe(
+      `Refusing to overwrite ${file}. Nothing was written to the database.`,
+    );
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ run: 1 });
   });
 });
 

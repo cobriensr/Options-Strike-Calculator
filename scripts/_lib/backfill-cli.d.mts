@@ -33,6 +33,12 @@ export function selectDates(
 ): { mode: 'lookback' | 'range'; dates: string[] };
 
 /**
+ * True on a weekday from 08:15 up to 15:30 CT at `instant` (default now).
+ * Holidays are not known.
+ */
+export function isMarketHoursCt(instant?: Date): boolean;
+
+/**
  * The refusal to print 08:15-15:30 CT on a weekday without the flag, else
  * null. `offerFlag` (default true) says whether the text offers
  * --allow-market-hours; a script with no such flag passes false.

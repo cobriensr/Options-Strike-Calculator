@@ -17,7 +17,7 @@
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
 
 const IsoDate = /^\d{4}-\d{2}-\d{2}$/;
@@ -43,7 +43,26 @@ export function writeNewFile(
   const folder = resolve(dir);
   mkdirSync(folder, { recursive: true });
   const stamp = now.toISOString().replaceAll(':', '-');
-  const file = resolve(folder, `${prefix}-${scope}-${stamp}.json`);
+  return writeExclusive(
+    resolve(folder, `${prefix}-${scope}-${stamp}.json`),
+    payload,
+  );
+}
+
+/**
+ * A new JSON file at exactly this path, for a tool whose caller names the file
+ * (`--plan-out`, `--backup-out`) instead of a folder: the same `wx` write and
+ * refusal as `writeNewFile`, and the file's folder is created. The path
+ * returned is absolute.
+ */
+export function writeNewFileAt(path: string, payload: object): string {
+  const file = resolve(path);
+  mkdirSync(dirname(file), { recursive: true });
+  return writeExclusive(file, payload);
+}
+
+/** The `wx` write both of the above end in; `file` is absolute. */
+function writeExclusive(file: string, payload: object): string {
   try {
     writeFileSync(file, JSON.stringify(payload), { flag: 'wx', flush: true });
   } catch (err) {
