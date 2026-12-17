@@ -601,17 +601,18 @@ Each table gets its own map, because 0f measures `ws_gex_strike_expiry`'s labels
   - Replace the "RUTW has no entry" comment with the root-folding reason.
 - Test: `api/__tests__/greek-heatmap.test.ts`. The `it.each` 'passes RUTW through unchanged on the %s branch' becomes 'reads RUTW under its stored label RUT on the %s branch', expecting `'RUT'`.
 
-- [ ] **Step 1: Change the pin and the heatmap test. Run them and confirm they fail.** Run `.venv/Scripts/python -m pytest tests/test_channel_shards.py -q` from `uw-stream/`, and `npx vitest run api/__tests__/greek-heatmap.test.ts`. Expected: FAIL.
-- [ ] **Step 2: Implement.** Add the two map entries and the comment, and make the README match. uw-stream code doesn't change: the channel list is the Railway variable, and the test pins it. Run both commands. Expected: PASS.
-- [ ] **Step 3: Verify, review and commit.** Run `npm run review` plus ruff; review tier Full. Make two commits:
+- [x] **Step 1: Change the pin and the heatmap test. Run them and confirm they fail.** Run `.venv/Scripts/python -m pytest tests/test_channel_shards.py -q` from `uw-stream/`, and `npx vitest run api/__tests__/greek-heatmap.test.ts`. Expected: FAIL.
+- [x] **Step 2: Implement.** Add the two map entries and the comment, and make the README match. uw-stream code doesn't change: the channel list is the Railway variable, and the test pins it. Run both commands. Expected: PASS.
+- [x] **Step 3: Verify, review and commit.** Run `npm run review` plus ruff; review tier Full. Make two commits:
   - `chore(uw-stream): Join gex_strike_expiry:RUT` (test and README);
   - `fix(gex): Read the RUTW heatmap from its stored RUT label` (api).
-- [ ] **Step 4: Set the variable and push (main session).**
+- [x] **Step 4: Set the variable and push (main session).**
   - Set Railway `WS_CHANNELS` through stdin with `--skip-deploys` to the new `PRODUCTION` plus `,periscope:SPX` (Task 10's method).
   - Push at HH:03:30 CT after 18:00, or after 15:00 CT.
   - Check the deploy: shard sizes `[45,45,45,44,45,42,1,45,41]`, every shard acked, and `gex_strike_expiry:RUT` in the startup channel list.
-- [ ] **Step 5: First session after the push (main session, read-only SQL, after 09:30 CT).**
+- [x] **Step 5: First session after the push (main session, read-only SQL, after 09:30 CT).**
   - Confirm `ws_gex_strike_expiry` has rows under `RUT` for today's expiry.
   - The handler keeps only `expiry == today ET`. Before calling the RUT channel silent, check that `ws_option_trades` has RUTW trades expiring today: with no same-day RUT expiry, an empty table is expected.
   - If RUT trades today but no RUT GEX rows land, UW's root channel is silent too: report it to the owner.
   - The api commit can't hide rows, because nothing is stored under `RUTW`.
+- **As built (2026-12-16 23:55 CT to 2026-12-17 09:41 CT).** Commits `2ea38dbf5` (uw-stream test and README) and `50da45a7a` (heatmap map and test), pushed at 01:03:35 CT. Railway deploy `dd242015` started at 01:04:20 CT with shard sizes `[45,45,45,44,45,42,1,45,41]`, every shard acked, and `gex_strike_expiry:RUT` on conn2. First session (read-only SQL, 09:41 CT): `ws_gex_strike_expiry` held 24,030 rows under `RUT` from 05:39 to 09:40 CT, all for today's expiry (2026-12-17), across 121 strikes. `ws_option_trades` held 1,282 RUTW trades (3,664 contracts) expiring today, across 59 strikes, from 08:30 to 09:40 CT. So UW does serve RUTW under its root, and the RUTW heatmap now has data. Fri 12-18 (third Friday, AM RUT monthly and PM RUTW on one date) is checked by the 15:12 CT wake.
