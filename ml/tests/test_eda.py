@@ -420,9 +420,11 @@ class TestFlowAnalysis:
         df = _make_eda_df()
         flow_analysis(df)
         out = capsys.readouterr().out
-        ratings = ["USEFUL", "COIN FLIP", "CONTRARIAN", "ANTI-SIGNAL"]
+        ratings = ["ABOVE CHANCE *", "WITHIN CHANCE", "BELOW CHANCE *"]
         found = any(r in out for r in ratings)
         assert found, "Expected at least one rating label in output"
+        for retired in ["USEFUL", "COIN FLIP", "CONTRARIAN", "ANTI-SIGNAL", "(ns)"]:
+            assert retired not in out, retired
 
     def test_confidence_intervals(self, capsys):
         """Should print Wilson CIs for source reliability."""
@@ -438,13 +440,12 @@ class TestFlowAnalysis:
         out = capsys.readouterr().out
         assert "agreement" in out.lower()
 
-    def test_trust_fade_takeaway(self, capsys):
-        """Should emit a TRUST/FADE takeaway when source results exist."""
+    def test_interval_takeaway(self, capsys):
+        """Should emit the interval takeaway when source results exist."""
         df = _make_eda_df()
         flow_analysis(df)
         out = capsys.readouterr().out
-        # May have TAKEAWAY with TRUST/FADE or no significant sources
-        assert "FLOW SOURCE RELIABILITY" in out
+        assert "TAKEAWAY: Interval above 50%: " in out
 
     def test_missing_settlement_direction_raises(self, capsys):
         """Crashes with KeyError when settlement_direction is absent.
@@ -1124,7 +1125,9 @@ class TestFlowSourcesScoreNcpMinusNpp:
         key_findings(df)
 
         out = capsys.readouterr().out
-        trust = next(line for line in out.splitlines() if "- Trust:" in line)
+        above = next(
+            line for line in out.splitlines() if "- 95% interval above 50%:" in line
+        )
         for label in (
             "SPX Net Flow",
             "SPY ETF Tide",
@@ -1132,7 +1135,7 @@ class TestFlowSourcesScoreNcpMinusNpp:
             "Market Tide",
             "QQQ Net Flow",
         ):
-            assert f"{label} (100%)" in trust, label
+            assert f"{label} (100%)" in above, label
 
     def test_a_call_heavy_day_that_settled_down_is_a_wrong_call(self, saved_sections):
         df = _with_flow(3e6, 1e6, "DOWN")
@@ -1158,7 +1161,10 @@ class TestFlowSourcesScoreNcpMinusNpp:
         }
         out = capsys.readouterr().out
         assert re.search(r"SPX Net Flow\s+6/8 \(75%\)", out)
-        assert "SPX Net Flow (75%)" in out
+        # 6 of 8 is 75% but its interval (41-93%) includes 50%, so the
+        # key findings do not name it.
+        assert "SPX Net Flow (75%)" not in out
+        assert "- No source's 95% interval excludes 50%." in out
 
     @pytest.mark.parametrize(
         ("days", "scored"), [(7, 5), (6, 4)], ids=["five-scored", "four-scored"]
@@ -1222,6 +1228,135 @@ class TestFlowSourcesScoreNcpMinusNpp:
 
         with pytest.raises(KeyError, match="spx_npp_t1"):
             analysis(df)
+
+
+# ── Only a starred source differs from chance ─────────────────
+#
+# flow_analysis rates a source by its Wilson 95% interval and key_findings
+# lists the sources whose interval excludes 50%. A source inside chance is never
+# named, whatever its point estimate: 60% on 50 days is not a signal to trust,
+# and 42% is not one to fade. Neither summary says "Trust", "Fade" or
+# "ANTI-SIGNAL".
+
+
+def _flow_with_hits(right: dict[str, int], days: int = 50) -> pd.DataFrame:
+    """`days` days that all settled UP, with each source's calls set by `right`.
+
+    A source in `right` called up on that many days and down on the rest, so
+    that many were right; a source not in it called up every day (all right).
+    """
+    df = _with_flow([4.0] * days, [1.0] * days, ["UP"] * days)
+    for prefix, hits in right.items():
+        df[f"{prefix}_ncp_t1"] = [4.0] * hits + [1.0] * (days - hits)
+        df[f"{prefix}_npp_t1"] = [1.0] * hits + [4.0] * (days - hits)
+    return df
+
+
+def _mixed_chance_df() -> pd.DataFrame:
+    """50 days: one source clearly below 50%, two inside chance, four clearly above.
+
+    SPX Net Flow 5/50 = 10% (interval wholly below 50%)
+    SPY Net Flow 21/50 = 42% (interval 29-56%: inside chance)
+    QQQ Net Flow 30/50 = 60% (interval 46-72%: inside chance)
+    the other four 50/50 = 100% (interval wholly above 50%)
+
+    key_findings lists SPX, SPY ETF, QQQ ETF, Market Tide and QQQ Net Flow, so
+    the 60% source is one it would once have called "Trust".
+    """
+    return _flow_with_hits({"spx": 5, "spy": 21, "qqq": 30})
+
+
+def _inside_chance_df() -> pd.DataFrame:
+    """10 days, every source right on 5 of them: 50%, nothing starred."""
+    return _with_flow([4.0] * 5 + [1.0] * 5, [1.0] * 5 + [4.0] * 5, "UP")
+
+
+_RETIRED_FLOW_WORDS = r"Trust|Fade|TRUST|FADE|ANTI-SIGNAL|USEFUL|COIN FLIP|CONTRARIAN"
+
+
+class TestFlowSummariesNameOnlyStarredSources:
+    @pytest.mark.parametrize(
+        ("label", "counts", "rating"),
+        [
+            ("Market Tide", "50/50 (100%)", "ABOVE CHANCE *"),
+            ("SPX Net Flow", "5/50 (10%)", "BELOW CHANCE *"),
+            ("SPY Net Flow", "21/50 (42%)", "WITHIN CHANCE"),
+            ("QQQ Net Flow", "30/50 (60%)", "WITHIN CHANCE"),
+        ],
+    )
+    def test_flow_analysis_rates_a_source_by_its_interval_with_one_star_at_most(
+        self, capsys, label, counts, rating
+    ):
+        flow_analysis(_mixed_chance_df())
+
+        out = capsys.readouterr().out
+        # The rating ends the line: no second star after "ABOVE CHANCE *".
+        assert re.search(
+            rf"^\s+{label}\s+{re.escape(counts)}\s+CI \[\d+%-\d+%\]  {re.escape(rating)}$",
+            out,
+            re.MULTILINE,
+        )
+
+    def test_flow_analysis_takeaway_names_only_starred_sources(self, capsys):
+        flow_analysis(_mixed_chance_df())
+
+        out = capsys.readouterr().out
+        assert (
+            "TAKEAWAY: Interval above 50%: Market Tide, SPY ETF Tide, QQQ ETF Tide, "
+            "0DTE Index\n"
+            "            Interval below 50%: SPX Net Flow\n"
+            "            Any other source is within chance: not a signal to trust or fade."
+        ) in out
+
+    def test_flow_analysis_takeaway_says_none_when_no_source_is_starred(self, capsys):
+        flow_analysis(_inside_chance_df())
+
+        out = capsys.readouterr().out
+        assert (
+            "TAKEAWAY: Interval above 50%: none\n"
+            "            Interval below 50%: none\n"
+            "            Any other source is within chance: not a signal to trust or fade."
+        ) in out
+        assert "ABOVE CHANCE" not in out and "BELOW CHANCE" not in out
+
+    def test_flow_analysis_no_longer_cites_rule_10(self, capsys):
+        flow_analysis(_mixed_chance_df())
+
+        assert "Rule 10" not in capsys.readouterr().out
+
+    def test_key_findings_lists_only_sources_whose_interval_excludes_50(self, capsys):
+        key_findings(_mixed_chance_df())
+
+        out = capsys.readouterr().out
+        assert (
+            "  - 95% interval above 50%: SPY ETF Tide (100%), QQQ ETF Tide (100%), "
+            "Market Tide (100%)\n"
+        ) in out
+        assert "  - 95% interval below 50%: SPX Net Flow (10%)\n" in out
+        # QQQ Net Flow at 60% was a "Trust" before; its interval (46-72%)
+        # includes 50%.
+        assert "QQQ Net Flow" not in out
+        assert "No source's 95% interval excludes 50%" not in out
+
+    def test_key_findings_says_so_when_no_source_is_starred(self, capsys):
+        key_findings(_inside_chance_df())
+
+        out = capsys.readouterr().out
+        assert "FLOW RELIABILITY (at T1):" in out
+        assert "  - No source's 95% interval excludes 50%.\n" in out
+        assert "95% interval above 50%" not in out
+        assert "95% interval below 50%" not in out
+
+    @pytest.mark.parametrize(
+        "make_df", [_mixed_chance_df, _inside_chance_df], ids=["mixed", "inside"]
+    )
+    def test_neither_summary_prints_trust_fade_or_anti_signal(self, capsys, make_df):
+        df = make_df()
+
+        flow_analysis(df)
+        key_findings(df)
+
+        assert not re.search(_RETIRED_FLOW_WORDS, capsys.readouterr().out)
 
 
 # ── The review grade is not analysed ──────────────────────────

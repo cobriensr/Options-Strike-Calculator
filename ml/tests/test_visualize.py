@@ -933,6 +933,38 @@ class TestFlowReliabilityDoesNotCallChanceAFade:
         assert seen["SPY Net Flow"] == (to_hex(COLORS["green"]), " 60% (n=50)")
         assert seen["Market Tide"] == (to_hex(COLORS["green"]), " 100% (n=50)*")
 
+    # The legend says "55%+" and "45-55%", and a reader sees the printed whole
+    # percent, so the colour compares that percent: a bar that prints "55%" is
+    # green and one that prints "45%" is gray, whatever the decimals behind it.
+    @pytest.mark.parametrize(
+        ("right", "printed", "colour"),
+        [
+            (273, "55%", "green"),  # 54.6%
+            (272, "54%", "gray"),  # 54.4%
+            (223, "45%", "gray"),  # 44.6%
+            (222, "44%", "red"),  # 44.4%
+        ],
+        ids=["54.6%", "54.4%", "44.6%", "44.4%"],
+    )
+    def test_the_colour_follows_the_percent_as_printed(
+        self, saved, right, printed, colour
+    ):
+        from matplotlib.colors import to_hex
+
+        from visualize import COLORS, plot_flow_reliability
+
+        plot_flow_reliability(_flow_with_hits({"spx": right}, days=500))
+
+        info = saved["flow_reliability.png"]
+        fills = [fill for _height, fill in info["artists"][0]["bars"]]
+        bar_labels = [text for text in info["texts"][0] if "(n=" in text]
+        fill, text = dict(zip(info["yticks"][0], zip(fills, bar_labels, strict=True)))[
+            "SPX Net Flow"
+        ]
+
+        assert text.startswith(f" {printed} (n=500)")
+        assert fill == to_hex(COLORS[colour])
+
 
 class TestFlowReliabilityChartMatchesTheSavedFindings:
     """Claude's plot analysis reads flow_reliability.png next to the findings

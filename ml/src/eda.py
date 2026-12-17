@@ -527,42 +527,30 @@ def flow_analysis(df: pd.DataFrame) -> None:
         correct, total = hits
         pct = correct / total
 
+        # Only the interval says whether a source differs from chance: the
+        # point estimate alone (60% on 50 days, 42% on 50) does not.
         lo, hi = proportion_confint(correct, total, method="wilson")
         if lo > 0.50:  # CI entirely above chance
-            rating = "USEFUL *"
+            rating = "ABOVE CHANCE *"
         elif hi < 0.50:  # CI entirely below chance
-            rating = "ANTI-SIGNAL *"
-        elif pct >= 0.55:
-            rating = "USEFUL (ns)"
-        elif pct >= 0.45:
-            rating = "COIN FLIP"
-        elif pct >= 0.30:
-            rating = "CONTRARIAN (ns)"
+            rating = "BELOW CHANCE *"
         else:
-            rating = "ANTI-SIGNAL (ns)"
+            rating = "WITHIN CHANCE"
 
-        # Only mark as significant if CI doesn't contain 0.50
-        sig = " *" if hi < 0.50 or lo > 0.50 else ""
         source_results.append((label, correct, total, pct, rating))
         print(
-            f"  {label:20s}  {correct}/{total} ({pct:.0%})  CI [{lo:.0%}-{hi:.0%}]  {rating}{sig}"
+            f"  {label:20s}  {correct}/{total} ({pct:.0%})  CI [{lo:.0%}-{hi:.0%}]  {rating}"
         )
 
-    # Summarize
-    useful = [s for s in source_results if s[4].startswith("USEFUL")]
-    anti = [
-        s
-        for s in source_results
-        if s[4].startswith("CONTRARIAN") or s[4].startswith("ANTI-SIGNAL")
-    ]
+    # Summarize: name only the starred sources
+    above = [s[0] for s in source_results if s[4] == "ABOVE CHANCE *"]
+    below = [s[0] for s in source_results if s[4] == "BELOW CHANCE *"]
 
-    if useful or anti:
-        trust = ", ".join(s[0] for s in useful) if useful else "none yet"
-        fade = ", ".join(s[0] for s in anti) if anti else "none"
+    if source_results:
         takeaway(
-            f"TRUST: {trust}\n"
-            f"            FADE/IGNORE: {fade}\n"
-            "            This directly validates Rule 10 (discount SPX flow when others disagree)."
+            f"Interval above 50%: {', '.join(above) if above else 'none'}\n"
+            f"            Interval below 50%: {', '.join(below) if below else 'none'}\n"
+            "            Any other source is within chance: not a signal to trust or fade."
         )
 
     # Flow agreement vs range
@@ -843,25 +831,32 @@ def key_findings(df: pd.DataFrame) -> None:
             ("mt", "Market Tide"),
             ("qqq", "QQQ Net Flow"),
         ]
-        useful = []
-        anti = []
+        # Names only a source whose Wilson 95% interval excludes 50%: a
+        # point estimate alone does not separate a source from chance.
+        scored = False
+        above = []
+        below = []
         for prefix, label in sources:
             hits = flow_hits(has_flow, prefix)
             if hits is None:
                 continue
+            scored = True
             correct, total = hits
             pct = correct / total
-            if pct >= 0.55:
-                useful.append(f"{label} ({pct:.0%})")
-            elif pct < 0.40:
-                anti.append(f"{label} ({pct:.0%})")
+            lo, hi = proportion_confint(correct, total, method="wilson")
+            if lo > 0.50:
+                above.append(f"{label} ({pct:.0%})")
+            elif hi < 0.50:
+                below.append(f"{label} ({pct:.0%})")
 
-        if useful or anti:
+        if scored:
             print("\n  FLOW RELIABILITY (at T1):")
-            if useful:
-                print(f"  - Trust: {', '.join(useful)}")
-            if anti:
-                print(f"  - Fade/Ignore: {', '.join(anti)}")
+            if above:
+                print(f"  - 95% interval above 50%: {', '.join(above)}")
+            if below:
+                print(f"  - 95% interval below 50%: {', '.join(below)}")
+            if not above and not below:
+                print("  - No source's 95% interval excludes 50%.")
     print()
 
 

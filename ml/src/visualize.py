@@ -379,9 +379,10 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
     A source's call is the sign of NCP - NPP (`flow_hits`), the same count
     eda.save_findings stores as flow_reliability.
 
-    The colors follow the point estimate alone (green at 55% or more, gray from
-    45% to 55%, red under 45%). Only the star marks a source whose 95% interval
-    excludes 50%; a bar without one is within chance, whatever its color.
+    The colors follow the point estimate alone, as the whole percent the bar
+    prints (green at 55% or more, gray from 45% to 55%, red under 45%). Only the
+    star marks a source whose 95% interval excludes 50%; a bar without one is
+    within chance, whatever its color.
     """
     has_flow = df[df["settlement_direction"].notna()].copy()
 
@@ -413,11 +414,14 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
     counts = [r[2] for r in results]
 
     fig, ax = plt.subplots(figsize=(10, 5))
+    # The whole percent each bar prints. The colors compare it, so a bar that
+    # prints "55%" is green and one that prints "45%" is gray, as the legend says.
+    printed = [round(acc * 100) for acc in accuracies]
     colors = []
-    for acc in accuracies:
-        if acc >= 0.55:
+    for pct in printed:
+        if pct >= 55:
             colors.append(COLORS["green"])
-        elif acc >= 0.45:
+        elif pct >= 45:
             colors.append(COLORS["gray"])
         else:
             colors.append(COLORS["red"])
@@ -457,9 +461,9 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
     ax.text(0.505, len(labels) - 0.3, "coin flip", color="#aaa", fontsize=9, va="top")
 
     # Add accuracy labels on bars
-    for bar, acc, n, sig in zip(bars, accuracies, counts, sig_markers):
+    for bar, pct, n, sig in zip(bars, printed, counts, sig_markers):
         x = bar.get_width()
-        label_text = f" {acc:.0%} (n={n}){sig}"
+        label_text = f" {pct}% (n={n}){sig}"
         ax.text(
             x + 0.02,
             bar.get_y() + bar.get_height() / 2,

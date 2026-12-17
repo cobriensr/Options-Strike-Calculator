@@ -244,9 +244,9 @@ Run: `make visualize` or `python3 visualize.py`
 - The vertical dashed line at 50% is the "coin flip" boundary.
 - Error bars that cross the 50% line mean: "this source might be random."
 
-**The footer** summarizes which sources to trust and which to fade, with a note that `*` marks statistical significance.
+**The footer** names only the sources whose 95% interval excludes 50%, as above or below 50%, and says a bar without `*` is within chance, whatever its color.
 
-**Action:** Sort your pre-analysis flow review to check high-accuracy sources first. If a source is marked `ANTI-SIGNAL *`, invert its reading or ignore it entirely.
+**Action:** Check the starred sources first. Only a starred source differs from chance; a bar below 50% without `*` is chance, not a signal to fade.
 
 #### 4. gex_vs_range.png -- GEX Regime and Outcomes
 
@@ -367,7 +367,7 @@ When sharing these results with another trader, follow this structure:
 
 **2. What's Working (1 minute)**
 
-> Show `range_by_regime.png`. Point to the VIX and GEX regimes that separate wide days from narrow ones, and the flow sources marked USEFUL in `flow_reliability.png`.
+> Show `range_by_regime.png`. Point to the VIX and GEX regimes that separate wide days from narrow ones, and any flow source whose bar in `flow_reliability.png` carries a `*` above 50%.
 
 **3. What's Not Working (1 minute)**
 
