@@ -204,6 +204,11 @@ Work in a worktree branch, `worktree-battle-map-spot`, off `origin/main`.
   - **Revert units (Ruling 35):**
     - Step 2 alone = `7a04c1ac5` + `ba3d432d6` + `4dc721894` + `562917cad`, plus the `docs/ARCHITECTURE.md` clause "reads each strike's latest row from the whole ET session, with Δ% over the last 35 minutes only" from `ac1e26eca`.
     - The retirement = `361292630` + `ae43899fe` + `a274c0cfe` + `ac1e26eca` + `1f5af1c68`.
+  - **First full session (2026-12-17, checked about 14:40 CT): pass.**
+    - `ws_gex_strike_expiry` held SPY 43,681 rows over 170 strikes and QQQ 69,165 over 179, all for that day's expiry, 05:38–14:37 CT.
+    - None of them were REST-shaped rows (marker: the REST rows' `call_gamma_ask` payload key; the websocket sends `call_gamma_ask_vol`).
+    - Sentry showed no `gex-strike-expiry` or timeout event in 24 h.
+    - A production `EXPLAIN (ANALYZE, BUFFERS)` of the shipped `getLatestGexPerStrikeWithDeltas` text, live mode: SPY 17.4 ms and 2,654 buffers, QQQ 26.8 ms and 3,412 buffers, index paths only.
 
 ### Task 6: Whale flow from `ws_flow_alerts`; delete `fetch-flow-alerts` (Phase 2b; gate: 0b passes, at least one session after Task 3; owner read)
 
@@ -449,10 +454,24 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - `scripts/` is not in the nightly watch paths (`nightly/README.md`).
 - [x] **Step 5b: Morning check on the first session (main session), about 08:45 CT.** `spy_flow` and `qqq_flow` rows exist for today, through the 08:35 CT label. If they don't, revert Task 9 at once, so the cron writes them again, and tell the owner. The analyze prompt and the features read these rows all session.
   - Done late, at 17:05 CT on 2026-12-16, and passed: 103 labels each for `spy_flow` and `qqq_flow`, 06:30–15:00 CT, none all-zero. `created_at` is the label plus 90 s in market hours and plus 300 s before 08:25 CT, which is what the rollup sets (`NET_FLOW_CUTOFF`, and one label step for whole-window labels). On 2026-12-15 the cron's pre-market rows landed 690–7,290 s after their labels.
-- [ ] **Step 6: First two sessions (main session), 15:00–18:00 CT.** Compare the live rows with the labels rebuilt from `net_flow_per_ticker_history`.
+- [x] **Step 6: First two sessions (main session), 15:00–18:00 CT.** Compare the live rows with the labels rebuilt from `net_flow_per_ticker_history`.
   - Compare the 08:30–14:55 CT labels only. The history table holds 08:30–14:59 CT ticks, so the labels before 08:30 CT and the close label have no reference (Task 0, 0a).
   - Judge against the 0a gate if the rebuilt labels passed it in 0a. If they didn't, use the gap 0a measured between them and the REST rows as the allowance (spec, Phase 0a "Build the reference that outlives the cutover"), and show the owner both numbers.
   - Report to the owner with the write-time difference.
+  - **As built (2026-12-16 and 2026-12-17).** 0a's rebuild failed its own gate, so both sessions were judged against 0a's history-vs-REST gap. Result files: `docs/tmp/retire-ws-crons/task9-step6-session1-2026-12-16.md` and `…-session2-2026-12-17.md` (not tracked).
+    - Both sessions: the live rows equal a rebuild from `ws_net_flow_per_ticker` at the 90 s cutoff on 156 of 156 labels, in all three fields. Signs pass.
+    - Session 1 failed only SPY npp, from one label (13:45). Session 2 failed five of six fields against that allowance:
+      - QQQ ncp: median 3.50M vs 2.34M allowed.
+      - QQQ net volume: max 16,025 vs 14,009.
+      - SPY ncp: median 4.39M vs 2.03M, max 27.9M vs 6.14M.
+      - SPY npp: correlation 0.99302 vs 0.99381.
+      - SPY net volume: max 122,312 vs 105,229.
+    - Every miss traces to what the history can't see:
+      - Pre-open flow: the history starts at 08:30 CT. On 12-17 the pre-open net call premium was QQQ 3.51M and SPY 4.27M, against at most 2.4M in 0a. The old REST rows carried pre-open flow too.
+      - Bursts between 60 and 90 s after a label: the live row includes them and the per-minute history can't. The largest was SPY +23.6M call premium from 14:46:00 to 14:46:30 CT, checked on Neon.
+    - Rulings 27 and 38: both sessions pass on everything the reference can see.
+    - A fixed allowance doesn't scale with the day's pre-open flow; a later compare should net that out first.
+    - Write time: label + 90 s, where the REST cron wrote at about + 89.5 s. Pre-open labels now land from 06:35 CT onward instead of in one batch at 08:31:29.
 
 ### Task 10: Join `net_flow:SPX` (Phase 4a; gate: 0d shows SPXW ticks are not stored as `SPX`)
 
@@ -548,10 +567,14 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
 - [x] **Step 2: Verify, review, commit and push.** Run `npm run review`; review tier Full. Commit `chore(cron): Retire fetch-strike-trade-volume; uw-stream rolls up the tape`.
   - Push Task 12 after 15:00 CT. Push Task 13 only once the Railway minute line shows `trade_volume_evening` in `rollup_last_success`. On the push evening the pass finds that day's rows present (the cron wrote them) and succeeds.
   - Delete the monitor that evening.
-- [ ] **Step 3: First-day check (main session), on the first session after the push, 15:30–18:00 CT.**
+- [x] **Step 3: First-day check (main session), on the first session after the push, 15:30–18:00 CT.**
   - The push evening has no rollup rows to check yet: the cron wrote that day, and the evening pass only fills a date with no rows. The first rollup-written date is the next session, from its close + 30 min.
   - Compare row counts per label ticker with 0e's, within ±25%, and spot-check one strike-minute against `ws_option_trades`.
   - If the rollup is wrong, revert Task 13 and tell the owner.
+  - **As built (2026-12-17, read-only SQL 15:46–15:48 CT): pass.** Result file `docs/tmp/retire-ws-crons/task13-step3-2026-12-17.md` (not tracked).
+    - **Writer:** `strike_trade_volume` held 511,652 rows for 12-17 across 17 labels, 14:30–20:59 UTC. All of them share one `ingested_at`, 15:30:30 CT, so the evening pass wrote them in one transaction 30 s after close + settle, and the REST cron wrote none. Checked again on Neon.
+    - **Counts:** every label was within ±25% of 0e; the total was 511,652 against 496,242 (+3.1%). Closest to the edge: SMH +24.8%, TSM +24.5%, SNDK +23.0%, NDXP −18.7%. Trade counts moved the same way, except NDXP, whose trades were flat while they landed on fewer strike-minutes.
+    - **Spot check:** SPY 716 call, 11:30 CT, matched the rollup's own SQL over `ws_option_trades` exactly: bid 4,775, ask 4,577, mid 185, total 9,537, from 1,485 trades across 10 expiries.
 - **As built (Task 13, 2026-12-16).** Commits `3fee7d3c6`, `660204175`, `98145dd21` and fix `d6b986111`, on main as `b61cd9ac2`, `1ec67b32f`, `e53d77b25` and `dcffdbdc2`. They were pushed at 17:10 CT 2026-12-16, a minute after Task 12's pass showed in `rollup_last_success`. Vercel production was READY at 17:29 CT, and the `fetch-strike-trade-volume` Sentry monitor was deleted at 17:30 CT.
   - `api/_lib/cron-jobs.ts` derives its list from `vercel.json`, so it needed no edit. The pins moved instead: `cron-jobs.test.ts` from 82 to 81 jobs, and `crontab.test.ts` from 90 to 89.
   - The cron-monitor trim's job table hasn't landed, so it needed no edit.
