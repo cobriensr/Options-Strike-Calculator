@@ -165,7 +165,7 @@ The owner sees the dry run before any write. Plan, backup and report files go to
   - the pin stays until the next Take-It retrain decides;
   - its `backfill_takeit.py` line gets the same rewording as the spec's.
 - `scripts/backfill_takeit.py`: it refuses to run, with a message that names the spec's open question 3 and this plan.
-  - Today nothing but a comment stops it, and after this repair a mistaken run would rescore about 900K fires on real ETF values. The script updates `takeit_prob` and `takeit_model_version` on every enriched row not yet on the current version.
+  - Today nothing but a comment stops it. After this repair, a mistaken run would rescore every labeled lottery fire whose `takeit_model_version` is NULL or differs from the bundle's, on the stored ETF values, and overwrite `takeit_prob`, `takeit_top_features` and `takeit_model_version`; after the next retrain's version bump, that is every labeled lottery fire. The dated count is in the spec's open-question-3 note. (Corrected 2026-12-17 in Phase 3 review: this line first said "about 900K fires".)
   - The refusal is the first statement of its `main`, with no override flag (R7). The next Take-It retrain's decision removes it.
   - It changes no number the script computes, so it is not an owner read; the diff still goes in the owner's report.
 - `scripts/README.md`: its `backfill_takeit.py` entry says the script is disabled, and why.
