@@ -23,6 +23,7 @@ from uuid import UUID
 import pytest
 
 import db
+from conftest import INT32_MAX, INT32_MIN, NOT_AN_INT32_COLUMN_VALUE
 from handlers.flow_alerts import (
     _COLUMNS,
     FlowAlertsHandler,
@@ -143,27 +144,10 @@ _INTEGER_COLUMNS = [
     "stock_multi_vol",
 ]
 
-_INT32_MAX = 2**31 - 1
-_INT32_MIN = -(2**31)
-
-# The two infinities (a string, since orjson rejects a bare one; the old helper
-# raised OverflowError on them), a float infinity, one past each edge of int32,
-# and a string far past it.
-_NOT_AN_INTEGER_COLUMN_VALUE = [
-    "Infinity",
-    "-Infinity",
-    float("inf"),
-    _INT32_MAX + 1,
-    str(_INT32_MAX + 1),
-    _INT32_MIN - 1,
-    "1e10",
-    "1e400",
-]
-
 
 class TestIntegerColumns:
     @pytest.mark.parametrize("column", _INTEGER_COLUMNS)
-    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
     def test_a_value_the_column_cannot_hold_is_written_as_null(self, handler, payload, column, bad):
         payload[column] = bad
         idx = {name: i for i, name in enumerate(_COLUMNS)}
@@ -180,7 +164,7 @@ class TestIntegerColumns:
                 assert row[idx[other]] == payload.get(other)
 
     @pytest.mark.parametrize("column", _INTEGER_COLUMNS)
-    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    @pytest.mark.parametrize("edge", [INT32_MAX, INT32_MIN])
     def test_a_value_at_an_int32_edge_is_kept(self, handler, payload, column, edge):
         payload[column] = edge
         idx = {name: i for i, name in enumerate(_COLUMNS)}

@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from conftest import INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, NOT_AN_INT32_COLUMN_VALUE
 from handlers.off_lit_trades import (
     _COLUMNS,
     OffLitTradesHandler,
@@ -215,28 +216,9 @@ class TestFilterDrops:
 # volume is BIGINT. Each is bounded to its own column at _transform.
 # ------------------------------------------------------------------
 
-_INT32_MAX = 2**31 - 1
-_INT32_MIN = -(2**31)
-_INT64_MAX = 2**63 - 1
-_INT64_MIN = -(2**63)
-
-# Values an INTEGER column cannot hold: the two infinities (a string, since
-# orjson rejects a bare one; the old helper raised OverflowError on them), a float
-# infinity, one past each edge of int32, and a string far past it.
-_NOT_AN_INT32_COLUMN_VALUE = [
-    "Infinity",
-    "-Infinity",
-    float("inf"),
-    _INT32_MAX + 1,
-    str(_INT32_MAX + 1),
-    _INT32_MIN - 1,
-    "1e10",
-    "1e400",
-]
-
 
 class TestIntegerColumns:
-    @pytest.mark.parametrize("bad", _NOT_AN_INT32_COLUMN_VALUE, ids=repr)
+    @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
     def test_a_size_the_column_cannot_hold_rejects_the_print(self, handler, payload, bad):
         # size is INTEGER NOT NULL, so it rejects through invalid_price_or_size,
         # as an unparseable one does, rather than raising or failing the bind.
@@ -250,16 +232,16 @@ class TestIntegerColumns:
         assert mock_log.warning.call_args.kwargs["extra"]["size"] == bad
 
     def test_the_largest_int32_size_is_kept(self, handler, payload):
-        payload["size"] = _INT32_MAX
+        payload["size"] = INT32_MAX
         idx = {name: i for i, name in enumerate(_COLUMNS)}
 
         row = handler._transform(payload)
 
-        assert row[idx["size"]] == _INT32_MAX
-        assert row[idx["premium"]] == Decimal("585.42") * _INT32_MAX
+        assert row[idx["size"]] == INT32_MAX
+        assert row[idx["premium"]] == Decimal("585.42") * INT32_MAX
 
     @pytest.mark.parametrize("field", ["nbbo_bid_quantity", "nbbo_ask_quantity"])
-    @pytest.mark.parametrize("bad", _NOT_AN_INT32_COLUMN_VALUE, ids=repr)
+    @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
     def test_a_quote_size_the_column_cannot_hold_is_written_as_null(
         self, handler, payload, field, bad
     ):
@@ -276,7 +258,7 @@ class TestIntegerColumns:
         assert mock_log.warning.call_count == 0
 
     @pytest.mark.parametrize("field", ["nbbo_bid_quantity", "nbbo_ask_quantity"])
-    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    @pytest.mark.parametrize("edge", [INT32_MAX, INT32_MIN])
     def test_a_quote_size_at_an_int32_edge_is_kept(self, handler, payload, field, edge):
         payload[field] = edge
         idx = {name: i for i, name in enumerate(_COLUMNS)}
@@ -287,7 +269,7 @@ class TestIntegerColumns:
 
     @pytest.mark.parametrize(
         "bad",
-        ["Infinity", "-Infinity", float("inf"), _INT64_MAX + 1, str(_INT64_MIN - 1), "1e30"],
+        ["Infinity", "-Infinity", float("inf"), INT64_MAX + 1, str(INT64_MIN - 1), "1e30"],
         ids=repr,
     )
     def test_a_volume_the_bigint_column_cannot_hold_is_written_as_null(self, handler, payload, bad):
@@ -301,7 +283,7 @@ class TestIntegerColumns:
         assert row[idx["volume"]] is None
         assert mock_log.warning.call_count == 0
 
-    @pytest.mark.parametrize("kept", [_INT32_MAX + 1, _INT64_MAX, _INT64_MIN, "5000000000"])
+    @pytest.mark.parametrize("kept", [INT32_MAX + 1, INT64_MAX, INT64_MIN, "5000000000"])
     def test_a_volume_past_int32_is_kept_because_the_column_is_bigint(self, handler, payload, kept):
         payload["volume"] = kept
         idx = {name: i for i, name in enumerate(_COLUMNS)}

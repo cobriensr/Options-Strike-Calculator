@@ -13,14 +13,10 @@ from decimal import Decimal
 
 import pytest
 
+from conftest import INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN
 from utils.numbers import to_int
 
-INT32_MAX = 2**31 - 1
-INT32_MIN = -(2**31)
-INT64_MAX = 2**63 - 1
-INT64_MIN = -(2**63)
-
-ALL_BITS = [32, 64, None]
+ALL_BITS = [32, 64]
 
 
 @pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
@@ -126,25 +122,7 @@ def test_a_value_past_int32_is_kept_for_bigint():
     assert to_int(INT32_MIN - 1, bits=64) == INT32_MIN - 1
 
 
-def test_no_bound_passes_a_big_integer():
-    # A NUMERIC column takes any integer, so bounding it would drop a value
-    # Postgres accepts.
-    assert to_int(10**40, bits=None) == 10**40
-    assert to_int(str(10**40), bits=None) == 10**40
-    assert to_int("1e400", bits=None) == 10**400
-    assert to_int(f"-{10**40}", bits=None) == -(10**40)
-
-
-def test_no_bound_still_stops_at_what_numeric_can_hold():
-    # Postgres NUMERIC holds at most 131072 digits before the point. Past that
-    # it is None, which also keeps int() from building a number with a billion
-    # digits for a string like "1e999999999".
-    assert to_int("1e131072", bits=None) is None
-    assert to_int("-1e131072", bits=None) is None
-    assert to_int("1e999999999", bits=None) is None
-
-
-@pytest.mark.parametrize("bits", [32, 64], ids=lambda b: f"bits={b}")
+@pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
 def test_an_enormous_exponent_is_refused_without_building_the_integer(bits):
     # int(Decimal("1e600000")) takes seconds and int(Decimal("1e999999999"))
     # effectively never returns, and the handlers call this on the event loop.
@@ -167,8 +145,7 @@ def test_a_tiny_exponent_is_zero(bits):
 
 @pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
 def test_zero_with_an_enormous_exponent_is_zero(bits):
-    # Still 0, however it is written; the digit count the NUMERIC cap reads would
-    # call it huge.
+    # Still 0, however it is written, and int() of it is instant.
     assert to_int("0e999999999", bits=bits) == 0
     assert to_int("-0e999999999", bits=bits) == 0
 

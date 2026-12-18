@@ -32,6 +32,10 @@ It also keeps every test off a real database and the network (owner rule,
 Twin of the guard in sidecar/conftest.py, ml/conftest.py and
 scripts/conftest.py. tests/test_no_database_guard.py proves each block.
 
+It also holds the integer bounds (``INT32_MAX`` and the rest) and the list of values
+an INTEGER column cannot hold (``NOT_AN_INT32_COLUMN_VALUE``) that the handler tests
+for ``utils.numbers.to_int`` share.
+
 Also holds `service_log_records`, the fixture that captures what the service
 logger emits, shared by the connector and Sentry-setup tests, and three autouse
 fixtures: one gives every test an empty `memory_stats` gauge registry (every
@@ -116,6 +120,27 @@ os.environ.setdefault("LOG_LEVEL", "WARNING")
 
 # The instant ``night_window.now`` is pinned to in every test: 10:00 CDT, day mode.
 _DAY_MODE_NOW = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)
+
+# Postgres INTEGER (int4) and BIGINT (int8) bounds, and the values an INTEGER
+# column cannot hold, shared by the tests of every handler that bounds an integer
+# column through ``utils.numbers.to_int`` (imported with ``from conftest import``).
+INT32_MAX = 2**31 - 1
+INT32_MIN = -(2**31)
+INT64_MAX = 2**63 - 1
+INT64_MIN = -(2**63)
+# The two infinities (a string, since orjson rejects a bare one; the old helper
+# raised OverflowError on them), a float infinity, one past each edge of int32,
+# and a string far past it.
+NOT_AN_INT32_COLUMN_VALUE = [
+    "Infinity",
+    "-Infinity",
+    float("inf"),
+    INT32_MAX + 1,
+    str(INT32_MAX + 1),
+    INT32_MIN - 1,
+    "1e10",
+    "1e400",
+]
 
 # Every attempt the stubs saw, in order. Module state is fine here: the list
 # lives for one test process and never grows past the attempts of one run.

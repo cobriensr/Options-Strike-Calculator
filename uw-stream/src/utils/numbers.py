@@ -20,6 +20,10 @@ is valid input here. It returns None like any other non-number.
 The bound is checked on the Decimal, before ``int()`` builds the integer:
 ``int(Decimal("1e600000"))`` takes seconds and a larger exponent never returns,
 and the handlers call this on the event loop.
+
+Only INTEGER and BIGINT columns are covered. A column of another type (NUMERIC,
+SMALLINT) needs its own bound, taken from that column's own precision, added here
+when the first caller needs it.
 """
 
 from __future__ import annotations
@@ -33,20 +37,15 @@ _BOUNDS: dict[int, tuple[int, int]] = {
     64: (-(2**63), 2**63 - 1),
 }
 
-# NUMERIC holds at most this many digits before the decimal point, so for a
-# NUMERIC column, which takes any integer, this is the whole of its bound.
-_NUMERIC_MAX_INTEGER_DIGITS = 131_072
 
-
-def to_int(v: Any, *, bits: Literal[32, 64] | None) -> int | None:
+def to_int(v: Any, *, bits: Literal[32, 64]) -> int | None:
     """Parse ``v`` as the integer a column of this width would store, or None.
 
-    ``bits`` is the column's type: 32 for INTEGER, 64 for BIGINT, and None for
-    NUMERIC, which has no integer width. A fraction is cut toward zero first
-    (``"12.7"`` is 12, ``"-12.7"`` is -12), then the whole number is checked
-    against the type. Returns None for: ``None``, ``""``, anything that is not
-    a number (NaN, ``"abc"``, a bool), infinity, and a whole number outside the
-    column's range. Never raises.
+    ``bits`` is the column's type: 32 for INTEGER, 64 for BIGINT. A fraction is
+    cut toward zero first (``"12.7"`` is 12, ``"-12.7"`` is -12), then the whole
+    number is checked against the type. Returns None for: ``None``, ``""``,
+    anything that is not a number (NaN, ``"abc"``, a bool), infinity, and a whole
+    number outside the column's range. Never raises.
     """
     if v is None or v == "":
         return None
@@ -60,12 +59,7 @@ def to_int(v: Any, *, bits: Literal[32, 64] | None) -> int | None:
     # Still a Decimal: to_integral_value cuts toward zero as int() does, keeps
     # every digit, and costs nothing for a huge exponent.
     whole = number.to_integral_value(rounding=ROUND_DOWN)
-    if bits is None:
-        # A zero with a huge exponent is still 0, which adjusted() does not see.
-        if whole and whole.adjusted() >= _NUMERIC_MAX_INTEGER_DIGITS:
-            return None
-    else:
-        low, high = _BOUNDS[bits]
-        if not low <= whole <= high:
-            return None
+    low, high = _BOUNDS[bits]
+    if not low <= whole <= high:
+        return None
     return int(whole)
