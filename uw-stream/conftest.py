@@ -38,7 +38,9 @@ for ``utils.numbers.to_int`` share, and the same for NUMERIC columns
 (``NOT_ANY_NUMERIC_COLUMN_VALUE`` and two helpers that build a column's edge values)
 for ``utils.numbers.to_decimal``.
 
-Also holds `service_log_records`, the fixture that captures what the service
+Also holds `sentry_alerts`, which gives the handler tests a real throttled logger on a
+fake clock and records the Sentry events it sends for a value no column can hold,
+`service_log_records`, the fixture that captures what the service
 logger emits, shared by the connector and Sentry-setup tests, and three autouse
 fixtures: one gives every test an empty `memory_stats` gauge registry (every
 handler constructor registers gauges there), one resets the Interval B/A
@@ -330,6 +332,62 @@ def _pin_the_clock_to_day_mode(monkeypatch: pytest.MonkeyPatch) -> None:
             raise
         return
     monkeypatch.setattr(night_window, "now", lambda: _DAY_MODE_NOW)
+
+
+class SentryAlerts:
+    """The Sentry events ``rate_limited_log.error`` sends, on a clock the test sets.
+
+    ``events`` holds each ``sentry_setup.capture_message`` call as ``(message,
+    kwargs)``; ``kwargs`` has ``level``, ``tags`` and ``context``. ``advance`` moves
+    the throttle's clock, so a test can step past its 60 s window.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+        self._now = 1000.0
+
+    def clock(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+    @property
+    def kinds(self) -> list[str]:
+        """The ``kind`` tag of each event, in order."""
+        return [kwargs["tags"]["kind"] for _, kwargs in self.events]
+
+
+@pytest.fixture
+def sentry_alerts(monkeypatch: pytest.MonkeyPatch) -> SentryAlerts:
+    """A real throttled logger on a fake clock in every module that sends an alert for
+    a value no column can hold, with ``sentry_setup.capture_message`` recorded.
+
+    The handlers and ``utils.unusable`` import ``rate_limited_log`` by name, so each
+    module's own reference is replaced (one limiter for all, as the module-level one
+    is in production). The throttle is the real ``RateLimitedLogger``: a test that
+    counts events counts what the window lets through. ``capture_message`` is patched
+    at ``sentry_setup``, the boundary the throttle sends through.
+    """
+    import importlib
+
+    import sentry_setup
+    from logger_setup import RateLimitedLogger
+
+    alerts = SentryAlerts()
+    limiter = RateLimitedLogger(clock=alerts.clock)
+    monkeypatch.setattr(
+        sentry_setup, "capture_message", lambda msg, **kw: alerts.events.append((msg, kw))
+    )
+    for name in (
+        "handlers.option_trades",
+        "handlers.flow_alerts",
+        "handlers.off_lit_trades",
+        "handlers.net_flow",
+        "utils.unusable",
+    ):
+        monkeypatch.setattr(importlib.import_module(name), "rate_limited_log", limiter)
+    return alerts
 
 
 class _AttemptsSinceTestStart:
