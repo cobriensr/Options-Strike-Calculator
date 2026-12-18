@@ -117,8 +117,6 @@ _ALERT_NUMERIC_BOUNDS: dict[str, tuple[int, int]] = {
     "underlying_price": (10, 2),
 }
 _ALERT_INT32_COLUMNS = frozenset({"trade_count", "top_trade_size"})
-_INT32_MIN = -(2**31)
-_INT32_MAX = 2**31 - 1
 # The nullable context columns among them. A bad value here is written as NULL and
 # the alert is kept: the premiums and ratio that made it fire are sound. A bad value
 # in any other checked column (all NOT NULL) means the alert is not queued.
@@ -809,8 +807,10 @@ class IntervalBAHandler(OptionTradesHandler):
 
         One ``capture_exception`` (``stage=alert_flush``) and one error log line say what
         happened, when anything was dropped or put back: counts, and ``split_calls`` and
-        ``stop_reason`` when a split ran. ``requeued`` counts the alerts handed back, before
-        the ``_PENDING_ALERTS_MAX`` cap. The error is, in order, the one that stopped the
+        ``stop_reason`` when a split ran. ``requeued`` counts the alerts handed back that the
+        ``_PENDING_ALERTS_MAX`` cap kept, and ``trimmed`` what the cap took off the queue
+        (the handed-back ones first, then the oldest staged since, so it can exceed the
+        alerts handed back). The error is, in order, the one that stopped the
         split, the first dropped alert's, then the first plain insert's (a one-alert list
         is dropped with no error of its own, and a time or shutdown stop can come before
         any sub-call failed). The sample is the first dropped alert, else the first put
@@ -831,11 +831,13 @@ class IntervalBAHandler(OptionTradesHandler):
                     },
                 )
                 return
-        self._requeue_alerts(unwritten)
+        trimmed = self._requeue_alerts(unwritten)
         context: dict[str, int | str] = {
             "alerts": len(pending),
             "dropped": len(dropped),
-            "requeued": len(unwritten),
+            # What the cap left of them: it takes the oldest, and these are the oldest.
+            "requeued": max(0, len(unwritten) - trimmed),
+            "trimmed": trimmed,
         }
         if outcome is not None:
             context["split_calls"] = outcome.calls
@@ -851,7 +853,7 @@ class IntervalBAHandler(OptionTradesHandler):
             extra={"channel": self.name, **context, "err": str(error)},
         )
 
-    def _requeue_alerts(self, unwritten: list[tuple]) -> None:
+    def _requeue_alerts(self, unwritten: list[tuple]) -> int:
         """Put ``unwritten`` back at the front of ``_pending_alerts`` for the next flush.
 
         A transient DB outage must NOT permanently drop alerts. They go AHEAD of anything
@@ -861,11 +863,16 @@ class IntervalBAHandler(OptionTradesHandler):
         idempotent. Bound the buffer so a multi-hour outage can't grow it without limit:
         keep the newest _PENDING_ALERTS_MAX rows (older re-queued alerts are the most
         likely already stale past their signal window).
+
+        Returns how many the cap trimmed: those come off the front, so they are the
+        ``unwritten`` ones first, and past them the oldest staged since. A caller that
+        reports the alerts it put back (``_settle_failed_alerts``) says how many that
+        left it, and how many were lost to the cap.
         """
         requeued = unwritten + self._pending_alerts
-        if len(requeued) > self._PENDING_ALERTS_MAX:
-            requeued = requeued[-self._PENDING_ALERTS_MAX :]
-        self._pending_alerts = requeued
+        trimmed = max(0, len(requeued) - self._PENDING_ALERTS_MAX)
+        self._pending_alerts = requeued[trimmed:]
+        return trimmed
 
     # ------------------------------------------------------------------
     # Internals exposed for tests.
@@ -1001,29 +1008,12 @@ def _out_of_range_columns(row: tuple) -> dict[str, Any]:
         if bound is not None:
             fits = numbers.fits_numeric(value, *bound)
         elif name in _ALERT_INT32_COLUMNS:
-            fits = _fits_int32(value)
+            fits = numbers.fits_int(value, bits=32)
         else:
             continue
         if not fits:
             bad[name] = value
     return bad
-
-
-def _fits_int32(value: Any) -> bool:
-    """True iff Postgres stores ``value`` in an ``INTEGER`` column.
-
-    INTEGER has no NaN or infinity, and a float or Decimal must be a whole number
-    (stricter than asyncpg, whose int4 encoder truncates a fraction; the builder
-    only gives ints, so this never fires today).
-    """
-    if isinstance(value, int):
-        return _INT32_MIN <= value <= _INT32_MAX
-    number = Decimal(value)
-    return (
-        number.is_finite()
-        and number == number.to_integral_value()
-        and _INT32_MIN <= number <= _INT32_MAX
-    )
 
 
 def _ct_date_from_utc(ts: datetime) -> date:

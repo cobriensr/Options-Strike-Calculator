@@ -28,6 +28,7 @@ import pytest
 import handlers.base as base_mod
 import memory_stats
 from config import settings
+from conftest import INT32_MAX, INT32_MIN
 from handlers import interval_ba as interval_ba_mod
 from handlers.interval_ba import (
     _ALERT_COLUMNS,
@@ -1037,10 +1038,6 @@ _VALID_ALERT: dict[str, object] = {
     "confluence_tickers": [],
 }
 
-# Postgres numeric(p, s) and integer limits, written as the migration has them.
-_INT32_MAX = 2**31 - 1
-_INT32_MIN = -(2**31)
-
 # (column, value) pairs the column holds. Rounding is to the column's scale,
 # half away from zero, so a value past the last one can still fit.
 _FITS: list[tuple[str, object]] = [
@@ -1069,10 +1066,10 @@ _FITS: list[tuple[str, object]] = [
     ("top_trade_premium", Decimal("NaN")),
     ("underlying_price", Decimal("NaN")),
     ("underlying_price", Decimal("sNaN")),
-    ("trade_count", _INT32_MAX),
-    ("trade_count", _INT32_MIN),
-    ("top_trade_size", _INT32_MAX),
-    ("top_trade_size", _INT32_MIN),
+    ("trade_count", INT32_MAX),
+    ("trade_count", INT32_MIN),
+    ("top_trade_size", INT32_MAX),
+    ("top_trade_size", INT32_MIN),
 ]
 
 # (column, value) pairs the column rejects.
@@ -1104,10 +1101,10 @@ _DOES_NOT_FIT: list[tuple[str, object]] = [
     ("top_trade_premium", Decimal("-1E-20000")),
     ("ask_premium", Decimal("1E-20000")),
     ("strike", Decimal("12345E-16384")),
-    ("trade_count", _INT32_MAX + 1),
-    ("trade_count", _INT32_MIN - 1),
-    ("top_trade_size", _INT32_MAX + 1),
-    ("top_trade_size", _INT32_MIN - 1),
+    ("trade_count", INT32_MAX + 1),
+    ("trade_count", INT32_MIN - 1),
+    ("top_trade_size", INT32_MAX + 1),
+    ("top_trade_size", INT32_MIN - 1),
     # Postgres INTEGER has no NaN or infinity, and a fraction is not an integer.
     ("trade_count", float("nan")),
     ("trade_count", float("inf")),
@@ -1124,11 +1121,11 @@ _NOT_NULL_BAD: list[tuple[str, object]] = [
     ("ask_premium", Decimal("1E+12")),
     ("total_premium", Decimal("Infinity")),
     ("total_premium", Decimal("1E-20000")),
-    ("trade_count", _INT32_MAX + 1),
+    ("trade_count", INT32_MAX + 1),
 ]
 _NULLABLE_BAD: list[tuple[str, object]] = [
     ("top_trade_premium", Decimal("-Infinity")),
-    ("top_trade_size", _INT32_MAX + 1),
+    ("top_trade_size", INT32_MAX + 1),
     ("underlying_price", Decimal("99999999.995")),
     ("underlying_price", Decimal("1E-20000")),
 ]
@@ -1193,7 +1190,7 @@ class TestOutOfRangeColumns:
             _alert_row(
                 underlying_price=Decimal("Infinity"),
                 strike=Decimal("10000000.000"),
-                trade_count=_INT32_MAX + 1,
+                trade_count=INT32_MAX + 1,
             ),
         )
         assert list(bad) == ["strike", "trade_count", "underlying_price"]
@@ -1322,7 +1319,7 @@ class TestBoundedAlertRow:
 
     def test_several_bad_nullable_columns_are_all_nulled_by_one_report(self, handler, reports):
         row = _alert_row(
-            top_trade_size=_INT32_MAX + 1,
+            top_trade_size=INT32_MAX + 1,
             underlying_price=Decimal("Infinity"),
         )
         kept = handler._bounded_alert_row(row)
@@ -2077,6 +2074,7 @@ class TestAlertFlush:
             "alerts": 4,
             "dropped": 1,
             "requeued": 0,
+            "trimmed": 0,
             "split_calls": 4,
             "stop_reason": "done",
             "sample": str(alerts[2])[:500],
@@ -2130,6 +2128,7 @@ class TestAlertFlush:
             "alerts": 1,
             "dropped": 1,
             "requeued": 0,
+            "trimmed": 0,
             "split_calls": 0,
             "stop_reason": "done",
             "sample": str(alert)[:500],
@@ -2160,6 +2159,7 @@ class TestAlertFlush:
             "alerts": 3,
             "dropped": 0,
             "requeued": 3,
+            "trimmed": 0,
             "sample": str(alerts[0])[:500],  # the first one put back
         }
 
@@ -2179,6 +2179,53 @@ class TestAlertFlush:
         await handler._flush([("a",)])
 
         assert handler._pending_alerts == [alerts[2], *newer]  # the newest three, as before
+
+    @pytest.mark.parametrize(
+        ("unwritten", "staged_meanwhile", "requeued", "trimmed"),
+        [
+            # At the cap exactly: nothing goes.
+            (3, 0, 3, 0),
+            # Two over: the cap takes the two oldest, both of them alerts being put back.
+            (3, 2, 1, 2),
+            # Three over, and the unwritten ones are only two: the cap takes both and the
+            # oldest of the alerts staged meanwhile. None of those put back is kept.
+            (2, 4, 0, 3),
+        ],
+    )
+    async def test_the_alert_report_counts_what_the_cap_kept_and_what_it_trimmed(
+        self,
+        handler,
+        alert_db,
+        alert_reports,
+        monkeypatch,
+        unwritten,
+        staged_meanwhile,
+        requeued,
+        trimmed,
+    ):
+        monkeypatch.setattr(IntervalBAHandler, "_PENDING_ALERTS_MAX", 3)
+        alerts = _stage(handler, unwritten)
+        newer = [_alert(100 + n) for n in range(staged_meanwhile)]
+        outage = TimeoutError("command_timeout")
+
+        async def down(_chains: list[str]) -> None:
+            handler._pending_alerts.extend(newer)  # _observe stages fires mid-insert
+            raise outage
+
+        alert_db.on_alert_call = down
+
+        await handler._flush([("a",)])
+
+        assert handler._pending_alerts == [*alerts, *newer][-3:]
+        exc, context = _the_alert_report(alert_reports, handler)
+        assert exc is outage
+        assert context == {
+            "alerts": unwritten,
+            "dropped": 0,
+            "requeued": requeued,
+            "trimmed": trimmed,
+            "sample": str(alerts[0])[:500],
+        }
 
     @pytest.mark.parametrize("stop", ["outage", "budget", "time", "shutdown"])
     async def test_a_split_that_cannot_finish_requeues_the_unwritten_alerts_in_order(
@@ -2231,6 +2278,7 @@ class TestAlertFlush:
             "alerts": 4,
             "dropped": 0,
             "requeued": 2,
+            "trimmed": 0,
             "split_calls": split_calls,
             "stop_reason": "error" if stop == "outage" else stop,
             "sample": str(alerts[2])[:500],  # the first one put back
@@ -2261,6 +2309,7 @@ class TestAlertFlush:
             "alerts": 4,
             "dropped": 1,
             "requeued": 2,
+            "trimmed": 0,
             "split_calls": 4,
             "stop_reason": "error",
             "sample": str(alerts[0])[:500],  # the first dropped, not the first put back

@@ -1,6 +1,7 @@
 """Number parsing shared by the uw-stream handlers, bounded to the column it feeds.
 
-Callers: the option_trades, flow_alerts, net_flow and off_lit_trades handlers.
+Callers: the option_trades, flow_alerts, net_flow and off_lit_trades handlers, and
+``interval_ba``, which checks an alert row it built with ``fits_numeric`` and ``fits_int``.
 UW sends a number as a JSON number or as a string of one, so every integer column
 goes through ``to_int`` and every NUMERIC column through ``to_decimal`` on its way
 into a row.
@@ -115,6 +116,23 @@ def to_decimal(v: Any, *, precision: int, scale: int) -> Decimal | None:
         return None
     # asyncpg writes a signalling NaN as the same NaN, and it raises on any comparison.
     return Decimal("NaN") if number.is_snan() else number
+
+
+def fits_int(value: Any, *, bits: Literal[32, 64]) -> bool:
+    """True iff Postgres stores ``value`` in an INTEGER (``bits=32``) or BIGINT (64) column.
+
+    The test for a value already in hand, as ``fits_numeric`` is for a NUMERIC column:
+    ``to_int`` parses a raw value and cuts a fraction, this does neither. INTEGER has no
+    NaN or infinity, and a float or Decimal must be a whole number (stricter than
+    asyncpg, whose int4 encoder truncates a fraction; Interval B/A's builder only gives
+    ints, so that never fires today). Never raises for an int, float or Decimal, and
+    makes no number from a huge exponent: the bounds are compared, not the digits built.
+    """
+    low, high = _BOUNDS[bits]
+    if isinstance(value, int):
+        return low <= value <= high
+    number = Decimal(value)
+    return number.is_finite() and number == number.to_integral_value() and low <= number <= high
 
 
 def fits_numeric(value: Any, precision: int, scale: int) -> bool:

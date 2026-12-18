@@ -1,4 +1,4 @@
-"""Unit tests for utils.numbers: to_int, to_decimal and fits_numeric.
+"""Unit tests for utils.numbers: to_int, to_decimal, fits_int and fits_numeric.
 
 The table-driven cases for ``to_int`` pin that it agrees with the four per-handler
 `_to_int` copies it replaced for every value that is finite and in range, and that it
@@ -9,7 +9,8 @@ integer type. The column bounds are Postgres's: INTEGER is int4, BIGINT is int8.
 replaced: the same Decimal, unrounded, for every value that is finite and fits the
 column, and None for a value the column cannot store. NaN is the one non-number it
 keeps. ``fits_numeric`` is the rule underneath; Interval B/A's tests
-(test_interval_ba.py, ``TestOutOfRangeColumns``) cover it through its alert columns.
+(test_interval_ba.py, ``TestOutOfRangeColumns``) cover it through its alert columns,
+and ``fits_int``, the INTEGER twin of it that Interval B/A uses on an alert's counts.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from conftest import (
     largest_in_numeric_column,
     past_the_numeric_column,
 )
-from utils.numbers import fits_numeric, to_decimal, to_int
+from utils.numbers import fits_int, fits_numeric, to_decimal, to_int
 
 ALL_BITS = [32, 64]
 
@@ -173,6 +174,87 @@ def test_an_exponent_past_what_decimal_parses_is_none(bits):
 @pytest.mark.parametrize("v", [12, "12", 12.7, "12.7", Decimal("12.7")], ids=repr)
 def test_the_result_is_a_plain_int(v):
     assert type(to_int(v, bits=32)) is int
+
+
+# ----------------------------------------------------------------------
+# fits_int: the one rule for what an INTEGER or BIGINT column stores
+# ----------------------------------------------------------------------
+
+_BOUNDS = {32: (INT32_MIN, INT32_MAX), 64: (INT64_MIN, INT64_MAX)}
+
+
+@pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
+@pytest.mark.parametrize(
+    "value",
+    [0, 1, -1, 12.0, -12.0, Decimal("12"), Decimal("1E+3"), Decimal("-0"), True],
+    ids=repr,
+)
+def test_fits_int_keeps_a_whole_number_in_range(value, bits):
+    assert fits_int(value, bits=bits) is True
+
+
+@pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
+def test_fits_int_keeps_both_edges_of_the_column(bits):
+    low, high = _BOUNDS[bits]
+
+    assert fits_int(low, bits=bits) is True
+    assert fits_int(high, bits=bits) is True
+    assert fits_int(Decimal(low), bits=bits) is True
+    assert fits_int(Decimal(high), bits=bits) is True
+
+
+@pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
+def test_fits_int_rejects_one_past_either_edge(bits):
+    low, high = _BOUNDS[bits]
+
+    assert fits_int(low - 1, bits=bits) is False
+    assert fits_int(high + 1, bits=bits) is False
+    assert fits_int(Decimal(low - 1), bits=bits) is False
+    assert fits_int(Decimal(high + 1), bits=bits) is False
+    assert fits_int(float(high) * 2, bits=bits) is False
+
+
+def test_fits_int_has_the_width_of_each_type():
+    # One past int32 is inside int64.
+    assert fits_int(INT32_MAX + 1, bits=32) is False
+    assert fits_int(INT32_MAX + 1, bits=64) is True
+    assert fits_int(INT32_MIN - 1, bits=32) is False
+    assert fits_int(INT32_MIN - 1, bits=64) is True
+
+
+@pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
+@pytest.mark.parametrize(
+    "value",
+    [
+        # INTEGER has no NaN or infinity.
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        # A float or Decimal must be a whole number: stricter than asyncpg, whose int4
+        # encoder truncates a fraction.
+        12.5,
+        -12.5,
+        Decimal("12.5"),
+        Decimal("0.1"),
+    ],
+    ids=repr,
+)
+def test_fits_int_rejects_what_is_not_a_whole_number(value, bits):
+    assert fits_int(value, bits=bits) is False
+
+
+@pytest.mark.parametrize("bits", ALL_BITS, ids=lambda b: f"bits={b}")
+def test_fits_int_answers_for_an_enormous_value_without_raising(bits):
+    # No abs(), no int(): a Decimal exponent past the decimal context's own limit
+    # compares like any other.
+    assert fits_int(Decimal("1E+999999999"), bits=bits) is False
+    assert fits_int(Decimal("-1E+999999999"), bits=bits) is False
+    assert fits_int(Decimal("1E-999999999"), bits=bits) is False
+    assert fits_int(10**1000, bits=bits) is False
 
 
 # ----------------------------------------------------------------------
