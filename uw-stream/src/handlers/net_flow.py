@@ -160,9 +160,9 @@ class NetFlowHandler(Handler):
                     "npp": str(net_put_prem),
                     "npv": net_put_vol,
                     # A volume is None for a value the column cannot hold, so the
-                    # raw ones ride along: they show a units change.
-                    "raw_ncv": payload.get("net_call_vol"),
-                    "raw_npv": payload.get("net_put_vol"),
+                    # raw ones ride along, cut like `sample`: they show a units change.
+                    "raw_ncv": str(payload.get("net_call_vol"))[:200],
+                    "raw_npv": str(payload.get("net_put_vol"))[:200],
                 },
             )
             return None

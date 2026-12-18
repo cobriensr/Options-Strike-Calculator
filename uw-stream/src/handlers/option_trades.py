@@ -313,12 +313,12 @@ class OptionTradesHandler(Handler):
                 kind="non_positive_price_or_size",
                 message="option_trades non-positive price/size",
                 # `size` is None for a value the column cannot hold, so the raw one
-                # rides along: it is what shows a units change.
+                # rides along, cut like `sample`: it is what shows a units change.
                 extra={
                     "symbol": symbol,
                     "price": str(price),
                     "size": size,
-                    "raw_size": payload.get("size"),
+                    "raw_size": str(payload.get("size"))[:200],
                 },
             )
             return None

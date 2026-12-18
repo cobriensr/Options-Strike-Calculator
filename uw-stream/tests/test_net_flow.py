@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import db
+from conftest import INT32_MAX, INT32_MIN, NOT_AN_INT32_COLUMN_VALUE
 from handlers.net_flow import _COLUMNS, NetFlowHandler
 from logger_setup import JsonFormatter, rate_limited_log
 from state import state
@@ -144,25 +145,6 @@ class TestRejection:
         assert handler._transform(payload) is None
 
 
-_INT32_MAX = 2**31 - 1
-_INT32_MIN = -(2**31)
-
-# What a volume can arrive as that Postgres INTEGER cannot hold: the two
-# infinities (a string, since orjson rejects a bare one; the old helper raised
-# OverflowError on them), a float infinity, one past each edge of int32, and a
-# string far past it.
-_NOT_AN_INTEGER_COLUMN_VALUE = [
-    "Infinity",
-    "-Infinity",
-    float("inf"),
-    _INT32_MAX + 1,
-    str(_INT32_MAX + 1),
-    _INT32_MIN - 1,
-    "1e10",
-    "1e400",
-]
-
-
 class TestIntegerColumns:
     """net_call_vol and net_put_vol land in INTEGER NOT NULL columns.
 
@@ -172,7 +154,7 @@ class TestIntegerColumns:
     """
 
     @pytest.mark.parametrize("field", ["net_call_vol", "net_put_vol"])
-    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
     def test_a_volume_the_column_cannot_hold_rejects_the_frame(self, handler, payload, field, bad):
         payload[field] = bad
 
@@ -185,17 +167,31 @@ class TestIntegerColumns:
     def test_the_rejection_log_keeps_what_was_sent_as_the_volumes(self, handler, payload):
         # The parsed volume is None for a value the column cannot hold, so the raw
         # ones ride along, one per field so a swapped pair fails.
-        payload["net_call_vol"] = _INT32_MAX + 1
+        payload["net_call_vol"] = INT32_MAX + 1
         payload["net_put_vol"] = "Infinity"
 
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             handler._transform(payload)
 
         (call,) = mock_log.warning.call_args_list
-        assert call.kwargs["extra"]["raw_ncv"] == _INT32_MAX + 1
+        assert call.kwargs["extra"]["raw_ncv"] == str(INT32_MAX + 1)
         assert call.kwargs["extra"]["raw_npv"] == "Infinity"
 
-    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    def test_the_raw_volumes_in_the_rejection_log_are_cut_to_200_characters(self, handler, payload):
+        # A hostile or broken feed can send a volume of any length; the `sample`
+        # field in the other rejection logs is cut at 200 too. Different digits per
+        # field, so a swapped pair fails.
+        payload["net_call_vol"] = "9" * 5000
+        payload["net_put_vol"] = "8" * 5000
+
+        with patch("handlers.net_flow.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_ncv"] == "9" * 200
+        assert call.kwargs["extra"]["raw_npv"] == "8" * 200
+
+    @pytest.mark.parametrize("edge", [INT32_MAX, INT32_MIN])
     def test_a_volume_at_an_int32_edge_is_kept(self, handler, payload, col_idx, edge):
         payload["net_call_vol"] = edge
         payload["net_put_vol"] = str(edge)

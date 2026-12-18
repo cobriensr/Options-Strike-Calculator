@@ -18,6 +18,7 @@ from uuid import UUID
 import pytest
 
 from config import settings
+from conftest import INT32_MAX, INT32_MIN, NOT_AN_INT32_COLUMN_VALUE
 from handlers.interval_ba import SPXWIntervalBAHandler
 from handlers.option_trades import (
     _COLUMNS,
@@ -260,25 +261,6 @@ class TestToDecimal:
         assert _to_decimal("not-a-number") is None
 
 
-_INT32_MAX = 2**31 - 1
-_INT32_MIN = -(2**31)
-
-# What a size or open interest can arrive as that Postgres INTEGER cannot hold:
-# the two infinities (a string, since orjson rejects a bare one; the old helper
-# raised OverflowError on them), a float infinity, one past each edge of int32,
-# and a string far past it.
-_NOT_AN_INTEGER_COLUMN_VALUE = [
-    "Infinity",
-    "-Infinity",
-    float("inf"),
-    _INT32_MAX + 1,
-    str(_INT32_MAX + 1),
-    _INT32_MIN - 1,
-    "1e10",
-    "1e400",
-]
-
-
 class TestIntegerColumns:
     """`size` and `open_interest` land in ws_option_trades INTEGER columns.
 
@@ -290,7 +272,7 @@ class TestIntegerColumns:
     int went on to fail the bind at flush.
     """
 
-    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
     def test_a_size_the_column_cannot_hold_rejects_the_frame(self, handler, payload, bad):
         payload["size"] = bad
 
@@ -303,22 +285,33 @@ class TestIntegerColumns:
         # The parsed size is None for a value the column cannot hold, so the raw
         # one rides along: otherwise a units change would reject every trade with
         # nothing in the log to show why.
-        payload["size"] = _INT32_MAX + 1
+        payload["size"] = INT32_MAX + 1
 
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             handler._transform(payload)
 
         (call,) = mock_log.warning.call_args_list
-        assert call.kwargs["extra"]["raw_size"] == _INT32_MAX + 1
+        assert call.kwargs["extra"]["raw_size"] == str(INT32_MAX + 1)
+
+    def test_the_raw_size_in_the_rejection_log_is_cut_to_200_characters(self, handler, payload):
+        # A hostile or broken feed can send a size of any length; the `sample` field
+        # in the other rejection logs is cut at 200 too.
+        payload["size"] = "9" * 5000
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_size"] == "9" * 200
 
     def test_the_largest_int32_size_is_kept(self, handler, payload, col_idx):
-        payload["size"] = _INT32_MAX
+        payload["size"] = INT32_MAX
 
         row = handler._transform(payload)
 
-        assert row[col_idx["size"]] == _INT32_MAX
+        assert row[col_idx["size"]] == INT32_MAX
 
-    @pytest.mark.parametrize("bad", _NOT_AN_INTEGER_COLUMN_VALUE, ids=repr)
+    @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
     def test_an_open_interest_the_column_cannot_hold_is_written_as_null(
         self, handler, payload, col_idx, bad
     ):
@@ -342,7 +335,7 @@ class TestIntegerColumns:
 
         assert row[col_idx["open_interest"]] is None
 
-    @pytest.mark.parametrize("edge", [_INT32_MAX, _INT32_MIN])
+    @pytest.mark.parametrize("edge", [INT32_MAX, INT32_MIN])
     def test_an_open_interest_at_an_int32_edge_is_kept(self, handler, payload, col_idx, edge):
         payload["open_interest"] = edge
 
