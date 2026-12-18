@@ -722,9 +722,9 @@ def flow_hits_by_vix(
     day is (0, 0), not absent; applying a minimum number of days is the
     caller's job (`FLOW_BY_VIX_MIN_DAYS`).
 
-    None when the source has no `<prefix>_ncp_t1` column. A frame that has the
-    NCP column but not the NPP column raises KeyError, as does one with no
-    `settlement_direction` or `vix` column.
+    None when the source has no `<prefix>_ncp_t1` column, whatever else the
+    frame lacks. Raises KeyError when the NCP column is present but the NPP,
+    `settlement_direction` or `vix` column is missing.
     """
     if f"{prefix}_ncp_t1" not in df.columns:
         return None
