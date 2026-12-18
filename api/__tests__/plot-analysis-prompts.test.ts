@@ -717,12 +717,19 @@ describe('plot-analysis-prompts.ts', () => {
           expect(code).not.toContain('ncp > 0');
         });
 
-        it('flow_by_vix calls flow_leans_up once per source and says the rule beside it', () => {
+        it('flow_by_vix counts each source through flow_hits_by_vix, which takes its calls from flow_leans_up, and says the rule beside it', () => {
           const code = source('flow_by_vix');
 
           expect(code).toContain(
-            'leans_up[prefix] = flow_leans_up(has_dir, prefix, "t1")',
+            'hits = {prefix: flow_hits_by_vix(df, prefix) for prefix, _label in FLOW_BY_VIX_SOURCES}',
           );
+          expect(code).toContain(
+            'flow_hits_by_vix takes the call for each day from flow_leans_up(df, prefix, "t1")',
+          );
+          // The copy describes the code that draws the picture now, not the
+          // inline loop it replaced.
+          expect(code).not.toContain('top_sources');
+          expect(code).not.toContain('leans_up[prefix]');
           expect(prefixes(code).sort()).toEqual(
             ['mt', 'qqq', 'spx', 'spy_etf'].sort(),
           );
@@ -891,8 +898,11 @@ describe('plot-analysis-prompts.ts', () => {
           const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
 
           expect(g).toContain(
-            'at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%',
+            'at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar whose stored interval overlaps 50%',
           );
+          // "implied CI" invites Claude to compute its own interval, which is
+          // what the stored wilson_95 is there to stop.
+          expect(g).not.toContain('implied CI');
           for (const old of [
             '±15pp',
             '[46%, 76%]',
@@ -954,7 +964,7 @@ describe('plot-analysis-prompts.ts', () => {
           const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
 
           expect(g).toContain(
-            'flag any bar where the implied CI overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5)',
+            'flag any bar whose stored interval overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5)',
           );
         });
       });

@@ -1,9 +1,10 @@
 /**
  * POST /api/ml/analyze-plots
  *
- * Runs Claude Sonnet vision analysis on every ML pipeline plot stored
- * in Vercel Blob. Called from GitHub Actions after the nightly pipeline
- * uploads plots. Authenticated via CRON_SECRET Bearer token.
+ * Runs Claude Sonnet vision analysis on the ML pipeline plots (all of them,
+ * or those a body names) stored in Vercel Blob. Called from GitHub Actions
+ * after the nightly pipeline uploads plots. Authenticated via CRON_SECRET
+ * Bearer token.
  *
  * Body (optional): `{ "plots": ["flow_by_vix"] }` analyzes only the named
  * plots, each a PNG basename under ml-plots/latest/, so one write-up can be
@@ -315,15 +316,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const present = new Set(
         allPngBlobs.map((b) => plotNameFromPath(b.pathname)),
       );
-      const unknown = [
+      const missing = [
         ...new Set(namedPlots.filter((name) => !present.has(name))),
       ];
-      if (unknown.length > 0) {
+      if (missing.length > 0) {
         clearInterval(keepalive);
         done({ status: 400 });
         if (!res.headersSent) res.status(400);
         res.write(
-          JSON.stringify({ error: 'Unknown plot', plots: unknown }) + '\n',
+          JSON.stringify({ error: 'Unknown plot', plots: missing }) + '\n',
         );
         return res.end();
       }
