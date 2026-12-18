@@ -784,7 +784,8 @@ class Handler(ABC):
 
         It does no accounting and leaves the cooldown alone: the caller counts the
         ``SplitOutcome`` and decides. ``_safe_flush`` passes ``self._flush`` as
-        ``write``, ``NightHoldHandler._split_held`` its ``_write_rows``.
+        ``write``, ``NightHoldHandler._split_held`` its ``_write_rows``, and
+        ``IntervalBAHandler._write_alerts_or_split`` a write of the alert insert and push.
         """
         outcome = SplitOutcome()
         if len(rows) == 1:
