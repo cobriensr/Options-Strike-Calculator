@@ -1404,7 +1404,7 @@ await section('SYMBOL LIST', printSymbolList);
 await section('ADR', printAdr);
 await section('CALLS', printCallSummary);
 
-if (stopReason && exitCode === 0) exitCode = 2;
+if (stopReason) exitCode = 2;
 writeFileSync(join(OUT_DIR, 'run.log'), `${printed.join('\n')}\n`);
 console.log(`\nrun log: ${join(OUT_DIR, 'run.log')}`);
 process.exit(exitCode);

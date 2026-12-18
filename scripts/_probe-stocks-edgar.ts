@@ -11,9 +11,11 @@
  * Requests. One at a time, 125 ms apart (8 a second, under SEC's 10), each with
  * `User-Agent` from SEC_USER_AGENT and `Accept-Encoding: gzip`. SEC_USER_AGENT
  * is the owner's name and email: it goes only into that header. It is never
- * printed, logged or written: every printed line and saved file the script
- * writes passes through redact(), which replaces its value (and any email in it)
- * by value. With it unset the script exits before any request. A 403 or 429
+ * printed, logged or written: every printed line (run.log included) and every
+ * extracted or derived file passes through redact(), which replaces its value
+ * (and any email in it) by value. raw/ and calls.log are verbatim: raw/ holds
+ * the SEC response bodies, their meta and the request URLs, none of which carry
+ * the header. With it unset the script exits before any request. A 403 or 429
  * stops all further requests for the run (a 403 means the User-Agent was
  * refused).
  *
@@ -269,19 +271,25 @@ function saveCached(stem: string, got: Got): void {
 async function requestOnce(url: string): Promise<Got> {
   const got = emptyGot(url, 'network');
   try {
+    // redirect: 'error' so the User-Agent can never follow a redirect off an
+    // SEC host; a redirect becomes a failed request with its reason in the note.
     const res = await fetch(url, {
       headers: {
         'User-Agent': userAgent,
         'Accept-Encoding': 'gzip',
         Accept: '*/*',
       },
+      redirect: 'error',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    got.status = res.status;
+    const text = await res.text();
+    // Set only once the body has arrived: a failure while reading it must not
+    // leave a status of 200 beside an empty body, which would be cached.
     got.contentType = res.headers.get('content-type') ?? '';
     got.contentEncoding = res.headers.get('content-encoding') ?? '';
-    got.text = await res.text();
-    got.bytes = Buffer.byteLength(got.text);
+    got.text = text;
+    got.bytes = Buffer.byteLength(text);
+    got.status = res.status;
   } catch (err) {
     got.note = errorText(err);
   }
@@ -825,6 +833,23 @@ function annualReportLayout(lines: string[]): Map<string, Section> {
   return out;
 }
 
+const headerKey = (text: string): string =>
+  text
+    .toUpperCase()
+    .replaceAll(/[^A-Z0-9 ]/g, '')
+    .trim();
+
+/**
+ * DUK prints the next item's title as a page header just above that item's
+ * heading ("UNRESOLVED STAFF COMMENTS", then "ITEM 1B. UNRESOLVED STAFF
+ * COMMENTS"), so the previous section would end on it. A last line that opens
+ * the next heading's title is that header, not part of the section.
+ */
+function isRunningHeader(line: string, nextTitle: string): boolean {
+  const key = headerKey(line);
+  return key.length >= 8 && headerKey(nextTitle).startsWith(key);
+}
+
 /**
  * For each wanted item, every heading line for it starts a candidate that runs to
  * the next heading of a later item. The table of contents gives short candidates
@@ -845,11 +870,22 @@ function extractItems(text: string): Extraction {
       const next = headings.find(
         (h) => h.line > start.line && ITEM_ORDER.indexOf(h.item) > rank,
       );
-      const endLine = next ? next.line : lines.length;
+      let endLine = next ? next.line : lines.length;
+      if (
+        next &&
+        endLine - 1 > start.line &&
+        isRunningHeader(lines[endLine - 1] ?? '', next.title)
+      ) {
+        endLine -= 1;
+      }
       return {
         start,
         endLine,
-        chars: (offsets[endLine] ?? 0) - (offsets[start.line] ?? 0),
+        // The saved text is the lines joined by "\n": no newline after the last one.
+        chars: Math.max(
+          0,
+          (offsets[endLine] ?? 0) - (offsets[start.line] ?? 0) - 1,
+        ),
       };
     });
     spans.sort((a, b) => b.chars - a.chars);
@@ -1366,6 +1402,35 @@ async function runIpo(): Promise<FilerDef | null> {
 
 // ── Per-filer steps ──────────────────────────────────────────────────────────
 
+/** Annual-report forms that a plain `form === '10-K'` filter leaves out. */
+const ANNUAL_VARIANT_FORMS = ['10-KT', '10-K/A', '10-KT/A'];
+
+/**
+ * A transition report (10-KT) follows a change of fiscal year end, and an
+ * amendment (10-K/A) can replace the original: either can be newer than the
+ * latest plain 10-K, which then is not the latest annual report.
+ */
+function logAnnualVariants(sub: Submission, latest: Filing | undefined): void {
+  const found = ANNUAL_VARIANT_FORMS.map((form) => ({
+    form,
+    rows: newestFirst(sub.recent, form),
+  })).filter((v) => v.rows.length > 0);
+  if (found.length === 0) {
+    log(
+      `   other annual-type forms in recent (${ANNUAL_VARIANT_FORMS.join(', ')}): none`,
+    );
+    return;
+  }
+  for (const { form, rows } of found) {
+    const newest = rows[0];
+    if (!newest) continue;
+    const newer = !latest || newest.filingDate > latest.filingDate;
+    log(
+      `   ${form}: ${rows.length} in recent; newest ${newest.accession} filed ${newest.filingDate} for period ${newest.reportDate}${newer ? '  <- NEWER than the latest annual form above: a plain 10-K filter would be stale' : ''}`,
+    );
+  }
+}
+
 async function stepSubmissions(state: FilerState): Promise<void> {
   const sub = await loadSubmission(state.cik);
   if (!sub) throw new Error('submissions not fetched');
@@ -1385,6 +1450,7 @@ async function stepSubmissions(state: FilerState): Promise<void> {
   log(
     `   10-K rows in recent: ${tenKs.length}; 40-F rows in recent: ${fortyFs.length}${noTenK}`,
   );
+  logAnnualVariants(sub, latest);
   state.annual = latest ?? null;
   const a = state.annual;
   if (a) {
@@ -1667,8 +1733,12 @@ async function runFiler(def: FilerDef): Promise<void> {
 // ── The readers' other inputs: AAPL, JPM, O ──────────────────────────────────
 
 const CDA_START = /^compensation discussion (?:and|&) analysis\b/i;
+// An end heading must be the whole line (an optional "| running header" apart):
+// a wrapped cross-reference such as "Compensation Table-2025, 2024, and 2023."
+// starts a line the same way a heading does, and ended AAPL's section a quarter
+// early. The Compensation Committee Report is inside the section, not its end.
 const CDA_END =
-  /^(?:compensation committee report|report of the .{0,60}committee|executive compensation tables?|summary compensation table|compensation tables?|pay versus performance|ceo pay ratio|director compensation|compensation policies and practices)\b/i;
+  /^(?:(?:executive )?compensation tables?|pay versus performance|ceo pay ratio|director compensation)(?: \| .{0,40})?$/i;
 
 interface Cda {
   chars: number;
@@ -1679,7 +1749,6 @@ interface Cda {
 
 function extractCda(text: string): { cda: Cda | null; starts: number } {
   const lines = text.split('\n');
-  const offsets = lineOffsets(lines);
   const starts: number[] = [];
   const ends: number[] = [];
   lines.forEach((line, i) => {
@@ -1690,14 +1759,14 @@ function extractCda(text: string): { cda: Cda | null; starts: number } {
   for (const s of starts) {
     const e = ends.find((x) => x > s);
     const endLine = e ?? Math.min(lines.length, s + 4000);
-    const chars = (offsets[endLine] ?? 0) - (offsets[s] ?? 0);
-    if (!best || chars > best.chars) {
+    const text = lines.slice(s, endLine).join('\n');
+    if (!best || text.length > best.chars) {
       best = {
-        chars,
+        chars: text.length,
         startTitle: lines[s] ?? '',
         endTitle:
           e === undefined ? '(no end heading; capped)' : (lines[e] ?? ''),
-        text: lines.slice(s, endLine).join('\n'),
+        text,
       };
     }
   }
@@ -1963,7 +2032,12 @@ const LEASE_TAGS = [
   'OperatingLeaseLiabilityCurrent',
   'OperatingLeaseLiabilityNoncurrent',
 ] as const;
-/** FMP's latest annual period end, from probe-out/fmp (balance-sheet-statement, annual). */
+/**
+ * FMP's latest annual period end, from probe-out/fmp (balance-sheet-statement,
+ * annual). These dates and the FMP figures printed below were copied from the
+ * Task 0.1 run on 2026-12-17 (FMP Basic plan), not read at run time: a later FMP
+ * re-run (the Ultimate plan, say) may show other numbers than the ones printed here.
+ */
 const FMP_ANNUAL_END: Record<string, string> = {
   AAPL: '2026-09-26',
   WMT: '2026-01-31',
@@ -1974,7 +2048,7 @@ function runLeases(): void {
     '\n=== Leases from companyfacts (AAPL, WMT) for the B4 comparison with FMP capitalLeaseObligations* ===',
   );
   log(
-    '   FMP (Task 0.1) latest annual: AAPL 2026-09-26 FY2026 capitalLeaseObligationsCurrent 0 and NonCurrent 0; WMT 2026-01-31 FY2026 current 2,487,000,000 and non-current 19,846,000,000',
+    '   FMP (Task 0.1 run of 2026-12-17, Basic plan; copied by hand, not read now) latest annual: AAPL 2026-09-26 FY2026 capitalLeaseObligationsCurrent 0 and NonCurrent 0; WMT 2026-01-31 FY2026 current 2,487,000,000 and non-current 19,846,000,000',
   );
   for (const ticker of ['AAPL', 'WMT']) {
     const facts = states.get(ticker)?.facts;
@@ -1984,7 +2058,7 @@ function runLeases(): void {
     }
     const fmpEnd = FMP_ANNUAL_END[ticker] ?? '';
     log(
-      `   ${ticker} (FMP's annual period end ${fmpEnd}); newest 4 period ends per tag, newest-filed fact for each:`,
+      `   ${ticker} (FMP's annual period end ${fmpEnd}); newest 4 period ends per tag, the fact from the filing that first reported each period end (a later restated value is shown beside it):`,
     );
     for (const tag of LEASE_TAGS) {
       const list = factList(facts, 'us-gaap', tag);
@@ -1992,18 +2066,28 @@ function runLeases(): void {
         log(`      ${tag}: absent from us-gaap`);
         continue;
       }
-      const byEnd = new Map<string, Fact>();
+      // One row per period end: the earliest-filed fact (the filing that first
+      // reported the period), not a later filing's comparative column.
+      const first = new Map<string, Fact>();
+      const last = new Map<string, Fact>();
       for (const f of list) {
-        const old = byEnd.get(f.end);
-        if (!old || f.filed > old.filed) byEnd.set(f.end, f);
+        const early = first.get(f.end);
+        if (!early || f.filed < early.filed) first.set(f.end, f);
+        const late = last.get(f.end);
+        if (!late || f.filed > late.filed) last.set(f.end, f);
       }
-      const rows = [...byEnd.values()]
+      const rows = [...first.values()]
         .sort((a, b) => b.end.localeCompare(a.end))
         .slice(0, 4)
-        .map(
-          (f) =>
-            `${f.end}${f.end === fmpEnd ? '(=FMP date)' : ''} ${fmtNum(f.val)} ${f.unit} [fy ${f.fy} ${f.fp} ${f.form}, filed ${f.filed}]`,
-        );
+        .map((f) => {
+          const late = last.get(f.end);
+          const restated =
+            late && late.val !== f.val
+              ? `; restated to ${fmtNum(late.val)} in the ${late.form} filed ${late.filed}`
+              : '';
+          const fmpMark = f.end === fmpEnd ? '(=FMP date)' : '';
+          return `${f.end}${fmpMark} ${fmtNum(f.val)} ${f.unit} [first reported in fy ${f.fy} ${f.fp} ${f.form}, filed ${f.filed}${restated}]`;
+        });
       log(`      ${tag}: ${rows.join(' | ')}`);
     }
     const leaseish = tagNames(facts, 'us-gaap').filter((t) =>
@@ -2258,7 +2342,7 @@ await section('PAGING', runPaging);
 await section('CALLS', printCallSummary);
 await section('MANIFEST', writeManifest);
 
-if (stopReason && exitCode === 0) exitCode = 2;
+if (stopReason) exitCode = 2;
 writeFileSync(join(OUT_DIR, 'run.log'), `${printed.join('\n')}\n`);
 console.log(`\nrun log: ${join(OUT_DIR, 'run.log')}`);
 process.exit(exitCode);
