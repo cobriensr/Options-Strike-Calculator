@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-17T21:15:24+00:00",
+  "generated_at": "2026-12-18T21:37:04+00:00",
   "dataset": {
-    "total_days": 158,
+    "total_days": 159,
     "labeled_days": 22,
     "date_range": [
       "2026-02-11",
-      "2026-12-15"
+      "2026-12-17"
     ]
   },
   "health": {
@@ -70,6 +70,124 @@
         "correct": 7,
         "total": 18,
         "rate": 0.389
+      }
+    },
+    "flow_by_vix": {
+      "Mkt Tide": {
+        "15-20": {
+          "correct": 5,
+          "total": 7,
+          "rate": 0.714,
+          "wilson_95": [
+            0.359,
+            0.918
+          ]
+        },
+        "20-25": {
+          "correct": 5,
+          "total": 9,
+          "rate": 0.556,
+          "wilson_95": [
+            0.267,
+            0.811
+          ]
+        },
+        "25+": {
+          "correct": 4,
+          "total": 6,
+          "rate": 0.667,
+          "wilson_95": [
+            0.3,
+            0.903
+          ]
+        }
+      },
+      "QQQ Flow": {
+        "15-20": {
+          "correct": 6,
+          "total": 7,
+          "rate": 0.857,
+          "wilson_95": [
+            0.487,
+            0.974
+          ]
+        },
+        "20-25": {
+          "correct": 3,
+          "total": 9,
+          "rate": 0.333,
+          "wilson_95": [
+            0.121,
+            0.646
+          ]
+        },
+        "25+": {
+          "correct": 2,
+          "total": 6,
+          "rate": 0.333,
+          "wilson_95": [
+            0.097,
+            0.7
+          ]
+        }
+      },
+      "SPY ETF": {
+        "15-20": {
+          "correct": 6,
+          "total": 7,
+          "rate": 0.857,
+          "wilson_95": [
+            0.487,
+            0.974
+          ]
+        },
+        "20-25": {
+          "correct": 4,
+          "total": 9,
+          "rate": 0.444,
+          "wilson_95": [
+            0.189,
+            0.733
+          ]
+        },
+        "25+": {
+          "correct": 2,
+          "total": 6,
+          "rate": 0.333,
+          "wilson_95": [
+            0.097,
+            0.7
+          ]
+        }
+      },
+      "SPX Flow": {
+        "15-20": {
+          "correct": 1,
+          "total": 7,
+          "rate": 0.143,
+          "wilson_95": [
+            0.026,
+            0.513
+          ]
+        },
+        "20-25": {
+          "correct": 7,
+          "total": 9,
+          "rate": 0.778,
+          "wilson_95": [
+            0.453,
+            0.937
+          ]
+        },
+        "25+": {
+          "correct": 1,
+          "total": 6,
+          "rate": 0.167,
+          "wilson_95": [
+            0.03,
+            0.564
+          ]
+        }
       }
     },
     "top_range_predictors": [
