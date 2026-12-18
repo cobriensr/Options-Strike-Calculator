@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -133,7 +134,8 @@ class TestTransformRejection:
 
 # ----------------------------------------------------------------------
 # Integer columns: all eleven are nullable INTEGER, so a value the column cannot
-# hold is written as NULL, quietly, and never rejects the alert or raises.
+# hold is written as NULL and never rejects the alert or raises. (It is reported to
+# Sentry once a minute; see TestSentryForUnusableValues.)
 # ----------------------------------------------------------------------
 
 _INTEGER_COLUMNS = [
@@ -191,7 +193,8 @@ class TestIntegerColumns:
 
 # ----------------------------------------------------------------------
 # Decimal columns: all eight are nullable NUMERIC, so a value the column cannot
-# hold is written as NULL, quietly, and never rejects the alert or raises. The
+# hold is written as NULL and never rejects the alert or raises, and is reported to
+# Sentry once a minute like an integer one. The
 # precision and scale are the migration's (#108, uw-stream/sql/001_ws_flow_alerts.sql).
 # ----------------------------------------------------------------------
 
@@ -277,6 +280,109 @@ class TestDecimalColumns:
 
         capture.assert_not_called()
         assert len(handler._batch) == 1
+
+
+# ----------------------------------------------------------------------
+# Sentry: every one of those columns is nullable, so a value no column can hold is
+# written as NULL and the alert is kept, and each such value that was sent is reported
+# once a minute (``utils.unusable``, ``unusable_value_nulled``). The flow-alerts handler
+# rejects no alert for a number, so this is its only error kind.
+# ----------------------------------------------------------------------
+
+_BAD_FOR_ANY_COLUMN = ["Infinity", "not-a-number", "1e400"]
+
+
+class TestSentryForUnusableValues:
+    @pytest.mark.parametrize("column", [*_INTEGER_COLUMNS, *_DECIMAL_COLUMNS])
+    @pytest.mark.parametrize("bad", _BAD_FOR_ANY_COLUMN, ids=repr)
+    def test_an_unusable_value_is_written_as_null_with_one_sentry_error(
+        self, handler, payload, sentry_alerts, column, bad
+    ):
+        payload[column] = bad
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[_COL[column]] is None
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        message, kwargs = sentry_alerts.events[0]
+        assert message == "flow-alerts value no column can hold, written as NULL"
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {"component": "flow-alerts", "kind": "unusable_value_nulled"}
+        assert kwargs["context"]["column"] == column
+        assert kwargs["context"]["raw"] == bad
+
+    @pytest.mark.parametrize(("column", "bad"), _BAD_DECIMALS, ids=repr)
+    def test_a_value_past_its_own_column_is_reported_with_that_column(
+        self, handler, payload, sentry_alerts, column, bad
+    ):
+        payload[column] = bad
+
+        handler._transform(payload)
+
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["context"]["column"] == column
+
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_an_absent_value_in_every_column_sends_nothing(
+        self, handler, payload, sentry_alerts, absent
+    ):
+        for column in [*_INTEGER_COLUMNS, *_DECIMAL_COLUMNS]:
+            payload[column] = absent
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert sentry_alerts.events == []
+
+    def test_a_column_missing_from_the_frame_sends_nothing(self, handler, payload, sentry_alerts):
+        for column in [*_INTEGER_COLUMNS, *_DECIMAL_COLUMNS]:
+            payload.pop(column, None)
+
+        assert handler._transform(payload) is not None
+        assert sentry_alerts.events == []
+
+    def test_the_fixture_alert_sends_nothing(self, handler, payload, sentry_alerts):
+        assert handler._transform(payload) is not None
+        assert sentry_alerts.events == []
+
+    def test_a_burst_of_bad_frames_is_one_event_per_window(self, handler, payload, sentry_alerts):
+        for column in [*_INTEGER_COLUMNS, *_DECIMAL_COLUMNS]:
+            for _ in range(5):
+                handler._transform({**payload, column: "Infinity"})
+
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]  # 95 bad values, one event
+
+        sentry_alerts.advance(61.0)
+        handler._transform({**payload, "price": "Infinity"})
+        assert sentry_alerts.kinds == ["unusable_value_nulled"] * 2
+
+    def test_a_second_bad_frame_inside_the_window_sends_no_second_event(
+        self, handler, payload, sentry_alerts
+    ):
+        handler._transform({**payload, "price": "Infinity"})
+        sentry_alerts.advance(30.0)
+        handler._transform({**payload, "volume": "Infinity"})
+
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["context"]["column"] == "price"  # the head's
+
+    def test_the_raw_value_is_cut_to_200_characters(self, handler, payload, sentry_alerts):
+        handler._transform({**payload, "price": "9" * 5000})
+
+        assert sentry_alerts.events[0][1]["context"]["raw"] == "9" * 200
+
+    def test_a_rejected_alert_is_a_warning_and_sends_nothing(
+        self, handler, payload, sentry_alerts, service_log_records
+    ):
+        del payload["option_chain"]
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+        assert [r.kind for r in service_log_records if r.levelno == logging.WARNING] == [
+            "missing_option_chain"
+        ]
 
 
 # ----------------------------------------------------------------------

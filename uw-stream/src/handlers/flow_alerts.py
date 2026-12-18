@@ -20,6 +20,7 @@ Side-channel work this handler does NOT do (and shouldn't):
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -27,9 +28,14 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import numbers, occ_parser, ticker_classify, timestamps
+from utils import occ_parser, ticker_classify, timestamps, unusable
 
 _TABLE = "ws_flow_alerts"
+# The nullable NUMERIC and INTEGER columns: ``numbers.to_decimal`` / ``to_int``, plus an
+# error to Sentry (once a minute, scope ``flow-alerts``) for a value that was sent and
+# that no column can hold. See ``utils.unusable``.
+_decimal = partial(unusable.nullable_decimal, "flow-alerts")
+_int = partial(unusable.nullable_int, "flow-alerts")
 # Must stay in sync with the unique index in
 # uw-stream/sql/001_ws_flow_alerts.sql — UW's per-alert `id` UUID.
 _CONFLICT_COLS = ["ws_alert_id"]
@@ -183,26 +189,31 @@ class FlowAlertsHandler(Handler):
             timestamps.parse_timestamp(payload.get("end_time")),
             # Every price, premium and ratio column below is NUMERIC and nullable, and so
             # is each of the eleven INTEGER count columns: a value that does not fit is
-            # written as NULL, and none rejects the alert.
-            numbers.to_decimal(payload.get("price"), precision=12, scale=4),
-            numbers.to_decimal(payload.get("underlying_price"), precision=12, scale=4),
-            numbers.to_decimal(payload.get("bid"), precision=12, scale=4),
-            numbers.to_decimal(payload.get("ask"), precision=12, scale=4),
-            numbers.to_int(payload.get("volume"), bits=32),
-            numbers.to_int(payload.get("total_size"), bits=32),
-            numbers.to_decimal(payload.get("total_premium"), precision=18, scale=2),
-            numbers.to_decimal(payload.get("total_ask_side_prem"), precision=18, scale=2),
-            numbers.to_decimal(payload.get("total_bid_side_prem"), precision=18, scale=2),
-            numbers.to_int(payload.get("open_interest"), bits=32),
-            numbers.to_decimal(payload.get("volume_oi_ratio"), precision=10, scale=4),
-            numbers.to_int(payload.get("trade_count"), bits=32),
-            numbers.to_int(payload.get("expiry_count"), bits=32),
-            numbers.to_int(payload.get("ask_vol"), bits=32),
-            numbers.to_int(payload.get("bid_vol"), bits=32),
-            numbers.to_int(payload.get("no_side_vol"), bits=32),
-            numbers.to_int(payload.get("mid_vol"), bits=32),
-            numbers.to_int(payload.get("multi_vol"), bits=32),
-            numbers.to_int(payload.get("stock_multi_vol"), bits=32),
+            # written as NULL, and none rejects the alert. One that was sent is reported
+            # once a minute (``utils.unusable``).
+            _decimal("price", payload.get("price"), precision=12, scale=4),
+            _decimal("underlying_price", payload.get("underlying_price"), precision=12, scale=4),
+            _decimal("bid", payload.get("bid"), precision=12, scale=4),
+            _decimal("ask", payload.get("ask"), precision=12, scale=4),
+            _int("volume", payload.get("volume"), bits=32),
+            _int("total_size", payload.get("total_size"), bits=32),
+            _decimal("total_premium", payload.get("total_premium"), precision=18, scale=2),
+            _decimal(
+                "total_ask_side_prem", payload.get("total_ask_side_prem"), precision=18, scale=2
+            ),
+            _decimal(
+                "total_bid_side_prem", payload.get("total_bid_side_prem"), precision=18, scale=2
+            ),
+            _int("open_interest", payload.get("open_interest"), bits=32),
+            _decimal("volume_oi_ratio", payload.get("volume_oi_ratio"), precision=10, scale=4),
+            _int("trade_count", payload.get("trade_count"), bits=32),
+            _int("expiry_count", payload.get("expiry_count"), bits=32),
+            _int("ask_vol", payload.get("ask_vol"), bits=32),
+            _int("bid_vol", payload.get("bid_vol"), bits=32),
+            _int("no_side_vol", payload.get("no_side_vol"), bits=32),
+            _int("mid_vol", payload.get("mid_vol"), bits=32),
+            _int("multi_vol", payload.get("multi_vol"), bits=32),
+            _int("stock_multi_vol", payload.get("stock_multi_vol"), bits=32),
             _to_bool(payload.get("has_multileg")),
             _to_bool(payload.get("has_sweep")),
             _to_bool(payload.get("has_floor")),
