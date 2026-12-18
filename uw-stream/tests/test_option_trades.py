@@ -18,14 +18,20 @@ from uuid import UUID
 import pytest
 
 from config import settings
-from conftest import INT32_MAX, INT32_MIN, NOT_AN_INT32_COLUMN_VALUE
+from conftest import (
+    INT32_MAX,
+    INT32_MIN,
+    NOT_AN_INT32_COLUMN_VALUE,
+    NOT_ANY_NUMERIC_COLUMN_VALUE,
+    largest_in_numeric_column,
+    past_the_numeric_column,
+)
 from handlers.interval_ba import SPXWIntervalBAHandler
 from handlers.option_trades import (
     _COLUMNS,
     OptionTradesHandler,
     _derive_side,
     _to_bool,
-    _to_decimal,
     _to_uuid,
 )
 from state import state
@@ -242,23 +248,190 @@ class TestSideDerivation:
         assert _derive_side(tags) == expected
 
 
-class TestToDecimal:
-    """Type coercion for the priced columns (price, IV, delta, etc.)."""
+# The nullable NUMERIC columns `_transform` fills from UW, with the precision and scale
+# the migration (#109) gave them. `price` is NUMERIC(12, 4) NOT NULL, so it rejects.
+_NULLABLE_DECIMAL_TYPES = {
+    "underlying_price": (12, 4),
+    "implied_volatility": (10, 6),
+    "delta": (10, 6),
+}
+_NULLABLE_DECIMALS = list(_NULLABLE_DECIMAL_TYPES)
+# Every bad price: what no column holds, and the two ways to be past NUMERIC(12, 4).
+_BAD_PRICES = [*NOT_ANY_NUMERIC_COLUMN_VALUE, *past_the_numeric_column(12, 4)]
+# Every (column, bad value) pair for the nullable columns, each past its own column.
+_BAD_NULLABLE_DECIMALS = [
+    (column, bad)
+    for column, (precision, scale) in _NULLABLE_DECIMAL_TYPES.items()
+    for bad in [*NOT_ANY_NUMERIC_COLUMN_VALUE, *past_the_numeric_column(precision, scale)]
+]
+# What UW could send for a NaN, in the spellings Decimal parses and a Python float.
+_NANS = ["NaN", "sNaN", "-NaN", "nan", float("nan")]
 
-    def test_empty_string_returns_none(self):
-        # UW occasionally sends "" for absent numeric fields; coalesce to
-        # None so the column lands NULL rather than raising.
-        assert _to_decimal("") is None
 
-    def test_none_returns_none(self):
-        assert _to_decimal(None) is None
+class TestAbsentDecimals:
+    """UW occasionally sends "" or garbage for an absent numeric field; the column
+    lands NULL rather than raising. (The parse itself is tested in test_numbers.py.)"""
 
-    def test_numeric_string_parses(self):
-        assert _to_decimal("0.55") == Decimal("0.55")
+    @pytest.mark.parametrize("absent", ["", None, "not-a-number"], ids=repr)
+    def test_a_nullable_decimal_that_is_absent_is_null(self, handler, payload, col_idx, absent):
+        for column in _NULLABLE_DECIMALS:
+            payload[column] = absent
 
-    def test_garbage_string_returns_none(self):
-        # InvalidOperation/ValueError on a non-numeric string is swallowed.
-        assert _to_decimal("not-a-number") is None
+        row = handler._transform(payload)
+
+        assert row is not None
+        for column in _NULLABLE_DECIMALS:
+            assert row[col_idx[column]] is None
+
+    @pytest.mark.parametrize("absent", ["", None, "not-a-number"], ids=repr)
+    def test_a_price_that_is_absent_rejects_the_frame(self, handler, payload, absent):
+        payload["price"] = absent
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+
+
+class TestDecimalColumns:
+    """Price, underlying_price, implied_volatility and delta are NUMERIC columns.
+
+    `price` is NOT NULL, so a value the column cannot hold rejects the frame at
+    ``_transform`` through ``non_positive_price_or_size``, as an unparseable one does.
+    The other three are nullable, so one the column cannot hold writes the row with
+    NULL there, with no log line. Neither raises: before this, a NaN price raised
+    InvalidOperation at ``price <= 0``, and an infinity or a too-wide value went on to
+    fail the insert at flush (Postgres 22003, or asyncpg's DataError at the bind).
+    """
+
+    @pytest.mark.parametrize("bad", _BAD_PRICES, ids=repr)
+    def test_a_price_the_column_cannot_hold_rejects_the_frame(self, handler, payload, bad):
+        payload["price"] = bad
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+
+    @pytest.mark.parametrize("nan", _NANS, ids=repr)
+    def test_a_nan_price_rejects_the_frame_without_raising(self, handler, payload, nan):
+        # An ordered comparison on a Decimal NaN raises InvalidOperation, which
+        # `_add_row` reports to Sentry (unlimited, no counter) and drops the frame for.
+        payload["price"] = nan
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+
+    def test_the_rejection_log_keeps_what_was_sent_as_the_price(self, handler, payload):
+        # The parsed price is None for a value the column cannot hold, and NaN for a
+        # NaN, so the raw one rides along, as `raw_size` does.
+        payload["price"] = "1e400"
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_price"] == "1e400"
+
+    def test_the_raw_price_in_the_rejection_log_is_cut_to_200_characters(self, handler, payload):
+        # A hostile or broken feed can send a price of any length, as it can a size.
+        payload["price"] = "9" * 5000
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_price"] == "9" * 200
+
+    def test_the_largest_price_the_column_holds_is_kept(self, handler, payload, col_idx):
+        payload["price"] = largest_in_numeric_column(12, 4)
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["price"]] == Decimal("99999999.9999")
+
+    def test_a_price_with_more_places_than_the_scale_is_kept_unrounded(
+        self, handler, payload, col_idx
+    ):
+        # Postgres rounds on insert; Interval B/A's premium is price * size on this value.
+        payload["price"] = "0.5512345"
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["price"]].as_tuple() == Decimal("0.5512345").as_tuple()
+
+    @pytest.mark.parametrize(("column", "bad"), _BAD_NULLABLE_DECIMALS, ids=repr)
+    def test_a_decimal_the_column_cannot_hold_is_written_as_null(
+        self, handler, payload, col_idx, column, bad
+    ):
+        others = {c: payload[c] for c in _NULLABLE_DECIMALS if c != column}
+        payload[column] = bad
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        # The rest of the row is untouched.
+        assert row[col_idx["price"]] == Decimal("0.55")
+        assert row[col_idx["size"]] == 25
+        for other, sent in others.items():
+            assert row[col_idx[other]] == Decimal(sent)
+        assert mock_log.warning.call_count == 0
+
+    @pytest.mark.parametrize("column", _NULLABLE_DECIMALS)
+    def test_the_largest_value_the_column_holds_is_kept(self, handler, payload, col_idx, column):
+        precision, scale = _NULLABLE_DECIMAL_TYPES[column]
+        payload[column] = largest_in_numeric_column(precision, scale)
+
+        row = handler._transform(payload)
+
+        assert row[col_idx[column]] == Decimal(payload[column])
+
+    @pytest.mark.parametrize("column", _NULLABLE_DECIMALS)
+    @pytest.mark.parametrize("nan", _NANS, ids=repr)
+    def test_a_nan_in_a_nullable_decimal_is_stored_as_nan_pending_open_question_6(
+        self, handler, payload, col_idx, column, nan
+    ):
+        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
+        # cannot store", and it is kept as it always was. Whether it should become NULL
+        # is an owner decision (open question 6 of the spec): flip this test, and
+        # `to_decimal`, when it is made. A signalling NaN is stored as a quiet one.
+        payload[column] = nan
+
+        row = handler._transform(payload)
+
+        stored = row[col_idx[column]]
+        assert stored.is_nan()
+        assert not stored.is_snan()
+
+    def test_the_iv_spelling_is_bounded_too(self, handler, payload, col_idx):
+        del payload["implied_volatility"]
+        payload["iv"] = "Infinity"
+
+        row = handler._transform(payload)
+
+        assert row[col_idx["implied_volatility"]] is None
+
+    @pytest.mark.parametrize("handler_cls", [OptionTradesHandler, SPXWIntervalBAHandler])
+    @pytest.mark.parametrize("field", ["price", *_NULLABLE_DECIMALS])
+    @pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity", "1e1000000"], ids=repr)
+    def test_a_bad_decimal_does_not_reach_the_exception_report(
+        self, payload, handler_cls, field, bad
+    ):
+        # `_add_row` reports anything `_transform` raises, to Sentry, and drops the
+        # frame. A value that is merely unusable must be handled before that.
+        h = handler_cls()
+        payload[field] = bad
+
+        with patch("handlers.base.capture_exception") as capture:
+            h._add_row(payload)
+
+        capture.assert_not_called()
+        # price is NOT NULL, so its frame is dropped; the nullable ones still land.
+        assert len(h._batch) == (0 if field == "price" else 1)
 
 
 class TestIntegerColumns:

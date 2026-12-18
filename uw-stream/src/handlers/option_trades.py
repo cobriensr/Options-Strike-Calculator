@@ -28,7 +28,6 @@ normalise on the way in. The raw payload is preserved verbatim in
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
 from operator import itemgetter
 from time import monotonic
 from typing import Any
@@ -300,11 +299,14 @@ class OptionTradesHandler(Handler):
             state.handler(self.name).bad_stamps += 1
             return None
 
-        price = _to_decimal(payload.get("price"))
-        # ws_option_trades.size is INTEGER NOT NULL: a size that is not a number
-        # or does not fit comes back None and is rejected below.
+        # ws_option_trades.price is NUMERIC(12, 4) NOT NULL: a price that is not a
+        # number or does not fit comes back None and is rejected below.
+        price = numbers.to_decimal(payload.get("price"), precision=12, scale=4)
+        # ws_option_trades.size is INTEGER NOT NULL, likewise.
         size = numbers.to_int(payload.get("size"), bits=32)
-        if price is None or price <= 0 or size is None or size <= 0:
+        # A NaN price passes to_decimal (Postgres stores NaN), but an ordered comparison
+        # on it raises InvalidOperation, so it is rejected before `price <= 0`.
+        if price is None or price.is_nan() or price <= 0 or size is None or size <= 0:
             # Non-positive trade fields are unusable — the v4 detector
             # filters them out anyway (`price > 0` upstream), so reject
             # at ingest to keep table noise down.
@@ -312,12 +314,14 @@ class OptionTradesHandler(Handler):
                 scope="option_trades",
                 kind="non_positive_price_or_size",
                 message="option_trades non-positive price/size",
-                # `size` is None for a value the column cannot hold, so the raw one
-                # rides along, cut like `sample`: it is what shows a units change.
+                # `price` and `size` are None for a value the column cannot hold, and
+                # `price` is NaN for a NaN, so the raw ones ride along, cut like
+                # `sample`: they are what shows a units change.
                 extra={
                     "symbol": symbol,
                     "price": str(price),
                     "size": size,
+                    "raw_price": str(payload.get("price"))[:200],
                     "raw_size": str(payload.get("size"))[:200],
                 },
             )
@@ -335,10 +339,12 @@ class OptionTradesHandler(Handler):
             executed_at,
             price,
             size,
-            _to_decimal(payload.get("underlying_price")),
+            # The next three are NUMERIC and nullable (12, 4; 10, 6; 10, 6): a value
+            # that does not fit is written as NULL.
+            numbers.to_decimal(payload.get("underlying_price"), precision=12, scale=4),
             side,
-            _to_decimal(_first(payload, "implied_volatility", "iv")),
-            _to_decimal(payload.get("delta")),
+            numbers.to_decimal(_first(payload, "implied_volatility", "iv"), precision=10, scale=6),
+            numbers.to_decimal(payload.get("delta"), precision=10, scale=6),
             # INTEGER, nullable: a value that does not fit is written as NULL.
             numbers.to_int(_first(payload, "open_interest", "oi"), bits=32),
             _to_bool(payload.get("canceled")) or False,
@@ -372,7 +378,7 @@ class OptionTradesHandler(Handler):
 # here rather than imported to keep each handler self-contained; the
 # helpers are short and trivial enough that the duplication beats a
 # shared module that both files would have to import. The exception is
-# integer parsing, which is bounded to a column's type and so lives once,
+# number parsing, which is bounded to a column's type and so lives once,
 # in utils/numbers.py.
 # ----------------------------------------------------------------------
 
@@ -417,15 +423,6 @@ def _derive_side(tags: Any) -> str:
         if isinstance(tag, str) and tag in _TAG_TO_SIDE:
             return _TAG_TO_SIDE[tag]
     return "no_side"
-
-
-def _to_decimal(v: Any) -> Decimal | None:
-    if v is None or v == "":
-        return None
-    try:
-        return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
 
 
 def _to_bool(v: Any) -> bool | None:

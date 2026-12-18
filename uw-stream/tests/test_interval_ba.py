@@ -638,6 +638,45 @@ class TestRejectedStamp:
 
 
 # ----------------------------------------------------------------------
+# A price the column cannot hold: the inherited _transform returns None, so _observe never runs
+# ----------------------------------------------------------------------
+
+
+class TestRejectedPrice:
+    @pytest.mark.parametrize(
+        "bad",
+        ["Infinity", "-Infinity", "NaN", "sNaN", "1e400", "1e1000000", "100000000"],
+        ids=repr,
+    )
+    def test_a_price_the_column_cannot_hold_never_reaches_the_bucket(
+        self, handler, base_payload, monkeypatch, bad
+    ):
+        """An infinite price used to pass ``_transform``, so the contract's bucket premium
+        became Infinity and every later tick in that bucket raised in ``_observe``
+        (``stage=interval_ba_observe``). A NaN price raised at ``price <= 0``. Both are
+        rejected before ``_observe`` now, so the bucket's premium stays finite.
+        """
+        captured: list[Exception] = []
+        monkeypatch.setattr(
+            interval_ba_mod, "capture_exception", lambda exc, **_kwargs: captured.append(exc)
+        )
+        chain = "SPXW260512C07360000"
+        # $100 a tick: well under the $250K floor, so no alert is queued either way.
+        good = {"executed_at_ms": _BUCKET_ANCHOR_MS + 60_000, "price": "0.10", "size": 10}
+        assert handler._transform(_payload(base_payload, **good)) is not None
+
+        bad_payload = _payload(base_payload, **{**good, "price": bad})
+        assert handler._transform(bad_payload) is None
+
+        # A later good tick in the same bucket still lands: nothing raised, nothing queued.
+        assert handler._transform(_payload(base_payload, **good)) is not None
+        assert captured == []
+        assert handler._pending_alerts == []
+        (bucket,) = handler._ticks[chain].values()
+        assert [tick.premium for tick in bucket] == [Decimal("100.00")] * 2
+
+
+# ----------------------------------------------------------------------
 # Memory bound: stale-chain eviction from self._ticks
 # ----------------------------------------------------------------------
 
@@ -1376,16 +1415,21 @@ class TestObserveChecksTheAlertRow:
         assert handler._pending_alerts[0][_AI["underlying_price"]].is_nan()
         assert reports == []
 
-    def test_an_infinite_underlying_price_is_nulled_and_the_alert_is_kept(
+    def test_an_infinite_underlying_price_is_nulled_at_the_raw_parse_and_the_alert_is_kept(
         self,
         handler,
         base_payload,
         reports,
     ):
+        # `OptionTradesHandler._transform` writes NULL for a value the raw column cannot
+        # hold, so the alert is built from a NULL and the alert-side bounds check has
+        # nothing to report. That check still guards the row: the `_bounded_alert_row`
+        # tests above feed it the value directly, and `99999999.995` above gets past the
+        # raw column (NUMERIC(12, 4)) and not this one (NUMERIC(10, 2)).
         handler._transform(_alert_tick(base_payload, underlying_price="Infinity"))
         assert len(handler._pending_alerts) == 1
         assert handler._pending_alerts[0][_AI["underlying_price"]] is None
-        assert len(reports) == 1
+        assert reports == []
 
     def test_a_size_past_int32_is_rejected_before_it_can_become_an_alert(
         self,
@@ -2389,21 +2433,18 @@ class TestAlertFlush:
             )
         ]
 
-    def test_a_tiny_underlying_price_is_nulled_and_the_alert_is_kept(
+    def test_a_tiny_underlying_price_is_nulled_at_the_raw_parse_and_the_alert_is_kept(
         self, handler, base_payload, reports
     ):
         """asyncpg's encoder rejects ``Decimal('1E-20000')`` ("exponent is too small"), so
-        the bounds check treats it like any other nullable value the database cannot take."""
+        the raw-tick parse writes NULL for it, as for any nullable value the database
+        cannot take. The alert is built from that NULL, so the alert-side bounds check
+        has nothing to report (it still guards the row: see ``TestBoundedAlertRow``)."""
         handler._transform(_alert_tick(base_payload, underlying_price="1E-20000"))
 
         (row,) = handler._pending_alerts
         assert row[_AI["underlying_price"]] is None
-        assert len(reports) == 1
-        assert reports[0][1]["context"] == {
-            "option_chain": "SPXW260512C07360000",
-            "columns": {"underlying_price": "1E-20000"},
-            "outcome": "kept with those columns NULL",
-        }
+        assert reports == []
 
     async def test_a_tiny_underlying_price_alert_is_committed_with_it_null_and_pushed_once(
         self, handler, base_payload, alert_db, notified, alert_reports
