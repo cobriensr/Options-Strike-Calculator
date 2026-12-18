@@ -120,8 +120,13 @@ const asNumber = (v: unknown): number =>
 const stringsOf = (v: unknown): string[] =>
   asArray(v).map((x) => (typeof x === 'string' ? x : ''));
 
+/** An error's message plus its cause's: fetch fails with "fetch failed" and keeps the reason (a redirect, a refused connection) in `cause`. */
 function errorText(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
+  let text = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? err.cause : undefined;
+  if (cause instanceof Error && cause.message !== '') {
+    text += `: ${cause.message}`;
+  }
   return text.length > 300 ? `${text.slice(0, 300)}...` : text;
 }
 
@@ -839,15 +844,26 @@ const headerKey = (text: string): string =>
     .replaceAll(/[^A-Z0-9 ]/g, '')
     .trim();
 
+const PAGE_NUMBER_RE = /^\d{1,4}$/;
+const ALL_CAPS_HEADER_RE = /^[A-Z][A-Z ,&'-]{6,58}[A-Z]$/;
+
 /**
  * DUK prints the next item's title as a page header just above that item's
  * heading ("UNRESOLVED STAFF COMMENTS", then "ITEM 1B. UNRESOLVED STAFF
  * COMMENTS"), so the previous section would end on it. A last line that opens
- * the next heading's title is that header, not part of the section.
+ * the next heading's title is that header, not part of the section. The header
+ * can also word the title differently ("INDEPENDENT ACCOUNTANTS" above "ITEM 9.
+ * CHANGES IN AND DISAGREEMENTS WITH ACCOUNTANTS ..."): a short all-caps line
+ * straight after a bare page number is a page header too.
  */
-function isRunningHeader(line: string, nextTitle: string): boolean {
+function isRunningHeader(
+  line: string,
+  previous: string,
+  nextTitle: string,
+): boolean {
   const key = headerKey(line);
-  return key.length >= 8 && headerKey(nextTitle).startsWith(key);
+  if (key.length >= 8 && headerKey(nextTitle).startsWith(key)) return true;
+  return PAGE_NUMBER_RE.test(previous) && ALL_CAPS_HEADER_RE.test(line);
 }
 
 /**
@@ -873,8 +889,12 @@ function extractItems(text: string): Extraction {
       let endLine = next ? next.line : lines.length;
       if (
         next &&
-        endLine - 1 > start.line &&
-        isRunningHeader(lines[endLine - 1] ?? '', next.title)
+        endLine - 2 > start.line &&
+        isRunningHeader(
+          lines[endLine - 1] ?? '',
+          lines[endLine - 2] ?? '',
+          next.title,
+        )
       ) {
         endLine -= 1;
       }
@@ -1759,14 +1779,14 @@ function extractCda(text: string): { cda: Cda | null; starts: number } {
   for (const s of starts) {
     const e = ends.find((x) => x > s);
     const endLine = e ?? Math.min(lines.length, s + 4000);
-    const text = lines.slice(s, endLine).join('\n');
-    if (!best || text.length > best.chars) {
+    const body = lines.slice(s, endLine).join('\n');
+    if (!best || body.length > best.chars) {
       best = {
-        chars: text.length,
+        chars: body.length,
         startTitle: lines[s] ?? '',
         endTitle:
           e === undefined ? '(no end heading; capped)' : (lines[e] ?? ''),
-        text,
+        text: body,
       };
     }
   }
@@ -2112,7 +2132,7 @@ function runTaxPaid(): void {
     '\n=== Cash paid for income taxes from companyfacts (R13: AAPL and JPM) ===',
   );
   log(
-    '   FMP (Task 0.1) shows AAPL FY2026 incomeTaxesPaid 0 with a Q4 of -26.555B, and JPM 2025 Q3 at -1.512B',
+    '   FMP (Task 0.1 run of 2026-12-17, Basic plan; copied by hand, not read now) shows AAPL FY2026 incomeTaxesPaid 0 with a Q4 of -26.555B, and JPM 2025 Q3 at -1.512B',
   );
   for (const ticker of ['AAPL', 'JPM']) {
     const facts = states.get(ticker)?.facts;
