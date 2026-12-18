@@ -38,7 +38,7 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import timestamps
+from utils import timestamps, unusable
 
 _ET = ZoneInfo("America/New_York")
 
@@ -189,18 +189,29 @@ class GexStrikeExpiryHandler(Handler):
         # ``Decimal`` parses "NaN", "sNaN" and "Infinity", and ``_flush`` sorts
         # and hashes on the strike: a NaN raises InvalidOperation in the sort and
         # an sNaN raises TypeError in the dedupe dict, so one such frame costs the
-        # whole batch. ``is_finite`` runs before anything else touches the strike
-        # because comparing or hashing an sNaN raises. Only the strike is checked:
-        # ``_to_decimal`` also parses price and the Greek columns, where a
-        # non-finite value is stored as-is.
-        strike = _to_decimal(payload.get("strike"))
+        # whole batch. ``_to_decimal`` returns None for a NaN, quiet or signalling,
+        # before anything compares or hashes it, and ``is_finite`` is the check
+        # that keeps an infinity out of the NUMERIC(12, 4) NOT NULL strike. Either
+        # one rejects the frame. A strike UW sent that is unusable is an error, so
+        # it reaches Sentry once a minute; a missing or empty one stays the warning.
+        raw_strike = payload.get("strike")
+        strike = _to_decimal(raw_strike)
         if strike is None or not strike.is_finite():
-            rate_limited_log.warning(
-                scope="gex_strike_expiry",
-                kind="missing_strike",
-                message="gex_strike_expiry missing, unparseable or non-finite strike",
-                extra={"ticker": ticker, "raw_strike": payload.get("strike")},
-            )
+            extra = {"ticker": ticker, "raw_strike": raw_strike}
+            if unusable.was_sent(raw_strike):
+                rate_limited_log.error(
+                    scope="gex_strike_expiry",
+                    kind="unusable_numeric_field",
+                    message="gex_strike_expiry strike no column can hold",
+                    extra=extra,
+                )
+            else:
+                rate_limited_log.warning(
+                    scope="gex_strike_expiry",
+                    kind="missing_strike",
+                    message="gex_strike_expiry missing strike",
+                    extra=extra,
+                )
             return None
 
         ts_minute = _ms_epoch_to_minute(payload.get("timestamp"))
@@ -219,31 +230,34 @@ class GexStrikeExpiryHandler(Handler):
             expiry,
             strike,
             ts_minute,
-            _to_decimal(payload.get("price")),
-            _to_decimal(payload.get("call_gamma_oi")),
-            _to_decimal(payload.get("put_gamma_oi")),
-            _to_decimal(payload.get("call_charm_oi")),
-            _to_decimal(payload.get("put_charm_oi")),
-            _to_decimal(payload.get("call_vanna_oi")),
-            _to_decimal(payload.get("put_vanna_oi")),
-            _to_decimal(payload.get("call_gamma_vol")),
-            _to_decimal(payload.get("put_gamma_vol")),
-            _to_decimal(payload.get("call_charm_vol")),
-            _to_decimal(payload.get("put_charm_vol")),
-            _to_decimal(payload.get("call_vanna_vol")),
-            _to_decimal(payload.get("put_vanna_vol")),
-            _to_decimal(payload.get("call_gamma_ask_vol")),
-            _to_decimal(payload.get("call_gamma_bid_vol")),
-            _to_decimal(payload.get("put_gamma_ask_vol")),
-            _to_decimal(payload.get("put_gamma_bid_vol")),
-            _to_decimal(payload.get("call_charm_ask_vol")),
-            _to_decimal(payload.get("call_charm_bid_vol")),
-            _to_decimal(payload.get("put_charm_ask_vol")),
-            _to_decimal(payload.get("put_charm_bid_vol")),
-            _to_decimal(payload.get("call_vanna_ask_vol")),
-            _to_decimal(payload.get("call_vanna_bid_vol")),
-            _to_decimal(payload.get("put_vanna_ask_vol")),
-            _to_decimal(payload.get("put_vanna_bid_vol")),
+            # Price and the 24 Greeks are unconstrained NUMERIC and nullable: a value
+            # UW sent that is not usable (NaN, or text that is not a number) is written
+            # as NULL and reported once a minute (``_decimal``).
+            _decimal(payload, "price"),
+            _decimal(payload, "call_gamma_oi"),
+            _decimal(payload, "put_gamma_oi"),
+            _decimal(payload, "call_charm_oi"),
+            _decimal(payload, "put_charm_oi"),
+            _decimal(payload, "call_vanna_oi"),
+            _decimal(payload, "put_vanna_oi"),
+            _decimal(payload, "call_gamma_vol"),
+            _decimal(payload, "put_gamma_vol"),
+            _decimal(payload, "call_charm_vol"),
+            _decimal(payload, "put_charm_vol"),
+            _decimal(payload, "call_vanna_vol"),
+            _decimal(payload, "put_vanna_vol"),
+            _decimal(payload, "call_gamma_ask_vol"),
+            _decimal(payload, "call_gamma_bid_vol"),
+            _decimal(payload, "put_gamma_ask_vol"),
+            _decimal(payload, "put_gamma_bid_vol"),
+            _decimal(payload, "call_charm_ask_vol"),
+            _decimal(payload, "call_charm_bid_vol"),
+            _decimal(payload, "put_charm_ask_vol"),
+            _decimal(payload, "put_charm_bid_vol"),
+            _decimal(payload, "call_vanna_ask_vol"),
+            _decimal(payload, "call_vanna_bid_vol"),
+            _decimal(payload, "put_vanna_ask_vol"),
+            _decimal(payload, "put_vanna_bid_vol"),
             payload,  # raw_payload — forward-compat against schema additions
         )
 
@@ -315,20 +329,41 @@ class GexStrikeExpiryHandler(Handler):
 
 
 def _to_decimal(v: Any) -> Decimal | None:
-    """Parse a UW JSON-stringy numeric. ``""`` and missing → None.
+    """Parse a UW JSON-stringy numeric. ``""``, missing, unparseable and NaN → None.
 
     UW emits Greek values as strings; the gex channel family also emits
     occasional ``""`` on fields that aren't computable for the bar
     (per the unusual-whales-websocket skill). Treat those as NULL rather
     than 0 so downstream queries can distinguish "absent" from "exactly
     zero exposure."
+
+    A NaN, quiet or signalling, is not stored (owner decision 2026-12-18, open
+    question 6 of the spec), though these columns are unconstrained NUMERIC and
+    would take one. It is refused here, before anything compares or hashes it: an
+    sNaN raises on both. An infinity still passes: the same columns store it, and
+    whether it should become NULL is a data change the owner has not decided.
     """
     if v is None or v == "":
         return None
     try:
-        return Decimal(str(v))
+        number = Decimal(str(v))
     except (InvalidOperation, ValueError):
         return None
+    return None if number.is_nan() else number
+
+
+def _decimal(payload: dict, column: str) -> Decimal | None:
+    """``_to_decimal`` of ``payload[column]`` for a nullable column.
+
+    A value UW sent that parses to None (NaN, or text that is not a number) is written as
+    NULL and reported through ``utils.unusable``, at most once a minute. ``""`` and a
+    missing key are None and send nothing. A number costs the parse and one None check.
+    """
+    raw = payload.get(column)
+    value = _to_decimal(raw)
+    if value is None and unusable.was_sent(raw):
+        unusable.report_nulled("gex_strike_expiry", column, raw)
+    return value
 
 
 def _to_date(v: Any) -> date | None:

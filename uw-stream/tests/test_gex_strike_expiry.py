@@ -9,6 +9,7 @@ rejection logic at the handler boundary.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -299,23 +300,26 @@ class TestBadStampCount:
         assert _metrics().bad_stamps == 0
 
 
-# The strings ``Decimal`` parses to a non-finite value. Only the quoted form can
-# reach the handler: the router's ``orjson.loads`` rejects a bare NaN or
+# The strings a strike can arrive as that are not a finite number: the non-finite
+# spellings ``Decimal`` parses, and text that is not a number at all. Only the quoted
+# form can reach the handler: the router's ``orjson.loads`` rejects a bare NaN or
 # Infinity token, but a JSON string holding one is valid JSON.
-_NON_FINITE_STRIKES = ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "inf"]
+_UNUSABLE_STRIKES = ["NaN", "-NaN", "sNaN", "Infinity", "-Infinity", "inf", "abc"]
 
 
-class TestNonFiniteStrike:
-    """A strike that is not a finite number is rejected like a missing one.
+class TestUnusableStrike:
+    """A strike UW sent that is not a finite number is rejected, and reported to Sentry.
 
     ``_flush`` sorts and dedupes on the strike. A NaN strike sharing a
     (ticker, expiry) with another row raises ``decimal.InvalidOperation`` in the
     sort, and an sNaN raises ``TypeError`` (unhashable) in the dedupe dict, even
-    alone. Either way ``_safe_flush`` lost the whole batch before any DB call.
+    alone. Either way ``_safe_flush`` lost the whole batch before any DB call, so the
+    frame is rejected in ``_transform``, one at a time. A strike that is missing or
+    empty is the old ``missing_strike`` warning and sends nothing.
     """
 
-    @pytest.mark.parametrize("bad", _NON_FINITE_STRIKES)
-    def test_non_finite_strike_is_rejected_with_the_missing_strike_warning(
+    @pytest.mark.parametrize("bad", _UNUSABLE_STRIKES)
+    def test_an_unusable_strike_is_rejected_with_the_unusable_numeric_field_error(
         self, handler, payload, bad
     ):
         payload["strike"] = bad
@@ -323,14 +327,82 @@ class TestNonFiniteStrike:
         with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
+        (call,) = mock_log.error.call_args_list
+        assert call.kwargs["scope"] == "gex_strike_expiry"
+        assert call.kwargs["kind"] == "unusable_numeric_field"
+        assert "no column can hold" in call.kwargs["message"]
+        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_strike": bad}
+        assert _warning_kinds(mock_log) == []
+
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_a_missing_or_empty_strike_keeps_the_missing_strike_warning(
+        self, handler, payload, absent
+    ):
+        payload["strike"] = absent
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
         (call,) = mock_log.warning.call_args_list
         assert call.kwargs["scope"] == "gex_strike_expiry"
         assert call.kwargs["kind"] == "missing_strike"
-        assert "non-finite" in call.kwargs["message"]
-        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_strike": bad}
+        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_strike": absent}
+        assert mock_log.error.call_args_list == []
 
-    @pytest.mark.parametrize("bad", _NON_FINITE_STRIKES)
-    def test_non_finite_strike_frame_adds_no_row_and_reports_nothing(self, handler, payload, bad):
+    def test_a_strike_missing_from_the_frame_keeps_the_missing_strike_warning(
+        self, handler, payload
+    ):
+        del payload["strike"]
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["missing_strike"]
+        assert mock_log.error.call_args_list == []
+
+    @pytest.mark.parametrize("bad", _UNUSABLE_STRIKES)
+    def test_an_unusable_strike_sends_one_sentry_error(self, handler, payload, sentry_alerts, bad):
+        payload["strike"] = bad
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
+        message, kwargs = sentry_alerts.events[0]
+        assert message == "gex_strike_expiry strike no column can hold"
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {
+            "component": "gex_strike_expiry",
+            "kind": "unusable_numeric_field",
+        }
+        assert kwargs["context"]["ticker"] == "SPY"
+        assert kwargs["context"]["raw_strike"] == bad
+
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_a_missing_or_empty_strike_sends_nothing(
+        self, handler, payload, sentry_alerts, service_log_records, absent
+    ):
+        payload["strike"] = absent
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+        warnings = [r.kind for r in service_log_records if r.levelno == logging.WARNING]
+        assert warnings == ["missing_strike"]
+
+    def test_a_burst_of_bad_strikes_is_one_event_per_window(self, handler, payload, sentry_alerts):
+        for _ in range(1000):
+            assert handler._transform({**payload, "strike": "NaN"}) is None
+
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
+
+        sentry_alerts.advance(61.0)
+        handler._transform({**payload, "strike": "NaN"})
+        assert sentry_alerts.kinds == ["unusable_numeric_field"] * 2
+
+    @pytest.mark.parametrize("bad", _UNUSABLE_STRIKES)
+    def test_an_unusable_strike_frame_adds_no_row_and_does_not_reach_the_exception_report(
+        self, handler, payload, bad
+    ):
         payload["strike"] = bad
 
         with patch("handlers.base.capture_exception") as mock_capture:
@@ -360,26 +432,8 @@ class TestNonFiniteStrike:
         assert row is not None
         assert row[col_idx["strike"]] == expected
 
-    @pytest.mark.parametrize("field", ["price", "call_gamma_oi", "put_vanna_bid_vol"])
-    @pytest.mark.parametrize("bad", ["NaN", "Infinity"])
-    def test_non_finite_price_or_greek_is_still_stored_as_is(
-        self, handler, payload, col_idx, field, bad
-    ):
-        # Scope pin, not an endorsement: these columns are unconstrained NUMERIC,
-        # and whether a NaN or Infinity there should become NULL is a data change
-        # the owner has not decided. Only the strike (a conflict-key column the
-        # flush sorts on) is rejected.
-        payload[field] = bad
-
-        row = handler._transform(payload)
-
-        assert row is not None
-        stored = row[col_idx[field]]
-        assert not stored.is_finite()
-        assert str(stored) == bad
-
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("bad", _NON_FINITE_STRIKES)
+    @pytest.mark.parametrize("bad", _UNUSABLE_STRIKES)
     async def test_one_bad_strike_does_not_cost_the_batch_its_good_rows(
         self, handler, payload, col_idx, bad
     ):
@@ -406,6 +460,184 @@ class TestNonFiniteStrike:
             Decimal("5015"),
             Decimal("5020"),
         ]
+
+
+# ``price`` and the 24 Greek columns: unconstrained NUMERIC, nullable, in table order.
+_DECIMAL_COLUMNS = _COLUMNS[_COLUMNS.index("price") : _COLUMNS.index("raw_payload")]
+
+
+def test_the_decimal_columns_are_price_and_the_24_greeks():
+    # The tests below run over every one of them, so the slice must be the right one.
+    assert len(_DECIMAL_COLUMNS) == 25
+    assert _DECIMAL_COLUMNS[:2] == ["price", "call_gamma_oi"]
+    assert _DECIMAL_COLUMNS[-1] == "put_vanna_bid_vol"
+
+
+class TestUnusablePriceAndGreeks:
+    """A price or Greek UW sent that is not a usable number is NULL, and reported once a minute.
+
+    NaN is not stored (owner decision 2026-12-18, open question 6 of the spec), and
+    neither is text that is not a number. The columns are nullable, so the row is kept
+    with NULL there and the report is ``unusable_value_nulled``, as for the other
+    handlers' nullable columns. A value that is missing or ``""`` is NULL and sends
+    nothing. ``sentry_alerts`` (conftest.py) is the real throttle on a fake clock with
+    ``capture_message`` recorded.
+    """
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    def test_a_nan_in_any_of_the_columns_is_null_with_the_row_kept_and_one_report(
+        self, handler, payload, col_idx, sentry_alerts, column
+    ):
+        control = handler._transform(dict(payload))
+        payload[column] = "NaN"
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        # Everything else is what the frame carried before: ``raw_payload`` is the
+        # payload itself, so it is left out of the comparison.
+        for name, i in col_idx.items():
+            if name not in {column, "raw_payload"}:
+                assert row[i] == control[i], name
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        message, kwargs = sentry_alerts.events[0]
+        assert message == "gex_strike_expiry value no column can hold, written as NULL"
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {"component": "gex_strike_expiry", "kind": "unusable_value_nulled"}
+        assert kwargs["context"]["column"] == column
+        assert kwargs["context"]["raw"] == "NaN"
+
+    @pytest.mark.parametrize("column", ["price", "call_gamma_oi"])
+    @pytest.mark.parametrize(
+        "nan", ["NaN", "sNaN", "-nan", "-sNaN", "NAN12", float("nan")], ids=repr
+    )
+    def test_every_spelling_of_nan_is_null_and_reported(
+        self, handler, payload, col_idx, sentry_alerts, column, nan
+    ):
+        payload[column] = nan
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["context"]["raw"] == str(nan)
+
+    @pytest.mark.parametrize("column", ["price", "put_charm_bid_vol"])
+    def test_text_that_is_not_a_number_is_null_and_reported(
+        self, handler, payload, col_idx, sentry_alerts, column
+    ):
+        payload[column] = "abc"
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["context"]["column"] == column
+        assert sentry_alerts.events[0][1]["context"]["raw"] == "abc"
+
+    def test_the_raw_value_in_the_report_is_cut_to_200_characters(
+        self, handler, payload, sentry_alerts
+    ):
+        payload["call_gamma_oi"] = "x" * 5000
+
+        handler._transform(payload)
+
+        assert sentry_alerts.events[0][1]["context"]["raw"] == "x" * 200
+
+    def test_two_bad_frames_inside_a_minute_send_one_event_and_the_next_window_another(
+        self, handler, payload, sentry_alerts
+    ):
+        handler._transform({**payload, "price": "NaN"})
+        sentry_alerts.advance(30.0)
+        handler._transform({**payload, "call_gamma_oi": "abc"})  # a different column, same window
+
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["context"]["column"] == "price"  # the head's
+
+        sentry_alerts.advance(31.0)
+        handler._transform({**payload, "put_gamma_oi": "NaN"})
+        assert sentry_alerts.kinds == ["unusable_value_nulled"] * 2
+        assert sentry_alerts.events[1][1]["context"]["column"] == "put_gamma_oi"
+
+    def test_a_burst_of_bad_frames_is_one_event(self, handler, payload, sentry_alerts):
+        for _ in range(1000):
+            assert handler._transform({**payload, "price": "sNaN"}) is not None
+
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_an_empty_value_is_null_and_sends_nothing(
+        self, handler, payload, col_idx, sentry_alerts, column, absent
+    ):
+        payload[column] = absent
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        assert sentry_alerts.events == []
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    def test_a_column_missing_from_the_frame_is_null_and_sends_nothing(
+        self, handler, payload, col_idx, sentry_alerts, column
+    ):
+        del payload[column]
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        assert sentry_alerts.events == []
+
+    def test_a_good_frame_sends_nothing(self, handler, payload, sentry_alerts):
+        assert handler._transform(payload) is not None
+        assert sentry_alerts.events == []
+
+    def test_a_frame_rejected_for_something_else_does_not_report_its_values(
+        self, handler, payload, sentry_alerts
+    ):
+        # The values are parsed after the checks that reject a frame, so a frame dropped
+        # for its timestamp is not also an event for its NaN.
+        payload["timestamp"] = "Infinity"
+        payload["price"] = "NaN"
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+
+    @pytest.mark.parametrize("column", ["price", "call_gamma_oi", "put_vanna_bid_vol"])
+    @pytest.mark.parametrize("bad", ["NaN", "sNaN", "abc"])
+    def test_a_bad_value_does_not_reach_the_exception_report(self, handler, payload, column, bad):
+        payload[column] = bad
+
+        with patch("handlers.base.capture_exception") as mock_capture:
+            handler._add_row(payload)
+
+        mock_capture.assert_not_called()
+        assert len(handler._batch) == 1
+
+    @pytest.mark.parametrize("column", ["price", "call_gamma_oi", "put_vanna_bid_vol"])
+    @pytest.mark.parametrize("infinity", ["Infinity", "-Infinity"])
+    def test_an_infinity_is_still_stored_as_is_pending_owner(
+        self, handler, payload, col_idx, sentry_alerts, column, infinity
+    ):
+        # Scope pin, not an endorsement. These columns are unconstrained NUMERIC, which
+        # stores Infinity on Postgres 14 and later (the five other tables' columns have
+        # a precision and do not). Whether it should become NULL is a data change the
+        # owner has not decided, so it is stored and sends no event. When the decision
+        # lands, this is the one test to flip.
+        payload[column] = infinity
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] == Decimal(infinity)
+        assert not row[col_idx[column]].is_finite()
+        assert sentry_alerts.events == []
 
 
 class TestEmptyStringNumericQuirk:
@@ -444,6 +676,19 @@ class TestHelperFunctions:
 
     def test_to_decimal_handles_garbage(self):
         assert _to_decimal("not a number") is None
+
+    @pytest.mark.parametrize(
+        "nan",
+        ["NaN", "-NaN", "nan", "NaN12", "sNaN", "-sNaN", float("nan"), Decimal("NaN")],
+        ids=repr,
+    )
+    def test_to_decimal_returns_none_for_a_nan_quiet_or_signalling(self, nan):
+        # Before anything compares or hashes it: an sNaN raises on both.
+        assert _to_decimal(nan) is None
+
+    @pytest.mark.parametrize("infinity", ["Infinity", "-Infinity", "inf"])
+    def test_to_decimal_still_passes_an_infinity_pending_owner(self, infinity):
+        assert _to_decimal(infinity) == Decimal(infinity)
 
     def test_to_date_iso_string(self):
         assert _to_date("2026-05-01") == date(2026, 5, 1)
