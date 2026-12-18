@@ -31,20 +31,30 @@
  *                      file shows as "not fetched")
  *   --tickers=AAPL,O   only these tickers (default AAPL,JPM,O). The synthesis
  *                      runs only when AAPL is among them.
- * spend.log gets one line per paid call, and the hard cap counts every line in
- * it, across runs and --refetch: before each call, if the total is at or over
- * SPEND_CAP_USD the run stops, says why and exits 2.
+ * spend.log gets one line per call that returned a message, and the hard cap
+ * counts every line in it, across runs and --refetch: before each call, if the
+ * total is at or over SPEND_CAP_USD the run stops, says why and exits 2. The
+ * cap counts only completed calls: a call that was billed but returned no
+ * message (a timeout, a 5xx in mid-stream) has no line, so the true bill can run
+ * past the total shown.
+ *
+ * A saved refusal (an HTTP 4xx answer) is replayed only for the forced
+ * tool_choice check, whose 400 is the finding. Every other call ignores a saved
+ * error file and calls again, still under the cap.
  *
  * Cost. Dollars are computed from `usage` at the per-million-token rates in
- * RATES. Cache reads are billed at the RATES cacheRead figure, cache writes at
- * 1.25x the input rate for the 5-minute TTL and 2x for the 1-hour TTL (a write
- * with no TTL split counts as 5-minute). When a response carries
- * `usage.iterations` (a fallback run), the dearer of the top-level and the
- * per-iteration sums is kept, so a fallback hop is never undercounted.
+ * OPUS_RATE and FABLE_RATE. Cache reads are billed at each rate's cacheRead
+ * figure, cache writes at 1.25x the input rate for the 5-minute TTL and 2x for
+ * the 1-hour TTL (a write with no TTL split counts as 5-minute). When a
+ * response carries `usage.iterations` (a fallback run), the dearer of the
+ * top-level and the per-iteration sums is kept, so a fallback hop is never
+ * undercounted.
  *
  * Never prints a key: every line and every saved file passes through redact(),
  * which removes the values of ANTHROPIC_API_KEY and FRED_API_KEY and anything
- * shaped like an Anthropic key. The printed output is saved as run.log.
+ * shaped like an Anthropic key. Each run's printed output is appended to
+ * run.log under a header with the run's start time and whether it was
+ * disk-only or live.
  *
  * Run from the repo root:
  *   npx tsx scripts/_probe-stocks-claude.ts
@@ -80,6 +90,8 @@ const PROBE_OUT = join(
 const OUT_DIR = join(PROBE_OUT, 'claude');
 const EDGAR_DIR = join(PROBE_OUT, 'edgar');
 const SPEND_LOG = join(OUT_DIR, 'spend.log');
+const RUN_LOG = join(OUT_DIR, 'run.log');
+const RUN_STARTED = new Date().toISOString();
 mkdirSync(OUT_DIR, { recursive: true });
 
 const REFETCH = process.argv.includes('--refetch');
@@ -250,7 +262,8 @@ interface SavedError {
 
 interface Saved {
   name: string;
-  savedAt: string;
+  /** When the call was sent, not when the response came back. */
+  startedAt: string;
   model: string;
   endpoint: 'messages' | 'beta.messages';
   effort: string | null;
@@ -345,14 +358,22 @@ interface CallSpec {
   inputChars: number;
   /** Sends the request and returns the final message. */
   send: () => Promise<unknown>;
+  /**
+   * Keep an HTTP 4xx answer as the result and replay it from disk. Only for a
+   * call whose refusal is the finding; any other call lets the error stop its
+   * section and ignores a saved error file.
+   */
+  keepError?: boolean;
 }
 
 interface Done {
   saved: Saved | null;
   source: 'network' | 'disk' | 'none';
-  stale: boolean;
   note: string;
 }
+
+/** Calls that went to the network in this run, whether or not they succeeded. */
+let networkCalls = 0;
 
 function savedPath(name: string): string {
   return join(OUT_DIR, `${name}.json`);
@@ -390,27 +411,31 @@ function savedErrorOf(
 
 async function runCall(spec: CallSpec): Promise<Done> {
   const requestHash = sha256(JSON.stringify(spec.body));
-  const onDisk = REFETCH ? null : readSaved(spec.name);
+  const found = REFETCH ? null : readSaved(spec.name);
+  // A saved error is replayed only where the refusal is the finding.
+  const onDisk =
+    found && (found.outcome !== 'error' || spec.keepError) ? found : null;
   if (onDisk) {
-    const stale = onDisk.requestHash !== requestHash;
-    const note = stale
-      ? 'STALE: the request changed since this response was saved; it is reused, and --refetch would spend again'
-      : '';
-    return { saved: onDisk, source: 'disk', stale, note };
+    const note =
+      onDisk.requestHash === requestHash
+        ? ''
+        : 'STALE: the request changed since this response was saved; it is reused, and --refetch would spend again';
+    return { saved: onDisk, source: 'disk', note };
   }
   if (OFFLINE) {
     return {
       saved: null,
       source: 'none',
-      stale: false,
-      note: 'not on disk and --offline is set',
+      note: found
+        ? 'only a saved error is on disk, and it is not replayed for this call; --offline is set'
+        : 'not on disk and --offline is set',
     };
   }
   assertBudget(spec.name);
 
   const base = {
     name: spec.name,
-    savedAt: new Date().toISOString(),
+    startedAt: new Date().toISOString(),
     model: spec.model,
     endpoint: spec.endpoint,
     effort: spec.effort,
@@ -421,6 +446,7 @@ async function runCall(spec: CallSpec): Promise<Done> {
   const started = Date.now();
   let saved: Saved;
   try {
+    networkCalls += 1;
     const final = await spec.send();
     const message = JSON.parse(JSON.stringify(final)) as MsgLike;
     const cost = messageCost(message, spec.model);
@@ -445,6 +471,7 @@ async function runCall(spec: CallSpec): Promise<Done> {
       );
     }
     if (
+      !spec.keepError ||
       !(err instanceof Anthropic.APIError) ||
       typeof err.status !== 'number' ||
       !isKeptRefusal(err.status)
@@ -465,11 +492,11 @@ async function runCall(spec: CallSpec): Promise<Done> {
   if (saved.costUsd > 0) {
     appendFileSync(
       SPEND_LOG,
-      `${JSON.stringify({ at: saved.savedAt, name: spec.name, model: spec.model, costUsd: saved.costUsd })}\n`,
+      `${JSON.stringify({ startedAt: saved.startedAt, name: spec.name, model: spec.model, costUsd: saved.costUsd })}\n`,
     );
   }
   writeFileSync(savedPath(spec.name), redact(JSON.stringify(saved, null, 2)));
-  return { saved, source: 'network', stale: false, note: '' };
+  return { saved, source: 'network', note: '' };
 }
 
 // ── The manifest and the readers' inputs (from the EDGAR probe) ───────────────
@@ -1210,6 +1237,30 @@ function normalizeQuote(t: string): string {
     .trim();
 }
 
+/** One quote and the texts it must be found in (each already normalized). */
+interface QuoteCheck {
+  quote: string;
+  texts: string[];
+}
+
+/** How long the quotes are, in words: the prompt allows at most 60. */
+interface QuoteWords {
+  under5: number;
+  over60: number;
+  max: number;
+}
+
+const wordsIn = (t: string): number => t.split(/\s+/).filter(Boolean).length;
+
+function quoteWordStats(quotes: string[]): QuoteWords {
+  const counts = quotes.map(wordsIn);
+  return {
+    under5: counts.filter((n) => n < 5).length,
+    over60: counts.filter((n) => n > 60).length,
+    max: counts.reduce((m, n) => Math.max(m, n), 0),
+  };
+}
+
 interface Analysis {
   stopReason: string;
   /** ok, a refusal, a truncation, a JSON error or a schema error, in words. */
@@ -1218,6 +1269,7 @@ interface Analysis {
   quotesTotal: number;
   quotesVerified: number;
   failedQuotes: string[];
+  quoteWords: QuoteWords;
   tokens: {
     input: number;
     output: number;
@@ -1227,7 +1279,17 @@ interface Analysis {
   };
 }
 
-function analyse(msg: MsgLike, schema: z.ZodType, source: string): Analysis {
+/**
+ * Reads one saved response: the stop reason, then the JSON, then the schema,
+ * then every quote that `quoteChecks` lists for the parsed output. A quote
+ * counts as verified when its normalized text is inside one of that quote's
+ * own texts; an empty quote verifies nothing.
+ */
+function analyse<T>(
+  msg: MsgLike,
+  schema: z.ZodType<T>,
+  quoteChecks: (parsed: T) => QuoteCheck[],
+): Analysis {
   const u = tokensOf(msg.usage);
   const tokens = {
     input: u.input + u.cacheRead + u.cache5m + u.cache1h,
@@ -1243,6 +1305,7 @@ function analyse(msg: MsgLike, schema: z.ZodType, source: string): Analysis {
     quotesTotal: 0,
     quotesVerified: 0,
     failedQuotes: [] as string[],
+    quoteWords: { under5: 0, over60: 0, max: 0 },
     tokens,
   };
   // The stop reason comes before the content: a refusal is a finding, not a crash.
@@ -1270,17 +1333,34 @@ function analyse(msg: MsgLike, schema: z.ZodType, source: string): Analysis {
       parse: `schema error: ${checked.error.issues.length} issues, first at ${first?.path.join('.') ?? '?'}: ${first?.message ?? '?'}`,
     };
   }
-  const haystack = normalizeQuote(source);
-  const quotes = collectQuotes(checked.data);
-  const failed = quotes.filter((q) => !haystack.includes(normalizeQuote(q)));
+  const checks = quoteChecks(checked.data);
+  const failed = checks
+    .filter(({ quote, texts }) => {
+      const wanted = normalizeQuote(quote);
+      return wanted.length === 0 || !texts.some((t) => t.includes(wanted));
+    })
+    .map((c) => c.quote);
   return {
     ...empty,
     parsed: checked.data,
     parse: 'ok',
-    quotesTotal: quotes.length,
-    quotesVerified: quotes.length - failed.length,
+    quotesTotal: checks.length,
+    quotesVerified: checks.length - failed.length,
     failedQuotes: failed,
+    quoteWords: quoteWordStats(checks.map((c) => c.quote)),
   };
+}
+
+/** Every string value in a parsed reader output, one by one, normalized. */
+function stringValues(value: unknown, out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    out.push(normalizeQuote(value));
+  } else if (Array.isArray(value)) {
+    for (const v of value) stringValues(v, out);
+  } else if (typeof value === 'object' && value !== null) {
+    for (const v of Object.values(value)) stringValues(v, out);
+  }
+  return out;
 }
 
 // ── The calls ─────────────────────────────────────────────────────────────────
@@ -1296,6 +1376,10 @@ interface Outcome {
 
 const outcomes: Outcome[] = [];
 
+function describeWords(w: QuoteWords): string {
+  return `${w.under5} under 5 words, ${w.over60} over 60 words, longest ${w.max} words`;
+}
+
 function describeOutcome(o: Outcome): void {
   const { done, analysis: a } = o;
   log(`\n-- ${o.label}`);
@@ -1305,7 +1389,7 @@ function describeOutcome(o: Outcome): void {
   }
   const s = done.saved;
   log(
-    `   ${done.source === 'disk' ? 'from disk' : 'network'}, saved ${s.savedAt}, ${s.model} via ${s.endpoint}, effort ${s.effort ?? 'none'}`,
+    `   ${done.source === 'disk' ? 'from disk' : 'network'}, started ${s.startedAt}, ${s.model} via ${s.endpoint}, effort ${s.effort ?? 'none'}`,
   );
   if (done.note) log(`   ${done.note}`);
   log(
@@ -1330,7 +1414,7 @@ function describeOutcome(o: Outcome): void {
     log(`   schema: ${a.parse}`);
     if (a.parse === 'ok') {
       log(
-        `   quotes verified in the source text: ${a.quotesVerified} of ${a.quotesTotal}; findings: ${countFindings(a.parsed)}`,
+        `   quotes found in their source text: ${a.quotesVerified} of ${a.quotesTotal} (${describeWords(a.quoteWords)}); findings: ${countFindings(a.parsed)}`,
       );
       for (const q of a.failedQuotes.slice(0, 3)) {
         log(`      not found: ${oneLine(q, 140)}`);
@@ -1372,8 +1456,12 @@ async function runReader(inputs: Inputs, reader: Reader): Promise<Outcome> {
     send: () => client().messages.stream(params).finalMessage(),
   });
   const message = done.saved?.message;
+  // Each quote must be in the filing text this reader was given.
+  const source = normalizeQuote(sections.map((s) => s.text).join('\n'));
   const analysis = message
-    ? analyse(message, reader.schema, sections.map((s) => s.text).join('\n'))
+    ? analyse(message, reader.schema, (parsed) =>
+        collectQuotes(parsed).map((quote) => ({ quote, texts: [source] })),
+      )
     : null;
   const outcome: Outcome = {
     label: `${inputs.ticker} reader: ${reader.title}`,
@@ -1420,6 +1508,7 @@ async function runToolChoiceCheck(): Promise<void> {
     body: params,
     inputChars: 0,
     send: () => client().messages.create(params),
+    keepError: true,
   });
   const outcome: Outcome = {
     label: 'forced tool_choice any on claude-opus-5-5',
@@ -1455,7 +1544,9 @@ async function runSynthesis(
     `\n=== Synthesis on ${ticker}: ${FABLE}, effort high, format and fallbacks in one request ===`,
   );
   const pieces: string[] = [];
-  const sourceForQuotes: string[] = [];
+  // What each reader said, value by value: a synthesis quote must come from
+  // the reader it names, not from JSON keys or another reader.
+  const readerTexts = new Map<string, string[]>();
   for (const key of READER_KEYS) {
     const o = readerOutcomes.find((r) => r.kind === key);
     const parsed = o?.analysis?.parse === 'ok' ? o.analysis.parsed : null;
@@ -1466,7 +1557,7 @@ async function runSynthesis(
             reason: o?.analysis?.parse ?? 'the reader did not run',
           })
         : JSON.stringify(parsed, null, 1);
-    sourceForQuotes.push(body);
+    readerTexts.set(key, parsed === null ? [] : stringValues(parsed));
     pieces.push(`<reader name="${key}">\n${body}\n</reader>`);
   }
   const user = `${pieces.join('\n\n')}\n\nGive your verdict as the JSON object.`;
@@ -1499,7 +1590,12 @@ async function runSynthesis(
   });
   const message = done.saved?.message;
   const analysis = message
-    ? analyse(message, SynthesisOut, sourceForQuotes.join('\n'))
+    ? analyse(message, SynthesisOut, (v) =>
+        v.reasons.map((r) => ({
+          quote: r.quote,
+          texts: readerTexts.get(r.reader) ?? [],
+        })),
+      )
     : null;
   const outcome: Outcome = {
     label: `${ticker} synthesis`,
@@ -1531,10 +1627,6 @@ async function runSynthesis(
       );
       log(`   reasons: ${v.reasons.length}`);
     }
-  } else if (done.saved?.error) {
-    log(
-      `   FINDING: the synthesis call was refused with HTTP ${done.saved.error.status ?? '?'}: ${oneLine(done.saved.error.message, 300)}`,
-    );
   }
 }
 
@@ -1543,7 +1635,7 @@ async function runSynthesis(
 function printReport(): void {
   log('\n=== Per-call table (Task 0.5 copies from here) ===');
   log(
-    '   input = input_tokens + cache read + cache write; dollars at the rates in RATES; parse = the response against its zod schema',
+    '   input = input_tokens + cache read + cache write; dollars at the rates in OPUS_RATE and FABLE_RATE; parse = the response against its zod schema',
   );
   log(
     `   ${pad('call', 24)}${pad('in tok', 9)}${pad('out tok', 9)}${pad('think', 8)}${pad('latency', 9)}${pad('dollars', 10)}${pad('stop_reason', 13)}${pad('quotes', 9)}parse`,
@@ -1563,6 +1655,35 @@ function printReport(): void {
       `   ${pad(call, 24)}${pad(String(a.tokens.input), 9)}${pad(String(a.tokens.output), 9)}${pad(String(a.tokens.thinking), 8)}${pad(seconds(s.latencyMs), 9)}${pad(usd(s.costUsd), 10)}${pad(a.stopReason, 13)}${pad(quotes, 9)}${parsedOk ? 'ok' : a.parse}`,
     );
   }
+
+  log('\n=== Quotes: found in their source text, and how long they are ===');
+  const groups: Array<[string, Analysis[]]> = [
+    [
+      'readers (against the filing text)',
+      outcomes
+        .filter((o) => o.kind !== 'synthesis')
+        .flatMap((o) => (o.analysis?.parse === 'ok' ? [o.analysis] : [])),
+    ],
+    [
+      'synthesis (against the named reader)',
+      outcomes
+        .filter((o) => o.kind === 'synthesis')
+        .flatMap((o) => (o.analysis?.parse === 'ok' ? [o.analysis] : [])),
+    ],
+  ];
+  for (const [title, list] of groups) {
+    const total = list.reduce((n, a) => n + a.quotesTotal, 0);
+    const found = list.reduce((n, a) => n + a.quotesVerified, 0);
+    const words: QuoteWords = {
+      under5: list.reduce((n, a) => n + a.quoteWords.under5, 0),
+      over60: list.reduce((n, a) => n + a.quoteWords.over60, 0),
+      max: list.reduce((m, a) => Math.max(m, a.quoteWords.max), 0),
+    };
+    log(`   ${title}: ${found} of ${total} found; ${describeWords(words)}`);
+  }
+  log(
+    '   A short quote is easy to find by chance, so the count under 5 words shows how much of the "found" total is weak evidence; the prompt allows at most 60 words.',
+  );
 
   log('\n=== Spend ===');
   for (const ticker of TICKERS) {
@@ -1625,7 +1746,7 @@ function printReport(): void {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
-log(`Stocks view Phase 0 probe: Claude pipeline, ${new Date().toISOString()}`);
+log(`Stocks view Phase 0 probe: Claude pipeline, started ${RUN_STARTED}`);
 log(`output dir: ${OUT_DIR}`);
 log(
   `mode: ${OFFLINE ? 'offline (disk only)' : REFETCH ? 'refetch (network for every call)' : 'cache-first (network only for calls with no saved file)'}`,
@@ -1682,12 +1803,16 @@ async function main(): Promise<void> {
     const inputs = bundles.get(ticker);
     if (!inputs) continue;
     const readerOutcomes: Outcome[] = [];
-    await section(`${ticker} READERS`, async () => {
-      log(`\n=== ${ticker}: five readers on ${OPUS} ===`);
-      for (const reader of READERS) {
-        readerOutcomes.push(await runReader(inputs, reader));
-      }
-    });
+    log(`\n=== ${ticker}: five readers on ${OPUS} ===`);
+    // One section per reader: a failed reader does not skip the ones after it.
+    for (const reader of READERS) {
+      await section(
+        `${ticker} ${reader.key.toUpperCase()} READER`,
+        async () => {
+          readerOutcomes.push(await runReader(inputs, reader));
+        },
+      );
+    }
     if (ticker === 'AAPL') {
       await section('SYNTHESIS', () => runSynthesis(ticker, readerOutcomes));
     }
@@ -1706,6 +1831,15 @@ try {
   await section('REPORT', printReport);
 }
 
-writeFileSync(join(OUT_DIR, 'run.log'), `${printed.join('\n')}\n`);
-console.log(`\nrun log: ${join(OUT_DIR, 'run.log')}`);
+log(`\nnetwork calls this run: ${networkCalls}`);
+// Every run is kept: appended under a header, never overwritten.
+const runKind =
+  networkCalls === 0
+    ? 'disk-only, 0 network calls'
+    : `live, ${networkCalls} network call${networkCalls === 1 ? '' : 's'}`;
+appendFileSync(
+  RUN_LOG,
+  `===== run started ${RUN_STARTED}: ${runKind}, exit code ${exitCode} =====\n${printed.join('\n')}\n\n`,
+);
+console.log(`\nrun log: ${RUN_LOG}`);
 process.exit(exitCode);
