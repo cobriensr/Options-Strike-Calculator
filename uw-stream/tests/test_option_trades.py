@@ -9,6 +9,7 @@ handler boundary.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -283,25 +284,40 @@ class TestAbsentDecimals:
         for column in _NULLABLE_DECIMALS:
             assert row[col_idx[column]] is None
 
-    @pytest.mark.parametrize("absent", ["", None, "not-a-number"], ids=repr)
-    def test_a_price_that_is_absent_rejects_the_frame(self, handler, payload, absent):
+    @pytest.mark.parametrize("absent", ["", None], ids=repr)
+    def test_a_price_that_is_absent_rejects_the_frame_with_a_warning(
+        self, handler, payload, absent
+    ):
         payload["price"] = absent
 
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
         assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+        assert _error_kinds(mock_log) == []
+
+    def test_a_price_that_is_not_a_number_rejects_the_frame_with_an_error(self, handler, payload):
+        # Sent, but nothing in it to parse: unusable, not absent.
+        payload["price"] = "not-a-number"
+
+        with patch("handlers.option_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _error_kinds(mock_log) == ["unusable_price_or_size"]
+        assert _warning_kinds(mock_log) == []
 
 
 class TestDecimalColumns:
     """Price, underlying_price, implied_volatility and delta are NUMERIC columns.
 
     `price` is NOT NULL, so a value the column cannot hold rejects the frame at
-    ``_transform`` through ``non_positive_price_or_size``, as an unparseable one does.
+    ``_transform`` through ``unusable_price_or_size``, an error that reaches Sentry
+    (the warning ``non_positive_price_or_size`` is for an absent or non-positive one).
     The other three are nullable, so one the column cannot hold writes the row with
-    NULL there, with no log line. Neither raises: before this, a NaN price raised
-    InvalidOperation at ``price <= 0``, and an infinity or a too-wide value went on to
-    fail the insert at flush (Postgres 22003, or asyncpg's DataError at the bind).
+    NULL there, reported once a minute (``TestSentryForUnusableValues``). Neither
+    raises: before this, a NaN price raised InvalidOperation at ``price <= 0``, and an
+    infinity or a too-wide value went on to fail the insert at flush (Postgres 22003,
+    or asyncpg's DataError at the bind).
     """
 
     @pytest.mark.parametrize("bad", _BAD_PRICES, ids=repr)
@@ -311,7 +327,8 @@ class TestDecimalColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
-        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+        assert _error_kinds(mock_log) == ["unusable_price_or_size"]
+        assert _warning_kinds(mock_log) == []
 
     @pytest.mark.parametrize("nan", _NANS, ids=repr)
     def test_a_nan_price_rejects_the_frame_without_raising(self, handler, payload, nan):
@@ -322,7 +339,8 @@ class TestDecimalColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
-        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+        assert _error_kinds(mock_log) == ["unusable_price_or_size"]
+        assert _warning_kinds(mock_log) == []
 
     def test_the_rejection_log_keeps_what_was_sent_as_the_price(self, handler, payload):
         # The parsed price is None for a value the column cannot hold, and NaN for a
@@ -332,7 +350,7 @@ class TestDecimalColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_price"] == "1e400"
 
     def test_the_raw_price_in_the_rejection_log_is_cut_to_200_characters(self, handler, payload):
@@ -342,7 +360,7 @@ class TestDecimalColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_price"] == "9" * 200
 
     def test_the_largest_price_the_column_holds_is_kept(self, handler, payload, col_idx):
@@ -438,11 +456,12 @@ class TestIntegerColumns:
     """`size` and `open_interest` land in ws_option_trades INTEGER columns.
 
     `size` is NOT NULL, so a value the column cannot hold rejects the frame at
-    ``_transform`` through ``non_positive_price_or_size``, as an unparseable one
-    does. `open_interest` is nullable, so one the column cannot hold writes the
-    row with NULL there, with no log line, as an unparseable one does. Neither
-    raises. Before this, an infinity escaped as OverflowError and an out-of-range
-    int went on to fail the bind at flush.
+    ``_transform`` through ``unusable_price_or_size``, an error that reaches Sentry,
+    as an unparseable one does. `open_interest` is nullable, so one the column cannot
+    hold writes the row with NULL there, reported once a minute
+    (``TestSentryForUnusableValues``), as an unparseable one is. Neither raises.
+    Before this, an infinity escaped as OverflowError and an out-of-range int went on
+    to fail the bind at flush.
     """
 
     @pytest.mark.parametrize("bad", NOT_AN_INT32_COLUMN_VALUE, ids=repr)
@@ -452,7 +471,8 @@ class TestIntegerColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
-        assert _warning_kinds(mock_log) == ["non_positive_price_or_size"]
+        assert _error_kinds(mock_log) == ["unusable_price_or_size"]
+        assert _warning_kinds(mock_log) == []
 
     def test_the_rejection_log_keeps_what_was_sent_as_size(self, handler, payload):
         # The parsed size is None for a value the column cannot hold, so the raw
@@ -463,7 +483,7 @@ class TestIntegerColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_size"] == str(INT32_MAX + 1)
 
     def test_the_raw_size_in_the_rejection_log_is_cut_to_200_characters(self, handler, payload):
@@ -474,7 +494,7 @@ class TestIntegerColumns:
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_size"] == "9" * 200
 
     def test_the_largest_int32_size_is_kept(self, handler, payload, col_idx):
@@ -563,6 +583,164 @@ class TestToBool:
         assert _to_bool(value) is expected
 
 
+class TestSentryForUnusableValues:
+    """A value UW sent that no column can hold reaches Sentry, at most once a minute a kind.
+
+    The per-column checks reject or NULL it in ``_transform``, so the flush never sees
+    it, and a log line alone is not a Sentry event. ``sentry_alerts`` (conftest.py) is
+    the real throttle on a fake clock, with ``capture_message`` recorded.
+    """
+
+    @pytest.mark.parametrize(
+        ("field", "bad"),
+        [
+            ("price", "Infinity"),
+            ("price", "not-a-number"),
+            ("price", "1e400"),
+            ("price", "100000000"),
+            ("price", "NaN"),
+            ("price", "sNaN"),
+            ("size", "not-a-number"),
+            ("size", "Infinity"),
+            ("size", INT32_MAX + 1),
+            ("size", "1e10"),
+        ],
+        ids=repr,
+    )
+    def test_an_unusable_price_or_size_rejects_the_frame_with_one_sentry_error(
+        self, handler, payload, sentry_alerts, field, bad
+    ):
+        payload[field] = bad
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.kinds == ["unusable_price_or_size"]
+        _, kwargs = sentry_alerts.events[0]
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {"component": "option_trades", "kind": "unusable_price_or_size"}
+        assert kwargs["context"]["symbol"] == "SNDK260501C01175000"
+        assert kwargs["context"][f"raw_{field}"] == str(bad)
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("price", None),
+            ("price", ""),
+            ("size", None),
+            ("size", ""),
+            ("price", "0"),
+            ("price", "-0.05"),
+            ("size", 0),
+            ("size", -3),
+        ],
+        ids=repr,
+    )
+    def test_an_absent_or_non_positive_price_or_size_sends_nothing_and_keeps_its_warning(
+        self, handler, payload, sentry_alerts, service_log_records, field, value
+    ):
+        payload[field] = value
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+        warnings = [r.kind for r in service_log_records if r.levelno == logging.WARNING]
+        assert warnings == ["non_positive_price_or_size"]
+
+    @pytest.mark.parametrize("field", ["price", "size"])
+    def test_a_price_or_size_missing_from_the_frame_sends_nothing(
+        self, handler, payload, sentry_alerts, field
+    ):
+        del payload[field]
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+
+    @pytest.mark.parametrize(
+        ("column", "bad"),
+        [
+            ("underlying_price", "Infinity"),
+            ("underlying_price", "not-a-number"),
+            ("implied_volatility", "1e400"),
+            ("delta", "99999"),
+            ("open_interest", "Infinity"),
+            ("open_interest", INT32_MAX + 1),
+            ("open_interest", "not-a-number"),
+        ],
+        ids=repr,
+    )
+    def test_an_unusable_nullable_value_is_written_as_null_with_one_sentry_error(
+        self, handler, payload, col_idx, sentry_alerts, column, bad
+    ):
+        payload[column] = bad
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert row[col_idx[column]] is None
+        assert row[col_idx["price"]] == Decimal("0.55")  # the rest of the row is untouched
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        _, kwargs = sentry_alerts.events[0]
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {"component": "option_trades", "kind": "unusable_value_nulled"}
+        assert kwargs["context"]["column"] == column
+        assert kwargs["context"]["raw"] == str(bad)
+
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_an_absent_nullable_value_sends_nothing(
+        self, handler, payload, col_idx, sentry_alerts, absent
+    ):
+        for column in (*_NULLABLE_DECIMALS, "open_interest"):
+            payload[column] = absent
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        assert sentry_alerts.events == []
+
+    def test_a_nullable_value_missing_from_the_frame_sends_nothing(
+        self, handler, payload, sentry_alerts
+    ):
+        for column in (*_NULLABLE_DECIMALS, "open_interest"):
+            del payload[column]
+
+        assert handler._transform(payload) is not None
+        assert sentry_alerts.events == []
+
+    def test_a_burst_of_bad_frames_is_one_event_per_kind_per_window(
+        self, handler, payload, sentry_alerts
+    ):
+        bad_price = {**payload, "price": "Infinity"}
+        bad_nullable = {**payload, "underlying_price": "Infinity"}
+
+        for _ in range(1000):
+            assert handler._transform(dict(bad_price)) is None
+            assert handler._transform(dict(bad_nullable)) is not None
+
+        assert sentry_alerts.kinds == ["unusable_price_or_size", "unusable_value_nulled"]
+
+        # The next window sends its own of each.
+        sentry_alerts.advance(61.0)
+        handler._transform(dict(bad_price))
+        handler._transform(dict(bad_nullable))
+        assert sentry_alerts.kinds == ["unusable_price_or_size", "unusable_value_nulled"] * 2
+
+    def test_a_second_bad_frame_inside_the_window_sends_no_second_event(
+        self, handler, payload, sentry_alerts
+    ):
+        handler._transform({**payload, "price": "Infinity"})
+        sentry_alerts.advance(30.0)
+        handler._transform({**payload, "size": "Infinity"})
+
+        assert sentry_alerts.kinds == ["unusable_price_or_size"]
+
+    def test_the_interval_ba_handlers_inherit_the_alert(self, payload, sentry_alerts):
+        # They run this _transform before _observe, so a bad price is rejected there.
+        assert SPXWIntervalBAHandler()._transform({**payload, "price": "NaN"}) is None
+
+        assert sentry_alerts.kinds == ["unusable_price_or_size"]
+
+
 # What the old helper turned into a 1970-ish row (0 in its int and string forms,
 # a negative, one ms before 2000-01-01), raised on (OverflowError: the two
 # non-finite spellings) or stored (2100-01-01, a row no cleanup ever deletes).
@@ -571,6 +749,10 @@ _IMPLAUSIBLE_STAMPS = [0, "0", -1, 946_684_799_999, float("inf"), "Infinity", 4_
 
 def _warning_kinds(mock_log) -> list[str | None]:
     return [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+
+
+def _error_kinds(mock_log) -> list[str | None]:
+    return [c.kwargs.get("kind") for c in mock_log.error.call_args_list]
 
 
 class TestExecutedAtGuard:

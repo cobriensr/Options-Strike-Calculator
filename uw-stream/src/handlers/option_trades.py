@@ -28,6 +28,7 @@ normalise on the way in. The raw payload is preserved verbatim in
 
 from __future__ import annotations
 
+from functools import partial
 from operator import itemgetter
 from time import monotonic
 from typing import Any
@@ -39,9 +40,14 @@ from config import settings
 from handlers.base import Handler
 from logger_setup import log, rate_limited_log
 from state import state
-from utils import numbers, occ_parser, timestamps
+from utils import numbers, occ_parser, timestamps, unusable
 
 _TABLE = "ws_option_trades"
+# The nullable NUMERIC and INTEGER columns: ``numbers.to_decimal`` / ``to_int``, plus an
+# error to Sentry (once a minute, scope ``option_trades``) for a value that was sent and
+# that no column can hold. See ``utils.unusable``.
+_decimal = partial(unusable.nullable_decimal, "option_trades")
+_int = partial(unusable.nullable_int, "option_trades")
 # Must stay in sync with the ws_option_trades_trade_id_uq unique index in
 # migration #109 in api/_lib/db-migrations.ts.
 _CONFLICT_COLS = ["ws_trade_id"]
@@ -301,30 +307,45 @@ class OptionTradesHandler(Handler):
 
         # ws_option_trades.price is NUMERIC(12, 4) NOT NULL: a price that is not a
         # number or does not fit comes back None and is rejected below.
-        price = numbers.to_decimal(payload.get("price"), precision=12, scale=4)
+        raw_price = payload.get("price")
+        price = numbers.to_decimal(raw_price, precision=12, scale=4)
         # ws_option_trades.size is INTEGER NOT NULL, likewise.
-        size = numbers.to_int(payload.get("size"), bits=32)
+        raw_size = payload.get("size")
+        size = numbers.to_int(raw_size, bits=32)
         # A NaN price passes to_decimal (Postgres stores NaN), but an ordered comparison
         # on it raises InvalidOperation, so it is rejected before `price <= 0`.
         if price is None or price.is_nan() or price <= 0 or size is None or size <= 0:
-            # Non-positive trade fields are unusable — the v4 detector
-            # filters them out anyway (`price > 0` upstream), so reject
-            # at ingest to keep table noise down.
-            rate_limited_log.warning(
-                scope="option_trades",
-                kind="non_positive_price_or_size",
-                message="option_trades non-positive price/size",
-                # `price` and `size` are None for a value the column cannot hold, and
-                # `price` is NaN for a NaN, so the raw ones ride along, cut like
-                # `sample`: they are what shows a units change.
-                extra={
-                    "symbol": symbol,
-                    "price": str(price),
-                    "size": size,
-                    "raw_price": str(payload.get("price"))[:200],
-                    "raw_size": str(payload.get("size"))[:200],
-                },
-            )
+            # `price` and `size` are None for a value the column cannot hold, and
+            # `price` is NaN for a NaN, so the raw ones ride along, cut like
+            # `sample`: they are what shows a units change.
+            extra = {
+                "symbol": symbol,
+                "price": str(price),
+                "size": size,
+                "raw_price": str(raw_price)[:200],
+                "raw_size": str(raw_size)[:200],
+            }
+            # A value that was sent and no column can hold (not a number, infinite, too
+            # wide, NaN) is an error, so it reaches Sentry once a minute. An absent or
+            # non-positive one is the old warning: the v4 detector filters those out
+            # anyway (`price > 0` upstream), so they are rejected at ingest to keep
+            # table noise down.
+            if ((price is None or price.is_nan()) and unusable.was_sent(raw_price)) or (
+                size is None and unusable.was_sent(raw_size)
+            ):
+                rate_limited_log.error(
+                    scope="option_trades",
+                    kind="unusable_price_or_size",
+                    message="option_trades price/size no column can hold",
+                    extra=extra,
+                )
+            else:
+                rate_limited_log.warning(
+                    scope="option_trades",
+                    kind="non_positive_price_or_size",
+                    message="option_trades non-positive price/size",
+                    extra=extra,
+                )
             return None
 
         side = _derive_side(payload.get("tags"))
@@ -340,13 +361,19 @@ class OptionTradesHandler(Handler):
             price,
             size,
             # The next three are NUMERIC and nullable (12, 4; 10, 6; 10, 6): a value
-            # that does not fit is written as NULL.
-            numbers.to_decimal(payload.get("underlying_price"), precision=12, scale=4),
+            # that does not fit is written as NULL, and reported once a minute when it
+            # was sent (``utils.unusable``).
+            _decimal("underlying_price", payload.get("underlying_price"), precision=12, scale=4),
             side,
-            numbers.to_decimal(_first(payload, "implied_volatility", "iv"), precision=10, scale=6),
-            numbers.to_decimal(payload.get("delta"), precision=10, scale=6),
-            # INTEGER, nullable: a value that does not fit is written as NULL.
-            numbers.to_int(_first(payload, "open_interest", "oi"), bits=32),
+            _decimal(
+                "implied_volatility",
+                _first(payload, "implied_volatility", "iv"),
+                precision=10,
+                scale=6,
+            ),
+            _decimal("delta", payload.get("delta"), precision=10, scale=6),
+            # INTEGER, nullable: likewise.
+            _int("open_interest", _first(payload, "open_interest", "oi"), bits=32),
             _to_bool(payload.get("canceled")) or False,
             payload,  # raw_payload — full original dict
         )
