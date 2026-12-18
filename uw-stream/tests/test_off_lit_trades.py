@@ -20,14 +20,22 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from conftest import INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, NOT_AN_INT32_COLUMN_VALUE
+from conftest import (
+    INT32_MAX,
+    INT32_MIN,
+    INT64_MAX,
+    INT64_MIN,
+    NOT_AN_INT32_COLUMN_VALUE,
+    NOT_ANY_NUMERIC_COLUMN_VALUE,
+    largest_in_numeric_column,
+    past_the_numeric_column,
+)
 from handlers.off_lit_trades import (
     _COLUMNS,
     OffLitTradesHandler,
     _in_ct_session,
     _parse_date,
     _parse_iso,
-    _to_decimal,
 )
 from state import state
 from utils import timestamps
@@ -228,8 +236,9 @@ class TestIntegerColumns:
             assert handler._transform(payload) is None
 
         assert _warning_kinds(mock_log) == ["invalid_price_or_size"]
-        # The log already carries the raw size, which is what shows the value.
-        assert mock_log.warning.call_args.kwargs["extra"]["size"] == bad
+        # The log carries the raw size, which is what shows the value (cut to 200
+        # characters, like the other raw values in the rejection logs).
+        assert mock_log.warning.call_args.kwargs["extra"]["size"] == str(bad)[:200]
 
     def test_the_largest_int32_size_is_kept(self, handler, payload):
         payload["size"] = INT32_MAX
@@ -294,6 +303,217 @@ class TestIntegerColumns:
 
     def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
         payload["size"] = "Infinity"
+
+        with patch("handlers.base.capture_exception") as capture:
+            handler._add_row(payload)
+
+        capture.assert_not_called()
+        assert handler._batch == []
+
+
+# ------------------------------------------------------------------
+# Decimal columns: price is NUMERIC(12, 4) NOT NULL, premium (price * size) is
+# NUMERIC(18, 2) NOT NULL, and nbbo_bid, nbbo_ask, avg30_volume and marketcap are
+# nullable. Precision and scale are migration #116's.
+# ------------------------------------------------------------------
+
+_NULLABLE_DECIMAL_TYPES = {
+    "nbbo_bid": (12, 4),
+    "nbbo_ask": (12, 4),
+    "avg30_volume": (18, 2),
+    "marketcap": (20, 2),
+}
+_NULLABLE_DECIMALS = list(_NULLABLE_DECIMAL_TYPES)
+_BAD_PRICES = [*NOT_ANY_NUMERIC_COLUMN_VALUE, *past_the_numeric_column(12, 4)]
+# Every (column, bad value) pair for the nullable columns, each past its own column.
+_BAD_NULLABLE_DECIMALS = [
+    (column, bad)
+    for column, (precision, scale) in _NULLABLE_DECIMAL_TYPES.items()
+    for bad in [*NOT_ANY_NUMERIC_COLUMN_VALUE, *past_the_numeric_column(precision, scale)]
+]
+_NANS = ["NaN", "sNaN", "-NaN", "nan", float("nan")]
+
+
+class TestDecimalColumns:
+    @pytest.mark.parametrize("bad", _BAD_PRICES, ids=repr)
+    def test_a_price_the_column_cannot_hold_rejects_the_print(self, handler, payload, bad):
+        # NOT NULL: it rejects through invalid_price_or_size, as an unparseable one does,
+        # rather than raising (`1e1000000` at `price * size`) or failing the insert.
+        payload["price"] = bad
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["invalid_price_or_size"]
+
+    @pytest.mark.parametrize("nan", _NANS, ids=repr)
+    def test_a_nan_price_rejects_the_print_without_raising(self, handler, payload, nan):
+        # An ordered comparison on a Decimal NaN raises InvalidOperation, which
+        # `_add_row` reports to Sentry (unlimited, no counter) and drops the frame for.
+        payload["price"] = nan
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["invalid_price_or_size"]
+
+    def test_the_rejection_log_keeps_what_was_sent_as_the_price_and_size(self, handler, payload):
+        payload["price"] = "1e400"
+        payload["size"] = INT32_MAX + 1
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"] == {
+            "symbol": "SPY",
+            "price": "1e400",
+            "size": str(INT32_MAX + 1),
+        }
+
+    def test_the_raw_price_and_size_in_the_rejection_log_are_cut_to_200_characters(
+        self, handler, payload
+    ):
+        # A hostile or broken feed can send either of any length. Different digits per
+        # field, so a swapped pair fails.
+        payload["price"] = "9" * 5000
+        payload["size"] = "8" * 5000
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["price"] == "9" * 200
+        assert call.kwargs["extra"]["size"] == "8" * 200
+
+    def test_the_largest_price_the_column_holds_is_kept(self, handler, payload):
+        payload["price"] = largest_in_numeric_column(12, 4)
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        assert row[idx["price"]] == Decimal("99999999.9999")
+        assert row[idx["premium"]] == Decimal("99999999.9999") * 1500
+
+    @pytest.mark.parametrize(("column", "bad"), _BAD_NULLABLE_DECIMALS, ids=repr)
+    def test_a_decimal_the_column_cannot_hold_is_written_as_null(
+        self, handler, payload, column, bad
+    ):
+        others = {c: payload[c] for c in _NULLABLE_DECIMALS if c != column}
+        payload[column] = bad
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            row = handler._transform(payload)
+
+        assert row is not None
+        assert row[idx[column]] is None
+        # The rest of the row is untouched.
+        assert row[idx["price"]] == Decimal("585.42")
+        assert row[idx["premium"]] == Decimal("878130.00")
+        for other, sent in others.items():
+            assert row[idx[other]] == (None if sent is None else Decimal(sent))
+        assert mock_log.warning.call_count == 0
+
+    @pytest.mark.parametrize("column", _NULLABLE_DECIMALS)
+    def test_the_largest_value_the_column_holds_is_kept(self, handler, payload, column):
+        payload[column] = largest_in_numeric_column(*_NULLABLE_DECIMAL_TYPES[column])
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        assert row[idx[column]] == Decimal(payload[column])
+
+    @pytest.mark.parametrize("column", _NULLABLE_DECIMALS)
+    @pytest.mark.parametrize("nan", _NANS, ids=repr)
+    def test_a_nan_in_a_nullable_decimal_is_stored_as_nan_pending_open_question_6(
+        self, handler, payload, column, nan
+    ):
+        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
+        # cannot store", and it is kept as it always was. Whether it should become NULL
+        # is an owner decision (open question 6 of the spec): flip this test, and
+        # `to_decimal`, when it is made. A signalling NaN is stored as a quiet one.
+        payload[column] = nan
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        stored = row[idx[column]]
+        assert stored.is_nan()
+        assert not stored.is_snan()
+
+    @pytest.mark.parametrize("field", ["price", *_NULLABLE_DECIMALS])
+    @pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity", "1e1000000"], ids=repr)
+    def test_a_bad_decimal_does_not_reach_the_exception_report(self, handler, payload, field, bad):
+        payload[field] = bad
+
+        with patch("handlers.base.capture_exception") as capture:
+            handler._add_row(payload)
+
+        capture.assert_not_called()
+        # price is NOT NULL, so its frame is dropped; the nullable ones still land.
+        assert len(handler._batch) == (0 if field == "price" else 1)
+
+
+class TestPremium:
+    """premium is NUMERIC(18, 2) NOT NULL, computed as price * size.
+
+    With price and size each inside their own column the product cannot overflow the
+    decimal context, but it can still be wider than its column: above about 4.66e6 a
+    price times the largest int32 size passes 1e16. Such a print is rejected the same
+    way as an unusable price or size, not left to fail the insert.
+    """
+
+    def test_a_premium_wider_than_its_column_rejects_the_print(self, handler, payload):
+        # Both inside their own columns: 99,999,999.9999 is a NUMERIC(12, 4), INT32_MAX an
+        # INTEGER, and their product is about 2.1e17 against NUMERIC(18, 2)'s 1e16.
+        payload["price"] = "99999999.9999"
+        payload["size"] = INT32_MAX
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["invalid_price_or_size"]
+        # The log shows both raw values, which is what makes the cause readable.
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["price"] == "99999999.9999"
+        assert call.kwargs["extra"]["size"] == str(INT32_MAX)
+
+    def test_a_premium_just_under_the_limit_is_kept(self, handler, payload):
+        # 4,999,999.9999 x 2,000,000,000 = 9,999,999,999,800,000: sixteen integer digits.
+        payload["price"] = "4999999.9999"
+        payload["size"] = 2_000_000_000
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        assert row[idx["premium"]] == Decimal("9999999999800000")
+
+    def test_a_premium_of_exactly_the_limit_is_rejected(self, handler, payload):
+        # 5,000,000 x 2,000,000,000 = 1e16: seventeen integer digits.
+        payload["price"] = "5000000"
+        payload["size"] = 2_000_000_000
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["invalid_price_or_size"]
+
+    def test_a_premium_that_rounds_up_to_the_limit_is_rejected(self, handler, payload):
+        # 4,999,999.9999999999975 x 2,000,000,000 = 9,999,999,999,999,999.995, which
+        # Postgres rounds (half away from zero) to 1e16. The price itself rounds to
+        # 5,000,000.0000 at its own scale, which its column holds.
+        payload["price"] = "4999999.9999999999975"
+        payload["size"] = 2_000_000_000
+
+        with patch("handlers.off_lit_trades.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        assert _warning_kinds(mock_log) == ["invalid_price_or_size"]
+
+    def test_a_wide_premium_does_not_reach_the_exception_report(self, handler, payload):
+        payload["price"] = "99999999.9999"
+        payload["size"] = INT32_MAX
 
         with patch("handlers.base.capture_exception") as capture:
             handler._add_row(payload)
@@ -461,19 +681,6 @@ class TestBadStampCount:
 
 
 class TestHelpers:
-    def test_to_decimal_handles_string(self):
-        assert _to_decimal("150.25") == Decimal("150.25")
-
-    def test_to_decimal_handles_number(self):
-        assert _to_decimal(150.25) == Decimal("150.25")
-
-    def test_to_decimal_returns_none_for_empty(self):
-        assert _to_decimal(None) is None
-        assert _to_decimal("") is None
-
-    def test_to_decimal_returns_none_for_garbage(self):
-        assert _to_decimal("abc") is None
-
     def test_parse_iso_accepts_z_suffix(self):
         ts = _parse_iso("2026-04-22T14:35:00Z")
         assert ts == datetime(2026, 4, 22, 14, 35, 0, tzinfo=UTC)

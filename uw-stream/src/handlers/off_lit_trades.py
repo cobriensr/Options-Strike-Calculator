@@ -51,7 +51,7 @@ Side-channel work this handler does NOT do:
 from __future__ import annotations
 
 from datetime import date, datetime, time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -180,26 +180,30 @@ class OffLitTradesHandler(Handler):
         if isinstance(sale_cond, str) and _CONTINGENT_MARKER in sale_cond:
             return None
 
-        # 6. Cast core numerics; reject if missing or non-positive
-        price = _to_decimal(payload.get("price"))
-        # dark_pool_prints.size is INTEGER NOT NULL: a size that is not a number
-        # or does not fit comes back None and is rejected below.
+        # 6. Cast core numerics and compute the premium; reject if missing,
+        # non-positive or too wide for a column. dark_pool_prints.price is
+        # NUMERIC(12, 4) NOT NULL and size is INTEGER NOT NULL: one that is not a
+        # number or does not fit comes back None and is rejected below.
+        price = numbers.to_decimal(payload.get("price"), precision=12, scale=4)
         size = numbers.to_int(payload.get("size"), bits=32)
-        if price is None or size is None or price <= 0 or size <= 0:
+        premium = _premium(price, size)
+        if premium is None:
             rate_limited_log.warning(
                 scope="off_lit_trades",
                 kind="invalid_price_or_size",
                 message="off_lit_trades missing or invalid price/size",
+                # The raw values, cut like `sample` in the other rejection logs: the
+                # parsed ones are None for a value the column cannot hold, and the
+                # premium is a product of the two.
                 extra={
                     "symbol": symbol,
-                    "price": payload.get("price"),
-                    "size": payload.get("size"),
+                    "price": str(payload.get("price"))[:200],
+                    "size": str(payload.get("size"))[:200],
                 },
             )
             return None
 
-        # 7. Compute premium + session date in CT
-        premium = price * Decimal(size)
+        # 7. Session date in CT
         ct_date = executed_at.astimezone(_CT).date()
 
         return (
@@ -216,16 +220,18 @@ class OffLitTradesHandler(Handler):
             payload.get("trade_code"),
             payload.get("ext_hour_sold_codes"),
             payload.get("sale_cond_codes"),
-            _to_decimal(payload.get("nbbo_bid")),
-            _to_decimal(payload.get("nbbo_ask")),
+            # NUMERIC and nullable, here and in `avg30_volume` and `marketcap`: a
+            # value that does not fit is written as NULL.
+            numbers.to_decimal(payload.get("nbbo_bid"), precision=12, scale=4),
+            numbers.to_decimal(payload.get("nbbo_ask"), precision=12, scale=4),
             # INTEGER, nullable: a value that does not fit is written as NULL.
             numbers.to_int(payload.get("nbbo_bid_quantity"), bits=32),
             numbers.to_int(payload.get("nbbo_ask_quantity"), bits=32),
             payload.get("sector"),
             _parse_date(payload.get("next_earnings_date")),
-            _to_decimal(payload.get("avg30_volume")),
+            numbers.to_decimal(payload.get("avg30_volume"), precision=18, scale=2),
             payload.get("issue_type"),
-            _to_decimal(payload.get("marketcap")),
+            numbers.to_decimal(payload.get("marketcap"), precision=20, scale=2),
             premium,
         )
 
@@ -240,18 +246,25 @@ class OffLitTradesHandler(Handler):
 
 # ----------------------------------------------------------------------
 # Helpers — defensive coercion and session-window logic. Returning None
-# preserves "no value" semantics in Postgres for nullable columns. Integers go
-# through utils/numbers.py, bounded to the column's type.
+# preserves "no value" semantics in Postgres for nullable columns. Integers and
+# decimals go through utils/numbers.py, bounded to the column's type.
 # ----------------------------------------------------------------------
 
 
-def _to_decimal(v: Any) -> Decimal | None:
-    if v is None or v == "":
+def _premium(price: Decimal | None, size: int | None) -> Decimal | None:
+    """``price * size``, or None for a print that cannot be stored.
+
+    None when either is missing, when ``price`` is NaN (``to_decimal`` keeps NaN, and an
+    ordered comparison on a Decimal NaN raises, so it is rejected before the sign
+    test), when either is not positive, and when the product does not fit
+    ``dark_pool_prints.premium``, NUMERIC(18, 2) NOT NULL. ``price`` and ``size`` are
+    bounded to their own columns, so the multiplication itself cannot overflow the
+    decimal context; the product can still be wider than its column.
+    """
+    if price is None or size is None or price.is_nan() or price <= 0 or size <= 0:
         return None
-    try:
-        return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
+    premium = price * Decimal(size)
+    return premium if numbers.fits_numeric(premium, 18, 2) else None
 
 
 def _parse_iso(v: Any) -> datetime | None:
