@@ -61,7 +61,7 @@ Detection delay (`inserted_at - trigger_time_ct`) is not fixed: 81% of 12-10 fir
 
 Of the 681,297 fires from 04-07 to 11-06, 470,166 were inserted within 15 minutes of their trigger (detected live). The rest, and every fire before 04-07, are replays whose `inserted_at` is the replay's time.
 
-### The rule for history (owner decision; default in bold)
+### The rule for history (owner decision, 2026-12-17: the 120-s rule)
 
 The refilled rows for dates up to 11-06 were all written on 2026-12-17, and replayed fires carry the replay's `inserted_at`. So the write-time rule can't be used for history. A rule has to stand in for "when the row was written":
 
@@ -196,7 +196,7 @@ Each uses the literal label rule. A future replay of a date up to 11-06 would wr
 
 ## Open questions (defaults in bold)
 
-1. **The rule for history:** **a row counts once its label is at least 120 s before the trigger**, or the spec's literal label rule. Owner's call; see "Which rows a fire could see".
+1. **The rule for history:** **a row counts once its label is at least 120 s before the trigger**, or the spec's literal label rule. Owner's call; see "Which rows a fire could see". **Decided 2026-12-17 19:30 CT: the 120-s rule (owner: "use the two-minute rule").** The tool already uses it (`HISTORY_LAG_SECONDS`).
 2. **Fires with no ETF row in their window** (before 2026-02-11, or in the first minutes after the open): **NULL, as the rule gives.** Some fires before 04-07 that now hold a value become NULL. Their old value came from a start-labelled row stamped up to 5 minutes before its data was complete.
 
 ## Out of scope
