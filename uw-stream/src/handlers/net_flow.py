@@ -35,7 +35,7 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import numbers, timestamps
+from utils import numbers, timestamps, unusable
 
 _TABLE = "ws_net_flow_per_ticker"
 # Natural dedupe key — UW emits at most one tick per (ticker, ms).
@@ -133,40 +133,55 @@ class NetFlowHandler(Handler):
             state.handler(self.name).bad_stamps += 1
             return None
 
+        raw_ncp = payload.get("net_call_prem")
+        raw_npp = payload.get("net_put_prem")
+        raw_ncv = payload.get("net_call_vol")
+        raw_npv = payload.get("net_put_vol")
         # NUMERIC(18, 2) NOT NULL: a premium that is not a number or does not fit
         # comes back None and rejects the row below.
-        net_call_prem = numbers.to_decimal(payload.get("net_call_prem"), precision=18, scale=2)
-        net_put_prem = numbers.to_decimal(payload.get("net_put_prem"), precision=18, scale=2)
+        net_call_prem = numbers.to_decimal(raw_ncp, precision=18, scale=2)
+        net_put_prem = numbers.to_decimal(raw_npp, precision=18, scale=2)
         # INTEGER NOT NULL, likewise.
-        net_call_vol = numbers.to_int(payload.get("net_call_vol"), bits=32)
-        net_put_vol = numbers.to_int(payload.get("net_put_vol"), bits=32)
-        if (
-            net_call_prem is None
-            or net_put_prem is None
-            or net_call_vol is None
-            or net_put_vol is None
-        ):
+        net_call_vol = numbers.to_int(raw_ncv, bits=32)
+        net_put_vol = numbers.to_int(raw_npv, bits=32)
+        parsed = (net_call_prem, net_put_prem, net_call_vol, net_put_vol)
+        if any(value is None for value in parsed):
             # All four are required by the schema (NOT NULL). Reject the
             # whole row rather than silently writing partial data.
-            rate_limited_log.warning(
-                scope="net_flow",
-                kind="missing_numeric_field",
-                message="net_flow missing required numeric field",
-                extra={
-                    "ticker": ticker,
-                    "ncp": str(net_call_prem),
-                    "ncv": net_call_vol,
-                    "npp": str(net_put_prem),
-                    "npv": net_put_vol,
-                    # A premium or a volume is None for a value the column cannot hold,
-                    # so the raw ones ride along, cut like `sample`: they show a units
-                    # change.
-                    "raw_ncp": str(payload.get("net_call_prem"))[:200],
-                    "raw_npp": str(payload.get("net_put_prem"))[:200],
-                    "raw_ncv": str(payload.get("net_call_vol"))[:200],
-                    "raw_npv": str(payload.get("net_put_vol"))[:200],
-                },
-            )
+            extra = {
+                "ticker": ticker,
+                "ncp": str(net_call_prem),
+                "ncv": net_call_vol,
+                "npp": str(net_put_prem),
+                "npv": net_put_vol,
+                # A premium or a volume is None for a value the column cannot hold,
+                # so the raw ones ride along, cut like `sample`: they show a units
+                # change.
+                "raw_ncp": str(raw_ncp)[:200],
+                "raw_npp": str(raw_npp)[:200],
+                "raw_ncv": str(raw_ncv)[:200],
+                "raw_npv": str(raw_npv)[:200],
+            }
+            raws = (raw_ncp, raw_npp, raw_ncv, raw_npv)
+            # A field UW sent that no column can hold is an error, which reaches Sentry
+            # (at most once a minute); one that was left out stays a warning.
+            if any(
+                value is None and unusable.was_sent(raw)
+                for value, raw in zip(parsed, raws, strict=True)
+            ):
+                rate_limited_log.error(
+                    scope="net_flow",
+                    kind="unusable_numeric_field",
+                    message="net_flow numeric field no column can hold",
+                    extra=extra,
+                )
+            else:
+                rate_limited_log.warning(
+                    scope="net_flow",
+                    kind="missing_numeric_field",
+                    message="net_flow missing required numeric field",
+                    extra=extra,
+                )
             return None
 
         return (

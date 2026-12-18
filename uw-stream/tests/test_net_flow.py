@@ -9,6 +9,7 @@ logic at the handler boundary, and when ``_flush`` moves the write mark.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -46,6 +47,11 @@ def handler() -> NetFlowHandler:
 @pytest.fixture
 def col_idx() -> dict[str, int]:
     return {name: i for i, name in enumerate(_COLUMNS)}
+
+
+def _kinds(log_method) -> list[str | None]:
+    """The ``kind`` of every call a patched ``rate_limited_log.error`` / ``.warning`` saw."""
+    return [c.kwargs.get("kind") for c in log_method.call_args_list]
 
 
 class TestTransform:
@@ -156,8 +162,9 @@ class TestIntegerColumns:
     """net_call_vol and net_put_vol land in INTEGER NOT NULL columns.
 
     A value the column cannot hold rejects the frame at ``_transform`` through
-    ``missing_numeric_field``, as an unparseable one does, rather than raising
-    (an infinity) or failing the bind at flush (an out-of-range int).
+    ``unusable_numeric_field``, an error that reaches Sentry (the warning
+    ``missing_numeric_field`` is for an absent one), as an unparseable one does, rather
+    than raising (an infinity) or failing the bind at flush (an out-of-range int).
     """
 
     @pytest.mark.parametrize("field", ["net_call_vol", "net_put_vol"])
@@ -168,8 +175,8 @@ class TestIntegerColumns:
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
-        kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
-        assert kinds == ["missing_numeric_field"]
+        assert _kinds(mock_log.error) == ["unusable_numeric_field"]
+        assert _kinds(mock_log.warning) == []
 
     def test_the_rejection_log_keeps_what_was_sent_as_the_volumes(self, handler, payload):
         # The parsed volume is None for a value the column cannot hold, so the raw
@@ -180,7 +187,7 @@ class TestIntegerColumns:
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_ncv"] == str(INT32_MAX + 1)
         assert call.kwargs["extra"]["raw_npv"] == "Infinity"
 
@@ -194,7 +201,7 @@ class TestIntegerColumns:
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_ncv"] == "9" * 200
         assert call.kwargs["extra"]["raw_npv"] == "8" * 200
 
@@ -227,9 +234,9 @@ class TestPremiumColumns:
     """net_call_prem and net_put_prem land in NUMERIC(18, 2) NOT NULL columns.
 
     A value the column cannot hold rejects the frame at ``_transform`` through
-    ``missing_numeric_field``, as an unparseable one does, rather than failing the
-    insert at flush (an infinity or a value too wide: Postgres 22003, or asyncpg's
-    DataError at the bind).
+    ``unusable_numeric_field``, an error that reaches Sentry, as an unparseable one
+    does, rather than failing the insert at flush (an infinity or a value too wide:
+    Postgres 22003, or asyncpg's DataError at the bind).
     """
 
     @pytest.mark.parametrize("field", _PREMIUMS)
@@ -240,8 +247,8 @@ class TestPremiumColumns:
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             assert handler._transform(payload) is None
 
-        kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
-        assert kinds == ["missing_numeric_field"]
+        assert _kinds(mock_log.error) == ["unusable_numeric_field"]
+        assert _kinds(mock_log.warning) == []
 
     def test_the_rejection_log_keeps_what_was_sent_as_the_premiums(self, handler, payload):
         # The parsed premium is None for a value the column cannot hold, so the raw
@@ -252,7 +259,7 @@ class TestPremiumColumns:
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_ncp"] == "1e400"
         assert call.kwargs["extra"]["raw_npp"] == "Infinity"
 
@@ -266,7 +273,7 @@ class TestPremiumColumns:
         with patch("handlers.net_flow.rate_limited_log") as mock_log:
             handler._transform(payload)
 
-        (call,) = mock_log.warning.call_args_list
+        (call,) = mock_log.error.call_args_list
         assert call.kwargs["extra"]["raw_ncp"] == "9" * 200
         assert call.kwargs["extra"]["raw_npp"] == "8" * 200
 
@@ -324,6 +331,110 @@ class TestPremiumColumns:
 
         capture.assert_not_called()
         assert len(handler._batch) == (1 if kept else 0)
+
+
+_NUMERIC_FIELDS = ["net_call_prem", "net_put_prem", "net_call_vol", "net_put_vol"]
+# One value no column can hold, per field: the premiums are NUMERIC(18, 2), the volumes INTEGER.
+_UNUSABLE_BY_FIELD = {
+    "net_call_prem": "Infinity",
+    "net_put_prem": "1e400",
+    "net_call_vol": INT32_MAX + 1,
+    "net_put_vol": "not-a-number",
+}
+
+
+class TestSentryForUnusableValues:
+    """A numeric field UW sent that no column can hold reaches Sentry, once a minute at most.
+
+    The four fields are NOT NULL, so one the column cannot hold rejects the frame in
+    ``_transform`` and the flush never sees it; a log line alone is not a Sentry event.
+    ``sentry_alerts`` (conftest.py) is the real throttle on a fake clock, with
+    ``capture_message`` recorded. A field that is missing or empty is a different
+    kind, a warning (``missing_numeric_field``), and stays one.
+    """
+
+    @pytest.mark.parametrize("field", _NUMERIC_FIELDS)
+    def test_an_unusable_field_rejects_the_frame_with_one_sentry_error(
+        self, handler, payload, sentry_alerts, field
+    ):
+        payload[field] = _UNUSABLE_BY_FIELD[field]
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
+        _, kwargs = sentry_alerts.events[0]
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {"component": "net_flow", "kind": "unusable_numeric_field"}
+        assert kwargs["context"]["ticker"] == "TSLA"
+        raw_key = {
+            "net_call_prem": "raw_ncp",
+            "net_put_prem": "raw_npp",
+            "net_call_vol": "raw_ncv",
+            "net_put_vol": "raw_npv",
+        }[field]
+        assert kwargs["context"][raw_key] == str(_UNUSABLE_BY_FIELD[field])
+
+    @pytest.mark.parametrize("field", _NUMERIC_FIELDS)
+    @pytest.mark.parametrize("absent", [None, ""], ids=repr)
+    def test_an_empty_field_sends_nothing_and_keeps_its_warning(
+        self, handler, payload, sentry_alerts, service_log_records, field, absent
+    ):
+        payload[field] = absent
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+        warnings = [r.kind for r in service_log_records if r.levelno == logging.WARNING]
+        assert warnings == ["missing_numeric_field"]
+
+    @pytest.mark.parametrize("field", _NUMERIC_FIELDS)
+    def test_a_field_missing_from_the_frame_sends_nothing_and_keeps_its_warning(
+        self, handler, payload, sentry_alerts, service_log_records, field
+    ):
+        del payload[field]
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.events == []
+        warnings = [r.kind for r in service_log_records if r.levelno == logging.WARNING]
+        assert warnings == ["missing_numeric_field"]
+
+    def test_one_empty_field_beside_an_unusable_one_is_still_an_error(
+        self, handler, payload, sentry_alerts
+    ):
+        # The frame is rejected either way; the unusable field is the one worth a page.
+        payload["net_call_vol"] = None
+        payload["net_put_prem"] = "Infinity"
+
+        assert handler._transform(payload) is None
+
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
+
+    def test_a_good_frame_sends_nothing(self, handler, payload, sentry_alerts):
+        assert handler._transform(payload) is not None
+        assert sentry_alerts.events == []
+
+    def test_a_burst_of_bad_frames_is_one_event_per_window(self, handler, payload, sentry_alerts):
+        bad = {**payload, "net_call_prem": "Infinity"}
+
+        for _ in range(1000):
+            assert handler._transform(dict(bad)) is None
+
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
+
+        # The next window sends its own.
+        sentry_alerts.advance(61.0)
+        handler._transform(dict(bad))
+        assert sentry_alerts.kinds == ["unusable_numeric_field"] * 2
+
+    def test_a_second_bad_frame_inside_the_window_sends_no_second_event(
+        self, handler, payload, sentry_alerts
+    ):
+        handler._transform({**payload, "net_call_prem": "Infinity"})
+        sentry_alerts.advance(30.0)
+        handler._transform({**payload, "net_put_vol": INT32_MAX + 1})
+
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
 
 
 # The zero that stands for "unset", a negative, one ms before 2000-01-01, and the
