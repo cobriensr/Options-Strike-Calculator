@@ -6,19 +6,23 @@
  * nothing from api/ and touches no database or store: its only writes are files
  * under docs/tmp/stocks-research/probe-out/fmp/ (gitignored).
  *
- * Call budget. The Basic key allows about 250 calls a day, and one full run is
- * about 115 calls. So every response (a 402 too) is saved to its own file, and
- * a re-run reads that file instead of calling FMP. Flags:
+ * Call budget. The daily cap is documented as about 250 calls a day, and no
+ * response or header has confirmed it. One full run is about 130 calls (the
+ * count calls.log shows). So every response (a 402 too) is saved to its own
+ * file, and a re-run reads that file instead of calling FMP. Flags:
  *   --refetch  call FMP for every request, ignoring the saved files
  *   --offline  never call FMP: analyse what is on disk (a missing file shows
  *              as "not fetched")
  * A 429 or a "limit reach" body (the daily cap), or a 401 (key rejected), stops
  * all further calls for the run (nothing is saved for that call, so the next
- * run asks again). calls.log lists every
- * network call, one line each, so the day's count survives a killed run. If
+ * run asks again). calls.log gets one line for each completed network call, so
+ * the day's count survives a killed run, short of the one call in flight. If
  * Basic refuses the `limit` parameter on a statement call, the refusal is kept
  * in state.json (and the refused body in <name>__limit-refused.json), so no
  * later run spends a call to learn it again.
+ *
+ * After a plan upgrade, delete state.json and run with --refetch: otherwise the
+ * `limit=40` refusal stays remembered and the saved 402 responses stay on disk.
  *
  * A 402 or 403 means the Basic plan does not cover that endpoint or symbol: it
  * is recorded as "NOT ON BASIC" per endpoint and per symbol, and the run goes on.
@@ -66,8 +70,10 @@ const SYMBOLS = ['AAPL', 'WMT', 'JPM', 'NVDA', 'MSFT', 'KO'] as const;
 /** ADRs to try in order with one `profile` call each; the first covered one is probed fully. */
 const ADR_CANDIDATES = ['TSM', 'NVO', 'BABA'] as const;
 const STATEMENT_LIMIT = 40;
-/** Basic's price history is about five years, so ask for four years and a bit. */
+/** About 4.96 years back. How far Basic really reaches is the depth call below. */
 const PRICES_FROM = '2022-01-01';
+/** The one depth call: AAPL prices from here, to see where Basic's history ends. */
+const PRICES_DEPTH_FROM = '2000-01-01';
 const REQUEST_TIMEOUT_MS = 60_000;
 const CALL_SPACING_MS = 150;
 
@@ -165,7 +171,10 @@ interface Stored {
   url: string;
   fetchedAt: string;
   status: number;
+  /** The headers worth printing every time (limit, quota, content type). */
   headers: Record<string, string>;
+  /** Every response header (a cookie's value omitted); absent on older files. */
+  allHeaders?: Record<string, string>;
   /** Parsed JSON, else the response text, else the error text (status 0). */
   body: unknown;
 }
@@ -173,6 +182,8 @@ interface Stored {
 interface Reply {
   name: string;
   url: string;
+  /** Every response header seen on the network call, when the file has them. */
+  allHeaders: Record<string, string> | null;
   /** HTTP status; 0 when no answer came (network error, or no call made). */
   status: number;
   body: unknown;
@@ -244,6 +255,7 @@ function toReply(stored: Stored, source: Reply['source'], note = ''): Reply {
   return {
     name: stored.name,
     url: stored.url,
+    allHeaders: stored.allHeaders ?? null,
     status: stored.status,
     body: stored.body,
     source,
@@ -261,6 +273,7 @@ function noReply(
   return {
     name,
     url: displayUrl(path, params),
+    allHeaders: null,
     status: 0,
     body: null,
     source: 'none',
@@ -284,6 +297,14 @@ function readStored(name: string): Stored | null {
   } catch {
     return null;
   }
+}
+
+function everyHeader(headers: Headers): Record<string, string> {
+  const all: Record<string, string> = {};
+  headers.forEach((value, name) => {
+    all[name] = /^(set-)?cookie$/i.test(name) ? '[omitted]' : value;
+  });
+  return all;
 }
 
 function interestingHeaders(headers: Headers): Record<string, string> {
@@ -325,6 +346,7 @@ async function callNetwork(
     const text = await res.text();
     stored.status = res.status;
     stored.headers = interestingHeaders(res.headers);
+    stored.allHeaders = everyHeader(res.headers);
     try {
       stored.body = JSON.parse(text);
     } catch {
@@ -353,7 +375,9 @@ function refusesLimitParam(stored: Stored): boolean {
 /**
  * One response, from disk when its file exists and --refetch is off. `limited`
  * adds `limit=STATEMENT_LIMIT`; if Basic refuses that parameter the call is
- * repeated once without it, and later limited calls leave it off.
+ * repeated once without it, and later limited calls leave it off. That refusal
+ * and every saved 402 stay put after a plan upgrade: delete state.json and run
+ * with --refetch to ask again.
  */
 async function getReply(
   name: string,
@@ -722,6 +746,38 @@ async function chooseAdr(): Promise<void> {
   log('   no ADR candidate is covered by the Basic key');
 }
 
+/**
+ * One extra call: how far back does Basic's price history reach? The same call
+ * also prints every response header once, to settle whether FMP sends any rate
+ * or quota header (the other calls keep only a filtered few).
+ */
+async function probePriceDepth(): Promise<void> {
+  log(`\n=== Price history depth: AAPL from ${PRICES_DEPTH_FROM} ===`);
+  const reply = await getReply(
+    'aapl__prices-depth',
+    'historical-price-eod/full',
+    {
+      symbol: 'AAPL',
+      from: PRICES_DEPTH_FROM,
+    },
+  );
+  replies.set('AAPL|prices-depth', reply);
+  describeReply('AAPL historical-price-eod/full (prices-depth)', reply);
+  const rows = rowsOf(reply);
+  log(
+    `   oldest date returned: ${str(rows.at(-1)?.date)}; newest: ${str(rows[0]?.date)}; records: ${rows.length}`,
+  );
+  if (!reply.allHeaders) {
+    log('   no header dump: this response was saved before the dump existed');
+    return;
+  }
+  const names = Object.keys(reply.allHeaders);
+  log(`   all response header names (${names.length}): ${names.join(', ')}`);
+  for (const [name, value] of Object.entries(reply.allHeaders)) {
+    log(`   header ${name}: ${value}`);
+  }
+}
+
 async function runFetch(): Promise<void> {
   await chooseAdr();
   const symbols: string[] = [...SYMBOLS];
@@ -733,6 +789,7 @@ async function runFetch(): Promise<void> {
       await fetchSymbolEndpoint(symbol, endpoint);
     }
   }
+  await probePriceDepth();
   log('\n=== Market-wide endpoints ===');
   for (const endpoint of GLOBAL_ENDPOINTS) {
     const reply = await getReply(
@@ -779,11 +836,11 @@ function printPlanMatrix(): void {
     ...GLOBAL_ENDPOINTS.map((e) => e.key),
   ];
   log(
-    `   ${pad('endpoint', 30)}${columns.map((c) => pad(c === GLOBAL ? 'market' : c, 9)).join('')}`,
+    `   ${pad('endpoint', 34)}${columns.map((c) => pad(c === GLOBAL ? 'market' : c, 9)).join('')}`,
   );
   for (const key of keys) {
     const cells = columns.map((c) => pad(statusCell(replyOf(c, key)), 9));
-    log(`   ${pad(key, 30)}${cells.join('')}`);
+    log(`   ${pad(key, 34)}${cells.join('')}`);
   }
 
   const failures = new Map<string, string[]>();
