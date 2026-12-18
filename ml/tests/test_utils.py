@@ -29,6 +29,7 @@ from utils import (
     VOLATILITY_FEATURES,
     filter_by_completeness,
     flow_hits,
+    flow_hits_by_vix,
     flow_leans_up,
     get_connection,
     load_data,
@@ -363,6 +364,135 @@ class TestFlowHits:
 
         with pytest.raises(KeyError, match="settlement_direction"):
             flow_hits(df, "spx")
+
+
+# ── flow_hits_by_vix ──────────────────────────────────────────
+
+
+def _vix_hits_frame(vix, ncp, npp, direction) -> pd.DataFrame:
+    """_hits_frame plus the day's VIX."""
+    df = _hits_frame(ncp, npp, direction)
+    df["vix"] = vix
+    return df
+
+
+_NO_HITS = {"<15": (0, 0), "15-20": (0, 0), "20-25": (0, 0), "25+": (0, 0)}
+
+
+class TestFlowHitsByVix:
+    """{VIX bucket: (days the source's T1 call matched the settlement, days
+    scored)}, the counts behind each bar of flow_by_vix.png and each entry of
+    the saved flow_by_vix. A bucket with no scored day is (0, 0)."""
+
+    def test_flow_hits_by_vix_counts_each_bucket(self):
+        # Days at VIX 12, 17, 22 and 30 are up calls that settled UP (right).
+        # A second 22-VIX day is the same up call that settled DOWN (wrong).
+        vix = [12.0, 17.0, 22.0, 30.0, 22.0]
+        direction = ["UP", "UP", "UP", "UP", "DOWN"]
+
+        hits = flow_hits_by_vix(
+            _vix_hits_frame(vix, [4.0] * 5, [1.0] * 5, direction), "spx"
+        )
+
+        assert hits == {
+            "<15": (1, 1),
+            "15-20": (1, 1),
+            "20-25": (1, 2),
+            "25+": (1, 1),
+        }
+        assert list(hits) == ["<15", "15-20", "20-25", "25+"]
+        assert all(type(n) is int for pair in hits.values() for n in pair)
+
+    def test_flow_hits_by_vix_puts_each_edge_in_the_lower_bucket(self):
+        hits = flow_hits_by_vix(
+            _vix_hits_frame([15.0, 20.0, 25.0], [4.0] * 3, [1.0] * 3, ["UP"] * 3),
+            "spx",
+        )
+
+        assert hits == {
+            "<15": (1, 1),
+            "15-20": (1, 1),
+            "20-25": (1, 1),
+            "25+": (0, 0),
+        }
+
+    def test_flow_hits_by_vix_puts_just_above_each_edge_in_the_next_bucket(self):
+        hits = flow_hits_by_vix(
+            _vix_hits_frame([15.01, 20.01, 25.01], [4.0] * 3, [1.0] * 3, ["UP"] * 3),
+            "spx",
+        )
+
+        assert hits == {
+            "<15": (0, 0),
+            "15-20": (1, 1),
+            "20-25": (1, 1),
+            "25+": (1, 1),
+        }
+
+    def test_flow_hits_by_vix_skips_days_with_no_call_no_vix_or_no_direction(self):
+        # Day 0 is scored. Day 1 has NCP == NPP, day 2 a missing NPP, day 3 a
+        # missing VIX and day 4 no settlement direction: none adds to a total.
+        ncp = [4.0, 3.0, 4.0, 4.0, 4.0]
+        npp = [1.0, 3.0, np.nan, 1.0, 1.0]
+        vix = [12.0, 12.0, 12.0, np.nan, 12.0]
+        direction = ["UP", "UP", "UP", "UP", np.nan]
+
+        hits = flow_hits_by_vix(_vix_hits_frame(vix, ncp, npp, direction), "spx")
+
+        assert hits == {**_NO_HITS, "<15": (1, 1)}
+
+    def test_a_put_heavy_day_is_a_right_down_call(self):
+        # NCP 100 but NPP 300: down. It settled DOWN, so the call was right.
+        hits = flow_hits_by_vix(
+            _vix_hits_frame([12.0], [100.0], [300.0], ["DOWN"]), "spx"
+        )
+
+        assert hits == {**_NO_HITS, "<15": (1, 1)}
+
+    def test_a_vix_of_zero_is_in_no_bucket(self):
+        hits = flow_hits_by_vix(
+            _vix_hits_frame([0.0, 12.0], [4.0] * 2, [1.0] * 2, ["UP"] * 2), "spx"
+        )
+
+        assert hits == {**_NO_HITS, "<15": (1, 1)}
+
+    def test_every_bucket_is_present_when_no_day_is_scored(self):
+        hits = flow_hits_by_vix(_vix_hits_frame([12.0], [4.0], [1.0], [np.nan]), "spx")
+
+        assert hits == _NO_HITS
+
+    def test_reads_the_prefix_it_is_given(self):
+        df = _vix_hits_frame([12.0] * 2, [4.0] * 2, [1.0] * 2, ["UP"] * 2)
+        df["spy_etf_ncp_t1"] = -4.0
+        df["spy_etf_npp_t1"] = 1.0
+
+        assert flow_hits_by_vix(df, "spx")["<15"] == (2, 2)
+        assert flow_hits_by_vix(df, "spy_etf")["<15"] == (0, 2)
+
+    def test_flow_hits_by_vix_is_none_without_the_ncp_column(self):
+        df = _vix_hits_frame([12.0] * 2, [4.0] * 2, [1.0] * 2, ["UP"] * 2)
+
+        assert flow_hits_by_vix(df.drop(columns=["spx_ncp_t1"]), "spx") is None
+        assert (
+            flow_hits_by_vix(df.drop(columns=["spx_ncp_t1", "spx_npp_t1"]), "spx")
+            is None
+        )
+
+    def test_flow_hits_by_vix_raises_without_the_npp_column(self):
+        df = _vix_hits_frame([12.0] * 2, [4.0] * 2, [1.0] * 2, ["UP"] * 2).drop(
+            columns=["spx_npp_t1"]
+        )
+
+        with pytest.raises(KeyError, match="spx_npp_t1"):
+            flow_hits_by_vix(df, "spx")
+
+    def test_does_not_change_the_frame(self):
+        df = _vix_hits_frame([12.0, np.nan], [4.0, 4.0], [1.0, 1.0], ["UP", None])
+        before = df.copy()
+
+        flow_hits_by_vix(df, "spx")
+
+        pd.testing.assert_frame_equal(df, before)
 
 
 # ── load_env tests ─────────────────────────────────────────────

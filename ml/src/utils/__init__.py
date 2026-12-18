@@ -691,6 +691,59 @@ def flow_hits(df: pd.DataFrame, prefix: str) -> tuple[int, int] | None:
     return correct, total
 
 
+#: The VIX regime buckets of flow_by_vix.png and the saved `flow_by_vix`, low to
+#: high. VIX 15.0, 20.0 and 25.0 fall in the lower bucket (the bins are
+#: right-closed), and a VIX of 0 or below, or a missing one, is in none.
+FLOW_VIX_BUCKETS: tuple[str, ...] = ("<15", "15-20", "20-25", "25+")
+_FLOW_VIX_EDGES = [0, 15, 20, 25, float("inf")]
+
+#: (column prefix, label) of the flow sources flow_by_vix.png draws, left to
+#: right. The saved `flow_by_vix` is keyed by the same labels.
+FLOW_BY_VIX_SOURCES: tuple[tuple[str, str], ...] = (
+    ("mt", "Mkt Tide"),
+    ("qqq", "QQQ Flow"),
+    ("spy_etf", "SPY ETF"),
+    ("spx", "SPX Flow"),
+)
+
+#: A bucket needs this many scored days to draw a bar or to be saved.
+FLOW_BY_VIX_MIN_DAYS = 3
+
+
+def flow_hits_by_vix(
+    df: pd.DataFrame, prefix: str
+) -> dict[str, tuple[int, int]] | None:
+    """{VIX bucket: (days the source's T1 call matched the settlement, days
+    counted)} for every bucket in `FLOW_VIX_BUCKETS`, in that order, or None.
+
+    The counting rule of `flow_hits` split by the day's `vix`: a day counts when
+    it has a call (`flow_leans_up` at T1), a settlement direction and a VIX in a
+    bucket. Every other day is in no bucket's total. A bucket with no counted
+    day is (0, 0), not absent; applying a minimum number of days is the
+    caller's job (`FLOW_BY_VIX_MIN_DAYS`).
+
+    None when the source has no `<prefix>_ncp_t1` column. A frame that has the
+    NCP column but not the NPP column raises KeyError, as does one with no
+    `settlement_direction` or `vix` column.
+    """
+    if f"{prefix}_ncp_t1" not in df.columns:
+        return None
+    leans_up = flow_leans_up(df, prefix, "t1")
+    direction = df["settlement_direction"]
+    bucket = pd.cut(
+        df["vix"].astype(float), bins=_FLOW_VIX_EDGES, labels=list(FLOW_VIX_BUCKETS)
+    )
+    scored = leans_up.notna() & direction.notna()
+    right = (leans_up[scored].astype(bool) == (direction[scored] == "UP")).to_numpy()
+    in_bucket = bucket[scored]
+    hits: dict[str, tuple[int, int]] = {}
+    for name in FLOW_VIX_BUCKETS:
+        # A day with no VIX has a missing bucket, equal to no name.
+        days = (in_bucket == name).to_numpy()
+        hits[name] = (int(right[days].sum()), int(days.sum()))
+    return hits
+
+
 # ── Formatting Helpers ──────────────────────────────────────
 
 
