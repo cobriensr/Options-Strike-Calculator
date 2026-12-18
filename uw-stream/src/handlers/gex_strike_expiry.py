@@ -189,14 +189,14 @@ class GexStrikeExpiryHandler(Handler):
         # ``Decimal`` parses "NaN", "sNaN" and "Infinity", and ``_flush`` sorts
         # and hashes on the strike: a NaN raises InvalidOperation in the sort and
         # an sNaN raises TypeError in the dedupe dict, so one such frame costs the
-        # whole batch. ``_to_decimal`` returns None for a NaN, quiet or signalling,
-        # before anything compares or hashes it, and ``is_finite`` is the check
-        # that keeps an infinity out of the NUMERIC(12, 4) NOT NULL strike. Either
-        # one rejects the frame. A strike UW sent that is unusable is an error, so
-        # it reaches Sentry once a minute; a missing or empty one stays the warning.
+        # whole batch. ``_to_decimal`` returns None for anything that is not finite
+        # (a NaN of either kind, an infinity), before anything compares or hashes
+        # it, so a None strike rejects the frame. A strike UW sent that is unusable
+        # is an error, so it reaches Sentry once a minute; a missing or empty one
+        # stays the warning.
         raw_strike = payload.get("strike")
         strike = _to_decimal(raw_strike)
-        if strike is None or not strike.is_finite():
+        if strike is None:
             extra = {"ticker": ticker, "raw_strike": raw_strike}
             if unusable.was_sent(raw_strike):
                 rate_limited_log.error(
@@ -231,8 +231,8 @@ class GexStrikeExpiryHandler(Handler):
             strike,
             ts_minute,
             # Price and the 24 Greeks are unconstrained NUMERIC and nullable: a value
-            # UW sent that is not usable (NaN, or text that is not a number) is written
-            # as NULL and reported once a minute (``_decimal``).
+            # UW sent that is not usable (NaN, an infinity, or text that is not a
+            # number) is written as NULL and reported once a minute (``_decimal``).
             _decimal(payload, "price"),
             _decimal(payload, "call_gamma_oi"),
             _decimal(payload, "put_gamma_oi"),
@@ -337,11 +337,12 @@ def _to_decimal(v: Any) -> Decimal | None:
     than 0 so downstream queries can distinguish "absent" from "exactly
     zero exposure."
 
-    A NaN, quiet or signalling, is not stored (owner decision 2026-12-18, open
-    question 6 of the spec), though these columns are unconstrained NUMERIC and
-    would take one. It is refused here, before anything compares or hashes it: an
-    sNaN raises on both. An infinity still passes: the same columns store it, and
-    whether it should become NULL is a data change the owner has not decided.
+    A NaN (quiet or signalling) and an infinity are not stored (owner decisions of
+    2026-12-18, open question 6 of the spec), though price and the Greeks are
+    unconstrained NUMERIC and would take either. They are refused here, before
+    anything compares or hashes the value: an sNaN raises on both. What this returns
+    is finite, so the strike, which is the conflict key the flush sorts and hashes,
+    needs no second check.
     """
     if v is None or v == "":
         return None
@@ -349,15 +350,16 @@ def _to_decimal(v: Any) -> Decimal | None:
         number = Decimal(str(v))
     except (InvalidOperation, ValueError):
         return None
-    return None if number.is_nan() else number
+    return number if number.is_finite() else None
 
 
 def _decimal(payload: dict, column: str) -> Decimal | None:
     """``_to_decimal`` of ``payload[column]`` for a nullable column.
 
-    A value UW sent that parses to None (NaN, or text that is not a number) is written as
-    NULL and reported through ``utils.unusable``, at most once a minute. ``""`` and a
-    missing key are None and send nothing. A number costs the parse and one None check.
+    A value UW sent that parses to None (NaN, an infinity, or text that is not a number)
+    is written as NULL and reported through ``utils.unusable``, at most once a minute.
+    ``""`` and a missing key are None and send nothing. A number costs the parse and one
+    None check.
     """
     raw = payload.get(column)
     value = _to_decimal(raw)

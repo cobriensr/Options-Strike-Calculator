@@ -2099,10 +2099,10 @@ alone (`err` is `null`).
   signalling, though Postgres would store it (owner decision 2026-12-18, the
   spec's open question 6): in a nullable column it is NULL, in a NOT NULL one
   the frame or alert row is rejected, each with the same event as any other
-  unusable value. The one value still stored is an infinity in
-  `gex_strike_expiry`'s price and Greek columns: they are unconstrained
-  NUMERIC, which stores it, so it is kept with no event until the owner
-  decides. A field that is missing or empty, or a price or size that is not
+  unusable value. So is an infinity in `gex_strike_expiry`'s price and Greek
+  columns, which are unconstrained NUMERIC and would store it (owner decision
+  2026-12-18; the other tables' columns have a precision and never did). A
+  field that is missing or empty, or a price or size that is not
   positive, is not one of these: it stays a rate-limited warning
   (`non_positive_price_or_size`, `invalid_price_or_size`,
   `missing_numeric_field`, `missing_strike`) that reaches no Sentry event.

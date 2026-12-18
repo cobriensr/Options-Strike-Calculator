@@ -476,8 +476,8 @@ def test_the_decimal_columns_are_price_and_the_24_greeks():
 class TestUnusablePriceAndGreeks:
     """A price or Greek UW sent that is not a usable number is NULL, and reported once a minute.
 
-    NaN is not stored (owner decision 2026-12-18, open question 6 of the spec), and
-    neither is text that is not a number. The columns are nullable, so the row is kept
+    A NaN or an infinity is not stored (owner decisions 2026-12-18, open question 6 of
+    the spec), and neither is text that is not a number. The columns are nullable, so the row is kept
     with NULL there and the report is ``unusable_value_nulled``, as for the other
     handlers' nullable columns. A value that is missing or ``""`` is NULL and sends
     nothing. ``sentry_alerts`` (conftest.py) is the real throttle on a fake clock with
@@ -620,24 +620,37 @@ class TestUnusablePriceAndGreeks:
         mock_capture.assert_not_called()
         assert len(handler._batch) == 1
 
-    @pytest.mark.parametrize("column", ["price", "call_gamma_oi", "put_vanna_bid_vol"])
-    @pytest.mark.parametrize("infinity", ["Infinity", "-Infinity"])
-    def test_an_infinity_is_still_stored_as_is_pending_owner(
+    @pytest.mark.parametrize("column", ["price", "call_gamma_oi"])
+    @pytest.mark.parametrize("infinity", ["Infinity", "-Infinity", "inf"])
+    def test_an_infinity_is_null_with_the_row_kept_and_one_report(
         self, handler, payload, col_idx, sentry_alerts, column, infinity
     ):
-        # Scope pin, not an endorsement. These columns are unconstrained NUMERIC, which
-        # stores Infinity on Postgres 14 and later (the five other tables' columns have
-        # a precision and do not). Whether it should become NULL is a data change the
-        # owner has not decided, so it is stored and sends no event. When the decision
-        # lands, this is the one test to flip.
+        # These columns are unconstrained NUMERIC, which would store an infinity on
+        # Postgres 14 and later (the other tables' columns have a precision and do not).
+        # The owner decided on 2026-12-18 that it is NULL here too, as a NaN is.
         payload[column] = infinity
 
         row = handler._transform(payload)
 
         assert row is not None
-        assert row[col_idx[column]] == Decimal(infinity)
-        assert not row[col_idx[column]].is_finite()
-        assert sentry_alerts.events == []
+        assert row[col_idx[column]] is None
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        context = sentry_alerts.events[0][1]["context"]
+        assert context["column"] == column
+        assert context["raw"] == infinity
+
+    @pytest.mark.parametrize("column", ["price", "call_gamma_oi", "put_vanna_bid_vol"])
+    @pytest.mark.parametrize("infinity", ["Infinity", "-Infinity"])
+    def test_an_infinity_does_not_reach_the_exception_report(
+        self, handler, payload, column, infinity
+    ):
+        payload[column] = infinity
+
+        with patch("handlers.base.capture_exception") as mock_capture:
+            handler._add_row(payload)
+
+        mock_capture.assert_not_called()
+        assert len(handler._batch) == 1
 
 
 class TestEmptyStringNumericQuirk:
@@ -686,9 +699,13 @@ class TestHelperFunctions:
         # Before anything compares or hashes it: an sNaN raises on both.
         assert _to_decimal(nan) is None
 
-    @pytest.mark.parametrize("infinity", ["Infinity", "-Infinity", "inf"])
-    def test_to_decimal_still_passes_an_infinity_pending_owner(self, infinity):
-        assert _to_decimal(infinity) == Decimal(infinity)
+    @pytest.mark.parametrize(
+        "infinity",
+        ["Infinity", "-Infinity", "inf", "-inf", float("inf"), Decimal("-Infinity")],
+        ids=repr,
+    )
+    def test_to_decimal_returns_none_for_an_infinity(self, infinity):
+        assert _to_decimal(infinity) is None
 
     def test_to_date_iso_string(self):
         assert _to_date("2026-05-01") == date(2026, 5, 1)
