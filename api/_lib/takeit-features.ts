@@ -543,11 +543,14 @@ function nullableBooleanToFeature(
  * thresholds such as -179,339,250). Feeding real values is in-distribution
  * too, so both choices are defensible. Keeping 0, retraining on repaired data,
  * or dropping both features is the owner's call (spec open question 3,
- * default: keep feeding 0). Remove this pin only with that decision.
+ * default: keep feeding 0). The pin stays until the next Take-It retrain
+ * decides; remove it only with that decision.
  *
  * What the pin does and does not touch:
  * - Scoring only: detect-lottery-fires.ts keeps writing the real values to the
- *   lottery_finder_fires columns.
+ *   lottery_finder_fires columns. Stored fires dated through 2026-11-06 now
+ *   hold values re-derived from the repaired ETF tide rows (2026-12-17, the
+ *   spec's P2.4 status note); later fires hold the values live wrote.
  * - The `takeit_features` JSONB stores the pinned 0, by design: the SHAP fill
  *   must explain the exact input that was scored. Research that reads that
  *   JSONB sees 0 for these two features.
@@ -556,7 +559,7 @@ function nullableBooleanToFeature(
  *   of fires from before 2026-04-07 now uses 0 too.
  * - scripts/backfill_takeit.py (Python, via build_training_set.load_lottery)
  *   bypasses the pin and scores with the stored columns. Do not run it until
- *   open question 3 is decided.
+ *   the next Take-It retrain decides; it refuses to run until then.
  * Spec: docs/superpowers/specs/live-data-integrity-2026-11-06.md (F17, P0.2,
  * open question 3).
  */

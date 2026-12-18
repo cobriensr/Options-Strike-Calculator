@@ -87,7 +87,9 @@ ml/.venv/Scripts/python scripts/enrich_interval_ba_outcomes.py --dry-run  # list
 
 ### Python backfills (`backfill_*.py`, plus some `backfill-*.py`)
 
-Python-side backfills for ML feature columns, e.g. `backfill_takeit.py` (Take-It scores), `backfill_silent_boom_from_fulltape.py`, `backfill_round_trip_score.py`. Run with the ml venv.
+Python-side backfills for ML feature columns, e.g. `backfill_silent_boom_from_fulltape.py` and `backfill_round_trip_score.py`. Run with the ml venv.
+
+`backfill_takeit.py` (Take-It scores) is **disabled**: `main()` exits non-zero before it parses arguments or connects, with no override flag. It scores with the stored `spy_etf_diff` and `qqq_etf_diff` columns and bypasses the pin in `api/_lib/takeit-features.ts` that keeps live Take-It scoring on 0 for both. The fire ETF diff repair of 2026-12-17 filled those columns for every fire dated through 2026-11-06, so a run would rescore about 900K fires on real ETF values and overwrite `takeit_prob`, `takeit_top_features` and `takeit_model_version`. The next Take-It retrain's decision removes the refusal; see open question 3 in [`docs/superpowers/specs/live-data-integrity-2026-11-06.md`](../docs/superpowers/specs/live-data-integrity-2026-11-06.md) and the plan [`docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md`](../docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md).
 
 ### Ops (`ops/`)
 

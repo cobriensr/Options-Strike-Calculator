@@ -1,4 +1,18 @@
-"""One-shot backfill of takeit_prob + takeit_top_features + takeit_model_version
+"""DISABLED: main() refuses to run, with no override. Read this first.
+
+Why: the script scores with the stored spy_etf_diff and qqq_etf_diff columns
+(build_training_set.load_lottery) and bypasses PINNED_ETF_DIFF_FEATURE in
+api/_lib/takeit-features.ts, which keeps live Take-It scoring on 0 for both.
+The fire ETF diff repair of 2026-12-17 filled those columns for every fire
+dated through 2026-11-06, so a run would rescore about 900K fires on real ETF
+values and overwrite takeit_prob, takeit_top_features and
+takeit_model_version. The next Take-It retrain decides whether to keep the
+pin, retrain on the repaired columns or drop both features, and that decision
+removes the refusal. Decision record: docs/superpowers/specs/
+live-data-integrity-2026-11-06.md (open question 3) and
+docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md.
+
+One-shot backfill of takeit_prob + takeit_top_features + takeit_model_version
 on every enriched alert that doesn't already have the current model version.
 
 Spec: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
@@ -225,6 +239,30 @@ def backfill_one_alert_type(
 
 
 def main() -> None:
+    # Refuse first: before argument parsing and before any database connection.
+    # No flag lifts this (R7). The next Take-It retrain's decision removes it.
+    print(
+        "ERROR: backfill_takeit.py is disabled and has no override.\n"
+        "\n"
+        "It scores with the stored spy_etf_diff and qqq_etf_diff columns and "
+        "bypasses the pin\n"
+        "(PINNED_ETF_DIFF_FEATURE in api/_lib/takeit-features.ts) that keeps "
+        "live Take-It\n"
+        "scoring on 0 for both. The fire ETF diff repair of 2026-12-17 filled "
+        "those columns\n"
+        "for every fire dated through 2026-11-06, so a run would rescore about "
+        "900,000 fires\n"
+        "on real ETF values and overwrite takeit_prob, takeit_top_features and "
+        "takeit_model_version.\n"
+        "\n"
+        "Decision: docs/superpowers/specs/live-data-integrity-2026-11-06.md, "
+        "open question 3.\n"
+        "Plan: docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md.\n"
+        "The next Take-It retrain's decision removes this refusal.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--alert-type",
