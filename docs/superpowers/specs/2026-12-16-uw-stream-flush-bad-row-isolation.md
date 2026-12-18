@@ -148,6 +148,12 @@ One capture, tagged `stage=held_write`, chosen by the same rule as D4.
 - **A bad value in a nullable context column** (`underlying_price`, `top_trade_premium`, `top_trade_size`): the alert is kept, that column is written as NULL, and the change is reported (`stage=alert_bounds`). The premiums and ratio that made the alert fire are fine, so the fire is real. Open question 7. _As built, since Task 8:_ `OptionTradesHandler._transform` rejects a trade `size` past int32, so `top_trade_size` cannot exceed int32 from production data, and the alert-row bound on it in `interval_ba.py` (`_ALERT_INT32_COLUMNS` / `_ALERT_NULLABLE_BOUND_COLUMNS`) is defense in depth, reachable only from a hand-built row.
 - **A bad value in a NOT NULL column** (`strike`, `ratio_pct`, `ask_premium`, `total_premium`, `trade_count`): the alert is reported (`stage=alert_bounds`) and not queued. Today that row fails the insert on every flush, so it is never written or pushed either.
 
+_As built, since Task 9:_
+
+- (a) A non-finite, too-wide or too-narrow `underlying_price` (`Infinity`, `1E-20000`) is now written as NULL silently, at the raw parse in `numbers.to_decimal`, so `_bounded_alert_row` only reports what passes the raw `NUMERIC(12,4)` but fails an alert column, such as `99999999.995` against `NUMERIC(10,2)`. The text above and the Phase 3 test list that report those values at `stage=alert_bounds` describe the check as first built.
+- (b) A NaN, infinite or out-of-column trade `price` is rejected in `OptionTradesHandler._transform`, before `_observe`, so it never reaches a bucket.
+- (c) The moved `fits_numeric` (now in `utils/numbers.py`) no longer raises `decimal.Overflow` for an exponent of 1,000,000 or more. Task 6's `_fits_numeric` did, through `abs()`, and a raw `underlying_price` could reach it (it never shipped).
+
 The check doesn't move the confluence `record(...)` call. A fire stays recorded as confluence for the other tickers whatever its row's check says, as today. So no alert that's written and pushed today changes: not its confluence list, and not whether its push fires.
 
 Its bucket is already in `_fired` (added before the row is built), so a rejected alert doesn't re-fire.
