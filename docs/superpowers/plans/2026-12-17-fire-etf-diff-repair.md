@@ -190,9 +190,9 @@ Writers of the two columns other than the live detector:
 
 - `scripts/backfill_lottery_fires_for_ticker.py` (`fetch_macro`);
 - `scripts/replay-lottery-fires-*.ts` (the 06-10 one takes the first tick's time as its as-of);
-- `scripts/backfill-lottery-fires.mjs`.
+- ~~`scripts/backfill-lottery-fires.mjs`~~. Correction (2026-12-17, Phase 3): it writes no ETF diff. Its INSERT names no macro column, and its header says they are left NULL.
 
-Each uses the literal label rule. A future replay of a date up to 11-06 would write a third convention into these columns. The spec's status note (Phase 3) says so; changing those scripts is out of scope.
+Each of the other two uses the literal label rule. A future replay of a date up to 11-06 would write a third convention into these columns. The spec's status note (Phase 3) says so; changing those scripts is out of scope.
 
 ## Open questions (defaults in bold)
 
