@@ -30,8 +30,6 @@ Reference WS payload (from UW docs):
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
-from typing import Any
 
 import db
 from handlers.base import Handler
@@ -135,10 +133,11 @@ class NetFlowHandler(Handler):
             state.handler(self.name).bad_stamps += 1
             return None
 
-        net_call_prem = _to_decimal(payload.get("net_call_prem"))
-        net_put_prem = _to_decimal(payload.get("net_put_prem"))
-        # INTEGER NOT NULL: a volume that is not a number or does not fit comes
-        # back None and rejects the row below.
+        # NUMERIC(18, 2) NOT NULL: a premium that is not a number or does not fit
+        # comes back None and rejects the row below.
+        net_call_prem = numbers.to_decimal(payload.get("net_call_prem"), precision=18, scale=2)
+        net_put_prem = numbers.to_decimal(payload.get("net_put_prem"), precision=18, scale=2)
+        # INTEGER NOT NULL, likewise.
         net_call_vol = numbers.to_int(payload.get("net_call_vol"), bits=32)
         net_put_vol = numbers.to_int(payload.get("net_put_vol"), bits=32)
         if (
@@ -159,8 +158,11 @@ class NetFlowHandler(Handler):
                     "ncv": net_call_vol,
                     "npp": str(net_put_prem),
                     "npv": net_put_vol,
-                    # A volume is None for a value the column cannot hold, so the
-                    # raw ones ride along, cut like `sample`: they show a units change.
+                    # A premium or a volume is None for a value the column cannot hold,
+                    # so the raw ones ride along, cut like `sample`: they show a units
+                    # change.
+                    "raw_ncp": str(payload.get("net_call_prem"))[:200],
+                    "raw_npp": str(payload.get("net_put_prem"))[:200],
                     "raw_ncv": str(payload.get("net_call_vol"))[:200],
                     "raw_npv": str(payload.get("net_put_vol"))[:200],
                 },
@@ -192,21 +194,3 @@ class NetFlowHandler(Handler):
             if self.flushed_through is None or reached > self.flushed_through:
                 self.flushed_through = reached
         return written
-
-
-# ----------------------------------------------------------------------
-# Type coercion helpers — mirrors handlers/option_trades.py. Duplicated
-# rather than imported to keep handlers self-contained; the helpers are
-# trivial enough that the duplication beats a shared module both files
-# would have to import. The exception is integer parsing, which is bounded
-# to a column's type and so lives once, in utils/numbers.py.
-# ----------------------------------------------------------------------
-
-
-def _to_decimal(v: Any) -> Decimal | None:
-    if v is None or v == "":
-        return None
-    try:
-        return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None

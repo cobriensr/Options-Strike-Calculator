@@ -17,7 +17,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import db
-from conftest import INT32_MAX, INT32_MIN, NOT_AN_INT32_COLUMN_VALUE
+from conftest import (
+    INT32_MAX,
+    INT32_MIN,
+    NOT_AN_INT32_COLUMN_VALUE,
+    NOT_ANY_NUMERIC_COLUMN_VALUE,
+    largest_in_numeric_column,
+    past_the_numeric_column,
+)
 from handlers.net_flow import _COLUMNS, NetFlowHandler
 from logger_setup import JsonFormatter, rate_limited_log
 from state import state
@@ -209,6 +216,114 @@ class TestIntegerColumns:
 
         capture.assert_not_called()
         assert handler._batch == []
+
+
+_PREMIUMS = ["net_call_prem", "net_put_prem"]
+# NUMERIC(18, 2): what no column holds, and the two ways to be past this one.
+_BAD_PREMIUMS = [*NOT_ANY_NUMERIC_COLUMN_VALUE, *past_the_numeric_column(18, 2)]
+
+
+class TestPremiumColumns:
+    """net_call_prem and net_put_prem land in NUMERIC(18, 2) NOT NULL columns.
+
+    A value the column cannot hold rejects the frame at ``_transform`` through
+    ``missing_numeric_field``, as an unparseable one does, rather than failing the
+    insert at flush (an infinity or a value too wide: Postgres 22003, or asyncpg's
+    DataError at the bind).
+    """
+
+    @pytest.mark.parametrize("field", _PREMIUMS)
+    @pytest.mark.parametrize("bad", _BAD_PREMIUMS, ids=repr)
+    def test_a_premium_the_column_cannot_hold_rejects_the_frame(self, handler, payload, field, bad):
+        payload[field] = bad
+
+        with patch("handlers.net_flow.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        kinds = [c.kwargs.get("kind") for c in mock_log.warning.call_args_list]
+        assert kinds == ["missing_numeric_field"]
+
+    def test_the_rejection_log_keeps_what_was_sent_as_the_premiums(self, handler, payload):
+        # The parsed premium is None for a value the column cannot hold, so the raw
+        # ones ride along, one per field so a swapped pair fails.
+        payload["net_call_prem"] = "1e400"
+        payload["net_put_prem"] = "Infinity"
+
+        with patch("handlers.net_flow.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_ncp"] == "1e400"
+        assert call.kwargs["extra"]["raw_npp"] == "Infinity"
+
+    def test_the_raw_premiums_in_the_rejection_log_are_cut_to_200_characters(
+        self, handler, payload
+    ):
+        # Different digits per field, so a swapped pair fails.
+        payload["net_call_prem"] = "9" * 5000
+        payload["net_put_prem"] = "8" * 5000
+
+        with patch("handlers.net_flow.rate_limited_log") as mock_log:
+            handler._transform(payload)
+
+        (call,) = mock_log.warning.call_args_list
+        assert call.kwargs["extra"]["raw_ncp"] == "9" * 200
+        assert call.kwargs["extra"]["raw_npp"] == "8" * 200
+
+    @pytest.mark.parametrize("field", _PREMIUMS)
+    def test_the_largest_premium_the_column_holds_is_kept(self, handler, payload, col_idx, field):
+        payload[field] = largest_in_numeric_column(18, 2)
+
+        row = handler._transform(payload)
+
+        assert row[col_idx[field]] == Decimal("9999999999999999.99")
+
+    @pytest.mark.parametrize("field", _PREMIUMS)
+    def test_a_premium_with_more_places_than_the_scale_is_kept_unrounded(
+        self, handler, payload, col_idx, field
+    ):
+        payload[field] = "1716.005"
+
+        row = handler._transform(payload)
+
+        assert row[col_idx[field]].as_tuple() == Decimal("1716.005").as_tuple()
+
+    @pytest.mark.parametrize("field", _PREMIUMS)
+    @pytest.mark.parametrize("nan", ["NaN", "sNaN", float("nan")], ids=repr)
+    def test_a_nan_premium_is_stored_as_nan_pending_open_question_6(
+        self, handler, payload, col_idx, field, nan
+    ):
+        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
+        # cannot store", and the row is kept as it always was (NaN is not None, so the
+        # NOT NULL check passes). A NaN premium poisons every SUM over the table, which
+        # is why whether it should reject the frame is an owner decision (open
+        # question 6 of the spec): flip this test, and `to_decimal`, when it is made.
+        # A signalling NaN is stored as a quiet one.
+        payload[field] = nan
+
+        row = handler._transform(payload)
+
+        assert row is not None
+        stored = row[col_idx[field]]
+        assert stored.is_nan()
+        assert not stored.is_snan()
+
+    @pytest.mark.parametrize("field", _PREMIUMS)
+    @pytest.mark.parametrize(
+        ("bad", "kept"),
+        [("NaN", True), ("sNaN", True), ("Infinity", False), ("1e1000000", False)],
+        ids=repr,
+    )
+    def test_a_bad_premium_does_not_reach_the_exception_report(
+        self, handler, payload, field, bad, kept
+    ):
+        payload[field] = bad
+
+        with patch("handlers.base.capture_exception") as capture:
+            handler._add_row(payload)
+
+        capture.assert_not_called()
+        assert len(handler._batch) == (1 if kept else 0)
 
 
 # The zero that stands for "unset", a negative, one ms before 2000-01-01, and the
