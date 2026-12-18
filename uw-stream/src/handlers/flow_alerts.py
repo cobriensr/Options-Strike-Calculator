@@ -20,7 +20,6 @@ Side-channel work this handler does NOT do (and shouldn't):
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -182,19 +181,20 @@ class FlowAlertsHandler(Handler):
             created_at,
             timestamps.parse_timestamp(payload.get("start_time")),
             timestamps.parse_timestamp(payload.get("end_time")),
-            _to_decimal(payload.get("price")),
-            _to_decimal(payload.get("underlying_price")),
-            _to_decimal(payload.get("bid")),
-            _to_decimal(payload.get("ask")),
-            # The eleven count columns below are all INTEGER and nullable, so a
-            # value that does not fit is written as NULL; none rejects the alert.
+            # Every price, premium and ratio column below is NUMERIC and nullable, and so
+            # is each of the eleven INTEGER count columns: a value that does not fit is
+            # written as NULL, and none rejects the alert.
+            numbers.to_decimal(payload.get("price"), precision=12, scale=4),
+            numbers.to_decimal(payload.get("underlying_price"), precision=12, scale=4),
+            numbers.to_decimal(payload.get("bid"), precision=12, scale=4),
+            numbers.to_decimal(payload.get("ask"), precision=12, scale=4),
             numbers.to_int(payload.get("volume"), bits=32),
             numbers.to_int(payload.get("total_size"), bits=32),
-            _to_decimal(payload.get("total_premium")),
-            _to_decimal(payload.get("total_ask_side_prem")),
-            _to_decimal(payload.get("total_bid_side_prem")),
+            numbers.to_decimal(payload.get("total_premium"), precision=18, scale=2),
+            numbers.to_decimal(payload.get("total_ask_side_prem"), precision=18, scale=2),
+            numbers.to_decimal(payload.get("total_bid_side_prem"), precision=18, scale=2),
             numbers.to_int(payload.get("open_interest"), bits=32),
-            _to_decimal(payload.get("volume_oi_ratio")),
+            numbers.to_decimal(payload.get("volume_oi_ratio"), precision=10, scale=4),
             numbers.to_int(payload.get("trade_count"), bits=32),
             numbers.to_int(payload.get("expiry_count"), bits=32),
             numbers.to_int(payload.get("ask_vol"), bits=32),
@@ -231,18 +231,9 @@ class FlowAlertsHandler(Handler):
 # Type coercion helpers. Everything below is defensive — UW can deliver
 # a numeric field as int, float, or string of a number depending on
 # which channel and which version of the wire format we're talking to.
-# Returning None preserves "no value" semantics in Postgres. Integers go
-# through utils/numbers.py, bounded to the column's type.
+# Returning None preserves "no value" semantics in Postgres. Integers and
+# decimals go through utils/numbers.py, bounded to the column's type.
 # ----------------------------------------------------------------------
-
-
-def _to_decimal(v: Any) -> Decimal | None:
-    if v is None or v == "":
-        return None
-    try:
-        return Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
 
 
 def _to_bool(v: Any) -> bool | None:

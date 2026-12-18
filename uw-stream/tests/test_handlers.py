@@ -23,12 +23,18 @@ from uuid import UUID
 import pytest
 
 import db
-from conftest import INT32_MAX, INT32_MIN, NOT_AN_INT32_COLUMN_VALUE
+from conftest import (
+    INT32_MAX,
+    INT32_MIN,
+    NOT_AN_INT32_COLUMN_VALUE,
+    NOT_ANY_NUMERIC_COLUMN_VALUE,
+    largest_in_numeric_column,
+    past_the_numeric_column,
+)
 from handlers.flow_alerts import (
     _COLUMNS,
     FlowAlertsHandler,
     _to_bool,
-    _to_decimal,
     _to_uuid,
 )
 
@@ -175,6 +181,96 @@ class TestIntegerColumns:
 
     def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
         payload["open_interest"] = "Infinity"
+
+        with patch("handlers.base.capture_exception") as capture:
+            handler._add_row(payload)
+
+        capture.assert_not_called()
+        assert len(handler._batch) == 1
+
+
+# ----------------------------------------------------------------------
+# Decimal columns: all eight are nullable NUMERIC, so a value the column cannot
+# hold is written as NULL, quietly, and never rejects the alert or raises. The
+# precision and scale are the migration's (#108, uw-stream/sql/001_ws_flow_alerts.sql).
+# ----------------------------------------------------------------------
+
+_DECIMAL_TYPES = {
+    "price": (12, 4),
+    "underlying_price": (12, 4),
+    "bid": (12, 4),
+    "ask": (12, 4),
+    "total_premium": (18, 2),
+    "total_ask_side_prem": (18, 2),
+    "total_bid_side_prem": (18, 2),
+    "volume_oi_ratio": (10, 4),
+}
+_DECIMAL_COLUMNS = list(_DECIMAL_TYPES)
+# Every (column, bad value) pair, each past its own column.
+_BAD_DECIMALS = [
+    (column, bad)
+    for column, (precision, scale) in _DECIMAL_TYPES.items()
+    for bad in [*NOT_ANY_NUMERIC_COLUMN_VALUE, *past_the_numeric_column(precision, scale)]
+]
+
+
+class TestDecimalColumns:
+    @pytest.mark.parametrize(("column", "bad"), _BAD_DECIMALS, ids=repr)
+    def test_a_value_the_column_cannot_hold_is_written_as_null(self, handler, payload, column, bad):
+        others = {c: payload[c] for c in _DECIMAL_COLUMNS if c != column}
+        payload[column] = bad
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        with patch("handlers.flow_alerts.rate_limited_log") as mock_log:
+            row = handler._transform(payload)
+
+        assert row is not None
+        assert row[idx[column]] is None
+        assert mock_log.warning.call_count == 0
+        # The other decimal columns are untouched.
+        for other, sent in others.items():
+            assert row[idx[other]] == Decimal(str(sent))
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    def test_the_largest_value_the_column_holds_is_kept(self, handler, payload, column):
+        payload[column] = largest_in_numeric_column(*_DECIMAL_TYPES[column])
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        assert row[idx[column]] == Decimal(payload[column])
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    def test_a_value_with_more_places_than_the_scale_is_kept_unrounded(
+        self, handler, payload, column
+    ):
+        payload[column] = "1.23456789"
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        assert row[idx[column]].as_tuple() == Decimal("1.23456789").as_tuple()
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    @pytest.mark.parametrize("nan", ["NaN", "sNaN", float("nan")], ids=repr)
+    def test_a_nan_is_stored_as_nan_pending_open_question_6(self, handler, payload, column, nan):
+        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
+        # cannot store", and it is kept as it always was. Whether it should become NULL
+        # is an owner decision (open question 6 of the spec): flip this test, and
+        # `to_decimal`, when it is made. A signalling NaN is stored as a quiet one.
+        payload[column] = nan
+        idx = {name: i for i, name in enumerate(_COLUMNS)}
+
+        row = handler._transform(payload)
+
+        stored = row[idx[column]]
+        assert stored.is_nan()
+        assert not stored.is_snan()
+
+    @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
+    @pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity", "1e1000000"], ids=repr)
+    def test_a_bad_decimal_does_not_reach_the_exception_report(self, handler, payload, column, bad):
+        payload[column] = bad
 
         with patch("handlers.base.capture_exception") as capture:
             handler._add_row(payload)
@@ -415,20 +511,6 @@ class TestBadStampCount:
 
 
 class TestTypeCoercion:
-    @pytest.mark.parametrize(
-        "v,expected",
-        [
-            (None, None),
-            ("", None),
-            (123, Decimal("123")),
-            (1.5, Decimal("1.5")),
-            ("1.5", Decimal("1.5")),
-            ("not-a-number", None),
-        ],
-    )
-    def test_to_decimal(self, v, expected):
-        assert _to_decimal(v) == expected
-
     @pytest.mark.parametrize(
         "v,expected",
         [
