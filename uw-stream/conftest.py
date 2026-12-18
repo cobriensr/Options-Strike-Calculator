@@ -34,7 +34,9 @@ scripts/conftest.py. tests/test_no_database_guard.py proves each block.
 
 It also holds the integer bounds (``INT32_MAX`` and the rest) and the list of values
 an INTEGER column cannot hold (``NOT_AN_INT32_COLUMN_VALUE``) that the handler tests
-for ``utils.numbers.to_int`` share.
+for ``utils.numbers.to_int`` share, and the same for NUMERIC columns
+(``NOT_ANY_NUMERIC_COLUMN_VALUE`` and two helpers that build a column's edge values)
+for ``utils.numbers.to_decimal``.
 
 Also holds `service_log_records`, the fixture that captures what the service
 logger emits, shared by the connector and Sentry-setup tests, and three autouse
@@ -141,6 +143,41 @@ NOT_AN_INT32_COLUMN_VALUE = [
     "1e10",
     "1e400",
 ]
+
+# Values no NUMERIC column can hold, whatever its precision, for the handler tests of
+# ``utils.numbers.to_decimal``: the two infinities (a string, since orjson rejects a
+# bare one; the old helper stored them and Postgres rejected them at flush), a float
+# infinity, a value far past any column, two with an exponent past the decimal
+# context's (the old helper raised Overflow on ``1e1000000`` at ``price * size``), and
+# one below asyncpg's exponent floor (Postgres would round it to 0; asyncpg's encoder
+# refuses it).
+NOT_ANY_NUMERIC_COLUMN_VALUE = [
+    "Infinity",
+    "-Infinity",
+    float("inf"),
+    "1e400",
+    "-1e400",
+    "1e1000000",
+    "1e999999999",
+    "1E-20000",
+]
+
+
+def largest_in_numeric_column(precision: int, scale: int) -> str:
+    """The largest value NUMERIC(precision, scale) holds, as a string: all nines."""
+    return "9" * (precision - scale) + "." + "9" * scale
+
+
+def past_the_numeric_column(precision: int, scale: int) -> list[str]:
+    """Two values NUMERIC(precision, scale) cannot hold, each past it a different way.
+
+    The first is the smallest whole number with one integer digit too many. The
+    second is the largest value with a 5 appended one place past the scale, which
+    Postgres rounds up to that same number (half away from zero), so it is out
+    only after rounding.
+    """
+    return [str(10 ** (precision - scale)), largest_in_numeric_column(precision, scale) + "5"]
+
 
 # Every attempt the stubs saw, in order. Module state is fine here: the list
 # lives for one test process and never grows past the attempts of one run.

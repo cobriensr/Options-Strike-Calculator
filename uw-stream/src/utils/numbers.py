@@ -1,34 +1,49 @@
-"""Integer parsing shared by the uw-stream handlers, bounded to the column it feeds.
+"""Number parsing shared by the uw-stream handlers, bounded to the column it feeds.
 
 Callers: the option_trades, flow_alerts, net_flow and off_lit_trades handlers.
-UW sends a count as a JSON number or as a string of one, so every integer
-column goes through ``to_int`` on its way into a row.
+UW sends a number as a JSON number or as a string of one, so every integer column
+goes through ``to_int`` and every NUMERIC column through ``to_decimal`` on its way
+into a row.
 
-``to_int`` answers one question: what can Postgres store for this value?
-It returns None for a value the column's integer type cannot hold, the same
-None it returns for a value that is not a number, so each handler's existing
-None handling decides what follows. A NOT NULL column rejects the frame at
-``_transform``; a nullable one writes NULL. Without the bound, an out-of-range
-int passed ``_transform`` and failed the bind at flush (asyncpg
-DataError, "value out of int32 range"), which costs a split of the batch and the
-row.
+Each answers one question: what can Postgres store for this value? It returns None
+for a value the column's type cannot hold, the same None it returns for a value that
+is not a number, so each handler's existing None handling decides what follows. A
+NOT NULL column rejects the frame at ``_transform``; a nullable one writes NULL.
+Without the bound, an out-of-range value passed ``_transform`` and failed at flush
+(Postgres 22003, or an asyncpg DataError at the bind: "value out of int32 range"),
+which costs a split of the batch and the row.
 
-Infinity is the other case. ``int(Decimal("Infinity"))`` raises OverflowError,
-and orjson rejects a bare ``Infinity`` but not the string ``"Infinity"``, which
-is valid input here. It returns None like any other non-number.
+Infinity is the other case. ``int(Decimal("Infinity"))`` raises OverflowError, and
+orjson rejects a bare ``Infinity`` but not the string ``"Infinity"``, which is valid
+input here. A NUMERIC column with a precision does not store it either. Both return
+None like any other non-number.
 
-The bound is checked on the Decimal, before ``int()`` builds the integer:
-``int(Decimal("1e600000"))`` takes seconds and a larger exponent never returns,
-and the handlers call this on the event loop.
+The bound is checked on the Decimal, before anything builds from it:
+``int(Decimal("1e600000"))`` takes seconds and a larger exponent never returns, and
+``abs(Decimal("1e1000000"))`` raises Overflow, since ``abs()`` rounds in the decimal
+context, which stops at an exponent of 999,999. The handlers call these on the event
+loop, so ``fits_numeric`` reads the limit off ``Decimal.adjusted()``, which cannot
+raise.
 
-Only INTEGER and BIGINT columns are covered. A column of another type (NUMERIC,
-SMALLINT) needs its own bound, taken from that column's own precision, added here
-when the first caller needs it.
+``to_decimal`` takes the column's ``precision`` and ``scale`` (NUMERIC(12, 4) is 12 and
+4) from the migration that made it. A value that fits comes back as sent, not rounded:
+Postgres rounds on insert, and Interval B/A's premium math uses the price unrounded.
+
+NaN is the one non-number ``to_decimal`` keeps. Postgres stores it in a NUMERIC column,
+so it is not a value the column cannot store, and it passes through as it always did
+(the spec's open question 6 is the owner's call on turning it into NULL, and
+``to_decimal`` is the one place to change it). A caller must not compare it: an ordered
+comparison on a Decimal NaN raises InvalidOperation. A signalling NaN comes back quiet,
+since asyncpg encodes both the same and a signalling one raises even on ``==``.
+
+Only INTEGER, BIGINT and NUMERIC columns are covered. A column of another type
+(SMALLINT, REAL, DOUBLE PRECISION) needs its own bound, taken from that column's own
+type, added here when the first caller needs it.
 """
 
 from __future__ import annotations
 
-from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 
 # Postgres's integer types, by width: INTEGER (int4) and BIGINT (int8).
@@ -36,6 +51,12 @@ _BOUNDS: dict[int, tuple[int, int]] = {
     32: (-(2**31), 2**31 - 1),
     64: (-(2**63), 2**63 - 1),
 }
+
+# asyncpg's NUMERIC encoder (``numeric_encode_binary``, asyncpg/pgproto/codecs/
+# numeric.pyx) raises ``ValueError("exponent is too small")`` for a Decimal with an
+# exponent below ``-MAX_DSCALE`` (-0x3FFF), and asyncpg wraps that as a ``DataError``.
+# ``Decimal("1E-20000")`` is such a value, though Postgres would round it to 0.00.
+_NUMERIC_MIN_EXPONENT = -0x3FFF
 
 
 def to_int(v: Any, *, bits: Literal[32, 64]) -> int | None:
@@ -63,3 +84,61 @@ def to_int(v: Any, *, bits: Literal[32, 64]) -> int | None:
     if not low <= whole <= high:
         return None
     return int(whole)
+
+
+def to_decimal(v: Any, *, precision: int, scale: int) -> Decimal | None:
+    """Parse ``v`` as the Decimal a ``NUMERIC(precision, scale)`` column would store, or None.
+
+    The Decimal comes back as sent: ``"1.23456"`` at scale 4 is ``Decimal("1.23456")``,
+    for Postgres to round. Returns None for: ``None``, ``""``, anything that is not a
+    number (``"abc"``, a bool), infinity, and a number the column cannot store (see
+    ``fits_numeric``). NaN is kept, quiet; a signalling NaN comes back as a quiet one.
+    Never raises.
+    """
+    if v is None or v == "":
+        return None
+    try:
+        # str(True) is "True", so a bool lands in InvalidOperation: None.
+        number = Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+    if not fits_numeric(number, precision, scale):
+        return None
+    # asyncpg writes a signalling NaN as the same NaN, and it raises on any comparison.
+    return Decimal("NaN") if number.is_snan() else number
+
+
+def fits_numeric(value: Any, precision: int, scale: int) -> bool:
+    """True iff Postgres stores ``value`` in a ``NUMERIC(precision, scale)`` column.
+
+    ``NaN`` fits: Postgres stores it in a NUMERIC column that has a typmod.
+    ``Infinity`` and ``-Infinity`` do not (SQLSTATE 22003). A finite value fits when it
+    still has at most ``precision - scale`` integer digits after rounding to ``scale``
+    places, half away from zero as Postgres rounds NUMERIC input, so 99,999,999.994 fits
+    ``NUMERIC(10, 2)`` and 99,999,999.995 does not. As ``futures_blocks._opt_number``
+    does, the limit is checked before the rounding too: a value that wide would
+    overflow ``quantize``'s 28-digit context, and rounding can never bring a value past
+    the limit back under it. The check reads the exponent of the leading digit,
+    ``Decimal.adjusted()``, and never compares the number to the limit with ``abs()``,
+    which raises Overflow for an exponent past the context's (999,999).
+
+    A finite value with an exponent below ``_NUMERIC_MIN_EXPONENT`` does not fit
+    either, though it would round to zero: asyncpg's encoder never sends it, so the
+    insert fails with a ``DataError`` before Postgres sees the value.
+    """
+    number = Decimal(value)
+    if number.is_nan():
+        return True
+    exponent = number.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < _NUMERIC_MIN_EXPONENT:
+        return False
+    if number.is_infinite():
+        return False
+    # adjusted() is the exponent of the leading digit, so a nonzero number is at least
+    # 10**(precision - scale) exactly when adjusted() >= precision - scale. A zero's
+    # adjusted() is its exponent, and a zero fits however it is written.
+    if not number.is_zero() and number.adjusted() >= precision - scale:
+        return False
+    limit = Decimal(1).scaleb(precision - scale)
+    rounded = number.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+    return abs(rounded) < limit

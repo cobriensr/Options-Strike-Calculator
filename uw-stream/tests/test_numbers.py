@@ -1,9 +1,15 @@
-"""Unit tests for utils.numbers.to_int, the shared integer parser.
+"""Unit tests for utils.numbers: to_int, to_decimal and fits_numeric.
 
-The table-driven cases pin that it agrees with the four per-handler `_to_int`
-copies it replaced for every value that is finite and in range, and that it
+The table-driven cases for ``to_int`` pin that it agrees with the four per-handler
+`_to_int` copies it replaced for every value that is finite and in range, and that it
 returns None, never raises, for infinity and for a value outside the column's
 integer type. The column bounds are Postgres's: INTEGER is int4, BIGINT is int8.
+
+``to_decimal`` is pinned the same way against the four `_to_decimal` copies it
+replaced: the same Decimal, unrounded, for every value that is finite and fits the
+column, and None for a value the column cannot store. NaN is the one non-number it
+keeps. ``fits_numeric`` is the rule underneath; Interval B/A's tests
+(test_interval_ba.py, ``TestOutOfRangeColumns``) cover it through its alert columns.
 """
 
 from __future__ import annotations
@@ -13,8 +19,16 @@ from decimal import Decimal
 
 import pytest
 
-from conftest import INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN
-from utils.numbers import to_int
+from conftest import (
+    INT32_MAX,
+    INT32_MIN,
+    INT64_MAX,
+    INT64_MIN,
+    NOT_ANY_NUMERIC_COLUMN_VALUE,
+    largest_in_numeric_column,
+    past_the_numeric_column,
+)
+from utils.numbers import fits_numeric, to_decimal, to_int
 
 ALL_BITS = [32, 64]
 
@@ -159,3 +173,234 @@ def test_an_exponent_past_what_decimal_parses_is_none(bits):
 @pytest.mark.parametrize("v", [12, "12", 12.7, "12.7", Decimal("12.7")], ids=repr)
 def test_the_result_is_a_plain_int(v):
     assert type(to_int(v, bits=32)) is int
+
+
+# ----------------------------------------------------------------------
+# fits_numeric: the one rule for what a NUMERIC(precision, scale) column stores
+# ----------------------------------------------------------------------
+
+# (value, precision, scale) pairs the column holds. Rounding is to the column's scale,
+# half away from zero, so a value past the last place can still fit.
+_FITS_NUMERIC = [
+    ("99999999.99", 10, 2),
+    ("99999999.994", 10, 2),
+    ("-99999999.994", 10, 2),
+    ("0", 10, 2),
+    ("0.004", 10, 2),
+    # asyncpg's NUMERIC encoder takes an exponent down to -0x3FFF (16383), and Postgres
+    # rounds such a value to zero.
+    ("1E-16383", 10, 2),
+    ("-1E-16383", 10, 2),
+    ("12345E-16383", 10, 3),
+    # Postgres stores NaN in a NUMERIC column with a typmod, quiet or signalling.
+    ("NaN", 10, 2),
+    ("sNaN", 10, 2),
+    # A zero with a positive exponent is still zero. Decimal.adjusted() of a zero is
+    # its exponent, so a limit check on adjusted() alone would reject this one.
+    ("0E+8", 10, 2),
+    ("0E+400", 10, 2),
+]
+
+# (value, precision, scale) pairs the column rejects.
+_DOES_NOT_FIT_NUMERIC = [
+    ("100000000", 10, 2),
+    ("-100000000", 10, 2),
+    ("99999999.995", 10, 2),
+    ("-99999999.995", 10, 2),
+    ("1E+8", 10, 2),
+    # Postgres has no infinity in a NUMERIC column with a typmod (SQLSTATE 22003).
+    ("Infinity", 10, 2),
+    ("-Infinity", 10, 2),
+    # Wide enough to overflow Decimal.quantize's 28-digit context, and then past the
+    # exponent (999,999) the context's own limit refuses: ``abs()`` of the first of
+    # these raises Overflow, so the limit is checked on the exponent instead.
+    ("1E+400", 10, 2),
+    ("1E+999999", 10, 2),
+    ("1E+1000000", 10, 2),
+    ("1E+999999999", 10, 2),
+    ("-1E+999999999", 10, 2),
+    # Round to 0.00, which the column holds, but asyncpg's encoder raises
+    # ValueError("exponent is too small") below -0x3FFF, and the insert fails with a
+    # DataError. One past the floor, far past it, and as far as Decimal parses.
+    ("1E-16384", 10, 2),
+    ("-1E-20000", 10, 2),
+    ("1E-999999999", 10, 2),
+    ("12345E-16384", 10, 3),
+]
+
+
+@pytest.mark.parametrize(("value", "precision", "scale"), _FITS_NUMERIC, ids=repr)
+def test_fits_numeric_keeps_what_the_column_holds(value, precision, scale):
+    assert fits_numeric(Decimal(value), precision, scale) is True
+
+
+@pytest.mark.parametrize(("value", "precision", "scale"), _DOES_NOT_FIT_NUMERIC, ids=repr)
+def test_fits_numeric_rejects_what_the_column_cannot_hold_without_raising(value, precision, scale):
+    assert fits_numeric(Decimal(value), precision, scale) is False
+
+
+# ----------------------------------------------------------------------
+# to_decimal: parse a value as the NUMERIC column it feeds would store it
+# ----------------------------------------------------------------------
+
+# NUMERIC(12, 4): price, bid, ask and underlying_price in the four tables.
+PRECISION, SCALE = 12, 4
+
+
+def _exactly(result: Decimal | None, expected: str) -> None:
+    """``result`` is ``Decimal(expected)`` with the same digits and exponent.
+
+    ``==`` would pass a rounded result (``Decimal("1.2346") == Decimal("1.23456")`` is
+    False, but ``Decimal("1.50") == Decimal("1.5")`` is True), so the tuple is compared.
+    """
+    assert result is not None
+    assert result.as_tuple() == Decimal(expected).as_tuple()
+
+
+@pytest.mark.parametrize(
+    "v",
+    [None, "", " ", "abc", "not-a-number", "1,5", True, False, [], {}, ["1"]],
+    ids=repr,
+)
+def test_to_decimal_returns_none_for_no_value_or_not_a_number(v):
+    # `True` is str(True) == "True", which is not a number: None, as the old copies did.
+    assert to_decimal(v, precision=PRECISION, scale=SCALE) is None
+
+
+@pytest.mark.parametrize(
+    ("v", "expected"),
+    [
+        ("0.55", "0.55"),
+        (0.55, "0.55"),
+        (7.3, "7.3"),
+        (585, "585"),
+        (Decimal("0.55"), "0.55"),
+        ("-12500.50", "-12500.50"),
+        ("0", "0"),
+        ("0.0000", "0.0000"),
+        ("1e3", "1E+3"),
+        (" 1.5 ", "1.5"),
+        # More places than the scale is returned as sent: Postgres rounds on insert,
+        # and the Interval B/A premium math uses the price unrounded.
+        ("1.23456", "1.23456"),
+        ("0.00004", "0.00004"),
+        ("-1.23456789", "-1.23456789"),
+    ],
+    ids=repr,
+)
+def test_to_decimal_returns_the_value_as_sent(v, expected):
+    _exactly(to_decimal(v, precision=PRECISION, scale=SCALE), expected)
+
+
+@pytest.mark.parametrize("v", ["NaN", "-NaN", "nan", float("nan"), Decimal("NaN")], ids=repr)
+def test_to_decimal_keeps_a_quiet_nan_pending_open_question_6(v):
+    # Postgres stores NaN in a NUMERIC column, so it is not "a value the column cannot
+    # store". Whether it should become NULL is an owner decision (the spec's open
+    # question 6); until then it passes through, as it always did. If that decision
+    # lands, this is the one place for the quiet-NaN case to flip.
+    result = to_decimal(v, precision=PRECISION, scale=SCALE)
+
+    assert result is not None
+    assert result.is_nan()
+    assert not result.is_snan()
+
+
+@pytest.mark.parametrize("v", ["sNaN", "SNAN", "sNaN7", Decimal("sNaN")], ids=repr)
+def test_to_decimal_turns_a_signalling_nan_into_a_quiet_one(v):
+    # asyncpg's numeric_encode_binary writes both NaN kinds as the same NaN (it tests
+    # the exponent for 'n' and 'N'), so Postgres stores one NaN either way. A
+    # signalling NaN raises InvalidOperation on any comparison, == included, so what
+    # to_decimal returns is quiet and nothing downstream can trip on it.
+    result = to_decimal(v, precision=PRECISION, scale=SCALE)
+
+    assert result is not None
+    assert result.is_nan()
+    assert not result.is_snan()
+    assert (result == 0) is False  # a signalling NaN raises here
+
+
+@pytest.mark.parametrize(
+    "v",
+    [*NOT_ANY_NUMERIC_COLUMN_VALUE, "inf", "-inf", "-1e999999999", "-100000000", "-99999999.99995"],
+    ids=repr,
+)
+def test_to_decimal_returns_none_for_a_value_no_column_can_store(v):
+    assert to_decimal(v, precision=PRECISION, scale=SCALE) is None
+
+
+@pytest.mark.parametrize(
+    ("precision", "scale"),
+    [(12, 4), (10, 6), (10, 4), (18, 2), (20, 2)],
+    ids=lambda v: f"{v}",
+)
+class TestEdgesOfAColumn:
+    """The largest value each NUMERIC(p, s) in the four tables holds, and the ones past it."""
+
+    def test_the_largest_value_is_kept_as_sent(self, precision, scale):
+        largest = largest_in_numeric_column(precision, scale)
+
+        _exactly(to_decimal(largest, precision=precision, scale=scale), largest)
+        _exactly(to_decimal("-" + largest, precision=precision, scale=scale), "-" + largest)
+
+    def test_a_value_past_the_column_is_none(self, precision, scale):
+        for past in past_the_numeric_column(precision, scale):
+            assert to_decimal(past, precision=precision, scale=scale) is None
+            assert to_decimal("-" + past, precision=precision, scale=scale) is None
+
+    def test_a_value_that_rounds_down_into_the_column_is_kept_unrounded(self, precision, scale):
+        # One digit past the scale, below the half: Postgres rounds it down to the largest
+        # value the column holds, so it fits, and comes back unrounded.
+        just_inside = largest_in_numeric_column(precision, scale) + "4"
+
+        _exactly(to_decimal(just_inside, precision=precision, scale=scale), just_inside)
+
+
+def test_to_decimal_rounds_half_away_from_zero_at_the_limit():
+    # NUMERIC(12, 4): 99999999.9999 fits, and a 5 one place further rounds up to
+    # 100000000.0000, which is a ninth integer digit. Postgres rounds half away from
+    # zero, so the negative twin is out too.
+    _exactly(to_decimal("99999999.9999", precision=12, scale=4), "99999999.9999")
+    assert to_decimal("99999999.99995", precision=12, scale=4) is None
+    assert to_decimal("-99999999.99995", precision=12, scale=4) is None
+    assert to_decimal("100000000", precision=12, scale=4) is None
+
+
+def test_to_decimal_keeps_the_smallest_exponent_asyncpg_can_send():
+    # asyncpg's NUMERIC encoder takes an exponent down to -0x3FFF, and Postgres rounds
+    # such a value to zero. One more digit and the insert fails with a DataError.
+    _exactly(to_decimal("1E-16383", precision=PRECISION, scale=SCALE), "1E-16383")
+    assert to_decimal("1E-16384", precision=PRECISION, scale=SCALE) is None
+    assert to_decimal("1E-20000", precision=PRECISION, scale=SCALE) is None
+
+
+def test_an_enormous_exponent_is_refused_without_building_the_number():
+    # Decimal("1e999999999") parses, but abs() of it raises Overflow and quantize()
+    # raises InvalidOperation, and the handlers call this on the event loop. The limit
+    # is checked on the exponent, so the answer is immediate and never an exception.
+    started = time.perf_counter()
+    assert to_decimal("1e1000000", precision=PRECISION, scale=SCALE) is None
+    # Checked before the next calls, as in the to_int twin of this test: a regression
+    # that built the number would fail here, not hang.
+    assert time.perf_counter() - started < 1.0
+    assert to_decimal("-1e1000000", precision=PRECISION, scale=SCALE) is None
+    assert to_decimal("1e999999999", precision=PRECISION, scale=SCALE) is None
+    assert to_decimal("-1e999999999", precision=PRECISION, scale=SCALE) is None
+    assert to_decimal("1e-999999999", precision=PRECISION, scale=SCALE) is None
+
+
+def test_a_decimal_exponent_past_what_decimal_parses_is_none():
+    # Decimal raises InvalidOperation for this one.
+    assert to_decimal("1e9999999999999999999", precision=PRECISION, scale=SCALE) is None
+
+
+def test_a_number_with_a_huge_digit_count_is_none_not_a_slow_answer():
+    assert to_decimal("9" * 100_000, precision=PRECISION, scale=SCALE) is None
+    assert to_decimal("0." + "9" * 100_000, precision=PRECISION, scale=SCALE) is None
+
+
+def test_to_decimal_does_not_round_its_result_to_the_column_scale():
+    # The Interval B/A premium is price * size * 100 on this very Decimal.
+    result = to_decimal("585.123456", precision=PRECISION, scale=SCALE)
+
+    assert result == Decimal("585.123456")
+    assert result * 100 == Decimal("58512.3456")

@@ -40,7 +40,7 @@ from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -54,6 +54,7 @@ from handlers.recent_fires import lookup_confluence, record
 from logger_setup import log
 from notify import build_payload, schedule_notify
 from sentry_setup import capture_exception, capture_message
+from utils import numbers
 
 # Hot-path lookup: column name → tuple index in the raw-tick row built
 # by OptionTradesHandler._transform. Evaluated at import so _observe is
@@ -105,7 +106,8 @@ _ALERT_CONFLICT_COLS = ["option_chain", "bucket_start"]
 # What Postgres accepts in each checked ``interval_ba_alerts`` column, as migration
 # #144 made them (no later migration changes them). A row that breaks one fails
 # the alert INSERT on every flush, so ``_observe`` checks it before queueing.
-# asyncpg's NUMERIC encoder adds one limit of its own, ``_NUMERIC_MIN_EXPONENT``.
+# asyncpg's NUMERIC encoder adds one limit of its own; ``utils.numbers.fits_numeric``
+# has it, with the rest of the rule.
 _ALERT_NUMERIC_BOUNDS: dict[str, tuple[int, int]] = {
     "strike": (10, 3),
     "ratio_pct": (5, 2),
@@ -123,11 +125,6 @@ _INT32_MAX = 2**31 - 1
 _ALERT_NULLABLE_BOUND_COLUMNS = frozenset(
     {"top_trade_premium", "top_trade_size", "underlying_price"},
 )
-# asyncpg's NUMERIC encoder (``numeric_encode_binary``, asyncpg/pgproto/codecs/
-# numeric.pyx) raises ``ValueError("exponent is too small")`` for a Decimal with an
-# exponent below ``-MAX_DSCALE`` (-0x3FFF), and asyncpg wraps that as a ``DataError``.
-# ``Decimal("1E-20000")`` is such a value, though Postgres would round it to 0.00.
-_NUMERIC_MIN_EXPONENT = -0x3FFF
 
 # Symmetric window for cross-symbol confluence detection. A SPY fire
 # tagged ``+SPXW`` means SPXW fired same-direction within this many
@@ -1002,7 +999,7 @@ def _out_of_range_columns(row: tuple) -> dict[str, Any]:
             continue
         bound = _ALERT_NUMERIC_BOUNDS.get(name)
         if bound is not None:
-            fits = _fits_numeric(value, *bound)
+            fits = numbers.fits_numeric(value, *bound)
         elif name in _ALERT_INT32_COLUMNS:
             fits = _fits_int32(value)
         else:
@@ -1010,36 +1007,6 @@ def _out_of_range_columns(row: tuple) -> dict[str, Any]:
         if not fits:
             bad[name] = value
     return bad
-
-
-def _fits_numeric(value: Any, precision: int, scale: int) -> bool:
-    """True iff Postgres stores ``value`` in a ``NUMERIC(precision, scale)`` column.
-
-    ``NaN`` fits: Postgres stores it in a NUMERIC column that has a typmod.
-    ``Infinity`` and ``-Infinity`` do not (SQLSTATE 22003); they are past the limit
-    below. A finite value fits when it still has at most ``precision - scale``
-    integer digits after rounding to ``scale`` places, half away from zero as
-    Postgres rounds NUMERIC input, so 99,999,999.994 fits ``NUMERIC(10, 2)`` and
-    99,999,999.995 does not. As ``futures_blocks._opt_number`` does, the limit is
-    checked before the rounding too: a value that wide would overflow
-    ``quantize``'s 28-digit context, and rounding can never bring a value past the
-    limit back under it.
-
-    A finite value with an exponent below ``_NUMERIC_MIN_EXPONENT`` does not fit
-    either, though it would round to zero: asyncpg's encoder never sends it, so the
-    insert fails with a ``DataError`` before Postgres sees the value.
-    """
-    number = Decimal(value)
-    if number.is_nan():
-        return True
-    exponent = number.as_tuple().exponent
-    if isinstance(exponent, int) and exponent < _NUMERIC_MIN_EXPONENT:
-        return False
-    limit = Decimal(1).scaleb(precision - scale)
-    if abs(number) >= limit:
-        return False
-    rounded = number.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
-    return abs(rounded) < limit
 
 
 def _fits_int32(value: Any) -> bool:
