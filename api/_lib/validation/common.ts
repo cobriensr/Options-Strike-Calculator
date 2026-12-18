@@ -5,6 +5,7 @@
  * Includes:
  *   - `guestKeySchema` — POST /api/auth/guest-key body
  *   - `alertAckSchema` — POST /api/alerts-ack body
+ *   - `analyzePlotsBodySchema` — POST /api/ml/analyze-plots body
  *   - `num` / `str` / `bool` — nullable-optional zod helpers used by
  *     snapshotBodySchema (shape mirrors the JSON `T | null | undefined`
  *     coalescence we get from frontend payloads)
@@ -39,6 +40,24 @@ export const alertAckSchema = z.object({
 });
 
 export type AlertAckBody = z.infer<typeof alertAckSchema>;
+
+// ============================================================
+// /api/ml/analyze-plots
+// ============================================================
+
+/**
+ * POST /api/ml/analyze-plots body: the plots to analyze, each a PNG basename
+ * under `ml-plots/latest/` such as `flow_by_vix`. No `plots` key means every
+ * plot. The handler reads an absent body (`undefined`, `null` or `''`) as `{}`,
+ * so the GitHub workflow and the UI trigger, which send none, keep analyzing
+ * every plot. An empty list and an unknown key are errors, not "every plot":
+ * an owner who names plots and gets all 27 re-run pays for 27 Claude calls.
+ */
+export const analyzePlotsBodySchema = z
+  .object({
+    plots: z.array(z.string().min(1).max(64)).min(1).max(64).optional(),
+  })
+  .strict();
 
 // ============================================================
 // /api/push/* — Web Push v2 endpoints

@@ -434,6 +434,251 @@ describe('POST /api/ml/analyze-plots', () => {
     ]);
   });
 
+  // ── The optional body that names the plots to analyze ─────
+  // Callers today: the GitHub workflow and the 2026-12-18 script send
+  // Content-Type: application/json with no body, which the runtime hands over
+  // as `{}`; the UI trigger (api/ml/trigger-analyze.ts) sends neither, and its
+  // body arrives as ''. Both must keep analyzing every plot.
+  describe('body naming the plots to analyze', () => {
+    const THREE_BLOBS = {
+      blobs: [
+        makeBlobEntry('ml-plots/latest/correlations.png'),
+        makeBlobEntry('ml-plots/latest/flow_by_vix.png'),
+        makeBlobEntry('ml-plots/latest/timeline.png'),
+      ],
+    };
+
+    /** Queues a findings read, then answers every blob, reply and upsert. */
+    function arrangeThreePlots() {
+      mockList.mockResolvedValueOnce(THREE_BLOBS);
+      mockDbFn.mockResolvedValueOnce([{ findings: { eda: {} } }]);
+      mockDbFn.mockResolvedValue([]);
+      mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      mockStream.mockImplementation(() =>
+        mockStreamReturn(makeFinalMessage('{"what_it_means":"ok"}')),
+      );
+    }
+
+    function ndjson(res: ReturnType<typeof mockResponse>) {
+      return res._chunks
+        .filter((c) => !c.includes('"ping"'))
+        .map((c) => JSON.parse(c) as Record<string, unknown>);
+    }
+
+    it('analyzes only the named plot when the body names one', async () => {
+      arrangeThreePlots();
+      const res = mockResponse();
+
+      await handler(makeAuthRequest({ body: { plots: ['flow_by_vix'] } }), res);
+
+      expect(mockStream).toHaveBeenCalledTimes(1);
+      const sent = (
+        mockStream.mock.calls[0]![0] as {
+          messages: { content: { text: string }[] }[];
+        }
+      ).messages[0]!.content[0]!.text;
+      expect(sent).toMatch(/^Analyze the plot: flow_by_vix\n/);
+      // The findings read, then one upsert whose plot_name is the named plot.
+      expect(mockDbFn).toHaveBeenCalledTimes(2);
+      expect(mockDbFn.mock.calls[1]![1]).toBe('flow_by_vix');
+      const chunks = ndjson(res);
+      expect(chunks[0]).toEqual({
+        plot: 'flow_by_vix',
+        status: 'done',
+        progress: '1/1',
+      });
+      expect(chunks.at(-1)).toMatchObject({ analyzed: 1, failed: [] });
+    });
+
+    it('analyzes the named plots, and only those, when the body names two', async () => {
+      arrangeThreePlots();
+      const res = mockResponse();
+
+      await handler(
+        makeAuthRequest({ body: { plots: ['timeline', 'correlations'] } }),
+        res,
+      );
+
+      const analyzed = mockStream.mock.calls.map(
+        (call) =>
+          /^Analyze the plot: (\S+)\n/.exec(
+            (call[0] as { messages: { content: { text: string }[] }[] })
+              .messages[0]!.content[0]!.text,
+          )![1],
+      );
+      expect(analyzed.sort()).toEqual(['correlations', 'timeline']);
+      expect(ndjson(res).at(-1)).toMatchObject({ analyzed: 2, failed: [] });
+    });
+
+    it.each<[string, unknown]>([
+      ['absent', undefined],
+      ['an empty string', ''],
+      ['null', null],
+      ['an empty object', {}],
+    ])(
+      'analyzes every plot when the body is %s, or has no plots key',
+      async (_label, body) => {
+        arrangeThreePlots();
+        const res = mockResponse();
+
+        await handler(makeAuthRequest({ body }), res);
+
+        expect(mockStream).toHaveBeenCalledTimes(3);
+        const final = ndjson(res).at(-1);
+        expect(final).toMatchObject({ analyzed: 3, failed: [] });
+        expect(res._status).toBe(200);
+      },
+    );
+
+    it('400s a named plot with no PNG, naming it, before any Anthropic call', async () => {
+      mockList.mockResolvedValueOnce(THREE_BLOBS);
+      const res = mockResponse();
+
+      await handler(makeAuthRequest({ body: { plots: ['nope'] } }), res);
+
+      expect(res._status).toBe(400);
+      expect(res._chunks).toHaveLength(1);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['nope'],
+      });
+      expect(res._headers['Content-Type']).toBe('application/x-ndjson');
+      expect(mockStream).not.toHaveBeenCalled();
+      expect(mockBlobGet).not.toHaveBeenCalled();
+      expect(mockDbFn).not.toHaveBeenCalled();
+    });
+
+    it('names every unknown plot once, and analyzes none of the known ones named beside them', async () => {
+      mockList.mockResolvedValueOnce(THREE_BLOBS);
+      const res = mockResponse();
+
+      await handler(
+        makeAuthRequest({
+          body: { plots: ['flow_by_vix', 'nope', 'also_nope', 'nope'] },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['nope', 'also_nope'],
+      });
+      expect(mockStream).not.toHaveBeenCalled();
+    });
+
+    it('does not take a non-PNG blob for a plot', async () => {
+      mockList.mockResolvedValueOnce({
+        blobs: [makeBlobEntry('ml-plots/latest/flow_by_vix.json')],
+      });
+      const res = mockResponse();
+
+      await handler(makeAuthRequest({ body: { plots: ['flow_by_vix'] } }), res);
+
+      expect(res._status).toBe(400);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['flow_by_vix'],
+      });
+    });
+
+    it('400s a named plot when the listing is empty, not 200 with analyzed 0', async () => {
+      mockList.mockResolvedValueOnce({ blobs: [] });
+      const res = mockResponse();
+
+      await handler(makeAuthRequest({ body: { plots: ['flow_by_vix'] } }), res);
+
+      expect(res._status).toBe(400);
+      expect(res._chunks).toHaveLength(1);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['flow_by_vix'],
+      });
+      expect(mockStream).not.toHaveBeenCalled();
+    });
+
+    it('leaves the status alone when the headers are already out, and still writes the line naming the plot', async () => {
+      mockList.mockResolvedValueOnce(THREE_BLOBS);
+      const res = mockResponse();
+      // A keepalive ping that fired while list() was pending sends the head.
+      res.headersSent = true;
+
+      await handler(makeAuthRequest({ body: { plots: ['nope'] } }), res);
+
+      expect(res._status).toBe(200);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['nope'],
+      });
+      expect(mockStream).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, unknown]>([
+      ['a string', 'x'],
+      ['an array', []],
+      ['an empty plots list', { plots: [] }],
+      ['plots as a string', { plots: 'flow_by_vix' }],
+      ['a non-string plot name', { plots: [3] }],
+      ['an empty plot name', { plots: [''] }],
+      ['an over-long plot name', { plots: ['x'.repeat(65)] }],
+      ['more than 64 plots', { plots: Array.from({ length: 65 }, () => 'a') }],
+      ['an unknown key', { plots: ['flow_by_vix'], extra: true }],
+    ])(
+      '400s a malformed body (%s) as plain JSON before streaming',
+      async (_label, body) => {
+        const res = mockResponse();
+
+        await handler(makeAuthRequest({ body }), res);
+
+        expect(res._status).toBe(400);
+        expect(res._json).toMatchObject({ error: 'Invalid body' });
+        expect(
+          (res._json as { details: unknown[] }).details.length,
+        ).toBeGreaterThan(0);
+        expect(res._headers['Content-Type']).toBeUndefined();
+        expect(res._chunks).toEqual([]);
+        expect(mockList).not.toHaveBeenCalled();
+        expect(mockStream).not.toHaveBeenCalled();
+        expect(mockDbFn).not.toHaveBeenCalled();
+      },
+    );
+
+    it('checks the secret before the body, so a bad body from a stranger is a 401', async () => {
+      const res = mockResponse();
+
+      await handler(
+        mockRequest({
+          method: 'POST',
+          headers: { authorization: 'Bearer wrong-secret' },
+          body: 'x',
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(401);
+      expect(res._json).toEqual({ error: 'Unauthorized' });
+    });
+
+    it('records a 400 for a malformed body and for an unknown plot in the request metrics', async () => {
+      const { metrics } = await import('../_lib/sentry.js');
+      const done = vi.fn();
+      vi.mocked(metrics.request)
+        .mockReturnValueOnce(done)
+        .mockReturnValueOnce(done);
+
+      await handler(makeAuthRequest({ body: 'x' }), mockResponse());
+      mockList.mockResolvedValueOnce(THREE_BLOBS);
+      await handler(
+        makeAuthRequest({ body: { plots: ['nope'] } }),
+        mockResponse(),
+      );
+
+      expect(done).toHaveBeenCalledTimes(2);
+      expect(done).toHaveBeenNthCalledWith(1, { status: 400 });
+      expect(done).toHaveBeenNthCalledWith(2, { status: 400 });
+    });
+  });
+
   // ── Claude returns fenced JSON ────────────────────────────
   it('strips markdown code fences from Claude response', async () => {
     mockList.mockResolvedValueOnce({
@@ -1191,10 +1436,19 @@ describe('POST /api/ml/analyze-plots', () => {
 
     // A timer left running keeps writing to a finished response for as long as
     // the instance lives, so every way out of the handler must clear it.
-    it.each([
+    it.each<[string, () => unknown, unknown?]>([
       [
         'no plots are found',
         () => mockList.mockResolvedValueOnce({ blobs: [] }),
+      ],
+      ['the body is malformed', () => undefined, { plots: [] }],
+      [
+        'a named plot has no PNG',
+        () =>
+          mockList.mockResolvedValueOnce({
+            blobs: [makeBlobEntry('ml-plots/latest/correlations.png')],
+          }),
+        { plots: ['nope'] },
       ],
       [
         'listing the blobs throws',
@@ -1213,11 +1467,11 @@ describe('POST /api/ml/analyze-plots', () => {
           );
         },
       ],
-    ])('clears the keepalive timer when %s', async (_label, arrange) => {
+    ])('clears the keepalive timer when %s', async (_label, arrange, body) => {
       vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
       arrange();
 
-      await handler(makeAuthRequest(), mockResponse());
+      await handler(makeAuthRequest({ body }), mockResponse());
 
       expect(vi.getTimerCount()).toBe(0);
     });

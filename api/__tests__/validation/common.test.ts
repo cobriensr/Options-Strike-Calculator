@@ -6,6 +6,7 @@
  * Covers:
  *   - guestKeySchema (POST /api/auth/guest-key body)
  *   - alertAckSchema (POST /api/alerts-ack body)
+ *   - analyzePlotsBodySchema (POST /api/ml/analyze-plots body)
  *   - num / str / bool nullable-optional zod helpers
  *
  * One valid + one invalid case per schema, plus boundary cases for the
@@ -17,6 +18,7 @@ import { z } from 'zod';
 import {
   guestKeySchema,
   alertAckSchema,
+  analyzePlotsBodySchema,
   num,
   str,
   bool,
@@ -76,6 +78,54 @@ describe('alertAckSchema', () => {
   it('rejects zero id (positive-only boundary)', () => {
     const result = alertAckSchema.safeParse({ id: 0 });
     expect(result.success).toBe(false);
+  });
+});
+
+// ── analyzePlotsBodySchema ───────────────────────────────────
+
+describe('analyzePlotsBodySchema', () => {
+  it('parses a body that names a plot', () => {
+    const result = analyzePlotsBodySchema.safeParse({
+      plots: ['flow_by_vix'],
+    });
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.data.plots).toEqual(['flow_by_vix']);
+  });
+
+  it('parses an object with no plots key, which means every plot', () => {
+    const result = analyzePlotsBodySchema.safeParse({});
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.data.plots).toBeUndefined();
+  });
+
+  it.each<[string, unknown]>([
+    ['a string', 'flow_by_vix'],
+    ['an array', ['flow_by_vix']],
+    ['null', null],
+    ['an empty list', { plots: [] }],
+    ['a string for plots', { plots: 'flow_by_vix' }],
+    ['a non-string name', { plots: [3] }],
+    ['an empty name', { plots: [''] }],
+    ['an unknown key', { plots: ['flow_by_vix'], all: true }],
+  ])('rejects %s', (_label, body) => {
+    expect(analyzePlotsBodySchema.safeParse(body).success).toBe(false);
+  });
+
+  it('accepts a name of exactly 64 characters and rejects 65 (boundary)', () => {
+    expect(
+      analyzePlotsBodySchema.safeParse({ plots: ['x'.repeat(64)] }).success,
+    ).toBe(true);
+    expect(
+      analyzePlotsBodySchema.safeParse({ plots: ['x'.repeat(65)] }).success,
+    ).toBe(false);
+  });
+
+  it('accepts exactly 64 plots and rejects 65 (boundary)', () => {
+    const named = (n: number) => ({
+      plots: Array.from({ length: n }, (_, i) => `plot_${i}`),
+    });
+    expect(analyzePlotsBodySchema.safeParse(named(64)).success).toBe(true);
+    expect(analyzePlotsBodySchema.safeParse(named(65)).success).toBe(false);
   });
 });
 

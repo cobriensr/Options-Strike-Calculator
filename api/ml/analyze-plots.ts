@@ -5,6 +5,13 @@
  * in Vercel Blob. Called from GitHub Actions after the nightly pipeline
  * uploads plots. Authenticated via CRON_SECRET Bearer token.
  *
+ * Body (optional): `{ "plots": ["flow_by_vix"] }` analyzes only the named
+ * plots, each a PNG basename under ml-plots/latest/, so one write-up can be
+ * re-run. No body, `''`, `{}` or no `plots` key analyzes every plot, which is
+ * what the GitHub workflow and the UI trigger (api/ml/trigger-analyze.ts) send.
+ * A malformed body is a plain JSON 400; a named plot with no PNG is a 400
+ * NDJSON line `{ error: 'Unknown plot', plots }` before any Claude call.
+ *
  * Flow:
  *   1. List blobs under ml-plots/latest/
  *   2. Load findings from ml_findings table
@@ -25,6 +32,7 @@ import { Sentry, metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
 // Direct import: the dependency-free module (see secret-compare.ts).
 import { bearerMatches } from '../_lib/secret-compare.js';
+import { analyzePlotsBodySchema } from '../_lib/validation.js';
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 
@@ -264,6 +272,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured' });
   }
 
+  // ── Body: which plots to analyze ────────────────────────
+  // Checked after auth, and before the NDJSON headers and the keepalive, so a
+  // bad body is a plain JSON 400 with no timer to clear. An absent body
+  // (undefined, null or '') reads as `{}`: the workflow sends none and the UI
+  // trigger sends none, and both mean every plot.
+  const rawBody: unknown =
+    req.body == null || req.body === '' ? {} : (req.body as unknown);
+  const parsedBody = analyzePlotsBodySchema.safeParse(rawBody);
+  if (!parsedBody.success) {
+    done({ status: 400 });
+    return res
+      .status(400)
+      .json({ error: 'Invalid body', details: parsedBody.error.issues });
+  }
+  const namedPlots = parsedBody.data.plots;
+
   // Stream NDJSON progress — keepalive pings prevent Vercel's edge
   // proxy from killing the idle connection during the 10+ min run.
   res.setHeader('Content-Type', 'application/x-ndjson');
@@ -280,7 +304,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     // ── 1. List all blobs under ml-plots/latest/ ──────────
     const { blobs } = await list({ prefix: 'ml-plots/latest/' });
-    const pngBlobs = blobs.filter((b) => b.pathname.endsWith('.png'));
+    const allPngBlobs = blobs.filter((b) => b.pathname.endsWith('.png'));
+
+    // A named plot with no PNG is a 400 that names it, before any Claude call.
+    // This runs before the empty-listing branch below, so naming a plot against
+    // an empty listing is a 400 too, not a 200 with analyzed: 0. The response
+    // is NDJSON by now, so the status is set only while no header has gone out
+    // (a keepalive ping that fired while list() was pending sends the head).
+    if (namedPlots) {
+      const present = new Set(
+        allPngBlobs.map((b) => plotNameFromPath(b.pathname)),
+      );
+      const unknown = [
+        ...new Set(namedPlots.filter((name) => !present.has(name))),
+      ];
+      if (unknown.length > 0) {
+        clearInterval(keepalive);
+        done({ status: 400 });
+        if (!res.headersSent) res.status(400);
+        res.write(
+          JSON.stringify({ error: 'Unknown plot', plots: unknown }) + '\n',
+        );
+        return res.end();
+      }
+    }
+
+    const named = namedPlots ? new Set(namedPlots) : null;
+    const pngBlobs = named
+      ? allPngBlobs.filter((b) => named.has(plotNameFromPath(b.pathname)))
+      : allPngBlobs;
 
     if (pngBlobs.length === 0) {
       clearInterval(keepalive);
