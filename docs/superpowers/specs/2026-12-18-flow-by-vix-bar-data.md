@@ -73,12 +73,12 @@ Production state (read-only SQL, 2026-12-18): `day_labels` has 51 rows with `set
   - `test_flow_hits_by_vix_skips_days_with_no_call_no_vix_or_no_direction`: NCP == NPP, NaN NPP, NaN VIX and NaN `settlement_direction` each add to no `total`.
   - `test_flow_hits_by_vix_is_none_without_the_ncp_column` and `test_flow_hits_by_vix_raises_without_the_npp_column` (`pytest.raises(KeyError)`).
 - [ ] **Step 2: Run them and watch them fail** (`ImportError` on `flow_hits_by_vix`):
-  `F:/dev/strike-calculator/ml/.venv/Scripts/python.exe -m pytest ml/tests/test_utils.py -k flow_hits_by_vix -v`
+      `F:/dev/strike-calculator/ml/.venv/Scripts/python.exe -m pytest ml/tests/test_utils.py -k flow_hits_by_vix -v`
 - [ ] **Step 3: Implement the constants and `flow_hits_by_vix`** in `ml/src/utils/__init__.py` with the bins from Decision 1.
 - [ ] **Step 4: Run the helper tests; they pass.**
 - [ ] **Step 5: Draw `plot_flow_by_vix` from the helper.** Its `top_sources`, `vix_labels`, `pd.cut` and the `n >= 3` check give way to `FLOW_BY_VIX_SOURCES`, `FLOW_VIX_BUCKETS`, `flow_hits_by_vix` and `FLOW_BY_VIX_MIN_DAYS`. Keep `VIX_COLORS`, the early return when every VIX is NaN, and the zero-height, unlabeled bar for a source with no NCP column. The label stays `f"{acc:.0%}"` of `correct / total`. Update its docstring to say the counts come from `flow_hits_by_vix`, the same counts `eda.save_findings` stores as `flow_by_vix`.
 - [ ] **Step 6: Run the chart tests unedited; they pass:**
-  `F:/dev/strike-calculator/ml/.venv/Scripts/python.exe -m pytest ml/tests/test_visualize.py -k "vix" -v`
+      `F:/dev/strike-calculator/ml/.venv/Scripts/python.exe -m pytest ml/tests/test_visualize.py -k "vix" -v`
 - [ ] **Step 7: Write the failing findings tests** in `ml/tests/test_eda.py`, using the `saved_sections` fixture:
   - `test_flow_by_vix_stores_each_drawn_bar_with_its_interval`: 9 days at VIX 22 for SPY ETF, 4 called right and 5 wrong; expect `saved_sections["eda"]["flow_by_vix"]["SPY ETF"]["20-25"] == {"correct": 4, "total": 9, "rate": 0.444, "wilson_95": [0.189, 0.733]}`.
   - `test_flow_by_vix_leaves_out_a_bucket_under_three_days`: a bucket with 2 scored days is absent from that source's dict.
@@ -138,6 +138,7 @@ Production state (read-only SQL, 2026-12-18): `day_labels` has 51 rows with `set
   - SPX Flow: 1/7, 7/9, 1/6
 
   There is no `<15` entry. Every other `eda` value must equal the committed file's; only the `dataset` date range and day total may change. On any mismatch, stop: commit nothing, re-run nothing, and report the difference to the owner, since the PNG in Blob would no longer match its data.
+
 - [ ] **Step 3:** Commit `ml/findings.json`: `chore(ml): Regenerate the findings with the flow_by_vix bar figures`. Push.
 - [ ] **Step 4:** Re-run only flow_by_vix with a one-off script, `docs/tmp/rerun-flow-by-vix-2026-12-18.mjs` in the main checkout. It is a copy of the 2026-12-18 script that sends `{"plots":["flow_by_vix"]}` and runs only before 17:45 CT on 2026-12-18 (Neon sleeps at 18:00). If that window passes, run it after 05:05 CT on 2026-12-19.
 - [ ] **Step 5:** Read the new write-up from `ml_plot_analyses`.
