@@ -10,8 +10,9 @@
  * plots, each a PNG basename under ml-plots/latest/, so one write-up can be
  * re-run. No body, `''`, `{}` or no `plots` key analyzes every plot, which is
  * what the GitHub workflow and the UI trigger (api/ml/trigger-analyze.ts) send.
- * A malformed body is a plain JSON 400; a named plot with no PNG is a 400
- * NDJSON line `{ error: 'Unknown plot', plots }` before any Claude call.
+ * A malformed body is a plain JSON 400. A named plot with no PNG ends the
+ * stream with the NDJSON line `{ error: 'Unknown plot', plots }` before any
+ * Claude call (status 400, or 200 if a keepalive ping already sent the head).
  *
  * Flow:
  *   1. List blobs under ml-plots/latest/

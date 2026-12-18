@@ -1206,7 +1206,8 @@ class TestFlowByVixChartMatchesTheSavedFindings:
             lambda name, data: sections.update({name: data}),
         )
         # 150 noisy days: VIX on each edge, none on three days, and only four
-        # days at "25+", so some bars are drawn and the "25+" ones are not.
+        # days at "25+", so most bars are drawn and three "25+" ones are not
+        # (QQQ Flow's has 4 scored days and is drawn; the others have 1, 2 and 2).
         df = TestFlowReliabilityChartMatchesTheSavedFindings._noisy_flow_df(150)
         df["vix"] = np.random.default_rng(6).uniform(11, 24, len(df))
         vix = df.columns.get_loc("vix")
