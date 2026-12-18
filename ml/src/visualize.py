@@ -29,12 +29,15 @@ except ImportError:
 from statsmodels.stats.proportion import proportion_confint
 
 from utils import (
+    FLOW_BY_VIX_MIN_DAYS,
+    FLOW_BY_VIX_SOURCES,
+    FLOW_VIX_BUCKETS,
     ML_ROOT,
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
     filter_by_completeness,
     flow_hits,
-    flow_leans_up,
+    flow_hits_by_vix,
     load_data,
     save_section_findings,
     validate_dataframe,
@@ -515,20 +518,13 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
 
     A source's call is the sign of NCP - NPP at T1 (`flow_leans_up`). A day with
     no call (either premium missing, or the two equal) is not scored, and a
-    bucket needs at least 3 scored days to draw a bar.
+    bucket needs at least FLOW_BY_VIX_MIN_DAYS scored days to draw a bar. The
+    counts come from `flow_hits_by_vix`, the same counts `eda.save_findings`
+    stores as `flow_by_vix`, so a bar's height is its stored `rate`.
     """
     if df["vix"].isna().all():
         return
 
-    # (column prefix, label). A source is scored on the sign of NCP - NPP.
-    top_sources = [
-        ("mt", "Mkt Tide"),
-        ("qqq", "QQQ Flow"),
-        ("spy_etf", "SPY ETF"),
-        ("spx", "SPX Flow"),
-    ]
-
-    vix_labels = ["<15", "15-20", "20-25", "25+"]
     VIX_COLORS = {
         "<15": "#2ecc71",
         "15-20": "#3498db",
@@ -536,48 +532,29 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
         "25+": "#e74c3c",
     }
 
-    has_dir = df[df["settlement_direction"].notna()].copy()
-    has_dir["vix_bin"] = pd.cut(
-        has_dir["vix"].astype(float),
-        bins=[0, 15, 20, 25, float("inf")],
-        labels=vix_labels,
-    )
-
-    # Each source's call per day, once: True up, False down, <NA> no call. A
-    # source with no NCP column is absent and draws a zero-height bar; an NCP
-    # column without its NPP column raises KeyError.
-    leans_up = {
-        prefix: flow_leans_up(has_dir, prefix, "t1")
-        for prefix, _label in top_sources
-        if f"{prefix}_ncp_t1" in has_dir.columns
+    # Each source's (correct, total) per bucket. A source with no NCP column is
+    # absent and draws a zero-height bar; an NCP column without its NPP column
+    # raises KeyError.
+    hits = {
+        prefix: flow_hits_by_vix(df, prefix) for prefix, _label in FLOW_BY_VIX_SOURCES
     }
 
     fig, ax = plt.subplots(figsize=(11, 5))
     bar_width = 0.18
 
-    for v_idx, vix_label in enumerate(vix_labels):
+    for v_idx, vix_label in enumerate(FLOW_VIX_BUCKETS):
         color = VIX_COLORS[vix_label]
         x_positions = []
         heights = []
         acc_labels = []
 
-        for s_idx, (prefix, _label) in enumerate(top_sources):
-            if prefix not in leans_up:
-                x_positions.append(s_idx + v_idx * bar_width)
-                heights.append(0.0)
-                acc_labels.append(None)
-                continue
+        for s_idx, (prefix, _label) in enumerate(FLOW_BY_VIX_SOURCES):
+            x_positions.append(s_idx + v_idx * bar_width)
+            by_bucket = hits[prefix]
+            correct, n = (0, 0) if by_bucket is None else by_bucket[vix_label]
 
-            # has_dir holds only days with a settlement direction, so a scored
-            # day is one in this bucket where the source made a call.
-            scored = (has_dir["vix_bin"] == vix_label) & leans_up[prefix].notna()
-            n = int(scored.sum())
-            x_pos = s_idx + v_idx * bar_width
-            x_positions.append(x_pos)
-
-            if n >= 3:
-                actual_up = has_dir.loc[scored, "settlement_direction"] == "UP"
-                acc = (leans_up[prefix].loc[scored].astype(bool) == actual_up).mean()
+            if n >= FLOW_BY_VIX_MIN_DAYS:
+                acc = correct / n
                 heights.append(acc * 100)
                 acc_labels.append((f"{acc:.0%}", n))
             else:
@@ -618,8 +595,10 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
     )
 
     # X-axis ticks centered on each source group
-    group_centers = [s_idx + bar_width * 1.5 for s_idx in range(len(top_sources))]
-    source_names = [lbl for _col, lbl in top_sources]
+    group_centers = [
+        s_idx + bar_width * 1.5 for s_idx in range(len(FLOW_BY_VIX_SOURCES))
+    ]
+    source_names = [lbl for _col, lbl in FLOW_BY_VIX_SOURCES]
     ax.set_xticks(group_centers)
     ax.set_xticklabels(source_names)
     ax.set_xlabel("Flow Source")

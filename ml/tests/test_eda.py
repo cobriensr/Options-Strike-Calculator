@@ -1230,6 +1230,140 @@ class TestFlowSourcesScoreNcpMinusNpp:
             analysis(df)
 
 
+# ── flow_by_vix: the bars of flow_by_vix.png, as numbers ──────
+#
+# Claude's write-up of flow_by_vix.png quotes each bar's correct count, scored
+# days and Wilson interval from the saved `flow_by_vix`, keyed by the chart's
+# own source labels and VIX buckets. Only a bar the chart draws (3 or more
+# scored days) is saved. plot_flow_by_vix reads the same `flow_hits_by_vix`
+# counts; test_visualize pins that the two agree.
+
+_VIX_SOURCE_LABELS = ["Mkt Tide", "QQQ Flow", "SPY ETF", "SPX Flow"]
+
+
+def _with_flow_at_vix(ncp, npp, direction, vix) -> pd.DataFrame:
+    """_with_flow with every day's VIX set."""
+    df = _with_flow(ncp, npp, direction)
+    df["vix"] = vix
+    return df
+
+
+class TestFlowByVixStoresTheDrawnBars:
+    def test_flow_by_vix_stores_each_drawn_bar_with_its_interval(self, saved_sections):
+        # 9 days at VIX 22: 4 up calls that settled UP, 5 that settled DOWN.
+        direction = ["UP"] * 4 + ["DOWN"] * 5
+        df = _with_flow_at_vix([4.0] * 9, [1.0] * 9, direction, 22.0)
+
+        eda.save_findings(df)
+
+        stored = saved_sections["eda"]["flow_by_vix"]
+        assert stored["SPY ETF"]["20-25"] == {
+            "correct": 4,
+            "total": 9,
+            "rate": 0.444,
+            "wilson_95": [0.189, 0.733],
+        }
+        assert list(stored) == _VIX_SOURCE_LABELS
+        assert all(set(by_bucket) == {"20-25"} for by_bucket in stored.values())
+
+    def test_the_interval_is_wilson_not_exact(self, saved_sections):
+        # 6 of 7 at VIX 17. Wilson is 48.7-97.4%; Clopper-Pearson is 42.1-99.6%.
+        direction = ["UP"] * 6 + ["DOWN"]
+        df = _with_flow_at_vix([4.0] * 7, [1.0] * 7, direction, 17.0)
+
+        eda.save_findings(df)
+
+        entry = saved_sections["eda"]["flow_by_vix"]["Mkt Tide"]["15-20"]
+        assert entry["wilson_95"] == [0.487, 0.974]
+        assert entry["rate"] == 0.857
+
+    def test_a_bar_of_zero_or_all_correct_keeps_its_interval_inside_0_and_1(
+        self, saved_sections
+    ):
+        direction = ["DOWN"] * 3 + ["UP"] * 3
+        vix = [12.0] * 3 + [30.0] * 3
+        df = _with_flow_at_vix([4.0] * 6, [1.0] * 6, direction, vix)
+
+        eda.save_findings(df)
+
+        stored = saved_sections["eda"]["flow_by_vix"]["SPX Flow"]
+        assert stored["<15"] == {
+            "correct": 0,
+            "total": 3,
+            "rate": 0.0,
+            "wilson_95": [0.0, 0.561],
+        }
+        assert stored["25+"] == {
+            "correct": 3,
+            "total": 3,
+            "rate": 1.0,
+            "wilson_95": [0.439, 1.0],
+        }
+
+    def test_flow_by_vix_leaves_out_a_bucket_under_three_days(self, saved_sections):
+        # "<15" has 2 scored days, "15-20" has 3. Two more "<15" days have no
+        # call (NCP equal to NPP, then a missing NPP), so they do not count.
+        vix = [12.0] * 4 + [17.0] * 3
+        ncp = [4.0] * 7
+        npp = [1.0, 1.0, 4.0, np.nan] + [1.0] * 3
+        df = _with_flow_at_vix(ncp, npp, "UP", vix)
+
+        eda.save_findings(df)
+
+        stored = saved_sections["eda"]["flow_by_vix"]
+        for label in _VIX_SOURCE_LABELS:
+            assert list(stored[label]) == ["15-20"], label
+            assert stored[label]["15-20"]["total"] == 3
+
+    def test_a_source_whose_buckets_all_fall_short_maps_to_an_empty_dict(
+        self, saved_sections
+    ):
+        df = _with_flow_at_vix([4.0] * 2, [1.0] * 2, "UP", 22.0)
+
+        eda.save_findings(df)
+
+        assert saved_sections["eda"]["flow_by_vix"] == {
+            label: {} for label in _VIX_SOURCE_LABELS
+        }
+
+    def test_the_edges_15_20_and_25_are_in_the_lower_bucket(self, saved_sections):
+        vix = [15.0] * 3 + [20.0] * 3 + [25.0] * 3
+        df = _with_flow_at_vix([4.0] * 9, [1.0] * 9, "UP", vix)
+
+        eda.save_findings(df)
+
+        stored = saved_sections["eda"]["flow_by_vix"]["Mkt Tide"]
+        assert list(stored) == ["<15", "15-20", "20-25"]
+
+    def test_a_source_with_no_ncp_column_is_left_out(self, saved_sections):
+        df = _with_flow_at_vix([4.0] * 9, [1.0] * 9, "UP", 22.0).drop(
+            columns=["qqq_ncp_t1"]
+        )
+
+        eda.save_findings(df)
+
+        stored = saved_sections["eda"]["flow_by_vix"]
+        assert list(stored) == ["Mkt Tide", "SPY ETF", "SPX Flow"]
+
+    @pytest.mark.parametrize("dropped", ["vix", "settlement_direction"])
+    def test_flow_by_vix_is_empty_without_a_vix_column(self, saved_sections, dropped):
+        df = _with_flow_at_vix([4.0] * 9, [1.0] * 9, "UP", 22.0).drop(columns=[dropped])
+
+        eda.save_findings(df)
+
+        assert saved_sections["eda"]["flow_by_vix"] == {}
+
+    def test_a_day_with_no_vix_is_in_no_bucket(self, saved_sections):
+        vix = [22.0] * 3 + [np.nan] * 3
+        df = _with_flow_at_vix([4.0] * 6, [1.0] * 6, "UP", vix)
+
+        eda.save_findings(df)
+
+        stored = saved_sections["eda"]["flow_by_vix"]["Mkt Tide"]
+        assert stored["20-25"]["total"] == 3
+        assert list(stored) == ["20-25"]
+
+
 # ── Only a starred source differs from chance ─────────────────
 #
 # flow_analysis rates a source by its Wilson 95% interval and key_findings
@@ -1575,7 +1709,11 @@ class TestSavedFindingsDoNotCarryTheGrade:
         eda.save_findings(_make_report_df())
 
         section = saved_sections["eda"]
-        assert set(section) == {"flow_reliability", "top_range_predictors"}
+        assert set(section) == {
+            "flow_reliability",
+            "flow_by_vix",
+            "top_range_predictors",
+        }
         assert not {
             "structure_accuracy",
             "confidence_calibration",

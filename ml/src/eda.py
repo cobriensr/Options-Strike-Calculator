@@ -29,12 +29,15 @@ except ImportError:
 from utils import (
     DARK_POOL_FEATURES,
     EOD_TIMING,
+    FLOW_BY_VIX_MIN_DAYS,
+    FLOW_BY_VIX_SOURCES,
     IV_PCR_FEATURES,
     OPTIONS_VOLUME_EOD_FEATURES,
     POST_CUT_COLUMNS,
     RETIRED_COLUMNS,
     filter_by_completeness,
     flow_hits,
+    flow_hits_by_vix,
     load_data,
     save_section_findings,
     section,
@@ -863,6 +866,18 @@ def key_findings(df: pd.DataFrame) -> None:
 # ── Persistence ─────────────────────────────────────────────
 
 
+def _saved_flow_bar(correct: int, total: int) -> dict:
+    """One flow_by_vix bar as saved: the counts, the rate and its Wilson 95%
+    interval, each rounded to 3 places like flow_reliability's rate."""
+    lo, hi = proportion_confint(correct, total, method="wilson")
+    return {
+        "correct": correct,
+        "total": total,
+        "rate": round(correct / total, 3),
+        "wilson_95": [round(float(lo), 3), round(float(hi), 3)],
+    }
+
+
 def save_findings(df: pd.DataFrame) -> None:
     """Compute key metrics and save via shared helper."""
 
@@ -898,6 +913,21 @@ def save_findings(df: pd.DataFrame) -> None:
                 "rate": round(correct / total, 3),
             }
     eda_data["flow_reliability"] = flow_rel
+
+    # Flow reliability by VIX regime: the bars flow_by_vix.png draws (a bucket
+    # with 3+ scored days), from the same counts, keyed by the chart's labels.
+    flow_by_vix: dict[str, dict] = {}
+    if {"settlement_direction", "vix"} <= set(df.columns):
+        for prefix, label in FLOW_BY_VIX_SOURCES:
+            by_bucket = flow_hits_by_vix(df, prefix)
+            if by_bucket is None:
+                continue
+            flow_by_vix[label] = {
+                bucket: _saved_flow_bar(correct, total)
+                for bucket, (correct, total) in by_bucket.items()
+                if total >= FLOW_BY_VIX_MIN_DAYS
+            }
+    eda_data["flow_by_vix"] = flow_by_vix
 
     # Top range predictors (Kruskal-Wallis H)
     feature_cols = _feature_columns(has_range)

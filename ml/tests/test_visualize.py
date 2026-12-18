@@ -1191,6 +1191,57 @@ class TestPlotFlowByVix:
             plot_flow_by_vix(df)
 
 
+class TestFlowByVixChartMatchesTheSavedFindings:
+    """Claude's write-up of flow_by_vix.png quotes the figures eda.save_findings
+    stores as `flow_by_vix`, so each stored bar must be the bar that is drawn."""
+
+    def test_the_chart_and_the_saved_flow_by_vix_agree(self, saved, monkeypatch):
+        import eda
+        from visualize import plot_flow_by_vix
+
+        sections: dict[str, dict] = {}
+        monkeypatch.setattr(
+            eda,
+            "save_section_findings",
+            lambda name, data: sections.update({name: data}),
+        )
+        # 150 noisy days: VIX on each edge, none on three days, and only four
+        # days at "25+", so some bars are drawn and the "25+" ones are not.
+        df = TestFlowReliabilityChartMatchesTheSavedFindings._noisy_flow_df(150)
+        df["vix"] = np.random.default_rng(6).uniform(11, 24, len(df))
+        vix = df.columns.get_loc("vix")
+        df.iloc[:3, vix] = [15.0, 20.0, 25.0]
+        df.iloc[3:6, vix] = np.nan
+        df.iloc[6:10, vix] = 30.0
+
+        eda.save_findings(df)
+        plot_flow_by_vix(df)
+
+        stored = {
+            (bucket, source): entry
+            for source, by_bucket in sections["eda"]["flow_by_vix"].items()
+            for bucket, entry in by_bucket.items()
+        }
+        heights = _vix_heights(saved)
+        # Some bars drawn and some left out, so neither check is vacuous.
+        assert 8 <= len(stored) < len(heights)
+        # Every stored bar is the drawn bar, and every drawn bar has an entry
+        # (a bar with no entry would have a label the stored figures lack).
+        assert len(_vix_labels(saved)) == len(stored)
+        for cell, height in heights.items():
+            if cell in stored:
+                assert abs(stored[cell]["rate"] * 100 - height) <= 0.05, cell
+            else:
+                assert height == 0.0, cell
+        # The printed label is the stored rate, rounded to a whole percent.
+        printed = [
+            f"{stored[cell]['correct'] / stored[cell]['total']:.0%}"
+            for cell in heights
+            if cell in stored
+        ]
+        assert _vix_labels(saved) == printed
+
+
 # ── Data loading keeps only complete days ───────────────────────────
 
 #: Every plot main() draws from the loaded frame, in order.
