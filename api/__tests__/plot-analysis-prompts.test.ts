@@ -1091,19 +1091,48 @@ describe('plot-analysis-prompts.ts', () => {
         expect(g).toContain('otherwise say it is within chance');
       });
 
-      it('focus says the bucket n is not printed, so it is bounded from dataset.total_days and called an estimate', () => {
+      it('focus takes each bar’s n, correct count and Wilson interval from eda.flow_by_vix, and uses a label only to find the bar', () => {
         const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
 
         expect(g).toContain(
+          'take the n, correct count and Wilson 95% interval of each bar from eda.flow_by_vix in the underlying data',
+        );
+        expect(g).toContain('use a bar label only to find its bar');
+      });
+
+      it('focus says the stored interval is a Wilson interval, and that any other interval names its method', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+        expect(g).toContain('the stored interval is a Wilson interval');
+        expect(g).toContain('name the method of any other interval you quote');
+      });
+
+      it('focus no longer has the bucket n bounded from dataset.total_days as an estimate, or says the plot prints no n', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+        expect(g).not.toContain(
           'bound it from dataset.total_days and say it is an estimate',
+        );
+        expect(g).not.toContain('the plot prints no n per bar');
+      });
+
+      it('focus takes the value of each bucket from eda.flow_by_vix before saying a source stays above 55%', () => {
+        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+
+        expect(g).toContain(
+          'take the value of each bucket from eda.flow_by_vix',
+        );
+        expect(g).not.toContain(
+          'read the value of each bucket from its own bar label',
         );
       });
 
-      it('focus reads the value of each bucket from its own bar label before saying a source stays above 55%', () => {
-        const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+      it('source says the counts come from flow_hits_by_vix and that save_findings stores them as flow_by_vix', () => {
+        const stored = code();
 
-        expect(g).toContain(
-          'read the value of each bucket from its own bar label',
+        expect(stored).toContain('come from flow_hits_by_vix');
+        expect(stored).toContain(
+          'eda.save_findings stores them as flow_by_vix with correct, total, rate and wilson_95',
         );
       });
     });

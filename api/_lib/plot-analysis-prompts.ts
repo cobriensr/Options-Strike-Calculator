@@ -127,9 +127,14 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // nope_eda.py and pin_analysis.py), and nothing checks them
 // against those files. When a plot changes there, change its block here too, or
 // the analysis reads code that no longer produced the picture.
-// Last synced for the flow_by_vix bar labels and legend move (2026-12-17,
-// plot_flow_by_vix) and the flow_reliability relabel (2026-12-17, phase 4a of
-// docs/superpowers/specs/2026-12-14-rule8-rescore-numbers.md), on top of the
+// Last synced for the flow_by_vix bar figures (2026-12-18, flow_hits_by_vix in
+// ml/src/utils/__init__.py and eda.save_findings in ml/src/eda.py, which store
+// each drawn bar's counts and Wilson interval as eda.flow_by_vix; the guidance
+// below sends the write-up to them, in docs/superpowers/specs/
+// 2026-12-18-flow-by-vix-bar-data.md), the flow_by_vix bar labels and legend
+// move (2026-12-17, plot_flow_by_vix) and the flow_reliability relabel
+// (2026-12-17, phase 4a of docs/superpowers/specs/
+// 2026-12-14-rule8-rescore-numbers.md), on top of the
 // flow-sign readers (2026-12-14, docs/superpowers/specs/
 // 2026-12-14-flow-sign-readers.md), the pulled grade outputs
 // (2026-12-04, docs/superpowers/specs/
@@ -137,6 +142,9 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the flow_by_vix counts come from flow_hits_by_vix, and eda.save_findings
+//     stores each drawn bar as eda.flow_by_vix[source label][VIX bucket] with
+//     correct, total, rate and wilson_95 (2026-12-18);
 //   - the flow_by_vix bars each carry a whole-percent accuracy label with no day
 //     count, and its legend (the VIX Regime colors and the "Coin flip (50%)"
 //     line) sits outside the axes, to the right (2026-12-17, plot_flow_by_vix in
@@ -553,10 +561,16 @@ const SRC_FLOW_BY_VIX = `def plot_flow_by_vix(df: pd.DataFrame) -> None:
     # A source's side is the sign of NCP - NPP (net call premium minus net put
     # premium). A day where they are equal, or either is missing, is not scored.
     # A bucket needs at least 3 scored days to draw a bar.
+    # The per-bucket counts come from flow_hits_by_vix (ml/src/utils/__init__.py):
+    # {bucket: (correct, total)} for each source. eda.save_findings stores them as
+    # flow_by_vix with correct, total, rate and wilson_95 for each drawn bar, keyed
+    # by the source label below and then the VIX bucket, e.g.
+    # eda.flow_by_vix["SPY ETF"]["20-25"]. rate and wilson_95 are fractions, not
+    # percent, and wilson_95 is the Wilson 95% interval [low, high] of correct/total
     # Each group of bars = one flow source, each bar = one VIX regime bucket
     # Bar colors: one per VIX regime (green <15, blue 15-20, orange 20-25, red 25+)
     # Each drawn bar carries its accuracy as a whole-percent label above it, with no day
-    # count (the n of each bar is not on the chart)
+    # count (the n of each bar is not on the chart; it is in eda.flow_by_vix)
     # Legend: sits outside the axes, to the right, titled "VIX Regime" (the four colors)
     # and with the "Coin flip (50%)" line as its own entry
     # Skips regime buckets with fewer than 3 scored days
@@ -928,7 +942,7 @@ ${plotRefBlock(
   'flow_by_vix',
   SRC_FLOW_BY_VIX,
   "Grouped bar chart comparing the top 4 flow sources' direction accuracy across VIX regime buckets. Each flow source is a group of 4 bars, one per VIX regime (the legend, titled VIX Regime, gives the colors). This reveals whether flow signals degrade in elevated volatility — for example, whether Market Tide accuracy drops in some VIX regime, which would justify down-weighting flow signals in high-vol sessions. The 50% dashed reference line marks coin-flip accuracy.",
-  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets — read the value of each bucket from its own bar label — is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread supports the source ranking only if the intervals of the compared sources do not overlap at the n of that bucket (the plot does not print it, so bound it from dataset.total_days and say it is an estimate); otherwise say it is within chance, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days, and the plot prints no n per bar; at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
+  'Focus on: (1) which flow sources are most regime-stable — a source whose accuracy stays above 55% across all VIX buckets — take the value of each bucket from eda.flow_by_vix in the underlying data (its rate); a bucket with no entry for that source has fewer than 3 scored days and no bar, so leave it out and say so — is a reliable all-weather signal vs one that is only useful in calm conditions; name the sources in both categories, (2) whether any source actually improves accuracy in elevated VIX (potentially anti-correlated with vol) — this would be a contrarian signal worth elevating in the live prompt during high-VIX sessions, (3) whether the 15-20 VIX bucket (most common regime) shows meaningful differentiation between sources — if accuracy ranges from 45-70% in that bucket, the spread supports the source ranking only if the intervals of the compared sources do not overlap at the n of that bucket (the n of each bar is its total in eda.flow_by_vix, and its interval is the stored wilson_95); otherwise say it is within chance, (4) CRITICAL sample size: the total days are split across 3-4 VIX buckets, so each bucket holds only a fraction of dataset.total_days; take the n, correct count and Wilson 95% interval of each bar from eda.flow_by_vix in the underlying data (total, correct and wilson_95; rate and wilson_95 are fractions, so [0.189, 0.733] reads as 19% to 73%) and use a bar label only to find its bar; quote the stored interval for each bar you discuss: the stored interval is a Wilson interval, and name the method of any other interval you quote; as a rule of thumb, at n=10 a Wilson 95% interval is about 50pp wide, so a 7-of-10 (70%) bar has a CI of about [40%, 89%] — flag any bar where the implied CI overlaps 50%; a bar below 50% whose interval overlaps 50% is chance, not a signal to fade, (5) whether the flow reliability ranking from the flow_reliability plot holds within each VIX bucket — if Market Tide is ranked #1 overall but drops to #3 in elevated VIX, say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
 )}
 
 ${plotRefBlock(
