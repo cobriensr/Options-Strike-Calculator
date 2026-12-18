@@ -24,7 +24,8 @@
  *     fire 101  14:12:30Z  spy 24691357.019999996 -> -7.25, qqq NULL -> 1.00 (14:10)
  *     fire 102  14:01:00Z  spy 5.5 -> NULL, qqq 0 -> NULL (no row 120 s before)
  *     fire 103  14:07:30Z  spy 150 = 150.00, qqq -10.00 = -10.00: unchanged
- *     fire 104  14:02:00Z  spy 24691357.019999996 -> 24691357.02 (14:00, exactly 120 s), qqq 60 = 60.00
+ *     fire 104  14:02:00Z  spy 24691357.019999996 -> 24691357.02 (14:00, exactly 120 s;
+ *               a real change: live's float of 14:00 is 24691357.02 itself), qqq 60 = 60.00
  *   2026-05-12 (the zero grid, CDT)
  *     15:20Z  spy 1234567.89/-98765.43 -> 1333333.32;     qqq 5.00/5.00 -> 0.00
  *     15:25Z  spy 10.00/2.50 -> 7.50;                     qqq 3.00/1.00 -> 2.00
@@ -197,6 +198,10 @@ const etf = (
   { ts, source: QQQ, ncp: qqq[0], npp: qqq[1], written },
 ];
 
+/** The four macro diffs besides the two ETF ones. */
+type MacroColumn =
+  'mkt_tide_diff' | 'mkt_tide_otm_diff' | 'spx_flow_diff' | 'zero_dte_diff';
+
 interface FireSeed {
   id: number;
   date: string;
@@ -207,6 +212,18 @@ interface FireSeed {
   qqq: string | null;
   /** Every macro diff NULL, as EMPTY_MACRO stores. */
   fallback?: boolean;
+  /** One macro diff's value, over what `fallback` gives it. */
+  macro?: Partial<Record<MacroColumn, string | null>>;
+}
+
+/**
+ * A fire's macro diff: as given, else NULL on a fallback fire and on
+ * mkt_tide_otm_diff (live leaves it NULL on most fires), else 1.25.
+ */
+function macroOf(f: FireSeed, column: MacroColumn): string | null {
+  const given = f.macro?.[column];
+  if (given !== undefined) return given;
+  return f.fallback === true || column === 'mkt_tide_otm_diff' ? null : '1.25';
 }
 
 async function seedFires(fires: readonly FireSeed[]): Promise<void> {
@@ -218,16 +235,16 @@ async function seedFires(fires: readonly FireSeed[]): Promise<void> {
        trigger_delta, trigger_ask_pct, trigger_window_size,
        trigger_window_prints, entry_price, open_interest, spot_at_first,
        alert_seq, flow_quad, tod, mode, reload_tagged, cheap_call_pm_tagged,
-       inserted_at, spy_etf_diff, qqq_etf_diff, mkt_tide_diff, spx_flow_diff,
-       zero_dte_diff, realized_eod_pct)
+       inserted_at, spy_etf_diff, qqq_etf_diff, mkt_tide_diff,
+       mkt_tide_otm_diff, spx_flow_diff, zero_dte_diff, realized_eod_pct)
      SELECT t.id::bigint, t.d::date, t.trig::timestamptz, t.trig::timestamptz,
             'LF' || t.id, 'SPY', 'C', 600, t.d::date, 0, 1, 1, 0.2, 0.3, 0.9,
             10, 3, 1.5, 100, 600, 1, 'call_ask', 'MID', 'A_intraday_0DTE',
             false, false, t.ins::timestamptz, t.spy::numeric, t.qqq::numeric,
-            t.mkt::numeric, t.mkt::numeric, t.mkt::numeric, 12.5
+            t.mkt::numeric, t.otm::numeric, t.spx::numeric, t.zero::numeric, 12.5
        FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-                   $6::text[], $7::text[])
-         AS t(id, d, trig, ins, spy, qqq, mkt)`,
+                   $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])
+         AS t(id, d, trig, ins, spy, qqq, mkt, otm, spx, zero)`,
     [
       fires.map((f) => String(f.id)),
       fires.map((f) => f.date),
@@ -235,7 +252,10 @@ async function seedFires(fires: readonly FireSeed[]): Promise<void> {
       fires.map((f) => f.inserted ?? '2026-12-01T12:00:00Z'),
       fires.map((f) => f.spy),
       fires.map((f) => f.qqq),
-      fires.map((f) => (f.fallback === true ? null : '1.25')),
+      fires.map((f) => macroOf(f, 'mkt_tide_diff')),
+      fires.map((f) => macroOf(f, 'mkt_tide_otm_diff')),
+      fires.map((f) => macroOf(f, 'spx_flow_diff')),
+      fires.map((f) => macroOf(f, 'zero_dte_diff')),
     ],
   );
 }
@@ -455,6 +475,8 @@ describe('the dry run', () => {
       read: 7,
       fallback: 1,
       changed: 5,
+      // No old value here is live's float of its own new row.
+      floatTailOnly: 0,
       // 2026-03-10's six rows and 2026-05-12's four; market_tide is not read.
       etfRowsRead: 10,
       etfRowsWithNull: 2,
@@ -467,6 +489,8 @@ describe('the dry run', () => {
         last: '2026-03-10',
         fires: 4,
         fallback: 0,
+        // 104 too is a real change: 24691357.019999996 is not live's float
+        // of 14:00 (30000000.15 - 5308643.13 is 24691357.02 in a float).
         spy: {
           unchanged: 1,
           zeroToValue: 0,
@@ -474,6 +498,7 @@ describe('the dry run', () => {
           nullToValue: 0,
           valueToOther: 2,
           valueToNull: 1,
+          floatTail: 0,
         },
         qqq: {
           unchanged: 2,
@@ -482,6 +507,7 @@ describe('the dry run', () => {
           nullToValue: 1,
           valueToOther: 0,
           valueToNull: 0,
+          floatTail: 0,
         },
       },
       {
@@ -497,6 +523,7 @@ describe('the dry run', () => {
           nullToValue: 0,
           valueToOther: 0,
           valueToNull: 0,
+          floatTail: 0,
         },
         qqq: {
           unchanged: 2,
@@ -505,11 +532,13 @@ describe('the dry run', () => {
           nullToValue: 0,
           valueToOther: 0,
           valueToNull: 0,
+          floatTail: 0,
         },
       },
     ]);
-    // Two samples a kind and column, with the row each value came from.
+    // The samples, with the row each value came from.
     expect(result.samples).toContainEqual({
+      range: 'before 2026-04-07',
       column: 'spy_etf_diff',
       kind: 'valueToOther',
       id: 104,
@@ -520,10 +549,10 @@ describe('the dry run', () => {
       labelUs: Date.parse('2026-03-10T14:00:00Z') * 1000,
     });
     expect(
-      result.samples.filter(
-        (s) => s.column === 'spy_etf_diff' && s.kind === 'valueToOther',
-      ),
-    ).toHaveLength(2);
+      result.samples
+        .filter((s) => s.column === 'spy_etf_diff' && s.kind === 'valueToOther')
+        .map((s) => s.id),
+    ).toEqual([101, 104]);
     // The file is the plan, and the database is untouched.
     expect(readPlan(result.planFile)).toEqual(result.plan);
     expect(await diffs()).toEqual(before);
@@ -541,18 +570,22 @@ describe('the dry run', () => {
     //      1333333.3199999998 is matched. 302: 16:10 was written before the
     //      insert but is labelled after the trigger. 303: fallback. 304: the
     //      rule picks 16:10, newer than live's 16:05. 305: live saw 16:15, newer
-    //      than the rule's 16:10.
-    const column = {
-      writeTime: { match: 4, unexplained: 0 },
-      history: { match: 2, liveNewer: 1, historyNewer: 1, other: 0 },
-    };
+    //      than the rule's 16:10. Only 301's spy matches by live's float, under
+    //      both rules; every other match is exact NUMERIC.
+    const misses = { liveNewer: 1, historyNewer: 1, other: 0 };
     expect(plan.parity).toEqual({
       first: '2026-12-10',
       last: '2026-12-10',
       fires: 5,
       fallback: 1,
-      spy: column,
-      qqq: column,
+      spy: {
+        writeTime: { match: 4, floatMatch: 1, unexplained: 0 },
+        history: { match: 2, floatMatch: 1, ...misses },
+      },
+      qqq: {
+        writeTime: { match: 4, floatMatch: 0, unexplained: 0 },
+        history: { match: 2, floatMatch: 0, ...misses },
+      },
       gate: 'pass',
     });
     expect(exitCodeOfDryRun({ plan })).toBe(0);
@@ -581,10 +614,12 @@ describe('the dry run', () => {
 
     expect(result.plan.parity.spy.writeTime).toEqual({
       match: 4,
+      floatMatch: 1,
       unexplained: 1,
     });
     expect(result.plan.parity.qqq.writeTime).toEqual({
       match: 5,
+      floatMatch: 0,
       unexplained: 0,
     });
     expect(result.plan.parity.gate).toBe('fail');
@@ -653,6 +688,76 @@ describe('the dry run', () => {
     expect(plan.firesWithTwin).toBe(1);
   });
 
+  it('counts an old value that is live’s float of its new row as a dropped float tail, apart from real changes, and still writes it', async () => {
+    await seedWorld();
+    // 15:20's spy diff is 1333333.32; live's float of it, 1333333.3199999998.
+    await seedFires([
+      {
+        id: 204,
+        date: '2026-05-12',
+        trigger: '2026-05-12T15:22:10Z',
+        spy: '1333333.3199999998',
+        qqq: '0',
+      },
+      {
+        id: 205,
+        date: '2026-05-12',
+        trigger: '2026-05-12T15:22:10Z',
+        spy: '1333333.3199999998',
+        qqq: '9',
+      },
+    ]);
+
+    const { plan, planFile, samples } = await runDryRun({
+      since: '2026-05-12',
+      until: '2026-05-12',
+      planOut: file('plan'),
+      allowNight: false,
+    });
+
+    expect(plan.rows.filter((r) => r.id > 203)).toEqual([
+      {
+        id: 204,
+        date: '2026-05-12',
+        spyOld: '1333333.3199999998',
+        spyNew: '1333333.32',
+        qqqOld: '0',
+        qqqNew: '0',
+      },
+      {
+        id: 205,
+        date: '2026-05-12',
+        spyOld: '1333333.3199999998',
+        spyNew: '1333333.32',
+        qqqOld: '9',
+        qqqNew: '0.00',
+      },
+    ]);
+    // 204 changes nothing but the tail; 205's qqq is a real change.
+    expect(plan.floatTailOnly).toBe(1);
+    expect(plan.ranges[0]?.spy).toMatchObject({
+      floatTail: 2,
+      valueToOther: 0,
+    });
+    expect(plan.ranges[0]?.qqq).toMatchObject({
+      floatTail: 0,
+      valueToOther: 1,
+    });
+    expect(
+      samples.filter((s) => s.kind === 'floatTail').map((s) => s.id),
+    ).toEqual([204, 205]);
+
+    await runApply({
+      planFile,
+      backupOut: file('backup'),
+      all: false,
+      allowNight: false,
+    });
+    const now = await diffs();
+    expect(now[204]).toEqual(['1333333.32', '0']);
+    expect(now[205]).toEqual(['1333333.32', '0.00']);
+  });
+
   it('matches a stored value that is its row’s exact NUMERIC diff, which live’s float would not give', async () => {
     await seedWorld();
     // 16:00's spy diff is 1333333.32 in NUMERIC, 1333333.3199999998 in float.
@@ -670,11 +775,146 @@ describe('the dry run', () => {
     const { plan } = await dryRunAll();
 
     expect(plan.parity.fires).toBe(6);
+    // 307 matches exactly under both rules; 301 is still the one float match.
     expect(plan.parity.spy).toEqual({
-      writeTime: { match: 5, unexplained: 0 },
-      history: { match: 3, liveNewer: 1, historyNewer: 1, other: 0 },
+      writeTime: { match: 5, floatMatch: 1, unexplained: 0 },
+      history: {
+        match: 3,
+        floatMatch: 1,
+        liveNewer: 1,
+        historyNewer: 1,
+        other: 0,
+      },
     });
     expect(plan.parity.gate).toBe('pass');
+  });
+
+  it('gives the gate no pass when no live fire after the cutoff was there to check, and an apply of that plan refuses', async () => {
+    await seedFlow(etf('2026-03-10T14:10:00Z', [null, '7.25'], ['1.00', null]));
+    await seedFires([
+      {
+        id: 101,
+        date: '2026-03-10',
+        trigger: '2026-03-10T14:12:30Z',
+        spy: '24691357.019999996',
+        qqq: null,
+      },
+      // After the cutoff, only a fallback fire: nothing to check live against.
+      {
+        id: 303,
+        date: '2026-12-10',
+        trigger: '2026-12-10T16:11:00Z',
+        inserted: '2026-12-10T16:11:40Z',
+        spy: null,
+        qqq: null,
+        fallback: true,
+      },
+    ]);
+
+    const result = await runDryRun({
+      since: null,
+      until: null,
+      planOut: file('plan'),
+      allowNight: false,
+    });
+
+    expect(result.plan.parity).toMatchObject({
+      fires: 1,
+      fallback: 1,
+      gate: 'none',
+    });
+    expect(exitCodeOfDryRun(result)).toBe(1);
+    const before = await diffs();
+    await expect(
+      runApply({
+        planFile: result.planFile,
+        backupOut: file('backup'),
+        all: true,
+        allowNight: false,
+      }),
+    ).rejects.toThrow(
+      /checked no live fire dated after 2026-11-06.*Nothing was written/,
+    );
+    expect(await diffs()).toEqual(before);
+  });
+
+  it('counts a fire as a fallback only when all six macro diffs are NULL', async () => {
+    await seedWorld();
+    const columns: MacroColumn[] = [
+      'mkt_tide_diff',
+      'mkt_tide_otm_diff',
+      'spx_flow_diff',
+      'zero_dte_diff',
+    ];
+    // Six fires at 101's trigger (the rule gives 14:10: -7.25 and 1.00), each
+    // with exactly one of the six macro diffs set.
+    const at = (id: number, more: Partial<FireSeed>): FireSeed => ({
+      id,
+      date: '2026-03-10',
+      trigger: '2026-03-10T14:12:30Z',
+      spy: null,
+      qqq: null,
+      fallback: true,
+      ...more,
+    });
+    await seedFires([
+      ...columns.map((column, i) =>
+        at(111 + i, { macro: { [column]: '1.25' } }),
+      ),
+      at(115, { spy: '5' }),
+      at(116, { qqq: '5' }),
+    ]);
+
+    const { plan } = await runDryRun({
+      since: '2026-03-10',
+      until: '2026-03-10',
+      planOut: file('plan'),
+      allowNight: false,
+    });
+
+    expect(plan.fallback).toBe(0);
+    expect(plan.rows.filter((r) => r.id > 110)).toEqual(
+      [111, 112, 113, 114, 115, 116].map((id) => ({
+        id,
+        date: '2026-03-10',
+        spyOld: id === 115 ? '5' : null,
+        spyNew: '-7.25',
+        qqqOld: id === 116 ? '5' : null,
+        qqqNew: '1.00',
+      })),
+    );
+  });
+
+  it('samples each date range on its own: two a range, kind and column', async () => {
+    await seedWorld();
+    // Three more 0 -> value fires before 04-07, ahead of 201 and 203 by date.
+    await seedFires(
+      [121, 122, 123].map((id) => ({
+        id,
+        date: '2026-03-10',
+        trigger: '2026-03-10T14:12:30Z',
+        spy: '0',
+        qqq: '0',
+      })),
+    );
+
+    const { samples } = await runDryRun({
+      since: null,
+      until: null,
+      planOut: file('plan'),
+      allowNight: false,
+    });
+
+    expect(
+      samples
+        .filter((s) => s.column === 'spy_etf_diff' && s.kind === 'zeroToValue')
+        .map((s) => [s.range, s.id]),
+    ).toEqual([
+      ['before 2026-04-07', 121],
+      ['before 2026-04-07', 122],
+      ['2026-04-07 to 2026-11-06', 201],
+      ['2026-04-07 to 2026-11-06', 203],
+    ]);
   });
 
   it('never plans a fire dated after the cutoff: an --until past it is refused before any read', async () => {
@@ -1043,6 +1283,39 @@ describe('apply and undo', () => {
     expect(await diffs()).toEqual(REPAIRED);
   });
 
+  it('stops on an error that comes after its batch committed, says the batch may have committed whole, and the same command counts it as done', async () => {
+    await seedWorld();
+    const { planFile } = await dryRunAll();
+    const backupOut = file('backup');
+    // Not a retryable error: withDbRetry gives it straight back.
+    failAfter = (text) =>
+      /^UPDATE lottery_finder_fires/.test(text)
+        ? new Error('answer lost')
+        : null;
+
+    await expect(
+      runApply({ planFile, backupOut, all: true, allowNight: false }),
+    ).rejects.toThrow(
+      /answer lost.*stopped at batch 1 of 1.*either wrote nothing or committed whole.*counts whatever was committed as already done/s,
+    );
+    // It committed whole.
+    expect(await diffs()).toEqual(REPAIRED);
+
+    const resumed = await runApply({
+      planFile,
+      backupOut,
+      all: true,
+      allowNight: false,
+    });
+    expect(resumed).toMatchObject({
+      planned: 5,
+      alreadyDone: 5,
+      written: 0,
+      batches: 0,
+      changedBySomeoneElse: [],
+    });
+  });
+
   it('refuses a plan over many dates without --all, a plan for another database, and a backup path holding another file', async () => {
     await seedWorld();
     const { planFile } = await dryRunAll();
@@ -1159,18 +1432,28 @@ describe('an apply stopped part-way', () => {
   const STOPPER = FIRST_ID + 2 * WRITE_CHUNK + 149;
 
   async function seedBulk(): Promise<string> {
-    await seedFlow(
-      etf(`${DATE}T14:00:00Z`, ['10.00', '0.00'], ['20.00', '0.00']),
-    );
-    await seedFires(
-      Array.from({ length: FIRES }, (_, i) => ({
+    await seedFlow([
+      ...etf(`${DATE}T14:00:00Z`, ['10.00', '0.00'], ['20.00', '0.00']),
+      ...etf('2026-12-11T14:00:00Z', ['10.00', '0.00'], ['20.00', '0.00']),
+    ]);
+    await seedFires([
+      ...Array.from({ length: FIRES }, (_, i) => ({
         id: FIRST_ID + i,
         date: DATE,
         trigger: `${DATE}T14:05:00Z`,
         spy: '0',
         qqq: '0',
       })),
-    );
+      // One live fire after the cutoff, so the parity gate has one to pass on.
+      {
+        id: 9001,
+        date: '2026-12-11',
+        trigger: '2026-12-11T14:05:00Z',
+        inserted: '2026-12-11T14:05:30Z',
+        spy: '10',
+        qqq: '20',
+      },
+    ]);
     await db.exec(
       `ALTER TABLE lottery_finder_fires ADD CONSTRAINT stop_mid_apply CHECK (id <> ${STOPPER} OR spy_etf_diff = 0)`,
     );

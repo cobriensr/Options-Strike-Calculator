@@ -62,8 +62,8 @@ import type {
 } from './fire-etf-diff-repair.js';
 
 const DATABASE = 'ep-test-1.neon.tech/db';
-const PLAN_FILE = 'docs/tmp/fire-etf-diff-repair/plan.json';
-const BACKUP_FILE = 'docs/tmp/fire-etf-diff-repair/backup.json';
+const PLAN_FILE = 'docs/tmp/fire-etf-diff-repair-2026-12-18/plan.json';
+const BACKUP_FILE = 'docs/tmp/fire-etf-diff-repair-2026-12-18/backup.json';
 
 const counts = (more: Partial<KindCounts> = {}): KindCounts => ({
   unchanged: 0,
@@ -72,11 +72,18 @@ const counts = (more: Partial<KindCounts> = {}): KindCounts => ({
   nullToValue: 0,
   valueToOther: 0,
   valueToNull: 0,
+  floatTail: 0,
   ...more,
 });
 const parityColumn = {
-  writeTime: { match: 4, unexplained: 0 },
-  history: { match: 3, liveNewer: 1, historyNewer: 0, other: 0 },
+  writeTime: { match: 4, floatMatch: 0, unexplained: 0 },
+  history: {
+    match: 3,
+    floatMatch: 0,
+    liveNewer: 1,
+    historyNewer: 0,
+    other: 0,
+  },
 };
 
 const DRY_RESULT: DryRunResult = {
@@ -91,6 +98,7 @@ const DRY_RESULT: DryRunResult = {
     read: 3,
     fallback: 0,
     changed: 1,
+    floatTailOnly: 0,
     etfRowsRead: 6,
     etfRowsWithNull: 0,
     firesWithTwin: 0,
@@ -248,7 +256,7 @@ describe('repair-fire-etf-diffs CLI', () => {
     expect(out).toContain(`Database: ${DATABASE}`);
     expect(out.indexOf('Database:')).toBeLessThan(out.indexOf('Read 3'));
     expect(out).toContain(
-      'Read 3 fires dated through 2026-11-06 (scope all): 1 to write, 0 fallback fires left NULL.',
+      'Read 3 fires dated through 2026-11-06 (scope all): 1 to write (0 of them only drop a float tail), 0 fallback fires left NULL.',
     );
     expect(out).toContain('PASS');
     expect(out).toContain(`Plan file: /abs/${PLAN_FILE}`);

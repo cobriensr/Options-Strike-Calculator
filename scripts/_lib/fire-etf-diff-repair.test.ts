@@ -258,9 +258,11 @@ describe('missKind: how a history-rule miss differs from what live saw', () => {
   });
 });
 
-describe('gatePasses: unexplained misses at most 0.5% of the non-fallback fires', () => {
+describe('gatePasses: unexplained misses at most 0.5% of the non-fallback fires, of which there is at least one', () => {
   it.each([
-    [0, 0, true],
+    // No non-fallback fire: nothing was checked, so the gate does not pass.
+    [0, 0, false],
+    [0, 1, true],
     [0, 10, true],
     [1, 200, true],
     [1, 199, false],
@@ -312,9 +314,10 @@ describe('exit codes', () => {
     expect(exitCodeOfApply({ ...applied, changedBySomeoneElse: [9] })).toBe(1);
   });
 
-  it('fails a dry run whose parity gate failed', () => {
+  it('fails a dry run whose parity gate failed, or checked no live fire', () => {
     expect(exitCodeOfDryRun({ plan: { parity: { gate: 'pass' } } })).toBe(0);
     expect(exitCodeOfDryRun({ plan: { parity: { gate: 'fail' } } })).toBe(1);
+    expect(exitCodeOfDryRun({ plan: { parity: { gate: 'none' } } })).toBe(1);
   });
 });
 
@@ -487,11 +490,18 @@ describe('reports', () => {
     nullToValue: 0,
     valueToOther: 0,
     valueToNull: 0,
+    floatTail: 0,
     ...more,
   });
   const parityColumn = {
-    writeTime: { match: 9, unexplained: 0 },
-    history: { match: 8, liveNewer: 1, historyNewer: 0, other: 0 },
+    writeTime: { match: 9, floatMatch: 2, unexplained: 0 },
+    history: {
+      match: 8,
+      floatMatch: 1,
+      liveNewer: 1,
+      historyNewer: 0,
+      other: 0,
+    },
   };
 
   const DRY: DryRunResult = {
@@ -506,6 +516,7 @@ describe('reports', () => {
       read: 12,
       fallback: 1,
       changed: 2,
+      floatTailOnly: 0,
       etfRowsRead: 40,
       etfRowsWithNull: 3,
       firesWithTwin: 0,
@@ -516,7 +527,7 @@ describe('reports', () => {
           last: '2026-03-10',
           fires: 4,
           fallback: 0,
-          spy: counts({ valueToOther: 1, unchanged: 3 }),
+          spy: counts({ floatTail: 1, unchanged: 3 }),
           qqq: counts({ nullToValue: 1, unchanged: 3 }),
         },
         {
@@ -559,6 +570,7 @@ describe('reports', () => {
     },
     samples: [
       {
+        range: '2026-04-07 to 2026-11-06',
         column: 'spy_etf_diff',
         kind: 'zeroToValue',
         id: 7,
@@ -575,7 +587,7 @@ describe('reports', () => {
   it('says what a dry run read, what it would change by range, kind and column, and where the plan is', () => {
     const out = formatDryRun(DRY);
     expect(out).toContain(
-      'Read 12 fires dated through 2026-11-06 (scope all): 2 to write, 1 fallback fire left NULL.',
+      'Read 12 fires dated through 2026-11-06 (scope all): 2 to write (0 of them only drop a float tail), 1 fallback fire left NULL.',
     );
     expect(out).toContain(
       'ETF rows read: 40, 3 of them with a NULL ncp or npp (counted as 0, as live does).',
@@ -583,26 +595,70 @@ describe('reports', () => {
     expect(out).toContain(
       'before 2026-04-07 (2026-03-10 to 2026-03-10): 4 fires, 0 fallback',
     );
-    expect(out).toContain('spy_etf_diff: value -> other value 1, unchanged 3');
     expect(out).toContain('qqq_etf_diff: NULL -> value 1, unchanged 3');
     expect(out).toContain('spy_etf_diff: 0 -> value 1, unchanged 7');
     expect(out).toContain(
-      'fire 7 (2026-05-12, trigger 2026-05-12T15:30:20.000Z): 0 -> 1333333.32, from the row labelled 2026-05-12T15:25:00.000Z',
+      '  2026-04-07 to 2026-11-06, spy_etf_diff 0 -> value:\n    fire 7 (2026-05-12, trigger 2026-05-12T15:30:20.000Z): 0 -> 1333333.32, from the row labelled 2026-05-12T15:25:00.000Z',
     );
     expect(out).toContain('Plan file: /abs/plan.json');
   });
 
-  it('reports the parity: the write-time self-check with its gate, and the history rule’s calibration', () => {
+  it('reports a change that only drops a float tail apart from the real changes', () => {
+    const out = formatDryRun({
+      ...DRY,
+      plan: {
+        ...DRY.plan,
+        floatTailOnly: 1,
+        ranges: [
+          {
+            label: 'before 2026-04-07',
+            first: '2026-03-10',
+            last: '2026-03-10',
+            fires: 4,
+            fallback: 0,
+            spy: counts({ valueToOther: 1, floatTail: 2, unchanged: 1 }),
+            qqq: counts({ unchanged: 4 }),
+          },
+        ],
+      },
+    });
+    expect(out).toContain('2 to write (1 of them only drop a float tail)');
+    expect(out).toContain(
+      'spy_etf_diff: value -> other value 1, unchanged 1; only a float tail dropped (no real change) 2',
+    );
+    expect(out).toContain('qqq_etf_diff: unchanged 4\n');
+  });
+
+  it('reports the parity: the write-time self-check with its gate, and the history rule’s calibration, the float matches counted apart', () => {
     const out = formatDryRun(DRY);
     expect(out).toContain(
       'Parity on the 10 fires dated 2026-12-10 to 2026-12-10 (1 fallback)',
     );
-    expect(out).toContain('spy_etf_diff: 9 match, 1 fallback, 0 unexplained');
+    expect(out).toContain(
+      "spy_etf_diff: 9 match (2 of them only under live's float arithmetic), 1 fallback, 0 unexplained",
+    );
     expect(out).toContain(
       'Gate (unexplained at most 0.5% of the 9 non-fallback fires): PASS',
     );
     expect(out).toContain(
-      'spy_etf_diff: 8 of 10 match (80.0%); misses: live saw a newer row 1, the rule picked a newer row than live 0, fallback 1, other 0',
+      "spy_etf_diff: 8 of 10 match (80.0%; 1 only under live's float arithmetic); misses: live saw a newer row 1, the rule picked a newer row than live 0, fallback 1, other 0",
+    );
+  });
+
+  it('says the gate checked nothing when no live fire was there, with fallback fires or none at all', () => {
+    const none = (fires: number, fallback: number): string =>
+      formatDryRun({
+        ...DRY,
+        plan: {
+          ...DRY.plan,
+          parity: { ...DRY.plan.parity, fires, fallback, gate: 'none' },
+        },
+      });
+    expect(none(3, 3)).toContain(
+      'Gate (unexplained at most 0.5% of the 0 non-fallback fires): NONE: no live fire was there to check, so nothing was checked; an apply refuses this plan',
+    );
+    expect(none(0, 0)).toContain(
+      'Parity: no fires dated after 2026-11-06 to check against.\n    Gate: NONE: no live fire was there to check',
     );
   });
 
@@ -613,7 +669,10 @@ describe('reports', () => {
         ...DRY.plan,
         parity: {
           ...DRY.plan.parity,
-          spy: { ...parityColumn, writeTime: { match: 8, unexplained: 1 } },
+          spy: {
+            ...parityColumn,
+            writeTime: { match: 8, floatMatch: 0, unexplained: 1 },
+          },
           gate: 'fail',
         },
       },

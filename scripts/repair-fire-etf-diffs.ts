@@ -7,13 +7,17 @@
  * written. What is read, written, backed up and undone is in
  * scripts/_lib/fire-etf-diff-repair.ts.
  *
- * The order of a run (plan, Phase 2; the files go to the main checkout's
- * docs/tmp/, because removing a worktree deletes its ignored files):
+ * The order of a run (plan, Phase 2). Every file goes, by absolute path, to the
+ * MAIN checkout's docs/tmp/fire-etf-diff-repair-<date>/ (the run's date, e.g.
+ * 2026-12-18), never to a worktree's docs/tmp/: docs/tmp/ is ignored, removing
+ * a worktree deletes its ignored files, and the plan is the only backup of the
+ * old values.
  *
- *   npx tsx scripts/repair-fire-etf-diffs.ts --all --plan-out docs/tmp/fire-etf-diff-repair/plan.json
+ *   npx tsx scripts/repair-fire-etf-diffs.ts --all --plan-out F:/dev/strike-calculator/docs/tmp/fire-etf-diff-repair-<date>/plan.json
  *     # read the counts, the samples and the parity gate; hand-check two fires
- *   npx tsx scripts/repair-fire-etf-diffs.ts --apply --all --plan docs/tmp/fire-etf-diff-repair/plan.json --backup-out docs/tmp/fire-etf-diff-repair/backup.json
- *   npx tsx scripts/repair-fire-etf-diffs.ts --all --plan-out docs/tmp/fire-etf-diff-repair/plan-after.json
+ *     # a range (the samples are two a date range, kind and column)
+ *   npx tsx scripts/repair-fire-etf-diffs.ts --apply --all --plan F:/dev/strike-calculator/docs/tmp/fire-etf-diff-repair-<date>/plan.json --backup-out F:/dev/strike-calculator/docs/tmp/fire-etf-diff-repair-<date>/backup.json
+ *   npx tsx scripts/repair-fire-etf-diffs.ts --all --plan-out F:/dev/strike-calculator/docs/tmp/fire-etf-diff-repair-<date>/plan-after.json
  *     # expect 0 to write
  *
  * To resume an apply that stopped on a database error: run the same --apply
@@ -22,7 +26,7 @@
  *
  * To roll back, only if needed (the plan or its copy, either one):
  *
- *   npx tsx scripts/repair-fire-etf-diffs.ts --undo-file docs/tmp/fire-etf-diff-repair/backup.json --apply
+ *   npx tsx scripts/repair-fire-etf-diffs.ts --undo-file F:/dev/strike-calculator/docs/tmp/fire-etf-diff-repair-<date>/backup.json --apply
  *
  * The dry run READS the database DATABASE_URL points at (production, in
  * .env.local) and writes a plan file and nothing to the database. The database
@@ -38,7 +42,8 @@
  *
  * Options: see --help. Exit codes: 0 done; 1 for any error (a bad argument, no
  * env file, a plan or backup for another database, an existing output file, a
- * run in a guarded window, a DB error), a dry run whose parity gate failed, an
+ * run in a guarded window, a DB error), a dry run whose parity gate did not
+ * pass (it failed, or no live fire was there to check), an
  * apply that found a row changed by someone else, and an undo that left a row
  * holding a third value. The code is set on `process.exitCode`, never with
  * `process.exit`, so a piped stdout is flushed before the process ends.
