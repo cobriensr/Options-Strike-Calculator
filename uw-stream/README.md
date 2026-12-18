@@ -2083,23 +2083,29 @@ alone (`err` is `null`).
     template, so two sources of one alarm share an issue, and a non-zero
     action interval would swallow the second source's email.
 - **Unusable values.** A value UW sent that no column can hold (not a
-  number, an infinity, or past the column's range) is rejected or written as
-  NULL in `_transform`, and each kind reaches Sentry at most once a minute
-  per scope (`rate_limited_log.error`, tagged `component=<scope>` and
+  number, a NaN, an infinity, or past the column's range) is rejected or
+  written as NULL in `_transform`, and each kind reaches Sentry at most once a
+  minute per scope (`rate_limited_log.error`, tagged `component=<scope>` and
   `kind=<kind>`; the Interval B/A handlers share the `option_trades`
   scope). The kinds: `unusable_price_or_size` (`option_trades` and
   `off_lit_trades`: a price, a size, or for `off_lit_trades` a premium wider
-  than its column; a NaN price is rejected and reported too; the frame is
-  rejected), `unusable_numeric_field` (`net_flow`: a premium or a volume; the
+  than its column; the frame is rejected), `unusable_numeric_field`
+  (`net_flow`: a premium or a volume; `gex_strike_expiry`: the strike; the
   frame is rejected) and `unusable_value_nulled` (`option_trades`,
-  `flow-alerts` and `off_lit_trades`; `net_flow` has no optional columns: an
-  optional column written as NULL, with the `column` and the `raw` value,
-  cut to 200 characters, in the context). A NaN in an optional column, or in
-  a `net_flow` premium, is stored as it is with no event, until the spec's
-  open question 6 is settled. A field that is missing or empty,
-  or a price or size that is not positive, is not one of these: it stays a
-  rate-limited warning (`non_positive_price_or_size`, `invalid_price_or_size`,
-  `missing_numeric_field`) that reaches no Sentry event.
+  `flow-alerts`, `off_lit_trades` and `gex_strike_expiry`, for its price and
+  24 Greek columns; `net_flow` has no optional columns: an optional column
+  written as NULL, with the `column` and the `raw` value, cut to 200
+  characters, in the context). A NaN is unusable everywhere, quiet or
+  signalling, though Postgres would store it (owner decision 2026-12-18, the
+  spec's open question 6): in a nullable column it is NULL, in a NOT NULL one
+  the frame or alert row is rejected, each with the same event as any other
+  unusable value. The one value still stored is an infinity in
+  `gex_strike_expiry`'s price and Greek columns: they are unconstrained
+  NUMERIC, which stores it, so it is kept with no event until the owner
+  decides. A field that is missing or empty, or a price or size that is not
+  positive, is not one of these: it stays a rate-limited warning
+  (`non_positive_price_or_size`, `invalid_price_or_size`,
+  `missing_numeric_field`, `missing_strike`) that reaches no Sentry event.
 - **Disconnects.** Each dropped socket logs one line with the shard, the
   exception, both close frames, the underlying cause (with errno), the
   session length, frames received, time since the last frame, both
