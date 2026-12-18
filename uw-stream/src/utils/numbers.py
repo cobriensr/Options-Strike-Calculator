@@ -58,6 +58,15 @@ _BOUNDS: dict[int, tuple[int, int]] = {
 # ``Decimal("1E-20000")`` is such a value, though Postgres would round it to 0.00.
 _NUMERIC_MIN_EXPONENT = -0x3FFF
 
+# The other end: ``numeric_encode_binary`` computes ``weight = (dweight + 4) // 4 - 1``
+# from ``dweight = len(digits) + exponent - 1`` (``Decimal.adjusted()``) and raises
+# ``ValueError("exponent is too large")`` when ``weight > 2**16 - 1`` (numeric.pyx,
+# "if weight > 2 ** 16 - 1"). That is an adjusted exponent of 4 * 2**16 = 262,144 or more.
+# A nonzero value that large is past every column anyway; a zero is the case that needs
+# this bound, since it fits any column however it is written, and ``Decimal("0E+262144")``
+# is a zero whose exponent asyncpg cannot send.
+_NUMERIC_MAX_ZERO_EXPONENT = 4 * 2**16 - 1
+
 
 def to_int(v: Any, *, bits: Literal[32, 64]) -> int | None:
     """Parse ``v`` as the integer a column of this width would store, or None.
@@ -109,7 +118,9 @@ def to_decimal(v: Any, *, precision: int, scale: int) -> Decimal | None:
 
 
 def fits_numeric(value: Any, precision: int, scale: int) -> bool:
-    """True iff Postgres stores ``value`` in a ``NUMERIC(precision, scale)`` column.
+    """True iff ``value`` can be written to a ``NUMERIC(precision, scale)`` column.
+
+    That is, asyncpg's encoder can send it and Postgres stores it.
 
     ``NaN`` fits: Postgres stores it in a NUMERIC column that has a typmod.
     ``Infinity`` and ``-Infinity`` do not (SQLSTATE 22003). A finite value fits when it
@@ -124,7 +135,8 @@ def fits_numeric(value: Any, precision: int, scale: int) -> bool:
 
     A finite value with an exponent below ``_NUMERIC_MIN_EXPONENT`` does not fit
     either, though it would round to zero: asyncpg's encoder never sends it, so the
-    insert fails with a ``DataError`` before Postgres sees the value.
+    insert fails with a ``DataError`` before Postgres sees the value. The same goes for
+    a zero written with an exponent above ``_NUMERIC_MAX_ZERO_EXPONENT``.
     """
     number = Decimal(value)
     if number.is_nan():
@@ -134,9 +146,14 @@ def fits_numeric(value: Any, precision: int, scale: int) -> bool:
         return False
     if number.is_infinite():
         return False
+    # A zero's adjusted() is its exponent. Ahead of the zero shortcut below, so that a
+    # zero asyncpg cannot encode does not slip through; for a nonzero value the
+    # precision check below already rejects everything this one does.
+    if number.adjusted() > _NUMERIC_MAX_ZERO_EXPONENT:
+        return False
     # adjusted() is the exponent of the leading digit, so a nonzero number is at least
-    # 10**(precision - scale) exactly when adjusted() >= precision - scale. A zero's
-    # adjusted() is its exponent, and a zero fits however it is written.
+    # 10**(precision - scale) exactly when adjusted() >= precision - scale. A zero fits
+    # however it is written, within the bound above.
     if not number.is_zero() and number.adjusted() >= precision - scale:
         return False
     limit = Decimal(1).scaleb(precision - scale)

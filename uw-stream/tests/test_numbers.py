@@ -196,9 +196,12 @@ _FITS_NUMERIC = [
     ("NaN", 10, 2),
     ("sNaN", 10, 2),
     # A zero with a positive exponent is still zero. Decimal.adjusted() of a zero is
-    # its exponent, so a limit check on adjusted() alone would reject this one.
+    # its exponent, so the column's limit on adjusted() alone would reject these. The
+    # last one is the largest exponent asyncpg's encoder takes (see
+    # _NUMERIC_MAX_ZERO_EXPONENT).
     ("0E+8", 10, 2),
     ("0E+400", 10, 2),
+    ("0E+262143", 10, 2),
 ]
 
 # (value, precision, scale) pairs the column rejects.
@@ -226,6 +229,12 @@ _DOES_NOT_FIT_NUMERIC = [
     ("-1E-20000", 10, 2),
     ("1E-999999999", 10, 2),
     ("12345E-16384", 10, 3),
+    # A zero is still a zero, but asyncpg's encoder raises ValueError("exponent is too
+    # large") for one written with an exponent of 262,144 or more, and the insert fails
+    # with a DataError. One past the ceiling, far past it, and the negative twin.
+    ("0E+262144", 10, 2),
+    ("0E+999999999", 10, 2),
+    ("-0E+300000", 10, 2),
 ]
 
 
@@ -386,6 +395,15 @@ def test_an_enormous_exponent_is_refused_without_building_the_number():
     assert to_decimal("1e999999999", precision=PRECISION, scale=SCALE) is None
     assert to_decimal("-1e999999999", precision=PRECISION, scale=SCALE) is None
     assert to_decimal("1e-999999999", precision=PRECISION, scale=SCALE) is None
+
+
+def test_zero_with_an_enormous_exponent_is_none():
+    # The twin of the to_int test of the same name, where it is 0. A zero is a number the
+    # column holds, but not one asyncpg's encoder can send written with this exponent.
+    assert to_decimal("0e999999999", precision=PRECISION, scale=SCALE) is None
+    assert to_decimal("-0e999999999", precision=PRECISION, scale=SCALE) is None
+    # The ceiling itself still goes through, unrounded.
+    _exactly(to_decimal("0E+262143", precision=PRECISION, scale=SCALE), "0E+262143")
 
 
 def test_a_decimal_exponent_past_what_decimal_parses_is_none():
