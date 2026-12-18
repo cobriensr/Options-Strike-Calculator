@@ -300,10 +300,10 @@ class TestPremiumColumns:
     def test_a_nan_premium_rejects_the_frame_with_one_sentry_error(
         self, handler, payload, sentry_alerts, field, nan
     ):
-        # Postgres would store a NaN, and a NaN premium poisons every SUM over the table,
-        # so the owner decided on 2026-12-18 (open question 6 of the spec) that it is not
-        # stored. The column is NOT NULL, so the frame is rejected, as for any premium no
-        # column can hold, and reported like one.
+        # Postgres would store a NaN, but the owner decided on 2026-12-18 (open question 6
+        # of the spec) that it is not stored. (A NaN premium makes every SUM over the
+        # table NaN.) The column is NOT NULL, so the frame is rejected, as for any premium
+        # no column can hold, and reported like one.
         payload[field] = nan
 
         assert handler._transform(payload) is None

@@ -192,25 +192,25 @@ class GexStrikeExpiryHandler(Handler):
         # whole batch. ``_to_decimal`` returns None for anything that is not finite
         # (a NaN of either kind, an infinity), before anything compares or hashes
         # it, so a None strike rejects the frame. A strike UW sent that is unusable
-        # is an error, so it reaches Sentry once a minute; a missing or empty one
-        # stays the warning.
+        # is an error, so it reaches Sentry once a minute, with the raw value cut to
+        # 200 characters like every other unusable-value report; a missing or empty
+        # one stays the warning.
         raw_strike = payload.get("strike")
         strike = _to_decimal(raw_strike)
         if strike is None:
-            extra = {"ticker": ticker, "raw_strike": raw_strike}
             if unusable.was_sent(raw_strike):
                 rate_limited_log.error(
                     scope="gex_strike_expiry",
                     kind="unusable_numeric_field",
                     message="gex_strike_expiry strike no column can hold",
-                    extra=extra,
+                    extra={"ticker": ticker, "raw_strike": str(raw_strike)[:200]},
                 )
             else:
                 rate_limited_log.warning(
                     scope="gex_strike_expiry",
                     kind="missing_strike",
                     message="gex_strike_expiry missing strike",
-                    extra=extra,
+                    extra={"ticker": ticker, "raw_strike": raw_strike},
                 )
             return None
 
@@ -323,8 +323,11 @@ class GexStrikeExpiryHandler(Handler):
 
 
 # ----------------------------------------------------------------------
-# Type coercion helpers — duplicated from option_trades.py per that
-# handler's stated convention (short, trivial, self-contained).
+# Type coercion helpers. This handler parses for itself and does not use
+# ``utils.numbers.to_decimal``, which bounds a value to a column's precision and scale:
+# price and the 24 Greeks are unconstrained NUMERIC, so they have none to give it.
+# The parser refuses NaN and infinity, since a NaN is not stored and a strike that is
+# not finite breaks the flush's sort and dedupe.
 # ----------------------------------------------------------------------
 
 

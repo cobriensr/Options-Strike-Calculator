@@ -296,7 +296,7 @@ _DOES_NOT_FIT_NUMERIC = [
     ("-Infinity", 10, 2),
     # Postgres would store NaN in a NUMERIC column with a typmod, quiet or signalling,
     # and it is refused anyway: the owner's call (2026-12-18, open question 6 of the
-    # spec), because one NaN poisons every SUM over the column.
+    # spec).
     ("NaN", 10, 2),
     ("-NaN", 10, 2),
     ("NaN123", 10, 2),
@@ -409,9 +409,9 @@ def test_to_decimal_returns_the_value_as_sent(v, expected):
 )
 def test_to_decimal_returns_none_for_a_nan_quiet_or_signalling(v):
     # Postgres would store NaN in a NUMERIC column, but the owner decided against it
-    # (2026-12-18, open question 6 of the spec): one NaN poisons every SUM over the
-    # column. So it is a value no column is given, as an infinity is, and the caller's
-    # None handling decides what follows. Neither kind may raise on the way.
+    # (2026-12-18, open question 6 of the spec). So it is a value no column is given, as
+    # an infinity is, and the caller's None handling decides what follows. Neither kind
+    # may raise on the way.
     assert to_decimal(v, precision=PRECISION, scale=SCALE) is None
 
 

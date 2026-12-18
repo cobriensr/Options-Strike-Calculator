@@ -23,8 +23,8 @@ None like any other non-number.
 
 NaN is the other, by policy and not because of Postgres, which would store it in a
 NUMERIC column, quiet or signalling. The owner decided on 2026-12-18 (open question 6
-of the spec) that a NaN from UW is not stored, because one NaN poisons every SUM over
-the column. ``to_decimal`` returns None for it and ``fits_numeric`` says it does not
+of the spec) that a NaN from UW is not stored. (A NaN in a column makes every SUM over
+it NaN.) ``to_decimal`` returns None for it and ``fits_numeric`` says it does not
 fit, so a nullable column writes NULL and a NOT NULL one rejects the frame. orjson
 rejects a bare JSON NaN, so it arrives as the string ``"NaN"``, ``"nan"`` or
 ``"sNaN"``, or as a Decimal. ``to_decimal`` never returns one, so no caller has to
@@ -146,7 +146,7 @@ def fits_numeric(value: Any, precision: int, scale: int) -> bool:
 
     ``NaN`` does not fit, quiet or signalling. Postgres would store it in a NUMERIC column
     with a typmod; it is refused by the owner's decision of 2026-12-18 (open question 6
-    of the spec), because one NaN poisons every SUM over the column. ``Infinity`` and
+    of the spec). (A NaN in a column makes every SUM over it NaN.) ``Infinity`` and
     ``-Infinity`` do not fit either (SQLSTATE 22003). A finite value fits when it
     still has at most ``precision - scale`` integer digits after rounding to ``scale``
     places, half away from zero as Postgres rounds NUMERIC input, so 99,999,999.994 fits

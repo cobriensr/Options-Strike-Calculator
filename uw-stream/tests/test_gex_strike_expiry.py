@@ -334,6 +334,22 @@ class TestUnusableStrike:
         assert call.kwargs["extra"] == {"ticker": "SPY", "raw_strike": bad}
         assert _warning_kinds(mock_log) == []
 
+    def test_a_long_unusable_strike_is_cut_to_200_characters_in_the_log_and_the_event(
+        self, handler, payload, sentry_alerts
+    ):
+        # The strike goes to Sentry as an error event, so a 100k-character one must not
+        # go in whole; every other unusable-value report cuts the raw value the same way.
+        payload["strike"] = "x" * 5000
+
+        with patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log:
+            assert handler._transform(payload) is None
+
+        (call,) = mock_log.error.call_args_list
+        assert call.kwargs["extra"] == {"ticker": "SPY", "raw_strike": "x" * 200}
+
+        assert handler._transform(payload) is None
+        assert sentry_alerts.events[0][1]["context"]["raw_strike"] == "x" * 200
+
     @pytest.mark.parametrize("absent", [None, ""], ids=repr)
     def test_a_missing_or_empty_strike_keeps_the_missing_strike_warning(
         self, handler, payload, absent
