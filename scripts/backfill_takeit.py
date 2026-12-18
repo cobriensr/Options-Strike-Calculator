@@ -3,14 +3,23 @@
 Why: the script scores with the stored spy_etf_diff and qqq_etf_diff columns
 (build_training_set.load_lottery) and bypasses PINNED_ETF_DIFF_FEATURE in
 api/_lib/takeit-features.ts, which keeps live Take-It scoring on 0 for both.
-The fire ETF diff repair of 2026-12-17 filled those columns for every fire
-dated through 2026-11-06, so a run would rescore about 900K fires on real ETF
-values and overwrite takeit_prob, takeit_top_features and
-takeit_model_version. The next Take-It retrain decides whether to keep the
-pin, retrain on the repaired columns or drop both features, and that decision
-removes the refusal. Decision record: docs/superpowers/specs/
-live-data-integrity-2026-11-06.md (open question 3) and
-docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md.
+The fire ETF diff repair of 2026-12-17 re-derived those columns for fires
+dated through 2026-11-06 (NULL where no ETF row was in the window). A run
+would rescore every labeled lottery fire whose takeit_model_version is NULL
+or differs from the bundle's, on those stored ETF values, and overwrite
+takeit_prob, takeit_top_features and takeit_model_version. After the next
+retrain's version bump, that is every labeled lottery fire. The next Take-It
+retrain decides whether to keep the pin, retrain on the repaired columns or
+drop both features, and that decision removes the refusal. Decision record:
+docs/superpowers/specs/live-data-integrity-2026-11-06.md (open question 3)
+and docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md.
+
+--alert-type silentboom is blocked only because the refusal comes before
+argument parsing. The ETF reason does not apply to it: the ETF diff columns
+are read only for lottery fires (LOTTERY_SQL in ml/src/takeit/
+build_training_set.py; SILENTBOOM_SQL has none). Silent Boom has no other
+Take-It backfill (scripts/backfill-takeit-scores.mjs rejects FEED=silent_boom)
+until the refusal is lifted or narrowed.
 
 One-shot backfill of takeit_prob + takeit_top_features + takeit_model_version
 on every enriched alert that doesn't already have the current model version.
@@ -248,12 +257,24 @@ def main() -> None:
         "bypasses the pin\n"
         "(PINNED_ETF_DIFF_FEATURE in api/_lib/takeit-features.ts) that keeps "
         "live Take-It\n"
-        "scoring on 0 for both. The fire ETF diff repair of 2026-12-17 filled "
-        "those columns\n"
-        "for every fire dated through 2026-11-06, so a run would rescore about "
-        "900,000 fires\n"
-        "on real ETF values and overwrite takeit_prob, takeit_top_features and "
-        "takeit_model_version.\n"
+        "scoring on 0 for both. The fire ETF diff repair of 2026-12-17 "
+        "re-derived those columns\n"
+        "for fires dated through 2026-11-06 (NULL where no ETF row was in the "
+        "window). A run would\n"
+        "rescore every labeled lottery fire whose takeit_model_version is NULL "
+        "or differs from the\n"
+        "bundle's, on those stored ETF values, and overwrite takeit_prob, "
+        "takeit_top_features and\n"
+        "takeit_model_version. After the next retrain's version bump, that is "
+        "every labeled lottery fire.\n"
+        "\n"
+        "--alert-type silentboom is blocked only because this refusal comes "
+        "before argument parsing.\n"
+        "The ETF reason does not apply to it: the ETF diff columns are read "
+        "only for lottery fires.\n"
+        "Silent Boom has no other Take-It backfill (scripts/backfill-takeit-"
+        "scores.mjs takes lottery\n"
+        "only) until the refusal is lifted or narrowed.\n"
         "\n"
         "Decision: docs/superpowers/specs/live-data-integrity-2026-11-06.md, "
         "open question 3.\n"

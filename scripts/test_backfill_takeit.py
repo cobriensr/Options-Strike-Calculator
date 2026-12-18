@@ -1,13 +1,16 @@
 """Tests for scripts/backfill_takeit.py, which refuses to run.
 
-The script rescores every labeled lottery and Silent Boom fire with the
-stored columns, bypassing the TypeScript pin that keeps live Take-It scoring
-on 0 for both ETF diffs. The fire ETF diff repair of 2026-12-17 filled those
-columns for fires through 2026-11-06, so a run would now rescore about 900K
-fires on real ETF values and overwrite takeit_prob and takeit_model_version.
+The script scores with the stored spy_etf_diff and qqq_etf_diff columns,
+bypassing the TypeScript pin that keeps live Take-It scoring on 0 for both.
+The fire ETF diff repair of 2026-12-17 re-derived those columns for fires
+dated through 2026-11-06 (NULL where no ETF row was in the window). A run
+would rescore every labeled lottery fire whose takeit_model_version is NULL or
+differs from the bundle's, on those stored ETF values, and overwrite
+takeit_prob, takeit_top_features and takeit_model_version.
 The refusal stays until the next Take-It retrain decides the question
 (docs/superpowers/specs/live-data-integrity-2026-11-06.md, open question 3;
-docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md).
+docs/superpowers/plans/2026-12-17-fire-etf-diff-repair.md). It blocks
+--alert-type silentboom too, only because it comes before argument parsing.
 
 No database. The database client is replaced at the module boundary
 (psycopg2.connect), and a connection attempt fails the test. The suite's
@@ -19,6 +22,7 @@ Run, from the repo root:
 
 from __future__ import annotations
 
+import re
 import runpy
 import sys
 from pathlib import Path
@@ -103,13 +107,53 @@ def test_refusal_names_the_decision_and_says_why(
     assert SPEC in err
     assert "open question 3" in err
     assert PLAN in err
+    # Whitespace-normalized, so the checks do not depend on where lines break.
+    text = " ".join(err.split())
     # Why: it scores with the stored ETF columns, bypassing the pin.
-    assert "stored spy_etf_diff and qqq_etf_diff" in err
-    assert "pin" in err
-    assert "takeit_prob" in err
-    assert "takeit_model_version" in err
+    assert "stored spy_etf_diff and qqq_etf_diff" in text
+    assert "bypasses the pin" in text
+    assert (
+        "re-derived those columns for fires dated through 2026-11-06 "
+        "(NULL where no ETF row was in the window)"
+    ) in text
+    # What a run would do: the mechanism, not a count.
+    assert (
+        "rescore every labeled lottery fire whose takeit_model_version is NULL "
+        "or differs from the bundle's"
+    ) in text
+    assert "takeit_prob" in text
+    assert "takeit_model_version" in text
     # What lifts it.
-    assert "next Take-It retrain" in err
+    assert "next Take-It retrain" in text
+
+
+def test_refusal_carries_no_figure_that_can_go_stale(
+    monkeypatch, capsys, fake_database_url, no_database
+):
+    """No row count in the message: it would be wrong after the next backfill."""
+    run_main(monkeypatch)
+
+    err = capsys.readouterr().err
+    assert re.search(r"\d,\d{3}|\d{2,}K\b|\bK fires", err) is None
+
+
+def test_refusal_says_the_etf_reason_does_not_cover_silentboom(
+    monkeypatch, capsys, fake_database_url, no_database
+):
+    """`--alert-type silentboom` is blocked only because the refusal is first.
+
+    The ETF diff columns are read only for lottery fires (LOTTERY_SQL), and the
+    other Take-It backfill, scripts/backfill-takeit-scores.mjs, takes lottery
+    only, so the message has to say Silent Boom has no other backfill.
+    """
+    run_main(monkeypatch, "--alert-type", "silentboom")
+
+    text = " ".join(capsys.readouterr().err.split())
+    assert "--alert-type silentboom is blocked only because" in text
+    assert "before argument parsing" in text
+    assert "ETF reason does not apply to it" in text
+    assert "Silent Boom has no other Take-It backfill" in text
+    assert "until the refusal is lifted or narrowed" in text
 
 
 def test_refusal_comes_before_argument_parsing(
