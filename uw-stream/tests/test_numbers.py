@@ -7,8 +7,9 @@ integer type. The column bounds are Postgres's: INTEGER is int4, BIGINT is int8.
 
 ``to_decimal`` is pinned the same way against the four `_to_decimal` copies it
 replaced: the same Decimal, unrounded, for every value that is finite and fits the
-column, and None for a value the column cannot store. NaN is the one non-number it
-keeps. ``fits_numeric`` is the rule underneath; Interval B/A's tests
+column, and None for a value the column cannot store. NaN is refused too, quiet or
+signalling, though Postgres would store it (owner decision 2026-12-18, open question 6
+of the spec). ``fits_numeric`` is the rule underneath; Interval B/A's tests
 (test_interval_ba.py, ``TestOutOfRangeColumns``) cover it through its alert columns,
 and ``fits_int``, the INTEGER twin of it that Interval B/A uses on an alert's counts.
 """
@@ -274,9 +275,6 @@ _FITS_NUMERIC = [
     ("1E-16383", 10, 2),
     ("-1E-16383", 10, 2),
     ("12345E-16383", 10, 3),
-    # Postgres stores NaN in a NUMERIC column with a typmod, quiet or signalling.
-    ("NaN", 10, 2),
-    ("sNaN", 10, 2),
     # A zero with a positive exponent is still zero. Decimal.adjusted() of a zero is
     # its exponent, so the column's limit on adjusted() alone would reject these. The
     # last one is the largest exponent asyncpg's encoder takes (see
@@ -296,6 +294,14 @@ _DOES_NOT_FIT_NUMERIC = [
     # Postgres has no infinity in a NUMERIC column with a typmod (SQLSTATE 22003).
     ("Infinity", 10, 2),
     ("-Infinity", 10, 2),
+    # Postgres would store NaN in a NUMERIC column with a typmod, quiet or signalling,
+    # and it is refused anyway: the owner's call (2026-12-18, open question 6 of the
+    # spec), because one NaN poisons every SUM over the column.
+    ("NaN", 10, 2),
+    ("-NaN", 10, 2),
+    ("NaN123", 10, 2),
+    ("sNaN", 10, 2),
+    ("-sNaN", 10, 2),
     # Wide enough to overflow Decimal.quantize's 28-digit context, and then past the
     # exponent (999,999) the context's own limit refuses: ``abs()`` of the first of
     # these raises Overflow, so the limit is checked on the exponent instead.
@@ -383,31 +389,30 @@ def test_to_decimal_returns_the_value_as_sent(v, expected):
     _exactly(to_decimal(v, precision=PRECISION, scale=SCALE), expected)
 
 
-@pytest.mark.parametrize("v", ["NaN", "-NaN", "nan", float("nan"), Decimal("NaN")], ids=repr)
-def test_to_decimal_keeps_a_quiet_nan_pending_open_question_6(v):
-    # Postgres stores NaN in a NUMERIC column, so it is not "a value the column cannot
-    # store". Whether it should become NULL is an owner decision (the spec's open
-    # question 6); until then it passes through, as it always did. If that decision
-    # lands, this is the one place for the quiet-NaN case to flip.
-    result = to_decimal(v, precision=PRECISION, scale=SCALE)
-
-    assert result is not None
-    assert result.is_nan()
-    assert not result.is_snan()
-
-
-@pytest.mark.parametrize("v", ["sNaN", "SNAN", "sNaN7", Decimal("sNaN")], ids=repr)
-def test_to_decimal_turns_a_signalling_nan_into_a_quiet_one(v):
-    # asyncpg's numeric_encode_binary writes both NaN kinds as the same NaN (it tests
-    # the exponent for 'n' and 'N'), so Postgres stores one NaN either way. A
-    # signalling NaN raises InvalidOperation on any comparison, == included, so what
-    # to_decimal returns is quiet and nothing downstream can trip on it.
-    result = to_decimal(v, precision=PRECISION, scale=SCALE)
-
-    assert result is not None
-    assert result.is_nan()
-    assert not result.is_snan()
-    assert (result == 0) is False  # a signalling NaN raises here
+@pytest.mark.parametrize(
+    "v",
+    [
+        "NaN",
+        "-NaN",
+        "nan",
+        "NAN",
+        "NaN12",
+        float("nan"),
+        Decimal("NaN"),
+        "sNaN",
+        "-sNaN",
+        "SNAN",
+        "sNaN7",
+        Decimal("sNaN"),
+    ],
+    ids=repr,
+)
+def test_to_decimal_returns_none_for_a_nan_quiet_or_signalling(v):
+    # Postgres would store NaN in a NUMERIC column, but the owner decided against it
+    # (2026-12-18, open question 6 of the spec): one NaN poisons every SUM over the
+    # column. So it is a value no column is given, as an infinity is, and the caller's
+    # None handling decides what follows. Neither kind may raise on the way.
+    assert to_decimal(v, precision=PRECISION, scale=SCALE) is None
 
 
 @pytest.mark.parametrize(

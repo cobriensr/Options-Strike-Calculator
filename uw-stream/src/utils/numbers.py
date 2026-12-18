@@ -8,18 +8,28 @@ UW sends a number as a JSON number or as a string of one, so every integer colum
 goes through ``to_int`` and every NUMERIC column through ``to_decimal`` on its way
 into a row.
 
-Each answers one question: what can Postgres store for this value? It returns None
-for a value the column's type cannot hold, the same None it returns for a value that
-is not a number, so each handler's existing None handling decides what follows. A
-NOT NULL column rejects the frame at ``_transform``; a nullable one writes NULL.
-Without the bound, an out-of-range value passed ``_transform`` and failed at flush
-(Postgres 22003, or an asyncpg DataError at the bind: "value out of int32 range"),
-which costs a split of the batch and the row.
+Each answers one question: what will the service write to this column for this value?
+It returns None for a value the column's type cannot hold, the same None it returns
+for a value that is not a number, so each handler's existing None handling decides
+what follows. A NOT NULL column rejects the frame at ``_transform``; a nullable one
+writes NULL. Without the bound, an out-of-range value passed ``_transform`` and failed
+at flush (Postgres 22003, or an asyncpg DataError at the bind: "value out of int32
+range"), which costs a split of the batch and the row.
 
-Infinity is the other case. ``int(Decimal("Infinity"))`` raises OverflowError, and
+Infinity is one such case. ``int(Decimal("Infinity"))`` raises OverflowError, and
 orjson rejects a bare ``Infinity`` but not the string ``"Infinity"``, which is valid
 input here. A NUMERIC column with a precision does not store it either. Both return
 None like any other non-number.
+
+NaN is the other, by policy and not because of Postgres, which would store it in a
+NUMERIC column, quiet or signalling. The owner decided on 2026-12-18 (open question 6
+of the spec) that a NaN from UW is not stored, because one NaN poisons every SUM over
+the column. ``to_decimal`` returns None for it and ``fits_numeric`` says it does not
+fit, so a nullable column writes NULL and a NOT NULL one rejects the frame. orjson
+rejects a bare JSON NaN, so it arrives as the string ``"NaN"``, ``"nan"`` or
+``"sNaN"``, or as a Decimal. ``to_decimal`` never returns one, so no caller has to
+guard a comparison against it: an ordered comparison on a Decimal NaN raises
+InvalidOperation, and a signalling NaN raises even on ``==``.
 
 The bound is checked on the Decimal, before anything builds from it:
 ``int(Decimal("1e600000"))`` takes seconds and a larger exponent never returns, and
@@ -31,13 +41,6 @@ raise.
 ``to_decimal`` takes the column's ``precision`` and ``scale`` (NUMERIC(12, 4) is 12 and
 4) from the migration that made it. A value that fits comes back as sent, not rounded:
 Postgres rounds on insert, and Interval B/A's premium math uses the price unrounded.
-
-NaN is the one non-number ``to_decimal`` keeps. Postgres stores it in a NUMERIC column,
-so it is not a value the column cannot store, and it passes through as it always did
-(the spec's open question 6 is the owner's call on turning it into NULL, and
-``to_decimal`` is the one place to change it). A caller must not compare it: an ordered
-comparison on a Decimal NaN raises InvalidOperation. A signalling NaN comes back quiet,
-since asyncpg encodes both the same and a signalling one raises even on ``==``.
 
 Only INTEGER, BIGINT and NUMERIC columns are covered. A column of another type
 (SMALLINT, REAL, DOUBLE PRECISION) needs its own bound, taken from that column's own
@@ -103,9 +106,9 @@ def to_decimal(v: Any, *, precision: int, scale: int) -> Decimal | None:
 
     The Decimal comes back as sent: ``"1.23456"`` at scale 4 is ``Decimal("1.23456")``,
     for Postgres to round. Returns None for: ``None``, ``""``, anything that is not a
-    number (``"abc"``, a bool), infinity, and a number the column cannot store (see
-    ``fits_numeric``). NaN is kept, quiet; a signalling NaN comes back as a quiet one.
-    Never raises.
+    number (``"abc"``, a bool), NaN (quiet or signalling, refused by policy), infinity,
+    and a number the column cannot store (see ``fits_numeric``). The Decimal it returns
+    is finite, so a caller may compare it. Never raises.
     """
     if v is None or v == "":
         return None
@@ -116,8 +119,7 @@ def to_decimal(v: Any, *, precision: int, scale: int) -> Decimal | None:
         return None
     if not fits_numeric(number, precision, scale):
         return None
-    # asyncpg writes a signalling NaN as the same NaN, and it raises on any comparison.
-    return Decimal("NaN") if number.is_snan() else number
+    return number
 
 
 def fits_int(value: Any, *, bits: Literal[32, 64]) -> bool:
@@ -140,10 +142,12 @@ def fits_int(value: Any, *, bits: Literal[32, 64]) -> bool:
 def fits_numeric(value: Any, precision: int, scale: int) -> bool:
     """True iff ``value`` can be written to a ``NUMERIC(precision, scale)`` column.
 
-    That is, asyncpg's encoder can send it and Postgres stores it.
+    That is, asyncpg's encoder can send it, Postgres stores it, and the service writes it.
 
-    ``NaN`` fits: Postgres stores it in a NUMERIC column that has a typmod.
-    ``Infinity`` and ``-Infinity`` do not (SQLSTATE 22003). A finite value fits when it
+    ``NaN`` does not fit, quiet or signalling. Postgres would store it in a NUMERIC column
+    with a typmod; it is refused by the owner's decision of 2026-12-18 (open question 6
+    of the spec), because one NaN poisons every SUM over the column. ``Infinity`` and
+    ``-Infinity`` do not fit either (SQLSTATE 22003). A finite value fits when it
     still has at most ``precision - scale`` integer digits after rounding to ``scale``
     places, half away from zero as Postgres rounds NUMERIC input, so 99,999,999.994 fits
     ``NUMERIC(10, 2)`` and 99,999,999.995 does not. As ``futures_blocks._opt_number``
@@ -160,7 +164,7 @@ def fits_numeric(value: Any, precision: int, scale: int) -> bool:
     """
     number = Decimal(value)
     if number.is_nan():
-        return True
+        return False
     exponent = number.as_tuple().exponent
     if isinstance(exponent, int) and exponent < _NUMERIC_MIN_EXPONENT:
         return False

@@ -306,18 +306,16 @@ class OptionTradesHandler(Handler):
             return None
 
         # ws_option_trades.price is NUMERIC(12, 4) NOT NULL: a price that is not a
-        # number or does not fit comes back None and is rejected below.
+        # number, is NaN or does not fit comes back None and is rejected below.
         raw_price = payload.get("price")
         price = numbers.to_decimal(raw_price, precision=12, scale=4)
         # ws_option_trades.size is INTEGER NOT NULL, likewise.
         raw_size = payload.get("size")
         size = numbers.to_int(raw_size, bits=32)
-        # A NaN price passes to_decimal (Postgres stores NaN), but an ordered comparison
-        # on it raises InvalidOperation, so it is rejected before `price <= 0`.
-        if price is None or price.is_nan() or price <= 0 or size is None or size <= 0:
-            # `price` and `size` are None for a value the column cannot hold, and
-            # `price` is NaN for a NaN, so the raw ones ride along, cut like
-            # `sample`: they are what shows a units change.
+        if price is None or price <= 0 or size is None or size <= 0:
+            # `price` and `size` are None for a value the column cannot hold, so the
+            # raw ones ride along, cut like `sample`: they are what shows a units
+            # change.
             extra = {
                 "symbol": symbol,
                 "price": str(price),
@@ -325,12 +323,12 @@ class OptionTradesHandler(Handler):
                 "raw_price": str(raw_price)[:200],
                 "raw_size": str(raw_size)[:200],
             }
-            # A value that was sent and no column can hold (not a number, infinite, too
-            # wide, NaN) is an error, so it reaches Sentry once a minute. An absent or
+            # A value that was sent and no column can hold (not a number, NaN, infinite,
+            # too wide) is an error, so it reaches Sentry once a minute. An absent or
             # non-positive one is the old warning: the v4 detector filters those out
             # anyway (`price > 0` upstream), so they are rejected at ingest to keep
             # table noise down.
-            if ((price is None or price.is_nan()) and unusable.was_sent(raw_price)) or (
+            if (price is None and unusable.was_sent(raw_price)) or (
                 size is None and unusable.was_sent(raw_size)
             ):
                 rate_limited_log.error(

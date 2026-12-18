@@ -146,14 +146,17 @@ NOT_AN_INT32_COLUMN_VALUE = [
     "1e400",
 ]
 
-# Values no NUMERIC column can hold, whatever its precision, for the handler tests of
-# ``utils.numbers.to_decimal``: the two infinities (a string, since orjson rejects a
-# bare one; the old helper stored them and Postgres rejected them at flush), a float
-# infinity, a value far past any column, two with an exponent past the decimal
-# context's (the old helper raised Overflow on ``1e1000000`` at ``price * size``), and
-# one below asyncpg's exponent floor (Postgres would round it to 0; asyncpg's encoder
-# refuses it).
+# Values no NUMERIC column is given, whatever its precision, for the handler tests of
+# ``utils.numbers.to_decimal``: a NaN, quiet and signalling (a string, since orjson
+# rejects a bare one; Postgres would store it, and the owner decided on 2026-12-18 that
+# it is not stored), the two infinities (a string likewise; the old helper stored them
+# and Postgres rejected them at flush), a float infinity, a value far past any column,
+# two with an exponent past the decimal context's (the old helper raised Overflow on
+# ``1e1000000`` at ``price * size``), and one below asyncpg's exponent floor (Postgres
+# would round it to 0; asyncpg's encoder refuses it).
 NOT_ANY_NUMERIC_COLUMN_VALUE = [
+    "NaN",
+    "sNaN",
     "Infinity",
     "-Infinity",
     float("inf"),
@@ -384,6 +387,7 @@ def sentry_alerts(monkeypatch: pytest.MonkeyPatch) -> SentryAlerts:
         "handlers.flow_alerts",
         "handlers.off_lit_trades",
         "handlers.net_flow",
+        "handlers.gex_strike_expiry",
         "utils.unusable",
     ):
         monkeypatch.setattr(importlib.import_module(name), "rate_limited_log", limiter)

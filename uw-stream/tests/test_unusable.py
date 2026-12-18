@@ -15,7 +15,7 @@ from decimal import Decimal
 import pytest
 
 from conftest import INT32_MAX, NOT_AN_INT32_COLUMN_VALUE, NOT_ANY_NUMERIC_COLUMN_VALUE
-from utils.unusable import nullable_decimal, nullable_int, was_sent
+from utils.unusable import nullable_decimal, nullable_int, report_nulled, was_sent
 
 
 @pytest.mark.parametrize(
@@ -28,6 +28,40 @@ def test_a_value_that_is_not_absent_was_sent(raw):
 @pytest.mark.parametrize("raw", [None, ""], ids=repr)
 def test_none_and_the_empty_string_were_not_sent(raw):
     assert was_sent(raw) is False
+
+
+class TestReportNulled:
+    """The report itself, for a handler whose column has no precision for ``nullable_decimal``.
+
+    ``ws_gex_strike_expiry``'s price and Greek columns are unconstrained NUMERIC, so
+    ``to_decimal`` (which needs a precision and scale) does not parse them; that handler
+    parses its own values and sends this report for a value it wrote as NULL.
+    """
+
+    def test_one_error_carries_the_scope_the_column_and_the_raw_value(self, sentry_alerts):
+        report_nulled("gex_strike_expiry", "call_gamma_oi", "abc")
+
+        assert len(sentry_alerts.events) == 1
+        message, kwargs = sentry_alerts.events[0]
+        assert message == "gex_strike_expiry value no column can hold, written as NULL"
+        assert kwargs["level"] == "error"
+        assert kwargs["tags"] == {"component": "gex_strike_expiry", "kind": "unusable_value_nulled"}
+        assert kwargs["context"]["column"] == "call_gamma_oi"
+        assert kwargs["context"]["raw"] == "abc"
+
+    def test_the_raw_value_is_cut_to_200_characters(self, sentry_alerts):
+        report_nulled("s", "price", "9" * 1000)
+
+        assert sentry_alerts.events[0][1]["context"]["raw"] == "9" * 200
+
+    def test_it_shares_the_window_of_nullable_decimal_for_the_same_scope(self, sentry_alerts):
+        # One window per scope: whichever sends first names the column and value, and the
+        # other, inside the same minute, sends nothing.
+        nullable_decimal("s", "price", "Infinity", precision=12, scale=4)
+        report_nulled("s", "call_gamma_oi", "abc")
+
+        assert len(sentry_alerts.events) == 1
+        assert sentry_alerts.events[0][1]["context"]["column"] == "price"
 
 
 class TestNullableDecimal:
@@ -63,14 +97,17 @@ class TestNullableDecimal:
         # The same text for every value, so Sentry files them as one issue per scope.
         assert message == "s value no column can hold, written as NULL"
 
-    def test_a_nan_is_kept_and_sends_nothing_pending_open_question_6(self, sentry_alerts):
-        # Postgres stores NaN, so it is not a value the column cannot hold. Open
-        # question 6 may turn it into NULL; this is the one place to flip then.
-        result = nullable_decimal("s", "price", "NaN", precision=12, scale=4)
+    @pytest.mark.parametrize("raw", ["NaN", "sNaN", "-nan", float("nan")], ids=repr)
+    def test_a_nan_is_none_and_sends_one_error(self, sentry_alerts, raw):
+        # Postgres would store a NaN, but the owner decided on 2026-12-18 (open question
+        # 6 of the spec) that it is not stored: it is NULL, and reported like any value
+        # that was sent and cannot be used.
+        assert nullable_decimal("s", "price", raw, precision=12, scale=4) is None
 
-        assert result is not None
-        assert result.is_nan()
-        assert sentry_alerts.events == []
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        context = sentry_alerts.events[0][1]["context"]
+        assert context["column"] == "price"
+        assert context["raw"] == str(raw)
 
     def test_the_raw_value_in_the_event_is_cut_to_200_characters(self, sentry_alerts):
         assert nullable_decimal("s", "price", "9" * 1000, precision=12, scale=4) is None

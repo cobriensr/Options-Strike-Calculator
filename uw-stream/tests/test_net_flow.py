@@ -296,41 +296,32 @@ class TestPremiumColumns:
         assert row[col_idx[field]].as_tuple() == Decimal("1716.005").as_tuple()
 
     @pytest.mark.parametrize("field", _PREMIUMS)
-    @pytest.mark.parametrize("nan", ["NaN", "sNaN", float("nan")], ids=repr)
-    def test_a_nan_premium_is_stored_as_nan_pending_open_question_6(
-        self, handler, payload, col_idx, field, nan
+    @pytest.mark.parametrize("nan", ["NaN", "sNaN", "-nan", float("nan")], ids=repr)
+    def test_a_nan_premium_rejects_the_frame_with_one_sentry_error(
+        self, handler, payload, sentry_alerts, field, nan
     ):
-        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
-        # cannot store", and the row is kept as it always was (NaN is not None, so the
-        # NOT NULL check passes). A NaN premium poisons every SUM over the table, which
-        # is why whether it should reject the frame is an owner decision (open
-        # question 6 of the spec): flip this test, and `to_decimal`, when it is made.
-        # A signalling NaN is stored as a quiet one.
+        # Postgres would store a NaN, and a NaN premium poisons every SUM over the table,
+        # so the owner decided on 2026-12-18 (open question 6 of the spec) that it is not
+        # stored. The column is NOT NULL, so the frame is rejected, as for any premium no
+        # column can hold, and reported like one.
         payload[field] = nan
 
-        row = handler._transform(payload)
+        assert handler._transform(payload) is None
 
-        assert row is not None
-        stored = row[col_idx[field]]
-        assert stored.is_nan()
-        assert not stored.is_snan()
+        assert sentry_alerts.kinds == ["unusable_numeric_field"]
+        raw_key = {"net_call_prem": "raw_ncp", "net_put_prem": "raw_npp"}[field]
+        assert sentry_alerts.events[0][1]["context"][raw_key] == str(nan)
 
     @pytest.mark.parametrize("field", _PREMIUMS)
-    @pytest.mark.parametrize(
-        ("bad", "kept"),
-        [("NaN", True), ("sNaN", True), ("Infinity", False), ("1e1000000", False)],
-        ids=repr,
-    )
-    def test_a_bad_premium_does_not_reach_the_exception_report(
-        self, handler, payload, field, bad, kept
-    ):
+    @pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity", "1e1000000"], ids=repr)
+    def test_a_bad_premium_does_not_reach_the_exception_report(self, handler, payload, field, bad):
         payload[field] = bad
 
         with patch("handlers.base.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
-        assert len(handler._batch) == (1 if kept else 0)
+        assert handler._batch == []
 
 
 _NUMERIC_FIELDS = ["net_call_prem", "net_put_prem", "net_call_vol", "net_put_vol"]

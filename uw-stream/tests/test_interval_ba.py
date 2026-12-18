@@ -1058,14 +1058,6 @@ _FITS: list[tuple[str, object]] = [
     ("underlying_price", Decimal("-1E-16383")),
     ("strike", Decimal("12345E-16383")),
     ("ask_premium", Decimal("1E-16383")),
-    # Postgres stores NaN in a NUMERIC column with a typmod, quiet or signaling.
-    ("strike", Decimal("NaN")),
-    ("ratio_pct", Decimal("NaN")),
-    ("ask_premium", Decimal("NaN")),
-    ("total_premium", Decimal("NaN")),
-    ("top_trade_premium", Decimal("NaN")),
-    ("underlying_price", Decimal("NaN")),
-    ("underlying_price", Decimal("sNaN")),
     ("trade_count", INT32_MAX),
     ("trade_count", INT32_MIN),
     ("top_trade_size", INT32_MAX),
@@ -1091,6 +1083,16 @@ _DOES_NOT_FIT: list[tuple[str, object]] = [
     ("underlying_price", Decimal("99999999.995")),
     ("underlying_price", Decimal("-99999999.995")),
     ("underlying_price", Decimal("Infinity")),
+    # Postgres would store NaN in a NUMERIC column with a typmod, quiet or signalling,
+    # and it is out of range all the same: the owner's call (2026-12-18, open question
+    # 6 of the spec).
+    ("strike", Decimal("NaN")),
+    ("ratio_pct", Decimal("NaN")),
+    ("ask_premium", Decimal("NaN")),
+    ("total_premium", Decimal("NaN")),
+    ("top_trade_premium", Decimal("NaN")),
+    ("underlying_price", Decimal("NaN")),
+    ("underlying_price", Decimal("sNaN")),
     # Too wide for Decimal.quantize's 28-digit context: the check must not raise.
     ("underlying_price", Decimal("1E+400")),
     # Round to 0.00, which the column holds, but asyncpg's NUMERIC encoder raises
@@ -1276,14 +1278,40 @@ class TestBoundedAlertRow:
         assert len(reports) == 1
         assert warning_logs == []
 
-    @pytest.mark.parametrize(
-        "column",
-        ["ask_premium", "total_premium", "top_trade_premium", "underlying_price"],
-    )
-    def test_a_nan_numeric_is_queued_unchanged_with_no_report(self, handler, reports, column):
-        row = _alert_row(**{column: Decimal("NaN")})
-        assert handler._bounded_alert_row(row) is row
-        assert reports == []
+    @pytest.mark.parametrize("nan", [Decimal("NaN"), Decimal("sNaN")], ids=repr)
+    @pytest.mark.parametrize("column", ["ask_premium", "total_premium"])
+    def test_a_nan_in_a_not_null_column_is_reported_and_not_queued(
+        self,
+        handler,
+        reports,
+        column,
+        nan,
+    ):
+        # Postgres would store a NaN, but the owner decided on 2026-12-18 (open question
+        # 6 of the spec) that it is not stored, so it is out of range like an infinity.
+        assert handler._bounded_alert_row(_alert_row(**{column: nan})) is None
+        assert len(reports) == 1
+        message, kwargs = reports[0]
+        assert "not queued" in message
+        assert kwargs["context"]["columns"] == {column: str(nan)}
+        assert kwargs["context"]["outcome"] == "not queued"
+
+    @pytest.mark.parametrize("nan", [Decimal("NaN"), Decimal("sNaN")], ids=repr)
+    @pytest.mark.parametrize("column", ["top_trade_premium", "underlying_price"])
+    def test_a_nan_in_a_nullable_column_is_written_as_null_and_the_alert_is_kept(
+        self,
+        handler,
+        reports,
+        column,
+        nan,
+    ):
+        kept = handler._bounded_alert_row(_alert_row(**{column: nan}))
+        assert kept == _alert_row(**{column: None})
+        assert len(reports) == 1
+        message, kwargs = reports[0]
+        assert "set to NULL" in message
+        assert kwargs["context"]["columns"] == {column: str(nan)}
+        assert kwargs["context"]["outcome"] == "kept with those columns NULL"
 
     @pytest.mark.parametrize("infinity", [Decimal("Infinity"), Decimal("-Infinity")])
     @pytest.mark.parametrize("column", ["ask_premium", "total_premium"])
@@ -1406,11 +1434,26 @@ class TestObserveChecksTheAlertRow:
         assert handler._pending_alerts[0][_AI["underlying_price"]] == Decimal("99999999.994")
         assert reports == []
 
-    def test_a_nan_underlying_price_is_queued_unchanged(self, handler, base_payload, reports):
-        handler._transform(_alert_tick(base_payload, underlying_price="NaN"))
+    @pytest.mark.parametrize("nan", ["NaN", "sNaN"], ids=repr)
+    def test_a_nan_underlying_price_is_nulled_at_the_raw_parse_and_the_alert_is_kept(
+        self,
+        handler,
+        base_payload,
+        reports,
+        sentry_alerts,
+        nan,
+    ):
+        # A NaN is not given to the column (owner decision 2026-12-18, open question 6
+        # of the spec), so `OptionTradesHandler._transform` writes NULL and reports it
+        # under its own scope; the alert is built from that NULL and the alert-side
+        # bounds check, which would also refuse a NaN, has nothing left to report.
+        handler._transform(_alert_tick(base_payload, underlying_price=nan))
         assert len(handler._pending_alerts) == 1
-        assert handler._pending_alerts[0][_AI["underlying_price"]].is_nan()
+        assert handler._pending_alerts[0][_AI["underlying_price"]] is None
         assert reports == []
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["tags"]["component"] == "option_trades"
+        assert sentry_alerts.events[0][1]["context"]["column"] == "underlying_price"
 
     def test_an_infinite_underlying_price_is_nulled_at_the_raw_parse_and_the_alert_is_kept(
         self,

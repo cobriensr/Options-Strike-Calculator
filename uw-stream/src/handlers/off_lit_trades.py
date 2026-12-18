@@ -195,8 +195,8 @@ class OffLitTradesHandler(Handler):
         price = numbers.to_decimal(raw_price, precision=12, scale=4)
         size = numbers.to_int(raw_size, bits=32)
         premium = _premium(price, size)
-        # None: a price or size missing, NaN or not positive. Past that, the product
-        # must fit premium's own column (NUMERIC(18, 2) NOT NULL).
+        # None: a price or size missing, unusable (a NaN included) or not positive. Past
+        # that, the product must fit premium's own column (NUMERIC(18, 2) NOT NULL).
         too_wide = premium is not None and not numbers.fits_numeric(premium, 18, 2)
         if premium is None or too_wide:
             # The raw values, cut like `sample` in the other rejection logs: the
@@ -208,12 +208,12 @@ class OffLitTradesHandler(Handler):
                 "size": str(raw_size)[:200],
             }
             # A value UW sent that no column can hold (a price or size that comes back
-            # None or NaN, or a product past its column) is an error, which reaches
-            # Sentry at most once a minute. A value left out, or one that is not
+            # None, a NaN included, or a product past its column) is an error, which
+            # reaches Sentry at most once a minute. A value left out, or one that is not
             # positive, stays a warning.
             unusable_value = (
                 too_wide
-                or ((price is None or price.is_nan()) and unusable.was_sent(raw_price))
+                or (price is None and unusable.was_sent(raw_price))
                 or (size is None and unusable.was_sent(raw_size))
             )
             if unusable_value:
@@ -281,16 +281,15 @@ class OffLitTradesHandler(Handler):
 
 
 def _premium(price: Decimal | None, size: int | None) -> Decimal | None:
-    """``price * size``, or None when either is missing, NaN or not positive.
+    """``price * size``, or None when either is missing or not positive.
 
-    ``to_decimal`` keeps a NaN, and an ordered comparison on a Decimal NaN raises, so it
-    is rejected before the sign test. ``price`` and ``size`` are bounded to their own
-    columns, so the multiplication itself cannot overflow the decimal context; the
-    product can still be wider than ``dark_pool_prints.premium``, NUMERIC(18, 2) NOT
-    NULL, which the caller checks, because that is a value no column can hold and the
-    others here are a value left out.
+    ``price`` and ``size`` are bounded to their own columns, and ``to_decimal`` returns
+    no NaN, so the sign test and the multiplication cannot raise or overflow the decimal
+    context. The product can still be wider than ``dark_pool_prints.premium``,
+    NUMERIC(18, 2) NOT NULL, which the caller checks, because that is a value no column
+    can hold and the others here are a value left out.
     """
-    if price is None or size is None or price.is_nan() or price <= 0 or size <= 0:
+    if price is None or size is None or price <= 0 or size <= 0:
         return None
     return price * Decimal(size)
 

@@ -106,8 +106,9 @@ _ALERT_CONFLICT_COLS = ["option_chain", "bucket_start"]
 # What Postgres accepts in each checked ``interval_ba_alerts`` column, as migration
 # #144 made them (no later migration changes them). A row that breaks one fails
 # the alert INSERT on every flush, so ``_observe`` checks it before queueing.
-# asyncpg's NUMERIC encoder adds one limit of its own; ``utils.numbers.fits_numeric``
-# has it, with the rest of the rule.
+# asyncpg's NUMERIC encoder adds one limit of its own, and the owner's decision of
+# 2026-12-18 refuses a NaN though Postgres would store one; ``utils.numbers.fits_numeric``
+# has both, with the rest of the rule.
 _ALERT_NUMERIC_BOUNDS: dict[str, tuple[int, int]] = {
     "strike": (10, 3),
     "ratio_pct": (5, 2),
@@ -997,8 +998,11 @@ def _out_of_range_columns(row: tuple) -> dict[str, Any]:
 
     In ``_ALERT_COLUMNS`` order. ``None`` is skipped: in a nullable column it is
     valid, and the builder never gives one to a NOT NULL column. Checks only what
-    Postgres, or asyncpg's encoder on the way to it, would reject; nothing else about
-    a value is judged here.
+    Postgres, or asyncpg's encoder on the way to it, would reject, and a NaN, which the
+    service does not write (``utils.numbers``); nothing else about a value is judged
+    here. No NaN reaches this today: the ticks an alert is built from come through
+    ``OptionTradesHandler._transform``, which gives no column a NaN. The check keeps the
+    alert row's own columns honest if a builder ever produces one.
     """
     bad: dict[str, Any] = {}
     for name, value in zip(_ALERT_COLUMNS, row, strict=True):

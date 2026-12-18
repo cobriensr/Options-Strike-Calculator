@@ -332,8 +332,10 @@ class TestDecimalColumns:
 
     @pytest.mark.parametrize("nan", _NANS, ids=repr)
     def test_a_nan_price_rejects_the_frame_without_raising(self, handler, payload, nan):
-        # An ordered comparison on a Decimal NaN raises InvalidOperation, which
-        # `_add_row` reports to Sentry (unlimited, no counter) and drops the frame for.
+        # A NaN is not given to the column (owner decision 2026-12-18), so the price is
+        # None, the same as for any value no column can hold. Before that, an ordered
+        # comparison on a Decimal NaN raised InvalidOperation, which `_add_row` reports
+        # to Sentry (unlimited, no counter) and drops the frame for.
         payload["price"] = nan
 
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
@@ -341,10 +343,12 @@ class TestDecimalColumns:
 
         assert _error_kinds(mock_log) == ["unusable_price_or_size"]
         assert _warning_kinds(mock_log) == []
+        (call,) = mock_log.error.call_args_list
+        assert call.kwargs["extra"]["raw_price"] == str(nan)
 
     def test_the_rejection_log_keeps_what_was_sent_as_the_price(self, handler, payload):
-        # The parsed price is None for a value the column cannot hold, and NaN for a
-        # NaN, so the raw one rides along, as `raw_size` does.
+        # The parsed price is None for a value the column cannot hold (a NaN included),
+        # so the raw one rides along, as `raw_size` does.
         payload["price"] = "1e400"
 
         with patch("handlers.option_trades.rate_limited_log") as mock_log:
@@ -410,20 +414,22 @@ class TestDecimalColumns:
 
     @pytest.mark.parametrize("column", _NULLABLE_DECIMALS)
     @pytest.mark.parametrize("nan", _NANS, ids=repr)
-    def test_a_nan_in_a_nullable_decimal_is_stored_as_nan_pending_open_question_6(
-        self, handler, payload, col_idx, column, nan
+    def test_a_nan_in_a_nullable_decimal_is_written_as_null_and_reported(
+        self, handler, payload, col_idx, sentry_alerts, column, nan
     ):
-        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
-        # cannot store", and it is kept as it always was. Whether it should become NULL
-        # is an owner decision (open question 6 of the spec): flip this test, and
-        # `to_decimal`, when it is made. A signalling NaN is stored as a quiet one.
+        # Postgres would store a NaN, but the owner decided on 2026-12-18 (open question
+        # 6 of the spec) that it is not stored: the column is NULL, the row is kept, and
+        # the value is reported like any other no column can hold.
         payload[column] = nan
 
         row = handler._transform(payload)
 
-        stored = row[col_idx[column]]
-        assert stored.is_nan()
-        assert not stored.is_snan()
+        assert row is not None
+        assert row[col_idx[column]] is None
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        context = sentry_alerts.events[0][1]["context"]
+        assert context["column"] == column
+        assert context["raw"] == str(nan)
 
     def test_the_iv_spelling_is_bounded_too(self, handler, payload, col_idx):
         del payload["implied_volatility"]

@@ -255,20 +255,23 @@ class TestDecimalColumns:
         assert row[idx[column]].as_tuple() == Decimal("1.23456789").as_tuple()
 
     @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
-    @pytest.mark.parametrize("nan", ["NaN", "sNaN", float("nan")], ids=repr)
-    def test_a_nan_is_stored_as_nan_pending_open_question_6(self, handler, payload, column, nan):
-        # Postgres stores NaN in a NUMERIC column, so it is not "a value the column
-        # cannot store", and it is kept as it always was. Whether it should become NULL
-        # is an owner decision (open question 6 of the spec): flip this test, and
-        # `to_decimal`, when it is made. A signalling NaN is stored as a quiet one.
+    @pytest.mark.parametrize("nan", ["NaN", "sNaN", "-nan", float("nan")], ids=repr)
+    def test_a_nan_is_written_as_null_and_the_alert_is_kept(
+        self, handler, payload, sentry_alerts, column, nan
+    ):
+        # Postgres would store a NaN, but the owner decided on 2026-12-18 (open question
+        # 6 of the spec) that it is not stored: it is NULL, as any value no column can
+        # hold is, and reported once a minute like one.
         payload[column] = nan
         idx = {name: i for i, name in enumerate(_COLUMNS)}
 
         row = handler._transform(payload)
 
-        stored = row[idx[column]]
-        assert stored.is_nan()
-        assert not stored.is_snan()
+        assert row is not None
+        assert row[idx[column]] is None
+        assert sentry_alerts.kinds == ["unusable_value_nulled"]
+        assert sentry_alerts.events[0][1]["context"]["column"] == column
+        assert sentry_alerts.events[0][1]["context"]["raw"] == str(nan)
 
     @pytest.mark.parametrize("column", _DECIMAL_COLUMNS)
     @pytest.mark.parametrize("bad", ["NaN", "sNaN", "Infinity", "1e1000000"], ids=repr)
