@@ -52,6 +52,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from decimal import Decimal
+from functools import partial
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -59,7 +60,12 @@ import db
 from handlers.base import Handler
 from logger_setup import rate_limited_log
 from state import state
-from utils import numbers, timestamps
+from utils import numbers, timestamps, unusable
+
+# The nullable columns, read through these: a value UW sent that the column cannot
+# hold is written as NULL, and reported (utils/unusable.py) once a minute at most.
+_decimal = partial(unusable.nullable_decimal, "off_lit_trades")
+_int = partial(unusable.nullable_int, "off_lit_trades")
 
 _TABLE = "dark_pool_prints"
 
@@ -184,23 +190,46 @@ class OffLitTradesHandler(Handler):
         # non-positive or too wide for a column. dark_pool_prints.price is
         # NUMERIC(12, 4) NOT NULL and size is INTEGER NOT NULL: one that is not a
         # number or does not fit comes back None and is rejected below.
-        price = numbers.to_decimal(payload.get("price"), precision=12, scale=4)
-        size = numbers.to_int(payload.get("size"), bits=32)
+        raw_price = payload.get("price")
+        raw_size = payload.get("size")
+        price = numbers.to_decimal(raw_price, precision=12, scale=4)
+        size = numbers.to_int(raw_size, bits=32)
         premium = _premium(price, size)
-        if premium is None:
-            rate_limited_log.warning(
-                scope="off_lit_trades",
-                kind="invalid_price_or_size",
-                message="off_lit_trades missing or invalid price/size",
-                # The raw values, cut like `sample` in the other rejection logs: the
-                # parsed ones are None for a value the column cannot hold, and the
-                # premium is a product of the two.
-                extra={
-                    "symbol": symbol,
-                    "price": str(payload.get("price"))[:200],
-                    "size": str(payload.get("size"))[:200],
-                },
+        # None: a price or size missing, NaN or not positive. Past that, the product
+        # must fit premium's own column (NUMERIC(18, 2) NOT NULL).
+        too_wide = premium is not None and not numbers.fits_numeric(premium, 18, 2)
+        if premium is None or too_wide:
+            # The raw values, cut like `sample` in the other rejection logs: the
+            # parsed ones are None for a value the column cannot hold, and the
+            # premium is a product of the two.
+            extra = {
+                "symbol": symbol,
+                "price": str(raw_price)[:200],
+                "size": str(raw_size)[:200],
+            }
+            # A value UW sent that no column can hold (a price or size that comes back
+            # None or NaN, or a product past its column) is an error, which reaches
+            # Sentry at most once a minute. A value left out, or one that is not
+            # positive, stays a warning.
+            unusable_value = (
+                too_wide
+                or ((price is None or price.is_nan()) and unusable.was_sent(raw_price))
+                or (size is None and unusable.was_sent(raw_size))
             )
+            if unusable_value:
+                rate_limited_log.error(
+                    scope="off_lit_trades",
+                    kind="unusable_price_or_size",
+                    message="off_lit_trades price, size or premium no column can hold",
+                    extra=extra,
+                )
+            else:
+                rate_limited_log.warning(
+                    scope="off_lit_trades",
+                    kind="invalid_price_or_size",
+                    message="off_lit_trades missing or invalid price/size",
+                    extra=extra,
+                )
             return None
 
         # 7. Session date in CT
@@ -213,8 +242,8 @@ class OffLitTradesHandler(Handler):
             price,
             size,
             # BIGINT, nullable: the only 64-bit column; a value that does not fit
-            # is written as NULL.
-            numbers.to_int(payload.get("volume"), bits=64),
+            # is written as NULL (and reported once a minute at most, here and below).
+            _int("volume", payload.get("volume"), bits=64),
             payload.get("type"),
             payload.get("trade_settlement"),
             payload.get("trade_code"),
@@ -222,16 +251,16 @@ class OffLitTradesHandler(Handler):
             payload.get("sale_cond_codes"),
             # NUMERIC and nullable, here and in `avg30_volume` and `marketcap`: a
             # value that does not fit is written as NULL.
-            numbers.to_decimal(payload.get("nbbo_bid"), precision=12, scale=4),
-            numbers.to_decimal(payload.get("nbbo_ask"), precision=12, scale=4),
+            _decimal("nbbo_bid", payload.get("nbbo_bid"), precision=12, scale=4),
+            _decimal("nbbo_ask", payload.get("nbbo_ask"), precision=12, scale=4),
             # INTEGER, nullable: a value that does not fit is written as NULL.
-            numbers.to_int(payload.get("nbbo_bid_quantity"), bits=32),
-            numbers.to_int(payload.get("nbbo_ask_quantity"), bits=32),
+            _int("nbbo_bid_quantity", payload.get("nbbo_bid_quantity"), bits=32),
+            _int("nbbo_ask_quantity", payload.get("nbbo_ask_quantity"), bits=32),
             payload.get("sector"),
             _parse_date(payload.get("next_earnings_date")),
-            numbers.to_decimal(payload.get("avg30_volume"), precision=18, scale=2),
+            _decimal("avg30_volume", payload.get("avg30_volume"), precision=18, scale=2),
             payload.get("issue_type"),
-            numbers.to_decimal(payload.get("marketcap"), precision=20, scale=2),
+            _decimal("marketcap", payload.get("marketcap"), precision=20, scale=2),
             premium,
         )
 
@@ -252,19 +281,18 @@ class OffLitTradesHandler(Handler):
 
 
 def _premium(price: Decimal | None, size: int | None) -> Decimal | None:
-    """``price * size``, or None for a print that cannot be stored.
+    """``price * size``, or None when either is missing, NaN or not positive.
 
-    None when either is missing, when ``price`` is NaN (``to_decimal`` keeps NaN, and an
-    ordered comparison on a Decimal NaN raises, so it is rejected before the sign
-    test), when either is not positive, and when the product does not fit
-    ``dark_pool_prints.premium``, NUMERIC(18, 2) NOT NULL. ``price`` and ``size`` are
-    bounded to their own columns, so the multiplication itself cannot overflow the
-    decimal context; the product can still be wider than its column.
+    ``to_decimal`` keeps a NaN, and an ordered comparison on a Decimal NaN raises, so it
+    is rejected before the sign test. ``price`` and ``size`` are bounded to their own
+    columns, so the multiplication itself cannot overflow the decimal context; the
+    product can still be wider than ``dark_pool_prints.premium``, NUMERIC(18, 2) NOT
+    NULL, which the caller checks, because that is a value no column can hold and the
+    others here are a value left out.
     """
     if price is None or size is None or price.is_nan() or price <= 0 or size <= 0:
         return None
-    premium = price * Decimal(size)
-    return premium if numbers.fits_numeric(premium, 18, 2) else None
+    return price * Decimal(size)
 
 
 def _parse_iso(v: Any) -> datetime | None:
