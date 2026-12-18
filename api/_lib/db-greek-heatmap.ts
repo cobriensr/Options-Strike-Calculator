@@ -103,10 +103,9 @@ const CHAIN_STRIKE_WINDOW = 50; // ± strikes around ATM (100 total).
  * the archive has its own map below, and the net-flow table's labels are
  * measured separately.
  *
- * RUTW → RUT is a bet, not a measurement: SPXW and NDXP land under their
- * root (measured), and uw-stream joins `gex_strike_expiry:RUT` to see if
- * RUTW's chain does too. As of 2026-12-14 no row sat under `RUTW` or `RUT`.
- * If `:RUT` stays silent, drop both RUTW entries.
+ * RUTW → RUT is measured too: uw-stream joins `gex_strike_expiry:RUT`, and
+ * from its first session (2026-12-17) RUTW's same-day chain has landed under
+ * `RUT` (121 strikes that day, 229 on 12-18); no row ever sat under `RUTW`.
  */
 const GEX_STORED_TICKER: Readonly<Record<string, string>> = {
   SPXW: 'SPX',
@@ -122,9 +121,9 @@ function storedGexTicker(ticker: string): string {
  * Panel ticker → the label `strike_exposures` (the archive the history branch
  * reads) stores it under, where the two differ. It is not the live table's
  * map: the rollup (`rollup-ws-gex-strike-expiry.ts`) relabels `SPX` as `SPXW`
- * on copy, so SPXW needs no entry here, but it leaves `NDX` as `NDX`, so
- * NDXP does, and RUTW does if its chain lands under `RUT`. Only for
- * `strike_exposures`.
+ * on copy, so SPXW needs no entry here, but it leaves `NDX` and `RUT` as they
+ * are, so NDXP and RUTW do (the rollup copied 12-17's RUT rows as `RUT`).
+ * Only for `strike_exposures`.
  */
 const STRIKE_EXPOSURES_STORED_TICKER: Readonly<Record<string, string>> = {
   NDXP: 'NDX',
@@ -155,8 +154,8 @@ export async function getGreekHeatmapSnapshot(
   //
   // Each table stores some panel tickers under another label: the live table
   // holds the 0DTE SPX chain as 'SPX' (panel 'SPXW') and the NDXP chain as
-  // 'NDX'; the archive keeps 'SPXW' but also holds NDXP as 'NDX'. RUTW is
-  // mapped to 'RUT' in both, unconfirmed (see GEX_STORED_TICKER). A separate
+  // 'NDX'; the archive keeps 'SPXW' but also holds NDXP as 'NDX'. Both hold
+  // RUTW as 'RUT' (see GEX_STORED_TICKER). A separate
   // map per table: GEX_STORED_TICKER and STRIKE_EXPOSURES_STORED_TICKER.
   const gexTicker = storedGexTicker(ticker);
   const archiveTicker = storedStrikeExposuresTicker(ticker);

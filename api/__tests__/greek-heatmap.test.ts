@@ -864,10 +864,10 @@ describe('greek-heatmap endpoint', () => {
       }
     });
 
-    // RUTW is read under 'RUT' on the bet that UW serves its chain under the
-    // root, as it does SPXW and NDXP. Unconfirmed until the first session after
-    // uw-stream joins gex_strike_expiry:RUT. The rollup copies labels as stored
-    // (it relabels only SPX), so the archive would hold it under 'RUT' too.
+    // RUTW is read under 'RUT' because UW serves its chain under the root, as
+    // it does SPXW and NDXP (measured from 2026-12-17, when uw-stream's
+    // gex_strike_expiry:RUT join first ran). The rollup copies labels as stored
+    // (it relabels only SPX), so the archive holds it under 'RUT' too.
     it.each([
       ['today', 'ws_gex_strike_expiry', undefined],
       [
