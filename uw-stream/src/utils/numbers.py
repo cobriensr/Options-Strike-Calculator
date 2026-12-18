@@ -1,7 +1,9 @@
 """Number parsing shared by the uw-stream handlers, bounded to the column it feeds.
 
-Callers: the option_trades, flow_alerts, net_flow and off_lit_trades handlers, and
-``interval_ba``, which checks an alert row it built with ``fits_numeric`` and ``fits_int``.
+Callers: the option_trades, flow_alerts, net_flow and off_lit_trades handlers,
+``utils.unusable`` (which calls ``to_decimal`` / ``to_int`` for the optional columns of
+option_trades, flow_alerts and off_lit_trades), and ``interval_ba``, which checks an
+alert row it built with ``fits_numeric`` and ``fits_int``.
 UW sends a number as a JSON number or as a string of one, so every integer column
 goes through ``to_int`` and every NUMERIC column through ``to_decimal`` on its way
 into a row.

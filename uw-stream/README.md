@@ -2085,14 +2085,18 @@ alone (`err` is `null`).
 - **Unusable values.** A value UW sent that no column can hold (not a
   number, an infinity, or past the column's range) is rejected or written as
   NULL in `_transform`, and each kind reaches Sentry at most once a minute
-  per handler (`rate_limited_log.error`, tagged `component=<handler>` and
-  `kind=<kind>`). The kinds: `unusable_price_or_size` (`option_trades` and
+  per scope (`rate_limited_log.error`, tagged `component=<scope>` and
+  `kind=<kind>`; the Interval B/A handlers share the `option_trades`
+  scope). The kinds: `unusable_price_or_size` (`option_trades` and
   `off_lit_trades`: a price, a size, or for `off_lit_trades` a premium wider
-  than its column; the frame is rejected), `unusable_numeric_field`
-  (`net_flow`: a premium or a volume; the frame is rejected) and
-  `unusable_value_nulled` (all four handlers, `flow-alerts` included: an
+  than its column; a NaN price is rejected and reported too; the frame is
+  rejected), `unusable_numeric_field` (`net_flow`: a premium or a volume; the
+  frame is rejected) and `unusable_value_nulled` (`option_trades`,
+  `flow-alerts` and `off_lit_trades`; `net_flow` has no optional columns: an
   optional column written as NULL, with the `column` and the `raw` value,
-  cut to 200 characters, in the context). A field that is missing or empty,
+  cut to 200 characters, in the context). A NaN in an optional column, or in
+  a `net_flow` premium, is stored as it is with no event, until the spec's
+  open question 6 is settled. A field that is missing or empty,
   or a price or size that is not positive, is not one of these: it stays a
   rate-limited warning (`non_positive_price_or_size`, `invalid_price_or_size`,
   `missing_numeric_field`) that reaches no Sentry event.
