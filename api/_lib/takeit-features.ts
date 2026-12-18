@@ -548,9 +548,10 @@ function nullableBooleanToFeature(
  *
  * What the pin does and does not touch:
  * - Scoring only: detect-lottery-fires.ts keeps writing the real values to the
- *   lottery_finder_fires columns. Stored fires dated through 2026-11-06 now
- *   hold values re-derived from the repaired ETF tide rows (2026-12-17, the
- *   spec's P2.4 status note); later fires hold the values live wrote.
+ *   lottery_finder_fires columns. The fire ETF diff repair of 2026-12-17
+ *   re-derived those columns for fires dated through 2026-11-06 (NULL where no
+ *   ETF row was in the window; the spec's P2.4 status note); later fires hold
+ *   the values live wrote.
  * - The `takeit_features` JSONB stores the pinned 0, by design: the SHAP fill
  *   must explain the exact input that was scored. Research that reads that
  *   JSONB sees 0 for these two features.

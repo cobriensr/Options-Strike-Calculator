@@ -370,8 +370,10 @@ function areRowsEqual(prev: SilentBoomRowProps, next: SilentBoomRowProps) {
   //  - the at-fire ticker flow, when it was NULL at insert (fire-flow-repair).
   // The Take-It score is compared too, because the row prints it, although
   // no scheduled job writes it after the detect INSERT (a fail-open insert
-  // leaves it NULL until someone runs a manual backfill, such as
-  // scripts/backfill_takeit.py). The flags object is rebuilt from the API
+  // leaves it NULL until a manual backfill fills it; that backfill,
+  // scripts/backfill_takeit.py, is currently disabled: see open question 3 in
+  // docs/superpowers/specs/live-data-integrity-2026-11-06.md). The flags
+  // object is rebuilt from the API
   // JSON on every poll, so it is compared by content: a reference compare
   // would re-render every row that has flags on every poll. The SHAP fill
   // writes it once, as a small object, so the stringify is cheap.

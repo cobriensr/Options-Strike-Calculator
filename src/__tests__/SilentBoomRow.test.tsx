@@ -1581,8 +1581,10 @@ describe('SilentBoomRow: trigger-print leg badge', () => {
 // The SHAP flags (takeit-fill-shap), the round-trip deduct (evaluate-round-
 // trip) and the at-fire ticker flow (fire-flow-repair) are written by later
 // jobs and arrive on a later 30 s poll; the Take-It score is written by the
-// detect INSERT (no scheduled job writes it after that; a manual backfill such
-// as scripts/backfill_takeit.py can), and the row prints it. The comparator
+// detect INSERT (no scheduled job writes it after that; the manual backfill,
+// scripts/backfill_takeit.py, is currently disabled: see open question 3 in
+// docs/superpowers/specs/live-data-integrity-2026-11-06.md), and the row
+// prints it. The comparator
 // used to ignore all of them, so a quiet row kept its first render. Each test
 // changes exactly one of them; a re-render shows up as another
 // useContractTape call (the hook runs on every render).
