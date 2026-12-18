@@ -226,12 +226,14 @@ Single asyncio process:
      those columns NULL" (`underlying_price`, `top_trade_premium` or
      `top_trade_size` was bad, so the alert is written without it) or "not
      queued" (any other column was bad, so the alert is lost, with its
-     columns listed). Only an enabled handler (`INTERVAL_BA_ENABLED=true`)
-     sends it to Sentry; a disabled one, the default, logs the same fields
+     columns listed). Only an enabled handler (`INTERVAL_BA_ENABLED=true` and
+     its ticker in `INTERVAL_BA_TICKERS_CSV`) sends it to Sentry; a disabled one, the default, logs the same fields
      as a warning line. `alert_flush` (an exception, plus an
      `alert flush failed` log line) means the insert failed: `alerts` (the
      batch), `dropped` (the alerts the split gave up on, which are lost),
-     `requeued` (the alerts put back for the next flush), `sample` (the first
+     `requeued` (the alerts put back for the next flush, as many as the
+     1,000-alert cap kept), `trimmed` (what the cap took off the queue, the
+     oldest first), `sample` (the first
      alert dropped, else the first put back, cut to 500 characters) and, when
      a split ran, `split_calls` and `stop_reason` (as above). A database
      error that is not about the rows is not split: every alert goes back.
@@ -2080,6 +2082,20 @@ alone (`err` is `null`).
     `component=rollups`: the alarms `rollups.fire_once` sends. It groups by
     template, so two sources of one alarm share an issue, and a non-zero
     action interval would swallow the second source's email.
+- **Unusable values.** A value UW sent that no column can hold (not a
+  number, an infinity, or past the column's range) is rejected or written as
+  NULL in `_transform`, and each kind reaches Sentry at most once a minute
+  per handler (`rate_limited_log.error`, tagged `component=<handler>` and
+  `kind=<kind>`). The kinds: `unusable_price_or_size` (`option_trades` and
+  `off_lit_trades`: a price, a size, or for `off_lit_trades` a premium wider
+  than its column; the frame is rejected), `unusable_numeric_field`
+  (`net_flow`: a premium or a volume; the frame is rejected) and
+  `unusable_value_nulled` (all four handlers, `flow-alerts` included: an
+  optional column written as NULL, with the `column` and the `raw` value,
+  cut to 200 characters, in the context). A field that is missing or empty,
+  or a price or size that is not positive, is not one of these: it stays a
+  rate-limited warning (`non_positive_price_or_size`, `invalid_price_or_size`,
+  `missing_numeric_field`) that reaches no Sentry event.
 - **Disconnects.** Each dropped socket logs one line with the shard, the
   exception, both close frames, the underlying cause (with errno), the
   session length, frames received, time since the last frame, both

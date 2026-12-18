@@ -4,6 +4,8 @@
 
 **Owner decision (2026-12-16, 17:02 CT):** option 1 of three: on a flush failure that isn't transient, retry the batch in halves down to single rows, then drop and report only the rows that still fail. Rejected: checking each frame up front in every handler (option 2), and leaving it as it is (option 3).
 
+**Owner decision (2026-12-17, 19:30 CT):** the per-handler column checks Tasks 8 and 9 added stay, as a first layer in front of the split; each kind of unusable value they catch reaches Sentry at most once a minute (`rate_limited_log.error`).
+
 ## Why
 
 - `base.Handler._safe_flush` calls `self._flush(rows)` once. The `bulk_*` helpers write every chunk inside one transaction (`db._insert_chunks_with_retry`), so one row the database or the encoder rejects rolls the whole batch back. `_safe_flush` then adds `len(rows)` to `lost_rows`, sends one Sentry event and goes on. The rows are not retried, and the websocket has no replay.
@@ -150,7 +152,7 @@ One capture, tagged `stage=held_write`, chosen by the same rule as D4.
 
 _As built, since Task 9:_
 
-- (a) A non-finite, too-wide or too-narrow `underlying_price` (`Infinity`, `1E-20000`) is now written as NULL silently, at the raw parse in `numbers.to_decimal`, so `_bounded_alert_row` only reports what passes the raw `NUMERIC(12,4)` but fails an alert column, such as `99999999.995` against `NUMERIC(10,2)`. The text above and the Phase 3 test list that report those values at `stage=alert_bounds` describe the check as first built.
+- (a) A non-finite, too-wide or too-narrow `underlying_price` (`Infinity`, `1E-20000`) is now written as NULL at the raw parse in `numbers.to_decimal` (not silently since the 2026-12-17 owner decision: each handler reports it as `unusable_value_nulled`, at most once a minute), so `_bounded_alert_row` only reports what passes the raw `NUMERIC(12,4)` but fails an alert column, such as `99999999.995` against `NUMERIC(10,2)`. The text above and the Phase 3 test list that report those values at `stage=alert_bounds` describe the check as first built.
 - (b) A NaN, infinite or out-of-column trade `price` is rejected in `OptionTradesHandler._transform`, before `_observe`, so it never reaches a bucket.
 - (c) The moved `fits_numeric` (now in `utils/numbers.py`) no longer raises `decimal.Overflow` for an exponent of 1,000,000 or more. Task 6's `_fits_numeric` did, through `abs()`, and a raw `underlying_price` could reach it (it never shipped).
 
