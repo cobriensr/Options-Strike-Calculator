@@ -2074,20 +2074,31 @@ alone (`err` is `null`).
   before ET midnight is reported under the day it happened in, with `day` saying
   which. The final pass on shutdown checks too. A restart starts the counters
   at 0 and forgets the day's alarm, so it can send one more for a day that
-  already had its email. Two Sentry workflows, both "every event" with action
-  interval 0 and an email to the owner, are what turn events into mail:
+  already had its email. Three Sentry workflows email the owner and are what
+  turn events into mail. The first two are "every event" with action interval
+  0:
   - **6507898**, "uw-stream: rejected timestamps (every event)", matches
     `component=stamp_guard`: these alarms.
   - **6507899**, "uw-stream: rollup alarms (every event)", matches
     `component=rollups`: the alarms `rollups.fire_once` sends. It groups by
     template, so two sources of one alarm share an issue, and a non-zero
     action interval would swallow the second source's email.
+  - **6536416**, "uw-stream: unusable values from UW (every event)", matches
+    any uw-stream event whose `kind` tag starts with `unusable_`: the events
+    of the "Unusable values" bullet below. It emails at most once every 30
+    minutes per issue.
 - **Unusable values.** A value UW sent that no column can hold (not a
   number, a NaN, an infinity, or past the column's range) is rejected or
   written as NULL in `_transform`, and each kind reaches Sentry at most once a
   minute per scope (`rate_limited_log.error`, tagged `component=<scope>` and
   `kind=<kind>`; the Interval B/A handlers share the `option_trades`
-  scope). The kinds: `unusable_price_or_size` (`option_trades` and
+  scope). `gex_strike_expiry` is the exception to the range check: it tests
+  only for a NaN, an infinity and text that is not a number. A strike past
+  `NUMERIC(12, 4)`, or a price or Greek whose exponent asyncpg's encoder cannot
+  send, passes `_transform` and fails at the flush, where the split isolates
+  the row and reports it. Sentry workflow 6536416 (above) emails the owner on
+  every event whose `kind` tag starts with `unusable_`, so a new unusable kind
+  must keep that prefix. The kinds: `unusable_price_or_size` (`option_trades` and
   `off_lit_trades`: a price, a size, or for `off_lit_trades` a premium wider
   than its column; the frame is rejected), `unusable_numeric_field`
   (`net_flow`: a premium or a volume; `gex_strike_expiry`: the strike; the
