@@ -1245,8 +1245,27 @@ class TestFlowSourcesScoreNcpMinusNpp:
 
         eda.save_findings(df)
 
-        # allow_nan=False refuses a NaN or infinity; a numpy scalar is a TypeError.
-        json.dumps(saved_sections["eda"]["flow_reliability"], allow_nan=False)
+        reliability = saved_sections["eda"]["flow_reliability"]
+        # allow_nan=False refuses a NaN or infinity. It does not refuse a numpy
+        # float (np.float64 subclasses float, so json.dumps writes it as a plain
+        # number); only numpy ints and bools raise a TypeError.
+        json.dumps(reliability, allow_nan=False)
+
+        # So check each leaf's exact type, which is what keeps a numpy scalar out
+        # of the saved findings. None is allowed only for the two star keys.
+        def check(value, key):
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    check(v, k)
+            elif isinstance(value, list):
+                for item in value:
+                    check(item, key)
+            elif value is None:
+                assert key in ("star_at_or_above", "star_at_or_below"), key
+            else:
+                assert type(value) in (int, float), (key, type(value))
+
+        check(reliability, "flow_reliability")
 
     @pytest.mark.parametrize(
         "dropped",

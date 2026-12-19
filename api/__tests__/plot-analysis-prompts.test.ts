@@ -1211,6 +1211,16 @@ describe('plot-analysis-prompts.ts', () => {
         );
       });
 
+      // "N more days" is the last step of two statements that lead to it: how
+      // many calls a source is short of its star, and a projection of the days
+      // or the rate it would need. The threshold sentence alone bans the end,
+      // so the guidance bans both steps right after it.
+      it('guidance bars the calls-short-of-a-star count and the days-or-rate-needed projection, right after the 14-of-22 example', () => {
+        expect(guidance()).toContain(
+          '16 of 24 still has no star ([0.467, 0.820]). Do not state how many calls a source is short of its threshold, and do not work out how many days, or what rate, a source would need to earn a star.',
+        );
+      });
+
       it('guidance says a bar’s color follows printed_pct, with a 12-of-22 green and a 10-of-22 gray example that name no source', () => {
         const g = guidance();
         const start = g.indexOf("A bar's color follows printed_pct");
@@ -1255,6 +1265,7 @@ describe('plot-analysis-prompts.ts', () => {
       it('source says the colors compare the whole percent the bar prints, still by point estimate alone', () => {
         const stored = sourceText('flow_reliability');
 
+        expect(stored).toContain('acc = correct / total');
         expect(stored).toContain('Colors by point estimate alone');
         expect(stored).toContain(
           'compared on the whole percent the bar prints, round(acc * 100)',
