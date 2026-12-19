@@ -1246,9 +1246,12 @@ class TestFlowSourcesScoreNcpMinusNpp:
         eda.save_findings(df)
 
         reliability = saved_sections["eda"]["flow_reliability"]
-        # allow_nan=False refuses a NaN or infinity. It does not refuse a numpy
-        # float (np.float64 subclasses float, so json.dumps writes it as a plain
-        # number); only numpy ints and bools raise a TypeError.
+        # An empty dict would pass every check below.
+        assert reliability
+        # allow_nan=False refuses a NaN or infinity. It does not refuse an
+        # np.float64: it subclasses float, so json.dumps writes it as a plain
+        # number. Other numpy scalars (ints, bools, float32, float16) raise a
+        # TypeError.
         json.dumps(reliability, allow_nan=False)
 
         # So check each leaf's exact type, which is what keeps a numpy scalar out
