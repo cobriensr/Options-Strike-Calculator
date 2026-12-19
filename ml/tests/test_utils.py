@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import psycopg2
 import pytest
+from statsmodels.stats.proportion import proportion_confint
 
 from conftest import DatabaseAccessBlocked
 from utils import (
@@ -36,6 +37,7 @@ from utils import (
     load_env,
     make_engine,
     save_section_findings,
+    wilson_star_bounds,
 )
 
 # ── Feature group constant tests ──────────────────────────────
@@ -493,6 +495,49 @@ class TestFlowHitsByVix:
         flow_hits_by_vix(df, "spx")
 
         pd.testing.assert_frame_equal(df, before)
+
+
+# ── wilson_star_bounds ────────────────────────────────────────
+
+
+class TestWilsonStarBounds:
+    """The hit counts at which a flow_reliability.png bar gets its star.
+
+    The chart stars a source whose Wilson 95% interval excludes 50%. The
+    saved `flow_reliability` stores the two counts that mark it, so a reader
+    of findings.json applies the chart's own rule instead of working one out.
+    """
+
+    @pytest.mark.parametrize(
+        ("total", "expected"),
+        [
+            (3, (None, None)),
+            (4, (4, 0)),
+            (5, (5, 0)),
+            (8, (7, 1)),
+            (9, (8, 1)),
+            (10, (9, 1)),
+            (18, (14, 4)),
+            (22, (16, 6)),
+        ],
+    )
+    def test_wilson_star_bounds_table(self, total, expected):
+        bounds = wilson_star_bounds(total)
+
+        assert bounds == expected
+        # Plain ints (or None) so the findings JSON holds no numpy scalar.
+        assert all(x is None or type(x) is int for x in bounds)
+
+    def test_wilson_star_bounds_match_the_chart_star_rule(self):
+        # plot_flow_reliability stars a bar when its interval excludes 0.5.
+        for n in range(1, 121):
+            above, below = wilson_star_bounds(n)
+            for k in range(n + 1):
+                lo, hi = proportion_confint(k, n, method="wilson")
+                starred = (above is not None and k >= above) or (
+                    below is not None and k <= below
+                )
+                assert starred == (lo > 0.5 or hi < 0.5), (k, n)
 
 
 # ── load_env tests ─────────────────────────────────────────────

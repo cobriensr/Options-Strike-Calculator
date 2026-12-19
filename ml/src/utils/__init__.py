@@ -19,6 +19,7 @@ import pandas as pd
 import psycopg2
 from scipy.stats import ConstantInputWarning
 from sqlalchemy import create_engine
+from statsmodels.stats.proportion import proportion_confint
 
 # Suppress sklearn SimpleImputer warning for columns with all-NaN values.
 # These columns (e.g., iv_crush_rate, iv_at_t2) are legitimately sparse in
@@ -689,6 +690,26 @@ def flow_hits(df: pd.DataFrame, prefix: str) -> tuple[int, int] | None:
     actual_up = direction[scored] == "UP"
     correct = int((leans_up[scored].astype(bool) == actual_up).sum())
     return correct, total
+
+
+def wilson_star_bounds(total: int) -> tuple[int | None, int | None]:
+    """(fewest, most) right calls out of `total` scored days that earn a star.
+
+    flow_reliability.png stars a source whose Wilson 95% interval excludes 50%:
+    the lower bound is above 0.5 (`lo > 0.5`) or the upper bound is below it
+    (`hi < 0.5`), tested unrounded. The interval moves up with the count, so
+    the starred counts are `k >= above` and `k <= below`. Either is None when
+    no count out of `total` is starred on that side (3 scored days or fewer
+    star nothing). The counts are plain ints, ready for JSON.
+    """
+    hits = np.arange(total + 1)
+    lo, hi = proportion_confint(hits, total, method="wilson")
+    above = hits[lo > 0.5]
+    below = hits[hi < 0.5]
+    return (
+        int(above[0]) if above.size else None,
+        int(below[-1]) if below.size else None,
+    )
 
 
 #: The VIX regime buckets of flow_by_vix.png and the saved `flow_by_vix`, low to

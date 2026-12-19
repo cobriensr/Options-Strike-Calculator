@@ -45,6 +45,7 @@ from utils import (
     takeaway,
     validate_dataframe,
     verdict,
+    wilson_star_bounds,
 )
 
 # The IV monitor (iv_monitor) has had no writer since this date.
@@ -866,9 +867,10 @@ def key_findings(df: pd.DataFrame) -> None:
 # ── Persistence ─────────────────────────────────────────────
 
 
-def _saved_flow_bar(correct: int, total: int) -> dict:
-    """One flow_by_vix bar as saved: the counts, the rate and its Wilson 95%
-    interval, each rounded to 3 places like flow_reliability's rate."""
+def _saved_flow_rate(correct: int, total: int) -> dict:
+    """One flow rate as saved, for a `flow_reliability` source and a
+    `flow_by_vix` bar: the counts, the rate and its Wilson 95% interval, with
+    the rate and the interval rounded to 3 places."""
     lo, hi = proportion_confint(correct, total, method="wilson")
     return {
         "correct": correct,
@@ -907,10 +909,14 @@ def save_findings(df: pd.DataFrame) -> None:
             if hits is None:
                 continue
             correct, total = hits
+            # What flow_reliability.png prints: the whole percent from the
+            # counts (not the rounded rate), and the star at these counts.
+            above, below = wilson_star_bounds(total)
             flow_rel[label] = {
-                "correct": correct,
-                "total": total,
-                "rate": round(correct / total, 3),
+                **_saved_flow_rate(correct, total),
+                "printed_pct": round(correct / total * 100),
+                "star_at_or_above": above,
+                "star_at_or_below": below,
             }
     eda_data["flow_reliability"] = flow_rel
 
@@ -923,7 +929,7 @@ def save_findings(df: pd.DataFrame) -> None:
             if by_bucket is None:
                 continue
             flow_by_vix[label] = {
-                bucket: _saved_flow_bar(correct, total)
+                bucket: _saved_flow_rate(correct, total)
                 for bucket, (correct, total) in by_bucket.items()
                 if total >= FLOW_BY_VIX_MIN_DAYS
             }

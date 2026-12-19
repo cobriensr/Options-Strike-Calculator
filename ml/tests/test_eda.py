@@ -9,6 +9,7 @@ Run:
 """
 
 import copy
+import json
 import re
 
 import numpy as np
@@ -1115,7 +1116,15 @@ class TestFlowSourcesScoreNcpMinusNpp:
         eda.save_findings(df)
 
         assert saved_sections["eda"]["flow_reliability"] == {
-            label: {"correct": 10, "total": 10, "rate": 1.0}
+            label: {
+                "correct": 10,
+                "total": 10,
+                "rate": 1.0,
+                "wilson_95": [0.722, 1.0],
+                "printed_pct": 100,
+                "star_at_or_above": 9,
+                "star_at_or_below": 1,
+            }
             for label in _FLOW_LABELS.values()
         }
 
@@ -1143,7 +1152,15 @@ class TestFlowSourcesScoreNcpMinusNpp:
         eda.save_findings(df)
 
         reliability = saved_sections["eda"]["flow_reliability"]
-        assert reliability["Market Tide"] == {"correct": 0, "total": 10, "rate": 0.0}
+        assert reliability["Market Tide"] == {
+            "correct": 0,
+            "total": 10,
+            "rate": 0.0,
+            "wilson_95": [0.0, 0.278],
+            "printed_pct": 0,
+            "star_at_or_above": 9,
+            "star_at_or_below": 1,
+        }
 
     def test_no_difference_or_a_missing_value_leaves_the_denominator(
         self, saved_sections, capsys
@@ -1156,7 +1173,15 @@ class TestFlowSourcesScoreNcpMinusNpp:
 
         reliability = saved_sections["eda"]["flow_reliability"]
         assert reliability == {
-            label: {"correct": 6, "total": 8, "rate": 0.75}
+            label: {
+                "correct": 6,
+                "total": 8,
+                "rate": 0.75,
+                "wilson_95": [0.409, 0.929],
+                "printed_pct": 75,
+                "star_at_or_above": 7,
+                "star_at_or_below": 1,
+            }
             for label in _FLOW_LABELS.values()
         }
         out = capsys.readouterr().out
@@ -1186,15 +1211,42 @@ class TestFlowSourcesScoreNcpMinusNpp:
         out = capsys.readouterr().out
         if scored >= 5:
             assert reliability["Market Tide"] == {
-                "correct": scored,
-                "total": scored,
+                "correct": 5,
+                "total": 5,
                 "rate": 1.0,
+                "wilson_95": [0.566, 1.0],
+                "printed_pct": 100,
+                "star_at_or_above": 5,
+                "star_at_or_below": 0,
             }
             assert "Market Tide" in out
         else:
             assert reliability == {}
             assert "Market Tide" not in out
             assert "FLOW RELIABILITY" not in out
+
+    def test_printed_pct_comes_from_the_counts_not_the_rounded_rate(
+        self, saved_sections
+    ):
+        # 55 of 101 is 54.46%. The stored rate rounds to 0.545, and 0.545 * 100
+        # rounds to 55, but the chart prints round(correct / total * 100) = 54.
+        df = _with_flow([4.0] * 101, [1.0] * 101, ["UP"] * 55 + ["DOWN"] * 46)
+
+        eda.save_findings(df)
+
+        entry = saved_sections["eda"]["flow_reliability"]["Market Tide"]
+        assert entry["correct"] == 55
+        assert entry["total"] == 101
+        assert entry["rate"] == 0.545
+        assert entry["printed_pct"] == 54
+
+    def test_saved_flow_reliability_is_plain_json(self, saved_sections):
+        df = _mixed_flow_df()
+
+        eda.save_findings(df)
+
+        # allow_nan=False refuses a NaN or infinity; a numpy scalar is a TypeError.
+        json.dumps(saved_sections["eda"]["flow_reliability"], allow_nan=False)
 
     @pytest.mark.parametrize(
         "dropped",

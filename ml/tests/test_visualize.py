@@ -1007,6 +1007,74 @@ class TestFlowReliabilityChartMatchesTheSavedFindings:
         assert len(saved_counts) == len(_FLOW_LABELS)
         assert _reliability_counts(saved) == saved_counts
 
+    @pytest.mark.parametrize(
+        ("make_df", "expected"),
+        [
+            # label: (starred, saved rate, printed percent). The other four
+            # sources are 50/50, starred at 100%.
+            (
+                _mixed_chance_df,
+                {
+                    "SPX Net Flow": (True, 0.1, 10),
+                    "QQQ Net Flow": (False, 0.42, 42),
+                    "SPY Net Flow": (False, 0.6, 60),
+                },
+            ),
+            # 22 days: a star needs 16 or more right, or 6 or fewer, so these
+            # bars sit on the thresholds. SPY ETF Tide 10/22 is 45.45%: it
+            # prints 45%, not the 46% a reader might round it to.
+            (
+                lambda: _flow_with_hits(
+                    {"spx": 16, "qqq": 15, "spy": 6, "mt": 7, "spy_etf": 10}, days=22
+                ),
+                {
+                    "SPX Net Flow": (True, 0.727, 73),
+                    "SPY Net Flow": (True, 0.273, 27),
+                    "QQQ Net Flow": (False, 0.682, 68),
+                    "Market Tide": (False, 0.318, 32),
+                    "SPY ETF Tide": (False, 0.455, 45),
+                },
+            ),
+        ],
+        ids=["mixed-50-days", "22-days-on-the-thresholds"],
+    )
+    def test_the_chart_stars_and_percents_match_the_saved_figures(
+        self, saved, monkeypatch, make_df, expected
+    ):
+        import eda
+        from visualize import plot_flow_reliability
+
+        sections: dict[str, dict] = {}
+        monkeypatch.setattr(
+            eda,
+            "save_section_findings",
+            lambda name, data: sections.update({name: data}),
+        )
+        df = make_df()
+
+        eda.save_findings(df)
+        plot_flow_reliability(df)
+
+        info = saved["flow_reliability.png"]
+        bar_labels = [text for text in info["texts"][0] if "(n=" in text]
+        drawn = dict(zip(info["yticks"][0], bar_labels, strict=True))
+        stored = sections["eda"]["flow_reliability"]
+        assert drawn.keys() == stored.keys()
+        for label, entry in stored.items():
+            starred_on_chart = drawn[label].endswith("*")
+            starred_by_saved = (
+                entry["correct"] >= entry["star_at_or_above"]
+                or entry["correct"] <= entry["star_at_or_below"]
+            )
+            assert drawn[label].startswith(
+                f" {entry['printed_pct']}% (n={entry['total']})"
+            ), label
+            assert starred_on_chart == starred_by_saved, label
+        for label, (starred, rate, printed_pct) in expected.items():
+            assert drawn[label].endswith("*") == starred, label
+            assert stored[label]["rate"] == rate, label
+            assert stored[label]["printed_pct"] == printed_pct, label
+
 
 _VIX_BUCKETS = ["<15", "15-20", "20-25", "25+"]
 _VIX_SOURCES = ["Mkt Tide", "QQQ Flow", "SPY ETF", "SPX Flow"]
