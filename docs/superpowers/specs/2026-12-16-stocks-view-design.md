@@ -929,3 +929,189 @@ Everything else is a named constant:
 - The prompt text of each reader (prompt-engineering skill; the `analyze-prompt-reviewer` agent's cache-boundary rules apply).
 - The R2 object format for `iv-daily/`.
 - The CPU and queue-depth levels that make the 6a measurement leave, and the levels that count as "light enough" for 6b to share a shard.
+
+## As found
+
+### Phase 0 (2026-12-17 to 2026-12-18)
+
+The probes are `scripts/_probe-stocks-fmp.ts`, `_probe-stocks-uw-schwab.ts`, `_probe-stocks-edgar.ts`, `_probe-stocks-claude.ts` and `_probe-stocks-fred.ts`. Their raw output, with every key list and figure, is in `docs/tmp/stocks-research/probe-out/` (gitignored, on the dev box only). Each probe saves what it fetched and reads it back on a re-run, so a re-run spends nothing.
+
+#### Owner decision: leases (2026-12-18)
+
+The Phase 0 stop rule fired on leases: FMP's `capitalLeaseObligationsCurrent` and `capitalLeaseObligationsNonCurrent` hold finance **plus operating** leases, not finance leases alone.
+
+- Every populated row compared matched EDGAR's finance + operating lease liabilities exactly. For example, WMT at 2026-01-31: current 2,487M = 856M finance + 1,631M operating; non-current 19,846M = 5,905M + 13,941M. The same held for WMT at FY2022–FY2026 and its 2026 quarters, and for AAPL at FY2022–FY2025.
+- FMP also has false zeros there. AAPL's FY2026 annual row and its four FY2026 quarters show 0 and 0, while the 10-K reports 2,254M current and 12,114M non-current.
+- FMP's `totalDebt` is `shortTermDebt + longTermDebt + capitalLeaseObligationsCurrent + capitalLeaseObligationsNonCurrent` exactly (WMT, AAPL, JPM and KO). So it carries operating leases too.
+
+**The owner's decision:** lease figures come from the SEC filings. Total debt (B4) is FMP's `shortTermDebt` + `longTermDebt` + the finance-lease liabilities EDGAR reports (the `FinanceLeaseLiability*` tags, through `companyconcept`, one small request per tag). FMP's `capitalLeaseObligations*` and `totalDebt` are not used for B4. The Phase 1 plan carries the details before Task 6.
+
+#### FMP, free Basic key
+
+Probed on AAPL, WMT, JPM, NVDA, MSFT and KO, plus TSM as the ADR; 134 calls in all.
+
+- **Coverage.**
+  - Every per-symbol endpoint answered 200 for all 7 symbols, TSM included.
+  - Every list is capped at 5 records: a `limit` above 5 is refused with 402 "Premium Query Parameter". So Basic gives 5 annual and 5 quarterly rows per statement, and only the newest 5 splits.
+  - `company-screener` and `financial-statement-symbol-list` return 402 "Restricted Endpoint".
+  - `historical-price-eod/full` returns up to 5,000 rows per call. AAPL from 2000-01-01 came back from 2007-02-05 to 2026-12-17, so Basic does not cap price history at 5 years.
+  - `treasury-rates` works on Basic: with no parameters it returns the last 3 months, with fields `month1` to `year30`.
+- **Rate limit.** No response carried a rate or quota header (all 15 headers were dumped), and no 429 came in 134 calls. The documented 250 calls a day is unconfirmed.
+- **Endpoints and their fields.**
+  - `profile` has 36 fields. They include `cik` (a 10-digit, zero-padded string), `change`, `changePercentage`, `isAdr`, `isEtf`, `isFund` and `isActivelyTrading`. It has no share count.
+  - `sec-profile` has 35 fields; its `securityType` is always null.
+  - The statements have 39 fields (income), 61 (balance sheet) and 47 (cash flow). Every record carries `filingDate`, `acceptedDate`, `reportedCurrency`, `fiscalYear` and `period`.
+  - `quote` has 17 fields: `price`, `change`, `changePercentage`, `previousClose`, `open`, `dayLow`, `dayHigh`, `yearLow`, `yearHigh`, `priceAvg50`, `priceAvg200`, `volume`, `marketCap`, `exchange`, `name`, `symbol`, and `timestamp` in epoch seconds.
+  - `dividends` has 9 fields and `earnings` 7; the upcoming earnings row has null actuals.
+  - `stock-peers` returns 10 rows. AAPL's peers are mostly foreign tickers.
+  - `historical-employee-count` has 9 fields, `enterprise-values` 8 and `shares-float` 6.
+- **Nulls and zeros.**
+  - Statements never carry null: a line FMP lacks is `0`. The only nulls are `sec-profile.securityType` and the actuals on the upcoming earnings row.
+  - **A real zero, checked against a total:** WMT's `shortTermInvestments`, `longTermInvestments` and `totalInvestments` are 0 while `cashAndShortTermInvestments` equals `cashAndCashEquivalents`.
+  - **False zeros:**
+    - WMT's and JPM's `stockBasedCompensation` (all 10 records each; both companies pay stock compensation);
+    - JPM's `capitalExpenditure`;
+    - AAPL's FY2026 `incomeTaxesPaid` and `interestPaid`;
+    - AAPL's FY2026 lease fields.
+  - So `stockBasedCompensation` leaves `OFTEN_ZERO_FIELDS`, and its zero becomes `missing`. The `capitalLeaseObligations*` fields leave it too, since they are no longer read.
+- **Q4 rows.**
+  - Every quarterly set carries `Q4` rows, dated on the fiscal-year end, the same `date` as the `FY` row.
+  - `fiscalYear` is the year the fiscal year ends. For example, WMT's year ending 2026-01-31 is FY2026.
+  - FMP derives a Q4 cash-flow value as the FY value minus the 9-month year-to-date value. So a missing FY becomes a large false Q4. AAPL's FY2026 `incomeTaxesPaid` is 0 at FMP and its Q4 is −26,555M (0 minus the 9-month 26,555M), while EDGAR reports FY 34,588M and Q4 8,033M.
+  - **Rule:** a Q4 value whose same-year FY value is missing is itself missing.
+- **Cash-flow signs (B11).** The sign table covers every record of all 7 symbols, annual and quarterly; "−1" means the normalization multiplies FMP's value by −1.
+
+  | Field | FMP's sign | `OUTFLOW_SIGN` |
+  | --- | --- | --- |
+  | `capitalExpenditure`, `investmentsInPropertyPlantAndEquipment` | − (JPM's 0 is missing) | −1 |
+  | `commonDividendsPaid`, `netDividendsPaid` | − | −1 |
+  | `preferredDividendsPaid` | 0 in every record, so the sign is unseen | −1, assumed as for `commonDividendsPaid` |
+  | `commonStockRepurchased` | − or 0 | −1 |
+  | `acquisitionsNet` | a signed net: − when cash went out, + when cash came in (WMT, KO, TSM) | −1 (B11: positive when net cash went out) |
+  | `incomeTaxesPaid` | + when paid. A − is a net refund (JPM 2025 Q3: −1,512M, which is in the filings) or the Q4 artifact above (AAPL) | +1 |
+  | `interestPaid` | + or 0 | +1 |
+
+  The net fields and the three section totals use + for cash in, and their signs vary between records, as nets do.
+- **Share counts.**
+  - `enterprise-values.numberOfShares` equals the same period's `weightedAverageShsOut`: the basic weighted average, not the count at period end. Old periods are restated for splits; NVDA's pre-2024 rows are on the post-split basis.
+  - `shares-float.outstandingShares` is refreshed daily. Its `date` is a timestamp, and its `source` is the latest 10-K or 10-Q.
+- **Banks.** For JPM, FMP fills `revenue`, `costOfRevenue`, `grossProfit`, `operatingIncome`, `totalCurrentAssets` and `totalCurrentLiabilities` with figures of its own, all non-zero. The `FINANCIAL_NA_FIELDS` rule stands as planned.
+- **ADR (TSM, for Phase 9).** `isAdr` is true. Statements and `enterprise-values` are in TWD (`reportedCurrency`), while `quote` and `profile` are in USD. Per-share statement values are per ADR, in TWD.
+
+#### UW and Schwab
+
+- **UW's 13 lookup paths** (AAPL) all answered 2xx, each in 183–466 ms.
+  - Two shapes need their own `extract`. `/shorts/{t}/volume-and-ratio` returns its rows under `si`, with no `data` key. `/stock/{t}/volatility/context` returns `data` as an object, not an array.
+  - The rest return `data` arrays. Field lists are in the probe's `run.log`.
+- **UW's optionable list** is `GET /api/option-trades/optionable-tickers`: 6,432 plain ticker strings, test symbols such as `ZXZZT` included.
+- **UW usage headers** are `x-uw-daily-req-count`, `x-uw-req-per-minute-remaining`, `x-uw-req-per-minute-reset` and `x-uw-token-req-limit`. `x-uw-minute-req-counter` was absent.
+- **Schwab's chain** for AAPL at 20 strikes covered 11 expiries (2026-12-24 to 2027-04-16): 440 contracts, 0.52 MB, 54 fields per contract, `isChainTruncated` false.
+- **Symbol forms for a class share:**
+
+  | Vendor | Form | Evidence |
+  | --- | --- | --- |
+  | EDGAR (`company_tickers.json`) | `BRK-B` | 524 hyphenated tickers; none with `.` or `/`. BRK-B is CIK 1067983, BF-B is CIK 14693 |
+  | UW | `BRK.B` | `BRK-B` and `BRK%2FB` return 422; a raw `BRK/B` returns 404 |
+  | Schwab | `BRK/B` | `BRK.B` and `BRK-B` come back under `invalidSymbols` |
+  | FMP | not probed; Basic doesn't cover BRK-B | Phase 1a |
+
+#### EDGAR
+
+Probed on 12 CIKs: AAPL, JPM, PGR, O, DUK, XOM (both CIKs), CRM, WMT, TD, FERG and the IPO Forgent Power Solutions (FPS, CIK 2080126). All 113 requests returned 200 with `SEC_USER_AGENT`, spaced 125 ms apart.
+
+- **CIK changes.** `company_tickers.json` maps XOM to CIK 2115436 (ExxonMobil Holdings Corp). That is a new holding company with 10-Qs only, since mid-2026. The 10-K history is under CIK 34088, which the tickers file no longer lists.
+- **Annual forms.** FERG's newest annual report is a 10-KT for the five months to 2025-12-31, filed 2026-02-27, after it moved its year end. It is newer than FERG's last 10-K. "The latest annual report" must include `10-KT`, `10-K/A` and `10-KT/A`.
+- **Time zone.** `acceptanceDateTime` is true UTC. The filing index page's "Accepted" time is New York time (5 h behind in winter, 4 h in summer).
+- **Paging.**
+  - `recent` holds at least about a year. JPM's holds the last 12 months, 26,495 rows, mostly 424B2s.
+  - A 24-month window for JPM took 11 more `filings.files` pages, about 4 MB; AAPL and O took none.
+  - JPM's files go back to 1994-01-20. FERG's first filing is an S-4 on 2024-03-01.
+- **TD (a 40-F filer).** `entityType` is "other". Its companyfacts are IFRS only, with no us-gaap.
+- **Item extraction.**
+  - A heading search finds Items 1, 1A, 3, 7, 7A, 8 and 9A for AAPL, O, CRM, WMT, FPS and DUK.
+  - JPM's 10-K uses the annual-report layout: Items 3, 7, 7A and 8 are one-line pointers. A layout fallback gives Item 7 at 392K characters and Item 8 at 528K.
+  - PGR puts Items 7 and 8 in Exhibit 13. The index page's document type column finds it; a filename pattern misses it.
+  - XOM puts them in a "Financial Section" outside any Item heading, and the probe did not extract it.
+  - Phase 5's readers need all three layouts.
+- **companyfacts.**
+  - Each filer's file is 3.9–8.2 MB; `companyconcept` (one tag) is the light alternative.
+  - It lags `submissions`. On 2026-12-17 it lacked DUK's two newest 10-Qs, XOM's 10-Q of 2026-08-03 and TD's 40-F.
+  - The `fy` label can't be trusted across filers. CRM's year ended 2026-01-31 is labelled 2025, and WMT's same period 2026. Key on `end`.
+  - Parity tags:
+    - WMT's first-found revenue tag gives net sales (706.4B), not total revenues (713.2B).
+    - `Liabilities` is absent for DUK and WMT.
+    - O's 10-Q `NetIncomeLoss` is missing at 2026-09-30.
+    - FPS's diluted shares have no 10-K fact.
+- **Cash paid for taxes (`IncomeTaxesPaidNet`).**
+  - AAPL FY2026 is 34,588M; its year-to-date values are 3,434M (Q1), 20,397M (H1) and 26,555M (9 months), so Q4 is 8,033M.
+  - JPM's 2025 9-month value (3,173M) is below its H1 value (4,685M) in the filings themselves, so FMP's −1,512M Q3 is real.
+  - A prior year's FY value can change between filings: AAPL FY2025 is 43,369M first-filed and 43,400M in the FY2026 10-K.
+
+#### Claude
+
+Three filings (AAPL, JPM, O): the five filing readers on `claude-opus-5-5` (effort medium, adaptive thinking, streaming, `output_config.format`), plus one synthesis on `claude-fable-5-2`. The run made 16 paid calls for **$5.84**.
+
+- **Forced `tool_choice: any` returns 400** on `claude-opus-5-5`: "tool_choice: type "tool" and "any" are not supported for this model." Fable 5.2 was not tried.
+- **`output_config.format` and `fallbacks: 'default'` work in one request.** The beta client was used with `server-side-fallback-2026-07-01`. Fable 5.2 answered itself, so no fallback hop happened. The organization passes Fable's data-retention check.
+- **Readers.** All 15 ended `end_turn` and parsed against their schemas on the first try.
+
+  | | Risk | MD&A | Notes | Governance | Business | Five readers |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | AAPL | $0.37 | $0.19 | $0.20 | $0.15 | $0.10 | $1.01 |
+  | JPM | $0.52 | $0.88 | $1.01 | $0.24 | $0.16 | $2.81 |
+  | O | $0.38 | $0.66 | $0.30 | $0.26 | $0.12 | $1.72 |
+
+  - JPM's MD&A and notes inputs are 179K and 192K tokens, because its 10-K points to the annual-report layout above.
+  - Latency per reader was 25–91 s. Run in parallel, the five take as long as the slowest: 60 s (AAPL), 91 s (JPM), 83 s (O).
+  - Thinking is adaptive. 3 of 15 readers used 0 thinking tokens at medium effort.
+  - Prose runs about 3.3–3.5 characters per token, and statements and notes about 2.5–2.8.
+- **Quotes.**
+  - 337 of 338 reader quotes were found in their source; the one miss changed "investment" to "investments".
+  - 6 quotes are under 5 words, and 2 run over the 60-word cap (the longest is 66).
+  - The synthesis's 6 quotes all match the reader each one names.
+- **Synthesis** (AAPL): 20,347 tokens in, 3,246 out (1,629 of them thinking), 45 s, $0.29.
+- **Earnings-call reader, an estimate.** There was no transcript on Basic. At the MD&A reader's cost per input token, a 20,000-token transcript costs about $0.10–0.15. Phase 5 measures it.
+- **A full analysis** is projected at about $1.5 (AAPL), $2.3 (O) and $3.3 (JPM), and 1.7–2.3 minutes run in parallel. The spec's estimate is $2–4 and 1–3 minutes.
+- **Governance inputs.** The 8-K, shelf and comment-letter lists are metadata only: dates, forms, item codes. Reading a letter's text (16.16) needs the letter documents fetched; Phase 5 designs that.
+
+#### FRED (`DGS10`)
+
+- **With the key:** `/fred/series/observations` honours `observation_start`. A holiday is `"value": "."`, and values are strings such as `"4.9"`.
+- **Without the key:** `fredgraph.csv?id=DGS10`.
+  - `cosd=YYYY-MM-DD` sets the start date. `observation_start` is silently ignored: 200, and the full history from 1962.
+  - **A holiday is an empty value** (`2024-01-15,`), not ".".
+  - The header is `observation_date,DGS10`.
+  - A `cosd` on a holiday starts at the next trading day.
+
+#### Ken French's data library
+
+- **Breakpoint files.** All eight are CSV zips under `https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/`: `ME_Breakpoints_CSV.zip`, `BE-ME_…`, `OP_…`, `INV_…`, `E-P_…`, `CF-P_…`, `D-P_…` and `Prior_2-12_Breakpoints_CSV.zip`.
+  - ME is monthly, December 1925 to October 2026: every 5th percentile from 5% to 100% (20 columns) of NYSE market equity, price × shares ÷ 1,000,000. It covers share codes 10 and 11, without closed-end funds or REITs.
+  - BE/ME is annual, set at the end of each June, 1926–2026, with the same 20 percentiles.
+  - The other six description pages were not read. The date format and header lines are not stated on the pages; Phase 2 reads a file.
+- **Factor files.** `F-F_Research_Data_5_Factors_2x3_CSV.zip` (monthly, July 1963 to October 2026) and its `_daily_CSV.zip`. `F-F_Momentum_Factor_CSV.zip` (from January 1927) and its daily file (to 2026-10-31).
+- **Terms**, from `data_library.html`:
+  - "We do not allow redistribution of the data in any form, including in software that is distributed."
+  - Use is allowed "as academics would, to produce summary statistics, charts, and figures".
+  - "This permission may be rescinded in the future."
+  - The Stocks view is owner-only, so it fits these terms. A figure from these files shown to guests or the public would not.
+
+#### Checked against the spec
+
+1. **Leases.** The stop fired; the owner decided (above).
+2. **Cash-flow signs.** Two fields change sign between records. `acquisitionsNet` is a net by definition, and B11 already reads it as "positive when net cash went out". `incomeTaxesPaid` goes negative on net refunds, plus the Q4 artifact. Neither breaks the per-field multiplier. This goes to the owner before Phase 1, as the plan's stop rule requires.
+3. **Forced `tool_choice`.** Confirmed as a 400 on Opus 5.5.
+4. **EDGAR from Vercel's IPs.** Checked in Phase 1a.
+5. **Spec statements this corrects:**
+   - "FRED returns '.' on holidays" is true of the keyed JSON only.
+   - "Basic covers about 87 symbols and 5 years": Basic served all 7 symbols tried, an ADR included, with 5 records per list and about 20 years of prices.
+   - Readers' thinking is "always on" but adaptive, and can use 0 tokens.
+   - The governance reader can't read comment letters from the list alone.
+6. **For the Phase 1 plan:**
+   - B4's EDGAR finance-lease fetch.
+   - `stockBasedCompensation` and the lease fields leave `OFTEN_ZERO_FIELDS`.
+   - The Q4 rule and the `OUTFLOW_SIGN` values above.
+   - FRED's empty holiday value and its CSV header.
+   - The symbol forms.
+   - XOM's changed CIK.
+   - 10-KT in "the latest annual report".
