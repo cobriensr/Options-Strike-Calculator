@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-18T21:37:04+00:00",
+  "generated_at": "2026-12-19T19:27:58+00:00",
   "dataset": {
-    "total_days": 159,
+    "total_days": 160,
     "labeled_days": 22,
     "date_range": [
       "2026-02-11",
-      "2026-12-17"
+      "2026-12-18"
     ]
   },
   "health": {
@@ -39,37 +39,86 @@
       "Market Tide": {
         "correct": 14,
         "total": 22,
-        "rate": 0.636
+        "rate": 0.636,
+        "wilson_95": [
+          0.43,
+          0.803
+        ],
+        "printed_pct": 64,
+        "star_at_or_above": 16,
+        "star_at_or_below": 6
       },
       "SPX Net Flow": {
         "correct": 9,
         "total": 22,
-        "rate": 0.409
+        "rate": 0.409,
+        "wilson_95": [
+          0.233,
+          0.613
+        ],
+        "printed_pct": 41,
+        "star_at_or_above": 16,
+        "star_at_or_below": 6
       },
       "SPY Net Flow": {
         "correct": 11,
         "total": 22,
-        "rate": 0.5
+        "rate": 0.5,
+        "wilson_95": [
+          0.307,
+          0.693
+        ],
+        "printed_pct": 50,
+        "star_at_or_above": 16,
+        "star_at_or_below": 6
       },
       "QQQ Net Flow": {
         "correct": 11,
         "total": 22,
-        "rate": 0.5
+        "rate": 0.5,
+        "wilson_95": [
+          0.307,
+          0.693
+        ],
+        "printed_pct": 50,
+        "star_at_or_above": 16,
+        "star_at_or_below": 6
       },
       "SPY ETF Tide": {
         "correct": 12,
         "total": 22,
-        "rate": 0.545
+        "rate": 0.545,
+        "wilson_95": [
+          0.347,
+          0.731
+        ],
+        "printed_pct": 55,
+        "star_at_or_above": 16,
+        "star_at_or_below": 6
       },
       "QQQ ETF Tide": {
         "correct": 11,
         "total": 22,
-        "rate": 0.5
+        "rate": 0.5,
+        "wilson_95": [
+          0.307,
+          0.693
+        ],
+        "printed_pct": 50,
+        "star_at_or_above": 16,
+        "star_at_or_below": 6
       },
       "0DTE Index": {
         "correct": 7,
         "total": 18,
-        "rate": 0.389
+        "rate": 0.389,
+        "wilson_95": [
+          0.203,
+          0.614
+        ],
+        "printed_pct": 39,
+        "star_at_or_above": 14,
+        "star_at_or_below": 4
       }
     },
     "flow_by_vix": {
