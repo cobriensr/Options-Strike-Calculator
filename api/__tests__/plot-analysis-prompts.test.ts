@@ -57,6 +57,11 @@ function tagText(block: string, tag: string): string {
   return block.slice(open + tag.length + 2, close);
 }
 
+/** A plot's source code with each wrapped comment line joined to the one before. */
+function sourceText(name: string): string {
+  return tagText(plotBlock(name), 'source_code').replace(/\s*\n\s*#?\s*/g, ' ');
+}
+
 /** Every match of `pattern` in `text`, sorted, so a repeat shows as a repeat. */
 function tokens(text: string, pattern: RegExp): string[] {
   return (text.match(pattern) ?? []).sort();
@@ -681,14 +686,6 @@ describe('plot-analysis-prompts.ts', () => {
         const NO_CALL =
           'a day where they are equal, or either is missing, is not scored';
 
-        /** Source code of a plot with each comment wrapped over lines joined. */
-        function source(name: string): string {
-          return tagText(plotBlock(name), 'source_code').replace(
-            /\s*\n\s*#?\s*/g,
-            ' ',
-          );
-        }
-
         /** The quoted column prefixes of the `("prefix", "Label")` pairs. */
         function prefixes(code: string): string[] {
           return [...code.matchAll(/\("([a-z_0-9]+)", "[^"]+"\)/g)].map(
@@ -697,7 +694,7 @@ describe('plot-analysis-prompts.ts', () => {
         }
 
         it('flow_reliability calls flow_hits once per source prefix and says the rule beside it', () => {
-          const code = source('flow_reliability');
+          const code = sourceText('flow_reliability');
 
           expect(code).toContain('hits = flow_hits(has_flow, prefix)');
           expect(prefixes(code).sort()).toEqual(
@@ -718,7 +715,7 @@ describe('plot-analysis-prompts.ts', () => {
         });
 
         it('flow_by_vix counts each source through flow_hits_by_vix, which takes its calls from flow_leans_up, and says the rule beside it', () => {
-          const code = source('flow_by_vix');
+          const code = sourceText('flow_by_vix');
 
           expect(code).toContain(
             'hits = {prefix: flow_hits_by_vix(df, prefix) for prefix, _label in FLOW_BY_VIX_SOURCES}',
@@ -743,7 +740,7 @@ describe('plot-analysis-prompts.ts', () => {
         });
 
         it('nope_mt_agreement takes mt_bull from flow_leans_up and says the rule beside it', () => {
-          const code = source('nope_mt_agreement');
+          const code = sourceText('nope_mt_agreement');
 
           expect(code).toContain(
             'd = d.assign(mt_bull=flow_leans_up(d, "mt", "t1")).dropna(subset=["mt_bull"])',
@@ -1064,22 +1061,15 @@ describe('plot-analysis-prompts.ts', () => {
     });
 
     describe('flow_by_vix', () => {
-      /** The block's source code with each wrapped comment line joined. */
-      const code = () =>
-        tagText(plotBlock('flow_by_vix'), 'source_code').replace(
-          /\s*\n\s*#?\s*/g,
-          ' ',
-        );
-
       it('source says each drawn bar carries a whole-percent accuracy label above it, with no day count', () => {
-        expect(code()).toContain(
+        expect(sourceText('flow_by_vix')).toContain(
           'Each drawn bar carries its accuracy as a whole-percent label above it',
         );
-        expect(code()).toContain('with no day count');
+        expect(sourceText('flow_by_vix')).toContain('with no day count');
       });
 
       it('source puts the legend outside the axes, to the right, with the colors and the coin-flip line', () => {
-        const legend = code();
+        const legend = sourceText('flow_by_vix');
 
         expect(legend).toContain('outside the axes, to the right');
         expect(legend).toContain('titled "VIX Regime"');
@@ -1138,7 +1128,7 @@ describe('plot-analysis-prompts.ts', () => {
       });
 
       it('source says the counts come from flow_hits_by_vix and that save_findings stores them as flow_by_vix', () => {
-        const stored = code();
+        const stored = sourceText('flow_by_vix');
 
         expect(stored).toContain('come from flow_hits_by_vix');
         expect(stored).toContain(
@@ -1157,12 +1147,6 @@ describe('plot-analysis-prompts.ts', () => {
     describe('flow_reliability', () => {
       const guidance = () =>
         tagText(plotBlock('flow_reliability'), 'analysis_guidance');
-      /** The source's comment lines, each wrapped line joined to the one before. */
-      const code = () =>
-        tagText(plotBlock('flow_reliability'), 'source_code').replace(
-          /\s*\n\s*#?\s*/g,
-          ' ',
-        );
 
       it('guidance takes each source’s counts, interval and printed percent from eda.flow_reliability, and uses a label only to find the bar', () => {
         const g = guidance();
@@ -1236,6 +1220,9 @@ describe('plot-analysis-prompts.ts', () => {
         expect(end).toBeGreaterThan(start);
         const sentence = g.slice(start, end + 'is gray.'.length);
         expect(sentence).toContain(
+          "A bar's color follows printed_pct, the whole percent on the bar, not the unrounded rate:",
+        );
+        expect(sentence).toContain(
           'a source at 12 of 22 (rate 0.545) prints 55% and is green, and one at 10 of 22 (rate 0.455) prints 45% and is gray.',
         );
         // The names and counts change at the next regeneration, so the example
@@ -1266,7 +1253,7 @@ describe('plot-analysis-prompts.ts', () => {
       });
 
       it('source says the colors compare the whole percent the bar prints, still by point estimate alone', () => {
-        const stored = code();
+        const stored = sourceText('flow_reliability');
 
         expect(stored).toContain('Colors by point estimate alone');
         expect(stored).toContain(
@@ -1275,7 +1262,7 @@ describe('plot-analysis-prompts.ts', () => {
       });
 
       it('source names the stored keys eda.save_findings writes as eda.flow_reliability', () => {
-        const stored = code();
+        const stored = sourceText('flow_reliability');
 
         expect(stored).toContain(
           'eda.save_findings stores each drawn source as eda.flow_reliability[label] with correct, total, rate, wilson_95, printed_pct, star_at_or_above and star_at_or_below',
