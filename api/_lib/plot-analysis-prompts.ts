@@ -127,8 +127,15 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // nope_eda.py and pin_analysis.py), and nothing checks them
 // against those files. When a plot changes there, change its block here too, or
 // the analysis reads code that no longer produced the picture.
-// Last synced for the flow_by_vix bar figures (2026-12-18, flow_hits_by_vix in
-// ml/src/utils/__init__.py and eda.save_findings in ml/src/eda.py, which store
+// Last synced for the flow_reliability source figures (2026-12-19,
+// wilson_star_bounds in ml/src/utils/__init__.py and eda.save_findings in
+// ml/src/eda.py, which store each drawn source's counts, Wilson interval,
+// printed percent and star thresholds as eda.flow_reliability; the guidance
+// below sends the write-up to them, and the bar colors compare the whole percent
+// a bar prints, in docs/superpowers/specs/
+// 2026-12-18-flow-reliability-intervals.md), the flow_by_vix bar figures
+// (2026-12-18, flow_hits_by_vix in ml/src/utils/__init__.py and
+// eda.save_findings in ml/src/eda.py, which store
 // each drawn bar's counts and Wilson interval as eda.flow_by_vix; the guidance
 // below sends the write-up to them, in docs/superpowers/specs/
 // 2026-12-18-flow-by-vix-bar-data.md), the flow_by_vix bar labels and legend
@@ -142,6 +149,11 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - eda.save_findings stores each drawn flow_reliability source as
+//     eda.flow_reliability[source label] with correct, total, rate, wilson_95,
+//     printed_pct, star_at_or_above and star_at_or_below (the star thresholds
+//     from wilson_star_bounds), and the bar colors compare printed_pct, the
+//     whole percent the bar prints (2026-12-19);
 //   - the flow_by_vix counts come from flow_hits_by_vix, and eda.save_findings
 //     stores each drawn bar as eda.flow_by_vix[source label][VIX bucket] with
 //     correct, total, rate and wilson_95 (2026-12-18);
@@ -283,13 +295,23 @@ const SRC_FLOW_RELIABILITY = `def plot_flow_reliability(df: pd.DataFrame) -> Non
         correct, total = hits
     # Wilson confidence intervals computed per source
     # Significant if CI excludes 0.50
+    # eda.save_findings stores each drawn source as eda.flow_reliability[label] with
+    # correct, total, rate, wilson_95, printed_pct, star_at_or_above and
+    # star_at_or_below, keyed by the source label above, e.g.
+    # eda.flow_reliability["SPX Net Flow"]. rate and wilson_95 are fractions, not
+    # percent, and wilson_95 is the Wilson 95% interval [low, high] of correct/total.
+    # printed_pct is the whole percent on the bar. star_at_or_above is the fewest
+    # correct calls out of total that earn a * above 50%, and star_at_or_below the
+    # most that earn one below 50%, both at that source's total
 
-    # Colors by point estimate alone: green (55% or more), gray (45-55%),
-    # red (under 45%); only the * marks a difference from chance
+    # Colors by point estimate alone, compared on the whole percent the bar prints,
+    # round(acc * 100), not on the unrounded rate: green (55% or more), gray
+    # (45-55%), red (under 45%); a bar printing "55%" is green and one printing
+    # "45%" is gray. Only the * marks a difference from chance
     # Legend: "Above chance (55%+)", "Near chance (45–55%)", "Below chance (under 45%)"
     # Horizontal bar chart sorted by accuracy ascending
     # 50% "coin flip" reference line
-    # Bar labels: "<acc>% (n=<days>)*" format
+    # Bar labels: "<pct>% (n=<days>)*" format, pct = round(acc * 100)
     # Footer: "95% interval above 50%: X, Y | 95% interval below 50%: Z | * = 95% interval excludes 50%. A bar without * is within chance, whatever its color."`;
 
 const SRC_GEX_VS_RANGE = `def plot_gex_vs_range(df: pd.DataFrame) -> None:
@@ -853,8 +875,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'flow_reliability',
   SRC_FLOW_RELIABILITY,
-  'Horizontal bar chart ranking 7 flow data sources by their accuracy at predicting settlement direction (UP vs DOWN). Each bar shows the percentage of days where the sign of NCP - NPP (net call premium minus net put premium) at checkpoint T1 matched the actual settlement direction: a source leans up when call buying beats put buying. A day where the two are equal or either is missing is not scored, and a source with fewer than 5 scored days is left off. Wilson 95% confidence intervals are shown. Sources are colored by their point estimate alone: green (55% or more, above chance), gray (45-55%, near chance) or red (under 45%, below chance). An asterisk (*) marks sources whose 95% CI excludes 50%; a bar without one is within what luck can produce, whatever its color.',
-  "This is one of the most critical plots for the live trading system. Focus on: (1) which sources are statistically significant — only those with * should be trusted for directional calls, and a source below 50% without * is chance, not a signal to fade, (2) where SPX Net Flow lands on this plot; this plot scores settlement direction against the open on the labeled days, while the live prompt scores each source against SPX's 9:00 AM CT price over 152 days (SPX Net Flow 45%, no better than chance), so the two figures differ by design: the open-based score also counts the 8:30–9:00 move that the 9:00 flow already reflects, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? Those weights came from the older NCP-alone scoring and were kept when the accuracy figures were rescored. If a low-weighted source is outperforming, the weights should be reconsidered, (4) any source that moved to another color band compared to previous runs; runs before 2026-12-14 scored the sign of NCP alone, and runs before 2026-12-17 scored the SPY and QQQ ETF Tides on fewer days, because their stored history held zeros, so a move against those runs may be the method or the data, not the market.",
+  'Horizontal bar chart ranking 7 flow data sources by their accuracy at predicting settlement direction (UP vs DOWN). Each bar shows the percentage of days where the sign of NCP - NPP (net call premium minus net put premium) at checkpoint T1 matched the actual settlement direction: a source leans up when call buying beats put buying. A day where the two are equal or either is missing is not scored, and a source with fewer than 5 scored days is left off. Wilson 95% confidence intervals are shown. Sources are colored by their point estimate alone: green (55% or more, above chance), gray (45-55%, near chance) or red (under 45%, below chance). An asterisk (*) marks sources whose 95% CI excludes 50%; a bar without one is within what luck can produce, whatever its color. The colors compare the whole percent printed on the bar, not the unrounded rate: a bar that prints 55% is green, and one that prints 45% is gray.',
+  "This is one of the most critical plots for the live trading system. Take each source's correct count, scored days, Wilson 95% interval and printed percent from eda.flow_reliability in the underlying data (correct, total, wilson_95 and printed_pct, under the source's label), and use a bar label only to find its bar. rate and wilson_95 are fractions, so [0.43, 0.803] reads as 43% to 80%. Quote both ends of the stored interval, never a ± half-width, because a Wilson interval is not symmetric around the rate. The stored interval is a Wilson interval; name the method of any other interval you quote. Whenever you say how many correct calls a star would take, quote star_at_or_above (the fewest correct calls that earn a star above 50%) or star_at_or_below (the most that earn one below 50%), out of that source's total, and never work one out. A threshold holds only at the source's current total, so do not turn it into a number of further correct days: 14 of 22 against a threshold of 16 is not '2 more': 16 of 24 still has no star ([0.467, 0.820]). A bar's color follows printed_pct, the whole percent on the bar, not the unrounded rate: a source at 12 of 22 (rate 0.545) prints 55% and is green, and one at 10 of 22 (rate 0.455) prints 45% and is gray. Focus on: (1) which sources are statistically significant — only those with * should be trusted for directional calls, and a source below 50% without * is chance, not a signal to fade, (2) where SPX Net Flow lands on this plot; this plot scores settlement direction against the open on the labeled days, while the live prompt scores each source against SPX's 9:00 AM CT price over 152 days (SPX Net Flow 45%, no better than chance), so the two figures differ by design: the open-based score also counts the 8:30–9:00 move that the 9:00 flow already reflects, (3) the ranking order — does it match Rule 8 weighting (Market Tide 30%, QQQ 25%, ETF Tide 20%, SPY 15%, SPX 10%)? Those weights came from the older NCP-alone scoring and were kept when the accuracy figures were rescored. If a low-weighted source is outperforming, the weights should be reconsidered, (4) any source that moved to another color band compared to previous runs; runs before 2026-12-14 scored the sign of NCP alone, and runs before 2026-12-17 scored the SPY and QQQ ETF Tides on fewer days, because their stored history held zeros, so a move against those runs may be the method or the data, not the market.",
 )}
 
 ${plotRefBlock(

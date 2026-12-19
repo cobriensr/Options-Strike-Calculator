@@ -1146,6 +1146,145 @@ describe('plot-analysis-prompts.ts', () => {
         );
       });
     });
+
+    // The 2026-12-18 flow_reliability write-up worked out its own star
+    // threshold ("15 of 22"; it takes 16), quoted a symmetric +/- interval
+    // (a Wilson interval is not symmetric) and called a bar printing 55%
+    // "just above the 55% green-bar threshold" (docs/superpowers/specs/
+    // 2026-12-18-flow-reliability-intervals.md). eda.flow_reliability now
+    // stores each source's interval, printed percent and star thresholds, and
+    // the prompt sends the write-up to them.
+    describe('flow_reliability', () => {
+      const guidance = () =>
+        tagText(plotBlock('flow_reliability'), 'analysis_guidance');
+      /** The source's comment lines, each wrapped line joined to the one before. */
+      const code = () =>
+        tagText(plotBlock('flow_reliability'), 'source_code').replace(
+          /\s*\n\s*#?\s*/g,
+          ' ',
+        );
+
+      it('guidance takes each source’s counts, interval and printed percent from eda.flow_reliability, and uses a label only to find the bar', () => {
+        const g = guidance();
+
+        expect(g).toContain(
+          "Take each source's correct count, scored days, Wilson 95% interval and printed percent from eda.flow_reliability in the underlying data (correct, total, wilson_95 and printed_pct, under the source's label)",
+        );
+        expect(g).toContain('use a bar label only to find its bar');
+        for (const key of [
+          'wilson_95',
+          'printed_pct',
+          'star_at_or_above',
+          'star_at_or_below',
+        ]) {
+          expect(names(g, key), key).toBe(true);
+        }
+      });
+
+      it('guidance says rate and wilson_95 are fractions, with the example [0.43, 0.803] reading as 43% to 80%', () => {
+        expect(guidance()).toContain(
+          'rate and wilson_95 are fractions, so [0.43, 0.803] reads as 43% to 80%',
+        );
+      });
+
+      it('guidance says to quote both ends of the stored interval, never a ± half-width, and that ± appears only in that prohibition', () => {
+        const g = guidance();
+
+        expect(g).toContain(
+          'Quote both ends of the stored interval, never a ± half-width, because a Wilson interval is not symmetric around the rate.',
+        );
+        expect(g.match(/±/g)).toHaveLength(1);
+      });
+
+      it('guidance says the stored interval is a Wilson interval, and that any other interval names its method', () => {
+        const g = guidance();
+
+        expect(g).toContain('The stored interval is a Wilson interval');
+        expect(g).toContain('name the method of any other interval you quote');
+      });
+
+      it('guidance says to quote the stored star thresholds out of the source’s total, and never to work one out', () => {
+        const g = guidance();
+
+        expect(g).toContain(
+          'Whenever you say how many correct calls a star would take, quote star_at_or_above',
+        );
+        expect(g).toContain('or star_at_or_below');
+        expect(g).toContain(
+          "out of that source's total, and never work one out",
+        );
+        expect(g).not.toContain('15 of 22');
+      });
+
+      it('guidance says a threshold holds only at the current total, so it is not a number of further correct days, with the 14-of-22 example', () => {
+        const g = guidance();
+
+        expect(g).toContain(
+          "A threshold holds only at the source's current total, so do not turn it into a number of further correct days",
+        );
+        expect(g).toContain(
+          "14 of 22 against a threshold of 16 is not '2 more': 16 of 24 still has no star ([0.467, 0.820])",
+        );
+      });
+
+      it('guidance says a bar’s color follows printed_pct, with a 12-of-22 green and a 10-of-22 gray example that name no source', () => {
+        const g = guidance();
+        const start = g.indexOf("A bar's color follows printed_pct");
+        const end = g.indexOf('is gray.', start);
+
+        expect(start).toBeGreaterThan(-1);
+        expect(end).toBeGreaterThan(start);
+        const sentence = g.slice(start, end + 'is gray.'.length);
+        expect(sentence).toContain(
+          'a source at 12 of 22 (rate 0.545) prints 55% and is green, and one at 10 of 22 (rate 0.455) prints 45% and is gray.',
+        );
+        // The names and counts change at the next regeneration, so the example
+        // may not name a source.
+        expect(sentence).not.toMatch(
+          /\b(?:SPY|QQQ|SPX|ETF|Tide|Market|0DTE|Index|Net Flow)\b/,
+        );
+        // Every new instruction, from the first to the last, names none.
+        const added = g.slice(
+          g.indexOf("Take each source's correct count"),
+          end + 'is gray.'.length,
+        );
+        expect(added).not.toMatch(
+          /\b(?:SPY|QQQ|SPX|ETF|Tide|Market|0DTE|Index|Net Flow)\b/,
+        );
+      });
+
+      it('description says the colors compare the whole percent printed on the bar, still by point estimate alone', () => {
+        const context = tagText(
+          plotBlock('flow_reliability'),
+          'feature_context',
+        );
+
+        expect(context).toContain(
+          'The colors compare the whole percent printed on the bar, not the unrounded rate',
+        );
+        expect(context).toContain('by their point estimate alone');
+      });
+
+      it('source says the colors compare the whole percent the bar prints, still by point estimate alone', () => {
+        const stored = code();
+
+        expect(stored).toContain('Colors by point estimate alone');
+        expect(stored).toContain(
+          'compared on the whole percent the bar prints, round(acc * 100)',
+        );
+      });
+
+      it('source names the stored keys eda.save_findings writes as eda.flow_reliability', () => {
+        const stored = code();
+
+        expect(stored).toContain(
+          'eda.save_findings stores each drawn source as eda.flow_reliability[label] with correct, total, rate, wilson_95, printed_pct, star_at_or_above and star_at_or_below',
+        );
+        expect(stored).toContain(
+          'rate and wilson_95 are fractions, not percent',
+        );
+      });
+    });
   });
 
   // ============================================================
