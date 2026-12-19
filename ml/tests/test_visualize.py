@@ -1056,7 +1056,13 @@ class TestFlowReliabilityChartMatchesTheSavedFindings:
         plot_flow_reliability(df)
 
         info = saved["flow_reliability.png"]
-        bar_labels = [text for text in info["texts"][0] if "(n=" in text]
+        # A bar prints f" {pct}% (n={n}){sig}", sig being "*" or nothing. Match
+        # that shape whole, so no other text on the chart can be taken for a bar.
+        bar_labels = [
+            text
+            for text in info["texts"][0]
+            if re.fullmatch(r" \d+% \(n=\d+\)\*?", text)
+        ]
         drawn = dict(zip(info["yticks"][0], bar_labels, strict=True))
         stored = sections["eda"]["flow_reliability"]
         assert drawn.keys() == stored.keys()
