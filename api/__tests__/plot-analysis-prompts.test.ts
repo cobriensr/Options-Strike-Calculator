@@ -911,7 +911,10 @@ describe('plot-analysis-prompts.ts', () => {
           }
         });
 
-        it('points to the flow_reliability plot for Market Tide accuracy where a figure stood', () => {
+        // eda for these two plots holds nope_eda and dataset only, so the
+        // Market Tide accuracy is not in their data: the guidance says to
+        // quote no figure and to name the comparison as one still to make.
+        it("says Market Tide accuracy is not in the NOPE plots' data, and quotes no figure for it", () => {
           const nopeSign = tagText(
             plotBlock('nope_direction_by_sign'),
             'analysis_guidance',
@@ -922,11 +925,11 @@ describe('plot-analysis-prompts.ts', () => {
           );
 
           expect(nopeSign).toContain(
-            'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this',
+            "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher",
           );
           expect(nopeSign).not.toContain('~61%');
           expect(agreement).toContain(
-            'NOPE-alone (~60%) and Market Tide-alone (its accuracy as the flow_reliability plot shows it)',
+            "NOPE-alone (~60%) and Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
           );
           expect(agreement).not.toContain('~61%');
         });
@@ -1883,7 +1886,7 @@ describe('plot-analysis-prompts.ts', () => {
       const g = guidance('flow_by_vix');
 
       expect(g).toContain(
-        'say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right.',
+        'say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right, (6) if you compare',
       );
       expect(g).not.toContain('signal hierarchy needs conditional branching');
     });
@@ -1895,6 +1898,283 @@ describe('plot-analysis-prompts.ts', () => {
         'the conjunction filter may add real value and would be worth testing as a live-prompt signal; say whether the plot supports that claim, given its sample sizes',
       );
       expect(g).not.toContain('should be implemented as a');
+    });
+  });
+
+  // ============================================================
+  // Verdict wording (docs/superpowers/specs/2026-12-20-plot-writeup-validates-
+  // wording.md). The 12-18 write-ups said a threshold, a rule or a mechanism
+  // was "validated" or "confirmed" because the plot guidance had already
+  // announced the verdict ("validates the core Rule 16 premise") before any
+  // test ran, and a plot's guidance outranks the general rule in practice. So:
+  // one rule for all three sections, every verdict clause reworded to a
+  // hypothesis or to the test that would settle it, and no plot block says
+  // "validate" or "confirm" at all.
+  // ============================================================
+  describe('verdict wording: no plot guidance announces a result before a test', () => {
+    const SECTION_TWO_HEADING = '2. HOW SHOULD I APPLY THIS TO MY TRADING?';
+
+    const D1_BULLET =
+      '- The section 2 rule on "validated", "significant" and "confirmed" holds in all three sections. Do not call a rule, a threshold, a mechanism or an accuracy figure confirmed, validated, proven, established or demonstrated unless a test in the data clears chance for it: a chart\'s look alone shows or suggests something, it does not confirm it, and a threshold that no test checked is a hypothesis. "Confirms" is fine for a fact read off the code or the data, such as a column that is empty after a date.';
+
+    it('section 1 ends with the one rule on validated, significant and confirmed, before section 2', () => {
+      const sectionOneStart = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '1. WHAT DOES THE DATA MEAN?',
+      );
+      const sectionTwoStart =
+        PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(SECTION_TWO_HEADING);
+      const bullet = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(D1_BULLET);
+
+      expect(sectionOneStart).toBeGreaterThan(-1);
+      expect(bullet).toBeGreaterThan(sectionOneStart);
+      expect(bullet).toBeLessThan(sectionTwoStart);
+      // The last item of the "Rules:" list: nothing but the blank line sits
+      // between it and the section 2 heading.
+      expect(
+        PLOT_ANALYSIS_SYSTEM_PROMPT.slice(
+          bullet + D1_BULLET.length,
+          sectionTwoStart,
+        ).trim(),
+      ).toBe('');
+    });
+
+    it('leaves the section 2 rule on validated, significant and confirmed as it was', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
+        '- Call a result validated, significant or confirmed only when its test clears chance: p<0.05, or a 95% interval that excludes the baseline. A large n or a large-looking gap alone does not make it so. Anything else is a hypothesis that needs more data, and you call it that. Never call a result "validated", "significant" or "confirmed" when its p is at or above 0.05; write "not significant" or "within chance" instead',
+      );
+    });
+
+    it('calls the image a cross-check, not a confirmation', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
+        'The image is a cross-check.',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'The image is confirmation.',
+      );
+    });
+
+    interface VerdictRow {
+      /** A short label for the test title. */
+      clause: string;
+      plot: string;
+      tag: 'feature_context' | 'analysis_guidance';
+      old: string;
+      next: string;
+    }
+
+    // The 20 rows of D2. Where a plot has a test, `next` names it; where it
+    // has none, `next` says to call the pattern a hypothesis.
+    const D2_ROWS: VerdictRow[] = [
+      {
+        clause: 'validates the trending day protocol',
+        plot: 'range_by_regime',
+        tag: 'analysis_guidance',
+        old: '(validates the trending day protocol)',
+        next: '(which would fit the trending day protocol; no test in the data checks it, so call it a hypothesis)',
+      },
+      {
+        clause: 'validates Rule 16 acceleration regime',
+        plot: 'range_by_regime',
+        tag: 'analysis_guidance',
+        old: '(validates Rule 16 acceleration regime)',
+        next: '(which would fit the Rule 16 acceleration regime; no test in the data checks that direction, and the top_range_predictors Kruskal–Wallis test does not either, so call it a hypothesis)',
+      },
+      {
+        clause: 'validates the core Rule 16 premise',
+        plot: 'gex_vs_range',
+        tag: 'analysis_guidance',
+        old: '— this validates the core Rule 16 premise',
+        next: '— which would fit the core Rule 16 premise; no test in the data checks that direction, and the top_range_predictors Kruskal–Wallis test does not either, so call it a hypothesis',
+      },
+      {
+        clause: 'validating the Rule 3 Friday tier system',
+        plot: 'day_of_week',
+        tag: 'analysis_guidance',
+        old: '(validating the Rule 3 Friday tier system)',
+        next: '(which would fit the Rule 3 Friday tier system; no test in the data checks it, so call it a hypothesis)',
+      },
+      {
+        clause: 'validates NOPE magnitude as a conviction indicator',
+        plot: 'nope_magnitude_vs_move',
+        tag: 'analysis_guidance',
+        old: '— this validates NOPE magnitude as a conviction indicator and the live system could use it for sizing (high |NOPE| = larger position)',
+        next: '— if the Spearman rho in (3) clears chance, this supports NOPE magnitude as a conviction indicator that the live system could use for sizing (high |NOPE| = larger position); otherwise call it a hypothesis',
+      },
+      {
+        clause: 'ellipses indicate genuine day types',
+        plot: 'clusters_pca',
+        tag: 'analysis_guidance',
+        old: 'well-separated ellipses with minimal overlap indicate genuine day types',
+        next: 'well-separated ellipses with minimal overlap suggest distinct day types (say whether a test in the data backs that)',
+      },
+      {
+        clause: 'the disagreement-based confidence metric works',
+        plot: 'pin_settlement',
+        tag: 'analysis_guidance',
+        old: 'if so, the disagreement-based confidence metric works',
+        next: 'if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis',
+      },
+      {
+        clause:
+          'a declining line confirms gamma profiles become more predictive',
+        plot: 'pin_time_decay',
+        tag: 'feature_context',
+        old: 'A declining line confirms that gamma profiles become more predictive as expiration approaches.',
+        next: 'A declining line suggests that gamma profiles become more predictive as expiration approaches; say whether a test in the data checks it, and if none does, call it a hypothesis.',
+      },
+      {
+        clause: 'the concentration-gated switching rule adds value',
+        plot: 'pin_composite',
+        tag: 'analysis_guidance',
+        old: 'if so, the concentration-gated switching rule adds value',
+        next: 'if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis',
+      },
+      {
+        clause: "dynamics are driven by tomorrow's expiry",
+        plot: 'pin_composite',
+        tag: 'analysis_guidance',
+        old: "if so, late-session gamma dynamics are driven by tomorrow's expiry more than today's",
+        next: "if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it",
+      },
+      {
+        clause: 'that confirms VIX as a regime-change predictor',
+        plot: 'cluster_transitions',
+        tag: 'analysis_guidance',
+        old: 'that confirms VIX as a regime-change predictor and warrants heightened monitoring.',
+        next: 'that suggests VIX as a regime-change predictor worth monitoring; say whether a test in the data checks it, and if none does, call it a hypothesis.',
+      },
+      {
+        clause: 'would confirm they are volume-dependent signals',
+        plot: 'flow_q2_time_of_day',
+        tag: 'analysis_guidance',
+        old: 'would confirm they are volume-dependent signals',
+        next: 'would suggest they are volume-dependent signals',
+      },
+      {
+        clause: 'the signal has genuine predictive power',
+        plot: 'nope_direction_by_sign',
+        tag: 'analysis_guidance',
+        old: 'the signal has genuine predictive power and deserves a slot in the live system Rule 8 signal hierarchy',
+        next: 'the signal may have predictive power, and it would deserve a slot in the live system Rule 8 signal hierarchy if the Fisher exact test in (2) clears chance',
+      },
+      {
+        clause:
+          'compare with the Market Tide accuracy the flow_reliability plot shows',
+        plot: 'nope_direction_by_sign',
+        tag: 'analysis_guidance',
+        old: 'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this',
+        next: "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher",
+      },
+      {
+        clause:
+          'Market Tide-alone accuracy as the flow_reliability plot shows it',
+        plot: 'nope_mt_agreement',
+        tag: 'analysis_guidance',
+        old: 'Market Tide-alone (its accuracy as the flow_reliability plot shows it)',
+        next: "Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
+      },
+      {
+        clause: 'a tight cluster means the regime is predictive',
+        plot: 'range_by_regime',
+        tag: 'analysis_guidance',
+        old: 'a tight cluster means the regime is predictive',
+        next: 'a tight cluster means ranges in that regime vary little',
+      },
+      {
+        clause: "today's cluster predicts tomorrow's cluster",
+        plot: 'cluster_transitions',
+        tag: 'feature_context',
+        old: "(today's cluster predicts tomorrow's cluster)",
+        next: "(today's cluster tends to repeat the next day)",
+      },
+      {
+        clause: "yesterday's cluster is predictive",
+        plot: 'cluster_transitions',
+        tag: 'analysis_guidance',
+        old: "regime persistence is the rule and yesterday's cluster is predictive",
+        next: "that suggests regime persistence, with yesterday's cluster carrying over; say whether a test in the data checks it, and if none does, call it a hypothesis",
+      },
+      {
+        clause: 'a ratio significantly above 1.0 indicates a structural bias',
+        plot: 'flow_q3_directional',
+        tag: 'analysis_guidance',
+        old: 'a ratio significantly above 1.0 across the full dataset indicates a structural call-buying bias in SPX weekly options',
+        next: 'a ratio well above 1.0 across the full dataset would suggest a structural call-buying bias in SPX weekly options, a hypothesis since no test in the data checks the ratio',
+      },
+      {
+        clause: 'the flow signals that actually predict near-term direction',
+        plot: 'flow_q4_returns_by_rule',
+        tag: 'analysis_guidance',
+        old: 'these are the flow signals that actually predict near-term direction',
+        next: 'these are candidate flow signals for near-term direction, hypotheses since no test in the data checks the mean returns',
+      },
+    ];
+
+    it('lists the 20 rows of D2, 14 plots', () => {
+      expect(D2_ROWS).toHaveLength(20);
+      expect(new Set(D2_ROWS.map((r) => r.plot)).size).toBe(14);
+    });
+
+    it.each(D2_ROWS.map((row) => [row.plot, row.clause, row] as const))(
+      '%s rewords "%s": the new text is in its block and the old text is gone',
+      (_plot, _clause, { plot, tag, old, next }) => {
+        const text = tagText(plotBlock(plot), tag);
+
+        expect(text).toContain(next);
+        expect(text).not.toContain(old);
+        expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(old);
+      },
+    );
+
+    // Everything after the directive is the plot blocks and the feature
+    // groups; the framework rules above it may use the words (they define
+    // them).
+    const plotText = () => {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '</uncertainty_directive>',
+      );
+      expect(start).toBeGreaterThan(-1);
+      return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start);
+    };
+
+    /** Each match of `pattern` in `text` with 50 characters either side. */
+    const snippets = (text: string, pattern: RegExp): string[] =>
+      [...text.matchAll(pattern)].map((m) =>
+        text.slice(Math.max(0, m.index - 50), m.index + m[0].length + 50),
+      );
+
+    it('no plot block or feature group says "validate" in any form', () => {
+      expect(snippets(plotText(), /\bvalidat/gi)).toEqual([]);
+    });
+
+    it('no plot block or feature group says "confirm", "confirms" or "confirmed"', () => {
+      expect(snippets(plotText(), /\bconfirm(?:s|ed)?\b/gi)).toEqual([]);
+    });
+
+    it('the confirm pattern skips ccs_confirming and CCS-confirming, which name a charm pattern', () => {
+      const pattern = /\bconfirm(?:s|ed)?\b/gi;
+
+      expect(snippets('ccs_confirming and CCS-confirming', pattern)).toEqual(
+        [],
+      );
+      expect(
+        snippets('it confirms, or it was confirmed', pattern),
+      ).toHaveLength(2);
+    });
+
+    it('flow_by_vix names both reasons its figures differ from the live prompt as item (6), before the closing period', () => {
+      const g = tagText(plotBlock('flow_by_vix'), 'analysis_guidance');
+      // It gives no day count on purpose: flow_reliability's Focus (2) already
+      // states the 152 days, and a second hard-coded count here would be one
+      // more figure to keep in sync.
+      const item6 =
+        ", (6) if you compare a figure here with the live prompt's flow accuracy, name both reasons they differ: this plot scores settlement direction against the open while the live prompt scores against SPX's 9:00 AM CT price, and this plot counts only the labeled days, split across VIX buckets, while the live prompt's figures cover many more days";
+
+      expect(g.endsWith(`${item6}.`)).toBe(true);
+      // After item (5), with no other item between.
+      expect(g).toContain(
+        `without assuming the live prompt ranking is right${item6}.`,
+      );
     });
   });
 
