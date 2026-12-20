@@ -254,6 +254,54 @@ describe('analyst data', () => {
     expect(out.ok).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    'analyst%2Destimates',
+    'price%2Dtarget-summary',
+    '%41nalyst-estimates',
+    'gra%64es-historical',
+    '%zz',
+  ])('refuses the encoded or undecodable path %s', async (path) => {
+    const error = await failure(start(path as never, { symbol: 'KO' }));
+
+    expect(error).toBeInstanceOf(FmpError);
+    expect((error as Error).message).toMatch(/banned/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('the host', () => {
+  it.each([
+    'https://evil.example/x',
+    '//evil.example/x',
+    'https://financialmodelingprep.com@evil.example/x',
+    'https://financialmodelingprep.com.evil.example/stable/quote',
+    '/v3/quote',
+    '../v3/quote',
+  ])('refuses %s, so the key only reaches the stable API', async (path) => {
+    const error = await failure(start(path as never, { symbol: 'KO' }));
+
+    expect(error).toBeInstanceOf(FmpError);
+    expect((error as Error).message).toMatch(/outside/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const text = [
+      (error as Error).message,
+      (error as Error).stack,
+      inspect(error, { depth: 6 }),
+    ].join('\n');
+    expect(text).not.toContain(KEY);
+    expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain(
+      KEY,
+    );
+  });
+
+  it('still sends a typed endpoint to the stable API', async () => {
+    fetchReturns([]);
+    await start('historical-price-eod/full');
+
+    expect(requested().origin).toBe('https://financialmodelingprep.com');
+    expect(requested().pathname).toBe('/stable/historical-price-eod/full');
+  });
 });
 
 describe('retries', () => {
@@ -270,6 +318,7 @@ describe('retries', () => {
     expect((error as FmpHttpError).endpoint).toBe('quote');
     expect((error as FmpHttpError).message).toBe('FMP 429 quote');
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('waits 500 ms before the second request', async () => {
@@ -299,6 +348,7 @@ describe('retries', () => {
     expect(error).toBeInstanceOf(FmpHttpError);
     expect((error as FmpHttpError).status).toBe(500);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each([500, 502, 503, 504, 599])('retries a %i', async (status) => {
@@ -320,6 +370,7 @@ describe('retries', () => {
     expect(error).toBeInstanceOf(FmpHttpError);
     expect((error as FmpHttpError).status).toBe(status);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('a network error retries once, then throws FmpUnreachableError network', async () => {
@@ -386,18 +437,142 @@ describe('retries', () => {
   });
 });
 
-describe('the timeout', () => {
-  /** A fetch that never answers; it fails when its signal aborts. */
-  function stallForever(): void {
-    fetchMock.mockImplementation(
-      (_url: unknown, init: RequestInit) =>
-        new Promise((_resolve, reject) => {
-          init.signal!.addEventListener('abort', () => {
-            reject(new DOMException('aborted', 'AbortError'));
-          });
-        }),
+describe('an error answer', () => {
+  /** An error response whose body never ends; `onCancel` runs when the client lets go of it. */
+  function openBody(
+    status: number,
+    onCancel: () => void | PromiseLike<void>,
+  ): Response {
+    return new Response(
+      new ReadableStream({
+        pull: () => new Promise<void>(() => undefined),
+        cancel: onCancel,
+      }),
+      { status },
     );
   }
+
+  it('lets go of the body without reading it', async () => {
+    const onCancel = vi.fn();
+    fetchMock.mockResolvedValueOnce(openBody(404, onCancel));
+
+    const error = await failure(start('quote'));
+
+    expect(error).toBeInstanceOf(FmpHttpError);
+    expect((error as FmpHttpError).status).toBe(404);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets go of the body of each attempt', async () => {
+    const onCancel = vi.fn();
+    fetchMock.mockResolvedValueOnce(openBody(503, onCancel));
+    fetchMock.mockResolvedValueOnce(openBody(503, onCancel));
+
+    const out = start('quote');
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+    const error = await failure(out);
+
+    expect((error as FmpHttpError).status).toBe(503);
+    expect(onCancel).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not wait for the body to finish closing', async () => {
+    fetchMock.mockResolvedValueOnce(
+      openBody(404, () => new Promise<void>(() => undefined)),
+    );
+
+    // No clock advance: waiting on the cancel would hold the call to its timer.
+    const error = await failure(start('quote'));
+
+    expect((error as FmpHttpError).status).toBe(404);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('still throws FmpHttpError when the body fails to cancel', async () => {
+    fetchMock.mockResolvedValueOnce(
+      openBody(404, () => Promise.reject(new Error('already closed'))),
+    );
+
+    const error = await failure(start('quote'));
+
+    expect(error).toBeInstanceOf(FmpHttpError);
+    expect((error as FmpHttpError).status).toBe(404);
+  });
+});
+
+describe('the timeout', () => {
+  /** A fetch that never answers; it fails when its signal aborts. */
+  function stalls(_url: unknown, init: RequestInit): Promise<Response> {
+    return new Promise((_resolve, reject) => {
+      init.signal!.addEventListener('abort', () => {
+        reject(new DOMException('aborted', 'AbortError'));
+      });
+    });
+  }
+
+  function stallForever(): void {
+    fetchMock.mockImplementation(stalls);
+  }
+
+  /** The longest one `get` can run: two full timers and the pause between. */
+  const WORST_CASE_MS = 2 * FMP_TIMEOUT_MS + RETRY_DELAY_MS;
+
+  it('a 429 then a timeout on the retry throws FmpUnreachableError timeout, 10.5 s in', async () => {
+    fetchReturns('slow down', 429);
+    fetchMock.mockImplementationOnce(stalls);
+
+    const out = start('quote');
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS + FMP_TIMEOUT_MS - 1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await failure(out);
+    await vi.advanceTimersByTimeAsync(WORST_CASE_MS);
+
+    expect(error).toBeInstanceOf(FmpUnreachableError);
+    expect((error as FmpUnreachableError).reason).toBe('timeout');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    const [first, second] = fetchMock.mock.calls.map(
+      (call) => (call[1] as RequestInit).signal,
+    );
+    expect(second).not.toBe(first);
+  });
+
+  it('a slow 5xx then a stalled retry settles by 20.5 s, each request on its own 10 s timer', async () => {
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(json('boom', 503));
+          }, FMP_TIMEOUT_MS - 100);
+        }),
+    );
+    fetchMock.mockImplementationOnce(stalls);
+
+    let settled = false;
+    const out = start('quote').then((outcome) => {
+      settled = true;
+      return outcome;
+    });
+
+    // The first request ends at 9.9 s, the retry starts at 10.4 s and times
+    // out at 20.4 s: past the 10 s of one timer, inside the 20.5 s bound.
+    await vi.advanceTimersByTimeAsync(FMP_TIMEOUT_MS + RETRY_DELAY_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(
+      WORST_CASE_MS - 101 - FMP_TIMEOUT_MS - RETRY_DELAY_MS,
+    );
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await failure(out);
+
+    expect(error).toBeInstanceOf(FmpUnreachableError);
+    expect((error as FmpUnreachableError).reason).toBe('timeout');
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it('a timeout throws FmpUnreachableError timeout after 10 s, with no retry', async () => {
     stallForever();

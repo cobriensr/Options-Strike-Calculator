@@ -13,11 +13,19 @@
  *   - It deletes `FMP_ANALYST_FIELDS` from every record. The catalog keeps
  *     analyst data out at ingest, so it can never reach a number or Claude.
  *   - It refuses the banned endpoints (estimates, price targets, grades,
- *     ratings, DCF, ESG, TipRanks, market-risk-premium) before fetching.
+ *     ratings, DCF, ESG, TipRanks, market-risk-premium) before fetching, and
+ *     refuses any endpoint that doesn't resolve under `FMP_BASE`, so the key
+ *     is only ever sent to FMP's stable API.
  *   - It retries once, after 500 ms, on a 429, a 5xx or a network error. It
  *     does not use `withRetry` (`uw-fetch.ts`), whose backoff can hold one
  *     call for about a minute, and a lookup is interactive. A timeout is not
  *     retried: it has already cost 10 s.
+ *   - The 10 s timer belongs to each request, not to the whole `get`. So the
+ *     worst case for one `get` is 20.5 s: a 5xx that arrives just under 10 s,
+ *     the 500 ms pause, then a retry that runs its full 10 s. A timeout on the
+ *     first request ends the call at 10 s. The wait for a limiter slot is on
+ *     top of either. A caller doing deadline arithmetic (Task 24) uses 20.5 s
+ *     per `get`, not 10 s.
  *   - Every failure is an `FmpError`, so a caller that catches that one class
  *     can't miss one. The one exception is a missing `FMP_API_KEY`, which
  *     throws what `requireEnv` throws, since it is a setup fault, not an FMP
@@ -46,7 +54,9 @@ export {
 export type { FmpEndpoint } from './fmp-types.js';
 
 export const FMP_BASE = 'https://financialmodelingprep.com/stable/';
+/** Requests in flight per lookup, because FMP's plan caps 3,000 calls a minute (spec, "Settings and constants"). */
 export const FMP_LOOKUP_CONCURRENCY = 10;
+/** Per request, not per `get`: a lookup is interactive and fails fast, so FMP gets 10 s (plan Constants, "Lookup-path timeouts"). */
 export const FMP_TIMEOUT_MS = 10_000;
 
 /** Fields deleted from every record: analyst estimates and a vendor's own fair-value opinion. */
@@ -57,7 +67,7 @@ export const FMP_ANALYST_FIELDS = [
   'priceToFairValue',
 ] as const;
 
-/** The pause before the one retry. */
+/** The pause before the one retry: short, because a lookup is interactive and the retry is only for a blip (plan Constants, "Lookup-path timeouts"). */
 const RETRY_DELAY_MS = 500;
 
 /**
@@ -69,6 +79,19 @@ const RETRY_DELAY_MS = 500;
  */
 const BANNED_PATH =
   /analyst-estimates|price-target|grades|rating|discounted-cash-flow|dcf|esg|tipranks|market-risk-premium|surprise|upgrade|downgrade/i;
+
+/**
+ * The path as the server will read it: `%2D` is `-`, so `analyst%2Destimates`
+ * is `analyst-estimates`. A malformed escape (`%zz`) can't be read, so it
+ * can't be cleared either.
+ */
+function isBannedPath(pathname: string): boolean {
+  try {
+    return BANNED_PATH.test(decodeURIComponent(pathname));
+  } catch {
+    return true;
+  }
+}
 
 export interface FmpSession {
   get(
@@ -155,7 +178,9 @@ async function requestOnce(
       throw unreachable();
     }
     if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
+      // Let go of the connection without reading the body, and don't wait for
+      // the cancel: a stalled one would hold the call past its timer.
+      res.body?.cancel().catch(() => undefined);
       throw new FmpHttpError(res.status, endpoint);
     }
     let text: string;
@@ -203,7 +228,15 @@ export function createFmpSession(): FmpSession {
   return {
     async get(endpoint, params) {
       const url = new URL(endpoint, FMP_BASE);
-      if (BANNED_PATH.test(url.pathname)) {
+      // `new URL` lets an absolute or `//host` string replace the base, and the
+      // key is attached below, so nothing outside FMP's stable API goes on.
+      if (!url.href.startsWith(FMP_BASE)) {
+        throw new FmpError(
+          `FMP endpoint outside the stable API: ${endpoint}`,
+          endpoint,
+        );
+      }
+      if (isBannedPath(url.pathname)) {
         throw new FmpError(`FMP endpoint banned: ${endpoint}`, endpoint);
       }
       const key = requireEnv('FMP_API_KEY');
