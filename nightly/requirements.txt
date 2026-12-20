@@ -4,7 +4,7 @@ annotated-types==0.8.0
     # via pydantic
 anyio==4.16.0
     # via httpx
-boto3==1.44.22
+boto3==1.44.23
     # via -r requirements.in
 botocore==1.44.23
     # via
