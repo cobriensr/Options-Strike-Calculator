@@ -91,6 +91,7 @@ Every task's requirements include these.
 | Lease period match              | the EDGAR `end` nearest FMP's period `date`, within 7 days                                                                                                                                                                    |
 | Lease carry-forward             | any period carries the newest earlier EDGAR lease fact, at most 380 days older (annual-only taggers such as AAPL); a 0 needs no lease fact within 380 days either side                                                        |
 | EDGAR lag                       | the newest period of a set may run at most 200 days ahead of EDGAR's newest balance sheet                                                                                                                                     |
+| EDGAR point-in-time shares      | Redis `stocks:edgar:shares:v1:{cik}`, fresh for 24 h (sooner after a new filing), kept 7 days; 1 `companyconcept` request, subject only; a count is used only within 0.75–1.33× of its period's diluted weighted average      |
 
 **Coverage floors** (`vite.config.ts`, do not lower): `api/_lib/**` 95/98, endpoints 96/96, `src/utils/**` 96/98, `src/hooks/**` 94/97, `src/components/**` 87/94.
 
@@ -120,7 +121,7 @@ Every task's requirements include these.
   - Task 25 doesn't pass until the rule is in place and `--check` passes.
 - **Stop rule.** Stop and ask the owner before going on if any of these happens:
   - A Phase 0 or 1a probe contradicts something the spec relies on. Examples: FMP's cash-flow signs are mixed within a field; FMP's `capitalLeaseObligations*` include operating leases (Task 0.5); forced `tool_choice` doesn't return 400; EDGAR blocks Vercel's IPs.
-    - Phase 0 fired three: leases (the owner chose EDGAR's finance leases, 2026-12-18), two cash-flow fields that change sign (the owner kept the fixed multipliers and added the Q4 rule, 2026-12-19), and `enterprise-values` `numberOfShares` being the basic weighted average, not a count at period end (open: see Task 14, "Point-in-time shares").
+    - Phase 0 fired three: leases (the owner chose EDGAR's finance leases, 2026-12-18), two cash-flow fields that change sign (the owner kept the fixed multipliers and added the Q4 rule, 2026-12-19), and `enterprise-values` `numberOfShares` being the basic weighted average, not a count at period end (the owner chose EDGAR's `CommonStockSharesOutstanding` for past periods, 2026-12-19: Task 13c).
     - Task 6 adds two: FMP refuses `BRK-B`; or FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6 Step 4).
   - The R2 lifecycle can't be set.
   - The measured lookup exceeds 3 MB.
@@ -137,37 +138,38 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 ## File map
 
-| File                                                                                                                   | Responsibility                                                                      | Task       |
-| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------- |
-| `scripts/_probe-stocks-*.ts`                                                                                           | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts) | 0.1–0.4, 6 |
-| `src/utils/stocks/symbols.ts`                                                                                          | Canonical symbol and per-vendor forms (browser and server)                          | 1          |
-| `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                      | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas  | 2          |
-| `api/_lib/stocks/edgar-rate.ts`                                                                                        | Shared 8/s EDGAR limiter                                                            | 3          |
-| `api/_lib/stocks/edgar-client.ts`                                                                                      | `submissions` projection, Redis 1 h; finance-lease facts (`companyconcept`)         | 4, 4b      |
-| `src/utils/stocks/types.ts`, `result.ts`                                                                               | Shared types and state constructors                                                 | 7          |
-| `scripts/_lib/json-import-attributes.mjs`                                                                              | JSON-import scope check                                                             | 7          |
-| `src/utils/stocks/company-type.ts`, `company-types.json`, `applicability.ts`                                           | 10.0 and the §18 matrix                                                             | 8          |
-| `src/utils/stocks/universe/{rule,cases}.json`, `evaluate.ts`                                                           | The universe rule, pure                                                             | 9          |
-| `api/_lib/r2.ts` (+`r2GetObject`), `api/_lib/stocks/raw-cache.ts`                                                      | R2 raw cache                                                                        | 10         |
-| `api/_lib/stocks/security.ts`                                                                                          | Gathers the rule's facts and applies it                                             | 11         |
-| `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`             | Normalization                                                                       | 12, 13     |
-| `api/_lib/stocks/finance-leases.ts`                                                                                    | EDGAR's finance-lease liability for each statement period                           | 13b        |
-| `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                  | Row registry, the computer registry and `computeAll`                                | 15         |
-| `src/utils/stocks/metrics/*.ts`                                                                                        | Building blocks and the Phase 1 rows                                                | 14, 16–20  |
-| `src/utils/stocks/peer-figures.ts`                                                                                     | A peer's ranked figures through `computeAll` (server side)                          | 19         |
-| `api/_lib/stocks/rates.ts`, `market.ts`, `peers.ts`, `lookup.ts`                                                       | I/O and orchestration                                                               | 21–24      |
-| `api/stocks/lookup.ts`, `api/stocks/quote.ts`                                                                          | Endpoints                                                                           | 24         |
-| `api/_lib/stocks/r2-maintenance.ts`, `scripts/stocks-purge-fmp.ts`, `scripts/stocks-r2-lifecycle.ts`                   | Licence purge, lifecycle rule; the tested merge and key selection                   | 25         |
-| `src/hooks/useViewMode.ts`, `ViewToggle.tsx`, `App.tsx`, `AppHeader/index.tsx`                                         | Third view                                                                          | 26         |
-| `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts` | Fetching and route state                                                            | 27         |
-| `src/components/Stocks/*`                                                                                              | The view                                                                            | 28–31      |
-| `e2e/stocks.spec.ts`                                                                                                   | Owner-path E2E                                                                      | 32         |
+| File                                                                                                                   | Responsibility                                                                                                              | Task       |
+| ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| `scripts/_probe-stocks-*.ts`                                                                                           | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6 |
+| `src/utils/stocks/symbols.ts`                                                                                          | Canonical symbol and per-vendor forms (browser and server)                                                                  | 1          |
+| `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                      | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas                                          | 2          |
+| `api/_lib/stocks/edgar-rate.ts`                                                                                        | Shared 8/s EDGAR limiter                                                                                                    | 3          |
+| `api/_lib/stocks/edgar-client.ts`                                                                                      | `submissions` projection, Redis 1 h; finance-lease facts, point-in-time share counts and the cover count (`companyconcept`) | 4, 4b      |
+| `src/utils/stocks/types.ts`, `result.ts`                                                                               | Shared types and state constructors                                                                                         | 7          |
+| `scripts/_lib/json-import-attributes.mjs`                                                                              | JSON-import scope check                                                                                                     | 7          |
+| `src/utils/stocks/company-type.ts`, `company-types.json`, `applicability.ts`                                           | 10.0 and the §18 matrix                                                                                                     | 8          |
+| `src/utils/stocks/universe/{rule,cases}.json`, `evaluate.ts`                                                           | The universe rule, pure                                                                                                     | 9          |
+| `api/_lib/r2.ts` (+`r2GetObject`), `api/_lib/stocks/raw-cache.ts`                                                      | R2 raw cache                                                                                                                | 10         |
+| `api/_lib/stocks/security.ts`                                                                                          | Gathers the rule's facts and applies it                                                                                     | 11         |
+| `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`             | Normalization                                                                                                               | 12, 13     |
+| `api/_lib/stocks/finance-leases.ts`                                                                                    | EDGAR's finance-lease liability for each statement period                                                                   | 13b        |
+| `api/_lib/stocks/point-in-time-shares.ts`                                                                              | EDGAR's share count at each statement period's end                                                                          | 13c        |
+| `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                  | Row registry, the computer registry and `computeAll`                                                                        | 15         |
+| `src/utils/stocks/metrics/*.ts`                                                                                        | Building blocks and the Phase 1 rows                                                                                        | 14, 16–20  |
+| `src/utils/stocks/peer-figures.ts`                                                                                     | A peer's ranked figures through `computeAll` (server side)                                                                  | 19         |
+| `api/_lib/stocks/rates.ts`, `market.ts`, `peers.ts`, `lookup.ts`                                                       | I/O and orchestration                                                                                                       | 21–24      |
+| `api/stocks/lookup.ts`, `api/stocks/quote.ts`                                                                          | Endpoints                                                                                                                   | 24         |
+| `api/_lib/stocks/r2-maintenance.ts`, `scripts/stocks-purge-fmp.ts`, `scripts/stocks-r2-lifecycle.ts`                   | Licence purge, lifecycle rule; the tested merge and key selection                                                           | 25         |
+| `src/hooks/useViewMode.ts`, `ViewToggle.tsx`, `App.tsx`, `AppHeader/index.tsx`                                         | Third view                                                                                                                  | 26         |
+| `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts` | Fetching and route state                                                                                                    | 27         |
+| `src/components/Stocks/*`                                                                                              | The view                                                                                                                    | 28–31      |
+| `e2e/stocks.spec.ts`                                                                                                   | Owner-path E2E                                                                                                              | 32         |
 
 ---
 
 ## Phase 0: probes (no product code)
 
-**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 14, 18, 21, 22, 23, 24 and 33.
+**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33.
 
 Each probe:
 
@@ -632,6 +634,16 @@ export async function getCoverShares(
   cik: string,
   accession: string,
 ): Promise<{ count: number; end: string } | null>; // Task 24's split check: the dei cover count of one filing
+export const SHARES_TAG = 'CommonStockSharesOutstanding';
+export interface SharesOutstandingFacts {
+  cik: string;
+  facts: ConceptFact[]; // one per end, ascending; [] when the CIK has no all-class fact
+  fetchedAt: string;
+}
+export async function getSharesOutstandingFacts(
+  cik: string,
+  newestFilingDate?: string, // as getFinanceLeaseFacts
+): Promise<SharesOutstandingFacts>; // B2's point-in-time counts (the owner's decision, 2026-12-19), for the subject only; Task 13c fits them
 ```
 
 **Behaviour:**
@@ -646,6 +658,7 @@ export async function getCoverShares(
   - The cached value is checked with Zod on read; an invalid one fetches fresh. A read error fetches; a write error logs at `warn` and is dropped.
 - **Errors.** Any failure other than a 404 (an `EdgarHttpError`, a timeout, a network error or a malformed body), with no older copy to serve, throws. The caller decides what it costs: Task 24 for the subject, Task 23 for a peer. `EdgarNotConfiguredError` is thrown before any request.
 - **`getCoverShares`.** One request for `companyconcept/CIK{10-digit}/dei/EntityCommonStockSharesOutstanding.json`, through `acquireEdgarSlot` like the others, and not cached: it runs only after a recent split (Task 24). It returns the `units.shares` fact whose `accn` equals `accession`, as `{ count: val, end }`. A 404, or no fact with that accession (multi-class filers tag the cover count per class), returns null. Other failures throw as above.
+- **`getSharesOutstandingFacts`.** One request for `us-gaap/CommonStockSharesOutstanding`, from `units.shares`, with the lease tags' form filter and one-fact-per-end rule: the fact filed last wins, and keeps its `filed` date, which Task 13c's split rule reads. Redis `stocks:edgar:shares:v1:{cik}`, with the lease facts' freshness, refetch-after-a-new-filing, stale-copy and error rules. A 404 gives `facts: []`: multi-class filers often tag shares only per class, which `companyconcept` drops. Peers don't call it; they are ranked on today only.
 - **Why not `companyfacts`.** It is 3.9–8.2 MB per filer (As found, Phase 0) and would cost that for every peer. Phase 2's parity check brings it for the subject.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -656,6 +669,8 @@ export async function getCoverShares(
   - `serves a Redis copy under 24 h old without fetching`.
   - `a 2-hour-old copy is refetched when newestFilingDate is after its fetchedAt`.
   - `getCoverShares returns the fact with the matching accn; a 404 or no match → null; a 503 throws`.
+  - `getSharesOutstandingFacts reads units.shares, keeps the fact filed last for each end with its filed date, and caches under stocks:edgar:shares:v1:{cik}`.
+  - `getSharesOutstandingFacts on a 404 → facts [], not an error; on a 503 with a cached copy → that copy`.
   - `refetches a 30-hour-old copy, and serves that copy when the refetch gets a 503`.
   - `a 503 with no cached copy throws EdgarHttpError 503`.
   - `a malformed body throws`.
@@ -701,6 +716,7 @@ export async function getCoverShares(
     - the newest `Assets` end against the latest 10-Q `reportDate` (EDGAR's lag), and each request's time and size;
     - which forms carry the lease facts over the last three fiscal years: every 10-Q and 10-K (WMT), or 10-Ks only (AAPL), and the longest gap in days between two lease facts (Task 13b's `LEASE_FACT_CARRY_DAYS` must cover it).
     - A WMT 404 on every pre-842 tag means the tag names are wrong, and Task 4b's list is fixed before Task 13b.
+  - **Point-in-time share counts** (Task 4b's `getSharesOutstandingFacts`). For the lease-survey filers plus GOOGL, META and BRK-B: which of the last 12 quarter ends have a `CommonStockSharesOutstanding` fact, and each one's ratio to FMP's diluted weighted average for that quarter (Task 13c's band is 0.75–1.33). Also NVDA's facts around its 2024-06-10 split, with their `filed` dates, to check Task 13c's "split after filed" rule on real data.
   - **FERG's transition period.** FMP's annual and quarterly records around 2025-12-31: whether FMP posts a record for the five-month period of the 10-KT.
   - **XOM.** FMP profile's `cik`; `getSubmissionsProjection` on 2115436 and on 34088; whether 2115436 carries an 8-K12B, which would draw Task 9's redomicile label.
   - **Long history.** Whether `historical-price-eod/full` still stops at 5,000 rows on the Ultimate key (Basic did: AAPL from 2000-01-01 came back from 2007-02-05). And whether it honours `to`: AAPL with `from` 1996-01-01 and `to` 2010-12-31 must end on or before 2010-12-31 (Phase 0 only tried `from`).
@@ -733,6 +749,7 @@ export async function getCoverShares(
   - the lease survey: for each filer, whether FMP's debt lines already hold its finance leases. With none, Task 13b always adds EDGAR's figure. With any, stop (Owner gates): record the field that would tell those filers apart, if one exists, and the plan is amended before Task 13b (Task 4b's tags and request counts, a `lease:v2` key, Task 13b's table);
   - the date matches, EDGAR's lag and the lease requests' times;
   - which filers tag finance leases at year-end only, and the longest gap between two lease facts. A gap over 380 days changes `LEASE_FACT_CARRY_DAYS` before Task 13b;
+  - the share-count coverage: per filer, how many of 12 quarters have an EDGAR count inside the band, and NVDA's split check. A single-class filer with most quarters missing or outside the band is a stop: Task 13c's premise fails;
   - whether FMP posts a record for FERG's transition period (Task 24's 10-KT rule reads it);
   - XOM's CIKs and the 8-K12B;
   - the long history's row cap on Ultimate (Task 22);
@@ -843,7 +860,7 @@ export interface StatementPeriod {
   acceptedDate: string;
   filingDate: string;
   reportedCurrency: string;
-  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13); a CF name that IS or BS also uses gets a cf prefix (Task 12); plus financeLeaseLiability (Task 13b)
+  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13); a CF name that IS or BS also uses gets a cf prefix (Task 12); plus financeLeaseLiability (Task 13b) and sharesOutstandingPit (Task 13c)
   sources?: Record<string, string>; // a field that doesn't come from FMP names its source, e.g. financeLeaseLiability → "EDGAR FinanceLeaseLiability, 2026-10-31"
 }
 export interface StockSettings {
@@ -1534,7 +1551,7 @@ for each split (oldest first):
 
 **Share classes.** `share-classes.json` is `{ "BRK-B": { "ratio": 1500, "note": "Class B is 1/1,500 of a Class A share" } }`, with the BRK-A form as As found 1a decides. Every share count is multiplied by `ratio` when one applies.
 
-**Which counts.** `applyShareAdjustments` scales every share count a period holds: `weightedAverageShsOut` and `weightedAverageShsOutDil`, plus Task 14's point-in-time count if the owner picks the EDGAR option there.
+**Which counts.** `applyShareAdjustments` scales every share count a period holds: `weightedAverageShsOut` and `weightedAverageShsOutDil`, but not Task 13c's EDGAR count, which applies its own splits and class ratio.
 
 **Dividends.** `adjustDividendPayments` divides each payment dated before a split by that split's factor, unless As found 1a says FMP's `dividend` is already adjusted. In that case it passes the payment through, and the test says why.
 
@@ -1621,9 +1638,61 @@ export function applyFinanceLeases(
 - [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-finance-leases.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's finance leases to each statement period`. Then land 1b on `main` and push.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's finance leases to each statement period`.
 
 ---
+
+### Task 13c: EDGAR's point-in-time share count for each period
+
+**Why.** The owner's decision (2026-12-19; spec As found, Phase 0): a past period's share count is EDGAR's `CommonStockSharesOutstanding` at the period end, not FMP's weighted average over the period. BVPS history and past market caps then sit on the same basis as today's `shares-float` count. Apple at 2026-09-26: 14,532M outstanding, where the diluted weighted average is 14,720M.
+
+**Files:**
+
+- Create `api/_lib/stocks/point-in-time-shares.ts`
+- Test: `api/__tests__/stocks-point-in-time-shares.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** `SharesOutstandingFacts` (Task 4b); `NormalizedStatements` after `applyShareAdjustments` (Task 13); `SplitEvent` (Task 13); `LEASE_MATCH_DAYS` (Task 13b).
+- **Produces:**
+
+```ts
+export const PIT_SHARES_BAND = [0.75, 1.33] as const; // a count must sit within this multiple of the period's split-adjusted diluted weighted average
+export function applyPointInTimeShares(
+  s: NormalizedStatements, // split-adjusted and class-converted (Task 13)
+  facts: SharesOutstandingFacts | { unavailable: string },
+  splits: SplitEvent[],
+  classRatio: number | null, // share-classes.json's ratio for the quoted class; null for a single-class filer
+): NormalizedStatements; // sets values.sharesOutstandingPit and sources.sharesOutstandingPit on every period of both sets
+```
+
+**The rule for one period P.** "At P" means the fact whose `end` is nearest P's `date`, within `LEASE_MATCH_DAYS`. The first case that holds decides:
+
+| Case                                  | `sharesOutstandingPit`                                                    | `sources` entry                                                                                                  |
+| ------------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `facts` is `{ unavailable }`          | `missing` ("unavailable: EDGAR share counts {reason}")                    | none                                                                                                             |
+| `classRatio` is set and isn't 1 (BRK) | `missing` ("EDGAR's count mixes share classes; weighted average used")    | none                                                                                                             |
+| A fact at P                           | its value × the factor of every split dated after the fact's `filed` date | `"EDGAR CommonStockSharesOutstanding, {end}"`, plus `", × {factor} for the {date} split"` for each split applied |
+| No fact at P                          | `missing` ("EDGAR has no share count for {P date}")                       | none                                                                                                             |
+
+- **Why "after `filed`".** A filing states its share counts on the basis in force when it was filed (SEC Staff Accounting Bulletin Topic 4C restates them for a split before issuance), and the fact filed last wins (Task 4b). So only a split after that filing is missing from the count.
+- **The band check.** An `ok` count outside `PIT_SHARES_BAND` × P's `weightedAverageShsOutDil` becomes `missing` ("EDGAR's count differs from the weighted average by {x}%"), and `notes` gains one line naming those periods. It catches a one-class count, a unit error, and a split the row above missed. When P's weighted average is itself missing, the count stands, and its source ends `"; unchecked: no weighted average"`.
+- **No carry.** A period with no fact of its own falls back to its weighted average (Task 14), never an older count: unlike a lease balance, a share count moves every quarter with buybacks.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `AAPL 2026-09-26: a fact of 14,532.3M at P → 14,532.3M, with the EDGAR source`.
+  - `NVDA-shaped: 2,460M at 2024-04-28, filed 2024-05-29, then a 10-for-1 split on 2024-06-10 → 24,600M, with the split in the source`.
+  - `a count from a filing made after the split (a restated comparative) is not multiplied again`.
+  - `no fact within 7 days of P → missing "EDGAR has no share count for {date}", and no older count is carried`.
+  - `a GOOGL-shaped fact at 0.5× the period's diluted weighted average → missing with the 50% gap, and a note`.
+  - `P's weighted average missing → the count stands, labeled unchecked`.
+  - `BRK-B (class ratio 1,500) → every period missing "EDGAR's count mixes share classes"`.
+  - `facts unavailable → every period missing "unavailable: EDGAR share counts EDGAR 503"`.
+  - `facts [] (a 404) → every period missing "EDGAR has no share count for {date}"`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-point-in-time-shares.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's share counts to each statement period`. Then land 1b on `main` and push.
 
 ## Phase 1c: the engine
 
@@ -1729,13 +1798,13 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 - **"No debt"** when all three are 0 and `interestExpense` is 0 or missing: `noDebt` is true and net debt is minus the cash (the spec's `statements.ts` rules).
 - **A missing line** makes B4 `missing` with that line's reason. An "unavailable: EDGAR finance leases …" reason therefore reaches B5, B6, B13, B14 and every row built on them as state `unavailable` (Task 7's `missing`).
 
-**Point-in-time shares.** As found, Phase 0: FMP has no per-period point-in-time count. `enterprise-values` `numberOfShares` equals the period's `weightedAverageShsOut` in all 60 records probed (6 symbols, annual and quarterly), so it is the basic weighted average and is no longer fetched. **Open owner question; the default below stands until the owner answers.**
+**Point-in-time shares.** As found, Phase 0: FMP has no per-period point-in-time count. `enterprise-values` `numberOfShares` equals the period's `weightedAverageShsOut` in all 60 records probed (6 symbols, annual and quarterly), so it is the basic weighted average and is no longer fetched. **The owner's decision (2026-12-19): past periods take EDGAR's count at the period end** (Task 13c), so the history sits on the same basis as today's.
 
 - **Today** (market cap, today's BVPS): `inputs.sharesOutstanding` (FMP `shares-float`, dated by its source filing, Task 24). Without it, the latest quarter's `weightedAverageShsOutDil`, with the input labeled "weighted average of the latest quarter; lags buybacks". After a recent split Task 24 can't settle, it is `{ missing }`: B3 is `missing` with that reason, and there's no fallback.
   - **A count that disagrees with the statements.** When the class-converted count is outside 0.75–1.33× the latest quarter's split-adjusted, class-converted `weightedAverageShsOutDil`, the weighted average is used instead, labeled `"FMP's share count differs from the statements by {x}%; weighted average of the latest quarter"`. Buybacks don't move a count 25% in a quarter. The usual cause is a one-class count for a multi-class filer: GOOGL's Class A alone would be about half, and market cap, P/E and every EV row would be off about 2×. Task 6 records GOOGL's and BRK-B's basis.
-- **A past period** (BVPS history): its `weightedAverageShsOutDil`, labeled "weighted average; lags buybacks". Phase 2's parity check brings EDGAR's as-filed point-in-time counts (catalog B2's as-filed order).
-- The alternative put to the owner: Task 4b also fetches EDGAR's `CommonStockSharesOutstanding` (one more request), Task 13b fits it to each period the same way, and past periods use it, falling back to the weighted average where EDGAR has none (multi-class filers such as GOOGL, META and BRK tag shares per class, which `companyconcept` drops).
-- Every count is class-converted (Task 13) before use.
+- **A past period** (BVPS history, past market caps): `values.sharesOutstandingPit` (Task 13c), EDGAR's `CommonStockSharesOutstanding` at the period end, with its source. Apple at 2026-09-26: 14,532M, where the diluted weighted average is 14,720M.
+  - Where that value is `missing` (EDGAR lacks the period, or the filer has no all-class count), the period's `weightedAverageShsOutDil`, labeled "weighted average; lags buybacks".
+- Every count is class-converted (Task 13) before use; Task 13c converts its own.
 
 - [ ] **Step 1: Write the failing tests:**
   - `TTM sums four quarters`.
@@ -1744,7 +1813,8 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `market cap uses shares-float; without it the latest quarter's diluted weighted average, labeled "lags buybacks"`.
   - `a GOOGL-shaped shares-float count at 0.5× the diluted weighted average → the weighted average, labeled with the 50% gap; at 0.97× → shares-float`.
   - `sharesOutstanding { missing } (a split Task 24 couldn't settle) → B3 missing with its reason, and no weighted-average fallback`.
-  - `a past period's BVPS divides by that period's diluted weighted average, labeled`.
+  - `a past period's BVPS divides by its sharesOutstandingPit (EDGAR), with that source`.
+  - `a past period whose sharesOutstandingPit is missing divides by its diluted weighted average, labeled "weighted average; lags buybacks"`.
   - `B4 = shortTermDebt 100 + longTermDebt 400 + financeLeaseLiability 30 = 530, with the EDGAR source on the lease input`.
   - `B4 is missing when financeLeaseLiability is missing, and keeps its reason`.
   - `with financeLeaseLiability "unavailable: EDGAR finance leases EDGAR 503", the B4, B5 and B6 rows are unavailable naming EDGAR`.
@@ -2032,6 +2102,8 @@ export function computePeerFigures(
 - Not chosen: one point per quarterly statement (about 20 points in 5 years), which misses a selloff in the middle of a quarter.
 - **A past day's figures come from Task 14's `buildBlocks`, never from arithmetic of history's own.** For each set of statements in force (one per filing, about 40 in 10 years), history builds the inputs once, with `statements` cut to the periods whose session date is on or before the set's first day. Each day of the set then calls `buildBlocks(thoseInputs, quote)`, with a `Quote` whose price is that day's close, so a past EV has B4's finance-lease term, its "no debt" case and its unavailable rule, exactly as today's does. One pass over the days serves every key in `HISTORY_FIGURES`: each day's blocks are built once and every key reads them, so 10 years is about 2,500 calls in all, not 2,500 per key, all arithmetic.
   - `history.ts` imports `buildBlocks` from `src/utils/stocks/metrics/building-blocks.ts` (Task 14).
+  - **The share count on a past day.** `thoseInputs.sharesOutstanding` is the period in force's `sharesPointInTime` (EDGAR's count, Task 13c, else that period's diluted weighted average), so a past market cap uses the count at that balance-sheet date.
+  - **Today's point uses the same basis.** It takes today's count (Task 14) only when the newest period's `sharesOutstandingPit` is `ok`. Otherwise it takes the latest quarter's diluted weighted average, as the past points do, so one series never mixes the two bases: a multi-class filer's history stays on the weighted average throughout.
   - A day whose blocks give a figure `missing` or `unavailable` has no point for that figure. The series skips it; it never stands in a value without the missing term.
 - The series is labeled "on restated figures".
 - 15.3's point subtracts that week's `DFII10` from `inputs.macro`.
@@ -2049,6 +2121,7 @@ export function computePeerFigures(
     - `a 14:00 filing on a half day in EARLY_CLOSE_DATES joins the next session's close`.
     - `the daily series steps to a statement's figures on its session date, not before`.
     - `10 years of daily history call buildBlocks once per trading day, shared by all 11 keys` (a spy counts the calls).
+    - `a past day's 1.6:pb divides by the period in force's EDGAR count; today's point uses shares-float when the newest period's EDGAR count is ok, and the diluted weighted average when it is missing`.
     - `a past day's 1.8 uses that period's B4: on a WMT-shaped history, EV includes the period's EDGAR finance lease, and a period whose finance lease is missing leaves those days without a 1.8 point`.
     - `a Saturday acceptance joins Monday's close` (the first close on or after).
     - `percentile rank within 5 and 10 years on the yield form, a loss year included`.
@@ -2370,7 +2443,7 @@ export async function buildLookup(
 2. Fetch in parallel:
    - **Fresh every time:** splits, dividends, `earnings` (keeping `date` only) and `shares-float`.
    - **Through the raw cache:** annual and quarterly statements (the annual `limit` is 30, the quarterly 120), and the long history.
-   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` (Task 4b), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
+   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` and `getSharesOutstandingFacts(security.cik, newestFilingDate)` (Task 4b), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When the share facts throw, or there's no CIK, step 4 passes `{ unavailable }` to `applyPointInTimeShares`, past periods fall back to the weighted average, and the lookup still succeeds. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
    - **The rest:** `getQuote`, `getCurve`, `getMacroHistory`, `selectPeers`, and `historical-employee-count` as the `employees` block.
    - A quote failure leaves `quote: null`, and the page waits for the 60 s refresh. The lookup still succeeds.
    - A `shares-float` failure leaves `sharesOutstanding: null`, which falls back as Task 14 says, with a note naming the source.
@@ -2394,7 +2467,7 @@ export async function buildLookup(
    - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`. A cold fetch (no cached copy) made while the statement already lags writes `refetched-at` too, equal to its `fetched-at`. Without it the throttle has no timestamp to read, and every lookup in the next 12 h would refetch.
    - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
-4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `adjustDividendPayments`.
+4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts or `{ unavailable }`, the split list and the class ratio, then `adjustDividendPayments`.
 5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
 6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 4 adds the chain's as-of time.
 
@@ -2441,6 +2514,8 @@ export async function buildLookup(
     - `a statements timeout → LookupFailedError, so the endpoint answers 502, not 500`;
     - `splits 500 → LookupFailedError`;
     - `shares-float fails → sharesOutstanding null, with a note; the lookup succeeds`;
+    - `EDGAR share facts throw → every past period's sharesOutstandingPit is unavailable and BVPS history uses the weighted average, labeled; the lookup succeeds`;
+    - `applyPointInTimeShares runs after applyShareAdjustments, so the band check compares split-adjusted counts`;
     - `shares-float stamped today with an AAPL 10-K source → asOf is that 10-K's filingDate, not today`;
     - `NVDA two days after a 10-for-1, no filing since: FMP's count equals the cover count → × 10, labeled; equals cover × 10 → used as is; matches neither → sharesOutstanding { missing } and B3 missing, never the weighted average`;
     - `a split after the source filing with EDGAR 503 on the dei request → sharesOutstanding { missing } with the reason`;
@@ -2868,7 +2943,7 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **Peers' figures are computed on the server**, and the response carries only those figures. The browser still ranks the subject against them. Sending 20 peers' statements would put the response near Vercel's 4.5 MB cap.
 - **The response carries the latest 48 quarters**, not the cache's 120. No Phase 1 row reads further back.
 - **A peer whose data fails is dropped and replaced**, with a count in the labels. One bad peer doesn't blank the peer block.
-- **Point-in-time shares come from FMP's `shares-float` for today, and past periods use the diluted weighted average**, labeled "lags buybacks". `enterprise-values` is no longer fetched: its `numberOfShares` is the basic weighted average (As found, Phase 0). Open owner question (Task 14): the EDGAR alternative.
+- **Point-in-time shares come from FMP's `shares-float` for today, and from EDGAR's `CommonStockSharesOutstanding` for past periods** (the owner's decision, 2026-12-19; Task 13c), falling back to the diluted weighted average, labeled "lags buybacks", where EDGAR has none. `enterprise-values` is no longer fetched: its `numberOfShares` is the basic weighted average (As found, Phase 0).
 - **Finance leases, period by period (Task 13b):**
   - An EDGAR date within 7 days of FMP's period date is the same period.
   - A period with no lease fact of its own takes the newest earlier one within 380 days, labeled with its date. Many filers (AAPL) tag finance leases only at the fiscal year-end, while tagging `Assets` every quarter.
