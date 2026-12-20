@@ -26,6 +26,19 @@ describe('canonicalSymbol', () => {
     (s) => expect(canonicalSymbol(s)).toBeNull(),
   );
 
+  it.each(['KO.', 'KO/', 'BRK-', 'BRK--B', 'BRK.-B', 'BRK..B', 'BRK/.B'])(
+    'rejects %j (a trailing or doubled separator)',
+    (s) => expect(canonicalSymbol(s)).toBeNull(),
+  );
+
+  it.each([
+    ['BRK-B', 'BRK-B'],
+    ['bf-b', 'BF-B'],
+    ['BRK.B', 'BRK-B'],
+  ])('still accepts a single class separator: %j is %j', (input, out) =>
+    expect(canonicalSymbol(input)).toBe(out),
+  );
+
   it('accepts a 10-character symbol and rejects an 11-character one', () => {
     expect(canonicalSymbol('ABCDEFGHIJ')).toBe('ABCDEFGHIJ');
     expect(canonicalSymbol('ABCDEFGHIJK')).toBeNull();
@@ -38,12 +51,18 @@ describe('canonicalSymbol', () => {
 });
 
 describe('SYMBOL_PATTERN', () => {
-  it('matches what the lookup box allows and nothing else', () => {
+  it('describes a symbol after normalization, so raw input like ko or BRK/B fails it', () => {
     expect(SYMBOL_PATTERN.test('KO')).toBe(true);
     expect(SYMBOL_PATTERN.test('BRK.B')).toBe(true);
     expect(SYMBOL_PATTERN.test('BRK-B')).toBe(true);
     expect(SYMBOL_PATTERN.test('ko')).toBe(false);
     expect(SYMBOL_PATTERN.test('BRK/B')).toBe(false);
+  });
+
+  it('allows a dot that canonicalSymbol never returns, so a validator checks canonicalSymbol(x) === x', () => {
+    expect(SYMBOL_PATTERN.test('BRK.B')).toBe(true);
+    expect(canonicalSymbol('BRK.B')).not.toBe('BRK.B');
+    expect(canonicalSymbol('BRK-B')).toBe('BRK-B');
   });
 });
 

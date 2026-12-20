@@ -17,29 +17,53 @@
  * Pure and free of browser APIs: `api/` compiles this file.
  */
 
-/** What the lookup box accepts: a letter, then up to nine letters, digits, `.` or `-`. */
+/**
+ * The shape of a symbol after normalization: a letter, then up to nine
+ * letters, digits, `.` or `-`. Raw lookup-box input such as `ko` or `BRK/B`
+ * fails it until `canonicalSymbol` has normalized it. The pattern also allows
+ * `.`, which `canonicalSymbol` never returns, so a validator (a Zod request
+ * schema, say) checks `canonicalSymbol(x) === x`, not the bare pattern.
+ */
 export const SYMBOL_PATTERN = /^[A-Z][A-Z0-9.-]{0,9}$/;
+
+/** A doubled or trailing separator, in a symbol whose `.` and `/` are already `-`. */
+const MALFORMED_SEPARATOR = /--|(?:-$)/;
 
 /**
  * Trim, uppercase and turn a class separator (`.` or `/`) into `-`. Returns
- * null when the result fails `SYMBOL_PATTERN`.
+ * null when the result fails `SYMBOL_PATTERN`, ends in a separator or has two
+ * in a row (`KO.`, `BRK--B`, `BRK.-B`). No ticker in the SEC's
+ * `company_tickers.json` has either.
  */
 export function canonicalSymbol(input: string): string | null {
   const symbol = input.trim().toUpperCase().replaceAll(/[./]/g, '-');
-  return SYMBOL_PATTERN.test(symbol) ? symbol : null;
+  if (!SYMBOL_PATTERN.test(symbol) || MALFORMED_SEPARATOR.test(symbol)) {
+    return null;
+  }
+  return symbol;
 }
 
-/** Schwab quotes a class share with a slash: `BRK/B`. */
+/**
+ * Schwab quotes a class share with a slash: `BRK/B`. The argument must be a
+ * `canonicalSymbol` result. The result can hold a `/`, so a caller that puts
+ * it in a URL path segment must `encodeURIComponent` it.
+ */
 export function toSchwabSymbol(canonical: string): string {
   return canonical.replaceAll('-', '/');
 }
 
-/** Unusual Whales takes a dot: `BRK.B`. */
+/**
+ * Unusual Whales takes a dot: `BRK.B`. The argument must be a
+ * `canonicalSymbol` result.
+ */
 export function toUwSymbol(canonical: string): string {
   return canonical.replaceAll('-', '.');
 }
 
-/** EDGAR lists a class share with a hyphen, the canonical form: `BRK-B`. */
+/**
+ * EDGAR lists a class share with a hyphen, the canonical form: `BRK-B`. The
+ * argument must be a `canonicalSymbol` result.
+ */
 export function toEdgarTicker(canonical: string): string {
   return canonical;
 }
