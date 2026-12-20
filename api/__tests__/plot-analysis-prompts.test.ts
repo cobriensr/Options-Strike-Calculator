@@ -2098,8 +2098,8 @@ describe('plot-analysis-prompts.ts', () => {
         clause: 'a ratio significantly above 1.0 indicates a structural bias',
         plot: 'flow_q3_directional',
         tag: 'analysis_guidance',
-        old: 'a ratio significantly above 1.0 across the full dataset indicates a structural call-buying bias in SPX weekly options',
-        next: 'a ratio well above 1.0 across the full dataset would suggest a structural call-buying bias in SPX weekly options, a hypothesis since no test in the data checks the ratio',
+        old: 'a ratio significantly above 1.0 across the full dataset indicates a structural call-buying bias in SPX weekly options (common in trending bull markets)',
+        next: 'a ratio well above 1.0 across the full dataset would suggest a structural call-buying bias in SPX weekly options (common in trending bull markets), a hypothesis since no test in the data checks the ratio',
       },
       {
         clause: 'the flow signals that actually predict near-term direction',
