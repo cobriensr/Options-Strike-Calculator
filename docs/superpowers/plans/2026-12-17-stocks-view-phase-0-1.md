@@ -35,6 +35,9 @@ Every task's requirements include these.
 - No analyst data. Two rules:
   - `fmp-client.ts` refuses the catalog's banned endpoints: `/analyst-estimates`, price targets, `/grades*`, `/ratings-*`, the DCF endpoints, `/esg-ratings`, TipRanks, `/market-risk-premium` and their bulk files.
   - It deletes `epsEstimated`, `revenueEstimated`, `forwardPriceToEarningsGrowthRatio` and `priceToFairValue` from every record before returning it.
+- **Total debt is B4 everywhere** (owner decision, 2026-12-18; spec As found, Phase 0). FMP's `capitalLeaseObligations` (the total; WMT FY2026 22,333M = 2,487 + 19,846), `capitalLeaseObligationsCurrent`, `capitalLeaseObligationsNonCurrent`, `totalDebt` and `netDebt` (`totalDebt` − cash in all 70 probed records) hold operating leases as well as finance leases, so no code reads them.
+  - B4 is FMP's `shortTermDebt` + `longTermDebt` + the finance-lease liability EDGAR reports for the same period (Tasks 4b and 13b).
+  - A catalog row whose source names FMP `totalDebt` reads B4 instead.
 - US-dollar reporters only until Phase 9. The universe rule refuses the rest, as symbols and as peers.
 - All UW and Schwab traffic goes through `uwFetch` and `schwabFetch`. Phase 1's product code makes no UW calls at all.
 
@@ -66,24 +69,28 @@ Every task's requirements include these.
 
 **Constants (spec "Settings and constants")**
 
-| Constant                        | Value                                                                                                                                             |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| EDGAR rate                      | 8 requests a second across all instances; 4 per instance if Redis is down                                                                         |
-| FMP concurrency                 | 10 per lookup                                                                                                                                     |
-| Raw cache freshness             | 12 h                                                                                                                                              |
-| Refetch while FMP lags a filing | at most once every 5 min                                                                                                                          |
-| Newer-filing match              | `reportDate` more than 7 days after FMP's newest `date`                                                                                           |
-| Split-jump match                | within 20% of the factor                                                                                                                          |
-| Split test                      | only for factors ≥ 1.5 (or ≤ 1/1.5)                                                                                                               |
-| Recent-switcher window          | 5 years                                                                                                                                           |
-| Price refresh                   | 60 s while `marketOpen`                                                                                                                           |
-| Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s           |
-| `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                            |
-| Settings defaults               | hurdle 10%, margin of safety 25%                                                                                                                  |
-| Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request |
-| Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                       |
-| Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                         |
-| Peer fetch cap                  | at most 28 companies' FMP data per lookup (the 20 nearest plus 8 replacements), about 246 FMP calls in the worst case                             |
+| Constant                        | Value                                                                                                                                                                                                                         |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| EDGAR rate                      | 8 requests a second across all instances; 4 per instance if Redis is down                                                                                                                                                     |
+| FMP concurrency                 | 10 per lookup                                                                                                                                                                                                                 |
+| Raw cache freshness             | 12 h                                                                                                                                                                                                                          |
+| Refetch while FMP lags a filing | at most once every 5 min                                                                                                                                                                                                      |
+| Newer-filing match              | `reportDate` more than 7 days after FMP's newest `date`                                                                                                                                                                       |
+| Split-jump match                | within 20% of the factor                                                                                                                                                                                                      |
+| Split test                      | only for factors ≥ 1.5 (or ≤ 1/1.5)                                                                                                                                                                                           |
+| Recent-switcher window          | 5 years                                                                                                                                                                                                                       |
+| Price refresh                   | 60 s while `marketOpen`                                                                                                                                                                                                       |
+| Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s                                                                                       |
+| `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                                                                                                        |
+| Settings defaults               | hurdle 10%, margin of safety 25%                                                                                                                                                                                              |
+| Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request                                                                             |
+| Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                                                                                                   |
+| Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                                                                                                     |
+| Peer fetch cap                  | at most 28 companies' FMP data per lookup (the 20 nearest plus 8 replacements), about 274 FMP calls in the worst case                                                                                                         |
+| EDGAR finance-lease facts       | Redis, fresh for 24 h (sooner after a new filing), kept 7 days (a stale copy serves when a refetch fails); 7 `companyconcept` requests for the subject, 4 for a peer; one more (`dei` cover shares) only after a recent split |
+| Lease period match              | the EDGAR `end` nearest FMP's period `date`, within 7 days                                                                                                                                                                    |
+| Lease carry-forward             | any period carries the newest earlier EDGAR lease fact, at most 380 days older (annual-only taggers such as AAPL); a 0 needs no lease fact within 380 days either side                                                        |
+| EDGAR lag                       | the newest period of a set may run at most 200 days ahead of EDGAR's newest balance sheet                                                                                                                                     |
 
 **Coverage floors** (`vite.config.ts`, do not lower): `api/_lib/**` 95/98, endpoints 96/96, `src/utils/**` 96/98, `src/hooks/**` 94/97, `src/components/**` 87/94.
 
@@ -113,6 +120,8 @@ Every task's requirements include these.
   - Task 25 doesn't pass until the rule is in place and `--check` passes.
 - **Stop rule.** Stop and ask the owner before going on if any of these happens:
   - A Phase 0 or 1a probe contradicts something the spec relies on. Examples: FMP's cash-flow signs are mixed within a field; FMP's `capitalLeaseObligations*` include operating leases (Task 0.5); forced `tool_choice` doesn't return 400; EDGAR blocks Vercel's IPs.
+    - Phase 0 fired three: leases (the owner chose EDGAR's finance leases, 2026-12-18), two cash-flow fields that change sign (the owner kept the fixed multipliers and added the Q4 rule, 2026-12-19), and `enterprise-values` `numberOfShares` being the basic weighted average, not a count at period end (open: see Task 14, "Point-in-time shares").
+    - Task 6 adds two: FMP refuses `BRK-B`; or FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6 Step 4).
   - The R2 lifecycle can't be set.
   - The measured lookup exceeds 3 MB.
 
@@ -134,7 +143,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 | `src/utils/stocks/symbols.ts`                                                                                          | Canonical symbol and per-vendor forms (browser and server)                          | 1          |
 | `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                      | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas  | 2          |
 | `api/_lib/stocks/edgar-rate.ts`                                                                                        | Shared 8/s EDGAR limiter                                                            | 3          |
-| `api/_lib/stocks/edgar-client.ts`                                                                                      | `submissions` projection, Redis 1 h                                                 | 4          |
+| `api/_lib/stocks/edgar-client.ts`                                                                                      | `submissions` projection, Redis 1 h; finance-lease facts (`companyconcept`)         | 4, 4b      |
 | `src/utils/stocks/types.ts`, `result.ts`                                                                               | Shared types and state constructors                                                 | 7          |
 | `scripts/_lib/json-import-attributes.mjs`                                                                              | JSON-import scope check                                                             | 7          |
 | `src/utils/stocks/company-type.ts`, `company-types.json`, `applicability.ts`                                           | 10.0 and the §18 matrix                                                             | 8          |
@@ -142,6 +151,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 | `api/_lib/r2.ts` (+`r2GetObject`), `api/_lib/stocks/raw-cache.ts`                                                      | R2 raw cache                                                                        | 10         |
 | `api/_lib/stocks/security.ts`                                                                                          | Gathers the rule's facts and applies it                                             | 11         |
 | `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`             | Normalization                                                                       | 12, 13     |
+| `api/_lib/stocks/finance-leases.ts`                                                                                    | EDGAR's finance-lease liability for each statement period                           | 13b        |
 | `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                  | Row registry, the computer registry and `computeAll`                                | 15         |
 | `src/utils/stocks/metrics/*.ts`                                                                                        | Building blocks and the Phase 1 rows                                                | 14, 16–20  |
 | `src/utils/stocks/peer-figures.ts`                                                                                     | A peer's ranked figures through `computeAll` (server side)                          | 19         |
@@ -156,6 +166,8 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 ---
 
 ## Phase 0: probes (no product code)
+
+**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 14, 18, 21, 22, 23, 24 and 33.
 
 Each probe:
 
@@ -285,7 +297,7 @@ Commit only the script.
 
 **Interfaces:**
 
-- **Consumes:** As found, Phase 0, for each vendor's symbol form.
+- **Consumes:** As found, Phase 0, for each vendor's symbol form: EDGAR `BRK-B` (`company_tickers.json` has 524 hyphenated tickers and none with `.` or `/`), UW `BRK.B` (`BRK-B` and `BRK%2FB` return 422), Schwab `BRK/B` (`BRK.B` and `BRK-B` land under `invalidSymbols`). FMP's form wasn't probed, because Basic doesn't cover BRK-B. The canonical form stays `BRK-B`, and Task 6 checks it at FMP.
 - **Produces:**
 
 ```ts
@@ -311,9 +323,14 @@ it.each(['', '1ABC', 'TOOLONGSYMBOL1', 'KO$'])('rejects %j', (s) =>
   expect(canonicalSymbol(s)).toBeNull(),
 );
 it('converts BRK-B to each vendor form found in Phase 0', () => {
-  expect(toSchwabSymbol('BRK-B')).toBe(/* As found */);
-  expect(toUwSymbol('BRK-B')).toBe(/* As found */);
-  expect(toEdgarTicker('BRK-B')).toBe(/* As found */);
+  expect(toSchwabSymbol('BRK-B')).toBe('BRK/B');
+  expect(toUwSymbol('BRK-B')).toBe('BRK.B');
+  expect(toEdgarTicker('BRK-B')).toBe('BRK-B');
+});
+it('leaves a one-class symbol alone in every form', () => {
+  expect([toSchwabSymbol('KO'), toUwSymbol('KO'), toEdgarTicker('KO')]).toEqual(
+    ['KO', 'KO', 'KO'],
+  );
 });
 ```
 
@@ -361,8 +378,7 @@ export type FmpEndpoint =
   | 'financial-statement-symbol-list'
   | 'treasury-rates'
   | 'historical-employee-count'
-  | 'enterprise-values'
-  | 'shares-float';
+  | 'shares-float'; // no 'enterprise-values': its numberOfShares is the basic weighted average (As found, Phase 0), and its EV holds operating leases
 export class FmpError extends Error {
   readonly endpoint: FmpEndpoint;
 } // every FMP failure; callers catch this one class
@@ -532,7 +548,9 @@ export async function getSubmissionsProjection(
 - **The rows kept.** `filings` keeps every 8-K row read (Phase 5's governance reader reads their items), and the newest row of each other form. Every check the rule makes is "a form filed within N years", which the newest row answers. This keeps the cached value small: JPMorgan's `recent` block alone is 4.65 MB, mostly 424B2 and FWP rows.
   - `latestByForm` comes from every row read, so `recent` older than the window still counts.
   - Amendments (`/A`) don't count for 10-K or 10-Q.
+  - **A `10-KT` counts as a 10-K** in `latestByForm['10-K']`: it is the annual report for a transition period. FERG's newest annual report is a 10-KT for the five months to 2025-12-31, newer than its last 10-K (As found, Phase 0). The row keeps `form: '10-KT'`, and `filings` keeps the newest 10-K and the newest 10-KT as separate rows (one per form), so Task 24 can fall back to the plain 10-K.
   - An 8-K's `items` is split on `,`.
+- **A CIK can change.** EDGAR's `company_tickers.json` maps XOM to CIK 2115436, a holding company whose filings start in mid-2026; XOM's 10-K history sits under CIK 34088, which the file no longer lists (As found, Phase 0). The projection reads only the CIK it is given. Task 13b's rule keeps the missing history visible rather than reading it as zero.
 - **Caching.** Cache in Redis under `stocks:edgar:sub:v1:{cik}` for 3,600 s.
   - The cached value is validated with Zod on read.
   - A read error, or an invalid cached value, fetches fresh.
@@ -547,6 +565,7 @@ export async function getSubmissionsProjection(
     - rows from both appear.
   - `reads 60 months for a company incorporated outside the US`, with `stateOfIncorporation: 'L2'`.
   - `keeps the latest 10-K, 10-Q, DEF 14A, 20-F and 40-F from every row read, ignoring /A`.
+  - `a 10-KT newer than the last 10-K is latestByForm['10-K'], with form '10-KT', and filings still holds the newest plain 10-K`.
   - `splits 8-K items`, so `'2.02,9.01'` becomes `['2.02', '9.01']`.
   - `throws EdgarNotConfiguredError when SEC_USER_AGENT is unset, before fetching`.
   - `throws EdgarHttpError on 403 and on 503`.
@@ -565,9 +584,92 @@ export async function getSubmissionsProjection(
 - [ ] **Step 4: Run it again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the EDGAR submissions projection`.
 
+### Task 4b: EDGAR finance-lease facts (`companyconcept`)
+
+**Why.** The owner's lease decision (spec As found, Phase 0): B4's finance leases come from the SEC filings, never from FMP. This task fetches them; Task 13b fits them to FMP's periods.
+
+**Files:**
+
+- Modify `api/_lib/stocks/edgar-client.ts`
+- Test: `api/__tests__/stocks-edgar-leases.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** `acquireEdgarSlot` (Task 3); `limiterRedis`; Task 4's `SEC_USER_AGENT` handling, `EdgarNotConfiguredError` and `EdgarHttpError`.
+- **Produces:**
+
+```ts
+export const LEASE_TAGS_ASC842 = [
+  'FinanceLeaseLiability',
+  'FinanceLeaseLiabilityCurrent',
+  'FinanceLeaseLiabilityNoncurrent',
+] as const;
+export const LEASE_TAGS_PRE842 = [
+  'CapitalLeaseObligations',
+  'CapitalLeaseObligationsCurrent',
+  'CapitalLeaseObligationsNoncurrent',
+] as const; // the tags before ASC 842 (2019); Task 6 confirms the names on WMT
+export const BALANCE_SHEET_TAG = 'Assets'; // marks which period ends EDGAR has a balance sheet for
+export interface ConceptFact {
+  end: string;
+  value: number;
+  form: string;
+  filed: string;
+}
+export interface FinanceLeaseFacts {
+  cik: string;
+  scope: 'full' | 'recent';
+  byTag: Record<string, ConceptFact[]>; // one fact per end, ascending; a tag the CIK never reported is []
+  balanceSheetEnds: string[]; // the end dates of the CIK's Assets facts, ascending
+  fetchedAt: string;
+}
+export async function getFinanceLeaseFacts(
+  cik: string,
+  scope: 'full' | 'recent',
+  newestFilingDate?: string, // the projection's newest 10-Q, 10-K or 10-KT filingDate (Task 24); a cached copy fetched before it is refetched
+): Promise<FinanceLeaseFacts>;
+export async function getCoverShares(
+  cik: string,
+  accession: string,
+): Promise<{ count: number; end: string } | null>; // Task 24's split check: the dei cover count of one filing
+```
+
+**Behaviour:**
+
+- **Requests.** One `https://data.sec.gov/api/xbrl/companyconcept/CIK{10-digit}/us-gaap/{tag}.json` per tag, each through `acquireEdgarSlot`, with the `SEC_USER_AGENT` header and a 10 s timeout.
+  - `full`, for the subject: the six lease tags and `Assets`, 7 requests. The subject's 10-year own history reaches back before ASC 842.
+  - `recent`, for a peer: the three ASC 842 tags and `Assets`, 4 requests. A peer is ranked on its latest quarter only.
+  - A 404 means the CIK never reported that tag. Its list is `[]`; it is not an error.
+- **The projection.** From `units.USD` only, keep facts whose `form` is `10-K`, `10-KT`, `10-Q` or one of their `/A` amendments. One fact per `end`: the one filed last wins, so a restated comparative replaces the first-filed value. Facts with a `start` (a duration) are dropped; these tags are balances.
+- **Caching.** Redis `stocks:edgar:lease:v1:{cik}:{scope}`, kept 7 days. A copy fetched under 24 h ago is served as it is, unless `newestFilingDate` is after its `fetchedAt`: a filing that landed since then is refetched for, so its quarter doesn't read as "as of {older end}".
+  - An older copy is refetched. If the refetch throws, the older copy is served, with its own `fetchedAt`, so Task 13b's labels show its date.
+  - The cached value is checked with Zod on read; an invalid one fetches fresh. A read error fetches; a write error logs at `warn` and is dropped.
+- **Errors.** Any failure other than a 404 (an `EdgarHttpError`, a timeout, a network error or a malformed body), with no older copy to serve, throws. The caller decides what it costs: Task 24 for the subject, Task 23 for a peer. `EdgarNotConfiguredError` is thrown before any request.
+- **`getCoverShares`.** One request for `companyconcept/CIK{10-digit}/dei/EntityCommonStockSharesOutstanding.json`, through `acquireEdgarSlot` like the others, and not cached: it runs only after a recent split (Task 24). It returns the `units.shares` fact whose `accn` equals `accession`, as `{ count: val, end }`. A 404, or no fact with that accession (multi-class filers tag the cover count per class), returns null. Other failures throw as above.
+- **Why not `companyfacts`.** It is 3.9–8.2 MB per filer (As found, Phase 0) and would cost that for every peer. Phase 2's parity check brings it for the subject.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `full fetches the six lease tags and Assets; recent fetches the three ASC 842 tags and Assets`.
+  - `a 404 tag is an empty list, and the other tags still return`.
+  - `keeps USD facts from 10-K, 10-KT, 10-Q and their amendments; drops an 8-K fact, an S-1 fact and a non-USD unit`.
+  - `two facts for one end keep the one filed later`.
+  - `serves a Redis copy under 24 h old without fetching`.
+  - `a 2-hour-old copy is refetched when newestFilingDate is after its fetchedAt`.
+  - `getCoverShares returns the fact with the matching accn; a 404 or no match → null; a 503 throws`.
+  - `refetches a 30-hour-old copy, and serves that copy when the refetch gets a 503`.
+  - `a 503 with no cached copy throws EdgarHttpError 503`.
+  - `a malformed body throws`.
+  - `an invalid cached value fetches fresh; a Redis read error fetches; a write error logs and continues`.
+  - `throws EdgarNotConfiguredError when SEC_USER_AGENT is unset, before fetching`.
+  - `every request goes through acquireEdgarSlot`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-edgar-leases.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Fetch EDGAR's finance-lease facts`.
+
 ### Task 5: Land 1a's code
 
-- [ ] **Step 1:** Land Tasks 1–4 on `main` and push. `npm run review` must have passed on the worktree head.
+- [ ] **Step 1:** Land Tasks 1–4b on `main` and push. `npm run review` must have passed on the worktree head.
 
 ### Task 6: The 1a probes (after G1)
 
@@ -587,7 +689,21 @@ export async function getSubmissionsProjection(
     - For NVDA (10-for-1, 2024-06-10), AAPL (4-for-1, 2020-08-31) and WMT (3-for-1, 2024-02-26): print the quarterly `weightedAverageShsOutDil` with each record's `acceptedDate`, around the split.
     - Print NVDA's `/dividends` `dividend` before the split.
     - For TR and CBSH: print `/splits` with `splitType`, and diluted shares around each stock dividend.
-  - **Share basis.** For BRK-B and GOOGL: print `weightedAverageShsOutDil`, `enterprise-values` `numberOfShares`, `shares-float` `outstandingShares` and profile `marketCap` against price × shares.
+  - **Share basis.** For BRK-B and GOOGL: print `weightedAverageShsOutDil`, `shares-float` `outstandingShares` and profile `marketCap` against price × shares.
+  - **FMP's symbol form.** `profile` and `quote` for `BRK-B` and `BF-B`. A refusal is a stop: the canonical form (Task 1) assumes FMP takes the hyphen. Also Schwab's quote for `BRK/B` sent URL-encoded (`BRK%2FB`), as Task 22 sends it: Phase 0 sent it raw.
+  - **Lease survey** (Task 4b's client, plus raw `companyconcept` calls for the extra tags). The filers: WMT, AAPL, AMZN, COST, KR, TGT, HD, FDX, UPS, DAL, UAL, CVS, KO, DUK, XOM on both CIKs, and two or three filers the probe finds with a combined debt-and-finance-lease line (a `LongTermDebtAndCapitalLeaseObligations` fact in their latest 10-K). For each, at the latest fiscal year, the latest quarter and the last fiscal year before 2019, print:
+    - FMP's `shortTermDebt` and `longTermDebt`;
+    - Task 4b's six lease tags and `Assets`;
+    - EDGAR's `LongTermDebtCurrent`, `LongTermDebtNoncurrent`, `LongTermDebt`, `DebtCurrent`, `ShortTermBorrowings`, `CommercialPaper`, `LongTermDebtAndCapitalLeaseObligations` and `LongTermDebtAndCapitalLeaseObligationsCurrent`;
+    - `FinanceLeaseLiabilityCurrentStatementOfFinancialPositionExtensibleList` and its `Noncurrent` pair, if `companyconcept` serves them (they name the balance-sheet line that holds the leases);
+    - the verdict: whether FMP's `shortTermDebt` or `longTermDebt` already holds the finance leases, with the arithmetic that shows it;
+    - FMP's period `date` against EDGAR's `end` (AAPL and COST keep 52- and 53-week years);
+    - the newest `Assets` end against the latest 10-Q `reportDate` (EDGAR's lag), and each request's time and size;
+    - which forms carry the lease facts over the last three fiscal years: every 10-Q and 10-K (WMT), or 10-Ks only (AAPL), and the longest gap in days between two lease facts (Task 13b's `LEASE_FACT_CARRY_DAYS` must cover it).
+    - A WMT 404 on every pre-842 tag means the tag names are wrong, and Task 4b's list is fixed before Task 13b.
+  - **FERG's transition period.** FMP's annual and quarterly records around 2025-12-31: whether FMP posts a record for the five-month period of the 10-KT.
+  - **XOM.** FMP profile's `cik`; `getSubmissionsProjection` on 2115436 and on 34088; whether 2115436 carries an 8-K12B, which would draw Task 9's redomicile label.
+  - **Long history.** Whether `historical-price-eod/full` still stops at 5,000 rows on the Ultimate key (Basic did: AAPL from 2000-01-01 came back from 2007-02-05). And whether it honours `to`: AAPL with `from` 1996-01-01 and `to` 2010-12-31 must end on or before 2010-12-31 (Phase 0 only tried `from`).
   - **Price basis.** NVDA's `historical-price-eod/full` close for the week around 2024-06-10, to confirm FMP's close is split-adjusted (`DailyClose.close`, Task 7).
   - **Company screener.** Find the path and filters that select by industry, a market-cap range and the exchanges. Print a row's fields.
   - **Transcripts and 13F.** The endpoint paths and their fields, recorded for Phases 2 and 5.
@@ -599,6 +715,7 @@ export async function getSubmissionsProjection(
 - [ ] **Step 2: Commit it, land it on `main`, then run it from the main checkout.** `npx tsx scripts/_probe-stocks-universe.ts`. Save the output to `probe-out/universe/`.
 - [ ] **Step 3: Check EDGAR from a Vercel preview.**
   - On the branch `probe/stocks-edgar`, add `api/stocks/edgar-probe.ts`. It is `withDbReader(…, 'public', …)` with no parameters and calls `getSubmissionsProjection('0000320193')`. It returns `{ ok, status, ms, rows }` and no other data.
+  - It ships with `api/__tests__/stocks-edgar-probe.test.ts` (projection mocked: a success gives `ok: true` and the row count, and an `EdgarHttpError` 403 gives `ok: false, status: 403`), so the commit passes the gate and the per-file coverage floor on its own branch like any endpoint. Both files are deleted with the branch.
   - Push the branch. Read the preview URL with `get_access_to_vercel_url` or the owner's browser.
   - Record the result, then delete the branch, both locally and on the remote.
   - A 403 or a timeout is a stop.
@@ -612,6 +729,13 @@ export async function getSubmissionsProjection(
   - the ETN, baby-bond, preferred and warrant signals;
   - the FERG 8-K12B check;
   - the old-record counts, and the employee-count fields;
+  - FMP's form for BRK-B and BF-B;
+  - the lease survey: for each filer, whether FMP's debt lines already hold its finance leases. With none, Task 13b always adds EDGAR's figure. With any, stop (Owner gates): record the field that would tell those filers apart, if one exists, and the plan is amended before Task 13b (Task 4b's tags and request counts, a `lease:v2` key, Task 13b's table);
+  - the date matches, EDGAR's lag and the lease requests' times;
+  - which filers tag finance leases at year-end only, and the longest gap between two lease facts. A gap over 380 days changes `LEASE_FACT_CARRY_DAYS` before Task 13b;
+  - whether FMP posts a record for FERG's transition period (Task 24's 10-KT rule reads it);
+  - XOM's CIKs and the 8-K12B;
+  - the long history's row cap on Ultimate (Task 22);
   - the preview's EDGAR result.
 - [ ] **Step 5: Commit:** `docs(spec): Record the stocks Phase 1a probe results`.
 
@@ -719,7 +843,8 @@ export interface StatementPeriod {
   acceptedDate: string;
   filingDate: string;
   reportedCurrency: string;
-  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13)
+  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13); a CF name that IS or BS also uses gets a cf prefix (Task 12); plus financeLeaseLiability (Task 13b)
+  sources?: Record<string, string>; // a field that doesn't come from FMP names its source, e.g. financeLeaseLiability → "EDGAR FinanceLeaseLiability, 2026-10-31"
 }
 export interface StockSettings {
   hurdleRate: number;
@@ -745,7 +870,7 @@ export interface DividendPayment {
 }
 export interface SharesOutstanding {
   count: number; // class-converted (share-classes.json)
-  asOf: string;
+  asOf: string | null; // the source filing's filingDate (Task 24); null when it can't be matched. FMP's own date field is a daily refresh stamp
   source: string; // 'FMP shares-float', or for a peer 'FMP screener market cap ÷ price'
 }
 export interface PeerFigures {
@@ -767,7 +892,7 @@ export interface StockInputs {
   security: SecurityRecord;
   statements: NormalizedStatements;
   splits: SplitEvent[];
-  sharesOutstanding: SharesOutstanding | null; // null when shares-float fails; B2 falls back (Task 14)
+  sharesOutstanding: SharesOutstanding | { missing: string } | null; // null when shares-float fails: B2 falls back (Task 14). { missing } after a split Task 24 can't settle: B3 is missing, no fallback
   dividends: Block<DividendPayment[]>;
   priceHistory: Block<DailyClose[]>;
   peers: Block<PeerSet>;
@@ -794,7 +919,7 @@ export function missing(
   id: string,
   reason: string,
   inputs?: MetricInput[],
-): MetricResult;
+): MetricResult; // a reason that starts "unavailable: " gives state 'unavailable': an input whose source failed (Task 13b's EDGAR leases) stays unavailable through every row it reaches
 export function unavailable(
   id: string,
   source: string,
@@ -823,7 +948,8 @@ export function apiCompiledFiles(root)                            // api/**/*.ts
     - each constructor sets its state;
     - `notBuilt('2.6', 'P3').reason === 'arrives in P3'`, and the `'Later'`, `'deferred'` and `'paper'` wordings;
     - `unavailable('7.1', 'FMP dividends', 'timed out').reason === 'unavailable: FMP dividends timed out'`;
-    - `safeDivide` turns a zero denominator into `{ kind: 'na', reason }`, and a missing input into `missing`.
+    - `safeDivide` turns a zero denominator into `{ kind: 'na', reason }`, and a missing input into `missing`;
+    - `missing('B4', 'unavailable: EDGAR finance leases EDGAR 503').state === 'unavailable'`, and any other reason gives `missing`.
   - `json-import-attributes.test.mjs` (in the `// @vitest-environment node` style of `eslint-api-src-scope.test.mjs`):
     - fixtures that flag `import a from './a.json'`, `export { default } from './a.json'` and `import('./a.json')`;
     - fixtures that pass `import a from './a.json' with { type: 'json' }` and `import type`;
@@ -892,7 +1018,7 @@ export function notApplicableReason(
   - bank: 1.24, 2.8, 2.20, 3.7, 4.9 to 4.11, 6.12, 6.13, and the Altman, Beneish, Sloan-accruals, G-score and Piotroski rows (by their catalog ids);
   - insurer: 1.24, 2.20 and 4.9 to 4.11, plus the bank's rows wherever §19's insurer cell reads "The same" (items 2 and 7: 2.8, 6.12 and 6.13);
   - lender_broker: the bank's list. §18 treats lenders and brokers "As banks", and §19 has no column for them, so they take the bank's. Plan call: GS, SCHW and AXP get P/E and P/TBV in Summary item 3, and no interest coverage, whose interest expense is an operating cost for a broker-dealer;
-  - FCF per share in item 7 is a series of 5.1, not a row, so Task 20 shows that figure `na` for banks, lenders and brokers, and insurers.
+  - FCF per share in item 7 is a series of 5.1, not a row (`5.1:fcfPerShare`, Task 20), so Task 20 shows that figure `na` for banks, lenders and brokers, and insurers.
 - It also covers the unprofitable and recent-IPO rows.
 - The reason names the "Use instead" rows, e.g. `"n/a for banks: use P/TBV against ROTCE (10.9)"`.
 
@@ -908,7 +1034,7 @@ export function notApplicableReason(
   - `6022 with FMP sector 'Technology' → bank with label`.
   - Applicability:
     - bank: `1.8`, `4.13`, `3.16` and `4.10` give reasons, and `1.1` gives null;
-    - §19's rows: a bank's `4.9`, `1.24` and `3.7` give reasons; an insurer's `4.9` and `1.24` give reasons, and its `3.7` gives null;
+    - §19's rows: a bank's `4.9`, `1.24` and `3.7` give reasons; an insurer's `4.9`, `1.24` and `3.7` give reasons (3.7 through §18, whose insurer row is "The same list" as banks), and its `1.1` gives null;
     - lender_broker matches bank on `1.8`, and on §19's `4.9` and `3.7`;
     - fee_financial: `3.16` gives a reason, and `1.8` gives null;
     - REIT: `1.1`, `1.7` and `1.9` give reasons;
@@ -1177,13 +1303,18 @@ export async function resolveSecurity(
   fmp: FmpSession,
   today: string,
 ): Promise<SecurityResult>;
+export async function ciksForTickers(
+  edgarTickers: readonly string[],
+): Promise<Map<string, string | null>>; // one read of the R2 copy of company_tickers.json for the whole list; Task 23 calls it once for the peers
+export async function cikForTicker(edgarTicker: string): Promise<string | null>; // ciksForTickers([edgarTicker]), for the subject
 ```
 
 **Behaviour:**
 
 - **Fetching.** `profile` comes first, because it carries the CIK. Then, in parallel: `sec-profile`, the quarterly `income-statement` with `limit: 1`, and the projection by CIK.
-  - The CIK comes from the profile's `cik`, if As found confirms the field. Otherwise it comes from EDGAR's `company_tickers.json`, cached in R2 for 24 h under `stocks/edgar/company-tickers.json.gz`.
-  - With no CIK from either source, the fact is `edgar: { status: 'no_filer' }`.
+  - The CIK comes from the profile's `cik`: As found, Phase 0 confirms the field, a 10-digit zero-padded string. When it is blank, the CIK comes from `cikForTicker(toEdgarTicker(symbol))`, which reads EDGAR's `company_tickers.json`, cached in R2 for 24 h under `stocks/edgar/company-tickers.json.gz`.
+  - With no CIK from either source, the fact is `edgar: { status: 'no_filer' }`. "No CIK" means the list was read and lacks the ticker (`null`), not that the list couldn't be read.
+  - On an R2 miss, `ciksForTickers` fetches `https://www.sec.gov/files/company_tickers.json` through `acquireEdgarSlot`, with the `SEC_USER_AGENT` header and a 10 s timeout, and writes the R2 copy. Its failures throw Task 4's errors: `EdgarNotConfiguredError`, or `EdgarHttpError` and the like. `resolveSecurity` maps such a throw exactly as the projection's errors below, so EDGAR being down gives `unreachable` (a US company proceeds with the partial banner and `cik: null`), never `no_filer` and never a 500.
 - **Currency fallback.** With no statement, `reportedCurrency` comes from the symbol-list row, through the raw cache at 24 h.
 - **EDGAR's outcomes** map to the fact's status. Every error the projection can throw maps to one, so none escapes as a 500:
   - `EdgarNotConfiguredError` → `unconfigured`;
@@ -1207,6 +1338,9 @@ export async function resolveSecurity(
   - `malformed projection → unreachable, logged at error`.
   - `EDGAR 404 → refused no_sec_filer`.
   - `no CIK from profile or company_tickers → refused no_sec_filer`.
+  - `blank profile cik, R2 copy expired, www.sec.gov 503 → unreachable, a US company accepted with the partial banner and cik null; never no_sec_filer`.
+  - `cikForTicker('BRK-B') reads the cached company_tickers.json; an unknown ticker → null`.
+  - `ciksForTickers of 20 tickers reads company_tickers.json from R2 once, and maps an unknown one to null`.
   - `reportedCurrency CAD → refused currency`.
   - `recent IPO with no statements takes the symbol-list currency`.
   - `recent IPO with no symbol-list row passes under the IPO label only`.
@@ -1229,16 +1363,23 @@ export async function resolveSecurity(
 ```ts
 // statement-fields.ts: the lists the rules read
 export const GOING_CONCERN_FIELDS: readonly string[]; // revenue, totalAssets, weightedAverageShsOutDil, weightedAverageShsOut, netCashProvidedByOperatingActivities, totalLiabilities
-export const OFTEN_ZERO_FIELDS: readonly string[]; // goodwill, intangibleAssets, preferredStock, minorityInterest, researchAndDevelopmentExpenses, commonStockRepurchased, commonDividendsPaid, preferredDividendsPaid, inventory, shortTermDebt, longTermDebt, capitalLeaseObligationsCurrent, capitalLeaseObligationsNonCurrent, longTermInvestments, acquisitionsNet, stockBasedCompensation; plus the fields As found 0.5 shows hold real zeros
+export const OFTEN_ZERO_FIELDS: readonly string[]; // goodwill, intangibleAssets, preferredStock, minorityInterest, researchAndDevelopmentExpenses, commonStockRepurchased, commonDividendsPaid, preferredDividendsPaid, inventory, shortTermDebt, longTermDebt, longTermInvestments, totalInvestments, acquisitionsNet
+// As found, Phase 0: stockBasedCompensation is out (WMT's and JPM's 0 in every record is false), capitalLeaseObligations* are out (never read),
+// totalInvestments is in (WMT's 0 is real: cashAndShortTermInvestments equals cash)
 export const FINANCIAL_NA_FIELDS: readonly string[]; // costOfRevenue, grossProfit, operatingIncome, totalCurrentAssets, totalCurrentLiabilities
 export const NO_CLASSIFIED_BALANCE_SHEET: readonly CompanyType[]; // bank, insurer, lender_broker, reit (catalog finding 3; §18)
-export const OUTFLOW_SIGN: Readonly<Record<string, 1 | -1>>; // from As found: -1 where FMP reports an outflow negative
+export const OUTFLOW_SIGN: Readonly<Record<string, 1 | -1>>; // As found, Phase 0 (the owner kept these, 2026-12-19):
+// capitalExpenditure −1, investmentsInPropertyPlantAndEquipment −1, commonDividendsPaid −1, netDividendsPaid −1,
+// preferredDividendsPaid −1 (FMP's 0 everywhere hid its sign; assumed as commonDividendsPaid), commonStockRepurchased −1,
+// acquisitionsNet −1 (a signed net: + after a net cash inflow, so it reads negative), incomeTaxesPaid +1 (a net refund stays negative),
+// interestPaid +1. 6.12's debt repayments (Phase 2) have no FMP field seen yet
+export const FLOW_STATEMENT_FIELDS: readonly string[]; // every income-statement and cash-flow field the catalog reads, by its stored name (cfInventory, cfNetIncome, …): the fields the Q4 rule covers
+// OFTEN_ZERO_FIELDS' inventory is the BS balance; the CF change is cfInventory, which isn't in the list
 // statements.ts
 export interface RawStatementSet {
   income: unknown[];
   balance: unknown[];
   cashFlow: unknown[];
-  enterpriseValues: unknown[] | null; // null when that call failed
 } // one period kind, FMP records
 export interface NormalizedStatements {
   annual: StatementPeriod[];
@@ -1257,24 +1398,34 @@ export function normalizeStatements(
 **Behaviour:**
 
 - **Records.** Each statement's records go through `partitionRecords` (Task 2). The good ones are joined per period on `date` and `period`, and periods are ordered oldest first.
+- **Names two statements share.** FMP reuses four value-field names across statements, with different meanings (Phase 0 probe output, the same four for WMT, AAPL and KO):
+  - `inventory` and `accountsReceivables` are the balance in `BS` but the period's change in `CF` (WMT FY2026: 58,851M and −1,443M).
+  - `netIncome` is to common in `IS` but includes the noncontrolling interest in `CF` (WMT: 21,893M and 22,270M).
+  - `depreciationAndAmortization` is in both `IS` and `CF`.
+  - So the join never lets one overwrite another. `IS` and `BS` fields keep FMP's names. A `CF` field whose name also appears in `IS` or `BS` is stored with a `cf` prefix: `cfInventory`, `cfAccountsReceivables`, `cfNetIncome`, `cfDepreciationAndAmortization`. A `BS` field whose name also appears in `IS` gets a `bs` prefix (none today).
+  - The rule goes by name, not a fixed list. A collision beyond these four is prefixed the same way, and `notes` gets `"FMP's {statement} {field} also appears in another statement; stored as {prefixed}"`.
+  - A row reads the statement its catalog Inputs cell names: `CF` `netIncome` is `cfNetIncome` (3.7), and B8's D&A "from the cash-flow statement" is `cfDepreciationAndAmortization`. `IS` `netIncome` stays `netIncome` (B2's EPS, 1.1, 3.3).
 - **Duplicates.** When two records share `date` and `period`, the one with the later `acceptedDate` wins (FMP's restatement), and `notes` gets `"FMP sent two {period} {date} records; kept the later filing"`.
-- **Share counts per period.** Each period's `values.numberOfShares` comes from the `enterpriseValues` record with the same `date`: FMP's point-in-time count (catalog B2). With no such record, or with `enterpriseValues: null`, it is `missing` ("no point-in-time share count from FMP"), and Task 14 falls back.
+- **Fields no code may read.** `capitalLeaseObligations`, `capitalLeaseObligationsCurrent`, `capitalLeaseObligationsNonCurrent`, `totalDebt` and `netDebt` are left out of `values`: each holds operating leases (Global Constraints). The zero rule's "debt lines" are `shortTermDebt` and `longTermDebt`.
 - **Fields that don't exist for the type.** For a company type in `NO_CLASSIFIED_BALANCE_SHEET`, every `FINANCIAL_NA_FIELDS` field is `na` ("n/a for {type}: no such line in its statements, catalog finding 3"), whatever FMP sends, zero or not. Catalog finding 3 says these lines "must not be attempted, whatever FMP's `totalCurrentAssets` or `ebit` show"; FMP fills them for banks with figures of its own. So a bank's gross margin (3.5), EBIT-margin stability (3.6), EBIT ÷ EV (1.13) and EBIT growth (5.1) are `na`, never a number. This runs before the zero rule. Probe 0.1 prints JPM's values, and As found records them.
 - Every period passes the zero rule, not just the latest. The rule's cases:
 
-| Field                                                                                              | A zero becomes                                                                                                                                               |
-| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| A going-concern field                                                                              | `missing` ("reported as 0")                                                                                                                                  |
-| `interestExpense` while debt lines sum above 0                                                     | `missing` ("0 while the company has debt")                                                                                                                   |
-| `capitalExpenditure` or `depreciationAndAmortization` while `propertyPlantEquipmentNet` is above 0 | `missing`                                                                                                                                                    |
-| `costOfRevenue`, when `grossProfit` equals `revenue` for a non-financial company                   | `missing`                                                                                                                                                    |
-| `shortTermInvestments`, checked against the total                                                  | the value 0 when `cashAndShortTermInvestments` equals `cashAndCashEquivalents`; otherwise `missing`. A company with none keeps its net debt (B5) and EV (B6) |
-| An often-zero field                                                                                | the value 0                                                                                                                                                  |
-| Any other field                                                                                    | `missing` ("reported as 0; unchecked"), as the catalog's source tag X says. A field joins `OFTEN_ZERO_FIELDS` only when a probe shows it holds real zeros    |
+| Field                                                                                                                               | A zero becomes                                                                                                                                               |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A going-concern field                                                                                                               | `missing` ("reported as 0")                                                                                                                                  |
+| `interestExpense` while debt lines sum above 0                                                                                      | `missing` ("0 while the company has debt")                                                                                                                   |
+| `capitalExpenditure`, `depreciationAndAmortization` or `cfDepreciationAndAmortization` while `propertyPlantEquipmentNet` is above 0 | `missing`                                                                                                                                                    |
+| `costOfRevenue`, when `grossProfit` equals `revenue` for a non-financial company                                                    | `missing`                                                                                                                                                    |
+| `shortTermInvestments`, checked against the total                                                                                   | the value 0 when `cashAndShortTermInvestments` equals `cashAndCashEquivalents`; otherwise `missing`. A company with none keeps its net debt (B5) and EV (B6) |
+| An often-zero field                                                                                                                 | the value 0                                                                                                                                                  |
+| Any other field                                                                                                                     | `missing` ("reported as 0; unchecked"), as the catalog's source tag X says. A field joins `OFTEN_ZERO_FIELDS` only when a probe shows it holds real zeros    |
 
 - **Malformed records.** A record `partitionRecords` puts in `invalid`, or one that lacks `acceptedDate`, `filingDate` or `reportedCurrency`, throws `FmpPayloadError` when its `date` falls within the latest 12 quarters or 3 fiscal years. An older one is dropped, and `notes` gets `"Dropped N malformed FMP records, the newest dated {date}"`. One bad 1996 record can't fail every lookup of an old company. A bad record with no readable `date` counts as recent.
 
 - Outflows: an outflow value is multiplied by its `OUTFLOW_SIGN`, so every outflow is a positive amount. The net fields and the section totals keep "positive = cash in".
+- **The Q4 rule** (As found, Phase 0; the owner approved it 2026-12-19). FMP derives a quarterly `Q4` flow value as the fiscal year's value minus the first nine months, so a false 0 in the FY record becomes a large false Q4. Apple's FY2026 `incomeTaxesPaid` is 0 at FMP, and its Q4 reads −26,555M; EDGAR has FY 34,588M and Q4 8,033M.
+  - So for each `Q4` period and each `FLOW_STATEMENT_FIELDS` field: when the same `fiscalYear`'s `FY` period has that field `missing`, or there is no such `FY` period, the Q4 value is `missing` ("FMP derives Q4 from the FY figure, which is missing").
+  - It runs after the zero rule, on both sets, every year. Balance-sheet fields are untouched: a Q4 balance is the year-end balance itself.
 - **Semi-annual.** `semiAnnual` is true when the quarterly records of the last two fiscal years have only `Q2` and `Q4` and `opts.filesTenQ` is false. A 10-Q filer with those gaps isn't semi-annual: FMP is missing quarters. Its TTM figures are then `missing` ("FMP lacks {period} {fiscalYear}"), never half a year's figures doubled into a P/E.
 
 - [ ] **Step 1: Write the failing tests,** one per case of the zero rule:
@@ -1290,21 +1441,30 @@ export function normalizeStatements(
 
   Then the rest:
   - one sign test per field in `OUTFLOW_SIGN`, e.g. a raw capex of −500 normalizes to +500;
+  - `acquisitionsNet of +300 (a net cash inflow, as WMT, KO and TSM show) normalizes to −300`;
+  - `incomeTaxesPaid of −1,512 (JPM 2025 Q3, a net refund) stays −1,512`;
+  - `stockBasedCompensation 0 → missing "reported as 0; unchecked"` (WMT, JPM);
+  - `totalInvestments 0 → 0`;
+  - `Q4 rule: FY incomeTaxesPaid 0 → missing, so the Q4 of −26,555 is missing too` (the Apple case);
+  - `Q4 rule: a Q4 whose FY value is present keeps its value; a Q4 balance-sheet field is untouched; a Q4 with no FY record is missing`;
   - `changeInWorkingCapital keeps its sign`;
   - `Q2 and Q4 only, filesTenQ false → semiAnnual`;
   - `Q2 and Q4 only, filesTenQ true → not semiAnnual, and a note names the missing quarters`;
   - `periods are joined on date and period, oldest first`;
+  - `WMT FY2026: BS inventory 58,851 and CF inventory −1,443 → values.inventory 58,851 and values.cfInventory −1,443`;
+  - `IS netIncome 21,893 and CF netIncome 22,270 → netIncome 21,893 and cfNetIncome 22,270, whichever statement is joined last`;
+  - `a CF field named like a BS field that isn't one of the four is stored with the cf prefix, with the note`;
   - `a 0 in a field no list names → missing "reported as 0; unchecked"` (a general company's `accountPayables`);
   - `shortTermInvestments 0 with cashAndShortTermInvestments = cash → 0; with them differing → missing`;
   - `a malformed record in the last 12 quarters throws; an older one is dropped with the note`;
   - `two records for one period → the later acceptedDate wins, with the note`;
   - `a null researchAndDevelopmentExpenses in the latest quarter → missing "FMP sent no value", and nothing throws`;
-  - `numberOfShares joins from enterpriseValues by date; enterpriseValues null → missing`.
+  - `capitalLeaseObligations, capitalLeaseObligationsCurrent, capitalLeaseObligationsNonCurrent, totalDebt and netDebt are left out of every period's values`.
 
 - [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-statements.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Normalize FMP statements: zero rule, signs, semi-annual`.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Normalize FMP statements: zero rule, signs, Q4 rule, semi-annual`.
 
 ### Task 13: Splits, share classes and dividend payments
 
@@ -1336,7 +1496,7 @@ export function detectSplitAdjustment(
   records: ShareRecord[], // one series: the annual records, or the quarterly ones, never both
   splits: SplitEvent[],
   todayShares: { count: number; asOf: string | null } | null,
-  // FMP shares-float outstandingShares and its date, before class conversion like the records at this step;
+  // FMP shares-float outstandingShares and its asOf (Task 24: the source filing's date, never FMP's daily stamp), before class conversion like the records at this step;
   // for a peer, { count: marketCap ÷ price, asOf: null }, since the screener doesn't say how current its count is
   today: string,
 ): SplitAdjustment;
@@ -1374,7 +1534,7 @@ for each split (oldest first):
 
 **Share classes.** `share-classes.json` is `{ "BRK-B": { "ratio": 1500, "note": "Class B is 1/1,500 of a Class A share" } }`, with the BRK-A form as As found 1a decides. Every share count is multiplied by `ratio` when one applies.
 
-**Which counts.** `applyShareAdjustments` scales every share count a period holds: `weightedAverageShsOut`, `weightedAverageShsOutDil` and `numberOfShares` (Task 12).
+**Which counts.** `applyShareAdjustments` scales every share count a period holds: `weightedAverageShsOut` and `weightedAverageShsOutDil`, plus Task 14's point-in-time count if the owner picks the EDGAR option there.
 
 **Dividends.** `adjustDividendPayments` divides each payment dated before a split by that split's factor, unless As found 1a says FMP's `dividend` is already adjusted. In that case it passes the payment through, and the test says why.
 
@@ -1388,16 +1548,80 @@ for each split (oldest first):
   - `a split dated after today is ignored`.
   - `a share-doubling merger 6 years before a restated 2-for-1 split doesn't match`.
   - `no record filed since the split → compares with today's shares when their asOf is after the split`.
-  - `NVDA the day after a 10-for-1, statements unrestated and shares-float still dated before the split → "split adjustment unchecked", not "already restated"`.
+  - `NVDA the day after a 10-for-1, statements unrestated and shares-float's source filing dated before the split (its asOf, Task 24) → "split adjustment unchecked", not "already restated"`.
   - `a peer's todayShares (asOf null) with no record since the split → unchecked`.
   - `quarterly records restated and annual ones not → only the annual records are adjusted`.
-  - `numberOfShares is scaled with the weighted averages`.
+  - `both weighted averages are scaled`.
   - `BRK-B counts × 1,500`.
   - Dividends: `a $0.40 payment before a 10-for-1 → $0.04`, or the As found pass-through case.
 - [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-splits.test.ts api/__tests__/stocks-dividends.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
 - [ ] **Step 4: Run them again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Detect unadjusted splits, convert share classes, adjust payments`. Then land 1b on `main` and push.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Detect unadjusted splits, convert share classes, adjust payments`.
+
+### Task 13b: EDGAR's finance-lease liability for each period
+
+**Why.** B4 adds EDGAR's finance-lease liability to FMP's debt lines (Global Constraints). FMP's periods and EDGAR's facts don't line up one to one: EDGAR can trail a filing, has nothing before XBRL, and a CIK can be new (Task 4). This task decides each period's figure once, on the server, so the engine (Task 14) and the peers (Task 23) read one field.
+
+**Files:**
+
+- Create `api/_lib/stocks/finance-leases.ts`
+- Test: `api/__tests__/stocks-finance-leases.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** `FinanceLeaseFacts` (Task 4b); `NormalizedStatements` and `StatementPeriod` (Tasks 7 and 12).
+- **Produces:**
+
+```ts
+export const LEASE_MATCH_DAYS = 7;
+export const LEASE_FACT_CARRY_DAYS = 380; // a fiscal year plus two weeks: a 53-week year is 371 days, and AAPL's Q3 is 273 days after its year-end lease fact
+export const EDGAR_LAG_DAYS = 200; // how far the newest period may run ahead of EDGAR's newest balance sheet
+export function applyFinanceLeases(
+  s: NormalizedStatements,
+  leases: FinanceLeaseFacts | { unavailable: string }, // the reason, e.g. "EDGAR 503"
+): NormalizedStatements; // sets values.financeLeaseLiability and sources.financeLeaseLiability on every period of both sets
+```
+
+**Why the carry.** Many filers tag the finance-lease liability only in the 10-K's lease note, while `Assets` is tagged every quarter. AAPL tags `FinanceLeaseLiability*` at fiscal year-ends only (1,230M at 2025-09-27, 1,456M at 2026-09-26), and `Assets` at every quarter end. So "a balance sheet with no lease line" doesn't mean "no leases": a quarter between two year-end facts takes the earlier one, labeled with its date. WMT tags every quarter and never needs the carry.
+
+**The rule for one period P.** "At P" means the EDGAR `end` nearest P's `date`, within `LEASE_MATCH_DAYS`. A "lease fact" is any of `byTag`'s facts. The first case that holds decides:
+
+| Case                                                                                                                                   | `financeLeaseLiability`                                                                                                       | `sources` entry                                                                |
+| -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| A lease fact at P                                                                                                                      | `FinanceLeaseLiability`; else `…Current` + `…Noncurrent` (one absent counts 0); else the same two steps with the pre-842 tags | `"EDGAR {tags}, {end}"`                                                        |
+| No lease fact at P; the newest lease fact before P is at most `LEASE_FACT_CARRY_DAYS` earlier                                          | that end's figure, by the row above. Any period, not just the newest: AAPL's Q1 to Q3, or a quarter EDGAR hasn't posted yet   | `"EDGAR {tags}, as of {end}; EDGAR has no {P date} figure"`                    |
+| No lease fact within `LEASE_FACT_CARRY_DAYS` before or after P, and an `Assets` fact at P                                              | 0                                                                                                                             | `"EDGAR: no finance-lease liability within a year of the {end} balance sheet"` |
+| EDGAR has no `Assets` at P yet: P is the newest period of its set, and the newest `Assets` end E is at most `EDGAR_LAG_DAYS` before it | E's figure by the three rows above (a fact at E, a carry from before E, or 0)                                                 | `"{E's entry}; EDGAR has no {P date} figures yet"`                             |
+| Anything else: a period before XBRL, before a new CIK's first filing (XOM), a long EDGAR lag, or a lease fact only after P             | `missing` ("EDGAR has no finance-lease figure for {P date}")                                                                  | none                                                                           |
+| `leases` is `{ unavailable }`                                                                                                          | `missing` ("unavailable: EDGAR finance leases {reason}") on every period                                                      | none                                                                           |
+
+- With `{ unavailable }`, `notes` also gains `"EDGAR finance leases unavailable ({reason}); total debt, net debt and EV are unavailable"`.
+- A lease fact after P with none at or before it means the filer may have had the lease at P and not tagged it, so it's `missing`, never 0.
+- **Already inside FMP's debt.** If Task 6's lease survey finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6), not a case here. Telling those filers apart needs a tag Task 4b doesn't fetch, so the plan is amended then: Task 4b's tag lists and request counts, a `lease:v2` cache key, and this table.
+- The rule reads no FMP lease field. A WMT-shaped period whose `capitalLeaseObligations*` (finance plus operating) differ from EDGAR's finance figure takes EDGAR's.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `WMT 2026-01-31: 856 current + 5,905 non-current → 6,761, whatever FMP's lease fields say` (FMP's were 2,487 and 19,846).
+  - `the total tag wins over current + noncurrent`.
+  - `only the noncurrent tag at P → that value`.
+  - `a 2017 period with only CapitalLeaseObligations* facts reads them`.
+  - `an EDGAR end 3 days off FMP's date matches; 10 days off doesn't`.
+  - `AAPL 2026-06-27: Assets at P, lease facts only at year-ends → 1,230 carried from 2025-09-27 (273 days), labeled as of that date, never 0`.
+  - `a 53-week year: the last quarter before the next year-end, 365 days after the last lease fact → carried`.
+  - `a lease fact 400 days before P, none after, and Assets at P → 0, with its source`.
+  - `a lease fact 100 days after P, none at or before it, and Assets at P → missing, never 0`.
+  - `no lease facts at all and Assets at P → 0, with its source`.
+  - `WMT-shaped newest quarter missing from EDGAR, last lease fact 92 days earlier → carried, labeled as of its date`.
+  - `newest quarter missing from EDGAR, no lease facts, newest Assets 92 days earlier → 0, labeled with that balance sheet's date; 250 days earlier → missing`.
+  - `AAPL-shaped EDGAR lag: newest lease fact 2025-09-27, newest Assets 2026-06-27, P 2026-12-27 → 1,230 as of 2025-09-27 (E's carry), never 0`.
+  - `an older quarter missing from EDGAR, no lease facts, no Assets at P → missing, never 0` (the lag case is only for the newest period of each set).
+  - `an older quarter before a new CIK's first filing (pre-XBRL, or XOM's new CIK) → missing "EDGAR has no finance-lease figure for {date}"`.
+  - `leases unavailable → every period missing "unavailable: EDGAR finance leases EDGAR 503", with the note`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-finance-leases.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's finance leases to each statement period`. Then land 1b on `main` and push.
 
 ---
 
@@ -1464,7 +1688,7 @@ export interface BuildingBlocks {
   bookValuePerShare(period?: StatementPeriod): NormValue; // totalStockholdersEquity ÷ sharesPointInTime(period)
   dividendsPerShare(period?: StatementPeriod): NormValue; // commonDividendsPaid ÷ weightedAverageShsOut
   marketCap: NormValue;
-  totalDebt: NormValue & { noDebt?: boolean };
+  totalDebt: NormValue & { noDebt?: boolean }; // B4 = shortTermDebt + longTermDebt + financeLeaseLiability (Task 13b) of the latest quarter
   netDebt: NormValue;
   netDebtExLongTermSecurities: NormValue;
   ev: NormValue;
@@ -1500,21 +1724,33 @@ export function buildTraits(
 
 The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled "on restated figures".
 
-**Point-in-time shares** (catalog B2's FMP sources):
+**Total debt (B4).** The sum of the period's `shortTermDebt`, `longTermDebt` and `financeLeaseLiability`. Its inputs list all three, the last with its `sources` entry, so the drawer shows the EDGAR tag and date.
 
-- **Today** (market cap, today's BVPS): `inputs.sharesOutstanding` (FMP `shares-float`). Without it, the latest quarter's `numberOfShares`. Without that, the latest quarter's `weightedAverageShsOutDil`, with the input labeled "weighted average of the latest quarter; lags buybacks".
-- **A past period** (BVPS history): that period's `numberOfShares`, else its `weightedAverageShsOutDil` with the same label.
+- **"No debt"** when all three are 0 and `interestExpense` is 0 or missing: `noDebt` is true and net debt is minus the cash (the spec's `statements.ts` rules).
+- **A missing line** makes B4 `missing` with that line's reason. An "unavailable: EDGAR finance leases …" reason therefore reaches B5, B6, B13, B14 and every row built on them as state `unavailable` (Task 7's `missing`).
+
+**Point-in-time shares.** As found, Phase 0: FMP has no per-period point-in-time count. `enterprise-values` `numberOfShares` equals the period's `weightedAverageShsOut` in all 60 records probed (6 symbols, annual and quarterly), so it is the basic weighted average and is no longer fetched. **Open owner question; the default below stands until the owner answers.**
+
+- **Today** (market cap, today's BVPS): `inputs.sharesOutstanding` (FMP `shares-float`, dated by its source filing, Task 24). Without it, the latest quarter's `weightedAverageShsOutDil`, with the input labeled "weighted average of the latest quarter; lags buybacks". After a recent split Task 24 can't settle, it is `{ missing }`: B3 is `missing` with that reason, and there's no fallback.
+  - **A count that disagrees with the statements.** When the class-converted count is outside 0.75–1.33× the latest quarter's split-adjusted, class-converted `weightedAverageShsOutDil`, the weighted average is used instead, labeled `"FMP's share count differs from the statements by {x}%; weighted average of the latest quarter"`. Buybacks don't move a count 25% in a quarter. The usual cause is a one-class count for a multi-class filer: GOOGL's Class A alone would be about half, and market cap, P/E and every EV row would be off about 2×. Task 6 records GOOGL's and BRK-B's basis.
+- **A past period** (BVPS history): its `weightedAverageShsOutDil`, labeled "weighted average; lags buybacks". Phase 2's parity check brings EDGAR's as-filed point-in-time counts (catalog B2's as-filed order).
+- The alternative put to the owner: Task 4b also fetches EDGAR's `CommonStockSharesOutstanding` (one more request), Task 13b fits it to each period the same way, and past periods use it, falling back to the weighted average where EDGAR has none (multi-class filers such as GOOGL, META and BRK tag shares per class, which `companyconcept` drops).
 - Every count is class-converted (Task 13) before use.
 
 - [ ] **Step 1: Write the failing tests:**
   - `TTM sums four quarters`.
   - `semi-annual TTM sums Q2 + Q4 and never four quarters`.
   - `BRK-B market cap: 1.4M A-equivalent shares × 1,500 × price`.
-  - `market cap uses shares-float; without it numberOfShares; without that the weighted average, labeled "lags buybacks"`.
-  - `a past period's BVPS divides by that period's numberOfShares`.
+  - `market cap uses shares-float; without it the latest quarter's diluted weighted average, labeled "lags buybacks"`.
+  - `a GOOGL-shaped shares-float count at 0.5× the diluted weighted average → the weighted average, labeled with the 50% gap; at 0.97× → shares-float`.
+  - `sharesOutstanding { missing } (a split Task 24 couldn't settle) → B3 missing with its reason, and no weighted-average fallback`.
+  - `a past period's BVPS divides by that period's diluted weighted average, labeled`.
+  - `B4 = shortTermDebt 100 + longTermDebt 400 + financeLeaseLiability 30 = 530, with the EDGAR source on the lease input`.
+  - `B4 is missing when financeLeaseLiability is missing, and keeps its reason`.
+  - `with financeLeaseLiability "unavailable: EDGAR finance leases EDGAR 503", the B4, B5 and B6 rows are unavailable naming EDGAR`.
   - `EPS rebuilt: (100 − 5) ÷ 19 = 5`.
   - `DPS = commonDividendsPaid ÷ basic weighted shares, not diluted`.
-  - `no debt: every debt and finance-lease line 0 and interest 0 → totalDebt 0 with noDebt, netDebt = −cash`.
+  - `no debt: shortTermDebt, longTermDebt and financeLeaseLiability 0 and interest 0 → totalDebt 0 with noDebt, netDebt = −cash`.
   - `EBIT falls back to incomeBeforeTax + interestExpense when operatingIncome is missing`.
   - `a bank's EBIT and EBITDA are na: operatingIncome is na for it (Task 12), and the fallback is for missing only`.
   - `tax rate: 5-year median 0.42 clamps to 0.35`.
@@ -1617,7 +1853,7 @@ export function computeAll(
 
 **Rows:**
 
-- Computed: 3.1 (both figures plus the "leases capitalized (ROIC only)" figure; the WACC spread is `not_built` P3), 3.2 to 3.13, 3.16 to 3.23, 3.24 (the unstandardized level only; the standardized form is `not_built` P7, as the catalog says), 3.25, 3.27 (from the `employees` block, `unavailable` when it is) and 3.29.
+- Computed: 3.1 (both figures; the "leases capitalized (ROIC only)" figure shows `missing` "no FMP field for operating lease liabilities", as 4.10's lease-adjusted figure does, until the parity source lands: it needs operating-lease right-of-use assets and liabilities, which Phase 1 doesn't fetch, and never reads FMP's `capitalLeaseObligations*` or the finance-lease figure in their place; the WACC spread is `not_built` P3), 3.2 to 3.13, 3.16 to 3.23, 3.24 (the unstandardized level only; the standardized form is `not_built` P7, as the catalog says), 3.25, 3.27 (from the `employees` block, `unavailable` when it is) and 3.29.
 - Elsewhere: 3.14 and 3.26 are Task 19's.
 - 3.12's figures include `rdToSales` (R&D ÷ revenue), which 3.26's top-third cut ranks (Phase 1c intro, "Figure keys").
 - `not_built`: 3.15 (P5) and 3.28 (P3).
@@ -1627,6 +1863,7 @@ export function computeAll(
 - [ ] **Step 0: Check the unverified forms** (Phase 1c intro): 3.23 and 3.29, which the catalog gives "from memory", plus any other row in this task that it marks `unverified`.
 - [ ] **Step 1: Write the failing tests,** one case per row with hand-checked numbers, plus each row's n/a or `missing` branch. These cases are required:
   - `3.1 with and without goodwill on average capital; negative capital → na "n/a, negative capital"`.
+  - `3.1's leases-capitalized figure is missing "no FMP field for operating lease liabilities", never computed from the finance-lease figure`.
   - `3.5 bank with FMP's grossProfit = revenue → na, not 100%` (grossProfit is na for a bank whatever FMP sends, Task 12).
   - `3.6 bank → na, not an EBIT-margin stability`.
   - `3.6 needs 10 years: 6 years → missing "needs 10 years; has 6"`.
@@ -1692,8 +1929,10 @@ export function computeAll(
   - `4.13 a bank's current ratio → na`.
   - `4.14 burn from the last two quarters, annualized ÷ 12`.
   - `4.23 years to repay = net debt ÷ FCF`.
+  - `4.15, 4.23 and 4.24 read B4: on a WMT-shaped company (finance leases 6,761 from EDGAR, operating leases 15,572 not counted), debt ÷ equity uses STD + LTD + 6,761`. FMP's `totalDebt` is never in `values` (Task 12), so a row can't reach it.
   - `15.3's figures fcf = FCF yield − DFII10 and earnings = earnings yield − DFII10`.
   - `15.3 for a bank: fcf is na, earnings computes`.
+  - `15.3's fcf is na wherever 1.7 is (bank, insurer, lender_broker, reit, utility), with 1.7's reason`. A 15.3 that computed its own FCF yield would show a number where 1.7 shows n/a, and a bar in Summary item 3.
   - `15.3 with rates unavailable → unavailable naming FRED`.
   - `4.9 for a bank or a lender_broker → na` (the matrix, Task 8).
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/strength.test.ts`. Expected: FAIL.
@@ -1791,9 +2030,12 @@ export function computePeerFigures(
 
 - One point per trading day: that day's close against the TTM figures in force that day. Those are the figures from the newest statement whose session date (`sessionDateFor(acceptedDate)`) is on or before the day; a statement whose session date isn't a trading day takes effect at `firstCloseOnOrAfter`. Five years is about 1,260 points.
 - Not chosen: one point per quarterly statement (about 20 points in 5 years), which misses a selloff in the middle of a quarter.
+- **A past day's figures come from Task 14's `buildBlocks`, never from arithmetic of history's own.** For each set of statements in force (one per filing, about 40 in 10 years), history builds the inputs once, with `statements` cut to the periods whose session date is on or before the set's first day. Each day of the set then calls `buildBlocks(thoseInputs, quote)`, with a `Quote` whose price is that day's close, so a past EV has B4's finance-lease term, its "no debt" case and its unavailable rule, exactly as today's does. One pass over the days serves every key in `HISTORY_FIGURES`: each day's blocks are built once and every key reads them, so 10 years is about 2,500 calls in all, not 2,500 per key, all arithmetic.
+  - `history.ts` imports `buildBlocks` from `src/utils/stocks/metrics/building-blocks.ts` (Task 14).
+  - A day whose blocks give a figure `missing` or `unavailable` has no point for that figure. The series skips it; it never stands in a value without the missing term.
 - The series is labeled "on restated figures".
 - 15.3's point subtracts that week's `DFII10` from `inputs.macro`.
-- **The series don't depend on the quote.** `ownHistory` memoizes each key's series per `inputs` object in a module-level `WeakMap`, so a 60 s quote tick recomputes only today's point and the percentiles. An entry goes when its inputs object does (R1).
+- **The series don't depend on the quote.** `ownHistory` memoizes the per-day blocks and each key's series per `inputs` object in a module-level `WeakMap`, so a 60 s quote tick recomputes only today's point and the percentiles. An entry goes when its inputs object does (R1).
 
 **The peer labels:**
 
@@ -1806,6 +2048,8 @@ export function computePeerFigures(
     - `acceptedDate 15:59:59 joins the same day's close`.
     - `a 14:00 filing on a half day in EARLY_CLOSE_DATES joins the next session's close`.
     - `the daily series steps to a statement's figures on its session date, not before`.
+    - `10 years of daily history call buildBlocks once per trading day, shared by all 11 keys` (a spy counts the calls).
+    - `a past day's 1.8 uses that period's B4: on a WMT-shaped history, EV includes the period's EDGAR finance lease, and a period whose finance lease is missing leaves those days without a 1.8 point`.
     - `a Saturday acceptance joins Monday's close` (the first close on or after).
     - `percentile rank within 5 and 10 years on the yield form, a loss year included`.
     - `fewer than 8 quarters → null and the row shows missing`.
@@ -1841,7 +2085,7 @@ export function computePeerFigures(
 
 **Rows:**
 
-- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS, DPS and BVPS rebuilt per B2), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
+- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS, DPS and BVPS rebuilt per B2, plus `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
   - 5.8 uses its payout inline (`commonDividendsPaid ÷ netIncome`), since 7.8 is P2.
   - 5.1's FCF-per-share series is `na` for a bank, lender_broker or insurer (§19 item 7; Task 8).
 - `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.16 (P2).
@@ -1917,8 +2161,10 @@ export async function getMacroHistory(): Promise<Block<MacroHistory>>;
 
 **Behaviour:**
 
-- **Source.** With `FRED_API_KEY`, use `/fred/series/observations` (JSON). Without it, use `fredgraph.csv` with As found's start-date parameter. Both use a 20 s timeout.
-- **Missing values.** Each series takes its last valid observation; "." is skipped.
+- **Source.** With `FRED_API_KEY`, use `/fred/series/observations` (JSON) with `observation_start`. Without it, use `fredgraph.csv?id={series}&cosd={YYYY-MM-DD}`: keyless, `observation_start` is silently ignored and the whole history comes back from 1962 (As found, Phase 0). Both use a 20 s timeout.
+  - The CSV's header is `observation_date,{series}`. Any other header is a malformed payload.
+  - A `cosd` on a holiday starts at the next trading day.
+- **Missing values.** Each series takes its last valid observation. A holiday is `"value": "."` in the JSON and an empty value (`2024-01-15,`) in the CSV; both are skipped. JSON values are strings, parsed with `Number.parseFloat`.
 - **Weekly history.** Fetch daily from 20 years ago, then keep the last valid value of each week ending Friday. Monthly and quarterly series are kept as they come.
 - **The curve's fallback.** It falls back to FMP `treasury-rates` (`month1` to `year30`). `DFII10`, `T10Y2Y`, `T10Y3M` and `VIXCLS` are then absent, so the rows that read them show `unavailable` naming FRED.
 - **Caching.**
@@ -1929,7 +2175,9 @@ export async function getMacroHistory(): Promise<Block<MacroHistory>>;
 - [ ] **Step 1: Write the failing tests:**
   - `uses the JSON API when FRED_API_KEY is set`.
   - `uses the keyless CSV when it is not`.
-  - `skips "." holiday values`.
+  - `skips "." holiday values in the JSON`.
+  - `skips an empty holiday value in the CSV`.
+  - `the CSV request carries cosd, and a CSV whose header isn't observation_date,{series} is malformed`.
   - `downsamples to weekly last-of-week`.
   - `falls back to FMP treasury-rates, with source fmp and no DFII10`.
   - `serves Redis within 1 h; a Redis error fetches fresh`.
@@ -1965,6 +2213,7 @@ export async function getLongHistory(
 - **Schwab first.** Call `schwabFetch('/quotes?symbols=' + encodeURIComponent(toSchwabSymbol(symbol)) + '&fields=quote')` and read `lastPrice`, `netChange` and `tradeTime`.
 - **FMP fallback.** Any `ok: false` falls back to FMP `quote` (`price`, `change`, `timestamp`; As found 0.1 confirms the names). That includes `SCHWAB_TOKEN_EXPIRED`, which also increments `metrics.increment('stocks.quote_schwab_logged_out')`. So does a symbol listed under `errors`. The result carries `source: 'fmp'`.
 - A missing change is `null`; a missing price fails that source.
+- **The long history's row cap.** On Basic, `historical-price-eod/full` returned at most 5,000 rows, the newest ones: AAPL from 2000-01-01 came back from 2007-02-05 (As found, Phase 0). Unless As found 1a shows Ultimate lifts the cap, `getLongHistory` asks for two windows with `from` and `to`, today−30 y to today−15 y and today−15 y to today (about 3,780 sessions each), and merges them by `date` with no duplicates. The merged series is cached as one raw object. Either window failing makes the block `unavailable`, and so does a window whose oldest or newest row falls outside its own `from`–`to` (FMP ignoring `to` would send the newest rows for both); a half history never passes as a whole one.
 - **Phase 1 scope.** Phase 1 has no Schwab daily bars and no UW calls. The long history is FMP's (spec, the `P` source tag). Plan call: nothing in Phase 1 reads Schwab bars.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -1974,6 +2223,9 @@ export async function getLongHistory(
   - `a malformed Schwab quote (no lastPrice) → FMP`.
   - `both fail → QuoteUnavailableError`.
   - `long history through the raw cache`.
+  - `30 years come from two 15-year windows, merged by date with the shared boundary day once`.
+  - `a window whose rows fall outside its from–to range (FMP ignoring to) → the long history is unavailable, never a merged 20 years passed off as 30`.
+  - `the older window failing → unavailable block`.
   - `long history FMP 500 → unavailable block`.
   - `malformed history → unavailable`.
 - [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-market.test.ts`. Expected: FAIL.
@@ -2029,11 +2281,15 @@ export async function selectPeers(
   - Twins among the candidates collapse the same way: the nearer one stays.
 - **Order of work, which bounds the calls.**
   - Rank every candidate by `|ln(cap ÷ subjectCap)|` first.
-  - Then walk the ranked list. Check layer 1 from the screener row, or with a profile call when As found says the screener lacks the flags. Fetch the statements and splits of each candidate that passes, until 20 are fetched. A profile check is made only on a candidate the walk reaches, so a 300-company industry costs no more than a small one.
+  - Then walk the ranked list. Check layer 1 from the screener row, or with a profile call when As found says the screener lacks the flags. Layer 1's SIC exclusion reads `sec-profile`'s `sicCode`, since `profile` has none: one `sec-profile` call per candidate the walk reaches, unless As found 1a shows the screener row carries the SIC code. Fetch the statements and splits of each candidate that passes, until 20 are fetched. A profile check is made only on a candidate the walk reaches, so a 300-company industry costs no more than a small one.
   - Drop any non-USD reporter, and keep walking in batches of 5 until 8 USD peers remain or the list runs out.
-  - **The cap.** At most 28 companies are touched in one lookup: the 20 nearest plus 8 replacements, each costing up to 8 FMP calls (a profile, the split list and six statements). With the subject's 22 or so, the worst case is about 246 calls, so 10 lookups a minute stay under FMP's 3,000 (the spec budgets about 224).
+  - **The cap.** At most 28 companies are touched in one lookup: the 20 nearest plus 8 replacements, each costing up to 9 FMP calls (a profile, a `sec-profile` for layer 1's SIC check, the split list and six statements). With the subject's 22 or so, the worst case is about 274 calls, so 10 lookups a minute (2,740) stay under FMP's 3,000 (the spec budgets about 224).
 - **Widening.** With fewer than 8 peers, widen to 0.1–10×, then use the sector in place of the industry, then FMP `stock-peers` (`basis: 'same exchange only'`). The cap covers every round.
-- **Peers' statements.** 11 fiscal years and 8 quarters, through the raw cache. The limit is in the key (Task 10), so these never stand in for a lookup of the peer itself. Normalize them with `normalizeStatements` under the subject's company type, with `filesTenQ: true` and `enterpriseValues: null`. Plan call: peers share the subject's industry.
+- **Peers' statements.** 11 fiscal years and 8 quarters, through the raw cache. The limit is in the key (Task 10), so these never stand in for a lookup of the peer itself. Normalize them with `normalizeStatements` under the subject's company type, with `filesTenQ: true`. Plan call: peers share the subject's industry.
+- **Peers' finance leases.** Each kept peer's `getFinanceLeaseFacts(cik, 'recent')` (Task 4b), then `applyFinanceLeases` (Task 13b), so its B4, net debt and EV count finance leases the way the subject's do.
+  - The peer's CIK comes from its screener row when As found 1a shows the row carries one, else from Task 11's `ciksForTickers`, called once per lookup for every kept peer that lacks one, so `company_tickers.json` is read and parsed once, not once per peer.
+  - With no CIK, or when the fetch throws, the peer is kept: `applyFinanceLeases(…, { unavailable })` makes its debt-based figures null, so it drops out of those ranks only (`figureValue` is null unless the figure is ok). The labels gain `"{N} peers without EDGAR finance leases: left out of the debt and EV ranks"` when N > 0.
+  - These requests run through the shared EDGAR limiter: at most 4 per peer, 112 for 28 peers, about 14 s at 8 a second on a cold lookup. Task 33 measures it.
 - **Peers' splits.** Each peer's `/splits` comes through the raw cache (12 h). `detectSplitAdjustment` runs on each series with `todayShares = { count: marketCap ÷ price, asOf: null }`, then `applyShareAdjustments`. A peer that split within its 8 quarters gets the same correction as a subject, so its per-share figures aren't off by the split factor.
 - **A peer that fails is dropped.** It is left out, and the next nearest candidate takes its place, counting toward the 28, when:
   - its statements or splits fetch throws an `FmpError`;
@@ -2058,6 +2314,8 @@ export async function selectPeers(
   - `a peer whose statements time out is dropped the same way`.
   - `a peer's unrestated 2-for-1 split inside its 8 quarters is adjusted before its figures are computed`.
   - `a peer whose split nothing has been filed since is dropped and replaced`.
+  - `a peer's EV figures count its EDGAR finance leases`.
+  - `a peer whose lease fetch throws, or that has no CIK, keeps its other figures, has null debt and EV figures, and the label counts it`.
   - `the block carries PeerFigures and no statements`.
   - `screener 500 → falls back to stock-peers`.
   - `both fail → unavailable block`.
@@ -2111,21 +2369,32 @@ export async function buildLookup(
 1. Call `resolveSecurity`. A refusal returns at once.
 2. Fetch in parallel:
    - **Fresh every time:** splits, dividends, `earnings` (keeping `date` only) and `shares-float`.
-   - **Through the raw cache:** annual and quarterly statements and `enterprise-values` (the annual `limit` is 30, the quarterly 120), and the long history.
+   - **Through the raw cache:** annual and quarterly statements (the annual `limit` is 30, the quarterly 120), and the long history.
+   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` (Task 4b), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
    - **The rest:** `getQuote`, `getCurve`, `getMacroHistory`, `selectPeers`, and `historical-employee-count` as the `employees` block.
    - A quote failure leaves `quote: null`, and the page waits for the 60 s refresh. The lookup still succeeds.
-   - A `shares-float` failure leaves `sharesOutstanding: null`, and an `enterprise-values` failure passes `enterpriseValues: null`. Both fall back as Task 14 says, with a note naming the source.
+   - A `shares-float` failure leaves `sharesOutstanding: null`, which falls back as Task 14 says, with a note naming the source.
+   - **Dating `shares-float`.** Its `date` is FMP's daily refresh stamp, not the count's date. The count comes from the filing its `source` names (As found, Phase 0: all 7 probed counts were stamped 2026-12-17, and AAPL's `source` is the 2026-09-26 10-K). So:
+     - `SharesOutstanding.asOf` is that filing's `filingDate`: the accession number in the `source` path (the segment before the file name, e.g. `000032019326000026`) matched in the projection's `filings`. With no match or no projection, `asOf` is null, and Task 13 treats the count as undated.
+     - **No split after the source filing's `reportDate`** (a split with `|ln factor| ≥ ln 1.5`, Task 13): the count is used as is.
+     - **A split after that `reportDate`:** the count may be from before it. One `companyconcept` request for `dei/EntityCommonStockSharesOutstanding` finds the source filing's cover count (the fact whose `accn` is that accession) and its date (`end`). The first case that holds decides:
+       - The cover date is on or after the split: the count is post-split, used as is.
+       - FMP's count is within 1% of the cover count: FMP hasn't adjusted it, so it is multiplied by the factor, labeled `"FMP's count from the {cover date} cover, × {factor} for the {split date} split"`.
+       - FMP's count is within 1% of the cover count × the factor: FMP has adjusted it, used as is.
+       - Anything else, EDGAR unavailable, or no cover fact (multi-class filers tag it per class, Phase 0 finding 1): `sharesOutstanding` is `{ missing: "FMP's share count may predate the {split date} split" }`, and B3 is `missing` with that reason. It doesn't fall back to the weighted average, which predates the split too.
+     - A count settled as post-split (used as is or multiplied) reaches `detectSplitAdjustment` with `asOf` = the split date, so the detection can use it.
+   - **No CIK.** When Task 11 accepted the symbol with `cik: null` (the profile's `cik` blank and EDGAR unreachable), step 4 passes `{ unavailable: 'no CIK' }` to `applyFinanceLeases`, and the `dei` request above is skipped (`sharesOutstanding` is `{ missing }` after a split, as above).
    - **Raw-cache writes don't hold the response.** An uncached lookup writes about 150 objects to R2, the peers' included. Each `putRaw` is handed to `waitUntil` from `@vercel/functions` (as `api/_lib/cron-instrumentation.ts` does), so the response goes out first and Fluid Compute keeps the function alive until the writes finish.
 3. **The refetch rule.**
    - Each period set is judged on its own. `/A` filings are excluded throughout.
    - **Each statement is judged on its own too.** "The newest `date`" below is the newest of one statement (income, balance sheet or cash flow), and each statement's raw key is refetched while it lags. FMP can post the income statement before the cash flow: judged on the set's newest date, the first one to arrive would stop the refetching, and TTM FCF would stay `missing` or mix old and new quarters for up to 12 h.
-   - `enterprise-values` is refetched with its period set but never counted as lagging. A late EV posting would otherwise refetch every 5 minutes, and its missing period already falls back (Task 14).
-     - **The quarterly set** is refetched when the latest 10-Q has a `reportDate` more than 7 days after the newest `date` in the quarterly set. The latest 10-K counts too only when As found 0.5 shows FMP's quarterly sets carry a `Q4` row dated at the fiscal-year end. Without such rows, a 10-K would look unposted until the next 10-Q, and the set would refetch every 5 minutes for months.
+     - **The quarterly set** is refetched when the latest 10-Q or 10-K has a `reportDate` more than 7 days after the newest `date` in the quarterly set. The 10-K counts because FMP's quarterly sets carry a `Q4` row dated at the fiscal-year end (As found, Phase 0).
      - **The annual set** is refetched when the latest 10-K's `reportDate` is more than 7 days after the newest `date` in the annual set. A 10-Q never refetches it.
-   - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`.
+     - **A 10-KT** (Task 4) counts for either set only when As found 1a shows FMP posts a record for a transition period. Otherwise it is skipped, and the newest plain 10-K stands in. Counted against FMP sets that never get the record, it would refetch every 5 minutes, with the lag note, until the next 10-K.
+   - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`. A cold fetch (no cached copy) made while the statement already lags writes `refetched-at` too, equal to its `fetched-at`. Without it the throttle has no timestamp to read, and every lookup in the next 12 h would refetch.
    - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
-4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `adjustDividendPayments`.
+4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `adjustDividendPayments`.
 5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
 6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 4 adds the chain's as-of time.
 
@@ -2154,10 +2423,13 @@ export async function buildLookup(
   - **Build tests,** with the modules mocked:
     - `refetches when EDGAR shows a 10-Q FMP hasn't posted, then stops once it has`;
     - `with the new quarter in the income statement but not the cash flow, keeps refetching the cash flow`;
-    - `a lagging enterprise-values set alone doesn't refetch`;
-    - `with no Q4 rows in As found, a new 10-K doesn't refetch the quarterly set`;
+    - `a new 10-K refetches the quarterly set as well as the annual one, until its Q4 row arrives`;
+    - `a 10-KT refetches only as As found 1a says FMP posts transition periods` (with no posting: a newer 10-KT and no newer 10-K → no refetch and no lag note);
+    - `EDGAR finance leases throw → the lookup succeeds, every period's financeLeaseLiability is "unavailable: EDGAR finance leases …", and a note names it`;
+    - `finance leases are applied before the split adjustment and reach the response's periods`;
     - `a 52-week period ending 4 days off FMP's date does not refetch`;
     - `refetches at most once in 5 minutes while FMP lags`;
+    - `a cold fetch made while FMP lags writes refetched-at, so a second lookup 1 minute later doesn't refetch`;
     - `a 10-Q newer than the last fiscal year doesn't refetch the annual set or add a note`;
     - `a refused result echoes the symbol`;
     - `quote failure → quote null, lookup ok`;
@@ -2169,6 +2441,10 @@ export async function buildLookup(
     - `a statements timeout → LookupFailedError, so the endpoint answers 502, not 500`;
     - `splits 500 → LookupFailedError`;
     - `shares-float fails → sharesOutstanding null, with a note; the lookup succeeds`;
+    - `shares-float stamped today with an AAPL 10-K source → asOf is that 10-K's filingDate, not today`;
+    - `NVDA two days after a 10-for-1, no filing since: FMP's count equals the cover count → × 10, labeled; equals cover × 10 → used as is; matches neither → sharesOutstanding { missing } and B3 missing, never the weighted average`;
+    - `a split after the source filing with EDGAR 503 on the dei request → sharesOutstanding { missing } with the reason`;
+    - `cik null → finance leases unavailable ("no CIK"), and the lookup succeeds`;
     - `the response carries 30 annual periods and the latest 48 quarters out of 120`;
     - `a full-size synthetic response is under 2 MB serialized`: 30 annual and 48 quarterly periods of 114 fields each, 20 peers' figures, 30 years of daily closes and 20 years of the weekly macro series. This measures the body before Task 33 does it for real;
     - `raw-cache puts go to waitUntil, and buildLookup resolves while they are pending` (`vi.mock('@vercel/functions')`);
@@ -2237,7 +2513,7 @@ export function selectPurgeKeys(keys: string[]): string[]; // only keys under PU
 - **Never write a rule set without merging.** The bucket is shared with the Full Tape and GEXBot archives, and a bare put would delete their rules.
 - **By default it is a dry run.** It prints the whole configuration before and after the merge, as JSON, and writes nothing.
 - **With `--apply`** (gate G2: only after the owner has read the dry run), it writes the merged set with `PutBucketLifecycleConfiguration`. Then it reads the configuration back and exits 1 unless `stocks-raw-2d` is there with `Filter.Prefix` `stocks/raw/` and every other rule is unchanged.
-- `--check` only reads: it prints the configuration and exits 1 when `stocks-raw-2d` is missing or its `Filter.Prefix` isn't `stocks/raw/`.
+- `--check` only reads: it prints the configuration and exits 1 unless some enabled rule has `Filter.Prefix` `stocks/raw/` and `Expiration.Days` 2. It matches on that content, not the ID, so a rule the owner adds in the Cloudflare dashboard (the AccessDenied fallback, G2) passes whatever name it was given. The fallback's instructions still ask for the name `stocks-raw-2d`, so a later `--apply` replaces that rule instead of adding a second.
 
 - [ ] **Step 1: Write the failing tests** in `r2.test.ts`:
   - `r2ListKeys pages through continuation tokens`;
@@ -2249,6 +2525,7 @@ export function selectPurgeKeys(keys: string[]): string[]; // only keys under PU
     - `mergeLifecycleRules refuses an unscoped rule`;
     - `no lifecycle configuration → just the new rule`;
     - `an existing stocks-raw-2d is replaced, not duplicated`;
+    - `--check passes on a dashboard-made rule named "raw cleanup" with prefix stocks/raw/ and 2 days, and fails on one with 7 days`;
     - `other rules come back deep-equal, in order`;
     - `selectPurgeKeys keeps stocks/raw/ keys and leaves stocks/macro/, stocks/edgar/ and fulltape/ keys alone`.
 - [ ] **Step 2: Run them.** `npx vitest run api/__tests__/r2.test.ts api/__tests__/stocks-r2-maintenance.test.ts`. Expected: FAIL.
@@ -2443,7 +2720,7 @@ Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for thes
 - **`MetricDrawer`** is a dialog built on `useFocusTrap`. It shows:
   - the formula (`catalogRow(id).formula`);
   - each input with its source and as-of date;
-  - for each of the row's figure keys that 1.16's or 1.17's `ranks` holds: the own-history sparkline, as hand-rolled SVG, and the peer percentile, as a `PercentileBar` with "vs N peers" and the label;
+  - for each of the row's figure keys that 1.16's or 1.17's `ranks` holds: the own-history sparkline, as hand-rolled SVG, and the peer percentile, as a `PercentileBar` with "vs N peers" and the label. Under the bar, each ranked peer's symbol and value for that figure (from `PeerFigures`), sorted, with the subject's place marked, so the percentile traces to its inputs;
   - the state and its reason;
   - `figures`.
     Escape closes it, and focus returns to the row.
@@ -2456,6 +2733,7 @@ Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for thes
   - `Enter opens the drawer; Escape closes it and returns focus`.
   - `drawer lists inputs with sources and dates`.
   - `percentile bar text says "vs 12 peers"`.
+  - `the drawer lists the 12 peers' values for the figure, sorted, with the subject's place marked`.
   - `changing the hurdle updates settings`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/metric-drawer.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
@@ -2568,7 +2846,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
 - Create `scripts/_probe-stocks-lookup-size.ts`
 - Modify the design spec's As found section
 
-- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, and the count of FMP calls.
+- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, the count of FMP calls, and the count and total time of EDGAR requests (Tasks 4, 4b and 23).
   - Expected: under 2 MB, and a cached time under 1 s.
   - Past 3 MB is a stop. Bring it to the owner before splitting the long history out.
 - [ ] **Step 2: Check the production FRED path.** Run `vercel env ls production` (read-only) and look for `FRED_API_KEY`. Record which path production uses.
@@ -2590,7 +2868,17 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **Peers' figures are computed on the server**, and the response carries only those figures. The browser still ranks the subject against them. Sending 20 peers' statements would put the response near Vercel's 4.5 MB cap.
 - **The response carries the latest 48 quarters**, not the cache's 120. No Phase 1 row reads further back.
 - **A peer whose data fails is dropped and replaced**, with a count in the labels. One bad peer doesn't blank the peer block.
-- **Point-in-time shares come from FMP's `shares-float` and `enterprise-values`.** When FMP has neither, the weighted average is used, labeled "lags buybacks".
+- **Point-in-time shares come from FMP's `shares-float` for today, and past periods use the diluted weighted average**, labeled "lags buybacks". `enterprise-values` is no longer fetched: its `numberOfShares` is the basic weighted average (As found, Phase 0). Open owner question (Task 14): the EDGAR alternative.
+- **Finance leases, period by period (Task 13b):**
+  - An EDGAR date within 7 days of FMP's period date is the same period.
+  - A period with no lease fact of its own takes the newest earlier one within 380 days, labeled with its date. Many filers (AAPL) tag finance leases only at the fiscal year-end, while tagging `Assets` every quarter.
+  - A 0 needs EDGAR's balance sheet for the period (`Assets`) and no lease fact within 380 days either side. Only the newest period of a set may lean on an older balance sheet, at most 200 days. Any other gap is `missing`, never 0.
+  - A filer that tags only one of current and non-current has the other counted as 0.
+- **A failed EDGAR lease fetch keeps the lookup going.** The subject's debt, net debt and EV show `unavailable` naming EDGAR; a peer stays in the ranks that don't need its debt.
+- **An "unavailable: …" reason carried by an input makes the row `unavailable`** (Task 7's `missing`), so a failed source reads the same through every row it reaches.
+- **The Q4 rule covers every income-statement and cash-flow field**, and a Q4 with no FY record at all counts as one whose FY value is missing.
+- **A 10-KT counts as a 10-K** for the universe rule's periodic-report check, and for the refetch rule only if FMP posts transition periods (As found 1a).
+- **The long history is two 15-year windows** while FMP caps a call at 5,000 rows.
 - **Refusal messages for the codes the spec doesn't word** (Task 9's table): foreign filer, not active, exchange, OTC, and a US filer with no 10-K or 10-Q in its window (`no_periodic_report`, a new code).
 - **Half days before 2025 read as full days** in the session-date rule, because `EARLY_CLOSE_DATES` starts in 2025. A filing made on an older half-day afternoon joins that day's close, one session early.
 - **Raw-cache writes are handed to `waitUntil`**, so an uncached lookup answers before its R2 writes finish.
@@ -2603,7 +2891,7 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **"Unprofitable" (§18) means a loss in the TTM figures and in the latest fiscal year.**
 - **A symbol EDGAR has no filer for is refused**, with wording the spec doesn't fix: "Can't confirm {symbol} files with the SEC: EDGAR has no filer for it."
 - **The lookup path fails fast.** The FMP client retries once on its own, not through `withRetry`. FMP and EDGAR time out at 10 s, R2 reads at 5 s.
-- **Peers carry 11 fiscal years and 8 quarters**, and the figures they're ranked on are limited to what that can compute. A lookup touches at most 28 companies (the 20 nearest plus 8 replacements), about 246 FMP calls in the worst case.
+- **Peers carry 11 fiscal years and 8 quarters**, and the figures they're ranked on are limited to what that can compute. A lookup touches at most 28 companies (the 20 nearest plus 8 replacements), about 274 FMP calls in the worst case.
 - **Ranks work on figures, not rows** (Phase 1c intro, "Figure keys"). Summary item 3 ranks P/FCF after SBC and a bank's P/TBV, which are figures inside 1.7 and 1.6.
 - **15.3 is ranked against peers through FCF yield and earnings yield.** A peer has no rates, and the real 10-year is the same number for every company, so the ranks come out the same. The bar's label says so.
 - **Lenders and brokers take the bank's column in §19**, as §18's "As banks" implies: P/E and P/TBV in item 3, no interest coverage in item 6.
