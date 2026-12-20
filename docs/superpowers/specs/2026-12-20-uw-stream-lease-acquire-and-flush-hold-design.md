@@ -53,7 +53,7 @@ uw-stream should lose less live data, which has no replay, to outages of the two
     `drainingSeconds` (40 s). Whether Railway's runtime adds an init is unverified.
   - Today the wait in `acquire` is at most 60 s, so this hardly matters. Part 1 makes the wait unbounded during an
     Upstash outage, so Part 1 fixes it.
-- The comment above `lease = None` in `main._run` lists "`lease.acquire()` *raising* (bad token / Upstash 5xx →
+- The comment above `lease = None` in `main._run` lists "`lease.acquire()` _raising_ (bad token / Upstash 5xx →
   WsLeaseError)" as an exit path. Part 1 removes that path, so the comment changes with it.
 
 ### P1: database retries
@@ -173,7 +173,7 @@ Files: `uw-stream/src/ws_lease.py`, `uw-stream/src/main.py`, `uw-stream/src/db.p
      and no lease to release.
    - With the handler installed, a SIGTERM to PID 1 is no longer ignored, so a deploy that supersedes a waiting
      process ends it within one poll, not at the 40 s SIGKILL.
-   - The comment above `lease = None` drops the "`lease.acquire()` *raising*" exit path, which no longer exists for
+   - The comment above `lease = None` drops the "`lease.acquire()` _raising_" exit path, which no longer exists for
      `WsLeaseError`.
 7. **The boot database check waits out a Neon outage too** (`db.init_pool`, review 2).
    - Without this, a restart during a Neon outage exits 1 in `init_pool` before it ever reaches `acquire`. So does
@@ -217,6 +217,7 @@ Files: `uw-stream/src/db.py`, `uw-stream/src/handlers/periscope.py`, `uw-stream/
    - around the body of `FuturesBlocksHandler._write_rows` (`db.bulk_upsert_if_newer`).
 
    These three handlers cannot hold a batch (Part 4), so a longer retry is all they get.
+
 4. **Left on today's policy, on purpose:**
    - the front-month lookups, because of their 8 s `_timed` box;
    - the rollups in `rollups.py`, which can wait for their next run (the boot check waits on its own, Part 1
@@ -245,8 +246,8 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
    - `db.is_transient_db_error(exc)` is true and `exc` is not a `ValueError` or `TypeError`. The exclusion mirrors
      `_NEVER_RETRIED_CONNECTION_ONLY`. asyncpg's `_base.DataError` is both an `InterfaceError` (transient by class)
      and a `ValueError` (a bad value), and a bad value would otherwise be held forever.
-   - `exc` is an asyncpg `PostgresError` whose SQLSTATE is in a new explicit tuple, `_OUTAGE_SQLSTATES =
-     ("53200", "53300")` (out of memory, too many connections). It is not the whole 53 class:
+   - `exc` is an asyncpg `PostgresError` whose SQLSTATE is in a new explicit tuple,
+     `_OUTAGE_SQLSTATES = ("53200", "53300")` (out of memory, too many connections). It is not the whole 53 class:
      - 53100 (`disk_full`, which the review traced to Neon's size quota) clears only when the owner acts;
      - 53400 (`configuration_limit_exceeded`) never clears by waiting.
 
@@ -262,6 +263,7 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
      the limit. Holding loses nothing that would not be lost anyway, and the hold's report names the cause (step 6).
    - **Known gap, unverified:** if Neon's proxy reports a failed compute start as a generic `XX000`
      (`InternalServerError`), it is not transient and is not held. It is lost as today.
+
 3. **Flow inside `_safe_flush`.** The first write of a batch runs as today, under the default policy (Part 2 does
    not apply to the hold group). A failure is **taken by the hold** rather than counted lost when all of these are
    true:
@@ -311,6 +313,7 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
    - **Cancelled mid-hold** (the drain deadline). Clear this hold from the gauges in a `finally` and re-raise. The
      drain's existing deadline accounting counts the rows: as part of `_batch` at concurrency 1, or of the task's
      batch above 1.
+
 4. **No new flush task starts after a stop** (`_flush_batch`, concurrency above 1).
    - Today `_flush_batch` awaits `_flush_slots.acquire()` and then starts a task without checking `_stopping`.
    - With holds, both writers can be holding when a drain begins. The first to hand back frees a slot, and the
@@ -364,17 +367,17 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
 
 ### Part 4: the handlers that opt in (P1-B)
 
-| Handler | Its `_flush` | Can run again? |
-| --- | --- | --- |
-| `OptionTradesHandler` | sorts rows, `bulk_insert_ignore_conflict` | yes |
+| Handler                                                                 | Its `_flush`                                                                                                                                         | Can run again?                                                                                                                                                            |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OptionTradesHandler`                                                   | sorts rows, `bulk_insert_ignore_conflict`                                                                                                            | yes                                                                                                                                                                       |
 | `IntervalBAHandler` (SPY/SPXW/QQQ; inherits from `OptionTradesHandler`) | ticks through `super()._flush`; on failure puts its staged alerts back (`_requeue_alerts`) and re-raises; alerts written only after the ticks commit | the write can, but its live detection cannot wait. **Stays out** (owner decision 2), by setting `hold_on_outage = False` on the class, which overrides the inherited True |
-| `FlowAlertsHandler` | `bulk_insert_ignore_conflict`, sets `last_written_at` | yes |
-| `OffLitTradesHandler` | `bulk_insert_ignore_conflict` | yes |
-| `NetFlowHandler` | `bulk_insert_ignore_conflict`; `flushed_through` moves only on success | yes |
-| `GexStrikeExpiryHandler` | in-batch dedupe, then an upsert that replaces the row (concurrency 1, so a newer batch can never land first) | yes. It is an upsert, not insert-only, but a re-run leaves the same rows, which is what the owner's "insert-only" meant |
-| `PeriscopeHandler` | folds frames into snapshot state | **no**, stays out (gets Part 2) |
-| `FuturesTradesHandler` | ingests prints into bars | **no**, stays out (gets Part 2) |
-| `FuturesBlocksHandler` | upsert if newer by day, held at night | could, but stays out (gets Part 2). It is low volume and has its own REST repair cron, `repair-futures-blocks` |
+| `FlowAlertsHandler`                                                     | `bulk_insert_ignore_conflict`, sets `last_written_at`                                                                                                | yes                                                                                                                                                                       |
+| `OffLitTradesHandler`                                                   | `bulk_insert_ignore_conflict`                                                                                                                        | yes                                                                                                                                                                       |
+| `NetFlowHandler`                                                        | `bulk_insert_ignore_conflict`; `flushed_through` moves only on success                                                                               | yes                                                                                                                                                                       |
+| `GexStrikeExpiryHandler`                                                | in-batch dedupe, then an upsert that replaces the row (concurrency 1, so a newer batch can never land first)                                         | yes. It is an upsert, not insert-only, but a re-run leaves the same rows, which is what the owner's "insert-only" meant                                                   |
+| `PeriscopeHandler`                                                      | folds frames into snapshot state                                                                                                                     | **no**, stays out (gets Part 2)                                                                                                                                           |
+| `FuturesTradesHandler`                                                  | ingests prints into bars                                                                                                                             | **no**, stays out (gets Part 2)                                                                                                                                           |
+| `FuturesBlocksHandler`                                                  | upsert if newer by day, held at night                                                                                                                | could, but stays out (gets Part 2). It is low volume and has its own REST repair cron, `repair-futures-blocks`                                                            |
 
 **Why Interval B/A is different.** These handlers write every SPY, SPXW and QQQ trade (`channel_registry` routes
 those three channels to them alone), and they also run Interval B/A detection on each trade as it is read:
@@ -400,12 +403,12 @@ Files: `option_trades.py` (one attribute), `interval_ba.py` (one attribute that 
 Each phase can ship on its own, and each goes through the project gate and a full-tier code review. All four touch
 `uw-stream/` only, so each push redeploys uw-stream.
 
-| Phase | Content | Files |
-| --- | --- | --- |
-| 1 | Part 1 (lease and boot check) | `src/ws_lease.py`, `src/main.py`, `src/db.py` (`init_pool`, `is_outage_db_error`), `tests/test_ws_lease.py`, `tests/test_main.py`, `tests/test_db.py`, `README.md` (lease section) |
-| 2 | Part 2 (refusal retry) | `src/db.py`, `tests/test_db.py`, `src/handlers/periscope.py`, `src/handlers/futures_trades.py`, `src/handlers/futures_blocks.py`, their tests, `README.md` (retry section) |
-| 3 | Part 3 (hold mechanism, no handler opts in yet) | `src/handlers/base.py`, `src/state.py`, new `tests/test_flush_hold.py` |
-| 4 | Part 4 (the opt-ins) | the handler files, `tests/test_flush_hold.py` (a registry test that pins which handlers opt in), `README.md` |
+| Phase | Content                                         | Files                                                                                                                                                                              |
+| ----- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | Part 1 (lease and boot check)                   | `src/ws_lease.py`, `src/main.py`, `src/db.py` (`init_pool`, `is_outage_db_error`), `tests/test_ws_lease.py`, `tests/test_main.py`, `tests/test_db.py`, `README.md` (lease section) |
+| 2     | Part 2 (refusal retry)                          | `src/db.py`, `tests/test_db.py`, `src/handlers/periscope.py`, `src/handlers/futures_trades.py`, `src/handlers/futures_blocks.py`, their tests, `README.md` (retry section)         |
+| 3     | Part 3 (hold mechanism, no handler opts in yet) | `src/handlers/base.py`, `src/state.py`, new `tests/test_flush_hold.py`                                                                                                             |
+| 4     | Part 4 (the opt-ins)                            | the handler files, `tests/test_flush_hold.py` (a registry test that pins which handlers opt in), `README.md`                                                                       |
 
 Phases 2 and 4 pass five files, but each handler change is a context manager or a single class attribute. The
 five-file phase limit is a soft rule in this repo.
