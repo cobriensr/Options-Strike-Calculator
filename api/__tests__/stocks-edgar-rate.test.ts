@@ -3,24 +3,39 @@
 /**
  * The shared SEC EDGAR limiter (`acquireEdgarSlot`).
  *
+ * The limiter hands out one slot per bucket: 125 ms through Redis (8 a
+ * second) and 250 ms per instance when Redis is down (4 a second). SEC's
+ * limit is 10 a second and we don't know how SEC measures it, so the bound
+ * these tests pin is on every sliding second, whatever its start: at most 9
+ * passes through Redis, at most 5 per instance in the fallback.
+ *
  * Mocked at the module boundary: `limiterRedis` (a chainable pipeline over an
- * in-memory counter) and the logger. `isRedisConfigured` is real; the tests
- * switch it through the two Redis URL env vars it reads. Every test runs on
- * faked timers, so the waits cost nothing, and loads the module afresh,
- * because the limiter keeps one module-level `{ second, count }` pair.
+ * in-memory counter), the logger and Sentry. `isRedisConfigured` is real; the
+ * tests switch it through the two Redis URL env vars it reads. Every test runs
+ * on faked timers, so the waits cost nothing, and loads the module afresh,
+ * because the limiter keeps one module-level `{ bucket, count }` pair.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as EdgarRate from '../_lib/stocks/edgar-rate.js';
 
-const { mockPipeline, mockIncr, mockExpire, mockExec, mockLoggerWarn } =
-  vi.hoisted(() => ({
-    mockPipeline: vi.fn(),
-    mockIncr: vi.fn(),
-    mockExpire: vi.fn(),
-    mockExec: vi.fn(),
-    mockLoggerWarn: vi.fn(),
-  }));
+const {
+  mockPipeline,
+  mockIncr,
+  mockExpire,
+  mockExec,
+  mockLoggerWarn,
+  mockIncrement,
+  mockCaptureException,
+} = vi.hoisted(() => ({
+  mockPipeline: vi.fn(),
+  mockIncr: vi.fn(),
+  mockExpire: vi.fn(),
+  mockExec: vi.fn(),
+  mockLoggerWarn: vi.fn(),
+  mockIncrement: vi.fn(),
+  mockCaptureException: vi.fn(),
+}));
 
 vi.mock('../_lib/redis.js', () => ({
   limiterRedis: { pipeline: mockPipeline },
@@ -35,37 +50,60 @@ vi.mock('../_lib/logger.js', () => ({
   },
 }));
 
-/** 2026-12-21T15:00:00.250Z: 250 ms into second `S0`, so 750 ms to the next. */
-const T0 = Date.UTC(2026, 11, 21, 15, 0, 0, 250);
-const S0 = Math.floor(T0 / 1000);
-const MS_TO_NEXT_SECOND = 750;
+vi.mock('../_lib/sentry.js', () => ({
+  metrics: { increment: mockIncrement },
+  Sentry: { captureException: mockCaptureException },
+}));
 
-const keyFor = (second: number) => `stocks:edgar:rate:${second}`;
+/** 2026-12-21T15:00:00.000Z: a whole second, so the start of a 125 ms and of a 250 ms bucket. */
+const T0 = Date.UTC(2026, 11, 21, 15, 0, 0, 0);
+const SHARED_BUCKET_MS = 125;
+const FALLBACK_BUCKET_MS = 250;
+/** The Redis bucket T0 falls in. */
+const B0 = T0 / SHARED_BUCKET_MS;
+
+const REDIS_ERROR_METRIC = 'stocks.edgar_rate.redis_error';
+
+const keyFor = (bucket: number) => `stocks:edgar:rate:${bucket}`;
 
 /** The module under test, loaded afresh for each test. */
 let loaded: typeof EdgarRate;
 
-/** The seconds since `S0` that a promise resolved in, filled in as they resolve. */
-function trackSeconds(count: number): {
-  seconds: number[];
+/**
+ * Starts calls and records when each passes, as ms after `T0`, in the order
+ * they pass.
+ */
+function trackPasses(): {
+  offsets: number[];
   promises: Promise<void>[];
-  acquire: () => void;
+  acquire: (count?: number) => void;
 } {
-  const seconds: number[] = [];
+  const offsets: number[] = [];
   const promises: Promise<void>[] = [];
   return {
-    seconds,
+    offsets,
     promises,
-    acquire() {
+    acquire(count = 1) {
       for (let i = 0; i < count; i += 1) {
         promises.push(
           loaded.acquireEdgarSlot().then(() => {
-            seconds.push(Math.floor(Date.now() / 1000) - S0);
+            offsets.push(Date.now() - T0);
           }),
         );
       }
     },
   };
+}
+
+/** The most passes in any window of one second, the window opening on a pass and closed at both ends. */
+function maxPassesInAnySecond(offsets: number[]): number {
+  return Math.max(
+    ...offsets.map(
+      (start) =>
+        offsets.filter((offset) => offset >= start && offset <= start + 1000)
+          .length,
+    ),
+  );
 }
 
 /**
@@ -132,125 +170,146 @@ describe('constants', () => {
 });
 
 describe('acquireEdgarSlot with Redis', () => {
-  it('allows 8 in one second, then waits for the next', async () => {
-    const first = trackSeconds(8);
-    first.acquire();
-    await Promise.all(first.promises);
-    expect(first.seconds).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+  it('passes a first call at once, under its bucket’s key, with a 2 s expiry, in one round trip', async () => {
+    const call = trackPasses();
+    call.acquire();
+    await Promise.all(call.promises);
 
-    let ninthDone = false;
-    const ninth = loaded.acquireEdgarSlot().then(() => {
-      ninthDone = true;
-    });
-    // The 9th call's INCR comes back 9, which is over the limit.
-    await vi.advanceTimersByTimeAsync(0);
-    expect(ninthDone).toBe(false);
-
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND - 1);
-    expect(ninthDone).toBe(false);
-
-    await vi.advanceTimersByTimeAsync(1);
-    await ninth;
-    expect(ninthDone).toBe(true);
-    expect(Math.floor(Date.now() / 1000)).toBe(S0 + 1);
-    // The wait cost no fallback: Redis answered every time.
+    expect(call.offsets).toEqual([0]);
+    expect(mockPipeline).toHaveBeenCalledTimes(1);
+    expect(mockIncr).toHaveBeenCalledExactlyOnceWith(keyFor(B0));
+    expect(mockExpire).toHaveBeenCalledExactlyOnceWith(keyFor(B0), 2);
+    expect(mockExec).toHaveBeenCalledTimes(1);
     expect(mockLoggerWarn).not.toHaveBeenCalled();
   });
 
-  it('counts each second under its own key, with a 2 s expiry, in one round trip', async () => {
-    await loaded.acquireEdgarSlot();
+  it('queues a second call into the next bucket and asks again there', async () => {
+    const pair = trackPasses();
+    pair.acquire(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pair.offsets).toEqual([0]);
 
-    expect(mockPipeline).toHaveBeenCalledTimes(1);
-    expect(mockIncr).toHaveBeenCalledExactlyOnceWith(keyFor(S0));
-    expect(mockExpire).toHaveBeenCalledExactlyOnceWith(keyFor(S0), 2);
-    expect(mockExec).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SHARED_BUCKET_MS - 1);
+    expect(pair.offsets).toEqual([0]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pair.offsets).toEqual([0, SHARED_BUCKET_MS]);
+    // The second call's INCR came back 2 under B0, then it asked under B0 + 1.
+    expect(mockIncr.mock.calls.map(([key]) => key)).toEqual([
+      keyFor(B0),
+      keyFor(B0),
+      keyFor(B0 + 1),
+    ]);
+    expect(mockLoggerWarn).not.toHaveBeenCalled();
   });
 
-  it('retries under the next second’s key, not the one that was full', async () => {
-    const burst = trackSeconds(9);
-    burst.acquire();
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND);
-    await Promise.all(burst.promises);
+  it('holds a call at the start of the bucket its queue position maps to', async () => {
+    // Scripted: the INCR answers 3, so the call is third in line.
+    mockExec.mockResolvedValueOnce([3, 1]);
+    const call = trackPasses();
+    call.acquire();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(call.offsets).toEqual([]);
 
-    const keys = mockIncr.mock.calls.map(([key]) => key);
-    expect(keys.filter((key) => key === keyFor(S0))).toHaveLength(9);
-    expect(keys.filter((key) => key === keyFor(S0 + 1))).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2 * SHARED_BUCKET_MS - 1);
+    expect(call.offsets).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(call.offsets).toEqual([2 * SHARED_BUCKET_MS]);
+    expect(mockIncr.mock.calls.map(([key]) => key)).toEqual([
+      keyFor(B0),
+      keyFor(B0 + 2),
+    ]);
   });
 
-  it('spreads a stampede of 20 over three seconds as 8, 8 and 4', async () => {
-    const stampede = trackSeconds(20);
-    stampede.acquire();
-    await vi.advanceTimersByTimeAsync(2 * 1000);
-    await Promise.all(stampede.promises);
-
-    const perSecond = [0, 1, 2].map(
-      (second) => stampede.seconds.filter((s) => s === second).length,
-    );
-    expect(perSecond).toEqual([8, 8, 4]);
-  });
-
-  it('retries at once when the round trip ran past the second that was full', async () => {
-    // The INCR goes out at 250 ms into second 0 and the answer, 9, comes back
-    // 900 ms later, in second 1: second 1 is already open, so no wait is due.
+  it('retries from the top, under a fresh bucket, when the round trip ran past the position’s bucket', async () => {
+    // The INCR goes out at T0 and answers 3 after 900 ms. Position 3 maps to
+    // 250 ms on, long gone, so there is no wait left. The retry reads the
+    // clock again (T0 + 901 ms, bucket B0 + 7), not the bucket of the first try.
     mockExec.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          setTimeout(() => resolve([9, 1]), 900);
+          setTimeout(() => resolve([3, 1]), 900);
         }),
     );
-    const call = trackSeconds(1);
+    const call = trackPasses();
     call.acquire();
 
     await vi.advanceTimersByTimeAsync(900);
     // The retry's own "no wait" sleep is a 1 ms timer, as in Node.
     await vi.advanceTimersByTimeAsync(1);
 
-    // Read the result as it stands: a limiter that waited for the next
-    // boundary instead would still be asleep, and fail here, not hang.
-    expect(call.seconds).toEqual([1]);
-    expect(Date.now()).toBe(T0 + 901);
+    // Read as it stands: a limiter that kept waiting would fail here, not hang.
+    expect(call.offsets).toEqual([901]);
     expect(mockIncr.mock.calls.map(([key]) => key)).toEqual([
-      keyFor(S0),
-      keyFor(S0 + 1),
+      keyFor(B0),
+      keyFor(B0 + 7),
     ]);
   });
 
-  it('lets a call through at exactly the limit and holds the one after it', async () => {
-    // Scripted replies: the INCR answers 8 (the limit), then 9 (one over).
-    mockExec.mockResolvedValueOnce([8, 1]);
-    await loaded.acquireEdgarSlot();
+  it('spaces a burst of 16 calls one bucket apart, at under two Redis round trips each', async () => {
+    const burst = trackPasses();
+    burst.acquire(16);
+    await vi.advanceTimersByTimeAsync(16 * SHARED_BUCKET_MS);
 
-    mockExec.mockResolvedValueOnce([9, 1]);
-    let done = false;
-    const held = loaded.acquireEdgarSlot().then(() => {
-      done = true;
-    });
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND - 1);
-    expect(done).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    await held;
-    expect(done).toBe(true);
+    expect(burst.offsets).toEqual(
+      Array.from({ length: 16 }, (_, i) => i * SHARED_BUCKET_MS),
+    );
+    // One round trip on arrival, and one more for each of the 15 that waited.
+    expect(mockPipeline).toHaveBeenCalledTimes(31);
+  });
+
+  it.each([0, 17, 62, 124])(
+    'holds every sliding second of a stampede of 40 to 9 passes, starting %i ms into a bucket',
+    async (phase) => {
+      vi.setSystemTime(T0 + phase);
+      const stampede = trackPasses();
+      stampede.acquire(40);
+      await vi.advanceTimersByTimeAsync(40 * SHARED_BUCKET_MS);
+
+      expect(stampede.offsets).toHaveLength(40);
+      expect(maxPassesInAnySecond(stampede.offsets)).toBeLessThanOrEqual(9);
+      // Two round trips for all but the first: 40 on arrival, 39 on the retry.
+      expect(mockPipeline.mock.calls.length).toBeLessThanOrEqual(2 * 40);
+      expect(mockLoggerWarn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('holds every sliding second to 9 passes when calls keep arriving', async () => {
+    // 60 calls, one every 50 ms: 20 a second against a limit of 8.
+    const stream = trackPasses();
+    for (let i = 0; i < 60; i += 1) {
+      stream.acquire();
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    await vi.advanceTimersByTimeAsync(60 * SHARED_BUCKET_MS);
+
+    expect(stream.offsets).toHaveLength(60);
+    expect(maxPassesInAnySecond(stream.offsets)).toBeLessThanOrEqual(9);
   });
 });
 
 describe('acquireEdgarSlot without Redis', () => {
-  it('falls back to 4 a second when Redis throws', async () => {
-    mockExec.mockRejectedValue(new Error('upstash down'));
+  it('falls back to 4 a second when Redis throws, and says so', async () => {
+    const err = new Error('upstash down');
+    mockExec.mockRejectedValue(err);
 
-    const burst = trackSeconds(5);
-    burst.acquire();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(burst.seconds).toEqual([0, 0, 0, 0]);
+    const burst = trackPasses();
+    burst.acquire(3);
+    await vi.advanceTimersByTimeAsync(2 * FALLBACK_BUCKET_MS);
 
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND);
-    await Promise.all(burst.promises);
-    expect(burst.seconds).toEqual([0, 0, 0, 0, 1]);
-
-    // The failure is surfaced, once per failed attempt, naming the key.
+    // One slot per 250 ms bucket.
+    expect(burst.offsets).toEqual([0, 250, 500]);
     expect(mockLoggerWarn).toHaveBeenCalledWith(
-      expect.objectContaining({ key: keyFor(S0), err: expect.any(Error) }),
+      expect.objectContaining({ key: keyFor(B0), err }),
       expect.stringContaining('edgar-rate'),
     );
+    expect(mockIncrement).toHaveBeenCalledWith(REDIS_ERROR_METRIC);
+    expect(mockCaptureException).toHaveBeenCalledWith(err, {
+      level: 'warning',
+      fingerprint: ['edgar-limiter-redis-unavailable'],
+      tags: { limiter: 'edgar-rate' },
+    });
   });
 
   it.each([
@@ -260,99 +319,129 @@ describe('acquireEdgarSlot without Redis', () => {
   ])('falls back to 4 a second on %s', async (_label, reply) => {
     mockExec.mockResolvedValue(reply);
 
-    const burst = trackSeconds(5);
-    burst.acquire();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(burst.seconds).toEqual([0, 0, 0, 0]);
+    const burst = trackPasses();
+    burst.acquire(2);
+    await vi.advanceTimersByTimeAsync(FALLBACK_BUCKET_MS);
 
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND);
-    await Promise.all(burst.promises);
-    expect(burst.seconds).toEqual([0, 0, 0, 0, 1]);
+    expect(burst.offsets).toEqual([0, 250]);
     expect(mockLoggerWarn).toHaveBeenCalledWith(
-      expect.objectContaining({ key: keyFor(S0), count: reply[0] }),
+      expect.objectContaining({ key: keyFor(B0), count: reply[0] }),
       expect.stringContaining('malformed'),
     );
+    expect(mockIncrement).toHaveBeenCalledWith(REDIS_ERROR_METRIC);
+    // A reply that isn't a count carries no exception to capture.
+    expect(mockCaptureException).not.toHaveBeenCalled();
   });
 
-  it('falls back when Redis is not configured', async () => {
+  it('falls back when Redis is not configured, without a word', async () => {
     configureRedis(false);
 
-    const burst = trackSeconds(5);
-    burst.acquire();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(burst.seconds).toEqual([0, 0, 0, 0]);
+    const burst = trackPasses();
+    burst.acquire(3);
+    await vi.advanceTimersByTimeAsync(2 * FALLBACK_BUCKET_MS);
 
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND);
-    await Promise.all(burst.promises);
-    expect(burst.seconds).toEqual([0, 0, 0, 0, 1]);
-    // Not an error: no Redis was asked, and nothing is logged.
+    expect(burst.offsets).toEqual([0, 250, 500]);
+    // Not an error: no Redis was asked, and nothing is logged or reported.
     expect(mockPipeline).not.toHaveBeenCalled();
     expect(mockLoggerWarn).not.toHaveBeenCalled();
+    expect(mockIncrement).not.toHaveBeenCalled();
+    expect(mockCaptureException).not.toHaveBeenCalled();
   });
 
-  it('counts the fallback only for the second it belongs to', async () => {
-    configureRedis(false);
-    // 6 calls: 4 pass in second 0 and the other 2 in second 1.
-    const burst = trackSeconds(6);
-    burst.acquire();
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND);
-    await Promise.all(burst.promises);
-    expect(burst.seconds).toEqual([0, 0, 0, 0, 1, 1]);
+  it.each([0, 100, 249])(
+    'holds every sliding second to 5 passes, starting %i ms into a bucket',
+    async (phase) => {
+      configureRedis(false);
+      vi.setSystemTime(T0 + phase);
+
+      const stampede = trackPasses();
+      stampede.acquire(20);
+      await vi.advanceTimersByTimeAsync(20 * FALLBACK_BUCKET_MS);
+
+      expect(stampede.offsets).toHaveLength(20);
+      expect(maxPassesInAnySecond(stampede.offsets)).toBeLessThanOrEqual(5);
+    },
+  );
+
+  it('counts the fallback at the time Redis failed, not when the call began', async () => {
+    // Calls begin 250 ms apart, each in its own bucket, while Redis hangs. It
+    // drops them all at once at +1500 ms (a reset connection). A bucket read
+    // before the Redis attempt would label them 6 different buckets and let all
+    // 6 through at once; read after it, they share one bucket and queue.
+    const failAt = T0 + 1500;
+    mockExec.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          const fail = () => reject(new Error('connection reset'));
+          if (Date.now() >= failAt) fail();
+          else setTimeout(fail, failAt - Date.now());
+        }),
+    );
+
+    const stream = trackPasses();
+    for (let i = 0; i < 6; i += 1) {
+      stream.acquire();
+      await vi.advanceTimersByTimeAsync(FALLBACK_BUCKET_MS);
+    }
+    await vi.advanceTimersByTimeAsync(6 * FALLBACK_BUCKET_MS);
+
+    expect(stream.offsets).toEqual([1500, 1750, 2000, 2250, 2500, 2750]);
+    expect(maxPassesInAnySecond(stream.offsets)).toBeLessThanOrEqual(5);
   });
 
   it('goes back to Redis once it answers again', async () => {
     mockExec.mockRejectedValueOnce(new Error('upstash blip'));
-    const first = trackSeconds(1);
-    first.acquire();
-    await Promise.all(first.promises);
+    const calls = trackPasses();
+    calls.acquire(2);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The first call went through the fallback. The second asked Redis, which
+    // answered 1, so it passes at once: the fallback alone would hold it 250 ms.
+    expect(calls.offsets).toEqual([0, 0]);
     expect(mockLoggerWarn).toHaveBeenCalledTimes(1);
 
-    // Redis answers from here on, so the allowance is its 8 a second, not the
-    // fallback's 4: all 8 pass at once, next to the 1 the fallback let through.
-    const rest = trackSeconds(8);
-    rest.acquire();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(rest.seconds).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    // And the next one is queued by Redis's count of 2, a 125 ms bucket on.
+    calls.acquire();
+    await vi.advanceTimersByTimeAsync(SHARED_BUCKET_MS);
+    expect(calls.offsets).toEqual([0, 0, SHARED_BUCKET_MS]);
     expect(mockLoggerWarn).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('module state (R1)', () => {
-  it('keeps one second of state', async () => {
+  it('keeps one window of state', async () => {
     configureRedis(false);
 
-    // Spend the whole fallback allowance of second 0.
-    const spent = trackSeconds(4);
-    spent.acquire();
-    await Promise.all(spent.promises);
+    // Take the one slot of the bucket T0 falls in.
+    const first = trackPasses();
+    first.acquire();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.offsets).toEqual([0]);
 
-    // Two seconds on: a fresh allowance, so 4 calls pass at once and a 5th waits.
+    // Two seconds on, a bucket of its own: a call passes at once.
     await vi.advanceTimersByTimeAsync(2000);
-    const later = trackSeconds(5);
+    const later = trackPasses();
     later.acquire();
     await vi.advanceTimersByTimeAsync(0);
-    expect(later.seconds).toEqual([2, 2, 2, 2]);
-    await vi.advanceTimersByTimeAsync(MS_TO_NEXT_SECOND);
-    await Promise.all(later.promises);
-    expect(later.seconds).toEqual([2, 2, 2, 2, 3]);
+    expect(later.offsets).toEqual([2000]);
 
-    // Back in second 0, which the pair has forgotten: the allowance is fresh.
-    // A limiter that kept a count per second would still hold 4 for it.
+    // Back in T0's bucket, which the pair has forgotten: a call passes at once.
+    // A limiter that kept a count per bucket would still hold 1 for it.
     vi.setSystemTime(T0);
-    const earlier = trackSeconds(4);
+    const earlier = trackPasses();
     earlier.acquire();
     await vi.advanceTimersByTimeAsync(0);
-    expect(earlier.seconds).toEqual([0, 0, 0, 0]);
+    expect(earlier.offsets).toEqual([0]);
   });
 
-  it('does not let a long run of seconds build up a wait', async () => {
+  it('does not let a long run of buckets build up a wait', async () => {
     configureRedis(false);
-    for (let second = 0; second < 10; second += 1) {
-      const burst = trackSeconds(4);
-      burst.acquire();
+    for (let bucket = 0; bucket < 10; bucket += 1) {
+      const call = trackPasses();
+      call.acquire();
       await vi.advanceTimersByTimeAsync(0);
-      expect(burst.seconds).toEqual([second, second, second, second]);
-      await vi.advanceTimersByTimeAsync(1000);
+      expect(call.offsets).toEqual([bucket * FALLBACK_BUCKET_MS]);
+      await vi.advanceTimersByTimeAsync(FALLBACK_BUCKET_MS);
     }
   });
 });
