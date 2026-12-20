@@ -1221,6 +1221,25 @@ describe('plot-analysis-prompts.ts', () => {
         );
       });
 
+      // The 2026-12-20 write-up turned a star threshold into a rate ("4 or
+      // fewer correct of 18 ... would require a 22% rate"). The guidance has
+      // to name the count form (16 of 22) as the only way to quote one.
+      it('guidance says to quote a star threshold only as a count out of the source’s total, never as a percent or a rate, right after the days-or-rate-needed ban', () => {
+        expect(guidance()).toContain(
+          "would need to earn a star. Quote a star threshold only as a count out of the source's total, such as 16 of 22, never as a percent or a rate.",
+        );
+      });
+
+      // The same write-up read the right-call interval [23%, 61%] as "wrong
+      // up to 61% of the time"; as a wrong-rate the upper end is 77%. Every
+      // rate and interval on this plot is the share of calls a source got
+      // right, so the guidance bars restating one as a wrong rate.
+      it('guidance says every rate and interval is the share of calls a source got right, so none is restated as how often it is wrong, right before the color rule', () => {
+        expect(guidance()).toContain(
+          "Every rate and interval here is the share of calls a source got right, so never restate one as how often a source is wrong: a right-call interval of [0.25, 0.60] does not mean wrong up to 60% of the time. A bar's color follows printed_pct",
+        );
+      });
+
       it('guidance says a bar’s color follows printed_pct, with a 12-of-22 green and a 10-of-22 gray example that name no source', () => {
         const g = guidance();
         const start = g.indexOf("A bar's color follows printed_pct");
