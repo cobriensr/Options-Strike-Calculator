@@ -83,6 +83,14 @@ const r2Schema = z.object({
   R2_BUCKET_FULLTAPE: z.string().min(1).optional(),
 });
 
+/**
+ * Stocks view (api/_lib/stocks/): Financial Modeling Prep's stable API,
+ * read by `fmp-client.ts` through `requireEnv('FMP_API_KEY')`.
+ */
+const stocksSchema = z.object({
+  FMP_API_KEY: z.string().min(1).optional(),
+});
+
 /** Vercel runtime vars (auto-set by platform, read-only). */
 const vercelSchema = z.object({
   VERCEL: z.string().optional(),
@@ -97,6 +105,7 @@ const envSchema = coreSchema
   .merge(apiKeysSchema)
   .merge(observabilitySchema)
   .merge(r2Schema)
+  .merge(stocksSchema)
   .merge(vercelSchema);
 
 /** All known env var names, derived from the schema. */

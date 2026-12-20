@@ -29,6 +29,7 @@ A new variable goes in the code that reads it, `api/_lib/env.ts`, this table and
 | `VITE_VAPID_PUBLIC_KEY`, `VITE_SENTRY_DSN`               | Frontend build-time (opt.)                                  |
 | `SENTRY_ORG`, `SENTRY_PROJECT`                           | Source-map upload at build (opt.)                           |
 | `FRED_API_KEY`, `FINNHUB_API_KEY`                        | Event calendar (opt.)                                       |
+| `FMP_API_KEY`                                            | Stocks view (Vercel; Railway `nightly` from Phase 2)        |
 | `DAY_ANALOG_BACKEND`                                     | Analog-day backend (opt.; `features`, else text embeddings) |
 | `LOG_LEVEL`                                              | pino log level (opt.)                                       |
 | `WS_CHANNELS`, `VERCEL_NOTIFY_URL`                       | uw-stream (Railway only)                                    |
