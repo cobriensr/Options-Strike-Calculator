@@ -911,9 +911,11 @@ describe('plot-analysis-prompts.ts', () => {
           }
         });
 
-        // eda for these two plots holds nope_eda and dataset only, so the
-        // Market Tide accuracy is not in their data: the guidance says to
-        // quote no figure and to name the comparison as one still to make.
+        // These plots' findings slice (not eda) holds nope_eda and dataset
+        // only (sectionMap in api/ml/analyze-plots.ts), so the Market Tide
+        // accuracy is not in their data: the guidance says to quote no figure
+        // and to name the comparison as one still to make. nope_mt_agreement
+        // names NOPE-alone by its own stored rate, not the April ~60%.
         it("says Market Tide accuracy is not in the NOPE plots' data, and quotes no figure for it", () => {
           const nopeSign = tagText(
             plotBlock('nope_direction_by_sign'),
@@ -925,13 +927,15 @@ describe('plot-analysis-prompts.ts', () => {
           );
 
           expect(nopeSign).toContain(
-            "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher",
+            "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher, that alone does not justify weighting it higher in the live prompt, since no test in the data checks the difference between the two rates",
           );
           expect(nopeSign).not.toContain('~61%');
+          expect(nopeSign).not.toContain('should be weighted higher');
           expect(agreement).toContain(
-            "NOPE-alone (~60%) and Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
+            "exceeds both NOPE-alone (positive_nope_up_rate in this plot's data, NOPE's right-call rate on days it reads bullish) and Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
           );
           expect(agreement).not.toContain('~61%');
+          expect(agreement).not.toContain('~60%');
         });
 
         it('flow_by_vix asks whether Market Tide accuracy drops in some VIX regime, with no figure', () => {
@@ -1895,7 +1899,7 @@ describe('plot-analysis-prompts.ts', () => {
       const g = guidance('nope_mt_agreement');
 
       expect(g).toContain(
-        'the conjunction filter may add real value and would be worth testing as a live-prompt signal; say whether the plot supports that claim, given its sample sizes',
+        'the conjunction filter may add real value and would be worth testing as a live-prompt signal; no test in the data checks either gap, so say whether the plot supports that claim given its sample sizes, and call it a hypothesis',
       );
       expect(g).not.toContain('should be implemented as a');
     });
@@ -1962,7 +1966,7 @@ describe('plot-analysis-prompts.ts', () => {
       next: string;
     }
 
-    // The 20 rows of D2. Where a plot has a test, `next` names it; where it
+    // The 22 rows of D2. Where a plot has a test, `next` names it; where it
     // has none, `next` says to call the pattern a hypothesis.
     const D2_ROWS: VerdictRow[] = [
       {
@@ -2062,8 +2066,15 @@ describe('plot-analysis-prompts.ts', () => {
           'compare with the Market Tide accuracy the flow_reliability plot shows',
         plot: 'nope_direction_by_sign',
         tag: 'analysis_guidance',
-        old: 'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this',
-        next: "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher",
+        old: 'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this, it should be weighted higher in the live prompt',
+        next: "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher, that alone does not justify weighting it higher in the live prompt, since no test in the data checks the difference between the two rates",
+      },
+      {
+        clause: 'significantly exceeds both NOPE-alone (~60%)',
+        plot: 'nope_mt_agreement',
+        tag: 'analysis_guidance',
+        old: 'significantly exceeds both NOPE-alone (~60%) and',
+        next: "exceeds both NOPE-alone (positive_nope_up_rate in this plot's data, NOPE's right-call rate on days it reads bullish) and",
       },
       {
         clause:
@@ -2072,6 +2083,14 @@ describe('plot-analysis-prompts.ts', () => {
         tag: 'analysis_guidance',
         old: 'Market Tide-alone (its accuracy as the flow_reliability plot shows it)',
         next: "Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
+      },
+      {
+        clause:
+          'say whether the plot supports that claim, given its sample sizes',
+        plot: 'nope_mt_agreement',
+        tag: 'analysis_guidance',
+        old: 'say whether the plot supports that claim, given its sample sizes',
+        next: 'no test in the data checks either gap, so say whether the plot supports that claim given its sample sizes, and call it a hypothesis',
       },
       {
         clause: 'a tight cluster means the regime is predictive',
@@ -2110,8 +2129,8 @@ describe('plot-analysis-prompts.ts', () => {
       },
     ];
 
-    it('lists the 20 rows of D2, 14 plots', () => {
-      expect(D2_ROWS).toHaveLength(20);
+    it('lists the 22 rows of D2, 14 plots', () => {
+      expect(D2_ROWS).toHaveLength(22);
       expect(new Set(D2_ROWS.map((r) => r.plot)).size).toBe(14);
     });
 
