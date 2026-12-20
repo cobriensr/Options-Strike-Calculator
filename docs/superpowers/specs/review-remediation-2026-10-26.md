@@ -71,7 +71,7 @@ V = verdict: **C** confirmed · **P** partly true · **F** false · **N** new (f
 | P4 | Futures front-month tally resets at UTC midnight | P | It resets mid-session, so a back-month print can win in a roll window and get locked in by `DO NOTHING`. | 3.13 |
 | P5 | Duplicated `sentry_setup.py` etc. | C | Not worth a shared package: each Docker context is per service. Skip. | — |
 | P6 | Classifier OOM facts | P | The peak was under older settings. PR #202 (butterfly cap) was **closed unmerged** on 2026-10-26 01:09Z. | O5 |
-| P7 | Railway config-as-code deprecated for existing services after 2026-12-01 | N | Affects all three `railway.toml` files. Verify against Railway docs. | 3.14 |
+| P7 | Railway config-as-code deprecated for existing services after 2026-12-01 | N | Affects all three `railway.toml` files. Verify against Railway docs. **Resolved 2026-12-20:** Railway's cutoff is 2027-01-01; the `uw-stream` and `sidecar` files were removed and their settings now live on the Railway services (`nightly` never had one). | 3.14 |
 
 ### Frontend
 

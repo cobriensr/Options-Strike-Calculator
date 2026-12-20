@@ -55,11 +55,12 @@ from ws_lease import WsLease
 _LEASE_HTTP_TIMEOUT_S = 5.0
 
 # The longest each step of the shutdown may take, in the order they run.
-# Railway SIGKILLs the container ``drainingSeconds`` (40, railway.toml) after
-# SIGTERM and the steps run one after another, so each has its own bound. They
-# sum to 36.5 s, but _run's finally runs release_lease a second time after
-# _shutdown (a no-op unless that step wedged), so the worst case is 37.5 s plus
-# the 2 s Sentry flush at interpreter exit, 39.5 s:
+# Railway SIGKILLs the container RAILWAY_DEPLOYMENT_DRAINING_SECONDS (40, a
+# Railway service variable) after SIGTERM and the steps run one after another,
+# so each has its own bound. They sum to 36.5 s, but _run's finally runs
+# release_lease a second time after _shutdown (a no-op unless that step
+# wedged), so the worst case is 37.5 s plus the 2 s Sentry flush at interpreter
+# exit, 39.5 s:
 # tests/test_handlers.py::test_drain_deadline_fits_railway_draining_seconds
 # pins it. A step that overruns is abandoned (bounded.run_bounded) and
 # reported to Sentry, and the next step runs.

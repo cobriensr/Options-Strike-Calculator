@@ -91,7 +91,7 @@ railway logs --service sidecar
 railway redeploy --service sidecar -y
 ```
 
-`railway.toml` sets only `watchPatterns` (`sidecar/**`). The image's Docker `HEALTHCHECK` curls `/health`; no Railway `healthcheckPath` is set. The [Dockerfile](Dockerfile) is the source of truth for the build.
+The Railway service sets the watch path (`/sidecar/**`) and the health check (`healthcheckPath` = `/health`) itself; there is no `railway.toml` (removed 2026-12-20, because Railway stops reading config-as-code files for existing services on 2027-01-01). The image's Docker `HEALTHCHECK` also curls `/health`. The [Dockerfile](Dockerfile) is the source of truth for the build.
 
 ## Source layout
 

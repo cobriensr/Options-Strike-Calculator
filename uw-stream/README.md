@@ -160,8 +160,11 @@ Single asyncio process:
      09:30–16:15 ET. It returns 503 `ws_disconnected` when no shard is
      up, and 503 `no_messages` or `stale` when in-hours data is missing
      or older than 5 minutes. It feeds the Docker `HEALTHCHECK` only:
-     `railway.toml` leaves `healthcheckPath` unset because the check has
-     no holiday calendar.
+     the Railway service has no `healthcheckPath` because the check has
+     no holiday calendar. On a holiday weekday a connected but silent
+     daemon reports 503 `stale`, and a Railway health check would restart
+     the container on it. Set one only after `health._is_trading_hours`
+     gets a holiday calendar.
    - `/metrics` has top-level fields `uptime_seconds`, `ws_connected`
      (all shards up), `connections` (per shard), `last_message_ts`,
      `reconnects_last_hour`, `receive_queue_depth`, `receive_queue_drops`
@@ -1209,11 +1212,15 @@ names and only a commit changes a version. Do not edit it by hand.
 
 ## Deploy
 
-Railway auto-deploys on push when `uw-stream/**` files change (see
-`railway.toml`). Set env vars in the Railway dashboard before the first
-deploy. `railway.toml` restarts the container only on a non-zero exit
-(`ON_FAILURE`, max 10 retries) and leaves `healthcheckPath` unset (see
-Health).
+Railway auto-deploys on push when `uw-stream/**` files change (the watch
+path is set on the Railway service; the `railway.toml` that used to hold it
+was removed 2026-12-20). Set env vars in the Railway dashboard before the
+first deploy. The restart policy is also set on the service: restart on
+failure only, up to 100 retries. A confirmed lease loss, a lease acquire
+timeout or an unexpected task death exits 1, so Railway relaunches the
+container and it re-acquires the lease; a clean SIGTERM (a deploy superseding
+this one) exits 0 and is not restarted. A sustained acquire timeout means a
+wedged peer that needs eyes. There is no `healthcheckPath` (see Health).
 
 Schema is owned by `api/_lib/db-migrations.ts` and applied by
 `migrateDb()`, which runs when the owner calls `POST /api/journal/migrate`
@@ -2179,18 +2186,18 @@ alone (`err` is `null`).
   dropped; the lease renewal stops first, so a drain longer than a renew
   interval is not read as a lost lease. The drop reporter sends a last
   report when it is cancelled, after the drains.
-- **Draining time.** Railway SIGKILLs the old deploy `drainingSeconds`
-  after SIGTERM (Railway's default is 0). It is 40, set in two places that
-  must stay equal: `drainingSeconds` in `railway.toml`, and the
-  `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` service variable on the Railway
-  service. Railway marks config as code deprecated: existing
-  `railway.toml` files keep working for legacy services until 2026-12-01
-  (its docs, checked 2026-11-08), and after that the variable carries the
-  setting. The shutdown bounds, a second `release_lease` bound (`_run`'s
+- **Draining time.** Railway SIGKILLs the old deploy
+  `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` after SIGTERM (Railway's default is
+  0). It is 40, set only as that service variable on the Railway service.
+  `drainingSeconds` in a `railway.toml` used to be a second copy, but
+  Railway stops reading config-as-code files for existing services on
+  2027-01-01 (its docs, checked 2026-12-20), so the file was removed
+  2026-12-20. The shutdown bounds, a second `release_lease` bound (`_run`'s
   `finally` repeats that step), and Sentry's 2 s exit flush must fit under
   it (39.5 s of 40);
   `tests/test_handlers.py::test_drain_deadline_fits_railway_draining_seconds`
-  checks the sum against `railway.toml`.
+  checks the sum against its `RAILWAY_DRAINING_SECONDS` literal (40), which
+  must change together with the variable.
 - **Single process.** One process holds every shard's connection. If one
   socket drops, only that shard's channels go quiet while it reconnects.
   An `option_trades` channel is the exception: its mirror socket keeps

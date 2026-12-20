@@ -36,7 +36,7 @@ It diffs `HEAD` against the last deployed commit. If the only changes are under 
 
 ### Railway (sidecar + uw-stream + nightly)
 
-Two long-running Railway services, each with its own Dockerfile, `railway.toml` `watchPatterns` and env vars, plus one cron service:
+Two long-running Railway services, each with its own Dockerfile, env vars and watch patterns (set on the Railway service: the `railway.toml` files that held them were removed 2026-12-20, because Railway stops reading config-as-code files on 2027-01-01), plus one cron service:
 
 - [sidecar/README.md](../sidecar/README.md): Take-It SHAP + frozen archive (Theta and the multileg-classify fallback were removed 2026-10-02)
 - [uw-stream/README.md](../uw-stream/README.md): UW websocket consumer (also the live source of `futures_bars`)

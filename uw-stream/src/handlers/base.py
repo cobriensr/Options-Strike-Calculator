@@ -51,12 +51,12 @@ from sentry_setup import capture_exception, capture_message
 from state import state
 
 # Per-handler shutdown deadline. Railway SIGKILLs the old deploy
-# ``drainingSeconds`` (40, in railway.toml) after SIGTERM. The handlers drain
-# concurrently inside this one bound; every other step of main._shutdown has
-# its own in main._SHUTDOWN_STEP_TIMEOUTS_S, and 30 s covers one full asyncpg
-# ``command_timeout`` for a final flush.
+# RAILWAY_DEPLOYMENT_DRAINING_SECONDS (40, a Railway service variable) after
+# SIGTERM. The handlers drain concurrently inside this one bound; every other
+# step of main._shutdown has its own in main._SHUTDOWN_STEP_TIMEOUTS_S, and 30 s
+# covers one full asyncpg ``command_timeout`` for a final flush.
 # tests/test_handlers.py::test_drain_deadline_fits_railway_draining_seconds
-# pins the sum of all of them against railway.toml.
+# pins the sum of all of them against that 40 (its RAILWAY_DRAINING_SECONDS).
 DRAIN_DEADLINE_S = 30.0
 
 # Most rows one steady-state flush takes when the queue is backed up (see

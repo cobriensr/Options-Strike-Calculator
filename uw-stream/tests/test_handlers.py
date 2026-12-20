@@ -1302,9 +1302,16 @@ async def test_drain_flush_does_not_retry():
         state.handlers.clear()
 
 
+# The SIGTERM-to-SIGKILL window of the uw-stream Railway service, in seconds. It is
+# the service variable RAILWAY_DEPLOYMENT_DRAINING_SECONDS (40, checked 2026-12-20);
+# no file in the repo holds it any more. Change this literal together with that
+# variable, or the test below proves the shutdown fits a window Railway does not give.
+RAILWAY_DRAINING_SECONDS = 40
+
+
 def test_drain_deadline_fits_railway_draining_seconds():
-    """Railway SIGKILLs the old deploy ``drainingSeconds`` after SIGTERM
-    (default 0). Every step of the shutdown has its own bound
+    """Railway SIGKILLs the old deploy ``RAILWAY_DEPLOYMENT_DRAINING_SECONDS``
+    after SIGTERM (default 0). Every step of the shutdown has its own bound
     (``main._SHUTDOWN_STEP_TIMEOUTS_S``: stop the producers, release the lease,
     drain every handler concurrently, flush push notifications, cancel the
     background tasks, close the pool), and they run one after another. _run's
@@ -1313,7 +1320,6 @@ def test_drain_deadline_fits_railway_draining_seconds():
     exit. All of it must fit in the window.
     """
     import inspect
-    import tomllib
 
     from sentry_sdk.consts import ClientConstructor
 
@@ -1321,8 +1327,6 @@ def test_drain_deadline_fits_railway_draining_seconds():
     import notify
     from handlers.base import DRAIN_DEADLINE_S, Handler
 
-    railway = tomllib.loads((Path(__file__).resolve().parents[1] / "railway.toml").read_text())
-    draining_s = railway["deploy"]["drainingSeconds"]
     notify_s = inspect.signature(notify.drain_pending).parameters["timeout"].default
     # init_sentry() leaves shutdown_timeout at the SDK default.
     sentry_exit_s = (
@@ -1339,7 +1343,7 @@ def test_drain_deadline_fits_railway_draining_seconds():
     assert all(bound > 0 for bound in steps.values())
     # The steps, then the finally's second release_lease, then Sentry's exit flush.
     worst_case_s = sum(steps.values()) + steps["release_lease"] + sentry_exit_s
-    assert worst_case_s < draining_s
+    assert worst_case_s < RAILWAY_DRAINING_SECONDS
 
 
 @pytest.mark.asyncio
