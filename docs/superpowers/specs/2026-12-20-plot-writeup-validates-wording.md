@@ -140,5 +140,5 @@ D1 still reaches those 11 at their next re-run.
 
 ## Open questions (default picks)
 
-- **Q1 (owner). Re-run the 16 plots in D4, or all 26 except flow_reliability?** Default: the 16. Re-running the 10 clean write-ups would replace text the 12-18 check already compared with its charts, and this check reads only the wording. The cost of the default: those 10 stay on the old guidance until their next re-run.
+- **Q1 (settled 2026-12-20 17:31 CT: the owner chose the 16).** Re-run the 16 plots in D4, or all 26 except flow_reliability? Default: the 16. Re-running the 10 clean write-ups would replace text the 12-18 check already compared with its charts, and this check reads only the wording. The cost of the default: those 10 stay on the old guidance until their next re-run.
 - **Q2 (settled).** flow_q3_directional's "significantly above 1.0 … indicates" announced a result that no test in its data checks, so it is in D2. nope_mt_agreement (1)'s "significantly exceeds" joined D2 after the Phase 1 code review, because no test in its data checks that gap. The one "significantly" left in the plot blocks, "if VIX drifts significantly", describes a drift, not a test result.
