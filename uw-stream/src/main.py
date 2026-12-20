@@ -706,11 +706,12 @@ async def _shutdown(
        server, subscription watchdog, drop reporter, pipeline stats, rollups,
        signal waiter, lease renewal).
 
-    Railway SIGKILLs us ``drainingSeconds`` after SIGTERM, so every step runs
-    inside its bound from ``_SHUTDOWN_STEP_TIMEOUTS_S`` (the handler drains
-    carry theirs inside ``Handler.drain``). A step that overruns is abandoned
-    and reported, and the next one runs: a connector stuck in its close
-    handshake still lets the handlers drain.
+    Railway SIGKILLs us ``RAILWAY_DEPLOYMENT_DRAINING_SECONDS`` (a Railway
+    service variable) after SIGTERM, so every step runs inside its bound from
+    ``_SHUTDOWN_STEP_TIMEOUTS_S`` (the handler drains carry theirs inside
+    ``Handler.drain``). A step that overruns is abandoned and reported, and
+    the next one runs: a connector stuck in its close handshake still lets the
+    handlers drain.
     """
     # 0. Stop the stuck-socket watchdog, and wait for it, before the connectors go.
     if stuck_watchdog is not None:

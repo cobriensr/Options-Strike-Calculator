@@ -26,7 +26,7 @@ turns urllib3's ``InsecureRequestWarning`` into an error for the process: urllib
 before it sends, so a request that would go out unverified is refused instead. The
 worker is a daemon thread and the client's timeouts are short (connect 5 s, read 15 s),
 so a put in progress at SIGTERM cannot hold the interpreter past Railway's 40 s
-``drainingSeconds``.
+``RAILWAY_DEPLOYMENT_DRAINING_SECONDS`` (a Railway service variable).
 
 The queue holds at most ``ARCHIVE_QUEUE_MAX`` snapshots, the one being uploaded
 included, and that one stays at the head until it lands. After every put the worker

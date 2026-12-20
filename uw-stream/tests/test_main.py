@@ -686,9 +686,10 @@ async def test_run_stops_the_stuck_socket_watchdog_before_the_first_connector_ab
 
 # --- Per-step bounds ----------------------------------------------------------
 #
-# Railway SIGKILLs the container ``drainingSeconds`` after SIGTERM. _shutdown's
-# steps run one after another, so each gets its own bound; a step that will not
-# finish is abandoned (run_bounded) so the steps after it still run.
+# Railway SIGKILLs the container ``RAILWAY_DEPLOYMENT_DRAINING_SECONDS`` (a
+# Railway service variable) after SIGTERM. _shutdown's steps run one after
+# another, so each gets its own bound; a step that will not finish is abandoned
+# (run_bounded) so the steps after it still run.
 # test_drain_deadline_fits_railway_draining_seconds sums the bounds.
 
 _BOUNDED_STEPS = ("stop_producers", "release_lease", "flush_notifications", "cancel_background")

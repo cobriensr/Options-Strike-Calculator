@@ -307,7 +307,7 @@ Read-only. It runs the exact live rule on history.
 - Create the fixture, a vitest (`api/__tests__/net-flow-labels.test.ts`) and a pytest (`uw-stream/tests/test_net_flow_grid_parity.py`).
 - Add the fixture to CI's `uw_stream` filter.
 - In the parent plan, add the SPX follow-on line to Task 11.
-- No behavior changes. The uw-stream test file triggers a uw-stream redeploy (`uw-stream/railway.toml` watches `uw-stream/**`), so push it after 15:06 CT, once the pass has written the close label (its cutoff is 15:01:30 CT).
+- No behavior changes. The uw-stream test file triggers a uw-stream redeploy (the uw-stream Railway service's watch path is `/uw-stream/**`), so push it after 15:06 CT, once the pass has written the close label (its cutoff is 15:01:30 CT).
 
 ### Phase 2: the repair, report-only
 

@@ -82,7 +82,7 @@ Each phase is one commit. The 5-file guideline is soft (owner): Phase 3 is six s
 3. **Phase 3, the alarm.** `uw-stream/src/drop_reporter.py` (records, constant, docstring), `uw-stream/tests/test_drop_reporter.py`, `uw-stream/README.md` (the `/metrics` field and its unit, the alarm, both workflow ids). If Phase 1 had to fall back from interval 0, also `uw-stream/src/rollups.py` and `uw-stream/tests/test_rollups.py` (the fingerprint, Design 5).
 4. **Record.** The plan's Task 8 notes get the rollup workflow id (`docs/`, no redeploy).
 
-**Push.** Every commit that touches `uw-stream/`, the README included, redeploys uw-stream (`watchPatterns = ["uw-stream/**"]` in `uw-stream/railway.toml`), so push Phases 2–3 together, after 15:00 CT and before 07:00 CT the next morning. Periscope's stale alerts start at 07:00 CT (`_STALE_ALERT_START_MIN` in `handlers/periscope.py`) and its Neon writes at 08:00 CT (`_NEON_WINDOW_START_MIN`).
+**Push.** Every commit that touches `uw-stream/`, the README included, redeploys uw-stream (the uw-stream Railway service's watch path is `/uw-stream/**`), so push Phases 2–3 together, after 15:00 CT and before 07:00 CT the next morning. Periscope's stale alerts start at 07:00 CT (`_STALE_ALERT_START_MIN` in `handlers/periscope.py`) and its Neon writes at 08:00 CT (`_NEON_WINDOW_START_MIN`).
 
 ## Tests (acceptance)
 
