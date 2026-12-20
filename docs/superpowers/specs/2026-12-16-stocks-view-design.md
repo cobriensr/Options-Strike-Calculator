@@ -618,7 +618,7 @@ Ultimate is bought, and the owner sets `SEC_USER_AGENT` on Vercel, when Phase 1 
 
 Several parts list more than five main files. The implementation plan splits them further.
 
-**Probes in 1a** (scripts as in Phase 0, run once Ultimate is bought, results added to "As found" before 1b starts):
+**Probes in 1a** (scripts as in Phase 0, results added to "As found" before 1b starts; the FMP probes run once Ultimate is bought, the SEC-only ones as soon as 1a's EDGAR client lands, before the purchase):
 
 - **The universe test set**, recording which field catches each: SPY (ETF), an ETN, a baby bond, ARCC (BDC, blank SIC), a closed-end fund, a SPAC, a royalty trust, an MLP, a preferred, a warrant, TD (40-F filer reporting in CAD), ENB (10-K filer reporting in CAD), SHOP (10-K filer reporting in USD whose last 40-F was in 2024: refused as a recent switcher), MDT (incorporated in Ireland, 10-K filer for years: accepted), TSM (ADR), a recent IPO, a recent spin-off.
 - **The split rule** on NVDA, AAPL and WMT, and the `/dividends` adjustment on NVDA.

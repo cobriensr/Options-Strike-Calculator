@@ -111,10 +111,11 @@ Every task's requirements include these.
 - **G0, before Task 0.1.** The owner adds two lines to `.env.local`:
   - `SEC_USER_AGENT`, a name and a contact email.
   - `FMP_API_KEY`, FMP's free Basic key.
-- **G1, before Task 6 (the 1a probes).** The owner:
+- **G1a, before Task 6a Step 3 (the Vercel check).** The owner sets `SEC_USER_AGENT` on Vercel for Production and Preview. No purchase is needed.
+- **G1, before Task 6b (the FMP 1a probes).** The owner:
   - buys FMP Ultimate, month to month;
   - replaces `FMP_API_KEY` in `.env.local` with the Ultimate key;
-  - sets `FMP_API_KEY` and `SEC_USER_AGENT` on Vercel for Production and Preview.
+  - sets `FMP_API_KEY` on Vercel for Production and Preview.
 - **G2, Task 25.** Two writes to the shared R2 bucket wait for the owner's yes, because the `r2-storage` skill says to ask before deleting or overwriting anything in the bucket, and `gexbot-eod/` objects can't be fetched again:
   - **The lifecycle rule.** The script's dry run prints the bucket's whole lifecycle configuration before and after the merge. The owner reads it, and only then does the script run with `--apply`. If the token can't write lifecycle rules, the owner adds the `stocks/raw/` 2-day rule in the Cloudflare dashboard instead.
   - **One `--apply` run of the purge,** on a seeded test object and Redis key, so its delete path has run once before it's needed.
@@ -122,7 +123,8 @@ Every task's requirements include these.
 - **Stop rule.** Stop and ask the owner before going on if any of these happens:
   - A Phase 0 or 1a probe contradicts something the spec relies on. Examples: FMP's cash-flow signs are mixed within a field; FMP's `capitalLeaseObligations*` include operating leases (Task 0.5); forced `tool_choice` doesn't return 400; EDGAR blocks Vercel's IPs.
     - Phase 0 fired three: leases (the owner chose EDGAR's finance leases, 2026-12-18), two cash-flow fields that change sign (the owner kept the fixed multipliers and added the Q4 rule, 2026-12-19), and `enterprise-values` `numberOfShares` being the basic weighted average, not a count at period end (the owner chose EDGAR's `CommonStockSharesOutstanding` for past periods, 2026-12-19: Task 13c).
-    - Task 6 adds two: FMP refuses `BRK-B`; or FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6 Step 4).
+    - Task 6a adds one: Task 13c's premise fails, a single-class filer with most quarters lacking an EDGAR share count (Task 6a Step 4). EDGAR refusing Vercel's IPs is checked there too.
+    - Task 6b adds two: FMP refuses `BRK-B`; or FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6b Step 3).
   - The R2 lifecycle can't be set.
   - The measured lookup exceeds 3 MB.
 
@@ -140,7 +142,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 | File                                                                                                                   | Responsibility                                                                                                              | Task       |
 | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| `scripts/_probe-stocks-*.ts`                                                                                           | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6 |
+| `scripts/_probe-stocks-*.ts`                                                                                           | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6a, 6b |
 | `src/utils/stocks/symbols.ts`                                                                                          | Canonical symbol and per-vendor forms (browser and server)                                                                  | 1          |
 | `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                      | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas                                          | 2          |
 | `api/_lib/stocks/edgar-rate.ts`                                                                                        | Shared 8/s EDGAR limiter                                                                                                    | 3          |
@@ -169,7 +171,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 ## Phase 0: probes (no product code)
 
-**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33.
+**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33. On 2026-12-20 Task 6 was split at the owner's request: 6a (SEC only, before G1) and 6b (FMP, after G1).
 
 Each probe:
 
@@ -299,7 +301,7 @@ Commit only the script.
 
 **Interfaces:**
 
-- **Consumes:** As found, Phase 0, for each vendor's symbol form: EDGAR `BRK-B` (`company_tickers.json` has 524 hyphenated tickers and none with `.` or `/`), UW `BRK.B` (`BRK-B` and `BRK%2FB` return 422), Schwab `BRK/B` (`BRK.B` and `BRK-B` land under `invalidSymbols`). FMP's form wasn't probed, because Basic doesn't cover BRK-B. The canonical form stays `BRK-B`, and Task 6 checks it at FMP.
+- **Consumes:** As found, Phase 0, for each vendor's symbol form: EDGAR `BRK-B` (`company_tickers.json` has 524 hyphenated tickers and none with `.` or `/`), UW `BRK.B` (`BRK-B` and `BRK%2FB` return 422), Schwab `BRK/B` (`BRK.B` and `BRK-B` land under `invalidSymbols`). FMP's form wasn't probed, because Basic doesn't cover BRK-B. The canonical form stays `BRK-B`, and Task 6b checks it at FMP.
 - **Produces:**
 
 ```ts
@@ -610,7 +612,7 @@ export const LEASE_TAGS_PRE842 = [
   'CapitalLeaseObligations',
   'CapitalLeaseObligationsCurrent',
   'CapitalLeaseObligationsNoncurrent',
-] as const; // the tags before ASC 842 (2019); Task 6 confirms the names on WMT
+] as const; // the tags before ASC 842 (2019); Task 6a confirms the names on WMT
 export const BALANCE_SHEET_TAG = 'Assets'; // marks which period ends EDGAR has a balance sheet for
 export interface ConceptFact {
   end: string;
@@ -686,12 +688,52 @@ export async function getSharesOutstandingFacts(
 
 - [ ] **Step 1:** Land Tasks 1–4b on `main` and push. `npm run review` must have passed on the worktree head.
 
-### Task 6: The 1a probes (after G1)
+### Task 6a: The SEC-only 1a probes (before G1)
+
+**Why split.** These checks touch only the SEC, so they run as soon as Task 5 lands, before FMP Ultimate is bought (the owner, 2026-12-20: "yes, start Tasks 1–5 and split Task 6"). Two of the plan's stops are among them: EDGAR refusing Vercel's IPs, and Task 13c's premise. Task 6b holds everything that needs FMP.
+
+**Files:**
+
+- Create `scripts/_probe-stocks-sec-1a.ts`
+- Create a temporary `api/stocks/edgar-probe.ts`, on the branch `probe/stocks-edgar` only. It is never merged.
+- Modify the design spec's As found section.
+
+- [ ] **Step 1: Write the SEC probe.** It calls Task 4's and Task 4b's client, plus raw `companyconcept` and `frames` requests for the extra tags, each through `acquireEdgarSlot`. It makes no FMP call.
+  - **Lease survey, the SEC half.** The filers: WMT, AAPL, AMZN, COST, KR, TGT, HD, FDX, UPS, DAL, UAL, CVS, KO, DUK, XOM on both CIKs, and two or three filers the probe finds with a combined debt-and-finance-lease line (a `LongTermDebtAndCapitalLeaseObligations` fact in their latest 10-K). For each, at the latest fiscal year, the latest quarter and the last fiscal year before 2019, print:
+    - Task 4b's six lease tags and `Assets`;
+    - EDGAR's `LongTermDebtCurrent`, `LongTermDebtNoncurrent`, `LongTermDebt`, `DebtCurrent`, `ShortTermBorrowings`, `CommercialPaper`, `LongTermDebtAndCapitalLeaseObligations` and `LongTermDebtAndCapitalLeaseObligationsCurrent`;
+    - `FinanceLeaseLiabilityCurrentStatementOfFinancialPositionExtensibleList` and its `Noncurrent` pair, if `companyconcept` serves them (they name the balance-sheet line that holds the leases);
+    - the newest `Assets` end against the latest 10-Q `reportDate` (EDGAR's lag), and each request's time and size;
+    - which forms carry the lease facts over the last three fiscal years: every 10-Q and 10-K (WMT), or 10-Ks only (AAPL), and the longest gap in days between two lease facts (Task 13b's `LEASE_FACT_CARRY_DAYS` must cover it).
+    - A WMT 404 on every pre-842 tag means the tag names are wrong, and Task 4b's list is fixed before Task 13b.
+    - The output is saved as JSON too, so Task 6b sets FMP's figures against it without asking EDGAR again.
+  - **Point-in-time share counts, coverage** (Task 4b's `getSharesOutstandingFacts`). For the lease-survey filers plus GOOGL, META and BRK-B:
+    - which of the last 12 quarter ends have a `CommonStockSharesOutstanding` fact within 7 days of the end;
+    - each one's ratio to EDGAR's own `WeightedAverageNumberOfDilutedSharesOutstanding` for that quarter: the three-month fact, or for a fourth quarter, which has none, the fiscal year's figure, marked so. Task 6b repeats the ratio against FMP's `weightedAverageShsOutDil`, which is what Task 13c's 0.75–1.33 band reads;
+    - NVDA's facts around its 2024-06-10 split, with their `filed` dates, to check Task 13c's "split after filed" rule on real data.
+  - **XOM, the SEC half.** `getSubmissionsProjection` on 2115436 and on 34088, and whether 2115436 carries an 8-K12B, which would draw Task 9's redomicile label.
+- [ ] **Step 2: Commit it, land it on `main`, then run it from the main checkout.** `npx tsx scripts/_probe-stocks-sec-1a.ts`. Save the output to `probe-out/sec-1a/`.
+- [ ] **Step 3: Check EDGAR from a Vercel preview** (after G1a).
+  - On the branch `probe/stocks-edgar`, add `api/stocks/edgar-probe.ts`. It is `withDbReader(…, 'public', …)` with no parameters and calls `getSubmissionsProjection('0000320193')`. It returns `{ ok, status, ms, rows }` and no other data.
+  - It ships with `api/__tests__/stocks-edgar-probe.test.ts` (projection mocked: a success gives `ok: true` and the row count, and an `EdgarHttpError` 403 gives `ok: false, status: 403`), so the commit passes the gate and the per-file coverage floor on its own branch like any endpoint. Both files are deleted with the branch.
+  - Push the branch. Read the preview URL with `get_access_to_vercel_url` or the owner's browser.
+  - Record the result, then delete the branch, both locally and on the remote.
+  - A 403 or a timeout is a stop.
+- [ ] **Step 4: Record "As found, Phase 1a: SEC"** in the design spec with Edit:
+  - each surveyed filer's lease tags, and the balance-sheet line the extensible list names;
+  - EDGAR's lag and the lease requests' times;
+  - which filers tag finance leases at year-end only, and the longest gap between two lease facts. A gap over 380 days changes `LEASE_FACT_CARRY_DAYS` before Task 13b;
+  - the pre-842 tag names on WMT;
+  - the share-count coverage: per filer, how many of 12 quarters have an EDGAR count, and how many of those fall inside 0.75–1.33× EDGAR's diluted average; NVDA's split check. A single-class filer with most quarters missing or outside the band is a stop: Task 13c's premise fails;
+  - XOM's two CIKs and the 8-K12B;
+  - the preview's EDGAR result.
+- [ ] **Step 5: Commit:** `docs(spec): Record the stocks Phase 1a SEC probe results`.
+
+### Task 6b: The FMP 1a probes (after G1)
 
 **Files:**
 
 - Create `scripts/_probe-stocks-universe.ts`
-- Create a temporary `api/stocks/edgar-probe.ts`, on the branch `probe/stocks-edgar` only. It is never merged.
 - Modify the design spec's As found section.
 
 - [ ] **Step 1: Write the universe probe.** It runs on the Ultimate key.
@@ -706,19 +748,13 @@ export async function getSharesOutstandingFacts(
     - For TR and CBSH: print `/splits` with `splitType`, and diluted shares around each stock dividend.
   - **Share basis.** For BRK-B and GOOGL: print `weightedAverageShsOutDil`, `shares-float` `outstandingShares` and profile `marketCap` against price × shares.
   - **FMP's symbol form.** `profile` and `quote` for `BRK-B` and `BF-B`. A refusal is a stop: the canonical form (Task 1) assumes FMP takes the hyphen. Also Schwab's quote for `BRK/B` sent URL-encoded (`BRK%2FB`), as Task 22 sends it: Phase 0 sent it raw.
-  - **Lease survey** (Task 4b's client, plus raw `companyconcept` calls for the extra tags). The filers: WMT, AAPL, AMZN, COST, KR, TGT, HD, FDX, UPS, DAL, UAL, CVS, KO, DUK, XOM on both CIKs, and two or three filers the probe finds with a combined debt-and-finance-lease line (a `LongTermDebtAndCapitalLeaseObligations` fact in their latest 10-K). For each, at the latest fiscal year, the latest quarter and the last fiscal year before 2019, print:
+  - **Lease survey, the FMP half.** For Task 6a's filers and periods, read from `probe-out/sec-1a/`, print:
     - FMP's `shortTermDebt` and `longTermDebt`;
-    - Task 4b's six lease tags and `Assets`;
-    - EDGAR's `LongTermDebtCurrent`, `LongTermDebtNoncurrent`, `LongTermDebt`, `DebtCurrent`, `ShortTermBorrowings`, `CommercialPaper`, `LongTermDebtAndCapitalLeaseObligations` and `LongTermDebtAndCapitalLeaseObligationsCurrent`;
-    - `FinanceLeaseLiabilityCurrentStatementOfFinancialPositionExtensibleList` and its `Noncurrent` pair, if `companyconcept` serves them (they name the balance-sheet line that holds the leases);
-    - the verdict: whether FMP's `shortTermDebt` or `longTermDebt` already holds the finance leases, with the arithmetic that shows it;
-    - FMP's period `date` against EDGAR's `end` (AAPL and COST keep 52- and 53-week years);
-    - the newest `Assets` end against the latest 10-Q `reportDate` (EDGAR's lag), and each request's time and size;
-    - which forms carry the lease facts over the last three fiscal years: every 10-Q and 10-K (WMT), or 10-Ks only (AAPL), and the longest gap in days between two lease facts (Task 13b's `LEASE_FACT_CARRY_DAYS` must cover it).
-    - A WMT 404 on every pre-842 tag means the tag names are wrong, and Task 4b's list is fixed before Task 13b.
-  - **Point-in-time share counts** (Task 4b's `getSharesOutstandingFacts`). For the lease-survey filers plus GOOGL, META and BRK-B: which of the last 12 quarter ends have a `CommonStockSharesOutstanding` fact, and each one's ratio to FMP's diluted weighted average for that quarter (Task 13c's band is 0.75–1.33). Also NVDA's facts around its 2024-06-10 split, with their `filed` dates, to check Task 13c's "split after filed" rule on real data.
+    - the verdict: whether FMP's `shortTermDebt` or `longTermDebt` already holds the finance leases, with the arithmetic that shows it against Task 6a's EDGAR figures;
+    - FMP's period `date` against EDGAR's `end` (AAPL and COST keep 52- and 53-week years).
+  - **Point-in-time share counts, the band.** Each of Task 6a's EDGAR counts against FMP's `weightedAverageShsOutDil` for the same quarter (Task 13c's band is 0.75–1.33).
   - **FERG's transition period.** FMP's annual and quarterly records around 2025-12-31: whether FMP posts a record for the five-month period of the 10-KT.
-  - **XOM.** FMP profile's `cik`; `getSubmissionsProjection` on 2115436 and on 34088; whether 2115436 carries an 8-K12B, which would draw Task 9's redomicile label.
+  - **XOM, the FMP half.** FMP profile's `cik`, against Task 6a's two CIKs.
   - **Long history.** Whether `historical-price-eod/full` still stops at 5,000 rows on the Ultimate key (Basic did: AAPL from 2000-01-01 came back from 2007-02-05). And whether it honours `to`: AAPL with `from` 1996-01-01 and `to` 2010-12-31 must end on or before 2010-12-31 (Phase 0 only tried `from`).
   - **Price basis.** NVDA's `historical-price-eod/full` close for the week around 2024-06-10, to confirm FMP's close is split-adjusted (`DailyClose.close`, Task 7).
   - **Company screener.** Find the path and filters that select by industry, a market-cap range and the exchanges. Print a row's fields.
@@ -729,13 +765,7 @@ export async function getSharesOutstandingFacts(
   - **Duplicates.** Any two records in one statement set with the same `date` and `period`, and their `acceptedDate`s.
   - **Employees.** `historical-employee-count` for KO: its fields and its oldest year.
 - [ ] **Step 2: Commit it, land it on `main`, then run it from the main checkout.** `npx tsx scripts/_probe-stocks-universe.ts`. Save the output to `probe-out/universe/`.
-- [ ] **Step 3: Check EDGAR from a Vercel preview.**
-  - On the branch `probe/stocks-edgar`, add `api/stocks/edgar-probe.ts`. It is `withDbReader(…, 'public', …)` with no parameters and calls `getSubmissionsProjection('0000320193')`. It returns `{ ok, status, ms, rows }` and no other data.
-  - It ships with `api/__tests__/stocks-edgar-probe.test.ts` (projection mocked: a success gives `ok: true` and the row count, and an `EdgarHttpError` 403 gives `ok: false, status: 403`), so the commit passes the gate and the per-file coverage floor on its own branch like any endpoint. Both files are deleted with the branch.
-  - Push the branch. Read the preview URL with `get_access_to_vercel_url` or the owner's browser.
-  - Record the result, then delete the branch, both locally and on the remote.
-  - A 403 or a timeout is a stop.
-- [ ] **Step 4: Record "As found, Phase 1a"** in the design spec with Edit:
+- [ ] **Step 3: Record "As found, Phase 1a: FMP"** in the design spec with Edit:
   - each test-set symbol's flags, and which field catches it;
   - the split and dividend findings, including whether FMP's `dividend` is already split-adjusted, and the stock-dividend rule;
   - the share basis;
@@ -746,15 +776,13 @@ export async function getSharesOutstandingFacts(
   - the FERG 8-K12B check;
   - the old-record counts, and the employee-count fields;
   - FMP's form for BRK-B and BF-B;
-  - the lease survey: for each filer, whether FMP's debt lines already hold its finance leases. With none, Task 13b always adds EDGAR's figure. With any, stop (Owner gates): record the field that would tell those filers apart, if one exists, and the plan is amended before Task 13b (Task 4b's tags and request counts, a `lease:v2` key, Task 13b's table);
-  - the date matches, EDGAR's lag and the lease requests' times;
-  - which filers tag finance leases at year-end only, and the longest gap between two lease facts. A gap over 380 days changes `LEASE_FACT_CARRY_DAYS` before Task 13b;
-  - the share-count coverage: per filer, how many of 12 quarters have an EDGAR count inside the band, and NVDA's split check. A single-class filer with most quarters missing or outside the band is a stop: Task 13c's premise fails;
+  - the lease verdict: for each filer, whether FMP's debt lines already hold its finance leases. With none, Task 13b always adds EDGAR's figure. With any, stop (Owner gates): record the field that would tell those filers apart, if one exists, and the plan is amended before Task 13b (Task 4b's tags and request counts, a `lease:v2` key, Task 13b's table);
+  - the date matches;
+  - the share-count band against FMP's diluted average. A single-class filer with most quarters outside the band is a stop, as in Task 6a;
   - whether FMP posts a record for FERG's transition period (Task 24's 10-KT rule reads it);
-  - XOM's CIKs and the 8-K12B;
-  - the long history's row cap on Ultimate (Task 22);
-  - the preview's EDGAR result.
-- [ ] **Step 5: Commit:** `docs(spec): Record the stocks Phase 1a probe results`.
+  - XOM's FMP `cik`;
+  - the long history's row cap on Ultimate (Task 22).
+- [ ] **Step 4: Commit:** `docs(spec): Record the stocks Phase 1a FMP probe results`.
 
 ---
 
@@ -1615,7 +1643,7 @@ export function applyFinanceLeases(
 
 - With `{ unavailable }`, `notes` also gains `"EDGAR finance leases unavailable ({reason}); total debt, net debt and EV are unavailable"`.
 - A lease fact after P with none at or before it means the filer may have had the lease at P and not tagged it, so it's `missing`, never 0.
-- **Already inside FMP's debt.** If Task 6's lease survey finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6), not a case here. Telling those filers apart needs a tag Task 4b doesn't fetch, so the plan is amended then: Task 4b's tag lists and request counts, a `lease:v2` cache key, and this table.
+- **Already inside FMP's debt.** If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. Telling those filers apart needs a tag Task 4b doesn't fetch, so the plan is amended then: Task 4b's tag lists and request counts, a `lease:v2` cache key, and this table.
 - The rule reads no FMP lease field. A WMT-shaped period whose `capitalLeaseObligations*` (finance plus operating) differ from EDGAR's finance figure takes EDGAR's.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -1801,7 +1829,7 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 **Point-in-time shares.** As found, Phase 0: FMP has no per-period point-in-time count. `enterprise-values` `numberOfShares` equals the period's `weightedAverageShsOut` in all 60 records probed (6 symbols, annual and quarterly), so it is the basic weighted average and is no longer fetched. **The owner's decision (2026-12-19): past periods take EDGAR's count at the period end** (Task 13c), so the history sits on the same basis as today's.
 
 - **Today** (market cap, today's BVPS): `inputs.sharesOutstanding` (FMP `shares-float`, dated by its source filing, Task 24). Without it, the latest quarter's `weightedAverageShsOutDil`, with the input labeled "weighted average of the latest quarter; lags buybacks". After a recent split Task 24 can't settle, it is `{ missing }`: B3 is `missing` with that reason, and there's no fallback.
-  - **A count that disagrees with the statements.** When the class-converted count is outside 0.75–1.33× the latest quarter's split-adjusted, class-converted `weightedAverageShsOutDil`, the weighted average is used instead, labeled `"FMP's share count differs from the statements by {x}%; weighted average of the latest quarter"`. Buybacks don't move a count 25% in a quarter. The usual cause is a one-class count for a multi-class filer: GOOGL's Class A alone would be about half, and market cap, P/E and every EV row would be off about 2×. Task 6 records GOOGL's and BRK-B's basis.
+  - **A count that disagrees with the statements.** When the class-converted count is outside 0.75–1.33× the latest quarter's split-adjusted, class-converted `weightedAverageShsOutDil`, the weighted average is used instead, labeled `"FMP's share count differs from the statements by {x}%; weighted average of the latest quarter"`. Buybacks don't move a count 25% in a quarter. The usual cause is a one-class count for a multi-class filer: GOOGL's Class A alone would be about half, and market cap, P/E and every EV row would be off about 2×. Task 6b records GOOGL's and BRK-B's basis.
 - **A past period** (BVPS history, past market caps): `values.sharesOutstandingPit` (Task 13c), EDGAR's `CommonStockSharesOutstanding` at the period end, with its source. Apple at 2026-09-26: 14,532M, where the diluted weighted average is 14,720M.
   - Where that value is `missing` (EDGAR lacks the period, or the filer has no all-class count), the period's `weightedAverageShsOutDil`, labeled "weighted average; lags buybacks".
 - Every count is class-converted (Task 13) before use; Task 13c converts its own.
