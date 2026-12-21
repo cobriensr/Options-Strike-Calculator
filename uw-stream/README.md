@@ -1048,14 +1048,14 @@ mark, so no `net_flow:` channel is needed.
   in one transaction (`db.execute_in_transaction`, retried as a whole), so a
   session is written whole or not at all, and a ticker with no trades does not
   make the pass run again every 5 minutes. Each of these statements gets 120 s
-  (`TRADE_VOLUME_STATEMENT_TIMEOUT_S`), while every other uw-stream statement gets
-  the pool's 30 s, because the biggest of the 17 runs at that 30 s edge. (3) The
+  (`TRADE_VOLUME_STATEMENT_TIMEOUT_S`) because the biggest of the 17 runs at the
+  pool's 30 s edge; every other uw-stream statement keeps the pool's 30 s. (3) The
   date is marked done, for both passes. A done date makes no more db calls, so a
   normal evening costs one probe and one write at 15:30 CT and nothing after, and
   the next morning's catch-up finds the date done. The done set drops dates older
-  than today ET − 2. (4) The transaction returns each statement's command tag, so the row count of every
-  label is known. A label whose tape was empty writes 0 rows and its insert still
-  succeeds, so the labels at 0 are looked up once more
+  than today ET − 2. (4) The transaction returns each statement's command tag, so
+  the row count of every label is known. A label whose tape was empty writes 0
+  rows and its insert still succeeds, so the labels at 0 are looked up once more
   (`TRADE_VOLUME_LABELS_WITH_ROWS_SQL`, one query for all of them): one that has
   rows in the session after all (another writer's, which landed between the first
   probe and the transaction) is only logged, and the labels still without rows are
