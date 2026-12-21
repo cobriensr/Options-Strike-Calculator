@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-21T04:41:48+00:00",
+  "generated_at": "2026-12-21T21:36:37+00:00",
   "dataset": {
     "total_days": 160,
     "labeled_days": 22,
@@ -707,50 +707,50 @@
   "pin_analysis": {
     "pin_accuracy_by_method": {
       "peak_gamma": {
-        "avg_distance": 14.4,
+        "avg_distance": 14.3,
         "median_distance": 9.5,
-        "within_10": 0.504,
-        "within_20": 0.773,
-        "n_days": 141
+        "within_10": 0.507,
+        "within_20": 0.775,
+        "n_days": 142
       },
       "pos_peak": {
-        "avg_distance": 33.2,
-        "median_distance": 15.0,
-        "within_10": 0.369,
-        "within_20": 0.596,
-        "n_days": 141
+        "avg_distance": 33.1,
+        "median_distance": 14.7,
+        "within_10": 0.373,
+        "within_20": 0.599,
+        "n_days": 142
       },
       "pos_centroid": {
-        "avg_distance": 38.6,
-        "median_distance": 19.2,
-        "within_10": 0.34,
-        "within_20": 0.518,
-        "n_days": 141
+        "avg_distance": 38.3,
+        "median_distance": 19.1,
+        "within_10": 0.345,
+        "within_20": 0.521,
+        "n_days": 142
       },
       "prox_centroid": {
         "avg_distance": 11.1,
-        "median_distance": 7.4,
-        "within_10": 0.617,
-        "within_20": 0.837,
-        "n_days": 141
+        "median_distance": 7.5,
+        "within_10": 0.613,
+        "within_20": 0.838,
+        "n_days": 142
       },
       "charm_centroid": {
         "avg_distance": 11.1,
-        "median_distance": 7.3,
-        "within_10": 0.624,
-        "within_20": 0.837,
-        "n_days": 141
+        "median_distance": 7.4,
+        "within_10": 0.62,
+        "within_20": 0.838,
+        "n_days": 142
       },
       "gamma_centroid": {
         "avg_distance": 12.1,
         "median_distance": 7.6,
-        "within_10": 0.56,
-        "within_20": 0.816,
-        "n_days": 141
+        "within_10": 0.563,
+        "within_20": 0.817,
+        "n_days": 142
       }
     },
     "asymmetry_correlation": null,
-    "n_days": 182
+    "n_days": 183
   },
   "flow_eda": {
     "n_rows_total": 622,
