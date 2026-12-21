@@ -281,7 +281,7 @@ describe('isUsIncorporation', () => {
     expect(isUsIncorporation(code)).toBe(true);
   });
 
-  it('accepts exactly the 58 codes: 50 states, DC, X1 and 6 territories', () => {
+  it('accepts all 58 codes: 50 states, DC, X1 and 6 territories', () => {
     const all = [
       ...STATES,
       ...DC_AND_UNITED_STATES,
