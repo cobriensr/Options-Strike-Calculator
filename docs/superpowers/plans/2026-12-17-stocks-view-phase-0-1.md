@@ -69,29 +69,29 @@ Every task's requirements include these.
 
 **Constants (spec "Settings and constants")**
 
-| Constant                        | Value                                                                                                                                                                                                                         |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| EDGAR rate                      | 8 requests a second across all instances; 4 per instance if Redis is down                                                                                                                                                     |
-| FMP concurrency                 | 10 per lookup                                                                                                                                                                                                                 |
-| Raw cache freshness             | 12 h                                                                                                                                                                                                                          |
-| Refetch while FMP lags a filing | at most once every 5 min                                                                                                                                                                                                      |
-| Newer-filing match              | `reportDate` more than 7 days after FMP's newest `date`                                                                                                                                                                       |
-| Split-jump match                | within 20% of the factor                                                                                                                                                                                                      |
-| Split test                      | only for factors ≥ 1.5 (or ≤ 1/1.5)                                                                                                                                                                                           |
-| Recent-switcher window          | 5 years                                                                                                                                                                                                                       |
-| Price refresh                   | 60 s while `marketOpen`                                                                                                                                                                                                       |
-| Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s                                                                                       |
-| `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                                                                                                        |
-| Settings defaults               | hurdle 10%, margin of safety 25%                                                                                                                                                                                              |
-| Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request                                                                             |
-| Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                                                                                                   |
-| Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                                                                                                     |
-| Peer fetch cap                  | at most 28 companies' FMP data per lookup (the 20 nearest plus 8 replacements), about 274 FMP calls in the worst case                                                                                                         |
-| EDGAR finance-lease facts       | Redis, fresh for 24 h (sooner after a new filing), kept 7 days (a stale copy serves when a refetch fails); 7 `companyconcept` requests for the subject, 4 for a peer; one more (`dei` cover shares) only after a recent split |
-| Lease period match              | the EDGAR `end` nearest FMP's period `date`, within 7 days                                                                                                                                                                    |
-| Lease carry-forward             | any period carries the newest earlier EDGAR lease fact, at most 380 days older (annual-only taggers such as AAPL); a 0 needs no lease fact within 380 days either side                                                        |
-| EDGAR lag                       | the newest period of a set may run at most 200 days ahead of EDGAR's newest balance sheet                                                                                                                                     |
-| EDGAR point-in-time shares      | Redis `stocks:edgar:shares:v1:{cik}`, fresh for 24 h (sooner after a new filing), kept 7 days; 1 `companyconcept` request, subject only; a count is used only within 0.75–1.33× of its period's diluted weighted average      |
+| Constant                        | Value                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| EDGAR rate                      | 8 requests a second across all instances; 4 per instance if Redis is down                                                                                                                                                                                                                                                                                                                                                      |
+| FMP concurrency                 | 10 per lookup                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Raw cache freshness             | 12 h                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Refetch while FMP lags a filing | at most once every 5 min                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Newer-filing match              | `reportDate` more than 7 days after FMP's newest `date`                                                                                                                                                                                                                                                                                                                                                                        |
+| Split-jump match                | within 20% of the factor                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Split test                      | only for factors ≥ 1.5 (or ≤ 1/1.5)                                                                                                                                                                                                                                                                                                                                                                                            |
+| Recent-switcher window          | 5 years                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Price refresh                   | 60 s while `marketOpen`                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s                                                                                                                                                                                                                                                                                        |
+| `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                                                                                                                                                                                                                                                                                                         |
+| Settings defaults               | hurdle 10%, margin of safety 25%                                                                                                                                                                                                                                                                                                                                                                                               |
+| Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request                                                                                                                                                                                                                                                                              |
+| Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                                                                                                                                                                                                                                                                                                    |
+| Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                                                                                                                                                                                                                                                                                                      |
+| Peer fetch cap                  | at most 28 companies' FMP data per lookup (the 20 nearest plus 8 replacements), about 274 FMP calls in the worst case                                                                                                                                                                                                                                                                                                          |
+| EDGAR finance-lease facts       | Redis, fresh for 24 h (sooner after a new filing), kept 7 days (a stale copy serves when a refetch fails); 8 `companyconcept` requests for the subject (the combined debt-and-lease line included, Task 13b), 4 for a peer; one more (`dei` cover shares) only after a recent split                                                                                                                                            |
+| Lease period match              | the EDGAR `end` nearest FMP's period `date`, within 7 days                                                                                                                                                                                                                                                                                                                                                                     |
+| Lease carry-forward             | any period carries the newest earlier EDGAR lease fact, at most 380 days older (annual-only taggers such as AAPL); a 0 needs no lease fact within 380 days either side; a gap longer than the carry shows `missing`, never an older figure (owner, 2026-12-21)                                                                                                                                                                 |
+| EDGAR lag                       | the newest period of a set may run at most 200 days ahead of EDGAR's newest balance sheet                                                                                                                                                                                                                                                                                                                                      |
+| EDGAR point-in-time shares      | Redis `stocks:edgar:shares:v1:{cik}` and `stocks:edgar:cover:v1:{cik}`, fresh for 24 h (sooner after a new filing), kept 7 days; 3 `companyconcept` requests, subject only; the balance-sheet count first, else the cover-page count of the filing that first reported the balance sheet, dated at most 100 days after it (owner, 2026-12-21); a count is used only within 0.75–1.33× of its period's diluted weighted average |
 
 **Coverage floors** (`vite.config.ts`, do not lower): `api/_lib/**` 95/98, endpoints 96/96, `src/utils/**` 96/98, `src/hooks/**` 94/97, `src/components/**` 87/94.
 
@@ -658,7 +658,7 @@ export async function getSharesOutstandingFacts(
   - `recent`, for a peer: the three ASC 842 tags and `Assets`, 4 requests. A peer is ranked on its latest quarter only.
   - A 404 means the CIK never reported that tag. Its list is `[]`; it is not an error.
 - **The projection.** From `units.USD` only, keep facts whose `form` is `10-K`, `10-KT`, `10-Q` or one of their `/A` amendments. One fact per `end`: the one filed last wins, so a restated comparative replaces the first-filed value. Facts with a `start` (a duration) are dropped; these tags are balances.
-- **Caching.** Redis `stocks:edgar:lease:v1:{cik}:{scope}`, kept 7 days. A copy fetched under 24 h ago is served as it is, unless `newestFilingDate` is after its `fetchedAt`: a filing that landed since then is refetched for, so its quarter doesn't read as "as of {older end}".
+- **Caching.** Redis `stocks:edgar:lease:v1:{cik}:{scope}` (`lease:v2` from Task 13b, which adds the combined line, 2026-12-21), kept 7 days. A copy fetched under 24 h ago is served as it is, unless `newestFilingDate` is after its `fetchedAt`: a filing that landed since then is refetched for, so its quarter doesn't read as "as of {older end}".
   - **As built (2026-12-20, controller ruling R19).** "After" is read as `newestFilingDate >=` the New York calendar date of `fetchedAt`, because a filing date is a day and `fetchedAt` an instant: a copy fetched on the morning of a filing day is refetched that afternoon. The cost: every call refetches while the newest filing is dated today, and since EDGAR dates a filing accepted after 17:30 ET to the next business day, that window can run from acceptance to the end of the next business day (about 3.5 days over a weekend). It also covers the XBRL API's lag after acceptance.
   - An older copy is refetched. If the refetch throws, the older copy is served, with its own `fetchedAt`, so Task 13b's labels show its date.
   - The cached value is checked with Zod on read; an invalid one fetches fresh. A read error fetches; a write error logs at `warn` and is dropped.
@@ -1616,7 +1616,8 @@ for each split (oldest first):
 **Files:**
 
 - Create `api/_lib/stocks/finance-leases.ts`
-- Test: `api/__tests__/stocks-finance-leases.test.ts`
+- Modify `api/_lib/stocks/edgar-client.ts` (the combined line, below)
+- Test: `api/__tests__/stocks-finance-leases.test.ts`; modify `api/__tests__/stocks-edgar-leases.test.ts`
 
 **Interfaces:**
 
@@ -1624,6 +1625,12 @@ for each split (oldest first):
 - **Produces:**
 
 ```ts
+// edgar-client.ts (amended 2026-12-21, owner Q2): scope 'full' also fetches the combined line
+export const COMBINED_DEBT_LEASE_TAG = 'LongTermDebtAndCapitalLeaseObligations';
+// FinanceLeaseFacts gains: combinedLineEnds: string[]; // the end dates of the CIK's combined-line facts, ascending; [] for scope 'recent'
+// the cache key becomes stocks:edgar:lease:v2:{cik}:{scope}, so a v1 copy without the field is never read as "no combined line"
+
+// finance-leases.ts
 export const LEASE_MATCH_DAYS = 7;
 export const LEASE_FACT_CARRY_DAYS = 380; // a fiscal year plus two weeks: a 53-week year is 371 days, and AAPL's Q3 is 273 days after its year-end lease fact
 export const EDGAR_LAG_DAYS = 200; // how far the newest period may run ahead of EDGAR's newest balance sheet
@@ -1637,18 +1644,22 @@ export function applyFinanceLeases(
 
 **The rule for one period P.** "At P" means the EDGAR `end` nearest P's `date`, within `LEASE_MATCH_DAYS`. A "lease fact" is any of `byTag`'s facts. The first case that holds decides:
 
-| Case                                                                                                                                   | `financeLeaseLiability`                                                                                                       | `sources` entry                                                                |
-| -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| A lease fact at P                                                                                                                      | `FinanceLeaseLiability`; else `…Current` + `…Noncurrent` (one absent counts 0); else the same two steps with the pre-842 tags | `"EDGAR {tags}, {end}"`                                                        |
-| No lease fact at P; the newest lease fact before P is at most `LEASE_FACT_CARRY_DAYS` earlier                                          | that end's figure, by the row above. Any period, not just the newest: AAPL's Q1 to Q3, or a quarter EDGAR hasn't posted yet   | `"EDGAR {tags}, as of {end}; EDGAR has no {P date} figure"`                    |
-| No lease fact within `LEASE_FACT_CARRY_DAYS` before or after P, and an `Assets` fact at P                                              | 0                                                                                                                             | `"EDGAR: no finance-lease liability within a year of the {end} balance sheet"` |
-| EDGAR has no `Assets` at P yet: P is the newest period of its set, and the newest `Assets` end E is at most `EDGAR_LAG_DAYS` before it | E's figure by the three rows above (a fact at E, a carry from before E, or 0)                                                 | `"{E's entry}; EDGAR has no {P date} figures yet"`                             |
-| Anything else: a period before XBRL, before a new CIK's first filing (XOM), a long EDGAR lag, or a lease fact only after P             | `missing` ("EDGAR has no finance-lease figure for {P date}")                                                                  | none                                                                           |
-| `leases` is `{ unavailable }`                                                                                                          | `missing` ("unavailable: EDGAR finance leases {reason}") on every period                                                      | none                                                                           |
+| Case                                                                                                                                                                              | `financeLeaseLiability`                                                                                                       | `sources` entry                                                                                                              |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| A lease fact at P                                                                                                                                                                 | `FinanceLeaseLiability`; else `…Current` + `…Noncurrent` (one absent counts 0); else the same two steps with the pre-842 tags | `"EDGAR {tags}, {end}"`                                                                                                      |
+| No lease fact at P; the newest lease fact before P is at most `LEASE_FACT_CARRY_DAYS` earlier                                                                                     | that end's figure, by the row above. Any period, not just the newest: AAPL's Q1 to Q3, or a quarter EDGAR hasn't posted yet   | `"EDGAR {tags}, as of {end}; EDGAR has no {P date} figure"`                                                                  |
+| No lease fact within `LEASE_FACT_CARRY_DAYS` before or after P, an `Assets` fact at P, and a `combinedLineEnds` end at P or at most `LEASE_FACT_CARRY_DAYS` before it (KO, CMCSA) | 0                                                                                                                             | `"EDGAR: finance leases reported inside the debt line (LongTermDebtAndCapitalLeaseObligations, {combined end}); none added"` |
+| No lease fact within `LEASE_FACT_CARRY_DAYS` before or after P, and an `Assets` fact at P                                                                                         | 0                                                                                                                             | `"EDGAR: no finance-lease liability within a year of the {end} balance sheet"`                                               |
+| EDGAR has no `Assets` at P yet: P is the newest period of its set, and the newest `Assets` end E is at most `EDGAR_LAG_DAYS` before it                                            | E's figure by the four rows above (a fact at E, a carry from before E, or 0)                                                  | `"{E's entry}; EDGAR has no {P date} figures yet"`                                                                           |
+| Anything else: a period before XBRL, before a new CIK's first filing (XOM), a long EDGAR lag, or a lease fact only after P                                                        | `missing` ("EDGAR has no finance-lease figure for {P date}")                                                                  | none                                                                                                                         |
+| `leases` is `{ unavailable }`                                                                                                                                                     | `missing` ("unavailable: EDGAR finance leases {reason}") on every period                                                      | none                                                                                                                         |
 
 - With `{ unavailable }`, `notes` also gains `"EDGAR finance leases unavailable ({reason}); total debt, net debt and EV are unavailable"`.
 - A lease fact after P with none at or before it means the filer may have had the lease at P and not tagged it, so it's `missing`, never 0.
-- **Already inside FMP's debt.** If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. Telling those filers apart needs a tag Task 4b doesn't fetch, so the plan is amended then: Task 4b's tag lists and request counts, a `lease:v2` cache key, and this table.
+- **A gap longer than the carry (owner, 2026-12-21).** COST has no lease fact between 2021-08-29 (1,052M) and 2024-09-01 (1,351M non-current), so its four balance sheets 2023-09-03 to 2024-05-12 fall to the "Anything else" row: `missing`, and total debt and the ratios built on it show `missing` with the reason. The owner chose this over carrying the 2021 figure or drawing a line between the two (spec As found, Phase 1a: SEC). `LEASE_FACT_CARRY_DAYS` stays 380.
+- **The combined line (amended 2026-12-21, owner Q2).** KO has never tagged a lease fact and CMCSA's only one is dated 2019-01-01; both tag `LongTermDebtAndCapitalLeaseObligations` (KO 42,119M at 2025-12-31). Their leases sit inside the debt line, so they add 0 from the lease tags, and the note says so instead of "no finance-lease liability". It changes the label only: both rows give 0.
+  - In `edgar-client.ts`, scope `full` makes one more request (8: the six lease tags, `Assets` and `COMBINED_DEBT_LEASE_TAG`), projected as the other tags are (USD, the periodic forms, one fact per end), into `combinedLineEnds`. A 404 gives `[]`. Scope `recent` doesn't fetch it (4 requests, `combinedLineEnds: []`): a peer's figure is 0 either way.
+- **Already inside FMP's debt.** If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. 12 of the 16 filers that tag finance leases separately also tag the combined line (As found, Phase 1a: SEC), so adding the lease figure could count it twice where FMP's debt is the combined line. Task 6b also checks that KO's and CMCSA's FMP debt holds the combined line.
 - The rule reads no FMP lease field. A WMT-shaped period whose `capitalLeaseObligations*` (finance plus operating) differ from EDGAR's finance figure takes EDGAR's.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -1662,6 +1673,10 @@ export function applyFinanceLeases(
   - `a lease fact 400 days before P, none after, and Assets at P → 0, with its source`.
   - `a lease fact 100 days after P, none at or before it, and Assets at P → missing, never 0`.
   - `no lease facts at all and Assets at P → 0, with its source`.
+  - `KO-shaped: no lease facts, Assets and a combined-line fact at P → 0, "reported inside the debt line", never "no finance-lease liability"`.
+  - `CMCSA-shaped: one lease fact 2,829 days before P, the combined line 90 days before P → 0, inside the debt line`.
+  - `COST-shaped: lease facts 735 days before and 364 days after P, Assets at P → missing, never 0 and never the older figure`.
+  - In `stocks-edgar-leases.test.ts`: `full fetches the six lease tags, Assets and the combined line (8 requests) into combinedLineEnds; recent fetches 4 and gives combinedLineEnds []`, `a 404 on the combined line gives []`, and `caches under stocks:edgar:lease:v2:{cik}:{scope}`.
   - `WMT-shaped newest quarter missing from EDGAR, last lease fact 92 days earlier → carried, labeled as of its date`.
   - `newest quarter missing from EDGAR, no lease facts, newest Assets 92 days earlier → 0, labeled with that balance sheet's date; 250 days earlier → missing`.
   - `AAPL-shaped EDGAR lag: newest lease fact 2025-09-27, newest Assets 2026-06-27, P 2026-12-27 → 1,230 as of 2025-09-27 (E's carry), never 0`.
@@ -1679,10 +1694,13 @@ export function applyFinanceLeases(
 
 **Why.** The owner's decision (2026-12-19; spec As found, Phase 0): a past period's share count is EDGAR's `CommonStockSharesOutstanding` at the period end, not FMP's weighted average over the period. BVPS history and past market caps then sit on the same basis as today's `shares-float` count. Apple at 2026-09-26: 14,532M outstanding, where the diluted weighted average is 14,720M.
 
+**The cover-page backup (amended 2026-12-21, owner Q1: "Cover count as backup").** Task 6a found 8 of 17 single-class companies with no balance-sheet count in most quarters: WMT, KR, FDX, DAL, KO, VZ and T have 0 of 12, and NVDA has year-ends only. For each of them, the `dei:EntityCommonStockSharesOutstanding` cover count of the filing that first reported the balance sheet (matched by accession) exists for 12 of 12 quarters, all in the band, dated 0 to 55 days after the quarter end (spec As found, Phase 1a: SEC). So a period with no balance-sheet count takes that cover count, labeled with its own date. A period with neither still falls back to the weighted average (Task 14).
+
 **Files:**
 
 - Create `api/_lib/stocks/point-in-time-shares.ts`
-- Test: `api/__tests__/stocks-point-in-time-shares.test.ts`
+- Modify `api/_lib/stocks/edgar-client.ts` (`getCoverShareFacts`)
+- Test: `api/__tests__/stocks-point-in-time-shares.test.ts` and `api/__tests__/stocks-edgar-cover-shares.test.ts`
 
 **Interfaces:**
 
@@ -1690,27 +1708,53 @@ export function applyFinanceLeases(
 - **Produces:**
 
 ```ts
+// edgar-client.ts
+export interface CoverShareFact {
+  periodEnd: string; // the balance-sheet end its filing first reported
+  asOf: string; // the cover page's own date: the dei fact's end
+  value: number;
+  form: string;
+  filed: string;
+}
+export interface CoverShareFacts {
+  cik: string;
+  facts: CoverShareFact[]; // one per periodEnd, ascending; [] when the CIK has no all-class cover count
+  fetchedAt: string;
+}
+export async function getCoverShareFacts(
+  cik: string,
+  newestFilingDate?: string, // as getFinanceLeaseFacts
+): Promise<CoverShareFacts>; // the subject only, like getSharesOutstandingFacts
+
+// point-in-time-shares.ts
 export const PIT_SHARES_BAND = [0.75, 1.33] as const; // a count must sit within this multiple of the period's split-adjusted diluted weighted average
+export const COVER_MAX_LAG_DAYS = 100; // the longest cover date seen was 55 days after its quarter end; the SEC's latest 10-K deadline is 90 days
 export function applyPointInTimeShares(
   s: NormalizedStatements, // split-adjusted and class-converted (Task 13)
   facts: SharesOutstandingFacts | { unavailable: string },
+  cover: CoverShareFacts | { unavailable: string },
   splits: SplitEvent[],
   classRatio: number | null, // share-classes.json's ratio for the quoted class; null for a single-class filer
 ): NormalizedStatements; // sets values.sharesOutstandingPit and sources.sharesOutstandingPit on every period of both sets
 ```
 
-**The rule for one period P.** "At P" means the fact whose `end` is nearest P's `date`, within `LEASE_MATCH_DAYS`. The first case that holds decides:
+**The rule for one period P.** "At P" means the fact whose `end` (for a cover fact, its `periodEnd`) is nearest P's `date`, within `LEASE_MATCH_DAYS`. The first case that holds decides:
 
-| Case                                  | `sharesOutstandingPit`                                                    | `sources` entry                                                                                                  |
-| ------------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `facts` is `{ unavailable }`          | `missing` ("unavailable: EDGAR share counts {reason}")                    | none                                                                                                             |
-| `classRatio` is set and isn't 1 (BRK) | `missing` ("EDGAR's count mixes share classes; weighted average used")    | none                                                                                                             |
-| A fact at P                           | its value × the factor of every split dated after the fact's `filed` date | `"EDGAR CommonStockSharesOutstanding, {end}"`, plus `", × {factor} for the {date} split"` for each split applied |
-| No fact at P                          | `missing` ("EDGAR has no share count for {P date}")                       | none                                                                                                             |
+| Case                                                                                                                                               | `sharesOutstandingPit`                                                                    | `sources` entry                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `classRatio` is set and isn't 1 (BRK)                                                                                                              | `missing` ("EDGAR's count mixes share classes; weighted average used")                    | none                                                                                                             |
+| A balance-sheet fact at P (`facts` isn't `{ unavailable }`)                                                                                        | its value × the factor of every split dated after the fact's `filed` date                 | `"EDGAR CommonStockSharesOutstanding, {end}"`, plus `", × {factor} for the {date} split"` for each split applied |
+| No balance-sheet fact at P; a cover fact at P whose `asOf` is at most `COVER_MAX_LAG_DAYS` after its `periodEnd` (`cover` isn't `{ unavailable }`) | its value × the factor of every split dated after its `asOf`                              | `"EDGAR cover-page count as of {asOf}, from the {form} for {periodEnd}"`, plus the split text above              |
+| `facts` or `cover` is `{ unavailable }`                                                                                                            | `missing` ("unavailable: EDGAR share counts {reason}"; with both, the first one's reason) | none                                                                                                             |
+| Anything else                                                                                                                                      | `missing` ("EDGAR has no share count for {P date}")                                       | none                                                                                                             |
 
 - **Why "after `filed`".** A filing states its share counts on the basis in force when it was filed (SEC Staff Accounting Bulletin Topic 4C restates them for a split before issuance), and the fact filed last wins (Task 4b). So only a split after that filing is missing from the count.
+- **Why "after `asOf`" for a cover count.** The cover page states the shares outstanding on its own date, not on the balance-sheet basis, so a split between the quarter end and that date is already in it. WMT's FY2024 10-K: the 3-for-1 split took effect 2024-02-26 and the cover is as of 2024-03-13, so the count is post-split and isn't multiplied again.
+- **Why the cover's own date in the label.** The cover count is 0 to 55 days newer than the balance sheet, so a buyback in between shows in it. The label says so rather than passing it off as the period-end count (the owner's wording: "labeled with its own as-of date").
+- **`getCoverShareFacts`.** Two requests through `acquireEdgarSlot`: `dei/EntityCommonStockSharesOutstanding` (`units.shares`) and `us-gaap/Assets` (`units.USD`), both kept to the periodic forms (`FACT_FORMS`) and instant facts. For each `Assets` end, the row filed first gives the accession of the filing that first reported that balance sheet. A cover row whose `normalizeAccession(accn)` is one of those maps to that end; one accession with two different cover values gives no fact for that end, as in `getCoverShares`. Redis `stocks:edgar:cover:v1:{cik}`, with the share facts' freshness, refetch-after-a-new-filing, stale-copy and error rules. A 404 on either tag gives `facts: []`. It is the probe's own method (`coverageFiler` in `scripts/_probe-stocks-sec-1a.ts`), which found XOM's new CIK reporting its 2025-12-31 balance sheet first in a 10-Q dated 181 days later; `COVER_MAX_LAG_DAYS` keeps such a count out.
 - **The band check.** An `ok` count outside `PIT_SHARES_BAND` × P's `weightedAverageShsOutDil` becomes `missing` ("EDGAR's count differs from the weighted average by {x}%"), and `notes` gains one line naming those periods. It catches a one-class count, a unit error, and a split the row above missed. When P's weighted average is itself missing, the count stands, and its source ends `"; unchecked: no weighted average"`.
-- **No carry.** A period with no fact of its own falls back to its weighted average (Task 14), never an older count: unlike a lease balance, a share count moves every quarter with buybacks.
+- The band check covers cover counts too: WMT's 12 cover counts sit in the band once the split rule is applied (As found, Phase 1a: SEC).
+- **No carry.** A period with no fact of its own falls back to its weighted average (Task 14), never an older count: unlike a lease balance, a share count moves every quarter with buybacks. A cover count isn't a carry: it comes from the filing that reported P's own balance sheet.
 
 - [ ] **Step 1: Write the failing tests:**
   - `AAPL 2026-09-26: a fact of 14,532.3M at P → 14,532.3M, with the EDGAR source`.
@@ -1720,9 +1764,16 @@ export function applyPointInTimeShares(
   - `a GOOGL-shaped fact at 0.5× the period's diluted weighted average → missing with the 50% gap, and a note`.
   - `P's weighted average missing → the count stands, labeled unchecked`.
   - `BRK-B (class ratio 1,500) → every period missing "EDGAR's count mixes share classes"`.
-  - `facts unavailable → every period missing "unavailable: EDGAR share counts EDGAR 503"`.
-  - `facts [] (a 404) → every period missing "EDGAR has no share count for {date}"`.
-- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-point-in-time-shares.test.ts`. Expected: FAIL.
+  - `facts and cover unavailable → every period missing "unavailable: EDGAR share counts EDGAR 503"`.
+  - `facts [] (a 404) and cover [] → every period missing "EDGAR has no share count for {date}"`.
+  - `WMT-shaped: no balance-sheet fact at P, a cover fact for P as of 33 days later → that count, labeled "EDGAR cover-page count as of {asOf}, from the 10-Q for {P}"`.
+  - `a balance-sheet fact at P wins over the cover fact for P`.
+  - `WMT FY2024: cover as of 2024-03-13, after the 3-for-1 split of 2024-02-26 → not multiplied; a 2-for-1 split dated after the as-of date → × 2, in the source`.
+  - `a cover fact dated 181 days after its periodEnd (XOM-shaped) → not used: missing "EDGAR has no share count for {date}"`.
+  - `a cover count at 0.5× the diluted weighted average → missing with the gap, and the note`.
+  - `facts unavailable, a cover fact for P → the cover count; facts unavailable, no cover fact for P → missing "unavailable: …"`.
+  - In `stocks-edgar-cover-shares.test.ts`: `maps each cover row to the Assets end its accession first reported, matching dashed and undashed accessions`; `a cover row from a later filing of the same end (a 10-K comparative or an amendment) is not that end's`; `two values under one accession → no fact for that end`; `drops 8-K and S-1 rows`; `a 404 on either tag → facts []`; `caches under stocks:edgar:cover:v1:{cik} and serves a copy under 24 h old`; `refetches after a newer filing, and serves the old copy when the refetch gets a 503`; `a 503 with no cached copy throws EdgarHttpError 503`; `throws EdgarNotConfiguredError before fetching`; `both requests go through acquireEdgarSlot`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-point-in-time-shares.test.ts api/__tests__/stocks-edgar-cover-shares.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's share counts to each statement period`. Then land 1b on `main` and push.
@@ -1835,7 +1886,7 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 
 - **Today** (market cap, today's BVPS): `inputs.sharesOutstanding` (FMP `shares-float`, dated by its source filing, Task 24). Without it, the latest quarter's `weightedAverageShsOutDil`, with the input labeled "weighted average of the latest quarter; lags buybacks". After a recent split Task 24 can't settle, it is `{ missing }`: B3 is `missing` with that reason, and there's no fallback.
   - **A count that disagrees with the statements.** When the class-converted count is outside 0.75–1.33× the latest quarter's split-adjusted, class-converted `weightedAverageShsOutDil`, the weighted average is used instead, labeled `"FMP's share count differs from the statements by {x}%; weighted average of the latest quarter"`. Buybacks don't move a count 25% in a quarter. The usual cause is a one-class count for a multi-class filer: GOOGL's Class A alone would be about half, and market cap, P/E and every EV row would be off about 2×. Task 6b records GOOGL's and BRK-B's basis.
-- **A past period** (BVPS history, past market caps): `values.sharesOutstandingPit` (Task 13c), EDGAR's `CommonStockSharesOutstanding` at the period end, with its source. Apple at 2026-09-26: 14,532M, where the diluted weighted average is 14,720M.
+- **A past period** (BVPS history, past market caps): `values.sharesOutstandingPit` (Task 13c), EDGAR's `CommonStockSharesOutstanding` at the period end, or else the cover-page count of the filing that reported it, as of its own date (owner, 2026-12-21), with its source. Apple at 2026-09-26: 14,532M, where the diluted weighted average is 14,720M.
   - Where that value is `missing` (EDGAR lacks the period, or the filer has no all-class count), the period's `weightedAverageShsOutDil`, labeled "weighted average; lags buybacks".
 - Every count is class-converted (Task 13) before use; Task 13c converts its own.
 
@@ -2476,7 +2527,7 @@ export async function buildLookup(
 2. Fetch in parallel:
    - **Fresh every time:** splits, dividends, `earnings` (keeping `date` only) and `shares-float`.
    - **Through the raw cache:** annual and quarterly statements (the annual `limit` is 30, the quarterly 120), and the long history.
-   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` and `getSharesOutstandingFacts(security.cik, newestFilingDate)` (Task 4b), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When the share facts throw, or there's no CIK, step 4 passes `{ unavailable }` to `applyPointInTimeShares`, past periods fall back to the weighted average, and the lookup still succeeds. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
+   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` and `getSharesOutstandingFacts(security.cik, newestFilingDate)` (Task 4b), and `getCoverShareFacts(security.cik, newestFilingDate)` (Task 13c), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When the share facts or the cover facts throw, or there's no CIK, step 4 passes that one as `{ unavailable }` to `applyPointInTimeShares`, past periods fall back to the weighted average, and the lookup still succeeds. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
    - **The rest:** `getQuote`, `getCurve`, `getMacroHistory`, `selectPeers`, and `historical-employee-count` as the `employees` block.
    - A quote failure leaves `quote: null`, and the page waits for the 60 s refresh. The lookup still succeeds.
    - A `shares-float` failure leaves `sharesOutstanding: null`, which falls back as Task 14 says, with a note naming the source.
@@ -2501,7 +2552,7 @@ export async function buildLookup(
    - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`. A cold fetch (no cached copy) made while the statement already lags writes `refetched-at` too, equal to its `fetched-at`. Without it the throttle has no timestamp to read, and every lookup in the next 12 h would refetch.
    - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
-4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts or `{ unavailable }`, the split list and the class ratio, then `adjustDividendPayments`.
+4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments`.
 5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
 6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 4 adds the chain's as-of time.
 
