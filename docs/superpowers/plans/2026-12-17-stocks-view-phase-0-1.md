@@ -54,7 +54,7 @@ Every task's requirements include these.
 - New env vars go into four places in the same commit as the code that reads them: the code, `api/_lib/env.ts` (a new `stocksSchema` merged into `envSchema`), the table in `docs/ENVIRONMENT.md` and `.env.example`.
   - Claude may edit `.env.example`, because the env guard lets it through.
   - Claude never edits `.env`, `.env.local` or any other `.env*` file.
-- R1: module state in `api/` is bounded. The only module-level state these modules add is the EDGAR limiter's single `{ second, count }` pair.
+- R1: module state in `api/` is bounded. The only module-level state these modules add is the EDGAR limiter's single `{ second, count }` pair (as built: `{ bucket, count }`, see Task 3).
 - R4: every fetch path has tests for an upstream error, a malformed payload and a store failure, and each test asserts how the failure surfaces.
 
 **Tests and fixtures**
@@ -484,6 +484,8 @@ export async function acquireEdgarSlot(): Promise<void>; // resolves when a requ
 - At a count of 8 or less, the call returns. Above 8, it waits until the next second and tries again.
 - When Redis throws, or isn't configured, it falls back to one module-level `{ second, count }` pair with a limit of 4 a second.
 
+**As built (2026-12-20, controller ruling R17).** A counter per second lets 8 through at the end of one second and 8 more at the start of the next: 16 inside a sliding second, against SEC's 10. So the limiter cuts time into buckets of `1000 / EDGAR_RATE_PER_SECOND` = 125 ms, one slot each: key `stocks:edgar:rate:{floor(epochMs / 125)}`, same `incr` + `expire 2` pipeline. A reply of `n > 1` is the caller's place in the queue: it waits until the start of bucket `bucket + (n - 1)` and asks again, about 2 Redis commands a request in a burst. The fallback uses 250 ms buckets of one slot in one `{ bucket, count }` pair, read from a fresh clock after the Redis failure. Any one-second window then holds at most 9 claims through Redis, 5 per instance in the fallback. The bound counts claims: a slow Redis reply can bunch passes. A Redis failure logs a `warn`, counts `stocks.edgar_rate.redis_error` and sends a Sentry warning (fingerprint `edgar-limiter-redis-unavailable`). The test `keeps one second of state` became one bucket of state.
+
 - [ ] **Step 1: Write the failing tests** with fake timers:
   - `allows 8 in one second, then waits for the next`: the 9th call resolves only after the clock crosses the second.
   - `falls back to 4 a second when Redis throws`.
@@ -555,6 +557,7 @@ export async function getSubmissionsProjection(
   - **A `10-KT` counts as a 10-K** in `latestByForm['10-K']`: it is the annual report for a transition period. FERG's newest annual report is a 10-KT for the five months to 2025-12-31, newer than its last 10-K (As found, Phase 0). The row keeps `form: '10-KT'`, and `filings` keeps the newest 10-K and the newest 10-KT as separate rows (one per form), so Task 24 can fall back to the plain 10-K.
   - An 8-K's `items` is split on `,`.
 - **A CIK can change.** EDGAR's `company_tickers.json` maps XOM to CIK 2115436, a holding company whose filings start in mid-2026; XOM's 10-K history sits under CIK 34088, which the file no longer lists (As found, Phase 0). The projection reads only the CIK it is given. Task 13b's rule keeps the missing history visible rather than reading it as zero.
+- **As built (2026-12-20, controller rulings R12a and R18).** `isUsIncorporation` holds the 58 codes on SEC's EDGAR State and Country Codes page (checked 2026-12-20): the 50 states, `DC`, `X1` (United States), and the territories `GU`, `PR`, `VI`, `B5` (American Samoa), `1V` (Northern Mariana Islands) and `2J` (US Minor Outlying Islands). `AS` and `MP` are not EDGAR codes. The `cik` argument takes 1–10 digits with or without leading zeros and is padded to 10 for the URL, the cache key and the projection; anything else throws a plain Error before any fetch.
 - **Caching.** Cache in Redis under `stocks:edgar:sub:v1:{cik}` for 3,600 s.
   - The cached value is validated with Zod on read.
   - A read error, or an invalid cached value, fetches fresh.
@@ -656,6 +659,7 @@ export async function getSharesOutstandingFacts(
   - A 404 means the CIK never reported that tag. Its list is `[]`; it is not an error.
 - **The projection.** From `units.USD` only, keep facts whose `form` is `10-K`, `10-KT`, `10-Q` or one of their `/A` amendments. One fact per `end`: the one filed last wins, so a restated comparative replaces the first-filed value. Facts with a `start` (a duration) are dropped; these tags are balances.
 - **Caching.** Redis `stocks:edgar:lease:v1:{cik}:{scope}`, kept 7 days. A copy fetched under 24 h ago is served as it is, unless `newestFilingDate` is after its `fetchedAt`: a filing that landed since then is refetched for, so its quarter doesn't read as "as of {older end}".
+  - **As built (2026-12-20, controller ruling R19).** "After" is read as `newestFilingDate >=` the New York calendar date of `fetchedAt`, because a filing date is a day and `fetchedAt` an instant: a copy fetched on the morning of a filing day is refetched that afternoon. The cost: every call refetches while the newest filing is dated today, and since EDGAR dates a filing accepted after 17:30 ET to the next business day, that window can run from acceptance to the end of the next business day (about 3.5 days over a weekend). It also covers the XBRL API's lag after acceptance.
   - An older copy is refetched. If the refetch throws, the older copy is served, with its own `fetchedAt`, so Task 13b's labels show its date.
   - The cached value is checked with Zod on read; an invalid one fetches fresh. A read error fetches; a write error logs at `warn` and is dropped.
 - **Errors.** Any failure other than a 404 (an `EdgarHttpError`, a timeout, a network error or a malformed body), with no older copy to serve, throws. The caller decides what it costs: Task 24 for the subject, Task 23 for a peer. `EdgarNotConfiguredError` is thrown before any request.
