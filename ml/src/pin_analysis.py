@@ -141,12 +141,17 @@ def load_strike_data(dte_filter: str = "0dte") -> StrikeData:
             "se.expiry >= se.date AND se.expiry <= se.date + INTERVAL '3 days'"
         ),
     }
-    where = expiry_clauses.get(dte_filter)
-    if where is None:
+    expiry_clause = expiry_clauses.get(dte_filter)
+    if expiry_clause is None:
         raise ValueError(
             f"Invalid dte_filter: {dte_filter!r}. "
             "Expected '0dte', '1dte', or 'combined'."
         )
+    # SPX rows only. strike_exposures holds many tickers, so without this SPY,
+    # QQQ and other strikes would land in the same snapshot as SPX's. 'SPXW'
+    # rows are the per-minute websocket rollup of the same chain: reading both
+    # would count a strike twice where their timestamps meet.
+    where = f"se.ticker = 'SPX' AND {expiry_clause}"
 
     engine = make_engine(database_url)
     try:

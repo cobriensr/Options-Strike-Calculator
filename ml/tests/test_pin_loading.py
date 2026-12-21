@@ -1,8 +1,9 @@
 """How pin_analysis reads strike_exposures: streamed, cut per day, read once.
 
-load_strike_data streams the read through a server-side cursor in chunks and
-keeps, of each day, only the snapshots find_nearest_snapshot can return for
-the times the analyses look up (SNAPSHOT_TIMES). main() reads each DTE mode
+load_strike_data reads SPX rows only, streams the read through a server-side
+cursor in chunks and keeps, of each day, only the snapshots
+find_nearest_snapshot can return for the times the analyses look up
+(SNAPSHOT_TIMES). main() reads each DTE mode
 once and lets the combined rows go after section 6. The DB read is the fake in
 pin_fixtures, patched in for pandas.read_sql_query; no database is reached.
 test_pin_golden.py shows the analyses print, save and plot the same as before.
@@ -129,6 +130,28 @@ class TestStreamedRead:
         assert data.n_source_rows == 0
         assert len(data.rows) == 0
         assert {"date", "timestamp", "settlement"} <= set(data.rows.columns)
+
+
+class TestSpxOnly:
+    @pytest.mark.parametrize("mode", ["0dte", "1dte", "combined"])
+    def test_reads_only_spx_rows(self, mode):
+        """strike_exposures holds every ticker, and SPXW rows copy the SPX chain."""
+        sqls: list[str] = []
+
+        def read(sql, con, **kwargs):
+            sqls.append(" ".join(str(sql).split()))
+            return iter([])
+
+        with (
+            patch.object(pin_analysis, "load_env", return_value={"DATABASE_URL": "x"}),
+            patch.object(pin_analysis, "make_engine", return_value=MagicMock()),
+            patch.object(pin_analysis.pd, "read_sql_query", read),
+        ):
+            load_strike_data(mode)
+
+        [sql] = sqls
+        where = sql.split(" WHERE ", 1)[1].split(" ORDER BY ", 1)[0]
+        assert "se.ticker = 'SPX'" in where.split(" AND "), where
 
 
 class TestRowsKept:

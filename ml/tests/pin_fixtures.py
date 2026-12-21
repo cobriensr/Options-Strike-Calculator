@@ -54,6 +54,10 @@ _MODE_CLAUSES = {
 }
 _MODE_NAMES = dict(zip(_MODE_CLAUSES, ("0dte", "1dte", "combined"), strict=True))
 _ORDER_BY = "ORDER BY se.date, se.timestamp, se.strike"
+#: The ticker filter load_strike_data puts before its DTE clause. Every row
+#: the fake serves is an SPX row, so a read with or without it gets the same
+#: rows: the module the goldens come from (58dc80249) has no filter.
+_SPX_ONLY = "se.ticker = 'SPX' AND "
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,7 @@ class FakeStrikeDb:
         if _ORDER_BY not in text:
             raise AssertionError("the strike read must keep its ORDER BY")
         where = text.split(" WHERE ", 1)[1].split(" ORDER BY ", 1)[0]
+        where = where.removeprefix(_SPX_ONLY)
         if where not in _MODE_CLAUSES:
             raise AssertionError(f"unknown DTE clause: {where}")
         self.calls.append(Read(_MODE_NAMES[where], con, chunksize, dtype))
