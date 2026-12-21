@@ -33,6 +33,11 @@ class Blobs:
         self.contributions: dict[str, tuple[float, float]] = {}
         self.unloadable: set[str] = set()
         self.explain_errors: dict[str, Exception] = {}
+        # What `joblib.load` returns for a path in place of the default bundle.
+        self.replaced: dict[str, Any] = {}
+        # Entries the list call returns ahead of the matching ones, as Blob
+        # might send a malformed one.
+        self.stray_entries: list[dict] = []
         self.holds: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.list_calls: list[str] = []
         self.fetch_calls: list[str] = []
@@ -70,9 +75,12 @@ class Blobs:
         if len(self.list_calls) >= 2:
             self.second_list_call.set()
         return [
-            {"pathname": p, "url": f"https://blob.test/{p}"}
-            for p in sorted(self.contributions)
-            if p.startswith(prefix)
+            *self.stray_entries,
+            *(
+                {"pathname": p, "url": f"https://blob.test/{p}"}
+                for p in sorted(self.contributions)
+                if p.startswith(prefix)
+            ),
         ]
 
     def fetch_blob(self, url: str, _token: str) -> bytes:
@@ -88,6 +96,8 @@ class Blobs:
         path = file.read().decode()
         if path in self.unloadable:
             raise ValueError(f"cannot unpickle {path}")
+        if path in self.replaced:
+            return self.replaced[path]
         return {"feature_cols": list(self.FEATURES), "model": path}
 
     def _explainer(self, model: str) -> types.SimpleNamespace:

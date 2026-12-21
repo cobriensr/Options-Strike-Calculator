@@ -228,6 +228,155 @@ def test_a_blob_outage_is_load_failed_with_one_event_and_no_raise(
     assert takeit_server.handle_health_payload()["bundles_loaded"] == []
 
 
+@pytest.mark.parametrize(
+    ("body", "error_type", "error_text"),
+    [
+        (b"<html>502 Bad Gateway</html>", "JSONDecodeError", "Expecting value"),
+        (b'{"cursor": null, "hasMore": false}', "KeyError", "blobs"),
+        (
+            b'{"blobs": [{"pathname": "takeit/lottery_joblib_v1.joblib"}]}',
+            "KeyError",
+            "url",
+        ),
+    ],
+    ids=["not-json", "no-blobs-key", "match-without-url"],
+)
+def test_a_malformed_blob_list_answer_is_load_failed_with_one_event(
+    sentry_events,
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+    error_type: str,
+    error_text: str,
+) -> None:
+    """The real `_list_blob` and `_download_bundle`, with only the HTTP call
+    answered by Blob's reply: a body that is not JSON, JSON with no `blobs`, or
+    the matching entry with no `url` is a failed load, not a 500. The request
+    answers 200, the row is `load_failed`, the cause is filed once and nothing is
+    cached."""
+    transport = sentry_events()
+    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "tok")
+    reply = MagicMock()
+    reply.read.return_value = body
+    reply.__enter__.return_value = reply
+
+    with patch("urllib.request.urlopen", return_value=reply):
+        status, response = _post("lottery", [_row(1, "v1")])
+
+    assert status == 200
+    assert response == {
+        "results": [],
+        "unexplained": [{"alert_id": 1, "version": "v1", "reason": "load_failed"}],
+    }
+    (event,) = transport.events()
+    last = event["exception"]["values"][-1]
+    assert last["type"] == error_type
+    assert error_text in last["value"]
+    assert takeit_server.handle_health_payload()["bundles_loaded"] == []
+
+
+@pytest.mark.parametrize(
+    ("bundle", "error_text"),
+    [
+        (["not", "a", "bundle"], "not a dict"),
+        ({"feature_cols": ["f1", "f2"]}, "no model"),
+        ({"feature_cols": ["f1", "f2"], "model": None}, "no model"),
+        ({"model": "m"}, "feature_cols"),
+        ({"model": "m", "feature_cols": None}, "feature_cols"),
+        ({"model": "m", "feature_cols": "f1f2"}, "feature_cols"),
+        ({"model": "m", "feature_cols": {"f1": 0, "f2": 1}}, "feature_cols"),
+        ({"model": "m", "feature_cols": ["f1", 2]}, "feature_cols"),
+        ({"model": "m", "feature_cols": []}, "feature_cols"),
+    ],
+    ids=[
+        "not-a-dict",
+        "no-model",
+        "model-none",
+        "no-feature-cols",
+        "feature-cols-none",
+        "feature-cols-str",
+        "feature-cols-dict",
+        "feature-cols-non-str",
+        "feature-cols-empty",
+    ],
+)
+def test_a_bundle_without_a_model_or_feature_list_is_load_failed_and_never_cached(
+    blobs: Blobs, sentry_events, bundle: Any, error_text: str
+) -> None:
+    """A joblib that unpickles but is not a bundle (no model, no usable
+    `feature_cols`) used to be cached as good and then raise `KeyError` in the
+    explainer on every request, a 500 and an event each cron run that also failed
+    the other versions' rows. Now it is `load_failed` like a file that will not
+    unpickle: remembered, never cached, one event, and the other version's rows
+    are still explained."""
+    transport = sentry_events()
+    blobs.add("lottery", "v1")
+    bad = blobs.add("lottery", "v-bad")
+    blobs.replaced[bad] = bundle
+
+    status, body = _post("lottery", [_row(1, "v1"), _row(2, "v-bad")])
+
+    assert status == 200
+    assert [r["alert_id"] for r in body["results"]] == [1]
+    assert body["unexplained"] == [
+        {"alert_id": 2, "version": "v-bad", "reason": "load_failed"}
+    ]
+    (event,) = transport.events()
+    last = event["exception"]["values"][-1]
+    assert last["type"] == "ValueError"
+    assert error_text in last["value"]
+    assert bad in last["value"]
+    assert takeit_server.handle_health_payload()["bundles_loaded"] == ["lottery@v1"]
+    assert blobs.shap.TreeExplainer.call_count == 1  # only v1 got an explainer
+
+    # Remembered like any failed load: no second download, no second event.
+    calls = blobs.blob_calls
+    assert _post("lottery", [_row(3, "v-bad")])[1]["unexplained"][0]["reason"] == (
+        "load_failed"
+    )
+    assert blobs.blob_calls == calls
+    assert len(transport.events()) == 1
+
+
+def test_a_listed_entry_without_a_pathname_never_matches(
+    blobs: Blobs, caplog: pytest.LogCaptureFixture, sentry_events
+) -> None:
+    """Blob lists an entry that carries no `pathname` beside no matching file:
+    it cannot be the bundle, and it does not make the lookup fail. The version is
+    `unknown_version`, a WARNING and no event, as with any missing file."""
+    transport = sentry_events()
+    blobs.stray_entries.append({"url": "https://blob.test/stray"})
+    caplog.set_level(logging.WARNING, logger="takeit_server")
+
+    status, body = _post("lottery", [_row(1, "v-gone")])
+
+    assert status == 200
+    assert body == {
+        "results": [],
+        "unexplained": [
+            {"alert_id": 1, "version": "v-gone", "reason": "unknown_version"}
+        ],
+    }
+    assert [r.getMessage() for r in caplog.records if r.name == "takeit_server"] == [
+        "takeit bundle not found: lottery@v-gone"
+    ]
+    assert transport.events() == []
+
+
+def test_a_listed_entry_without_a_pathname_does_not_hide_the_matching_one(
+    blobs: Blobs,
+) -> None:
+    """The stray entry comes first in the list; the real file after it is still
+    found and explains the row."""
+    blobs.add("lottery", "v1")
+    blobs.stray_entries.append({"url": "https://blob.test/stray"})
+
+    status, body = _post("lottery", [_row(1, "v1")])
+
+    assert status == 200
+    assert [r["alert_id"] for r in body["results"]] == [1]
+    assert body["unexplained"] == []
+
+
 def test_unexplained_reasons_are_the_two_the_cron_accepts(blobs: Blobs) -> None:
     """The cron's schema takes exactly `unknown_version` and `load_failed`; any
     other string makes it treat the whole response as malformed. Pin the exact

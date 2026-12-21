@@ -97,10 +97,32 @@ def _fetch_blob(url: str, token: str) -> bytes:
         return resp.read()
 
 
+def _check_bundle(bundle: object, path: str) -> None:
+    """Raise ValueError unless `bundle` is what the explainer reads.
+
+    That is a dict with a `model` and a non-empty list of str `feature_cols`.
+    A file that unpickles into anything else would be cached as good and then
+    fail `_explain_group` on every request, so it is refused here, before it is
+    cached: the load fails like one that will not unpickle.
+    """
+    if not isinstance(bundle, dict):
+        raise ValueError(f"{path}: the joblib is not a dict")
+    if bundle.get("model") is None:
+        raise ValueError(f"{path}: the bundle has no model")
+    feature_cols = bundle.get("feature_cols")
+    if not (
+        isinstance(feature_cols, list)
+        and feature_cols
+        and all(isinstance(c, str) for c in feature_cols)
+    ):
+        raise ValueError(f"{path}: feature_cols is not a non-empty list of str")
+
+
 def _download_bundle(alert_type: str, version: str) -> dict:
     """Download and joblib.load() the bundle of `version`, with its explainer.
 
-    Raises BundleNotFoundError when Blob holds no file at the exact path.
+    Raises BundleNotFoundError when Blob holds no file at the exact path, and
+    ValueError when the file is not a bundle (see `_check_bundle`).
     """
     token = os.environ["BLOB_READ_WRITE_TOKEN"]
     # The uploader (scripts/upload_takeit_bundles.mjs) puts the joblib at this
@@ -108,8 +130,10 @@ def _download_bundle(alert_type: str, version: str) -> dict:
     # matches by prefix, so only an exact pathname is the bundle: the prefix of
     # `..._v1.joblib` also lists `..._v1.joblib.bak`.
     joblib_path = f"takeit/{alert_type}_joblib_{version}.joblib"
+    # `.get`: an entry with no pathname cannot be the bundle and is skipped; it
+    # must not fail the lookup of a match listed after it.
     joblib_entry = next(
-        (b for b in _list_blob(joblib_path, token) if b["pathname"] == joblib_path),
+        (b for b in _list_blob(joblib_path, token) if b.get("pathname") == joblib_path),
         None,
     )
     if joblib_entry is None:
@@ -117,6 +141,7 @@ def _download_bundle(alert_type: str, version: str) -> dict:
     import joblib
 
     bundle = joblib.load(io.BytesIO(_fetch_blob(joblib_entry["url"], token)))
+    _check_bundle(bundle, joblib_path)
     # Build the SHAP TreeExplainer once at bundle load. Reconstructing
     # it per request walked every tree path in the XGBoost ensemble
     # — measurably heavy CPU + transient memory work that compounded
