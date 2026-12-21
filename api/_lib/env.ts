@@ -85,10 +85,14 @@ const r2Schema = z.object({
 
 /**
  * Stocks view (api/_lib/stocks/): Financial Modeling Prep's stable API,
- * read by `fmp-client.ts` through `requireEnv('FMP_API_KEY')`.
+ * read by `fmp-client.ts` through `requireEnv('FMP_API_KEY')`, and the
+ * `User-Agent` SEC requires on every EDGAR request (a name and a contact
+ * email), read by `edgar-client.ts` through `optionalEnv('SEC_USER_AGENT')`
+ * so that an unset value becomes its own `EdgarNotConfiguredError`.
  */
 const stocksSchema = z.object({
   FMP_API_KEY: z.string().min(1).optional(),
+  SEC_USER_AGENT: z.string().min(1).optional(),
 });
 
 /** Vercel runtime vars (auto-set by platform, read-only). */
