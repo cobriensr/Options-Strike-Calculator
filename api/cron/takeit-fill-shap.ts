@@ -142,7 +142,8 @@ const contributionSchema = z.object({
 
 // A row the sidecar could not explain, with why (the contract of Task 5 of the
 // 2026-12-20 sidecar spec): `unknown_version` is a model file that is not
-// there, `load_failed` one that is there but would not load. Anything else is
+// there, `load_failed` one that could not be loaded (Blob unreachable, or the
+// file would not unpickle or lacks its model or feature list). Anything else is
 // the contract broken.
 const unexplainedSchema = z.object({
   alert_id: z.union([z.string(), z.number()]),
@@ -548,8 +549,9 @@ async function fillForAlertType(
     problems.push({ status: 'error', reason: 'unknown_version' });
   }
   if (loadFailed > 0) {
-    // The file is there but would not load. The sidecar reports that itself
-    // (it files the exception), so there is nothing more to say from here.
+    // The sidecar could not load the model file (Blob unreachable, or the file
+    // would not unpickle or lacks its model or feature list). It reports that
+    // itself (it files the exception), so there is nothing more to say from here.
     problems.push({ status: 'partial', reason: 'load_failed' });
   }
   const unexplainedCount = unknownVersion.length + loadFailed;
