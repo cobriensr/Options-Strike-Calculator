@@ -638,12 +638,16 @@ class FuturesTradesHandler(NightHoldHandler):
 
     async def _write_rows(self, rows: list[tuple]) -> int:
         """Insert bars into ``futures_bars`` and return how many the database took."""
-        return await db.bulk_insert_ignore_conflict(
-            table=_TABLE,
-            columns=_COLUMNS,
-            rows=rows,
-            conflict_cols=_CONFLICT_COLS,
-        )
+        # Nothing holds a failed day insert, so a refusal gets the longer retry. The
+        # night slot shares it on purpose: a compute waking from suspend may refuse
+        # for a few seconds. The shutdown policies win over it (``db.refusal_retry``).
+        with db.refusal_retry():
+            return await db.bulk_insert_ignore_conflict(
+                table=_TABLE,
+                columns=_COLUMNS,
+                rows=rows,
+                conflict_cols=_CONFLICT_COLS,
+            )
 
     async def _after_held_write(self) -> None:
         """Save the tally right after the held bars, on the same wake.

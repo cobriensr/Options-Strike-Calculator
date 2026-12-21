@@ -639,6 +639,22 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   exception tagged `stage=held_write`, so one bad row cannot block every
   later write. A failed tally save never makes the write due again: it
   waits for the next slot.
+- **Refused connections.** The bar insert and the block upsert (each
+  handler's `_write_rows`) run inside `db.refusal_retry()`, by day and at the
+  hourly night write alike. A refused connection (a transient database error
+  that is not a `TimeoutError`, `ValueError` or `TypeError`) is retried for
+  about 20 s before the write counts as failed: sleeps of 0.5, 1, 2, then 4 s,
+  7 retries in all. A `TimeoutError` keeps the default rule of 3 attempts that
+  ended in a timeout, and a `ValueError` or `TypeError` is raised at once.
+  Nothing holds a failed day write, and a compute waking from suspend may
+  refuse for a few seconds, so the longer retry serves both; without it the
+  night slot would wait 60 s for its next try. While a write retries, it
+  stalls the consumer task, which at night carries little futures volume. The
+  front-month lookups and the tally save keep the default policy, because of
+  their 8 s box. The shutdown writes are unchanged, because both of their
+  policies win over this one: the drain's final flush makes one attempt
+  (`db.single_attempt()`), and the held write keeps `db.connection_retry_only()`
+  (Shutdown, below).
 - **`/metrics` fields.** Every `handlers` row carries `held_rows` (rows held
   now), `held_since` (the ISO UTC time the oldest of them was held, null
   while none) and `held_retries` (cumulative count of held writes put back
@@ -693,6 +709,17 @@ lossless copy. The code is `src/archive.py`. `handlers/periscope.py` hands it
 each snapshot when it finalizes, and `main.py` starts it (`_start_archive`) and
 stops it (`_shutdown`). Spec: "Phase 2: the raw board in R2" in
 `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`.
+
+**The Neon write.** The snapshot upsert (`db.upsert_periscope_snapshot`, called
+from `PeriscopeHandler._write`) runs inside `db.refusal_retry()`. A refused
+connection is retried for about 20 s (sleeps of 0.5, 1, 2, then 4 s) before the
+snapshot counts as lost, with a `lost_rows` count and a Sentry exception tagged
+`stage=periscope_write`. A `TimeoutError` keeps the default rule of 3 attempts
+that ended in a timeout. A drain still makes one attempt: `db.single_attempt()`
+wins over `refusal_retry()`, because the drain has a fixed deadline. On a Neon
+restart the retry can stall the handler's fold for up to about 20 s. Its queue
+holds `PERISCOPE_QUEUE_SIZE` (64) frames and a snapshot is about 17 frames a
+minute, so the queue covers the stall.
 
 **On and off.** The archive never keeps the service from booting.
 

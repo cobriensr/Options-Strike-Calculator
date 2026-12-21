@@ -104,12 +104,16 @@ class _FakeFront:
         # ``db._connection_retry_only`` as each save saw it: True only inside the
         # shutdown drain.
         self.retry_only_during_save: list[bool] = []
+        # ``db._refusal_retry`` as each call saw it, with the call's name: False for
+        # all three, because only the bar insert is given ``db.refusal_retry()``.
+        self.refusal_retry_during: list[tuple[str, bool]] = []
         # What ``front_month.last_failure`` says about a root whose ensure_front
         # came back None: (kind, exception class name).
         self.failures: dict[str, tuple[str, str]] = {}
 
     async def ensure_front(self, product: str, trade_date: date) -> str | None:
         self.events.append("ensure")
+        self.refusal_retry_during.append(("ensure_front", db._refusal_retry.get()))
         self.ensure_calls.append((product, trade_date))
         if product in self.hang_ensure:
             await asyncio.Event().wait()
@@ -123,6 +127,7 @@ class _FakeFront:
 
     async def load_tally(self, product: str, trade_date: date) -> dict[str, int]:
         self.events.append("load")
+        self.refusal_retry_during.append(("load_tally", db._refusal_retry.get()))
         self.load_calls.append((product, trade_date))
         if product in self.hang_load:
             await asyncio.Event().wait()
@@ -136,6 +141,7 @@ class _FakeFront:
         self.events.append("save")
         self.save_attempts += 1
         self.retry_only_during_save.append(db._connection_retry_only.get())
+        self.refusal_retry_during.append(("save_tally", db._refusal_retry.get()))
         if self.hang_save:
             await asyncio.Event().wait()
         if self.fail_save is not None:
@@ -2449,13 +2455,21 @@ def clock(monkeypatch) -> list[datetime]:
 def inserts(monkeypatch, front) -> list[dict]:
     """Every ``bulk_insert_ignore_conflict`` call, in order: its keyword
     arguments plus ``retry_only`` (``db._connection_retry_only`` as the call
-    saw it). Each call also lands in ``front.events`` as ``"insert"``, so the
-    order against the tally save is one list."""
+    saw it) and ``policy`` (``_policy()``: all three retry contexts). Each call
+    also lands in ``front.events`` as ``"insert"``, so the order against the
+    tally save is one list."""
     calls: list[dict] = []
 
     async def fake_insert(**kwargs) -> int:
         front.events.append("insert")
-        calls.append({**kwargs, "rows": list(kwargs["rows"]), "retry_only": _retry_only()})
+        calls.append(
+            {
+                **kwargs,
+                "rows": list(kwargs["rows"]),
+                "retry_only": _retry_only(),
+                "policy": _policy(),
+            }
+        )
         return len(kwargs["rows"])
 
     monkeypatch.setattr(db, "bulk_insert_ignore_conflict", fake_insert)
@@ -2464,6 +2478,11 @@ def inserts(monkeypatch, front) -> list[dict]:
 
 def _retry_only() -> bool:
     return db._connection_retry_only.get()
+
+
+def _policy() -> tuple[bool, bool, bool]:
+    """``(refusal, connection_only, single)``: the retry contexts a db call runs in."""
+    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
 
 
 def _bar_minutes(rows: list[tuple]) -> list[datetime]:
@@ -2713,6 +2732,64 @@ class TestNightHold:
         assert inserts[0]["retry_only"] is True  # the compute may still be waking
         assert front.retry_only_during_save == [True]
         assert handler._held == []
+
+
+# ----------------------------------------------------------------------
+# 5f. The bar insert cannot hold a batch through a Neon outage, so it runs
+#     inside ``db.refusal_retry()`` (a longer retry on a refusal), by day and at
+#     the night slot. The shutdown writes keep the policy that wins over it.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("empty_state")
+class TestRefusalRetry:
+    async def test_the_bar_insert_runs_inside_refusal_retry(self, handler, inserts):
+        assert await _night_flush(handler, _two_minutes()) == 1
+
+        assert [call["policy"] for call in inserts] == [(True, False, False)]
+        assert db._refusal_retry.get() is False  # the block ends with the write
+
+    async def test_the_front_month_lookups_do_not(self, handler, front, inserts):
+        await _night_flush(handler, _two_minutes())
+
+        names = {name for name, _seen in front.refusal_retry_during}
+        assert names == {"ensure_front", "load_tally", "save_tally"}  # all three ran
+        assert not any(seen for _name, seen in front.refusal_retry_during)
+        assert [call["policy"] for call in inserts] == [(True, False, False)]
+
+    async def test_the_night_slot_write_runs_inside_refusal_retry(
+        self, handler, front, clock, inserts
+    ):
+        await _night_flush(handler, _two_minutes())  # held: nothing written yet
+        assert inserts == []
+
+        await _tick(handler, clock, _at(7, 3))  # _on_tick -> _write_held at the due slot
+
+        assert [call["policy"] for call in inserts] == [(True, False, False)]
+        # The tally save that follows the slot's insert keeps the default policy.
+        assert front.refusal_retry_during[-1] == ("save_tally", False)
+
+    async def test_the_shutdown_held_write_still_follows_connection_retry_only(
+        self, handler, clock, inserts
+    ):
+        await _night_flush(handler, _two_minutes())
+        handler._stopped.set()  # no consumer is running
+
+        await handler.drain()
+
+        # connection_retry_only() wins over refusal_retry() in db._with_db_retry.
+        assert [call["policy"] for call in inserts] == [(True, True, False)]
+
+    async def test_the_final_flush_of_a_day_drain_stays_a_single_attempt(self, handler, inserts):
+        for payload in _two_minutes():
+            await handler.enqueue(payload)
+        handler._stopped.set()
+
+        await handler.drain()
+
+        # single_attempt() wins over refusal_retry() in db._with_db_retry.
+        assert [call["policy"] for call in inserts] == [(True, False, True)]
 
 
 # ----------------------------------------------------------------------
