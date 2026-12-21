@@ -308,3 +308,26 @@ T7 needs no test, because it is a Makefile flag and a README row.
    - The `strike_exposures` gap from 07-23 to 09-04.
    - The printed "TIME HORIZON" table measures peak gamma, not the proximity centroid (`analyze_time_improvement`). It feeds no finding.
    - In the pin_composite chart, `snap_0` and `snap_1` each take the first `SNAP_CASCADE` time that exists, independently of each other. So on some days the 1DTE bar uses a later snapshot than the 0DTE bar. Making them share one time would change the method.
+
+## As run (2026-12-21, CT)
+
+**Window.** The Monday 05:05–08:20 prompt was never scheduled, so that window was missed. The owner moved Phases 2 and 3 to 15:30–17:45 CT the same day ("yes", about 13:07). Phase 1 was live from 3327be575 (pushed 13:28, Vercel "success" about 13:40).
+
+**Phase 2.**
+
+- `pin_analysis --plot` ran at 15:33, exit 0 in 206 s, peak working set 385 MiB. It read 895,882 rows over 183 days (2026-02-11..2026-12-21).
+- The findings moved by one day against 6928d3204: n_days 182 → 183, method n_days 141 → 142, prox_centroid within ±10 61.7% → 61.3%, ±20 83.7% → 83.8%, median 7.4 → 7.5, average 11.1 unchanged. Kept, per step 2.
+- All three charts uploaded and matched on the first check, both in Blob and through `/api/ml/plot-image`. The time-decay chart carries the new title.
+- Charts and findings committed as 948c50ddd.
+
+**Phase 3.** The re-run started 15:37:20 and returned HTTP 200 after 351 s, 5 of 5 done. The check flagged 28 sentences; I read each one.
+
+| Plot            | Result | Why                                                                                                                                                                                                                                                                                   |
+| --------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| range_by_regime | pass   | Says the Kruskal–Wallis entry covers the range categories, not the plot's bins.                                                                                                                                                                                                       |
+| pin_time_decay  | pass   | Says the final snapshot is taken at the 4:00 PM ET close and is not a time you could act on, and recommends no entry time.                                                                                                                                                            |
+| pin_composite   | pass   | "Confirmed" appears only as a future step or a negation. One sentence says far-miss days are "the primary exposure" at 9:1, but it sets no hit rate against the break-even.                                                                                                           |
+| gex_vs_range    | fail   | The `top_range_predictors` entry (p=0.037, unadjusted) "confirms that gex_oi_t1 differs across range categories". The next sentence says significance can't be claimed on that p alone. It no longer credits the test to the GEX bins.                                                |
+| pin_settlement  | fail   | Sets the ±20 rate (83.8%) against the 9:1 credit spread's 90% break-even, reads it as the short strikes surviving, and says the rate "does not say whether that is above or below the 90% break-even". 83.8% is below 90%. The 19:30 snapshot and the MEDIUM wording are now correct. |
+
+On the 12-20 re-run all five failed; three now pass. No second re-run without the owner's go.
