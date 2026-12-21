@@ -496,7 +496,8 @@ async def test_a_hanging_check_ends_when_stop_is_set():
 @pytest.mark.asyncio
 async def test_a_check_that_ignores_the_cancel_is_abandoned_after_one_second():
     """``stop`` cancels the check and waits at most 1 s for it to unwind (asyncpg can sit in
-    a connect that ignores a cancel); the pool's ``terminate`` then ends what is stuck."""
+    a connect that ignores a cancel). ``init_pool`` then discards the pool and returns
+    without waiting for that connect, which finishes on its own."""
     release = asyncio.Event()
 
     async def _stubborn(*_args):
@@ -573,6 +574,43 @@ async def test_a_cancel_of_init_pool_leaves_no_task_or_pool():
     pool.terminate.assert_called_once_with()
     assert db._pool is None
     assert asyncio.all_tasks() == tasks_before
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_ends_cancelled_on_its_own_discards_the_pool_and_raises():
+    """A bare ``CancelledError`` from inside ``fetch``, with no cancel of ``init_pool``,
+    ends the check task as cancelled. Reading its result raises, and the unchecked pool
+    must not stay set."""
+    pool = _fake_pool()
+
+    with (
+        patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)),
+        patch("db.fetch", AsyncMock(side_effect=asyncio.CancelledError())),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await db.init_pool(stop=asyncio.Event())
+
+    assert db._pool is None
+    pool.terminate.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_the_checks_outcome_wins_a_tie_with_stop():
+    """``stop`` is set inside a check that then passes, so both finish in one loop turn.
+    The check's outcome wins: ``init_pool`` returns the pool and keeps it set, so ``_run``
+    carries on and its normal shutdown closes the pool. Task 5 relies on this tie rule."""
+    stop = asyncio.Event()
+    pool = _fake_pool()
+
+    async def _fetch(*_args):
+        stop.set()
+
+    with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)), patch("db.fetch", _fetch):
+        result = await db.init_pool(stop=stop)
+
+    assert result is pool
+    assert db._pool is pool
+    pool.terminate.assert_not_called()
 
 
 @pytest.mark.asyncio

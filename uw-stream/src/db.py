@@ -111,10 +111,11 @@ _single_attempt: ContextVar[bool] = ContextVar("db_single_attempt", default=Fals
 
 @contextmanager
 def single_attempt() -> Iterator[None]:
-    """Run every bulk write inside the block once, with no transient retry.
+    """Run every DB call inside the block once, with no transient retry.
 
-    For the shutdown drain: Railway SIGKILLs at a fixed deadline, and a retry
-    (backoff plus another ``command_timeout``) can only push the flush past it.
+    Two callers. The shutdown drain: Railway SIGKILLs at a fixed deadline, and a retry
+    (backoff plus another ``command_timeout``) can only push the flush past it. The
+    boot check in ``init_pool``: each try is one attempt, so the loop there sets the pace.
     ``connection_retry_only()`` takes precedence in either nesting order,
     because ``_with_db_retry`` reads its flag first.
     """
@@ -466,9 +467,12 @@ def _discard_pool(pool: asyncpg.Pool) -> None:
     global _pool
     _pool = None
     # terminate(), not close(): a failed check leaves nothing to drain, and
-    # close() waits for every connection to be released. terminate() also ends a
-    # check that is still stuck in a connect. A cleanup failure is logged and must
-    # not replace the check's error (a bad DATABASE_URL has to surface as itself).
+    # close() waits for every connection to be released. terminate() closes the
+    # connections that are established. A connect still in flight is not ended by it
+    # (asyncpg's PoolConnectionHolder.terminate acts only on an open connection): that
+    # connect finishes on its own, bounded by the connect timeout, and then fails
+    # because the pool is closing. A cleanup failure is logged and must not replace
+    # the check's error (a bad DATABASE_URL has to surface as itself).
     try:
         pool.terminate()
     except Exception as cleanup_exc:
@@ -504,7 +508,9 @@ async def _race_boot_check(stop: asyncio.Event) -> asyncio.Future | None:
             return check
         check.cancel()
         # asyncpg can sit in a connect that ignores a cancel for a while, so the wait is
-        # bounded: init_pool then terminates the pool, which ends a check still stuck.
+        # bounded. init_pool does not wait for that connect beyond this second: it
+        # finishes on its own, bounded by the connect timeout, and fails on the pool
+        # that init_pool then terminates (_mark_retrieved reads its error).
         await asyncio.wait({check}, timeout=1.0)
         return None
     finally:
@@ -531,7 +537,8 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
       every ``_BOOT_CHECK_REPORT_S`` after.
     - ``stop`` is set, before a try or during a pause or a check: the pool is
       terminated, ``_pool`` is left None and None is returned.
-    - ``init_pool`` is cancelled: the same cleanup, then the cancel goes on.
+    - ``init_pool`` is cancelled, or the check ends cancelled by itself: the same
+      cleanup, then the ``CancelledError`` goes on.
     """
     global _pool
     if _pool is not None:
@@ -563,14 +570,17 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
         _pool = pool
         try:
             check = await _race_boot_check(stop)
+            # Read inside the guard: a check that ended cancelled with no cancel of
+            # init_pool (a bare CancelledError from inside fetch) raises here.
+            exc = None if check is None else check.exception()
         except BaseException:
-            # init_pool itself was cancelled: no unchecked pool may stay set.
+            # init_pool itself was cancelled, or the check was: no unchecked pool may
+            # stay set.
             _discard_pool(pool)
             raise
         if check is None:
             _discard_pool(pool)
             return None
-        exc = check.exception()
         if exc is None:
             log.info("asyncpg pool ready (min=0 max=10)")
             if failures:
