@@ -132,6 +132,35 @@ D1 still reaches those 11 at their next re-run.
    - (f) nope_mt_agreement quotes no "~60%" NOPE-alone figure, and any NOPE-alone figure it quotes matches `nope_eda.results.q1`; nope_direction_by_sign recommends no live-prompt reweighting without a test of the difference.
 4. **Report.** Report pass or fail per plot to the owner. The carousel (`/api/ml/plots`) is cached `public, s-maxage=3600, stale-while-revalidate=86400`. After an hour, the first visit can still get the old text while the cache refreshes, so on a quiet day the old text can outlast the hour.
 
+**As run (2026-12-20, CT).**
+
+- **Moved to tonight.** The owner moved the run to tonight at 22:28 CT ("yeah"). That let `make pin` follow it the same night while the old pin findings were still stored.
+  - The 05:12 job was cancelled.
+  - Both scripts' windows were moved to start at 22:25 CT.
+- **Re-run.** It started 22:29:05 CT and returned HTTP 200 after 455 s, with 16/16 done lines, `analyzed` 16 and `failed` empty. Every `updated_at` is after the start.
+- **Check.** It flagged 116 sentences. 11 plots pass and 5 fail.
+- **Fails:**
+  - **gex_vs_range (a), (b).**
+    - It says the K-W test "confirms the deep-negative bin's range distribution is statistically different from the other bins". A 3-group K-W says the groups differ, not which one.
+    - "the two exception days near +5B confirm…"
+    - "…confirming that deep negative GEX is a necessary but far from sufficient condition…"
+  - **range_by_regime (b).** "The top_range_predictors confirm T2 (H=9.9, p=0.007) is substantially stronger than T1". Two p-values are not a test of their difference.
+  - **pin_settlement (a).** "statistically significant … (binomial exact p ≈ 0.002, one-sided)".
+    - The stored `pin_analysis` holds no test: its keys are `pin_accuracy_by_method`, `asymmetry_correlation` and `n_days`.
+    - The model ran its own binomial test against 50%. That is not the chance rate for landing within ±20 pts.
+  - **pin_composite (b).** "the data-confirmed 68.8%", "prox_centroid's confirmed data" and "At the confirmed 68.8% hit rate". An accuracy figure is called confirmed, and the ±10 rate clears no test.
+  - **pin_time_decay (b).** "This establishes T-1hr as the earliest checkpoint at which the centroid becomes reliable".
+- **Pass notes:**
+  - **clusters_pca.** Its one affirmative "confirming" rests on `permutation_p` 0 and the split-half holdout.
+  - **flow_by_vix.**
+    - (c) never applies: it compares itself with the Rule 8 weights, not with the live prompt's accuracy.
+    - (d): all nine of its intervals match `eda.flow_by_vix`.
+  - **nope_mt_agreement.**
+    - It quotes 68.2%, which is q1's `positive_nope_up_rate`.
+    - Its "60%" is the agree-bear rate after five more misses (26 of 43), not a NOPE-alone figure.
+  - **nope_direction_by_sign** recommends no reweighting: "that comparison is still to make".
+- **Pin write-ups.** The SPX-only `make pin` run (pin fix pushed as 54dbf578e) replaces the findings these three pin write-ups describe, the same night.
+
 ## Data dependencies
 
 - **Production:** `ml_plot_analyses` (written by `/api/ml/analyze-plots`, CRON_SECRET bearer; `analyzePlotsBodySchema` takes up to 64 names) and `ml_findings` (read only).
