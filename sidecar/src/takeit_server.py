@@ -36,9 +36,10 @@ Endpoint (wired in sidecar/src/health.py):
            `unexplained` lists each row whose version has no usable bundle, as
            {"alert_id", "version", "reason"}, and the other rows are still
            explained. `reason` is "unknown_version" (no such file in Blob) or
-           "load_failed" (the file is there and would not load). The cron's
-           response schema accepts exactly those two: it must change before the
-           sidecar sends any other reason.
+           "load_failed" (the model file could not be loaded: Blob unreachable,
+           or the file would not unpickle or lacks its model or feature list).
+           The cron's response schema accepts exactly those two: it must change
+           before the sidecar sends any other reason.
     → 400: a body that is not a JSON object, or a row without an alert_id, a
            features object of numbers and nulls, and a well-formed version
     → 401: bad/missing bearer
