@@ -23,7 +23,7 @@ The DuckDB archive needs a persistent `/data` volume, and the SHAP explainer kee
 - **Failed secret checks**: each rejected `/archive/*` bearer, `/takeit/explain` bearer and `X-Admin-Token` logs one WARNING with the check, the reason (`missing` when the request sent no credential, `wrong` when it sent one that did not match) and the client address (`X-Real-IP`, else the raw `X-Forwarded-For`, else the socket peer; cut at 200 characters and only logged, never trusted). At most once per check and reason per 10 minutes it also logs an ERROR, which Sentry reports as an event tagged `reason` with the same two values; each reason has its own window, so a caller that sends nothing cannot hide a wrong secret. The response is still the same 401. A log line never holds a secret, a presented value or a length.
 - **Short secrets**: at boot, a set `TAKEIT_SIDECAR_SHARED_SECRET` or `ARCHIVE_SEED_TOKEN` under 32 characters logs one ERROR naming the variable. The sidecar still starts and still accepts that secret.
 
-The running sidecar writes nothing to Postgres; the one-off repair script (see "Repairing stored SHAP flags" below), run by hand, is the only code here that does. Its callers are [`api/_lib/archive-sidecar.ts`](../api/_lib/archive-sidecar.ts) (via `SIDECAR_URL`) and [`api/cron/takeit-fill-shap.ts`](../api/cron/takeit-fill-shap.ts) (via `SIDECAR_TAKEIT_URL`).
+Nothing in `sidecar/` writes to Postgres. Its callers are [`api/_lib/archive-sidecar.ts`](../api/_lib/archive-sidecar.ts) (via `SIDECAR_URL`) and [`api/cron/takeit-fill-shap.ts`](../api/cron/takeit-fill-shap.ts) (via `SIDECAR_TAKEIT_URL`).
 
 ## Local development
 
@@ -84,31 +84,6 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 - **Result reuse.** A result under 5 s old (`RESULT_TTL_S`) is returned without probing.
 - **Reporting.** A failure or timeout goes to Sentry through `capture_exception` at most once per 10 minutes (`REPORT_INTERVAL_S`); the first failure after a success is always reported, and a probe that stays stuck is reported again when `/health` is called, at most once every 10 minutes (under one fixed message, with the time stuck as an event extra, so Sentry keeps one issue). The probe catches `Exception` only, so the test suite's no-database guard (a `BaseException`) still surfaces.
 
-## Repairing stored SHAP flags (one-off)
-
-`src/repair_top_features.py` recomputes the `takeit_top_features` already stored on past alert rows, each with the model version the row names, and rewrites the ones that differ in substance. It exists because, before the per-version fix, the sidecar explained every row with whichever model it had loaded first. It writes `takeit_top_features` and nothing else, never `takeit_prob`, and it computes the flags with the code a live fill runs (`takeit_server._explain_group`). It is not part of the service: nothing imports it, and it makes no change until `--apply`.
-
-Run it by hand from the repo root, with `DATABASE_URL` and `BLOB_READ_WRITE_TOKEN` exported in your shell (they name production: never put them in a file in the repo). Run it on a weekday 15:30–18:00 CT or a weekend day 05:00–18:00 CT, never in market hours or while Neon sleeps. The script enforces this: all three commands below (the dry run, `--apply` and `--undo-file`) refuse with exit 2 outside the window, checked once at the start, before the environment is read or anything connects. The start is inclusive and 18:00 is not, and there is no override (market holidays on a weekday count as weekdays).
-
-```bash
-# 1. Dry run: reads every flagged row, writes the plan, changes nothing in the database.
-sidecar/.venv/Scripts/python sidecar/src/repair_top_features.py
-
-# 2. Apply, after the owner's go: writes exactly the plan's rows.
-sidecar/.venv/Scripts/python sidecar/src/repair_top_features.py --apply --plan-file docs/tmp/takeit-top-features-repair-<date>/plan.jsonl
-
-# 3. Undo: puts the plan's `old` flags back (the plan file is the backup).
-sidecar/.venv/Scripts/python sidecar/src/repair_top_features.py --undo-file docs/tmp/takeit-top-features-repair-<date>/plan.jsonl
-```
-
-- **Dry run.** Reads both alert tables in keyset pages of 5,000 rows by id, on a read-only connection, and writes `docs/tmp/takeit-top-features-repair-<date>/plan.jsonl` (gitignored): one `{table, id, version, old, new}` line per row to rewrite. It refuses to start when that file exists, because the plan is what an undo restores from, and it will not replace one that appears while it runs: each run writes its own `plan.jsonl.<pid>.partial` and publishes it with a hard link, which fails where the target exists (on a volume without hard links, an exclusive create claims the name first). When that happens it prints its counts, exits 2 and names the partial it kept, which holds the plan. A dry run that fails (a database error, a crash) deletes its partial, so the only `plan.jsonl.*.partial` that can be left in the folder is one a lost race kept on purpose; and a move that fails on a volume without hard links removes its empty claim, says where the partial is, and leaves no `plan.jsonl`. The version of a row is its `takeit_model_version` up to the first `+`. Each version's model is loaded once per run.
-- **Keep the plan.** It is the only undo, and it sits in a gitignored folder of whichever checkout ran the script: `git worktree remove` deletes ignored files with the checkout. Copy `plan.jsonl` outside the repo right after the dry run (the last line of the dry run says so) and keep the copy until the owner has signed off on the result. Neon's 7-day point-in-time restore is the only other backup.
-- **The report**, per table and version: rows read; `unpaired` (the calibrated prob recomputed from the stored features is more than 1e-4 from the stored `takeit_prob`, or there is no stored prob, or the features are ones the live endpoint would refuse: such a row is never rewritten, because explaining it would explain the wrong vector); `other vector` (see below); `stored value not flags` (the stored value is not an object with `positive` and `negative` lists of entries that each have a name and a finite numeric `shap_value`, so NaN, Infinity and an integer no float holds do not count: never rewritten, because the plan could not hold it, and one such row does not take its version down with it); rows whose names or order changed; rows with value-only changes above 1e-3; the rest as `unchanged` with the largest drift seen; and rows skipped because the version has no model file, fails to load, or is not a valid version string.
-- **`other vector`.** The prob check alone cannot tell a row that `scripts/backfill_takeit.py` rewrote: that script stored the prob and the flags of a re-derived vector and the plain bundle version (no suffix, so the version string cannot identify the row), and left the stored features alone. Isotonic calibration has flat stretches, so the stored features and that vector can give the same prob. The cron stores, for each flagged entry, `feature_value == float(V[name])` for the stored features V (null when V's value is null or absent), so a paired row whose flags carry any other `feature_value` (numbers compared to a relative 1e-9, an int equal to the same float) is counted as `other vector` and never rewritten. The check cannot see a backfilled row whose vector and stored features differ only in features no flag names, or a row with no flagged entries.
-- **Apply and undo** read the plan file, refuse a malformed one before connecting (the message names the line; a `new` is malformed when an entry has no name or no finite numeric `shap_value` (NaN, Infinity and integers no float holds are refused), when a `feature_value` is neither a finite number nor null, and a row id outside a bigint is malformed too: the write would refuse each of them only after earlier batches had committed), and write it in batches of 500 rows, one `UPDATE … FROM unnest(…)` and one transaction each, guarded by `takeit_top_features = <expected>::jsonb`. A row that changed since the dry run (since the apply, for an undo) is left alone and counted as skipped. A database error stops the run: it prints how many rows were written, and the failed batch is rolled back and every earlier batch is committed. If the error comes from `COMMIT` itself, the batch may already be committed (the connection can drop after the server has committed), so the report says that batch's outcome is unknown, not that it was rolled back. In every case, run the same command again with the same plan file: rows already written are skipped, the rest are written. Whatever stops a run, even an unreadable plan or Ctrl-C, the report of what was committed is printed first.
-- **Exit code.** 0 done, 1 a database or other failure, 2 refused (bad flags, outside the run window, a missing variable, a bad plan file, an existing plan).
-- **CPU.** Model threads are limited to 4: `OMP_NUM_THREADS` is set before numpy and xgboost load, and each loaded model's booster gets `nthread=4`, because the pickled bundles carry `nthread=-1`.
-
 ## Dependencies
 
 `requirements.in` is the file to edit: the ranges, the caps and the pins, each with the reason on its line. `requirements.txt` is generated from it and pins every package, transitive ones included, so a Railway build installs exactly what the file names and only a commit changes a version. Do not edit it by hand.
@@ -143,7 +118,6 @@ src/
   front_month.py      # Front-month CTE SQL for archive queries
   takeit_server.py    # /takeit/explain + /takeit/health (SHAP)
   takeit_bundles.py   # Take-It model bundles: Blob download per version, LRU cache, failure memory
-  repair_top_features.py  # One-off script (not the service): recompute stored SHAP flags per version
   archive_seeder.py   # /admin/seed-archive
   archive_query.py    # Read-side of /data/archive
   health.py           # HTTP server + /health and route dispatch
@@ -161,5 +135,5 @@ src/
 
 ## Operational notes
 
-- `psycopg2` (one short-lived connection per probe in `db.py`) backs the `/health` DB probe, and the one-off `repair_top_features.py`.
+- `psycopg2` (one short-lived connection per probe in `db.py`) backs the `/health` DB probe.
 - The `uw-stream` Railway service uses **asyncpg** instead — different access pattern (concurrent, fan-in from websocket).

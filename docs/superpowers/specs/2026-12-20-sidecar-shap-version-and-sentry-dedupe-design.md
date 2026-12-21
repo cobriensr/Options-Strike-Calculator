@@ -527,6 +527,8 @@ entries: such rows pass it, and `sidecar/README.md` says the same.
 The script enforces step 8's window in code: all three commands exit 2 outside it,
 with no override (start inclusive, 18:00 exclusive, Chicago time).
 
+As built: the dry run on 2026-12-21 found no damaged flag (one planned row, an exact SHAP tie, left unapplied by the owner), and the script was deleted on 2026-12-21 (2026-12-21-takeit-sidecar-json-model-design.md, Phase 1).
+
 ## Rollout
 
 1. Tasks 1–3 land on `main` by themselves after their reviews and are pushed
