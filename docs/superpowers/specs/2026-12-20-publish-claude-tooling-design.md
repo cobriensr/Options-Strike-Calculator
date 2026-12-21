@@ -93,7 +93,7 @@ The `node not found` branch copies `.githooks/pre-push`, which skips the same wa
 - **`--files <paths…>` mode** scans whole files instead of the staged diff: every line, with its line number. Phase 2 uses it on the tree before the first commit. It has its own tests (see Tests).
 - It respects `GIT_INDEX_FILE`, so `commit -a` and `commit -- <paths>` are scanned correctly. It must not use `gitEnv()` from `scripts/_lib/git-run.mjs`, which strips that variable.
 - It sets a large output buffer (64 MB, as `git-run.mjs` does), because Node's 1 MB default would throw on a big diff and block the commit.
-- It skips when a replay is in progress: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/` or `rebase-apply/` in the git dir. Step 1 skips the same way. Those lines come from commits that already passed the check.
+- It skips when a replay is in progress: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/` or `rebase-apply/` in the git dir. Step 1 skips the same way. Those lines were checked only if their own commit was made where the script existed and the hook ran (see Limits).
 
 **Rule A: home-folder path**
 
@@ -101,7 +101,7 @@ It blocks a line that holds the current user's home-folder path in any of these 
 
 - `X:\Users\<name>` and `X:/Users/<name>`, with single or doubled backslashes (JSON and JS string escapes).
 - `/x/Users/<name>` (the Git Bash form).
-- Claude Code's project-folder slug, `X--Users-<name>`.
+- Claude Code's project-folder slug: `X--Users-<name>` on Windows, `-Users-<name>` on macOS and `-home-<name>` on Linux.
 - The split form: `Users`, then 1 to 6 quote, comma, space or slash characters, then `<name>` as a whole word. This catches `('C:', 'Users', '<name>')`.
 - `/Users/<name>` and `/home/<name>` on macOS and Linux.
 
@@ -109,10 +109,10 @@ Matching is case-insensitive. `<name>` comes from `os.userInfo().username` and f
 
 **Rule B: real transcript ids**
 
-Candidates are UUIDs (8-4-4-4-12 hex), subagent ids written as `agent-<id>`, and bare Claude Code agent ids (`a` plus 16 hex). A candidate is blocked only if it names a transcript on this machine. The script indexes `~/.claude/projects/` once per run, and only when a candidate exists. It records:
+Candidates are UUIDs (8-4-4-4-12 hex) and every isolated run of exactly 16 hex digits, with an optional `a` in front. That covers a bare agent id (`a` plus 16 hex), `agent-<id>` with or without a suffix, and a named id (a prefix, `-` and 16 hex). A hex digit on either side makes a run part of a longer one, such as a commit id, and rules it out. A candidate is blocked only if it names a transcript on this machine. The script indexes `~/.claude/projects/` once per run, and only when a candidate exists. It records:
 
 - `*/<uuid>.jsonl` files and `*/<uuid>/` directories;
-- `*/*/subagents/agent-<id>.jsonl` files.
+- `*/*/subagents/agent-<id>.jsonl` files, each by the last 16 hex digits of its id.
 
 Made-up ids pass. A machine with no `~/.claude/projects/` has nothing to leak, so the rule passes there.
 
@@ -121,7 +121,9 @@ Made-up ids pass. A machine with no `~/.claude/projects/` has nothing to leak, s
 - Prompt, task and tool-use ids aren't checked. They name no file on disk.
 - An id whose transcript Claude Code has already cleaned up passes.
 - Paths split in other ways pass.
-- Named agent ids written bare (a prefix plus 16 hex, such as `aimpl-t2c-…`) aren't candidates. Only the `agent-<id>` form and plain `a` plus 16 hex are.
+- An agent file whose id doesn't end in 16 hex digits isn't indexed, so its id passes. Named agent ids written bare (a prefix plus 16 hex, such as `aimpl-t2c-…`) are caught: every isolated run of 16 hex digits is a candidate.
+- The contents of a file git treats as binary aren't read, UTF-16 text and `-diff`/`binary` attributes included.
+- A commit made where the script is absent (a branch cut before it landed) or with the hooks skipped is never checked, and a clean merge, rebase or cherry-pick that brings it in doesn't run pre-commit.
 - Copied session text with no id or path in it passes. The CLAUDE.md rule covers that, not the guard.
 - The replay skip also passes lines written while resolving a conflicted merge or at a rebase edit stop.
 - Commit messages aren't scanned (pre-commit can't see them). None leak today; a `commit-msg` hook is out of scope.
@@ -133,7 +135,7 @@ Made-up ids pass. A machine with no `~/.claude/projects/` has nothing to leak, s
 Unit tests mock `node:os` (`homedir`, `userInfo`) at the module boundary and build a fake `.claude/projects/` tree under the temp folder. Spawn tests set both `USERPROFILE` and `HOME`, because `HOME` alone doesn't change `os.homedir()` on Windows. Cases:
 
 - Rule A: one row per spelling, including the split form. Another user's name passes.
-- Rule B: a UUID, an `agent-<id>` and a bare agent id on disk are each blocked. The same shapes not on disk pass.
+- Rule B: a UUID, an `agent-<id>` (with or without a suffix), a bare agent id and a named agent id on disk are each blocked. The same shapes not on disk pass, and so does a 16-hex run inside a longer hex run.
 - A binary file's contents are skipped; an added file whose path holds a real id or the home path is blocked.
 - Line numbers are right.
 - Diff parsing holds with `diff.noprefix=true` and with `diff.mnemonicPrefix=true` set in the scratch repo's config.

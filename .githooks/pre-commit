@@ -13,8 +13,10 @@
 # 0b. Private content (scripts/_lib/private-content.mjs): blocks a commit that
 #     adds the user's home-folder path or the id of a real Claude Code
 #     transcript. It skips a replaying commit (merge, cherry-pick, revert,
-#     rebase) and any repo that holds no such script. What it checks, and what
-#     it cannot: the script's header.
+#     rebase) and any repo that holds no such script. A replayed line was
+#     checked only if its own commit ran this step: one made without the script
+#     (a branch cut before it landed) or with the hooks skipped was never
+#     checked. What it checks, and what it cannot: the script's header.
 #  1. Spec review: blocks a commit that adds a spec or plan under
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits
