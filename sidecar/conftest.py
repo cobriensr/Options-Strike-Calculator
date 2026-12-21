@@ -18,8 +18,10 @@ ThreadedConnectionPool(...) do not return a MagicMock that a test could mistake
 for a connection: each records the attempt and raises a BaseException, which
 an `except Exception` in the code under test does not swallow. A caller that
 swallows it anyway (`except BaseException`, a bare `except:`) is caught by
-the session-end check. Tests that exercise db.py patch
-psycopg2.pool.ThreadedConnectionPool themselves, which replaces the stub.
+the session-end check. The sidecar's one database connection is
+db.is_db_healthy -> psycopg2.connect (the /health probe); tests that exercise
+it patch psycopg2.connect themselves, which replaces the stub. The pool stub
+stays as a second line of defence for a pool added back later.
 
 DATABASE_URL is forced to a fake value here, so config.Settings() (which
 validates at import) never sees a real one, and the other database and
@@ -149,9 +151,9 @@ def _tests_never_reach_a_database():
             f"{_BLOCK_MESSAGE}; this run tried {len(_attempts)} time(s):\n"
             f"{listed}\n"
             "Mock the connection at the module boundary (patch "
-            "psycopg2.pool.ThreadedConnectionPool, or the loader that calls "
-            "it). A self-test that provokes an attempt on purpose calls "
-            "db_block_attempts.discard() itself.",
+            "psycopg2.connect, which db.is_db_healthy, the sidecar's one "
+            "database connection, calls). A self-test that provokes an "
+            "attempt on purpose calls db_block_attempts.discard() itself.",
             pytrace=False,
         )
 
@@ -174,8 +176,6 @@ def _tests_never_reach_a_database():
 mock_psycopg2 = MagicMock()
 mock_psycopg2.connect = _blocked("psycopg2.connect")
 mock_psycopg2_pool = MagicMock()
-# Provide a real exception class for `except psycopg2.pool.PoolError`
-mock_psycopg2_pool.PoolError = type("PoolError", (Exception,), {})
 # Rule: any stub attribute a test monkeypatches must be a real object,
 # not an auto-created MagicMock child. pytest 9.2's monkeypatch reads the
 # old value from the target's __dict__, where a MagicMock child never

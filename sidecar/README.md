@@ -34,7 +34,7 @@ python -m src.main
 
 `config.py` reads `.env` for its own fields (`DATABASE_URL`, `PORT`, `LOG_LEVEL`), but the boot check for `DATABASE_URL` and every other variable below read the process environment, so the file has to be exported. Keep values that contain `&` in quotes before sourcing.
 
-Health check: `curl http://localhost:8080/health` returns `{"status": "ok", "checks": {"db": true}}` (200) when the DB is reachable, `degraded` (503) otherwise. The boot-time DB check is non-fatal: during a Neon outage the SHAP and `/archive/*` routes stay up while `/health` reports 503.
+Health check: `curl http://localhost:8080/health` returns `{"status": "ok", "checks": {"db": true}}` (200) when the DB is reachable, `degraded` (503) otherwise (owner decision 2026-12-20: Neon stays in `/health`). Boot starts the HTTP server and registers the signal handlers first, then runs one database probe. The probe is non-fatal and bounded: during a Neon outage the SHAP and `/archive/*` routes stay up while `/health` reports 503, and SIGTERM is handled within 6 s.
 
 ### Tests
 
@@ -52,7 +52,7 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 
 | Variable                                       | Required?                          | Purpose                                                                                                             |
 | ---------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`                                 | yes (boot exits without it)        | Neon connection, used only by the `/health` db check (psycopg2)                                                     |
+| `DATABASE_URL`                                 | yes (boot exits without it)        | Neon connection, used only by the `/health` db probe and the boot probe (psycopg2; see "Database probe")            |
 | `SENTRY_DSN`                                   | optional                           | Error tracking; empty disables Sentry. Events carry `server_name=futures-sidecar`                                   |
 | `TAKEIT_SERVER_ENABLED`                        | optional, default `0`              | `1` enables `POST /takeit/explain`; otherwise it returns 503                                                        |
 | `TAKEIT_SIDECAR_SHARED_SECRET`                 | for `/archive/*` and Take-It       | Bearer for `/archive/*` and `/takeit/explain`; unset: both 503. Must equal Vercel's `SIDECAR_TAKEIT_SECRET`         |
@@ -68,7 +68,16 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 | `RAILWAY_RUN_UID`                              | Railway setting                    | `0` on Railway so the container can write to the volume. Not read by sidecar code                                   |
 | `RAILWAY_ENVIRONMENT`, `RAILWAY_DEPLOYMENT_ID` | set by Railway                     | Sentry `environment` and `release`                                                                                  |
 
-`DATABASE_URL` now exists only for the `/health` db check: since Theta was removed, no sidecar route reads or writes Neon. It is still required at boot; removing it is a separate decision.
+`DATABASE_URL` now exists only for the `/health` db probe: since Theta was removed, no sidecar route reads or writes Neon. It is still required at boot; removing it is a separate decision.
+
+## Database probe
+
+`src/db.py` holds the only Neon connection, `is_db_healthy()`, which `/health` and boot call. There is no pool: each probe opens a fresh connection with `connect_timeout=3`, `tcp_user_timeout=5000` (ms) and TCP keepalives, runs `SET LOCAL statement_timeout = '2s'` and `SELECT 1` in one transaction, and closes it. `SET LOCAL` replaces a startup option, which Neon's transaction pooler rejects; the DSN is still used without its query string.
+
+- **Wall bound.** The probe runs on a worker thread and a caller waits for it at most 6 s (`PROBE_WALL_S`). That covers a server that accepted the connection and then stopped answering, and `connect_timeout` applying per resolved address. A probe still running at 6 s counts as a failure (`/health` answers 503).
+- **One probe at a time.** Callers that find a probe in flight wait on it, within what is left of their own 6 s, instead of connecting again, so unauthenticated `/health` calls cannot open a flood of connections. A stuck probe is never replaced: no new connection starts until it ends, so at most one exists.
+- **Result reuse.** A result under 5 s old (`RESULT_TTL_S`) is returned without probing.
+- **Reporting.** A failure or timeout goes to Sentry through `capture_exception` at most once per 10 minutes (`REPORT_INTERVAL_S`); the first failure after a success is always reported. The probe catches `Exception` only, so the test suite's no-database guard (a `BaseException`) still surfaces.
 
 ## Dependencies
 
@@ -97,10 +106,10 @@ The Railway service sets the watch path (`/sidecar/**`) and the health check (`h
 
 ```text
 src/
-  main.py             # Entry point: env check, HTTP server
+  main.py             # Entry point: env check, HTTP server, signal handlers, then one database probe
   auth.py             # Shared-secret checks (bearer, admin token) compared as bytes; short-secret list and failed-check report
   config.py           # Env vars + settings
-  db.py               # psycopg2 pool, boot verification, /health probe
+  db.py               # The /health database probe (fresh connection, timeouts, wall bound, one at a time)
   front_month.py      # Front-month CTE SQL for archive queries
   takeit_server.py    # /takeit/explain + /takeit/health (SHAP)
   archive_seeder.py   # /admin/seed-archive
@@ -120,5 +129,5 @@ src/
 
 ## Operational notes
 
-- `psycopg2` (a small threaded pool in `db.py`) backs only the `/health` DB probe.
+- `psycopg2` (one short-lived connection per probe in `db.py`) backs only the `/health` DB probe.
 - The `uw-stream` Railway service uses **asyncpg** instead — different access pattern (concurrent, fan-in from websocket).

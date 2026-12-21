@@ -21,11 +21,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import psycopg2
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import auth
+import db
 import health
 from health import HealthHandler
 
@@ -970,33 +972,70 @@ class TestArchiveBatchHandlers:
 
 
 class TestHealthDbCheck:
-    def test_db_exception_swallowed_to_false(self, configure_base_callables) -> None:
-        def boom() -> bool:
-            raise RuntimeError("conn refused")
+    """/health through the real probe, `db.is_db_healthy`, with the driver patched.
 
-        HealthHandler.is_db_healthy = staticmethod(boom)
+    The probe reports its own failure, so the route has no handler for it:
+    a failed probe is a 503 and one event from the probe, and a probe that
+    raises is a fault for the request boundary.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _real_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(db, "_state", db._ProbeState())
+        # raising=False: the class declares the callable but holds none until
+        # `start_health_server` or a test installs one.
+        monkeypatch.setattr(
+            HealthHandler,
+            "is_db_healthy",
+            staticmethod(db.is_db_healthy),
+            raising=False,
+        )
+
+    @pytest.fixture
+    def connect(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+        mock = MagicMock(name="connect")
+        monkeypatch.setattr(psycopg2, "connect", mock)
+        return mock
+
+    def test_a_failed_probe_answers_503_and_files_one_event(
+        self, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        connect.side_effect = ConnectionRefusedError("connection refused")
+
         status, body = _run_request()
-        assert status == 503
-        assert body["checks"]["db"] is False
 
-    def test_db_exception_forwarded_to_sentry(self, configure_base_callables) -> None:
-        """A raising DB probe must reach Sentry tagged as the health/db
-        check, so an outage is visible before it becomes a sustained 503."""
-        exc = RuntimeError("conn refused")
+        assert status == 503
+        assert body == {"status": "degraded", "checks": {"db": False}}
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "ConnectionRefusedError"
+        assert event["tags"] == {"component": "db", "check": "health_probe"}
+
+    def test_a_good_probe_answers_200(self, connect: MagicMock, sentry_events) -> None:
+        transport = sentry_events()
+
+        status, body = _run_request()
+
+        assert status == 200
+        assert body == {"status": "ok", "checks": {"db": True}}
+        assert transport.events() == []
+
+    def test_a_probe_that_raises_goes_to_the_request_boundary(
+        self, monkeypatch: pytest.MonkeyPatch, sentry_events
+    ) -> None:
+        """No handler in the route swallows it: one 500 and one event, tagged
+        by the boundary, with nothing from the probe's own reporting."""
+        transport = sentry_events()
 
         def boom() -> bool:
-            raise exc
+            raise RuntimeError(_FAULT)
 
-        HealthHandler.is_db_healthy = staticmethod(boom)
-        with patch("sentry_setup.capture_exception") as capture:
-            status, _body = _run_request()
-        assert status == 503
-        capture.assert_called_once()
-        assert capture.call_args.args[0] is exc
-        assert capture.call_args.kwargs["tags"] == {
-            "component": "health",
-            "check": "db",
-        }
+        monkeypatch.setattr(
+            HealthHandler, "is_db_healthy", staticmethod(boom), raising=False
+        )
+        served = _serve_raw(_raw_request("GET", "/health"), via_server=True)
+
+        _assert_filed_once(served, transport, method="GET", route="/health")
 
 
 # ---------------------------------------------------------------------------

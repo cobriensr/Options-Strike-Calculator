@@ -204,7 +204,8 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 class HealthHandler(BaseHTTPRequestHandler):
     """Handle GET /health + POST /admin/seed-archive requests."""
 
-    # DB check — always required. The only input to /health's status.
+    # DB check — always required. The only input to /health's status. It
+    # answers False for a failure and reports it itself: it never raises.
     is_db_healthy: Callable[[], bool]
 
     # Archive seeder — optional. When set, enables POST /admin/seed-archive.
@@ -320,20 +321,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Not found")
             return
 
-        checks = {"db": False}
-
-        try:
-            checks["db"] = self.is_db_healthy()
-        except Exception as exc:
-            # Surface DB-health probe failures so an outage shows up in
-            # Sentry before it manifests as a sustained 503 from /health.
-            from sentry_setup import capture_exception
-
-            capture_exception(
-                exc,
-                tags={"component": "health", "check": "db"},
-            )
-            checks["db"] = False
+        # The probe reports its own failure and answers False (see
+        # db.is_db_healthy), so there is nothing to catch here: a probe that
+        # raised would be a fault for `_serve` to report.
+        checks = {"db": self.is_db_healthy()}
 
         healthy = all(checks.values())
         status = 200 if healthy else 503
