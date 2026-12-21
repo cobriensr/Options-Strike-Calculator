@@ -81,7 +81,11 @@ export const redis = createRedis();
  * written on a miss, the release lists are read on a miss of either, and a
  * failure falls through to the source. So does the Take-It win-rate day cache
  * (`takeit-winrate-cache.ts`): read before the 44-60 s Neon scan it replaces,
- * where a hung Redis would otherwise eat the prefetch's 5 s deadline.
+ * where a hung Redis would otherwise eat the prefetch's 5 s deadline. The
+ * stocks view's EDGAR calls use it too: the shared EDGAR limiter
+ * (`stocks/edgar-rate.ts`), which falls back to a per-instance cap on a Redis
+ * error, and the EDGAR caches in `stocks/edgar-client.ts`, which fetch from SEC
+ * on a read error.
  */
 export const limiterRedis = createRedis({
   retry: { retries: 0 },
