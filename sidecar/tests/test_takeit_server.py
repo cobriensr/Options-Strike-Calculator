@@ -84,7 +84,7 @@ def test_explain_rows_uses_cached_explainer_not_module_global() -> None:
 
     # Patch `load_bundle` directly — we want to assert the contract that
     # `_explain_rows` consumes a pre-built explainer off the bundle, not
-    # exercise the bundle loader (covered by the tests above).
+    # exercise the bundle loader (covered in test_takeit_bundles.py).
     with (
         patch.object(takeit_bundles, "load_bundle", return_value=cached_bundle),
         patch.dict(sys.modules, {"shap": fake_shap}),
