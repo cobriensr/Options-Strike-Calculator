@@ -253,7 +253,8 @@ class Handler(ABC):
         self._split_cooldown_until: float | None = None
         # The hold (``hold_on_outage``). ``_stop_requested`` is set by ``_drain_inner`` beside
         # ``_stopping`` and wakes a held batch's wait at once. ``_handed_back`` collects the
-        # rows the hold gave up to the drain (``_hand_back``): a flat list, at most
+        # rows given up to the drain (``_hand_back``): a held batch, or the rows a split
+        # stopped by shutdown left unresolved. A flat list, at most
         # ``flush_concurrency`` batches of ``BACKLOG_BATCH_MAX`` rows, which the drain
         # moves to the front of its batch and then sets ``_hand_back_closed``, so a write made
         # after that is lost as today (``_takes_hold``). The bound holds because a hand-back
@@ -402,7 +403,7 @@ class Handler(ABC):
             self._stopped.set()
 
     async def _flush_batch(self) -> None:
-        """Write ``self._batch`` and leave ``self._batch`` empty.
+        """Write ``self._batch`` and leave it empty, unless a drain has begun (above 1; see below).
 
         At ``flush_concurrency`` 1 that is ``await _safe_flush`` and a reset,
         exactly as before. Above 1 it waits for a free writer, hands the batch to
@@ -960,9 +961,11 @@ class Handler(ABC):
         )
 
     def _hand_back(self, rows: list[tuple]) -> None:
-        """Give a held batch up to the drain, which writes it first (``_drain_inner`` 2b).
+        """Give rows up to the drain, which writes them first (``_drain_inner`` 2b).
 
-        ``extend``, not ``append``, so ``_handed_back`` stays a flat list of rows.
+        Either a held batch (``_hold_batch``) or the rows a split stopped by shutdown left
+        unresolved (``_flush_split``), which were never held. ``extend``, not ``append``,
+        so ``_handed_back`` stays a flat list of rows.
         """
         self._handed_back.extend(rows)
 
@@ -1046,7 +1049,8 @@ class Handler(ABC):
         A split that stops on shutdown, or on an outage error, leaves rows unresolved.
         For a handler that opted in to the hold (``_takes_unresolved``) they are not lost:
         ``taken`` is them, and only the rows dropped for bad data count lost and are
-        reported, with their own error and sample. ``taken`` goes last, after the counts
+        reported, with their own error and sample and a ``held_rows`` count of what was
+        taken. ``taken`` goes last, after the counts
         and the report, so a hold that may run for minutes starts with the books in: a
         ``shutdown`` stop hands the rows back for the drain's final flush (``_hand_back``),
         an ``error`` stop holds them (``_hold_batch``, which in turn splits again if the
@@ -1065,7 +1069,7 @@ class Handler(ABC):
         cooldown = self._start_split_cooldown_after(outcome, len(rows), ended)
         if lost > 0:
             self._report_split_loss(
-                rows, first_error, outcome, lost, cooldown=cooldown, held=bool(taken)
+                rows, first_error, outcome, lost, cooldown=cooldown, taken=len(taken)
             )
         elif not taken:
             log.info(
@@ -1088,12 +1092,14 @@ class Handler(ABC):
         lost: int,
         *,
         cooldown: bool,
-        held: bool,
+        taken: int,
     ) -> None:
         """Send the one capture and the one ``flush failed`` line of a split that lost rows.
 
         ``lost`` is above 0: rows were dropped for bad data, or left unresolved and not
-        taken. ``held`` says the hold took the other unresolved rows, which are not in it.
+        taken. ``taken`` is how many unresolved rows the hold took instead (held, or
+        handed back to the drain), which are not in ``lost``. When it is above 0 the event
+        carries it as ``held_rows``, so a reader can see where the other rows went.
         """
         # Report the error that stopped the split, else the first dropped row's, else the
         # first call's: a shutdown stop with nothing dropped, or a time stop before any
@@ -1104,7 +1110,7 @@ class Handler(ABC):
         # rows are all taken. The sample is the first row dropped, else the first one
         # left unresolved: lost is above 0 here, so when none was dropped, some row is
         # unresolved. Not the batch's first row, which a sub-call may have written.
-        if held:
+        if taken:
             assert outcome.first_dropped_error is not None
             error = outcome.first_dropped_error
         else:
@@ -1117,6 +1123,8 @@ class Handler(ABC):
             "stop_reason": outcome.stop_reason,
             "sample": str(sample)[:500],
         }
+        if taken:
+            context["held_rows"] = taken
         if cooldown:
             # Says the cooldown has begun: the failed batches of the next SPLIT_COOLDOWN_S
             # are lost whole, and their events carry only ``batch_size``. Always reported,

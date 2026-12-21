@@ -713,10 +713,10 @@ async def test_an_outage_in_the_final_flush_is_lost_as_today(reports, pauses):
     """Review Focus 1. The drain's own final flush runs with ``_stopping`` set. Its rows
     must not be handed back: nothing writes or counts what is handed back after the drain
     has moved the hand-back into its batch."""
-    h = _Held(_outage())
+    error = _outage()
+    h = _Held(error)
     h._stopped.set()  # no consumer was started
     await _enqueue(h, range(4))
-    error = h.script[0]
 
     await h.drain(deadline_s=5.0)
 
@@ -1007,9 +1007,10 @@ async def test_an_outage_that_stops_a_split_holds_the_unresolved_rows(reports, p
         "split_calls": 6,
         "stop_reason": "error",
         "sample": str((3,)),
+        "held_rows": 4,  # where the other rows went: [4..7] to the hold
     }
     assert [msg for msg, _ in reports.errors] == ["flush failed"]
-    assert reports.errors[0][1]["lost_rows"] == 1
+    assert (reports.errors[0][1]["lost_rows"], reports.errors[0][1]["held_rows"]) == (1, 4)
     assert reports.infos == [  # no "flush split recovered": the hold's line only
         (
             "flush hold recovered",
@@ -1042,6 +1043,86 @@ async def test_an_outage_on_the_first_sub_call_holds_every_row(reports, pauses):
         )
     ]
     assert h._split_cooldown_until is None
+
+
+async def test_a_hold_that_fails_on_a_bad_row_and_meets_an_outage_in_its_split_holds_again(
+    reports, pauses, wall
+):
+    """The chain the two methods allow: the first write meets an outage and the batch is
+    held; the hold's retry fails on a bad row, so its split runs; a sub-call of that split
+    meets an outage and the rest are held again; that second hold's retry lands. Each good
+    row is written once, the bad one is the only loss, and two holds report (the first
+    hold ended, in ``_hold_batch``'s ``finally``, before the split began)."""
+    wall.times = [_T0, _T0 + timedelta(minutes=1)]  # one clock read per hold
+    h = _Held(_outage())  # the first write
+    h.bad = {3}
+    m = state.handler(h.name)
+    held_at_the_second_retry: list[tuple[int, str | None]] = []
+
+    async def outage_on_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            if h.calls.count(seqs) == 1:
+                raise _outage()
+            held_at_the_second_retry.append((m.held_rows, m.held_since))
+
+    h.on_call = outage_on_the_right_half
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [
+        list(range(8)),  # the first write: an outage, held
+        list(range(8)),  # the hold's retry: row 3 is bad
+        [0, 1, 2, 3],  # the split
+        [0, 1],
+        [2, 3],
+        [2],
+        [3],  # row 3 dropped
+        [4, 5, 6, 7],  # an outage: held again
+        [4, 5, 6, 7],  # the second hold's retry lands
+    ]
+    assert h.written == [0, 1, 2, 4, 5, 6, 7]  # every good row, once
+    assert held_at_the_second_retry == [(4, (_T0 + timedelta(minutes=1)).isoformat())]
+    assert pauses.seconds == [1, 1]  # each hold waits its first backoff
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (8, 7, 1)  # the dropped row only
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
+    assert [kw["context"]["batch_size"] for _, kw in _hold_messages(reports)] == [8, 4]
+    ((error, _capture),) = reports.captured
+    assert isinstance(error, _exc.DataError)  # the dropped row's, not either outage
+    assert [msg for msg, _ in reports.infos] == ["flush hold recovered"]  # the second hold's
+
+
+async def test_a_shutdown_stop_that_dropped_a_row_reports_it_and_hands_back_the_rest(
+    reports, pauses
+):
+    """Row 1 is bad and dropped; the drain begins; the six unresolved rows are handed back,
+    not lost. The one capture counts the dropped row only and says where the rest went."""
+    h = _Held(_exc.DataError("invalid input"))
+    h.bad = {1}
+
+    async def sigterm_lands(seqs: list[int]) -> None:
+        if seqs == [1]:  # the split's fourth call, as it drops row 1
+            h._stopping = True
+
+    h.on_call = sigterm_lands
+
+    await h._safe_flush(_rows(8))
+
+    assert h.written == [0]
+    assert h._handed_back == [(2,), (3,), (4,), (5,), (6,), (7,)]
+    m = state.handler(h.name)
+    assert (m.write_count, m.lost_rows) == (1, 1)
+    ((error, capture),) = reports.captured
+    assert isinstance(error, _exc.DataError)
+    assert capture["context"] == {
+        "batch_size": 8,
+        "lost_rows": 1,
+        "split_calls": 4,
+        "stop_reason": "shutdown",
+        "sample": str((1,)),
+        "held_rows": 6,  # handed back to the drain
+    }
+    assert reports.messages == []  # no hold started
+    assert pauses.seconds == []
 
 
 async def test_a_shutdown_that_stops_a_split_hands_the_rest_back(reports, pauses):
@@ -1128,6 +1209,7 @@ async def test_a_split_stopped_by_an_error_that_is_not_an_outage_loses_the_rest(
     assert exc is error
     assert capture["context"]["lost_rows"] == 5
     assert capture["context"]["stop_reason"] == "error"
+    assert "held_rows" not in capture["context"]  # nothing was taken
     assert reports.messages == []
     assert pauses.seconds == []
 
