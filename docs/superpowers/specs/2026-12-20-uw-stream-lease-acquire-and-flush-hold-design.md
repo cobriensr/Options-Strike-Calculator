@@ -358,7 +358,17 @@ own (Part 1 step 7).
    - When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED` in its detail or its message, that capture is level
      `error` with `reason=neon_spending_limit`, because only the owner can end it. Neon's docs say "error detail";
      checking both costs nothing. `exc.detail` is None on an error built in code rather than read off the wire,
-     so read it as `exc.detail or ""`.
+     so read it as `exc.detail or ""`. One module-level helper (`_is_spending_limit`) holds the test, for both
+     reports below.
+   - **A hold that starts on another error still sends that report (owner decision, 2026-12-21).** Sentry rule
+     6550371 emails the owner only on `reason=neon_spending_limit`, and only the owner can end a suspension, so a
+     hold that starts on a timeout and later meets the limit would otherwise email nobody. A `_hold_batch` call
+     sends at most one spending-limit report: on the first retry whose error is a spending-limit 57P03, unless the
+     message `_start_hold` sent for the same call was already that one (`_start_hold` says so in its return). A
+     chain round (`report=False`) sends no start message, so its own first such retry sends it. Same message,
+     level, tags and context as the start's. Two holds that overlap (option_trades) may each send it: the rule
+     throttles to 30 minutes and they group as one issue, so no handler-level state is kept to dedupe them. Every
+     other retry still sends nothing.
    - A hold sends no per-attempt `flush failed` capture. Per-retry log lines go through `rate_limited_log`.
    - A queue that overflows during a hold already reports through `drop_reporter` (`drop_count`, every 60 s). That
      overflow is the escalation.
@@ -506,7 +516,11 @@ five-file phase limit is a soft rule in this repo.
   bad data stay lost. A split stopped by shutdown hands its unresolved rows back.
 - After two hand-backs, `_handed_back` is a flat list of row tuples.
 - A 57P03 with `SPENDING_LIMIT_EXCEEDED` in its detail is held and reported at level `error` with
-  `reason=neon_spending_limit`.
+  `reason=neon_spending_limit`. A hold that starts on a timeout and whose retries meet the limit sends the start's
+  warning, then one `error` report from the first such retry, and the rows are written once. A hold that starts on
+  the limit sends no second one on its retries. A retry that fails with a plain 57P03, or with the marker under
+  another SQLSTATE, sends none. A chain round (`report=False`) whose retry meets the limit sends the one report,
+  whether its own start error was the limit or not. The marker found only in the detail on a retry counts.
 - A row-data error on the first write or on a retry takes today's split path; another error that is not an outage
   is lost as today.
 - At concurrency 2, one task holds while the other writes. When both hold, the consumer waits and the queue's
@@ -620,6 +634,8 @@ The plan's second review (adversarial, 2026-12-20, after the owner approved this
 - `exc.detail` is read as `exc.detail or ""`; Phase 1 is named among the phases over five files.
 
 The Phase 3 code review (2026-12-21) changed Part 3 step 5: each hand-back is written as a slice of its own, so a bad row it carries cannot take newer rows down with it. A hold that splits and meets the outage again keeps its backoff and sends no second message.
+
+The owner chose a change to Part 3 step 6 on 2026-12-21, after Phase 4 was live: a hold that starts on another error (a timeout, say) was found to send no tagged report when its retries later met the spending limit, so Sentry rule 6550371, which emails only on `reason=neon_spending_limit`, would not email. The first retry whose error is a spending-limit 57P03 now sends that one report (at most one a `_hold_batch` call, none when the start's report was that one). Not chosen: a Sentry-only rule that emails on every hold, and both.
 
 ## Out of scope
 
