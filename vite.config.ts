@@ -202,10 +202,11 @@ export default defineConfig({
     // last two never reported futures-bars-pglite.test.ts), and a red shard
     // holds the Deploy Gate. The Scripts Tests job died the same way (runs
     // 50157659480 and 50387553867). The issue's table: --no-wasm-code-gc gave
-    // 0 aborts in 20 jobs, against 11 CHECK failures and 5 SIGSEGVs in 40 jobs
-    // without it. The cost, measured 2026-12-21 on that file alone: the
-    // worker's private memory peaked at 1205 MB with the flag and 1175 MB
-    // without it, and both runs passed 53 of 53. Remove the flag, and the
+    // 0 CHECK failures and 0 SIGSEGVs in 20 jobs, against 11 CHECK failures
+    // and 5 SIGSEGVs in 40 jobs without it. The cost, measured 2026-12-21 on
+    // that file alone while it still booted one PGlite per test: the worker's
+    // private memory peaked at 1205 MB with the flag and 1175 MB without it,
+    // and both runs passed 53 of 53. Remove the flag, and the
     // tests that pin it (api/__tests__/vitest-wasm-code-gc.test.ts and
     // scripts/_lib/vitest-scripts-wasm-code-gc.test.mjs), when the Node major
     // we run ships V8's fix (9b8ca54d5a), for example Node 26 or a 24.x
