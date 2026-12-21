@@ -117,7 +117,9 @@ def single_attempt() -> Iterator[None]:
     (backoff plus another ``command_timeout``) can only push the flush past it. The
     boot check in ``init_pool``: each try is one attempt, so the loop there sets the pace.
     ``connection_retry_only()`` takes precedence in either nesting order,
-    because ``_with_db_retry`` reads its flag first.
+    because ``_with_db_retry`` reads its flag first. ``single_attempt()`` in turn
+    takes precedence over ``refusal_retry()``, also in either order, so the drain
+    stays at one attempt for a write that is otherwise given the longer retry.
     """
     token = _single_attempt.set(True)
     try:
@@ -178,6 +180,8 @@ def connection_retry_only() -> Iterator[None]:
       It is not transient, because it is not in ``_TRANSIENT_DB_EXC``, so it is
       raised at once as well.
     - It takes precedence over ``single_attempt()``: a block nested in both retries.
+      It takes precedence over ``refusal_retry()`` too, so a block nested in both
+      keeps these rules exactly: a ``TimeoutError`` is still raised at once.
     """
     token = _connection_retry_only.set(True)
     try:
@@ -197,6 +201,59 @@ def _connection_retry_delays() -> tuple[float, ...]:
             return tuple(delays)
         delays.append(delay)
         total += delay
+
+
+# What ``refusal_retry()`` raises at once even though ``is_transient_db_error`` calls
+# it transient: ``ValueError`` and ``TypeError``, a bad value, which no retry fixes (see
+# ``_NEVER_RETRIED_CONNECTION_ONLY``). Not ``TimeoutError``: that keeps the default
+# policy's three attempts.
+_NEVER_RETRIED_REFUSAL_RETRY: Final[tuple[type[BaseException], ...]] = (ValueError, TypeError)
+
+# True inside ``refusal_retry()``; a ContextVar for the same reason as
+# ``_single_attempt``.
+_refusal_retry: ContextVar[bool] = ContextVar("db_refusal_retry", default=False)
+
+
+@contextmanager
+def refusal_retry() -> Iterator[None]:
+    """Retry a refusal for up to ``CONNECTION_RETRY_BUDGET_S``; a timeout keeps 3 attempts.
+
+    Meant for the three writes that cannot hold a batch through an outage: the
+    Periscope snapshot upsert in ``PeriscopeHandler._write`` and the bodies of
+    ``FuturesTradesHandler._write_rows`` and ``FuturesBlocksHandler._write_rows``. A
+    Neon restart or a compute waking from suspend refuses connections for longer than
+    the default policy's ~2 s of retry covers, and those writes have nowhere to wait.
+    Inside the block, ``_with_db_retry`` keeps two counts and gives up at whichever
+    limit a call reaches first, raising the error in hand:
+
+    - A refusal is a transient error that is not a ``TimeoutError``, ``ValueError`` or
+      ``TypeError`` (``CannotConnectNowError``, ``ConnectionRefusedError``, an
+      ``InterfaceError`` from a connection a restart tore down, and the like). It is
+      retried on the ``connection_retry_only()`` schedule: sleeps of 0.5, 1, 2, then
+      4 s, for as long as the total slept stays within ``CONNECTION_RETRY_BUDGET_S``.
+      That is 7 retries, 19.5 s, and the eighth refusal is raised.
+    - A ``TimeoutError`` keeps the default policy: three attempts that ended in a
+      timeout, sleeping ``_DB_RETRY_BACKOFF_S`` (0.5 then 1.5 s) between them. A timed
+      out attempt has already cost a full ``command_timeout`` (30 s), so a longer
+      retry would stall the handler's task for minutes.
+    - A ``ValueError`` or ``TypeError`` is raised at once, as in
+      ``connection_retry_only()``: a bad value, which a retry cannot fix.
+
+    Where it is not used, and why (the spec is
+    ``docs/superpowers/specs/2026-12-20-uw-stream-lease-acquire-and-flush-hold-design.md``,
+    Parts 2 to 4). A handler that holds its batch through an outage takes its first
+    write under the default policy and holds on a failure, so a longer retry would
+    only delay the hold. The front-month lookups keep the default policy because of
+    their 8 s box. The rollups wait for their next run. The shutdown drain keeps
+    ``single_attempt()`` and the night hold's shutdown write keeps
+    ``connection_retry_only()``; both take precedence over this block in either
+    nesting order.
+    """
+    token = _refusal_retry.set(True)
+    try:
+        yield
+    finally:
+        _refusal_retry.reset(token)
 
 
 def is_transient_db_error(exc: BaseException) -> bool:
@@ -260,16 +317,36 @@ async def _with_db_retry[T](
     ``connection_retry_only()`` (which wins over ``single_attempt()``) it is
     re-raised once the backoff would pass ``CONNECTION_RETRY_BUDGET_S``, and a
     ``TimeoutError``, ``ValueError`` or ``TypeError`` is re-raised at once.
+    Inside ``refusal_retry()`` a refusal gets the ``connection_retry_only()``
+    schedule and a ``TimeoutError`` keeps ``_DB_RETRY_MAX_ATTEMPTS`` attempts, each
+    counted apart, and a ``ValueError`` or ``TypeError`` is re-raised at once.
+    The precedence, first match wins: ``connection_retry_only()``, then
+    ``single_attempt()``, then ``refusal_retry()``, then the default.
     Whatever ``func`` raises in a task that is being cancelled propagates at
     once, transient or not.
     """
-    connection_only = _connection_retry_only.get()
-    if connection_only:
+    # First match wins, so at most one of the two flags is set.
+    connection_only = refusal_mode = False
+    refusals = timeouts = 0
+    if _connection_retry_only.get():
+        connection_only = True
         backoff = _connection_retry_delays()
         max_attempts = len(backoff) + 1
+    elif _single_attempt.get():
+        backoff = _DB_RETRY_BACKOFF_S
+        max_attempts = 1
+    elif _refusal_retry.get():
+        refusal_mode = True
+        # ``backoff`` is the refusals' schedule; a timeout reads ``_DB_RETRY_BACKOFF_S``.
+        # ``max_attempts`` only bounds the loop, and is the most a call can make: every
+        # refusal retry, every timeout retry, then the attempt that reaches a limit. The
+        # except block below gives up as soon as either count does, so a call that fails
+        # one way only stops earlier.
+        backoff = _connection_retry_delays()
+        max_attempts = len(backoff) + _DB_RETRY_MAX_ATTEMPTS
     else:
         backoff = _DB_RETRY_BACKOFF_S
-        max_attempts = 1 if _single_attempt.get() else _DB_RETRY_MAX_ATTEMPTS
+        max_attempts = _DB_RETRY_MAX_ATTEMPTS
     last_exc: BaseException | None = None
     for attempt in range(max_attempts):
         try:
@@ -287,10 +364,25 @@ async def _with_db_retry[T](
                 raise
             if connection_only and isinstance(exc, _NEVER_RETRIED_CONNECTION_ONLY):
                 raise
+            if refusal_mode and isinstance(exc, _NEVER_RETRIED_REFUSAL_RETRY):
+                raise
             last_exc = exc
-            if attempt >= max_attempts - 1:
+            if refusal_mode:
+                # Two counts, kept apart: the call gives up at whichever limit it
+                # reaches first, and raises the error in hand.
+                if isinstance(exc, TimeoutError):
+                    timeouts += 1
+                    out_of_retries = timeouts >= _DB_RETRY_MAX_ATTEMPTS
+                    delay = _DB_RETRY_BACKOFF_S[min(timeouts - 1, len(_DB_RETRY_BACKOFF_S) - 1)]
+                else:
+                    refusals += 1
+                    out_of_retries = refusals > len(backoff)
+                    delay = backoff[min(refusals - 1, len(backoff) - 1)]
+            else:
+                out_of_retries = attempt >= max_attempts - 1
+                delay = backoff[min(attempt, len(backoff) - 1)]
+            if out_of_retries:
                 break
-            delay = backoff[min(attempt, len(backoff) - 1)]
             log.warning(
                 "db transient error; retrying",
                 extra={
