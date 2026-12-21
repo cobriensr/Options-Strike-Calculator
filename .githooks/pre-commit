@@ -1,7 +1,7 @@
 #!/bin/sh
-# Pre-commit steps. Step 0 runs for every commit, the owner's included. Steps 1
-# and 2 are the Claude Code commit gates: Claude Code sets CLAUDECODE=1 in its
-# tool shells, and every other commit passes them untouched.
+# Pre-commit steps. Steps 0 and 0b run for every commit, the owner's included.
+# Steps 1 and 2 are the Claude Code commit gates: Claude Code sets CLAUDECODE=1
+# in its tool shells, and every other commit passes them untouched.
 #  0. Format (scripts/format-staged.mjs): formats the staged JS and TS, in the
 #     index and, for a file staged whole, in the working copy. CI's
 #     `prettier --check` still fails on a hook-formatted commit when Prettier's
@@ -10,6 +10,11 @@
 #     parsed. It never blocks a commit, and it skips `git commit -- <paths>`.
 #     Spec: docs/superpowers/specs/2026-12-05-ci-test-split-design.md
 #     ("Format on commit", "What the hook can't cover")
+# 0b. Private content (scripts/_lib/private-content.mjs): blocks a commit that
+#     adds the user's home-folder path or the id of a real Claude Code
+#     transcript. It skips a replaying commit (merge, cherry-pick, revert,
+#     rebase) and any repo that holds no such script. What it checks, and what
+#     it cannot: the script's header.
 #  1. Spec review: blocks a commit that adds a spec or plan under
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits
@@ -32,6 +37,24 @@
 # commit, ahead of the CLAUDECODE check below, and never blocks: the script
 # exits 0 whatever happens, and a failure to start it only skips the step.
 if [ -f scripts/format-staged.mjs ]; then node scripts/format-staged.mjs; fi
+
+# Step 0b. Private-content check (scripts/_lib/private-content.mjs): blocks a
+# commit that adds the user's home-folder path or the id of a real Claude Code
+# transcript, because this repo is public. Like step 0 it runs for every commit,
+# the owner's included, ahead of the CLAUDECODE check, and only where the repo
+# being committed holds the script: the hook tests' scratch repos reach this
+# hook through an absolute core.hooksPath and have none, so they skip it. Once
+# it runs it fails closed (a git failure or an exception blocks the commit) and
+# prints nothing when it passes. Without node on the hook's PATH (a GUI git
+# client that does not load the shell profile, say) it is skipped with a line
+# on stderr, as .githooks/pre-push does, rather than blocking every commit.
+if [ -f scripts/_lib/private-content.mjs ]; then
+  if command -v node >/dev/null 2>&1; then
+    node scripts/_lib/private-content.mjs || exit 1
+  else
+    echo 'pre-commit: node not found, private-content check skipped' >&2
+  fi
+fi
 
 [ "$CLAUDECODE" = "1" ] || exit 0
 

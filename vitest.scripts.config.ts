@@ -60,6 +60,7 @@ export const SCRIPTS_SPAWN_TEST_FILES = [
   'scripts/_lib/index-candle-history-cli.test.ts',
   'scripts/_lib/net-prem-ticks-backfill.test.mjs',
   'scripts/_lib/nightly-push-window.test.mjs',
+  'scripts/_lib/private-content.hook.test.mjs',
   'scripts/_lib/prune-worktrees.ledger.test.mjs',
   'scripts/_lib/prune-worktrees.races.test.mjs',
   'scripts/_lib/prune-worktrees.test.mjs',

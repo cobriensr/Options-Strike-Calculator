@@ -175,6 +175,7 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 ### Testing
 
 - **No test touches a real database, production store or outside host.** Guards in each suite's setup fail the run that tries (sidecar's covers databases only). Use pglite or `vi.mock`; a new suite or client extends its guard. Known gaps: `docs/superpowers/specs/tests-no-db-2026-11-04.md`.
+- Test data is made up: never copy a real session's payload, id or home path into a fixture. `.githooks/pre-commit` blocks the home path and real transcript ids.
 - **Where tests live.** Frontend tests mostly in `src/__tests__/` (some in a hook's or component's own `__tests__/`), backend in `api/__tests__/`, E2E in `e2e/`. Name them `.test.ts(x)` (unit) or `.spec.ts` (E2E).
 - **Cron tests** mock the DB module with a factory, `vi.mock('../_lib/db.js', () => ({ getDb: vi.fn(() => mockSql), … }))`, queue `mockSql.mockResolvedValueOnce` in the handler's query order, and set `CRON_SECRET`.
 - **E2E selectors** are semantic: `getByRole`, `getByLabel`, `data-testid`.
