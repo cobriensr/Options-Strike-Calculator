@@ -529,7 +529,9 @@ Acceptance: `make review` in `sidecar/` passes, then `npm run review`.
    Blob and loads in the sidecar venv. A version that fails goes to the owner
    with the count before anything ships. Then Task 4 is pushed alone; once
    its Vercel deploy is READY, Task 5 is pushed after 15:00 CT. If Task 5's deploy fails or is rolled back, the
-   cron still works against the old sidecar.
+   cron still works against the old sidecar. Once Task 5 is live, never roll
+   Vercel back past Task 4 alone: roll the sidecar back first, or every tick's
+   request is a 400.
 3. On the first trading morning after Task 5: the first `takeit-fill-shap`
    runs report `success`, and `/takeit/health` lists `lottery@<v>` and
    `silentboom@<v>` matching the versions on the rows filled.

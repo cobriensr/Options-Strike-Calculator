@@ -38,6 +38,11 @@ explains each row with the joblib of the version that row names, and reads no
 manifest. If that file is gone, the earlier version's rows come back
 `unknown_version` and their SHAP flags stay empty until it is uploaded again.
 
+The code has a rollback order too: once the sidecar requires each row's
+`version`, never roll Vercel back past the `takeit-fill-shap` change that sends
+it (an Instant Rollback to the older cron) without rolling the sidecar back
+first, or every tick's request is a 400 and every tick reports `error`.
+
 ```bash
 make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery_classifier_vYYYY-MM-DD.json
 make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom_classifier_vYYYY-MM-DD.json
