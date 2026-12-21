@@ -157,14 +157,22 @@ def test_takeit_explain_400_on_empty_body() -> None:
 def test_takeit_explain_forwards_body_to_handler_when_enabled() -> None:
     """Happy path: body + Authorization header reach handle_explain_payload,
     and its (status, body) return tuple becomes the HTTP response."""
-    payload = {"alert_type": "lottery", "rows": [{"alert_id": 1, "features": {}}]}
+    payload = {
+        "alert_type": "lottery",
+        "rows": [{"alert_id": 1, "features": {}, "version": "v1"}],
+    }
     with (
         patch("takeit_server.is_enabled", return_value=True),
         patch(
             "takeit_server.handle_explain_payload",
             return_value=(
                 200,
-                {"results": [{"alert_id": 1, "top_positive": [], "top_negative": []}]},
+                {
+                    "results": [
+                        {"alert_id": 1, "top_positive": [], "top_negative": []}
+                    ],
+                    "unexplained": [],
+                },
             ),
         ) as mock_handle,
     ):
@@ -198,3 +206,52 @@ def test_takeit_explain_propagates_handler_error_status() -> None:
         )
     assert status == 401
     assert body == {"error": "unauthorized"}
+
+
+def test_takeit_explain_answers_results_and_unexplained_over_http() -> None:
+    """The real payload handler behind the route: the response carries both
+    keys, the unexplained rows with the exact reason strings the cron accepts."""
+    payload = {
+        "alert_type": "lottery",
+        "rows": [
+            {"alert_id": 1, "features": {"f1": 1.0}, "version": "v1"},
+            {"alert_id": 2, "features": {"f1": 1.0}, "version": "v-gone"},
+        ],
+    }
+    explained = [{"alert_id": 1, "top_positive": [], "top_negative": []}]
+    unexplained = [{"alert_id": 2, "version": "v-gone", "reason": "unknown_version"}]
+    with (
+        patch("takeit_server.is_enabled", return_value=True),
+        patch(
+            "takeit_server._explain_rows", return_value=(explained, unexplained)
+        ) as explain,
+    ):
+        status, body = _drive("POST", "/takeit/explain", json.dumps(payload).encode())
+    assert status == 200
+    assert body == {"results": explained, "unexplained": unexplained}
+    explain.assert_called_once_with("lottery", payload["rows"])
+
+
+def test_takeit_explain_400_when_a_row_has_no_version() -> None:
+    """A row without a version is a 400 through the whole route, and nothing is
+    loaded or explained."""
+    payload = {"alert_type": "lottery", "rows": [{"alert_id": 1, "features": {}}]}
+    with (
+        patch("takeit_server.is_enabled", return_value=True),
+        patch("takeit_server._explain_rows") as explain,
+    ):
+        status, body = _drive("POST", "/takeit/explain", json.dumps(payload).encode())
+    assert status == 400
+    assert body == {"error": "rows[0] needs a version"}
+    explain.assert_not_called()
+
+
+def test_takeit_health_lists_each_loaded_bundle_as_alert_type_at_version() -> None:
+    cache = {("silentboom", "v2"): {}, ("lottery", "v9"): {}, ("lottery", "v1"): {}}
+    with (
+        patch("takeit_server.is_enabled", return_value=True),
+        patch.dict("takeit_server._bundle_cache", cache, clear=True),
+    ):
+        status, body = _drive("GET", "/takeit/health")
+    assert status == 200
+    assert body["bundles_loaded"] == ["lottery@v1", "lottery@v9", "silentboom@v2"]
