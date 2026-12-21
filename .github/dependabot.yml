@@ -43,6 +43,16 @@ updates:
             'version-update:semver-minor',
             'version-update:semver-major',
           ]
+      # xgboost==3.4.1: the Take-It models exported here are pickles the sidecar
+      # loads, and XGBoost does not promise a pickle loads across versions, so
+      # the two pins move together, by hand (/sidecar ignores it too).
+      - dependency-name: 'xgboost'
+        update-types:
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
 
   # The three Railway services (sidecar, uw-stream, nightly) edit requirements.in and
   # install requirements.txt, which `uv pip compile` writes with every package pinned.
@@ -83,6 +93,15 @@ updates:
       # scikit-learn==1.8.0 (the Take-It calibrators are pickled on 1.8.0; moves
       # with /ml, which ignores it too).
       - dependency-name: 'scikit-learn'
+        update-types:
+          [
+            'version-update:semver-patch',
+            'version-update:semver-minor',
+            'version-update:semver-major',
+          ]
+      # xgboost==3.4.1 (the Take-It models are pickles, which XGBoost does not
+      # promise to load across versions; moves with /ml, which ignores it too).
+      - dependency-name: 'xgboost'
         update-types:
           [
             'version-update:semver-patch',

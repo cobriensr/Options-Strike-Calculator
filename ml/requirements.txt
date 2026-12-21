@@ -38,7 +38,8 @@ six==1.17.0
 statsmodels==0.15.0
 threadpoolctl==3.6.0
 urllib3>=2.8.0
-xgboost>=2.1
+# Exact pin: the Take-It bundles are pickles, which XGBoost does not promise to load across versions, so this version moves by hand, together with sidecar/requirements.in, until the models move to XGBoost's own format.
+xgboost==3.4.1
 pytest-cov>=6.0
 # Exact pin: ruff's formatter output shifts between releases, and CI runs `ruff format --check`.
 ruff==0.17.3
