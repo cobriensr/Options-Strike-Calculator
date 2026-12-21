@@ -184,8 +184,9 @@ Single asyncio process:
      fields from `flushes` to `interval_queue_hwm` and `receive_queue_hwm` are
      the flush and high-water numbers, `sockets` the per-socket counters and
      `memory` the memory numbers, explained under Pipeline diagnostics below.
-     The three `held_*` fields are the rows a handler keeps overnight;
-     they are explained under Night mode (futures), below.
+     The three `held_*` fields are the rows a handler keeps overnight, which
+     Night mode (futures), below, explains, and on five handlers the rows an
+     outage hold keeps (Outage hold, below).
      `lost_rows` counts the rows of flushes that failed after the DB
      retries; ON CONFLICT dedup skips don't count. When a handler that
      sets `isolate_bad_rows` splits a batch that failed on bad rows, only
@@ -220,6 +221,58 @@ Single asyncio process:
      `batch_size`, so lost batches right after a report with `cooldown_s` are
      the cooldown at work. On `option_trades`, which runs two flush tasks, both
      can split before either starts the cooldown.
+
+     **Outage hold.** Five handlers (`option_trades`, `flow-alerts`,
+     `off_lit_trades`, `net_flow` and `gex_strike_expiry`) hold a batch whose
+     write fails because Neon is down or full, instead of counting it in
+     `lost_rows`. They set `hold_on_outage`, which is safe only where writing
+     the same rows again leaves the same end state: each is a `DO NOTHING`
+     insert or a last-write-wins upsert, and none edits its list of rows. A
+     hold starts on a connection error, a timeout (a Neon that does not
+     answer) or SQLSTATE 53200 or 53300. It does not start on a bad row (the
+     split above takes that), on 53100 (the project is full and only the
+     owner can clear it), on 53400 or on 57014. The held batch is written
+     again after waits of 1, 2, 4, 8, 15, then 30 s and 30 s again
+     (`HOLD_BACKOFF_S`), until a write lands; those rows show in `held_rows`
+     and `held_since` while they wait, each failed retry adds to
+     `held_retries`, and the batch joins `write_count`, not `lost_rows`.
+     A hold sends one Sentry warning, `uw-stream flush held: database
+     unavailable` (tag `stage=hold`, with `err_type`, `sqlstate` and
+     `batch_size`), when a handler's `held_rows` goes from 0 to more than 0,
+     and nothing more until it is back to 0; a failed retry only logs, at
+     most once a minute. When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED`
+     in its message or detail, Neon has suspended the project at its spending
+     limit and only the owner can end it, so that report is an error, tagged
+     `reason=neon_spending_limit`. At shutdown a held batch is handed back:
+     its wait ends at once and the drain writes it, each hand-back as a slice
+     of its own, ahead of the rows that arrived after it. That write is one
+     attempt, so a Neon that is still down loses it, as it does any drain
+     write.
+
+     The cost: at one writer the consumer waits inside the hold, so the
+     handler's queue is not read, and a queue that fills drops payloads under
+     the backpressure policy (`drop_count`, which the drop reporter sends to
+     Sentry as `component=backpressure`). That overflow is the escalation.
+     `option_trades` has two writers, so one holding writer leaves the other
+     free. Spec: `docs/superpowers/specs/2026-12-20-uw-stream-lease-acquire-and-flush-hold-design.md`
+     (Part 3, the mechanism, and Part 4, which handlers).
+
+     The three Interval B/A handlers (`option_trades:SPY`, `:SPXW` and
+     `:QQQ`) inherit from `option_trades` and stay out, with
+     `hold_on_outage = False` set on `IntervalBAHandler` (owner decision of
+     2026-12-20). Their write could run again, but they detect as they read:
+     a hold stops their `_transform`, and with it the detection, which stamps
+     each alert with the wall clock and judges confluence over a 90 s window.
+     With Neon down from 10:02 to 10:06 CT and a hold, nothing is detected for
+     four minutes; at 10:06 the queued trades are read in a few seconds and
+     each detection is stamped 10:06, so signals minutes apart fall inside one
+     window and a confluence alert that never happened can go out four minutes
+     late. Without a hold, detection keeps real time, and the trades of a
+     failed batch are lost from `ws_option_trades`. Only the manual
+     `scripts/reload-ws-option-trades-from-fulltape.py` restores them, from
+     the next day's Full Tape; nightly does not write that table. The three
+     handlers that get `db.refusal_retry()` (`periscope`, `futures_trades`
+     and `futures_blocks`) stay out of the hold as well.
 
      The Interval B/A handlers' alert insert (`interval_ba_alerts`) reports on
      its own, because the raw ticks have committed by then: a failed alert
