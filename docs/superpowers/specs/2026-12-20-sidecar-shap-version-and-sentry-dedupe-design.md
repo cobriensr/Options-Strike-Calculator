@@ -524,6 +524,8 @@ version string can't identify them; those rows are counted as `other vector` and
 never rewritten. The check cannot see a backfilled row whose re-derived vector and
 stored features differ only in features no flag names, or a row with no flagged
 entries: such rows pass it, and `sidecar/README.md` says the same.
+The script enforces step 8's window in code: all three commands exit 2 outside it,
+with no override (start inclusive, 18:00 exclusive, Chicago time).
 
 ## Rollout
 

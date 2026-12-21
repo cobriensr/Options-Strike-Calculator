@@ -27,10 +27,11 @@ import os
 import re
 import runpy
 import sys
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -333,7 +334,8 @@ class FakeDb:
             "flags": flags,
         }
 
-    def snapshot(self) -> dict[str, dict[int, dict[str, Any]]]:
+    def snapshot(self) -> dict[str, dict[str, dict[str, Any]]]:
+        # Every key is a str: the JSON round trip turns the integer ids into text.
         return json.loads(json.dumps(self.tables, default=str))
 
     @property
@@ -348,11 +350,34 @@ class FakeDb:
 # ── fixtures and helpers ───────────────────────────────────────────────
 
 
+CT = ZoneInfo("America/Chicago")
+# A Monday at 16:00 CT, inside the script's run window: what every test that does
+# not test the window sees as "now". 2026-12-19 is a Saturday, 2026-12-21 a Monday.
+IN_WINDOW = datetime(2026, 12, 21, 16, 0, tzinfo=CT)
+
+# The real Blob functions, taken before any fixture can replace them.
+REAL_LIST_BLOB = takeit_bundles._list_blob
+REAL_FETCH_BLOB = takeit_bundles._fetch_blob
+# The real clock, likewise.
+REAL_NOW_CT = rtf._now_ct
+
+
+def _outside_host(*_args: object, **_kwargs: object) -> Any:
+    raise AssertionError("outside host")
+
+
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "tok")
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)  # restored at teardown
     monkeypatch.setattr(rtf, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(rtf, "_now_ct", lambda: IN_WINDOW)
+    # A test that seeds rows and forgets `loader` or `blobs` would otherwise make a
+    # real HTTPS call to Vercel Blob, and the 403 would count as "fails to load",
+    # so the test could pass without anyone noticing. `loader` and `blobs` patch
+    # over these (autouse fixtures run first).
+    monkeypatch.setattr(takeit_bundles, "_list_blob", _outside_host)
+    monkeypatch.setattr(takeit_bundles, "_fetch_blob", _outside_host)
 
 
 @pytest.fixture
@@ -1899,3 +1924,148 @@ def test_run_as_a_script_it_exits_with_what_main_returns(
 
     assert exit_info.value.code == 2  # argparse: --apply needs --plan-file
     assert db.connect_calls == []
+
+
+# ── the run window ─────────────────────────────────────────────────────
+
+MONDAY = (2026, 12, 21)
+SATURDAY = (2026, 12, 19)
+SUNDAY = (2026, 12, 20)
+
+
+def _ct(day: tuple[int, int, int], hour: int, minute: int) -> datetime:
+    return datetime(*day, hour, minute, tzinfo=CT)
+
+
+@pytest.mark.parametrize(
+    ("when", "allowed"),
+    [
+        pytest.param(_ct(MONDAY, 15, 29), False, id="weekday 15:29"),
+        pytest.param(_ct(MONDAY, 15, 30), True, id="weekday 15:30"),
+        pytest.param(_ct(MONDAY, 17, 59), True, id="weekday 17:59"),
+        pytest.param(_ct(MONDAY, 18, 0), False, id="weekday 18:00"),
+        pytest.param(_ct(MONDAY, 10, 0), False, id="weekday morning, market hours"),
+        pytest.param(_ct(MONDAY, 5, 0), False, id="weekday 05:00, the weekend start"),
+        pytest.param(_ct(SATURDAY, 4, 59), False, id="Saturday 04:59"),
+        pytest.param(_ct(SATURDAY, 5, 0), True, id="Saturday 05:00"),
+        pytest.param(_ct(SATURDAY, 17, 59), True, id="Saturday 17:59"),
+        pytest.param(_ct(SATURDAY, 18, 0), False, id="Saturday 18:00"),
+        pytest.param(_ct(SUNDAY, 10, 0), True, id="Sunday 10:00"),
+        pytest.param(_ct(SUNDAY, 18, 0), False, id="Sunday 18:00"),
+    ],
+)
+def test_the_script_runs_only_inside_its_window(
+    when: datetime,
+    allowed: bool,
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Weekday 15:30 to 18:00 CT or weekend 05:00 to 18:00 CT: never in market
+    hours, never while Neon sleeps (18:00 to 05:00). The start is inclusive and
+    18:00 is not, the clock is read once, and a refusal does nothing else."""
+    reads: list[datetime] = []
+
+    def clock() -> datetime:
+        reads.append(when)
+        return when
+
+    monkeypatch.setattr(rtf, "_now_ct", clock)
+
+    assert run() == (0 if allowed else 2)
+
+    assert len(reads) == 1
+    if allowed:
+        assert db.connect_calls  # it got as far as the database
+        return
+    assert db.connect_calls == []
+    assert not (repo / "docs").exists()  # no plan folder either
+    err = capsys.readouterr().err
+    assert when.strftime("%A %H:%M") in err  # says what it saw
+    assert "weekday 15:30-18:00 CT" in err
+    assert "weekend day 05:00-18:00 CT" in err
+
+
+@pytest.mark.parametrize("mode", ["dry run", "apply", "undo"])
+def test_the_window_holds_for_a_dry_run_an_apply_and_an_undo(
+    mode: str,
+    db: FakeDb,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = repo / "plan.jsonl"
+    path.write_text(json.dumps(GOOD_PLAN_ROW) + "\n")
+    argv = {
+        "dry run": [],
+        "apply": ["--apply", "--plan-file", str(path)],
+        "undo": ["--undo-file", str(path)],
+    }[mode]
+    monkeypatch.setattr(rtf, "_now_ct", lambda: _ct(SATURDAY, 18, 0))
+
+    assert run(*argv) == 2
+
+    assert db.connect_calls == []
+    assert db.statements == []
+    assert path.read_text() == json.dumps(GOOD_PLAN_ROW) + "\n"
+    assert "weekend day 05:00-18:00 CT" in capsys.readouterr().err
+
+
+def test_the_window_is_checked_before_the_environment(
+    db: FakeDb,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DATABASE_URL")
+    monkeypatch.setattr(rtf, "_now_ct", lambda: _ct(MONDAY, 10, 0))
+
+    assert run() == 2
+
+    err = capsys.readouterr().err
+    assert "weekday 15:30-18:00 CT" in err
+    assert "DATABASE_URL" not in err
+
+
+def test_the_window_is_checked_after_the_flags(db: FakeDb) -> None:
+    """A misused flag is a usage error whatever the time: `--help` and a typo
+    answer at any hour."""
+    with pytest.raises(SystemExit) as exit_info:
+        run("--apply")
+
+    assert exit_info.value.code == 2
+
+
+def test_the_clock_is_read_in_chicago_time() -> None:
+    now = REAL_NOW_CT()
+
+    assert now.tzinfo is not None
+    assert getattr(now.tzinfo, "key", None) == "America/Chicago"
+    assert abs((now - datetime.now(CT)).total_seconds()) < 5
+
+
+# ── no outside host ────────────────────────────────────────────────────
+
+
+def test_a_test_without_loader_or_blobs_reaches_the_guard_not_the_network(
+    db: FakeDb,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # First, before anything can call out: the real functions are not in place.
+    assert takeit_bundles._list_blob is not REAL_LIST_BLOB
+    assert takeit_bundles._fetch_blob is not REAL_FETCH_BLOB
+    with pytest.raises(AssertionError, match="outside host"):
+        takeit_bundles._list_blob("prefix", "token")
+    with pytest.raises(AssertionError, match="outside host"):
+        takeit_bundles._fetch_blob("https://example.invalid/x", "token")
+
+    # And the script's own path reaches the guard: the load fails, loudly in the log.
+    db.add(LOTTERY, 1, flags=FLAGS_NAMES_CHANGED)
+
+    assert run() == 0
+
+    assert "fails to load 1" in section(capsys.readouterr().out, LOTTERY, "v1")
+    assert any("outside host" in r.getMessage() for r in caplog.records)

@@ -23,6 +23,11 @@ Run it from the repo root, with `DATABASE_URL` (and, for the dry run,
         --undo-file <plan.jsonl>
         puts the plan's `old` flags back
 
+All three refuse, with exit 2, outside the run window (checked once, at the start,
+before the environment is read): a weekday 15:30-18:00 CT or a weekend day
+05:00-18:00 CT, the start inclusive and 18:00 not. That is after the close and
+before Neon sleeps (18:00-05:00 CT). There is no override.
+
 Dry run, per alert table, in keyset pages of PAGE_SIZE rows by id:
 
 1. The version of a row is its `takeit_model_version` up to the first `+` (a
@@ -99,9 +104,10 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import TextIO
+from zoneinfo import ZoneInfo
 
 import psycopg2
 
@@ -128,6 +134,14 @@ MODEL_THREADS = 4
 STATEMENT_TIMEOUT = "120s"
 # A report header shows at most this much of a version string.
 _VERSION_LABEL_CHARS = 80
+
+# When the script may run, in Chicago time (spec Task 6, step 8): a weekday from
+# 15:30 (after the close), a weekend day from 05:00, and until 18:00 on every day,
+# when Neon goes to sleep. The start is inclusive and the end is not.
+CHICAGO = ZoneInfo("America/Chicago")
+WEEKDAY_START = time(15, 30)
+WEEKEND_START = time(5, 0)
+WINDOW_END = time(18, 0)
 
 # How a stored value compares with the recomputed one.
 UNCHANGED = "unchanged"
@@ -698,7 +712,11 @@ def _report_write(outcome: WriteOutcome, *, undo: bool) -> None:
 
 def _connect():
     # The DSN without its query string, as db.py does: Neon's pooler rejects the
-    # startup options a query string can carry. The settings below are the probe's.
+    # startup options a query string can carry. Only `sslmode` and the keepalives
+    # settings match the health probe's in db.py. `connect_timeout` is 10 s, not the
+    # probe's 3, because Neon may be waking. `tcp_user_timeout` is left out: libpq
+    # sets it only where the TCP_USER_TIMEOUT socket option exists (Linux), and
+    # ignores it elsewhere, Windows included, which is where this runs.
     dsn = os.environ["DATABASE_URL"].split("?")[0]
     return psycopg2.connect(
         dsn,
@@ -857,8 +875,33 @@ def _write_command(path: Path, *, undo: bool) -> int:
     return 1 if outcome.failure is not None else 0
 
 
+def _now_ct() -> datetime:
+    return datetime.now(CHICAGO)
+
+
+def _outside_window(now: datetime) -> str | None:
+    """The refusal message when `now` (Chicago time) is outside the run window, or
+    None when inside it."""
+    start = WEEKEND_START if now.weekday() >= 5 else WEEKDAY_START
+    if start <= now.time() < WINDOW_END:
+        return None
+    return (
+        f"error: refusing to run at {now:%A %H:%M} CT. This script reads every "
+        "flagged row of production (and writes it, for an apply or an undo), so it "
+        f"runs only on a weekday {WEEKDAY_START:%H:%M}-{WINDOW_END:%H:%M} CT or a "
+        f"weekend day {WEEKEND_START:%H:%M}-{WINDOW_END:%H:%M} CT: never in market "
+        f"hours, never while Neon sleeps ({WINDOW_END:%H:%M}-{WEEKEND_START:%H:%M} "
+        "CT). There is no override."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    # Once, at the start, and before anything reads the environment or connects.
+    refusal = _outside_window(_now_ct())
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
     )
