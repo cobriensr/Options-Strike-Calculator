@@ -526,6 +526,7 @@ Acceptance: `make review` in `sidecar/` passes, then `npm run review`.
    either case means something to fix. Alternative: after a day, mark the
    rows done with an empty flag set, so the alert card shows no flags for
    good and the alerts stop.
+   **Decided by the owner, 2026-12-20 18:34 CT: keep retrying (the default).**
 2. **Make versioned uploads write-once.** `upload_takeit_bundles.mjs` could
    refuse to overwrite an existing version path and refuse to publish the
    manifest when the joblib is missing. Today a same-day re-export silently
@@ -549,6 +550,8 @@ Acceptance: `make review` in `sidecar/` passes, then `npm run review`.
    CT: keep it as is.** Task 3 only bounds the probe.
 6. **Can Task 5 ship if the pre-ship check (Rollout step 2) finds a version
    that will not load?** Default: no; bring the count to the owner first.
+   **Decided by the owner, 2026-12-20 18:34 CT: the default.**
 7. **Owner: does Task 6's apply wait for a yes?** It rewrites the flags on
    past alert cards. Default: yes. The owner sees the dry run's counts and
    the two hand-checked rows, then says go.
+   **Decided by the owner, 2026-12-20 18:34 CT: the default.**
