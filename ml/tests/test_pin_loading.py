@@ -199,6 +199,19 @@ class TestRowsKept:
         with pytest.raises(ValueError, match="not ordered by date"):
             reduce_strike_chunks(chunk.copy() for chunk in chunks)
 
+    def test_dates_out_of_order_inside_one_chunk_are_cut_as_if_ordered(self):
+        """Within a chunk groupby gathers a day's rows; only chunks are checked."""
+        full = _full_read(FakeStrikeDb(golden_days()), "0dte")
+        first, second = full["date"].unique()[:2]
+        day_one, day_two = full[full["date"] == first], full[full["date"] == second]
+        half = len(day_one) // 2
+        shuffled = pd.concat([day_one.iloc[:half], day_two, day_one.iloc[half:]])
+
+        got = reduce_strike_chunks([shuffled.copy()])
+        want = reduce_strike_chunks([pd.concat([day_one, day_two])])
+
+        pd.testing.assert_frame_equal(got.rows, want.rows)
+
     def test_every_lookup_time_in_the_module_is_kept(self):
         """A lookup at a time outside SNAPSHOT_TIMES would find no snapshot."""
         source = Path(pin_analysis.__file__).read_text(encoding="utf-8")

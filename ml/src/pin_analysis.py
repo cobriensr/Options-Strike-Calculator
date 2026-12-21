@@ -193,8 +193,10 @@ def reduce_strike_chunks(chunks: Iterable[pd.DataFrame]) -> StrikeData:
 
     Holds one day's rows at a time: a day is cut once the stream has moved on
     to the next date, so a day split across chunks is cut whole. A date that
-    comes back after another date's rows means the stream is not ordered by
-    date, and the cut would be wrong, so it raises ValueError.
+    comes back in a later chunk, after another date's rows, raises ValueError,
+    because that day would be cut on part of its rows. Within one chunk
+    groupby gathers a day's rows, so a chunk whose dates are out of order is
+    still cut right and passes.
     """
     kept: list[pd.DataFrame] = []
     day_parts: list[pd.DataFrame] = []
