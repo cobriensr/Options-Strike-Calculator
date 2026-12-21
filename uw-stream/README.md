@@ -46,17 +46,17 @@ the four global channels. They run on 9 sockets: 7, plus 2 mirror sockets
 that join the 86 `option_trades` channels a second time (see
 Architecture).
 
-`gex_strike_expiry:RUT` is a join to find out whether UW serves RUTW's
-chain under its root. The handler stores the payload's `ticker`, not the
-channel suffix. UW's `greeks` channel folds index weeklies into the root,
-and on the gex channel it measurably does so for SPXW (rows land under
-`SPX`) and NDXP (under `NDX`). `gex_strike_expiry:RUTW` (in the Lottery
-universe) is joined and acked, yet `ws_gex_strike_expiry` held no row under
-`RUTW` or `RUT` as of 2026-12-14, and whether `:RUT` carries data is unknown
-until the first session after it is joined. The Greek Heatmap already reads
-RUTW under `RUT` (`GEX_STORED_TICKER` in `api/_lib/db-greek-heatmap.ts`).
-If `:RUT` stays silent, remove the join, the two `RUTW: 'RUT'` map entries
-and this paragraph.
+`gex_strike_expiry:RUT` carries RUTW's chain: UW folds RUTW into `RUT`, as
+it does SPXW into `SPX` and NDXP into `NDX`. Measured from the join's first
+session (2026-12-17), RUTW's same-day chain has landed under `RUT` (121
+strikes that day, 229 on 12-18), and no row ever sat under `RUTW`. The
+handler stores the payload's `ticker`, not the channel suffix. UW's `greeks`
+channel folds index weeklies into the root, and on the gex channel it
+measurably does so for SPXW (rows land under `SPX`) and NDXP (under `NDX`).
+`gex_strike_expiry:RUTW` (in the Lottery universe) is joined and acked, yet
+`ws_gex_strike_expiry` held no row under `RUTW` or `RUT` as of 2026-12-14,
+before `:RUT` was joined. The Greek Heatmap already reads RUTW under `RUT`
+(`GEX_STORED_TICKER` in `api/_lib/db-greek-heatmap.ts`).
 
 `periscope:SPX` goes last in `WS_CHANNELS`, and it is appended there only
 when the Periscope capture is switched on (spec

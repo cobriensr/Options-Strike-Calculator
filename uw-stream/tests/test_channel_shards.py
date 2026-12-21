@@ -20,9 +20,9 @@ FULL_LOTTERY = (
 
 # Production WS_CHANNELS (Railway, checked 2026-10-29, plus futures_blocks, which is
 # in production since 2026-12-07, plus net_flow:SPX, the channel the 2026-12-14 change
-# joins, plus gex_strike_expiry:RUT, the channel the 2026-12-16 change joins to find
-# out whether UW serves RUTW's chain under its root; see README "Channels"). It is
-# the list WITHOUT periscope:SPX, the channel the Periscope tests add.
+# joins, plus gex_strike_expiry:RUT, the channel the 2026-12-16 change joins, which
+# carries RUTW's chain under RUT, measured from 2026-12-17; see README "Channels"). It
+# is the list WITHOUT periscope:SPX, the channel the Periscope tests add.
 PRODUCTION = (
     "flow-alerts,off_lit_trades,option_trades_lottery,gex_strike_expiry:SPY,"
     "gex_strike_expiry:QQQ,gex_strike_expiry:SPX,gex_strike_expiry:NDX,gex_strike_expiry:RUT,"
@@ -154,7 +154,8 @@ class TestRedundantOptionTradeShards:
         assert {"flow-alerts", "off_lit_trades", "futures_trades", "futures_blocks"} <= set(
             shards[1]
         )
-        # RUT joins by name beside SPX and NDX, to find out if UW serves RUTW under it.
+        # RUT joins by name beside SPX and NDX: it carries RUTW's chain under RUT, measured
+        # from 2026-12-17.
         assert {"gex_strike_expiry:SPX", "gex_strike_expiry:NDX", "gex_strike_expiry:RUT"} <= set(
             shards[2]
         )
