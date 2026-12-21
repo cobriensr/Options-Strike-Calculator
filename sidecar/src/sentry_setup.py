@@ -8,8 +8,11 @@ startup from `main.py`. If `SENTRY_DSN` is unset (local development), the
 init is a no-op and every metrics helper silently degrades to a log line
 — the caller never has to branch on whether Sentry is available.
 
-All errors captured by Sentry are also logged via the sidecar's existing
-structured logger so Railway log drains still see them.
+All errors captured by Sentry are also logged via the same structured JSON
+format so Railway log drains still see them. `capture_exception` prints its
+line through a logger of its own, which `init_sentry` tells the SDK's logging
+integration to ignore: that integration turns every ERROR log record into a
+Sentry event, and the exception is already one event.
 """
 
 from __future__ import annotations
@@ -20,9 +23,23 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from logger_setup import log
+from logger_setup import get_logger, log
+
+# A missing SDK must not stop the sidecar starting, as `init_sentry` promises,
+# so the import is guarded. It is at module level because a function-level
+# import fails under tests that put a MagicMock in sys.modules["sentry_sdk"].
+try:
+    from sentry_sdk.integrations.logging import ignore_logger
+except ImportError:
+    ignore_logger = None
 
 _sentry_enabled = False
+
+# Logger of `capture_exception`'s own line. Not a child of "sidecar" (the
+# logger behind `log`), so the line is printed once, by this logger's own JSON
+# handler, and `init_sentry` can make the SDK ignore it without muting `log`.
+_CAPTURE_LOGGER_NAME = "sentry_setup.capture"
+_capture_log = get_logger(_CAPTURE_LOGGER_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +327,10 @@ def init_sentry() -> None:
         return
 
     try:
+        if ignore_logger is not None:
+            # See `_capture_log`: the integration must not file an event for
+            # capture_exception's own line on top of the exception's event.
+            ignore_logger(_CAPTURE_LOGGER_NAME)
         sentry_sdk.init(
             dsn=dsn,
             environment=os.environ.get("RAILWAY_ENVIRONMENT", "production"),
@@ -387,10 +408,15 @@ def capture_exception(
     from `except` blocks where you want a crash report plus a log line
     without duplicating the call site.
 
+    The log line is at ERROR but goes through `_capture_log`, which the SDK's
+    logging integration ignores once `init_sentry` has run, so the failure files
+    one Sentry event, the exception's. A caller must not log the same failure at
+    ERROR beside this call: that record would file a second event.
+
     `tags` become Sentry scope tags (filterable in the Sentry UI).
     `context` becomes scope extras (full-fidelity values in events).
     """
-    log.error("%s", _format_for_log(exc, context))
+    _capture_log.error("%s", _format_for_log(exc, context))
 
     if not _sentry_enabled:
         return

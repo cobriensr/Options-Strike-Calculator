@@ -2,14 +2,19 @@
 
 Covers: init_sentry() is safe to call with or without SENTRY_DSN,
 capture_exception and capture_message always log and only forward to
-Sentry when initialized.
+Sentry when initialized, and capture_exception files one Sentry event.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import io
+import json
+import logging
 import secrets
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -18,11 +23,22 @@ import sentry_sdk
 
 import sentry_setup
 
-# Shared mock_log that tests inspect. Installed per-test via the
-# _reset_state fixture by monkeypatching sentry_setup.log directly —
-# NOT by clobbering sys.modules["logger_setup"], which would break
+# Shared mocks that tests inspect. Installed per-test via the _reset_state
+# fixture by monkeypatching sentry_setup.log and sentry_setup._capture_log
+# directly — NOT by clobbering sys.modules["logger_setup"], which would break
 # sibling test files that depend on the real logger_setup module.
+# `mock_log` is the sidecar logger (init, capture_message, before_send);
+# `mock_capture_log` is the logger of capture_exception's own line.
 mock_log = MagicMock()
+mock_capture_log = MagicMock()
+
+# The module's own logger for capture_exception's line, taken at import time,
+# before the _reset_state fixture swaps it for the mock.
+REAL_CAPTURE_LOG = sentry_setup._capture_log
+
+# The name of that logger. It is not a child of "sidecar", and init_sentry
+# tells the SDK's logging integration to ignore it.
+CAPTURE_LOGGER = "sentry_setup.capture"
 
 
 # Credential-shaped fixtures are assembled at runtime so no complete
@@ -63,7 +79,9 @@ def _reset_state(monkeypatch: pytest.MonkeyPatch) -> None:
     # MagicMock. monkeypatch auto-restores after each test, so no
     # cross-file pollution.
     mock_log.reset_mock()
+    mock_capture_log.reset_mock()
     monkeypatch.setattr(sentry_setup, "log", mock_log)
+    monkeypatch.setattr(sentry_setup, "_capture_log", mock_capture_log)
     # Ensure env vars don't leak across tests
     monkeypatch.delenv("SENTRY_DSN", raising=False)
     monkeypatch.delenv("RAILWAY_ENVIRONMENT", raising=False)
@@ -164,13 +182,15 @@ class TestCaptureExceptionDisabled:
     def test_logs_without_forwarding_when_disabled(self) -> None:
         exc = ValueError("test error")
         sentry_setup.capture_exception(exc)
-        mock_log.error.assert_called_once()
+        mock_capture_log.error.assert_called_once()
+        # The line goes through its own logger, not the sidecar one.
+        mock_log.error.assert_not_called()
 
     def test_logs_context_when_disabled(self) -> None:
         exc = ValueError("test error")
         sentry_setup.capture_exception(exc, context={"symbol": "ES"})
         # Should still log, with context somewhere in the message
-        args, _ = mock_log.error.call_args
+        args, _ = mock_capture_log.error.call_args
         assert any("context" in str(a) for a in args) or any(
             "ES" in str(a) for a in args
         )
@@ -257,6 +277,118 @@ class TestCaptureExceptionEnabled:
         init_kwargs = mock_sentry_sdk.init.call_args.kwargs
         assert init_kwargs["before_send"] is sentry_setup._before_send
         assert "send_default_pii" not in init_kwargs
+
+
+@pytest.fixture
+def real_capture_log(monkeypatch: pytest.MonkeyPatch) -> logging.Logger:
+    """capture_exception's real logger, in place of the autouse mock."""
+    monkeypatch.setattr(sentry_setup, "_capture_log", REAL_CAPTURE_LOG)
+    return REAL_CAPTURE_LOG
+
+
+class TestCaptureExceptionFilesOneEvent:
+    """capture_exception's own log line is printed once and files no event.
+
+    The SDK's logging integration turns every ERROR record into a Sentry event,
+    so a line logged at ERROR beside `sentry_sdk.capture_exception` would file
+    a second event for the same failure. The line goes through a logger of its
+    own that `init_sentry` tells the integration to ignore.
+    """
+
+    def test_the_sdk_gets_one_event_of_the_exceptions_type(
+        self, real_capture_log: logging.Logger, sentry_events: Callable[..., Any]
+    ) -> None:
+        transport = sentry_events()
+
+        sentry_setup.capture_exception(
+            ValueError("boom"),
+            context={"symbol": "ES"},
+            tags={"component": "test"},
+        )
+
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "ValueError"
+        assert event["tags"]["component"] == "test"
+        assert event["extra"]["symbol"] == "ES"
+
+    def test_the_logger_has_one_handler_and_no_sidecar_ancestor(
+        self, real_capture_log: logging.Logger
+    ) -> None:
+        """One handler, and no `sidecar` logger above it to print the line again."""
+        assert real_capture_log.name == CAPTURE_LOGGER
+        assert len(real_capture_log.handlers) == 1
+        assert real_capture_log.propagate is True
+        ancestors = []
+        node = real_capture_log.parent
+        while node is not None:
+            ancestors.append(node.name)
+            node = node.parent
+        assert "sidecar" not in ancestors
+        assert real_capture_log.name != "sidecar"
+        assert not real_capture_log.name.startswith("sidecar.")
+
+    def test_the_line_is_printed_once_as_json_at_level_error(
+        self, real_capture_log: logging.Logger, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The handler was built at import time with the stdout of that moment, so
+        # capsys cannot see it: swap its stream for a buffer.
+        (handler,) = real_capture_log.handlers
+        assert isinstance(handler, logging.StreamHandler)
+        buffer = io.StringIO()
+        monkeypatch.setattr(handler, "stream", buffer)
+
+        sentry_setup.capture_exception(ValueError("boom"), context={"symbol": "ES"})
+
+        (line,) = buffer.getvalue().splitlines()
+        entry = json.loads(line)
+        assert entry["level"] == "error"
+        assert "boom" in entry["msg"]
+        assert "ES" in entry["msg"]
+
+    def test_init_tells_the_sdk_to_ignore_the_logger(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SENTRY_DSN", FAKE_SENTRY_DSN)
+        monkeypatch.setitem(sys.modules, "sentry_sdk", MagicMock())
+        ignore = MagicMock()
+        monkeypatch.setattr(sentry_setup, "ignore_logger", ignore)
+
+        sentry_setup.init_sentry()
+
+        ignore.assert_called_once_with(CAPTURE_LOGGER)
+
+    def test_init_still_starts_sentry_when_the_sdk_has_no_ignore_logger(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SENTRY_DSN", FAKE_SENTRY_DSN)
+        mock_sentry_sdk = MagicMock()
+        monkeypatch.setitem(sys.modules, "sentry_sdk", mock_sentry_sdk)
+        monkeypatch.setattr(sentry_setup, "ignore_logger", None)
+
+        sentry_setup.init_sentry()
+
+        assert sentry_setup.is_enabled() is True
+        mock_sentry_sdk.init.assert_called_once()
+
+    def test_the_module_loads_when_the_sdk_logging_integration_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A missing SDK must not stop the sidecar importing sentry_setup.
+
+        The module is loaded a second time under another name, so the real one
+        keeps its `ignore_logger`.
+        """
+        monkeypatch.setitem(sys.modules, "sentry_sdk.integrations.logging", None)
+        spec = importlib.util.spec_from_file_location(
+            "sentry_setup_without_sdk", Path(sentry_setup.__file__)
+        )
+        assert spec is not None
+        assert spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+
+        spec.loader.exec_module(module)
+
+        assert module.ignore_logger is None
 
 
 class TestEventTags:
@@ -615,7 +747,7 @@ class TestRedactionHardening:
         sentry_setup.capture_exception(
             ValueError("boom"), context={"password": HUNTER2, "phase": "boot"}
         )
-        logged = _logged_text(mock_log.error)
+        logged = _logged_text(mock_capture_log.error)
         assert HUNTER2 not in logged
         assert "[redacted]" in logged
         assert "boot" in logged
@@ -657,13 +789,13 @@ class TestRedactionHardening:
 class TestCaptureRedactsLogLines:
     def test_capture_exception_redacts_dsn_in_message(self) -> None:
         sentry_setup.capture_exception(RuntimeError(PG_DSN_ERROR))
-        logged = _logged_text(mock_log.error)
+        logged = _logged_text(mock_capture_log.error)
         assert SECRET not in logged
         assert f"postgresql://***@{PG_HOST}/neondb" in logged
 
     def test_capture_exception_redacts_libpq_password(self) -> None:
         sentry_setup.capture_exception(RuntimeError(PG_KV_ERROR))
-        logged = _logged_text(mock_log.error)
+        logged = _logged_text(mock_capture_log.error)
         assert SECRET not in logged
         assert _kv("password", MASK) in logged
 
@@ -672,13 +804,13 @@ class TestCaptureRedactsLogLines:
             ValueError("boom"),
             context={"dsn": _dsn("postgresql", "u", SECRET, "h", "/db")},
         )
-        logged = _logged_text(mock_log.error)
+        logged = _logged_text(mock_capture_log.error)
         assert SECRET not in logged
         assert "boom" in logged
 
     def test_capture_exception_normal_message_unchanged(self) -> None:
         sentry_setup.capture_exception(ValueError("plain failure"))
-        assert _logged_text(mock_log.error) == "plain failure"
+        assert _logged_text(mock_capture_log.error) == "plain failure"
 
     def test_capture_message_redacts(self) -> None:
         sentry_setup.capture_message(f"retrying {PG_KV_ERROR}")
