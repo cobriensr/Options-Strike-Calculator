@@ -1941,8 +1941,11 @@ describe('plot-analysis-prompts.ts', () => {
 
     // T1 and T2 (docs/superpowers/specs/2026-12-20-plot-writeup-test-reading-
     // and-pin-charts.md): what a test says, and quoting only stored tests.
+    // T10a (same doc, "Follow-up: T9, T10 ..."): the T1 bullet also says the
+    // section 2 rule's p<0.05 does not cover a top_range_predictors p, so an
+    // entry "points to" a difference and never confirms, establishes or proves it.
     const T1_BULLET =
-      "- A test says only what it tests. A Kruskal–Wallis or chi-square test across three or more groups says the groups are not all alike; it does not say which group differs or in which direction, so do not cite it for one group, a cutoff or a direction. Each top_range_predictors entry tests one feature across the day's range categories (NARROW, NORMAL, WIDE and EXTREME, where present), not across a plot's bins or regimes, so it says nothing about any bin or regime on a chart. Its p is unadjusted, one of the 10 best of every feature tested, so do not call one significant on that p alone, and say it is unadjusted when you quote it. Two p-values or two H values side by side are not a test that one feature is stronger than the other: give both, and say that no test in the data compares them.";
+      "- A test says only what it tests. A Kruskal–Wallis or chi-square test across three or more groups says the groups are not all alike; it does not say which group differs or in which direction, so do not cite it for one group, a cutoff or a direction. Each top_range_predictors entry tests one feature across the day's range categories (NARROW, NORMAL, WIDE and EXTREME, where present), not across a plot's bins or regimes, so it says nothing about any bin or regime on a chart. Its p is unadjusted, one of the 10 best of every feature tested, so do not call one significant on that p alone, and say it is unadjusted when you quote it. The section 2 rule's p<0.05 does not cover that p: do not write that an entry confirms, establishes or proves a difference, even below 0.05; write that it points to one. Two p-values or two H values side by side are not a test that one feature is stronger than the other: give both, and say that no test in the data compares them.";
 
     const T2_BULLET =
       "- Quote only tests stored in the underlying data. Do not run a test or work out a p-value, an interval or a chance rate yourself, and do not call a result significant on one you worked out; the 2/sqrt(n) check on a correlation above, and any rough figure a plot's own guidance gives, are the only exceptions. Where the data stores no test, say so and call the pattern a hypothesis.";
@@ -1993,9 +1996,18 @@ describe('plot-analysis-prompts.ts', () => {
       ).toBe('');
     });
 
-    it('leaves the section 2 rule on validated, significant and confirmed as it was', () => {
+    // T10b (docs/superpowers/specs/2026-12-20-plot-writeup-test-reading-and-
+    // pin-charts.md, "Follow-up: T9, T10 ..."): the section 2 rule allowed
+    // "confirmed" at p<0.05 while only the section 1 T1 bullet called a
+    // top_range_predictors p unadjusted, so the 12-20 gex_vs_range write-up
+    // wrote "confirms" on p=0.037. The rule now carries the exception itself.
+    it('section 2 rule on validated, significant and confirmed carries the top_range_predictors exception', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
-        '- Call a result validated, significant or confirmed only when its test clears chance: p<0.05, or a 95% interval that excludes the baseline. A large n or a large-looking gap alone does not make it so. Anything else is a hypothesis that needs more data, and you call it that. Never call a result "validated", "significant" or "confirmed" when its p is at or above 0.05; write "not significant" or "within chance" instead',
+        '- Call a result validated, significant or confirmed only when its test clears chance: p<0.05, or a 95% interval that excludes the baseline (a top_range_predictors p does not count: it is unadjusted, see section 1). A large n or a large-looking gap alone does not make it so. Anything else is a hypothesis that needs more data, and you call it that. Never call a result "validated", "significant" or "confirmed" when its p is at or above 0.05; write "not significant" or "within chance" instead',
+      );
+      // The old form, with no exception, is gone.
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'excludes the baseline. A large n',
       );
     });
 
@@ -2319,6 +2331,19 @@ describe('plot-analysis-prompts.ts', () => {
       expect(g).not.toContain("the chart uses each day's 19:00 UTC snapshot");
       expect(g).not.toContain('not the T-30min snapshot behind the stored');
       expect(g).not.toContain('so the two need not match');
+    });
+
+    // T9 (docs/superpowers/specs/2026-12-20-plot-writeup-test-reading-and-
+    // pin-charts.md, "Follow-up: T9, T10 ..."): the guidance named only the
+    // +/-10 rate and the 50% test, so the 12-20 write-up read the +/-20 rate
+    // as a credit spread's short strikes holding and set it against the 90%
+    // break-even. The line ends item (1), directly before item (2).
+    it('pin_settlement guidance gives every band rate no credit spread break-even, at the end of item (1)', () => {
+      const g = tagText(plotBlock('pin_settlement'), 'analysis_guidance');
+
+      expect(g).toContain(
+        "do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence",
+      );
     });
 
     // Everything after the directive is the plot blocks and the feature
