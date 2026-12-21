@@ -36,7 +36,7 @@ from handlers.base import Handler
 from handlers.interval_ba import IntervalBAHandler, SPXWIntervalBAHandler
 from handlers.option_trades import OptionTradesHandler
 from state import state
-from tests.handler_scan import handler_classes, registered_handler_names
+from tests.handler_scan import assert_table_has_every_handler, handler_classes
 from utils import timestamps
 
 _exc = asyncpg.exceptions
@@ -1637,24 +1637,7 @@ _HOLD_TABLE: dict[str, tuple[bool, str]] = {
 
 
 def test_every_handler_has_a_row_in_the_hold_table():
-    found = handler_classes()
-
-    new = sorted(found.keys() - _HOLD_TABLE.keys())
-    gone = sorted(_HOLD_TABLE.keys() - found.keys())
-    assert not new, f"choose hold_on_outage for {new} and add a row, with a reason (spec Part 4)"
-    assert not gone, f"{gone} are in the table but are no longer concrete handlers: drop the rows"
-
-    # The scan reads ``src/handlers/`` and goes no deeper, so a handler defined anywhere
-    # else would escape it. The registry is what ``main`` builds handlers from: whatever
-    # it can return must be among the classes found above.
-    registered = registered_handler_names()
-    interval_ba = {f"handlers.interval_ba.{t}IntervalBAHandler" for t in ("SPY", "SPXW", "QQQ")}
-    assert interval_ba <= registered, "the enumeration no longer reaches the exact-name entries"
-    outside = sorted(registered - found.keys())
-    assert not outside, (
-        f"{outside} can be built from channel_registry but are abstract or sit outside "
-        "src/handlers/, where the hold_on_outage table cannot see them (spec Part 4)"
-    )
+    assert_table_has_every_handler(_HOLD_TABLE.keys(), flag="hold_on_outage", ref="spec Part 4")
 
 
 @pytest.mark.parametrize("name", sorted(_HOLD_TABLE))
@@ -1740,13 +1723,27 @@ def test_every_opted_in_handler_has_a_replay_batch():
     )
 
 
+def _real_handler_and_rows(name: str, monkeypatch) -> tuple[Handler, list[tuple]]:
+    """The real handler ``name`` and its rows: its fixture batch through its own ``_transform``.
+
+    Pins the two clocks that would otherwise reject the fixtures (the timestamp guard, and
+    ``gex_strike_expiry``'s 0DTE date). Call it before any test double of ``db`` is built.
+    """
+    fixture, make_batch = _REPLAY_BATCHES[name]
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _CLOCK_MS)
+    monkeypatch.setattr("handlers.gex_strike_expiry._today_et", lambda: _GEX_EXPIRY)
+    h = handler_classes()[name]()
+    base = json.loads((_FIXTURES / fixture).read_text())
+    rows = [h._transform(payload) for payload in make_batch(base)]
+    assert None not in rows
+    return h, rows
+
+
 @pytest.mark.parametrize("name", _HOLDING)
 async def test_an_opted_in_flush_leaves_its_rows_unchanged_when_run_again(
     name, reports, monkeypatch
 ):
-    fixture, make_batch = _REPLAY_BATCHES[name]
-    monkeypatch.setattr(timestamps, "_now_ms", lambda: _CLOCK_MS)
-    monkeypatch.setattr("handlers.gex_strike_expiry._today_et", lambda: _GEX_EXPIRY)
+    h, rows = _real_handler_and_rows(name, monkeypatch)
     writes: list[list[tuple]] = []
 
     async def record(*, table, columns, rows, conflict_cols):
@@ -1755,10 +1752,6 @@ async def test_an_opted_in_flush_leaves_its_rows_unchanged_when_run_again(
 
     monkeypatch.setattr(db, "bulk_insert_ignore_conflict", record)
     monkeypatch.setattr(db, "bulk_upsert_replace", record)
-    h = handler_classes()[name]()
-    base = json.loads((_FIXTURES / fixture).read_text())
-    rows = [h._transform(payload) for payload in make_batch(base)]
-    assert None not in rows
     before = copy.deepcopy(rows)  # deep: an edit to a row's payload dict shows too
     identities = [id(row) for row in rows]
 
@@ -1770,6 +1763,68 @@ async def test_an_opted_in_flush_leaves_its_rows_unchanged_when_run_again(
     assert len(writes) == 2
     assert writes[0] == writes[1]
     assert writes[0]  # it did write something
+
+
+# The stamp, where a handler has one, that its ``_flush`` sets only after the insert returns.
+# Net-flow's ``flushed_through`` gates when the rollup labels freeze, so a hold that moved it
+# early would freeze them short.
+_STAMP_ATTRS = {
+    "handlers.flow_alerts.FlowAlertsHandler": "last_written_at",
+    "handlers.net_flow.NetFlowHandler": "flushed_through",
+}
+_BEFORE_THE_OUTAGE = datetime(2026, 1, 1, tzinfo=UTC)  # earlier than every fixture stamp
+
+
+@pytest.mark.parametrize("name", _HOLDING)
+async def test_a_real_handler_holds_a_timed_out_batch_and_writes_it_once(
+    name, reports, pauses, monkeypatch
+):
+    """The mechanism is tested above through ``_Held``; this runs each real opted-in handler
+    through ``_safe_flush``. The first write times out (the commonest Neon failure), the
+    second lands. Nothing is lost, one ``stage=hold`` warning names the ``TimeoutError``,
+    the retry writes the same rows, and a handler's stamp moves only after that write."""
+    h, rows = _real_handler_and_rows(name, monkeypatch)
+    m = state.handler(h.name)
+    stamp = _STAMP_ATTRS.get(name)
+    if stamp is not None:
+        setattr(h, stamp, _BEFORE_THE_OUTAGE)
+    timeout = TimeoutError("command_timeout")
+    writes: list[list[tuple]] = []
+    during_retry: dict[str, object] = {}
+
+    async def times_out_once(*, table, columns, rows, conflict_cols):
+        writes.append(list(rows))
+        if len(writes) == 1:
+            raise timeout
+        during_retry["held_rows"] = m.held_rows
+        during_retry["stamp"] = getattr(h, stamp) if stamp is not None else None
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", times_out_once)
+    monkeypatch.setattr(db, "bulk_upsert_replace", times_out_once)
+
+    await h._safe_flush(rows)
+
+    assert len(writes) == 2
+    assert writes[1] == writes[0]  # the retry got the rows the first write got
+    assert pauses.seconds == [1.0]  # one wait, the first backoff step
+    # During the retry the batch showed as held and the stamp had not moved.
+    assert during_retry == {
+        "held_rows": len(rows),
+        "stamp": _BEFORE_THE_OUTAGE if stamp is not None else None,
+    }
+    assert (m.lost_rows, m.write_attempted, m.write_count) == (0, len(rows), len(writes[1]))
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
+    if stamp is not None:
+        assert getattr(h, stamp) > _BEFORE_THE_OUTAGE  # moved, after the write
+    ((message, kwargs),) = reports.messages
+    assert message == "uw-stream flush held: database unavailable"
+    assert kwargs["level"] == "warning"
+    assert kwargs["tags"] == {"component": "handler", "channel": h.name, "stage": "hold"}
+    assert kwargs["context"]["err_type"] == "TimeoutError"
+    assert kwargs["context"]["batch_size"] == len(rows)
+    assert reports.captured == []  # no stage=flush capture
+    assert reports.errors == []
 
 
 async def test_interval_ba_loses_a_failed_batch_and_keeps_observing(reports, pauses, monkeypatch):

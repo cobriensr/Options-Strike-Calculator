@@ -46,7 +46,7 @@ from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
 from handlers.net_flow import NetFlowHandler
 from handlers.night_hold import NightHoldHandler
 from state import state
-from tests.handler_scan import handler_classes, registered_handler_names
+from tests.handler_scan import assert_table_has_every_handler, handler_classes
 
 _exc = asyncpg.exceptions
 
@@ -1197,26 +1197,7 @@ _ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
 
 
 def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
-    found = handler_classes()
-
-    new = sorted(found.keys() - _ISOLATE_TABLE.keys())
-    gone = sorted(_ISOLATE_TABLE.keys() - found.keys())
-    assert not new, f"choose isolate_bad_rows for {new} and add a row, with a reason (D2)"
-    assert not gone, f"{gone} are in the table but are no longer concrete handlers: drop the rows"
-
-    # The scan reads ``src/handlers/`` and goes no deeper, so a handler defined anywhere
-    # else would escape it. The registry is what ``main`` builds handlers from: whatever
-    # it can return must be among the classes found above.
-    registered = registered_handler_names()
-    # The exact-name entries are the ones no public list reaches: a guard that the
-    # enumeration still gets to them.
-    interval_ba = {f"handlers.interval_ba.{t}IntervalBAHandler" for t in ("SPY", "SPXW", "QQQ")}
-    assert interval_ba <= registered, "the enumeration no longer reaches the exact-name entries"
-    outside = sorted(registered - found.keys())
-    assert not outside, (
-        f"{outside} can be built from channel_registry but are abstract or sit outside "
-        "src/handlers/, where the isolate_bad_rows table cannot see them (D2)"
-    )
+    assert_table_has_every_handler(_ISOLATE_TABLE.keys(), flag="isolate_bad_rows", ref="D2")
 
 
 @pytest.mark.parametrize("name", sorted(_ISOLATE_TABLE))
