@@ -102,8 +102,8 @@ function storedJson(id: string | number): string {
 }
 
 /**
- * A 200 answer. `unexplained` is left out unless given, which is what the
- * sidecar did before it learned to name the rows it could not explain.
+ * A 200 answer. `unexplained` is left out unless given: a sidecar that does
+ * not name the rows it could not explain sends no such key.
  */
 function sidecarOk(results: unknown[], unexplained?: unknown[]) {
   return new Response(
@@ -1190,7 +1190,7 @@ describe('takeit-fill-shap cron', () => {
 
   describe('rows the sidecar could not explain (unexplained)', () => {
     it.each([
-      ['no unexplained key (the sidecar before it named them)', undefined],
+      ['no unexplained key (a sidecar that does not name them)', undefined],
       ['an empty unexplained list', []],
     ])('still parses a response with %s', async (_label, unexplained) => {
       enableSidecar();

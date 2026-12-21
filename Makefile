@@ -554,11 +554,11 @@ version:
 #   make takeit-rollback
 #
 # Flip one feed:
-#   make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery-v2026-05-10.json
-#   make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom-v2026-05-10.json
+#   make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery_classifier_vYYYY-MM-DD.json
+#   make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom_classifier_vYYYY-MM-DD.json
 #
 # Dry-run (print what would be written, no Blob write):
-#   make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery-v2026-05-10.json DRY_RUN=1
+#   make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery_classifier_vYYYY-MM-DD.json DRY_RUN=1
 
 takeit-rollback:
 	@if [[ ! -f "$(ENV_FILE)" ]]; then \

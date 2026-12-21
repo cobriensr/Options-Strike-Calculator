@@ -8,12 +8,15 @@
  * /takeit/explain endpoint, write the SHAP top-3 green / top-3 red flags
  * back to Postgres.
  *
- * Each row goes out with the model version that scored it, so the sidecar
- * explains it with that model and not whichever one it loaded first. The
- * version is `takeit_model_version` up to its first `+` (a backfilled row
- * carries a `+backfill-strict-v1` tag after the bundle version). A row with
- * no version is not selected: there is no model to name for it, and the
- * sidecar never guesses one.
+ * Each row goes out with `version`, the bundle version that scored it: the
+ * stored `takeit_model_version` up to its first `+` (a backfilled row carries
+ * a `+backfill-strict-v1` tag after the bundle version). The cron sends it
+ * and relies on the sidecar to explain the row with the model it names; a
+ * sidecar that does not read the key yet ignores it, so this can ship ahead
+ * of one that does (Tasks 4 and 5 of
+ * docs/superpowers/specs/2026-12-20-sidecar-shap-version-and-sentry-dedupe-design.md).
+ * A row with no stored version is not selected, because there is no version to
+ * send for it. A version outside VERSION_PATTERN is never sent.
  *
  * Required config: `SIDECAR_TAKEIT_URL` and `SIDECAR_TAKEIT_SECRET`. Both
  * are set in Vercel production, so a miss means a dropped or renamed
@@ -39,11 +42,12 @@
  *   - a row whose version fails the version pattern is never sent: 'error'
  *     (`invalid_version`) with one Sentry error naming the ids. The other
  *     rows are still sent and filled.
- *   - rows the sidecar answers in `unexplained` stay unfilled for the next
- *     tick: `unknown_version` (its model file is missing, which someone must
- *     fix) is an 'error' with one Sentry error naming the versions;
- *     `load_failed` (the file exists but will not load, and the sidecar has
- *     already filed the exception) is a 'partial' with no message of its own.
+ *   - rows the sidecar names in `unexplained` (a key only a sidecar that loads
+ *     a model per version sends) stay unfilled for the next tick:
+ *     `unknown_version` (its model file is missing, which someone must fix)
+ *     is an 'error' with one Sentry error naming the versions; `load_failed`
+ *     (the file exists but will not load, and the sidecar reports that itself)
+ *     is a 'partial' with no message of its own.
  *   - DB write failure → captured once here. A Neon blip (retryable, the
  *     same classifier the detect crons use) is a warning and 'partial': the
  *     row stays IS NULL, so the next tick retries it. Anything else is a
@@ -120,9 +124,10 @@ interface FillCandidateRow {
   takeit_model_version: string | null;
 }
 
-// The versions the sidecar accepts, and so the only ones sent to it. The same
-// pattern guards the sidecar's side, so a stored value that is not a clean
-// version never becomes part of a model file's name there.
+// The only versions this cron sends: the global constraint of the 2026-12-20
+// sidecar spec. A stored value outside it is held back and reported
+// (`invalid_version`). Task 5 of that spec has the sidecar check each row's
+// version against the same pattern.
 const VERSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 // The /takeit/explain contract (sidecar/src/takeit_server.py): one result per
@@ -135,9 +140,10 @@ const contributionSchema = z.object({
   feature_value: z.unknown(),
 });
 
-// A row the sidecar could not explain, with why: `unknown_version` is a model
-// file that is not there, `load_failed` one that is there but would not load.
-// Anything else is the contract broken.
+// A row the sidecar could not explain, with why (the contract of Task 5 of the
+// 2026-12-20 sidecar spec): `unknown_version` is a model file that is not
+// there, `load_failed` one that is there but would not load. Anything else is
+// the contract broken.
 const unexplainedSchema = z.object({
   alert_id: z.union([z.string(), z.number()]),
   version: z.string(),
@@ -152,7 +158,7 @@ const sidecarResponseSchema = z.object({
       top_negative: z.array(contributionSchema),
     }),
   ),
-  // Optional: a sidecar from before it named the rows it could not explain
+  // Optional: a sidecar that does not name the rows it could not explain
   // leaves the key out, and that is not a malformed answer.
   unexplained: z.array(unexplainedSchema).optional(),
 });
@@ -222,8 +228,8 @@ function settle(problems: LegProblem[]): Pick<FillLeg, 'status' | 'reason'> {
 /**
  * The version to send for a stored `takeit_model_version`: the value up to its
  * first `+` (`scripts/backfill-takeit-scores.mjs` appends
- * `+backfill-strict-v1` to the bundle version), or null when that is not a
- * version the sidecar accepts.
+ * `+backfill-strict-v1` to the bundle version), or null when that does not
+ * match VERSION_PATTERN.
  */
 function sendableVersion(stored: unknown): string | null {
   if (typeof stored !== 'string') return null;
@@ -381,9 +387,8 @@ async function fillForAlertType(
   // Filter on takeit_features IS NOT NULL: legacy rows pre-migration #157
   // can't get SHAP retroactively (no captured features at fire time) and
   // are skipped on purpose. Filter on takeit_model_version IS NOT NULL: a row
-  // with no version has no model to name, and the sidecar never falls back
-  // to another one. The detect crons write prob, version and features
-  // together, so this strands nothing that has features.
+  // with no version has none to send. The detect crons write prob, version
+  // and features together, so this strands nothing that has features.
   const rows =
     alertType === 'lottery'
       ? ((await withDbRetry(
@@ -428,8 +433,8 @@ async function fillForAlertType(
   // Build the request body. takeit_features is already the bundle-shaped
   // dict (one-hots + derived flags) produced by scoreLottery/scoreSilentBoom
   // — ship it through unchanged so the sidecar's SHAP TreeExplainer sees
-  // exactly the same matrix the prob scorer used. A row whose version the
-  // sidecar would refuse is held back, counted and reported instead.
+  // exactly the same matrix the prob scorer used. A row whose version fails
+  // VERSION_PATTERN is held back, counted and reported instead.
   const sidecarRows: SidecarRequestRow[] = [];
   const invalid: FillCandidateRow[] = [];
   for (const r of rows) {
@@ -529,8 +534,9 @@ async function fillForAlertType(
     }
   }
   if (unknownVersion.length > 0) {
-    // The model file is not in Blob: an upload went wrong and someone must
-    // fix it, so this pages (and the row is retried every tick until then).
+    // The sidecar reports no model file for this version: an upload went
+    // wrong and someone must fix it, so this pages (and the row is retried
+    // every tick until then).
     Sentry.captureMessage('takeit.shap_fill.unknown_version', {
       level: 'error',
       extra: {
@@ -542,8 +548,8 @@ async function fillForAlertType(
     problems.push({ status: 'error', reason: 'unknown_version' });
   }
   if (loadFailed > 0) {
-    // The file is there but would not load. The sidecar filed the exception
-    // and caches the failure, so there is nothing more to say from here.
+    // The file is there but would not load. The sidecar reports that itself
+    // (it files the exception), so there is nothing more to say from here.
     problems.push({ status: 'partial', reason: 'load_failed' });
   }
   const unexplainedCount = unknownVersion.length + loadFailed;
