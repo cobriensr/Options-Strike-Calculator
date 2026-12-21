@@ -706,6 +706,31 @@ def test_values_agree_follows_the_way_the_cron_stores_a_feature_value(
             },
             id="a shap_value that is not a number",
         ),
+        pytest.param(
+            {
+                "positive": [
+                    {"name": "f1", "shap_value": float("nan"), "feature_value": 3.0}
+                ],
+                "negative": [],
+            },
+            id="a NaN shap_value",
+        ),
+        pytest.param(
+            {
+                "positive": [{"name": "f1", "shap_value": None, "feature_value": 3.0}],
+                "negative": [],
+            },
+            id="a null shap_value",
+        ),
+        pytest.param(
+            {
+                "positive": [
+                    {"name": "f1", "shap_value": 10**400, "feature_value": 3.0}
+                ],
+                "negative": [],
+            },
+            id="a shap_value no float holds",
+        ),
     ],
 )
 def test_a_stored_value_that_is_not_flags_is_counted_and_never_planned(
@@ -716,7 +741,10 @@ def test_a_stored_value_that_is_not_flags_is_counted_and_never_planned(
     capsys: pytest.CaptureFixture,
 ) -> None:
     """Planning it would only fail later: `check_plan` refuses an `old` that is not
-    flags, and it would do so after the owner's go."""
+    flags, and it would do so after the owner's go. And one such row must not take
+    its version down with it: an integer no float holds once raised OverflowError
+    inside the scoring of the page, which skipped every row of the version as
+    "fails to load"."""
     loader.add("lottery", "v1")
     db.add(LOTTERY, 1, flags=stored)
     db.add(LOTTERY, 2, flags=FLAGS_NAMES_CHANGED)
@@ -728,6 +756,7 @@ def test_a_stored_value_that_is_not_flags_is_counted_and_never_planned(
     block = section(capsys.readouterr().out, LOTTERY, "v1")
     assert "stored value not flags 1" in block
     assert "unpaired 0" in block
+    assert "fails to load 0" in block  # the version still ran
     assert "names/order changed 1" in block
 
 
@@ -870,7 +899,10 @@ def test_a_plan_that_appears_during_a_dry_run_is_never_overwritten(
     (partial,) = rival.parent.glob("plan.jsonl.*.partial")
     assert str(os.getpid()) in partial.name  # each process has its own partial
     assert json.loads(partial.read_text())["id"] == 1  # this run's work is kept
-    assert str(partial) in capsys.readouterr().err  # and the message names it
+    captured = capsys.readouterr()
+    assert str(partial) in captured.err  # and the message names it
+    # The counts of the run that lost the race are not lost with its plan.
+    assert "names/order changed 1" in section(captured.out, LOTTERY, "v1")
 
 
 @pytest.mark.parametrize(
@@ -912,6 +944,48 @@ def test_without_hard_links_the_plan_is_still_published_and_never_overwrites(
     assert str(next(rival.parent.glob("plan.jsonl.*.partial"))) in (
         capsys.readouterr().err
     )
+
+
+def test_a_move_that_fails_after_the_claim_leaves_no_empty_plan_behind(
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fallback claims `plan.jsonl` (an empty file) before it moves the plan in.
+    If the move fails, the claim must go: the next dry run would refuse to start
+    over it, and an apply of it would say "nothing to write" and exit 0."""
+
+    def no_links(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EPERM, "operation not permitted")
+
+    def no_move(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EACCES, "access denied")
+
+    real_replace = os.replace
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "replace", no_move)
+    loader.add("lottery", "v1")
+    db.add(LOTTERY, 1, flags=FLAGS_NAMES_CHANGED)
+    folder = (
+        repo / "docs" / "tmp" / f"takeit-top-features-repair-{date.today().isoformat()}"
+    )
+
+    assert run() == 1
+
+    assert not (folder / "plan.jsonl").exists()
+    (partial,) = folder.glob("plan.jsonl.*.partial")
+    assert json.loads(partial.read_text())["id"] == 1  # the real plan is still there
+    err = capsys.readouterr().err
+    assert f"still at {partial}" in err  # and the error says where
+    assert "access denied" in err
+
+    monkeypatch.setattr(os, "replace", real_replace)  # the volume recovers
+
+    assert run() == 0  # the failed run did not block the next one
+
+    assert [p["id"] for p in read_plan(repo)] == [1]
 
 
 def test_a_dry_run_ends_by_telling_the_owner_to_copy_the_plan_out_of_the_repo(
@@ -1258,7 +1332,9 @@ def test_a_failed_read_aborts_the_dry_run_and_leaves_no_plan(
 
     assert run() == 1
 
-    assert not list((repo / "docs" / "tmp").glob("*/plan.jsonl"))
+    # No plan, and no partial of one either: it holds an incomplete plan, which
+    # nothing can use and a reader could mistake for the real one.
+    assert not list((repo / "docs" / "tmp").glob("*/plan.jsonl*"))
     assert "OperationalError" in capsys.readouterr().err
     assert db.connections[0].closed
 
@@ -1573,6 +1649,14 @@ def test_an_interrupt_mid_apply_still_reports_what_was_committed_and_propagates(
 
 GOOD_PLAN_ROW = {"table": LOTTERY, "id": 1, "version": "v1", "old": OLD, "new": OLD}
 SECOND_PLAN_ROW = {**GOOD_PLAN_ROW, "id": 2}
+
+
+def _new_with(**entry_values: Any) -> dict[str, Any]:
+    """A `new` with one positive entry: a valid one with `entry_values` laid over it."""
+    entry = {"name": "f1", "shap_value": 0.5, "feature_value": 1.0, **entry_values}
+    return {"positive": [entry], "negative": []}
+
+
 BAD_PLAN_LINES = {
     "invalid JSON": "{not json",
     "not an object": "[1, 2]",
@@ -1610,6 +1694,35 @@ BAD_PLAN_LINES = {
             "new": {"positive": [{"name": "f1", "shap_value": True}], "negative": []},
         }
     ),
+    # Python's json accepts NaN and Infinity tokens and integers of any length, and
+    # the write would refuse them (`allow_nan=False`) or overflow on them, only
+    # after earlier batches had committed. The plan check refuses them up front.
+    "new has a null shap_value": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(shap_value=None)}
+    ),
+    "new has a NaN shap_value": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(shap_value=float("nan"))}
+    ),
+    "new has an infinite shap_value": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(shap_value=float("inf"))}
+    ),
+    "new has a shap_value no float holds": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(shap_value=10**400)}
+    ),
+    "new has a text feature_value": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(feature_value="high")}
+    ),
+    "new has a boolean feature_value": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(feature_value=True)}
+    ),
+    "new has an infinite feature_value": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(feature_value=float("inf"))}
+    ),
+    "new has a feature_value no float holds": json.dumps(
+        {**SECOND_PLAN_ROW, "new": _new_with(feature_value=10**400)}
+    ),
+    # A BIGINT column: Postgres would refuse the whole batch of it at write time.
+    "an id beyond bigint": json.dumps({**SECOND_PLAN_ROW, "id": 2**63}),
 }
 
 
@@ -1624,6 +1737,26 @@ def test_a_malformed_plan_is_refused_before_anything_is_written(
 
     assert db.connect_calls == []
     assert f"{path}:2:" in capsys.readouterr().err  # names the file and the line
+
+
+def test_a_plan_whose_new_has_null_or_absent_feature_values_is_accepted(
+    repo: Path,
+) -> None:
+    """A null feature_value is what the cron stores for a null feature, and a
+    hand-built entry may leave the key out: neither is a reason to refuse."""
+    rows = [
+        {**GOOD_PLAN_ROW, "id": 1, "new": _new_with(feature_value=None)},
+        {
+            **GOOD_PLAN_ROW,
+            "id": 2,
+            "new": {"positive": [{"name": "f1", "shap_value": 1}], "negative": []},
+        },
+        {**GOOD_PLAN_ROW, "id": 2**63 - 1},  # the largest BIGINT
+    ]
+    path = repo / "plan.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    assert rtf.check_plan(path) == {LOTTERY: 3}
 
 
 def test_a_plan_that_names_a_row_twice_is_refused(

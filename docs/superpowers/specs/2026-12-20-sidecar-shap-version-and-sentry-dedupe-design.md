@@ -521,7 +521,9 @@ As built (2026-12-21): the repair also requires each stored flag's `feature_valu
 to match the stored features; it catches `backfill_takeit.py` rows that pair by
 prob through isotonic flat stretches. That script stores the plain version, so the
 version string can't identify them; those rows are counted as `other vector` and
-never rewritten.
+never rewritten. The check cannot see a backfilled row whose re-derived vector and
+stored features differ only in features no flag names, or a row with no flagged
+entries: such rows pass it, and `sidecar/README.md` says the same.
 
 ## Rollout
 

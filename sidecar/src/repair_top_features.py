@@ -61,9 +61,11 @@ Dry run, per alert table, in keyset pages of PAGE_SIZE rows by id:
 
 The plan is published as plan.jsonl only when complete: the run writes
 `plan.jsonl.<pid>.partial` and links it to its final name, which fails where a
-plan.jsonl exists, so a plan that appeared meanwhile is never overwritten. The
-last line of a dry run says to copy the plan outside the repo: it is the only
-undo, and `git worktree remove` deletes the gitignored folder it sits in.
+plan.jsonl exists, so a plan that appeared meanwhile is never overwritten (the
+run prints its counts, exits 2 and keeps its partial, which holds the plan). A
+dry run that fails deletes its partial. The last line of a dry run says to copy
+the plan outside the repo: it is the only undo, and `git worktree remove`
+deletes the gitignored folder it sits in.
 
 Apply and undo write PLAN rows in batches of UPDATE_BATCH, one transaction each,
 `UPDATE ... FROM unnest(...)` guarded by `takeit_top_features = <expected>::jsonb`,
@@ -74,8 +76,10 @@ or may not have landed: the report says its outcome is unknown, and running the
 same command again is safe, since rows already written are skipped. Whatever stops
 the run, the report of what was committed is printed. The plan file is the
 backup: an undo reads the same file and writes `old` back where the flags are
-still `new`. A plan whose `new` has an entry that is not a named, numeric
-contribution is refused before anything is written.
+still `new`. A plan whose `new` has an entry that is not a named contribution with
+a finite numeric shap_value (and a numeric or null feature_value), or a row id
+outside a bigint, is refused before anything is written: the write would refuse
+it too, but only after earlier batches had committed.
 
 Model threads are limited to MODEL_THREADS twice: OMP_NUM_THREADS is set before
 numpy and xgboost are imported (they are imported lazily, after `main` starts),
@@ -192,7 +196,10 @@ def values_agree(stored: object, actual: object) -> bool:
 def _contributions(flags: object, side: str) -> list[tuple[str, float]] | None:
     """(name, shap_value) of each entry of `flags[side]`, or None when `flags` is
     not the stored shape: an object whose `side` is a list of entries that each
-    have a string name and a numeric shap_value."""
+    have a string name and a numeric shap_value. "Numeric" is the endpoint's own
+    test for a number (`_is_feature_value`): finite, not a boolean, and an integer
+    only when a float can hold it, since Python's json parses NaN, Infinity and
+    integers of any length, none of which can be written back or compared."""
     entries = flags.get(side) if isinstance(flags, dict) else None
     if not isinstance(entries, list):
         return None
@@ -201,9 +208,10 @@ def _contributions(flags: object, side: str) -> list[tuple[str, float]] | None:
         if not isinstance(entry, dict):
             return None
         name, value = entry.get("name"), entry.get("shap_value")
-        if not isinstance(name, str) or isinstance(value, bool):
+        # A shap_value is never null, though a feature_value may be.
+        if not isinstance(name, str) or value is None:
             return None
-        if not isinstance(value, int | float):
+        if not takeit_server._is_feature_value(value):
             return None
         found.append((name, float(value)))
     return found
@@ -520,6 +528,9 @@ def _plan_row(line: str, where: str) -> PlanRow:
         raise PlanError(f"{where}: unknown table")
     if isinstance(raw["id"], bool) or not isinstance(raw["id"], int):
         raise PlanError(f"{where}: id is not an integer")
+    if not -(2**63) <= raw["id"] < 2**63:
+        # A BIGINT column: Postgres would refuse the whole batch at write time.
+        raise PlanError(f"{where}: id is outside the range of a bigint")
     if not isinstance(raw["version"], str):
         raise PlanError(f"{where}: version is not text")
     for key in ("old", "new"):
@@ -527,12 +538,22 @@ def _plan_row(line: str, where: str) -> PlanRow:
             raise PlanError(
                 f"{where}: {key} is not flags (positive and negative lists)"
             )
-    # An apply writes `new` into the column: its entries must be the stored shape.
-    # `old` is only ever compared with what is there (and written back by an undo),
-    # so it may be whatever the column held.
+    # An apply writes `new` into the column: its entries must be the stored shape,
+    # and every number in them one the write can serialise (a refusal at write time
+    # would come after earlier batches had committed). `old` is only ever compared
+    # with what is there (and written back by an undo), so it may be whatever the
+    # column held.
     if any(_contributions(raw["new"], side) is None for side in _SIDES):
         raise PlanError(
-            f"{where}: new has an entry without a name and a numeric shap_value"
+            f"{where}: new has an entry without a name and a finite numeric shap_value"
+        )
+    if not all(
+        takeit_server._is_feature_value(entry.get("feature_value"))
+        for side in _SIDES
+        for entry in raw["new"][side]
+    ):
+        raise PlanError(
+            f"{where}: new has a feature_value that is not a number or null"
         )
     return PlanRow(raw["table"], raw["id"], raw["version"], raw["old"], raw["new"])
 
@@ -741,8 +762,17 @@ def _dry_run() -> int:
         conn.readonly = True  # the dry run cannot write, whatever the code does
         with partial.open("w", encoding="utf-8", newline="\n") as plan:
             run = run_dry(conn, plan)
+    except BaseException:
+        # An incomplete plan is of no use to anyone, and a leftover file could be
+        # mistaken for a real one.
+        with contextlib.suppress(OSError):
+            partial.unlink()
+        raise
     finally:
         conn.close()
+    # The counts come first: they are the run's result whether or not the plan can
+    # be published below.
+    print("\n".join(run.report()))
     # Published only once the whole run has read: a plan.jsonl is always a complete one.
     try:
         _publish(partial, plan_path)
@@ -755,7 +785,6 @@ def _dry_run() -> int:
             file=sys.stderr,
         )
         return 2
-    print("\n".join(run.report()))
     print(f"plan: {run.planned} rows -> {plan_path}")
     print(
         "apply with: sidecar/.venv/Scripts/python sidecar/src/repair_top_features.py "
@@ -770,7 +799,8 @@ def _dry_run() -> int:
 
 def _publish(partial: Path, plan_path: Path) -> None:
     """Move the finished plan to `plan_path` without replacing a file that is there.
-    Raises FileExistsError when one is."""
+    Raises FileExistsError when one is. Any other OSError leaves the plan at
+    `partial`, says so, and leaves no `plan_path` behind."""
     try:
         # A hard link fails where the target exists, and the plan is then complete
         # under its own name from the first instant.
@@ -780,10 +810,20 @@ def _publish(partial: Path, plan_path: Path) -> None:
     except (OSError, NotImplementedError, AttributeError):
         # No hard links on this volume. Claim the name with an exclusive create
         # (which also fails where it exists), then move the plan over the claim. A
-        # crash between the two leaves an empty plan.jsonl, which a later dry run
-        # refuses to replace and an apply reads as "no rows".
+        # process killed between the two leaves an empty plan.jsonl, which a later
+        # dry run refuses to replace and an apply reads as "no rows".
         os.close(os.open(plan_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        os.replace(partial, plan_path)
+        try:
+            os.replace(partial, plan_path)
+        except OSError as exc:
+            # Take the empty claim back for the same reason, and say where the real
+            # plan is: it is the only copy of the run's result.
+            with contextlib.suppress(OSError):
+                plan_path.unlink()
+            raise OSError(
+                f"could not move {partial} to {plan_path} ({exc.strerror or exc}); "
+                f"the complete plan is still at {partial}"
+            ) from exc
     else:
         with contextlib.suppress(OSError):  # a leftover partial is harmless
             partial.unlink()
