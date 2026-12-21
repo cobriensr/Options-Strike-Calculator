@@ -10,14 +10,15 @@ Mock strategy:
 - `Settings()` runs at config.py import time and requires DATABASE_URL
   to construct, so we set it BEFORE importing `main`. The early-exit
   code path then deletes it to exercise the validation branch directly.
-- All side-effecting subsystems (verify_connection,
-  start_health_server, init_sentry, wait_for_shutdown) are
-  monkeypatched so the test doesn't make any I/O or block.
+- All side-effecting subsystems (is_db_healthy, start_health_server,
+  init_sentry, wait_for_shutdown) are monkeypatched so the test doesn't make
+  any I/O or block.
 """
 
 from __future__ import annotations
 
 import signal
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -37,17 +38,15 @@ def patched_subsystems(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     """
     mocks = {
         "init_sentry": MagicMock(),
-        "verify_connection": MagicMock(),
+        "is_db_healthy": MagicMock(return_value=True),
         "start_health_server": MagicMock(),
         "wait_for_shutdown": MagicMock(),
-        "capture_exception": MagicMock(),
     }
 
     monkeypatch.setattr(main, "init_sentry", mocks["init_sentry"])
-    monkeypatch.setattr(main, "verify_connection", mocks["verify_connection"])
+    monkeypatch.setattr(main, "is_db_healthy", mocks["is_db_healthy"])
     monkeypatch.setattr(main, "start_health_server", mocks["start_health_server"])
     monkeypatch.setattr(main, "wait_for_shutdown", mocks["wait_for_shutdown"])
-    monkeypatch.setattr(main, "capture_exception", mocks["capture_exception"])
     # Signal registration is process-global; never let a test install
     # the real shutdown handler into the pytest process.
     monkeypatch.setattr(main.signal, "signal", MagicMock())
@@ -114,7 +113,7 @@ def test_main_exits_when_database_url_missing(
     # Sentry init still runs first by design (so we can report later
     # failures), but no other subsystem may have been touched.
     patched_subsystems["init_sentry"].assert_called_once()
-    patched_subsystems["verify_connection"].assert_not_called()
+    patched_subsystems["is_db_healthy"].assert_not_called()
     patched_subsystems["start_health_server"].assert_not_called()
     patched_subsystems["wait_for_shutdown"].assert_not_called()
 
@@ -132,7 +131,7 @@ def test_main_boots_without_databento_api_key(
 
     main.main()
 
-    patched_subsystems["verify_connection"].assert_called_once()
+    patched_subsystems["is_db_healthy"].assert_called_once()
     patched_subsystems["start_health_server"].assert_called_once()
     patched_subsystems["wait_for_shutdown"].assert_called_once()
 
@@ -151,59 +150,120 @@ def test_main_proceeds_when_required_env_present(
     main.main()
 
     patched_subsystems["init_sentry"].assert_called_once()
-    patched_subsystems["verify_connection"].assert_called_once()
+    patched_subsystems["is_db_healthy"].assert_called_once()
     patched_subsystems["start_health_server"].assert_called_once()
     patched_subsystems["wait_for_shutdown"].assert_called_once()
 
 
-def test_main_keeps_booting_when_db_verification_fails(
+# ---------------------------------------------------------------------------
+# main() — boot order: serve first, then touch Neon
+# ---------------------------------------------------------------------------
+
+
+def _log_lines(log_mock: MagicMock, level: str) -> list[str]:
+    return [c.args[0] % c.args[1:] for c in getattr(log_mock, level).call_args_list]
+
+
+def test_main_keeps_booting_when_the_database_is_unreachable(
     monkeypatch: pytest.MonkeyPatch,
     patched_subsystems: dict[str, MagicMock],
 ) -> None:
     """A Neon outage at boot must NOT take the sidecar down: SHAP and the
-    archive don't use Neon. main() reports the failure to Sentry and
-    still starts the HTTP server (whose /health then reports db:false)."""
+    archive don't use Neon. The probe has already reported the failure (once,
+    through capture_exception), so main() only logs a WARNING, and the HTTP
+    server is up while /health reports db:false."""
     monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
+    patched_subsystems["is_db_healthy"].return_value = False
+    log_mock = MagicMock()
+    monkeypatch.setattr(main, "log", log_mock)
+    # main() must not file an event of its own on top of the probe's.
+    assert not hasattr(main, "capture_exception")
 
-    class OperationalError(Exception):
-        """Stand-in for psycopg2.OperationalError (mocked in conftest)."""
+    main.main()
 
-    # libpq-style messages can carry DSN parts — the boot log line must
-    # name the exception type without echoing the message.
-    boom = OperationalError(f"connection to {_FAKE_DB_URL} failed: timeout")
-    patched_subsystems["verify_connection"].side_effect = boom
+    boot_lines = [
+        w
+        for w in _log_lines(log_mock, "warning")
+        if "Database unreachable at boot" in w
+    ]
+    assert len(boot_lines) == 1
+    assert _FAKE_DB_URL not in boot_lines[0]
+    assert "Database reachable" not in _log_lines(log_mock, "info")
+    patched_subsystems["start_health_server"].assert_called_once()
+    patched_subsystems["wait_for_shutdown"].assert_called_once()
+
+
+def test_main_logs_database_reachable_when_the_probe_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_subsystems: dict[str, MagicMock],
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     log_mock = MagicMock()
     monkeypatch.setattr(main, "log", log_mock)
 
     main.main()
 
-    warnings = [c.args[0] % c.args[1:] for c in log_mock.warning.call_args_list]
-    boot_lines = [w for w in warnings if "Database unreachable at boot" in w]
-    assert len(boot_lines) == 1
-    assert "OperationalError" in boot_lines[0]
-    assert _FAKE_DB_URL not in boot_lines[0]
-    assert "timeout" not in boot_lines[0]
-
-    capture = patched_subsystems["capture_exception"]
-    capture.assert_called_once()
-    assert capture.call_args.args[0] is boom
-    assert capture.call_args.kwargs["context"] == {"phase": "boot_verify_connection"}
-    assert capture.call_args.kwargs["tags"] == {"component": "main", "check": "db"}
-    patched_subsystems["start_health_server"].assert_called_once()
-    patched_subsystems["wait_for_shutdown"].assert_called_once()
+    assert "Database reachable" in _log_lines(log_mock, "info")
+    assert not [
+        w for w in _log_lines(log_mock, "warning") if "Database unreachable" in w
+    ]
 
 
-def test_main_does_not_report_when_db_verification_succeeds(
+def test_main_serves_and_registers_signals_before_the_first_probe(
     monkeypatch: pytest.MonkeyPatch,
     patched_subsystems: dict[str, MagicMock],
 ) -> None:
-    """The Sentry report is for the failure path only."""
+    """Nothing touches Neon until the HTTP server is up and SIGTERM has a
+    handler, so a slow or silent Neon can't keep SHAP and the archive down or
+    swallow a shutdown request."""
     monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
+    order: list[str] = []
+    patched_subsystems["start_health_server"].side_effect = lambda **_kw: order.append(
+        "server"
+    )
+    monkeypatch.setattr(
+        main.signal, "signal", MagicMock(side_effect=lambda *_a: order.append("signal"))
+    )
+    patched_subsystems["is_db_healthy"].side_effect = lambda: (
+        order.append("probe") or True
+    )
+    patched_subsystems["wait_for_shutdown"].side_effect = lambda: order.append("wait")
 
     main.main()
 
-    patched_subsystems["verify_connection"].assert_called_once()
-    patched_subsystems["capture_exception"].assert_not_called()
+    assert order == ["server", "signal", "signal", "probe", "wait"]
+
+
+def test_main_starts_the_server_while_the_probe_is_still_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_subsystems: dict[str, MagicMock],
+) -> None:
+    """A probe that never answers holds boot at the probe and nowhere earlier:
+    the server and the signal handlers are in place before it is called, and
+    boot continues the moment it returns."""
+    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
+    probe_entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_probe() -> bool:
+        probe_entered.set()
+        release.wait(timeout=10)  # bounded, so a failing test cannot hang the run
+        return False
+
+    patched_subsystems["is_db_healthy"].side_effect = blocked_probe
+    booted = threading.Thread(target=main.main, name="boot")
+    booted.start()
+    try:
+        assert probe_entered.wait(timeout=5)
+        patched_subsystems["start_health_server"].assert_called_once()
+        assert main.signal.signal.call_count == 2
+        patched_subsystems["wait_for_shutdown"].assert_not_called()
+    finally:
+        release.set()
+        booted.join(timeout=5)
+
+    assert not booted.is_alive()
+    patched_subsystems["wait_for_shutdown"].assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -366,49 +426,53 @@ def test_main_disables_seed_callable_when_archive_env_missing(
 
 @pytest.fixture()
 def shutdown_fixtures(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
-    """Patch every side effect inside shutdown(): drain_pool +
-    time.sleep + sys.exit. Also reset the module-level _shutting_down
-    flag so each test starts from a clean slate."""
+    """Patch every side effect inside shutdown(): time.sleep + sys.exit.
+    Also reset the module-level _shutting_down flag so each test starts
+    from a clean slate."""
     monkeypatch.setattr(main, "_shutting_down", False)
 
     mocks = {
-        "drain_pool": MagicMock(),
         "time_sleep": MagicMock(),
         "sys_exit": MagicMock(side_effect=SystemExit(0)),
     }
 
-    monkeypatch.setattr(main, "drain_pool", mocks["drain_pool"])
     monkeypatch.setattr(main.time, "sleep", mocks["time_sleep"])
     monkeypatch.setattr(main.sys, "exit", mocks["sys_exit"])
 
     return mocks
 
 
-def test_shutdown_drains_pool_and_exits(
+def test_shutdown_exits_zero_and_holds_no_pool_to_drain(
     shutdown_fixtures: dict[str, MagicMock],
 ) -> None:
-    """shutdown drains the DB pool and exits 0."""
+    """shutdown exits 0. The probe opens a connection of its own each time
+    and closes it, so there is nothing for the handler to drain."""
     with pytest.raises(SystemExit):
         main.shutdown(signal.SIGTERM, None)
 
-    shutdown_fixtures["drain_pool"].assert_called_once()
     shutdown_fixtures["sys_exit"].assert_called_once_with(0)
     assert main._shutting_down is True
+    assert not hasattr(main, "drain_pool")
 
 
-def test_shutdown_sleeps_before_draining_pool(
+def test_shutdown_sleeps_before_exiting(
     shutdown_fixtures: dict[str, MagicMock],
 ) -> None:
-    """The grace sleep runs BEFORE the pool drains, so an in-flight
-    /health probe can finish its borrow against an open pool."""
+    """The grace sleep runs BEFORE the exit, so an in-flight request can
+    finish."""
     call_order: list[str] = []
     shutdown_fixtures["time_sleep"].side_effect = lambda _s: call_order.append("sleep")
-    shutdown_fixtures["drain_pool"].side_effect = lambda: call_order.append("drain")
+
+    def fake_exit(_code: int) -> None:
+        call_order.append("exit")
+        raise SystemExit(0)
+
+    shutdown_fixtures["sys_exit"].side_effect = fake_exit
 
     with pytest.raises(SystemExit):
         main.shutdown(signal.SIGINT, None)
 
-    assert call_order == ["sleep", "drain"]
+    assert call_order == ["sleep", "exit"]
 
 
 def test_shutdown_is_idempotent(
@@ -420,14 +484,14 @@ def test_shutdown_is_idempotent(
     with pytest.raises(SystemExit):
         main.shutdown(signal.SIGTERM, None)
 
-    shutdown_fixtures["drain_pool"].reset_mock()
+    shutdown_fixtures["time_sleep"].reset_mock()
     shutdown_fixtures["sys_exit"].reset_mock()
 
     # Second call: _shutting_down is already True, so the function
     # must return immediately without re-running any cleanup.
     main.shutdown(signal.SIGTERM, None)
 
-    shutdown_fixtures["drain_pool"].assert_not_called()
+    shutdown_fixtures["time_sleep"].assert_not_called()
     shutdown_fixtures["sys_exit"].assert_not_called()
 
 

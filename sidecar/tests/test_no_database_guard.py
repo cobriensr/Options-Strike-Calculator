@@ -50,20 +50,31 @@ def test_pool_construction_is_blocked_and_recorded(db_block_attempts):
     db_block_attempts.discard()
 
 
-def test_get_pool_cannot_reach_a_database(monkeypatch, db_block_attempts):
-    # The production path: src/db.py's get_pool() with the fake settings
-    # builds psycopg2.pool.ThreadedConnectionPool, the one connection the
-    # sidecar makes.
-    monkeypatch.setattr(db, "_pool", None)
+def test_the_health_probe_cannot_reach_a_database(monkeypatch, db_block_attempts):
+    # The production path: src/db.py's is_db_healthy() with the fake settings
+    # calls psycopg2.connect, the one connection the sidecar makes. The probe
+    # runs on a worker thread and catches Exception only, so the guard's
+    # BaseException still reaches the caller, and nothing is left cached or
+    # in flight.
+    monkeypatch.setattr(db, "_state", db._ProbeState())
     with pytest.raises(DatabaseAccessBlocked, match=MESSAGE):
-        db.get_pool()
-    assert db_block_attempts.new == ["psycopg2.pool.ThreadedConnectionPool"]
-    assert db._pool is None
+        db.is_db_healthy()
+    assert db_block_attempts.new == ["psycopg2.connect"]
+    assert db._state.probe is None
+    assert db._state.ok is None
     db_block_attempts.discard()
 
 
+def test_a_test_that_patches_connect_replaces_the_stub(monkeypatch):
+    # tests/test_db.py patches psycopg2.connect this way.
+    connect = MagicMock()
+    monkeypatch.setattr(psycopg2, "connect", connect)
+    assert psycopg2.connect(DSN) is connect.return_value
+
+
 def test_a_test_that_patches_the_pool_replaces_the_stub(monkeypatch):
-    # tests/test_db.py patches ThreadedConnectionPool this way.
+    # The pool stub stays as a second line of defence: a pool added back later
+    # is blocked until its tests patch it, as here.
     factory = MagicMock()
     monkeypatch.setattr(psycopg2.pool, "ThreadedConnectionPool", factory)
     assert psycopg2.pool.ThreadedConnectionPool(1, 2, DSN) is factory.return_value

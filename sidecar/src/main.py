@@ -35,10 +35,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive_seeder
 from auth import weak_secret_names
 from config import settings
-from db import drain_pool, is_db_healthy, verify_connection
+from db import is_db_healthy
 from health import start_health_server
 from logger_setup import log
-from sentry_setup import capture_exception, init_sentry
+from sentry_setup import init_sentry
 
 _shutting_down = False
 
@@ -53,15 +53,15 @@ def shutdown(signum: int, frame: object) -> None:
     sig_name = signal.Signals(signum).name
     log.info("Shutting down gracefully (signal: %s)", sig_name)
 
-    # Give in-flight requests a moment to complete
+    # Give in-flight requests a moment to complete. No connection to close:
+    # each database probe opens its own and closes it.
     time.sleep(1)
-    drain_pool()
     log.info("Shutdown complete")
     sys.exit(0)
 
 
 def main() -> None:
-    """Main entry point: verify env, connect DB, start the HTTP server."""
+    """Main entry point: verify env, start the HTTP server, then probe the DB."""
     log.info("Sidecar starting")
 
     # Initialize Sentry first so any later failures get reported.
@@ -97,27 +97,6 @@ def main() -> None:
     # short-circuits /takeit/explain when disabled or when ML deps are
     # missing, leaving the rest of the sidecar unaffected.
 
-    # Verify the database connection — NON-fatal. SHAP (/takeit/*) and
-    # the archive (/archive/*) don't touch Neon, so a Neon outage during
-    # a restart must not keep them down. Report it and keep booting;
-    # /health keeps reporting db:false (503) until Neon is reachable,
-    # which is the honest readiness signal.
-    try:
-        verify_connection()
-    except Exception as exc:  # any DB failure is non-fatal here
-        # Type only — never str(exc): psycopg2 messages can echo DSN parts.
-        # The type separates a bad config (e.g. ProgrammingError) from an
-        # outage (OperationalError) in the Railway logs.
-        log.warning(
-            "Database unreachable at boot (%s); continuing without it",
-            type(exc).__name__,
-        )
-        capture_exception(
-            exc,
-            context={"phase": "boot_verify_connection"},
-            tags={"component": "main", "check": "db"},
-        )
-
     # Build the archive seed callable when the required env is present.
     # Absence of either var disables the POST /admin/seed-archive endpoint;
     # the handler returns 401 (see health.do_POST) rather than a confusing 500.
@@ -149,6 +128,18 @@ def main() -> None:
     # Register signal handlers
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
+
+    # Only now touch Neon, and NON-fatally: SHAP (/takeit/*) and the archive
+    # (/archive/*) don't use it, so a Neon outage during a restart must not
+    # keep them down, and the server and the signal handlers are already in
+    # place. The probe is bounded (db.PROBE_WALL_S), so SIGTERM is handled
+    # within that long. It has already reported a failure to Sentry, once;
+    # /health keeps answering 503 until Neon is reachable, which is the honest
+    # readiness signal.
+    if is_db_healthy():
+        log.info("Database reachable")
+    else:
+        log.warning("Database unreachable at boot; continuing without it")
 
     wait_for_shutdown()
 

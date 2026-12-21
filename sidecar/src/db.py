@@ -1,230 +1,212 @@
-"""PostgreSQL connection pool and query helpers for the sidecar.
+"""The sidecar's one Neon connection: the /health database probe.
 
-Uses psycopg2 (not @neondatabase/serverless) since this runs on Railway,
-not Vercel serverless. Connection pooling via psycopg2.pool.
+Neon serves no route here (SHAP and the archive don't read it), so the probe is
+a liveness signal only. Each probe opens a fresh connection, runs
+``SELECT 1`` and closes it. There is no pool: an idle pooled connection that
+Neon dropped during a suspend failed the first probe after it, and a pool's
+lock was held through a slow connect.
+
+Three bounds keep a bad Neon from becoming a bad sidecar:
+
+- libpq and Postgres time out what they can see: ``connect_timeout`` for the
+  handshake, ``tcp_user_timeout`` and keepalives for a peer that stops
+  acknowledging, ``statement_timeout`` for the query.
+- A wall clock (``PROBE_WALL_S``) covers what those settings cannot: a server
+  that accepted the connection and then stopped answering, and
+  ``connect_timeout`` applying per resolved address. The probe runs on its own
+  thread, and a caller waits for it at most that long.
+- One probe runs at a time. Callers that find one in flight wait on it. A probe
+  still running past the wall counts as a failure, and no new one starts until
+  it ends, so at most one stuck connection exists.
+
+A verdict younger than ``RESULT_TTL_S`` is returned without probing, so
+unauthenticated ``/health`` calls cannot flood Neon with connections.
 """
 
 from __future__ import annotations
 
-import time
-from collections.abc import Generator
-from contextlib import contextmanager
-from typing import Any
+from dataclasses import dataclass
+from threading import Event, Lock, Thread
+from time import monotonic
 
 import psycopg2
-import psycopg2.pool
 
-from logger_setup import log
+# The longest a caller waits on a probe.
+PROBE_WALL_S = 6.0
 
-_pool: psycopg2.pool.ThreadedConnectionPool | None = None
+# A verdict younger than this is returned without probing.
+RESULT_TTL_S = 5.0
 
-# Default timeout for borrowing a connection from the pool. If the pool
-# is saturated (all maxconn connections are in use), the borrow will
-# fail with PoolTimeoutError after this many seconds rather than
-# blocking the calling thread forever. See SIDE-005.
-DEFAULT_GETCONN_TIMEOUT_S = 10.0
-
-# Log a warning when a borrow takes longer than this threshold. This
-# is the early-warning signal for pool saturation before the full
-# timeout kicks in.
-SLOW_GETCONN_WARNING_MS = 1000
-
-# Short borrow timeout used ONLY by the /health probe. If every pooled
-# connection is busy, the default 10s timeout would hang the probe and
-# then return False -> HTTP 503 -> Railway may restart a HEALTHY-but-busy
-# container. A 2s deadline fails fast; pool saturation is then reported
-# as healthy-but-busy (see is_db_healthy). See Finding E.
-HEALTH_PROBE_TIMEOUT_S = 2.0
+# A failure that follows a failure is reported to Sentry at most this often.
+# The first failure after a success is always reported.
+REPORT_INTERVAL_S = 600.0
 
 
-class PoolTimeoutError(RuntimeError):
-    """Raised when `get_conn` fails to borrow a connection in time."""
+class _Probe:
+    """One probe: the thread that runs it, and the callers waiting on it."""
+
+    def __init__(self, started: float) -> None:
+        self.started = started
+        # Set when the thread has ended.
+        self.done = Event()
+        # The verdict, set once under `_lock`: by the thread when it ends, or
+        # by the first caller whose wait ran out, whichever comes first.
+        self.ok: bool | None = None
+        # The failure still to report. The first caller to see it takes it.
+        self.report: Exception | None = None
+        # What the thread raised that is not an Exception. It goes back to the
+        # callers unchanged, and no verdict is counted.
+        self.fatal: BaseException | None = None
 
 
-def get_pool() -> psycopg2.pool.ThreadedConnectionPool:
-    """Lazy-init a threaded connection pool."""
-    global _pool
-    if _pool is None or _pool.closed:
-        from config import settings
+@dataclass
+class _ProbeState:
+    """What persists between probes. All of it is read and written under `_lock`.
 
-        # Strip options from DSN — Neon's pooler rejects startup
-        # parameters like statement_timeout. Set timeout per-query instead.
-        dsn = settings.database_url.split("?")[0]
-        # TCP keepalives let the kernel notice a server-side SSL/TCP drop
-        # before the next query lands on a dead socket. Neon silently tears
-        # down idle pooler connections (the pool sits quiet between
-        # /health probes); without keepalives, the first borrow after
-        # that gap raises ``OperationalError: SSL connection has been
-        # closed unexpectedly``. With these settings the kernel probes
-        # every 30s + 10s*5 = ~80s after each idle window, so the broken
-        # socket is detected and the pool's ``putconn(close=True)`` path
-        # can discard it before the next borrow.
-        # See SENTRY-EMERALD-DESERT-6X / -2C.
-        _pool = psycopg2.pool.ThreadedConnectionPool(
-            minconn=1,
-            maxconn=5,
-            dsn=dsn,
+    Bounded by construction: one probe, one verdict, two floats and a flag.
+    """
+
+    probe: _Probe | None = None  # in flight, if any
+    ok: bool | None = None  # the last verdict
+    ok_at: float = 0.0  # when it was reached
+    failing: bool = False  # the last verdict was a failure
+    reported_at: float = 0.0  # when a failure was last reported
+
+
+_lock = Lock()
+_state = _ProbeState()
+
+
+def _select_one() -> None:
+    """Open a fresh connection, run the probe query in one transaction, close it."""
+    from config import settings
+
+    # Without the query string: Neon's transaction pooler rejects startup
+    # options, so nothing may ride in the DSN. The statement timeout is set
+    # with SET LOCAL below, which works with or without the pooler.
+    dsn = settings.database_url.split("?")[0]
+    conn = None
+    try:
+        conn = psycopg2.connect(
+            dsn,
             sslmode="require",
+            connect_timeout=3,
+            # The kernel notices a server-side drop, and a peer that stops
+            # acknowledging data (tcp_user_timeout, in milliseconds), before
+            # the wall bound has to.
             keepalives=1,
             keepalives_idle=30,
             keepalives_interval=10,
             keepalives_count=5,
+            tcp_user_timeout=5000,
         )
-        log.info("Database pool created")
-    return _pool
-
-
-def _getconn_with_timeout(
-    pool: psycopg2.pool.ThreadedConnectionPool,
-    timeout_s: float,
-) -> Any:
-    """Borrow a connection from the pool with a deadline.
-
-    psycopg2's `ThreadedConnectionPool.getconn()` doesn't support a
-    native timeout — it raises `PoolError` immediately if the pool is
-    exhausted, but only after consuming a lock. We poll it with a short
-    backoff so a transient saturation blip (e.g. one slow query) doesn't
-    immediately kill the caller.
-
-    Raises PoolTimeoutError if no connection becomes available within
-    `timeout_s` seconds. Callers that need to retry should catch this
-    exception and decide whether to back off or fail.
-    """
-    start = time.monotonic()
-    deadline = start + timeout_s
-    backoff_s = 0.005  # 5ms initial poll interval
-
-    while True:
-        try:
-            conn = pool.getconn()
-            elapsed_ms = (time.monotonic() - start) * 1000.0
-            if elapsed_ms > SLOW_GETCONN_WARNING_MS:
-                # Lazy import to avoid a circular dep and to keep
-                # sentry_setup optional (e.g., for unit tests that don't
-                # install sentry_sdk).
-                try:
-                    from sentry_setup import capture_message
-
-                    capture_message(
-                        "db pool getconn was slow",
-                        level="warning",
-                        context={"elapsed_ms": round(elapsed_ms, 1)},
-                    )
-                except Exception:
-                    log.warning("db pool getconn slow: %.1fms", elapsed_ms)
-            return conn
-        except psycopg2.pool.PoolError as exc:
-            # Pool is exhausted. Sleep a bit and retry until the deadline.
-            if time.monotonic() >= deadline:
-                elapsed_ms = (time.monotonic() - start) * 1000.0
-                raise PoolTimeoutError(
-                    f"db pool saturated: could not borrow a connection "
-                    f"within {timeout_s:.1f}s (waited {elapsed_ms:.0f}ms)"
-                ) from exc
-            time.sleep(backoff_s)
-            backoff_s = min(backoff_s * 2, 0.2)  # cap at 200ms
-
-
-@contextmanager
-def get_conn(
-    timeout_s: float = DEFAULT_GETCONN_TIMEOUT_S,
-) -> Generator[Any, None, None]:
-    """Borrow a connection from the pool, auto-return on exit.
-
-    Raises `PoolTimeoutError` if the pool is saturated for longer than
-    `timeout_s` seconds. Logs a warning (and reports to Sentry) if a
-    successful borrow took longer than `SLOW_GETCONN_WARNING_MS`
-    milliseconds, so operators see pool pressure building before it
-    turns into full timeouts. See SIDE-005.
-    """
-    pool = get_pool()
-    conn = _getconn_with_timeout(pool, timeout_s)
-    try:
-        yield conn
+        # psycopg2 begins a transaction at the first statement, so SET LOCAL
+        # holds for the SELECT and ends with the connection.
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '2s'")
+            cur.execute("SELECT 1")
+        # End the transaction on purpose, as the pooled helper this replaced
+        # did, so the close below is not a disconnect in the middle of one.
         conn.commit()
-    except Exception:
-        # Rolling back a connection whose socket libpq has already torn
-        # down raises InterfaceError("connection already closed"), which
-        # would mask the real exception (typically OperationalError from
-        # a Neon SSL drop mid-batch). Swallow the rollback failure and
-        # let the original exception propagate via `raise` below. See
-        # SENTRY-EMERALD-DESERT-6S / -2C.
-        try:
-            conn.rollback()
-        except Exception as rollback_exc:
-            log.debug(
-                "rollback after error failed (connection likely dead): %s",
-                rollback_exc,
-            )
-        raise
     finally:
-        # When libpq has marked the connection broken (`conn.closed != 0`,
-        # e.g. SSL drop, server-side disconnect), pass close=True so the
-        # pool discards it rather than handing the same dead socket to
-        # the next caller. Without this, a single network blip can poison
-        # every borrow until the pool happens to recycle.
-        try:
-            pool.putconn(conn, close=bool(conn.closed))
-        except Exception as exc:
-            # Don't let putconn failures mask the real exception. During
-            # shutdown the pool may already be closed (PoolError) — that's
-            # benign and shouldn't replace whatever the caller was raising.
-            log.debug("pool.putconn failed (likely shutdown): %s", exc)
+        if conn is not None:
+            conn.close()
 
 
-def verify_connection() -> None:
-    """Verify the database is reachable."""
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT 1 AS ok")
-        row = cur.fetchone()
-        if not row or row[0] != 1:
-            raise RuntimeError("Database connection verification failed")
-    log.info("Database connection verified")
+def _count(probe: _Probe, error: Exception | None) -> None:
+    """Give ``probe`` its verdict, once, and decide whether to report it.
+
+    The caller holds `_lock`.
+    """
+    if probe.ok is not None:
+        return
+    now = monotonic()
+    probe.ok = error is None
+    _state.ok = probe.ok
+    _state.ok_at = now
+    if error is None:
+        _state.failing = False
+        return
+    if not _state.failing or now - _state.reported_at >= REPORT_INTERVAL_S:
+        _state.reported_at = now
+        probe.report = error
+    _state.failing = True
+
+
+def _finish(
+    probe: _Probe, error: Exception | None, fatal: BaseException | None
+) -> None:
+    """End a probe: count it, free the slot, wake the callers.
+
+    Counting and freeing the slot happen in one hold of the lock, so a caller
+    always finds the probe in flight or its verdict, never neither, and a burst
+    of calls cannot start a second connection in the gap.
+    """
+    with _lock:
+        if _state.probe is probe:
+            _state.probe = None
+        if fatal is not None:
+            probe.fatal = fatal
+        else:
+            _count(probe, error)
+    probe.done.set()
+
+
+def _run(probe: _Probe) -> None:
+    """The probe thread."""
+    error: Exception | None = None
+    fatal: BaseException | None = None
+    try:
+        _select_one()
+    except Exception as exc:
+        error = exc
+    except BaseException as exc:
+        # Not ours to judge or hide: the callers get it back (see
+        # `is_db_healthy`), which is how the test suite's no-database guard,
+        # a BaseException, still surfaces from this thread.
+        fatal = exc
+    _finish(probe, error, fatal)
 
 
 def is_db_healthy() -> bool:
-    """Quick health check for the HTTP health endpoint.
+    """Whether Neon answered ``SELECT 1``, within ``PROBE_WALL_S`` at most.
 
-    Distinguishes "pool saturated (alive but busy)" from "DB actually
-    unreachable" so a saturated pool doesn't trip a spurious 503 and a
-    Railway restart of a healthy container (Finding E):
-
-    - Borrows with a SHORT timeout (``HEALTH_PROBE_TIMEOUT_S``) so the
-      probe fails fast instead of hanging the full default 10s.
-    - A ``PoolTimeoutError`` means every pooled connection is in use but
-      the DB itself is reachable -> treat as healthy (return True) and
-      surface a Sentry warning so saturation stays observable.
-    - Any other exception (real connection/query failure) -> False.
+    Returns False for a failed probe, and for one still running at the wall.
+    Either way the failure is reported through ``capture_exception``, at most
+    once per ``REPORT_INTERVAL_S`` (the first failure after a success always).
+    Raises only what is not an ``Exception``, such as the test guard's block.
     """
-    try:
-        with (
-            get_conn(timeout_s=HEALTH_PROBE_TIMEOUT_S) as conn,
-            conn.cursor() as cur,
-        ):
-            cur.execute("SELECT 1")
-            return True
-    except PoolTimeoutError:
-        # Pool is saturated but the DB is alive — do NOT report unhealthy,
-        # or Railway may restart a container that's simply busy.
+    with _lock:
+        now = monotonic()
+        if _state.ok is not None and now - _state.ok_at < RESULT_TTL_S:
+            return _state.ok
+        probe = _state.probe
+        starting = probe is None
+        if probe is None:
+            probe = _state.probe = _Probe(now)
+
+    if starting:
         try:
-            from sentry_setup import capture_message
+            Thread(target=_run, args=(probe,), name="db-probe", daemon=True).start()
+        except Exception as exc:  # e.g. RuntimeError: can't start new thread
+            _finish(probe, exc, None)
 
-            capture_message(
-                "db health probe: pool saturated (healthy but busy)",
-                level="warning",
+    # A caller that joins a probe waits only for what is left of its bound.
+    probe.done.wait(max(0.0, PROBE_WALL_S - (now - probe.started)))
+
+    with _lock:
+        if probe.ok is None and probe.fatal is None:
+            _count(
+                probe,
+                TimeoutError(f"database probe still running after {PROBE_WALL_S:g}s"),
             )
-        except Exception:
-            # Observability must never flip the healthy-but-busy verdict.
-            log.warning("db health probe: pool saturated (healthy but busy)")
-        return True
-    except Exception:
-        return False
+        fatal, ok, report = probe.fatal, probe.ok, probe.report
+        probe.report = None
 
+    if fatal is not None:
+        raise fatal
+    if report is not None:
+        from sentry_setup import capture_exception
 
-def drain_pool() -> None:
-    """Close all connections in the pool."""
-    global _pool
-    if _pool is not None and not _pool.closed:
-        _pool.closeall()
-        _pool = None
-        log.info("Database pool drained")
+        capture_exception(report, tags={"component": "db", "check": "health_probe"})
+    return bool(ok)

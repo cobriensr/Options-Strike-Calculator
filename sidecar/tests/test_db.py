@@ -1,556 +1,521 @@
-"""Tests for sidecar/src/db.py.
+"""Tests for sidecar/src/db.py, the /health database probe.
 
-Scope: pool/borrow semantics, the boot verification query and the
-/health probe, all against mocked psycopg2.
+One probe opens a fresh connection with every timeout set, runs
+SET LOCAL statement_timeout and SELECT 1 in one transaction, and closes the
+connection. A wall-clock bound covers a server that stops answering. One probe
+runs at a time, a result under 5 s old is reused, and a failure reaches Sentry
+at most once per 10 minutes.
 
 Mock strategy:
-- conftest.py provides session-wide mocks for psycopg2 and
-  psycopg2.pool. These are the external-package mocks every test file
-  shares.
-- db.py is imported normally. Its get_conn() context manager is
-  monkeypatched per-test via the mock_conn_pool fixture.
-- No module-level sys.modules clobbering — every patch is per-test
-  via monkeypatch, so sibling test files (test_sentry_setup.py) stay
-  hermetic.
+- conftest.py replaces psycopg2 with a stub whose connect() raises, so an
+  unpatched call fails the run. Each test patches psycopg2.connect itself.
+- Sentry runs through the `sentry_events` in-memory fixture.
+- A fake clock stands in for `db.monotonic` where a test spans seconds. The
+  wall-clock bound is shrunk for the tests that wait on it, never slept
+  through, and a connect that blocks waits on an Event the test sets.
 """
 
 from __future__ import annotations
 
 import sys
-from collections.abc import Generator
-from unittest.mock import MagicMock
+import threading
+import time
+from collections.abc import Iterator
+from typing import NamedTuple
+from unittest.mock import MagicMock, call
 
+import psycopg2
 import pytest
 
 import db
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+PROBE_THREAD = "db-probe"
 
 
-@pytest.fixture()
-def mock_conn_pool(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-    """Replace db.get_conn with a mock context manager yielding a fake conn.
-
-    Returns the inner cursor MagicMock for tests that want to assert
-    against it.
-    """
-    mock_cursor = MagicMock()
-    mock_conn = MagicMock()
-    mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
-    mock_conn.cursor.return_value.__exit__.return_value = None
-
-    fake_context = MagicMock()
-    fake_context.__enter__.return_value = mock_conn
-    fake_context.__exit__.return_value = None
-
-    # db.get_conn accepts a keyword arg (timeout_s) after the SIDE-005
-    # pool-timeout work, so the replacement needs to swallow kwargs.
-    monkeypatch.setattr(db, "get_conn", lambda *args, **kwargs: fake_context)
-    return mock_cursor
+class OperationalError(Exception):
+    """Stand-in for psycopg2.OperationalError (the driver is mocked)."""
 
 
-# ---------------------------------------------------------------------------
-# get_conn — dead-connection handling (SENTRY-EMERALD-DESERT-6S/-2C)
-# ---------------------------------------------------------------------------
+class GuardBlockError(BaseException):
+    """Stands in for the no-database guard's block: not an Exception."""
 
 
-class TestGetConnDeadConnectionHandling:
-    """Verify get_conn doesn't mask the original exception when the
-    connection has been torn down by libpq (Neon SSL drop), and that
-    broken connections are discarded from the pool rather than handed
-    back to the next caller.
+class _Clock:
+    """A clock the test moves by hand."""
 
-    These tests bypass the per-test `mock_conn_pool` fixture (which
-    replaces get_conn wholesale) and instead patch the pool layer so
-    the real get_conn body executes.
-    """
+    def __init__(self) -> None:
+        self.now = 1000.0
 
-    @pytest.fixture
-    def fake_pool_with_conn(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> tuple[MagicMock, MagicMock]:
-        """Install a fake pool whose getconn() returns a controllable conn.
+    def __call__(self) -> float:
+        return self.now
 
-        Returns (pool, conn) so each test can configure side effects on
-        the conn (rollback raising, closed != 0, etc.) and assert on
-        pool.putconn calls.
-        """
-        conn = MagicMock()
-        conn.closed = 0  # default: healthy
-        pool = MagicMock()
-        pool.getconn.return_value = conn
-        monkeypatch.setattr(db, "get_pool", lambda: pool)
-        return pool, conn
-
-    def test_original_exception_propagates_when_rollback_succeeds(
-        self, fake_pool_with_conn: tuple[MagicMock, MagicMock]
-    ) -> None:
-        """Baseline: when the body raises and rollback succeeds, the
-        body's exception is what reaches the caller (not the rollback)."""
-        _pool, conn = fake_pool_with_conn
-
-        with pytest.raises(RuntimeError, match="body boom"), db.get_conn() as _:
-            raise RuntimeError("body boom")
-
-        conn.rollback.assert_called_once()
-
-    def test_rollback_failure_does_not_mask_original_exception(
-        self, fake_pool_with_conn: tuple[MagicMock, MagicMock]
-    ) -> None:
-        """The bug from SENTRY-EMERALD-DESERT-6S: when the body raises
-        OperationalError (Neon SSL drop) and rollback then raises
-        InterfaceError (connection already closed), the InterfaceError
-        used to mask the real cause. The OperationalError must reach
-        the caller now."""
-        _pool, conn = fake_pool_with_conn
-        conn.rollback.side_effect = RuntimeError(
-            "InterfaceError: connection already closed"
-        )
-
-        with pytest.raises(RuntimeError, match="ssl drop"), db.get_conn() as _:
-            raise RuntimeError("ssl drop")
-
-        conn.rollback.assert_called_once()
-
-    def test_broken_connection_is_discarded_from_pool(
-        self, fake_pool_with_conn: tuple[MagicMock, MagicMock]
-    ) -> None:
-        """When libpq marks the connection broken (conn.closed != 0),
-        putconn must be called with close=True so the pool drops it
-        instead of handing the dead socket to the next caller."""
-        pool, conn = fake_pool_with_conn
-        conn.closed = 2  # libpq's "broken connection" state
-        conn.rollback.side_effect = RuntimeError("connection already closed")
-
-        with pytest.raises(RuntimeError), db.get_conn() as _:
-            raise RuntimeError("ssl drop")
-
-        pool.putconn.assert_called_once_with(conn, close=True)
-
-    def test_healthy_connection_returned_to_pool_with_close_false(
-        self, fake_pool_with_conn: tuple[MagicMock, MagicMock]
-    ) -> None:
-        """Regression guard: don't churn the pool when nothing is wrong.
-        On the success path (no exception, conn.closed == 0), putconn
-        must be called with close=False so the connection is reused."""
-        pool, conn = fake_pool_with_conn
-
-        with db.get_conn() as _:
-            pass
-
-        conn.commit.assert_called_once()
-        pool.putconn.assert_called_once_with(conn, close=False)
-
-    def test_putconn_failure_during_shutdown_is_swallowed(
-        self, fake_pool_with_conn: tuple[MagicMock, MagicMock]
-    ) -> None:
-        """During shutdown the pool may already be closed; putconn then
-        raises PoolError. That must not replace the body's exception."""
-        pool, _conn = fake_pool_with_conn
-        pool.putconn.side_effect = RuntimeError("connection pool is closed")
-
-        with pytest.raises(RuntimeError, match="body boom"), db.get_conn() as _:
-            raise RuntimeError("body boom")
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
-# ---------------------------------------------------------------------------
-# get_pool — lazy init + re-init when closed
-# ---------------------------------------------------------------------------
+class _Blocked(NamedTuple):
+    connect: MagicMock
+    gate: threading.Event
+    entered: threading.Event
 
 
-class TestGetPool:
-    """Cover the lazy-init and re-init paths in `get_pool`.
+def _probe_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == PROBE_THREAD]
 
-    Each test resets `db._pool` so the prior test's pool doesn't bleed in.
-    We patch `psycopg2.pool.ThreadedConnectionPool` to avoid touching the
-    real driver, and stub `config.settings.database_url` via a fake module
-    so the lazy `from config import settings` call lands on our value.
+
+@pytest.fixture(autouse=True)
+def _fresh_probe_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test starts with no probe in flight and no result."""
+    monkeypatch.setattr(db, "_state", db._ProbeState())
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(db, "monotonic", fake)
+    return fake
+
+
+@pytest.fixture
+def connect(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """psycopg2.connect, patched to return a connection whose cursor answers."""
+    mock = MagicMock(name="connect", return_value=MagicMock(name="connection"))
+    monkeypatch.setattr(psycopg2, "connect", mock)
+    return mock
+
+
+def _cursor(connect: MagicMock) -> MagicMock:
+    return connect.return_value.cursor.return_value.__enter__.return_value
+
+
+def _fail_every_connect(connect: MagicMock) -> None:
+    """Make each connect raise a NEW error.
+
+    The SDK drops an exception object it is given twice in a row, so one shared
+    instance would hide a second report from these tests.
     """
 
-    @pytest.fixture(autouse=True)
-    def _reset_pool(self) -> Generator[None, None, None]:
-        """Restore db._pool to None before and after each test in this class."""
-        original = db._pool
-        db._pool = None
-        yield
-        db._pool = original
+    def refuse(*_args: object, **_kwargs: object) -> MagicMock:
+        raise OperationalError("could not connect to server")
 
-    @pytest.fixture
-    def fake_threaded_pool(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-        """Patch the ThreadedConnectionPool factory to a MagicMock."""
-        import psycopg2.pool
+    connect.side_effect = refuse
 
-        factory = MagicMock()
-        factory.return_value = MagicMock()
-        monkeypatch.setattr(psycopg2.pool, "ThreadedConnectionPool", factory)
-        return factory
 
-    @pytest.fixture
-    def fake_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Inject a fake `config` module exposing settings.database_url."""
+@pytest.fixture
+def blocked_connect(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Blocked]:
+    """A connect that blocks until the test opens the gate.
+
+    The wait has its own 10 s bound, and the teardown opens the gate and joins
+    the probe thread, so a failed test leaves nothing running.
+    """
+    gate = threading.Event()
+    entered = threading.Event()
+    connection = MagicMock(name="connection")
+
+    def block(*_args: object, **_kwargs: object) -> MagicMock:
+        entered.set()
+        gate.wait(timeout=10)
+        return connection
+
+    mock = MagicMock(name="connect", side_effect=block)
+    monkeypatch.setattr(psycopg2, "connect", mock)
+    yield _Blocked(mock, gate, entered)
+    gate.set()
+    for thread in _probe_threads():
+        thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# The probe itself
+# ---------------------------------------------------------------------------
+
+
+class TestProbeQuery:
+    def test_connects_with_every_timeout_and_without_the_query_string(
+        self, monkeypatch: pytest.MonkeyPatch, connect: MagicMock
+    ) -> None:
+        """A fresh connection per probe. The DSN loses its query string (Neon's
+        pooler rejects startup options), and the timeouts are keyword
+        arguments: connect_timeout for the handshake, tcp_user_timeout for a
+        peer that stops acknowledging, and keepalives for a silent drop."""
         fake_config = MagicMock()
         fake_config.settings.database_url = "postgresql://u:p@host/db?sslmode=require"
         monkeypatch.setitem(sys.modules, "config", fake_config)
 
-    def test_lazy_init_creates_pool_with_stripped_dsn(
-        self,
-        fake_threaded_pool: MagicMock,
-        fake_settings: None,
-    ) -> None:
-        """First call should construct a pool, stripping query params from
-        the DSN (Neon's pooler rejects startup params like statement_timeout)."""
-        pool = db.get_pool()
+        assert db.is_db_healthy() is True
 
-        assert pool is fake_threaded_pool.return_value
-        fake_threaded_pool.assert_called_once()
-        kwargs = fake_threaded_pool.call_args.kwargs
-        assert kwargs["minconn"] == 1
-        assert kwargs["maxconn"] == 5
-        assert kwargs["sslmode"] == "require"
-        # `?sslmode=require` portion must be stripped before psycopg2 sees it.
-        assert kwargs["dsn"] == "postgresql://u:p@host/db"
-
-    def test_lazy_init_enables_tcp_keepalives(
-        self,
-        fake_threaded_pool: MagicMock,
-        fake_settings: None,
-    ) -> None:
-        """Pin the libpq keepalive params so the kernel can detect a
-        server-side SSL drop before the next query lands on a dead socket.
-        Without these, Neon idling the pooled connection over the
-        Fri-4pm-to-Sun-5pm-CT futures gap raises
-        ``OperationalError: SSL connection has been closed unexpectedly``
-        on the first batch after open. See SENTRY-EMERALD-DESERT-6X."""
-        db.get_pool()
-        kwargs = fake_threaded_pool.call_args.kwargs
-        assert kwargs["keepalives"] == 1
-        assert kwargs["keepalives_idle"] == 30
-        assert kwargs["keepalives_interval"] == 10
-        assert kwargs["keepalives_count"] == 5
-
-    def test_returns_same_pool_on_repeated_calls(
-        self,
-        fake_threaded_pool: MagicMock,
-        fake_settings: None,
-    ) -> None:
-        """Lazy init should be a one-shot — second call must reuse."""
-        first = db.get_pool()
-        # Mark it as not-closed so the re-init branch is skipped.
-        first.closed = False
-        second = db.get_pool()
-        assert first is second
-        assert fake_threaded_pool.call_count == 1
-
-    def test_reinit_when_pool_closed(
-        self,
-        fake_threaded_pool: MagicMock,
-        fake_settings: None,
-    ) -> None:
-        """If a prior pool is `closed`, get_pool must construct a new one."""
-        fake_threaded_pool.side_effect = [
-            MagicMock(closed=True),  # first pool, will be observed as closed
-            MagicMock(closed=False),  # second pool, the replacement
-        ]
-        first = db.get_pool()
-        assert first.closed is True
-        second = db.get_pool()
-        assert second is not first
-        assert fake_threaded_pool.call_count == 2
-
-
-# ---------------------------------------------------------------------------
-# _getconn_with_timeout — slow-borrow warning + retry-on-PoolError
-# ---------------------------------------------------------------------------
-
-
-class TestGetConnWithTimeout:
-    """Cover the slow-borrow Sentry warning and the PoolError retry loop."""
-
-    def test_fast_borrow_returns_immediately(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The happy path: getconn returns instantly, no warning fires."""
-        # monotonic returns the same value on each call -> elapsed_ms == 0
-        monkeypatch.setattr(db.time, "monotonic", lambda: 100.0)
-        conn = MagicMock()
-        pool = MagicMock()
-        pool.getconn.return_value = conn
-
-        captured: list[str] = []
-        monkeypatch.setattr(
-            "sentry_setup.capture_message",
-            lambda msg, **_kw: captured.append(msg),
+        connect.assert_called_once_with(
+            "postgresql://u:p@host/db",
+            sslmode="require",
+            connect_timeout=3,
+            keepalives=1,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=5,
+            tcp_user_timeout=5000,
         )
 
-        result = db._getconn_with_timeout(pool, timeout_s=10.0)
-
-        assert result is conn
-        assert captured == []
-
-    def test_slow_borrow_triggers_sentry_warning(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_sets_the_statement_timeout_before_select_one_in_one_transaction(
+        self, connect: MagicMock
     ) -> None:
-        """When elapsed_ms > SLOW_GETCONN_WARNING_MS (1000), forward to Sentry."""
-        # Two calls to monotonic: start=0, after-getconn=2.5s -> 2500ms
-        ticks = iter([0.0, 2.5])
-        monkeypatch.setattr(db.time, "monotonic", lambda: next(ticks))
-        conn = MagicMock()
-        pool = MagicMock()
-        pool.getconn.return_value = conn
+        assert db.is_db_healthy() is True
 
-        captured: list[tuple[str, dict]] = []
-
-        def fake_capture(msg: str, **kwargs: object) -> None:
-            captured.append((msg, kwargs))
-
-        monkeypatch.setattr("sentry_setup.capture_message", fake_capture)
-
-        result = db._getconn_with_timeout(pool, timeout_s=10.0)
-
-        assert result is conn
-        assert len(captured) == 1
-        msg, kwargs = captured[0]
-        assert "slow" in msg.lower()
-        assert kwargs.get("level") == "warning"
-        # Round to one decimal — matches the call site.
-        assert kwargs.get("context") == {"elapsed_ms": 2500.0}
-
-    def test_slow_borrow_sentry_failure_falls_back_to_log(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """If the sentry import/call raises, the warning still goes to the
-        local log (covered) and the connection is still returned."""
-        ticks = iter([0.0, 2.0])
-        monkeypatch.setattr(db.time, "monotonic", lambda: next(ticks))
-        conn = MagicMock()
-        pool = MagicMock()
-        pool.getconn.return_value = conn
-
-        def boom(*_a: object, **_kw: object) -> None:
-            raise RuntimeError("sentry not available")
-
-        monkeypatch.setattr("sentry_setup.capture_message", boom)
-
-        # Must not raise — the slow path swallows sentry failures.
-        result = db._getconn_with_timeout(pool, timeout_s=10.0)
-        assert result is conn
-
-    def test_pool_error_retries_then_succeeds(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """PoolError on first borrow should sleep+retry, then succeed."""
-        import psycopg2.pool
-
-        # Three monotonic reads: initial start, deadline-check after 1st
-        # PoolError (still inside deadline), and elapsed-ms read on the
-        # successful borrow path. Keep all values < timeout to skip the
-        # slow-warning branch.
-        ticks = iter([0.0, 0.001, 0.002, 0.003, 0.004])
-        monkeypatch.setattr(db.time, "monotonic", lambda: next(ticks))
-
-        sleeps: list[float] = []
-        monkeypatch.setattr(db.time, "sleep", lambda s: sleeps.append(s))
-
-        conn = MagicMock()
-        pool = MagicMock()
-        pool.getconn.side_effect = [
-            psycopg2.pool.PoolError("exhausted"),
-            conn,
+        connection = connect.return_value
+        assert _cursor(connect).execute.call_args_list == [
+            call("SET LOCAL statement_timeout = '2s'"),
+            call("SELECT 1"),
         ]
+        # One cursor on one connection, and no autocommit: SET LOCAL only
+        # holds inside the transaction the SELECT runs in.
+        connection.cursor.assert_called_once()
+        assert connection.autocommit is not True
 
-        result = db._getconn_with_timeout(pool, timeout_s=10.0)
-
-        assert result is conn
-        assert sleeps == [0.005]  # initial backoff_s
-        assert pool.getconn.call_count == 2
-
-    def test_pool_error_past_deadline_raises_pool_timeout(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_closes_the_connection_when_the_probe_passes(
+        self, connect: MagicMock
     ) -> None:
-        """When PoolError persists past the deadline, raise PoolTimeoutError."""
-        import psycopg2.pool
-
-        # start=0, then deadline-check returns 5.0 (past the 1s timeout),
-        # then a final elapsed-ms read inside the raise.
-        ticks = iter([0.0, 5.0, 5.001])
-        monkeypatch.setattr(db.time, "monotonic", lambda: next(ticks))
-        monkeypatch.setattr(db.time, "sleep", lambda s: None)
-
-        pool = MagicMock()
-        pool.getconn.side_effect = psycopg2.pool.PoolError("exhausted")
-
-        with pytest.raises(db.PoolTimeoutError, match="db pool saturated"):
-            db._getconn_with_timeout(pool, timeout_s=1.0)
-
-
-# ---------------------------------------------------------------------------
-# verify_connection
-# ---------------------------------------------------------------------------
-
-
-class TestVerifyConnection:
-    def test_happy_path_returns_none(self, mock_conn_pool: MagicMock) -> None:
-        """SELECT 1 returning (1,) means the DB is reachable."""
-        mock_conn_pool.fetchone.return_value = (1,)
-        # Must not raise.
-        db.verify_connection()
-        mock_conn_pool.execute.assert_called_once()
-        sql = mock_conn_pool.execute.call_args[0][0]
-        assert "SELECT 1" in sql
-
-    def test_no_row_raises_runtime_error(self, mock_conn_pool: MagicMock) -> None:
-        mock_conn_pool.fetchone.return_value = None
-        with pytest.raises(
-            RuntimeError, match="Database connection verification failed"
-        ):
-            db.verify_connection()
-
-    def test_wrong_row_raises_runtime_error(self, mock_conn_pool: MagicMock) -> None:
-        mock_conn_pool.fetchone.return_value = (0,)
-        with pytest.raises(
-            RuntimeError, match="Database connection verification failed"
-        ):
-            db.verify_connection()
-
-
-# ---------------------------------------------------------------------------
-# is_db_healthy
-# ---------------------------------------------------------------------------
-
-
-class TestIsDbHealthy:
-    def test_returns_true_on_success(self, mock_conn_pool: MagicMock) -> None:
         assert db.is_db_healthy() is True
+        # The transaction ends on purpose, then the connection is closed.
+        connect.return_value.commit.assert_called_once_with()
+        connect.return_value.close.assert_called_once_with()
 
-    def test_returns_false_on_exception(self, mock_conn_pool: MagicMock) -> None:
-        mock_conn_pool.execute.side_effect = RuntimeError("connection reset")
-        assert db.is_db_healthy() is False
-
-    def test_uses_short_timeout_for_fast_fail(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_closes_the_connection_when_the_query_fails(
+        self, connect: MagicMock
     ) -> None:
-        """The probe must borrow with a SHORT timeout so a saturated pool
-        fails fast (Finding E) rather than hanging the full default 10s
-        and tripping a spurious 503 -> Railway restart."""
-        calls: list[dict] = []
-
-        def fake_get_conn(*_a: object, **kwargs: object) -> MagicMock:
-            calls.append(dict(kwargs))
-            ctx = MagicMock()
-            ctx.__enter__.return_value = MagicMock()
-            ctx.__exit__.return_value = None
-            return ctx
-
-        monkeypatch.setattr(db, "get_conn", fake_get_conn)
-
-        db.is_db_healthy()
-
-        assert len(calls) == 1
-        timeout = calls[0].get("timeout_s")
-        assert timeout is not None
-        # Strictly shorter than the default borrow timeout.
-        assert timeout < db.DEFAULT_GETCONN_TIMEOUT_S
-
-    def test_pool_saturated_returns_true_and_warns(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Finding E: a saturated pool (PoolTimeoutError) means the DB is
-        alive but busy — the probe must return True (busy != dead) and
-        surface a Sentry warning so saturation stays observable."""
-
-        def boom_get_conn(*_a: object, **_kw: object) -> MagicMock:
-            raise db.PoolTimeoutError("db pool saturated")
-
-        monkeypatch.setattr(db, "get_conn", boom_get_conn)
-
-        captured: list[tuple[str, dict]] = []
-        monkeypatch.setattr(
-            "sentry_setup.capture_message",
-            lambda msg, **kw: captured.append((msg, kw)),
+        _cursor(connect).execute.side_effect = OperationalError(
+            "canceling statement due to statement timeout"
         )
-
-        assert db.is_db_healthy() is True
-        assert len(captured) == 1
-        msg, kwargs = captured[0]
-        assert kwargs.get("level") == "warning"
-        assert "saturat" in msg.lower() or "busy" in msg.lower()
-
-    def test_pool_saturated_returns_true_even_if_sentry_fails(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The healthy-but-busy verdict must never depend on Sentry — if
-        capture_message raises, still return True."""
-
-        def boom_get_conn(*_a: object, **_kw: object) -> MagicMock:
-            raise db.PoolTimeoutError("db pool saturated")
-
-        monkeypatch.setattr(db, "get_conn", boom_get_conn)
-
-        def boom_sentry(*_a: object, **_kw: object) -> None:
-            raise RuntimeError("sentry SDK exploded")
-
-        monkeypatch.setattr("sentry_setup.capture_message", boom_sentry)
-
-        assert db.is_db_healthy() is True
-
-    def test_real_connection_error_returns_false(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A genuine connection/query error (not pool saturation) means
-        the DB is actually unreachable — return False so the health
-        endpoint reports 503."""
-
-        def boom_get_conn(*_a: object, **_kw: object) -> MagicMock:
-            raise RuntimeError("could not connect to server")
-
-        monkeypatch.setattr(db, "get_conn", boom_get_conn)
 
         assert db.is_db_healthy() is False
 
+        connect.return_value.commit.assert_not_called()
+        connect.return_value.close.assert_called_once_with()
+
+    def test_a_connect_that_fails_has_nothing_to_close(
+        self, connect: MagicMock
+    ) -> None:
+        connect.side_effect = OperationalError("could not connect to server")
+
+        assert db.is_db_healthy() is False
+
+        connect.return_value.close.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "get_conn",
+            "get_pool",
+            "_getconn_with_timeout",
+            "PoolTimeoutError",
+            "verify_connection",
+            "drain_pool",
+            "DEFAULT_GETCONN_TIMEOUT_S",
+            "SLOW_GETCONN_WARNING_MS",
+            "HEALTH_PROBE_TIMEOUT_S",
+        ],
+    )
+    def test_the_pool_is_gone(self, name: str) -> None:
+        assert not hasattr(db, name)
+
 
 # ---------------------------------------------------------------------------
-# drain_pool
+# Reusing a result
 # ---------------------------------------------------------------------------
 
 
-class TestDrainPool:
-    """Cover drain_pool with both an active and an already-drained pool.
+class TestResultReuse:
+    def test_a_result_under_five_seconds_old_is_returned_without_probing(
+        self, clock: _Clock, connect: MagicMock
+    ) -> None:
+        assert db.is_db_healthy() is True
+        assert connect.call_count == 1
 
-    Each test snapshots and restores `db._pool` so it doesn't leak into
-    sibling tests that depend on get_conn / get_pool fixtures.
-    """
+        clock.advance(4.999)
+        assert db.is_db_healthy() is True
+        assert connect.call_count == 1
 
-    @pytest.fixture(autouse=True)
-    def _snapshot_pool(self) -> Generator[None, None, None]:
-        original = db._pool
-        yield
-        db._pool = original
+        # Five seconds old is no longer reused.
+        clock.advance(0.001)
+        assert db.is_db_healthy() is True
+        assert connect.call_count == 2
 
-    def test_drains_active_pool_and_resets_to_none(self) -> None:
-        fake_pool = MagicMock()
-        fake_pool.closed = False
-        db._pool = fake_pool
+    def test_a_failed_result_is_reused_too(
+        self, clock: _Clock, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        connect.side_effect = OperationalError("could not connect to server")
 
-        db.drain_pool()
+        assert db.is_db_healthy() is False
+        clock.advance(1)
+        assert db.is_db_healthy() is False
 
-        fake_pool.closeall.assert_called_once()
-        assert db._pool is None
+        assert connect.call_count == 1
+        assert len(transport.events()) == 1
 
-    def test_noop_when_pool_is_none(self) -> None:
-        db._pool = None
-        # Must not raise — the early-return guard handles this.
-        db.drain_pool()
-        assert db._pool is None
 
-    def test_noop_when_pool_already_closed(self) -> None:
-        fake_pool = MagicMock()
-        fake_pool.closed = True
-        db._pool = fake_pool
+# ---------------------------------------------------------------------------
+# One probe at a time
+# ---------------------------------------------------------------------------
 
-        db.drain_pool()
 
-        fake_pool.closeall.assert_not_called()
-        # _pool is left as the closed pool (not reset) — covered by code path.
-        assert db._pool is fake_pool
+class TestOneProbeAtATime:
+    def test_ten_concurrent_calls_make_one_connect(
+        self, monkeypatch: pytest.MonkeyPatch, blocked_connect: _Blocked
+    ) -> None:
+        """The connect blocks until every caller is inside is_db_healthy, so
+        nine of them must find the first one's probe in flight and wait on it.
+
+        Each caller reads the clock once under the probe lock, which is how
+        the test knows it is inside; the worker thread's own reads don't count.
+        """
+        callers = 10
+        inside: set[str] = set()
+        all_inside = threading.Event()
+        guard = threading.Lock()
+
+        def clock() -> float:
+            name = threading.current_thread().name
+            if name.startswith("caller-"):
+                with guard:
+                    inside.add(name)
+                    if len(inside) == callers:
+                        all_inside.set()
+            return 1000.0
+
+        monkeypatch.setattr(db, "monotonic", clock)
+        results: list[bool] = []
+        threads = [
+            threading.Thread(
+                target=lambda: results.append(db.is_db_healthy()), name=f"caller-{i}"
+            )
+            for i in range(callers)
+        ]
+        for thread in threads:
+            thread.start()
+
+        assert all_inside.wait(timeout=5)
+        assert blocked_connect.entered.wait(timeout=5)
+        blocked_connect.gate.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        assert not any(thread.is_alive() for thread in threads)
+        assert results == [True] * callers
+        assert blocked_connect.connect.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# The wall-clock bound
+# ---------------------------------------------------------------------------
+
+
+class TestWallClockBound:
+    def test_a_blocked_connect_answers_false_within_the_bound(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        blocked_connect: _Blocked,
+        sentry_events,
+    ) -> None:
+        transport = sentry_events()
+        monkeypatch.setattr(db, "PROBE_WALL_S", 0.2)
+
+        started = time.perf_counter()
+        assert db.is_db_healthy() is False
+        elapsed = time.perf_counter() - started
+
+        # The gate would hold the connect for 10 s: the answer came from the bound.
+        assert elapsed < 5
+        # The probe thread has, or soon will have, entered the blocked connect.
+        assert blocked_connect.entered.wait(timeout=5)
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "TimeoutError"
+
+    def test_a_second_call_while_the_connect_is_blocked_makes_no_new_connect(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        blocked_connect: _Blocked,
+        sentry_events,
+    ) -> None:
+        """With result reuse off, the second call has only the in-flight probe
+        to look at, which has outlived the bound. It answers False at once,
+        files nothing more, and starts no second connection. Once the stuck
+        probe ends, the next call probes again."""
+        transport = sentry_events()
+        monkeypatch.setattr(db, "PROBE_WALL_S", 0.5)
+        monkeypatch.setattr(db, "RESULT_TTL_S", 0)
+
+        assert db.is_db_healthy() is False
+        assert blocked_connect.entered.wait(timeout=5)
+        started = time.perf_counter()
+        assert db.is_db_healthy() is False
+        # Not another full bound: the probe is already past it.
+        assert time.perf_counter() - started < 0.4
+
+        assert blocked_connect.connect.call_count == 1
+        assert len(transport.events()) == 1
+
+        blocked_connect.gate.set()
+        for thread in _probe_threads():
+            thread.join(timeout=5)
+        assert not _probe_threads()
+
+        assert db.is_db_healthy() is True
+        assert blocked_connect.connect.call_count == 2
+
+    def test_a_probe_that_ends_after_the_bound_is_still_a_failure(
+        self, monkeypatch: pytest.MonkeyPatch, blocked_connect: _Blocked
+    ) -> None:
+        """The probe was already called a failure when the bound ran out. It
+        finishing later, and well, does not turn that into a pass."""
+        monkeypatch.setattr(db, "PROBE_WALL_S", 0.2)
+
+        assert db.is_db_healthy() is False
+        blocked_connect.gate.set()
+        for thread in _probe_threads():
+            thread.join(timeout=5)
+        assert not _probe_threads()
+
+        assert db.is_db_healthy() is False
+        assert blocked_connect.connect.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+
+class TestFailureReporting:
+    def test_a_connect_that_raises_answers_false_and_files_one_event(
+        self, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        connect.side_effect = OperationalError("could not connect to server")
+
+        assert db.is_db_healthy() is False
+
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "OperationalError"
+        assert event["tags"] == {"component": "db", "check": "health_probe"}
+
+    def test_a_probe_that_passes_files_nothing(
+        self, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+
+        assert db.is_db_healthy() is True
+
+        assert transport.events() == []
+
+    def test_a_second_failure_inside_ten_minutes_files_none(
+        self, clock: _Clock, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        _fail_every_connect(connect)
+
+        assert db.is_db_healthy() is False  # t = 1000: reported
+        clock.now = 1000.0 + db.RESULT_TTL_S
+        assert db.is_db_healthy() is False  # a fresh probe, not reported
+        clock.now = 1599.9
+        assert db.is_db_healthy() is False  # still inside the 10 minutes
+
+        assert connect.call_count == 3
+        assert len(transport.events()) == 1
+
+    def test_a_failure_ten_minutes_after_the_last_report_is_reported_again(
+        self, clock: _Clock, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        _fail_every_connect(connect)
+
+        assert db.is_db_healthy() is False  # t = 1000: reported
+        clock.now = 1600.0
+        assert db.is_db_healthy() is False
+
+        assert len(transport.events()) == 2
+
+    def test_a_failure_after_a_success_files_one_inside_the_window(
+        self, clock: _Clock, connect: MagicMock, sentry_events
+    ) -> None:
+        """The first failure after a success is always reported, even a minute
+        after the last report."""
+        transport = sentry_events()
+        connection = connect.return_value
+        connect.side_effect = [
+            OperationalError("first outage"),
+            connection,
+            OperationalError("second outage"),
+        ]
+
+        assert db.is_db_healthy() is False
+        clock.advance(db.RESULT_TTL_S)
+        assert db.is_db_healthy() is True
+        clock.advance(db.RESULT_TTL_S)
+        assert db.is_db_healthy() is False
+
+        first, second = transport.events()
+        assert first["exception"]["values"][0]["value"] == "first outage"
+        assert second["exception"]["values"][0]["value"] == "second outage"
+
+    def test_a_query_that_fails_is_reported_like_a_connect_that_fails(
+        self, connect: MagicMock, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        _cursor(connect).execute.side_effect = OperationalError("statement timeout")
+
+        assert db.is_db_healthy() is False
+
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["value"] == "statement timeout"
+
+
+# ---------------------------------------------------------------------------
+# What the probe must not swallow, or leave stuck
+# ---------------------------------------------------------------------------
+
+
+class TestBaseExceptionAndThreadStart:
+    def test_a_base_exception_reaches_the_caller_and_is_not_kept(
+        self, connect: MagicMock
+    ) -> None:
+        """The no-database guard raises a BaseException from connect(). The
+        probe runs on another thread, so it hands the exception back to the
+        caller rather than swallow it. Nothing is cached, and no probe is left
+        in flight."""
+        connect.side_effect = GuardBlockError("tests must not connect to a database")
+
+        with pytest.raises(GuardBlockError):
+            db.is_db_healthy()
+
+        assert db._state.probe is None
+        assert db._state.ok is None
+        connect.side_effect = None
+        assert db.is_db_healthy() is True
+
+    def test_a_thread_that_cannot_start_is_a_failure_and_not_a_stuck_probe(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: _Clock,
+        connect: MagicMock,
+        sentry_events,
+    ) -> None:
+        transport = sentry_events()
+
+        class NoThreads:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+            def start(self) -> None:
+                raise RuntimeError("can't start new thread")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(db, "Thread", NoThreads)
+            assert db.is_db_healthy() is False
+
+        connect.assert_not_called()
+        assert db._state.probe is None
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "RuntimeError"
+
+        # Threads work again: the next call, past the reuse window, probes.
+        clock.advance(db.RESULT_TTL_S)
+        assert db.is_db_healthy() is True
+        connect.assert_called_once()
