@@ -40,17 +40,42 @@ Dry run, per alert table, in keyset pages of PAGE_SIZE rows by id:
    row that is off from its stored prob by more than PROB_TOLERANCE is `unpaired`:
    counted, never rewritten. A row with no stored prob, or with features the live
    endpoint would refuse, is unpaired too.
-4. A paired row is planned when its recomputed flags differ in substance from the
-   stored ones (a different name list or order, or a `shap_value` off by more than
-   VALUE_TOLERANCE). Smaller differences are package or platform drift and are
-   left alone, counted as unchanged with the largest drift seen.
+4. Vector check, for what the pairing check cannot see. Isotonic calibration has
+   flat stretches, so a backfilled row's re-derived vector X and its stored
+   features V can calibrate to the same prob and pass the pairing check, while
+   its flags (from `backfill_takeit.py`, which stores the plain bundle version
+   with no suffix, so the version string cannot tell the row apart) explain X.
+   The cron stores, for every flagged entry, `feature_value == float(V[name])`,
+   or null when V's value is null or absent. A paired row whose flags carry any
+   other feature_value (see `values_agree`) came from another vector: it is
+   counted as `other vector` and never rewritten. A paired row whose stored value
+   is not flags at all is counted as `stored value not flags` and never rewritten:
+   the plan could not hold it. Blind spots, which this check does not close: a
+   backfilled row whose X and V differ only in features no flag names, and a row
+   with no flagged entries.
+5. A paired row that passes both is planned when its recomputed flags differ in
+   substance from the stored ones (a different name list or order, or a
+   `shap_value` off by more than VALUE_TOLERANCE). Smaller differences are package
+   or platform drift and are left alone, counted as unchanged with the largest
+   drift seen.
+
+The plan is published as plan.jsonl only when complete: the run writes
+`plan.jsonl.<pid>.partial` and links it to its final name, which fails where a
+plan.jsonl exists, so a plan that appeared meanwhile is never overwritten. The
+last line of a dry run says to copy the plan outside the repo: it is the only
+undo, and `git worktree remove` deletes the gitignored folder it sits in.
 
 Apply and undo write PLAN rows in batches of UPDATE_BATCH, one transaction each,
 `UPDATE ... FROM unnest(...)` guarded by `takeit_top_features = <expected>::jsonb`,
 so a row someone changed since the dry run (or since the apply, for an undo) is
 left alone and counted. A database error stops the run after the last committed
-batch and says what was written. The plan file is the backup: an undo reads the
-same file and writes `old` back where the flags are still `new`.
+batch and says what was written. If the error came from COMMIT, that batch may
+or may not have landed: the report says its outcome is unknown, and running the
+same command again is safe, since rows already written are skipped. Whatever stops
+the run, the report of what was committed is printed. The plan file is the
+backup: an undo reads the same file and writes `old` back where the flags are
+still `new`. A plan whose `new` has an entry that is not a named, numeric
+contribution is refused before anything is written.
 
 Model threads are limited to MODEL_THREADS twice: OMP_NUM_THREADS is set before
 numpy and xgboost are imported (they are imported lazily, after `main` starts),
@@ -64,6 +89,7 @@ import argparse
 import contextlib
 import json
 import logging
+import math
 import os
 import sys
 from collections import Counter
@@ -132,6 +158,7 @@ RETURNING t.id
 """
 
 _PLAN_KEYS = frozenset({"table", "id", "version", "old", "new"})
+_SIDES = ("positive", "negative")
 
 
 # ── comparing flags ────────────────────────────────────────────────────
@@ -140,6 +167,26 @@ _PLAN_KEYS = frozenset({"table", "id", "version", "old", "new"})
 def cut_version(stored: str) -> str:
     """The bundle version in a stored `takeit_model_version`: up to the first `+`."""
     return stored.split("+", 1)[0]
+
+
+def values_agree(stored: object, actual: object) -> bool:
+    """Whether a flag's stored `feature_value` is the number `takeit_features` holds.
+
+    The cron stores `float(V[name])` for a flag, or null when V's value is null or
+    absent. So None agrees with None, and two numbers agree to a float's precision
+    (an int 3 in the features is the float 3.0 in the flag). Anything else is a
+    mismatch: one side null, a boolean or text, NaN or infinity, an integer no
+    float can hold. (`_is_feature_value` is the endpoint's own test for a number or
+    null, so what counts as a value here is what the cron could have sent.)
+    """
+    if stored is None or actual is None:
+        return stored is None and actual is None
+    if not (
+        takeit_server._is_feature_value(stored)
+        and takeit_server._is_feature_value(actual)
+    ):
+        return False
+    return math.isclose(stored, actual, rel_tol=1e-9, abs_tol=0)  # type: ignore[arg-type]
 
 
 def _contributions(flags: object, side: str) -> list[tuple[str, float]] | None:
@@ -171,7 +218,7 @@ def compare_flags(stored: object, recomputed: object) -> tuple[str, float]:
     than VALUE_TOLERANCE. UNCHANGED: anything closer, which is drift.
     """
     largest = 0.0
-    for side in ("positive", "negative"):
+    for side in _SIDES:
         old = _contributions(stored, side)
         new = _contributions(recomputed, side)
         if old is None or new is None or [n for n, _ in old] != [n for n, _ in new]:
@@ -198,6 +245,8 @@ class StoredRow:
 class VersionStats:
     read: int = 0
     unpaired: int = 0
+    other_vector: int = 0
+    not_flags: int = 0
     names_changed: int = 0
     values_changed: int = 0
     unchanged: int = 0
@@ -254,10 +303,31 @@ def _calibrated_probs(bundle: dict, rows: list[StoredRow]) -> list[float]:
     return [float(p) for p in bundle["calibrator"].transform(raw)]
 
 
-def _evaluate(
-    bundle: dict, rows: list[StoredRow]
-) -> tuple[int, list[tuple[StoredRow, dict, str, float]]]:
-    """(rows left unpaired, [(row, recomputed flags, comparison, difference)])."""
+def _same_vector(flags: dict, features: object) -> bool:
+    """Whether every flagged entry's `feature_value` is what the stored `features`
+    hold for its name: the cron stores `float(V[name])` for each one, so a flag with
+    another value was explained from a different vector than V. `flags` is known to
+    be the stored shape."""
+    return all(
+        values_agree(entry.get("feature_value"), features.get(entry["name"]))  # type: ignore[attr-defined]
+        for side in _SIDES
+        for entry in flags[side]
+    )
+
+
+@dataclass
+class Evaluation:
+    """What `_evaluate` made of one version's rows."""
+
+    unpaired: int = 0  # the stored features do not give the stored prob
+    not_flags: int = 0  # paired, but the stored value is not flags
+    other_vector: int = 0  # paired, but its flags carry another vector's values
+    # (row, recomputed flags, comparison, largest shap_value difference)
+    outcomes: list[tuple[StoredRow, dict, str, float]] = field(default_factory=list)
+
+
+def _evaluate(bundle: dict, rows: list[StoredRow]) -> Evaluation:
+    result = Evaluation()
     usable = [
         r
         for r in rows
@@ -267,7 +337,7 @@ def _evaluate(
         )
         is None
     ]
-    unpaired = len(rows) - len(usable)
+    result.unpaired = len(rows) - len(usable)
     paired = []
     if usable:
         for row, prob in zip(usable, _calibrated_probs(bundle, usable), strict=True):
@@ -275,18 +345,31 @@ def _evaluate(
             if abs(prob - row.prob) <= PROB_TOLERANCE:  # type: ignore[operator]
                 paired.append(row)
             else:
-                unpaired += 1
-    if not paired:
-        return unpaired, []
+                result.unpaired += 1
+    # The prob alone does not tie flags to the stored features: calibration has flat
+    # stretches, so another vector can give the same prob. A flag's own feature_value
+    # can, for the flags the row has.
+    explainable = []
+    for row in paired:
+        if any(_contributions(row.flags, side) is None for side in _SIDES):
+            result.not_flags += 1
+        elif not _same_vector(row.flags, row.features):  # type: ignore[arg-type]
+            result.other_vector += 1
+        else:
+            explainable.append(row)
+    if not explainable:
+        return result
     explained = takeit_server._explain_group(
-        bundle, [{"alert_id": r.id, "features": r.features} for r in paired]
+        bundle, [{"alert_id": r.id, "features": r.features} for r in explainable]
     )
-    outcomes = []
-    for row, result in zip(paired, explained, strict=True):
-        new = {"positive": result["top_positive"], "negative": result["top_negative"]}
+    for row, explanation in zip(explainable, explained, strict=True):
+        new = {
+            "positive": explanation["top_positive"],
+            "negative": explanation["top_negative"],
+        }
         kind, difference = compare_flags(row.flags, new)
-        outcomes.append((row, new, kind, difference))
-    return unpaired, outcomes
+        result.outcomes.append((row, new, kind, difference))
+    return result
 
 
 class DryRun:
@@ -321,7 +404,7 @@ class DryRun:
                 stats.skipped[bundle] += len(rows)
                 continue
             try:
-                unpaired, outcomes = _evaluate(bundle, rows)
+                evaluation = _evaluate(bundle, rows)
             except Exception as exc:
                 # The model loaded but cannot score or explain these rows. Say so
                 # once, then skip the version's rows like any other that fails.
@@ -329,8 +412,10 @@ class DryRun:
                 self.bundles[alert_type, version] = LOAD_FAILED
                 stats.skipped[LOAD_FAILED] += len(rows)
                 continue
-            stats.unpaired += unpaired
-            for row, new, kind, difference in outcomes:
+            stats.unpaired += evaluation.unpaired
+            stats.other_vector += evaluation.other_vector
+            stats.not_flags += evaluation.not_flags
+            for row, new, kind, difference in evaluation.outcomes:
                 if kind == UNCHANGED:
                     stats.unchanged += 1
                     stats.largest_drift = max(stats.largest_drift, difference)
@@ -355,7 +440,9 @@ class DryRun:
             lines += [
                 f"{table} {version!r}",
                 f"  read {s.read} | unpaired {s.unpaired}"
-                f" | names/order changed {s.names_changed}"
+                f" | other vector {s.other_vector}"
+                f" | stored value not flags {s.not_flags}",
+                f"  names/order changed {s.names_changed}"
                 f" | values changed {s.values_changed}"
                 f" | unchanged {s.unchanged} (largest drift {s.largest_drift:.1e})",
                 f"  skipped: {NO_MODEL} {s.skipped[NO_MODEL]}"
@@ -440,6 +527,13 @@ def _plan_row(line: str, where: str) -> PlanRow:
             raise PlanError(
                 f"{where}: {key} is not flags (positive and negative lists)"
             )
+    # An apply writes `new` into the column: its entries must be the stored shape.
+    # `old` is only ever compared with what is there (and written back by an undo),
+    # so it may be whatever the column held.
+    if any(_contributions(raw["new"], side) is None for side in _SIDES):
+        raise PlanError(
+            f"{where}: new has an entry without a name and a numeric shap_value"
+        )
     return PlanRow(raw["table"], raw["id"], raw["version"], raw["old"], raw["new"])
 
 
@@ -490,10 +584,15 @@ class WriteOutcome:
     written: Counter[str] = field(default_factory=Counter)
     skipped: Counter[str] = field(default_factory=Counter)
     failure: str | None = None
+    # Where the batch in hand was when the run stopped: "execute" (its UPDATE, no
+    # COMMIT sent yet), "commit" (COMMIT sent: it may or may not have landed), or
+    # "" (between batches). `batch` is its number.
+    stage: str = ""
+    batch: int = 0
 
 
 def _write_batch(conn, table: str, batch: list[PlanRow], *, undo: bool) -> int:
-    """One guarded UPDATE in one transaction: the rows it changed."""
+    """One guarded UPDATE, left uncommitted: the rows it changed."""
     expected = [json.dumps(r.new if undo else r.old, allow_nan=False) for r in batch]
     replacement = [json.dumps(r.old if undo else r.new, allow_nan=False) for r in batch]
     with conn.cursor() as cur:
@@ -502,28 +601,39 @@ def _write_batch(conn, table: str, batch: list[PlanRow], *, undo: bool) -> int:
             _WRITE_SQL.format(table=table),
             ([r.id for r in batch], expected, replacement),
         )
-        written = len(cur.fetchall())
-    conn.commit()
-    return written
+        return len(cur.fetchall())
 
 
-def write_plan(conn, path: Path, planned: Counter[str], *, undo: bool) -> WriteOutcome:
-    """Write the plan in guarded batches; stop at the first batch that fails."""
-    outcome = WriteOutcome(planned)
+def write_plan(conn, path: Path, outcome: WriteOutcome, *, undo: bool) -> None:
+    """Write the plan in guarded batches into `outcome`, one transaction each.
+
+    A database error stops the run and is recorded in `outcome`; the batches before
+    it stay committed. Any other exception (an unreadable plan, an interrupt)
+    propagates, with `outcome` holding what had been committed by then.
+    """
     for number, (table, batch) in enumerate(_batches(path), 1):
+        label = f"batch {number} of {table} (plan ids {batch[0].id} to {batch[-1].id})"
+        outcome.batch, outcome.stage = number, "execute"
         try:
             written = _write_batch(conn, table, batch, undo=undo)
         except Exception as exc:
             with contextlib.suppress(Exception):  # a dead connection cannot roll back
                 conn.rollback()
+            outcome.failure = f"stopped at {label}: {type(exc).__name__}: {exc}"
+            return
+        outcome.stage = "commit"
+        try:
+            conn.commit()
+        except Exception as exc:
+            # No rollback and no "rolled back": the server may have committed before
+            # the connection dropped. The caller says the outcome is unknown.
             outcome.failure = (
-                f"stopped at batch {number} of {table} (plan ids {batch[0].id} to "
-                f"{batch[-1].id}): {type(exc).__name__}: {exc}"
+                f"stopped at {label}: the commit failed: {type(exc).__name__}: {exc}"
             )
-            return outcome
+            return
+        outcome.stage = ""
         outcome.written[table] += written
         outcome.skipped[table] += len(batch) - written
-    return outcome
 
 
 def _report_write(outcome: WriteOutcome, *, undo: bool) -> None:
@@ -538,12 +648,28 @@ def _report_write(outcome: WriteOutcome, *, undo: bool) -> None:
     if outcome.failure is not None:
         written = sum(outcome.written.values())
         left = sum(outcome.planned.values()) - written - sum(outcome.skipped.values())
-        print(
-            f"error: {outcome.failure}\n"
-            f"{written} rows {done}, {left} rows not written. The failed batch was "
-            "rolled back; every batch before it is committed.",
-            file=sys.stderr,
+        again = (
+            f"run the same command again with the same plan file: rows already {done}"
+            " are skipped"
         )
+        if outcome.stage == "commit":
+            ending = (
+                f"{written} rows {done}, {left} rows not confirmed. Batch "
+                f"{outcome.batch}'s outcome is unknown; {again}."
+            )
+        elif outcome.stage == "execute":
+            ending = (
+                f"{written} rows {done}, {left} rows not written. The failed batch "
+                f"was rolled back; every batch before it is committed. Once the cause "
+                f"is fixed, {again}."
+            )
+        else:
+            ending = (
+                f"{written} rows {done}, {left} rows not written. No batch was open: "
+                f"every batch before the error is committed. Once the cause is fixed, "
+                f"{again}."
+            )
+        print(f"error: {outcome.failure}\n{ending}", file=sys.stderr)
 
 
 # ── the command line ───────────────────────────────────────────────────
@@ -606,7 +732,8 @@ def _dry_run() -> int:
         )
         return 2
     plan_path.parent.mkdir(parents=True, exist_ok=True)
-    partial = plan_path.with_name("plan.jsonl.partial")
+    # Each process has its own partial, so two runs never write one file.
+    partial = plan_path.with_name(f"plan.jsonl.{os.getpid()}.partial")
     # Python imports numpy and xgboost lazily, after this line.
     os.environ["OMP_NUM_THREADS"] = str(MODEL_THREADS)
     conn = _connect()
@@ -616,15 +743,50 @@ def _dry_run() -> int:
             run = run_dry(conn, plan)
     finally:
         conn.close()
-    # Renamed only once the whole run has read: a plan.jsonl is always a complete one.
-    os.replace(partial, plan_path)
+    # Published only once the whole run has read: a plan.jsonl is always a complete one.
+    try:
+        _publish(partial, plan_path)
+    except FileExistsError:
+        # The check above and this publish are two steps: a plan.jsonl can appear
+        # between them, and it may be the only backup of an apply.
+        print(
+            f"error: {plan_path} appeared while this dry run was reading, so it was "
+            f"left alone. This run's plan is kept at {partial}.",
+            file=sys.stderr,
+        )
+        return 2
     print("\n".join(run.report()))
     print(f"plan: {run.planned} rows -> {plan_path}")
     print(
         "apply with: sidecar/.venv/Scripts/python sidecar/src/repair_top_features.py "
         f"--apply --plan-file {plan_path}"
     )
+    print(
+        f"copy {plan_path} outside the repo now and keep it until the owner has "
+        "signed off on the result: an undo needs it, and the folder is gitignored"
+    )
     return 0
+
+
+def _publish(partial: Path, plan_path: Path) -> None:
+    """Move the finished plan to `plan_path` without replacing a file that is there.
+    Raises FileExistsError when one is."""
+    try:
+        # A hard link fails where the target exists, and the plan is then complete
+        # under its own name from the first instant.
+        os.link(partial, plan_path)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError, AttributeError):
+        # No hard links on this volume. Claim the name with an exclusive create
+        # (which also fails where it exists), then move the plan over the claim. A
+        # crash between the two leaves an empty plan.jsonl, which a later dry run
+        # refuses to replace and an apply reads as "no rows".
+        os.close(os.open(plan_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        os.replace(partial, plan_path)
+    else:
+        with contextlib.suppress(OSError):  # a leftover partial is harmless
+            partial.unlink()
 
 
 def _write_command(path: Path, *, undo: bool) -> int:
@@ -636,12 +798,22 @@ def _write_command(path: Path, *, undo: bool) -> int:
     if not planned:
         print("the plan has no rows: nothing to write")
         return 0
+    outcome = WriteOutcome(planned)
     conn = _connect()
     try:
-        outcome = write_plan(conn, path, planned, undo=undo)
+        write_plan(conn, path, outcome, undo=undo)
+    except BaseException as exc:
+        # Not a database error (those are recorded in `outcome`): an unreadable
+        # plan, an interrupt. It propagates; the report below still says what was
+        # committed before it.
+        detail = f": {exc}" if str(exc) else ""
+        outcome.failure = outcome.failure or f"stopped by {type(exc).__name__}{detail}"
+        raise
     finally:
-        conn.close()
-    _report_write(outcome, undo=undo)
+        try:
+            conn.close()
+        finally:
+            _report_write(outcome, undo=undo)
     return 1 if outcome.failure is not None else 0
 
 

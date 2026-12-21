@@ -517,6 +517,12 @@ NOT NULL AND takeit_model_version IS NOT NULL`, read in keyset pages by
 
 Acceptance: `make review` in `sidecar/` passes, then `npm run review`.
 
+As built (2026-12-21): the repair also requires each stored flag's `feature_value`
+to match the stored features; it catches `backfill_takeit.py` rows that pair by
+prob through isotonic flat stretches. That script stores the plain version, so the
+version string can't identify them; those rows are counted as `other vector` and
+never rewritten.
+
 ## Rollout
 
 1. Tasks 1–3 land on `main` by themselves after their reviews and are pushed

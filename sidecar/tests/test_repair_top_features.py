@@ -20,6 +20,7 @@ Mock strategy:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -208,10 +209,22 @@ class FakeConnection:
         return FakeCursor(self)
 
     def commit(self) -> None:
+        db = self.db
+        db.commits_seen += 1
+        if db.fail_commit_at == db.commits_seen:
+            # The connection drops while COMMIT is in flight: the server may or may
+            # not have committed, and the client is only told that it failed.
+            if db.commit_lands:
+                self._write_pending()
+            self.pending.clear()
+            raise OperationalError("connection lost during commit")
+        self._write_pending()
+        self.commits += 1
+
+    def _write_pending(self) -> None:
         for table, id_, flags in self.pending:
             self.db.tables[table][id_]["flags"] = flags
         self.pending.clear()
-        self.commits += 1
 
     def rollback(self) -> None:
         self.pending.clear()
@@ -252,6 +265,9 @@ class FakeDb:
         self.updates_seen = 0
         self.update_sizes: list[int] = []
         self.fail_update_at: int | None = None
+        self.commits_seen = 0
+        self.fail_commit_at: int | None = None
+        self.commit_lands = False  # whether the failed commit reached the server
         self.fail_select = False
         self.fail_connect = False
 
@@ -372,11 +388,11 @@ def read_plan(repo: Path) -> list[dict[str, Any]]:
 
 
 def section(out: str, table: str, version: str) -> str:
-    """The report block of one table and version: its header and the two lines
+    """The report block of one table and version: its header and the three lines
     under it."""
     lines = out.splitlines()
     start = lines.index(f"{table} {version!r}")
-    return "\n".join(lines[start : start + 3])
+    return "\n".join(lines[start : start + 4])
 
 
 def seed_five_changes(db: FakeDb, loader: FakeLoader) -> None:
@@ -548,6 +564,173 @@ def test_a_row_whose_stored_features_do_not_give_its_prob_is_never_planned(
     assert [p["id"] for p in read_plan(repo)] == [1]
 
 
+def _with_value(flags: dict, side: str, index: int, value: Any) -> dict:
+    """A copy of `flags` whose `index`th `side` entry carries another feature_value."""
+    changed = json.loads(json.dumps(flags))
+    changed[side][index]["feature_value"] = value
+    return changed
+
+
+# FLAGS_NAMES_CHANGED flags f2 (2.0) and f3 (1.0) as positive and f1 (3.0) as negative.
+@pytest.mark.parametrize(
+    ("features", "flags"),
+    [
+        pytest.param(
+            DEFAULT_FEATURES,
+            _with_value(FLAGS_NAMES_CHANGED, "positive", 0, 5.0),
+            id="another number in a positive flag",
+        ),
+        pytest.param(
+            DEFAULT_FEATURES,
+            _with_value(FLAGS_NAMES_CHANGED, "negative", 0, 4.0),
+            id="another number in a negative flag",
+        ),
+        pytest.param(
+            DEFAULT_FEATURES,
+            _with_value(FLAGS_NAMES_CHANGED, "positive", 1, None),
+            id="null where the features hold a number",
+        ),
+        pytest.param(
+            {**DEFAULT_FEATURES, "f2": None},
+            FLAGS_NAMES_CHANGED,
+            id="a number where the features hold null",
+        ),
+        pytest.param(
+            {"f1": 3.0, "f3": 1.0},
+            FLAGS_NAMES_CHANGED,
+            id="a number where the features lack the name",
+        ),
+        pytest.param(
+            DEFAULT_FEATURES,
+            _with_value(FLAGS_NAMES_CHANGED, "positive", 0, "2.0"),
+            id="text where the features hold a number",
+        ),
+    ],
+)
+def test_a_row_whose_flags_explain_another_vector_is_counted_and_never_planned(
+    features: dict,
+    flags: dict,
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """`backfill_takeit.py` stored the prob and the flags of a re-derived vector X
+    and left the stored features V alone. Isotonic calibration has flat stretches,
+    so X and V can calibrate to the same prob and the row passes the pairing check
+    (the fake model reads f1 only, which these rows share). The feature values the
+    flags carry are X's, not V's, and the version string does not tell the row apart:
+    the backfill stores the plain bundle version."""
+    loader.add("lottery", "v1")
+    db.add(LOTTERY, 1, features=features, flags=flags)
+    db.add(LOTTERY, 2, flags=FLAGS_NAMES_CHANGED)  # a genuine row, for contrast
+
+    assert run() == 0
+
+    assert [p["id"] for p in read_plan(repo)] == [2]
+    block = section(capsys.readouterr().out, LOTTERY, "v1")
+    assert "read 2" in block
+    assert "unpaired 0" in block  # it paired: the pairing check alone cannot see it
+    assert "other vector 1" in block
+    assert "names/order changed 1" in block
+
+
+def test_a_genuine_row_with_int_float_and_null_feature_values_still_pairs_and_plans(
+    db: FakeDb, loader: FakeLoader, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """The cron stores `float(V[name])`, or null for a null or absent value: an int
+    in the stored features matches the float in its flag, and null matches null."""
+    loader.add("lottery", "v1")
+    old_weights = make_bundle((-1.0, 1.0, 0.5))
+    ints = {
+        "f1": 3,
+        "f2": 2,
+        "f3": 1,
+    }  # JSON integers, as the cron's payload holds them
+    db.add(LOTTERY, 1, features=ints, flags=flags_from(old_weights, ints))
+    only_f2 = {
+        "positive": [{"name": "f2", "shap_value": 0.5, "feature_value": None}],
+        "negative": [],
+    }
+    db.add(LOTTERY, 2, features={"f1": 3.0, "f2": None, "f3": 1.0}, flags=only_f2)
+    db.add(LOTTERY, 3, features={"f1": 3.0, "f3": 1.0}, flags=only_f2)  # f2 absent
+
+    assert run() == 0
+
+    assert [p["id"] for p in read_plan(repo)] == [1, 2, 3]
+    block = section(capsys.readouterr().out, LOTTERY, "v1")
+    assert "other vector 0" in block
+    assert "names/order changed 3" in block
+
+
+@pytest.mark.parametrize(
+    ("stored", "actual", "agree"),
+    [
+        pytest.param(None, None, True, id="null and null"),
+        pytest.param(None, 1.0, False, id="null and a number"),
+        pytest.param(1.0, None, False, id="a number and null"),
+        pytest.param(3, 3.0, True, id="an int and the same float"),
+        pytest.param(0.1 + 0.2, 0.3, True, id="floats a rounding step apart"),
+        pytest.param(1.0, 1.0 + 1e-6, False, id="floats a millionth apart"),
+        pytest.param(0.0, 1e-12, False, id="zero is not near zero (no absolute floor)"),
+        pytest.param(True, 1, False, id="a boolean is not a number"),
+        pytest.param("3.0", 3.0, False, id="text"),
+        pytest.param(float("nan"), float("nan"), False, id="NaN"),
+        pytest.param(float("inf"), float("inf"), False, id="infinity"),
+        pytest.param(10**400, 10**400, False, id="an integer no float holds"),
+    ],
+)
+def test_values_agree_follows_the_way_the_cron_stores_a_feature_value(
+    stored: object, actual: object, agree: bool
+) -> None:
+    assert rtf.values_agree(stored, actual) is agree
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param({}, id="an empty object"),
+        pytest.param([], id="a list"),
+        pytest.param({"positive": "x", "negative": []}, id="a string for a list"),
+        pytest.param({"positive": []}, id="no negative list"),
+        pytest.param(["f1"], id="a list of names"),
+        pytest.param(
+            {"positive": ["f1"], "negative": []}, id="an entry that is not an object"
+        ),
+        pytest.param(
+            {
+                "positive": [
+                    {"name": "f1", "shap_value": "high", "feature_value": 3.0}
+                ],
+                "negative": [],
+            },
+            id="a shap_value that is not a number",
+        ),
+    ],
+)
+def test_a_stored_value_that_is_not_flags_is_counted_and_never_planned(
+    stored: object,
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """Planning it would only fail later: `check_plan` refuses an `old` that is not
+    flags, and it would do so after the owner's go."""
+    loader.add("lottery", "v1")
+    db.add(LOTTERY, 1, flags=stored)
+    db.add(LOTTERY, 2, flags=FLAGS_NAMES_CHANGED)
+
+    assert run() == 0
+
+    assert [p["id"] for p in read_plan(repo)] == [2]
+    assert rtf.check_plan(plan_path(repo)) == {LOTTERY: 1}  # the plan applies
+    block = section(capsys.readouterr().out, LOTTERY, "v1")
+    assert "stored value not flags 1" in block
+    assert "unpaired 0" in block
+    assert "names/order changed 1" in block
+
+
 def test_a_row_whose_recomputed_prob_is_not_a_number_is_unpaired(
     db: FakeDb, loader: FakeLoader, repo: Path, capsys: pytest.CaptureFixture
 ) -> None:
@@ -649,6 +832,102 @@ def test_a_dry_run_refuses_to_replace_a_plan_file_that_exists(
     assert existing.read_text() == "keep me\n"
     assert db.connect_calls == []
     assert "plan.jsonl" in capsys.readouterr().err
+
+
+def _plan_appears_during_the_run(monkeypatch: pytest.MonkeyPatch, repo: Path) -> Path:
+    """Make a plan.jsonl appear after the dry run's own check and before it
+    publishes: another run, or the owner, finishing first. Returns its path."""
+    name = f"takeit-top-features-repair-{date.today().isoformat()}"
+    rival = repo / "docs" / "tmp" / name / "plan.jsonl"
+    real = rtf.run_dry
+
+    def racing(conn: Any, plan: Any) -> Any:
+        result = real(conn, plan)
+        rival.write_text("keep me\n")
+        return result
+
+    monkeypatch.setattr(rtf, "run_dry", racing)
+    return rival
+
+
+def test_a_plan_that_appears_during_a_dry_run_is_never_overwritten(
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check for an existing plan and the publish are two steps. The publish
+    must itself refuse to replace a file, because that file may be the only backup
+    of an apply."""
+    loader.add("lottery", "v1")
+    db.add(LOTTERY, 1, flags=FLAGS_NAMES_CHANGED)
+    rival = _plan_appears_during_the_run(monkeypatch, repo)
+
+    assert run() == 2
+
+    assert rival.read_text() == "keep me\n"
+    (partial,) = rival.parent.glob("plan.jsonl.*.partial")
+    assert str(os.getpid()) in partial.name  # each process has its own partial
+    assert json.loads(partial.read_text())["id"] == 1  # this run's work is kept
+    assert str(partial) in capsys.readouterr().err  # and the message names it
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError(errno.EPERM, "operation not permitted"), NotImplementedError("no links")],
+    ids=["EPERM", "NotImplementedError"],
+)
+def test_without_hard_links_the_plan_is_still_published_and_never_overwrites(
+    error: Exception,
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Some volumes have no hard links. The fallback claims the name with an
+    exclusive create before it moves the plan in, so it cannot overwrite either."""
+
+    def no_links(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(os, "link", no_links)
+    loader.add("lottery", "v1")
+    db.add(LOTTERY, 1, flags=FLAGS_NAMES_CHANGED)
+
+    assert run() == 0
+
+    assert [p["id"] for p in read_plan(repo)] == [1]
+    assert sorted(p.name for p in plan_path(repo).parent.iterdir()) == ["plan.jsonl"]
+
+    # The same volume, a plan that appears during a second run's read.
+    plan_path(repo).unlink()
+    rival = _plan_appears_during_the_run(monkeypatch, repo)
+    capsys.readouterr()
+
+    assert run() == 2
+
+    assert rival.read_text() == "keep me\n"
+    assert str(next(rival.parent.glob("plan.jsonl.*.partial"))) in (
+        capsys.readouterr().err
+    )
+
+
+def test_a_dry_run_ends_by_telling_the_owner_to_copy_the_plan_out_of_the_repo(
+    db: FakeDb, loader: FakeLoader, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """The plan is the only backup an undo has, and it sits in a gitignored folder
+    that `git worktree remove` deletes with the checkout."""
+    loader.add("lottery", "v1")
+    db.add(LOTTERY, 1, flags=FLAGS_NAMES_CHANGED)
+
+    assert run() == 0
+
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    assert str(plan_path(repo)) in last
+    assert "copy" in last
+    assert "outside the repo" in last
 
 
 def test_a_dry_run_reads_stored_features_only_on_a_read_only_connection(
@@ -937,7 +1216,8 @@ def test_the_pairing_check_and_the_flags_hold_for_a_real_model(
             id_,
             features=features,
             prob=Decimal(repr(prob)),
-            flags=_flags([("stale", 0.1)], []),
+            # What a live fill stored for these features, under another model.
+            flags=flags_from(make_bundle((-1.0, 1.0, 0.5)), features),
         )
 
     assert run() == 0
@@ -1143,6 +1423,152 @@ def test_a_database_error_mid_apply_reports_what_was_written_and_stops(
     assert "2 rows written" in captured.err
     assert "3 rows not written" in captured.err
     assert "stopped" in captured.err
+    assert "rolled back" in captured.err  # the statement failed: nothing was sent
+
+
+@pytest.mark.parametrize(
+    ("lands", "rows_after", "written_again", "skipped_again"),
+    [
+        pytest.param(True, 4, 1, 4, id="the commit had reached the server"),
+        pytest.param(False, 2, 3, 2, id="the commit was lost"),
+    ],
+)
+def test_a_connection_that_drops_during_a_commit_leaves_that_batch_s_outcome_unknown(
+    lands: bool,
+    rows_after: int,
+    written_again: int,
+    skipped_again: int,
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed COMMIT may already have committed, so "rolled back" would be a lie.
+    The report says the outcome is unknown and to run the apply again, which the
+    guard makes safe: rows already written are skipped, the others written."""
+    seed_five_changes(db, loader)
+    plan = dry_run_then_plan(repo)
+    planned = {p["id"]: p["new"] for p in read_plan(repo)}
+    monkeypatch.setattr(rtf, "UPDATE_BATCH", 2)
+    db.fail_commit_at = 2  # the second batch: ids 3 and 4
+    db.commit_lands = lands
+    capsys.readouterr()
+
+    assert run("--apply", "--plan-file", plan) == 1
+
+    captured = capsys.readouterr()
+    assert "batch 2" in captured.err
+    assert "OperationalError" in captured.err
+    assert "outcome is unknown" in captured.err
+    assert "2 rows written" in captured.err  # batch 1: confirmed
+    assert "3 rows not confirmed" in captured.err  # batch 2 and the batch never tried
+    assert "run the same command again" in captured.err
+    assert "rolled back" not in captured.err
+    assert db.updates_seen == 2  # the third batch was never tried
+    written = [i for i in range(1, 6) if db.tables[LOTTERY][i]["flags"] == planned[i]]
+    assert len(written) == rows_after
+
+    db.fail_commit_at = None
+    assert run("--apply", "--plan-file", plan) == 0
+
+    for id_ in range(1, 6):
+        assert db.tables[LOTTERY][id_]["flags"] == planned[id_]
+    out = capsys.readouterr().out
+    assert f"{written_again} written" in out
+    assert f"{skipped_again} skipped" in out
+
+
+def test_an_undo_that_loses_a_commit_says_to_run_the_undo_again(
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    seed_five_changes(db, loader)
+    plan = dry_run_then_plan(repo)
+    assert run("--apply", "--plan-file", plan) == 0
+    db.fail_commit_at = db.commits_seen + 1
+    capsys.readouterr()
+
+    assert run("--undo-file", plan) == 1
+
+    err = capsys.readouterr().err
+    assert "outcome is unknown" in err
+    assert "run the same command again" in err
+    assert "already restored" in err
+
+
+def _flaky_second_read(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> list[Path]:
+    """Make the plan's second read (the one that feeds the batches) fail after
+    two rows, with `error`. The first read, the check, is the real one."""
+    real = rtf._iter_plan
+    reads: list[Path] = []
+
+    def flaky(path: Path) -> Any:
+        reads.append(path)
+        for number, item in enumerate(real(path)):
+            if len(reads) == 2 and number == 2:
+                raise error
+            yield item
+
+    monkeypatch.setattr(rtf, "_iter_plan", flaky)
+    return reads
+
+
+def test_a_plan_that_cannot_be_read_mid_apply_still_reports_what_was_committed(
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_five_changes(db, loader)
+    plan = dry_run_then_plan(repo)
+    planned = {p["id"]: p["new"] for p in read_plan(repo)}
+    monkeypatch.setattr(rtf, "UPDATE_BATCH", 2)
+    _flaky_second_read(monkeypatch, OSError("the disk went away"))
+    capsys.readouterr()
+
+    assert run("--apply", "--plan-file", plan) == 1
+
+    captured = capsys.readouterr()
+    assert "2 written" in captured.out  # the report still prints
+    assert "OSError" in captured.err
+    assert "the disk went away" in captured.err
+    assert "3 rows not written" in captured.err
+    assert db.connections[1].closed
+    assert [db.tables[LOTTERY][i]["flags"] == planned[i] for i in range(1, 6)] == [
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_an_interrupt_mid_apply_still_reports_what_was_committed_and_propagates(
+    db: FakeDb,
+    loader: FakeLoader,
+    repo: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_five_changes(db, loader)
+    plan = dry_run_then_plan(repo)
+    monkeypatch.setattr(rtf, "UPDATE_BATCH", 2)
+    _flaky_second_read(monkeypatch, KeyboardInterrupt())
+    capsys.readouterr()
+
+    with pytest.raises(KeyboardInterrupt):
+        run("--apply", "--plan-file", plan)
+
+    captured = capsys.readouterr()
+    assert "2 written" in captured.out
+    assert "KeyboardInterrupt" in captured.err
+    assert db.connections[1].closed
 
 
 GOOD_PLAN_ROW = {"table": LOTTERY, "id": 1, "version": "v1", "old": OLD, "new": OLD}
@@ -1160,6 +1586,29 @@ BAD_PLAN_LINES = {
     "old is not an object": json.dumps({**SECOND_PLAN_ROW, "old": []}),
     "new has no negative list": json.dumps(
         {**SECOND_PLAN_ROW, "new": {"positive": []}}
+    ),
+    # `new` is what an apply writes: its entries must be the stored shape, so that
+    # a hand-edited or corrupted plan cannot put anything else into the column.
+    "new has an entry that is text": json.dumps(
+        {**SECOND_PLAN_ROW, "new": {"positive": ["f1"], "negative": []}}
+    ),
+    "new has an entry with no name": json.dumps(
+        {**SECOND_PLAN_ROW, "new": {"positive": [{"shap_value": 0.5}], "negative": []}}
+    ),
+    "new has a shap_value that is text": json.dumps(
+        {
+            **SECOND_PLAN_ROW,
+            "new": {
+                "positive": [],
+                "negative": [{"name": "f1", "shap_value": "low"}],
+            },
+        }
+    ),
+    "new has a boolean shap_value": json.dumps(
+        {
+            **SECOND_PLAN_ROW,
+            "new": {"positive": [{"name": "f1", "shap_value": True}], "negative": []},
+        }
     ),
 }
 
