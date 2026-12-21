@@ -67,6 +67,12 @@ const AGENT_ID = 'a0123456789abcdef';
 const NAMED_AGENT_ID = 'azzfake-t0-0f1e2d3c4b5a6978';
 const UNUSED_SESSION_ID = '11111111-2222-4333-8444-555555555555';
 const UNUSED_AGENT_ID = 'afedcba987654321f';
+/** The 16 hex digits that end the named agent id on disk. */
+const NAMED_AGENT_TAIL = NAMED_AGENT_ID.slice(-16);
+/** 16 hex digits that name no agent file. */
+const UNUSED_TAIL = '1122334455667788';
+/** A 40-hex commit id with NAMED_AGENT_TAIL in the middle of it. */
+const SHA_AROUND_TAIL = `1234567890ab${NAMED_AGENT_TAIL}1234567890ab`;
 
 let root;
 let home;
@@ -127,7 +133,10 @@ describe('Rule A: the home-folder path', () => {
       `"C:\\\\Users\\\\${NAME}\\\\proj"`,
     ],
     ['a Git Bash path', `/c/Users/${NAME}/proj`],
-    ["Claude Code's project-folder slug", `C--Users-${NAME}-proj`],
+    ["Claude Code's Windows project-folder slug", `C--Users-${NAME}-proj`],
+    ["Claude Code's macOS project-folder slug", `-Users-${NAME}-proj`],
+    ["Claude Code's Linux project-folder slug", `-home-${NAME}-proj`],
+    ['a slug in a path, in other letter case', `projects/-HOME-${NAME}-proj`],
     [
       'the split form, `Users` and the name in separate strings',
       `path.join('C:', 'Users', '${NAME}', 'proj')`,
@@ -146,6 +155,9 @@ describe('Rule A: the home-folder path', () => {
     ['another user on Linux', '/home/someone-else/proj'],
     ['a name that only starts like the user', `C:\\Users\\${NAME}x\\proj`],
     ['a slug of a name that only starts like the user', `C--Users-${NAME}x`],
+    ['a macOS slug of another user', '-Users-someone-else-proj'],
+    ['a Linux slug of a name that only starts like the user', `-home-${NAME}x`],
+    ['a slug with no dash before Users or home', `Users-${NAME}-proj`],
     ['the name with no folder path around it', `${NAME} wrote this`],
     ['a Users folder with no name', 'C:\\Users\\Public\\Documents'],
     ['a home folder with no name', '/home/runner/work'],
@@ -182,6 +194,8 @@ describe('Rule A: the home-folder path', () => {
 
     expect(rulesOf('C:\\Users\\quill.tester\\x')).toEqual(['A']);
     expect(rulesOf('C--Users-quill-tester-x')).toEqual(['A']);
+    expect(rulesOf('-Users-quill-tester-x')).toEqual(['A']);
+    expect(rulesOf('-home-quill-tester-x')).toEqual(['A']);
     expect(rulesOf('C:\\Users\\quillXtester\\x')).toEqual([]);
   });
 
@@ -213,6 +227,13 @@ describe('Rule A: the home-folder path', () => {
     expect(JSON.stringify(finding)).not.toContain(NAME);
     expect(JSON.stringify(finding)).not.toContain('secret prefix');
   });
+
+  it('masks the name in a macOS or Linux slug too, keeping the folder word', () => {
+    const masked = (text) => createScanner().scanLine(text)[0].masked;
+
+    expect(masked(`-Users-${NAME}-proj`)).toBe('-Users-q***');
+    expect(masked(`-home-${NAME}-proj`)).toBe('-home-q***');
+  });
 });
 
 describe('Rule B: a real transcript id', () => {
@@ -224,6 +245,12 @@ describe('Rule B: a real transcript id', () => {
     ['agent-<id> for a subagent file', `agent-${AGENT_ID}`],
     ['a bare agent id (a and 16 hex)', AGENT_ID],
     ['agent-<id> for a named agent', `agent-${NAMED_AGENT_ID}`],
+    ['a named agent id written bare', NAMED_AGENT_ID],
+    ['a named agent id followed by -word', `agent-${NAMED_AGENT_ID}-notes`],
+    ['a named agent id followed by _word', `agent-${NAMED_AGENT_ID}_x`],
+    ['a bare agent id followed by _word', `agent-${AGENT_ID}_notes`],
+    ['the 16 hex digits of a named agent id, alone', NAMED_AGENT_TAIL],
+    ['a named agent id in upper case', NAMED_AGENT_ID.toUpperCase()],
     ['a UUID in upper case', SESSION_FILE_ID.toUpperCase()],
     ['a UUID inside a path and a quote', `"/x/${SESSION_FILE_ID}.jsonl"`],
   ])('blocks %s', (_label, text) => {
@@ -235,19 +262,71 @@ describe('Rule B: a real transcript id', () => {
     ['agent-<id> that is not on disk', `agent-${UNUSED_AGENT_ID}`],
     ['a bare agent id that is not on disk', UNUSED_AGENT_ID],
     ['a UUID-shaped string of the wrong lengths', '5b0e1c2a-7d3f-4a69-8c10'],
-    ['a bare named agent id, which is not a candidate', NAMED_AGENT_ID],
+    ['a named agent id that is not on disk', `agent-aother-t1-${UNUSED_TAIL}`],
+    ['16 hex digits that name no agent file', UNUSED_TAIL],
     ['a word that follows agent- but names no file', 'agent-based design'],
     ['a longer hex run, a digit before a real id', `0${SESSION_FILE_ID}`],
     ['a longer hex run, a digit after a real id', `${SESSION_FILE_ID}0`],
     ['a longer bare agent id', `${AGENT_ID}0`],
+    [
+      'the 16 hex digits of an agent id inside a 40-hex commit id',
+      `commit ${SHA_AROUND_TAIL}`,
+    ],
+    [
+      'the same 16 hex digits with a hex digit before them',
+      `0${NAMED_AGENT_TAIL}`,
+    ],
+    [
+      'the same 16 hex digits with a hex digit after them',
+      `${NAMED_AGENT_TAIL}0`,
+    ],
   ])('passes %s', (_label, text) => {
     expect(rulesOf(`see ${text} for the run`)).toEqual([]);
   });
 
-  it('reports one finding for an id that two candidate shapes both match', () => {
-    // agent-<id> holds the bare agent id inside it.
+  it('reports one finding for agent-<id>, with or without a word after it', () => {
     expect(createScanner().scanLine(`agent-${AGENT_ID}`)).toHaveLength(1);
     expect(createScanner().scanLine(`agent-${AGENT_ID}-notes`)).toHaveLength(1);
+    expect(
+      createScanner().scanLine(`agent-${NAMED_AGENT_ID}-notes`),
+    ).toHaveLength(1);
+  });
+
+  it('masks the 16 hex digits of a named agent id in what it reports', () => {
+    const [finding] = createScanner().scanLine(
+      `see agent-${NAMED_AGENT_ID}-notes`,
+    );
+
+    expect(finding.masked).toBe('0f1e…');
+    expect(JSON.stringify(finding)).not.toContain(NAMED_AGENT_TAIL);
+  });
+
+  it('masks a named agent id in the path of a file, and keeps the real one apart', () => {
+    const [finding] = scanPaths(
+      [`docs/agent-${NAMED_AGENT_ID}_x.md`],
+      createScanner(),
+    );
+
+    expect(finding).toMatchObject({
+      file: `docs/agent-${NAMED_AGENT_ID}_x.md`,
+      shown: 'docs/agent-azzfake-t0-0f1e…_x.md',
+      rule: 'B',
+    });
+    expect(finding.shown).not.toContain(NAMED_AGENT_TAIL);
+  });
+
+  it('reads past a subagents file that is no agent file, or whose id does not end in 16 hex digits', () => {
+    const subagents = path.join(
+      projects,
+      '-fake-project-slug',
+      SESSION_DIR_ID,
+      'subagents',
+    );
+    writeFileSync(path.join(subagents, 'agent-compact-summary.jsonl'), '{}\n');
+    writeFileSync(path.join(subagents, 'notes.txt'), 'not an agent file\n');
+
+    expect(rulesOf(`see ${AGENT_ID}`)).toEqual(['B']);
+    expect(rulesOf(`see ${NAMED_AGENT_ID}`)).toEqual(['B']);
   });
 
   it('reports a line that repeats an id once', () => {
@@ -575,8 +654,26 @@ describe('scanFiles', () => {
     ]);
   });
 
+  it('scans the path of each file once', () => {
+    const file = put('once.txt', `clean\n/home/${NAME}/a\n`);
+    const scanner = createScanner();
+    const scanLine = vi.spyOn(scanner, 'scanLine');
+
+    scanFiles([file], scanner);
+
+    expect(scanLine.mock.calls.filter(([text]) => text === file)).toHaveLength(
+      1,
+    );
+  });
+
   it('skips the contents of a binary file', () => {
     const file = put('blob.bin', Buffer.from(`\0 /home/${NAME}/x \0`));
+
+    expect(scanFiles([file], createScanner())).toEqual([]);
+  });
+
+  it('skips the contents of UTF-16 text, whose bytes hold NULs (a documented limit)', () => {
+    const file = put('wide.txt', Buffer.from(`/home/${NAME}/x\n`, 'utf16le'));
 
     expect(scanFiles([file], createScanner())).toEqual([]);
   });

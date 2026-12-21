@@ -1,8 +1,9 @@
 /**
  * The private-content guard: blocks a commit that adds the current user's
  * home-folder path (Rule A) or a Claude Code session or agent id that names a
- * transcript on this machine (Rule B). The repo is public and `.claude/` is
- * tracked, so one pasted path or id would publish it for good.
+ * transcript on this machine (Rule B). The repo is public and the `.claude/`
+ * tooling is (or will be) tracked in it, so one pasted path or id would publish
+ * it for good.
  *
  *   node scripts/_lib/private-content.mjs               scan the staged diff
  *   node scripts/_lib/private-content.mjs --files <p>…  scan whole files
@@ -22,34 +23,44 @@
  * will be committed: gitEnv() in git-run.mjs strips that variable, and this
  * module passes process.env through instead. It skips a commit that replays
  * commits already made (merge, cherry-pick, revert, rebase), as step 1 of the
- * hook does: those lines passed this check when they were first committed.
+ * hook does: those lines were checked only if their own commit was made where
+ * this script existed and the hook ran (see the limits below).
  *
  * Rule A, the home-folder path. The user name comes from os.userInfo() and from
  * the last segment of os.homedir(), both read when the scanner is made, so this
  * public file holds no name. Matching ignores letter case and covers
  * `X:\Users\<name>`, `X:/Users/<name>` and the doubled-backslash form of JSON,
  * `/x/Users/<name>` (Git Bash), `/Users/<name>` and `/home/<name>`, Claude
- * Code's project-folder slug `X--Users-<name>`, and the split form, `Users`
- * then 1 to 6 quote, comma, space or slash characters, then the whole word
- * `<name>` (`('C:', 'Users', '<name>')`).
+ * Code's project-folder slug (`X--Users-<name>` on Windows, `-Users-<name>` on
+ * macOS, `-home-<name>` on Linux), and the split form, `Users` then 1 to 6
+ * quote, comma, space or slash characters, then the whole word `<name>`
+ * (`('C:', 'Users', '<name>')`).
  *
- * Rule B, a real transcript id. Candidates are UUIDs, `agent-<id>` and a bare
- * agent id (`a` and 16 hex digits). A candidate blocks only if it names a
- * transcript under ~/.claude/projects: a `<uuid>.jsonl` file or `<uuid>/`
- * folder, or an `agent-<id>.jsonl` file under `<uuid>/subagents/`. That folder
- * is read once per run and only when a candidate shows up. A made-up id
- * passes, and so does any id on a machine with no such folder.
+ * Rule B, a real transcript id. Candidates are UUIDs and any run of exactly 16
+ * hex digits, with an optional `a` in front: the end of an agent id Claude
+ * Code writes, with or without `agent-` or a name before it. A candidate blocks
+ * only if it names a transcript under ~/.claude/projects: a `<uuid>.jsonl` file
+ * or `<uuid>/` folder, or an `agent-<id>.jsonl` file under `<uuid>/subagents/`,
+ * which is indexed by the last 16 hex digits of its id. That folder is read
+ * once per run and only when a candidate shows up. A made-up id passes, and so
+ * does any id on a machine with no such folder. A run that is part of a longer
+ * run of hex digits (a commit id, say) is not a candidate.
  *
  * Limits. A clean pass is not more than this:
  *  - Prompt, task and tool-use ids are not checked: they name no file on disk.
  *  - An id whose transcript Claude Code has already cleaned up passes.
+ *  - An agent file whose id does not end in 16 hex digits is not indexed, so
+ *    its id passes.
  *  - A path split in some other way passes.
- *  - A named agent id written bare (a prefix and 16 hex digits) is not a
- *    candidate; only the `agent-<id>` form and a plain `a` and 16 hex are.
+ *  - The contents of a file git treats as binary are not read, UTF-16 text and
+ *    `-diff`/`binary` attributes included.
  *  - Copied session text with no id or path in it passes. The rule in
  *    CLAUDE.md covers that, not this check.
  *  - The replay skip also passes lines written while a conflicted merge is
  *    resolved, or at a rebase edit stop.
+ *  - A commit made where this script is absent (a branch cut before it landed)
+ *    or with the hooks skipped is never checked, and a clean merge, rebase or
+ *    cherry-pick that brings it in does not run pre-commit.
  *  - Commit messages are not scanned: pre-commit cannot see them.
  *
  * Node builtins and git-run.mjs only: the hook runs this in worktrees with no
@@ -156,14 +167,17 @@ function userNames() {
 /**
  * The patterns of Rule A for one name. Each ends right after the name, which
  * is the `name` group, so a report can mask it. Claude Code writes a folder
- * slug with every character that is not a letter or digit turned into `-`.
+ * slug with every character that is not a letter or digit turned into `-`, so
+ * `C:\Users\<name>` is `C--Users-<name>`, `/Users/<name>` is `-Users-<name>`
+ * and `/home/<name>` is `-home-<name>`. The slug pattern starts at the dash
+ * before `Users` or `home`, which the Windows form has as its second dash.
  */
 function homePathPatterns(name) {
   const literal = escapeRegex(name);
   const slug = escapeRegex(name.replaceAll(/[^A-Za-z0-9]/g, '-'));
   return [
     `Users${SPLIT_SEPARATORS}(?<name>${literal})${NAME_END}`,
-    `[a-z]--Users-(?<name>${slug})${NAME_END}`,
+    `-(?:Users|home)-(?<name>${slug})${NAME_END}`,
     `/home/(?<name>${literal})${NAME_END}`,
   ].map((source) => new RegExp(source, 'giu'));
 }
@@ -177,9 +191,14 @@ const UUID_CANDIDATE = new RegExp(
   String.raw`(?<![0-9a-f])${UUID}(?![0-9a-f])`,
   'gi',
 );
-const AGENT_CANDIDATE =
-  /(?<![a-z0-9])agent-(?<id>[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)/gi;
-const BARE_AGENT_CANDIDATE = /(?<![a-z0-9_])a[0-9a-f]{16}(?![a-z0-9_])/gi;
+/**
+ * A run of exactly 16 hex digits, with an optional `a` in front (a whole bare
+ * agent id). `agent-`, a name or a suffix may touch it; a hex digit on either
+ * side makes it part of a longer run (a commit id), which rules it out.
+ */
+const AGENT_CANDIDATE = /(?<![0-9a-f])a?[0-9a-f]{16}(?![0-9a-f])/gi;
+/** The 16 hex digits that end an agent id: `a` and 16, or a name, `-` and 16. */
+const AGENT_TAIL = /[0-9a-f]{16}$/i;
 const SESSION_FILE = new RegExp(String.raw`^(${UUID})\.jsonl$`, 'i');
 const SESSION_DIR = new RegExp(`^${UUID}$`, 'i');
 const SUBAGENT_FILE = /^agent-(.+)\.jsonl$/i;
@@ -198,8 +217,9 @@ function listDir(dir) {
 
 /**
  * The ids ~/.claude/projects names, lower case: `sessions` (UUIDs) and
- * `agents` (the part of `agent-<id>.jsonl` after `agent-`). Any read error
- * but a missing folder throws.
+ * `agents` (the last 16 hex digits of the id in `agent-<id>.jsonl`, whatever
+ * name comes before them; a file whose id has no such end is left out). Any
+ * read error but a missing folder throws.
  */
 function loadTranscriptIds(projects) {
   const sessions = new Set();
@@ -215,7 +235,8 @@ function loadTranscriptIds(projects) {
       const subagents = path.join(slugDir, entry.name, 'subagents');
       for (const file of listDir(subagents)) {
         const agent = file.isFile() && SUBAGENT_FILE.exec(file.name);
-        if (agent) agents.add(agent[1].toLowerCase());
+        const tail = agent && AGENT_TAIL.exec(agent[1]);
+        if (tail) agents.add(tail[0].toLowerCase());
       }
     }
   }
@@ -261,13 +282,8 @@ export function createScanner() {
       const candidates = [
         ...[...text.matchAll(AGENT_CANDIDATE)].map((match) => ({
           match,
-          id: match.groups.id,
-          set: 'agents',
-          masked: `agent-${maskId(match.groups.id)}`,
-        })),
-        ...[...text.matchAll(BARE_AGENT_CANDIDATE)].map((match) => ({
-          match,
-          id: match[0],
+          // The last 16 characters: the `a` of a bare id is left off.
+          id: match[0].slice(-16),
           set: 'agents',
           masked: maskId(match[0]),
         })),
@@ -396,13 +412,29 @@ function maskedText(text, hits) {
   return out + text.slice(cursor);
 }
 
-/** A file path with any name or id in it masked, which is how a report prints it. */
-const shownPath = (file, scanner) => maskedText(file, scanner.scanLine(file));
+/**
+ * The hits in a file path and `shown`, the path with each hit masked: what a
+ * report prints for it, because a file may be named after a real id.
+ */
+function scanPath(file, scanner) {
+  const hits = scanner.scanLine(file);
+  return { hits, shown: maskedText(file, hits) };
+}
+
+/** The findings for the hits in a path, as `scanPaths` returns them. */
+const pathFindings = (file, { hits, shown }) =>
+  distinct(hits).map(({ rule, masked }) => ({
+    file,
+    line: null,
+    rule,
+    masked,
+    shown,
+  }));
 
 /**
  * The findings in the added lines of a diff, as `{ file, shown, line, rule,
- * masked }`. `shown` is the file path with the name or id masked: a file may be
- * named after a real id, and the report must not print it.
+ * masked }`. `shown` is the file path with the name or id masked, which is
+ * what a report prints.
  *
  * @param {string} diffText
  * @param {ReturnType<typeof createScanner>} scanner
@@ -411,7 +443,7 @@ export function scanDiff(diffText, scanner) {
   const shownOf = new Map();
   return parseAddedLines(diffText).flatMap(({ file, line, text }) =>
     distinct(scanner.scanLine(text)).map(({ rule, masked }) => {
-      if (!shownOf.has(file)) shownOf.set(file, shownPath(file, scanner));
+      if (!shownOf.has(file)) shownOf.set(file, scanPath(file, scanner).shown);
       return { file, shown: shownOf.get(file), line, rule, masked };
     }),
   );
@@ -425,17 +457,7 @@ export function scanDiff(diffText, scanner) {
  * @param {ReturnType<typeof createScanner>} scanner
  */
 export function scanPaths(paths, scanner) {
-  return paths.flatMap((file) => {
-    const hits = scanner.scanLine(file);
-    const shown = maskedText(file, hits);
-    return distinct(hits).map(({ rule, masked }) => ({
-      file,
-      line: null,
-      rule,
-      masked,
-      shown,
-    }));
-  });
+  return paths.flatMap((file) => pathFindings(file, scanPath(file, scanner)));
 }
 
 /** Bytes of a file git looks at for a NUL before it calls the file binary. */
@@ -459,9 +481,10 @@ export function scanFiles(files, scanner) {
         cause: error,
       });
     }
-    const findings = scanPaths([file], scanner);
+    const scannedPath = scanPath(file, scanner);
+    const { shown } = scannedPath;
+    const findings = pathFindings(file, scannedPath);
     if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return findings;
-    const shown = shownPath(file, scanner);
     bytes
       .toString('utf8')
       .split('\n')
@@ -474,7 +497,7 @@ export function scanFiles(files, scanner) {
   });
 }
 
-/** Whether git is replaying commits that already passed this check. */
+/** Whether git is replaying commits that already exist (see the header's limits). */
 function isReplaying() {
   // A relative answer (`.git`) is relative to this folder, the one git ran in.
   const gitDir = git(['rev-parse', '--git-dir'], process.env).trim();

@@ -4,11 +4,14 @@
  * gives. `env` has no default because the callers need different ones:
  * prune-worktrees.mjs, session-status.mjs and deps-sync.mjs, which aim git at
  * other folders with `-C`, pass gitEnv() (below) to strip the vars that tie git
- * to one repository, and review-gate.mjs passes process.env through. Each
+ * to one repository, while review-gate.mjs and private-content.mjs pass
+ * process.env through (private-content.mjs to keep GIT_INDEX_FILE, so that
+ * `commit -a` and `commit -- <paths>` are read as they will be committed). Each
  * module says why where it builds its env.
  *
  * Node builtins only: .githooks/pre-commit runs scripts/review-gate.mjs,
- * whose _lib module imports this, in worktrees with no node_modules.
+ * whose _lib module imports this, and scripts/_lib/private-content.mjs, which
+ * imports it, in worktrees with no node_modules.
  */
 import { spawnSync } from 'node:child_process';
 
