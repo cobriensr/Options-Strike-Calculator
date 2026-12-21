@@ -51,6 +51,7 @@
  *  - An id whose transcript Claude Code has already cleaned up passes.
  *  - An agent file whose id does not end in 16 hex digits is not indexed, so
  *    its id passes.
+ *  - A UUID written without dashes (32 hex digits) is not a candidate.
  *  - A path split in some other way passes.
  *  - The contents of a file git treats as binary are not read, UTF-16 text and
  *    `-diff`/`binary` attributes included.

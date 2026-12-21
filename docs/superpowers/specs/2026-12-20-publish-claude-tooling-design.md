@@ -121,7 +121,8 @@ Made-up ids pass. A machine with no `~/.claude/projects/` has nothing to leak, s
 - Prompt, task and tool-use ids aren't checked. They name no file on disk.
 - An id whose transcript Claude Code has already cleaned up passes.
 - Paths split in other ways pass.
-- An agent file whose id doesn't end in 16 hex digits isn't indexed, so its id passes. Named agent ids written bare (a prefix plus 16 hex, such as `aimpl-t2c-…`) are caught: every isolated run of 16 hex digits is a candidate.
+- An agent file whose id doesn't end in 16 hex digits isn't indexed, so its id passes.
+- A UUID written without dashes (32 hex digits) isn't a candidate.
 - The contents of a file git treats as binary aren't read, UTF-16 text and `-diff`/`binary` attributes included.
 - A commit made where the script is absent (a branch cut before it landed) or with the hooks skipped is never checked, and a clean merge, rebase or cherry-pick that brings it in doesn't run pre-commit.
 - Copied session text with no id or path in it passes. The CLAUDE.md rule covers that, not the guard.
