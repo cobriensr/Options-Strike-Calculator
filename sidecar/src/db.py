@@ -17,7 +17,8 @@ Three bounds keep a bad Neon from becoming a bad sidecar:
   thread, and a caller waits for it at most that long.
 - One probe runs at a time. Callers that find one in flight wait on it. A probe
   still running past the wall counts as a failure, and no new one starts until
-  it ends, so at most one stuck connection exists.
+  it ends, so at most one stuck connection exists. It is reported again every
+  ``REPORT_INTERVAL_S`` while it stays stuck.
 
 A verdict younger than ``RESULT_TTL_S`` is returned without probing, so
 unauthenticated ``/health`` calls cannot flood Neon with connections.
@@ -133,6 +134,24 @@ def _count(probe: _Probe, error: Exception | None) -> None:
     _state.failing = True
 
 
+def _report_if_still_stuck(probe: _Probe) -> None:
+    """Report a probe that was counted a timeout and still holds the slot.
+
+    A stuck probe is counted once, and `_count` ignores it after that, while
+    a connect that fails fast files an event every `REPORT_INTERVAL_S`. Without
+    this the stuck one would go quiet after its first TimeoutError for as long
+    as it stays stuck, even after Neon recovered. The same interval applies, so
+    a call that finds it stuck reports it at most that often.
+
+    The caller holds `_lock`.
+    """
+    now = monotonic()
+    if now - _state.reported_at < REPORT_INTERVAL_S:
+        return
+    _state.reported_at = now
+    probe.report = TimeoutError(f"database probe stuck for {now - probe.started:.0f}s")
+
+
 def _finish(
     probe: _Probe, error: Exception | None, fatal: BaseException | None
 ) -> None:
@@ -200,6 +219,8 @@ def is_db_healthy() -> bool:
                 probe,
                 TimeoutError(f"database probe still running after {PROBE_WALL_S:g}s"),
             )
+        elif _state.probe is probe and probe.ok is False:
+            _report_if_still_stuck(probe)
         fatal, ok, report = probe.fatal, probe.ok, probe.report
         probe.report = None
 

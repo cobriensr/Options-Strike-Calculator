@@ -377,6 +377,50 @@ class TestWallClockBound:
         assert db.is_db_healthy() is False
         assert blocked_connect.connect.call_count == 1
 
+    def test_a_probe_that_stays_stuck_is_reported_again_after_ten_minutes_and_not_before(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: _Clock,
+        blocked_connect: _Blocked,
+        sentry_events,
+    ) -> None:
+        """A connect that fails fast files an event every 10 minutes. A probe
+        that stays stuck must not go silent after its first TimeoutError, so
+        a call that finds it still holding the slot reports it again, once the
+        10 minutes since the last report have passed and not before."""
+        transport = sentry_events()
+        monkeypatch.setattr(db, "PROBE_WALL_S", 0.2)
+
+        assert db.is_db_healthy() is False  # t = 1000: the bound runs out
+        assert blocked_connect.entered.wait(timeout=5)
+        assert len(transport.events()) == 1
+
+        clock.now = 1599.9  # reuse window over, 10 minutes not yet
+        assert db.is_db_healthy() is False
+        assert len(transport.events()) == 1
+
+        clock.now = 1600.0
+        assert db.is_db_healthy() is False
+        events = transport.events()
+        assert len(events) == 2
+        stuck = events[1]["exception"]["values"][0]
+        assert stuck["type"] == "TimeoutError"
+        assert stuck["value"] == "database probe stuck for 600s"
+
+        clock.now = 2199.9
+        assert db.is_db_healthy() is False
+        assert len(transport.events()) == 2
+
+        clock.now = 2200.0
+        assert db.is_db_healthy() is False
+        events = transport.events()
+        assert len(events) == 3
+        assert events[2]["exception"]["values"][0]["value"] == (
+            "database probe stuck for 1200s"
+        )
+        # Through all of it, the one stuck connection is the only one.
+        assert blocked_connect.connect.call_count == 1
+
 
 # ---------------------------------------------------------------------------
 # Reporting
