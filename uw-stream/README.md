@@ -249,16 +249,21 @@ Single asyncio process:
      not an outage, still loses them. A held retry that fails on bad data
      is split in turn, so a hold and a split can follow one another until
      the outage ends; the chain keeps its backoff and sends one Sentry
-     message. A hold sends one Sentry warning, `uw-stream flush held: database
-     unavailable` (tag `stage=hold`, with `err_type`, `sqlstate` and
+     start message. A hold sends one Sentry warning, `uw-stream flush held:
+     database unavailable` (tag `stage=hold`, with `err_type`, `sqlstate` and
      `batch_size`), when a handler's `held_rows` goes from 0 to more than 0,
      and nothing more until it is back to 0; a failed retry only logs, at
      most once a minute. When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED`
      in its message or detail, Neon has suspended the project at its spending
      limit and only the owner can end it, so that report is an error, tagged
-     `reason=neon_spending_limit`. Only the error that starts the hold
-     decides this: a hold or a chain that started on another error stays a
-     warning, even if a later retry meets the spending limit. At shutdown a
+     `reason=neon_spending_limit`, which is what emails the owner. A hold that
+     starts on another error, a timeout say, sends the warning, and the first
+     retry that meets the spending limit then sends the error report too.
+     Each hold sends it at most once, and not at all when the report at its
+     start was already that one. A round of a chain sends no start message,
+     so its own first retry that meets the limit sends it. Two holds that
+     overlap (`option_trades` has two writers) may each send it, and Sentry
+     groups them. At shutdown a
      held batch is handed back: its wait ends at once and the drain writes
      it, each hand-back as a slice of its own, ahead of the rows that
      arrived after it. That write is one attempt, so a Neon that is still

@@ -402,19 +402,27 @@ async def test_these_errors_are_lost_as_today(make, reports, pauses):
 _SPENDING_LIMIT = "SPENDING_LIMIT_EXCEEDED: the project reached its limit"
 
 
+def _limit_in_the_detail() -> Exception:
+    """As read off the wire: 57P03 whose message is plain and whose detail has the marker."""
+    return _exc.PostgresError.new(
+        {"C": "57P03", "M": "the compute is suspended", "D": _SPENDING_LIMIT}
+    )
+
+
+def _limit_in_the_message() -> Exception:
+    """As built in code: the marker is the message and ``detail`` is None."""
+    return _exc.CannotConnectNowError(_SPENDING_LIMIT)
+
+
+_LIMIT_REPORT = "uw-stream flush held: Neon spending limit reached"
+_LIMIT_TAGS = {**_HOLD_TAGS, "reason": "neon_spending_limit"}
+
+
 @pytest.mark.parametrize(
     "make",
     [
-        pytest.param(
-            lambda: _exc.PostgresError.new(
-                {"C": "57P03", "M": "the compute is suspended", "D": _SPENDING_LIMIT}
-            ),
-            id="in-the-detail",
-        ),
-        pytest.param(
-            lambda: _exc.CannotConnectNowError(_SPENDING_LIMIT),
-            id="in-the-message-detail-None",
-        ),
+        pytest.param(_limit_in_the_detail, id="in-the-detail"),
+        pytest.param(_limit_in_the_message, id="in-the-message-detail-None"),
     ],
 )
 async def test_a_spending_limit_suspension_is_held_and_reported_as_an_error(make, reports, pauses):
@@ -449,6 +457,154 @@ async def test_the_spending_limit_report_needs_57p03_and_its_text(make, reports,
     assert msg == "uw-stream flush held: database unavailable"
     assert kw["level"] == "warning"
     assert kw["tags"] == _HOLD_TAGS
+
+
+# A hold that starts on another error and later meets the spending limit: Sentry rule 6550371
+# emails the owner only on ``reason=neon_spending_limit``, so a retry sends that one report.
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(_limit_in_the_detail, id="in-the-detail"),
+        pytest.param(_limit_in_the_message, id="in-the-message-detail-None"),
+    ],
+)
+async def test_a_hold_that_starts_on_a_timeout_reports_the_spending_limit_once_when_a_retry_meets_it(
+    make, reports, pauses
+):
+    """The start's warning, then one error on the first retry that meets the limit; the
+    second retry that meets it sends nothing, and the rows are written once on recovery."""
+    h = _Held(TimeoutError("command_timeout"), make(), make(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == [1, 2, 4]
+    assert h.calls == [[0, 1, 2, 3, 4]] * 4  # the first write and three retries
+    assert h.written == [0, 1, 2, 3, 4]  # once
+    assert len(reports.messages) == 2
+    (start_msg, start_kw), (limit_msg, limit_kw) = reports.messages
+    assert start_msg == "uw-stream flush held: database unavailable"
+    assert start_kw["level"] == "warning"
+    assert start_kw["tags"] == _HOLD_TAGS  # no reason
+    assert start_kw["context"] == {"err_type": "TimeoutError", "sqlstate": None, "batch_size": 5}
+    assert limit_msg == _LIMIT_REPORT
+    assert limit_kw["level"] == "error"
+    assert limit_kw["tags"] == _LIMIT_TAGS
+    assert limit_kw["context"] == {
+        "err_type": "CannotConnectNowError",
+        "sqlstate": "57P03",
+        "batch_size": 5,
+    }
+    assert reports.captured == []  # still no per-attempt flush-failed capture
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.write_count, m.held_retries, m.held_rows) == (0, 5, 2, 0)
+
+
+async def test_a_hold_that_starts_on_the_spending_limit_sends_no_second_report_on_its_retries(
+    reports, pauses
+):
+    """Today's behaviour, pinned: the start's error-level report is the one."""
+    h = _Held(_limit_in_the_detail(), _limit_in_the_detail(), _limit_in_the_message(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == [1, 2, 4]
+    assert h.written == [0, 1, 2, 3, 4]
+    ((msg, kw),) = reports.messages
+    assert msg == _LIMIT_REPORT
+    assert kw["level"] == "error"
+    assert kw["tags"] == _LIMIT_TAGS
+    assert state.handler(h.name).held_retries == 2
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: _exc.CannotConnectNowError("starting up"), id="57P03-other-text"),
+        pytest.param(lambda: _exc.TooManyConnectionsError(_SPENDING_LIMIT), id="other-sqlstate"),
+    ],
+)
+async def test_a_retry_that_is_not_the_spending_limit_sends_no_report(make, reports, pauses):
+    h = _Held(TimeoutError("command_timeout"), make(), make(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert h.written == [0, 1, 2, 3, 4]
+    ((msg, kw),) = reports.messages  # only the start's
+    assert msg == "uw-stream flush held: database unavailable"
+    assert kw["level"] == "warning"
+    assert kw["tags"] == _HOLD_TAGS
+
+
+@pytest.mark.parametrize(
+    "start_error",
+    [
+        pytest.param(_outage, id="chain-started-on-another-error"),
+        pytest.param(_limit_in_the_detail, id="start-error-is-the-limit-but-sent-nothing"),
+    ],
+)
+async def test_a_chain_round_sends_the_spending_limit_report_when_its_retry_meets_it(
+    start_error, reports, pauses
+):
+    """A round that continues a chain (``report=False``) sends no start message, so it is
+    the retry's report that tells the owner. Even when the round's own start error is the
+    limit: the report is owed unless this call's start sent it."""
+    h = _Held(_limit_in_the_message(), "ok")
+
+    await h._hold_batch(_rows(5), start_error(), retry_from=2, report=False)
+
+    assert h.written == [0, 1, 2, 3, 4]
+    ((msg, kw),) = reports.messages
+    assert msg == _LIMIT_REPORT
+    assert kw["level"] == "error"
+    assert kw["tags"] == _LIMIT_TAGS
+    assert kw["context"] == {
+        "err_type": "CannotConnectNowError",
+        "sqlstate": "57P03",
+        "batch_size": 5,
+    }
+    assert pauses.seconds == [4.0, 8.0]
+
+
+async def test_a_marker_only_in_the_detail_counts_on_a_retry(reports, pauses):
+    error = _limit_in_the_detail()
+    assert _SPENDING_LIMIT not in error.message  # the message is plain; only the detail has it
+    assert error.detail == _SPENDING_LIMIT
+    h = _Held(TimeoutError("command_timeout"), error, "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert [(msg, kw["level"]) for msg, kw in reports.messages] == [
+        ("uw-stream flush held: database unavailable", "warning"),
+        (_LIMIT_REPORT, "error"),
+    ]
+    assert reports.messages[1][1]["tags"] == _LIMIT_TAGS
+
+
+async def test_a_chain_that_started_on_a_timeout_reports_the_limit_from_its_second_round(
+    reports, pauses
+):
+    """A chain, end to end, row 2 bad. Call 1, the first write, times out: the start's
+    warning. Call 2, the first retry, fails on bad data and splits. Call 3, the split's
+    first sub-call, meets the limit: it stops, and the hold that takes the rows is a chain
+    round (``report=False``, sends no start message). Call 4, that round's first retry,
+    meets the limit: the one report. Call 5 fails on bad data again, and the split lands
+    the good rows."""
+    h = _Held(
+        TimeoutError("command_timeout"), "ok", _limit_in_the_message(), _limit_in_the_message()
+    )
+    h.bad = {2}
+
+    await h._safe_flush(_rows(5))
+
+    assert [(msg, kw["level"]) for msg, kw in reports.messages] == [
+        ("uw-stream flush held: database unavailable", "warning"),
+        (_LIMIT_REPORT, "error"),
+    ]
+    assert pauses.seconds == [1.0, 2.0, 4.0]  # the chain keeps its backoff
+    assert h.written == [0, 1, 3, 4]  # the bad row is dropped, the others are written once
+    assert state.handler(h.name).lost_rows == 1
 
 
 async def test_a_retry_that_returns_a_count_adds_that_count_to_write_count(reports, pauses):

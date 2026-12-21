@@ -125,8 +125,22 @@ SPLIT_COOLDOWN_S = 60.0
 HOLD_BACKOFF_S: Final = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 
 # What Neon puts in a 57P03's detail when the project reached its spending limit. Only
-# the owner can end that outage, so the hold reports it as an error (``_report_hold``).
+# the owner can end that outage, so the hold reports it as an error (``_report_hold``):
+# when the hold starts on it, or on the first retry that meets it (``Handler._hold_batch``).
 _SPENDING_LIMIT_MARKER: Final = "SPENDING_LIMIT_EXCEEDED"
+
+
+def _is_spending_limit(exc: BaseException) -> bool:
+    """Whether ``exc`` is Neon's spending-limit suspension: a 57P03 naming the marker.
+
+    Neon's docs say "error detail"; the message and the detail are both read. ``detail``
+    is None on an error built in code rather than read off the wire.
+    """
+    detail = getattr(exc, "detail", None) or ""
+    return (
+        getattr(exc, "sqlstate", None) == "57P03" and _SPENDING_LIMIT_MARKER in f"{exc}\n{detail}"
+    )
+
 
 # Why ``Handler._isolate_bad_rows`` stopped: ``done`` when it reached every row.
 SplitStop = Literal["done", "budget", "time", "error", "shutdown"]
@@ -851,9 +865,14 @@ class Handler(ABC):
         leaves the hold and takes today's path for that error: the split when
         ``_may_split`` allows, else the batch is lost and reported. One that lands adds
         to ``write_count`` and logs ``flush hold recovered``. Each attempt is recorded
-        with ``_record_flush``; none adds to ``write_attempted``. A hold sends one
-        Sentry message, when it starts with none other running (``_start_hold``), and
-        no per-attempt capture.
+        with ``_record_flush``; none adds to ``write_attempted``. A hold sends a Sentry
+        message when it starts with none other running (``_start_hold``), and no
+        per-attempt capture. It sends a second, at most one a call, on the first retry
+        that fails with the spending limit (``_is_spending_limit``) unless the start's
+        message was that report already: a hold that started on a timeout is a warning,
+        and the owner is emailed only on the error with ``reason=neon_spending_limit``,
+        so the retry that finds the limit sends it (``_report_hold``). Two overlapping
+        holds may each send it; Sentry groups them.
 
         ``retry_from`` and ``report`` carry a chain of rounds. A held retry that fails on
         row data splits (below), and a split that meets the outage again holds what it
@@ -861,7 +880,9 @@ class Handler(ABC):
         no limit but the outage's end. The split passes the next backoff step as
         ``retry_from`` (the first wait is ``HOLD_BACKOFF_S[retry_from]``, the last step
         repeating) and ``report=False``, so the chain keeps its backoff and sends its one
-        Sentry message, not one a round. Any other caller leaves both at their defaults.
+        start message, not one a round. A round's retry may still send the spending-limit
+        report above, since its start sent none. Any other caller leaves both at their
+        defaults.
 
         Once ``_stopping`` is set, at the start or after a wait, the batch is handed
         back (``_hand_back``) for the drain's final flush, and the hold ends. The wait
@@ -881,7 +902,7 @@ class Handler(ABC):
         if self._stopping:
             self._hand_back(rows)
             return
-        hold_id = self._start_hold(rows, exc, report=report)
+        hold_id, limit_reported = self._start_hold(rows, exc, report=report)
         failure: Exception | None = None
         retry = 0  # failed outage retries of this hold, so the index below is retry_from + retry
         started = time.monotonic()
@@ -908,6 +929,9 @@ class Handler(ABC):
                     self._record_flush(len(rows), attempt_s)
                     state.handler(self.name).held_retries += 1
                     retry += 1
+                    if not limit_reported and _is_spending_limit(err):
+                        self._report_hold(rows, err)
+                        limit_reported = True
                     rate_limited_log.warning(
                         scope="handler",
                         kind="flush_hold_retry",
@@ -950,23 +974,30 @@ class Handler(ABC):
             self._record_flush(len(rows), attempt_s)
             self._report_lost(rows, failure)
 
-    def _start_hold(self, rows: list[tuple], exc: BaseException, *, report: bool = True) -> int:
-        """Register a hold in the gauges and return its id; report when none was running.
+    def _start_hold(
+        self, rows: list[tuple], exc: BaseException, *, report: bool = True
+    ) -> tuple[int, bool]:
+        """Register a hold in the gauges and report when none was running; return its id and a flag.
 
-        ``held_rows`` and ``held_since`` follow ``_active_holds`` (``_sync_hold_gauges``).
+        The flag says the message sent was the spending-limit report, so ``_hold_batch``
+        sends no second one. ``held_rows`` and ``held_since`` follow ``_active_holds``
+        (``_sync_hold_gauges``).
         The Sentry message (``_report_hold``) goes out when ``held_rows`` goes from 0 to
         more than 0, so a second hold that overlaps the first (concurrency 2) sends none.
         ``report=False`` sends none either: a hold that continues a chain
         (``_hold_batch``) is registered, so the gauges show its rows, but the chain
-        already sent its message.
+        already sent its start message. The flag is False whenever no message went out,
+        even if ``exc`` is the spending limit, so ``_hold_batch`` still owes that report
+        to the first retry that meets it.
         """
         first = not self._active_holds
         hold_id = next(self._hold_ids)
         self._active_holds[hold_id] = (len(rows), datetime.now(UTC))
         self._sync_hold_gauges()
-        if first and report:
+        sent = first and report
+        if sent:
             self._report_hold(rows, exc)
-        return hold_id
+        return hold_id, sent and _is_spending_limit(exc)
 
     def _end_hold(self, hold_id: int) -> None:
         """Take a hold out of the gauges, however it ended: landed, handed back or cancelled."""
@@ -981,19 +1012,22 @@ class Handler(ABC):
         metrics.held_since = None if oldest is None else oldest.isoformat()
 
     def _report_hold(self, rows: list[tuple], exc: BaseException) -> None:
-        """Send the hold's one Sentry message: the error's class and SQLSTATE, and the batch size.
+        """Send a hold's Sentry message: the error's class and SQLSTATE, and the batch size.
 
-        A warning. When the error is 57P03 and its message or detail names
-        ``SPENDING_LIMIT_EXCEEDED``, Neon has suspended the project at its spending
-        limit and only the owner can end it, so it is an error with ``reason``
-        ``neon_spending_limit``. Neon's docs say "error detail"; both are read.
-        ``detail`` is None on an error built in code rather than read off the wire.
+        Called when a hold starts with none other running (``_start_hold``), and by
+        ``_hold_batch`` on the first retry that meets the spending limit when the start did
+        not report it. A warning. When the error is 57P03 and its message or detail names
+        ``SPENDING_LIMIT_EXCEEDED`` (``_is_spending_limit``), Neon has suspended the
+        project at its spending limit and only the owner can end it, so it is an error with
+        ``reason`` ``neon_spending_limit``, which is what emails the owner.
         """
-        sqlstate = getattr(exc, "sqlstate", None)
         tags = {"component": "handler", "channel": self.name, "stage": "hold"}
-        context = {"err_type": type(exc).__name__, "sqlstate": sqlstate, "batch_size": len(rows)}
-        detail = getattr(exc, "detail", None) or ""
-        if sqlstate == "57P03" and _SPENDING_LIMIT_MARKER in f"{exc}\n{detail}":
+        context = {
+            "err_type": type(exc).__name__,
+            "sqlstate": getattr(exc, "sqlstate", None),
+            "batch_size": len(rows),
+        }
+        if _is_spending_limit(exc):
             capture_message(
                 "uw-stream flush held: Neon spending limit reached",
                 level="error",
@@ -1102,7 +1136,7 @@ class Handler(ABC):
         ``hold_retry`` is set only by ``_hold_batch``, when one of its retries failed on
         row data: the next ``HOLD_BACKOFF_S`` step of that hold. A split that meets the
         outage again then holds what it left unresolved from that step and without a
-        second Sentry message (``_hold_batch``'s ``retry_from`` and ``report``), so the
+        second start message (``_hold_batch``'s ``retry_from`` and ``report``), so the
         chain's backoff does not start over each round. ``_safe_flush`` leaves it unset.
 
         The split may start the cooldown (D3; the rule is in
