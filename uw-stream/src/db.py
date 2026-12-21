@@ -241,9 +241,9 @@ def refusal_retry() -> Iterator[None]:
 
     Where it is not used, and why (the spec is
     ``docs/superpowers/specs/2026-12-20-uw-stream-lease-acquire-and-flush-hold-design.md``,
-    Parts 2 to 4). A handler that holds its batch through an outage takes its first
-    write under the default policy and holds on a failure, so a longer retry would
-    only delay the hold. The front-month lookups keep the default policy because of
+    Parts 2 to 4). The handlers whose flush can safely run again keep the default
+    policy: the spec's Part 3 is meant to give them a hold, and a longer retry would
+    only delay it. The front-month lookups keep the default policy because of
     their 8 s box. The rollups wait for their next run. The shutdown drain keeps
     ``single_attempt()`` and the night hold's shutdown write keeps
     ``connection_retry_only()``; both take precedence over this block in either
@@ -367,28 +367,31 @@ async def _with_db_retry[T](
             if refusal_mode and isinstance(exc, _NEVER_RETRIED_REFUSAL_RETRY):
                 raise
             last_exc = exc
+            # ``kind_attempt`` of ``kind_limit`` is the attempt this error ends and the
+            # limit it counts against: the log line shows them, and the call gives up
+            # when the first reaches the second.
             if refusal_mode:
                 # Two counts, kept apart: the call gives up at whichever limit it
                 # reaches first, and raises the error in hand.
                 if isinstance(exc, TimeoutError):
                     timeouts += 1
-                    out_of_retries = timeouts >= _DB_RETRY_MAX_ATTEMPTS
+                    kind_attempt, kind_limit = timeouts, _DB_RETRY_MAX_ATTEMPTS
                     delay = _DB_RETRY_BACKOFF_S[min(timeouts - 1, len(_DB_RETRY_BACKOFF_S) - 1)]
                 else:
                     refusals += 1
-                    out_of_retries = refusals > len(backoff)
+                    kind_attempt, kind_limit = refusals, len(backoff) + 1
                     delay = backoff[min(refusals - 1, len(backoff) - 1)]
             else:
-                out_of_retries = attempt >= max_attempts - 1
+                kind_attempt, kind_limit = attempt + 1, max_attempts
                 delay = backoff[min(attempt, len(backoff) - 1)]
-            if out_of_retries:
+            if kind_attempt >= kind_limit:
                 break
             log.warning(
                 "db transient error; retrying",
                 extra={
                     "label": label,
-                    "attempt": attempt + 1,
-                    "max_attempts": max_attempts,
+                    "attempt": kind_attempt,
+                    "max_attempts": kind_limit,
                     "delay_s": delay,
                     "err_type": type(exc).__name__,
                     "err": str(exc),

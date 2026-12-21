@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -196,6 +197,24 @@ def _mock_pool_with_conn(conn: MagicMock) -> MagicMock:
     conn.transaction = MagicMock(return_value=txn_cm)
 
     return pool
+
+
+def _pool_acquiring(conn: MagicMock, *outcomes: BaseException | str) -> MagicMock:
+    """A pool whose ``acquire()`` follows ``outcomes`` in turn.
+
+    An exception is raised; ``"ok"`` hands out ``conn``.
+    """
+    pool = _mock_pool_with_conn(conn)
+    working = pool.acquire.return_value
+    pool.acquire = MagicMock(side_effect=[working if step == "ok" else step for step in outcomes])
+    return pool
+
+
+async def _insert() -> int:
+    """One single-row ``bulk_insert_ignore_conflict``, the write the retry tests run."""
+    return await bulk_insert_ignore_conflict(
+        table="t", columns=["a", "b"], rows=[(1, 2)], conflict_cols=["a"]
+    )
 
 
 class TestBulkInsertIgnoreConflict:
@@ -772,37 +791,18 @@ class TestConnectionRetryOnly:
     encode error (it cannot succeed on a retry) are raised at once.
     """
 
-    @staticmethod
-    def _pool_acquiring(conn: MagicMock, *outcomes: BaseException | str) -> MagicMock:
-        """A pool whose ``acquire()`` follows ``outcomes`` in turn.
-
-        An exception is raised; ``"ok"`` hands out ``conn``.
-        """
-        pool = _mock_pool_with_conn(conn)
-        working = pool.acquire.return_value
-        pool.acquire = MagicMock(
-            side_effect=[working if step == "ok" else step for step in outcomes]
-        )
-        return pool
-
-    @staticmethod
-    async def _insert() -> int:
-        return await bulk_insert_ignore_conflict(
-            table="t", columns=["a", "b"], rows=[(1, 2)], conflict_cols=["a"]
-        )
-
     @pytest.mark.asyncio
     async def test_connection_retry_only_retries_a_connection_error(self):
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="INSERT 0 1")
-        pool = self._pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
+        pool = _pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
             patch("db.asyncio.sleep", new=AsyncMock()) as sleep_mock,
             db.connection_retry_only(),
         ):
-            result = await self._insert()
+            result = await _insert()
 
         assert result == 1
         assert pool.acquire.call_count == 2
@@ -812,7 +812,7 @@ class TestConnectionRetryOnly:
     async def test_connection_retry_only_does_not_retry_a_timeout(self):
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="INSERT 0 1")
-        pool = self._pool_acquiring(conn, TimeoutError("command_timeout"), "ok")
+        pool = _pool_acquiring(conn, TimeoutError("command_timeout"), "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -820,7 +820,7 @@ class TestConnectionRetryOnly:
             db.connection_retry_only(),
             pytest.raises(TimeoutError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 1
         sleep_mock.assert_not_awaited()
@@ -829,7 +829,7 @@ class TestConnectionRetryOnly:
     async def test_connection_retry_only_overrides_single_attempt(self):
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="INSERT 0 1")
-        pool = self._pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
+        pool = _pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -837,7 +837,7 @@ class TestConnectionRetryOnly:
             db.single_attempt(),
             db.connection_retry_only(),
         ):
-            result = await self._insert()
+            result = await _insert()
 
         assert result == 1
         assert pool.acquire.call_count == 2
@@ -847,7 +847,7 @@ class TestConnectionRetryOnly:
         """Control for the override above: without ``connection_retry_only`` the
         same connection error is raised after one attempt."""
         conn = MagicMock()
-        pool = self._pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
+        pool = _pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -855,7 +855,7 @@ class TestConnectionRetryOnly:
             db.single_attempt(),
             pytest.raises(ConnectionResetError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 1
         sleep_mock.assert_not_awaited()
@@ -864,7 +864,7 @@ class TestConnectionRetryOnly:
     async def test_non_transient_error_is_not_retried_under_connection_retry_only(self):
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=ValueError("bad row"))
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -872,7 +872,7 @@ class TestConnectionRetryOnly:
             db.connection_retry_only(),
             pytest.raises(ValueError, match="bad row"),
         ):
-            await self._insert()
+            await _insert()
 
         assert conn.execute.await_count == 1
         sleep_mock.assert_not_awaited()
@@ -885,7 +885,7 @@ class TestConnectionRetryOnly:
         the bad bound value is raised at once, as a retry cannot fix it."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=asyncpg.exceptions.DataError("bad value"))
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         assert not is_transient_db_error(asyncpg.exceptions.DataError("bad value"))
         with (
@@ -894,7 +894,7 @@ class TestConnectionRetryOnly:
             db.connection_retry_only(),
             pytest.raises(asyncpg.exceptions.DataError),
         ):
-            await self._insert()
+            await _insert()
 
         assert conn.execute.await_count == 1
         sleep_mock.assert_not_awaited()
@@ -912,7 +912,7 @@ class TestConnectionRetryOnly:
         entry of ``_NEVER_RETRIED_CONNECTION_ONLY``."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=asyncpg.exceptions._base.DataError("bad value"))
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         assert is_transient_db_error(asyncpg.exceptions._base.DataError("bad value"))
         with (
@@ -921,7 +921,7 @@ class TestConnectionRetryOnly:
             db.connection_retry_only(),
             pytest.raises(asyncpg.exceptions._base.DataError),
         ):
-            await self._insert()
+            await _insert()
 
         assert conn.execute.await_count == 1
         sleep_mock.assert_not_awaited()
@@ -930,7 +930,7 @@ class TestConnectionRetryOnly:
     async def test_connection_retry_only_does_not_retry_a_type_error(self):
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=TypeError("bad bind"))
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -938,7 +938,7 @@ class TestConnectionRetryOnly:
             db.connection_retry_only(),
             pytest.raises(TypeError),
         ):
-            await self._insert()
+            await _insert()
 
         assert conn.execute.await_count == 1
         sleep_mock.assert_not_awaited()
@@ -955,7 +955,7 @@ class TestConnectionRetryOnly:
             db.connection_retry_only(),
             pytest.raises(ConnectionResetError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 8
         slept = [call.args[0] for call in sleep_mock.await_args_list]
@@ -1007,7 +1007,7 @@ class TestConnectionRetryOnly:
             patch("db.asyncio.sleep", new=AsyncMock()) as sleep_mock,
             pytest.raises(ConnectionResetError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 3
         assert [call.args[0] for call in sleep_mock.await_args_list] == [0.5, 1.5]
@@ -1030,30 +1030,11 @@ class TestRefusalRetry:
     ``connection_retry_only()`` win over it.
     """
 
-    @staticmethod
-    def _pool_acquiring(conn: MagicMock, *outcomes: BaseException | str) -> MagicMock:
-        """A pool whose ``acquire()`` follows ``outcomes`` in turn.
-
-        An exception is raised; ``"ok"`` hands out ``conn``.
-        """
-        pool = _mock_pool_with_conn(conn)
-        working = pool.acquire.return_value
-        pool.acquire = MagicMock(
-            side_effect=[working if step == "ok" else step for step in outcomes]
-        )
-        return pool
-
-    @staticmethod
-    async def _insert() -> int:
-        return await bulk_insert_ignore_conflict(
-            table="t", columns=["a", "b"], rows=[(1, 2)], conflict_cols=["a"]
-        )
-
     @pytest.mark.asyncio
     async def test_refusals_retry_on_the_connection_schedule_until_the_budget(self):
         conn = MagicMock()
         refusals = [asyncpg.exceptions.CannotConnectNowError(f"starting {i}") for i in range(8)]
-        pool = self._pool_acquiring(conn, *refusals)
+        pool = _pool_acquiring(conn, *refusals)
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -1061,7 +1042,7 @@ class TestRefusalRetry:
             db.refusal_retry(),
             pytest.raises(asyncpg.exceptions.CannotConnectNowError) as raised,
         ):
-            await self._insert()
+            await _insert()
 
         assert raised.value is refusals[-1]  # the eighth, not the first
         assert pool.acquire.call_count == 8
@@ -1074,14 +1055,14 @@ class TestRefusalRetry:
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="INSERT 0 1")
         refusal = ConnectionRefusedError("refused")
-        pool = self._pool_acquiring(conn, refusal, refusal, refusal, "ok")
+        pool = _pool_acquiring(conn, refusal, refusal, refusal, "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
             patch("db.asyncio.sleep", new=AsyncMock()) as sleep_mock,
             db.refusal_retry(),
         ):
-            result = await self._insert()
+            result = await _insert()
 
         assert result == 1
         assert pool.acquire.call_count == 4
@@ -1091,7 +1072,7 @@ class TestRefusalRetry:
     async def test_a_timeout_keeps_three_attempts(self):
         conn = MagicMock()
         timeouts = [TimeoutError(f"command_timeout {i}") for i in range(3)]
-        pool = self._pool_acquiring(conn, *timeouts, "ok")
+        pool = _pool_acquiring(conn, *timeouts, "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -1099,7 +1080,7 @@ class TestRefusalRetry:
             db.refusal_retry(),
             pytest.raises(TimeoutError) as raised,
         ):
-            await self._insert()
+            await _insert()
 
         assert raised.value is timeouts[-1]
         assert pool.acquire.call_count == 3
@@ -1111,7 +1092,7 @@ class TestRefusalRetry:
         ``ValueError`` (a bad value), so no retry can fix it."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=asyncpg.exceptions._base.DataError("bad value"))
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         assert is_transient_db_error(asyncpg.exceptions._base.DataError("bad value"))
         with (
@@ -1120,7 +1101,7 @@ class TestRefusalRetry:
             db.refusal_retry(),
             pytest.raises(asyncpg.exceptions._base.DataError),
         ):
-            await self._insert()
+            await _insert()
 
         assert conn.execute.await_count == 1
         sleep_mock.assert_not_awaited()
@@ -1138,7 +1119,7 @@ class TestRefusalRetry:
         transient-by-class one reaches the ``TypeError`` rule of this mode."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=error)
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -1146,7 +1127,7 @@ class TestRefusalRetry:
             db.refusal_retry(),
             pytest.raises(TypeError) as raised,
         ):
-            await self._insert()
+            await _insert()
 
         assert raised.value is error
         assert conn.execute.await_count == 1
@@ -1165,14 +1146,14 @@ class TestRefusalRetry:
         are transient by class."""
         conn = MagicMock()
         conn.execute = AsyncMock(side_effect=[error, "INSERT 0 1"])
-        pool = self._pool_acquiring(conn, "ok", "ok")
+        pool = _pool_acquiring(conn, "ok", "ok")
 
         assert is_transient_db_error(error)
         with (
             patch("db.get_pool", return_value=pool),
             patch("db.asyncio.sleep", new=AsyncMock()) as sleep_mock,
         ):
-            result = await self._insert()
+            result = await _insert()
 
         assert result == 1
         assert conn.execute.await_count == 2
@@ -1184,9 +1165,7 @@ class TestRefusalRetry:
         conn = MagicMock()
         refusal = ConnectionResetError("reset by peer")
         timeouts = [TimeoutError(f"command_timeout {i}") for i in range(3)]
-        pool = self._pool_acquiring(
-            conn, refusal, timeouts[0], refusal, timeouts[1], timeouts[2], "ok"
-        )
+        pool = _pool_acquiring(conn, refusal, timeouts[0], refusal, timeouts[1], timeouts[2], "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -1194,7 +1173,7 @@ class TestRefusalRetry:
             db.refusal_retry(),
             pytest.raises(TimeoutError) as raised,
         ):
-            await self._insert()
+            await _insert()
 
         assert raised.value is timeouts[-1]
         assert pool.acquire.call_count == 5
@@ -1202,12 +1181,76 @@ class TestRefusalRetry:
         assert [call.args[0] for call in sleep_mock.await_args_list] == [0.5, 0.5, 1.0, 1.5]
 
     @pytest.mark.asyncio
+    async def test_the_retry_log_counts_each_error_kind_against_its_own_limit(self):
+        """A timeout logs "attempt n of 3" and a refusal "attempt n of 8". Not the loop's
+        index and its bound of 10, which would read "attempt 2 of 10" for a call that
+        gives up at the next timeout."""
+        conn = MagicMock()
+        refusal = ConnectionResetError("reset by peer")
+        pool = _pool_acquiring(
+            conn, refusal, TimeoutError("one"), refusal, TimeoutError("two"), TimeoutError("three")
+        )
+
+        with (
+            patch("db.get_pool", return_value=pool),
+            patch("db.asyncio.sleep", new=AsyncMock()),
+            patch("db.log") as log_mock,
+            db.refusal_retry(),
+            pytest.raises(TimeoutError),
+        ):
+            await _insert()
+
+        logged = [
+            (extra["err_type"], extra["attempt"], extra["max_attempts"], extra["delay_s"])
+            for extra in (call.kwargs["extra"] for call in log_mock.warning.call_args_list)
+        ]
+        assert logged == [
+            ("ConnectionResetError", 1, 8, 0.5),
+            ("TimeoutError", 1, 3, 0.5),
+            ("ConnectionResetError", 2, 8, 1.0),
+            ("TimeoutError", 2, 3, 1.5),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("block", "failures", "expected"),
+        [
+            pytest.param(nullcontext, 2, [(1, 3), (2, 3)], id="default"),
+            pytest.param(
+                db.connection_retry_only, 3, [(1, 8), (2, 8), (3, 8)], id="connection-retry-only"
+            ),
+        ],
+    )
+    async def test_the_other_modes_log_the_attempt_and_the_loop_limit(
+        self, block, failures: int, expected: list[tuple[int, int]]
+    ):
+        """Control for the log test above: outside ``refusal_retry()`` the line still reads
+        the loop's attempt and bound, as before."""
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="INSERT 0 1")
+        pool = _pool_acquiring(conn, *[ConnectionResetError("reset")] * failures, "ok")
+
+        with (
+            patch("db.get_pool", return_value=pool),
+            patch("db.asyncio.sleep", new=AsyncMock()),
+            patch("db.log") as log_mock,
+            block(),
+        ):
+            await _insert()
+
+        logged = [
+            (call.kwargs["extra"]["attempt"], call.kwargs["extra"]["max_attempts"])
+            for call in log_mock.warning.call_args_list
+        ]
+        assert logged == expected
+
+    @pytest.mark.asyncio
     async def test_the_refusal_limit_can_come_second(self):
         """Two timeouts do not use up the refusals' seven retries: eight refusals
         after them still run, and the eighth is raised on the tenth attempt."""
         conn = MagicMock()
         refusals = [ConnectionRefusedError(f"refused {i}") for i in range(8)]
-        pool = self._pool_acquiring(conn, TimeoutError("one"), TimeoutError("two"), *refusals, "ok")
+        pool = _pool_acquiring(conn, TimeoutError("one"), TimeoutError("two"), *refusals, "ok")
 
         with (
             patch("db.get_pool", return_value=pool),
@@ -1215,7 +1258,7 @@ class TestRefusalRetry:
             db.refusal_retry(),
             pytest.raises(ConnectionRefusedError) as raised,
         ):
-            await self._insert()
+            await _insert()
 
         assert raised.value is refusals[-1]
         assert pool.acquire.call_count == 10
@@ -1237,7 +1280,7 @@ class TestRefusalRetry:
         """The drain stays at one attempt whichever block is entered first."""
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="INSERT 0 1")
-        pool = self._pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
+        pool = _pool_acquiring(conn, ConnectionResetError("reset by peer"), "ok")
         outer, inner = (
             (db.single_attempt, db.refusal_retry)
             if single_attempt_outside
@@ -1251,7 +1294,7 @@ class TestRefusalRetry:
             inner(),
             pytest.raises(ConnectionResetError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 1
         sleep_mock.assert_not_awaited()
@@ -1266,7 +1309,7 @@ class TestRefusalRetry:
         make three attempts."""
         conn = MagicMock()
         conn.execute = AsyncMock(return_value="INSERT 0 1")
-        pool = self._pool_acquiring(conn, TimeoutError("command_timeout"), "ok")
+        pool = _pool_acquiring(conn, TimeoutError("command_timeout"), "ok")
         outer, inner = (
             (db.connection_retry_only, db.refusal_retry)
             if connection_retry_only_outside
@@ -1280,7 +1323,7 @@ class TestRefusalRetry:
             inner(),
             pytest.raises(TimeoutError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 1
         sleep_mock.assert_not_awaited()
@@ -1330,7 +1373,7 @@ class TestRefusalRetry:
             patch("db.asyncio.sleep", new=AsyncMock()) as sleep_mock,
             pytest.raises(ConnectionResetError),
         ):
-            await self._insert()
+            await _insert()
 
         assert pool.acquire.call_count == 3
         assert [call.args[0] for call in sleep_mock.await_args_list] == [0.5, 1.5]
