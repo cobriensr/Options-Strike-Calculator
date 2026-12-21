@@ -22,7 +22,7 @@ from sentry_sdk.transport import Transport
 
 import sentry_setup
 import takeit_bundles
-from tests.takeit_fakes import Blobs
+from tests.takeit_fakes import Blobs, WatchedSlot
 
 # A throwaway DSN on a reserved TLD, never a credential.
 FAKE_DSN = "https://public@sentry.example.invalid/1"
@@ -92,6 +92,13 @@ def fresh_bundle_state() -> Iterator[None]:
     clear()
     yield
     clear()
+
+
+@pytest.fixture
+def watched_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each key's load lock reports a second caller queued on it, as
+    `takeit_bundles._load_slots[key].lock.contended` (an Event)."""
+    monkeypatch.setattr(takeit_bundles, "_LoadSlot", WatchedSlot)
 
 
 @pytest.fixture

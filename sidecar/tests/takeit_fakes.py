@@ -11,6 +11,7 @@ import io
 import threading
 import types
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -41,7 +42,6 @@ class Blobs:
         self.holds: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.list_calls: list[str] = []
         self.fetch_calls: list[str] = []
-        self.second_list_call = threading.Event()
         self.shap = MagicMock(name="shap")
         self.shap.TreeExplainer.side_effect = self._explainer
         self.joblib = types.SimpleNamespace(load=self._joblib_load)
@@ -72,8 +72,6 @@ class Blobs:
 
     def list_blob(self, prefix: str, _token: str) -> list[dict]:
         self.list_calls.append(prefix)
-        if len(self.list_calls) >= 2:
-            self.second_list_call.set()
         return [
             *self.stray_entries,
             *(
@@ -107,6 +105,34 @@ class Blobs:
             return np.tile(np.array(self.contributions[model]), (len(df), 1))
 
         return types.SimpleNamespace(shap_values=shap_values)
+
+
+class WatchedLock:
+    """A lock that sets `contended` when a thread comes to it while it is held.
+
+    A test waits for that event to know the second caller is queued on a key,
+    instead of sleeping and checking that it has not got through.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        if self._lock.locked():
+            self.contended.set()
+        self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+
+@dataclass
+class WatchedSlot:
+    """Stands in for `takeit_bundles._LoadSlot` (see the `watched_slots` fixture)."""
+
+    lock: WatchedLock = field(default_factory=WatchedLock)
+    holders: int = 0
 
 
 class Call(threading.Thread):

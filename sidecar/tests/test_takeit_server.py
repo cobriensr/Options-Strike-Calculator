@@ -540,6 +540,7 @@ def test_a_failure_does_not_block_another_versions_load(blobs: Blobs) -> None:
     assert takeit_server.handle_health_payload()["bundles_loaded"] == ["lottery@v-good"]
 
 
+@pytest.mark.usefixtures("watched_slots")
 def test_two_requests_for_a_failing_version_at_once_file_one_event(
     blobs: Blobs, sentry_events
 ) -> None:
@@ -554,8 +555,9 @@ def test_two_requests_for_a_failing_version_at_once_file_one_event(
     try:
         first.start()
         assert started.wait(5)
+        contended = takeit_bundles._load_slots[("lottery", "v-bad")].lock.contended
         second.start()
-        assert not blobs.second_list_call.wait(0.3)
+        assert contended.wait(5), "the second request never queued on the key"
     finally:
         release.set()
         first.join(5)
@@ -752,7 +754,7 @@ def test_handle_explain_401_on_missing_bearer() -> None:
     assert body == {"error": "unauthorized"}
 
 
-@pytest.mark.parametrize("header", ["Bearer caf\xe9", "Bearer ą"])
+@pytest.mark.parametrize("header", ["Bearer caf\xe9", "Bearer \u0105"])
 def test_handle_explain_401_on_non_ascii_bearer(header: str) -> None:
     """http.server hands the handler header bytes decoded as latin-1; a
     non-ASCII value must be rejected, not raise out of the comparison."""
@@ -1045,7 +1047,8 @@ def test_handle_explain_accepts_string_and_number_alert_ids() -> None:
 def test_handle_explain_400_when_a_row_has_a_missing_or_malformed_version(
     version: object, problem: str, sentry_events
 ) -> None:
-    """The cron never sends one (Task 4), so it is a caller's mistake: the whole
+    """The cron never sends one (it checks `VERSION_PATTERN` in
+    api/cron/takeit-fill-shap.ts first), so it is a caller's mistake: the whole
     request is a 400, nothing is loaded, and no event is filed. `"v1\\n"` is the
     one a Python `$` would let through and the cron's JavaScript rejects: the two
     sides must agree."""

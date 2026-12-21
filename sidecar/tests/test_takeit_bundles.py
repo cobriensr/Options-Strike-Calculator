@@ -292,6 +292,7 @@ def test_a_load_blocked_on_one_key_blocks_neither_a_hit_nor_another_key(
     assert slow.result["model"] == slow_path
 
 
+@pytest.mark.usefixtures("watched_slots")
 def test_two_loads_of_the_same_key_download_it_once(blobs: Blobs) -> None:
     """A per-key lock serializes loads of one key: the second caller waits for
     the first and takes its bundle, instead of downloading it again."""
@@ -302,11 +303,11 @@ def test_two_loads_of_the_same_key_download_it_once(blobs: Blobs) -> None:
     try:
         first.start()
         assert started.wait(5), "the download never began"
+        contended = takeit_bundles._load_slots[("lottery", "v3")].lock.contended
         second.start()
-        # The second caller must not reach the Blob list while the first holds
-        # the key. (A wait that times out on a correct build, and ends early
-        # only if the lock is missing.)
-        assert not blobs.second_list_call.wait(0.3)
+        # The first caller holds the key's lock inside the download, so the
+        # second queues on it. A build without the lock never does.
+        assert contended.wait(5), "the second caller never queued on the key"
     finally:
         release.set()
         first.join(5)
