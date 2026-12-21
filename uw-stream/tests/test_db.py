@@ -22,6 +22,7 @@ import errno
 import gc
 import itertools
 import socket
+import ssl
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -379,6 +380,40 @@ async def test_a_clean_boot_logs_no_wait_line(boot_wait, service_log_records):
     assert boot_wait.pauses == []
 
 
+def _boot_tracebacks(records) -> list:
+    """The records that carry a traceback, from the boot check's own warning."""
+    return [r for r in records if r.exc_info and "boot database check error" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_a_boot_error_type_logs_its_traceback_once_per_call(boot_wait, service_log_records):
+    """Every non-config error now waits, so a bug in the boot path (an AttributeError say)
+    would otherwise leave no stack anywhere: the throttled warning and the Sentry event carry
+    only the type and the text. The first failure of each type logs its traceback, once."""
+    first, second, other = OSError("net down"), OSError("still down"), AttributeError("bug")
+
+    await _init_pool_through([first, second, other, first, None])
+
+    records = _boot_tracebacks(service_log_records)
+    assert [(r.err_type, r.exc_info[1]) for r in records] == [
+        ("OSError", first),
+        ("AttributeError", other),
+    ]
+    assert all(r.exc_info[2] is not None for r in records)  # a real traceback, not just a type
+    assert all(r.levelname == "WARNING" for r in records)
+
+
+@pytest.mark.asyncio
+async def test_each_init_pool_call_logs_a_type_s_traceback_again(boot_wait, service_log_records):
+    """The set of seen types lives in the call, so it is bounded by the types that one wait
+    meets and never grows across calls."""
+    await _init_pool_through([OSError("a"), None])
+    db._pool = None  # init_pool is idempotent: the first call's pool would end the second
+    await _init_pool_through([OSError("b"), None])
+
+    assert [r.err_type for r in _boot_tracebacks(service_log_records)] == ["OSError", "OSError"]
+
+
 @pytest.mark.parametrize(
     "config",
     [
@@ -387,8 +422,11 @@ async def test_a_clean_boot_logs_no_wait_line(boot_wait, service_log_records):
         asyncpg.InvalidCatalogNameError("3D000"),
         asyncpg.exceptions.ClientConfigurationError("bad dsn"),
         TypeError("t"),
+        # Also an OSError, the shape that otherwise waits: it fails at once only because it
+        # is a ValueError too (spec Part 1.7 names the failed TLS certificate check).
+        ssl.SSLCertVerificationError(1, "certificate verify failed"),
     ],
-    ids=["28P01", "28000", "3D000", "bad-dsn", "TypeError"],
+    ids=["28P01", "28000", "3D000", "bad-dsn", "TypeError", "tls-certificate"],
 )
 @pytest.mark.asyncio
 async def test_a_configuration_error_still_fails_the_boot_at_once(config, boot_wait):

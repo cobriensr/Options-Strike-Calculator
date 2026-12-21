@@ -495,6 +495,12 @@ async def _race_boot_check(stop: asyncio.Event) -> asyncio.Future | None:
     Returns the finished check, or None when ``stop`` came first, after cancelling the
     check and giving it up to a second to unwind. ``asyncio.wait`` cancels neither task,
     so the ``finally`` does, on every path including a cancel of the caller.
+
+    A tie goes to the check: when it finishes in the same wake as ``stop``, it is
+    returned, and the caller returns its pool with ``stop`` left set
+    (``test_the_checks_outcome_wins_a_tie_with_stop``). ``WsLease.acquire``'s
+    ``stop.is_set()`` test before its first poll, and ``_run``'s handling of a set
+    ``stop`` after a good lease acquire, depend on that.
     """
     # Created inside the block: a task reads ``_single_attempt`` from the context it
     # was created in, so the check is one attempt and this loop sets the pace.
@@ -537,8 +543,15 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
       every ``_BOOT_CHECK_REPORT_S`` after.
     - ``stop`` is set, before a try or during a pause or a check: the pool is
       terminated, ``_pool`` is left None and None is returned.
+    - The check passes in the same wake as ``stop``: the check wins, and the pool is
+      returned with ``stop`` still set. ``WsLease.acquire`` tests ``stop`` before its
+      first poll, and ``_run`` handles a set ``stop`` after a good acquire, because of
+      this.
     - ``init_pool`` is cancelled, or the check ends cancelled by itself: the same
       cleanup, then the ``CancelledError`` goes on.
+
+    The first failure of each exception type in one call also logs its traceback, so a
+    bug in the boot path is not hidden by the wait.
     """
     global _pool
     if _pool is not None:
@@ -547,6 +560,9 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
     delay = _BOOT_CHECK_RETRY_INITIAL_S
     failures = 0
     last_report: float | None = None
+    # The exception types that have logged a traceback in this call: bounded by the
+    # number of distinct types one wait can meet, and gone when the call returns.
+    seen_types: set[type[BaseException]] = set()
     while not stop.is_set():
         # max_size: 5 handlers x 2 + headroom for health check + manual queries.
         #
@@ -596,6 +612,17 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
         if not isinstance(exc, Exception) or isinstance(exc, _BOOT_CONFIG_ERRORS):
             raise exc
         failures += 1
+        # Every error but a config one waits, so a real bug in the boot path (an
+        # AttributeError, say) would leave no stack: the throttled line and the Sentry
+        # event carry only the type and text. Log the traceback once per type; Railway's
+        # logs keep it.
+        if type(exc) not in seen_types:
+            seen_types.add(type(exc))
+            log.warning(
+                "boot database check error: traceback of the first failure of this type",
+                extra={"err_type": type(exc).__name__, "err": str(exc)[:300]},
+                exc_info=exc,
+            )
         rate_limited_log.warning(
             scope="db",
             kind="boot_check_failed",

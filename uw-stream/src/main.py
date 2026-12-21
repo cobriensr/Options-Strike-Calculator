@@ -350,11 +350,14 @@ async def _run() -> None:
     #
     # Everything after the lease is created lives inside the try so the
     # finally is GUARANTEED to release a held lease and close the session +
-    # pool on ANY exit path — not just graceful shutdown. The two paths that
+    # pool on ANY exit path — not just graceful shutdown. The three paths that
     # bypass _shutdown and would otherwise leak are: (1) acquire giving up
     # without the lease, either on its timeout (SystemExit) or because
     # ``stop`` was set while it waited (a clean return). An Upstash error
-    # alone is not one: acquire waits those out. And (2) a crash
+    # alone is not one: acquire waits those out. (2) acquire taking the lease
+    # with ``stop`` already set (a SIGTERM during the last poll): a clean
+    # return with the lease HELD and no socket open, which is why the finally
+    # must release it. And (3) a crash
     # AFTER a successful acquire but before/within the run loop, which would
     # leave the lease HELD in Upstash and block the next generation's boot
     # for the full TTL. On the normal path _shutdown already released the
