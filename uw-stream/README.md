@@ -190,9 +190,12 @@ Single asyncio process:
      `lost_rows` counts the rows of flushes that failed after the DB
      retries; ON CONFLICT dedup skips don't count. When a handler that
      sets `isolate_bad_rows` splits a batch that failed on bad rows, only
-     the rows the split dropped or left unresolved count in `lost_rows`;
-     the rows it wrote count in `write_count`. A night-hold write (Night
-     mode, below) that failed on bad rows is split whatever
+     the rows the split dropped or left unresolved count in `lost_rows`
+     (on the five `hold_on_outage` handlers, rows a split left unresolved
+     because an outage error or a shutdown stopped it are held or handed
+     back instead: Outage hold, below); the rows it wrote count in
+     `write_count`. A night-hold write (Night mode, below) that failed on
+     bad rows is split whatever
      `isolate_bad_rows` says, and counts only the rows it dropped, plus the
      rows it left unresolved unless a transient error stopped it: those go
      back to the front of the held rows for the retry and are not counted.
@@ -210,9 +213,11 @@ Single asyncio process:
      running at 30 s finishes, and the split can end later), `error` (an error that is
      not about the rows, a timeout or a deadlock, stopped it) or `shutdown`
      (the process is stopping: a split already running stops at its next call,
-     and none starts). The rows it had not reached count in `lost_rows`. When
-     it wrote every row it sends no exception, only an info line,
-     `flush split recovered`, with `batch_size` and `split_calls`. A split that
+     and none starts). The rows it had not reached count in `lost_rows`,
+     except that a `hold_on_outage` handler holds them, or hands them back,
+     when `shutdown` or an outage error stopped the split (Outage hold,
+     below). When it wrote every row it sends no exception, only an info
+     line, `flush split recovered`, with `batch_size` and `split_calls`. A split that
      dropped every row, or ended on the budget or the time, also turns
      splitting off for that handler for `SPLIT_COOLDOWN_S`, 60 s, and its
      report carries `cooldown_s` (60.0). The
@@ -235,20 +240,29 @@ Single asyncio process:
      57014. The held batch is written again after waits of 1, 2, 4, 8, 15,
      then 30 s on every later retry (`HOLD_BACKOFF_S`), until a write
      lands; those rows show in `held_rows` and `held_since` while they
-     wait, each failed retry adds to
-     `held_retries`, and the batch joins `write_count`, not `lost_rows`.
-     A hold sends one Sentry warning, `uw-stream flush held: database
+     wait, each failed retry adds to `held_retries`, and the batch joins
+     `write_count`, not `lost_rows`. A split can hand its unresolved rows
+     to the hold too: when an outage error stops it, the rows it had not
+     reached are held, and when a shutdown stops it they are handed back,
+     so only the rows it dropped for bad data count in `lost_rows`. A
+     split that stops on the budget or the time, or on an error that is
+     not an outage, still loses them. A held retry that fails on bad data
+     is split in turn, so a hold and a split can follow one another until
+     the outage ends; the chain keeps its backoff and sends one Sentry
+     message. A hold sends one Sentry warning, `uw-stream flush held: database
      unavailable` (tag `stage=hold`, with `err_type`, `sqlstate` and
      `batch_size`), when a handler's `held_rows` goes from 0 to more than 0,
      and nothing more until it is back to 0; a failed retry only logs, at
      most once a minute. When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED`
      in its message or detail, Neon has suspended the project at its spending
      limit and only the owner can end it, so that report is an error, tagged
-     `reason=neon_spending_limit`. At shutdown a held batch is handed back:
-     its wait ends at once and the drain writes it, each hand-back as a slice
-     of its own, ahead of the rows that arrived after it. That write is one
-     attempt, so a Neon that is still down loses it, as it does any drain
-     write.
+     `reason=neon_spending_limit`. Only the error that starts the hold
+     decides this: a hold or a chain that started on another error stays a
+     warning, even if a later retry meets the spending limit. At shutdown a
+     held batch is handed back: its wait ends at once and the drain writes
+     it, each hand-back as a slice of its own, ahead of the rows that
+     arrived after it. That write is one attempt, so a Neon that is still
+     down loses it, as it does any drain write.
 
      The cost: at one writer the consumer waits inside the hold, so the
      handler's queue is not read, and a queue that fills drops payloads under
