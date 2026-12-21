@@ -117,6 +117,7 @@ src/
   db.py               # The /health database probe (fresh connection, timeouts, wall bound, one at a time)
   front_month.py      # Front-month CTE SQL for archive queries
   takeit_server.py    # /takeit/explain + /takeit/health (SHAP)
+  takeit_bundles.py   # Take-It model bundles: Blob download per version, LRU cache, failure memory
   archive_seeder.py   # /admin/seed-archive
   archive_query.py    # Read-side of /data/archive
   health.py           # HTTP server + /health and route dispatch

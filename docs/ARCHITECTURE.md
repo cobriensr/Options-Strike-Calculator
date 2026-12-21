@@ -679,7 +679,8 @@ See [sidecar/README.md](../sidecar/README.md) for the deployment + local-dev pat
                                     ↓ archive_seeder.py
 [sidecar/src/]
   ├─ main.py             — entry point, signal handlers, shutdown
-  ├─ takeit_server.py    — Take-It SHAP explainer (/takeit/*)
+  ├─ takeit_server.py    — Take-It SHAP explainer (/takeit/*): request checks, grouping by version, SHAP
+  ├─ takeit_bundles.py   — Take-It model bundles: Blob download per version, LRU cache of 4, failure memory
   ├─ archive_seeder.py   — one-shot pull from Vercel Blob → /data/archive (SHA-resumable)
   ├─ archive_query.py    — DuckDB layer over the frozen Parquet archive
   ├─ front_month.py      — shared front-month-contract CTE builder for archive_query
