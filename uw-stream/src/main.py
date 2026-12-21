@@ -357,12 +357,12 @@ async def _run() -> None:
     # alone is not one: acquire waits those out. (2) acquire taking the lease
     # with ``stop`` already set (a SIGTERM during the last poll): a clean
     # return with the lease HELD and no socket open, which is why the finally
-    # must release it. And (3) a crash
-    # AFTER a successful acquire but before/within the run loop, which would
-    # leave the lease HELD in Upstash and block the next generation's boot
-    # for the full TTL. On the normal path _shutdown already released the
-    # lease and closed its session; release() no-ops once owns()==False and
-    # the closes are guarded, so the finally is idempotent.
+    # must release it. And (3) a crash AFTER a successful acquire but
+    # before/within the run loop, which would leave the lease HELD in Upstash
+    # and block the next generation's boot for the full TTL. On the normal
+    # path _shutdown already released the lease and closed its session;
+    # release() no-ops once owns()==False and the closes are guarded, so the
+    # finally is idempotent.
     lease: WsLease | None = None
     lease_session: aiohttp.ClientSession | None = None
     lease_renewal: asyncio.Task | None = None

@@ -499,8 +499,10 @@ async def _race_boot_check(stop: asyncio.Event) -> asyncio.Future | None:
     A tie goes to the check: when it finishes in the same wake as ``stop``, it is
     returned, and the caller returns its pool with ``stop`` left set
     (``test_the_checks_outcome_wins_a_tie_with_stop``). ``WsLease.acquire``'s
-    ``stop.is_set()`` test before its first poll, and ``_run``'s handling of a set
-    ``stop`` after a good lease acquire, depend on that.
+    ``stop.is_set()`` test before its first poll, and the
+    ``not acquired and stop.is_set()`` return in ``_run`` that follows it, depend on
+    that: ``acquire`` gets a set ``stop``, returns False without polling, and ``_run``
+    exits cleanly.
     """
     # Created inside the block: a task reads ``_single_attempt`` from the context it
     # was created in, so the check is one attempt and this loop sets the pace.
@@ -545,8 +547,8 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
       terminated, ``_pool`` is left None and None is returned.
     - The check passes in the same wake as ``stop``: the check wins, and the pool is
       returned with ``stop`` still set. ``WsLease.acquire`` tests ``stop`` before its
-      first poll, and ``_run`` handles a set ``stop`` after a good acquire, because of
-      this.
+      first poll, and ``_run`` returns on ``not acquired and stop.is_set()``, because
+      of this.
     - ``init_pool`` is cancelled, or the check ends cancelled by itself: the same
       cleanup, then the ``CancelledError`` goes on.
 
