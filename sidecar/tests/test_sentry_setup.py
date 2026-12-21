@@ -342,7 +342,7 @@ class TestCaptureExceptionFilesOneEvent:
         (line,) = buffer.getvalue().splitlines()
         entry = json.loads(line)
         assert entry["level"] == "error"
-        assert "boom" in entry["msg"]
+        assert entry["msg"].startswith("ValueError: boom")
         assert "ES" in entry["msg"]
 
     def test_init_tells_the_sdk_to_ignore_the_logger(
@@ -808,9 +808,23 @@ class TestCaptureRedactsLogLines:
         assert SECRET not in logged
         assert "boom" in logged
 
-    def test_capture_exception_normal_message_unchanged(self) -> None:
+    def test_capture_exception_names_the_type_before_a_plain_message(self) -> None:
         sentry_setup.capture_exception(ValueError("plain failure"))
-        assert _logged_text(mock_capture_log.error) == "plain failure"
+        assert _logged_text(mock_capture_log.error) == "ValueError: plain failure"
+
+    def test_capture_exception_logs_the_type_alone_when_the_message_is_empty(
+        self,
+    ) -> None:
+        """`RuntimeError()` printed an empty line: the type is what is left to
+        tell the Railway logs which failure it was."""
+        sentry_setup.capture_exception(RuntimeError())
+        assert _logged_text(mock_capture_log.error) == "RuntimeError"
+
+    def test_capture_exception_names_the_type_ahead_of_the_context(self) -> None:
+        sentry_setup.capture_exception(KeyError("row"), context={"symbol": "ES"})
+        logged = _logged_text(mock_capture_log.error)
+        assert logged.startswith("KeyError: 'row' (context=")
+        assert "ES" in logged
 
     def test_capture_message_redacts(self) -> None:
         sentry_setup.capture_message(f"retrying {PG_KV_ERROR}")

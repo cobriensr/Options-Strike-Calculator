@@ -396,6 +396,17 @@ def _apply_scope(
             scope.set_extra(key, value)
 
 
+def _describe(exc: BaseException) -> str:
+    """``Type: message``, or just ``Type`` when the exception has no message.
+
+    The log line carries no traceback, so the type is what tells two failures
+    with similar (or empty) messages apart.
+    """
+    name = type(exc).__name__
+    message = str(exc)
+    return f"{name}: {message}" if message else name
+
+
 def capture_exception(
     exc: BaseException,
     *,
@@ -411,12 +422,13 @@ def capture_exception(
     The log line is at ERROR but goes through `_capture_log`, which the SDK's
     logging integration ignores once `init_sentry` has run, so the failure files
     one Sentry event, the exception's. A caller must not log the same failure at
-    ERROR beside this call: that record would file a second event.
+    ERROR beside this call: that record would file a second event. The line
+    reads ``Type: message`` (credentials redacted), then the context if any.
 
     `tags` become Sentry scope tags (filterable in the Sentry UI).
     `context` becomes scope extras (full-fidelity values in events).
     """
-    _capture_log.error("%s", _format_for_log(exc, context))
+    _capture_log.error("%s", _format_for_log(_describe(exc), context))
 
     if not _sentry_enabled:
         return
