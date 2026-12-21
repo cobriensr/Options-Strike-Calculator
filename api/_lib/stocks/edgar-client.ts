@@ -1,9 +1,11 @@
 /**
- * SEC EDGAR `submissions` projection for the stocks view: a company's filing
- * history, trimmed to what the universe rule, the refetch check and the
- * governance reader read, and cached.
+ * SEC EDGAR for the stocks view: the `submissions` projection (a company's
+ * filing history, trimmed to what the universe rule, the refetch check and the
+ * governance reader read, and cached), and `companyconcept` facts (finance-lease
+ * balances, point-in-time share counts and one cover-page share count). The
+ * `companyconcept` half is described at the end of this header.
  *
- * What it does:
+ * What the `submissions` projection does:
  *
  *   - Fetches `https://data.sec.gov/submissions/CIK{10 digits}.json`, then the
  *     older pages named in `filings.files` (`CIK{10 digits}-submissions-NNN.json`,
@@ -60,11 +62,43 @@
  * each, plus the wait for slots; a caller that needs a deadline (Task 24) sets
  * its own. A failed page fails the lookup and caches nothing: a projection
  * missing a page would look like a company with no such filing.
+ *
+ * `companyconcept` facts (`getFinanceLeaseFacts`, `getSharesOutstandingFacts`,
+ * `getCoverShares`): one small request per tag,
+ * `/api/xbrl/companyconcept/CIK{10 digits}/{taxonomy}/{tag}.json`, instead of
+ * `companyfacts`, which is 3.9 to 8.2 MB a filer. Each goes through the same
+ * `getJson`, so it takes a limiter slot, has its own 10 s timer and fails with
+ * the same three error classes. The requests of one lookup run one after
+ * another, and a failed one fails the lookup.
+ *
+ *   - A 404 means the CIK never reported the tag: an empty list (`null` for
+ *     `getCoverShares`), never an error.
+ *   - Only `units.USD` (lease and `Assets` tags) or `units.shares` is read. A
+ *     fact is kept when its form is a 10-K, 10-KT or 10-Q or one of their `/A`
+ *     amendments, and it has no `start` (a duration is not a balance). One fact
+ *     is kept for each `end`: the one filed last, so a restated comparative
+ *     replaces the first-filed value; on a tie in the filed date the later row
+ *     of EDGAR's list wins. The list is ascending by `end`.
+ *   - The cache is Redis, 7 days (`lease:v1:{cik}:{scope}`, `shares:v1:{cik}`),
+ *     on `limiterRedis`. A copy is served as it is while it is under 24 h old,
+ *     unless the caller's `newestFilingDate` (a day) is on or after the New
+ *     York calendar date of the copy's `fetchedAt` (an instant): the filing may
+ *     have landed after the fetch, and a filing dated the day of the fetch can
+ *     not be told from one that landed before it. An older copy, or one a new
+ *     filing outdates, is refetched. When that refetch fails with an
+ *     `EdgarError`, the copy is served with its own `fetchedAt`, so a label can
+ *     show its date. With no copy to serve the error is thrown. The read, write
+ *     and invalid-value rules are the projection's. No in-memory copy (R1).
+ *   - `fetchedAt` is read before the first request, the safe side: a filing
+ *     that lands while the tags are read may be in some and not in others.
+ *   - `getCoverShares` is not cached: it runs once, after a recent split. It
+ *     returns the `dei` cover count of one filing (matched on `accn`), or null
+ *     when EDGAR has none for it, or two different ones.
  */
 
 import { z } from 'zod';
 
-import { getETToday } from '../../../src/utils/timezone.js';
+import { getETDateStr, getETToday } from '../../../src/utils/timezone.js';
 import { optionalEnv } from '../env.js';
 import logger from '../logger.js';
 import { limiterRedis } from '../redis.js';
@@ -595,38 +629,53 @@ async function fetchProjection(
   };
 }
 
-/** The cached projection, or null on a miss, a Redis error or a value that fails its schema. */
-async function readCached(key: string): Promise<SubmissionsProjection | null> {
+/**
+ * The cached value at `key`, or null on a miss, a Redis error, a value that
+ * fails `schema` or one that `accepts` refuses (it holds another CIK, say).
+ * `label` names the cache in the log lines.
+ */
+async function readCache<T>(
+  key: string,
+  schema: z.ZodType<T>,
+  label: string,
+  accepts: (value: T) => boolean = () => true,
+): Promise<T | null> {
   let cached: unknown;
   try {
     cached = await limiterRedis.get<unknown>(key);
   } catch (err) {
-    logger.warn({ err, key }, 'edgar submissions cache: read failed; fetching');
+    logger.warn({ err, key }, `edgar ${label} cache: read failed; fetching`);
     return null;
   }
   if (cached == null) return null;
-  const parsed = ProjectionSchema.safeParse(cached);
+  const parsed = schema.safeParse(cached);
   if (!parsed.success) {
     logger.warn(
       { key, issues: parsed.error.issues.slice(0, 3) },
-      'edgar submissions cache: unusable value; fetching',
+      `edgar ${label} cache: unusable value; fetching`,
     );
+    return null;
+  }
+  if (!accepts(parsed.data)) {
+    logger.warn({ key }, `edgar ${label} cache: unusable value; fetching`);
     return null;
   }
   return parsed.data;
 }
 
-/** Keep the projection for the other instances. A failure is logged and dropped: the caller has its copy. */
-async function writeCached(
+/** Keep `value` for the other instances. A failure is logged and dropped: the caller has its copy. */
+async function writeCache(
   key: string,
-  projection: SubmissionsProjection,
+  value: unknown,
+  ttlSeconds: number,
+  label: string,
 ): Promise<void> {
   try {
-    await limiterRedis.set(key, projection, { ex: CACHE_TTL_SECONDS });
+    await limiterRedis.set(key, value, { ex: ttlSeconds });
   } catch (err) {
     logger.warn(
       { err, key },
-      'edgar submissions cache: write failed; the next lookup will fetch',
+      `edgar ${label} cache: write failed; the next lookup will fetch`,
     );
   }
 }
@@ -642,9 +691,354 @@ export async function getSubmissionsProjection(
   const padded = padCik(cik);
   const userAgent = requireUserAgent();
   const key = `${CACHE_KEY_PREFIX}${padded}`;
-  const cached = await readCached(key);
+  const cached = await readCache(key, ProjectionSchema, 'submissions');
   if (cached) return cached;
   const projection = await fetchProjection(padded, userAgent);
-  await writeCached(key, projection);
+  await writeCache(key, projection, CACHE_TTL_SECONDS, 'submissions');
   return projection;
+}
+
+// ── companyconcept facts ─────────────────────────────────────────────────────
+
+/** The finance-lease tags since ASC 842 (2019). */
+export const LEASE_TAGS_ASC842 = [
+  'FinanceLeaseLiability',
+  'FinanceLeaseLiabilityCurrent',
+  'FinanceLeaseLiabilityNoncurrent',
+] as const;
+/** The tags before ASC 842. Task 6a confirms the names on WMT. */
+export const LEASE_TAGS_PRE842 = [
+  'CapitalLeaseObligations',
+  'CapitalLeaseObligationsCurrent',
+  'CapitalLeaseObligationsNoncurrent',
+] as const;
+/** Marks which period ends EDGAR has a balance sheet for. */
+export const BALANCE_SHEET_TAG = 'Assets';
+export const SHARES_TAG = 'CommonStockSharesOutstanding';
+/** The `dei` cover-page count, one per filing. */
+const COVER_SHARES_TAG = 'EntityCommonStockSharesOutstanding';
+
+export interface ConceptFact {
+  end: string;
+  value: number;
+  form: string;
+  filed: string;
+}
+
+export interface FinanceLeaseFacts {
+  cik: string;
+  scope: 'full' | 'recent';
+  /** One fact per end, ascending; a tag the CIK never reported is `[]`. */
+  byTag: Record<string, ConceptFact[]>;
+  /** The end dates of the CIK's `Assets` facts, ascending. */
+  balanceSheetEnds: string[];
+  fetchedAt: string;
+}
+
+export interface SharesOutstandingFacts {
+  cik: string;
+  /** One per end, ascending; `[]` when the CIK has no all-class fact. */
+  facts: ConceptFact[];
+  fetchedAt: string;
+}
+
+/** The forms whose facts count: the periodic reports and their amendments. */
+const FACT_FORMS: ReadonlySet<string> = new Set([
+  '10-K',
+  '10-K/A',
+  '10-KT',
+  '10-KT/A',
+  '10-Q',
+  '10-Q/A',
+]);
+
+const LEASE_KEY_PREFIX = 'stocks:edgar:lease:v1:';
+const SHARES_KEY_PREFIX = 'stocks:edgar:shares:v1:';
+/** Kept a week, so a copy can stand in for a refetch that fails. */
+const FACTS_CACHE_TTL_SECONDS = 604_800;
+/** A copy this young is served without a refetch. */
+const FACTS_FRESH_MS = 24 * 3_600_000;
+
+/** One `units` row of a `companyconcept` body. Instant facts have no `start`. */
+const ConceptRowSchema = z.object({
+  start: z.string().nullish(),
+  end: DateString,
+  val: z.number(),
+  accn: z.string(),
+  form: z.string(),
+  filed: DateString,
+});
+type ConceptRow = z.infer<typeof ConceptRowSchema>;
+
+/** A `companyconcept` body, down to the two units this client reads. */
+const ConceptBodySchema = z.object({
+  units: z.object({
+    USD: z.array(ConceptRowSchema).optional(),
+    shares: z.array(ConceptRowSchema).optional(),
+  }),
+});
+
+const ConceptFactSchema: z.ZodType<ConceptFact> = z.object({
+  end: DateString,
+  value: z.number(),
+  form: z.string(),
+  filed: DateString,
+});
+
+const CikSchema = z.string().regex(/^\d{10}$/);
+
+/** What the cache may hold: the lease facts, field for field. */
+const LeaseFactsSchema: z.ZodType<FinanceLeaseFacts> = z.object({
+  cik: CikSchema,
+  scope: z.enum(['full', 'recent']),
+  byTag: z.record(z.string(), z.array(ConceptFactSchema)),
+  balanceSheetEnds: z.array(DateString),
+  fetchedAt: z.iso.datetime(),
+});
+
+/** What the cache may hold: the share counts, field for field. */
+const SharesFactsSchema: z.ZodType<SharesOutstandingFacts> = z.object({
+  cik: CikSchema,
+  facts: z.array(ConceptFactSchema),
+  fetchedAt: z.iso.datetime(),
+});
+
+/**
+ * One `companyconcept` request: the rows of `tag` under `unit`. A 404 (the CIK
+ * never reported the tag) and a tag with no such unit are both no rows.
+ */
+async function fetchConceptRows(
+  cik: string,
+  taxonomy: 'us-gaap' | 'dei',
+  tag: string,
+  unit: 'USD' | 'shares',
+  userAgent: string,
+): Promise<ConceptRow[]> {
+  const path = `/api/xbrl/companyconcept/CIK${cik}/${taxonomy}/${tag}.json`;
+  let body: unknown;
+  try {
+    body = await getJson(path, userAgent);
+  } catch (err) {
+    if (err instanceof EdgarHttpError && err.status === 404) return [];
+    throw err;
+  }
+  return parseBody(ConceptBodySchema, body, path).units[unit] ?? [];
+}
+
+/**
+ * The balances of one tag: the facts of a periodic report with no `start`, one
+ * for each `end` (the one filed last), ascending by `end`.
+ */
+function projectFacts(rows: readonly ConceptRow[]): ConceptFact[] {
+  const lastFiled = new Map<string, ConceptFact>();
+  for (const row of rows) {
+    if (row.start != null || !FACT_FORMS.has(row.form)) continue;
+    const current = lastFiled.get(row.end);
+    if (current && row.filed < current.filed) continue;
+    lastFiled.set(row.end, {
+      end: row.end,
+      value: row.val,
+      form: row.form,
+      filed: row.filed,
+    });
+  }
+  return [...lastFiled.values()].sort((a, b) => a.end.localeCompare(b.end));
+}
+
+/** A `newestFilingDate` must be a day: it decides whether a copy is served. */
+function requireFilingDate(newestFilingDate: string | undefined): void {
+  if (
+    newestFilingDate !== undefined &&
+    !DateString.safeParse(newestFilingDate).success
+  ) {
+    throw new Error(
+      `Invalid newestFilingDate ${JSON.stringify(newestFilingDate).slice(0, 60)}: expected YYYY-MM-DD`,
+    );
+  }
+}
+
+/**
+ * Whether a copy fetched at `fetchedAt` can be served: under 24 h old, and no
+ * filing dated on or after the New York day it was fetched on. `filingDate` is
+ * a day and `fetchedAt` an instant, so a filing dated that day may have landed
+ * after the fetch.
+ */
+function isFresh(
+  fetchedAt: string,
+  newestFilingDate: string | undefined,
+): boolean {
+  // `fetchedAt` has passed the cache schema (an ISO instant), so it parses.
+  const fetched = Date.parse(fetchedAt);
+  if (Date.now() - fetched >= FACTS_FRESH_MS) return false;
+  return (
+    newestFilingDate === undefined ||
+    newestFilingDate < getETDateStr(new Date(fetched))
+  );
+}
+
+interface FactsCache<T> {
+  key: string;
+  /** Names the cache in log lines. */
+  label: string;
+  schema: z.ZodType<T>;
+  /** Refuses a well-formed copy that is not the one asked for. */
+  accepts: (value: T) => boolean;
+}
+
+/**
+ * `fetchFresh`'s result through the Redis copy described in the header: serve a
+ * fresh copy, else fetch and keep the result, and fall back on the older copy
+ * when EDGAR fails the fetch.
+ */
+async function cachedFacts<T extends { fetchedAt: string }>(
+  cache: FactsCache<T>,
+  newestFilingDate: string | undefined,
+  fetchFresh: () => Promise<T>,
+): Promise<T> {
+  const cached = await readCache(
+    cache.key,
+    cache.schema,
+    cache.label,
+    cache.accepts,
+  );
+  if (cached && isFresh(cached.fetchedAt, newestFilingDate)) return cached;
+  let fresh: T;
+  try {
+    fresh = await fetchFresh();
+  } catch (err) {
+    if (!cached || !(err instanceof EdgarError)) throw err;
+    logger.warn(
+      { err, key: cache.key, fetchedAt: cached.fetchedAt },
+      `edgar ${cache.label} cache: refetch failed; serving the older copy`,
+    );
+    return cached;
+  }
+  await writeCache(cache.key, fresh, FACTS_CACHE_TTL_SECONDS, cache.label);
+  return fresh;
+}
+
+async function fetchLeaseFacts(
+  cik: string,
+  scope: 'full' | 'recent',
+  tags: readonly string[],
+  userAgent: string,
+): Promise<FinanceLeaseFacts> {
+  // Read before the first request, so the copy counts as older, not newer.
+  const fetchedAt = new Date().toISOString();
+  const byTag: Record<string, ConceptFact[]> = {};
+  for (const tag of tags) {
+    byTag[tag] = projectFacts(
+      await fetchConceptRows(cik, 'us-gaap', tag, 'USD', userAgent),
+    );
+  }
+  const assets = projectFacts(
+    await fetchConceptRows(cik, 'us-gaap', BALANCE_SHEET_TAG, 'USD', userAgent),
+  );
+  return {
+    cik,
+    scope,
+    byTag,
+    balanceSheetEnds: assets.map((fact) => fact.end),
+    fetchedAt,
+  };
+}
+
+/**
+ * The finance-lease balances of one CIK, from EDGAR's `companyconcept`: the six
+ * lease tags and `Assets` for `full` (the subject, whose history reaches back
+ * before ASC 842), the three ASC 842 tags and `Assets` for `recent` (a peer,
+ * ranked on its latest quarter). `newestFilingDate` is the newest 10-Q, 10-K or
+ * 10-KT filing date in the submissions projection: a copy fetched before that
+ * day ended is refetched. See the header for the facts kept, the cache and the
+ * failures.
+ */
+export async function getFinanceLeaseFacts(
+  cik: string,
+  scope: 'full' | 'recent',
+  newestFilingDate?: string,
+): Promise<FinanceLeaseFacts> {
+  const padded = padCik(cik);
+  requireFilingDate(newestFilingDate);
+  const userAgent = requireUserAgent();
+  const tags: readonly string[] =
+    scope === 'full'
+      ? [...LEASE_TAGS_ASC842, ...LEASE_TAGS_PRE842]
+      : LEASE_TAGS_ASC842;
+  return cachedFacts(
+    {
+      key: `${LEASE_KEY_PREFIX}${padded}:${scope}`,
+      label: 'lease facts',
+      schema: LeaseFactsSchema,
+      accepts: (value) =>
+        value.cik === padded &&
+        value.scope === scope &&
+        tags.every((tag) => Array.isArray(value.byTag[tag])),
+    },
+    newestFilingDate,
+    () => fetchLeaseFacts(padded, scope, tags, userAgent),
+  );
+}
+
+/**
+ * The all-class share counts of one CIK at each period end, from `companyconcept`
+ * (`CommonStockSharesOutstanding`): B2's point-in-time counts, for the subject
+ * only. Each fact keeps its `filed` date, which Task 13c's split rule reads. A
+ * filer that tags shares only per class has none: `facts` is `[]`. Same cache
+ * and failures as `getFinanceLeaseFacts`.
+ */
+export async function getSharesOutstandingFacts(
+  cik: string,
+  newestFilingDate?: string,
+): Promise<SharesOutstandingFacts> {
+  const padded = padCik(cik);
+  requireFilingDate(newestFilingDate);
+  const userAgent = requireUserAgent();
+  return cachedFacts(
+    {
+      key: `${SHARES_KEY_PREFIX}${padded}`,
+      label: 'share counts',
+      schema: SharesFactsSchema,
+      accepts: (value) => value.cik === padded,
+    },
+    newestFilingDate,
+    async () => {
+      const fetchedAt = new Date().toISOString();
+      const rows = await fetchConceptRows(
+        padded,
+        'us-gaap',
+        SHARES_TAG,
+        'shares',
+        userAgent,
+      );
+      return { cik: padded, facts: projectFacts(rows), fetchedAt };
+    },
+  );
+}
+
+/**
+ * The cover-page share count (`dei:EntityCommonStockSharesOutstanding`) of the
+ * one filing `accession` names, for Task 24's split check; not cached. Null when
+ * EDGAR has none for it (a 404, or a multi-class filer, which tags the count per
+ * class and so has no all-class fact), or has two different ones.
+ */
+export async function getCoverShares(
+  cik: string,
+  accession: string,
+): Promise<{ count: number; end: string } | null> {
+  const padded = padCik(cik);
+  const userAgent = requireUserAgent();
+  const rows = await fetchConceptRows(
+    padded,
+    'dei',
+    COVER_SHARES_TAG,
+    'shares',
+    userAgent,
+  );
+  const matches = rows.filter((row) => row.accn === accession);
+  const first = matches[0];
+  if (!first) return null;
+  if (matches.some((row) => row.val !== first.val || row.end !== first.end)) {
+    return null;
+  }
+  return { count: first.val, end: first.end };
 }
