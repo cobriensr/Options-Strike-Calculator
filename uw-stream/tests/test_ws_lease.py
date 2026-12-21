@@ -224,6 +224,10 @@ def test_parse_helpers_raise_on_error_body() -> None:
 _HELD = {"result": None}
 _OK = {"result": "OK"}
 _UPSTASH_503 = ({"error": "x"}, 503)
+# The two Sentry message texts. Sentry groups these events by text, so each reason has its own
+# constant text: no status code and no error text in either, or one group would split in many.
+_OUTAGE_MESSAGE = "uw-stream ws lease acquire: Upstash error; waiting"
+_AUTH_MESSAGE = "uw-stream ws lease acquire: Upstash rejected the token; waiting for a redeploy"
 
 
 def _acquired_after_errors(records: list[Any]) -> list[Any]:
@@ -306,7 +310,7 @@ async def test_errors_then_ok_acquires(lease_wait, service_log_records) -> None:
     assert lease_wait.pauses == [0.5, 1.0, 2.0]
     # One event for three errors in a row, filed on the first.
     ((message, kwargs),) = lease_wait.messages
-    assert message == "uw-stream ws lease acquire: Upstash error; waiting"
+    assert message == _OUTAGE_MESSAGE
     assert kwargs["level"] == "error"
     assert kwargs["tags"] == {"component": "ws_lease", "reason": "acquire_upstash_error"}
     assert kwargs["context"]["key"] == _KEY
@@ -458,7 +462,9 @@ async def test_a_transport_fault_waits_and_reports_the_error_reason(
 @pytest.mark.asyncio
 async def test_a_401_waits_and_reports_the_auth_reason(lease_wait) -> None:
     # A bad token waits like an outage (a fixed token arrives with a redeploy, which sends
-    # SIGTERM), but it is filed under its own reason so the owner can tell it needs action.
+    # SIGTERM), but it is filed under its own reason and its own message text. Sentry groups
+    # capture_message events by the text (no fingerprint is set), so a shared text would hide
+    # a revoked token inside an outage issue that may already be open.
     session = FakeSession([({"error": "WRONGPASS"}, 401), _OK])
     lease = _make_lease(session)
 
@@ -466,7 +472,8 @@ async def test_a_401_waits_and_reports_the_auth_reason(lease_wait) -> None:
 
     assert lease.owns() is True
     assert lease_wait.pauses == [0.5]
-    ((_, kwargs),) = lease_wait.messages
+    ((message, kwargs),) = lease_wait.messages
+    assert message == _AUTH_MESSAGE
     assert kwargs["tags"] == {"component": "ws_lease", "reason": "acquire_upstash_auth"}
     assert "HTTP 401" in kwargs["context"]["err"]
 
@@ -474,11 +481,12 @@ async def test_a_401_waits_and_reports_the_auth_reason(lease_wait) -> None:
 @pytest.mark.asyncio
 async def test_a_403_with_an_undecodable_body_reports_the_auth_reason(lease_wait) -> None:
     # The status survives a body that will not decode (text(errors="replace")), so the auth
-    # reason does too.
+    # reason and message do too.
     session = FakeSession([_BadBodyResponse(status=403), _OK])
 
     assert await _make_lease(session).acquire(60, stop=lease_wait.stop) is True
 
+    assert [m[0] for m in lease_wait.messages] == [_AUTH_MESSAGE]
     assert [m[1]["tags"]["reason"] for m in lease_wait.messages] == ["acquire_upstash_auth"]
 
 

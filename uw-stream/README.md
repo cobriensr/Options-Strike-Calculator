@@ -2247,13 +2247,18 @@ alone (`err` is `null`).
       with no time limit. Sentry gets an error event with `reason`
       `acquire_upstash_error` on the first failure and again every 10
       minutes while it lasts. A 401 or 403 (a bad token, which a retry never
-      clears) reports `acquire_upstash_auth` instead, so a token that needs
-      action reads differently from an outage that clears by itself. When
-      Upstash answers, the log line
+      clears) reports `acquire_upstash_auth` instead, with its own message
+      text, so a token that needs action files as its own Sentry issue and
+      does not hide inside an outage issue that clears by itself. These
+      three reasons (`acquire_upstash_error`, `acquire_upstash_auth` and
+      `boot_db_unreachable`) email the owner through Sentry rule 6545019.
+      When Upstash answers, the log line
       `ws lease acquired after upstash errors` says how long it waited.
     - Neon: the boot database check (`init_pool`) retries the same way, and
       reports `boot_db_unreachable` from the third database failure in a
-      row, again every 10 minutes. One or two blips at boot stay quiet.
+      row, again every 10 minutes. One or two blips at boot stay quiet. The
+      first failure of each error type in a wait also logs its traceback, so
+      a bug in the boot path still leaves a stack in Railway's logs.
     - A database configuration error (wrong role or password, unknown
       database, bad DSN) still fails the boot at once: only a redeploy
       fixes it.

@@ -293,7 +293,8 @@ class WsLease:
         cycle of the outage. Errors alone never time out. The first one goes to
         Sentry, and one more every ``_ACQUIRE_ERROR_REPORT_S`` while they persist,
         under ``acquire_upstash_auth`` for a 401 or 403 (a bad token: needs action)
-        and ``acquire_upstash_error`` otherwise (an outage: clears by itself).
+        and ``acquire_upstash_error`` otherwise (an outage: clears by itself). Each
+        has its own message text, so each is its own Sentry issue.
 
         Uses a monotonic clock so an NTP correction mid-poll can't extend or
         truncate the deadline.
@@ -315,9 +316,19 @@ class WsLease:
                 acquired = _parse_set_result(await self._command(command))
             except WsLeaseError as exc:
                 error_polls += 1
-                reason = (
-                    "acquire_upstash_auth" if exc.status in (401, 403) else "acquire_upstash_error"
-                )
+                # Sentry groups a capture_message event by its text (none sets a
+                # fingerprint), so the two reasons need two constant texts: with one, a
+                # revoked token would hide inside an outage issue that may be open. Neither
+                # text carries the status or the error, which vary and would split a group.
+                if exc.status in (401, 403):
+                    reason = "acquire_upstash_auth"
+                    report = (
+                        "uw-stream ws lease acquire: Upstash rejected the token; "
+                        "waiting for a redeploy"
+                    )
+                else:
+                    reason = "acquire_upstash_error"
+                    report = "uw-stream ws lease acquire: Upstash error; waiting"
                 delay = error_backoff
                 rate_limited_log.warning(
                     scope="ws_lease",
@@ -334,7 +345,7 @@ class WsLease:
                 now = time.monotonic()
                 if last_report is None or now - last_report >= _ACQUIRE_ERROR_REPORT_S:
                     capture_message(
-                        "uw-stream ws lease acquire: Upstash error; waiting",
+                        report,
                         level="error",
                         tags={"component": "ws_lease", "reason": reason},
                         context={
