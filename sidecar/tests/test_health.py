@@ -12,6 +12,7 @@ import io
 import itertools
 import json
 import os
+import re
 import sys
 import types
 from collections.abc import Mapping
@@ -1069,9 +1070,9 @@ class TestStartHealthServer:
 
 
 class TestQuietThreadingHTTPServer:
-    """The subclass must swallow BrokenPipe / ConnectionReset only — every
-    other exception class still goes through the default handle_error
-    so real bugs are still loud.
+    """The subclass must swallow BrokenPipe / ConnectionReset only. Every
+    other exception reaches Sentry through `capture_exception`, in place of the
+    default traceback on stderr, so real bugs are still loud.
     """
 
     def _make_server(self) -> Any:
@@ -1082,32 +1083,46 @@ class TestQuietThreadingHTTPServer:
             health._QuietThreadingHTTPServer
         )
 
-    def test_swallows_broken_pipe(self) -> None:
+    @pytest.mark.parametrize(
+        "fault",
+        [BrokenPipeError(32, "broken pipe"), ConnectionResetError(104, "reset")],
+        ids=["broken-pipe", "connection-reset"],
+    )
+    def test_swallows_a_client_disconnect(
+        self, fault: OSError, sentry_events, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        transport = sentry_events()
         server = self._make_server()
         with patch.object(ThreadingHTTPServer, "handle_error") as super_handle_error:
             try:
-                raise BrokenPipeError(32, "broken pipe")
-            except BrokenPipeError:
+                raise fault
+            except OSError:
                 server.handle_error(object(), ("127.0.0.1", 0))
         super_handle_error.assert_not_called()
+        assert transport.events() == []
+        assert capsys.readouterr().err == ""
 
-    def test_swallows_connection_reset(self) -> None:
-        server = self._make_server()
-        with patch.object(ThreadingHTTPServer, "handle_error") as super_handle_error:
-            try:
-                raise ConnectionResetError(104, "connection reset")
-            except ConnectionResetError:
-                server.handle_error(object(), ("127.0.0.1", 0))
-        super_handle_error.assert_not_called()
-
-    def test_propagates_unrelated_exceptions(self) -> None:
+    def test_files_an_unrelated_exception_in_place_of_the_default_traceback(
+        self, sentry_events
+    ) -> None:
+        transport = sentry_events()
         server = self._make_server()
         with patch.object(ThreadingHTTPServer, "handle_error") as super_handle_error:
             try:
                 raise ValueError("bad input")
             except ValueError:
                 server.handle_error(object(), ("127.0.0.1", 0))
-        super_handle_error.assert_called_once()
+        super_handle_error.assert_not_called()
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "ValueError"
+        assert event["tags"] == {"component": "http", "where": "handle_error"}
+
+    def test_files_nothing_when_no_exception_is_being_handled(
+        self, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        self._make_server().handle_error(object(), ("127.0.0.1", 0))
+        assert transport.events() == []
 
 
 # ---------------------------------------------------------------------------
@@ -1772,3 +1787,378 @@ class TestSecretCheckLogs:
         for value in (shared, seed, presented_bearer, presented_token):
             assert value not in logged
             assert str(len(value)) not in logged
+
+
+# ---------------------------------------------------------------------------
+# The request boundary: an unexpected exception files one event, answers 500
+# ---------------------------------------------------------------------------
+
+# The text of every injected fault. It must reach the logs and Sentry, and never
+# a response body.
+_FAULT = "detail-that-stays-in-the-logs"
+
+
+def _raw_request(
+    method: str,
+    path: str,
+    headers: Mapping[str, str] | None = None,
+    body: bytes = b"",
+    content_length: str | None = None,
+) -> bytes:
+    """One HTTP/1.1 request as it arrives on the wire.
+
+    A POST carries a Content-Length, the length of ``body`` unless
+    ``content_length`` sets the header text itself (a malformed one).
+    """
+    head = f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{_header_lines(headers)}"
+    if method == "POST":
+        head += f"Content-Length: {content_length or len(body)}\r\n"
+    return f"{head}\r\n".encode("latin-1") + body
+
+
+class _Served:
+    """What a connection wrote, and whether it was closed after each request."""
+
+    def __init__(self, raw: str, closed_after: list[bool]) -> None:
+        self.raw = raw
+        self.closed_after = closed_after
+
+    @property
+    def statuses(self) -> list[int]:
+        """The status code of every response on the connection, in order.
+
+        A body has no newline after it, so the next status line follows it on
+        the same line: the pattern cannot anchor on a line start.
+        """
+        return [
+            int(s) for s in re.findall(r"HTTP/1\.[01] (\d{3}) [^\r\n]*\r\n", self.raw)
+        ]
+
+    @property
+    def body(self) -> dict[str, Any]:
+        """The JSON body of the first response, or {} when it has none."""
+        _, _, text = self.raw.partition("\r\n\r\n")
+        return json.loads(text) if text else {}
+
+
+def _serve_raw(
+    request: bytes,
+    *,
+    keep_alive: bool = False,
+    via_server: bool = False,
+    output: io.BytesIO | None = None,
+    handler: type[HealthHandler] = HealthHandler,
+) -> _Served:
+    """Feed ``request`` to a handler as one connection and return what it wrote.
+
+    ``keep_alive`` speaks HTTP/1.1 keep-alive, so the connection stays open
+    after a request unless the handler closes it, and ``closed_after`` records
+    which it did. ``via_server`` runs the handler as `_QuietThreadingHTTPServer`
+    does, under `process_request_thread`, so its `handle_error` sees whatever
+    the handler lets escape. Without it an escaping exception reaches the
+    caller. ``output`` is where the connection writes, for a test that needs it
+    after the handler raised.
+    """
+    out = io.BytesIO() if output is None else output
+    closed_after: list[bool] = []
+
+    class _H(handler):
+        protocol_version = "HTTP/1.1" if keep_alive else handler.protocol_version
+
+        def setup(self_inner) -> None:  # noqa: N805
+            self_inner.rfile = io.BytesIO(request)
+            self_inner.wfile = out
+
+        def finish(self_inner) -> None:  # noqa: N805
+            pass
+
+        def log_message(self_inner, *_a: object, **_kw: object) -> None:  # noqa: N805
+            pass
+
+        def handle_one_request(self_inner) -> None:  # noqa: N805
+            super().handle_one_request()
+            closed_after.append(self_inner.close_connection)
+
+    if via_server:
+        server = health._QuietThreadingHTTPServer.__new__(
+            health._QuietThreadingHTTPServer
+        )
+        server.RequestHandlerClass = _H
+        server.process_request_thread(MagicMock(), ("127.0.0.1", 0))
+    else:
+        _H(object(), ("127.0.0.1", 0), None)  # type: ignore[arg-type]
+    return _Served(out.getvalue().decode(), closed_after)
+
+
+def _assert_filed_once(
+    served: _Served, transport: Any, *, method: str, route: str
+) -> None:
+    """The caller got one clean 500 and Sentry got one event for the fault."""
+    assert served.statuses == [500]
+    assert served.body == {"error": "internal error"}
+    assert _FAULT not in served.raw
+    (event,) = transport.events()
+    assert event["exception"]["values"][0]["value"] == _FAULT
+    assert event["tags"] == {"component": "http", "method": method, "route": route}
+
+
+class TestRequestBoundary:
+    """`do_GET` and `do_POST` report a fault of their own and answer 500."""
+
+    def test_an_enabled_check_that_raises_answers_500_and_files_one_event(
+        self, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        with patch("takeit_server.is_enabled", side_effect=RuntimeError(_FAULT)):
+            served = _serve_raw(
+                _raw_request("POST", "/takeit/explain", VALID_BEARER, b"{}"),
+                via_server=True,
+            )
+        _assert_filed_once(served, transport, method="POST", route="/takeit/explain")
+
+    def test_a_busy_probe_that_raises_answers_500_and_files_one_event(
+        self, sentry_events, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transport = sentry_events()
+        monkeypatch.setenv("ARCHIVE_SEED_TOKEN", "tok")
+
+        def boom() -> bool:
+            raise RuntimeError(_FAULT)
+
+        HealthHandler.seed_archive = staticmethod(lambda: {"failed": 0})
+        HealthHandler.seed_is_busy = staticmethod(boom)
+        served = _serve_raw(
+            _raw_request("POST", "/admin/seed-archive", {"X-Admin-Token": "tok"}),
+            via_server=True,
+        )
+        _assert_filed_once(
+            served, transport, method="POST", route="/admin/seed-archive"
+        )
+
+    def test_a_concurrency_guard_that_raises_answers_500_and_files_one_event(
+        self, sentry_events
+    ) -> None:
+        """A malformed ARCHIVE_QUERY_CONCURRENCY makes the lazy import of
+        `archive_query` raise ValueError. It is patched in here: the variable
+        is read when the module loads."""
+        transport = sentry_events()
+        with patch("health._aq", side_effect=ValueError(_FAULT)):
+            served = _serve_raw(
+                _raw_request(
+                    "GET",
+                    "/archive/day-summary-batch?from=2024-01-01&to=2024-01-02",
+                    VALID_BEARER,
+                ),
+                via_server=True,
+            )
+        _assert_filed_once(
+            served, transport, method="GET", route="/archive/day-summary-batch"
+        )
+
+    def test_the_events_hold_no_query_string_header_or_body(
+        self, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        headers = {**VALID_BEARER, "X-Trace": "header-sentinel"}
+        with patch("health._aq", side_effect=ValueError(_FAULT)):
+            _serve_raw(
+                _raw_request("GET", "/archive/day-summary?date=query-sentinel", headers)
+            )
+        with patch("takeit_server.is_enabled", side_effect=RuntimeError(_FAULT)):
+            _serve_raw(
+                _raw_request(
+                    "POST", "/takeit/explain", headers, b'{"note": "body-sentinel"}'
+                )
+            )
+        by_method = {e["tags"]["method"]: e for e in transport.events()}
+        assert by_method["GET"]["tags"]["route"] == "/archive/day-summary"
+        assert by_method["POST"]["tags"]["route"] == "/takeit/explain"
+        sent = json.dumps(list(by_method.values()))
+        for sentinel in ("query-sentinel", "header-sentinel", "body-sentinel"):
+            assert sentinel not in sent
+        assert SHARED_SECRET not in sent
+
+    def test_a_fault_after_the_response_started_writes_nothing_more(
+        self, sentry_events
+    ) -> None:
+        """A 200 is already out when the body fails to serialise: a 500 on top
+        would be a second status line in the same stream."""
+        transport = sentry_events()
+        with patch(
+            "takeit_server.handle_health_payload", return_value={"bad": object()}
+        ):
+            served = _serve_raw(
+                _raw_request("GET", "/takeit/health"),
+                keep_alive=True,
+                via_server=True,
+            )
+        assert served.statuses == [200]
+        assert served.raw.endswith("\r\n\r\n")  # the headers, then nothing
+        assert served.closed_after == [True]
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "TypeError"
+        assert event["tags"] == {
+            "component": "http",
+            "method": "GET",
+            "route": "/takeit/health",
+        }
+
+    def test_each_request_on_a_connection_starts_with_no_response_sent(
+        self, sentry_events, configure_base_callables
+    ) -> None:
+        """The first request answered 200; the second must still get its 500."""
+        transport = sentry_events()
+        with patch(
+            "takeit_server.handle_health_payload", side_effect=RuntimeError(_FAULT)
+        ):
+            served = _serve_raw(
+                _raw_request("GET", "/health") + _raw_request("GET", "/takeit/health"),
+                keep_alive=True,
+                via_server=True,
+            )
+        assert served.statuses == [200, 500]
+        (event,) = transport.events()
+        assert event["tags"]["route"] == "/takeit/health"
+
+    @pytest.mark.parametrize(
+        "fault",
+        [BrokenPipeError(32, "broken pipe"), ConnectionResetError(104, "reset")],
+        ids=["broken-pipe", "connection-reset"],
+    )
+    def test_a_client_disconnect_is_left_for_the_server_to_drop(
+        self, fault: OSError, sentry_events, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        transport = sentry_events()
+        request = _raw_request("GET", "/takeit/health")
+        output = io.BytesIO()
+        with (
+            patch("takeit_server.handle_health_payload", side_effect=fault),
+            pytest.raises(type(fault)),
+        ):
+            _serve_raw(request, output=output)
+        assert output.getvalue() == b""  # no 500 for a caller that has gone
+
+        with patch("takeit_server.handle_health_payload", side_effect=fault):
+            served = _serve_raw(request, via_server=True)
+        assert served.raw == ""
+        assert transport.events() == []
+        assert capsys.readouterr().err == ""
+
+    def test_a_fault_outside_the_do_methods_reaches_the_server_backstop(
+        self, sentry_events
+    ) -> None:
+        """`handle()` can fail before `do_GET` runs; only `handle_error` sees it."""
+        transport = sentry_events()
+
+        class _BrokenParse(HealthHandler):
+            def parse_request(self_inner) -> bool:  # noqa: N805
+                raise RuntimeError(_FAULT)
+
+        served = _serve_raw(
+            _raw_request("GET", "/health"), via_server=True, handler=_BrokenParse
+        )
+        assert served.raw == ""
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["value"] == _FAULT
+        assert event["tags"] == {"component": "http", "where": "handle_error"}
+
+
+class TestRoutesStillReportOnce:
+    """A route that reports its own failure leaves the boundary nothing to add."""
+
+    def test_a_failed_seed_answers_500_and_files_one_event(
+        self, sentry_events, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transport = sentry_events()
+        monkeypatch.setenv("ARCHIVE_SEED_TOKEN", "tok")
+
+        def boom() -> dict:
+            raise RuntimeError("disk full")
+
+        HealthHandler.seed_archive = staticmethod(boom)
+        served = _serve_raw(
+            _raw_request("POST", "/admin/seed-archive", {"X-Admin-Token": "tok"}),
+            via_server=True,
+        )
+        assert served.statuses == [500]
+        assert served.body == {"error": "disk full"}
+        (event,) = transport.events()
+        assert event["logentry"]["formatted"] == "Seed request failed: disk full"
+
+    def test_a_failing_archive_query_files_one_event(
+        self, sentry_events, configure_base_callables
+    ) -> None:
+        transport = sentry_events()
+        with patch("archive_query.day_summary_batch", side_effect=RuntimeError(_FAULT)):
+            served = _serve_raw(
+                _raw_request(
+                    "GET",
+                    "/archive/day-summary-batch?from=2024-01-01&to=2024-01-02",
+                    VALID_BEARER,
+                ),
+                via_server=True,
+            )
+        assert served.statuses == [500]
+        assert served.body == {"error": "query failed"}
+        (event,) = transport.events()
+        assert event["tags"]["component"] == "archive"
+
+
+class TestMalformedExplainRequests:
+    """Client input that cannot be served is a 400, not a crash."""
+
+    @pytest.fixture(autouse=True)
+    def _takeit_enabled(self):
+        with patch("takeit_server.is_enabled", return_value=True):
+            yield
+
+    @pytest.mark.parametrize(
+        "length", ["abc", "12abc", "1.5", "0x10", "-5"], ids=lambda v: f"length={v}"
+    )
+    def test_a_bad_content_length_is_400_and_files_nothing(
+        self, length: str, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        served = _serve_raw(
+            _raw_request(
+                "POST", "/takeit/explain", VALID_BEARER, b"{}", content_length=length
+            ),
+            via_server=True,
+        )
+        assert served.statuses == [400]
+        assert "error" in served.body
+        assert transport.events() == []
+
+    def test_a_non_numeric_content_length_names_the_header(self) -> None:
+        served = _serve_raw(
+            _raw_request(
+                "POST", "/takeit/explain", VALID_BEARER, b"{}", content_length="abc"
+            )
+        )
+        assert served.body == {"error": "invalid Content-Length"}
+
+    @pytest.mark.parametrize(
+        "body", [b"[]", b"null", b"3"], ids=["list", "null", "number"]
+    )
+    def test_a_body_that_is_not_a_json_object_is_400_and_files_nothing(
+        self, body: bytes, sentry_events
+    ) -> None:
+        transport = sentry_events()
+        served = _serve_raw(
+            _raw_request("POST", "/takeit/explain", VALID_BEARER, body),
+            via_server=True,
+        )
+        assert served.statuses == [400]
+        assert served.body == {"error": "body must be a JSON object"}
+        assert transport.events() == []
+
+    def test_a_deeply_nested_body_is_400_and_files_nothing(self, sentry_events) -> None:
+        transport = sentry_events()
+        body = b"[" * 100_000 + b"]" * 100_000
+        served = _serve_raw(
+            _raw_request("POST", "/takeit/explain", VALID_BEARER, body),
+            via_server=True,
+        )
+        assert served.statuses == [400]
+        assert "valid JSON" in served.body["error"]
+        assert transport.events() == []

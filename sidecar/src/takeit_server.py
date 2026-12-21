@@ -234,8 +234,12 @@ def handle_explain_payload(body_bytes: bytes, auth_header: str) -> tuple[int, di
 
     try:
         payload = json.loads(body_bytes)
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
+        # A body nested past the parser's limit raises RecursionError, which is
+        # not a ValueError. Both are the caller's input, not a fault of ours.
         return 400, {"error": "body must be valid JSON"}
+    if not isinstance(payload, dict):
+        return 400, {"error": "body must be a JSON object"}
 
     alert_type = payload.get("alert_type")
     if alert_type not in ("lottery", "silentboom"):

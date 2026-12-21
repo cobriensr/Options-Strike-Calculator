@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import threading
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -178,18 +179,20 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     knows the request failed (it saw the 502) and records the failure
     on the Vercel side.
 
-    All other exceptions propagate to the default ``handle_error``.
+    Every other exception goes to Sentry through ``capture_exception``, in
+    place of the default traceback. ``HealthHandler`` reports a fault in
+    ``do_GET`` / ``do_POST`` itself, so this backstop sees only what is
+    raised in ``handle()`` outside them.
     """
 
     def handle_error(self, request: Any, client_address: Any) -> None:
-        import sys
-
-        exc_type = sys.exc_info()[0]
-        if exc_type is not None and issubclass(
-            exc_type, (BrokenPipeError, ConnectionResetError)
-        ):
+        exc = sys.exception()
+        if exc is None or isinstance(exc, (BrokenPipeError, ConnectionResetError)):
             return
-        super().handle_error(request, client_address)
+
+        from sentry_setup import capture_exception
+
+        capture_exception(exc, tags={"component": "http", "where": "handle_error"})
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -207,7 +210,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     # path with the query string removed, never on a prefix: a prefix match
     # would hand `/archive/day-summary-prediction` to the `/archive/day-summary`
     # handler. Every entry runs a DuckDB query, so the whole group is gated
-    # behind the bearer check and then `archive_query_slot()` in do_GET
+    # behind the bearer check and then `archive_query_slot()` in `_route_get`
     # (AUD-M25 concurrency bound).
     _ARCHIVE_ROUTES: ClassVar[dict[str, str]] = {
         "/archive/day-summary-prediction-batch": (
@@ -219,7 +222,68 @@ class HealthHandler(BaseHTTPRequestHandler):
         "/archive/day-features": "_handle_archive_day_features",
     }
 
-    def do_GET(self) -> None:
+    # True once `send_response` has run for the request being served: its status
+    # line is then in the headers buffer or on the wire, and a second one would
+    # corrupt the stream. `_serve` clears it at the start of every request.
+    _response_started: bool = False
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        """Start a response, and note that one has started.
+
+        `BaseHTTPRequestHandler` has no public flag for "headers already sent".
+        Every status line goes through here, `send_error` included.
+        """
+        super().send_response(code, message)
+        self._response_started = True
+
+    def do_GET(self) -> None:  # http.server naming convention
+        """Dispatch GET requests."""
+        self._serve("GET", self._route_get)
+
+    def do_POST(self) -> None:  # http.server naming convention
+        """Dispatch POST requests."""
+        self._serve("POST", self._route_post)
+
+    def _serve(self, method: str, route: Callable[[], None]) -> None:
+        """Run ``route``, and report any fault it lets escape to Sentry once.
+
+        Without this, an exception out of a route reaches socketserver, which
+        prints a traceback to stderr and closes the socket: the caller gets no
+        response and Sentry gets nothing. A client that has gone is not a fault:
+        `BrokenPipeError` and `ConnectionResetError` go on up to
+        `_QuietThreadingHTTPServer.handle_error`, which drops them. For any other
+        `Exception` the event carries the method and the path without its query
+        string, never the body, the headers or the query. The caller gets a 500
+        with a fixed body, never the exception's text. When a response has
+        already started there is no honest way to change it, so the connection
+        is closed and nothing more is written.
+
+        A route that reports its own failure (`_archive_500`, the Take-It
+        explain route, the seed route) catches it before it gets here, so it
+        still files one event.
+        """
+        self._response_started = False
+        try:
+            route()
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as exc:
+            from sentry_setup import capture_exception
+
+            capture_exception(
+                exc,
+                tags={
+                    "component": "http",
+                    "method": method,
+                    "route": self.path.partition("?")[0],
+                },
+            )
+            if self._response_started:
+                self.close_connection = True
+            else:
+                self._send_json(500, {"error": "internal error"})
+
+    def _route_get(self) -> None:
         # Every /archive/* path needs the shared bearer, known routes or not,
         # and the check runs before a concurrency slot is taken or DuckDB is
         # imported. The gate and the route lookup read the same `route`, so a
@@ -279,8 +343,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode())
 
-    def do_POST(self) -> None:  # http.server naming convention
-        """Dispatch POST requests."""
+    def _route_post(self) -> None:
         if self.path == "/takeit/explain":
             self._handle_takeit_explain()
             return
@@ -367,7 +430,11 @@ class HealthHandler(BaseHTTPRequestHandler):
         if not self._require_bearer(shared_secret(), "takeit-explain"):
             return
 
-        content_length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            content_length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return
         if content_length <= 0:
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
@@ -624,8 +691,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         """Log + Sentry-capture an archive query failure, then 500.
 
         DRY helper for the archive read handlers. Mirrors the /health
-        DB-probe pattern (capture_exception alongside a log line) so
-        archive 500s surface in Sentry instead of dying in logs only.
+        DB probe's use of `capture_exception`, so archive 500s surface in
+        Sentry instead of dying in logs only.
         The route's own line is a WARNING: an ERROR would be a second Sentry
         event for the same failure, because `capture_exception` files the
         exception's event. The line stays in the Railway logs and rides along

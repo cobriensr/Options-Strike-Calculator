@@ -474,3 +474,54 @@ def test_handle_explain_500_on_unexpected_error() -> None:
         )
     assert status == 500
     assert body == {"error": "boom"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"[]", b"null", b"3", b'"lottery"', b"true"],
+    ids=["list", "null", "number", "string", "bool"],
+)
+def test_handle_explain_400_when_the_body_is_not_a_json_object(
+    body: bytes, sentry_events
+) -> None:
+    """Valid JSON that is not an object is a client error: a 400 and no Sentry
+    event, not an AttributeError out of `payload.get`."""
+    transport = sentry_events()
+    with patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False):
+        status, resp = takeit_server.handle_explain_payload(body, _bearer("s"))
+    assert status == 400
+    assert resp == {"error": "body must be a JSON object"}
+    assert transport.events() == []
+
+
+def test_handle_explain_400_when_the_body_is_nested_too_deep(sentry_events) -> None:
+    """A body nested past the parser's recursion limit raises RecursionError,
+    which is not a ValueError: it must answer like any other invalid JSON."""
+    transport = sentry_events()
+    body = b"[" * 100_000 + b"]" * 100_000
+    with patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False):
+        status, resp = takeit_server.handle_explain_payload(body, _bearer("s"))
+    assert status == 400
+    assert "valid JSON" in resp["error"]
+    assert transport.events() == []
+
+
+def test_an_unexpected_explain_error_still_files_exactly_one_event(
+    sentry_events,
+) -> None:
+    """The route reports its own failure (`logger.exception`), so the request
+    boundary must find nothing left to report: one event, as before."""
+    transport = sentry_events()
+    with (
+        patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False),
+        patch.object(takeit_server, "_explain_rows", side_effect=ValueError("boom")),
+    ):
+        status, _body = takeit_server.handle_explain_payload(
+            json.dumps(
+                {"alert_type": "lottery", "rows": [{"alert_id": 1, "features": {}}]}
+            ).encode(),
+            _bearer("s"),
+        )
+    assert status == 500
+    (event,) = transport.events()
+    assert event["logentry"]["formatted"] == "takeit explain failed: unexpected"
