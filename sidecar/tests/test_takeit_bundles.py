@@ -14,6 +14,7 @@ tested in test_takeit_server.py.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -182,6 +183,58 @@ def test_a_fifth_distinct_key_evicts_the_least_recently_used(blobs: Blobs) -> No
     fetched = len(blobs.fetch_calls)
     takeit_bundles.load_bundle("lottery", "v2")  # evicted: downloaded again
     assert len(blobs.fetch_calls) == fetched + 1
+
+
+def _eviction_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "takeit_bundles"]
+
+
+def test_evicting_a_bundle_logs_one_warning_naming_it_and_files_no_event(
+    blobs: Blobs, caplog: pytest.LogCaptureFixture, sentry_events
+) -> None:
+    """A bundle dropped from the cache of 4 leaves one WARNING that names the
+    `alert_type@version` that went, so a version that keeps coming back shows in
+    the logs. Nothing is logged while the cache has room, and the line files no
+    Sentry event."""
+    transport = sentry_events()
+    caplog.set_level(logging.WARNING, logger="takeit_bundles")
+    for version in ("v1", "v2", "v3", "v4", "v5"):
+        blobs.add("lottery", version)
+    for version in ("v1", "v2", "v3", "v4"):
+        takeit_bundles.load_bundle("lottery", version)
+    takeit_bundles.load_bundle("lottery", "v1")  # v2 is now the least recent
+    assert _eviction_records(caplog) == []
+
+    takeit_bundles.load_bundle("lottery", "v5")
+
+    (record,) = _eviction_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == "takeit bundle evicted: lottery@v2"
+    assert transport.events() == []
+
+
+def test_forgetting_a_failure_logs_one_warning_naming_it_and_files_no_event(
+    blobs: Blobs, caplog: pytest.LogCaptureFixture, sentry_events
+) -> None:
+    """The ninth remembered failure pushes out the oldest, and the sidecar says
+    which one it forgot: that version is looked up again on its next request."""
+    transport = sentry_events()
+    caplog.set_level(logging.WARNING, logger="takeit_bundles")
+    versions = [f"v-bad{i}" for i in range(9)]
+    for version in versions:
+        blobs.unloadable.add(blobs.add("lottery", version))
+    for version in versions[:8]:
+        with pytest.raises(ValueError, match="cannot unpickle"):
+            takeit_bundles.load_bundle("lottery", version)
+    assert _eviction_records(caplog) == []
+
+    with pytest.raises(ValueError, match="cannot unpickle"):
+        takeit_bundles.load_bundle("lottery", versions[8])
+
+    (record,) = _eviction_records(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == "takeit load failure forgotten: lottery@v-bad0"
+    assert transport.events() == []
 
 
 def test_a_load_blocked_on_one_key_blocks_neither_a_hit_nor_another_key(

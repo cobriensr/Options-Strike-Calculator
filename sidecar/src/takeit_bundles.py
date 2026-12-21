@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import threading
 import time
@@ -21,6 +22,8 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 # The two reasons a row can come back in `unexplained`. The cron's Zod schema
 # accepts exactly these (api/cron/takeit-fill-shap.ts, `unexplainedSchema`).
@@ -146,13 +149,28 @@ def _lookup(key: tuple[str, str]) -> dict | None:
     return None
 
 
+def _trim(entries: OrderedDict, cap: int) -> list[tuple[str, str]]:
+    """Drop entries from the front until `cap` remain; the keys dropped, in order.
+
+    Call with `_bundle_lock` held, and log the keys after releasing it.
+    """
+    dropped = []
+    while len(entries) > cap:
+        key, _ = entries.popitem(last=False)
+        dropped.append(key)
+    return dropped
+
+
 def _remember_bundle(key: tuple[str, str], bundle: dict) -> None:
     # `key` is not in the cache: `load_bundle` looked under its slot lock, so
     # the insert lands at the end, the most recently used position.
     with _bundle_lock:
         _bundle_cache[key] = bundle
-        while len(_bundle_cache) > BUNDLE_CACHE_MAX:
-            _bundle_cache.popitem(last=False)
+        evicted = _trim(_bundle_cache, BUNDLE_CACHE_MAX)
+    # A WARNING, not an error: no Sentry event. It is the only sign that a
+    # fifth version is in use and the cache is churning.
+    for alert_type, version in evicted:
+        logger.warning("takeit bundle evicted: %s@%s", alert_type, version)
 
 
 def _remember_failure(key: tuple[str, str], reason: str) -> None:
@@ -161,8 +179,9 @@ def _remember_failure(key: tuple[str, str], reason: str) -> None:
     # one. `_lookup` drops one it finds expired.
     with _bundle_lock:
         _failures[key] = (reason, time.monotonic() + FAILURE_TTL_S)
-        while len(_failures) > FAILURE_CACHE_MAX:
-            _failures.popitem(last=False)
+        forgotten = _trim(_failures, FAILURE_CACHE_MAX)
+    for alert_type, version in forgotten:
+        logger.warning("takeit load failure forgotten: %s@%s", alert_type, version)
 
 
 def load_bundle(alert_type: str, version: str) -> dict:
