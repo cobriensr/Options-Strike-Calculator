@@ -117,6 +117,11 @@ def _make_lease(session: FakeSession | _RaisingSession, *, renew_ms: int = 9000)
     )
 
 
+async def _no_sleep(_d: float) -> None:
+    """Stand-in for ``asyncio.sleep`` so a renewal or poll loop runs without waiting."""
+    return None
+
+
 # ----------------------------------------------------------------------
 # Pure helpers — direct input/output assertions, no session.
 # ----------------------------------------------------------------------
@@ -190,9 +195,6 @@ async def test_acquire_contended_then_succeeds(monkeypatch) -> None:
     lease = _make_lease(session)
 
     # Skip real backoff sleeps so the test doesn't wait on the poll interval.
-    async def _no_sleep(_d: float) -> None:
-        return None
-
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
     assert await lease.acquire(timeout_s=60) is True
@@ -221,9 +223,6 @@ async def test_acquire_times_out_returns_false(monkeypatch) -> None:
             return t
 
     monkeypatch.setattr("ws_lease.asyncio.get_running_loop", lambda: _FakeLoop())
-
-    async def _no_sleep(_d: float) -> None:
-        return None
 
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
@@ -324,9 +323,6 @@ async def test_run_renewal_fires_on_lost_exactly_once_then_stops(
     session = FakeSession([{"result": 1}, {"result": 1}, {"result": 0}])
     lease = _make_lease(session, renew_ms=10)
 
-    async def _no_sleep(_d: float) -> None:
-        return None
-
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
     calls = {"n": 0}
@@ -347,9 +343,6 @@ async def test_run_renewal_awaits_async_on_lost(monkeypatch) -> None:
     # the loop must await it, not leave it un-awaited.
     session = FakeSession([{"result": 0}])
     lease = _make_lease(session, renew_ms=10)
-
-    async def _no_sleep(_d: float) -> None:
-        return None
 
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
@@ -373,9 +366,6 @@ async def test_run_renewal_tolerates_transient_error_then_fences_on_confirmed_lo
         [{"result": 1}, ({"error": "upstream 503"}, 503), {"result": 1}, {"result": 0}]
     )
     lease = _make_lease(session, renew_ms=10)
-
-    async def _no_sleep(_d: float) -> None:
-        return None
 
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
@@ -403,9 +393,6 @@ async def test_run_renewal_fences_after_ttl_worth_of_consecutive_faults(
     session = FakeSession(errors)
     lease = _make_lease(session, renew_ms=10_000)  # ttl 30_000 → 3 faults to fence
 
-    async def _no_sleep(_d: float) -> None:
-        return None
-
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
     fired = {"n": 0}
@@ -429,9 +416,6 @@ async def test_run_renewal_fault_threshold_clamps_to_one_when_renew_exceeds_ttl(
     # already means the lease lapsed). Guards the load-bearing max(1, …) clamp.
     session = FakeSession([({"error": "down"}, 503)])
     lease = _make_lease(session, renew_ms=40_000)  # > ttl_ms (30_000) → max=1
-
-    async def _no_sleep(_d: float) -> None:
-        return None
 
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
@@ -464,9 +448,6 @@ async def test_run_renewal_successful_renew_resets_fault_accumulation(
         ]
     )
     lease = _make_lease(session, renew_ms=10_000)  # max = 30_000 // 10_000 = 3
-
-    async def _no_sleep(_d: float) -> None:
-        return None
 
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
@@ -586,9 +567,6 @@ async def test_run_renewal_tolerates_connection_level_transport_error_then_recov
     )
     lease = _make_lease(session, renew_ms=10)
 
-    async def _no_sleep(_d: float) -> None:
-        return None
-
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
     calls = {"n": 0}
@@ -614,9 +592,6 @@ async def test_run_renewal_fences_on_unexpected_exception(monkeypatch) -> None:
     # captured — then returns.
     session = FakeSession([{"result": 1}] * 5)
     lease = _make_lease(session, renew_ms=10)
-
-    async def _no_sleep(_d: float) -> None:
-        return None
 
     monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
 
@@ -666,10 +641,11 @@ async def test_command_turns_malformed_json_on_a_200_into_ws_lease_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [[1, 2], 7], ids=["list", "number"])
+@pytest.mark.parametrize("payload", [[1, 2], 7, None], ids=["list", "number", "null"])
 async def test_command_turns_a_json_list_or_number_into_ws_lease_error(payload: Any) -> None:
     # Valid JSON that is not an object has no "result" / "error" to read; the parse
-    # helpers would die on it with AttributeError or TypeError.
+    # helpers would die on it with AttributeError or TypeError. null is the case
+    # aiohttp's json() returns for an empty 2xx body.
     session = FakeSession([payload])
     lease = _make_lease(session)
 
@@ -708,15 +684,14 @@ async def test_command_keeps_the_http_status_on_the_error() -> None:
         await _make_lease(transport).renew()
 
     assert transport_error.value.status is None
+
     # A 2xx {"error": ...} body is not an HTTP error, so it carries no status either.
-    with pytest.raises(WsLeaseError) as body_error:
-        _parse_set_result({"error": "WRONGPASS"})
+    # It goes through the real path: _command returns the dict and renew's parser raises.
+    body = FakeSession([{"error": "WRONGPASS"}])
+    with pytest.raises(WsLeaseError, match="WRONGPASS") as body_error:
+        await _make_lease(body).renew()
 
     assert body_error.value.status is None
-
-
-async def _no_sleep(_d: float) -> None:
-    return None
 
 
 def _spy_fences(monkeypatch: pytest.MonkeyPatch) -> list[str]:
