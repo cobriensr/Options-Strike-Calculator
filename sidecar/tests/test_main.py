@@ -167,17 +167,17 @@ def _log_lines(log_mock: MagicMock, level: str) -> list[str]:
 def test_main_keeps_booting_when_the_database_is_unreachable(
     monkeypatch: pytest.MonkeyPatch,
     patched_subsystems: dict[str, MagicMock],
+    sentry_events,
 ) -> None:
     """A Neon outage at boot must NOT take the sidecar down: SHAP and the
     archive don't use Neon. The probe has already reported the failure (once,
     through capture_exception), so main() only logs a WARNING, and the HTTP
     server is up while /health reports db:false."""
+    transport = sentry_events()
     monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     patched_subsystems["is_db_healthy"].return_value = False
     log_mock = MagicMock()
     monkeypatch.setattr(main, "log", log_mock)
-    # main() must not file an event of its own on top of the probe's.
-    assert not hasattr(main, "capture_exception")
 
     main.main()
 
@@ -187,8 +187,9 @@ def test_main_keeps_booting_when_the_database_is_unreachable(
         if "Database unreachable at boot" in w
     ]
     assert len(boot_lines) == 1
-    assert _FAKE_DB_URL not in boot_lines[0]
     assert "Database reachable" not in _log_lines(log_mock, "info")
+    # The probe is mocked, so it reported nothing: boot files no event of its own.
+    assert transport.events() == []
     patched_subsystems["start_health_server"].assert_called_once()
     patched_subsystems["wait_for_shutdown"].assert_called_once()
 

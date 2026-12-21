@@ -75,9 +75,9 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 `src/db.py` holds the only Neon connection, `is_db_healthy()`, which `/health` and boot call. There is no pool: each probe opens a fresh connection with `connect_timeout=3`, `tcp_user_timeout=5000` (ms) and TCP keepalives, runs `SET LOCAL statement_timeout = '2s'` and `SELECT 1` in one transaction, and closes it. `SET LOCAL` replaces a startup option, which Neon's transaction pooler rejects; the DSN is still used without its query string.
 
 - **Wall bound.** The probe runs on a worker thread and a caller waits for it at most 6 s (`PROBE_WALL_S`). That covers a server that accepted the connection and then stopped answering, and `connect_timeout` applying per resolved address. A probe still running at 6 s counts as a failure (`/health` answers 503).
-- **One probe at a time.** Callers that find a probe in flight wait on it, within what is left of their own 6 s, instead of connecting again, so unauthenticated `/health` calls cannot open a flood of connections. A stuck probe is never replaced: no new connection starts until it ends, so at most one exists.
+- **One probe at a time.** Callers that find a probe in flight wait on it, within what is left of the probe's 6 s (counted from when it started), instead of connecting again, so unauthenticated `/health` calls cannot open a flood of connections. A stuck probe is never replaced: no new connection starts until it ends, so at most one exists.
 - **Result reuse.** A result under 5 s old (`RESULT_TTL_S`) is returned without probing.
-- **Reporting.** A failure or timeout goes to Sentry through `capture_exception` at most once per 10 minutes (`REPORT_INTERVAL_S`); the first failure after a success is always reported. The probe catches `Exception` only, so the test suite's no-database guard (a `BaseException`) still surfaces.
+- **Reporting.** A failure or timeout goes to Sentry through `capture_exception` at most once per 10 minutes (`REPORT_INTERVAL_S`); the first failure after a success is always reported, and a probe that stays stuck is reported again every 10 minutes. The probe catches `Exception` only, so the test suite's no-database guard (a `BaseException`) still surfaces.
 
 ## Dependencies
 
@@ -100,7 +100,7 @@ railway logs --service sidecar
 railway redeploy --service sidecar -y
 ```
 
-The Railway service sets the watch path (`/sidecar/**`) and the health check (`healthcheckPath` = `/health`) itself; there is no `railway.toml` (removed 2026-12-20, because Railway stops reading config-as-code files for existing services on 2027-01-01). The image's Docker `HEALTHCHECK` also curls `/health`. The [Dockerfile](Dockerfile) is the source of truth for the build.
+The Railway service sets the watch path (`/sidecar/**`) and the health check (`healthcheckPath` = `/health`) itself; there is no `railway.toml` (removed 2026-12-20, because Railway stops reading config-as-code files for existing services on 2027-01-01). The image's Docker `HEALTHCHECK` also curls `/health`, with an 8 s timeout so it agrees with the probe's 6 s bound; Railway uses `healthcheckPath` instead, so the `HEALTHCHECK` matters only for a local `docker run`. The [Dockerfile](Dockerfile) is the source of truth for the build.
 
 ## Source layout
 

@@ -205,7 +205,8 @@ class HealthHandler(BaseHTTPRequestHandler):
     """Handle GET /health + POST /admin/seed-archive requests."""
 
     # DB check — always required. The only input to /health's status. It
-    # answers False for a failure and reports it itself: it never raises.
+    # answers False for a failure and reports it itself; it raises only a
+    # non-`Exception` (a fault for `_serve`, or the test guard's block).
     is_db_healthy: Callable[[], bool]
 
     # Archive seeder — optional. When set, enables POST /admin/seed-archive.
