@@ -2243,7 +2243,7 @@ alone (`err` is `null`).
     would spend one of Railway's 100 restarts per cycle, and no socket is
     open yet, so waiting costs nothing but time.
     - Upstash: a poll that fails (a 5xx, a network fault, an unreadable
-      body or one with neither a result nor an error, a 401 or 403) is
+      body, a body with neither a result nor an error, a 401 or 403) is
       retried, the pause doubling from 0.5 s to 5 s, with no time limit.
       Sentry gets an error event with `reason` `acquire_upstash_error` on
       the first failure and again every 10 minutes while it lasts. A 401 or

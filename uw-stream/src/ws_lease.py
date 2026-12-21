@@ -467,10 +467,11 @@ class WsLease:
 
         - ``renew()`` returns False — the CAS found another gen's id or a
           vanished key (a GC pause let the TTL lapse, or someone grabbed it).
-        - ``renew()`` raises ``WsLeaseError`` (Upstash 5xx, unreachable, or an
-          unreadable body) on enough CONSECUTIVE attempts to span the full
-          TTL — at that point we could not have renewed, so the lease has
-          surely lapsed and another gen may hold it. A single transient blip
+        - ``renew()`` raises ``WsLeaseError`` (Upstash 5xx, unreachable, an
+          unreadable body, or one with neither a result nor an error) on enough
+          CONSECUTIVE attempts to span the full TTL — at that point we could not
+          have renewed, so the lease has surely lapsed and another gen may hold
+          it. A single transient blip
           is NOT a loss: the TTL gives ``ttl_ms // renew_ms`` (~3) attempts of
           headroom, mirroring ``connector.py``'s "log transient transport
           faults and retry, escalate only the unrecoverable" policy. A
