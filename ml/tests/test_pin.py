@@ -1455,10 +1455,10 @@ class TestLoadStrikeData:
     @patch("pin_analysis.make_engine")
     @patch("pin_analysis.load_env")
     def test_returns_dataframe_with_correct_columns(self, mock_env, mock_engine):
-        """Should return a DataFrame with expected columns."""
+        """Should return the streamed rows, dated, with the expected columns."""
         mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
 
-        # Create a mock engine that returns a known DataFrame
+        # One chunk of a known DataFrame, as the chunked read yields it
         fake_df = pd.DataFrame(
             {
                 "date": ["2026-03-01", "2026-03-01"],
@@ -1470,8 +1470,8 @@ class TestLoadStrikeData:
                 "price": [5800.0, 5800.0],
                 "call_gamma_oi": [10.0, 20.0],
                 "put_gamma_oi": [-5.0, -3.0],
-                "call_delta_oi": [50.0, 60.0],
-                "put_delta_oi": [-40.0, -30.0],
+                "call_charm_oi": [1.0, -1.0],
+                "put_charm_oi": [0.5, -0.5],
                 "settlement": [5805.0, 5805.0],
                 "day_open": [5795.0, 5795.0],
             }
@@ -1480,12 +1480,17 @@ class TestLoadStrikeData:
         engine_instance = MagicMock()
         mock_engine.return_value = engine_instance
 
-        with patch("pin_analysis.pd.read_sql_query", return_value=fake_df):
+        with patch(
+            "pin_analysis.pd.read_sql_query", return_value=iter([fake_df])
+        ) as read:
             result = load_strike_data("0dte")
 
-        assert "date" in result.columns
-        assert "timestamp" in result.columns
-        assert "settlement" in result.columns
+        assert read.call_args.kwargs["chunksize"] is not None
+        assert "date" in result.rows.columns
+        assert "timestamp" in result.rows.columns
+        assert "settlement" in result.rows.columns
+        assert str(result.rows["timestamp"].dt.tz) == "UTC"
+        assert result.n_source_rows == 2
         engine_instance.dispose.assert_called_once()
 
 
@@ -2138,7 +2143,11 @@ class TestRegimeContextKeepsCompleteDays:
         days = pd.DataFrame(
             {"date": pd.to_datetime(["2026-03-02", "2026-03-03", "2026-03-04"])}
         )
-        monkeypatch.setattr(pin_analysis, "load_strike_data", lambda dte: days)
+        monkeypatch.setattr(
+            pin_analysis,
+            "load_strike_data",
+            lambda dte: pin_analysis.StrikeData(days, len(days)),
+        )
 
         def reads_context() -> pd.DataFrame:
             raise RuntimeError("the context read")
@@ -2146,4 +2155,4 @@ class TestRegimeContextKeepsCompleteDays:
         monkeypatch.setattr(pin_analysis, "load_regime_context", reads_context)
 
         with pytest.raises(RuntimeError, match="the context read"):
-            pin_analysis.analyze_dte_regime()
+            pin_analysis.analyze_dte_regime(pin_analysis.StrikeDataByMode())

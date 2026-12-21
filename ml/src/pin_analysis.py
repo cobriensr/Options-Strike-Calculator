@@ -20,6 +20,8 @@ Requires: pip install psycopg2-binary pandas sqlalchemy numpy scikit-learn matpl
 
 import argparse
 import sys
+from collections.abc import Iterable
+from dataclasses import dataclass
 
 try:
     import numpy as np
@@ -63,12 +65,64 @@ CHECKPOINTS = {
     "Final snapshot": "20:00",
 }
 
+# The snapshots the 0 DTE vs 1 DTE sections fall back through, in order. The
+# backfilled days have only a ~20:10 UTC snapshot, hence the late entries.
+SNAP_CASCADE = ("19:30", "19:00", "20:00", "20:15")
+
+# Every time of day an analysis looks a snapshot up at. load_strike_data keeps
+# only the snapshots nearest these times, so a lookup at any other time would
+# find a farther snapshot or none: add the time here first. A test fails on a
+# quoted "HH:MM" in this file that is not in this tuple.
+SNAPSHOT_TIMES = tuple(sorted({*CHECKPOINTS.values(), *SNAP_CASCADE}))
+
 
 # ── Data Loading ─────────────────────────────────────────────
 
 
-def load_strike_data(dte_filter: str = "0dte") -> pd.DataFrame:
-    """Load strike exposures with settlement outcomes.
+@dataclass(frozen=True)
+class StrikeData:
+    """One DTE mode's strike rows, cut down to the snapshots the analyses read.
+
+    `rows` holds, for each day, every row of each snapshot find_nearest_snapshot
+    returns for a time in SNAPSHOT_TIMES, in the query's order. Every analysis
+    reads a day through those lookups and its first row (settlement and
+    day_open, the same on every row of the day), so it computes on `rows` what
+    it computed on the full read. A day with no snapshot near any of those
+    times keeps its first snapshot, so that it still counts as a day.
+    `n_source_rows` is how many rows the read returned, for the printed counts.
+    """
+
+    rows: pd.DataFrame
+    n_source_rows: int
+
+
+class StrikeDataByMode:
+    """The run's strike data per DTE mode, each mode read at most once.
+
+    main() hands one to sections 6 to 8 and the plots, which share the reads,
+    and releases a mode once no later step reads it.
+    """
+
+    def __init__(self) -> None:
+        self._loaded: dict[str, StrikeData] = {}
+
+    def get(self, dte_filter: str) -> StrikeData:
+        if dte_filter not in self._loaded:
+            self._loaded[dte_filter] = load_strike_data(dte_filter)
+        return self._loaded[dte_filter]
+
+    def release(self, dte_filter: str) -> None:
+        """Let a mode's rows go; a later get reads the mode again."""
+        self._loaded.pop(dte_filter, None)
+
+
+def load_strike_data(dte_filter: str = "0dte") -> StrikeData:
+    """Stream strike exposures with settlement outcomes, cut day by day.
+
+    The rows come through a server-side cursor 50,000 at a time, so neither
+    the driver nor pandas ever holds the whole result, and each day is cut to
+    the snapshots the analyses read once its last row has arrived
+    (reduce_strike_chunks).
 
     Args:
         dte_filter: '0dte' (expiry == date), '1dte' (next trading day),
@@ -96,27 +150,98 @@ def load_strike_data(dte_filter: str = "0dte") -> pd.DataFrame:
 
     engine = make_engine(database_url)
     try:
-        df = pd.read_sql_query(
-            text(f"""
-            SELECT
-                se.date, se.timestamp, se.strike, se.price,
-                se.call_gamma_oi, se.put_gamma_oi,
-                se.call_delta_oi, se.put_delta_oi,
-                se.call_charm_oi, se.put_charm_oi,
-                o.settlement, o.day_open
-            FROM strike_exposures se
-            JOIN outcomes o ON o.date = se.date
-            WHERE {where}
-            ORDER BY se.date, se.timestamp, se.strike
-        """),
-            engine,
-        )
+        # stream_results has psycopg2 open a named (server-side) cursor, and
+        # chunksize has pandas fetch that many rows into each frame.
+        with engine.connect().execution_options(stream_results=True) as conn:
+            chunks = pd.read_sql_query(
+                text(f"""
+                SELECT
+                    se.date, se.timestamp, se.strike, se.price,
+                    se.call_gamma_oi, se.put_gamma_oi,
+                    se.call_charm_oi, se.put_charm_oi,
+                    o.settlement, o.day_open
+                FROM strike_exposures se
+                JOIN outcomes o ON o.date = se.date
+                WHERE {where}
+                ORDER BY se.date, se.timestamp, se.strike
+            """),
+                conn,
+                chunksize=50_000,
+                # Float in every chunk, as in one whole read: a chunk in which
+                # a column is all NULL would otherwise come back as object.
+                dtype=dict.fromkeys(
+                    (
+                        "strike",
+                        "price",
+                        "call_gamma_oi",
+                        "put_gamma_oi",
+                        "call_charm_oi",
+                        "put_charm_oi",
+                        "settlement",
+                        "day_open",
+                    ),
+                    "float64",
+                ),
+            )
+            return reduce_strike_chunks(chunks)
     finally:
         engine.dispose()
 
-    df["date"] = pd.to_datetime(df["date"])
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    return df
+
+def reduce_strike_chunks(chunks: Iterable[pd.DataFrame]) -> StrikeData:
+    """Cut streamed strike rows, ordered by date, to the snapshots read.
+
+    Holds one day's rows at a time: a day is cut once the stream has moved on
+    to the next date, so a day split across chunks is cut whole. A date that
+    comes back after another date's rows means the stream is not ordered by
+    date, and the cut would be wrong, so it raises ValueError.
+    """
+    kept: list[pd.DataFrame] = []
+    day_parts: list[pd.DataFrame] = []
+    day_date = None
+    cut_dates: set[pd.Timestamp] = set()
+    n_source_rows = 0
+    empty = pd.DataFrame()
+    for chunk in chunks:
+        chunk["date"] = pd.to_datetime(chunk["date"])
+        chunk["timestamp"] = pd.to_datetime(chunk["timestamp"], utc=True)
+        empty = chunk.iloc[:0].copy()  # a copy: a view would keep the chunk
+        n_source_rows += len(chunk)
+        for date, part in chunk.groupby("date", sort=False):
+            if date != day_date:
+                if day_parts:
+                    kept.append(_read_snapshots(pd.concat(day_parts)))
+                    cut_dates.add(day_date)
+                    day_parts = []
+                if date in cut_dates:
+                    raise ValueError(
+                        f"strike rows are not ordered by date: {date:%Y-%m-%d} "
+                        "came back after another date"
+                    )
+                day_date = date
+            day_parts.append(part)
+    if day_parts:
+        kept.append(_read_snapshots(pd.concat(day_parts)))
+    rows = pd.concat(kept, ignore_index=True) if kept else empty
+    return StrikeData(rows, n_source_rows)
+
+
+def _read_snapshots(day: pd.DataFrame) -> pd.DataFrame:
+    """One day's rows, cut to the snapshots a lookup at SNAPSHOT_TIMES returns.
+
+    find_nearest_snapshot picks the first timestamp, in row order, nearest the
+    target. The nearest one for each time is kept and every kept timestamp is
+    one of the day's, so on the cut rows each of those lookups returns the
+    same snapshot, or none, as on the full day. A day with no snapshot near
+    any of the times keeps its first, which no lookup returns either.
+    """
+    timestamps = day["timestamp"].unique()
+    read = {
+        ts
+        for target in SNAPSHOT_TIMES
+        if (ts := _nearest_timestamp(timestamps, target)) is not None
+    }
+    return day[day["timestamp"].isin(read or {timestamps[0]})]
 
 
 # ── Gamma Profile Analysis ───────────────────────────────────
@@ -261,10 +386,21 @@ def find_nearest_snapshot(
     if len(day_data) == 0:
         return None
 
+    best_ts = _nearest_timestamp(day_data["timestamp"].unique(), target_time)
+    if best_ts is None:
+        return None
+
+    return day_data[day_data["timestamp"] == best_ts]
+
+
+def _nearest_timestamp(timestamps, target_time: str):
+    """The first of `timestamps` nearest target_time (HH:MM UTC), by minute.
+
+    None when none is within 15 minutes. find_nearest_snapshot and the cut in
+    load_strike_data both pick through this, so they cannot disagree.
+    """
     target_h, target_m = (int(x) for x in target_time.split(":"))
 
-    timestamps = day_data["timestamp"].unique()
-    # Find closest timestamp to target
     best_ts = None
     best_diff = float("inf")
     for ts in timestamps:
@@ -276,8 +412,7 @@ def find_nearest_snapshot(
 
     if best_ts is None or best_diff > 15:  # within 15 min tolerance
         return None
-
-    return day_data[day_data["timestamp"] == best_ts]
+    return best_ts
 
 
 # ── Main Analysis ────────────────────────────────────────────
@@ -959,18 +1094,19 @@ def key_findings(df: pd.DataFrame, max_pain_df: pd.DataFrame) -> None:
         )
 
 
-def analyze_dte_comparison() -> None:
+def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
     """Compare 0 DTE, 1 DTE, and combined gamma as settlement predictors."""
     section("6. 0 DTE vs 1 DTE vs COMBINED GAMMA")
     print("  Does 1 DTE gamma predict settlement better than 0 DTE?\n")
 
-    # Load all three datasets
+    # Load all three datasets (main has read 0 DTE already)
     datasets: dict[str, pd.DataFrame] = {}
     for mode in ("0dte", "1dte", "combined"):
         print(f"  Loading {mode} strike data ...")
-        d = load_strike_data(mode)
+        loaded = strike_data.get(mode)
+        d = loaded.rows
         n = d["date"].nunique() if len(d) > 0 else 0
-        print(f"    {len(d):,} rows across {n} days")
+        print(f"    {loaded.n_source_rows:,} rows across {n} days")
         datasets[mode] = d
 
     # Check 1 DTE data availability
@@ -997,10 +1133,6 @@ def analyze_dte_comparison() -> None:
 
     print(f"\n  {len(common_dates)} common dates for comparison\n")
 
-    # Checkpoints to try, in preference order.
-    # Backfill data only has ~20:10 UTC, so we cascade through checkpoints.
-    COMPARE_CHECKPOINTS = ["19:30", "19:00", "20:00", "20:15"]
-
     predictor_defs = [
         ("Prox-wt centroid", "prox_centroid"),
         ("All-gamma centroid", "gamma_centroid"),
@@ -1026,7 +1158,7 @@ def analyze_dte_comparison() -> None:
         for mode in ("0dte", "1dte", "combined"):
             day_data = datasets[mode][datasets[mode]["date"] == date]
             snapshot = None
-            for cp in COMPARE_CHECKPOINTS:
+            for cp in SNAP_CASCADE:
                 snapshot = find_nearest_snapshot(day_data, cp)
                 if snapshot is not None:
                     break
@@ -1190,21 +1322,18 @@ def load_regime_context() -> pd.DataFrame:
     return tf
 
 
-def analyze_dte_regime() -> None:
+def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
     """What distinguishes days when 1 DTE gamma wins from 0 DTE wins?"""
     section("7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?")
     print("  Identifying features that predict which gamma profile to trust\n")
 
-    # Load both datasets
-    df_0dte = load_strike_data("0dte")
-    df_1dte = load_strike_data("1dte")
+    # Both datasets (snapshot cascade: backfill has 20:10 UTC, cron has 19:30)
+    df_0dte = strike_data.get("0dte").rows
+    df_1dte = strike_data.get("1dte").rows
 
     if len(df_1dte) == 0 or df_1dte["date"].nunique() < 3:
         print("  Insufficient 1 DTE data — skipping regime analysis.")
         return
-
-    # Snapshot cascade (backfill has 20:10 UTC, cron has 19:30)
-    SNAP_CASCADE = ["19:30", "19:00", "20:00", "20:15"]
 
     # Load training_features for VIX and regime context
     tf = load_regime_context()
@@ -1693,7 +1822,7 @@ def gamma_concentration(snapshot: pd.DataFrame) -> float:
     return float(top3 / total)
 
 
-def backtest_composite_strategy() -> None:
+def backtest_composite_strategy(strike_data: StrikeDataByMode) -> None:
     """
     Backtest the concentration-gated composite strategy.
 
@@ -1710,14 +1839,12 @@ def backtest_composite_strategy() -> None:
     section("8. COMPOSITE STRATEGY BACKTEST")
     print("  Concentration-gated 0 DTE / 1 DTE switching strategy\n")
 
-    df_0dte = load_strike_data("0dte")
-    df_1dte = load_strike_data("1dte")
+    df_0dte = strike_data.get("0dte").rows
+    df_1dte = strike_data.get("1dte").rows
 
     if len(df_1dte) == 0 or df_1dte["date"].nunique() < 3:
         print("  Insufficient 1 DTE data — skipping backtest.")
         return
-
-    SNAP_CASCADE = ["19:30", "19:00", "20:00", "20:15"]
 
     dates_0 = set(df_0dte["date"].unique())
     dates_1 = set(df_1dte["date"].unique())
@@ -1978,8 +2105,11 @@ def backtest_composite_strategy() -> None:
 # ── Plotting ──────────────────────────────────────────────────
 
 
-def generate_plots(df: pd.DataFrame) -> None:
-    """Generate visualization plots from the 0DTE strike data."""
+def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
+    """Generate visualization plots from the 0DTE strike data.
+
+    `df` is the 0 DTE rows; the 1 DTE rows come from `strike_data`.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -2047,13 +2177,12 @@ def generate_plots(df: pd.DataFrame) -> None:
         # Compute confidence tiers: need both 0DTE and 1DTE data.
         # Load 1DTE for confidence tiers.
         try:
-            df_1dte = load_strike_data("1dte")
+            df_1dte = strike_data.get("1dte").rows
             dates_1 = set(df_1dte["date"].unique())
         except Exception:
             df_1dte = pd.DataFrame()
             dates_1 = set()
 
-        SNAP_CASCADE = ["19:30", "19:00", "20:00", "20:15"]
         conf_rows = []
         for date in dates:
             day_data = df[df["date"] == date]
@@ -2237,7 +2366,7 @@ def generate_plots(df: pd.DataFrame) -> None:
     # Need both 0DTE and 1DTE data for composite comparison.
     # Recompute baselines and composite strategy distances.
     try:
-        df_1dte_comp = load_strike_data("1dte")
+        df_1dte_comp = strike_data.get("1dte").rows
     except Exception:
         df_1dte_comp = pd.DataFrame()
 
@@ -2247,8 +2376,6 @@ def generate_plots(df: pd.DataFrame) -> None:
         common_dates = sorted(dates_0 & dates_1)
 
         if len(common_dates) >= 5:
-            SNAP_CASCADE = ["19:30", "19:00", "20:00", "20:15"]
-
             dists_always_0 = []
             dists_always_1 = []
             dists_composite = []
@@ -2393,12 +2520,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Each DTE mode is read once, here and in section 6, and kept only while a
+    # later step reads it. The 0 DTE rows serve every step to the findings.
+    strike_data = StrikeDataByMode()
+
     print("Loading strike exposure + settlement data ...")
-    df = load_strike_data()
+    loaded_0dte = strike_data.get("0dte")
+    df = loaded_0dte.rows
 
     n_days = df["date"].nunique()
     date_range = f"{df['date'].min():%Y-%m-%d} to {df['date'].max():%Y-%m-%d}"
-    n_rows = len(df)
+    n_rows = loaded_0dte.n_source_rows
     print(f"  {n_rows:,} strike exposure rows across {n_days} days ({date_range})")
 
     if n_days < 3:
@@ -2427,13 +2559,15 @@ def main() -> None:
     analyze_all_predictors(df, max_pain_df, oi_df)
     analyze_per_day_detail(df, max_pain_df)
     key_findings(df, max_pain_df)
-    analyze_dte_comparison()
-    analyze_dte_regime()
-    backtest_composite_strategy()
+    analyze_dte_comparison(strike_data)
+    strike_data.release("combined")  # read by section 6 only
+    analyze_dte_regime(strike_data)
+    backtest_composite_strategy(strike_data)
 
     if args.plot:
         section("GENERATING PLOTS")
-        generate_plots(df)
+        generate_plots(df, strike_data)
+    strike_data.release("1dte")  # the findings below read 0 DTE only
 
     # Save findings — compute T-30min predictor accuracy summary
     dates = sorted(df["date"].unique())
