@@ -1,10 +1,10 @@
 # Publish the Claude Code tooling in `.claude/`, behind a private-content guard
 
-Date: 2026-12-20. Status: revised after two adversarial reviews (2026-12-21). Owner answered all eight questions on 2026-12-21 (below); one detail open: which agent pack to credit.
+Date: 2026-12-20. Status: revised after two adversarial reviews (2026-12-21); Phase 1b revised after three more the same day. Owner answered all eight questions on 2026-12-21 (below). Phase 1 shipped 2026-12-21; the owner then added Phase 1b, a pre-push scan, registered once per clone so that every worktree runs it.
 
 ## Goal
 
-Track `.claude/agents/`, `.claude/hooks/`, `.claude/scripts/` and `.claude/settings.json` in this public repo, scrubbed of private content. Add a pre-commit guard so later commits can't leak the owner's home-folder path or real Claude Code session ids.
+Track `.claude/agents/`, `.claude/hooks/`, `.claude/scripts/` and `.claude/settings.json` in this public repo, scrubbed of private content. Add a pre-commit guard so later commits can't leak the owner's home-folder path or real Claude Code session ids, and a push scan (Phase 1b) that applies the same rules to everything a push sends.
 
 ## Why
 
@@ -124,10 +124,10 @@ Made-up ids pass. A machine with no `~/.claude/projects/` has nothing to leak, s
 - An agent file whose id doesn't end in 16 hex digits isn't indexed, so its id passes.
 - A UUID written without dashes (32 hex digits) isn't a candidate.
 - The contents of a file git treats as binary aren't read, UTF-16 text and `-diff`/`binary` attributes included.
-- A commit made where the script is absent (a branch cut before it landed) or with the hooks skipped is never checked, and a clean merge, rebase or cherry-pick that brings it in doesn't run pre-commit.
+- A commit made where the script is absent (a branch cut before it landed) or with the hooks skipped is never checked at commit time, and a clean merge, rebase or cherry-pick that brings it in doesn't run pre-commit. Phase 1b's push scan checks it when it's pushed from a clone where the scan is registered, from any worktree; a push with the hooks skipped isn't checked.
 - Copied session text with no id or path in it passes. The CLAUDE.md rule covers that, not the guard.
-- The replay skip also passes lines written while resolving a conflicted merge or at a rebase edit stop.
-- Commit messages aren't scanned (pre-commit can't see them). None leak today; a `commit-msg` hook is out of scope.
+- The replay skip also passes lines written while resolving a conflicted merge or at a rebase edit stop. Phase 1b's push scan checks both when they're pushed from a clone where it's registered: a merge's own resolution through its remerge diff, a rebased commit like any other.
+- Commit messages aren't scanned at commit time (pre-commit can't see them). Phase 1b's pre-push scan reads them; a `commit-msg` hook stays out of scope.
 
 **Output.** A blocked commit prints the file, line and rule, with the matched name or id masked, then exits 1. There's no bypass flag. Claude never uses `--no-verify` (`no-verify-guard.sh`).
 
@@ -155,9 +155,146 @@ Unit tests mock `node:os` (`homedir`, `userInfo`) at the module boundary and bui
 
 **Review tier:** full. Gate: `npm run review`.
 
+**As built (2026-12-21):** shipped as `3327be575..16323620d`.
+
+## Phase 1b: scan what a push sends (owner decisions 2026-12-21)
+
+Phase 1's final review found the gap its Limits list names: pre-commit can't see a commit made where the script was absent (a branch cut before it landed) or with the hooks skipped, and a clean merge, rebase or cherry-pick that brings such a commit in never runs pre-commit. Pushing is what publishes, so the owner chose to scan there too.
+
+Only Phase 3's push depends on it: Phase 2's Tasks 2–4 sit on a branch that nothing pushes before 3.3. It still ships after Phase 2's Task 1 (the agent definitions; see Phase 2) and before Tasks 2–4, because once it's registered it scans every session's pushes, and that's the gap the owner wanted closed.
+
+**Where it runs (owner decision).** `core.hooksPath` is the relative `.githooks`, so each checkout runs the hook files of its own branch, and a branch cut before 1b would keep its older `pre-push`. Rebasing other sessions' worktrees to fix that would rewrite branches they're working in. So the scan isn't added to `.githooks/pre-push`. It's registered once per clone in the shared local git config as a config hook (`hook.<name>.command` and `hook.<name>.event`, new in git 2.54; this machine runs 2.55.0), and the command points at the main folder's copy:
+
+```sh
+git config --local hook.private-content-push.event pre-push
+git config --local hook.private-content-push.command 'sh "$(git rev-parse --path-format=absolute --git-common-dir)/../.githooks/private-content-push.sh"'
+git hook list pre-push   # must list private-content-push
+```
+
+- Every linked worktree reads the same `.git/config`, so every push from the main folder or any worktree runs the scan, whatever the pushed branch holds.
+- Git runs config hooks first, then the hooks folder's own `pre-push` (the nightly window check, unchanged). Each gets git's arguments and the full ref list on stdin. A non-zero exit from either refuses the push.
+- From any worktree, `--git-common-dir` is the main folder's `.git`, so the command always runs the main folder's wrapper and scanner. They're as current as the main folder, which `main-ff-after-push.sh` fast-forwards after each push. If they're missing, as when the main folder has another branch checked out, the command fails and the push is refused.
+- `--local` only. A global entry would run in every repository on the machine, the tests' scratch repositories included.
+- A git older than 2.54 ignores the entry without a word. That's why the setup ends with `git hook list`.
+- Checked on this machine, in scratch repositories, on 2026-12-21:
+  - In a real `git push` with both a config hook and a hooks-folder `pre-push` installed, both got the arguments and every ref line. When the config hook exited 1, the hooks-folder hook still ran, and the push was refused.
+  - From a linked worktree whose branch had no hooks folder, the command above found the main folder's script, got `origin <url>` as its arguments and every ref line on stdin, and its exit 1 refused the push.
+  - `git hook run --to-stdin=<file> pre-push -- <remote> <url>` runs the same hooks from a file of ref lines.
+
+**`node` missing (owner decision).** The push is refused. The wrapper prints one line saying node wasn't found, so the scan can't run, and exits 1. Pre-commit keeps its skip-with-warning (owner question 2): a push is the last check before content goes public.
+
+**Lost setup (owner decision).** Nothing else would notice a lost registration: a fresh clone, a removed config section or a git older than 2.54 all turn the scan off without a word. So pre-commit's step 0b also checks that `git hook list pre-push` lists `private-content-push`.
+
+- When it doesn't, step 0b prints one line pointing at the setup steps in `scripts/README.md`, and the commit goes ahead.
+- On a git with no `git hook list`, the command fails, and that counts as missing too.
+
+**Files.** Nine. That's past the soft five-file rule, for three reasons: the wrapper is new, the clock preload becomes one shared fixture rather than a copy, and two docs carry the setup step.
+
+- New `.githooks/private-content-push.sh`, the wrapper. It refuses when `node` is missing, then `exec`s `node "$(dirname "$0")/../scripts/_lib/private-content.mjs" --push "$1"`. It has the same line endings and mode (100755) as the other hooks. Its name matches no git hook, so the hooks folder never runs it on its own.
+- Modify `scripts/_lib/private-content.mjs`: add the `--push <remote>` mode, and update its header's Limits.
+- Modify `scripts/_lib/private-content.test.mjs` (unit) and `scripts/_lib/private-content.hook.test.mjs` (spawn).
+- New `scripts/_lib/clock-preload.fixtures.mjs`: the `CLOCK_PRELOAD` / `NODE_OPTIONS` shim. Today it's a pair of local constants inside `describe('git push through the real hook')` in `scripts/_lib/nightly-push-window.test.mjs`. It moves here, following the repo's `*.fixtures.mjs` pattern (`scratch-git.fixtures.mjs`), so both test files import one copy.
+- Modify `scripts/_lib/nightly-push-window.test.mjs`: import the shim from the fixture. Nothing else in it changes, and its `git push through the real hook` block must stay green as it is.
+- Modify `.githooks/pre-commit`: step 0b gains the lost-setup warning, and its comment, which says such a commit is never checked, now points to the push scan.
+- Modify `scripts/README.md`: the `private-content.mjs` entry, and the three setup lines above as a once-per-clone step.
+- Modify `CLAUDE.md`. The Testing line names the push scan too. The Commit gate's setup bullet ("Hooks need `git config core.hooksPath .githooks` once per clone") adds the push scan's setup and points at `scripts/README.md`.
+
+`.githooks/pre-push` doesn't change.
+
+**What `--push` scans.** Stdin has one line per ref: `<local ref> <local sha> <remote ref> <remote sha>`. Git passes the local ref as it was typed, so it can hold spaces (`main@{2 hours ago}`). The parser takes the last three fields and treats the rest as the local ref. For each line:
+
+- The local sha is all zeros (a delete): skip.
+- `$1` must name a configured remote that has at least one remote-tracking ref (`refs/remotes/<remote>/…`). Otherwise the scan can't tell what's already public, so it blocks with that reason and a remedy. For a URL, the remedy is to push through a configured remote name instead. For a remote never fetched, it's `git fetch <remote>` first. A remote with no branches is blocked the same way. Only `origin` is configured today.
+- The commits it would send: `git rev-list <local sha> ^<remote sha> --not --remotes=<remote>`. `^<remote sha>` is there only when the remote sha is non-zero and that commit exists here. It goes before `--not`, because `--not` flips every `^` after it. Leaving out everything the remote already has keeps a rebased, force-pushed branch from re-scanning main's public history.
+- A merge with three or more parents in that set blocks. Git's remerge diff skips octopus merges, so their own edits can't be scanned. The repo has none today.
+- For every commit in the set, merges included:
+  - **Added lines**, with Phase 1's rules and binary skip. A merge shows only what the merge itself did (`--diff-merges=remerge`): lines resolved by hand in a conflict, and edits made during the merge. The other side's commits are scanned on their own when they're in the set. A first-parent diff of a merge from main would instead show every line main gained since the branch point. Those lines are already public, so a leak main published before the guard would block every later merge.
+  - **Added, copied and renamed file names**, from a second call, `git log --name-only -z --diff-filter=ACR -M`, over the same set with the same merge mode. A `-p` stream has no `+++` line for an empty file, a binary file or a pure rename.
+  - **The message**, every line, with the same rules.
+- A commit that adds a leak and a later commit that removes it are both in the set, so the leak blocks: history is public too.
+- The diff call is `git -c core.quotePath=false -c log.showRoot=true log --no-show-signature -p -U0 -M --irreversible-delete --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --diff-merges=remerge`, with a format that wraps each commit id and message in NUL bytes.
+  - `-M` pins rename detection whatever `diff.renames` says, so a renamed file doesn't show its whole text as added.
+  - `--irreversible-delete` drops the text of deleted files, which can't add anything.
+  - A message can't hold NUL, so a message line that looks like `diff --git` can't end the message early. A file whose first NUL comes late can still put one in the diff body, so the parser also checks that each id field is a full 40-hex sha, and blocks when one isn't. It accepts remerge's extra header lines.
+- Output is read whole, into the 64 MB buffer. That's enough for four reasons: binary files arrive as one line, deleted files' text is dropped, the remote exclusion keeps the set to the pushed commits, and remerge keeps merges small. A typical push is under 1 MB, and the largest tracked text file is 8.4 MB. A push over the buffer blocks with that reason (fail closed).
+
+**Output.** A block prints "push blocked", then each finding as `<short sha> <file>:<line>  rule` or `<short sha> (message):<line>  rule`, with names and ids masked, then the remedy. The commit has to change before it's pushed:
+
+- If only the last commit is affected, amend it.
+- Otherwise, reset to the base and commit again: `git reset --soft <sha>`.
+  - For an existing remote ref whose old commit is here, the sha is `git merge-base <local sha> <remote sha>`.
+  - For a new ref, or a force push over a remote commit that was never fetched, it's `git merge-base <local sha> refs/remotes/<remote>/main`.
+- The remedy prints the sha itself, never a ref name. Every worktree shares `origin/main`, and another session's push can move it. A reset to the name could then undo that session's work on the next push, where a reset to the sha leaves a push that git refuses as a non-fast-forward.
+- Claude can't run an interactive rebase.
+
+It prints nothing on a pass. Any failure (a git error, an unreadable projects folder, a malformed stdin line) blocks the push and prints why.
+
+**What it doesn't change.** Pre-commit stays, because it stops a leak before it's committed, when it's cheaper to fix. A push made with the hooks skipped is the owner's own choice and isn't checked.
+
+**Limits it adds.**
+
+- A clone without the setup lines, or with a git older than 2.54, isn't scanned on push.
+- Annotated tag messages aren't scanned. The commits a tag points at are.
+- A push to a URL, to a remote never fetched or to a remote with no branches is blocked, not scanned.
+- A push whose set holds an octopus merge is blocked, not scanned.
+- Merges are read through git's remerge diff. Git's docs say its output, and how it interacts with other options, may change. An output the parser doesn't recognize blocks. A change in which file names a merge lists would only narrow coverage, and the merge-added-file spawn case below catches it.
+
+**Tests (R4 included).** Unit tests:
+
+- ref-line parsing: a delete, a new ref, an update, a local ref with spaces; a line with too few fields blocks;
+- the range arguments: `^<remote sha>` before `--not`, and only when that commit is here;
+- the log parser: NUL boundaries, a message line that looks like a diff header, a merge's remerge header, a root commit; an id field that isn't a full sha blocks;
+- the name list;
+- an octopus merge in the set blocks;
+- the remedy's base sha for an update, a force push whose old remote commit is here, a force push whose old remote commit isn't, and a new ref;
+- a git failure blocks with its reason;
+- output over the buffer blocks.
+
+Spawn tests use a scratch repo and a bare remote that holds a first commit and has been fetched.
+
+- They register the scan with the setup lines, against copies of the wrapper, the scanner and `git-run.mjs` (which the scanner imports) in the scratch repo's main folder.
+- Wherever the repo's real `pre-push` is installed, they set `NIGHTLY_PUSH_WINDOW_OK=1`, so the real clock can't make the nightly check refuse a push the case expects to pass. The case that tests the nightly check itself is the exception.
+- When git is older than 2.54, `git hook list` doesn't show the entry. The config-hook cases then skip and print why. That may be the case on CI's Ubuntu image; the local gate runs them.
+- No case reaches an outside host. A "URL" push uses the bare remote's file path.
+
+Cases:
+
+- a pushed commit with a home path in a file: blocked;
+- a leak added in one commit and removed in the next, pushed together: blocked;
+- a leak only in a commit message: blocked;
+- an empty file, a binary file and a pure rename whose names hold a real id: each blocked;
+- a conflicted merge whose resolution adds a leak: blocked;
+- a merge that adds a new file, made during the merge, whose name holds a real id: blocked;
+- a clean merge that brings in a leak already on the remote: passes;
+- a new branch: only its commits not on the remote are scanned;
+- a branch rebased onto a newer main and force-pushed: main's commits aren't scanned;
+- several refs in one push, one of them with a leak: blocked;
+- an annotated tag on a commit with a leak that isn't on the remote yet: blocked;
+- a push to the bare remote's path given as a URL, and a push to a configured remote never fetched: each blocked, with its remedy;
+- a delete push: passes;
+- a clean push: passes with empty stderr;
+- the owner's case: a push from a linked worktree whose branch has no `private-content.mjs`, no wrapper and no hooks folder is still scanned, and a leak blocks it;
+- the second hook still gets the ref lines. The repo's real `.githooks/pre-push` is installed, with no bypass, and the clock is set inside the nightly window by the shared preload fixture. A clean commit that touches a nightly watch path is pushed. The scan stays silent, and the nightly check refuses, naming the path. If git fed stdin only to the first hook, the nightly check would read nothing and pass;
+- `node` missing from PATH: the push is refused with the wrapper's line;
+- the lost-setup warning, through the real pre-commit: with the entry missing, a clean commit prints the one warning line and succeeds. With it registered, a clean commit's stderr stays empty. Phase 1's existing pre-commit cases register the entry, so their empty-stderr checks hold. On a git without config hooks, they expect the warning line instead.
+
+**Rollout.**
+
+1. Land 1b on main. Its own push isn't scanned, since the entry isn't registered yet; its content passed pre-commit's scan.
+2. Check the main folder fast-forwarded and holds the wrapper and the `--push` mode.
+3. Register the entry in this clone with the setup lines. From then on every session's next push runs it, which is the owner's choice.
+4. Verify from a worktree cut before 1b, with no commit made for the check:
+   - `git hook list pre-push` lists the entry;
+   - `git hook run --to-stdin=<file> pre-push -- origin <url>`, with a line for that branch's unpushed commits, passes;
+   - the same run with a URL as the remote name blocks, with the URL remedy. That proves the scan ran in that worktree. The spawn tests cover the leak cases.
+
+**Review tier:** full. Gate: `npm run review`.
+
 ## Phase 2: scrub and track, on a worktree branch held until the owner's go
 
-The branch is `.worktrees/publish-claude-tooling`, off `origin/main`. It lands as one commit of about 130 files. That's past the soft five-file rule, but every commit on main is public, so each one must already be clean. Splitting would leave unscrubbed content in a public commit. Reviewers read the commit by category.
+The branch is `.worktrees/publish-claude-tooling`, off `origin/main`. It lands as one commit of about 130 files. That's past the soft five-file rule, but every commit on main is public, so each one must already be clean. Splitting the landed commit would leave unscrubbed content in a public commit. Reviewers read the commit by category.
+
+**As built (2026-12-21): four tasks on the branch, one commit on main.** The branch is built as four tasks, one folder each: Task 1 the agent definitions, Task 2 `scripts/`, Task 3 `hooks/` and `settings.json`, Task 4 the tracked docs and `.claude/README.md`. Each task's `.gitignore` change un-ignores only its own folder, so no commit on the branch holds unscrubbed content. That's the 2.1 `.gitignore` change, made a folder at a time. The branch is squashed into one commit before 3.3, so main still gets the single commit above. Task 1 is `ff025fdfd..97730906f`.
 
 **2.0 Preserve and snapshot (main folder first)**
 
@@ -243,7 +380,7 @@ The branch is `.worktrees/publish-claude-tooling`, off `origin/main`. It lands a
   - The local `.claude` history: `status` is clean for the published paths, and HEAD hasn't moved since 2.0.
   - The main folder: `.gitignore` and `.gitattributes` are clean.
   - Anything that changed gets ported into the branch and scrubbed, and 2.5 runs again. This check guards the live files, because the push's fast-forward overwrites them without warning.
-- **3.3 Push to `origin/main`.**
+- **3.3 Push to `origin/main`.** Phase 1b must be live on main and registered in this clone first (its Rollout), so this push runs through its scan.
   - Vercel builds, because `.gitignore`, `.gitattributes` and the `.claude/` `.mjs`, `.sh` and `.json` files aren't in its skip list.
   - None of these paths is a `nightly` watch path: `nightly/README.md` lists specific `scripts/*.py` files.
   - Railway's watch paths for `uw-stream` and `sidecar` live in the Railway UI. Check them before pushing, as unchecked.
@@ -266,7 +403,9 @@ The branch is `.worktrees/publish-claude-tooling`, off `origin/main`. It lands a
 
 ## Owner questions (defaults in bold)
 
-**Owner answers, 2026-12-21, 13:05 CT:** the default on 1, 2, 3, 4, 6, 7 and 8. On 5, the agents started from a public pack, so the README credits that pack with its license notice; which pack is still to be confirmed.
+**Owner answers, 2026-12-21, 13:05 CT:** the default on 1, 2, 3, 4, 6, 7 and 8. On 5, the owner recalled a community pack but not which. A text comparison (2026-12-21) found the four shared agent names in affaan-m/ECC (formerly everything-claude-code, MIT) and Anthropic's pr-review-toolkit (Apache-2.0), with no shared line of 30 characters or more and one shared phrase in `silent-failure-hunter`'s description. Neither license requires a notice for that, and the owner chose one credit line in `.claude/README.md` anyway: "Four agent names (and the starting idea for them) come from public packs: affaan-m/ECC (MIT) and Anthropic's pr-review-toolkit (Apache-2.0); the text here is this repo's own."
+
+**Owner answers, 2026-12-21, later the same day (Phase 1b):** register the push scan once per clone in the shared git config rather than rebasing other sessions' worktrees, and refuse a push when `node` is missing. Question 2's skip-with-warning stays for commits only. After the third review, the owner also chose a pre-commit warning whenever the push scan isn't registered.
 
 1. **How are `.claude/` files edited after publishing?**
    - Once tracked, an edit made in place in the main folder leaves uncommitted tracked changes. `main-ff-after-push.sh` then skips every fast-forward until someone commits, which brings back the "main folder days behind" problem it was built to fix.
