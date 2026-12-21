@@ -137,12 +137,21 @@ def _parse_eval_result(payload: dict[str, Any]) -> bool:
 
 
 class WsLeaseError(RuntimeError):
-    """Upstash returned an ``{"error": ...}`` body or a non-2xx HTTP status.
+    """A lease command failed: an error body, a non-2xx status, a transport fault or a bad body.
 
     Distinct from a clean "not acquired / not owned" result so callers can tell
     a transport/config fault (bad token, Upstash 5xx) apart from the normal
     contended outcome.
+
+    ``status`` is the HTTP status when Upstash answered with a non-2xx one, so a
+    caller can tell a 401/403 (a bad token, which a retry never clears) from an
+    outage. It is None for every other fault: a 2xx ``{"error": ...}`` body, a
+    transport error, and a body that would not parse.
     """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class WsLease:
@@ -197,7 +206,8 @@ class WsLease:
         """POST a single Upstash REST command array, return the parsed JSON.
 
         Raises ``WsLeaseError`` on a non-2xx HTTP status so a transport fault
-        surfaces instead of being swallowed as a contended/lost result.
+        surfaces instead of being swallowed as a contended/lost result. The
+        error carries the status in ``.status``.
 
         ALSO normalizes connection-level failures: aiohttp wraps OS/DNS/socket
         errors in ``ClientError`` (e.g. ``ClientConnectorError``) and surfaces a
@@ -209,16 +219,34 @@ class WsLease:
         We deliberately do NOT catch bare ``OSError`` — aiohttp already wraps
         connection/DNS errors in ``ClientError``; catching ``OSError`` risks
         masking unrelated bugs.
+
+        A bad body is a fault too. A 2xx whose body is not JSON (a captive-portal
+        or proxy page, a truncated reply) raises ``json.JSONDecodeError`` or
+        ``UnicodeDecodeError``, both ``ValueError``; valid JSON that is not an
+        object (a list, a number, ``null``) has nothing to read a result from.
+        Both become ``WsLeaseError("bad body: ...")``, so ``run_renewal`` counts
+        one as a single fault toward its 3 rather than fencing on the first.
+        (``aiohttp.ContentTypeError`` is a ``ClientError``, so it is already a
+        transport fault.)
+
+        The error-body read on a non-2xx uses ``errors="replace"``: aiohttp's
+        ``text()`` decodes strictly, and a non-UTF-8 body would raise
+        ``UnicodeDecodeError`` and lose the HTTP status.
         """
         headers = {"Authorization": f"Bearer {self._token}"}
         try:
             async with self._session.post(self._base_url, json=command, headers=headers) as resp:
                 if resp.status >= 400:
-                    body = await resp.text()
-                    raise WsLeaseError(f"HTTP {resp.status}: {body[:300]}")
-                return await resp.json()
+                    body = await resp.text(errors="replace")
+                    raise WsLeaseError(f"HTTP {resp.status}: {body[:300]}", status=resp.status)
+                payload = await resp.json()
         except (TimeoutError, aiohttp.ClientError) as exc:
             raise WsLeaseError(f"transport: {exc!r}") from exc
+        except ValueError as exc:
+            raise WsLeaseError(f"bad body: {exc!r}") from exc
+        if not isinstance(payload, dict):
+            raise WsLeaseError(f"bad body: expected a JSON object, got {type(payload).__name__}")
+        return payload
 
     # ------------------------------------------------------------------
     # Public API.

@@ -13,6 +13,7 @@ match the Upstash REST docs verified via Context7.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import aiohttp
@@ -51,15 +52,38 @@ class _FakeResponse:
     async def json(self) -> dict[str, Any]:
         return self._payload
 
-    async def text(self) -> str:
+    async def text(self, errors: str = "strict") -> str:
         return str(self._payload)
+
+
+class _BadBodyResponse(_FakeResponse):
+    """Response whose body will not decode, like a captive-portal page or a truncated reply.
+
+    ``json()`` raises (``json.JSONDecodeError`` unless ``json_error`` says otherwise).
+    ``text()`` mirrors aiohttp 3.14.5: a strict decode of a non-UTF-8 body raises
+    ``UnicodeDecodeError``, while ``errors="replace"`` returns the text with U+FFFD in place
+    of the bad byte.
+    """
+
+    def __init__(self, status: int = 200, json_error: ValueError | None = None) -> None:
+        super().__init__({}, status=status)
+        self._json_error = json_error or json.JSONDecodeError("Expecting value", "<html>", 0)
+
+    async def json(self) -> dict[str, Any]:
+        raise self._json_error
+
+    async def text(self, errors: str = "strict") -> str:
+        if errors == "strict":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return "bad � body"
 
 
 class FakeSession:
     """Records every POSTed command array and replays scripted responses.
 
-    ``responses`` is consumed FIFO; each entry is either a payload dict (200) or
-    a ``(payload, status)`` tuple for an HTTP-error case. ``sent`` captures the
+    ``responses`` is consumed FIFO; each entry is a payload (200), a
+    ``(payload, status)`` tuple for an HTTP-error case, or a ready-made
+    ``_FakeResponse`` for a body that will not decode. ``sent`` captures the
     JSON body of every call so tests can assert the exact Redis command issued.
     """
 
@@ -73,13 +97,15 @@ class FakeSession:
         self.sent.append(json)
         self.headers_seen.append(headers)
         nxt = self._responses.pop(0)
+        if isinstance(nxt, _FakeResponse):
+            return nxt
         if isinstance(nxt, tuple):
             payload, status = nxt
             return _FakeResponse(payload, status=status)
         return _FakeResponse(nxt)
 
 
-def _make_lease(session: FakeSession, *, renew_ms: int = 9000) -> WsLease:
+def _make_lease(session: FakeSession | _RaisingSession, *, renew_ms: int = 9000) -> WsLease:
     return WsLease(
         session=session,
         base_url=_BASE_URL,
@@ -608,3 +634,142 @@ async def test_run_renewal_fences_on_unexpected_exception(monkeypatch) -> None:
     await lease.run_renewal(_on_lost)
 
     assert fired["n"] == 1
+
+
+# ----------------------------------------------------------------------
+# bad bodies: a 2xx that will not parse, or an error body that will not decode
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "json_error",
+    [
+        json.JSONDecodeError("Expecting value", "<html>", 0),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=["malformed-json", "undecodable-bytes"],
+)
+async def test_command_turns_malformed_json_on_a_200_into_ws_lease_error(
+    json_error: ValueError,
+) -> None:
+    # A 200 whose body is not JSON (a captive-portal page, a truncated reply) used to
+    # escape _command as a bare ValueError, which run_renewal fenced on at once.
+    session = FakeSession([_BadBodyResponse(status=200, json_error=json_error)])
+    lease = _make_lease(session)
+
+    with pytest.raises(WsLeaseError, match="bad body") as caught:
+        await lease.renew()
+
+    assert caught.value.__cause__ is json_error
+    assert caught.value.status is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [[1, 2], 7], ids=["list", "number"])
+async def test_command_turns_a_json_list_or_number_into_ws_lease_error(payload: Any) -> None:
+    # Valid JSON that is not an object has no "result" / "error" to read; the parse
+    # helpers would die on it with AttributeError or TypeError.
+    session = FakeSession([payload])
+    lease = _make_lease(session)
+
+    with pytest.raises(WsLeaseError, match="bad body") as caught:
+        await lease.renew()
+
+    assert caught.value.status is None
+
+
+@pytest.mark.asyncio
+async def test_command_turns_an_undecodable_503_body_into_ws_lease_error() -> None:
+    # aiohttp 3.14.5's text() decodes strictly, so a non-UTF-8 error body raised
+    # UnicodeDecodeError from the >= 400 path instead of the HTTP error.
+    session = FakeSession([_BadBodyResponse(status=503)])
+    lease = _make_lease(session)
+
+    with pytest.raises(WsLeaseError, match="HTTP 503") as caught:
+        await lease.renew()
+
+    assert caught.value.status == 503
+
+
+@pytest.mark.asyncio
+async def test_command_keeps_the_http_status_on_the_error() -> None:
+    # Task 5 reads .status to tell a 401/403 (bad token, never clears) from the rest.
+    session = FakeSession([({"error": "WRONGPASS"}, 401)])
+    lease = _make_lease(session)
+
+    with pytest.raises(WsLeaseError) as http_error:
+        await lease.renew()
+
+    assert http_error.value.status == 401
+
+    transport = _RaisingSession([aiohttp.ClientError("connection reset")])
+    with pytest.raises(WsLeaseError) as transport_error:
+        await _make_lease(transport).renew()
+
+    assert transport_error.value.status is None
+    # A 2xx {"error": ...} body is not an HTTP error, so it carries no status either.
+    with pytest.raises(WsLeaseError) as body_error:
+        _parse_set_result({"error": "WRONGPASS"})
+
+    assert body_error.value.status is None
+
+
+async def _no_sleep(_d: float) -> None:
+    return None
+
+
+def _spy_fences(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the ``reason`` of every fence so a test can tell which path fenced."""
+    reasons: list[str] = []
+
+    def _capture(_message: str, *, context: dict[str, Any], **_kwargs: Any) -> None:
+        reasons.append(context["reason"])
+
+    monkeypatch.setattr("ws_lease.capture_message", _capture)
+    return reasons
+
+
+@pytest.mark.asyncio
+async def test_run_renewal_tolerates_one_malformed_body_then_recovers(monkeypatch) -> None:
+    # One bad body counts as one fault toward the 3, like a 503. It must not fence
+    # on its own: the loop goes on, the next renew is good, and only the final
+    # confirmed loss (result 0) fires on_lost.
+    session = FakeSession([_BadBodyResponse(), {"result": 1}, {"result": 0}])
+    lease = _make_lease(session, renew_ms=10_000)  # max = 30_000 // 10_000 = 3
+    monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
+    reasons = _spy_fences(monkeypatch)
+
+    fired = {"n": 0}
+
+    def _on_lost() -> None:
+        fired["n"] += 1
+
+    await lease.run_renewal(_on_lost)
+
+    assert len(session.sent) == 3  # the bad body did not end the loop
+    assert fired["n"] == 1
+    assert reasons == ["ownership_lost"]  # not "renewal_error", not "upstash_unreachable"
+
+
+@pytest.mark.asyncio
+async def test_run_renewal_fences_after_three_malformed_bodies_in_a_row(monkeypatch) -> None:
+    # Three bad bodies in a row span the TTL exactly like three 503s: fence as
+    # upstash_unreachable, never as a renewal_error.
+    session = FakeSession(
+        [_BadBodyResponse(), _BadBodyResponse(), _BadBodyResponse(), {"result": 1}, {"result": 1}]
+    )
+    lease = _make_lease(session, renew_ms=10_000)
+    monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
+    reasons = _spy_fences(monkeypatch)
+
+    fired = {"n": 0}
+
+    def _on_lost() -> None:
+        fired["n"] += 1
+
+    await lease.run_renewal(_on_lost)
+
+    assert len(session.sent) == 3  # fenced on the third, did not poll a fourth time
+    assert fired["n"] == 1
+    assert reasons == ["upstash_unreachable"]
