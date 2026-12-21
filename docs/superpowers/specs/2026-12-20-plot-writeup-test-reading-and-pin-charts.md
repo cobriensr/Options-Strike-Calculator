@@ -331,3 +331,31 @@ T7 needs no test, because it is a Makefile flag and a README row.
 | pin_settlement  | fail   | Sets the ±20 rate (83.8%) against the 9:1 credit spread's 90% break-even, reads it as the short strikes surviving, and says the rate "does not say whether that is above or below the 90% break-even". 83.8% is below 90%. The 19:30 snapshot and the MEDIUM wording are now correct. |
 
 On the 12-20 re-run all five failed; three now pass. No second re-run without the owner's go.
+
+## Follow-up: T9, T10 and the two-plot re-run (2026-12-21)
+
+**Owner go:** 2026-12-21, 15:49 CT. My question was "Should I add those two guidance lines and re-run gex_vs_range and pin_settlement tomorrow after 05:00 CT?" and the owner answered "yes".
+
+**Why the two still failed.**
+
+- **gex_vs_range.** Two rules pull against each other. Section 2's rule allows "confirmed" when a test clears p<0.05, and the stored p is 0.037. Only the section 1 bullet (T1) says that p is unadjusted. So the model wrote "confirms" and then hedged in the next sentence.
+- **pin_settlement.** The section 1 baseline bullet (T4) and section 2's structure line (T8) both say a band rate gets no 9:1 figure. The pin_settlement guidance itself names only the ±10 rate and only the 50% test. The write-up read "short strikes" into the ±20 rate and set it against the 90% break-even.
+
+**Decisions.**
+
+- **T9: pin_settlement guidance.** Add to item (1): the same holds for the ±20 rate and every other band rate. Each one places a butterfly on the pin. It is not a credit spread's win rate, so do not set it against the 9:1 break-even or 90%.
+- **T10: the unadjusted p.** Two edits:
+  - The T1 bullet adds that the section 2 rule's p<0.05 does not cover a `top_range_predictors` p. Do not write that an entry confirms, establishes or proves a difference, even below 0.05; write that it points to one.
+  - Section 2's "validated, significant or confirmed" rule adds the same exception in a few words, pointing back to section 1.
+
+**Phase 4: code.**
+
+- Files: `api/_lib/plot-analysis-prompts.ts` and `api/__tests__/plot-analysis-prompts.test.ts`, on branch `fix/writeup-test-reading-2`.
+- The tests pin both T10 edits and the T9 line in the pin_settlement block.
+- Full-tier review, gate, push, Vercel "success".
+
+**Phase 5: re-run the two plots.**
+
+- **When:** 2026-12-22, 05:05–08:30 CT, from a session prompt scheduled before this session goes quiet. The re-run writes `ml_plot_analyses`, so it waits until after 05:00 CT. If the prompt doesn't fire, the run waits for the owner.
+- **Run:** POST `{"plots": ["gex_vs_range", "pin_settlement"]}`, then check them against Phase 3's flags and fail list. No charts change.
+- **Report:** each plot's result to the owner, plus an "As run" note here. No further re-run without the owner's go.
