@@ -343,7 +343,7 @@ own (Part 1 step 7).
    - In `_drain_inner`, right after step 2a (every flush task has finished) and before step 3 reads the queue,
      prepend the handed-back rows to the batch and clear the list: `self._batch[:0] = self._handed_back` and
      `self._handed_back = []`, with no `await` between them.
-   - The final flush then writes them in `BACKLOG_BATCH_MAX` slices under `single_attempt()`, as today.
+   - The final flush then writes them under `single_attempt()`: each hand-back as a slice of its own, oldest first, then the rest in `BACKLOG_BATCH_MAX` slices as today. A hand-back can hold the bad row that started a split, and once the drain has begun a slice that fails on row data is lost whole (`_may_split` is False), so a shared slice would lose newer good rows that today's code writes (Phase 3 review, 2026-12-21).
    - The order matters for `gex_strike_expiry`, whose in-batch dedupe keeps the last row for a key. Handed-back
      rows are always older than the rows built after them.
    - The deadline handler in `drain()` adds `len(self._handed_back)` to its in-memory count. Rows handed back before
@@ -605,6 +605,8 @@ The plan's second review (adversarial, 2026-12-20, after the owner approved this
 - `is_outage_db_error` ships in Phase 3 with the hold, its first user.
 - An attempt can take asyncpg's 60 s connect timeout, not only `command_timeout` (Background, Part 3 steps 3–4).
 - `exc.detail` is read as `exc.detail or ""`; Phase 1 is named among the phases over five files.
+
+The Phase 3 code review (2026-12-21) changed Part 3 step 5: each hand-back is written as a slice of its own, so a bad row it carries cannot take newer rows down with it. A hold that splits and meets the outage again keeps its backoff and sends no second message.
 
 ## Out of scope
 
