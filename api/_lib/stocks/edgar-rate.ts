@@ -10,8 +10,15 @@
  * of one second and 8 more at the start of the next, 16 inside a second that
  * straddles the two. So time is cut into buckets of `1000 / rate` ms and each
  * bucket holds ONE call. Any window of one second then touches at most
- * `rate + 1` buckets, so it holds at most 9 passes (8 a second) however it is
+ * `rate + 1` buckets, so it holds at most 9 slots (8 a second) however it is
  * placed, and at most 5 per instance in the fallback (4 a second).
+ *
+ * The bound counts claims, not arrivals. A slot is claimed when its INCR is
+ * counted, and the call passes when the reply gets back. A slow Redis reply
+ * delays its pass, so uneven reply latency can bunch passes: a millisecond or
+ * so of jitter can put 10 in one closed second, which is SEC's limit. Running
+ * at 8 a second, not 10, leaves room for a few of those. In the fallback the
+ * claim and the pass are one synchronous step, so its bound holds as written.
  *
  * How it works:
  *
