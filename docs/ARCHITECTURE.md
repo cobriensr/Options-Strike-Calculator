@@ -41,7 +41,7 @@ File counts are as of 2026-10-29.
 │   │   ├── analyze-calibration.ts        # Mode-specific example outputs
 │   │   ├── anthropic-call.ts             # runCachedAnthropicCall (streaming, cache blocks, Opus → Sonnet fallback)
 │   │   ├── build-features-*.ts           # ML feature stages: flow, gex, phase2, monitor, nope, labels, upsert, types
-│   │   ├── plot-analysis-*.ts            # ML plot analysis (3 files)
+│   │   ├── plot-analysis-*.ts            # ML plot analysis (2 files)
 │   │   ├── embeddings.ts                 # OpenAI text-embedding-3-large (2000-dim) + vector search
 │   │   ├── lessons.ts                    # Lessons CRUD + curation logic
 │   │   ├── darkpool.ts                   # Unusual Whales SPY dark pool fetcher (called at analysis time)
