@@ -40,9 +40,9 @@ and may set three class attributes, each an opt-in that is safe only when callin
     isolate_bad_rows: bool = False
         A flush that fails on bad rows is split so the rest are written.
     hold_on_outage: bool = False
-        A flush that fails because Neon is down or full is held and retried, not lost
-        (``_hold_batch``). Its ``_flush`` must leave the same end state when it runs again
-        on the same rows.
+        A flush that fails because Neon is down or out of connections or memory is held
+        and retried, not lost (``_hold_batch``). Its ``_flush`` must leave the same end
+        state when it runs again on the same rows.
 """
 
 from __future__ import annotations
@@ -190,14 +190,15 @@ class Handler(ABC):
     # its ``_flush`` again on a subset of the same rows, in order, is safe.
     isolate_bad_rows: bool = False
 
-    # Whether a first write that fails because Neon is down or full (``db.is_outage_db_error``)
-    # is held and retried, so the batch survives the outage, instead of counted lost. Then
-    # ``_safe_flush`` hands the batch to ``_hold_batch``, which waits (``HOLD_BACKOFF_S``) and
-    # calls ``_flush`` again on the same rows until one write lands. A subclass sets it True
-    # only when its ``_flush`` can run again on the same rows and leave the same end state: the
-    # first attempt may have written part or all of them before it failed. Not for a handler
-    # that must keep transforming in real time (the consumer waits inside the hold), nor for
-    # one whose write has side effects beyond its rows.
+    # Whether a first write that fails because Neon is down or out of connections or memory
+    # (``db.is_outage_db_error``) is held and retried, so the batch survives the outage,
+    # instead of counted lost. Then ``_safe_flush`` hands the batch to ``_hold_batch``, which
+    # waits (``HOLD_BACKOFF_S``) and calls ``_flush`` again on the same rows until one write
+    # lands. A subclass sets it True only when its ``_flush`` can run again on the same rows
+    # and leave the same end state: the first attempt may have written part or all of them
+    # before it failed. Not for a handler that must keep transforming in real time (the
+    # consumer waits inside the hold), nor for one whose write has side effects beyond its
+    # rows.
     hold_on_outage: bool = False
 
     def __init__(self, name: str) -> None:

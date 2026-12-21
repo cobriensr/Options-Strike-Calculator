@@ -1773,6 +1773,9 @@ _STAMP_ATTRS = {
     "handlers.net_flow.NetFlowHandler": "flushed_through",
 }
 _BEFORE_THE_OUTAGE = datetime(2026, 1, 1, tzinfo=UTC)  # earlier than every fixture stamp
+# How many rows a write hands the database: every row of the batch, except gex_strike_expiry,
+# which keeps the last write to a conflict key (its four rows are three keys).
+_ROWS_WRITTEN = {"handlers.gex_strike_expiry.GexStrikeExpiryHandler": 3}
 
 
 @pytest.mark.parametrize("name", _HOLDING)
@@ -1805,15 +1808,18 @@ async def test_a_real_handler_holds_a_timed_out_batch_and_writes_it_once(
 
     await h._safe_flush(rows)
 
+    expected = _ROWS_WRITTEN.get(name, len(rows))
     assert len(writes) == 2
-    assert writes[1] == writes[0]  # the retry got the rows the first write got
+    assert writes[0]  # the first write got rows, so the equality below is not two empty lists
+    assert len(writes[0]) == expected
+    assert writes[1] == writes[0]  # the retry got the rows the first write got (gex dedupes alike)
     assert pauses.seconds == [1.0]  # one wait, the first backoff step
     # During the retry the batch showed as held and the stamp had not moved.
     assert during_retry == {
         "held_rows": len(rows),
         "stamp": _BEFORE_THE_OUTAGE if stamp is not None else None,
     }
-    assert (m.lost_rows, m.write_attempted, m.write_count) == (0, len(rows), len(writes[1]))
+    assert (m.lost_rows, m.write_attempted, m.write_count) == (0, len(rows), expected)
     assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
     if stamp is not None:
         assert getattr(h, stamp) > _BEFORE_THE_OUTAGE  # moved, after the write

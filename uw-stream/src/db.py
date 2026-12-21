@@ -287,11 +287,12 @@ _OUTAGE_SQLSTATES: Final = ("53200", "53300")
 
 
 def is_outage_db_error(exc: BaseException) -> bool:
-    """Return True iff ``exc`` means Neon is down or full, so a write waits and runs again.
+    """Return True iff ``exc`` means Neon is down or out of connections or memory.
 
-    It decides which failed flushes ``Handler`` holds (a handler with ``hold_on_outage``;
-    spec ``2026-12-20-uw-stream-lease-acquire-and-flush-hold-design``, Part 3.2). True when
-    either of these holds:
+    A write that fails so waits and runs again. This decides which failed flushes ``Handler``
+    holds (a handler with ``hold_on_outage``; spec
+    ``2026-12-20-uw-stream-lease-acquire-and-flush-hold-design``, Part 3.2). True when either
+    of these holds:
 
     - ``is_transient_db_error(exc)`` and ``exc`` is not a ``ValueError`` or ``TypeError``,
       as in ``_NEVER_RETRIED_CONNECTION_ONLY``. asyncpg's ``_base.DataError`` is an
