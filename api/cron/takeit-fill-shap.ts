@@ -46,8 +46,9 @@
  *     a model per version sends) stay unfilled for the next tick:
  *     `unknown_version` (its model file is missing, which someone must fix)
  *     is an 'error' with one Sentry error naming the versions; `load_failed`
- *     (the file exists but will not load, and the sidecar reports that itself)
- *     is a 'partial' with no message of its own.
+ *     (the model file could not be loaded: Blob unreachable, or the file would
+ *     not unpickle or lacks its model or feature list; the sidecar reports
+ *     that itself) is a 'partial' with no message of its own.
  *   - DB write failure → captured once here. A Neon blip (retryable, the
  *     same classifier the detect crons use) is a warning and 'partial': the
  *     row stays IS NULL, so the next tick retries it. Anything else is a
