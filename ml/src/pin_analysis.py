@@ -2350,7 +2350,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
         ax.set_xlabel("Time Checkpoint")
         ax.set_ylabel("Avg Distance to Settlement (pts)")
         ax.set_title(
-            "Settlement Prediction Improves Near Close",
+            "Avg Distance to Settlement by Checkpoint",
             fontsize=14,
             fontweight="bold",
         )

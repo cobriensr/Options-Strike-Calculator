@@ -28,8 +28,10 @@ The comparison is exact: same text, same floats.
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from matplotlib.axes import Axes
 from pin_fixtures import GOLDEN_SCENARIOS, run_golden_scenario, split_sections
 
 import pin_analysis
@@ -87,6 +89,29 @@ def test_the_full_scenario_reaches_the_dte_sections():
     assert "Strategy summary" in stdout
     assert "Saved: ml/plots/pin_composite.png" in stdout
     assert len(GOLDEN["all_1dte_with_plots"]["plots"]) == 5
+
+
+def test_the_time_decay_chart_is_titled_by_its_y_axis(tmp_path):
+    """The goldens record plot data, not titles, so the retitle is checked here.
+
+    The chart that saves pin_time_decay.png plotted "Settlement Prediction
+    Improves Near Close", a title that said more than the line shows. It is now
+    titled by what its y axis measures. set_title is wrapped, so each title the
+    run draws is recorded and still reaches matplotlib.
+    """
+    titles: list[str] = []
+    original = Axes.set_title
+
+    def record(self, label, *args, **kwargs):
+        titles.append(label)
+        return original(self, label, *args, **kwargs)
+
+    with patch.object(Axes, "set_title", autospec=True, side_effect=record):
+        run_golden_scenario(pin_analysis, "all_1dte_with_plots", tmp_path)
+
+    assert "Avg Distance to Settlement by Checkpoint" in titles
+    assert "Settlement Prediction Improves Near Close" not in titles
+    assert (tmp_path / "pin_time_decay.png").exists()
 
 
 def test_the_after_close_day_reaches_sections_7_and_8():

@@ -28,7 +28,7 @@ The Makefile defaults `PYTHON` to `.venv/Scripts/python` on Windows and `.venv/b
 | `cluster`                      | `src/clustering.py --plot`                                  |
 | `visualize`                    | `src/visualize.py`                                          |
 | `early` / `early-shap`         | `src/phase2_early.py` (`--shap` adds SHAP beeswarm plots)   |
-| `pin`                          | `src/pin_analysis.py`                                       |
+| `pin`                          | `src/pin_analysis.py --plot`                                |
 | `nope`                         | `src/nope_eda.py`                                           |
 | `flow`                         | `src/flow_eda.py`                                           |
 | `milestone`                    | `src/milestone_check.py`                                    |

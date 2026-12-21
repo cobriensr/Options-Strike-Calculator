@@ -34,8 +34,8 @@ early: ## Run Phase 2 early feasibility experiment
 early-shap: ## Run Phase 2 early experiment with SHAP plots
 	$(PYTHON) src/phase2_early.py --shap
 
-pin: ## Run settlement pin risk / gamma correlation analysis
-	$(PYTHON) src/pin_analysis.py
+pin: ## Run settlement pin risk / gamma correlation analysis, with plots
+	$(PYTHON) src/pin_analysis.py --plot
 
 nope: ## Run NOPE EDA (directional, agreement, regime plots)
 	$(PYTHON) src/nope_eda.py
