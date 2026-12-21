@@ -377,19 +377,21 @@ async def test_drain_waits_for_the_flushes_in_flight_then_flushes_the_rest(monke
         await h.enqueue({"seq": 3})  # still queued
 
         drain = asyncio.create_task(h.drain(deadline_s=5.0))
-        h.release(0)  # a writer frees: the held batch starts, the consumer exits
-        await _until(lambda: h.entered == [0, 1, 2])
+        h.release(0)  # a writer frees: the held batch starts no flush, and the consumer exits
+        await _until(run.done)
         await _quiet()
 
-        # Flushes 1 and 2 are in flight: drain has not started its own flush.
+        # Flush 1 is in flight: drain has not started its own flush, and the batch [2]
+        # the consumer was holding for a writer did not get a flush task of its own
+        # (``_flush_batch`` checks ``_stopping`` once it has a writer).
         assert not drain.done()
-        assert h.entered == [0, 1, 2]
+        assert h.entered == [0, 1]
 
         h.release_all()
         flushed = await asyncio.wait_for(drain, timeout=2.0)
 
-        assert flushed == 1  # the queued row; the rest were already written
-        assert h.entered == [0, 1, 2, 3]
+        assert flushed == 2  # the held batch [2] and the queued row [3], one final flush
+        assert h.entered == [0, 1, 2]  # the final flush writes [2, 3] as one call
         assert sorted(h.written) == [0, 1, 2, 3]  # every row exactly once
         assert run.done()
         metrics = state.handler(h.name)

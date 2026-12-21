@@ -253,10 +253,15 @@ class Handler(ABC):
         self._split_cooldown_until: float | None = None
         # The hold (``hold_on_outage``). ``_stop_requested`` is set by ``_drain_inner`` beside
         # ``_stopping`` and wakes a held batch's wait at once. ``_handed_back`` collects the
-        # rows of a batch the hold gave up to the drain (``_hand_back``): a flat list, at
-        # most ``flush_concurrency`` batches of ``BACKLOG_BATCH_MAX`` rows, which the drain
+        # rows the hold gave up to the drain (``_hand_back``): a flat list, at most
+        # ``flush_concurrency`` batches of ``BACKLOG_BATCH_MAX`` rows, which the drain
         # moves to the front of its batch and then sets ``_hand_back_closed``, so a write made
-        # after that is lost as today (``_takes_hold``). ``_active_holds`` maps each running
+        # after that is lost as today (``_takes_hold``). The bound holds because a hand-back
+        # only happens once ``_stopping`` is set, and by then at most ``flush_concurrency``
+        # flushes can be running or start: above 1, ``_flush_batch`` starts no task once
+        # ``_stopping`` is set; at 1 the consumer awaits its one flush. Each hands back once,
+        # a whole batch (a hold) or what its split left unresolved (``_flush_split``, a part
+        # of the batch). ``_active_holds`` maps each running
         # hold's id (from ``_hold_ids``) to its row count and UTC start, at most one entry per
         # flush in flight, and feeds the ``held_*`` gauges.
         self._stop_requested: asyncio.Event = asyncio.Event()
@@ -406,12 +411,23 @@ class Handler(ABC):
         ``self._batch``, where a drain deadline counts it. Batches start in the
         order they were built and may finish in either, which the idempotent
         writes allow.
+
+        A drain that began while the batch waited for a writer, or before this call
+        (``_stopping``), starts no task: the writer is given back and the rows stay in
+        ``self._batch``, which ``run`` then leaves for the drain's final flush. Without
+        this, a hold that hands its rows back frees a writer, and a task started for the
+        next batch would spend the drain's deadline on its first write against a Neon that
+        is down (spec 2026-12-20-uw-stream-lease-acquire-and-flush-hold-design, Part 3.4).
+        It applies to every handler above concurrency 1, held or not.
         """
         if self.flush_concurrency == 1:
             await self._safe_flush(self._batch)
             self._batch = []
             return
         await self._flush_slots.acquire()
+        if self._stopping:
+            self._flush_slots.release()
+            return
         batch, self._batch = self._batch, []
         task = asyncio.create_task(self._safe_flush(batch), name=f"flush:{self.name}")
         self._flush_tasks[task] = batch
@@ -689,7 +705,10 @@ class Handler(ABC):
         still once, ``write_count`` what the halves wrote, ``lost_rows`` the rows
         dropped or left unresolved, and one flush record timed over the first
         call and the split. It reports one capture and one ``flush failed`` line
-        only when it lost rows. Every other failure takes the path above.
+        only when it lost rows. Every other failure takes the path above. A split
+        that stops on shutdown or on an outage error leaves rows unresolved; for a
+        handler that opted in to the hold they are not lost but handed back or held
+        (``_flush_split``), and only the rows dropped for bad data count lost.
 
         The hold (``hold_on_outage``; spec
         2026-12-20-uw-stream-lease-acquire-and-flush-hold-design, Part 3): a first
@@ -773,6 +792,7 @@ class Handler(ABC):
     def _takes_hold(self, exc: BaseException) -> bool:
         """Whether a failed first write of a batch is held, not lost or split.
 
+        The same rule decides the stop error of a split (``_takes_unresolved``).
         True for a handler that opted in (``hold_on_outage``), an outage error
         (``db.is_outage_db_error``) and a hand-back that is still open. The last
         keeps every write after the drain's move of ``_handed_back`` into its batch
@@ -787,8 +807,9 @@ class Handler(ABC):
     async def _hold_batch(self, rows: list[tuple], exc: BaseException) -> None:
         """Keep a batch whose write failed on an outage until a write lands, or hand it back.
 
-        ``exc`` is the outage error of the first write (or, for a caller that holds rows
-        a split left unresolved, the error that stopped the split). The batch is held,
+        ``exc`` is the outage error of the first write, or, when ``_flush_split`` hands
+        over the rows a split left unresolved (``rows`` is then those rows, a part of the
+        batch), the outage error that stopped the split. The batch is held,
         and written again after each wait of ``HOLD_BACKOFF_S`` (the last repeats), each
         retry a ``_flush`` of the same rows under ``single_attempt()`` so this loop alone
         sets the pace. A retry that fails with an outage error waits and tries again
@@ -992,38 +1013,102 @@ class Handler(ABC):
             return True
         return False
 
+    def _takes_unresolved(self, outcome: SplitOutcome) -> bool:
+        """Whether the rows a split never wrote are taken by the hold, not counted lost.
+
+        True for an opted-in handler (``hold_on_outage``) with an open hand-back and a
+        stop that is a shutdown (the drain writes them) or an error that is an outage
+        (``_takes_hold``, the rule a failed first write meets). Both stops always leave
+        rows unresolved. A ``budget`` or ``time`` stop, or an error that is not an
+        outage, loses them as before: that is Neon slow or the rows' fault, and a hold
+        would not help.
+        """
+        if outcome.stop_reason == "shutdown":
+            return self.hold_on_outage and not self._hand_back_closed
+        return (
+            outcome.stop_reason == "error"
+            and outcome.stop_error is not None
+            and self._takes_hold(outcome.stop_error)
+        )
+
     async def _flush_split(self, rows: list[tuple], first_error: Exception, started: float) -> None:
         """Split a batch whose first write failed on row data, and count the outcome (D4).
 
         ``first_error`` is that write's error and ``started`` the clock reading taken
         before it, so one flush record covers the first call and the split. The counts
-        go in once, at the end. A cancel during the split passes up from
+        go in once, before the hand-over below. A cancel during the split passes up from
         ``_isolate_bad_rows`` with nothing counted, as in ``_safe_flush``.
 
         The split may start the cooldown (D3; the rule is in
         ``_start_split_cooldown_after``). One that does adds ``cooldown_s`` to its
         report, so an operator can tell why later batches are lost whole.
+
+        A split that stops on shutdown, or on an outage error, leaves rows unresolved.
+        For a handler that opted in to the hold (``_takes_unresolved``) they are not lost:
+        ``taken`` is them, and only the rows dropped for bad data count lost and are
+        reported, with their own error and sample. ``taken`` goes last, after the counts
+        and the report, so a hold that may run for minutes starts with the books in: a
+        ``shutdown`` stop hands the rows back for the drain's final flush (``_hand_back``),
+        an ``error`` stop holds them (``_hold_batch``, which in turn splits again if the
+        held retry fails on row data, so the two methods can call each other). The split
+        is recovered only when it wrote every row itself, so a take logs no ``flush split
+        recovered`` line.
         """
         outcome = await self._isolate_bad_rows(rows, self._flush)
         ended = time.monotonic()
-        lost = len(outcome.dropped) + len(outcome.unresolved)
+        taken = outcome.unresolved if self._takes_unresolved(outcome) else []
+        lost = len(outcome.dropped) + len(outcome.unresolved) - len(taken)
         metrics = state.handler(self.name)
         metrics.write_count += outcome.written
         metrics.lost_rows += lost
         self._record_flush(len(rows), ended - started)
         cooldown = self._start_split_cooldown_after(outcome, len(rows), ended)
-        if lost == 0:
+        if lost > 0:
+            self._report_split_loss(
+                rows, first_error, outcome, lost, cooldown=cooldown, held=bool(taken)
+            )
+        elif not taken:
             log.info(
                 "flush split recovered",
                 extra={"channel": self.name, "batch_size": len(rows), "split_calls": outcome.calls},
             )
+        if not taken:
             return
+        if outcome.stop_reason == "shutdown":
+            self._hand_back(taken)  # no await between this and the return
+        else:
+            assert outcome.stop_error is not None  # an ``error`` stop always sets it
+            await self._hold_batch(taken, outcome.stop_error)
+
+    def _report_split_loss(
+        self,
+        rows: list[tuple],
+        first_error: Exception,
+        outcome: SplitOutcome,
+        lost: int,
+        *,
+        cooldown: bool,
+        held: bool,
+    ) -> None:
+        """Send the one capture and the one ``flush failed`` line of a split that lost rows.
+
+        ``lost`` is above 0: rows were dropped for bad data, or left unresolved and not
+        taken. ``held`` says the hold took the other unresolved rows, which are not in it.
+        """
         # Report the error that stopped the split, else the first dropped row's, else the
         # first call's: a shutdown stop with nothing dropped, or a time stop before any
-        # sub-call failed. The sample is the first row dropped, else the first one left
-        # unresolved: lost is above 0 here, so when none was dropped, some row is
+        # sub-call failed. When the hold took the unresolved rows the stop error lost
+        # nothing, and an outage error would file the loss under the outage's own events
+        # (``sentry_setup`` fingerprints a transient database error), so report the first
+        # dropped row's: some row was dropped, since ``lost`` is above 0 and the unresolved
+        # rows are all taken. The sample is the first row dropped, else the first one
+        # left unresolved: lost is above 0 here, so when none was dropped, some row is
         # unresolved. Not the batch's first row, which a sub-call may have written.
-        error = outcome.stop_error or outcome.first_dropped_error or first_error
+        if held:
+            assert outcome.first_dropped_error is not None
+            error = outcome.first_dropped_error
+        else:
+            error = outcome.stop_error or outcome.first_dropped_error or first_error
         sample = outcome.dropped[0] if outcome.dropped else outcome.unresolved[0]
         context: dict[str, int | float | str] = {
             "batch_size": len(rows),

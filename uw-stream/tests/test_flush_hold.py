@@ -176,6 +176,12 @@ class _NotOptedIn(_Held):
     hold_on_outage = False
 
 
+class _Held2(_Held):
+    """Two writers, as ``OptionTradesHandler``."""
+
+    flush_concurrency = 2
+
+
 async def _until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
     """Poll until ``predicate()`` holds; fail with a plain message, not a hang."""
     deadline = asyncio.get_running_loop().time() + timeout
@@ -682,12 +688,8 @@ async def test_at_concurrency_two_the_hand_back_goes_ahead_of_the_rows_the_consu
     """A flush task holds batch 0-4 while the consumer, free at concurrency 2, builds the
     newer rows 5-7 into ``_batch``. The drain writes the handed-back rows first, so a
     last-write-wins key keeps the newer row."""
-
-    class _TwoWriters(_Held):
-        flush_concurrency = 2
-
     pauses.mode = "wait"
-    h = _TwoWriters(_outage())
+    h = _Held2(_outage())
     m = state.handler(h.name)
     consumer = _start(monkeypatch, h)
     try:
@@ -820,6 +822,416 @@ async def test_the_drain_deadline_after_a_hand_back_counts_the_handed_back_rows(
     assert kw["context"]["in_memory_batch"] == 5  # the handed-back rows, not in _batch
     assert kw["context"]["lost_rows"] == 5
     assert (m.held_rows, m.held_since) == (0, None)
+
+
+# ----------------------------------------------------------------------
+# Two writers (flush_concurrency 2)
+# ----------------------------------------------------------------------
+
+
+async def _hold_two_batches_and_park_a_third(h: Handler) -> None:
+    """With ``pauses.mode == "wait"`` and a script of two outages: batches A (0, 1) and B
+    (2, 3) hold, and the consumer sits on batch C (4, 5), waiting for a writer."""
+    m = state.handler(h.name)
+    await _enqueue(h, range(2))
+    await _until(lambda: m.held_rows == 2)
+    await _enqueue(h, range(2, 4))
+    await _until(lambda: m.held_rows == 4)
+    await _enqueue(h, range(4, 6))
+    await _until(lambda: h._batch == [(4,), (5,)])
+    assert h.calls == [[0, 1], [2, 3]]  # no flush for C: both writers are holding
+
+
+async def test_one_writer_holds_while_the_other_writes(reports, pauses, monkeypatch):
+    pauses.mode = "wait"
+    h = _Held2(_outage())  # A's first write fails; every later write lands
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: m.held_rows == 5)
+        await _enqueue(h, range(5, 10))
+        await _until(lambda: h.written == [5, 6, 7, 8, 9])  # B written during A's hold
+
+        assert (m.held_rows, m.lost_rows, m.write_count) == (5, 0, 5)
+        flushed = await h.drain(deadline_s=5.0)
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 5
+    assert h.written == [5, 6, 7, 8, 9, 0, 1, 2, 3, 4]  # each row once; A by the drain
+    assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 10, 0, None)
+    assert len(_hold_messages(reports)) == 1
+
+
+async def test_two_holds_keep_the_older_start_until_both_end(reports, pauses, wall):
+    """``held_since`` is the oldest running hold's start: A's t0 while both run, B's t1
+    once A has landed, None once B has too."""
+    t1 = _T0 + timedelta(minutes=1)
+    wall.times = [_T0, t1]  # one clock read per hold, A's first
+    h = _Held2(_outage(), _outage())  # the first writes of A and B
+    m = state.handler(h.name)
+    a_rows, b_rows = _rows(3), [(10,), (11,)]
+    retry_gates = {(0, 1, 2): asyncio.Event(), (10, 11): asyncio.Event()}
+
+    async def park_each_retry(seqs: list[int]) -> None:
+        if h.calls.count(seqs) >= 2:  # a retry, not the first write
+            await retry_gates[tuple(seqs)].wait()
+
+    h.on_call = park_each_retry
+    a = asyncio.create_task(h._safe_flush(a_rows))
+    b = asyncio.create_task(h._safe_flush(b_rows))
+    try:
+        await _until(lambda: len(h.calls) == 4)  # both first writes failed, both retries parked
+
+        assert (m.held_rows, m.held_since) == (5, _T0.isoformat())
+        assert len(_hold_messages(reports)) == 1  # B started with A running: no second message
+
+        retry_gates[(0, 1, 2)].set()
+        await a
+        assert (m.held_rows, m.held_since) == (2, t1.isoformat())
+
+        retry_gates[(10, 11)].set()
+        await b
+    finally:
+        await _cancel(a)
+        await _cancel(b)
+
+    assert (m.held_rows, m.held_since, m.lost_rows, m.write_count) == (0, None, 0, 5)
+    assert h.written == [0, 1, 2, 10, 11]
+
+
+async def test_when_both_writers_hold_the_consumer_waits_and_the_queue_drops_oldest(
+    reports, pauses, monkeypatch
+):
+    class _SmallQueue(_Held2):
+        queue_size = 3
+
+    pauses.mode = "wait"
+    h = _SmallQueue(_outage(), _outage())
+    monkeypatch.setattr(h, "_policy", "drop_oldest")
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h, batch_size=2)
+    try:
+        await _hold_two_batches_and_park_a_third(h)
+
+        await _enqueue(h, range(6, 12))  # six payloads into a queue of three
+        await asyncio.sleep(0.05)  # room for a flush the consumer should not start
+
+        assert m.drop_count == 3
+        assert [h.queue.get_nowait()["seq"] for _ in range(3)] == [9, 10, 11]  # the newest
+        assert h.calls == [[0, 1], [2, 3]]  # still no third flush call
+        assert h._batch == [(4,), (5,)]  # the consumer still holds C for a writer
+        assert (m.held_rows, m.lost_rows) == (4, 0)
+    finally:
+        await _cancel(consumer)
+
+
+async def test_a_drain_while_both_hold_starts_no_new_flush_task(reports, pauses, monkeypatch):
+    """The first hold to hand back frees a writer. The consumer, waiting with batch C,
+    must not start a task for it (spec 3.4): that first write could spend the drain's
+    whole deadline on a Neon that is down. The drain's final flush writes C instead."""
+    pauses.mode = "wait"
+    h = _Held2(_outage(), _outage())
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h, batch_size=2)
+    try:
+        await _hold_two_batches_and_park_a_third(h)
+
+        flushed = await h.drain(deadline_s=5.0)
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 6  # the hand-backs and C, one final flush
+    assert h.calls == [[0, 1], [2, 3], [0, 1, 2, 3, 4, 5]]  # no flush of C before it
+    assert h.written == [0, 1, 2, 3, 4, 5]  # A, B (hand-back order), then C
+    assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 6, 0, None)
+    assert (h._handed_back, h._batch) == ([], [])
+    assert consumer.done()
+
+
+# ----------------------------------------------------------------------
+# An outage that stops a split (spec 3.3)
+# ----------------------------------------------------------------------
+
+
+async def test_an_outage_that_stops_a_split_holds_the_unresolved_rows(reports, pauses):
+    """Rows 0..7 with row 3 bad. The split drops row 3, then the sub-call on the right half
+    meets an outage: those four rows are held, not lost, and written once by the hold."""
+    h = _Held()
+    h.bad = {3}
+    m = state.handler(h.name)
+    books_at_the_retry: list[tuple[int, int]] = []
+
+    async def outage_on_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            if h.calls.count(seqs) == 1:
+                raise _outage()
+            books_at_the_retry.append((m.lost_rows, len(reports.captured)))
+
+    h.on_call = outage_on_the_right_half
+
+    await h._safe_flush(_rows(8))
+
+    # The hold, which may run for minutes, starts after the split's counts and its report.
+    assert books_at_the_retry == [(1, 1)]
+    assert h.written == [0, 1, 2, 4, 5, 6, 7]  # [4..7] once, by the hold
+    assert h.calls == [
+        [0, 1, 2, 3, 4, 5, 6, 7],  # the first write: row-data error
+        [0, 1, 2, 3],  # the split's halves
+        [0, 1],
+        [2, 3],
+        [2],
+        [3],  # row 3 dropped
+        [4, 5, 6, 7],  # the outage
+        [4, 5, 6, 7],  # the hold's retry
+    ]
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (8, 7, 1)
+    assert (m.held_rows, m.held_since, m.flushes) == (0, None, 2)  # the split's record, the retry's
+    assert pauses.seconds == [1]
+    ((msg, kw),) = _hold_messages(reports)
+    assert msg == "uw-stream flush held: database unavailable"
+    assert kw["context"] == {
+        "err_type": "CannotConnectNowError",
+        "sqlstate": "57P03",
+        "batch_size": 4,
+    }
+    # The split reports the one row it lost, with that row's error: not the outage, which
+    # the hold took (and Sentry groups a transient database error as an outage).
+    ((error, capture),) = reports.captured
+    assert isinstance(error, _exc.DataError)
+    assert capture["tags"] == _FLUSH_TAGS
+    assert capture["context"] == {
+        "batch_size": 8,
+        "lost_rows": 1,
+        "split_calls": 6,
+        "stop_reason": "error",
+        "sample": str((3,)),
+    }
+    assert [msg for msg, _ in reports.errors] == ["flush failed"]
+    assert reports.errors[0][1]["lost_rows"] == 1
+    assert reports.infos == [  # no "flush split recovered": the hold's line only
+        (
+            "flush hold recovered",
+            {"channel": _HANDLER, "batch_size": 4, "held_s": 1.0, "retries": 1},
+        )
+    ]
+    assert h._split_cooldown_until is None  # an error stop starts none
+
+
+async def test_an_outage_on_the_first_sub_call_holds_every_row(reports, pauses):
+    """Nothing was dropped and nothing written, so every row is taken. The split has
+    nothing to report: no flush capture, no ``flush split recovered`` line (it did not)."""
+    h = _Held(_exc.DataError("invalid input"), _outage(), "ok")
+    #          the first write      the first sub-call   the hold's retry
+
+    await h._safe_flush(_rows(8))
+
+    assert h.written == [0, 1, 2, 3, 4, 5, 6, 7]  # once
+    assert h.calls == [list(range(8)), [0, 1, 2, 3], list(range(8))]
+    m = state.handler(h.name)
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (8, 8, 0)
+    assert (m.held_rows, m.held_since, m.flushes) == (0, None, 2)
+    assert reports.captured == []  # no stage=flush capture
+    assert reports.errors == []
+    assert len(_hold_messages(reports)) == 1
+    assert reports.infos == [
+        (
+            "flush hold recovered",
+            {"channel": _HANDLER, "batch_size": 8, "held_s": 1.0, "retries": 1},
+        )
+    ]
+    assert h._split_cooldown_until is None
+
+
+async def test_a_shutdown_that_stops_a_split_hands_the_rest_back(reports, pauses):
+    h = _Held(_exc.DataError("invalid input"))  # only the first write fails
+
+    async def sigterm_lands(seqs: list[int]) -> None:
+        if seqs == [0, 1, 2, 3]:
+            h._stopping = True  # the drain begins while the split runs
+
+    h.on_call = sigterm_lands
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [list(range(8)), [0, 1, 2, 3]]  # no call for [4..7]
+    assert h._handed_back == [(4,), (5,), (6,), (7,)]
+    m = state.handler(h.name)
+    assert (m.write_count, m.lost_rows, m.held_rows) == (4, 0, 0)
+    assert reports.captured == []  # nothing lost, so no stage=flush capture
+    assert reports.errors == []
+    assert reports.infos == []  # and the split did not recover either
+    assert reports.messages == []  # a shutdown stop starts no hold
+    assert pauses.seconds == []
+    assert h._split_cooldown_until is None
+
+    h._stopped.set()  # no consumer was started
+    flushed = await h.drain(deadline_s=5.0)
+
+    assert flushed == 4
+    assert h.written == [0, 1, 2, 3, 4, 5, 6, 7]  # the drain wrote the handed-back rows once
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (12, 8, 0)
+
+
+async def test_an_outage_that_stops_a_split_during_a_drain_hands_every_row_back(reports, pauses):
+    """The same outage as a held split, but ``_stopping`` is already set: the rows go to the
+    drain at once, with no hold and no wait."""
+    h = _Held(_exc.DataError("invalid input"))
+
+    async def drain_begins_on_a_down_neon(seqs: list[int]) -> None:
+        if seqs == [0, 1, 2, 3]:
+            h._stopping = True
+            raise _outage()
+
+    h.on_call = drain_begins_on_a_down_neon
+
+    await h._safe_flush(_rows(8))
+
+    assert h._handed_back == _rows(8)
+    m = state.handler(h.name)
+    assert (m.write_count, m.lost_rows, m.held_rows) == (0, 0, 0)
+    assert reports.captured == []
+    assert reports.messages == []  # no hold ever started
+    assert pauses.seconds == []
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: RuntimeError("boom"), id="RuntimeError"),
+        pytest.param(lambda: _exc.DiskFullError("53100"), id="DiskFull-53100"),
+    ],
+)
+async def test_a_split_stopped_by_an_error_that_is_not_an_outage_loses_the_rest(
+    make, reports, pauses
+):
+    """Only an outage error is taken. Anything else that stops the split is lost as today:
+    the dropped row and the four unresolved ones, reported with the stopping error."""
+    error = make()
+    h = _Held()
+    h.bad = {3}
+
+    async def fail_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            raise error
+
+    h.on_call = fail_the_right_half
+
+    await h._safe_flush(_rows(8))
+
+    assert h.written == [0, 1, 2]
+    assert h._handed_back == []
+    m = state.handler(h.name)
+    assert (m.write_count, m.lost_rows, m.held_rows) == (3, 5, 0)
+    ((exc, capture),) = reports.captured
+    assert exc is error
+    assert capture["context"]["lost_rows"] == 5
+    assert capture["context"]["stop_reason"] == "error"
+    assert reports.messages == []
+    assert pauses.seconds == []
+
+
+@pytest.mark.parametrize(
+    ("stop", "written", "lost"),
+    [("outage", 0, 8), ("shutdown", 4, 4)],
+    ids=["outage-stop", "shutdown-stop"],
+)
+async def test_a_split_stopped_after_the_hand_back_closed_loses_the_rest(
+    stop, written, lost, reports, pauses
+):
+    """Once the drain has moved ``_handed_back`` into its batch nothing would write a later
+    hand-back, so a split that stops then counts its unresolved rows lost, as today."""
+    outage = _outage()
+    first_error = _exc.DataError("invalid input")
+    h = _Held(first_error)
+    h._hand_back_closed = True
+
+    async def stop_on_the_left_half(seqs: list[int]) -> None:
+        if seqs == [0, 1, 2, 3]:
+            if stop == "outage":
+                raise outage
+            h._stopping = True  # the left half writes, then the split sees the shutdown
+
+    h.on_call = stop_on_the_left_half
+
+    await h._safe_flush(_rows(8))
+
+    assert h._handed_back == []
+    m = state.handler(h.name)
+    assert (m.write_count, m.lost_rows, m.held_rows) == (written, lost, 0)
+    ((exc, capture),) = reports.captured
+    assert exc is (outage if stop == "outage" else first_error)
+    assert capture["context"]["lost_rows"] == lost
+    assert reports.messages == []
+    assert pauses.seconds == []
+
+
+async def test_two_hand_backs_leave_a_flat_list_of_rows(reports, pauses):
+    """One batch handed back by a stopped split, one by a failed first write: the list
+    keeps both, in order, as plain row tuples (``extend``, not ``append`` or assignment)."""
+    h = _Held(_exc.DataError("invalid input"), "ok", _outage())
+
+    async def sigterm_lands(seqs: list[int]) -> None:
+        if seqs == [0, 1]:
+            h._stopping = True
+
+    h.on_call = sigterm_lands
+
+    await h._safe_flush(_rows(4))  # the split writes [0, 1] and hands back [2, 3]
+    assert h._handed_back == [(2,), (3,)]
+    await h._safe_flush([(10,), (11,)])  # the stop is set: its failed first write is handed back
+
+    assert h._handed_back == [(2,), (3,), (10,), (11,)]
+    assert all(isinstance(row, tuple) for row in h._handed_back)
+    assert state.handler(h.name).lost_rows == 0
+
+
+async def test_the_drain_deadline_counts_a_hand_back_and_a_hung_retry_once_each(
+    reports, monkeypatch
+):
+    """A (3 rows) is handed back; B (4 rows) is inside a retry that never returns. The
+    deadline event counts A through ``len(_handed_back)`` and B through its flush task:
+    7 rows, each once."""
+    waits = 0
+
+    async def a_waits_b_goes_straight_to_its_retry(stop: asyncio.Event, seconds: float) -> bool:
+        nonlocal waits
+        waits += 1
+        if waits == 1:  # A
+            await stop.wait()
+            return True
+        return stop.is_set()  # B: no wait
+
+    monkeypatch.setattr(base_mod, "pause_or_stop", a_waits_b_goes_straight_to_its_retry)
+    h = _Held2(_outage(), _outage())
+    m = state.handler(h.name)
+    b_seqs = [3, 4, 5, 6]
+
+    async def hang_b_retry(seqs: list[int]) -> None:
+        if seqs == b_seqs and h.calls.count(seqs) >= 2:
+            await asyncio.Event().wait()
+
+    h.on_call = hang_b_retry
+    consumer = _start(monkeypatch, h, batch_size=3)
+    try:
+        await _enqueue(h, range(3))  # A
+        await _until(lambda: m.held_rows == 3)
+        monkeypatch.setattr(h, "_batch_size", 4)
+        await _enqueue(h, range(3, 7))  # B
+        await _until(lambda: h.calls.count(b_seqs) == 2)  # B's retry is the hung call
+
+        assert await h.drain(deadline_s=0.05) == 0
+        await _until(lambda: m.held_rows == 0)  # the drain cancelled B's task; its hold unwinds
+    finally:
+        await _cancel(consumer)
+
+    ((_msg, kw),) = [(msg, kw) for msg, kw in reports.messages if "drain deadline" in msg]
+    assert kw["context"]["in_memory_batch"] == 7  # A: 3 handed back, B: 4 in its flush task
+    assert kw["context"]["lost_rows"] == 7
+    assert kw["context"]["in_flight_flushes"] == 1
+    assert h._handed_back == [(0,), (1,), (2,)]  # not touched by the deadline
+    assert (m.held_rows, m.held_since, m.lost_rows) == (0, None, 0)
 
 
 # ----------------------------------------------------------------------
