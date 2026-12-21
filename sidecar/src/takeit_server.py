@@ -69,15 +69,16 @@ _VERSION_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 def _load_or_reason(alert_type: str, version: str) -> tuple[dict | None, str | None]:
     """(bundle, None) when `version` loads, else (None, the reason it did not).
 
-    A failure is reported where it first happens and never again while it is
-    remembered: a missing bundle once at WARNING (the cron reports it as an
-    error), any other load failure once through `logger.exception`, which is
-    the Sentry event.
+    A missing bundle is logged at WARNING on every request that names it (the
+    cron reports it as an error) and is not remembered: the next request asks
+    Blob again. Any other load failure is reported where it first happens and
+    never again while it is remembered: once through `logger.exception`, which
+    is the Sentry event.
     """
     try:
         return takeit_bundles.load_bundle(alert_type, version), None
-    except takeit_bundles.CachedFailureError as known:
-        return None, known.reason
+    except takeit_bundles.CachedFailureError:
+        return None, takeit_bundles.LOAD_FAILED
     except takeit_bundles.BundleNotFoundError:
         logger.warning("takeit bundle not found: %s@%s", alert_type, version)
         return None, takeit_bundles.UNKNOWN_VERSION

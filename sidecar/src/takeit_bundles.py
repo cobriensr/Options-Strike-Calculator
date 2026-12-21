@@ -32,10 +32,12 @@ LOAD_FAILED = "load_failed"
 
 # Two alert types, two versions each while a retrain is rolling out.
 BUNDLE_CACHE_MAX = 4
-# A failed load is remembered this long, so a joblib that will not unpickle
-# costs one download and one Sentry event per 30 minutes, not one per cron tick
-# (every 2 minutes). The 30 minutes count from the failure and are absolute: a
-# lookup does not renew them.
+# A failed load (Blob unreachable, a file that will not unpickle or is not a
+# bundle) is remembered this long, so it costs one download and one Sentry event
+# per 30 minutes, not one per cron tick (every 2 minutes). The 30 minutes count
+# from the failure and are absolute: a lookup does not renew them. A missing
+# file (BundleNotFoundError) is not remembered: every request asks Blob again,
+# so a file uploaded after the cron sent its version is used by the next request.
 FAILURE_TTL_S = 30 * 60
 FAILURE_CACHE_MAX = 8
 
@@ -45,11 +47,11 @@ class BundleNotFoundError(Exception):
 
 
 class CachedFailureError(Exception):
-    """A load of this key failed within the last FAILURE_TTL_S: not tried again."""
+    """A load of this key failed within the last FAILURE_TTL_S: not tried again.
 
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+    The reason is always `LOAD_FAILED`: only failures other than a missing file
+    are remembered.
+    """
 
 
 @dataclass
@@ -64,15 +66,16 @@ class _LoadSlot:
 # own thread, so every collection here has a bound:
 #   _bundle_cache  at most BUNDLE_CACHE_MAX bundles, least recently used evicted
 #                  on insert; a hit moves its key to the end.
-#   _failures      at most FAILURE_CACHE_MAX entries, the oldest evicted on insert;
-#                  an entry found expired is dropped when its key is looked up.
+#   _failures      key -> expiry time, at most FAILURE_CACHE_MAX entries, the oldest
+#                  evicted on insert; an entry found expired is dropped when its
+#                  key is looked up.
 #   _load_slots    one entry per key being loaded right now, removed when its last
 #                  user leaves (also on an exception).
 # `_bundle_lock` guards reads and writes of all three and is never held across a
 # Blob call or an unpickle. A load holds only its own key's `_LoadSlot.lock`, so a
 # slow version never holds up a cache hit or the load of another version.
 _bundle_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
-_failures: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+_failures: OrderedDict[tuple[str, str], float] = OrderedDict()
 _load_slots: dict[tuple[str, str], _LoadSlot] = {}
 _bundle_lock = threading.Lock()
 
@@ -165,11 +168,10 @@ def _lookup(key: tuple[str, str]) -> dict | None:
     if bundle is not None:
         _bundle_cache.move_to_end(key)
         return bundle
-    failure = _failures.get(key)
-    if failure is not None:
-        reason, expires = failure
+    expires = _failures.get(key)
+    if expires is not None:
         if time.monotonic() < expires:
-            raise CachedFailureError(reason)
+            raise CachedFailureError(key)
         del _failures[key]
     return None
 
@@ -198,12 +200,12 @@ def _remember_bundle(key: tuple[str, str], bundle: dict) -> None:
         logger.warning("takeit bundle evicted: %s@%s", alert_type, version)
 
 
-def _remember_failure(key: tuple[str, str], reason: str) -> None:
+def _remember_failure(key: tuple[str, str]) -> None:
     # Every entry lives FAILURE_TTL_S, so the oldest insert is also the first to
     # expire: evicting it when over the cap drops an expired entry before a live
     # one. `_lookup` drops one it finds expired.
     with _bundle_lock:
-        _failures[key] = (reason, time.monotonic() + FAILURE_TTL_S)
+        _failures[key] = time.monotonic() + FAILURE_TTL_S
         forgotten = _trim(_failures, FAILURE_CACHE_MAX)
     for alert_type, version in forgotten:
         logger.warning("takeit load failure forgotten: %s@%s", alert_type, version)
@@ -212,12 +214,13 @@ def _remember_failure(key: tuple[str, str], reason: str) -> None:
 def load_bundle(alert_type: str, version: str) -> dict:
     """The bundle of `version` for `alert_type`: from the cache, else downloaded.
 
-    Raises BundleNotFoundError when Blob has no such file, or any other exception
-    the download or unpickle raised. Either failure is remembered for
-    FAILURE_TTL_S, and a call within that time raises CachedFailureError without
-    a Blob call. Loads of one key are serialized, so a second caller waits for
-    the first and takes its result (a bundle, or its failure) instead of
-    downloading again.
+    Raises BundleNotFoundError when Blob has no such file: not remembered, so the
+    next call asks Blob again. Any other exception the download or unpickle
+    raised is remembered for FAILURE_TTL_S, and a call within that time raises
+    CachedFailureError without a Blob call. Loads of one key are serialized, so a
+    second caller waits for the first and takes its result (a bundle, or a
+    remembered failure) instead of downloading again; after a missing file it
+    asks Blob itself.
     """
     key = (alert_type, version)
     with _bundle_lock:
@@ -236,10 +239,9 @@ def load_bundle(alert_type: str, version: str) -> dict:
             try:
                 bundle = _download_bundle(alert_type, version)
             except BundleNotFoundError:
-                _remember_failure(key, UNKNOWN_VERSION)
-                raise
+                raise  # not remembered: see FAILURE_TTL_S
             except Exception:
-                _remember_failure(key, LOAD_FAILED)
+                _remember_failure(key)
                 raise
             _remember_bundle(key, bundle)
             return bundle

@@ -149,6 +149,26 @@ def test_load_bundle_raises_bundle_not_found_without_the_exact_pathname(
     assert len(takeit_bundles._bundle_cache) == 0
 
 
+def test_a_missing_bundle_is_not_remembered_and_is_found_once_uploaded(
+    blobs: Blobs,
+) -> None:
+    """`BundleNotFoundError` leaves no entry in the failure memory: every call
+    asks Blob again (a `CachedFailureError` here would mean it was remembered),
+    and a file uploaded in between is loaded by the next call."""
+    for call_number in (1, 2):
+        with pytest.raises(takeit_bundles.BundleNotFoundError):
+            takeit_bundles.load_bundle("lottery", "v1")
+        assert len(blobs.list_calls) == call_number
+        assert takeit_bundles._failures == {}
+
+    blobs.add("lottery", "v1")
+
+    assert takeit_bundles.load_bundle("lottery", "v1")["model"] == blobs.path(
+        "lottery", "v1"
+    )
+    assert takeit_bundles.loaded_bundle_names() == ["lottery@v1"]
+
+
 def test_load_bundle_propagates_a_download_failure_and_caches_nothing(
     blobs: Blobs,
 ) -> None:

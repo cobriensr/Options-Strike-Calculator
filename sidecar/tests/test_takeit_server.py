@@ -425,27 +425,51 @@ def test_a_failed_load_is_not_retried_for_30_minutes(
         assert len(transport.events()) == 2
 
 
-def test_an_unknown_version_is_not_retried_for_30_minutes_either(
-    blobs: Blobs, caplog: pytest.LogCaptureFixture
+def test_an_unknown_version_is_looked_up_again_on_every_request(
+    blobs: Blobs, caplog: pytest.LogCaptureFixture, sentry_events
 ) -> None:
+    """A version with no file in Blob is not remembered: each request asks Blob
+    again, so the next request after an upload finds the file. Each request
+    logs one WARNING for the version (the cron reports the rows as an error)
+    and files no event."""
+    transport = sentry_events()
     caplog.set_level(logging.WARNING, logger="takeit_server")
-    clock = Clock()
-    rows = [_row(1, "v-gone")]
-    expected = [{"alert_id": 1, "version": "v-gone", "reason": "unknown_version"}]
+    rows = [_row(1, "v-gone"), _row(2, "v-gone")]
+    expected = [
+        {"alert_id": 1, "version": "v-gone", "reason": "unknown_version"},
+        {"alert_id": 2, "version": "v-gone", "reason": "unknown_version"},
+    ]
 
-    with patch.object(takeit_bundles, "time", clock):
+    for request_number in (1, 2, 3):
         assert _post("lottery", rows)[1]["unexplained"] == expected
-        assert blobs.list_calls == ["takeit/lottery_joblib_v-gone.joblib"]
+        # One list call and one WARNING per request, however many rows name it.
+        assert (
+            blobs.list_calls == ["takeit/lottery_joblib_v-gone.joblib"] * request_number
+        )
+        assert [
+            r.getMessage() for r in caplog.records if r.name == "takeit_server"
+        ] == ["takeit bundle not found: lottery@v-gone"] * request_number
+    assert blobs.fetch_calls == []
+    assert transport.events() == []
 
-        clock.now += 1799
-        assert _post("lottery", rows)[1]["unexplained"] == expected
-        assert len(blobs.list_calls) == 1
-        assert len(caplog.records) == 1  # cached: no new log line
 
-        clock.now += 1
-        assert _post("lottery", rows)[1]["unexplained"] == expected
-        assert len(blobs.list_calls) == 2
-        assert len(caplog.records) == 2
+def test_a_model_file_uploaded_between_two_requests_is_used_by_the_second(
+    blobs: Blobs,
+) -> None:
+    """The cron sends a version before its joblib is uploaded: the first request
+    reports the row `unknown_version`, the next request, with no wait, finds the
+    file and explains it."""
+    rows = [_row(1, "v-new")]
+    assert _post("lottery", rows)[1]["unexplained"] == [
+        {"alert_id": 1, "version": "v-new", "reason": "unknown_version"}
+    ]
+
+    blobs.add("lottery", "v-new")
+    status, body = _post("lottery", rows)
+
+    assert status == 200
+    assert [r["alert_id"] for r in body["results"]] == [1]
+    assert body["unexplained"] == []
 
 
 def test_a_cached_failure_heals_once_the_version_loads_after_30_minutes(
@@ -484,7 +508,9 @@ def test_failures_are_cached_per_alert_type_and_version(blobs: Blobs) -> None:
 def test_the_failure_cache_holds_at_most_8_entries(blobs: Blobs) -> None:
     """Failures of 9 distinct versions: the oldest entry is forgotten, so its
     version is looked up again, and the other 8 are still remembered."""
-    versions = [f"v-gone{i}" for i in range(9)]
+    versions = [f"v-bad{i}" for i in range(9)]
+    for version in versions:
+        blobs.unloadable.add(blobs.add("lottery", version))
 
     def request(selected: list[str]) -> int:
         before = len(blobs.list_calls)
