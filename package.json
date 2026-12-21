@@ -52,7 +52,7 @@
     "@dsnp/parquetjs": "^1.9.4",
     "@neondatabase/serverless": "^1.2.2",
     "@sentry/node": "^10.78.0",
-    "@sentry/react": "^10.78.0",
+    "@sentry/react": "^11.27.0",
     "@upstash/redis": "^1.41.1",
     "@vercel/analytics": "^2.0.1",
     "@vercel/blob": "^2.9.0",
