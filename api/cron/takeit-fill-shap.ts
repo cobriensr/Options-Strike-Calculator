@@ -77,7 +77,7 @@ import { Sentry } from '../_lib/sentry.js';
 // each call ran shap.TreeExplainer on the full batch and produced
 // recurring `takeit.shap_fill.sidecar_non_2xx` 502s with no
 // matching sidecar Sentry exception. With explainer caching now
-// in place (see sidecar/src/takeit_server.py:_load_bundle) the
+// in place (see sidecar/src/takeit_bundles.py:_download_bundle) the
 // remaining per-batch cost is `explainer.shap_values(X)` itself,
 // which scales with N_rows — 100 keeps a single call well under
 // the edge-proxy budget while the 2-minute cron cadence drains
