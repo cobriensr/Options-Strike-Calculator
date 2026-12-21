@@ -371,6 +371,10 @@ Files: `api/cron/takeit-fill-shap.ts`, `api/__tests__/takeit-fill-shap.test.ts`,
 
 Acceptance: `npm run review`.
 
+As built (2026-12-21): the `takeit.shap_fill.invalid_version` Sentry message is
+filed once per leg (alert type) per run, not once per run: each leg, in
+`fillForAlertType`, reports its own invalid ids.
+
 ## Task 5: the sidecar loads the version each row names (T2, sidecar side)
 
 Owner read, approved together with Task 4, shipped after it.
@@ -433,6 +437,21 @@ Files: `sidecar/src/takeit_server.py`, `sidecar/tests/test_takeit_server.py`,
 
 Acceptance: `make review` in `sidecar/` passes, then `npm run review`.
 
+As built (2026-12-21):
+
+- Only `load_failed` is remembered, for 30 minutes in a dict capped at 8.
+  `unknown_version` is not remembered: each request re-checks Blob, with one
+  WARNING per version and no event. That follows open question 1's owner-decided
+  text ("every 2 minutes for a missing file") over step 4's "Both failures are
+  cached".
+- A bundle without a `model`, or without a non-empty `feature_cols` list of
+  str, is `load_failed` and is never cached.
+- Each eviction from the bundle cache or the failure memory logs one WARNING
+  naming the `alert_type@version`.
+- The loader, the cache, the per-key slot locks and the failure memory live in
+  `sidecar/src/takeit_bundles.py` (`load_bundle`). `takeit_server.py` keeps
+  request validation, grouping by version and SHAP.
+
 ## Task 6: repair the flags already stored (T2 history)
 
 Runs after Task 5 is live. A one-off script, not a service change.
@@ -447,6 +466,15 @@ computed by the same code as a live fill. It reads the stored
 `takeit_features` and never the re-derived ETF columns. It writes only
 `takeit_top_features`, never `takeit_prob`, so the owner's blanket block on
 `scripts/backfill_takeit.py` (which re-scores `takeit_prob`) does not apply.
+
+As built, note for this task (2026-12-21): the loader is now
+`takeit_bundles.load_bundle(alert_type, version)` in
+`sidecar/src/takeit_bundles.py`. It raises `BundleNotFoundError` for a version
+with no model file and `CachedFailureError` for one whose load failed within the
+last 30 minutes (any other exception is a fresh load failure). The group-explain
+function in `sidecar/src/takeit_server.py` is `_explain_group(bundle, rows)`;
+`_explain_rows(alert_type, rows)` still groups rows by version and loads each
+bundle, returning `(results, unexplained)`.
 
 1. Rows: both tables, `takeit_top_features IS NOT NULL AND takeit_features IS
 NOT NULL AND takeit_model_version IS NOT NULL`, read in keyset pages by
