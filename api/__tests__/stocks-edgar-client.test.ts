@@ -46,8 +46,16 @@ import {
   EdgarUnreachableError,
   getSubmissionsProjection,
   isUsIncorporation,
+  normalizeCik,
 } from '../_lib/stocks/edgar-client.js';
 import type { SubmissionsProjection } from '../_lib/stocks/edgar-client.js';
+import {
+  failureOf,
+  fetchMock,
+  installFetchStub,
+  reply,
+  requestedPaths,
+} from './helpers/edgar-fetch-stub.js';
 
 // Every body below is hand-made and EDGAR-shaped. No recorded payload is
 // committed, so the names and numbers mean nothing.
@@ -131,30 +139,6 @@ const fileRef = (n: number, filingFrom: string, filingTo: string): FileRef => ({
   filingTo,
 });
 
-const fetchMock = vi.fn();
-const replies = new Map<string, { status: number; text: string }>();
-
-/** What EDGAR answers for `path`. A body that is a string goes out as it is. */
-function reply(path: string, body: unknown, status = 200): void {
-  replies.set(path, {
-    status,
-    text: typeof body === 'string' ? body : JSON.stringify(body),
-  });
-}
-
-function requestedPaths(): string[] {
-  return fetchMock.mock.calls.map((call) => new URL(String(call[0])).pathname);
-}
-
-async function failureOf(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error('expected the call to fail');
-}
-
 /** Run a lookup of `CIK` and return its projection. */
 function lookup(cik: string = CIK): Promise<SubmissionsProjection> {
   return getSubmissionsProjection(cik);
@@ -174,21 +158,7 @@ beforeEach(() => {
   vi.stubEnv('SEC_USER_AGENT', USER_AGENT);
   _resetEnvCache();
   nextAccession = 1;
-  replies.clear();
-  fetchMock.mockReset();
-  fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
-    // Like the real fetch: a request whose signal is already aborted fails.
-    if (init?.signal?.aborted) {
-      return Promise.reject(new DOMException('aborted', 'AbortError'));
-    }
-    const found = replies.get(new URL(String(input)).pathname);
-    return Promise.resolve(
-      found
-        ? new Response(found.text, { status: found.status })
-        : new Response('not found', { status: 404 }),
-    );
-  });
-  vi.stubGlobal('fetch', fetchMock);
+  installFetchStub();
   mockGet.mockReset().mockResolvedValue(null);
   mockSet.mockReset().mockResolvedValue('OK');
   mockAcquire.mockReset().mockResolvedValue(undefined);
@@ -403,6 +373,31 @@ describe('the CIK argument', () => {
   );
 });
 
+describe('normalizeCik', () => {
+  it.each([
+    ['unpadded', '320193', '0000320193'],
+    ['one digit', '1', '0000000001'],
+    ['ten digits', '0000320193', '0000320193'],
+    ['padded part way', '019617', '0000019617'],
+  ])('pads %s to ten digits', (_label, input, expected) => {
+    expect(normalizeCik(input)).toBe(expected);
+  });
+
+  it.each([
+    ['empty', ''],
+    ['eleven digits', '12345678901'],
+    ['letters among digits', '12a'],
+    ['letters', 'abc'],
+    ['a leading space (nothing is trimmed)', ' 1'],
+    ['a trailing space', '1 '],
+    ['a trailing newline', '19617\n'],
+    ['signed', '-19617'],
+    ['decimal', '196.17'],
+  ])('gives null for %s', (_label, input) => {
+    expect(normalizeCik(input)).toBeNull();
+  });
+});
+
 describe('the window', () => {
   it('pages filings.files for a filer whose 24 months span recent and a page', async () => {
     reply(
@@ -559,8 +554,31 @@ describe('the window', () => {
     },
   );
 
+  it('trims the state: " DE " reads 24 months and the projection holds "DE"', async () => {
+    reply(
+      MAIN,
+      submission({
+        state: ' DE ',
+        recent: [{ form: '10-K', filingDate: '2026-02-20' }],
+        files: [
+          fileRef(1, '2023-01-01', '2025-12-15'),
+          fileRef(2, '2021-12-17', '2022-12-31'),
+          fileRef(3, '1999-01-01', '2021-12-16'),
+        ],
+      }),
+    );
+    reply(page(1), columns([{ form: '8-K', filingDate: '2025-01-01' }]));
+
+    const projection = await lookup();
+
+    expect(projection.windowMonths).toBe(24);
+    expect(projection.stateOfIncorporation).toBe('DE');
+    expect(requestedPaths()).toEqual([MAIN, page(1)]);
+  });
+
   it.each([
     ['blank', ''],
+    ['spaces only', '   '],
     ['null', null],
   ])(
     'reads 60 months when the state is %s (the safe side)',
@@ -1272,6 +1290,9 @@ describe('the Redis cache', () => {
     expect(fresh.cik).toBe(CIK);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({ key: CACHE_KEY });
+    expect(String(message)).toMatch(/read failed/);
     expect(mockSet).toHaveBeenCalledTimes(2);
   });
 
@@ -1322,6 +1343,36 @@ describe('the Redis cache', () => {
     expect(requestedPaths()).toEqual([MAIN]);
     expect(projection.name).toBe('Example Corp');
     expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({ key: CACHE_KEY });
+    expect(String(message)).toMatch(/unusable/);
+    expect(mockSet).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses another CIK's cached projection with its own message, and fetches", async () => {
+    serve([{ form: '10-Q', filingDate: '2026-11-05' }]);
+    const stored = JSON.parse(JSON.stringify(await lookup())) as Record<
+      string,
+      unknown
+    >;
+    fetchMock.mockClear();
+    mockSet.mockClear();
+    mockWarn.mockClear();
+
+    mockGet.mockResolvedValueOnce({ ...stored, cik: '0000099999' });
+    const projection = await lookup();
+
+    expect(projection.cik).toBe(CIK);
+    expect(requestedPaths()).toEqual([MAIN]);
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({
+      key: CACHE_KEY,
+      reason: 'another CIK',
+      cik: '0000099999',
+    });
+    expect(String(message)).toMatch(/not the one asked for/);
+    expect(String(message)).not.toMatch(/unusable/);
     expect(mockSet).toHaveBeenCalledTimes(1);
   });
 

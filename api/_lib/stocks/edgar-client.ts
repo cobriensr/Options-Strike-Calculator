@@ -39,9 +39,11 @@
  *     CIK (XOM) is not followed.
  *
  * The cache: Redis, `stocks:edgar:sub:v1:{cik}`, 1 hour, on `limiterRedis` (one
- * attempt, 1.5 s). The cached value is checked with Zod on read; a read error
- * or a value that fails the check fetches fresh, and a write error is logged at
- * `warn` and dropped. There is no in-memory copy (R1).
+ * attempt, 1.5 s). The cached value is checked with Zod on read, and a copy
+ * that holds another CIK is refused (its own log line, naming the CIK it
+ * holds). A read error, a value that fails the check or a refused copy fetches
+ * fresh, and a write error is logged at `warn` and dropped. There is no
+ * in-memory copy (R1).
  *
  * Failures, each its own class:
  *
@@ -54,6 +56,8 @@
  *     three extend `EdgarError`, so one catch covers them. None carries the
  *     agent string, and no response body is kept.
  *   - A CIK that is not 1 to 10 digits is a plain `Error` naming the value.
+ *     `normalizeCik` gives the padded CIK or null instead, for a caller that
+ *     holds a CIK from outside and wants null for a malformed one.
  *
  * There is no retry: a lookup is interactive and the limiter already spaces
  * requests. Each request has its own 10 s timer, started after its slot is
@@ -88,12 +92,17 @@
  *     filing outdates, is refetched. When that refetch fails with an
  *     `EdgarError`, the copy is served with its own `fetchedAt`, so a label can
  *     show its date. With no copy to serve the error is thrown. The read, write
- *     and invalid-value rules are the projection's. No in-memory copy (R1).
+ *     and invalid-value rules are the projection's; a lease copy is also
+ *     refused for another scope or a missing tag, and its log line names the
+ *     CIK and scope it holds. No in-memory copy (R1).
  *   - `fetchedAt` is read before the first request, the safe side: a filing
  *     that lands while the tags are read may be in some and not in others.
  *   - `getCoverShares` is not cached: it runs once, after a recent split. It
- *     returns the `dei` cover count of one filing (matched on `accn`), or null
- *     when EDGAR has none for it, or two different ones.
+ *     returns the `dei` cover count of one filing, or null when EDGAR has none
+ *     for it, or two different ones. The filing is matched on `accn` after
+ *     `normalizeAccession` on both sides: EDGAR's data is dashed
+ *     (`0000320193-26-000026`) and FMP's `source` path carries 18 digits, so
+ *     the argument may be either. A value that is neither is a plain `Error`.
  */
 
 import { z } from 'zod';
@@ -380,14 +389,39 @@ export function isUsIncorporation(code: string | null): boolean {
   return code !== null && US_INCORPORATION_CODES.has(code);
 }
 
-/** The CIK as the ten digits EDGAR's URLs use. Anything but 1 to 10 digits throws. */
+/**
+ * The CIK as the ten digits EDGAR's URLs use, or null for anything but 1 to 10
+ * digits (nothing is trimmed). For a caller that holds a CIK from outside, such
+ * as FMP's, and wants null for a malformed one rather than a throw.
+ */
+export function normalizeCik(cik: string): string | null {
+  return /^\d{1,10}$/.test(cik) ? cik.padStart(10, '0') : null;
+}
+
+/** `normalizeCik`, or a plain `Error` naming the value. */
 function padCik(cik: string): string {
-  if (!/^\d{1,10}$/.test(cik)) {
+  const padded = normalizeCik(cik);
+  if (padded === null) {
     throw new Error(
       `Invalid CIK ${JSON.stringify(cik).slice(0, 60)}: expected 1 to 10 digits`,
     );
   }
-  return cik.padStart(10, '0');
+  return padded;
+}
+
+/**
+ * An accession number in the dashed form EDGAR's own data uses
+ * (`0000320193-26-000026`), from either that form or the 18-digit one FMP's
+ * `source` path carries (`000032019326000026`). Null for anything else; nothing
+ * is trimmed. Compare accession numbers only after this: a dashed and an
+ * undashed one never match as strings.
+ */
+export function normalizeAccession(accession: string): string | null {
+  if (/^\d{10}-\d{2}-\d{6}$/.test(accession)) return accession;
+  if (/^\d{18}$/.test(accession)) {
+    return `${accession.slice(0, 10)}-${accession.slice(10, 12)}-${accession.slice(12)}`;
+  }
+  return null;
 }
 
 function requireUserAgent(): string {
@@ -572,9 +606,7 @@ async function fetchProjection(
     mainPath,
   );
 
-  const stateOfIncorporation = main.stateOfIncorporation?.trim()
-    ? main.stateOfIncorporation
-    : null;
+  const stateOfIncorporation = main.stateOfIncorporation?.trim() || null;
   const windowMonths = isUsIncorporation(stateOfIncorporation)
     ? US_WINDOW_MONTHS
     : FOREIGN_WINDOW_MONTHS;
@@ -630,15 +662,36 @@ async function fetchProjection(
 }
 
 /**
+ * Why a well-formed cached value is not the one asked for, and what it
+ * identifies: its `cik`, and its `scope` for a lease copy. Logged as it is.
+ */
+interface CacheRefusal {
+  reason: 'another CIK' | 'another scope' | 'a tag is missing';
+  cik: string;
+  scope?: 'full' | 'recent';
+}
+
+/** A refusal when `cached` holds a CIK other than `padded`, else null. */
+function otherCik(
+  cached: { cik: string },
+  padded: string,
+): CacheRefusal | null {
+  return cached.cik === padded
+    ? null
+    : { reason: 'another CIK', cik: cached.cik };
+}
+
+/**
  * The cached value at `key`, or null on a miss, a Redis error, a value that
- * fails `schema` or one that `accepts` refuses (it holds another CIK, say).
- * `label` names the cache in the log lines.
+ * fails `schema` or one that `refusal` refuses (it holds another CIK, say).
+ * `label` names the cache in the log lines; a schema failure and a refusal each
+ * have their own line.
  */
 async function readCache<T>(
   key: string,
   schema: z.ZodType<T>,
   label: string,
-  accepts: (value: T) => boolean = () => true,
+  refusal: (value: T) => CacheRefusal | null = () => null,
 ): Promise<T | null> {
   let cached: unknown;
   try {
@@ -656,8 +709,12 @@ async function readCache<T>(
     );
     return null;
   }
-  if (!accepts(parsed.data)) {
-    logger.warn({ key }, `edgar ${label} cache: unusable value; fetching`);
+  const refused = refusal(parsed.data);
+  if (refused) {
+    logger.warn(
+      { key, ...refused },
+      `edgar ${label} cache: holds a copy that is not the one asked for; fetching`,
+    );
     return null;
   }
   return parsed.data;
@@ -691,7 +748,12 @@ export async function getSubmissionsProjection(
   const padded = padCik(cik);
   const userAgent = requireUserAgent();
   const key = `${CACHE_KEY_PREFIX}${padded}`;
-  const cached = await readCache(key, ProjectionSchema, 'submissions');
+  const cached = await readCache(
+    key,
+    ProjectionSchema,
+    'submissions',
+    (value) => otherCik(value, padded),
+  );
   if (cached) return cached;
   const projection = await fetchProjection(padded, userAgent);
   await writeCache(key, projection, CACHE_TTL_SECONDS, 'submissions');
@@ -881,8 +943,8 @@ interface FactsCache<T> {
   /** Names the cache in log lines. */
   label: string;
   schema: z.ZodType<T>;
-  /** Refuses a well-formed copy that is not the one asked for. */
-  accepts: (value: T) => boolean;
+  /** Refuses a well-formed copy that is not the one asked for: why, and what it holds. Null accepts it. */
+  refusal: (value: T) => CacheRefusal | null;
 }
 
 /**
@@ -899,7 +961,7 @@ async function cachedFacts<T extends { fetchedAt: string }>(
     cache.key,
     cache.schema,
     cache.label,
-    cache.accepts,
+    cache.refusal,
   );
   if (cached && isFresh(cached.fetchedAt, newestFilingDate)) return cached;
   let fresh: T;
@@ -969,10 +1031,14 @@ export async function getFinanceLeaseFacts(
       key: `${LEASE_KEY_PREFIX}${padded}:${scope}`,
       label: 'lease facts',
       schema: LeaseFactsSchema,
-      accepts: (value) =>
-        value.cik === padded &&
-        value.scope === scope &&
-        tags.every((tag) => Array.isArray(value.byTag[tag])),
+      refusal: (value) => {
+        const held = { cik: value.cik, scope: value.scope };
+        if (value.cik !== padded) return { reason: 'another CIK', ...held };
+        if (value.scope !== scope) return { reason: 'another scope', ...held };
+        return tags.every((tag) => Array.isArray(value.byTag[tag]))
+          ? null
+          : { reason: 'a tag is missing', ...held };
+      },
     },
     newestFilingDate,
     () => fetchLeaseFacts(padded, scope, tags, userAgent),
@@ -998,7 +1064,7 @@ export async function getSharesOutstandingFacts(
       key: `${SHARES_KEY_PREFIX}${padded}`,
       label: 'share counts',
       schema: SharesFactsSchema,
-      accepts: (value) => value.cik === padded,
+      refusal: (value) => otherCik(value, padded),
     },
     newestFilingDate,
     async () => {
@@ -1017,15 +1083,23 @@ export async function getSharesOutstandingFacts(
 
 /**
  * The cover-page share count (`dei:EntityCommonStockSharesOutstanding`) of the
- * one filing `accession` names, for Task 24's split check; not cached. Null when
- * EDGAR has none for it (a 404, or a multi-class filer, which tags the count per
- * class and so has no all-class fact), or has two different ones.
+ * one filing `accession` names, for Task 24's split check; not cached.
+ * `accession` is the dashed form or the 18-digit one (`normalizeAccession`); a
+ * value that is neither is a plain `Error` naming it, before any request. Null
+ * when EDGAR has none for it (a 404, or a multi-class filer, which tags the
+ * count per class and so has no all-class fact), or has two different ones.
  */
 export async function getCoverShares(
   cik: string,
   accession: string,
 ): Promise<{ count: number; end: string } | null> {
   const padded = padCik(cik);
+  const wanted = normalizeAccession(accession);
+  if (wanted === null) {
+    throw new Error(
+      `Invalid accession ${JSON.stringify(accession).slice(0, 60)}: expected 0000000000-00-000000 or 18 digits`,
+    );
+  }
   const userAgent = requireUserAgent();
   const rows = await fetchConceptRows(
     padded,
@@ -1034,7 +1108,7 @@ export async function getCoverShares(
     'shares',
     userAgent,
   );
-  const matches = rows.filter((row) => row.accn === accession);
+  const matches = rows.filter((row) => normalizeAccession(row.accn) === wanted);
   const first = matches[0];
   if (!first) return null;
   if (matches.some((row) => row.val !== first.val || row.end !== first.end)) {

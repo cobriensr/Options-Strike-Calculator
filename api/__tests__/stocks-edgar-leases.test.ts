@@ -54,12 +54,20 @@ import {
   getCoverShares,
   getFinanceLeaseFacts,
   getSharesOutstandingFacts,
+  normalizeAccession,
 } from '../_lib/stocks/edgar-client.js';
 import type {
   ConceptFact,
   FinanceLeaseFacts,
   SharesOutstandingFacts,
 } from '../_lib/stocks/edgar-client.js';
+import {
+  failureOf,
+  fetchMock,
+  installFetchStub,
+  reply,
+  requestedPaths,
+} from './helpers/edgar-fetch-stub.js';
 
 // Every body below is hand-made and EDGAR-shaped. No recorded payload is
 // committed, so the names and numbers mean nothing.
@@ -125,17 +133,6 @@ function concept(
   };
 }
 
-const fetchMock = vi.fn();
-const replies = new Map<string, { status: number; text: string }>();
-
-/** What EDGAR answers for `path`. A body that is a string goes out as it is. */
-function reply(path: string, body: unknown, status = 200): void {
-  replies.set(path, {
-    status,
-    text: typeof body === 'string' ? body : JSON.stringify(body),
-  });
-}
-
 /** `tag`'s `rows` in `unit`, on the path the client asks. */
 function serveConcept(
   tag: string,
@@ -144,19 +141,6 @@ function serveConcept(
   taxonomy = 'us-gaap',
 ): void {
   reply(conceptPath(taxonomy, tag), concept(tag, { [unit]: rows }));
-}
-
-function requestedPaths(): string[] {
-  return fetchMock.mock.calls.map((call) => new URL(String(call[0])).pathname);
-}
-
-async function failureOf(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error('expected the call to fail');
 }
 
 type Outcome = { value: unknown } | { error: unknown };
@@ -190,21 +174,7 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   vi.stubEnv('SEC_USER_AGENT', USER_AGENT);
   _resetEnvCache();
-  replies.clear();
-  fetchMock.mockReset();
-  fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
-    // Like the real fetch: a request whose signal is already aborted fails.
-    if (init?.signal?.aborted) {
-      return Promise.reject(new DOMException('aborted', 'AbortError'));
-    }
-    const found = replies.get(new URL(String(input)).pathname);
-    return Promise.resolve(
-      found
-        ? new Response(found.text, { status: found.status })
-        : new Response('not found', { status: 404 }),
-    );
-  });
-  vi.stubGlobal('fetch', fetchMock);
+  installFetchStub();
   mockGet.mockReset().mockResolvedValue(null);
   mockSet.mockReset().mockResolvedValue('OK');
   mockAcquire.mockReset().mockResolvedValue(undefined);
@@ -242,6 +212,8 @@ interface CachedCase {
   marker: (result: unknown) => number;
   /** An override that breaks the copy's own shape. */
   badShape: Record<string, unknown>;
+  /** The fields a refusal logs beyond the CIK: a lease copy's `scope`. */
+  heldScope: { scope?: 'full' | 'recent' };
 }
 
 function leaseCopy(
@@ -288,6 +260,7 @@ function leaseCase(scope: 'full' | 'recent'): CachedCase {
     marker: (result) =>
       (result as FinanceLeaseFacts).byTag.FinanceLeaseLiability![0]!.value,
     badShape: { byTag: 'nope' },
+    heldScope: { scope },
   };
 }
 
@@ -319,6 +292,7 @@ const sharesCase: CachedCase = {
   }),
   marker: (result) => (result as SharesOutstandingFacts).facts[0]!.value,
   badShape: { facts: 'nope' },
+  heldScope: {},
 };
 
 const CASES: CachedCase[] = [
@@ -597,6 +571,9 @@ describe.each(CASES)('the Redis cache: $label', (c) => {
       expect((stored as { fetchedAt: string }).fetchedAt).toBe(hoursAgo(30));
       expect(mockSet).not.toHaveBeenCalled();
       expect(mockWarn).toHaveBeenCalledTimes(1);
+      const [fields, message] = mockWarn.mock.calls[0]!;
+      expect(fields).toMatchObject({ key: c.key, fetchedAt: hoursAgo(30) });
+      expect(String(message)).toMatch(/older copy/);
       expect(JSON.stringify(mockWarn.mock.calls)).not.toContain(USER_AGENT);
     },
   );
@@ -622,6 +599,9 @@ describe.each(CASES)('the Redis cache: $label', (c) => {
     expect(result).toEqual(stored);
     expect(mockSet).not.toHaveBeenCalled();
     expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({ key: c.key, fetchedAt: hoursAgo(2) });
+    expect(String(message)).toMatch(/older copy/);
   });
 
   it.each(FAILURES)(
@@ -655,10 +635,6 @@ describe.each(CASES)('the Redis cache: $label', (c) => {
       'a fetchedAt that is not a date',
       (c2: CachedCase) => c2.copy(hoursAgo(1), { fetchedAt: 'yesterday' }),
     ],
-    [
-      'a different CIK',
-      (c2: CachedCase) => c2.copy(hoursAgo(1), { cik: '0000099999' }),
-    ],
     ['a broken shape', (c2: CachedCase) => c2.copy(hoursAgo(1), c2.badShape)],
     [
       'a fact whose end is not a date',
@@ -690,9 +666,33 @@ describe.each(CASES)('the Redis cache: $label', (c) => {
       expect(c.marker(result)).toBe(FRESH_MARKER);
       expect(requestedPaths()).toEqual(c.paths);
       expect(mockWarn).toHaveBeenCalledTimes(1);
+      const [fields, message] = mockWarn.mock.calls[0]!;
+      expect(fields).toMatchObject({ key: c.key });
+      expect(String(message)).toMatch(/unusable/);
       expect(mockSet).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("refuses another CIK's copy with its own message, and logs the CIK it holds", async () => {
+    mockGet.mockResolvedValueOnce(c.copy(hoursAgo(1), { cik: '0000099999' }));
+    c.serveFresh();
+
+    const result = await c.call();
+
+    expect(c.marker(result)).toBe(FRESH_MARKER);
+    expect(requestedPaths()).toEqual(c.paths);
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({
+      key: c.key,
+      reason: 'another CIK',
+      cik: '0000099999',
+      ...c.heldScope,
+    });
+    expect(String(message)).toMatch(/not the one asked for/);
+    expect(String(message)).not.toMatch(/unusable/);
+    expect(mockSet).toHaveBeenCalledTimes(1);
+  });
 
   it('an invalid cached value gives no stale copy to fall back on', async () => {
     mockGet.mockResolvedValueOnce(c.copy(hoursAgo(30), c.badShape));
@@ -712,8 +712,9 @@ describe.each(CASES)('the Redis cache: $label', (c) => {
     expect(c.marker(result)).toBe(FRESH_MARKER);
     expect(requestedPaths()).toEqual(c.paths);
     expect(mockWarn).toHaveBeenCalledTimes(1);
-    const [fields] = mockWarn.mock.calls[0]!;
+    const [fields, message] = mockWarn.mock.calls[0]!;
     expect(fields).toMatchObject({ key: c.key });
+    expect(String(message)).toMatch(/read failed/);
     expect(mockSet).toHaveBeenCalledTimes(1);
   });
 
@@ -1145,6 +1146,14 @@ describe('getFinanceLeaseFacts cache checks', () => {
     expect(result.scope).toBe('recent');
     expect(requestedPaths()).toHaveLength(RECENT_TAGS.length);
     expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({
+      key: LEASE_KEY('recent'),
+      reason: 'another scope',
+      cik: CIK,
+      scope: 'full',
+    });
+    expect(String(message)).toMatch(/not the one asked for/);
   });
 
   it('fetches fresh when a cached copy lacks a tag its scope needs', async () => {
@@ -1158,6 +1167,14 @@ describe('getFinanceLeaseFacts cache checks', () => {
     expect(Object.keys(result.byTag)).toEqual([...LEASE_TAGS_ASC842]);
     expect(requestedPaths()).toHaveLength(RECENT_TAGS.length);
     expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [fields, message] = mockWarn.mock.calls[0]!;
+    expect(fields).toMatchObject({
+      key: LEASE_KEY('recent'),
+      reason: 'a tag is missing',
+      cik: CIK,
+      scope: 'recent',
+    });
+    expect(String(message)).toMatch(/not the one asked for/);
   });
 });
 
@@ -1273,6 +1290,40 @@ describe('getSharesOutstandingFacts', () => {
   });
 });
 
+// ── normalizeAccession ───────────────────────────────────────────────────────
+
+describe('normalizeAccession', () => {
+  // EDGAR's own data (companyfacts `accn`, submissions `accessionNumber`) is
+  // dashed; FMP's `source` path carries the 18-digit form.
+  it.each([
+    ['a dashed accession', '0000320193-26-000026', '0000320193-26-000026'],
+    ['an 18-digit one', '000032019326000026', '0000320193-26-000026'],
+    ['an all-zero dashed one', '0000000000-00-000000', '0000000000-00-000000'],
+    ['an all-zero 18-digit one', '000000000000000000', '0000000000-00-000000'],
+  ])('turns %s into the dashed form', (_label, input, expected) => {
+    expect(normalizeAccession(input)).toBe(expected);
+  });
+
+  it.each([
+    ['an empty string', ''],
+    ['a leading space (nothing is trimmed)', ' 0000320193-26-000026'],
+    ['a trailing space', '0000320193-26-000026 '],
+    ['a trailing newline', '0000320193-26-000026\n'],
+    ['a last group of 5 digits', '0000320193-26-00026'],
+    ['a last group of 7 digits', '0000320193-26-0000260'],
+    ['a first group of 9 digits', '000032019-26-000026'],
+    ['letters', 'abc'],
+    ['a letter among the digits', '000032019a26000026'],
+    ['underscores for dashes', '0000320193_26_000026'],
+    ['one dash only', '0000320193-26000026'],
+    ['17 digits', '00003201932600002'],
+    ['19 digits', '0000320193260000261'],
+    ['digits and dashes at 18 digits but misplaced', '00003201932-6-000026'],
+  ])('gives null for %s', (_label, input) => {
+    expect(normalizeAccession(input)).toBeNull();
+  });
+});
+
 // ── getCoverShares ───────────────────────────────────────────────────────────
 
 describe('getCoverShares', () => {
@@ -1300,6 +1351,86 @@ describe('getCoverShares', () => {
 
     expect(result).toEqual({ count: 14_500_000_000, end: '2026-10-16' });
     expect(requestedPaths()).toEqual([COVER_PATH]);
+  });
+
+  describe('the accession argument, in either form', () => {
+    /** The 18-digit form FMP's `source` path carries. */
+    const UNDASHED = ACCESSION.replaceAll('-', '');
+
+    const serveCover = (accn: string): void => {
+      serveConcept(
+        'EntityCommonStockSharesOutstanding',
+        [
+          fact('2025-10-20', 14_000_000_000, '10-K', '2025-10-31', {
+            accn: OTHER,
+          }),
+          fact('2026-10-16', 14_500_000_000, '10-K', '2026-10-31', { accn }),
+        ],
+        'shares',
+        'dei',
+      );
+    };
+
+    it('gives the same count and end for the undashed form as for the dashed one', async () => {
+      serveCover(ACCESSION);
+
+      const dashed = await getCoverShares(RAW_CIK, ACCESSION);
+      const undashed = await getCoverShares(RAW_CIK, UNDASHED);
+
+      expect(UNDASHED).toBe('000001234526000007');
+      expect(dashed).toEqual({ count: 14_500_000_000, end: '2026-10-16' });
+      expect(undashed).toEqual(dashed);
+    });
+
+    it('matches a row whose own accn is undashed', async () => {
+      serveCover(UNDASHED);
+
+      expect(await getCoverShares(RAW_CIK, ACCESSION)).toEqual({
+        count: 14_500_000_000,
+        end: '2026-10-16',
+      });
+      expect(await getCoverShares(RAW_CIK, UNDASHED)).toEqual({
+        count: 14_500_000_000,
+        end: '2026-10-16',
+      });
+    });
+
+    it.each(['junk', '', ' 0000012345-26-000007', '0000012345-26-00007'])(
+      'never matches a row whose accn is %j, which does not normalize',
+      async (accn) => {
+        serveCover(accn);
+
+        expect(await getCoverShares(RAW_CIK, ACCESSION)).toBeNull();
+        expect(requestedPaths()).toEqual([COVER_PATH]);
+      },
+    );
+
+    it.each([
+      '0000012345-26-00007',
+      'abc',
+      '',
+      '0000012345260000071',
+      ' 0000012345-26-000007',
+    ])(
+      'throws a plain Error for %j, naming it, before any request',
+      async (bad) => {
+        const error = await failureOf(getCoverShares(RAW_CIK, bad));
+
+        expect(Object.getPrototypeOf(error)).toBe(Error.prototype);
+        expect(error).not.toBeInstanceOf(EdgarError);
+        expect((error as Error).message).toMatch(/Invalid accession/);
+        expect((error as Error).message).toContain(JSON.stringify(bad));
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(mockAcquire).not.toHaveBeenCalled();
+      },
+    );
+
+    it('cuts a long bad value in the message, like a bad CIK', async () => {
+      const error = await failureOf(getCoverShares(RAW_CIK, 'x'.repeat(500)));
+
+      expect((error as Error).message.length).toBeLessThan(150);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 
   it('is not cached: it reads and writes no Redis key', async () => {
