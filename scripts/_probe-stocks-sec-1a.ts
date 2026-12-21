@@ -209,6 +209,15 @@ function bump(map: Map<string, number>, key: string): void {
   map.set(key, (map.get(key) ?? 0) + 1);
 }
 
+/** "3 x carried, 1 x missing …": how often each key occurs. */
+function tally(keys: string[]): string {
+  const counts = new Map<string, number>();
+  for (const key of keys) bump(counts, key);
+  return (
+    [...counts.entries()].map(([k, n]) => `${n} x ${k}`).join(', ') || 'none'
+  );
+}
+
 function pairs(map: Map<string, number>): string {
   return (
     [...map.entries()]
@@ -797,8 +806,23 @@ interface SurveyRecord {
   gapWindow3FY: GapStat | null;
   gapSince2019: GapStat | null;
   gapAllHistory: GapStat | null;
+  /** The largest carry any in-window balance sheet needs (a balance sheet with a lease fact within 7 days needs none). */
   carry: { days: number; assetEnd: string; leaseEnd: string } | null;
+  /** Every in-window balance sheet whose newest earlier lease fact is over CARRY_DAYS back, or that has no earlier lease fact at all. */
+  carryOver: CarryNeed[];
   formTally: Record<string, number>;
+}
+
+interface CarryNeed {
+  assetEnd: string;
+  /** The newest lease fact at or before the balance sheet; null when there is none. */
+  leaseEnd: string | null;
+  daysBack: number | null;
+  /** The next lease fact after the balance sheet, and its distance. */
+  nextLeaseEnd: string | null;
+  daysAfter: number | null;
+  /** What Task 13b's rule, as written, gives this balance sheet. */
+  rule: string;
 }
 
 function tagResult(c: Concept, unit: string): TagResult {
@@ -821,20 +845,52 @@ function gapOf(ends: string[]): GapStat | null {
   return best;
 }
 
-/** The largest distance from a balance-sheet end to the newest lease fact at or before it. */
-function carryOf(
+/**
+ * What each balance sheet from `from` on needs from Task 13b's lease rule: a
+ * balance sheet with a lease fact within LEASE_MATCH_DAYS (7) needs nothing;
+ * any other looks back to the newest lease fact at or before it.
+ */
+function carryNeeds(
   leaseEnds: string[],
   assetEnds: string[],
   from: string,
+): CarryNeed[] {
+  const leaseItems = leaseEnds.map((end) => ({ end }));
+  const needs: CarryNeed[] = [];
+  for (const p of assetEnds) {
+    if (p < from || nearest(leaseItems, p) !== null) continue;
+    const prior = leaseEnds.filter((e) => e <= p).at(-1) ?? null;
+    const next = leaseEnds.find((e) => e > p) ?? null;
+    const daysBack = prior === null ? null : dayCount(prior, p);
+    const daysAfter = next === null ? null : dayCount(p, next);
+    const onlyAfter = daysAfter !== null && daysAfter <= CARRY_DAYS;
+    needs.push({
+      assetEnd: p,
+      leaseEnd: prior,
+      daysBack,
+      nextLeaseEnd: next,
+      daysAfter,
+      rule:
+        daysBack !== null && daysBack <= CARRY_DAYS
+          ? 'carried'
+          : onlyAfter
+            ? 'missing (a lease fact only after it)'
+            : '0 with the "no finance-lease liability within a year" note',
+    });
+  }
+  return needs;
+}
+
+/** The largest carry among the needs that have an earlier lease fact. */
+function carryOf(
+  needs: CarryNeed[],
 ): { days: number; assetEnd: string; leaseEnd: string } | null {
   let best: { days: number; assetEnd: string; leaseEnd: string } | null = null;
-  for (const p of assetEnds) {
-    if (p < from) continue;
-    const prior = [...leaseEnds].filter((e) => e <= p).at(-1);
-    if (prior === undefined) continue;
-    const days = dayCount(prior, p);
-    if (!best || days > best.days)
-      best = { days, assetEnd: p, leaseEnd: prior };
+  for (const n of needs) {
+    if (n.daysBack === null || n.leaseEnd === null) continue;
+    if (!best || n.daysBack > best.days) {
+      best = { days: n.daysBack, assetEnd: n.assetEnd, leaseEnd: n.leaseEnd };
+    }
   }
   return best;
 }
@@ -1027,6 +1083,9 @@ function buildSurveyRecord(
   const inWindowAssets = assetEnds.filter(
     (e) => windowFrom !== null && e >= windowFrom,
   );
+  // No window (XOM's new CIK has no fiscal year yet): nothing to carry.
+  const needs =
+    windowFrom === null ? [] : carryNeeds(leaseEnds, assetEnds, windowFrom);
 
   const formTally: Record<string, number> = {};
   for (const fact of Object.values(leaseTags).flat()) {
@@ -1111,7 +1170,10 @@ function buildSurveyRecord(
     gapWindow3FY: gapOf(inWindowLease),
     gapSince2019: gapOf(leaseEnds.filter((e) => e >= '2019-01-01')),
     gapAllHistory: gapOf(leaseEnds),
-    carry: carryOf(leaseEnds, assetEnds, windowFrom ?? '0000-00-00'),
+    carry: carryOf(needs),
+    carryOver: needs.filter(
+      (n) => n.daysBack === null || n.daysBack > CARRY_DAYS,
+    ),
     formTally,
   };
 }
@@ -1199,6 +1261,24 @@ function printSurvey(
   log(
     `   largest carry the engine would need (a balance-sheet end in the window and the newest lease fact at or before it): ${carry}`,
   );
+  if (rec.carryOver.length > 0) {
+    const list = rec.carryOver
+      .map((n) => {
+        const back =
+          n.leaseEnd === null
+            ? 'no earlier lease fact'
+            : `${n.daysBack} d from ${n.leaseEnd}`;
+        const after =
+          n.nextLeaseEnd === null
+            ? 'none after'
+            : `next ${n.nextLeaseEnd}, ${n.daysAfter} d after`;
+        return `${n.assetEnd} (${back}; ${after}; rule: ${n.rule})`;
+      })
+      .join('; ');
+    log(
+      `   balance sheets in the window needing a carry over ${CARRY_DAYS} days, or with no earlier lease fact (${rec.carryOver.length} of ${rec.window3FY.assetEnds}): ${list}`,
+    );
+  }
 }
 
 /** `yes` or `no` for a boolean that may be unknown (null prints n/a). */
@@ -1267,6 +1347,9 @@ interface CoverageRecord {
   coverWithCount: number;
   coverInBand: number;
   coverMedianOffsetDays: number | null;
+  /** The shortest and longest per-quarter distance from the quarter end to the cover-page date. */
+  coverMinOffsetDays: number | null;
+  coverMaxOffsetDays: number | null;
 }
 
 const coverageRecords: CoverageRecord[] = [];
@@ -1488,6 +1571,8 @@ async function coverageFiler(
     coverWithCount: withCover.length,
     coverInBand: quarters.filter((q) => q.coverInBand === true).length,
     coverMedianOffsetDays: offsets.length ? median(offsets) : null,
+    coverMinOffsetDays: offsets.length ? Math.min(...offsets) : null,
+    coverMaxOffsetDays: offsets.length ? Math.max(...offsets) : null,
   };
   const factSpan = record.factEnds.length
     ? `${record.factEnds[0]} to ${record.factEnds.at(-1)}`
@@ -1504,7 +1589,7 @@ async function coverageFiler(
     `   ${f.label}: ${record.withCount} of ${ends.length} quarters have an EDGAR count (${record.fyWithCount} of ${record.fyTotal} year-ends, ${record.otherWithCount} of ${record.otherTotal} other quarter ends); ${record.inBand} in ${BAND_LO}-${BAND_HI}x as filed, ${record.inBandAfterRule} after the split rule${ruleNote}, ${record.outOfBandAfterRule} out of band after it, ${record.unchecked} unchecked (a count with no diluted average); adjusted ratio min/median/max ${ratioText(record.ratioMin)}/${ratioText(record.ratioMedian)}/${ratioText(record.ratioMax)}${classNote}`,
   );
   log(
-    `   extra (not in the brief): the dei cover-page count (${record.coverStatus}) of each quarter's own filing: ${record.coverWithCount} of ${ends.length} quarters, ${record.coverInBand} in band, median ${record.coverMedianOffsetDays ?? 'n/a'} days after the quarter end`,
+    `   extra (not in the brief): the dei cover-page count (${record.coverStatus}) of each quarter's own filing: ${record.coverWithCount} of ${ends.length} quarters, ${record.coverInBand} in band, days after the quarter end: median ${record.coverMedianOffsetDays ?? 'n/a'}, shortest ${record.coverMinOffsetDays ?? 'n/a'}, longest ${record.coverMaxOffsetDays ?? 'n/a'}`,
   );
   coverageRecords.push(record);
   return record;
@@ -1812,6 +1897,20 @@ function requestSummary(): void {
       `   ${kind}: ${of.length} answered 200; ms median ${Math.round(median(ms))}, p95 ${Math.round(percentile(ms, 0.95))}, max ${Math.round(Math.max(...ms))}; bytes median ${fmtKb(median(of.map((r) => r.bytes)))}, max ${fmtKb(Math.max(...of.map((r) => r.bytes)))}, total ${(of.reduce((s, r) => s + r.bytes, 0) / 1048576).toFixed(1)} MB`,
     );
   }
+  // The three ASC 842 lease tags, split by answer: a 404 has no body, so it
+  // would pull the size median down.
+  const leaseReqs = reqs.filter(
+    (r) =>
+      r.kind === 'concept' &&
+      (edgar.LEASE_TAGS_ASC842 as readonly string[]).includes(r.tag),
+  );
+  const lease200 = leaseReqs.filter((r) => r.status === 200);
+  const lease404 = leaseReqs.filter((r) => r.status === 404);
+  const leaseMs = (list: ReqRecord[]): string =>
+    list.length === 0 ? 'n/a' : `${Math.round(median(list.map((r) => r.ms)))}`;
+  log(
+    `   the ASC 842 lease tags: ${leaseReqs.length} requests; ${lease200.length} answered 200 (ms median ${leaseMs(lease200)}, max ${lease200.length === 0 ? 'n/a' : Math.round(Math.max(...lease200.map((r) => r.ms)))}; bytes median ${lease200.length === 0 ? 'n/a' : fmtKb(median(lease200.map((r) => r.bytes)))}); ${lease404.length} answered 404 (ms median ${leaseMs(lease404)})`,
+  );
   const slowest = [...reqs].sort((a, b) => b.ms - a.ms).slice(0, 5);
   const slowestText = slowest
     .map((r) => {
@@ -1879,7 +1978,7 @@ function coverageSummary(): void {
   log('\n=== Share-count coverage, one line a filer ===');
   for (const c of coverageRecords) {
     log(
-      `   ${c.label.padEnd(10)} ${String(c.withCount).padStart(2)} of ${c.quarterEnds.length} quarters have a count; in band as filed ${c.inBand}, after the split rule ${c.inBandAfterRule}, out of band ${c.outOfBandAfterRule}, unchecked ${c.unchecked}; ratio min/median/max ${ratioText(c.ratioMin)}/${ratioText(c.ratioMedian)}/${ratioText(c.ratioMax)}${c.multiClass ? '; multi-class' : ''}`,
+      `   ${c.label.padEnd(10)} ${String(c.withCount).padStart(2)} of ${c.quarterEnds.length} quarters have a count; in band as filed ${c.inBand}, after the split rule ${c.inBandAfterRule}, out of band ${c.outOfBandAfterRule}, unchecked ${c.unchecked}; ratio min/median/max ${ratioText(c.ratioMin)}/${ratioText(c.ratioMedian)}/${ratioText(c.ratioMax)}${c.multiClass ? '; multi-class' : ''}; cover-page count (extra) ${c.coverWithCount}, in band ${c.coverInBand}, days after the quarter end min/median/max ${c.coverMinOffsetDays ?? 'n/a'}/${c.coverMedianOffsetDays ?? 'n/a'}/${c.coverMaxOffsetDays ?? 'n/a'}`,
     );
   }
 }
@@ -1923,6 +2022,24 @@ function stopsAndFlags(): void {
         `${r.label}: lease-fact gap ${r.gapWindow3FY.days} days in the last three fiscal years (${r.gapWindow3FY.from} to ${r.gapWindow3FY.to}), over ${CARRY_DAYS}`,
       );
     }
+    // The carry each in-window balance sheet needs (to its newest earlier
+    // lease fact), which also counts a gap that straddles the window's start.
+    const carried = r.carryOver.filter((n) => n.leaseEnd !== null);
+    const never = r.carryOver.filter((n) => n.leaseEnd === null);
+    if (carried.length > 0) {
+      const days = carried.map((n) => n.daysBack ?? 0);
+      const outcomes = tally(carried.map((n) => n.rule));
+      const first = carried[0];
+      stops.push(
+        `${r.label}: ${carried.length} of ${r.window3FY.assetEnds} balance sheets in the last three fiscal years need a carry over ${CARRY_DAYS} days (${Math.min(...days)} to ${Math.max(...days)} days; the first, ${first?.assetEnd ?? 'n/a'}, from ${first?.leaseEnd ?? 'n/a'}); Task 13b's rule as written gives: ${outcomes}`,
+      );
+    }
+    if (never.length > 0) {
+      const outcomes = tally(never.map((n) => n.rule));
+      stops.push(
+        `${r.label}: ${never.length} of ${r.window3FY.assetEnds} balance sheets in the last three fiscal years have no lease fact at or before them (the filer has never tagged one); Task 13b's rule as written gives: ${outcomes}`,
+      );
+    }
   }
   log(`   STOPS (${stops.length}):`);
   for (const s of stops) log(`      STOP: ${s}`);
@@ -1942,11 +2059,6 @@ function stopsAndFlags(): void {
           `${r.label}: lease-fact gap ${g.days} days ${label} (${g.from} to ${g.to}), outside the last three fiscal years`,
         );
       }
-    }
-    if (r.carry && r.carry.days > CARRY_DAYS) {
-      flags.push(
-        `${r.label}: the carry the engine would need is ${r.carry.days} days (${r.carry.assetEnd} from ${r.carry.leaseEnd})`,
-      );
     }
     if (r.leaseError) flags.push(`${r.label}: ${r.leaseError}`);
   }
