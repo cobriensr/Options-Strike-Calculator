@@ -8,11 +8,16 @@ handshake) holds the caller past Railway's SIGKILL window.
 ``run_bounded`` waits on the work with ``asyncio.wait`` instead. At the deadline
 it cancels the work and raises ``TimeoutError`` at once, leaving the work to
 unwind in the background.
+
+``pause_or_stop`` is the stop-aware pause for the boot and outage waits: it
+sleeps like ``asyncio.sleep`` but ends at once when the stop event is set, so a
+SIGTERM never waits out a pause.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 from collections.abc import Awaitable
 
@@ -66,3 +71,15 @@ async def run_bounded[T](aw: Awaitable[T], timeout_s: float, *, name: str) -> T:
         return task.result()
     _abandon(name, task)
     raise TimeoutError(f"{name} exceeded {timeout_s} s")
+
+
+async def pause_or_stop(stop: asyncio.Event, seconds: float) -> bool:
+    """Wait ``seconds``, or less if ``stop`` is set first; return ``stop.is_set()``.
+
+    The pause's own timeout is the only thing suppressed: a cancelled caller
+    still gets its ``CancelledError``. ``stop.wait()`` unwinds at once when
+    ``wait_for`` cancels it, so nothing is left behind.
+    """
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    return stop.is_set()

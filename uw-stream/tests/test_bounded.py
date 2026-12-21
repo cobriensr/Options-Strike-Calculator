@@ -1,15 +1,19 @@
-"""Tests for run_bounded, the hard-bounded await used on the shutdown path.
+"""Tests for the helpers in bounded: run_bounded and pause_or_stop.
 
 ``asyncio.wait_for`` cancels the inner awaitable at its deadline and then waits
 for it to finish unwinding, so work that will not unwind (a flush parked in a DB
 call, a websocket mid close handshake) holds the caller past Railway's SIGKILL
 window. ``run_bounded`` returns at the deadline whether or not the work has
 unwound. These tests make the work refuse to unwind until the test lets it.
+
+``pause_or_stop`` is the stop-aware pause the boot and outage waits sleep with:
+it ends early when the stop event is set, so a SIGTERM never waits out a pause.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -149,3 +153,39 @@ async def test_cancelling_the_caller_cancels_the_work():
     with pytest.raises(asyncio.CancelledError):
         await caller
     await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+
+
+async def test_pause_or_stop_waits_the_time_when_stop_stays_clear():
+    started = time.monotonic()
+
+    assert await bounded.pause_or_stop(asyncio.Event(), 0.05) is False
+    # Not a no-op: the whole pause elapsed. A little under 0.05 s allows for clock granularity.
+    assert time.monotonic() - started >= 0.04
+
+
+async def test_pause_or_stop_returns_true_as_soon_as_stop_is_set():
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.01, stop.set)
+    started = time.monotonic()
+
+    assert await bounded.pause_or_stop(stop, 10.0) is True
+    assert time.monotonic() - started < 1.0
+
+
+async def test_pause_or_stop_returns_true_at_once_when_stop_is_already_set():
+    stop = asyncio.Event()
+    stop.set()
+    started = time.monotonic()
+
+    assert await bounded.pause_or_stop(stop, 10.0) is True
+    assert time.monotonic() - started < 1.0
+
+
+async def test_pause_or_stop_does_not_swallow_the_callers_cancellation():
+    # Only the pause's own timeout is suppressed; a cancel must still reach the caller.
+    caller = asyncio.create_task(bounded.pause_or_stop(asyncio.Event(), 30.0))
+    await asyncio.sleep(0.02)
+    caller.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await caller
