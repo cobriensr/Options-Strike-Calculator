@@ -852,7 +852,10 @@ async def execute(label: str, sql: str, *args: Any) -> str:
 
 
 async def execute_in_transaction(
-    label: str, statements: Sequence[tuple[str, Sequence[object]]]
+    label: str,
+    statements: Sequence[tuple[str, Sequence[object]]],
+    *,
+    timeout: float | None = None,
 ) -> list[str]:
     """Run every ``(sql, params)`` pair on one connection, in one transaction.
 
@@ -870,14 +873,18 @@ async def execute_in_transaction(
     ``ON CONFLICT DO NOTHING`` insert is that), because an attempt that committed
     before its reply was lost is run again.
 
-    Each statement gets the pool's ``command_timeout`` on its own, so a long
-    transaction is bounded per statement, not as a whole. ``sql`` is a constant of
-    the caller's; values only ever travel as ``params``.
+    Each statement gets its own limit, so a long transaction is bounded per
+    statement, not as a whole: ``timeout`` seconds when given, which replaces the
+    pool's ``command_timeout`` (30 s) for these statements, else the pool's, which
+    is what asyncpg's ``timeout=None`` means. A statement that outruns it raises
+    ``TimeoutError``, a transient error: the transaction rolls back and is retried
+    whole, like any other. ``sql`` is a constant of the caller's; values only ever
+    travel as ``params``.
     """
 
     async def _attempt() -> list[str]:
         async with get_pool().acquire() as conn, conn.transaction():
-            return [await conn.execute(sql, *params) for sql, params in statements]
+            return [await conn.execute(sql, *params, timeout=timeout) for sql, params in statements]
 
     return await _with_db_retry(label, _attempt)
 

@@ -2167,12 +2167,15 @@ class _TradeVolumeDb:
     the row count of a label that writes (default 1). ``calls`` is every db call in
     order, as ("fetch", sql, args) or ("transaction", label, statements).
     ``fail_probe`` makes the first (is the session written) probe raise, and
-    ``fail_labels_probe`` the follow-up one (which labels have rows).
+    ``fail_labels_probe`` the follow-up one (which labels have rows). ``timeouts`` is the
+    ``timeout`` of each ``execute_in_transaction`` call: None when it asked for none, which
+    leaves the statements the pool's ``command_timeout``.
     """
 
     def __init__(self) -> None:
         self.rows: list[tuple[str, datetime]] = []
         self.calls: list[tuple] = []
+        self.timeouts: list[float | None] = []
         self.transactions: list[list[tuple[str, tuple]]] = []
         self.transaction_at: list[datetime] = []
         self.failures: list[Exception] = []
@@ -2197,10 +2200,13 @@ class _TradeVolumeDb:
             raise self.fail_labels_probe
         return [{"label": t} for t in tickers if t in in_session]
 
-    async def execute_in_transaction(self, label: str, statements) -> list[str]:
+    async def execute_in_transaction(
+        self, label: str, statements, *, timeout: float | None = None
+    ) -> list[str]:
         statements = [(sql, tuple(params)) for sql, params in statements]
         self.calls.append(("transaction", label, statements))
         self.transactions.append(statements)
+        self.timeouts.append(timeout)
         if self.clock is not None:
             self.transaction_at.append(self.clock())
         if self.fail_always is not None:
@@ -2554,6 +2560,28 @@ async def test_one_transaction_per_date_with_17_statements(start_clock, tv_db):
     assert {c[1] for c in tv_db.calls if c[0] == "transaction"} == {"rollups:trade_volume_insert"}
 
 
+async def test_the_insert_transaction_gets_its_own_statement_timeout(start_clock, tv_db):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+
+    await _tv_passes()[_EVENING].run(now)
+
+    # The 17 inserts take 107 to 161 s together and the biggest sits at the pool's 30 s
+    # command_timeout, so the transaction asks for more. Only the transaction does: the
+    # presence probe is a ``db.fetch``, which takes no timeout and keeps the pool's.
+    assert tv_db.timeouts == [rollups.TRADE_VOLUME_STATEMENT_TIMEOUT_S]
+    assert rollups.TRADE_VOLUME_STATEMENT_TIMEOUT_S == 120
+
+
+async def test_the_catchup_pass_gives_each_session_the_same_statement_timeout(start_clock, tv_db):
+    now = _ct(12, 7)  # Saturday: Thursday and Friday, one transaction each
+    start_clock(now)
+
+    await _tv_passes()[_CATCHUP].run(now)
+
+    assert tv_db.timeouts == [rollups.TRADE_VOLUME_STATEMENT_TIMEOUT_S] * 2
+
+
 async def test_the_probe_names_every_label_ticker_and_the_regular_session(start_clock, tv_db):
     now = _ct(14, 15, 30)
     start_clock(now)
@@ -2777,6 +2805,30 @@ async def test_failed_pass_alarms(start_clock, fresh, events, spawn, tv_db):
     }
     assert session_failed[1]["params"][:2] == (_EVENING, "2026-12-14")
     assert str(session_failed[1]["params"][2]) == "insert broke"
+    assert fresh.rollup_last_success == {}
+
+
+async def test_a_statement_timeout_is_alarmed_by_name_and_writes_nothing(
+    start_clock, fresh, events, spawn, tv_db
+):
+    # What the 12-21 evening hit: asyncpg's ``TimeoutError`` (no message) from the insert
+    # transaction, once its retries are spent. It must alarm, not read as a success.
+    clock = start_clock(_ct(14, 15, 30))
+    tv_db.fail_always = TimeoutError()
+
+    spawn(run_rollups(None))
+    await clock.run_for(2 * _MINUTE)
+
+    (session_failed,) = _only(events, _TV_FAILED)
+    assert session_failed[1]["tags"] == {
+        "component": "rollups",
+        "alert": "trade_volume_failed",
+        "source": _EVENING,
+    }
+    assert session_failed[1]["params"][:2] == (_EVENING, "2026-12-14")
+    assert isinstance(session_failed[1]["params"][2], TimeoutError)
+    assert _only(events, _FAILED) == []
+    assert tv_db.rows == []
     assert fresh.rollup_last_success == {}
 
 

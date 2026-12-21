@@ -951,6 +951,10 @@ TRADE_VOLUME_CATCHUP_START_CT = time(7, 0)
 TRADE_VOLUME_CATCHUP_END_CT = time(7, 30)
 # A pass that failed tries again in the next slot of this many seconds: its retry cadence.
 TRADE_VOLUME_RETRY_S = 300
+# The limit, in seconds, of each of the 17 insert statements. The pool's is 30 s
+# (``command_timeout``), and the biggest statement sits at that edge: a committed run takes
+# 107 to 161 s for the 17, and the 15:30 CT attempt timed out on 12-17, 12-18 and 12-21.
+TRADE_VOLUME_STATEMENT_TIMEOUT_S = 120
 
 TRADE_VOLUME_EVENING = "trade_volume_evening"
 TRADE_VOLUME_CATCHUP = "trade_volume_catchup"
@@ -1206,7 +1210,11 @@ class _TradeVolume:
             statements.append(
                 (TRADE_VOLUME_INSERT_SQL, (label, members, open_utc, close_utc, members))
             )
-        statuses = await db.execute_in_transaction("rollups:trade_volume_insert", statements)
+        statuses = await db.execute_in_transaction(
+            "rollups:trade_volume_insert",
+            statements,
+            timeout=TRADE_VOLUME_STATEMENT_TIMEOUT_S,
+        )
         self._done.add((name, day))
         rows_by_label = {
             label: db.parse_insert_status(status)

@@ -1047,11 +1047,13 @@ mark, so no `net_flow:` channel is needed.
   and a rerun is harmless. (2) If not, all 17 statements, one per label ticker, run
   in one transaction (`db.execute_in_transaction`, retried as a whole), so a
   session is written whole or not at all, and a ticker with no trades does not
-  make the pass run again every 5 minutes. (3) The date is marked done, for both
-  passes. A done date makes no more db calls, so a normal evening costs one probe
-  and one write at 15:30 CT and nothing after, and the next morning's catch-up
-  finds the date done. The done set drops dates older than today ET − 2. (4) The
-  transaction returns each statement's command tag, so the row count of every
+  make the pass run again every 5 minutes. Each of these statements gets 120 s
+  (`TRADE_VOLUME_STATEMENT_TIMEOUT_S`), while every other uw-stream statement gets
+  the pool's 30 s, because the biggest of the 17 runs at that 30 s edge. (3) The
+  date is marked done, for both passes. A done date makes no more db calls, so a
+  normal evening costs one probe and one write at 15:30 CT and nothing after, and
+  the next morning's catch-up finds the date done. The done set drops dates older
+  than today ET − 2. (4) The transaction returns each statement's command tag, so the row count of every
   label is known. A label whose tape was empty writes 0 rows and its insert still
   succeeds, so the labels at 0 are looked up once more
   (`TRADE_VOLUME_LABELS_WITH_ROWS_SQL`, one query for all of them): one that has
@@ -1059,16 +1061,20 @@ mark, so no `net_flow:` channel is needed.
   probe and the transaction) is only logged, and the labels still without rows are
   one `trade_volume_empty_labels` alarm. That is the one extra query, and only on
   a session with an empty label.
-- **Cost.** One statement per label ticker, as measured in Phase 0e (2026-12-14,
-  496,242 rows for the regular session): SPXW, SPY and QQQ each run a parallel
+- **Cost.** One statement per label ticker. Phase 0e (2026-12-14, 496,242 rows
+  for the regular session) measured SPXW, SPY and QQQ each running a parallel
   sequential scan of the table at about 2.6 to 2.9 s; the smaller labels use
-  `ws_option_trades_ticker_executed_idx`. The statements run one after another
-  inside the transaction, and `command_timeout` (30 s) applies to each. The
-  scheduler runs the passes in turn, so a write delays the net-flow pass's next run
-  by its length; the net-flow labels are written by about 15:05 CT, before the
-  evening window opens, unless a feed outage holds them to the 17:00 CT sweep.
-  The 07:00 CT catch-up delays nothing: the net-flow pass is not active until the
-  08:30 CT open, so the catch-up is the only pass running at that hour.
+  `ws_option_trades_ticker_executed_idx`. The live runs have been slower: a
+  committed run of the 17 takes 107 to 161 s (12-17 to 12-21), and the first
+  attempt at 15:30 CT timed out at the pool's 30 s on 12-17, 12-18 and 12-21. The
+  statements run one after another inside the transaction, and each gets
+  `TRADE_VOLUME_STATEMENT_TIMEOUT_S` (120 s), not the pool's `command_timeout`
+  (30 s). The scheduler runs the passes in turn, so a write delays the net-flow
+  pass's next run by its length; the net-flow labels are written by about 15:05
+  CT, before the evening window opens, unless a feed outage holds them to the
+  17:00 CT sweep. The 07:00 CT catch-up delays nothing: the net-flow pass is not
+  active until the 08:30 CT open, so the catch-up is the only pass running at that
+  hour.
 - **Alarms.** Sentry warnings through `fire_once`, so `component=rollups` routes
   them to the owner's email (workflow 6507899, which emails every event).
   - `trade_volume_failed`: a session's attempt raised. Once per pass and session

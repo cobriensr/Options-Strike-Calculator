@@ -822,10 +822,13 @@ class _TxnPool:
     call, across attempts: an exception instance is raised, None lets the call through.
     A call that goes through answers ``"INSERT 0 n"`` with n its place in the whole log of
     executes (1 for the first, across attempts), so a status shows which call produced it.
+    ``execute_kwargs`` holds the keyword arguments of each ``execute`` call, in order, so a
+    test can tell ``timeout=None`` (the pool's default) from no ``timeout`` passed at all.
     """
 
     def __init__(self, *failures: BaseException | None) -> None:
         self.log: list[tuple] = []
+        self.execute_kwargs: list[dict[str, object]] = []
         self._failures = list(failures)
 
     @asynccontextmanager
@@ -846,8 +849,9 @@ class _TxnPool:
             raise
         self.log.append(("commit",))
 
-    async def _execute(self, sql: str, *params) -> str:
+    async def _execute(self, sql: str, *params, **kwargs: object) -> str:
         self.log.append(("execute", sql, params))
+        self.execute_kwargs.append(kwargs)
         failure = self._failures.pop(0) if self._failures else None
         if failure is not None:
             raise failure
@@ -945,3 +949,66 @@ async def test_execute_in_transaction_surfaces_the_last_error_when_retries_run_o
     assert [entry for entry in pool.log if entry[0] == "acquire"] == [("acquire",)] * 3
     assert [entry for entry in pool.log if entry[0] == "commit"] == []
     assert len(pool.executed()) == 3  # one first statement per attempt, each failing at once
+
+
+# A caller may give the transaction's statements their own limit: asyncpg's
+# ``execute(..., timeout=n)`` replaces the pool's ``command_timeout`` (30 s) for that
+# call, and ``timeout=None`` falls back to it. The trade-volume rollup's biggest
+# statement sits at the 30 s edge, so it asks for more.
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_gives_every_statement_the_given_timeout():
+    pool = _TxnPool()
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE, timeout=120)
+
+    assert pool.execute_kwargs == [{"timeout": 120}] * 3
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_without_a_timeout_keeps_the_pool_default():
+    """No timeout asked for passes ``timeout=None``, which asyncpg reads as the pool's
+    ``command_timeout``: a caller that gives none is unchanged.
+    """
+    pool = _TxnPool()
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE)
+
+    assert pool.execute_kwargs == [{"timeout": None}] * 3
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_retry_keeps_the_timeout(instant_retries):
+    """The retried attempt runs the statements again with the same limit: the first
+    attempt's two executes, then the second attempt's three.
+    """
+    pool = _TxnPool(None, asyncpg.InterfaceError("connection is closed"))
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE, timeout=120)
+
+    assert pool.execute_kwargs == [{"timeout": 120}] * 5
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_raises_a_statement_timeout_after_the_retries(
+    instant_retries,
+):
+    """A statement that outruns its limit raises ``TimeoutError``, a transient error: the
+    whole transaction is rolled back and tried again, and the third timeout reaches the
+    caller, so ``trade_volume_failed`` has an error to name.
+    """
+    timeouts = [TimeoutError() for _ in range(3)]
+    pool = _TxnPool(*timeouts)
+    db._pool = pool
+
+    with pytest.raises(TimeoutError) as caught:
+        await db.execute_in_transaction("label", _THREE, timeout=120)
+
+    assert caught.value is timeouts[-1]
+    assert [entry for entry in pool.log if entry[0] == "rollback"] == [("rollback",)] * 3
+    assert [entry for entry in pool.log if entry[0] == "commit"] == []
+    assert pool.execute_kwargs == [{"timeout": 120}] * 3
