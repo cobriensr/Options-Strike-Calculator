@@ -1,8 +1,8 @@
 # uw-stream: wait out an Upstash or Neon outage at boot, and hold batches through a Neon outage
 
 **Date:** 2026-12-20
-**Status:** design, revised after adversarial reviews 1 and 2 and the owner's answers of 2026-12-20; awaiting owner
-approval
+**Status:** approved by the owner 2026-12-20, after adversarial reviews 1 and 2. Plan:
+`docs/superpowers/plans/2026-12-20-uw-stream-lease-acquire-and-flush-hold.md`
 **Source:** the uw-stream audit of 2026-12-20 (`docs/tmp/uw-stream-review-2026-12-20/findings.md`), findings T1 and
 P1. Both were confirmed by a verifier against the source and asyncpg 0.32.0 / aiohttp 3.14.5.
 
@@ -78,8 +78,9 @@ uw-stream should lose less live data, which has no replay, to outages of the two
   → `_write_held` → `_write_rows`) runs under the default policy.
 - `db.init_pool()` runs before the lease is acquired. It creates the pool (`min_size=0`, so no connection yet) and
   proves Neon answers with `fetch("boot_check", "SELECT 1")` under the default policy. On failure it terminates the
-  pool and re-raises, so `main()` exits 1 after about 2 s, or after up to about 92 s if each attempt hangs to
-  `command_timeout`.
+  pool and re-raises, so `main()` exits 1 after about 2 s. If each attempt hangs it takes minutes: `create_pool`
+  sets no connect `timeout`, so a connect can take asyncpg's default 60 s, and the query then up to
+  `command_timeout` (30 s).
 - Some DB calls run under a deadline of their own, so a longer retry inside them would be cut off:
   - `FuturesTradesHandler._timed` boxes every front-month lookup in `asyncio.timeout(_LOOKUP_TIMEOUT_S)`, which is
     8 s, then pauses the lookup for `_RETRY_AFTER_S`.
@@ -179,17 +180,32 @@ Files: `uw-stream/src/ws_lease.py`, `uw-stream/src/main.py`, `uw-stream/src/db.p
    - Without this, a restart during a Neon outage exits 1 in `init_pool` before it ever reaches `acquire`. So does
      an outage that cuts off Upstash and Neon together, such as a DNS or egress fault. Each cycle spends a restart,
      and the 100 can run out: the 06-09 end state again.
-   - `init_pool` takes the `stop` event. When the boot check fails with an outage error (`db.is_outage_db_error`,
-     Part 3 step 2), it terminates the pool as today and tries again rather than re-raising:
+   - `init_pool` takes the `stop` event. When the boot check fails with any error but a configuration error, it
+     terminates the pool as today and tries again rather than re-raising:
      - It backs off from 0.5 s to 5 s.
      - Each attempt runs under `single_attempt()`, so the loop alone sets the pace.
      - Each attempt is raced against `stop`, so a SIGTERM during a connect that hangs ends the wait at once.
-   - Any other error is re-raised at once, as today. That covers a wrong password (`InvalidPasswordError`), a bad
-     DSN, or a `ValueError`/`TypeError`. A bad `DATABASE_URL` still stops the boot, because only a redeploy fixes
-     it.
-   - Reporting matches `acquire`'s:
+   - A configuration error is re-raised at once, as today: a wrong role or password (SQLSTATE class 28,
+     `InvalidAuthorizationSpecificationError`, which includes `InvalidPasswordError`), an unknown database (3D000,
+     `InvalidCatalogNameError`), or a `ValueError` or `TypeError`. A bad DSN raises asyncpg's
+     `ClientConfigurationError` and a failed TLS certificate check raises `ssl.SSLCertVerificationError`; both are
+     `ValueError`s. A bad `DATABASE_URL` still stops the boot, because only a redeploy fixes it.
+   - Everything else waits, not only `db.is_outage_db_error`'s list (plan review 2, 2026-12-20). At boot that list
+     misses real outage shapes, and each would exit 1 and spend a restart:
+     - an unreachable network or host is a plain `OSError` (`ENETUNREACH`, `EHOSTUNREACH`), which
+       `_TRANSIENT_DB_EXC` leaves out on purpose;
+     - when every address of the host refuses, asyncio raises `OSError('Multiple exceptions: ...')`;
+     - a failed compute start may come as `XX000` (unverified, as in Part 3 step 2).
+
+     Waiting costs nothing a crash doesn't: the process does no work either way, and an error that never clears is
+     still reported every 10 minutes. The hold keeps the narrow list (Part 3 step 2), because a held batch
+     occupies a writer.
+
+   - Reporting:
      - one Sentry `capture_message` at level `error` (tags `component=db`, `reason=boot_db_unreachable`) on the
-       first failure, and again every `_ACQUIRE_ERROR_REPORT_S` (600 s);
+       third failure in a row, and again every `_BOOT_CHECK_REPORT_S` (600 s). The third is where today's three
+       attempts (`_DB_RETRY_MAX_ATTEMPTS`) give up and the boot exits, so one or two blips at boot stay as quiet
+       as today. `acquire` reports its first error by the same rule: today one Upstash error at boot exits;
      - one `log.info` when the check passes after failures.
    - On `stop`, `init_pool` returns without a pool, and `main._run` exits 0 as in step 6.
 
@@ -236,8 +252,9 @@ Files: `uw-stream/src/db.py`, `uw-stream/src/handlers/periscope.py`, `uw-stream/
 
 ### Part 3: hold-and-retry in `Handler` (P1-B mechanism)
 
-Files: `uw-stream/src/handlers/base.py`, `uw-stream/src/state.py` (docstring). `db.is_outage_db_error` (step 2)
-ships in Phase 1, because the boot check uses it (Part 1 step 7).
+Files: `uw-stream/src/handlers/base.py`, `uw-stream/src/state.py` (docstring), `uw-stream/src/db.py`
+(`is_outage_db_error`, step 2). It ships with the hold, its first user; the boot check uses a wider rule of its
+own (Part 1 step 7).
 
 1. **Opt-in.** A new class attribute, `hold_on_outage: bool = False`, on `Handler`.
    - A subclass sets it True only when its `_flush` can run again on the same rows and leave the same end state.
@@ -284,7 +301,8 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
      and 30 s repeats. The wait is on a new `self._stop_requested: asyncio.Event`, which `_drain_inner` sets in step
      1 next to `_stopping = True`, so a drain wakes it at once.
    - **Retry.** Each retry calls `self._flush(rows)` inside `db.single_attempt()`, so the hold loop alone sets the
-     pace; an attempt costs at most one `command_timeout`.
+     pace. One attempt can take a connect timeout (asyncpg's default 60 s; `create_pool` sets none) plus one
+     `command_timeout`.
      - `held_retries` goes up after each failed retry.
      - Each attempt is recorded through `_record_flush` like a first attempt, so `flushes` and `flush_seconds` stay
        honest.
@@ -317,8 +335,8 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
 4. **No new flush task starts after a stop** (`_flush_batch`, concurrency above 1).
    - Today `_flush_batch` awaits `_flush_slots.acquire()` and then starts a task without checking `_stopping`.
    - With holds, both writers can be holding when a drain begins. The first to hand back frees a slot, and the
-     waiting consumer would then start a task for its next batch. That task's first write would spend up to a
-     `command_timeout` of the drain's 30 s on a Neon that is down, before being handed back.
+     waiting consumer would then start a task for its next batch. That task's first write could spend all of the
+     drain's 30 s in a connect or a query timing out on a Neon that is down, before being handed back.
    - The fix: after the slot is acquired, if `_stopping` is set, release the slot and return with the rows still in
      `self._batch`. `run()` then sees `_stopping` and exits, and the drain flushes `_batch`.
 5. **The drain writes handed-back rows first.**
@@ -336,7 +354,8 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
      until it returns to 0 and a new hold starts.
    - When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED` in its detail or its message, that capture is level
      `error` with `reason=neon_spending_limit`, because only the owner can end it. Neon's docs say "error detail";
-     checking both costs nothing.
+     checking both costs nothing. `exc.detail` is None on an error built in code rather than read off the wire,
+     so read it as `exc.detail or ""`.
    - A hold sends no per-attempt `flush failed` capture. Per-retry log lines go through `rate_limited_log`.
    - A queue that overflows during a hold already reports through `drop_reporter` (`drop_count`, every 60 s). That
      overflow is the escalation.
@@ -350,11 +369,14 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
    - **Memory.**
      - Held rows are at most `flush_concurrency` batches of up to `BACKLOG_BATCH_MAX` rows each, plus, at
        concurrency 2, the consumer's waiting batch. That is up to 15,000 rows for option_trades.
-     - The queues are the bigger term. Their size comes from `WS_QUEUE_SIZE`, which is set in production; its value
-       was not read for this spec. By the comment in `Handler._drain_inner`, a handler's queue holds 50,000 by default
-       and the shared option-trade handler's holds 200,000.
-     - The review estimated that every queue full at once is about 550,000 payloads, or roughly 1.5–2.7 GB on top
-       of a peak near 1.0 GB. That estimate is unverified.
+     - The queues are the bigger term. Their size comes from `WS_QUEUE_SIZE`, 50,000 in production (read
+       2026-12-20). The shared option-trade handler's queue holds 200,000.
+     - Every queue full at once is **650,064 payloads**, from the "handler built" boot lines of 2026-12-20: 200,000
+       for `option_trades`, 50,000 each for nine more handlers (the three Interval B/A handlers, flow-alerts,
+       off_lit_trades, net_flow, gex_strike_expiry, futures_trades and futures_blocks) and 64 for Periscope. Review
+       1's estimate of about 550,000 counted two handlers too few. At about 3–5 KB a payload (the review's estimate,
+       unmeasured), that is about 2.0–3.3 GB. The receive queue adds at most 10,000 raw frames
+       (`WS_RECEIVE_QUEUE_SIZE` is unset).
      - The same ceiling is reachable today: during a hang, each writer sits in `command_timeout` for up to 90 s
        (3 × 30 s) and the queues fill behind it. A hold makes the ceiling reachable during a refusal-type outage
        too.
@@ -362,8 +384,12 @@ ships in Phase 1, because the boot check uses it (Part 1 step 7).
        production `WS_QUEUE_SIZE`. If every queue full at once would not fit in the limit, it stops for the owner
        before Phase 4 ships. Phase 3 opts no handler in, so nothing holds until Phase 4.
      - uw-stream has no memory override on Railway (its service settings, read 2026-12-20), so it runs at the
-       plan's default ceiling. sidecar's 24 GB override suggests the plan allows far more than the estimate above;
-       the plan's check confirms the number.
+       plan's default ceiling.
+     - **Checked 2026-12-20 (plan Task 1): passes.**
+       - The memory limit is 24 GB (`railway.memory.limit`).
+       - The peak is 803 MB over the last 7 days and 1.58 GB over the last 31 (11-24).
+       - Full queues, held rows, the receive queue and that peak come to about 3.6–5 GB, about 80% under the limit.
+         Payloads would have to average about 25 KB before the plan's 25% margin ran out.
 
 ### Part 4: the handlers that opt in (P1-B)
 
@@ -403,14 +429,15 @@ Files: `option_trades.py` (one attribute), `interval_ba.py` (one attribute that 
 Each phase can ship on its own, and each goes through the project gate and a full-tier code review. All four touch
 `uw-stream/` only, so each push redeploys uw-stream.
 
-| Phase | Content                                         | Files                                                                                                                                                                              |
-| ----- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1     | Part 1 (lease and boot check)                   | `src/ws_lease.py`, `src/main.py`, `src/db.py` (`init_pool`, `is_outage_db_error`), `tests/test_ws_lease.py`, `tests/test_main.py`, `tests/test_db.py`, `README.md` (lease section) |
-| 2     | Part 2 (refusal retry)                          | `src/db.py`, `tests/test_db.py`, `src/handlers/periscope.py`, `src/handlers/futures_trades.py`, `src/handlers/futures_blocks.py`, their tests, `README.md` (retry section)         |
-| 3     | Part 3 (hold mechanism, no handler opts in yet) | `src/handlers/base.py`, `src/state.py`, new `tests/test_flush_hold.py`                                                                                                             |
-| 4     | Part 4 (the opt-ins)                            | the handler files, `tests/test_flush_hold.py` (a registry test that pins which handlers opt in), `README.md`                                                                       |
+| Phase | Content                                         | Files                                                                                                                                                                          |
+| ----- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1     | Part 1 (lease and boot check)                   | `src/ws_lease.py`, `src/main.py`, `src/db.py` (`init_pool`), `src/bounded.py`, `tests/test_ws_lease.py`, `tests/test_main.py`, `tests/test_db.py`, `README.md` (lease section) |
+| 2     | Part 2 (refusal retry)                          | `src/db.py`, `tests/test_db.py`, `src/handlers/periscope.py`, `src/handlers/futures_trades.py`, `src/handlers/futures_blocks.py`, their tests, `README.md` (retry section)     |
+| 3     | Part 3 (hold mechanism, no handler opts in yet) | `src/handlers/base.py`, `src/state.py`, `src/db.py` (`is_outage_db_error`), new `tests/test_flush_hold.py`                                                                     |
+| 4     | Part 4 (the opt-ins)                            | the handler files, `tests/test_flush_hold.py` (a registry test that pins which handlers opt in), `README.md`                                                                   |
 
-Phases 2 and 4 pass five files, but each handler change is a context manager or a single class attribute. The
+Phases 1, 2 and 4 pass five files. Phase 1 lands as four small commits (the pause, the Upstash body, the boot
+check, `acquire`); in Phases 2 and 4 each handler change is a context manager or a single class attribute. The
 five-file phase limit is a soft rule in this repo.
 
 ## Tests (written first)
@@ -428,13 +455,13 @@ five-file phase limit is a soft rule in this repo.
 - `_command`: malformed JSON on a 200 raises `WsLeaseError`; a JSON list or number on a 200 raises `WsLeaseError`;
   a non-UTF-8 body on a 503 raises `WsLeaseError`, not `UnicodeDecodeError`.
 - `init_pool` (`tests/test_db.py`, asyncpg mocked):
-  - outage errors (`CannotConnectNowError`, `socket.gaierror`, `TimeoutError`) then success: it returns a pool;
-  - an `InvalidPasswordError` is raised at once;
+  - outage errors (`CannotConnectNowError`, `socket.gaierror`, `TimeoutError`, a plain `OSError`, `XX000`) then
+    success: it returns a pool;
+  - an `InvalidPasswordError`, an `InvalidCatalogNameError` or a `ValueError` is raised at once;
   - `stop` set while it waits: it returns without a pool, and `_run` exits 0;
-  - it reports `boot_db_unreachable` on the first failure, again at 600 s, and not in between.
+  - it reports `boot_db_unreachable` on the third failure in a row, again at 600 s, and not in between; one or
+    two failures then success report nothing.
 - `_run` installs the signal handlers before `init_pool` is awaited.
-- `is_outage_db_error`: true for the transient classes, 53200 and 53300. False for 53100, 53400, 57014, row-data
-  errors, and asyncpg's `_base.DataError`.
 - `run_renewal`: one malformed body followed by a good renew does not fence; 3 in a row do.
 - `stop` set while `acquire` waits on errors: `acquire` returns False within one poll, and `_run` exits 0 with no
   `lease_acquire_timeout` event and no socket opened.
@@ -454,6 +481,8 @@ five-file phase limit is a soft rule in this repo.
 
 **Phases 3 and 4** (`tests/test_flush_hold.py`, with `db` mocked at the module boundary per R3):
 
+- `is_outage_db_error` (`tests/test_db_bulk.py`): true for the transient classes, 53200 and 53300. False for 53100,
+  53400, 57014, row-data errors, and asyncpg's `_base.DataError`.
 - An opted-in handler at concurrency 1 hits an outage error. The batch is held, retried on `HOLD_BACKOFF_S`, and
   written once on recovery. `lost_rows` stays 0, the gauges rise and return to 0, and there is one Sentry warning.
 - The same with 53200; 53100 and 53400 are not held.
@@ -565,7 +594,17 @@ This was the second and last review round (CLAUDE.md, Plan First). What is still
 
 - Neon's error shapes (the `SPENDING_LIMIT_EXCEEDED` field; `XX000` during a compute start);
 - Railway's restart spacing and whether it adds an init;
-- the production `WS_QUEUE_SIZE` and memory limit, which the plan checks first.
+- the production `WS_QUEUE_SIZE` and memory limit, which the plan checks first (checked 2026-12-20 and passed: see
+  Part 3.7, "Memory").
+
+The plan's second review (adversarial, 2026-12-20, after the owner approved this spec) changed it:
+
+- The boot check waits on every error but a configuration error, not only `is_outage_db_error`'s list, so a plain
+  network `OSError` or an `XX000` no longer exits 1 (Part 1 step 7). It reports from the third failure in a row,
+  where today's boot gives up, so one or two blips stay quiet.
+- `is_outage_db_error` ships in Phase 3 with the hold, its first user.
+- An attempt can take asyncpg's 60 s connect timeout, not only `command_timeout` (Background, Part 3 steps 3–4).
+- `exc.detail` is read as `exc.detail or ""`; Phase 1 is named among the phases over five files.
 
 ## Out of scope
 
