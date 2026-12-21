@@ -217,14 +217,18 @@ class FuturesBlocksHandler(NightHoldHandler):
 
     async def _write_rows(self, rows: list[tuple]) -> int:
         """Upsert ``rows`` into ``futures_blocks``; returns rows inserted or replaced."""
-        return await db.bulk_upsert_if_newer(
-            table=_TABLE,
-            columns=_COLUMNS,
-            rows=rows,
-            conflict_cols=_CONFLICT_COLS,
-            version_col="reported_at",
-            touch_col="updated_at",
-        )
+        # Nothing holds a failed day upsert, so a refusal gets the longer retry. The
+        # night slot shares it on purpose: a compute waking from suspend may refuse
+        # for a few seconds. The shutdown policies win over it (``db.refusal_retry``).
+        with db.refusal_retry():
+            return await db.bulk_upsert_if_newer(
+                table=_TABLE,
+                columns=_COLUMNS,
+                rows=rows,
+                conflict_cols=_CONFLICT_COLS,
+                version_col="reported_at",
+                touch_col="updated_at",
+            )
 
 
 # ----------------------------------------------------------------------

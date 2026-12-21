@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import asyncpg.exceptions
 import pytest
 
+import db
 import night_window
 from handlers import futures_blocks as fb
 from handlers import night_hold
@@ -912,6 +913,74 @@ class TestNightMode:
         upsert.assert_awaited_once()
         assert night_handler._held == []
         assert state.handler("futures_blocks").held_rows == 0
+
+
+# ----------------------------------------------------------------------
+# 4b. The upsert cannot hold a batch through a Neon outage, so it runs inside
+#     ``db.refusal_retry()`` (a longer retry on a refusal), by day and at the night
+#     slot. The shutdown writes keep the policy that wins over it.
+# ----------------------------------------------------------------------
+
+
+def _policy() -> tuple[bool, bool, bool]:
+    """``(refusal, connection_only, single)``: the retry contexts a db call runs in."""
+    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
+
+
+@pytest.fixture
+def upserts(monkeypatch) -> list[tuple[bool, bool, bool]]:
+    """The retry contexts of every ``bulk_upsert_if_newer`` call, in order."""
+    seen: list[tuple[bool, bool, bool]] = []
+
+    async def fake_upsert(**kwargs) -> int:
+        seen.append(_policy())
+        return len(kwargs["rows"])
+
+    monkeypatch.setattr(db, "bulk_upsert_if_newer", fake_upsert)
+    return seen
+
+
+class TestRefusalRetry:
+    @pytest.mark.asyncio
+    async def test_the_block_upsert_runs_inside_refusal_retry(self, handler, upserts):
+        assert await handler._flush(_frames_to_rows(handler, _fut())) == 1
+
+        assert upserts == [(True, False, False)]
+        assert db._refusal_retry.get() is False  # the block ends with the write
+
+    @pytest.mark.asyncio
+    async def test_the_night_slot_write_runs_inside_refusal_retry(
+        self, night_handler, clock, upserts
+    ):
+        await night_handler._flush(_frames_to_rows(night_handler, _fut()))  # held
+        assert upserts == []
+        clock[0] = _SLOT
+
+        await night_handler._on_tick()
+
+        assert upserts == [(True, False, False)]
+
+    @pytest.mark.asyncio
+    async def test_the_shutdown_held_write_still_follows_connection_retry_only(
+        self, night_handler, upserts
+    ):
+        await night_handler._flush(_frames_to_rows(night_handler, _fut()))
+        night_handler._stopped.set()  # no consumer is running in this test
+
+        await night_handler.drain(deadline_s=5.0)
+
+        # connection_retry_only() wins over refusal_retry() in db._with_db_retry.
+        assert upserts == [(True, True, False)]
+
+    @pytest.mark.asyncio
+    async def test_the_final_flush_of_a_day_drain_stays_a_single_attempt(self, handler, upserts):
+        handler.queue.put_nowait(_fut())
+        handler._stopped.set()
+
+        await handler.drain(deadline_s=5.0)
+
+        # single_attempt() wins over refusal_retry() in db._with_db_retry.
+        assert upserts == [(True, False, True)]
 
 
 # ----------------------------------------------------------------------

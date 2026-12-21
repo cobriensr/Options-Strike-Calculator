@@ -734,6 +734,105 @@ async def test_drain_flushes_queue_then_writes_in_flight_without_alert(handler, 
     assert _alerts(sentry, "periscope_incomplete") == []
 
 
+def _retry_contexts() -> tuple[bool, bool, bool]:
+    """``(refusal, connection_only, single)``: the retry contexts a db call runs in."""
+    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
+
+
+async def test_the_snapshot_write_runs_inside_refusal_retry(handler, upsert):
+    seen: list[tuple[bool, bool, bool]] = []
+
+    async def _record(header, expiry_rows):
+        seen.append(_retry_contexts())
+        return True
+
+    upsert.side_effect = _record
+
+    assert await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)) == 1
+
+    assert seen == [(True, False, False)]
+    assert db._refusal_retry.get() is False  # the block ends with the write
+
+
+async def test_the_reaper_write_runs_inside_refusal_retry(handler, clock, upsert):
+    """Every path to the write goes through ``_write``, so the reaper's does too."""
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
+    seen: list[tuple[bool, bool, bool]] = []
+
+    async def _record(header, expiry_rows):
+        seen.append(_retry_contexts())
+        return True
+
+    upsert.side_effect = _record
+    clock.advance(181)
+
+    await handler._on_tick()
+
+    assert seen == [(True, False, False)]
+
+
+async def test_the_drain_write_is_still_one_attempt_inside_refusal_retry(handler, upsert):
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
+    handler._stopped.set()
+    seen: list[tuple[bool, bool, bool]] = []
+
+    async def _record(header, expiry_rows):
+        seen.append(_retry_contexts())
+        return True
+
+    upsert.side_effect = _record
+
+    await handler.drain()
+
+    # Both are set, and ``single_attempt()`` wins in ``db._with_db_retry``: the two tests
+    # below run the real helper to show it.
+    assert seen == [(True, False, True)]
+
+
+def _refusing_pool() -> MagicMock:
+    pool = MagicMock()
+    pool.acquire.side_effect = ConnectionRefusedError("neon is restarting")
+    return pool
+
+
+async def test_a_refused_connection_is_retried_for_about_20_s_before_the_snapshot_is_lost(
+    clock, sentry, monkeypatch
+):
+    """Through the real helper and ``_with_db_retry``: only ``db.get_pool`` and the sleep
+    are replaced. The eighth refusal ends the call, and the snapshot is lost as before."""
+    h = PeriscopeHandler()
+    await _feed(h, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
+    pool = _refusing_pool()
+    sleep = AsyncMock()
+    monkeypatch.setattr(db, "get_pool", lambda: pool)
+    monkeypatch.setattr(db.asyncio, "sleep", sleep)
+    clock.advance(181)
+
+    await h._on_tick()  # the reaper writes the snapshot that went quiet; nothing raises
+
+    assert pool.acquire.call_count == 8
+    assert [call.args[0] for call in sleep.await_args_list] == [0.5, 1.0, 2.0, 4.0, 4.0, 4.0, 4.0]
+    sentry.exception.assert_called_once()
+    assert isinstance(sentry.exception.call_args.args[0], ConnectionRefusedError)
+    assert state.handler(h.name).lost_rows == 1
+
+
+async def test_a_drain_makes_one_attempt_on_a_refused_connection(clock, sentry, monkeypatch):
+    h = PeriscopeHandler()
+    await _feed(h, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
+    h._stopped.set()
+    pool = _refusing_pool()
+    sleep = AsyncMock()
+    monkeypatch.setattr(db, "get_pool", lambda: pool)
+    monkeypatch.setattr(db.asyncio, "sleep", sleep)
+
+    await h.drain()
+
+    assert pool.acquire.call_count == 1
+    sleep.assert_not_awaited()
+    assert state.handler(h.name).lost_rows == 1
+
+
 async def test_drain_logs_how_many_snapshots_were_in_flight(handler, upsert, service_log_records):
     await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
     handler._stopped.set()

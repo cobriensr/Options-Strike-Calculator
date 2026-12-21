@@ -610,7 +610,10 @@ class PeriscopeHandler(Handler):
         cancel unwinding (asyncpg raises InterfaceError mid-query), so it is re-raised.
         """
         try:
-            stored = await db.upsert_periscope_snapshot(header, expiry_rows)
+            # A snapshot cannot wait out an outage (nothing holds it), so a refused
+            # connection gets the longer retry instead; the drain's single_attempt() wins.
+            with db.refusal_retry():
+                stored = await db.upsert_periscope_snapshot(header, expiry_rows)
         except Exception as exc:
             if (task := asyncio.current_task()) is not None and task.cancelling():
                 raise
