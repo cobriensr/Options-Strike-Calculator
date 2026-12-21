@@ -205,8 +205,11 @@ class HealthHandler(BaseHTTPRequestHandler):
     """Handle GET /health + POST /admin/seed-archive requests."""
 
     # DB check — always required. The only input to /health's status. It
-    # answers False for a failure and reports it itself; it raises only a
-    # non-`Exception` (a fault for `_serve`, or the test guard's block).
+    # answers False for a failure and reports it itself, so it raises no
+    # `Exception`. It raises a non-`Exception` only as the test guard's block,
+    # and nothing here catches that: `_serve` and the server catch `Exception`
+    # only, so it ends the request thread, the socket closes with no response,
+    # and threading's excepthook prints it.
     is_db_healthy: Callable[[], bool]
 
     # Archive seeder — optional. When set, enables POST /admin/seed-archive.
@@ -323,8 +326,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
 
         # The probe reports its own failure and answers False (see
-        # db.is_db_healthy), so there is nothing to catch here: a probe that
-        # raised would be a fault for `_serve` to report.
+        # db.is_db_healthy), so there is nothing to catch here. A probe that
+        # broke that with an `Exception` would be a fault for `_serve` to
+        # report as a 500. A non-`Exception` is not caught by `_serve` or by
+        # the server (see the comment on `is_db_healthy`).
         checks = {"db": self.is_db_healthy()}
 
         healthy = all(checks.values())

@@ -77,7 +77,7 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 - **Wall bound.** The probe runs on a worker thread and a caller waits for it at most 6 s (`PROBE_WALL_S`). That covers a server that accepted the connection and then stopped answering, and `connect_timeout` applying per resolved address. A probe still running at 6 s counts as a failure (`/health` answers 503).
 - **One probe at a time.** Callers that find a probe in flight wait on it, within what is left of the probe's 6 s (counted from when it started), instead of connecting again, so unauthenticated `/health` calls cannot open a flood of connections. A stuck probe is never replaced: no new connection starts until it ends, so at most one exists.
 - **Result reuse.** A result under 5 s old (`RESULT_TTL_S`) is returned without probing.
-- **Reporting.** A failure or timeout goes to Sentry through `capture_exception` at most once per 10 minutes (`REPORT_INTERVAL_S`); the first failure after a success is always reported, and a probe that stays stuck is reported again every 10 minutes. The probe catches `Exception` only, so the test suite's no-database guard (a `BaseException`) still surfaces.
+- **Reporting.** A failure or timeout goes to Sentry through `capture_exception` at most once per 10 minutes (`REPORT_INTERVAL_S`); the first failure after a success is always reported, and a probe that stays stuck is reported again when `/health` is called, at most once every 10 minutes (under one fixed message, with the time stuck as an event extra, so Sentry keeps one issue). The probe catches `Exception` only, so the test suite's no-database guard (a `BaseException`) still surfaces.
 
 ## Dependencies
 
