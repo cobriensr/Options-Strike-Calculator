@@ -192,6 +192,24 @@ export default defineConfig({
     // argument or vi.setConfig still wins over it (scratch-git.fixtures.mjs
     // sets 600 s).
     hookTimeout: 60_000,
+    // Every test worker starts with V8's wasm code GC off. Node 24's V8 (13.6)
+    // can free one WebAssembly wrapper twice when wasm code GC overlaps with
+    // tier-up (nodejs/node#66366, open). A worker that boots many PGlite
+    // instances then aborts inside V8 ("Check failed: jit_page_->allocations_
+    // .erase(addr) == 1", in ThreadIsolation::UnregisterWasmAllocation) and
+    // Vitest reports "Worker exited unexpectedly". CI's App Tests shard 1
+    // died that way in runs 50379589400, 50875021146 and 50899311749 (the
+    // last two never reported futures-bars-pglite.test.ts), and a red shard
+    // holds the Deploy Gate. The issue's table: --no-wasm-code-gc gave 0
+    // aborts in 20 jobs, against 11 CHECK failures and 5 SIGSEGVs in 40 jobs
+    // without it. The cost, measured 2026-12-21 on that file alone: the
+    // worker's private memory peaked at 1205 MB with the flag and 1175 MB
+    // without it, and both runs passed 53 of 53. Remove the flag, and the
+    // test that pins it (api/__tests__/vitest-wasm-code-gc.test.ts), when the
+    // Node major we run ships V8's fix (9b8ca54d5a), for example Node 26 or a
+    // 24.x backport. vitest.shard.config.ts spreads this block, so CI's shards
+    // get the flag too; vitest.scripts.config.ts stands alone and does not.
+    execArgv: ['--no-wasm-code-gc'],
     setupFiles: ['./src/__tests__/setup.ts'],
     // Stops every Vitest run, `npx vitest run <file>` included, when
     // node_modules is out of step with package-lock.json (the `deps-sync:`
