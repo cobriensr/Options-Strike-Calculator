@@ -647,7 +647,8 @@ async def test_a_first_write_that_fails_during_a_drain_is_written_once_by_it(
         await _cancel(consumer)
 
     assert flushed == 7
-    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6]]  # handed back ahead of the queue
+    # The hand-back goes ahead of the queue, as a slice of its own.
+    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [5, 6]]
     assert h.written == [0, 1, 2, 3, 4, 5, 6]  # each row once
     m = state.handler(h.name)
     assert (m.lost_rows, m.write_count, m.held_rows) == (0, 7, 0)
@@ -661,6 +662,8 @@ async def test_a_first_write_that_fails_during_a_drain_is_written_once_by_it(
 async def test_a_drain_during_a_hold_writes_the_batch_once_before_newer_rows(
     reports, pauses, monkeypatch
 ):
+    """The clean hand-back: it goes ahead of the newer rows in a slice of its own, and
+    nothing is lost."""
     pauses.mode = "wait"
     h = _Held(_outage())
     m = state.handler(h.name)
@@ -675,11 +678,12 @@ async def test_a_drain_during_a_hold_writes_the_batch_once_before_newer_rows(
         await _cancel(consumer)
 
     assert flushed == 8
-    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7]]
+    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [5, 6, 7]]  # the hand-back, then the rest
     assert h.written == [0, 1, 2, 3, 4, 5, 6, 7]  # the held batch first, each row once
     assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 8, 0, None)
     assert len(_hold_messages(reports)) == 1
     assert reports.captured == []
+    assert (h._handed_back, h._hand_back_sizes) == ([], [])
 
 
 async def test_at_concurrency_two_the_hand_back_goes_ahead_of_the_rows_the_consumer_built(
@@ -703,7 +707,7 @@ async def test_at_concurrency_two_the_hand_back_goes_ahead_of_the_rows_the_consu
         await _cancel(consumer)
 
     assert flushed == 8
-    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7]]
+    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [5, 6, 7]]  # the hand-back, then the rest
     assert h.written == [0, 1, 2, 3, 4, 5, 6, 7]
     assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 8, 0, None)
     assert h._handed_back == []
@@ -942,8 +946,9 @@ async def test_a_drain_while_both_hold_starts_no_new_flush_task(reports, pauses,
     finally:
         await _cancel(consumer)
 
-    assert flushed == 6  # the hand-backs and C, one final flush
-    assert h.calls == [[0, 1], [2, 3], [0, 1, 2, 3, 4, 5]]  # no flush of C before it
+    assert flushed == 6  # the two hand-backs and C
+    # No flush of C before the final one; there, A and B each in a slice of their own, then C.
+    assert h.calls == [[0, 1], [2, 3], [0, 1], [2, 3], [4, 5]]
     assert h.written == [0, 1, 2, 3, 4, 5]  # A, B (hand-back order), then C
     assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 6, 0, None)
     assert (h._handed_back, h._batch) == ([], [])
@@ -1051,8 +1056,11 @@ async def test_a_hold_that_fails_on_a_bad_row_and_meets_an_outage_in_its_split_h
     """The chain the two methods allow: the first write meets an outage and the batch is
     held; the hold's retry fails on a bad row, so its split runs; a sub-call of that split
     meets an outage and the rest are held again; that second hold's retry lands. Each good
-    row is written once, the bad one is the only loss, and two holds report (the first
-    hold ended, in ``_hold_batch``'s ``finally``, before the split began)."""
+    row is written once and the bad one is the only loss. The chain is one hold to the
+    operator: one ``stage=hold`` message, and the second hold waits the next backoff step
+    (2 s), not the first (1 s) again. The gauges still drop to 0 while the split runs (the
+    first hold ends in ``_hold_batch``'s ``finally`` before it) and come back with the
+    second hold's own start."""
     wall.times = [_T0, _T0 + timedelta(minutes=1)]  # one clock read per hold
     h = _Held(_outage())  # the first write
     h.bad = {3}
@@ -1082,10 +1090,11 @@ async def test_a_hold_that_fails_on_a_bad_row_and_meets_an_outage_in_its_split_h
     ]
     assert h.written == [0, 1, 2, 4, 5, 6, 7]  # every good row, once
     assert held_at_the_second_retry == [(4, (_T0 + timedelta(minutes=1)).isoformat())]
-    assert pauses.seconds == [1, 1]  # each hold waits its first backoff
+    assert pauses.seconds == [1, 2]  # the second hold goes on from the next step
     assert (m.write_attempted, m.write_count, m.lost_rows) == (8, 7, 1)  # the dropped row only
     assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
-    assert [kw["context"]["batch_size"] for _, kw in _hold_messages(reports)] == [8, 4]
+    ((_msg, hold_message),) = _hold_messages(reports)  # one message: the chain reports once
+    assert hold_message["context"]["batch_size"] == 8
     ((error, _capture),) = reports.captured
     assert isinstance(error, _exc.DataError)  # the dropped row's, not either outage
     assert [msg for msg, _ in reports.infos] == ["flush hold recovered"]  # the second hold's
@@ -1314,6 +1323,143 @@ async def test_the_drain_deadline_counts_a_hand_back_and_a_hung_retry_once_each(
     assert kw["context"]["in_flight_flushes"] == 1
     assert h._handed_back == [(0,), (1,), (2,)]  # not touched by the deadline
     assert (m.held_rows, m.held_since, m.lost_rows) == (0, None, 0)
+
+
+# ----------------------------------------------------------------------
+# The drain writes each hand-back as a slice of its own
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cls", "flushed", "final_calls"),
+    [
+        pytest.param(_Held, 16, [[4, 5, 6, 7], list(range(8, 20))], id="opted-in"),
+        pytest.param(_NotOptedIn, 12, [list(range(8, 20))], id="not-opted-in-today"),
+    ],
+)
+async def test_a_hand_back_that_holds_the_bad_row_does_not_take_newer_rows_down_with_it(
+    cls, flushed, final_calls, reports, pauses, monkeypatch
+):
+    """Rows 0..7 with row 5 bad. The split's first sub-call is parked, newer rows 8..19 queue
+    up, and the drain begins. The split stops on shutdown with rows 4..7 unresolved, row 5
+    among them. Once the drain has begun a slice that fails on row data is lost whole
+    (``_may_split`` is False), so the hand-back must not share a slice with the newer rows:
+    only its own four are lost, as they are for a handler that never held."""
+    h = cls()
+    h.bad = {5}
+    gate = asyncio.Event()
+
+    async def park_the_first_sub_call(seqs: list[int]) -> None:
+        if seqs == [0, 1, 2, 3]:
+            await gate.wait()
+
+    h.on_call = park_the_first_sub_call
+    consumer = _start(monkeypatch, h, batch_size=8)
+    try:
+        await _enqueue(h, range(8))
+        await _until(lambda: [0, 1, 2, 3] in h.calls)
+        await _enqueue(h, range(8, 20))
+        drain = asyncio.create_task(h.drain(deadline_s=5.0))
+        await _until(lambda: h._stopping)
+        gate.set()
+        assert await drain == flushed
+    finally:
+        await _cancel(consumer)
+
+    assert h.calls[2:] == final_calls  # [0..7] and the parked [0..3] came first
+    assert h.written == [0, 1, 2, 3, *range(8, 20)]  # the newer rows are written
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.held_rows) == (4, 0)
+    assert len(reports.captured) == 1
+
+
+async def test_two_hand_backs_become_two_slices_ahead_of_the_rest(reports, pauses, monkeypatch):
+    """At concurrency 2 both writers hold and hand back; the consumer waits with C. The
+    drain writes A, then B, each as its own slice, then C and the queued rows together."""
+    pauses.mode = "wait"
+    h = _Held2(_outage(), _outage())
+    consumer = _start(monkeypatch, h, batch_size=2)
+    try:
+        await _hold_two_batches_and_park_a_third(h)
+        await _enqueue(h, range(6, 9))
+
+        flushed = await h.drain(deadline_s=5.0)
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 9
+    assert h.calls[2:] == [[0, 1], [2, 3], [4, 5, 6, 7, 8]]  # the first two are the held writes
+    assert h.written == list(range(9))
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.write_count, m.held_rows) == (0, 9, 0)
+    assert (h._handed_back, h._hand_back_sizes, h._batch) == ([], [], [])
+
+
+async def test_a_hand_back_over_the_slice_cap_is_cut_and_not_merged_with_the_rest(
+    reports, pauses, monkeypatch
+):
+    """A batch can exceed ``BACKLOG_BATCH_MAX`` only when ``ws_batch_size`` does, which
+    nothing bounds. The cap is lowered to 3 here: the hand-back of 5 goes in pieces of 3
+    and 2, and the 2 does not take the first rows of the rest."""
+    monkeypatch.setattr(base_mod, "BACKLOG_BATCH_MAX", 3)
+    pauses.mode = "wait"
+    h = _Held(_outage())
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h, batch_size=5)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: m.held_rows == 5)
+        await _enqueue(h, range(5, 10))
+
+        flushed = await h.drain(deadline_s=5.0)
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 10
+    assert h.calls[1:] == [[0, 1, 2], [3, 4], [5, 6, 7], [8, 9]]
+    assert h.written == list(range(10))
+    assert (m.lost_rows, m.write_count) == (0, 10)
+
+
+@pytest.mark.parametrize(
+    ("retry_from", "failures", "waits"),
+    [
+        pytest.param(0, 0, [1.0], id="a-new-hold"),
+        pytest.param(3, 0, [8.0], id="continued-from-step-3"),
+        pytest.param(4, 2, [15.0, 30.0, 30.0], id="climbs-and-stays-at-30"),
+        pytest.param(9, 1, [30.0, 30.0], id="past-the-last-step"),
+    ],
+)
+async def test_a_hold_continued_from_a_backoff_step_goes_on_from_that_step(
+    retry_from, failures, waits, reports, pauses
+):
+    h = _Held(*[_outage() for _ in range(failures)])  # the retries that fail, then one lands
+
+    await h._hold_batch(_rows(5), _outage(), retry_from=retry_from, report=False)
+
+    assert pauses.seconds == waits
+    assert h.written == [0, 1, 2, 3, 4]
+    assert state.handler(h.name).held_retries == failures
+
+
+@pytest.mark.parametrize(("report", "messages"), [(True, 1), (False, 0)], ids=["new", "chain"])
+async def test_a_hold_that_continues_a_chain_sends_no_message_but_shows_in_the_gauges(
+    report, messages, reports, pauses
+):
+    h = _Held()
+    m = state.handler(h.name)
+    seen: list[int] = []
+
+    async def snapshot(_seqs: list[int]) -> None:
+        seen.append(m.held_rows)
+
+    h.on_call = snapshot
+
+    await h._hold_batch(_rows(5), _outage(), report=report)
+
+    assert len(_hold_messages(reports)) == messages
+    assert seen == [5]  # the gauges show the hold either way
+    assert (m.held_rows, m.held_since) == (0, None)
 
 
 # ----------------------------------------------------------------------

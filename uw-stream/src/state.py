@@ -87,6 +87,11 @@ class HandlerMetrics:
     split, or a failed shutdown write) or the bars a split lost, so it can
     hold either unit.
 
+    For a ``hold_on_outage`` handler, the rows its hold takes are not counted:
+    a batch, or the rows a split left unresolved, whether held through the
+    outage or handed back to the drain's final flush. Only a retry that fails
+    with an error the hold can neither hold nor split counts.
+
     ``held_rows``, ``held_since`` and ``held_retries`` are the gauges of a handler
     that holds rows, and cover two kinds of hold; they stay 0, None and 0 for a
     handler that does neither. ``NightHoldHandler`` holds rows overnight. A handler
