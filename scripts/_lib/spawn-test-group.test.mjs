@@ -789,13 +789,14 @@ describe('vitest.scripts.config.ts', () => {
     .map((project) => project.test)
     .find((project) => project.name === 'spawn');
 
-  it('takes globals, the timeouts, setupFiles and globalSetup from vite.config.ts', () => {
+  it('takes globals, the timeouts, setupFiles, globalSetup and execArgv from vite.config.ts', () => {
     for (const key of [
       'globals',
       'testTimeout',
       'hookTimeout',
       'setupFiles',
       'globalSetup',
+      'execArgv',
     ]) {
       // A key missing from both configs would pass the equality below.
       expect(config.test[key], key).toBeDefined();

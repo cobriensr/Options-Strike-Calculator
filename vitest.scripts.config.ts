@@ -17,8 +17,9 @@ import { configDefaults, defineConfig } from 'vitest/config';
  * `__BUILD_SHA__` would throw a ReferenceError there.
  *
  * Its `test` settings repeat the ones in `vite.config.ts` that a test file
- * feels (globals, both timeouts, the setup file, the deps-sync globalSetup),
- * and scripts/_lib/spawn-test-group.test.mjs fails when they drift apart.
+ * feels (globals, both timeouts, the setup file, the deps-sync globalSetup,
+ * the worker's `execArgv`), and scripts/_lib/spawn-test-group.test.mjs fails
+ * when they drift apart.
  *
  * `vite.config.ts` collects none of these files: its `TEST_INCLUDE` holds
  * `src/` and `api/` only, and scripts/_lib/spawn-test-group.test.mjs fails when
@@ -90,6 +91,12 @@ export default defineConfig({
     // stretches the git fixtures' beforeAll (scratch-git.fixtures.mjs sets its
     // own 600 s).
     hookTimeout: 60_000,
+    // The app config's flag, because this config stands alone and would not
+    // inherit it: Node 24's wasm code GC crash kills a worker that boots
+    // PGlite instances, and about 40 scripts tests import PGlite. Why, the
+    // numbers and when to remove it: see `execArgv` in vite.config.ts.
+    // scripts/_lib/vitest-scripts-wasm-code-gc.test.mjs pins this line.
+    execArgv: ['--no-wasm-code-gc'],
     setupFiles: ['./src/__tests__/setup.ts'],
     // Stops every run of this config, a hand-run `npx vitest run --config
     // vitest.scripts.config.ts <file>` included, when node_modules is out of
