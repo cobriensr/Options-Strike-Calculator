@@ -37,6 +37,8 @@ Upstash REST contract (verified against upstash/docs via Context7, 2026-06-03)
 - ``SET ... NX`` when the key already exists returns Redis nil → the REST API
   surfaces that as ``{"result": null}`` (acquire-not-set). A fresh set returns
   ``{"result": "OK"}``.
+- Every reply is one of those two shapes. A 2xx body with NEITHER key (``{}`` from a
+  proxy or gateway) is not a verdict: ``_command`` raises it as a bad body.
 - ``EVAL`` returning a Redis integer surfaces as ``{"result": 1}`` / ``{"result": 0}``
   (e.g. our ``PEXPIRE`` / ``DEL`` CAS scripts return 1 when we still own the
   lease, 0 when we don't).
@@ -233,9 +235,13 @@ class WsLease:
         A bad body is a fault too. A 2xx whose body is not JSON (a captive-portal
         or proxy page, a truncated reply) raises ``json.JSONDecodeError`` or
         ``UnicodeDecodeError``, both ``ValueError``; valid JSON that is not an
-        object (a list, a number, ``null``) has nothing to read a result from.
-        Both become ``WsLeaseError("bad body: ...")``, so ``run_renewal`` counts
-        one as a single fault toward its 3 rather than fencing on the first.
+        object (a list, a number, ``null``) has nothing to read a result from, and
+        neither has an object with no ``result`` key and no ``error`` key (the ``{}``
+        a proxy or gateway can send). Read as a verdict, that one would be "held" to
+        ``acquire`` and "ownership lost" to ``renew``. A present key is a verdict, even
+        ``{"result": null}``. All of them become ``WsLeaseError("bad body: ...")``, so
+        ``run_renewal`` counts one as a single fault toward its 3 rather than fencing
+        on the first.
         (``aiohttp.ContentTypeError`` is a ``ClientError``, so it is already a
         transport fault.)
 
@@ -256,6 +262,8 @@ class WsLease:
             raise WsLeaseError(f"bad body: {exc!r}") from exc
         if not isinstance(payload, dict):
             raise WsLeaseError(f"bad body: expected a JSON object, got {type(payload).__name__}")
+        if "result" not in payload and "error" not in payload:
+            raise WsLeaseError("bad body: neither a result nor an error")
         return payload
 
     # ------------------------------------------------------------------

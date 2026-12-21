@@ -1053,3 +1053,138 @@ async def test_run_renewal_fences_after_three_malformed_bodies_in_a_row(monkeypa
     assert len(session.sent) == 3  # fenced on the third, did not poll a fourth time
     assert fired["n"] == 1
     assert reasons == ["upstash_unreachable"]
+
+
+# ----------------------------------------------------------------------
+# a 2xx object with neither "result" nor "error" (a proxy or gateway body) is a bad body
+# ----------------------------------------------------------------------
+
+# Upstash answers {"result": ...} or {"error": ...}. A body with neither, such as the {} a
+# gateway can return, is no verdict: read as one, it was "held by another generation" to acquire
+# and "ownership lost" to renew.
+_NEITHER_KEY = [{}, {"message": "Bad Gateway"}]
+_NEITHER_KEY_IDS = ["empty-object", "unrelated-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", _NEITHER_KEY, ids=_NEITHER_KEY_IDS)
+async def test_renew_turns_a_body_with_neither_result_nor_error_into_ws_lease_error(
+    payload: dict[str, Any],
+) -> None:
+    session = FakeSession([_OK, payload])
+    lease = _make_lease(session)
+    await lease.acquire(5, stop=asyncio.Event())
+
+    with pytest.raises(WsLeaseError, match="bad body") as caught:
+        await lease.renew()
+
+    assert caught.value.status is None
+    # A fault is no verdict: the local view of ownership is left as it was.
+    assert lease.owns() is True
+
+
+@pytest.mark.asyncio
+async def test_renew_still_reads_a_null_result_as_lost_ownership() -> None:
+    # The check keys on presence: {"result": null} has the key, so it stays a verdict.
+    session = FakeSession([_OK, {"result": None}])
+    lease = _make_lease(session)
+    await lease.acquire(5, stop=asyncio.Event())
+
+    assert await lease.renew() is False  # did not raise
+    assert lease.owns() is False
+
+
+@pytest.mark.asyncio
+async def test_run_renewal_tolerates_one_empty_body_then_keeps_renewing(monkeypatch) -> None:
+    # One {} counts as one fault toward the 3. It used to read as ownership lost and fence at
+    # once. Three renewals run; the fourth sleep is a graceful-shutdown cancel, which ends the
+    # loop without on_lost.
+    session = FakeSession([{}, {"result": 1}, {"result": 1}])
+    lease = _make_lease(session, renew_ms=10_000)  # max = 30_000 // 10_000 = 3
+    sleeps = {"n": 0}
+
+    async def _sleep_then_cancel(delay: float) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] > 3:
+            raise asyncio.CancelledError
+        await _no_sleep(delay)
+
+    monkeypatch.setattr("ws_lease.asyncio.sleep", _sleep_then_cancel)
+    reasons = _spy_fences(monkeypatch)
+
+    fired = {"n": 0}
+
+    def _on_lost() -> None:
+        fired["n"] += 1
+
+    with pytest.raises(asyncio.CancelledError):
+        await lease.run_renewal(_on_lost)
+
+    assert len(session.sent) == 3  # the {} did not end the loop
+    assert fired["n"] == 0
+    assert reasons == []
+
+
+@pytest.mark.asyncio
+async def test_run_renewal_fences_after_three_empty_bodies_as_unreachable(monkeypatch) -> None:
+    # Three {} in a row span the TTL like three 503s: upstash_unreachable, never the
+    # ownership_lost an unchecked {} used to give on the first one.
+    session = FakeSession([{}, {}, {}, {"result": 1}, {"result": 1}])
+    lease = _make_lease(session, renew_ms=10_000)
+    monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
+    reasons = _spy_fences(monkeypatch)
+
+    fired = {"n": 0}
+
+    def _on_lost() -> None:
+        fired["n"] += 1
+
+    await lease.run_renewal(_on_lost)
+
+    assert len(session.sent) == 3  # fenced on the third, did not poll a fourth time
+    assert fired["n"] == 1
+    assert reasons == ["upstash_unreachable"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", _NEITHER_KEY, ids=_NEITHER_KEY_IDS)
+async def test_acquire_waits_on_a_body_with_neither_result_nor_error(
+    lease_wait, payload: dict[str, Any]
+) -> None:
+    # Read as a verdict, {} was "held by another generation": a held poll, with no error line
+    # and no Sentry event. It is an error poll now: one warning, one event, and the held
+    # deadline stays shut.
+    session = FakeSession([payload, _OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is True
+
+    assert lease.owns() is True
+    assert len(session.sent) == 2
+    assert lease_wait.pauses == [0.5]
+    assert lease_wait.limiter.warning.call_count == 1
+    warning = lease_wait.limiter.warning.call_args.kwargs
+    assert (warning["scope"], warning["kind"]) == ("ws_lease", "acquire_error")
+    assert warning["extra"]["error_polls"] == 1
+    assert warning["extra"]["status"] is None
+    assert "bad body" in warning["extra"]["err"]
+    ((message, kwargs),) = lease_wait.messages
+    assert message == _OUTAGE_MESSAGE
+    assert kwargs["tags"] == {"component": "ws_lease", "reason": "acquire_upstash_error"}
+
+
+@pytest.mark.asyncio
+async def test_release_returns_false_on_a_body_with_neither_result_nor_error(
+    service_log_records,
+) -> None:
+    session = FakeSession([_OK, {}])
+    lease = _make_lease(session)
+    await lease.acquire(5, stop=asyncio.Event())
+
+    assert await lease.release() is False  # did not raise
+
+    assert lease.owns() is False
+    (failed,) = [
+        r for r in service_log_records if r.getMessage().startswith("ws lease release failed")
+    ]
+    assert "bad body" in failed.err

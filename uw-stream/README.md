@@ -2243,13 +2243,14 @@ alone (`err` is `null`).
     would spend one of Railway's 100 restarts per cycle, and no socket is
     open yet, so waiting costs nothing but time.
     - Upstash: a poll that fails (a 5xx, a network fault, an unreadable
-      body, a 401 or 403) is retried, the pause doubling from 0.5 s to 5 s,
-      with no time limit. Sentry gets an error event with `reason`
-      `acquire_upstash_error` on the first failure and again every 10
-      minutes while it lasts. A 401 or 403 (a bad token, which a retry never
-      clears) reports `acquire_upstash_auth` instead, with its own message
-      text, so a token that needs action files as its own Sentry issue and
-      does not hide inside an outage issue that clears by itself. These
+      body or one with neither a result nor an error, a 401 or 403) is
+      retried, the pause doubling from 0.5 s to 5 s, with no time limit.
+      Sentry gets an error event with `reason` `acquire_upstash_error` on
+      the first failure and again every 10 minutes while it lasts. A 401 or
+      403 (a bad token, which a retry never clears) reports
+      `acquire_upstash_auth` instead, with its own message text, so a token
+      that needs action files as its own Sentry issue and does not hide
+      inside an outage issue that clears by itself. These
       three reasons (`acquire_upstash_error`, `acquire_upstash_auth` and
       `boot_db_unreachable`) email the owner through Sentry rule 6545019.
       When Upstash answers, the log line
