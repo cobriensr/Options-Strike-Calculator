@@ -131,6 +131,9 @@ class OptionTradesHandler(Handler):
     # Safe to flush a subset again: one sorted DO NOTHING insert, and the dedupe lives
     # in ``enqueue``. The Interval B/A subclasses set it back to False (interval_ba.py).
     isolate_bad_rows = True
+    # A held batch can run again: one sorted DO NOTHING insert, and sorted() leaves rows alone.
+    # The Interval B/A subclasses set it back to False (interval_ba.py).
+    hold_on_outage = True
 
     def __init__(self, name: str = "option_trades") -> None:
         # Channel name is descriptive — the daemon registers this same

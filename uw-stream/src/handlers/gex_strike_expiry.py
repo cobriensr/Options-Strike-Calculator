@@ -107,6 +107,8 @@ class GexStrikeExpiryHandler(Handler):
     # Safe to flush a subset again: it dedupes inside the call, then upserts with the
     # last write winning, so halves in order give the same rows as one batch.
     isolate_bad_rows = True
+    # A held batch can run again: it dedupes into a new list, then a last-write-wins upsert.
+    hold_on_outage = True
 
     def __init__(self) -> None:
         super().__init__(name="gex_strike_expiry")

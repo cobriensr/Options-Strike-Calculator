@@ -1,9 +1,11 @@
 """Tests for the flush hold: an opted-in handler holds a failed batch through a Neon outage.
 
 Spec: docs/superpowers/specs/2026-12-20-uw-stream-lease-acquire-and-flush-hold-design.md,
-Part 3 (the mechanism in ``Handler``). No real handler opts in during this phase, so the
-tests drive a test-local ``_Held`` handler with ``hold_on_outage`` set, whose ``_flush``
-follows a script of outcomes (an exception to raise, or ``"ok"``).
+Part 3 (the mechanism in ``Handler``). Most tests drive a test-local ``_Held`` handler with
+``hold_on_outage`` set, whose ``_flush`` follows a script of outcomes (an exception to
+raise, or ``"ok"``). The last section is Part 4: the table that pins ``hold_on_outage`` for
+every real handler, the check that each opted-in ``_flush`` leaves its rows alone, and
+the Interval B/A handler losing a failed batch as before.
 
 The waits are patched at ``base_mod.pause_or_stop`` (see the ``pauses`` fixture), the wall
 clock at ``base_mod.datetime`` (``wall``) and the monotonic clock at ``base_mod.time``
@@ -15,18 +17,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import json
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import asyncpg.exceptions
 import asyncpg.exceptions._base
 import pytest
 
+import db
 import handlers.base as base_mod
 from conftest import retry_policy
 from handlers.base import Handler
+from handlers.interval_ba import IntervalBAHandler, SPXWIntervalBAHandler
+from handlers.option_trades import OptionTradesHandler
 from state import state
+from tests.handler_scan import handler_classes, registered_handler_names
+from utils import timestamps
 
 _exc = asyncpg.exceptions
 
@@ -1573,3 +1584,241 @@ async def test_a_handler_that_has_not_opted_in_does_not_hand_back_after_stopping
 
     assert h._handed_back == []
     _assert_lost_as_today(reports, error, 5)
+
+
+# ----------------------------------------------------------------------
+# Phase 4 (spec Part 4): which real handlers opt in
+# ----------------------------------------------------------------------
+
+# Every concrete handler in src/handlers/, by dotted name, with the value of its
+# ``hold_on_outage`` and the reason for it. A hold calls ``_flush`` again on the same rows,
+# after the first attempt may have written part or all of them, so a handler is True only
+# when that leaves the same end state. A new handler has to choose: the test below fails
+# until it has a row here. The isolate_bad_rows table in test_flush_isolation.py has the same
+# keys and a different question.
+_HOLD_TABLE: dict[str, tuple[bool, str]] = {
+    "handlers.option_trades.OptionTradesHandler": (
+        True,
+        "sorted DO NOTHING insert; sorted() leaves rows alone",
+    ),
+    "handlers.flow_alerts.FlowAlertsHandler": (
+        True,
+        "DO NOTHING insert; last_written_at moves on success",
+    ),
+    "handlers.off_lit_trades.OffLitTradesHandler": (True, "DO NOTHING insert"),
+    "handlers.net_flow.NetFlowHandler": (
+        True,
+        "DO NOTHING insert; flushed_through moves on success",
+    ),
+    "handlers.gex_strike_expiry.GexStrikeExpiryHandler": (
+        True,
+        "dedupe into a new list, then an upsert",
+    ),
+    "handlers.interval_ba.IntervalBAHandler": (
+        False,
+        "owner decision 2: live detection must keep real time",
+    ),
+    "handlers.interval_ba.SPYIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.interval_ba.SPXWIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.interval_ba.QQQIntervalBAHandler": (False, "as IntervalBAHandler"),
+    "handlers.periscope.PeriscopeHandler": (
+        False,
+        "folds frames into snapshots; gets refusal_retry",
+    ),
+    "handlers.futures_trades.FuturesTradesHandler": (
+        False,
+        "ingests prints into bars; gets refusal_retry",
+    ),
+    "handlers.futures_blocks.FuturesBlocksHandler": (
+        False,
+        "night hold, own repair cron; gets refusal_retry",
+    ),
+}
+
+
+def test_every_handler_has_a_row_in_the_hold_table():
+    found = handler_classes()
+
+    new = sorted(found.keys() - _HOLD_TABLE.keys())
+    gone = sorted(_HOLD_TABLE.keys() - found.keys())
+    assert not new, f"choose hold_on_outage for {new} and add a row, with a reason (spec Part 4)"
+    assert not gone, f"{gone} are in the table but are no longer concrete handlers: drop the rows"
+
+    # The scan reads ``src/handlers/`` and goes no deeper, so a handler defined anywhere
+    # else would escape it. The registry is what ``main`` builds handlers from: whatever
+    # it can return must be among the classes found above.
+    registered = registered_handler_names()
+    interval_ba = {f"handlers.interval_ba.{t}IntervalBAHandler" for t in ("SPY", "SPXW", "QQQ")}
+    assert interval_ba <= registered, "the enumeration no longer reaches the exact-name entries"
+    outside = sorted(registered - found.keys())
+    assert not outside, (
+        f"{outside} can be built from channel_registry but are abstract or sit outside "
+        "src/handlers/, where the hold_on_outage table cannot see them (spec Part 4)"
+    )
+
+
+@pytest.mark.parametrize("name", sorted(_HOLD_TABLE))
+def test_each_handler_holds_as_its_row_says(name):
+    expected, reason = _HOLD_TABLE[name]
+
+    assert handler_classes()[name].hold_on_outage is expected, (
+        f"{name} must have hold_on_outage = {expected}: {reason}"
+    )
+
+
+def test_interval_ba_sets_its_own_false():
+    """It inherits from ``OptionTradesHandler``, which holds. Leaving the attribute off
+    would pass the table test only while the parent said False; naming it on the class is
+    what keeps live detection in real time, so the class itself must carry it."""
+    assert "hold_on_outage" in IntervalBAHandler.__dict__
+    assert IntervalBAHandler.hold_on_outage is False
+    assert issubclass(IntervalBAHandler, OptionTradesHandler)
+    assert OptionTradesHandler.hold_on_outage is True
+
+
+# Review Focus 2, the hold's safety condition. A hold calls ``_flush`` again on the same
+# list, so each opted-in ``_flush`` must leave ``rows`` as it found it: no sort in place, no
+# dedupe in place, no pop. Each batch below comes from the handler's own ``_transform`` over
+# a payload from ``tests/fixtures/``, built so a handler that did edit its rows in place
+# would show it: rows out of key order, and for gex_strike_expiry a repeated conflict key.
+_FIXTURES = Path(__file__).parent / "fixtures"
+# After every fixture stamp, so the timestamp guard (``utils.timestamps``) admits them all.
+_CLOCK_MS = int(datetime(2026, 6, 1, tzinfo=UTC).timestamp() * 1000)
+_GEX_EXPIRY = date(2026, 5, 1)  # the gex fixture's expiry: its ``_transform`` keeps 0DTE only
+
+
+def _option_trades_batch(base: dict) -> list[dict]:
+    """Four trades with descending ids; ``_flush`` sorts by id."""
+    return [{**base, "id": str(UUID(int=9 - n))} for n in range(4)]
+
+
+def _flow_alerts_batch(base: dict) -> list[dict]:
+    return [{**base, "id": str(UUID(int=9 - n))} for n in range(4)]
+
+
+def _off_lit_trades_batch(base: dict) -> list[dict]:
+    """Four prints a second apart, newest first."""
+    return [{**base, "executed_at": f"2026-04-22T14:35:0{n}Z"} for n in (3, 1, 2, 0)]
+
+
+def _net_flow_batch(base: dict) -> list[dict]:
+    """Four ticks a second apart, the newest not last: ``_flush`` reads the newest stamp."""
+    return [{**base, "time": base["time"] + ms} for ms in (3000, 1000, 2000, 0)]
+
+
+def _gex_strike_expiry_batch(base: dict) -> list[dict]:
+    """Three strikes out of order, then a second write to the first one's key: it dedupes."""
+    writes = [("725", "0"), ("722", "1"), ("724", "2"), ("725", "9")]
+    return [{**base, "strike": strike, "call_gamma_oi": gamma} for strike, gamma in writes]
+
+
+# Dotted name -> (fixture file, the batch builder). One entry per True row of the hold table:
+# the test below fails for a True row with no entry here, and for an entry with no True row.
+_REPLAY_BATCHES: dict[str, tuple[str, Callable[[dict], list[dict]]]] = {
+    "handlers.option_trades.OptionTradesHandler": (
+        "option_trades_sample.json",
+        _option_trades_batch,
+    ),
+    "handlers.flow_alerts.FlowAlertsHandler": ("flow_alerts_sample.json", _flow_alerts_batch),
+    "handlers.off_lit_trades.OffLitTradesHandler": (
+        "off_lit_trades_sample.json",
+        _off_lit_trades_batch,
+    ),
+    "handlers.net_flow.NetFlowHandler": ("net_flow_sample.json", _net_flow_batch),
+    "handlers.gex_strike_expiry.GexStrikeExpiryHandler": (
+        "gex_strike_expiry_sample.json",
+        _gex_strike_expiry_batch,
+    ),
+}
+_HOLDING = sorted(name for name, (holds, _) in _HOLD_TABLE.items() if holds)
+
+
+def test_every_opted_in_handler_has_a_replay_batch():
+    assert set(_HOLDING) == _REPLAY_BATCHES.keys(), (
+        "a handler that holds needs a realistic batch in _REPLAY_BATCHES, to show its _flush "
+        "leaves its rows alone (Review Focus 2); and a batch needs a True row in _HOLD_TABLE"
+    )
+
+
+@pytest.mark.parametrize("name", _HOLDING)
+async def test_an_opted_in_flush_leaves_its_rows_unchanged_when_run_again(
+    name, reports, monkeypatch
+):
+    fixture, make_batch = _REPLAY_BATCHES[name]
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _CLOCK_MS)
+    monkeypatch.setattr("handlers.gex_strike_expiry._today_et", lambda: _GEX_EXPIRY)
+    writes: list[list[tuple]] = []
+
+    async def record(*, table, columns, rows, conflict_cols):
+        writes.append(list(rows))  # what the database helper was handed, as a copy
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", record)
+    monkeypatch.setattr(db, "bulk_upsert_replace", record)
+    h = handler_classes()[name]()
+    base = json.loads((_FIXTURES / fixture).read_text())
+    rows = [h._transform(payload) for payload in make_batch(base)]
+    assert None not in rows
+    before = copy.deepcopy(rows)  # deep: an edit to a row's payload dict shows too
+    identities = [id(row) for row in rows]
+
+    await h._flush(rows)
+    await h._flush(rows)
+
+    assert rows == before
+    assert [id(row) for row in rows] == identities
+    assert len(writes) == 2
+    assert writes[0] == writes[1]
+    assert writes[0]  # it did write something
+
+
+async def test_interval_ba_loses_a_failed_batch_and_keeps_observing(reports, pauses, monkeypatch):
+    """Owner decision 2: a Neon outage on the Interval B/A handler's first write is lost
+    exactly as before the hold existed, and its consumer is never parked in a hold: the
+    next payloads are read, transformed and written."""
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _CLOCK_MS)
+    outage = _outage()
+    tick_writes: list[list[tuple]] = []
+
+    async def down_once(*, table, columns, rows, conflict_cols):
+        if table != "ws_option_trades":  # the once-per-process live settings row
+            return len(rows)
+        tick_writes.append(list(rows))
+        if len(tick_writes) == 1:
+            raise outage
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", down_once)
+    h = SPXWIntervalBAHandler()
+    m = state.handler(h.name)
+    base = json.loads((_FIXTURES / "interval_ba_sample.json").read_text())
+    run = _start(monkeypatch, h, batch_size=2)
+    try:
+        for n in (1, 2):
+            await h.enqueue({**base, "id": str(UUID(int=n))})
+        await _until(lambda: m.lost_rows == 2)
+        assert m.write_count == 0
+
+        for n in (3, 4):  # the consumer is free: these are transformed and written
+            await h.enqueue({**base, "id": str(UUID(int=n))})
+        await _until(lambda: m.write_count == 2)
+    finally:
+        await _cancel(run)
+
+    assert pauses.seconds == []  # it never waited in a hold
+    assert reports.messages == []  # no stage=hold warning
+    assert reports.captured == [
+        (
+            outage,
+            {
+                "tags": {"component": "handler", "channel": h.name, "stage": "flush"},
+                "context": {"batch_size": 2},
+            },
+        )
+    ]
+    assert (m.lost_rows, m.write_count, m.held_rows, m.held_retries) == (2, 2, 0, 0)
+    assert h._handed_back == []
+    assert [len(batch) for batch in tick_writes] == [2, 2]
+    first, second = tick_writes
+    assert {row[0] for row in first} == {UUID(int=1), UUID(int=2)}
+    assert {row[0] for row in second} == {UUID(int=3), UUID(int=4)}  # not the lost ones again

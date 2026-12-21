@@ -234,6 +234,15 @@ class IntervalBAHandler(OptionTradesHandler):
     # a split of the raw ticks. Set explicitly: it is the value ``OptionTradesHandler``
     # gives, and a pin test (``test_flush_isolation.py``) holds it.
     isolate_bad_rows = True
+    # Stays out of the hold, though the write itself could run again (owner decision 2, spec
+    # 2026-12-20-uw-stream-lease-acquire-and-flush-hold-design, Part 4): at one writer a hold stops
+    # ``_transform``, and ``_observe`` with it, which must keep real time. Neon down 10:02 to 10:06
+    # CT: held, nothing is detected for four minutes; at 10:06 the queued trades are read in a few
+    # seconds and each detection is stamped ``fired_at`` 10:06, so signals minutes apart fall inside
+    # one 90 s confluence window and a confluence alert that never happened goes out four minutes
+    # late. Not held, the trades of a failed batch are lost as before and detection stays on time.
+    # Set here to override the True that ``OptionTradesHandler`` gives; a test pins it.
+    hold_on_outage = False
 
     # Buckets older than this many windows are pruned per-chain on
     # every observe call. 3 = current + previous + one ahead-of-time

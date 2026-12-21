@@ -94,6 +94,8 @@ class FlowAlertsHandler(Handler):
     name = "flow-alerts"
     # Safe to flush a subset again: one DO NOTHING insert, no side effects.
     isolate_bad_rows = True
+    # A held batch can run again: a DO NOTHING insert; last_written_at moves only on success.
+    hold_on_outage = True
 
     def __init__(self) -> None:
         super().__init__(name="flow-alerts")

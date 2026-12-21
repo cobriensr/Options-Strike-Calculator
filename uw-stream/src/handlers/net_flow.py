@@ -68,6 +68,8 @@ class NetFlowHandler(Handler):
     # Safe to flush a subset again: a DO NOTHING insert, then ``flushed_through`` moves
     # forward, so halves in order behave as two batches.
     isolate_bad_rows = True
+    # A held batch can run again: a DO NOTHING insert; flushed_through moves only on success.
+    hold_on_outage = True
 
     def __init__(self) -> None:
         # Channel name is descriptive — the daemon registers this same

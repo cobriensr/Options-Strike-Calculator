@@ -126,6 +126,8 @@ class OffLitTradesHandler(Handler):
     name = "off_lit_trades"
     # Safe to flush a subset again: one DO NOTHING insert, no side effects.
     isolate_bad_rows = True
+    # A held batch can run again: one DO NOTHING insert, no side effects.
+    hold_on_outage = True
 
     def __init__(self) -> None:
         super().__init__(name="off_lit_trades")
