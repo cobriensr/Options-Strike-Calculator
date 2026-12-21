@@ -27,6 +27,7 @@ import os
 import re
 import runpy
 import sys
+from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -323,6 +324,12 @@ class FakeDb:
     ) -> None:
         if features is AUTO:
             features = dict(DEFAULT_FEATURES)
+        # A prob and flags can be worked out only from features that are an object;
+        # a row with none, or with a list, must say what it stores.
+        if (prob is AUTO or flags is AUTO) and not isinstance(features, dict):
+            raise ValueError(
+                "FakeDb.add: pass prob= and flags= when features is not an object"
+            )
         if prob is AUTO:
             prob = calibrated(features)
         if flags is AUTO:
@@ -359,7 +366,7 @@ IN_WINDOW = datetime(2026, 12, 21, 16, 0, tzinfo=CT)
 REAL_LIST_BLOB = takeit_bundles._list_blob
 REAL_FETCH_BLOB = takeit_bundles._fetch_blob
 # The real clock, likewise.
-REAL_NOW_CT = rtf._now_ct
+REAL_NOW_CT: Callable[[], datetime] = rtf._now_ct
 
 
 def _outside_host(*_args: object, **_kwargs: object) -> Any:
@@ -2028,13 +2035,21 @@ def test_the_window_is_checked_before_the_environment(
     assert "DATABASE_URL" not in err
 
 
-def test_the_window_is_checked_after_the_flags(db: FakeDb) -> None:
+def test_the_window_is_checked_after_the_flags(
+    db: FakeDb, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A misused flag is a usage error whatever the time: `--help` and a typo
-    answer at any hour."""
+    answer at any hour. The clock is outside the window, so that a window check run
+    first would return the refusal instead of letting argparse exit."""
+    monkeypatch.setattr(rtf, "_now_ct", lambda: _ct(SATURDAY, 18, 0))
+
     with pytest.raises(SystemExit) as exit_info:
         run("--apply")
 
     assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "--apply needs --plan-file" in err  # argparse's message, not the refusal
+    assert "refusing to run" not in err
 
 
 def test_the_clock_is_read_in_chicago_time() -> None:
