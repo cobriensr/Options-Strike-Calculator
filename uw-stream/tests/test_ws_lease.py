@@ -16,7 +16,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import create_autospec
 
 import aiohttp
 import pytest
@@ -134,8 +134,10 @@ def lease_wait(monkeypatch):
     ``stop_on_pause`` to a 1-based pause count sets ``stop`` inside that pause, as a
     SIGTERM would. ``ws_lease.time`` reads the fake clock, and ``ws_lease.capture_message``
     collects the Sentry events with the clock reading each came at. ``limiter`` stands in for
-    ``ws_lease.rate_limited_log``, whose real throttle window outlives a test.
-    ``wait.stop`` is a fresh event to hand to ``acquire``.
+    ``ws_lease.rate_limited_log``, whose real throttle window outlives a test. It is an
+    autospec of the real logger, so a call that does not fit ``RateLimitedLogger.warning``
+    (a misspelled keyword, a positional argument, no ``message``) raises ``TypeError`` here
+    instead of at boot. ``wait.stop`` is a fresh event to hand to ``acquire``.
     """
     clock = SimpleNamespace(t=1000.0)
     wait = SimpleNamespace(
@@ -143,7 +145,7 @@ def lease_wait(monkeypatch):
         pauses=[],
         messages=[],
         message_times=[],
-        limiter=MagicMock(),
+        limiter=create_autospec(ws_lease.rate_limited_log),
         stop_on_pause=None,
         elapsed=lambda: clock.t - 1000.0,
     )

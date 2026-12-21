@@ -421,6 +421,14 @@ async def _run() -> None:
                     },
                 )
                 raise SystemExit(1)
+            if stop.is_set():
+                # A SIGTERM landed during the last poll, which still took the lease. We
+                # own the key with no socket open, so building the pipeline only to shut
+                # it down is wasted work. Return: the finally releases the lease (the
+                # next generation would otherwise wait out the TTL), closes its session
+                # and the pool.
+                log.info("stopped right after acquiring the ws lease; exiting")
+                return
 
         handlers = _build_handlers(settings.channels)
         router = Router(handlers)
@@ -587,7 +595,7 @@ async def _run() -> None:
             raise SystemExit(1)
     finally:
         # Best-effort cleanup for ANY exit path that bypassed _shutdown
-        # (acquire raised/timed out, or a mid-boot crash). Idempotent with the
+        # (acquire timed out or was stopped, or a mid-boot crash). Idempotent with the
         # normal _shutdown path: release() no-ops once owns()==False and the
         # session close is guarded. Releasing a still-HELD lease here is what
         # stops a mid-boot failure from blocking the next generation for a

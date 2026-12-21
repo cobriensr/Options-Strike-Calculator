@@ -422,6 +422,67 @@ async def test_run_exits_zero_when_stopped_while_acquiring(monkeypatch, service_
 
 
 @pytest.mark.asyncio
+async def test_run_exits_zero_before_the_pipeline_when_stopped_as_the_lease_is_acquired(
+    monkeypatch, service_log_records
+):
+    """A SIGTERM during the last poll, which then returns OK, makes ``acquire`` return True
+    with ``stop`` already set. We own the key with no socket open, so _run must not go on to
+    build the handlers and connectors only to shut them down: it returns (exit 0), and the
+    finally releases the lease (or the next generation waits out the 30 s TTL), closes the
+    lease's session and closes the pool."""
+    monkeypatch.setattr(main, "init_sentry", lambda: None)
+    pool_calls: list[str] = []
+
+    async def _fake_init_pool(*, stop: asyncio.Event) -> object:
+        pool_calls.append("init")
+        return object()
+
+    async def _fake_close_pool() -> None:
+        pool_calls.append("close")
+
+    monkeypatch.setattr(main, "init_pool", _fake_init_pool)
+    monkeypatch.setattr(main, "close_pool", _fake_close_pool)
+    monkeypatch.setattr(main.settings, "ws_lease_enabled", True, raising=False)
+    monkeypatch.setattr(main.settings, "kv_rest_api_url", "https://test.upstash.io", raising=False)
+    monkeypatch.setattr(main.settings, "kv_rest_api_token", "tok", raising=False)
+    fake_session = _FakeLeaseSession()
+    monkeypatch.setattr(main.aiohttp, "ClientSession", lambda *a, **k: fake_session)
+    built: list[str] = []
+    monkeypatch.setattr(main, "_build_handlers", lambda _ch: built.append("handlers") or {})
+    monkeypatch.setattr(main, "Connector", lambda *a, **k: built.append("Connector"))
+    released_while_owned: list[bool] = []
+
+    class _FakeLease:
+        def __init__(self, **_kwargs) -> None:
+            self.owned = False
+
+        async def acquire(self, _timeout_s: float, *, stop: asyncio.Event) -> bool:
+            self.owned = True
+            stop.set()  # the SIGTERM, while the last poll was in flight
+            return True
+
+        async def release(self) -> bool:
+            released_while_owned.append(self.owned)
+            self.owned = False
+            return True
+
+    monkeypatch.setattr(main, "WsLease", _FakeLease)
+    messages: list[tuple[str, dict]] = []
+    monkeypatch.setattr(main, "capture_message", lambda msg, **kw: messages.append((msg, kw)))
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)  # no SystemExit
+
+    assert built == []
+    assert released_while_owned == [True]
+    assert messages == []
+    assert pool_calls == ["init", "close"]
+    assert fake_session.closed is True
+    assert "stopped right after acquiring the ws lease; exiting" in [
+        r.getMessage() for r in service_log_records
+    ]
+
+
+@pytest.mark.asyncio
 async def test_run_wires_renewal_task_with_lease_lost_callback(monkeypatch):
     """_run must start the lease renewal task and pass an ``on_lost`` callback
     that sets BOTH the lease_lost flag and the stop Event — so a confirmed
