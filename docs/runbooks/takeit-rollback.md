@@ -32,6 +32,12 @@ vercel blob list --prefix takeit/silentboom_classifier_
 The script writes `PATH_OVERRIDE` into the manifest without checking that the
 blob exists, so copy a path from the list above.
 
+Rolling back also needs the earlier version's
+`takeit/{feed}_joblib_{version}.joblib` to still be in Blob. The SHAP sidecar
+explains each row with the joblib of the version that row names, and reads no
+manifest. If that file is gone, the earlier version's rows come back
+`unknown_version` and their SHAP flags stay empty until it is uploaded again.
+
 ```bash
 make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery_classifier_vYYYY-MM-DD.json
 make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom_classifier_vYYYY-MM-DD.json
