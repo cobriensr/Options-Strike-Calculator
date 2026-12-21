@@ -4,15 +4,24 @@ fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
 captured from pin_analysis.py as of 58dc80249, before the strike read was
 streamed. Each scenario runs main() on pin_fixtures' synthetic table with
-every read and write patched (pin_fixtures.run_main), so no database is
-reached and nothing is written outside tmp_path.
+every read and write patched (pin_fixtures.run_golden_scenario), so no
+database is reached and nothing is written outside tmp_path.
+
+The goldens come from capture_pin_goldens.py, which runs the same scenarios on
+the module as of a named commit, never the working tree. From ml/:
+
+    .venv/Scripts/python tests/capture_pin_goldens.py 58dc80249
+
+Re-capture from the original module whenever golden_days changes, then run
+this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
---plot; 1DTE rows on two days only. Fifteen dates, with days whose snapshots
-are late only, morning only (nothing near any lookup time), tied at a lookup
-time, or zero gamma, and a date with only 1DTE rows. The fake serves the
-streamed read in chunks of at most 37 rows, so days and snapshots straddle
-chunk boundaries.
+--plot; 1DTE rows on two days only. Sixteen dates, with days whose snapshots
+are late only, morning only (nothing near any lookup time), after the close
+(reached only by the last 0 vs 1 DTE fallback, 20:15), tied at a lookup time,
+or zero gamma, and a date with only 1DTE rows. The fake serves the streamed
+read in chunks of at most 37 rows, so days and snapshots straddle chunk
+boundaries.
 
 The comparison is exact: same text, same floats.
 """
@@ -21,7 +30,7 @@ import json
 from pathlib import Path
 
 import pytest
-from pin_fixtures import FakeStrikeDb, golden_days, run_main, split_sections
+from pin_fixtures import GOLDEN_SCENARIOS, run_golden_scenario, split_sections
 
 import pin_analysis
 
@@ -31,25 +40,19 @@ GOLDEN = json.loads(
     )
 )
 
-#: Scenario name: (which 1DTE rows golden_days keeps, whether --plot is on).
-SCENARIOS = {
-    "all_1dte_with_plots": ("all", True),
-    "no_1dte_with_plots": ("none", True),
-    "two_1dte_days": ("two", False),
-}
+#: The golden day whose snapshots only the 20:15 fallback reaches.
+AFTER_CLOSE_DATE = "2026-03-23"
 
 
-@pytest.fixture(scope="module", params=list(SCENARIOS))
+@pytest.fixture(scope="module", params=list(GOLDEN_SCENARIOS))
 def scenario(request, tmp_path_factory) -> tuple[str, dict]:
     """One run of main() per scenario, shared by the tests below."""
-    with_1dte, plot = SCENARIOS[request.param]
-    db = FakeStrikeDb(golden_days(with_1dte), chunk_rows=37)
     plot_dir = tmp_path_factory.mktemp(request.param)
-    return request.param, run_main(pin_analysis, db, plot=plot, plot_dir=plot_dir)
+    return request.param, run_golden_scenario(pin_analysis, request.param, plot_dir)
 
 
 def test_the_goldens_cover_every_scenario():
-    assert set(GOLDEN) == set(SCENARIOS)
+    assert set(GOLDEN) == set(GOLDEN_SCENARIOS)
 
 
 def test_stdout_matches_the_golden_section_by_section(scenario):
@@ -78,9 +81,20 @@ def test_the_full_scenario_reaches_the_dte_sections():
     """The goldens are only a check if sections 6 to 8 and the plots ran."""
     stdout = GOLDEN["all_1dte_with_plots"]["stdout"]
 
-    assert "13 common dates for comparison" in stdout
+    assert "14 common dates for comparison" in stdout
     assert "Per-day winner (prox-weighted centroid)" in stdout
     assert "CV accuracy:" in stdout
     assert "Strategy summary" in stdout
     assert "Saved: ml/plots/pin_composite.png" in stdout
     assert len(GOLDEN["all_1dte_with_plots"]["plots"]) == 5
+
+
+def test_the_after_close_day_reaches_sections_7_and_8():
+    """Its snapshots are found only at 20:15, the last step of SNAP_CASCADE."""
+    sections = split_sections(GOLDEN["all_1dte_with_plots"]["stdout"])
+
+    for title in (
+        "7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?",
+        "8. COMPOSITE STRATEGY BACKTEST",
+    ):
+        assert AFTER_CLOSE_DATE in sections[title], title

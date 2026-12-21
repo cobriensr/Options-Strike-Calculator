@@ -1,8 +1,9 @@
 """A synthetic strike_exposures table and a runner for pin_analysis.main.
 
-A helper module, not a test module: test_pin_golden.py and test_pin.py import
-it (ml/conftest.py puts ml/tests on sys.path) and pytest collects nothing
-here. Nothing here reaches a database, a store or the network.
+A helper module, not a test module: test_pin_golden.py, test_pin_loading.py
+and capture_pin_goldens.py import it (ml/conftest.py puts ml/tests on
+sys.path) and pytest collects nothing here. Nothing here reaches a database,
+a store or the network.
 
 `FakeStrikeDb` takes the place of `pandas.read_sql_query` for the
 `strike_exposures JOIN outcomes` read in `pin_analysis.load_strike_data`. It
@@ -324,16 +325,21 @@ MORNING_ONLY = ("14:30:00", "15:00:00", "15:20:00")
 #: Ties at 18:00 (17:58 and 18:02) and inside the 19:29 minute, a 19:44 that
 #: is 14 minutes from 19:30 and 16 from 20:00, and nothing near 19:00.
 GAPPY = ("16:05:00", "17:58:00", "18:02:00", "19:29:10", "19:29:50", "19:44:00")
+#: Nothing within 15 minutes of 19:30, 19:00 or 20:00, so of SNAP_CASCADE only
+#: its last step, 20:15, finds a snapshot. The 16:00 one comes first, so a cut
+#: that kept no 20:15 snapshot would not keep 20:20 by its first-snapshot
+#: fallback either, and the goldens would show it.
+AFTER_CLOSE = ("16:00:00", "20:20:00")
 
 
 def golden_days(with_1dte: str = "all") -> list[Day]:
-    """Fifteen trading days that reach every branch the loading change touches.
+    """Sixteen trading days that reach every branch the loading change touches.
 
     `with_1dte` is "all" (1DTE rows on most days, one day with none and one
     date with only 1DTE rows), "none" (no 1DTE rows at all) or "two" (1DTE
     rows on only two days).
     """
-    dates = [d.date() for d in pd.bdate_range("2026-03-02", periods=15)]
+    dates = [d.date() for d in pd.bdate_range("2026-03-02", periods=16)]
     rng = np.random.default_rng(20261220)
     days = []
     for i, date in enumerate(dates):
@@ -345,15 +351,17 @@ def golden_days(with_1dte: str = "all") -> list[Day]:
             2: LATE_ONLY,
             3: GAPPY,
             8: MORNING_ONLY,
+            15: AFTER_CLOSE,
         }.get(i, full)
         snapshots: dict[int, tuple[str, ...]] = {}
-        if i != 14:  # the last date has only 1DTE rows
+        if i != 14:  # one date has only 1DTE rows
             snapshots[0] = zero_dte
         if i != 7:  # one day has no 1DTE rows
             next_expiry = 3 if date.weekday() == 4 else 1
-            snapshots[next_expiry] = (
-                LATE_ONLY if i == 2 else (full if i % 2 == 0 else later)
-            )
+            snapshots[next_expiry] = {
+                2: LATE_ONLY,
+                15: AFTER_CLOSE,
+            }.get(i, full if i % 2 == 0 else later)
             if i == 5:  # two later expiries inside the 3-day window
                 snapshots[2] = later
         if with_1dte == "none":
@@ -376,6 +384,26 @@ def golden_days(with_1dte: str = "all") -> list[Day]:
 
 
 # ── Running main() against the fake ─────────────────────────
+
+
+#: The golden scenarios: name -> (which 1DTE rows golden_days keeps, --plot).
+GOLDEN_SCENARIOS = {
+    "all_1dte_with_plots": ("all", True),
+    "no_1dte_with_plots": ("none", True),
+    "two_1dte_days": ("two", False),
+}
+
+
+def run_golden_scenario(module, name: str, plot_dir: Path) -> dict:
+    """One golden scenario of `module.main()`, the fake serving 37-row chunks.
+
+    test_pin_golden.py checks the module under test with it, and
+    capture_pin_goldens.py captures the goldens from an older module with it,
+    so both run the same scenario. Chunks this small split days and snapshots.
+    """
+    with_1dte, plot = GOLDEN_SCENARIOS[name]
+    db = FakeStrikeDb(golden_days(with_1dte), chunk_rows=37)
+    return run_main(module, db, plot=plot, plot_dir=plot_dir)
 
 
 def run_main(module, db: FakeStrikeDb, *, plot: bool, plot_dir: Path) -> dict:
