@@ -359,3 +359,22 @@ On the 12-20 re-run all five failed; three now pass. No second re-run without th
 - **When:** 2026-12-22, 05:05–08:30 CT, from a session prompt scheduled before this session goes quiet. The re-run writes `ml_plot_analyses`, so it waits until after 05:00 CT. If the prompt doesn't fire, the run waits for the owner.
 - **Run:** POST `{"plots": ["gex_vs_range", "pin_settlement"]}`, then check them against Phase 3's flags and fail list. No charts change.
 - **Report:** each plot's result to the owner, plus an "As run" note here. No further re-run without the owner's go.
+
+### As run: Phases 4 and 5 (2026-12-21, CT)
+
+**Window.** The owner moved Phase 5 to the same day (15:55 CT, "yes"): run it if the change was live by 17:40 CT, otherwise leave it to the 05:12 prompt. It was live first, so the 05:12 prompt was cancelled.
+
+**Phase 4.**
+
+- The full-tier review (sonnet) passed with no issues.
+- The gate exited 0 at 16:52, on its second run. The first run's scripts suite died on a V8 worker crash with no failed assertion.
+- The commits were rebased onto 100461650, whose new commits touch none of these files, and pushed at about 16:55 as 545ef5ec0 and 8caad548e. Vercel reported "success" at 17:17.
+
+**Phase 5.** The re-run started 17:17:32 and returned HTTP 200 after 455 s, 2 of 2 done. The check flagged 9 sentences. A wider search for "stronger" found one more, which the flags miss when a sentence holds only one p.
+
+| Plot           | Result | Why                                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| gex_vs_range   | fail   | T10 held: the entry "points to a difference … but does not confirm any direction or specific cutoff". New slips: twice it calls gex_oi_t2's test "substantially" or "meaningfully stronger" than gex_oi_t1's, which the T1 bullet forbids. Earlier today's run of this plot obeyed that rule. Separately, "confirming that the EOD charm pattern alone does not define the risk" reads a chart. |
+| pin_settlement | fail   | T9 held: "the ±20 pt band is about BWB wing coverage, not a credit spread hold rate, and the 9:1 break-even does not apply". New slip: "the dense cluster near the origin confirms the tight central errors" puts "confirms" on a chart pattern, which the D1 bullet forbids.                                                                                                                   |
+
+Both targeted failures are gone, and each plot slipped on a rule that an earlier run had kept. The write-up call uses adaptive thinking, so its temperature can't be lowered, and each run phrases things afresh. No further re-run without the owner's go.
