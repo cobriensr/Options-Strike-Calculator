@@ -119,6 +119,10 @@ const STRIPPED_PLOTS = [
   'prev_day_transition',
 ];
 
+/** T4: the baseline bullet of section 1, which names the coin flip only for a call with two outcomes. */
+const BASELINE_BULLET =
+  "- Always compare against the relevant baseline: the up-day rate when a direction call is shown, break-even (90% win rate at 9:1) when a credit spread's win rate is at issue, and the coin flip (50%) only for a call with two outcomes, such as up or down. A hit rate inside a band, such as within 10 pts of settlement, has neither baseline: do not test it against 50% or set it against the 9:1 break-even, and compare it only with other methods' rates over the same days";
+
 describe('plot-analysis-prompts.ts', () => {
   // ============================================================
   // PLOT_ANALYSIS_SYSTEM_PROMPT — structural checks
@@ -274,6 +278,20 @@ describe('plot-analysis-prompts.ts', () => {
       expect(line).not.toMatch(/majority/i);
       expect(line).toContain('up-day rate');
       expect(line).toContain('coin flip (50%)');
+    });
+
+    // T4: the coin flip is for a call with two outcomes. A hit rate inside a
+    // band (within 10 pts of settlement) has neither baseline: it is not tested
+    // against 50% or set against the 9:1 break-even.
+    it('gives the coin flip only to a two-outcome call, and a band hit rate neither the 50% nor the 9:1 baseline', () => {
+      const line = PLOT_ANALYSIS_SYSTEM_PROMPT.split('\n').find((l) =>
+        l.startsWith('- Always compare against the relevant baseline'),
+      );
+
+      expect(line).toContain('only for a call with two outcomes');
+      expect(line).toContain('do not test it against 50%');
+      expect(line).toContain('set it against the 9:1 break-even');
+      expect(line).toBe(BASELINE_BULLET);
     });
 
     it('gives the deduplication example without the gamma_asymmetry figure', () => {
@@ -1919,7 +1937,40 @@ describe('plot-analysis-prompts.ts', () => {
     const SECTION_TWO_HEADING = '2. HOW SHOULD I APPLY THIS TO MY TRADING?';
 
     const D1_BULLET =
-      '- The section 2 rule on "validated", "significant" and "confirmed" holds in all three sections. Do not call a rule, a threshold, a mechanism or an accuracy figure confirmed, validated, proven, established or demonstrated unless a test in the data clears chance for it: a chart\'s look alone shows or suggests something, it does not confirm it, and a threshold that no test checked is a hypothesis. "Confirms" is fine for a fact read off the code or the data, such as a column that is empty after a date.';
+      '- The section 2 rule on "validated", "significant" and "confirmed" holds in all three sections. Do not call a rule, a threshold, a mechanism or an accuracy figure confirmed, validated, proven, established or demonstrated unless a test in the data clears chance for it: a chart\'s look alone shows or suggests something, it does not confirm it, and a threshold that no test checked is a hypothesis. "Confirms" is fine for a fact read off the code or the data, such as a column that is empty after a date, but never for a rate, a hit rate or any other figure, or for a pattern seen on a chart or on a few days: write "the stored rate", not "the confirmed rate" or "the data-confirmed rate".';
+
+    // T1 and T2 (docs/superpowers/specs/2026-12-20-plot-writeup-test-reading-
+    // and-pin-charts.md): what a test says, and quoting only stored tests.
+    const T1_BULLET =
+      "- A test says only what it tests. A Kruskal–Wallis or chi-square test across three or more groups says the groups are not all alike; it does not say which group differs or in which direction, so do not cite it for one group, a cutoff or a direction. Each top_range_predictors entry tests one feature across the day's range categories (NARROW, NORMAL, WIDE and EXTREME, where present), not across a plot's bins or regimes, so it says nothing about any bin or regime on a chart. Its p is unadjusted, one of the 10 best of every feature tested, so do not call one significant on that p alone, and say it is unadjusted when you quote it. Two p-values or two H values side by side are not a test that one feature is stronger than the other: give both, and say that no test in the data compares them.";
+
+    const T2_BULLET =
+      "- Quote only tests stored in the underlying data. Do not run a test or work out a p-value, an interval or a chance rate yourself, and do not call a result significant on one you worked out; the 2/sqrt(n) check on a correlation above, and any rough figure a plot's own guidance gives, are the only exceptions. Where the data stores no test, say so and call the pattern a hypothesis.";
+
+    it('section 1 carries the test-reading rules, T1 then T2, directly before the D1 bullet', () => {
+      const sectionOneStart = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '1. WHAT DOES THE DATA MEAN?',
+      );
+      const t1 = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(T1_BULLET);
+
+      expect(sectionOneStart).toBeGreaterThan(-1);
+      expect(t1).toBeGreaterThan(sectionOneStart);
+      // One contiguous run: T1, then T2, then the D1 bullet, a line each.
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
+        `${T1_BULLET}\n${T2_BULLET}\n${D1_BULLET}`,
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT.split(T1_BULLET)).toHaveLength(2);
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT.split(T2_BULLET)).toHaveLength(2);
+    });
+
+    it('no longer lets "confirms" stand for a rate or a pattern: the old exemption sentence is gone', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'such as a column that is empty after a date.',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
+        'but never for a rate, a hit rate or any other figure, or for a pattern seen on a chart or on a few days',
+      );
+    });
 
     it('section 1 ends with the one rule on validated, significant and confirmed, before section 2', () => {
       const sectionOneStart = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
@@ -1945,6 +1996,34 @@ describe('plot-analysis-prompts.ts', () => {
     it('leaves the section 2 rule on validated, significant and confirmed as it was', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
         '- Call a result validated, significant or confirmed only when its test clears chance: p<0.05, or a 95% interval that excludes the baseline. A large n or a large-looking gap alone does not make it so. Anything else is a hypothesis that needs more data, and you call it that. Never call a result "validated", "significant" or "confirmed" when its p is at or above 0.05; write "not significant" or "within chance" instead',
+      );
+    });
+
+    // T8: section 2 asks for a 9:1 figure only on a credit spread's win rate.
+    // Without it the Structure line and the threshold rule would require the
+    // 9:1 reading of a pin hit rate that the baseline bullet forbids.
+    it('asks for the 9:1 impact and the P&L figure only for a credit spread’s win rate', () => {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(SECTION_TWO_HEADING);
+      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '3. WHAT SHOULD I WATCH OUT FOR?',
+        start,
+      );
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const sectionTwo = PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+
+      expect(sectionTwo).toContain(
+        "(c) the expected impact on the 9:1 risk/reward equation when the rule is about a credit spread's win rate, or, for a pin or band hit rate, what it changes about placement, with no 9:1 figure.",
+      );
+      expect(sectionTwo).toContain(
+        "When recommending a threshold on a credit spread's win rate, compute the expected P&L impact: at 9:1 with $200 credit and $1,800 max loss, what does the accuracy at that threshold imply?",
+      );
+      // The old, unqualified wording is gone.
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        '(c) the expected impact on the 9:1 risk/reward equation.\n',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'When recommending a threshold, compute the expected P&L impact:',
       );
     });
 
@@ -2134,14 +2213,99 @@ describe('plot-analysis-prompts.ts', () => {
       expect(new Set(D2_ROWS.map((r) => r.plot)).size).toBe(14);
     });
 
+    /** The new text is in the row's block, under its tag, and the old text is gone from the whole prompt. */
+    const expectReworded = ({ plot, tag, old, next }: VerdictRow): void => {
+      const text = tagText(plotBlock(plot), tag);
+
+      expect(text).toContain(next);
+      expect(text).not.toContain(old);
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(old);
+    };
+
     it.each(D2_ROWS.map((row) => [row.plot, row.clause, row] as const))(
       '%s rewords "%s": the new text is in its block and the old text is gone',
-      (_plot, _clause, { plot, tag, old, next }) => {
-        const text = tagText(plotBlock(plot), tag);
+      (_plot, _clause, row) => {
+        expectReworded(row);
+      },
+    );
 
-        expect(text).toContain(next);
-        expect(text).not.toContain(old);
-        expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(old);
+    // T5 (docs/superpowers/specs/2026-12-20-plot-writeup-test-reading-and-
+    // pin-charts.md). The 12-20 re-run's five failing write-ups read a test as
+    // saying more than it does, or quoted one the data does not hold; these
+    // eight items invited it. The two (context) rows change a block's feature
+    // context; the rest change its guidance.
+    const T5_ROWS: VerdictRow[] = [
+      {
+        clause: 'MEDIUM tier holds every day with no 1DTE snapshot',
+        plot: 'pin_settlement',
+        tag: 'feature_context',
+        old: 'MEDIUM (orange, <= 20 pts)',
+        next: 'MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot)',
+      },
+      {
+        clause: 'the hit rate for BWB sweet-spot placement',
+        plot: 'pin_settlement',
+        tag: 'analysis_guidance',
+        old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
+        next: "what fraction of points fall within the green +/-10 pt band; the chart uses each day's 19:00 UTC snapshot, not the T-30min snapshot behind the stored pin_accuracy_by_method rates, so the two need not match; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance",
+      },
+      {
+        clause: 'the checkpoints are fixed UTC times',
+        plot: 'pin_time_decay',
+        tag: 'feature_context',
+        old: 'at 5 time checkpoints: T-4hr (12:00 ET), T-2hr (2:00 PM ET), T-1hr (3:00 PM ET), T-30min (3:30 PM ET), and Final snapshot (4:00 PM ET).',
+        next: 'at 5 checkpoints taken at fixed UTC times: T-4hr (16:00 UTC), T-2hr (18:00 UTC), T-1hr (19:00 UTC), T-30min (19:30 UTC) and Final snapshot (20:00 UTC). That is 12:00, 2:00, 3:00, 3:30 and 4:00 PM ET on daylight-time days, and an hour earlier on standard-time days (about November to early March).',
+      },
+      {
+        clause: 'the centroid is not a reliable predictor above 15 pts',
+        plot: 'pin_time_decay',
+        tag: 'analysis_guidance',
+        old: 'the final checkpoint distance — if it is still > 15 pts at the final snapshot, the gamma centroid is not a reliable settlement predictor for this dataset',
+        next: 'the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff',
+      },
+      {
+        clause: 'the earliest reliable BWB entry time',
+        plot: 'pin_time_decay',
+        tag: 'analysis_guidance',
+        old: 'the practical implication for BWB timing — the checkpoint where accuracy first drops below 10 pts determines the earliest reliable BWB entry time',
+        next: 'the practical implication for BWB timing, without naming an entry time: each checkpoint falls at a different ET time on standard-time and daylight-time days, the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis',
+      },
+      {
+        clause:
+          '+/-10 pt accuracy is the threshold for reliable BWB center placement',
+        plot: 'pin_composite',
+        tag: 'analysis_guidance',
+        old: 'the hit rate comparison — +/-10 pt accuracy is the threshold for reliable BWB center placement',
+        next: 'the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with both 0DTE and 1DTE data, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only',
+      },
+      {
+        clause: 'a clear GEX threshold below which range explodes',
+        plot: 'gex_vs_range',
+        tag: 'analysis_guidance',
+        old: 'whether there is a clear GEX threshold below which range explodes (the system uses -50B as "deep negative" — is that the right cutoff?)',
+        next: 'whether the chart suggests a GEX level below which range widens (the system uses -50B as "deep negative"); no test in the data checks -50B or any other cutoff, so treat every cutoff as a hypothesis',
+      },
+      {
+        clause: 'whether Wilson CIs overlap 50%',
+        plot: 'nope_direction_by_sign',
+        tag: 'analysis_guidance',
+        old: 'state the counts and whether Wilson CIs overlap 50%.',
+        next: 'state the counts; no interval is stored for these rates, so do not work one out: the stored Fisher p is the test of the sign split.',
+      },
+    ];
+
+    it('lists the 8 rows of T5, 5 plots', () => {
+      expect(T5_ROWS).toHaveLength(8);
+      expect(new Set(T5_ROWS.map((r) => r.plot)).size).toBe(5);
+      expect(T5_ROWS.filter((r) => r.tag === 'feature_context')).toHaveLength(
+        2,
+      );
+    });
+
+    it.each(T5_ROWS.map((row) => [row.plot, row.clause, row] as const))(
+      '%s rewords "%s": the new text is in its block and the old text is gone',
+      (_plot, _clause, row) => {
+        expectReworded(row);
       },
     );
 
@@ -2311,9 +2475,25 @@ describe('plot-analysis-prompts.ts', () => {
       );
     });
 
-    it('pin_time_decay block contains checkpoint data', () => {
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('T-4hr (12:00 ET)');
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain(
+    it('pin_time_decay block contains checkpoint data and the retitled chart', () => {
+      const block = plotBlock('pin_time_decay');
+
+      // The feature context names the checkpoints by their UTC times, as the
+      // code takes them.
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('T-4hr (16:00 UTC)');
+      expect(tagText(block, 'feature_context')).toContain(
+        'T-4hr (16:00 UTC), T-2hr (18:00 UTC), T-1hr (19:00 UTC), T-30min (19:30 UTC) and Final snapshot (20:00 UTC)',
+      );
+      // The excerpt copies CHECKPOINTS from pin_analysis.py as it is: its ET
+      // labels are the code's, and the feature context explains them.
+      expect(tagText(block, 'source_code')).toContain(
+        '"T-4hr (12:00 ET)": "16:00"',
+      );
+      // T6: the title matches the y label, in the copy and in the prompt.
+      expect(tagText(block, 'source_code')).toContain(
+        'ax.set_title("Avg Distance to Settlement by Checkpoint")',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
         'Settlement Prediction Improves Near Close',
       );
     });
