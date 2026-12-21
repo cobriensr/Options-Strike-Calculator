@@ -24,7 +24,7 @@ import itertools
 import socket
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import asyncpg
 import pytest
@@ -223,7 +223,11 @@ def boot_wait(monkeypatch):
 
     monkeypatch.setattr(db, "pause_or_stop", _pause)
     monkeypatch.setattr(db, "time", SimpleNamespace(monotonic=lambda: clock.t))
-    monkeypatch.setattr(db, "capture_message", _capture)
+    # Autospec'd: a keyword typo or a drifted signature in init_pool's call fails here,
+    # not at boot.
+    monkeypatch.setattr(
+        db, "capture_message", create_autospec(db.capture_message, side_effect=_capture)
+    )
     return wait
 
 
@@ -341,7 +345,8 @@ async def test_a_long_outage_reports_again_every_ten_minutes(boot_wait):
 
 @pytest.mark.asyncio
 async def test_every_failed_try_goes_through_the_rate_limited_logger(boot_wait, monkeypatch):
-    limiter = MagicMock()
+    # Autospec'd: the call keeps the logger's keyword-only signature (scope, kind, message).
+    limiter = create_autospec(db.rate_limited_log)
     monkeypatch.setattr(db, "rate_limited_log", limiter)
 
     await _init_pool_through([OSError("net down"), asyncpg.CannotConnectNowError("57P03"), None])
