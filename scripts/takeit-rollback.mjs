@@ -1,8 +1,8 @@
 // scripts/takeit-rollback.mjs
 // Usage:
 //   make takeit-rollback                                       (show current manifest)
-//   make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery-vYYYY-MM-DD.json
-//   make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom-vYYYY-MM-DD.json
+//   make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery_classifier_vYYYY-MM-DD.json
+//   make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom_classifier_vYYYY-MM-DD.json
 //
 // The bundle loader reads takeit/latest.json from Vercel Blob to discover
 // the active bundle paths. This script reads-modifies-writes that manifest

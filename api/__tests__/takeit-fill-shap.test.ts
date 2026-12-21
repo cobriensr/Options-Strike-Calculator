@@ -70,12 +70,16 @@ function enableSidecar() {
   process.env.SIDECAR_TAKEIT_SECRET = 'shh';
 }
 
+const FEATURES = { session_phase: 2, option_type_C: 1 };
+
 /**
  * A backlog row as the Neon driver returns it: `id` is a BIGSERIAL, which
- * arrives as a STRING (see enrich-lottery-outcomes.ts).
+ * arrives as a STRING (see enrich-lottery-outcomes.ts). `version` is what
+ * `takeit_model_version` holds: the bundle version, or that plus a
+ * `+backfill-strict-v1` style suffix.
  */
-function backlogRow(id: string) {
-  return { id, takeit_features: { session_phase: 2, option_type_C: 1 } };
+function backlogRow(id: string, version: unknown = 'v2026-05-23') {
+  return { id, takeit_features: FEATURES, takeit_model_version: version };
 }
 
 /** One sidecar result, echoing the id it was sent. */
@@ -97,11 +101,27 @@ function storedJson(id: string | number): string {
   return JSON.stringify({ positive: r.top_positive, negative: r.top_negative });
 }
 
-function sidecarOk(results: unknown[]) {
-  return new Response(JSON.stringify({ results }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
+/**
+ * A 200 answer. `unexplained` is left out unless given, which is what the
+ * sidecar did before it learned to name the rows it could not explain.
+ */
+function sidecarOk(results: unknown[], unexplained?: unknown[]) {
+  return new Response(
+    JSON.stringify({
+      results,
+      ...(unexplained === undefined ? {} : { unexplained }),
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+/** One `unexplained` entry, as the sidecar names a row it could not explain. */
+function unexplainedRow(
+  id: string,
+  version: string,
+  reason: 'unknown_version' | 'load_failed',
+) {
+  return { alert_id: id, version, reason };
 }
 
 function mockFetchOnce(response: Response | Error) {
@@ -109,6 +129,50 @@ function mockFetchOnce(response: Response | Error) {
   if (response instanceof Error) spy.mockRejectedValueOnce(response);
   else spy.mockResolvedValueOnce(response);
   return spy;
+}
+
+type AlertKind = 'lottery' | 'silentboom';
+
+/**
+ * Queue one leg's SELECT and, when `updated` is given, its UPDATE (the ids
+ * RETURNING hands back), with the other leg's SELECT empty. The lottery leg
+ * runs first, so its UPDATE is call 1; the silent-boom leg's is call 2.
+ */
+function queueLeg(
+  alertType: AlertKind,
+  selected: unknown[],
+  updated?: string[],
+) {
+  const queueUpdate = () => {
+    if (updated !== undefined) {
+      mockSql.mockResolvedValueOnce(updated.map((id) => ({ id })));
+    }
+  };
+  if (alertType === 'lottery') {
+    mockSql.mockResolvedValueOnce(selected);
+    queueUpdate();
+    mockSql.mockResolvedValueOnce([]);
+  } else {
+    mockSql.mockResolvedValueOnce([]);
+    mockSql.mockResolvedValueOnce(selected);
+    queueUpdate();
+  }
+}
+
+/** The UPDATE `queueLeg` queued for this leg. */
+const updateCall = (alertType: AlertKind) =>
+  sqlCall(alertType === 'lottery' ? 1 : 2);
+
+/** The JSON body the cron POSTed to the sidecar. */
+function sentBody(spy: ReturnType<typeof vi.spyOn>): {
+  alert_type: string;
+  rows: Array<{
+    alert_id: string;
+    features: unknown;
+    version: unknown;
+  }>;
+} {
+  return JSON.parse((spy.mock.calls[0]![1] as RequestInit).body as string);
 }
 
 async function runCron() {
@@ -320,6 +384,7 @@ describe('takeit-fill-shap cron', () => {
               ticker_bucket_SPY: 1,
               option_type_C: 1,
             },
+            takeit_model_version: 'v2026-05-23',
           },
         ]) // SELECT lottery
         .mockResolvedValueOnce([{ id: '42' }]) // UPDATE lottery ... RETURNING id
@@ -360,6 +425,7 @@ describe('takeit-fill-shap cron', () => {
               ticker_bucket_SPY: 1,
               option_type_C: 1,
             },
+            version: 'v2026-05-23',
           },
         ],
       });
@@ -369,7 +435,7 @@ describe('takeit-fill-shap cron', () => {
       enableSidecar();
       const ids = ['903', '902', '901'];
       mockSql
-        .mockResolvedValueOnce(ids.map(backlogRow)) // SELECT lottery
+        .mockResolvedValueOnce(ids.map((id) => backlogRow(id))) // SELECT lottery
         .mockResolvedValueOnce(ids.map((id) => ({ id }))) // UPDATE lottery
         .mockResolvedValueOnce([]); // SELECT silentboom
       mockFetchOnce(sidecarOk(ids.map((id) => shapResult(id))));
@@ -469,6 +535,266 @@ describe('takeit-fill-shap cron', () => {
         },
       });
       expect(reportedRun()).toMatchObject({ status: 'success', rows: 0 });
+    });
+  });
+
+  describe('model version sent to the sidecar', () => {
+    it('reads takeit_model_version in both SELECTs and skips rows without one', async () => {
+      enableSidecar();
+      mockSql.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+
+      await runCron();
+
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      for (const [n, table] of [
+        [0, 'lottery_finder_fires'],
+        [1, 'silent_boom_alerts'],
+      ] as const) {
+        const { text } = sqlCall(n);
+        expect(text).toContain(`FROM ${table}`);
+        expect(text).toContain(
+          'SELECT id, takeit_features, takeit_model_version',
+        );
+        expect(text).toContain('AND takeit_model_version IS NOT NULL');
+      }
+    });
+
+    it.each<AlertKind>(['lottery', 'silentboom'])(
+      'sends each %s row its stored version up to the first +',
+      async (alertType) => {
+        enableSidecar();
+        const ids = ['4', '3', '2', '1'];
+        queueLeg(
+          alertType,
+          [
+            backlogRow('4', 'v2026-05-23'),
+            backlogRow('3', 'v2026-05-23+backfill-strict-v1'),
+            backlogRow('2', 'v2026-06-01+a+b'),
+            backlogRow('1', 'v1.2.3_rc-1'),
+          ],
+          ids,
+        );
+        const fetchSpy = mockFetchOnce(
+          sidecarOk(ids.map((id) => shapResult(id))),
+        );
+
+        const res = await runCron();
+
+        expect(sentBody(fetchSpy)).toEqual({
+          alert_type: alertType,
+          rows: [
+            { alert_id: '4', features: FEATURES, version: 'v2026-05-23' },
+            { alert_id: '3', features: FEATURES, version: 'v2026-05-23' },
+            { alert_id: '2', features: FEATURES, version: 'v2026-06-01' },
+            { alert_id: '1', features: FEATURES, version: 'v1.2.3_rc-1' },
+          ],
+        });
+        expect(res._json).toMatchObject({ status: 'success', rows: 4 });
+        expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      },
+    );
+
+    it('sends a 64-character version, the longest the pattern allows', async () => {
+      enableSidecar();
+      const longest = 'a'.repeat(64);
+      queueLeg('lottery', [backlogRow('1', `${longest}+backfill`)], ['1']);
+      const fetchSpy = mockFetchOnce(sidecarOk([shapResult('1')]));
+
+      const res = await runCron();
+
+      expect(sentBody(fetchSpy).rows[0]!.version).toBe(longest);
+      expect(res._json).toMatchObject({ status: 'success', rows: 1 });
+    });
+  });
+
+  describe('a version the sidecar would refuse -> error (invalid_version)', () => {
+    it.each([
+      ['nothing before the +', '+backfill-strict-v1'],
+      ['an empty string', ''],
+      ['65 characters', 'a'.repeat(65)],
+      ['a space', 'v2026 05-23'],
+      ['a slash', 'takeit/v2026-05-23'],
+      ['a newline at the end', 'v2026-05-23\n'],
+      ['a null from the driver', null],
+    ])(
+      'does not send a row with %s, fails it, and still fills the others',
+      async (_label, bad) => {
+        enableSidecar();
+        queueLeg('lottery', [backlogRow('2', bad), backlogRow('1')], ['1']);
+        const fetchSpy = mockFetchOnce(sidecarOk([shapResult('1')]));
+
+        const res = await runCron();
+
+        // The bad row never leaves the function; the good one is written.
+        expect(sentBody(fetchSpy).rows.map((r) => r.alert_id)).toEqual(['1']);
+        expect(updateCall('lottery').values).toEqual([
+          ['1'],
+          [storedJson('1')],
+        ]);
+        expect(res._status).toBe(200);
+        expect(res._json).toMatchObject({
+          status: 'error',
+          rows: 1,
+          message: 'lottery: invalid_version',
+          lottery: {
+            status: 'error',
+            reason: 'invalid_version',
+            scanned: 2,
+            updated: 1,
+            failed: 1,
+          },
+          silentboom: { status: 'success' },
+        });
+        expect(ownMessages()).toHaveLength(1);
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'takeit.shap_fill.invalid_version',
+          {
+            level: 'error',
+            extra: {
+              alertType: 'lottery',
+              ids: ['2'],
+              versions: [String(bad)],
+            },
+          },
+        );
+        expectStatusErrorEvent();
+        expect(reportedRun()).toMatchObject({
+          status: 'error',
+          rows: 1,
+          message: 'lottery: invalid_version',
+        });
+      },
+    );
+
+    it('names a bad version in the Sentry message no longer than 80 characters, once per distinct value', async () => {
+      enableSidecar();
+      const fetchSpy = vi.spyOn(global, 'fetch');
+      const junk = `x y${'z'.repeat(200)}`;
+      queueLeg('lottery', [
+        backlogRow('3', junk),
+        backlogRow('2', junk),
+        backlogRow('1', ' '),
+      ]);
+
+      await runCron();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.invalid_version',
+        {
+          level: 'error',
+          extra: {
+            alertType: 'lottery',
+            ids: ['3', '2', '1'],
+            versions: [junk.slice(0, 80), ' '],
+          },
+        },
+      );
+    });
+
+    it('makes no sidecar call when every row is invalid, and still reports error', async () => {
+      // The empty-request early return is for a batch with nothing to send
+      // and nothing wrong; a batch with nothing LEFT to send is not that.
+      enableSidecar();
+      const fetchSpy = vi.spyOn(global, 'fetch');
+      queueLeg('lottery', [backlogRow('2', '+x'), backlogRow('1', '')]);
+
+      const res = await runCron();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(mockSql).toHaveBeenCalledTimes(2); // two SELECTs, no UPDATE
+      expect(res._json).toMatchObject({
+        status: 'error',
+        rows: 0,
+        message: 'lottery: invalid_version',
+        lottery: {
+          status: 'error',
+          reason: 'invalid_version',
+          scanned: 2,
+          updated: 0,
+          failed: 2,
+        },
+        silentboom: { status: 'success' },
+      });
+      expect(ownMessages()).toHaveLength(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.invalid_version',
+        {
+          level: 'error',
+          extra: {
+            alertType: 'lottery',
+            ids: ['2', '1'],
+            versions: ['+x', ''],
+          },
+        },
+      );
+      expectStatusErrorEvent();
+      expect(reportedRun()).toMatchObject({ status: 'error', rows: 0 });
+    });
+
+    it('files one invalid_version message per leg, each naming its own alert type', async () => {
+      enableSidecar();
+      const fetchSpy = vi.spyOn(global, 'fetch');
+      mockSql
+        .mockResolvedValueOnce([backlogRow('2', '+x')])
+        .mockResolvedValueOnce([backlogRow('9', 'v 1')]);
+
+      const res = await runCron();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(res._json).toMatchObject({
+        status: 'error',
+        message: 'lottery: invalid_version; silentboom: invalid_version',
+      });
+      expect(ownMessages()).toHaveLength(2);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.invalid_version',
+        expect.objectContaining({
+          extra: expect.objectContaining({ alertType: 'lottery', ids: ['2'] }),
+        }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.invalid_version',
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            alertType: 'silentboom',
+            ids: ['9'],
+          }),
+        }),
+      );
+    });
+
+    it('keeps the invalid_version error when the call for the other rows also fails', async () => {
+      enableSidecar();
+      queueLeg('lottery', [backlogRow('2', 'v 1'), backlogRow('1')]);
+      mockFetchOnce(new Error('ECONNREFUSED'));
+
+      const res = await runCron();
+
+      // Worst of error (invalid_version) and partial (sidecar_unreachable);
+      // both reasons stay visible in the message and the leg.
+      expect(res._json).toMatchObject({
+        status: 'error',
+        message: 'lottery: invalid_version,sidecar_unreachable',
+        lottery: {
+          status: 'error',
+          reason: 'invalid_version,sidecar_unreachable',
+          scanned: 2,
+          updated: 0,
+          failed: 2,
+        },
+      });
+      expect(mockSql).toHaveBeenCalledTimes(2); // no UPDATE
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.invalid_version',
+        expect.objectContaining({ level: 'error' }),
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.sidecar_unreachable',
+        expect.objectContaining({ level: 'warning' }),
+      );
+      expectStatusErrorEvent();
+      expect(reportedRun()).toMatchObject({ status: 'error' });
     });
   });
 
@@ -860,6 +1186,434 @@ describe('takeit-fill-shap cron', () => {
 
       expect(sqlCall(1).values).toEqual([['3'], [storedJson('3')]]);
     });
+  });
+
+  describe('rows the sidecar could not explain (unexplained)', () => {
+    it.each([
+      ['no unexplained key (the sidecar before it named them)', undefined],
+      ['an empty unexplained list', []],
+    ])('still parses a response with %s', async (_label, unexplained) => {
+      enableSidecar();
+      queueLeg('lottery', [backlogRow('1')], ['1']);
+      mockFetchOnce(sidecarOk([shapResult('1')], unexplained));
+
+      const res = await runCron();
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 1,
+        lottery: { status: 'success', updated: 1, failed: 0 },
+      });
+      expect(res._json).not.toHaveProperty('message');
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(reportedRun()).toMatchObject({ status: 'success', rows: 1 });
+    });
+
+    it.each<AlertKind>(['lottery', 'silentboom'])(
+      'unknown_version on a %s row: error + Sentry error naming the version, only the explained rows written',
+      async (alertType) => {
+        enableSidecar();
+        queueLeg(
+          alertType,
+          [
+            backlogRow('3'),
+            backlogRow('2', 'v2026-04-01+backfill-strict-v1'),
+            backlogRow('1'),
+          ],
+          ['3', '1'],
+        );
+        mockFetchOnce(
+          sidecarOk(
+            [shapResult('3'), shapResult('1')],
+            [unexplainedRow('2', 'v2026-04-01', 'unknown_version')],
+          ),
+        );
+
+        const res = await runCron();
+
+        expect(res._status).toBe(200);
+        expect(res._json).toMatchObject({
+          status: 'error',
+          rows: 2,
+          message: `${alertType}: unknown_version`,
+          [alertType]: {
+            status: 'error',
+            reason: 'unknown_version',
+            scanned: 3,
+            updated: 2,
+            failed: 1,
+            alreadyFilled: 0,
+          },
+        });
+        // The unexplained row stays IS NULL: it is not in the UPDATE.
+        expect(updateCall(alertType).values).toEqual([
+          ['3', '1'],
+          [storedJson('3'), storedJson('1')],
+        ]);
+        // Reported once, with the version it was SENT under (suffix cut).
+        expect(ownMessages()).toHaveLength(1);
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'takeit.shap_fill.unknown_version',
+          {
+            level: 'error',
+            extra: { alertType, versions: ['v2026-04-01'], ids: ['2'] },
+          },
+        );
+        expectStatusErrorEvent();
+        expect(reportedRun()).toMatchObject({ status: 'error', rows: 2 });
+      },
+    );
+
+    it('names each unknown version once, however many rows carry it', async () => {
+      enableSidecar();
+      queueLeg('lottery', [
+        backlogRow('3', 'v2026-04-01'),
+        backlogRow('2', 'v2026-04-01'),
+        backlogRow('1', 'v2026-03-01'),
+      ]);
+      mockFetchOnce(
+        sidecarOk(
+          [],
+          [
+            unexplainedRow('3', 'v2026-04-01', 'unknown_version'),
+            unexplainedRow('2', 'v2026-04-01', 'unknown_version'),
+            unexplainedRow('1', 'v2026-03-01', 'unknown_version'),
+          ],
+        ),
+      );
+
+      const res = await runCron();
+
+      expect(res._json).toMatchObject({
+        status: 'error',
+        lottery: { reason: 'unknown_version', updated: 0, failed: 3 },
+      });
+      expect(mockSql).toHaveBeenCalledTimes(2); // nothing explained: no UPDATE
+      expect(ownMessages()).toHaveLength(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.unknown_version',
+        {
+          level: 'error',
+          extra: {
+            alertType: 'lottery',
+            versions: ['v2026-04-01', 'v2026-03-01'],
+            ids: ['3', '2', '1'],
+          },
+        },
+      );
+    });
+
+    it.each<AlertKind>(['lottery', 'silentboom'])(
+      'load_failed on a %s row: partial and no message of its own (the sidecar filed the exception), only the explained rows written',
+      async (alertType) => {
+        enableSidecar();
+        queueLeg(
+          alertType,
+          [backlogRow('3'), backlogRow('2', 'v2026-04-01'), backlogRow('1')],
+          ['3', '1'],
+        );
+        mockFetchOnce(
+          sidecarOk(
+            [shapResult('3'), shapResult('1')],
+            [unexplainedRow('2', 'v2026-04-01', 'load_failed')],
+          ),
+        );
+
+        const res = await runCron();
+
+        expect(res._status).toBe(200);
+        expect(res._json).toMatchObject({
+          status: 'partial',
+          rows: 2,
+          message: `${alertType}: load_failed`,
+          [alertType]: {
+            status: 'partial',
+            reason: 'load_failed',
+            scanned: 3,
+            updated: 2,
+            failed: 1,
+          },
+        });
+        expect(updateCall(alertType).values).toEqual([
+          ['3', '1'],
+          [storedJson('3'), storedJson('1')],
+        ]);
+        // Nothing from the cron: the sidecar already filed the exception,
+        // and a partial run raises no cron_health event.
+        expect(Sentry.captureMessage).not.toHaveBeenCalled();
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+        expect(reportedRun()).toMatchObject({
+          status: 'partial',
+          rows: 2,
+          message: `${alertType}: load_failed`,
+        });
+      },
+    );
+
+    it('is error when one version is unknown and another failed to load', async () => {
+      enableSidecar();
+      queueLeg(
+        'lottery',
+        [
+          backlogRow('3', 'v2026-04-01'),
+          backlogRow('2', 'v2026-03-01'),
+          backlogRow('1'),
+        ],
+        ['1'],
+      );
+      mockFetchOnce(
+        sidecarOk(
+          [shapResult('1')],
+          [
+            unexplainedRow('3', 'v2026-04-01', 'load_failed'),
+            unexplainedRow('2', 'v2026-03-01', 'unknown_version'),
+          ],
+        ),
+      );
+
+      const res = await runCron();
+
+      // The worst of the two, with both reasons kept, worst first.
+      expect(res._json).toMatchObject({
+        status: 'error',
+        message: 'lottery: unknown_version,load_failed',
+        lottery: {
+          status: 'error',
+          reason: 'unknown_version,load_failed',
+          updated: 1,
+          failed: 2,
+        },
+      });
+      // The message names only the version that is missing, not the one
+      // that merely failed to load.
+      expect(ownMessages()).toHaveLength(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.unknown_version',
+        {
+          level: 'error',
+          extra: {
+            alertType: 'lottery',
+            versions: ['v2026-03-01'],
+            ids: ['2'],
+          },
+        },
+      );
+      expectStatusErrorEvent();
+    });
+
+    it('matches a numeric echoed alert_id in unexplained to the string id the driver returned', async () => {
+      enableSidecar();
+      queueLeg('lottery', [backlogRow('2', 'v2026-04-01')]);
+      mockFetchOnce(
+        sidecarOk(
+          [],
+          [{ alert_id: 2, version: 'v2026-04-01', reason: 'load_failed' }],
+        ),
+      );
+
+      const res = await runCron();
+
+      // Counted as unexplained, not as a row missing from the answer.
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        lottery: { reason: 'load_failed', failed: 1 },
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('still warns rows_missing for a row in neither list, and keeps both reasons', async () => {
+      enableSidecar();
+      queueLeg(
+        'lottery',
+        [backlogRow('3'), backlogRow('2', 'v2026-04-01'), backlogRow('1')],
+        ['3'],
+      );
+      mockFetchOnce(
+        sidecarOk(
+          [shapResult('3')],
+          [unexplainedRow('2', 'v2026-04-01', 'load_failed')],
+        ),
+      );
+
+      const res = await runCron();
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        rows: 1,
+        message: 'lottery: load_failed,rows_missing',
+        lottery: {
+          status: 'partial',
+          reason: 'load_failed,rows_missing',
+          scanned: 3,
+          updated: 1,
+          failed: 2,
+        },
+      });
+      expect(ownMessages()).toHaveLength(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.rows_missing',
+        {
+          level: 'warning',
+          extra: {
+            alertType: 'lottery',
+            requested: 3,
+            answered: 1,
+            unexplained: 1,
+          },
+        },
+      );
+    });
+
+    it('does not let an unexplained entry for a row it never sent hide a missing one', async () => {
+      enableSidecar();
+      queueLeg('lottery', [backlogRow('3')]);
+      mockFetchOnce(
+        sidecarOk([], [unexplainedRow('999', 'v2026-04-01', 'load_failed')]),
+      );
+
+      const res = await runCron();
+
+      expect(res._json).toMatchObject({
+        status: 'partial',
+        message: 'lottery: rows_missing',
+        lottery: { reason: 'rows_missing', updated: 0, failed: 1 },
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.rows_missing',
+        expect.objectContaining({
+          extra: expect.objectContaining({
+            requested: 1,
+            answered: 0,
+            unexplained: 0,
+          }),
+        }),
+      );
+    });
+
+    it('writes a row the sidecar both explained and listed as unexplained, and does not count it failed', async () => {
+      enableSidecar();
+      queueLeg('lottery', [backlogRow('1')], ['1']);
+      mockFetchOnce(
+        sidecarOk(
+          [shapResult('1')],
+          [unexplainedRow('1', 'v2026-05-23', 'load_failed')],
+        ),
+      );
+
+      const res = await runCron();
+
+      expect(updateCall('lottery').values).toEqual([['1'], [storedJson('1')]]);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        lottery: { updated: 1, failed: 0 },
+      });
+    });
+
+    it('does not let a Neon blip on the UPDATE hide an unknown_version: the leg is error', async () => {
+      enableSidecar();
+      const blip = new Error('fetch failed');
+      mockSql
+        .mockResolvedValueOnce([
+          backlogRow('2', 'v2026-04-01'),
+          backlogRow('1'),
+        ])
+        .mockRejectedValueOnce(blip) // UPDATE lottery
+        .mockResolvedValueOnce([]); // SELECT silentboom
+      mockFetchOnce(
+        sidecarOk(
+          [shapResult('1')],
+          [unexplainedRow('2', 'v2026-04-01', 'unknown_version')],
+        ),
+      );
+
+      const res = await runCron();
+
+      // partial (blip) vs error (unknown_version): the worse one wins.
+      expect(res._json).toMatchObject({
+        status: 'error',
+        rows: 0,
+        message: 'lottery: unknown_version,db_write_failed',
+        lottery: {
+          status: 'error',
+          reason: 'unknown_version,db_write_failed',
+          scanned: 2,
+          updated: 0,
+          failed: 2,
+        },
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'takeit.shap_fill.unknown_version',
+        expect.objectContaining({ level: 'error' }),
+      );
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        blip,
+        expect.objectContaining({ level: 'warning' }),
+      );
+      expectStatusErrorEvent();
+      expect(reportedRun()).toMatchObject({ status: 'error', rows: 0 });
+    });
+
+    it.each([
+      ['unexplained is not a list', { results: [], unexplained: 'nope' }],
+      [
+        'an entry without alert_id',
+        {
+          results: [],
+          unexplained: [{ version: 'v1', reason: 'load_failed' }],
+        },
+      ],
+      [
+        'an entry without a reason',
+        { results: [], unexplained: [{ alert_id: '1', version: 'v1' }] },
+      ],
+      [
+        'an entry with a reason outside the contract',
+        {
+          results: [],
+          unexplained: [
+            { alert_id: '1', version: 'v1', reason: 'cosmic_rays' },
+          ],
+        },
+      ],
+      [
+        'an entry whose version is not a string',
+        {
+          results: [],
+          unexplained: [{ alert_id: '1', version: 7, reason: 'load_failed' }],
+        },
+      ],
+    ])(
+      'reports error when a 200 body has a malformed unexplained list: %s',
+      async (_label, payload) => {
+        enableSidecar();
+        queueLeg('lottery', [backlogRow('1')]);
+        mockFetchOnce(
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+
+        const res = await runCron();
+
+        expect(res._json).toMatchObject({
+          status: 'error',
+          lottery: {
+            status: 'error',
+            reason: 'sidecar_malformed_response',
+            updated: 0,
+            failed: 1,
+          },
+        });
+        expect(mockSql).toHaveBeenCalledTimes(2); // nothing written
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          'takeit.shap_fill.sidecar_malformed_response',
+          expect.objectContaining({ level: 'error' }),
+        );
+        expectStatusErrorEvent();
+        expect(reportedRun()).toMatchObject({ status: 'error' });
+      },
+    );
   });
 
   describe('DB failures', () => {
