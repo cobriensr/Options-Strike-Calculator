@@ -256,22 +256,49 @@ describe('isUsIncorporation', () => {
     'WY',
   ];
 
+  // SEC's page lists "UNITED STATES" (X1) with the states, and files the
+  // territories under "Other Countries".
+  const DC_AND_UNITED_STATES = ['DC', 'X1'];
+  const TERRITORIES = [
+    ['GU', 'Guam'],
+    ['PR', 'Puerto Rico'],
+    ['VI', 'Virgin Islands, U.S.'],
+    ['B5', 'American Samoa'],
+    ['1V', 'Northern Mariana Islands'],
+    ['2J', 'United States Minor Outlying Islands'],
+  ] as const;
+
   it('accepts the 50 state codes', () => {
     expect(STATES).toHaveLength(50);
     for (const code of STATES) expect(isUsIncorporation(code)).toBe(true);
   });
 
-  it.each(['DC', 'PR', 'VI', 'GU', 'AS', 'MP'])(
-    'accepts %s, the District or a US territory',
-    (code) => {
-      expect(isUsIncorporation(code)).toBe(true);
-    },
-  );
+  it.each(DC_AND_UNITED_STATES)('accepts %s', (code) => {
+    expect(isUsIncorporation(code)).toBe(true);
+  });
+
+  it.each(TERRITORIES)('accepts the territory %s (%s)', (code) => {
+    expect(isUsIncorporation(code)).toBe(true);
+  });
+
+  it('accepts exactly the 58 codes: 50 states, DC, X1 and 6 territories', () => {
+    const all = [
+      ...STATES,
+      ...DC_AND_UNITED_STATES,
+      ...TERRITORIES.map(([code]) => code),
+    ];
+    expect(all).toHaveLength(58);
+    expect(new Set(all).size).toBe(58);
+    for (const code of all) expect(isUsIncorporation(code)).toBe(true);
+  });
 
   it.each([
     ['a UK company', 'L2'],
     ['a Cayman company', 'K3'],
     ['Alberta', 'A0'],
+    ['Canada, federal', 'Z4'],
+    ['not an EDGAR code: American Samoa is B5', 'AS'],
+    ['not an EDGAR code: the Northern Marianas are 1V', 'MP'],
     ['a blank code', ''],
     ['a blank-space code', ' '],
     ['a lowercase state', 'de'],
@@ -503,26 +530,34 @@ describe('the window', () => {
     expect(requestedPaths()).toEqual([MAIN, page(1), page(2)]);
   });
 
-  it('reads 24 months when the state is a US one, from the same pages', async () => {
-    reply(
-      MAIN,
-      submission({
-        state: 'DE',
-        recent: [{ form: '10-K', filingDate: '2026-02-20' }],
-        files: [
-          fileRef(1, '2023-01-01', '2025-12-15'),
-          fileRef(2, '2021-12-17', '2022-12-31'),
-          fileRef(3, '1999-01-01', '2021-12-16'),
-        ],
-      }),
-    );
-    reply(page(1), columns([{ form: '8-K', filingDate: '2025-01-01' }]));
+  it.each([
+    ['a state', 'DE'],
+    ['"United States" (X1)', 'X1'],
+    ['a territory (Guam)', 'GU'],
+  ])(
+    'reads 24 months when the state is %s, from the same pages',
+    async (_label, state) => {
+      reply(
+        MAIN,
+        submission({
+          state,
+          recent: [{ form: '10-K', filingDate: '2026-02-20' }],
+          files: [
+            fileRef(1, '2023-01-01', '2025-12-15'),
+            fileRef(2, '2021-12-17', '2022-12-31'),
+            fileRef(3, '1999-01-01', '2021-12-16'),
+          ],
+        }),
+      );
+      reply(page(1), columns([{ form: '8-K', filingDate: '2025-01-01' }]));
 
-    const projection = await lookup();
+      const projection = await lookup();
 
-    expect(projection.windowMonths).toBe(24);
-    expect(requestedPaths()).toEqual([MAIN, page(1)]);
-  });
+      expect(projection.windowMonths).toBe(24);
+      expect(projection.stateOfIncorporation).toBe(state);
+      expect(requestedPaths()).toEqual([MAIN, page(1)]);
+    },
+  );
 
   it.each([
     ['blank', ''],
@@ -1248,6 +1283,34 @@ describe('the Redis cache', () => {
     expect(mockGet).toHaveBeenCalledWith(CACHE_KEY);
     expect(mockSet).toHaveBeenCalledTimes(1);
     expect(mockSet).toHaveBeenCalledWith(CACHE_KEY, projection, { ex: 3600 });
+  });
+
+  it('serves a cached projection that holds all five watched forms, and refuses an unwatched key', async () => {
+    serve([
+      { form: '10-K', filingDate: '2026-02-20' },
+      { form: '10-Q', filingDate: '2026-11-05' },
+      { form: 'DEF 14A', filingDate: '2026-04-10' },
+      { form: '20-F', filingDate: '2026-03-30' },
+      { form: '40-F', filingDate: '2026-03-01' },
+    ]);
+    const stored = JSON.parse(JSON.stringify(await lookup())) as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(stored.latestByForm as object)).toHaveLength(5);
+    fetchMock.mockClear();
+
+    mockGet.mockResolvedValueOnce(stored);
+    expect(await lookup()).toEqual(stored);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const kt = (stored.latestByForm as Record<string, unknown>)['10-K'];
+    mockGet.mockResolvedValueOnce({
+      ...stored,
+      latestByForm: { '10-KT': kt },
+    });
+    await lookup();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('fetches fresh when the cached value fails its schema', async () => {

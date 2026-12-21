@@ -82,10 +82,15 @@ const FOREIGN_WINDOW_MONTHS = 60;
 const YOUNG_CIK_MONTHS = 60;
 
 /**
- * EDGAR's state codes for a US incorporation: the 50 states, the District of
- * Columbia and the territories SEC's list names. Source: SEC, "EDGAR State and
- * Country Codes", https://www.sec.gov/edgar/searchedgar/edgarstatecodes.htm.
- * Anything else, a foreign code or a blank, is not a US incorporation.
+ * EDGAR's codes for a US incorporation, 58 in all: the 50 states, `DC`, `X1`
+ * (the page's "UNITED STATES" entry, in its "States" section) and the six
+ * territories, which the page files under "Other Countries": `GU` Guam, `PR`
+ * Puerto Rico, `VI` Virgin Islands (U.S.), `B5` American Samoa, `1V` Northern
+ * Mariana Islands and `2J` United States Minor Outlying Islands. (`AS` and `MP`
+ * are not EDGAR codes.) Source: SEC, "EDGAR State and Country Codes",
+ * https://www.sec.gov/submit-filings/filer-support-resources/edgar-state-country-codes
+ * (last reviewed or updated June 5, 2024; checked 2026-12-20). Anything else,
+ * a foreign code or a blank, is not a US incorporation.
  */
 const US_INCORPORATION_CODES: ReadonlySet<string> = new Set([
   'AL',
@@ -138,13 +143,16 @@ const US_INCORPORATION_CODES: ReadonlySet<string> = new Set([
   'WV',
   'WI',
   'WY',
-  // The District of Columbia and the territories.
+  // The District of Columbia, and "United States" itself.
   'DC',
+  'X1',
+  // The territories.
+  'GU',
   'PR',
   'VI',
-  'GU',
-  'AS',
-  'MP',
+  'B5',
+  '1V',
+  '2J',
 ]);
 
 /** `SEC_USER_AGENT` is not set. A setup fault, so not an `EdgarError`. */
@@ -221,7 +229,10 @@ export interface FilingRow {
   acceptanceDateTime: string;
 }
 
-export type WatchedForm = '10-K' | '10-Q' | 'DEF 14A' | '20-F' | '40-F';
+/** The forms `latestByForm` reports. The type, the lookup below and the cache schema all derive from this one list. */
+const WATCHED_FORMS = ['10-K', '10-Q', 'DEF 14A', '20-F', '40-F'] as const;
+
+export type WatchedForm = (typeof WATCHED_FORMS)[number];
 
 export interface SubmissionsProjection {
   cik: string;
@@ -239,14 +250,17 @@ export interface SubmissionsProjection {
   fetchedAt: string;
 }
 
-/** The form a filing counts as for `latestByForm`; any other form, an amendment included, counts for none. */
-const WATCHED_FORM_OF: ReadonlyMap<string, WatchedForm> = new Map([
-  ['10-K', '10-K'],
+/**
+ * The form a filing counts as for `latestByForm`: each watched form counts as
+ * itself and a `10-KT` counts as a `10-K`. Any other form, an amendment
+ * included, counts for none.
+ */
+const WATCHED_FORM_OF: ReadonlyMap<string, WatchedForm> = new Map<
+  string,
+  WatchedForm
+>([
+  ...WATCHED_FORMS.map((form): [string, WatchedForm] => [form, form]),
   ['10-KT', '10-K'],
-  ['10-Q', '10-Q'],
-  ['DEF 14A', 'DEF 14A'],
-  ['20-F', '20-F'],
-  ['40-F', '40-F'],
 ]);
 
 const DateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -320,16 +334,13 @@ const ProjectionSchema: z.ZodType<SubmissionsProjection> = z.object({
   windowMonths: z.union([z.literal(24), z.literal(60)]),
   filings: z.array(FilingRowSchema),
   firstFilingDate: DateString.nullable(),
-  latestByForm: z.partialRecord(
-    z.enum(['10-K', '10-Q', 'DEF 14A', '20-F', '40-F']),
-    FilingRowSchema,
-  ),
+  latestByForm: z.partialRecord(z.enum(WATCHED_FORMS), FilingRowSchema),
   fetchedAt: z.string(),
 });
 
 /**
- * Whether an EDGAR state-of-incorporation code is a US one (a state, DC or a
- * territory). A foreign code, a blank or null is not.
+ * Whether an EDGAR state-of-incorporation code is a US one (a state, `DC`,
+ * `X1` or a territory; 58 codes). A foreign code, a blank or null is not.
  */
 export function isUsIncorporation(code: string | null): boolean {
   return code !== null && US_INCORPORATION_CODES.has(code);
