@@ -1,4 +1,4 @@
-"""Hard-bounded awaits for the shutdown path.
+"""Hard-bounded awaits for the shutdown path, and the stop-aware pause for boot and outage waits.
 
 ``asyncio.wait_for`` cannot give a hard bound. At its deadline it cancels the
 inner awaitable and then waits for it to finish unwinding, so work that will
@@ -78,7 +78,8 @@ async def pause_or_stop(stop: asyncio.Event, seconds: float) -> bool:
 
     The pause's own timeout is the only thing suppressed: a cancelled caller
     still gets its ``CancelledError``. ``stop.wait()`` unwinds at once when
-    ``wait_for`` cancels it, so nothing is left behind.
+    ``wait_for`` cancels it, so nothing is left behind. A zero or negative
+    ``seconds`` does not wait: it returns ``stop.is_set()`` straight away.
     """
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(stop.wait(), timeout=seconds)

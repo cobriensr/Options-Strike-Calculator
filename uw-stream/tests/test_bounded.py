@@ -155,12 +155,19 @@ async def test_cancelling_the_caller_cancels_the_work():
     await asyncio.wait_for(cancelled.wait(), timeout=1.0)
 
 
+def _no_task_left_behind() -> None:
+    # The autouse fixture above only drains bounded._unwinding, which pause_or_stop never
+    # touches. This is the check that its inner stop.wait() really is gone.
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
 async def test_pause_or_stop_waits_the_time_when_stop_stays_clear():
     started = time.monotonic()
 
     assert await bounded.pause_or_stop(asyncio.Event(), 0.05) is False
     # Not a no-op: the whole pause elapsed. A little under 0.05 s allows for clock granularity.
     assert time.monotonic() - started >= 0.04
+    _no_task_left_behind()
 
 
 async def test_pause_or_stop_returns_true_as_soon_as_stop_is_set():
@@ -189,3 +196,20 @@ async def test_pause_or_stop_does_not_swallow_the_callers_cancellation():
 
     with pytest.raises(asyncio.CancelledError):
         await caller
+    _no_task_left_behind()
+
+
+@pytest.mark.parametrize("stop_is_set", [False, True])
+@pytest.mark.parametrize("seconds", [0.0, -1.0])
+async def test_pause_or_stop_with_no_time_left_returns_the_stop_state_at_once(
+    seconds: float, stop_is_set: bool
+):
+    # Later callers pass a computed remainder that can reach zero or go negative.
+    stop = asyncio.Event()
+    if stop_is_set:
+        stop.set()
+    started = time.monotonic()
+
+    assert await bounded.pause_or_stop(stop, seconds) is stop_is_set
+    assert time.monotonic() - started < 1.0
+    _no_task_left_behind()
