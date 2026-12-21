@@ -22,11 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib
-import inspect
 import json
 import math
-import pkgutil
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -38,14 +35,7 @@ import asyncpg.exceptions._base
 import pytest
 
 import db
-import handlers
 import handlers.base as base_mod
-from channel_registry import (
-    EXACT_CHANNEL_NAMES,
-    PREFIX_CHANNEL_NAMES,
-    handler_class_for_channel,
-)
-from config import _LOTTERY_TICKERS
 from db import is_row_data_error
 from handlers.base import Handler
 from handlers.flow_alerts import _COLUMNS as _FLOW_ALERT_COLUMNS
@@ -56,6 +46,7 @@ from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
 from handlers.net_flow import NetFlowHandler
 from handlers.night_hold import NightHoldHandler
 from state import state
+from tests.handler_scan import handler_classes, registered_handler_names
 
 _exc = asyncpg.exceptions
 
@@ -1205,47 +1196,8 @@ _ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
 }
 
 
-def _handler_classes() -> dict[str, type[Handler]]:
-    """Every concrete ``Handler`` subclass defined in ``src/handlers/``, by dotted name.
-
-    Imports each module there, so a handler no other import reached is still found,
-    then walks the subclasses. A class counts when its module is under ``handlers.``
-    and it is not abstract: that drops test doubles such as ``_Recording``, which live
-    in test modules, and the intermediate ``NightHoldHandler``.
-    """
-    for module in pkgutil.iter_modules(handlers.__path__):
-        importlib.import_module(f"handlers.{module.name}")
-    found: dict[str, type[Handler]] = {}
-    pending = list(Handler.__subclasses__())
-    while pending:
-        cls = pending.pop()
-        pending.extend(cls.__subclasses__())
-        if cls.__module__.startswith("handlers.") and not inspect.isabstract(cls):
-            found[f"{cls.__module__}.{cls.__qualname__}"] = cls
-    return found
-
-
-def _registered_handler_names() -> set[str]:
-    """Dotted names of every class ``channel_registry`` can give ``main._build_handlers``.
-
-    The registry keeps no list of its per-ticker channels, so this asks it about the
-    channels a deployment can name: each exact name, and each prefix with every ticker
-    the three shorthands expand over (``_LOTTERY_TICKERS``, which holds SPY, SPXW and
-    QQQ, the ones it routes to Interval B/A classes by exact name) and SPX, the ticker
-    ``periscope:`` takes.
-    """
-    channels = set(EXACT_CHANNEL_NAMES)
-    channels |= {
-        f"{prefix}{ticker}"
-        for prefix in PREFIX_CHANNEL_NAMES
-        for ticker in _LOTTERY_TICKERS | {"SPX"}
-    }
-    classes = (handler_class_for_channel(channel) for channel in channels)
-    return {f"{cls.__module__}.{cls.__qualname__}" for cls in classes}
-
-
 def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
-    found = _handler_classes()
+    found = handler_classes()
 
     new = sorted(found.keys() - _ISOLATE_TABLE.keys())
     gone = sorted(_ISOLATE_TABLE.keys() - found.keys())
@@ -1255,7 +1207,7 @@ def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
     # The scan reads ``src/handlers/`` and goes no deeper, so a handler defined anywhere
     # else would escape it. The registry is what ``main`` builds handlers from: whatever
     # it can return must be among the classes found above.
-    registered = _registered_handler_names()
+    registered = registered_handler_names()
     # The exact-name entries are the ones no public list reaches: a guard that the
     # enumeration still gets to them.
     interval_ba = {f"handlers.interval_ba.{t}IntervalBAHandler" for t in ("SPY", "SPXW", "QQQ")}
@@ -1271,7 +1223,7 @@ def test_every_handler_has_a_row_in_the_isolate_bad_rows_table():
 def test_each_handler_has_the_isolate_bad_rows_value_its_row_says(name):
     expected, reason = _ISOLATE_TABLE[name]
 
-    assert _handler_classes()[name].isolate_bad_rows is expected, (
+    assert handler_classes()[name].isolate_bad_rows is expected, (
         f"{name} must have isolate_bad_rows = {expected}: {reason}"
     )
 
@@ -1291,7 +1243,7 @@ _NIGHT_HOLD_USERS: dict[str, str] = {
 
 
 def test_the_night_hold_users_are_the_two_whose_write_rows_may_be_split():
-    found = {name for name, cls in _handler_classes().items() if issubclass(cls, NightHoldHandler)}
+    found = {name for name, cls in handler_classes().items() if issubclass(cls, NightHoldHandler)}
 
     assert found == _NIGHT_HOLD_USERS.keys(), (
         f"the NightHoldHandler users changed: {sorted(found ^ _NIGHT_HOLD_USERS.keys())}. "
