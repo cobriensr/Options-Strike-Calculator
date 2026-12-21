@@ -385,23 +385,6 @@ export function parseAddedLines(diffText) {
   return added;
 }
 
-/**
- * The findings in the added lines of a diff, as `{ file, line, rule, masked }`.
- *
- * @param {string} diffText
- * @param {ReturnType<typeof createScanner>} scanner
- */
-export function scanDiff(diffText, scanner) {
-  return parseAddedLines(diffText).flatMap(({ file, line, text }) =>
-    distinct(scanner.scanLine(text)).map(({ rule, masked }) => ({
-      file,
-      line,
-      rule,
-      masked,
-    })),
-  );
-}
-
 /** `text` with each hit replaced by its masked form. */
 function maskedText(text, hits) {
   let out = '';
@@ -411,6 +394,27 @@ function maskedText(text, hits) {
     cursor = index + length;
   }
   return out + text.slice(cursor);
+}
+
+/** A file path with any name or id in it masked, which is how a report prints it. */
+const shownPath = (file, scanner) => maskedText(file, scanner.scanLine(file));
+
+/**
+ * The findings in the added lines of a diff, as `{ file, shown, line, rule,
+ * masked }`. `shown` is the file path with the name or id masked: a file may be
+ * named after a real id, and the report must not print it.
+ *
+ * @param {string} diffText
+ * @param {ReturnType<typeof createScanner>} scanner
+ */
+export function scanDiff(diffText, scanner) {
+  const shownOf = new Map();
+  return parseAddedLines(diffText).flatMap(({ file, line, text }) =>
+    distinct(scanner.scanLine(text)).map(({ rule, masked }) => {
+      if (!shownOf.has(file)) shownOf.set(file, shownPath(file, scanner));
+      return { file, shown: shownOf.get(file), line, rule, masked };
+    }),
+  );
 }
 
 /**
@@ -457,12 +461,13 @@ export function scanFiles(files, scanner) {
     }
     const findings = scanPaths([file], scanner);
     if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return findings;
+    const shown = shownPath(file, scanner);
     bytes
       .toString('utf8')
       .split('\n')
       .forEach((text, index) => {
         for (const { rule, masked } of distinct(scanner.scanLine(text))) {
-          findings.push({ file, line: index + 1, rule, masked });
+          findings.push({ file, shown, line: index + 1, rule, masked });
         }
       });
     return findings;
@@ -500,10 +505,10 @@ function report(findings) {
     `private-content: commit blocked, ${count} private value${count === 1 ? '' : 's'} found:`,
     ...findings
       .slice(0, MAX_SHOWN)
-      .map(({ file, line, rule, masked, shown }) =>
+      .map(({ line, rule, masked, shown }) =>
         line === null
           ? `  ${shown}  rule ${rule}: ${WHAT[rule]} (${masked}), in the file name`
-          : `  ${file}:${line}  rule ${rule}: ${WHAT[rule]} (${masked})`,
+          : `  ${shown}:${line}  rule ${rule}: ${WHAT[rule]} (${masked})`,
       ),
   ];
   if (count > MAX_SHOWN) lines.push(`  ... and ${count - MAX_SHOWN} more`);

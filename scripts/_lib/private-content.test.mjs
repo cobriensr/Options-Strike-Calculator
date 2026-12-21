@@ -413,6 +413,28 @@ describe('parseAddedLines', () => {
     ]);
   });
 
+  it('stops a hunk that has fewer lines than its header says at the next file, and files the leak after it under that file', () => {
+    // The header of short.txt promises five added lines and holds one. Without
+    // the reset the next file's `+++` line would be read as one of the missing
+    // five, and its leak would be filed under short.txt.
+    const diff = [
+      ...header('short.txt'),
+      '@@ -0,0 +1,5 @@',
+      '+the only line there is',
+      ...header('leak.txt'),
+      '@@ -0,0 +1 @@',
+      `+const dir = '/home/${NAME}/proj';`,
+    ].join('\n');
+
+    expect(parseAddedLines(diff)).toEqual([
+      { file: 'short.txt', line: 1, text: 'the only line there is' },
+      { file: 'leak.txt', line: 1, text: `const dir = '/home/${NAME}/proj';` },
+    ]);
+    expect(scanDiff(diff, createScanner())).toMatchObject([
+      { file: 'leak.txt', line: 1, rule: 'A' },
+    ]);
+  });
+
   it('keeps a carriage return that belongs to the line, and handles an empty diff', () => {
     const diff = [...header('crlf.txt'), '@@ -0,0 +1 @@', '+windows\r'].join(
       '\n',
@@ -437,8 +459,35 @@ describe('scanDiff', () => {
     ].join('\n');
 
     expect(scanDiff(diff, createScanner())).toEqual([
-      { file: 'src/a.ts', line: 1, rule: 'A', masked: expect.any(String) },
+      {
+        file: 'src/a.ts',
+        shown: 'src/a.ts',
+        line: 1,
+        rule: 'A',
+        masked: expect.any(String),
+      },
     ]);
+  });
+
+  it('gives a file whose name holds a real id a masked name to print, and keeps the real one apart', () => {
+    addTranscripts();
+    const diff = [
+      `diff --git a/docs/${SESSION_FILE_ID}.md b/docs/${SESSION_FILE_ID}.md`,
+      `--- a/docs/${SESSION_FILE_ID}.md`,
+      `+++ b/docs/${SESSION_FILE_ID}.md`,
+      '@@ -0,0 +1 @@',
+      `+const dir = '/home/${NAME}/proj';`,
+    ].join('\n');
+
+    const [finding, ...rest] = scanDiff(diff, createScanner());
+
+    expect(rest).toEqual([]);
+    expect(finding).toMatchObject({
+      file: `docs/${SESSION_FILE_ID}.md`,
+      shown: 'docs/5b0e….md',
+      line: 1,
+      rule: 'A',
+    });
   });
 
   it('finds an id that names a transcript, and passes one that does not', () => {
@@ -453,7 +502,7 @@ describe('scanDiff', () => {
     ].join('\n');
 
     expect(scanDiff(diff, createScanner())).toEqual([
-      { file: 'n.md', line: 1, rule: 'B', masked: '5b0e…' },
+      { file: 'n.md', shown: 'n.md', line: 1, rule: 'B', masked: '5b0e…' },
     ]);
   });
 });
@@ -694,6 +743,36 @@ describe('scanStaged and main, with the git calls mocked', () => {
       expect(written()).toContain('/home/q***');
       expect(written()).not.toContain(NAME);
       expect(written()).not.toContain('const home');
+    });
+
+    it('masks the real id in the name of a file whose contents also leak', () => {
+      addTranscripts();
+      answerGit({
+        diff: [
+          `diff --git a/docs/${SESSION_FILE_ID}.md b/docs/${SESSION_FILE_ID}.md`,
+          `--- a/docs/${SESSION_FILE_ID}.md`,
+          `+++ b/docs/${SESSION_FILE_ID}.md`,
+          '@@ -0,0 +1 @@',
+          `+const dir = '/home/${NAME}/proj';`,
+        ].join('\n'),
+        names: [`docs/${SESSION_FILE_ID}.md`],
+      });
+
+      expect(main([])).toBe(1);
+      expect(written()).toContain('docs/5b0e….md:1');
+      expect(written()).toContain('docs/5b0e….md  rule B');
+      expect(written()).not.toContain(SESSION_FILE_ID);
+      expect(written()).not.toContain(NAME);
+    });
+
+    it('masks the name in the path of a file that --files scans, in a line finding too', () => {
+      const file = path.join(root, `C--Users-${NAME}-leak-${homeSeq}.txt`);
+      writeFileSync(file, `clean\n/home/${NAME}/x\n`);
+
+      expect(main(['--files', file])).toBe(1);
+      expect(written()).toContain(`C--Users-q***-leak-${homeSeq}.txt:2`);
+      expect(written()).toContain(`C--Users-q***-leak-${homeSeq}.txt  rule A`);
+      expect(written()).not.toContain(NAME);
     });
 
     it('names a file-name finding with no line number, the name in the file name masked', () => {

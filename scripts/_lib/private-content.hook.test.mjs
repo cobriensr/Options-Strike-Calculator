@@ -3,8 +3,9 @@
 /**
  * The private-content step of .githooks/pre-commit, through real git: a scratch
  * repo wired to this repo's real hook by an absolute core.hooksPath, with
- * scripts/_lib/private-content.mjs copied in (the step runs only where that
- * file exists, which is why no other hook test is touched by it).
+ * scripts/_lib/private-content.mjs and the git-run.mjs it imports copied in
+ * (the step runs only where private-content.mjs exists, which is why no other
+ * hook test is touched by it).
  *
  * The child's home folder is a made-up one: both USERPROFILE (what
  * os.homedir() reads on Windows) and HOME (everywhere else) point at
@@ -43,7 +44,7 @@ const REAL_ID = '5b0e1c2a-7d3f-4a69-8c10-0a1b2c3d4e5f';
 const MADE_UP_ID = '11111111-2222-4333-8444-555555555555';
 /** One added line that holds the fake user's home folder. */
 const LEAK = `const dir = '/home/${FAKE_USER}/proj';\n`;
-/** The path as the child's stderr must name it, the user name masked. */
+/** The line the hook prints when node is missing. */
 const SKIPPED_NODE =
   'pre-commit: node not found, private-content check skipped';
 
