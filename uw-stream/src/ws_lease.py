@@ -54,12 +54,14 @@ Design notes
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import aiohttp
 
-from logger_setup import log
+from bounded import pause_or_stop
+from logger_setup import log, rate_limited_log
 from sentry_setup import capture_message
 
 # ----------------------------------------------------------------------
@@ -88,8 +90,15 @@ _CAS_DEL_SCRIPT = (
 # Backoff for the acquire poll loop. The deploy overlap is seconds, so a tight
 # poll with a small ceiling keeps a blocked new-gen responsive without hammering
 # Upstash. Capped so a long old-gen drain doesn't escalate into minute-long gaps.
+# A poll that finds the lease held doubles from the initial pause to _ACQUIRE_POLL_MAX_S.
+# A poll that errors (an Upstash outage) has its own count, doubling to a higher cap,
+# since the answer is not "wait for the old gen" but "wait for Upstash".
 _ACQUIRE_POLL_INITIAL_S = 0.5
 _ACQUIRE_POLL_MAX_S = 2.0
+_ACQUIRE_ERROR_POLL_MAX_S = 5.0
+# While polls keep erroring, one Sentry event is sent on the first and another each
+# time this long has passed since the last one.
+_ACQUIRE_ERROR_REPORT_S = 600.0
 
 
 def _set_nx_px_command(key: str, instance_id: str, ttl_ms: int) -> list[Any]:
@@ -116,8 +125,9 @@ def _parse_set_result(payload: dict[str, Any]) -> bool:
     Upstash returns ``{"result": "OK"}`` on a fresh set and ``{"result": null}``
     when NX found the key already present. An ``{"error": ...}`` body is NOT a
     "held" signal — it's a config/transport fault — so it raises rather than
-    silently reporting not-acquired (which would hang acquire until timeout on
-    e.g. a bad token).
+    silently reporting not-acquired (which would count toward acquire's held
+    timeout on e.g. a bad token). ``acquire`` treats the raise as an error poll
+    and keeps waiting; ``renew`` counts it as one fault toward its tolerance.
     """
     if "error" in payload:
         raise WsLeaseError(str(payload["error"]))
@@ -260,55 +270,126 @@ class WsLease:
         """
         return self._owns
 
-    async def acquire(self, timeout_s: float) -> bool:
-        """Poll ``SET key id NX PX ttl`` with backoff until acquired or timeout.
+    async def acquire(self, timeout_s: float, *, stop: asyncio.Event) -> bool:
+        """Poll ``SET key id NX PX ttl`` with backoff until acquired, timed out or stopped.
 
         Returns True the moment the NX set succeeds (we now hold the lease) and
-        sets ``owns()`` True. Returns False if ``timeout_s`` elapses while the
-        lease is still held by another generation — the caller should then exit
-        non-zero and let Railway restart + retry (we deliberately do NOT
-        force-steal: stealing re-introduces the connection overlap we exist to
-        prevent).
+        sets ``owns()`` True. Returns False in two cases, which the caller tells
+        apart with ``stop.is_set()``:
+
+        - ``timeout_s`` elapsed while the lease stayed held by another generation.
+          The caller should exit non-zero and let Railway restart + retry (we
+          deliberately do NOT force-steal: stealing re-introduces the connection
+          overlap we exist to prevent). The window opens at the first poll that
+          finds the lease held and counts only that: an Upstash error neither
+          resets it nor opens it, so a boot that meets an Upstash outage first
+          still gets its full ``timeout_s`` once Upstash answers.
+        - ``stop`` was set, before the first poll or during a pause. A deploy that
+          supersedes a waiting process ends it within the pause, not at SIGKILL.
+
+        A poll that raises ``WsLeaseError`` (a 5xx, a transport fault, a bad body, a
+        2xx ``{"error": ...}`` body) does not end the wait. No socket is open yet, so
+        waiting costs nothing but time, and exiting would spend a Railway restart per
+        cycle of the outage. Errors alone never time out. The first one goes to
+        Sentry, and one more every ``_ACQUIRE_ERROR_REPORT_S`` while they persist,
+        under ``acquire_upstash_auth`` for a 401 or 403 (a bad token: needs action)
+        and ``acquire_upstash_error`` otherwise (an outage: clears by itself).
 
         Uses a monotonic clock so an NTP correction mid-poll can't extend or
         truncate the deadline.
         """
-        deadline = asyncio.get_running_loop().time() + timeout_s
-        backoff = _ACQUIRE_POLL_INITIAL_S
+        started = time.monotonic()
         command = _set_nx_px_command(self._key, self._instance_id, self._ttl_ms)
+        # Each kind of poll doubles its own pause; neither resets the other.
+        held_backoff = _ACQUIRE_POLL_INITIAL_S
+        error_backoff = _ACQUIRE_POLL_INITIAL_S
+        held_deadline: float | None = None
+        error_polls = 0
+        last_report: float | None = None
 
         attempt = 0
-        while True:
+        # A set ``stop`` ends the loop here, before a poll or after the pause it cut short.
+        while not stop.is_set():
             attempt += 1
-            payload = await self._command(command)
-            if _parse_set_result(payload):
-                self._owns = True
-                log.info(
-                    "ws lease acquired",
+            try:
+                acquired = _parse_set_result(await self._command(command))
+            except WsLeaseError as exc:
+                error_polls += 1
+                reason = (
+                    "acquire_upstash_auth" if exc.status in (401, 403) else "acquire_upstash_error"
+                )
+                delay = error_backoff
+                rate_limited_log.warning(
+                    scope="ws_lease",
+                    kind="acquire_error",
+                    message="ws lease acquire poll failed; waiting to try again",
                     extra={
                         "key": self._key,
-                        "instance_id": self._instance_id,
-                        "attempts": attempt,
+                        "err": str(exc)[:300],
+                        "status": exc.status,
+                        "error_polls": error_polls,
+                        "retry_in_s": delay,
                     },
                 )
-                return True
+                now = time.monotonic()
+                if last_report is None or now - last_report >= _ACQUIRE_ERROR_REPORT_S:
+                    capture_message(
+                        "uw-stream ws lease acquire: Upstash error; waiting",
+                        level="error",
+                        tags={"component": "ws_lease", "reason": reason},
+                        context={
+                            "key": self._key,
+                            "err": str(exc)[:300],
+                            "error_polls": error_polls,
+                        },
+                    )
+                    last_report = now
+                error_backoff = min(error_backoff * 2, _ACQUIRE_ERROR_POLL_MAX_S)
+            else:
+                if acquired:
+                    self._owns = True
+                    log.info(
+                        "ws lease acquired",
+                        extra={
+                            "key": self._key,
+                            "instance_id": self._instance_id,
+                            "attempts": attempt,
+                        },
+                    )
+                    if error_polls:
+                        log.info(
+                            "ws lease acquired after upstash errors",
+                            extra={
+                                "key": self._key,
+                                "waited_s": round(time.monotonic() - started, 1),
+                                "error_polls": error_polls,
+                            },
+                        )
+                    return True
 
-            now = asyncio.get_running_loop().time()
-            if now >= deadline:
-                log.warning(
-                    "ws lease acquire timed out",
-                    extra={
-                        "key": self._key,
-                        "timeout_s": timeout_s,
-                        "attempts": attempt,
-                    },
-                )
-                return False
+                now = time.monotonic()
+                if held_deadline is None:
+                    held_deadline = now + timeout_s
+                if now >= held_deadline:
+                    log.warning(
+                        "ws lease acquire timed out",
+                        extra={
+                            "key": self._key,
+                            "timeout_s": timeout_s,
+                            "attempts": attempt,
+                        },
+                    )
+                    return False
+                # Don't sleep past the deadline — keeps the timeout tight.
+                delay = min(held_backoff, held_deadline - now)
+                held_backoff = min(held_backoff * 2, _ACQUIRE_POLL_MAX_S)
+            await pause_or_stop(stop, delay)
 
-            # Don't sleep past the deadline — keeps the timeout tight.
-            sleep_for = min(backoff, deadline - now)
-            await asyncio.sleep(sleep_for)
-            backoff = min(backoff * 2, _ACQUIRE_POLL_MAX_S)
+        log.info(
+            "ws lease acquire stopped",
+            extra={"key": self._key, "attempts": attempt, "error_polls": error_polls},
+        )
+        return False
 
     async def renew(self) -> bool:
         """Atomic CAS renewal: PEXPIRE the lease only if we still own it.

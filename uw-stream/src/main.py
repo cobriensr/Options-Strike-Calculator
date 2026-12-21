@@ -351,8 +351,10 @@ async def _run() -> None:
     # Everything after the lease is created lives inside the try so the
     # finally is GUARANTEED to release a held lease and close the session +
     # pool on ANY exit path — not just graceful shutdown. The two paths that
-    # bypass _shutdown and would otherwise leak are: (1) lease.acquire()
-    # *raising* (bad token / Upstash 5xx → WsLeaseError), and (2) a crash
+    # bypass _shutdown and would otherwise leak are: (1) acquire giving up
+    # without the lease, either on its timeout (SystemExit) or because
+    # ``stop`` was set while it waited (a clean return). An Upstash error
+    # alone is not one: acquire waits those out. And (2) a crash
     # AFTER a successful acquire but before/within the run loop, which would
     # leave the lease HELD in Upstash and block the next generation's boot
     # for the full TTL. On the normal path _shutdown already released the
@@ -382,7 +384,14 @@ async def _run() -> None:
                     "timeout_s": settings.ws_lease_acquire_timeout_s,
                 },
             )
-            acquired = await lease.acquire(settings.ws_lease_acquire_timeout_s)
+            acquired = await lease.acquire(settings.ws_lease_acquire_timeout_s, stop=stop)
+            if not acquired and stop.is_set():
+                # A SIGTERM ended the wait (a deploy superseded this process while
+                # it waited out an Upstash outage or a held lease): not a wedged
+                # peer, so no timeout report and no restart. The finally closes the
+                # lease's session and the pool; the lease was never acquired.
+                log.info("stopped while acquiring the ws lease; exiting")
+                return
             if not acquired:
                 # A prior generation still holds the lease past our timeout
                 # (likely a wedged old process). We do NOT force-steal —

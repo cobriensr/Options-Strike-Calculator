@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
 
+import ws_lease
 from ws_lease import (
     _CAS_DEL_SCRIPT,
     _CAS_RENEW_SCRIPT,
@@ -118,8 +121,49 @@ def _make_lease(session: FakeSession | _RaisingSession, *, renew_ms: int = 9000)
 
 
 async def _no_sleep(_d: float) -> None:
-    """Stand-in for ``asyncio.sleep`` so a renewal or poll loop runs without waiting."""
+    """Stand-in for ``asyncio.sleep`` so a renewal loop runs without waiting."""
     return None
+
+
+@pytest.fixture
+def lease_wait(monkeypatch):
+    """Run ``acquire`` on a fake clock, without waiting.
+
+    ``ws_lease.pause_or_stop`` becomes a recorder: it notes the pause, advances the fake
+    clock by it and, like the real one, returns ``stop.is_set()``. Setting
+    ``stop_on_pause`` to a 1-based pause count sets ``stop`` inside that pause, as a
+    SIGTERM would. ``ws_lease.time`` reads the fake clock, and ``ws_lease.capture_message``
+    collects the Sentry events with the clock reading each came at. ``limiter`` stands in for
+    ``ws_lease.rate_limited_log``, whose real throttle window outlives a test.
+    ``wait.stop`` is a fresh event to hand to ``acquire``.
+    """
+    clock = SimpleNamespace(t=1000.0)
+    wait = SimpleNamespace(
+        stop=asyncio.Event(),
+        pauses=[],
+        messages=[],
+        message_times=[],
+        limiter=MagicMock(),
+        stop_on_pause=None,
+        elapsed=lambda: clock.t - 1000.0,
+    )
+
+    async def _pause(stop: asyncio.Event, seconds: float) -> bool:
+        wait.pauses.append(seconds)
+        clock.t += seconds
+        if len(wait.pauses) == wait.stop_on_pause:
+            stop.set()
+        return stop.is_set()
+
+    def _capture(message: str, **kwargs: Any) -> None:
+        wait.messages.append((message, kwargs))
+        wait.message_times.append(clock.t)
+
+    monkeypatch.setattr(ws_lease, "pause_or_stop", _pause)
+    monkeypatch.setattr(ws_lease, "time", SimpleNamespace(monotonic=lambda: clock.t))
+    monkeypatch.setattr(ws_lease, "capture_message", _capture)
+    monkeypatch.setattr(ws_lease, "rate_limited_log", wait.limiter)
+    return wait
 
 
 # ----------------------------------------------------------------------
@@ -175,61 +219,323 @@ def test_parse_helpers_raise_on_error_body() -> None:
 # ----------------------------------------------------------------------
 
 
+_HELD = {"result": None}
+_OK = {"result": "OK"}
+_UPSTASH_503 = ({"error": "x"}, 503)
+
+
+def _acquired_after_errors(records: list[Any]) -> list[Any]:
+    return [r for r in records if r.getMessage() == "ws lease acquired after upstash errors"]
+
+
 @pytest.mark.asyncio
-async def test_acquire_succeeds_first_try() -> None:
-    session = FakeSession([{"result": "OK"}])
+async def test_acquire_succeeds_first_try(lease_wait, service_log_records) -> None:
+    session = FakeSession([_OK])
     lease = _make_lease(session)
 
-    assert await lease.acquire(timeout_s=5) is True
+    assert await lease.acquire(5, stop=lease_wait.stop) is True
     assert lease.owns() is True
     # Exactly one SET, with the NX PX command and a bearer header.
     assert len(session.sent) == 1
     assert session.sent[0] == ["SET", _KEY, _INSTANCE, "NX", "PX", 30_000]
     assert session.headers_seen[0]["Authorization"] == f"Bearer {_TOKEN}"
+    # A clean first poll waits for nothing and says nothing about errors.
+    assert lease_wait.pauses == []
+    assert lease_wait.messages == []
+    assert _acquired_after_errors(service_log_records) == []
 
 
 @pytest.mark.asyncio
-async def test_acquire_contended_then_succeeds(monkeypatch) -> None:
+async def test_acquire_contended_then_succeeds(lease_wait) -> None:
     # Held by the old gen for 3 polls, then released → 4th SET acquires.
-    session = FakeSession([{"result": None}, {"result": None}, {"result": None}, {"result": "OK"}])
+    session = FakeSession([_HELD, _HELD, _HELD, _OK])
     lease = _make_lease(session)
 
-    # Skip real backoff sleeps so the test doesn't wait on the poll interval.
-    monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
-
-    assert await lease.acquire(timeout_s=60) is True
+    assert await lease.acquire(60, stop=lease_wait.stop) is True
     assert lease.owns() is True
     assert len(session.sent) == 4
     # Every poll issued the identical NX SET — no force-steal variant.
     for cmd in session.sent:
         assert cmd == ["SET", _KEY, _INSTANCE, "NX", "PX", 30_000]
+    assert lease_wait.pauses == [0.5, 1.0, 2.0]
+    # A held lease is the normal handoff, not an Upstash fault: nothing is reported.
+    assert lease_wait.messages == []
+    assert lease_wait.limiter.warning.call_count == 0
 
 
 @pytest.mark.asyncio
-async def test_acquire_times_out_returns_false(monkeypatch) -> None:
+async def test_held_pauses_stop_doubling_at_two_seconds(lease_wait) -> None:
+    session = FakeSession([_HELD] * 6 + [_OK])
+
+    assert await _make_lease(session).acquire(60, stop=lease_wait.stop) is True
+
+    assert lease_wait.pauses == [0.5, 1.0, 2.0, 2.0, 2.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_acquire_times_out_returns_false(lease_wait, service_log_records) -> None:
     # Lease stays held forever; acquire must give up at the deadline and
     # report False (caller exits non-zero — never force-steals).
-    session = FakeSession([{"result": None}] * 50)
+    session = FakeSession([_HELD] * 50)
     lease = _make_lease(session)
 
-    # Drive a monotonic fake clock so the deadline is hit deterministically
-    # without real wall-clock waiting. Each loop.time() read advances 0.4s.
-    clock = {"t": 0.0}
+    assert await lease.acquire(1.0, stop=lease_wait.stop) is False
 
-    class _FakeLoop:
-        def time(self) -> float:
-            t = clock["t"]
-            clock["t"] += 0.4
-            return t
-
-    monkeypatch.setattr("ws_lease.asyncio.get_running_loop", lambda: _FakeLoop())
-
-    monkeypatch.setattr("ws_lease.asyncio.sleep", _no_sleep)
-
-    assert await lease.acquire(timeout_s=1.0) is False
     assert lease.owns() is False
-    # It polled more than once but stopped at the deadline (didn't drain all 50).
-    assert 1 < len(session.sent) < 50
+    # The last pause is cut to the time left, so the third poll lands exactly on the deadline.
+    assert len(session.sent) == 3
+    assert lease_wait.pauses == [0.5, 0.5]
+    assert lease_wait.elapsed() == 1.0
+    messages = [r.getMessage() for r in service_log_records]
+    assert "ws lease acquire timed out" in messages
+    assert "ws lease acquire stopped" not in messages
+    assert lease_wait.messages == []
+
+
+@pytest.mark.asyncio
+async def test_errors_then_ok_acquires(lease_wait, service_log_records) -> None:
+    session = FakeSession([_UPSTASH_503] * 3 + [_OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is True
+
+    assert lease.owns() is True
+    assert len(session.sent) == 4
+    assert lease_wait.pauses == [0.5, 1.0, 2.0]
+    # One event for three errors in a row, filed on the first.
+    ((message, kwargs),) = lease_wait.messages
+    assert message == "uw-stream ws lease acquire: Upstash error; waiting"
+    assert kwargs["level"] == "error"
+    assert kwargs["tags"] == {"component": "ws_lease", "reason": "acquire_upstash_error"}
+    assert kwargs["context"]["key"] == _KEY
+    assert kwargs["context"]["error_polls"] == 1
+    assert "HTTP 503" in kwargs["context"]["err"]
+    (after_errors,) = _acquired_after_errors(service_log_records)
+    assert after_errors.error_polls == 3
+    assert after_errors.waited_s == 3.5  # the fake clock moved by the three pauses
+    # The plain acquired line is still there, with the poll count.
+    (acquired,) = [r for r in service_log_records if r.getMessage() == "ws lease acquired"]
+    assert acquired.attempts == 4
+
+
+@pytest.mark.asyncio
+async def test_every_error_poll_goes_through_the_rate_limited_logger(lease_wait) -> None:
+    session = FakeSession([_UPSTASH_503, ({"error": "y"}, 500), _OK])
+
+    await _make_lease(session).acquire(60, stop=lease_wait.stop)
+
+    calls = [call.kwargs for call in lease_wait.limiter.warning.call_args_list]
+    assert [(c["scope"], c["kind"]) for c in calls] == [("ws_lease", "acquire_error")] * 2
+    assert [c["extra"]["error_polls"] for c in calls] == [1, 2]
+    assert [c["extra"]["retry_in_s"] for c in calls] == [0.5, 1.0]
+    assert [c["extra"]["status"] for c in calls] == [503, 500]
+    assert all("HTTP" in c["extra"]["err"] for c in calls)
+    assert all(c["message"] for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_errors_alone_never_time_out(lease_wait) -> None:
+    # 200 errors in a row, with timeout_s a second: the window counts only time the lease was
+    # held, so it never starts, and acquire waits the outage out.
+    session = FakeSession([_UPSTASH_503] * 200 + [_OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(1, stop=lease_wait.stop) is True
+
+    assert lease.owns() is True
+    assert len(session.sent) == 201
+    assert lease_wait.pauses[:5] == [0.5, 1.0, 2.0, 4.0, 5.0]
+    assert max(lease_wait.pauses) == 5.0
+    assert lease_wait.elapsed() == 987.5
+    # One event at the first error and one more once 600 s have passed, none in between.
+    assert len(lease_wait.messages) == 2
+    first, second = lease_wait.message_times
+    assert 600 <= second - first <= 605
+    assert [m[1]["context"]["error_polls"] for m in lease_wait.messages] == [1, 124]
+
+
+@pytest.mark.asyncio
+async def test_errors_past_the_held_deadline_do_not_end_the_wait(lease_wait) -> None:
+    # held once (the deadline is 3 s on), then errors for 12.5 s, then OK.
+    session = FakeSession([_HELD] + [_UPSTASH_503] * 5 + [_OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(3, stop=lease_wait.stop) is True
+
+    assert lease_wait.elapsed() == 13.0
+    assert len(session.sent) == 7
+
+
+@pytest.mark.asyncio
+async def test_the_timeout_counts_from_the_first_held_poll(lease_wait) -> None:
+    # held, 503, 503, held, held with a 3 s window: the window opens at the first poll, and the
+    # errors in the middle neither reset it nor stretch it.
+    session = FakeSession([_HELD, _UPSTASH_503, _UPSTASH_503, _HELD, _HELD, _OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(3, stop=lease_wait.stop) is False
+
+    assert lease.owns() is False
+    assert len(session.sent) == 5
+    # 0.5 held, 0.5 and 1.0 error, 1.0 held: each backoff keeps its own count, and the last
+    # held pause is the time left to the deadline.
+    assert lease_wait.pauses == [0.5, 0.5, 1.0, 1.0]
+    assert lease_wait.elapsed() == 3.0
+
+
+@pytest.mark.asyncio
+async def test_the_window_opens_at_the_first_held_poll_not_at_the_start(lease_wait) -> None:
+    # Two errors take 1.5 s, longer than the 1 s window. Counted from the start, the first held
+    # poll would already be past the deadline. Counted from that poll, the window runs to 2.5 s,
+    # and the OK at exactly that moment still gets the lease.
+    session = FakeSession([_UPSTASH_503, _UPSTASH_503, _HELD, _HELD, _OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(1, stop=lease_wait.stop) is True
+
+    assert lease.owns() is True
+    assert lease_wait.pauses == [0.5, 1.0, 0.5, 0.5]
+    assert lease_wait.elapsed() == 2.5
+
+
+@pytest.mark.asyncio
+async def test_a_200_error_body_is_an_error_poll(lease_wait) -> None:
+    # _parse_set_result raises on an "error" key whatever the status, so the parse sits inside
+    # the try: a 200 {"error": ...} waits like a 503 instead of escaping acquire.
+    session = FakeSession([({"error": "x"}, 200), _OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is True
+
+    assert lease.owns() is True
+    assert lease_wait.pauses == [0.5]
+    assert [m[1]["tags"]["reason"] for m in lease_wait.messages] == ["acquire_upstash_error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_poll",
+    [
+        pytest.param(({"error": "WRONGPASS"}, 404), id="404"),
+        pytest.param(({"error": "busy"}, 429), id="429"),
+        pytest.param(_BadBodyResponse(status=200), id="malformed-200-body"),
+        pytest.param([1, 2], id="json-list"),
+        pytest.param(None, id="json-null"),
+    ],
+)
+async def test_every_other_bad_answer_waits_and_reports_the_error_reason(
+    lease_wait, bad_poll
+) -> None:
+    session = FakeSession([bad_poll, _OK])
+
+    assert await _make_lease(session).acquire(60, stop=lease_wait.stop) is True
+
+    assert lease_wait.pauses == [0.5]
+    assert [m[1]["tags"]["reason"] for m in lease_wait.messages] == ["acquire_upstash_error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport_error",
+    [aiohttp.ClientError("connection reset"), TimeoutError("timed out")],
+    ids=["client-error", "timeout"],
+)
+async def test_a_transport_fault_waits_and_reports_the_error_reason(
+    lease_wait, transport_error
+) -> None:
+    session = _RaisingSession([transport_error, None], [_OK])
+
+    assert await _make_lease(session).acquire(60, stop=lease_wait.stop) is True
+
+    assert lease_wait.pauses == [0.5]
+    ((_, kwargs),) = lease_wait.messages
+    assert kwargs["tags"]["reason"] == "acquire_upstash_error"
+    assert "transport" in kwargs["context"]["err"]
+
+
+@pytest.mark.asyncio
+async def test_a_401_waits_and_reports_the_auth_reason(lease_wait) -> None:
+    # A bad token waits like an outage (a fixed token arrives with a redeploy, which sends
+    # SIGTERM), but it is filed under its own reason so the owner can tell it needs action.
+    session = FakeSession([({"error": "WRONGPASS"}, 401), _OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is True
+
+    assert lease.owns() is True
+    assert lease_wait.pauses == [0.5]
+    ((_, kwargs),) = lease_wait.messages
+    assert kwargs["tags"] == {"component": "ws_lease", "reason": "acquire_upstash_auth"}
+    assert "HTTP 401" in kwargs["context"]["err"]
+
+
+@pytest.mark.asyncio
+async def test_a_403_with_an_undecodable_body_reports_the_auth_reason(lease_wait) -> None:
+    # The status survives a body that will not decode (text(errors="replace")), so the auth
+    # reason does too.
+    session = FakeSession([_BadBodyResponse(status=403), _OK])
+
+    assert await _make_lease(session).acquire(60, stop=lease_wait.stop) is True
+
+    assert [m[1]["tags"]["reason"] for m in lease_wait.messages] == ["acquire_upstash_auth"]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_exception_still_escapes_acquire(lease_wait) -> None:
+    # Only a WsLeaseError is an Upstash fault to wait out. A bug (here aiohttp's closed
+    # session, a RuntimeError) must surface, not loop forever.
+    session = _RaisingSession([RuntimeError("Session is closed")])
+
+    with pytest.raises(RuntimeError, match="Session is closed"):
+        await _make_lease(session).acquire(60, stop=lease_wait.stop)
+
+    assert lease_wait.pauses == []
+
+
+@pytest.mark.asyncio
+async def test_acquire_returns_false_when_stop_is_set_during_the_wait(
+    lease_wait, service_log_records
+) -> None:
+    lease_wait.stop_on_pause = 2
+    session = FakeSession([_UPSTASH_503] * 5)
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is False
+
+    assert lease.owns() is False
+    assert len(session.sent) == 2
+    assert lease_wait.pauses == [0.5, 1.0]
+    messages = [r.getMessage() for r in service_log_records]
+    assert "ws lease acquire stopped" in messages
+    assert "ws lease acquire timed out" not in messages
+
+
+@pytest.mark.asyncio
+async def test_acquire_returns_false_when_stop_is_set_during_a_held_wait(lease_wait) -> None:
+    lease_wait.stop_on_pause = 2
+    session = FakeSession([_HELD] * 5)
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is False
+
+    assert lease.owns() is False
+    assert len(session.sent) == 2
+    assert lease_wait.messages == []
+
+
+@pytest.mark.asyncio
+async def test_acquire_returns_false_at_once_when_stop_is_already_set(lease_wait) -> None:
+    # init_pool can hand back its pool in the same wake as the signal, so acquire gets a stop
+    # that is set already. It must not poll, which could take a lease nobody will release.
+    lease_wait.stop.set()
+    session = FakeSession([_OK])
+    lease = _make_lease(session)
+
+    assert await lease.acquire(60, stop=lease_wait.stop) is False
+
+    assert lease.owns() is False
+    assert session.sent == []
+    assert lease_wait.pauses == []
 
 
 # ----------------------------------------------------------------------
@@ -275,7 +581,7 @@ async def test_release_cas_dels_only_when_owned() -> None:
     session = FakeSession([{"result": "OK"}, {"result": 1}])
     lease = _make_lease(session)
 
-    await lease.acquire(timeout_s=5)
+    await lease.acquire(5, stop=asyncio.Event())
     assert await lease.release() is True
     assert lease.owns() is False
     # Second call is the CAS-DEL EVAL, fenced on our instance id.
@@ -303,7 +609,7 @@ async def test_release_tolerates_transport_error_does_not_raise() -> None:
     session = FakeSession([{"result": "OK"}, ({"error": "down"}, 503)])
     lease = _make_lease(session)
 
-    await lease.acquire(timeout_s=5)
+    await lease.acquire(5, stop=asyncio.Event())
     assert lease.owns() is True
     assert await lease.release() is False  # did not raise
     assert lease.owns() is False
@@ -489,17 +795,6 @@ async def test_run_renewal_cancellation_does_not_fire_on_lost() -> None:
 # ----------------------------------------------------------------------
 # transport faults
 # ----------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_http_error_status_raises_ws_lease_error() -> None:
-    # A 401 (bad token) must raise, not be swallowed as a contended result that
-    # would hang acquire until timeout.
-    session = FakeSession([({"error": "WRONGPASS"}, 401)])
-    lease = _make_lease(session)
-
-    with pytest.raises(WsLeaseError, match="HTTP 401"):
-        await lease.acquire(timeout_s=5)
 
 
 class _RaisingSession:

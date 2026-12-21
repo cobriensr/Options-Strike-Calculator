@@ -1145,7 +1145,7 @@ at boot, not at first use.
 | `KV_REST_API_TOKEN`                            | cond.          | Upstash REST bearer token. Required when `WS_LEASE_ENABLED=true`                                                                                                                                                                                                                                                                                     |
 | `WS_LEASE_TTL_MS`                              | no             | Default 30000. Lease TTL; lapses on its own if the holder dies without releasing                                                                                                                                                                                                                                                                     |
 | `WS_LEASE_RENEW_MS`                            | no             | Default 10000 (ttl/3). Must be less than `WS_LEASE_TTL_MS` (checked at boot)                                                                                                                                                                                                                                                                         |
-| `WS_LEASE_ACQUIRE_TIMEOUT_S`                   | no             | Default 60. Boot poll window before exiting non-zero for Railway to restart and retry (never force-steals)                                                                                                                                                                                                                                           |
+| `WS_LEASE_ACQUIRE_TIMEOUT_S`                   | no             | Default 60. How long a boot polls a lease that another generation holds before it exits non-zero for Railway to restart and retry (never force-steals). The window opens at the first poll that finds the lease held and counts only that time: an Upstash error neither starts it nor extends it (see the WS connection lease note)                 |
 | `WS_LEASE_KEY`                                 | no             | Default `uw-stream:ws-conn-lease`. The Upstash key the lease lives under                                                                                                                                                                                                                                                                             |
 | `R2_ACCESS_KEY_ID`                             | no             | Periscope R2 archive. Set all four `R2_*` variables or none. On Railway, make each one a reference variable to the `nightly` service's copy                                                                                                                                                                                                          |
 | `R2_SECRET_ACCESS_KEY`                         | no             | One of the four. A secret: held as a secret string, never logged                                                                                                                                                                                                                                                                                     |
@@ -1217,10 +1217,16 @@ path is set on the Railway service; the `railway.toml` that used to hold it
 was removed 2026-12-20). Set env vars in the Railway dashboard before the
 first deploy. The restart policy is also set on the service: restart on
 failure only, up to 100 retries. A confirmed lease loss, a lease acquire
-timeout or an unexpected task death exits 1, so Railway relaunches the
-container and it re-acquires the lease; a clean SIGTERM (a deploy superseding
-this one) exits 0 and is not restarted. A sustained acquire timeout means a
-wedged peer that needs eyes. There is no `healthcheckPath` (see Health).
+timeout (a peer held the lease for `WS_LEASE_ACQUIRE_TIMEOUT_S`) or an
+unexpected task death exits 1, so Railway relaunches the container and it
+re-acquires the lease; a clean SIGTERM (a deploy superseding this one, even
+one that arrives while the boot is waiting) exits 0 and is not restarted. A
+sustained acquire timeout means a wedged peer that needs eyes. An Upstash or
+Neon outage at boot is not one of these exits: the boot waits it out
+in-process, so an outage spends no restarts (see "WS connection lease" under
+Operational notes). A database configuration error (wrong role or password,
+unknown database, bad DSN) still fails the boot at once, because only a
+redeploy fixes it. There is no `healthcheckPath` (see Health).
 
 Schema is owned by `api/_lib/db-migrations.ts` and applied by
 `migrateDb()`, which runs when the owner calls `POST /api/journal/migrate`
@@ -2225,9 +2231,31 @@ alone (`err` is `null`).
   (`WS_LEASE_KEY`) BEFORE opening any socket: a new deploy waits for the
   old gen to release (or for the TTL to lapse) before connecting. On clean
   shutdown the lease is released only AFTER our sockets close, so the next
-  gen never connects while ours are open. If acquire times out (a wedged
-  old gen), the daemon exits non-zero and lets Railway restart + retry
-  rather than force-stealing the lease (stealing would re-introduce the
-  overlap). A confirmed mid-life loss of the lease routes into the normal
-  graceful shutdown. Implementation in `src/ws_lease.py`; spec in
+  gen never connects while ours are open. If a peer still holds the lease
+  after `WS_LEASE_ACQUIRE_TIMEOUT_S` (a wedged old gen), the daemon exits
+  non-zero and lets Railway restart + retry rather than force-stealing the
+  lease (stealing would re-introduce the overlap). That window counts only
+  time the lease was held by another generation. A confirmed mid-life loss
+  of the lease routes into the normal graceful shutdown. Implementation in
+  `src/ws_lease.py`; spec in
   `docs/superpowers/specs/uw-stream-ws-connection-lease-2026-06-03.md`.
+  - **An Upstash or Neon outage at boot is waited out in-process.** Exiting
+    would spend one of Railway's 100 restarts per cycle, and no socket is
+    open yet, so waiting costs nothing but time.
+    - Upstash: a poll that fails (a 5xx, a network fault, an unreadable
+      body, a 401 or 403) is retried, the pause doubling from 0.5 s to 5 s,
+      with no time limit. Sentry gets an error event with `reason`
+      `acquire_upstash_error` on the first failure and again every 10
+      minutes while it lasts. A 401 or 403 (a bad token, which a retry never
+      clears) reports `acquire_upstash_auth` instead, so a token that needs
+      action reads differently from an outage that clears by itself. When
+      Upstash answers, the log line
+      `ws lease acquired after upstash errors` says how long it waited.
+    - Neon: the boot database check (`init_pool`) retries the same way, and
+      reports `boot_db_unreachable` from the third database failure in a
+      row, again every 10 minutes. One or two blips at boot stay quiet.
+    - A database configuration error (wrong role or password, unknown
+      database, bad DSN) still fails the boot at once: only a redeploy
+      fixes it.
+    - A SIGTERM during either wait ends it and exits 0, with no timeout
+      event and no socket opened.

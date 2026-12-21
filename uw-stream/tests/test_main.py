@@ -334,8 +334,8 @@ async def test_run_exits_nonzero_when_lease_acquire_times_out(monkeypatch):
         def __init__(self, **_kwargs) -> None:
             self.released = False
 
-        async def acquire(self, _timeout_s: float) -> bool:
-            return False  # contended past timeout — wedged prior gen.
+        async def acquire(self, _timeout_s: float, *, stop: asyncio.Event) -> bool:
+            return False  # contended past timeout — wedged prior gen. ``stop`` stays clear.
 
         async def release(self) -> bool:
             self.released = True
@@ -367,6 +367,61 @@ async def test_run_exits_nonzero_when_lease_acquire_times_out(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_run_exits_zero_when_stopped_while_acquiring(monkeypatch, service_log_records):
+    """A SIGTERM while ``acquire`` waits (out an Upstash outage, or on a held lease) makes it
+    return False with ``stop`` set. That is a deploy superseding this process, not a wedged
+    peer: _run returns (exit 0, so Railway does not restart it), reports no timeout, builds
+    no Connector, and the finally still closes the lease's session and the pool."""
+    monkeypatch.setattr(main, "init_sentry", lambda: None)
+    pool_calls: list[str] = []
+
+    async def _fake_init_pool(*, stop: asyncio.Event) -> object:
+        pool_calls.append("init")
+        return object()
+
+    async def _fake_close_pool() -> None:
+        pool_calls.append("close")
+
+    monkeypatch.setattr(main, "init_pool", _fake_init_pool)
+    monkeypatch.setattr(main, "close_pool", _fake_close_pool)
+    monkeypatch.setattr(main.settings, "ws_lease_enabled", True, raising=False)
+    monkeypatch.setattr(main.settings, "kv_rest_api_url", "https://test.upstash.io", raising=False)
+    monkeypatch.setattr(main.settings, "kv_rest_api_token", "tok", raising=False)
+    fake_session = _FakeLeaseSession()
+    monkeypatch.setattr(main.aiohttp, "ClientSession", lambda *a, **k: fake_session)
+    built_connectors: list[object] = []
+    monkeypatch.setattr(main, "Connector", lambda *a, **k: built_connectors.append(object()))
+    acquire_args: list[float] = []
+
+    class _FakeLease:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def acquire(self, timeout_s: float, *, stop: asyncio.Event) -> bool:
+            acquire_args.append(timeout_s)
+            stop.set()  # the SIGTERM, while it waits
+            return False
+
+        async def release(self) -> bool:
+            return False
+
+    monkeypatch.setattr(main, "WsLease", _FakeLease)
+    messages: list[tuple[str, dict]] = []
+    monkeypatch.setattr(main, "capture_message", lambda msg, **kw: messages.append((msg, kw)))
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)  # no SystemExit
+
+    assert acquire_args == [main.settings.ws_lease_acquire_timeout_s]
+    assert messages == []
+    assert built_connectors == []
+    assert pool_calls == ["init", "close"]
+    assert fake_session.closed is True
+    log_messages = [r.getMessage() for r in service_log_records]
+    assert "stopped while acquiring the ws lease; exiting" in log_messages
+    assert not any("acquire timed out" in m for m in log_messages)
+
+
+@pytest.mark.asyncio
 async def test_run_wires_renewal_task_with_lease_lost_callback(monkeypatch):
     """_run must start the lease renewal task and pass an ``on_lost`` callback
     that sets BOTH the lease_lost flag and the stop Event — so a confirmed
@@ -389,7 +444,7 @@ async def test_run_wires_renewal_task_with_lease_lost_callback(monkeypatch):
         def __init__(self, **_k) -> None:
             self.released = False
 
-        async def acquire(self, _t: float) -> bool:
+        async def acquire(self, _t: float, *, stop: asyncio.Event) -> bool:
             return True
 
         async def run_renewal(self, on_lost) -> None:
@@ -1893,7 +1948,7 @@ async def test_run_does_not_wait_on_a_lease_release_that_never_returns(monkeypat
         def __init__(self, **_kwargs) -> None:
             pass
 
-        async def acquire(self, _timeout_s: float) -> bool:
+        async def acquire(self, _timeout_s: float, *, stop: asyncio.Event) -> bool:
             return False  # a wedged prior generation still holds it
 
         async def release(self) -> bool:
