@@ -132,8 +132,11 @@ def single_attempt() -> Iterator[None]:
 # delays it sleeps (the last repeats). 0.5 + 1 + 2 + 4 x 4 = 19.5 s over 7
 # retries; an eighth 4 s sleep would make 23.5 s, past the budget, so the 8th
 # attempt is the last. A Neon compute that was suspended takes a few seconds to
-# accept connections, and the drain's 30 s deadline still has room for the
-# write itself after 19.5 s of waiting.
+# accept connections, and the drain's 30 s deadline has room for the write itself
+# after 19.5 s of waiting, when the drain starts the write at once. If the drain
+# first waited on a consumer that was mid-``refusal_retry()`` (up to about 19.5 s),
+# the write may get only about 10 s, the deadline can cut it, and a deadline hit
+# reports the held rows through the drain-deadline event.
 CONNECTION_RETRY_BUDGET_S: Final = 20.0
 _CONNECTION_RETRY_BACKOFF_S: Final[tuple[float, ...]] = (0.5, 1.0, 2.0, 4.0)
 
@@ -171,7 +174,10 @@ def connection_retry_only() -> Iterator[None]:
       sleeping 0.5, 1, 2, then 4 s between attempts for as long as the total slept
       stays within ``CONNECTION_RETRY_BUDGET_S``: 7 retries, 19.5 s. That is long
       enough for a suspended Neon compute to finish waking, and the drain's 30 s
-      deadline still has room.
+      deadline has room, when the drain starts this write at once. A drain that
+      first waited on a consumer mid-``refusal_retry()`` leaves it about 10 s,
+      so the deadline can cut it, and a deadline hit reports the held rows
+      through the drain-deadline event.
     - A ``TimeoutError`` is raised at once, because a second 30 s
       ``command_timeout`` would only overrun the drain deadline. So is a
       ``ValueError`` or ``TypeError``: a bad value, which retrying cannot fix.

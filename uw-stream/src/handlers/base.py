@@ -92,7 +92,8 @@ SPLIT_CALL_BUDGET = 64
 # call, a split would hold its writer for about 5 minutes while the queue fills and
 # drop-oldest evicts. Checked between calls, so a sub-call already running finishes: one
 # call can carry a split past this by up to its own retries and ``command_timeout``
-# (about 92 s). A bound, not a knob.
+# (about 92 s; about 112 s inside ``db.refusal_retry()``, which adds up to 19.5 s of
+# refusal sleeps to three 30 s timeouts and their 2 s of sleeps). A bound, not a knob.
 SPLIT_TIME_LIMIT_S = 30.0
 
 # After a split that dropped every row, ran out of budget or ran out of time, the handler

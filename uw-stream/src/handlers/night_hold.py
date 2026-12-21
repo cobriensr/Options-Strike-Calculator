@@ -23,7 +23,8 @@ A subclass:
 
 When it is written, on the consumer task through ``_on_tick`` (so the write runs
 inside the tick; the futures volume is low and the queue absorbs the second or
-two once an hour):
+two once an hour, and up to about 20 s a try while Neon refuses, because
+``_write_rows`` runs inside ``db.refusal_retry()``):
 
 - At night: at the first tick at or after the slot ``_mark_pending`` set.
 - By day: at the first tick after the night ends. A slot still pending at 05:00

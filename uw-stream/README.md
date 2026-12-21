@@ -657,7 +657,9 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   (Shutdown, below). One cost remains: a drain that arrives while the consumer
   is mid-retry on one of these writes waits for that write, up to about 20 s of
   its 30 s deadline (`DRAIN_DEADLINE_S`), before its own final flush. The wait
-  was about 2 s before.
+  was about 2 s before. The shutdown write of held rows may then get only
+  about 10 s of that deadline, so the deadline can cut it, and a deadline hit
+  reports the held rows through the drain-deadline event (Shutdown, below).
 - **`/metrics` fields.** Every `handlers` row carries `held_rows` (rows held
   now), `held_since` (the ISO UTC time the oldest of them was held, null
   while none) and `held_retries` (cumulative count of held writes put back
