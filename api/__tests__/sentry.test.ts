@@ -1143,6 +1143,107 @@ describe('Sentry.init beforeSendTransaction and beforeSendSpan', () => {
       ).not.toThrow();
     });
   });
+
+  // The EDGAR client sends `SEC_USER_AGENT` (a name and an email, as SEC
+  // requires) as its User-Agent. The SDK copies an outgoing request's
+  // User-Agent onto the client span as `user_agent.original`, with no
+  // `sendDefaultPii` gate, so the span scrub has to drop it.
+  describe('the outgoing User-Agent', () => {
+    // Fake on purpose: the real value is never typed into a test.
+    const FAKE_AGENT = 'Fake Person fake.person@example.invalid';
+
+    // Both outgoing client paths write the key: undici (global `fetch`) with
+    // the new url and method attribute names, `node:http` with the old ones.
+    const CLIENT_SPANS: [string, Obj][] = [
+      [
+        'a fetch span',
+        {
+          'sentry.op': 'http.client',
+          'http.request.method': 'GET',
+          'url.full': 'https://data.sec.gov/submissions/CIK0000000001.json',
+          'server.address': 'data.sec.gov',
+          'http.response.status_code': 200,
+          'user_agent.original': FAKE_AGENT,
+        },
+      ],
+      [
+        'a node:http span',
+        {
+          'sentry.op': 'http.client',
+          'http.method': 'GET',
+          'http.url': 'https://data.sec.gov/submissions/CIK0000000001.json',
+          'http.target': '/submissions/CIK0000000001.json',
+          'http.status_code': 200,
+          'user_agent.original': FAKE_AGENT,
+        },
+      ],
+    ];
+
+    /** `data` without the User-Agent: what must come out. */
+    const withoutAgent = (data: Obj): Obj =>
+      Object.fromEntries(
+        Object.entries(data).filter(([key]) => key !== 'user_agent.original'),
+      );
+
+    // `toHaveProperty('user_agent.original')` reads a dotted path, so it
+    // would pass on any object. Compare the key list instead.
+    const hasAgentKey = (data: Obj): boolean =>
+      Object.keys(data).includes('user_agent.original');
+
+    it.each(CLIENT_SPANS)(
+      'is dropped from %s in beforeSendSpan, and the rest of the span is kept',
+      (_label, data) => {
+        const result = beforeSendSpan!({
+          span_id: 'abc',
+          data: { ...data },
+        }) as never as { data: Obj };
+
+        expect(hasAgentKey(result.data)).toBe(false);
+        expect(result.data).toEqual(withoutAgent(data));
+        expect(JSON.stringify(result)).not.toContain(FAKE_AGENT);
+      },
+    );
+
+    it.each(CLIENT_SPANS)(
+      'is dropped from %s inside a transaction, and from its trace context',
+      (_label, data) => {
+        const event = {
+          type: 'transaction',
+          transaction: 'GET /api/stocks',
+          contexts: {
+            trace: { op: 'http.client', data: { ...data } },
+          },
+          spans: [
+            { description: 'GET data.sec.gov', data: { ...data } },
+            { description: 'no attributes' },
+          ],
+        };
+
+        const result = beforeSendTransaction!(event) as never as Built;
+
+        expect(hasAgentKey(result.contexts.trace.data)).toBe(false);
+        expect(result.contexts.trace.data).toEqual(withoutAgent(data));
+        expect(hasAgentKey(result.spans[0]?.data ?? {})).toBe(false);
+        expect(result.spans[0]?.data).toEqual(withoutAgent(data));
+        expect(JSON.stringify(result)).not.toContain(FAKE_AGENT);
+      },
+    );
+
+    it('is dropped from a span that also holds credential attributes', () => {
+      const result = beforeSendSpan!({
+        data: {
+          'user_agent.original': FAKE_AGENT,
+          'http.request.header.authorization': 'FAKE-BEARER-VALUE',
+          'url.full': 'https://example.test/api/thing',
+        },
+      }) as never as { data: Obj };
+
+      expect(result.data).toEqual({
+        'http.request.header.authorization': '[Filtered]',
+        'url.full': 'https://example.test/api/thing',
+      });
+    });
+  });
 });
 
 // =============================================================

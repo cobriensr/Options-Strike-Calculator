@@ -46,6 +46,15 @@ const HEADER_SPAN_ATTRIBUTE = /^http\.(?:request|response)\.header\.([^.]*)/i;
 // The request body the SDK copies onto the root span.
 const BODY_SPAN_ATTRIBUTE = /^http\.request\.body\.data$/i;
 
+// The User-Agent of an outgoing request, which the SDK copies onto its client
+// span (undici's `fetch` instrumentation and the `node:http` client both do,
+// and `sendDefaultPii` does not gate it). The EDGAR client sends
+// `SEC_USER_AGENT`, the owner's name and email, as its User-Agent, so the
+// attribute is dropped from every span. An inbound span holds the visitor's
+// browser under other keys (`http.user_agent`,
+// `http.request.header.user_agent`); those are not touched here.
+const OUTGOING_USER_AGENT_ATTRIBUTE = 'user_agent.original';
+
 // Query parameter names that carry credentials. `token`, `secret`, `password`,
 // the api-key spellings and the bypass, signature, jwt, bearer and credential
 // words match anywhere in the name (`x-vercel-protection-bypass`,
@@ -197,8 +206,9 @@ function redactReferer(headers: unknown): void {
 }
 
 /**
- * Scrub credential attributes on one span (or a transaction's trace context).
- * The description of an http span reads `GET <url>`.
+ * Scrub credential attributes on one span (or a transaction's trace context),
+ * and drop the outgoing User-Agent. The description of an http span reads
+ * `GET <url>`.
  */
 function scrubSpanData(
   span: { data?: unknown; description?: unknown } | null | undefined,
@@ -206,6 +216,8 @@ function scrubSpanData(
   if (!span) return;
   filterKeys(span.data, isCredentialSpanAttribute);
   redactUrlFields(span.data, SPAN_URL_FIELDS);
+  const data = asRecord(span.data);
+  if (data) delete data[OUTGOING_USER_AGENT_ATTRIBUTE];
   if (typeof span.description === 'string') {
     span.description = redactAccountPath(span.description);
   }
