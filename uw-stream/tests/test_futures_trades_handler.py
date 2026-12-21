@@ -34,6 +34,7 @@ import db
 import futures_front_month as front_month
 import night_window
 import sentry_setup
+from conftest import retry_policy
 from handlers import futures_trades as ft
 from handlers.futures_trades import (
     _COLUMNS,
@@ -2455,7 +2456,7 @@ def clock(monkeypatch) -> list[datetime]:
 def inserts(monkeypatch, front) -> list[dict]:
     """Every ``bulk_insert_ignore_conflict`` call, in order: its keyword
     arguments plus ``retry_only`` (``db._connection_retry_only`` as the call
-    saw it) and ``policy`` (``_policy()``: all three retry contexts). Each call
+    saw it) and ``policy`` (``retry_policy()``: all three retry contexts). Each call
     also lands in ``front.events`` as ``"insert"``, so the order against the
     tally save is one list."""
     calls: list[dict] = []
@@ -2467,7 +2468,7 @@ def inserts(monkeypatch, front) -> list[dict]:
                 **kwargs,
                 "rows": list(kwargs["rows"]),
                 "retry_only": _retry_only(),
-                "policy": _policy(),
+                "policy": retry_policy(),
             }
         )
         return len(kwargs["rows"])
@@ -2478,11 +2479,6 @@ def inserts(monkeypatch, front) -> list[dict]:
 
 def _retry_only() -> bool:
     return db._connection_retry_only.get()
-
-
-def _policy() -> tuple[bool, bool, bool]:
-    """``(refusal, connection_only, single)``: the retry contexts a db call runs in."""
-    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
 
 
 def _bar_minutes(rows: list[tuple]) -> list[datetime]:

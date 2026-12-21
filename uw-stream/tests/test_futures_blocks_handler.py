@@ -29,6 +29,7 @@ import pytest
 
 import db
 import night_window
+from conftest import retry_policy
 from handlers import futures_blocks as fb
 from handlers import night_hold
 from handlers.futures_blocks import _COLUMNS, FuturesBlocksHandler
@@ -922,18 +923,13 @@ class TestNightMode:
 # ----------------------------------------------------------------------
 
 
-def _policy() -> tuple[bool, bool, bool]:
-    """``(refusal, connection_only, single)``: the retry contexts a db call runs in."""
-    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
-
-
 @pytest.fixture
 def upserts(monkeypatch) -> list[tuple[bool, bool, bool]]:
     """The retry contexts of every ``bulk_upsert_if_newer`` call, in order."""
     seen: list[tuple[bool, bool, bool]] = []
 
     async def fake_upsert(**kwargs) -> int:
-        seen.append(_policy())
+        seen.append(retry_policy())
         return len(kwargs["rows"])
 
     monkeypatch.setattr(db, "bulk_upsert_if_newer", fake_upsert)

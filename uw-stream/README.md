@@ -654,7 +654,10 @@ the `fetch-futures-snapshot` cron (its window ends at 05:05 CT).
   their 8 s box. The shutdown writes are unchanged, because both of their
   policies win over this one: the drain's final flush makes one attempt
   (`db.single_attempt()`), and the held write keeps `db.connection_retry_only()`
-  (Shutdown, below).
+  (Shutdown, below). One cost remains: a drain that arrives while the consumer
+  is mid-retry on one of these writes waits for that write, up to about 20 s of
+  its 30 s deadline (`DRAIN_DEADLINE_S`), before its own final flush. The wait
+  was about 2 s before.
 - **`/metrics` fields.** Every `handlers` row carries `held_rows` (rows held
   now), `held_since` (the ISO UTC time the oldest of them was held, null
   while none) and `held_retries` (cumulative count of held writes put back
@@ -719,7 +722,10 @@ that ended in a timeout. A drain still makes one attempt: `db.single_attempt()`
 wins over `refusal_retry()`, because the drain has a fixed deadline. On a Neon
 restart the retry can stall the handler's fold for up to about 20 s. Its queue
 holds `PERISCOPE_QUEUE_SIZE` (64) frames and a snapshot is about 17 frames a
-minute, so the queue covers the stall.
+minute, so the queue covers the stall. A drain that arrives while the consumer
+is mid-retry on a snapshot write waits for that write, up to about 20 s of its
+30 s deadline (`DRAIN_DEADLINE_S`), before its own final flush. The wait was
+about 2 s before.
 
 **On and off.** The archive never keeps the service from booting.
 

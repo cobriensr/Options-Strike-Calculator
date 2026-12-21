@@ -36,7 +36,8 @@ It also holds the integer bounds (``INT32_MAX`` and the rest) and the list of va
 an INTEGER column cannot hold (``NOT_AN_INT32_COLUMN_VALUE``) that the handler tests
 for ``utils.numbers.to_int`` share, and the same for NUMERIC columns
 (``NOT_ANY_NUMERIC_COLUMN_VALUE`` and two helpers that build a column's edge values)
-for ``utils.numbers.to_decimal``.
+for ``utils.numbers.to_decimal``. ``retry_policy()`` reads which retry contexts a db call
+runs in, for the Periscope and futures handler tests.
 
 Also holds `sentry_alerts`, which gives the handler tests a real throttled logger on a
 fake clock and records the Sentry events it sends for a value no column can hold,
@@ -182,6 +183,19 @@ def past_the_numeric_column(precision: int, scale: int) -> list[str]:
     only after rounding.
     """
     return [str(10 ** (precision - scale)), largest_in_numeric_column(precision, scale) + "5"]
+
+
+def retry_policy() -> tuple[bool, bool, bool]:
+    """The retry contexts a db call runs in: ``(refusal, connection_only, single)``.
+
+    Reads ``db.refusal_retry()``, ``db.connection_retry_only()`` and ``db.single_attempt()``
+    as set for the current task, for the handler tests that check which of them a write
+    runs inside (imported with ``from conftest import``). ``db`` is imported here, not at
+    the top, so that this module sets up its fake environment before ``config`` is read.
+    """
+    import db
+
+    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
 
 
 # Every attempt the stubs saw, in order. Module state is fine here: the list

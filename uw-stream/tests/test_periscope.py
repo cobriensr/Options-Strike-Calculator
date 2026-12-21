@@ -34,6 +34,7 @@ import db
 import memory_stats
 from archive import ArchiveSnapshot
 from channel_registry import handler_class_for_channel, is_known_channel_token
+from conftest import retry_policy
 from handlers import periscope
 from handlers.periscope import PeriscopeHandler, in_neon_window
 from market_calendar import EARLY_CLOSE_DATES, MARKET_CLOSED_DATES
@@ -734,16 +735,11 @@ async def test_drain_flushes_queue_then_writes_in_flight_without_alert(handler, 
     assert _alerts(sentry, "periscope_incomplete") == []
 
 
-def _retry_contexts() -> tuple[bool, bool, bool]:
-    """``(refusal, connection_only, single)``: the retry contexts a db call runs in."""
-    return (db._refusal_retry.get(), db._connection_retry_only.get(), db._single_attempt.get())
-
-
 async def test_the_snapshot_write_runs_inside_refusal_retry(handler, upsert):
     seen: list[tuple[bool, bool, bool]] = []
 
     async def _record(header, expiry_rows):
-        seen.append(_retry_contexts())
+        seen.append(retry_policy())
         return True
 
     upsert.side_effect = _record
@@ -760,7 +756,7 @@ async def test_the_reaper_write_runs_inside_refusal_retry(handler, clock, upsert
     seen: list[tuple[bool, bool, bool]] = []
 
     async def _record(header, expiry_rows):
-        seen.append(_retry_contexts())
+        seen.append(retry_policy())
         return True
 
     upsert.side_effect = _record
@@ -777,7 +773,7 @@ async def test_the_drain_write_is_still_one_attempt_inside_refusal_retry(handler
     seen: list[tuple[bool, bool, bool]] = []
 
     async def _record(header, expiry_rows):
-        seen.append(_retry_contexts())
+        seen.append(retry_policy())
         return True
 
     upsert.side_effect = _record
