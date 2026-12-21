@@ -571,8 +571,7 @@ async def test_failed_pass_alarms_once_per_session_and_loop_continues(
     # One alarm for the session, naming the pass and carrying the error.
     ((_template, kwargs),) = _only(events, _FAILED)
     assert kwargs["level"] == "warning"
-    name, exc = kwargs["params"]
-    assert (name, str(exc), type(exc)) == ("failing", "boom", RuntimeError)
+    assert kwargs["params"] == ("failing", "RuntimeError: boom")
     assert not task.done()
 
 
@@ -599,6 +598,46 @@ async def test_a_pass_with_its_own_failure_alarm_does_not_also_send_rollup_faile
     lines = [r for r in service_log_records if r.getMessage() == "rollup pass failed"]
     assert sorted(r.rollup for r in lines) == ["own", "plain"]
     assert fresh.rollup_last_success == {}
+
+
+# ---- what an alarm says about an error that has no text ---------------------
+#
+# asyncpg's ``command_timeout`` raises a bare ``TimeoutError()``: ``str`` of it is empty, so an
+# alarm that formatted the raw exception ended in ": " with no reason (the 12-21 email did).
+# The alarms pass ``_describe_error(exc)`` instead; the templates, which Sentry groups by,
+# are unchanged.
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (RuntimeError(""), "RuntimeError"),
+        (ValueError("boom"), "ValueError: boom"),
+        (ConnectionError("neon is down"), "ConnectionError: neon is down"),
+    ],
+    ids=["bare timeout", "empty text", "text", "subclass with text"],
+)
+def test_describe_error_names_the_type_and_adds_the_text_when_there_is_some(exc, expected):
+    assert rollups._describe_error(exc) == expected
+
+
+async def test_a_pass_failure_alarm_names_a_timeout_that_has_no_text(events):
+    probe = _Probe("net_flow", fail=TimeoutError())
+
+    await rollups._run_pass(probe.rollup_pass, _MONDAY_10_CT)
+
+    ((template, kwargs),) = _only(events, _FAILED)
+    assert template == "rollup pass %s failed: %s"
+    assert kwargs["params"] == ("net_flow", "TimeoutError")
+
+
+def test_a_loop_failure_alarm_names_a_timeout_that_has_no_text(events):
+    rollups._report_loop_failure("scheduler", TimeoutError(), "net_flow")
+
+    ((template, kwargs),) = _only(events, _LOOP_FAILED)
+    assert template == "rollup %s loop failed: %s"
+    assert kwargs["params"] == ("scheduler:net_flow", "TimeoutError")
 
 
 async def test_a_pass_with_its_own_failure_alarm_still_escalates_to_rollup_stuck(
@@ -675,8 +714,7 @@ async def test_scheduler_survives_a_raising_next_wake(
 
     # One alarm, sent by the scheduler, however many times it is asked. It names the pass.
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
-    source, exc = kwargs["params"]
-    assert (source, str(exc)) == ("scheduler:broken", "bad pass")
+    assert kwargs["params"] == ("scheduler:broken", "ValueError: bad pass")
     assert kwargs["tags"]["source"] == "scheduler:broken"
     # Still running, and the pass runs at the minute boundaries without its own wake.
     assert not task.done()
@@ -709,8 +747,7 @@ async def test_scheduler_survives_an_unexpected_failure_in_an_iteration(
     await clock.run_for(2 * _MINUTE)
 
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
-    source, exc = kwargs["params"]
-    assert (source, str(exc)) == ("scheduler", "clock broke")
+    assert kwargs["params"] == ("scheduler", "RuntimeError: clock broke")
     assert not task.done()
     # The first iteration failed before it ran anything; the retry came 60 s later.
     assert probe.runs == [start + timedelta(minutes=1), start + timedelta(minutes=2)]
@@ -1073,8 +1110,7 @@ async def test_heartbeat_survives_a_raising_is_active(
 
     # One alarm from the heartbeat, though two iterations failed.
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
-    source, exc = kwargs["params"]
-    assert (source, str(exc)) == ("heartbeat:flaky", "bad is_active")
+    assert kwargs["params"] == ("heartbeat:flaky", "ValueError: bad is_active")
     # It went on to the next minute and then did its job: the pass, active from the
     # third look on and never succeeding, is reported stuck.
     assert not task.done()
@@ -1102,8 +1138,7 @@ async def test_heartbeat_survives_an_unexpected_failure_in_an_iteration(
     await clock.run_for(ROLLUP_STUCK_S + 3 * _MINUTE)
 
     ((_template, kwargs),) = _only(events, _LOOP_FAILED)
-    source, exc = kwargs["params"]
-    assert (source, str(exc)) == ("heartbeat", "check broke")
+    assert kwargs["params"] == ("heartbeat", "RuntimeError: check broke")
     assert not task.done()
     assert calls == 19  # one a minute through 10:18, the failed one included
     assert len(_only(events, _STUCK)) == 1  # first seen at 10:01, over the limit at 10:17
@@ -1706,7 +1741,7 @@ async def test_a_failing_net_flow_write_is_reported_by_name_through_the_schedule
         "source": "net_flow",
     }
     assert failed[1]["params"][0] == "net_flow"
-    assert str(failed[1]["params"][1]) == "insert broke"
+    assert failed[1]["params"][1] == "RuntimeError: insert broke"
     assert len(events) == 1
     assert fresh.rollup_last_success["net_flow"] == _et(9, 55)
     # The other source is rolled in the same run; the failing one has no rows.
@@ -2804,7 +2839,7 @@ async def test_failed_pass_alarms(start_clock, fresh, events, spawn, tv_db):
         "source": _EVENING,
     }
     assert session_failed[1]["params"][:2] == (_EVENING, "2026-12-14")
-    assert str(session_failed[1]["params"][2]) == "insert broke"
+    assert session_failed[1]["params"][2] == "RuntimeError: insert broke"
     assert fresh.rollup_last_success == {}
 
 
@@ -2826,7 +2861,8 @@ async def test_a_statement_timeout_is_alarmed_by_name_and_writes_nothing(
         "source": _EVENING,
     }
     assert session_failed[1]["params"][:2] == (_EVENING, "2026-12-14")
-    assert isinstance(session_failed[1]["params"][2], TimeoutError)
+    # The message names the error, not an empty text after the colon.
+    assert session_failed[1]["params"][2] == "TimeoutError"
     assert _only(events, _FAILED) == []
     assert tv_db.rows == []
     assert fresh.rollup_last_success == {}
@@ -3335,7 +3371,7 @@ async def test_a_mark_that_raises_is_reported_by_name_and_does_not_stop_the_watc
 
     ((_template, kwargs),) = _only(events, _FAILED)
     assert kwargs["params"][0] == _WATCH
-    assert str(kwargs["params"][1]) == "mark broke"
+    assert kwargs["params"][1] == "RuntimeError: mark broke"
     assert _WATCH not in fresh.rollup_last_success
     assert not task.done()
 

@@ -198,6 +198,16 @@ def _error_fields(exc: Exception) -> dict[str, str]:
     }
 
 
+def _describe_error(exc: Exception) -> str:
+    """``exc`` as an alarm message says it: ``Type: text``, or just ``Type`` with no text.
+
+    An alarm that formats the raw exception ends in ``: `` when its text is empty, as
+    asyncpg's ``TimeoutError`` at ``command_timeout`` is, and so names nothing.
+    """
+    text = str(exc)
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def _report_loop_failure(source: str, exc: Exception, pass_name: str = "") -> None:
     """Log a loop failure, and send ``rollup_loop_failed`` once per session.
 
@@ -223,7 +233,7 @@ def _report_loop_failure(source: str, exc: Exception, pass_name: str = "") -> No
         _today_et(datetime.now(UTC)),
         "rollup %s loop failed: %s",
         alarm_source,
-        exc,
+        _describe_error(exc),
     )
 
 
@@ -260,7 +270,7 @@ async def _run_pass(rollup: RollupPass, now: datetime) -> None:
                 _today_et(now),
                 "rollup pass %s failed: %s",
                 rollup.name,
-                exc,
+                _describe_error(exc),
             )
         return
     state.rollup_last_success[rollup.name] = now
@@ -1178,7 +1188,7 @@ class _TradeVolume:
                     "trade-volume rollup %s failed for session %s: %s",
                     name,
                     day.isoformat(),
-                    exc,
+                    _describe_error(exc),
                 )
                 errors.append(exc)
         if errors:
