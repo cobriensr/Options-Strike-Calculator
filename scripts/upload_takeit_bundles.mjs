@@ -81,8 +81,10 @@ async function uploadBundle(alertType) {
     });
     console.log(`  ✓ ${joblibResult.url}`);
   } else {
+    // The sidecar answers 200 for a version with no joblib and reports those
+    // rows as `unknown_version`: it no longer 503s.
     console.log(
-      `  ⚠ ${alertType} joblib missing — SHAP sidecar will 503 until uploaded`,
+      `  ⚠ ${alertType} joblib missing — the SHAP sidecar answers 200 and reports rows of ${version} as unknown_version, their SHAP flags staying empty until it is uploaded`,
     );
   }
 
