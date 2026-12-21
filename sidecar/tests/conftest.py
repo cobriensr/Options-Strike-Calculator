@@ -1,4 +1,4 @@
-"""Fixtures for tests that need a real Sentry client.
+"""Fixtures for tests that need a real Sentry client, and for the Take-It tests.
 
 The client is built from `init_sentry`'s own options but sends over an
 in-memory transport, so nothing leaves the process and a test can read the bytes
@@ -9,6 +9,7 @@ the root `conftest.py`.
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from typing import Any
@@ -20,6 +21,8 @@ from sentry_sdk.envelope import Envelope
 from sentry_sdk.transport import Transport
 
 import sentry_setup
+import takeit_bundles
+from tests.takeit_fakes import Blobs
 
 # A throwaway DSN on a reserved TLD, never a credential.
 FAKE_DSN = "https://public@sentry.example.invalid/1"
@@ -72,3 +75,33 @@ def sentry_events(
             return transport
 
         yield bind
+
+
+@pytest.fixture
+def fresh_bundle_state() -> Iterator[None]:
+    """Empty `takeit_bundles`' module state before and after a test (a test file
+    asks for it with `pytestmark`): the cache, the failure memory and the slots
+    outlive a test otherwise."""
+
+    def clear() -> None:
+        with takeit_bundles._bundle_lock:
+            takeit_bundles._bundle_cache.clear()
+            takeit_bundles._failures.clear()
+            takeit_bundles._load_slots.clear()
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture
+def blobs(monkeypatch: pytest.MonkeyPatch) -> Blobs:
+    """Vercel Blob and the ML deps replaced by `Blobs`, as `takeit_bundles` calls
+    them: its two Blob functions, and `joblib` and `shap` in `sys.modules`."""
+    fake = Blobs()
+    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "tok")
+    monkeypatch.setattr(takeit_bundles, "_list_blob", fake.list_blob)
+    monkeypatch.setattr(takeit_bundles, "_fetch_blob", fake.fetch_blob)
+    monkeypatch.setitem(sys.modules, "joblib", fake.joblib)
+    monkeypatch.setitem(sys.modules, "shap", fake.shap)
+    return fake
