@@ -435,7 +435,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(400, {"error": "invalid Content-Length"})
             return
-        if content_length <= 0:
+        if content_length < 0:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return
+        if content_length == 0:
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
             self.end_headers()

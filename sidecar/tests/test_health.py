@@ -2335,13 +2335,29 @@ class TestMalformedExplainRequests:
         assert "error" in served.body
         assert transport.events() == []
 
-    def test_a_non_numeric_content_length_names_the_header(self) -> None:
+    @pytest.mark.parametrize("length", ["abc", "-1", "-5"], ids=lambda v: f"length={v}")
+    def test_a_non_numeric_or_negative_content_length_names_the_header(
+        self, length: str
+    ) -> None:
         served = _serve_raw(
             _raw_request(
-                "POST", "/takeit/explain", VALID_BEARER, b"{}", content_length="abc"
+                "POST", "/takeit/explain", VALID_BEARER, b"{}", content_length=length
             )
         )
+        assert served.statuses == [400]
         assert served.body == {"error": "invalid Content-Length"}
+
+    @pytest.mark.parametrize("header", ["zero", "missing"])
+    def test_a_zero_or_missing_content_length_is_an_empty_body(
+        self, header: str
+    ) -> None:
+        raw = _raw_request("POST", "/takeit/explain", VALID_BEARER, b"")
+        if header == "missing":
+            raw = raw.replace(b"Content-Length: 0\r\n", b"")
+            assert b"Content-Length" not in raw
+        served = _serve_raw(raw)
+        assert served.statuses == [400]
+        assert served.body == {"error": "empty body"}
 
     @pytest.mark.parametrize(
         "body", [b"[]", b"null", b"3"], ids=["list", "null", "number"]
