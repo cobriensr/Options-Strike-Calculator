@@ -863,7 +863,7 @@ function carryNeeds(
     const next = leaseEnds.find((e) => e > p) ?? null;
     const daysBack = prior === null ? null : dayCount(prior, p);
     const daysAfter = next === null ? null : dayCount(p, next);
-    const onlyAfter = daysAfter !== null && daysAfter <= CARRY_DAYS;
+    const factAfter = daysAfter !== null && daysAfter <= CARRY_DAYS;
     needs.push({
       assetEnd: p,
       leaseEnd: prior,
@@ -873,9 +873,9 @@ function carryNeeds(
       rule:
         daysBack !== null && daysBack <= CARRY_DAYS
           ? 'carried'
-          : onlyAfter
-            ? 'missing (a lease fact only after it)'
-            : '0 with the "no finance-lease liability within a year" note',
+          : factAfter
+            ? `missing (the "anything else" row: no fact within ${CARRY_DAYS} days before, one within ${CARRY_DAYS} days after)`
+            : `0 with the "no finance-lease liability within a year" note (no fact within ${CARRY_DAYS} days before or after)`,
     });
   }
   return needs;
@@ -2056,7 +2056,7 @@ function stopsAndFlags(): void {
         !(r.gapWindow3FY && r.gapWindow3FY.days > CARRY_DAYS)
       ) {
         flags.push(
-          `${r.label}: lease-fact gap ${g.days} days ${label} (${g.from} to ${g.to}), outside the last three fiscal years`,
+          `${r.label}: lease-fact gap ${g.days} days ${label} (${g.from} to ${g.to}), which straddles or precedes the last three fiscal years`,
         );
       }
     }
