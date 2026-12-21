@@ -403,9 +403,6 @@ class TestWallClockBound:
         assert db.is_db_healthy() is False
         events = transport.events()
         assert len(events) == 2
-        stuck = events[1]["exception"]["values"][0]
-        assert stuck["type"] == "TimeoutError"
-        assert stuck["value"] == "database probe stuck for 600s"
 
         clock.now = 2199.9
         assert db.is_db_healthy() is False
@@ -415,9 +412,17 @@ class TestWallClockBound:
         assert db.is_db_healthy() is False
         events = transport.events()
         assert len(events) == 3
-        assert events[2]["exception"]["values"][0]["value"] == (
-            "database probe stuck for 1200s"
-        )
+
+        # Each re-report has the same type and a fixed message, so Sentry
+        # groups them into one issue (an exception that is built and never
+        # raised has no stack to group on, and its text is part of the key).
+        # How long the probe has been stuck rides in the event's extras.
+        for event, stuck_for_s in ((events[1], 600), (events[2], 1200)):
+            stuck = event["exception"]["values"][0]
+            assert stuck["type"] == "TimeoutError"
+            assert stuck["value"] == "database probe stuck"
+            assert event["extra"]["stuck_for_s"] == stuck_for_s
+            assert event["tags"] == {"component": "db", "check": "health_probe"}
         # Through all of it, the one stuck connection is the only one.
         assert blocked_connect.connect.call_count == 1
 

@@ -17,8 +17,8 @@ Three bounds keep a bad Neon from becoming a bad sidecar:
   thread, and a caller waits for it at most that long.
 - One probe runs at a time. Callers that find one in flight wait on it. A probe
   still running past the wall counts as a failure, and no new one starts until
-  it ends, so at most one stuck connection exists. It is reported again every
-  ``REPORT_INTERVAL_S`` while it stays stuck.
+  it ends, so at most one stuck connection exists. While it stays stuck, a
+  call that finds it reports it again, at most once per ``REPORT_INTERVAL_S``.
 
 A verdict younger than ``RESULT_TTL_S`` is returned without probing, so
 unauthenticated ``/health`` calls cannot flood Neon with connections.
@@ -53,8 +53,10 @@ class _Probe:
         # The verdict, set once under `_lock`: by the thread when it ends, or
         # by the first caller whose wait ran out, whichever comes first.
         self.ok: bool | None = None
-        # The failure still to report. The first caller to see it takes it.
+        # The failure still to report, and the extras to file with it. The
+        # first caller to see it takes both.
         self.report: Exception | None = None
+        self.report_context: dict[str, object] | None = None
         # What the thread raised that is not an Exception. It goes back to the
         # callers unchanged, and no verdict is counted.
         self.fatal: BaseException | None = None
@@ -141,7 +143,13 @@ def _report_if_still_stuck(probe: _Probe) -> None:
     a connect that fails fast files an event every `REPORT_INTERVAL_S`. Without
     this the stuck one would go quiet after its first TimeoutError for as long
     as it stays stuck, even after Neon recovered. The same interval applies, so
-    a call that finds it stuck reports it at most that often.
+    a call that finds it stuck reports it at most that often. The report waits
+    for such a call: nothing else runs while the probe is stuck.
+
+    The message is fixed and the time stuck rides in the context. The
+    exception is built here and never raised, so it has no stack trace and
+    Sentry groups on its type and text: a message that held the time would
+    open a new issue at every re-report.
 
     The caller holds `_lock`.
     """
@@ -149,7 +157,8 @@ def _report_if_still_stuck(probe: _Probe) -> None:
     if now - _state.reported_at < REPORT_INTERVAL_S:
         return
     _state.reported_at = now
-    probe.report = TimeoutError(f"database probe stuck for {now - probe.started:.0f}s")
+    probe.report = TimeoutError("database probe stuck")
+    probe.report_context = {"stuck_for_s": round(now - probe.started)}
 
 
 def _finish(
@@ -221,13 +230,18 @@ def is_db_healthy() -> bool:
             )
         elif _state.probe is probe and probe.ok is False:
             _report_if_still_stuck(probe)
-        fatal, ok, report = probe.fatal, probe.ok, probe.report
-        probe.report = None
+        fatal, ok = probe.fatal, probe.ok
+        report, context = probe.report, probe.report_context
+        probe.report = probe.report_context = None
 
     if fatal is not None:
         raise fatal
     if report is not None:
         from sentry_setup import capture_exception
 
-        capture_exception(report, tags={"component": "db", "check": "health_probe"})
+        capture_exception(
+            report,
+            context=context,
+            tags={"component": "db", "check": "health_probe"},
+        )
     return bool(ok)
