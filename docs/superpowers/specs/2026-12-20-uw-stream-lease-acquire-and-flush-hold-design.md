@@ -443,6 +443,16 @@ Phases 1, 2 and 4 pass five files. Phase 1 lands as four small commits (the paus
 check, `acquire`); in Phases 2 and 4 each handler change is a context manager or a single class attribute. The
 five-file phase limit is a soft rule in this repo.
 
+**As built.**
+
+- **Phase 1:** pushed 2026-12-20 21:05 CT, `54dbf578e..8a088320b` (12 commits). Railway deploy SUCCESS; the new
+  generation acquired the lease 0.74 s after the old one released it.
+- **Phase 2:** pushed 2026-12-20 22:29 CT, `8011a4711..f1d16a7a5` (8 commits, including a fix for an Upstash 2xx
+  body with neither `result` nor `error`). Deploy SUCCESS, lease handoff 1.85 s, uw-stream CI green.
+- **Phase 3:** pushed 2026-12-21 15:50 CT, `8ebbebcd9..d0a0878e4` (7 commits). The phase review found that a
+  hand-back could carry a split's bad row into a shared drain slice and lose newer rows. Part 3 step 5 now writes
+  each hand-back as a slice of its own. Deploy SUCCESS, lease handoff 0.65 s, no warn or error lines.
+
 ## Tests (written first)
 
 **Phase 1** (`tests/test_ws_lease.py` with a fake session and a fake clock, plus `tests/test_main.py`):
