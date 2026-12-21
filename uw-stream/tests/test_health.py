@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import asyncpg.exceptions
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -719,10 +720,12 @@ async def test_metrics_reports_handler_counters_under_handlers(
     await h.enqueue({"seq": 2})  # queue full → drop_newest → drop_count 1
     await h._safe_flush(_net_flow_rows(3))  # attempted 3, written 2
 
-    async def _neon_down(**_kwargs) -> int:
-        raise TimeoutError("command_timeout")
+    async def _statement_cancelled(**_kwargs) -> int:
+        # 57014, not a TimeoutError: an outage error starts the flush hold on this handler,
+        # which keeps the batch and retries it, so nothing would be lost.
+        raise asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout")
 
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", _neon_down)
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", _statement_cancelled)
     await h._safe_flush([(4,), (5,)])  # attempted 5, written 2, lost 2
 
     resp = await metrics(_StubRequest({"X-Metrics-Token": _TOKEN}))  # type: ignore[arg-type]

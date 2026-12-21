@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
+import asyncpg.exceptions
 import pytest
 
 import db
@@ -743,8 +744,16 @@ async def test_a_flush_that_raises_leaves_the_stamp_alone(
 async def test_a_failed_write_through_safe_flush_leaves_the_stamp_alone(
     handler, payload, monkeypatch, wall_clock
 ):
+    # A statement timeout (57014), not a TimeoutError: an outage error starts the flush hold on
+    # this handler, which keeps the batch and retries it, so nothing would fail here.
     monkeypatch.setattr(
-        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=TimeoutError("command_timeout"))
+        db,
+        "bulk_insert_ignore_conflict",
+        AsyncMock(
+            side_effect=asyncpg.exceptions.QueryCanceledError(
+                "canceling statement due to statement timeout"
+            )
+        ),
     )
 
     with patch("handlers.base.capture_exception") as capture:

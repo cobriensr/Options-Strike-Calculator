@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import asyncpg.exceptions
 import pytest
 
 import db
@@ -821,8 +822,16 @@ async def test_flushed_through_unchanged_when_the_flush_raises(
 async def test_flushed_through_is_unchanged_through_safe_flush_when_the_write_fails(
     handler, monkeypatch
 ):
+    # A statement timeout (57014), not a TimeoutError: an outage error starts the flush hold on
+    # this handler, which keeps the batch and retries it, so nothing would fail here.
     monkeypatch.setattr(
-        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=TimeoutError("command_timeout"))
+        db,
+        "bulk_insert_ignore_conflict",
+        AsyncMock(
+            side_effect=asyncpg.exceptions.QueryCanceledError(
+                "canceling statement due to statement timeout"
+            )
+        ),
     )
 
     with patch("handlers.base.capture_exception") as capture:
