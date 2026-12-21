@@ -1,15 +1,13 @@
-"""Tests for takeit_server internals — bundle loading + SHAP explainer cache.
+"""Tests for takeit_server: the explain handler, the version each row names and the
+rows it cannot explain.
 
-Complements test_takeit_routes.py (which exercises HealthHandler dispatch).
-This file targets the bug pair caught on 2026-05-21:
+Complements test_takeit_routes.py (which exercises HealthHandler dispatch) and
+test_takeit_bundles.py (the Blob download, the bundle cache, the failure memory).
+This file keeps the second of the bug pair caught on 2026-05-21:
 
-  1. `_fetch_blob` was hitting Vercel private Blob URLs without the
-     `Authorization: Bearer <BLOB_READ_WRITE_TOKEN>` header, producing
-     recurring `HTTPError 403` and forcing repeated cold-start retries.
-
-  2. `shap.TreeExplainer(model)` was rebuilt on every request inside
-     `_explain_rows`, blowing the Railway edge-proxy timeout under
-     500-row batches and surfacing as `takeit.shap_fill.sidecar_non_2xx`.
+  `shap.TreeExplainer(model)` was rebuilt on every request inside
+  `_explain_rows`, blowing the Railway edge-proxy timeout under 500-row
+  batches and surfacing as `takeit.shap_fill.sidecar_non_2xx`.
 
 And the 2026-12-20 fix: every row names the model version that scored it, and
 the sidecar explains it with that version's bundle, not with whichever bundle it
@@ -18,13 +16,9 @@ loaded first.
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import sys
-import threading
-import types
-from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -34,120 +28,18 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import takeit_bundles
 import takeit_server
+from tests.takeit_fakes import Blobs, Call, Clock
 
-
-def _clear_module_state() -> None:
-    with takeit_server._bundle_lock:
-        takeit_server._bundle_cache.clear()
-        takeit_server._failures.clear()
-        takeit_server._load_slots.clear()
+pytestmark = pytest.mark.usefixtures("fresh_bundle_state")
 
 
 @pytest.fixture(autouse=True)
-def _fresh_bundle_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Module state outlives a test: empty it before and after each one. The
-    shared secret is set here for every test, so none has to patch it."""
+def _shared_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The secret `_post` sends, set for every test, so none has to patch the
+    environment (a thread must not)."""
     monkeypatch.setenv("TAKEIT_SIDECAR_SHARED_SECRET", "s")
-    _clear_module_state()
-    yield
-    _clear_module_state()
-
-
-# ── Fakes for Blob and the ML deps ─────────────────────────────────────
-
-
-class _Blobs:
-    """Vercel Blob and the ML deps, as `takeit_server` reaches them.
-
-    `_list_blob` and `_fetch_blob` are patched where `takeit_server` defines
-    them, `joblib` and `shap` in `sys.modules`. A "joblib file" is its own blob
-    URL, and loading it gives a bundle whose model is its pathname, so each
-    explanation can be traced to the file it came from. `add` registers a file
-    with the SHAP contributions (for features f1, f2) its model produces.
-    """
-
-    FEATURES = ("f1", "f2")
-
-    def __init__(self) -> None:
-        self.contributions: dict[str, tuple[float, float]] = {}
-        self.unloadable: set[str] = set()
-        self.explain_errors: dict[str, Exception] = {}
-        self.holds: dict[str, tuple[threading.Event, threading.Event]] = {}
-        self.list_calls: list[str] = []
-        self.fetch_calls: list[str] = []
-        self.second_list_call = threading.Event()
-        self.shap = MagicMock(name="shap")
-        self.shap.TreeExplainer.side_effect = self._explainer
-        self.joblib = types.SimpleNamespace(load=self._joblib_load)
-
-    @staticmethod
-    def path(alert_type: str, version: str) -> str:
-        return f"takeit/{alert_type}_joblib_{version}.joblib"
-
-    def add(
-        self,
-        alert_type: str,
-        version: str,
-        contributions: tuple[float, float] = (0.5, -0.5),
-    ) -> str:
-        path = self.path(alert_type, version)
-        self.contributions[path] = contributions
-        return path
-
-    def hold(self, path: str) -> tuple[threading.Event, threading.Event]:
-        """Make the download of `path` wait: (started, release) events."""
-        events = (threading.Event(), threading.Event())
-        self.holds[path] = events
-        return events
-
-    @property
-    def blob_calls(self) -> int:
-        return len(self.list_calls) + len(self.fetch_calls)
-
-    def list_blob(self, prefix: str, _token: str) -> list[dict]:
-        self.list_calls.append(prefix)
-        if len(self.list_calls) >= 2:
-            self.second_list_call.set()
-        return [
-            {"pathname": p, "url": f"https://blob.test/{p}"}
-            for p in sorted(self.contributions)
-            if p.startswith(prefix)
-        ]
-
-    def fetch_blob(self, url: str, _token: str) -> bytes:
-        self.fetch_calls.append(url)
-        path = url.removeprefix("https://blob.test/")
-        if path in self.holds:
-            started, release = self.holds[path]
-            started.set()
-            release.wait(10)
-        return path.encode()
-
-    def _joblib_load(self, file: io.BytesIO) -> dict:
-        path = file.read().decode()
-        if path in self.unloadable:
-            raise ValueError(f"cannot unpickle {path}")
-        return {"feature_cols": list(self.FEATURES), "model": path}
-
-    def _explainer(self, model: str) -> types.SimpleNamespace:
-        def shap_values(df: Any) -> np.ndarray:
-            if model in self.explain_errors:
-                raise self.explain_errors[model]
-            return np.tile(np.array(self.contributions[model]), (len(df), 1))
-
-        return types.SimpleNamespace(shap_values=shap_values)
-
-
-@pytest.fixture
-def blobs(monkeypatch: pytest.MonkeyPatch) -> _Blobs:
-    fake = _Blobs()
-    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "tok")
-    monkeypatch.setattr(takeit_server, "_list_blob", fake.list_blob)
-    monkeypatch.setattr(takeit_server, "_fetch_blob", fake.fetch_blob)
-    monkeypatch.setitem(sys.modules, "joblib", fake.joblib)
-    monkeypatch.setitem(sys.modules, "shap", fake.shap)
-    return fake
 
 
 def _bearer(secret: str) -> str:
@@ -173,264 +65,6 @@ def _post(alert_type: str, rows: list[dict]) -> tuple[int, dict]:
     )
 
 
-class _Call(threading.Thread):
-    """Runs `fn(*args)` on a thread, keeping its result or its exception."""
-
-    def __init__(self, fn: Callable[..., Any], *args: Any) -> None:
-        super().__init__(daemon=True)
-        self._fn = fn
-        self._args = args
-        self.result: Any = None
-        self.error: BaseException | None = None
-
-    def run(self) -> None:
-        try:
-            self.result = self._fn(*self._args)
-        except BaseException as exc:  # kept for the test to assert on
-            self.error = exc
-
-
-# ── _fetch_blob ────────────────────────────────────────────────────────
-
-
-def test_fetch_blob_sends_authorization_bearer_header() -> None:
-    """Regression for the 403-on-cold-start bug: private Blob URLs require
-    `Authorization: Bearer <token>`. Earlier code passed no header and
-    relied on the URL being public."""
-    captured: dict[str, object] = {}
-
-    class _FakeResp:
-        def read(self) -> bytes:
-            return b'{"ok": true}'
-
-        def __enter__(self) -> _FakeResp:
-            return self
-
-        def __exit__(self, *_a: object) -> None:
-            # No-op: the fake response holds no resources to release.
-            return None
-
-    def _capture_urlopen(req: object, **_kwargs: object) -> _FakeResp:
-        captured["headers"] = dict(req.headers)  # type: ignore[attr-defined]
-        captured["url"] = req.full_url  # type: ignore[attr-defined]
-        return _FakeResp()
-
-    with patch("urllib.request.urlopen", side_effect=_capture_urlopen):
-        out = takeit_server._fetch_blob(
-            "https://tg5dfikouypvrgdk.private.blob.vercel-storage.com/takeit/lottery_joblib_v1.joblib",
-            "vercel_blob_rw_test_token_xxx",
-        )
-
-    assert out == b'{"ok": true}'
-    # urllib normalizes header names to capitalized form.
-    assert (
-        captured["headers"].get("Authorization")  # type: ignore[union-attr]
-        == "Bearer vercel_blob_rw_test_token_xxx"
-    )
-
-
-# ── _load_bundle ───────────────────────────────────────────────────────
-
-
-def test_load_bundle_attaches_tree_explainer_once(blobs: _Blobs) -> None:
-    """Regression for the per-request TreeExplainer rebuild: the bundle
-    must be cached with `bundle['explainer']` populated on first load,
-    and the SHAP module's TreeExplainer must be constructed exactly once
-    per (alert_type, version)."""
-    path = blobs.add("lottery", "v1")
-
-    b1 = takeit_server._load_bundle("lottery", "v1")
-    b2 = takeit_server._load_bundle("lottery", "v1")
-
-    assert b1 is b2  # cached
-    assert b1["model"] == path
-    assert b1["explainer"].shap_values  # the explainer built from that model
-    # Constructed exactly once across two _load_bundle calls.
-    blobs.shap.TreeExplainer.assert_called_once_with(path)
-
-
-def test_load_bundle_reads_the_version_it_is_given_and_never_the_manifest(
-    blobs: _Blobs,
-) -> None:
-    """The bundle path comes from the row's version: one list call for that
-    exact joblib path, and no read of `takeit/latest.json`."""
-    blobs.add("silentboom", "v2026-05-23")
-
-    takeit_server._load_bundle("silentboom", "v2026-05-23")
-
-    assert blobs.list_calls == ["takeit/silentboom_joblib_v2026-05-23.joblib"]
-    assert blobs.fetch_calls == [
-        "https://blob.test/takeit/silentboom_joblib_v2026-05-23.joblib"
-    ]
-    assert not hasattr(takeit_server, "MANIFEST_PATH")
-
-
-def test_load_bundle_keeps_a_bundle_per_alert_type_and_version(
-    blobs: _Blobs,
-) -> None:
-    for alert_type, version in [
-        ("lottery", "v1"),
-        ("lottery", "v2"),
-        ("silentboom", "v1"),
-    ]:
-        blobs.add(alert_type, version)
-
-    loaded = {
-        key: takeit_server._load_bundle(*key)
-        for key in [("lottery", "v1"), ("lottery", "v2"), ("silentboom", "v1")]
-    }
-
-    assert len({id(b) for b in loaded.values()}) == 3
-    assert loaded[("lottery", "v2")]["model"] == "takeit/lottery_joblib_v2.joblib"
-    assert loaded[("silentboom", "v1")]["model"] == "takeit/silentboom_joblib_v1.joblib"
-
-
-@pytest.mark.parametrize(
-    "listed",
-    [
-        [],
-        ["takeit/lottery_joblib_v10.joblib"],
-        ["takeit/lottery_joblib_v1.joblib.bak"],
-        ["takeit/silentboom_joblib_v1.joblib"],
-    ],
-    ids=["nothing", "longer-version", "longer-suffix", "other-alert-type"],
-)
-def test_load_bundle_raises_bundle_not_found_without_the_exact_pathname(
-    blobs: _Blobs, listed: list[str]
-) -> None:
-    """The list call matches by prefix, so a longer name can come back with the
-    right one missing. Only the exact pathname is the bundle."""
-    for path in listed:
-        blobs.contributions[path] = (0.1, -0.1)
-
-    with pytest.raises(takeit_server.BundleNotFoundError):
-        takeit_server._load_bundle("lottery", "v1")
-
-    assert blobs.fetch_calls == []
-    assert len(takeit_server._bundle_cache) == 0
-
-
-def test_load_bundle_propagates_a_download_failure_and_caches_nothing(
-    blobs: _Blobs,
-) -> None:
-    blobs.add("lottery", "v1")
-    with (
-        patch.object(takeit_server, "_fetch_blob", side_effect=OSError("503")),
-        pytest.raises(OSError, match="503"),
-    ):
-        takeit_server._load_bundle("lottery", "v1")
-
-    assert len(takeit_server._bundle_cache) == 0
-
-
-def test_a_fifth_distinct_key_evicts_the_least_recently_used(blobs: _Blobs) -> None:
-    """The cache holds 4 bundles. A hit counts as a use, so the one evicted is
-    the least recently *used*, not the oldest loaded."""
-    for version in ("v1", "v2", "v3", "v4", "v5"):
-        blobs.add("lottery", version)
-    for version in ("v1", "v2", "v3", "v4"):
-        takeit_server._load_bundle("lottery", version)
-    takeit_server._load_bundle("lottery", "v1")  # v2 is now the least recent
-
-    takeit_server._load_bundle("lottery", "v5")
-
-    assert len(takeit_server._bundle_cache) == 4
-    assert takeit_server.handle_health_payload()["bundles_loaded"] == [
-        "lottery@v1",
-        "lottery@v3",
-        "lottery@v4",
-        "lottery@v5",
-    ]
-    fetched = len(blobs.fetch_calls)
-    takeit_server._load_bundle("lottery", "v2")  # evicted: downloaded again
-    assert len(blobs.fetch_calls) == fetched + 1
-
-
-def test_a_load_blocked_on_one_key_blocks_neither_a_hit_nor_another_key(
-    blobs: _Blobs,
-) -> None:
-    """The module lock covers only reads and writes of the cache; a download
-    holds just its own key's lock. A slow version must not stall a request for
-    a version already loaded, or the load of a different one."""
-    blobs.add("silentboom", "v2")
-    blobs.add("lottery", "v1")
-    slow_path = blobs.add("lottery", "v3")
-    takeit_server._load_bundle("silentboom", "v2")  # warm: a later call is a hit
-    started, release = blobs.hold(slow_path)
-    slow = _Call(takeit_server._load_bundle, "lottery", "v3")
-    try:
-        slow.start()
-        assert started.wait(5), "the slow download never began"
-
-        hit = _Call(takeit_server._load_bundle, "silentboom", "v2")
-        other = _Call(takeit_server._load_bundle, "lottery", "v1")
-        hit.start()
-        other.start()
-        hit.join(2)
-        other.join(2)
-
-        assert not hit.is_alive(), "a cache hit waited on another key's load"
-        assert not other.is_alive(), "a load waited on another key's load"
-        assert hit.error is None
-        assert other.error is None
-        assert slow.is_alive()  # still blocked the whole time
-    finally:
-        release.set()
-        slow.join(5)
-    assert slow.error is None
-    assert slow.result["model"] == slow_path
-
-
-def test_two_loads_of_the_same_key_download_it_once(blobs: _Blobs) -> None:
-    """A per-key lock serializes loads of one key: the second caller waits for
-    the first and takes its bundle, instead of downloading it again."""
-    path = blobs.add("lottery", "v3")
-    started, release = blobs.hold(path)
-    first = _Call(takeit_server._load_bundle, "lottery", "v3")
-    second = _Call(takeit_server._load_bundle, "lottery", "v3")
-    try:
-        first.start()
-        assert started.wait(5), "the download never began"
-        second.start()
-        # The second caller must not reach the Blob list while the first holds
-        # the key. (A wait that times out on a correct build, and ends early
-        # only if the lock is missing.)
-        assert not blobs.second_list_call.wait(0.3)
-    finally:
-        release.set()
-        first.join(5)
-        second.join(5)
-
-    assert first.error is None
-    assert second.error is None
-    assert first.result is second.result
-    assert blobs.list_calls == [path]
-    assert blobs.fetch_calls == [f"https://blob.test/{path}"]
-    assert takeit_server._load_slots == {}
-
-
-def test_a_key_lock_is_released_after_a_load_a_miss_and_a_failure(
-    blobs: _Blobs,
-) -> None:
-    """One lock per key being loaded, none kept afterwards: the dict stays as
-    small as the number of loads in flight, whatever versions a caller names."""
-    blobs.add("lottery", "v1")
-    bad = blobs.add("lottery", "v-bad")
-    blobs.unloadable.add(bad)
-
-    takeit_server._load_bundle("lottery", "v1")
-    assert takeit_server._load_slots == {}
-    with pytest.raises(takeit_server.BundleNotFoundError):
-        takeit_server._load_bundle("lottery", "v-gone")
-    assert takeit_server._load_slots == {}
-    with pytest.raises(ValueError, match="cannot unpickle"):
-        takeit_server._load_bundle("lottery", "v-bad")
-    assert takeit_server._load_slots == {}
-    with pytest.raises(takeit_server._CachedFailureError):
-        takeit_server._load_bundle("lottery", "v-bad")
-    assert takeit_server._load_slots == {}
-
-
 # ── _explain_rows ──────────────────────────────────────────────────────
 
 
@@ -448,11 +82,11 @@ def test_explain_rows_uses_cached_explainer_not_module_global() -> None:
 
     fake_shap = MagicMock()
 
-    # Patch `_load_bundle` directly — we want to assert the contract that
+    # Patch `load_bundle` directly — we want to assert the contract that
     # `_explain_rows` consumes a pre-built explainer off the bundle, not
     # exercise the bundle loader (covered by the tests above).
     with (
-        patch.object(takeit_server, "_load_bundle", return_value=cached_bundle),
+        patch.object(takeit_bundles, "load_bundle", return_value=cached_bundle),
         patch.dict(sys.modules, {"shap": fake_shap}),
     ):
         results, unexplained = takeit_server._explain_rows(
@@ -467,7 +101,7 @@ def test_explain_rows_uses_cached_explainer_not_module_global() -> None:
 
 
 def test_each_row_is_explained_by_the_bundle_of_its_own_version(
-    blobs: _Blobs,
+    blobs: Blobs,
 ) -> None:
     """Two versions in one request load two bundles, and every row's SHAP comes
     from the bundle of the version it names (the fakes' contributions differ)."""
@@ -499,7 +133,7 @@ def test_each_row_is_explained_by_the_bundle_of_its_own_version(
 
 
 def test_a_second_request_for_a_cached_version_makes_no_blob_call(
-    blobs: _Blobs,
+    blobs: Blobs,
 ) -> None:
     blobs.add("lottery", "v1")
     assert _post("lottery", [_row(1, "v1")])[0] == 200
@@ -520,7 +154,7 @@ def test_a_request_without_rows_answers_both_keys_empty() -> None:
 
 
 def test_an_unknown_version_is_unexplained_while_the_others_are_explained(
-    blobs: _Blobs, caplog: pytest.LogCaptureFixture, sentry_events
+    blobs: Blobs, caplog: pytest.LogCaptureFixture, sentry_events
 ) -> None:
     """A version with no bundle in Blob does not fail the request: its rows are
     listed as `unknown_version` (the cron reports them), the rest are explained,
@@ -546,7 +180,7 @@ def test_an_unknown_version_is_unexplained_while_the_others_are_explained(
 
 
 def test_a_version_that_will_not_load_is_unexplained_and_files_one_event(
-    blobs: _Blobs, sentry_events
+    blobs: Blobs, sentry_events
 ) -> None:
     transport = sentry_events()
     blobs.add("lottery", "v1")
@@ -568,7 +202,7 @@ def test_a_version_that_will_not_load_is_unexplained_and_files_one_event(
 
 @pytest.mark.parametrize("failing_call", ["_list_blob", "_fetch_blob"])
 def test_a_blob_outage_is_load_failed_with_one_event_and_no_raise(
-    blobs: _Blobs,
+    blobs: Blobs,
     sentry_events,
     monkeypatch: pytest.MonkeyPatch,
     failing_call: str,
@@ -579,7 +213,7 @@ def test_a_blob_outage_is_load_failed_with_one_event_and_no_raise(
     transport = sentry_events()
     blobs.add("lottery", "v1")
     monkeypatch.setattr(
-        takeit_server, failing_call, MagicMock(side_effect=OSError("blob unreachable"))
+        takeit_bundles, failing_call, MagicMock(side_effect=OSError("blob unreachable"))
     )
 
     status, body = _post("lottery", [_row(1, "v1")])
@@ -594,7 +228,7 @@ def test_a_blob_outage_is_load_failed_with_one_event_and_no_raise(
     assert takeit_server.handle_health_payload()["bundles_loaded"] == []
 
 
-def test_unexplained_reasons_are_the_two_the_cron_accepts(blobs: _Blobs) -> None:
+def test_unexplained_reasons_are_the_two_the_cron_accepts(blobs: Blobs) -> None:
     """The cron's schema takes exactly `unknown_version` and `load_failed`; any
     other string makes it treat the whole response as malformed. Pin the exact
     strings and the entry's keys. The cron must change before the sidecar sends a
@@ -608,22 +242,12 @@ def test_unexplained_reasons_are_the_two_the_cron_accepts(blobs: _Blobs) -> None
         {"alert_id": 1, "version": "v-gone", "reason": "unknown_version"},
         {"alert_id": 2, "version": "v-bad", "reason": "load_failed"},
     ]
-    assert takeit_server.UNKNOWN_VERSION == "unknown_version"
-    assert takeit_server.LOAD_FAILED == "load_failed"
-
-
-class _Clock:
-    """A stand-in for the `time` module as `takeit_server` sees it."""
-
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        return self.now
+    assert takeit_bundles.UNKNOWN_VERSION == "unknown_version"
+    assert takeit_bundles.LOAD_FAILED == "load_failed"
 
 
 def test_a_failed_load_is_not_retried_for_30_minutes(
-    blobs: _Blobs, sentry_events
+    blobs: Blobs, sentry_events
 ) -> None:
     """A joblib that will not unpickle costs one download and one event per 30
     minutes, not one per request: within that time the version's rows go straight
@@ -632,11 +256,11 @@ def test_a_failed_load_is_not_retried_for_30_minutes(
     transport = sentry_events()
     bad = blobs.add("lottery", "v-bad")
     blobs.unloadable.add(bad)
-    clock = _Clock()
+    clock = Clock()
     rows = [_row(1, "v-bad")]
     expected = [{"alert_id": 1, "version": "v-bad", "reason": "load_failed"}]
 
-    with patch.object(takeit_server, "time", clock):
+    with patch.object(takeit_bundles, "time", clock):
         assert _post("lottery", rows)[1]["unexplained"] == expected
         assert blobs.blob_calls == 2
         assert len(transport.events()) == 1
@@ -653,14 +277,14 @@ def test_a_failed_load_is_not_retried_for_30_minutes(
 
 
 def test_an_unknown_version_is_not_retried_for_30_minutes_either(
-    blobs: _Blobs, caplog: pytest.LogCaptureFixture
+    blobs: Blobs, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.WARNING, logger="takeit_server")
-    clock = _Clock()
+    clock = Clock()
     rows = [_row(1, "v-gone")]
     expected = [{"alert_id": 1, "version": "v-gone", "reason": "unknown_version"}]
 
-    with patch.object(takeit_server, "time", clock):
+    with patch.object(takeit_bundles, "time", clock):
         assert _post("lottery", rows)[1]["unexplained"] == expected
         assert blobs.list_calls == ["takeit/lottery_joblib_v-gone.joblib"]
 
@@ -676,14 +300,14 @@ def test_an_unknown_version_is_not_retried_for_30_minutes_either(
 
 
 def test_a_cached_failure_heals_once_the_version_loads_after_30_minutes(
-    blobs: _Blobs,
+    blobs: Blobs,
 ) -> None:
     bad = blobs.add("lottery", "v-bad")
     blobs.unloadable.add(bad)
-    clock = _Clock()
+    clock = Clock()
     rows = [_row(1, "v-bad")]
 
-    with patch.object(takeit_server, "time", clock):
+    with patch.object(takeit_bundles, "time", clock):
         assert _post("lottery", rows)[1]["results"] == []
         blobs.unloadable.clear()
         clock.now += 1800
@@ -694,7 +318,7 @@ def test_a_cached_failure_heals_once_the_version_loads_after_30_minutes(
     assert body["unexplained"] == []
 
 
-def test_failures_are_cached_per_alert_type_and_version(blobs: _Blobs) -> None:
+def test_failures_are_cached_per_alert_type_and_version(blobs: Blobs) -> None:
     """A failure of lottery@v1 says nothing about silentboom@v1 or lottery@v2."""
     bad = blobs.add("lottery", "v1")
     blobs.unloadable.add(bad)
@@ -708,7 +332,7 @@ def test_failures_are_cached_per_alert_type_and_version(blobs: _Blobs) -> None:
     assert _post("lottery", [_row(3, "v2")])[1]["unexplained"] == []
 
 
-def test_the_failure_cache_holds_at_most_8_entries(blobs: _Blobs) -> None:
+def test_the_failure_cache_holds_at_most_8_entries(blobs: Blobs) -> None:
     """Failures of 9 distinct versions: the oldest entry is forgotten, so its
     version is looked up again, and the other 8 are still remembered."""
     versions = [f"v-gone{i}" for i in range(9)]
@@ -726,7 +350,7 @@ def test_the_failure_cache_holds_at_most_8_entries(blobs: _Blobs) -> None:
     assert request(versions[2:]) == 0  # the rest are still remembered
 
 
-def test_a_failure_does_not_block_another_versions_load(blobs: _Blobs) -> None:
+def test_a_failure_does_not_block_another_versions_load(blobs: Blobs) -> None:
     """Failed versions stay out of the bundle cache, and a later good version
     loads normally."""
     bad = blobs.add("lottery", "v-bad")
@@ -742,7 +366,7 @@ def test_a_failure_does_not_block_another_versions_load(blobs: _Blobs) -> None:
 
 
 def test_two_requests_for_a_failing_version_at_once_file_one_event(
-    blobs: _Blobs, sentry_events
+    blobs: Blobs, sentry_events
 ) -> None:
     """The second caller waits on the key, then finds the first's failure
     cached: one download attempt, one event."""
@@ -750,8 +374,8 @@ def test_two_requests_for_a_failing_version_at_once_file_one_event(
     bad = blobs.add("lottery", "v-bad")
     blobs.unloadable.add(bad)
     started, release = blobs.hold(bad)
-    first = _Call(_post, "lottery", [_row(1, "v-bad")])
-    second = _Call(_post, "lottery", [_row(2, "v-bad")])
+    first = Call(_post, "lottery", [_row(1, "v-bad")])
+    second = Call(_post, "lottery", [_row(2, "v-bad")])
     try:
         first.start()
         assert started.wait(5)
@@ -789,7 +413,7 @@ def test_two_requests_for_a_failing_version_at_once_file_one_event(
     ids=["runtime-error", "other-error"],
 )
 def test_an_error_while_explaining_a_loaded_group_fails_the_whole_request(
-    blobs: _Blobs,
+    blobs: Blobs,
     sentry_events,
     error: Exception,
     status: int,
@@ -811,14 +435,14 @@ def test_an_error_while_explaining_a_loaded_group_fails_the_whole_request(
     assert event["logentry"]["formatted"] == message
 
 
-def test_bundles_loaded_lists_alert_type_at_version_sorted(blobs: _Blobs) -> None:
+def test_bundles_loaded_lists_alert_type_at_version_sorted(blobs: Blobs) -> None:
     for alert_type, version in [
         ("silentboom", "v2"),
         ("lottery", "v9"),
         ("lottery", "v1"),
     ]:
         blobs.add(alert_type, version)
-        takeit_server._load_bundle(alert_type, version)
+        takeit_bundles.load_bundle(alert_type, version)
 
     payload = takeit_server.handle_health_payload()
 
@@ -827,47 +451,6 @@ def test_bundles_loaded_lists_alert_type_at_version_sorted(blobs: _Blobs) -> Non
         "lottery@v9",
         "silentboom@v2",
     ]
-
-
-# ── _list_blob ─────────────────────────────────────────────────────────
-
-
-def test_list_blob_sends_bearer_and_returns_blobs_array() -> None:
-    """`_list_blob` calls the Vercel Blob list API with the prefix + limit
-    query params and the bearer token, and returns the `blobs` array."""
-    captured: dict[str, object] = {}
-
-    class _FakeResp:
-        def read(self) -> bytes:
-            return json.dumps(
-                {
-                    "blobs": [
-                        {"pathname": "takeit/lottery_joblib_v1.joblib", "url": "u1"}
-                    ]
-                }
-            ).encode()
-
-        def __enter__(self) -> _FakeResp:
-            return self
-
-        def __exit__(self, *_a: object) -> None:
-            return None
-
-    def _capture_urlopen(req: object, **_kwargs: object) -> _FakeResp:
-        captured["headers"] = dict(req.headers)  # type: ignore[attr-defined]
-        captured["url"] = req.full_url  # type: ignore[attr-defined]
-        return _FakeResp()
-
-    with patch("urllib.request.urlopen", side_effect=_capture_urlopen):
-        blobs = takeit_server._list_blob("takeit/lottery_joblib_v1.joblib", "tok-123")
-
-    assert blobs == [{"pathname": "takeit/lottery_joblib_v1.joblib", "url": "u1"}]
-    assert captured["headers"].get("Authorization") == "Bearer tok-123"  # type: ignore[union-attr]
-    url = captured["url"]
-    assert isinstance(url, str)
-    assert url.startswith("https://blob.vercel-storage.com/?")
-    assert "prefix=takeit" in url
-    assert "limit=100" in url
 
 
 # ── _json_safe ─────────────────────────────────────────────────────────
@@ -1309,7 +892,7 @@ def test_handle_explain_400_when_a_row_has_a_missing_or_malformed_version(
     assert transport.events() == []
 
 
-def test_handle_explain_400_when_a_row_has_no_version_key(blobs: _Blobs) -> None:
+def test_handle_explain_400_when_a_row_has_no_version_key(blobs: Blobs) -> None:
     status, resp = _post("lottery", [_row(1, None)])
     assert status == 400
     assert resp == {"error": "rows[0] needs a version"}
@@ -1321,7 +904,7 @@ def test_handle_explain_400_when_a_row_has_no_version_key(blobs: _Blobs) -> None
     ["v2026-05-23", "v1.2_3-4", "A", "0", "x" * 64, "_", ".", "-"],
 )
 def test_handle_explain_accepts_every_version_the_cron_may_send(
-    blobs: _Blobs, version: str
+    blobs: Blobs, version: str
 ) -> None:
     """A-Z a-z 0-9 . _ -, from 1 to 64 characters: the pattern the cron checks."""
     blobs.add("lottery", version)
@@ -1386,7 +969,7 @@ def test_handle_explain_400_when_a_feature_value_is_not_a_finite_number_or_null(
 
 
 def test_handle_explain_accepts_numbers_and_null_as_feature_values(
-    blobs: _Blobs,
+    blobs: Blobs,
 ) -> None:
     blobs.add("lottery", "v1")
     status, body = _post(

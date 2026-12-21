@@ -250,7 +250,7 @@ def test_takeit_health_lists_each_loaded_bundle_as_alert_type_at_version() -> No
     cache = {("silentboom", "v2"): {}, ("lottery", "v9"): {}, ("lottery", "v1"): {}}
     with (
         patch("takeit_server.is_enabled", return_value=True),
-        patch.dict("takeit_server._bundle_cache", cache, clear=True),
+        patch.dict("takeit_bundles._bundle_cache", cache, clear=True),
     ):
         status, body = _drive("GET", "/takeit/health")
     assert status == 200
