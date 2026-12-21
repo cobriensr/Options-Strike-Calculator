@@ -13,8 +13,9 @@ import json
 import sys
 import threading
 import urllib.error
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -251,6 +252,33 @@ def test_exhausted_retries_become_a_failure(
 
     assert result.failed == 1
     assert result.downloaded == 0
+
+
+def test_a_failing_file_files_one_sentry_event(
+    tmp_path: Path, sentry_events: Callable[..., Any]
+) -> None:
+    """One failed file, one event.
+
+    The SDK's logging integration turns an ERROR log into an event, so the
+    seeder must not log the failure at ERROR beside `capture_exception`: its
+    line (which already names the file and manifest URL) is the only log line.
+    """
+    transport = sentry_events()
+    files = {"bad.parquet": b"valid-bytes"}
+    manifest = _make_manifest(list(files.items()))
+    fake, manifest_url = _urlopen_stub(manifest, files, corrupt_files={"bad.parquet"})
+
+    with patch.object(archive_seeder.urllib.request, "urlopen", fake):
+        result = archive_seeder.seed_from_manifest(
+            manifest_url, tmp_path, token="test-token"
+        )
+
+    assert result.failed == 1
+    (event,) = transport.events()
+    assert event["exception"]["values"][0]["type"] == "SeedIntegrityError"
+    assert event["extra"]["file"] == "bad.parquet"
+    assert event["extra"]["manifest_url"] == manifest_url
+    assert event["tags"]["component"] == "archive_seeder"
 
 
 # ---------------------------------------------------------------------------

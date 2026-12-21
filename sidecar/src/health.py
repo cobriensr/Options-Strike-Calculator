@@ -624,11 +624,14 @@ class HealthHandler(BaseHTTPRequestHandler):
         """Log + Sentry-capture an archive query failure, then 500.
 
         DRY helper for the archive read handlers. Mirrors the /health
-        DB-probe pattern (capture_exception alongside log.error) so
+        DB-probe pattern (capture_exception alongside a log line) so
         archive 500s surface in Sentry instead of dying in logs only.
-        The 500 JSON response shape is unchanged.
+        The route's own line is a WARNING: an ERROR would be a second Sentry
+        event for the same failure, because `capture_exception` files the
+        exception's event. The line stays in the Railway logs and rides along
+        as a breadcrumb on that event. The 500 JSON response shape is unchanged.
         """
-        log.error(log_msg, *log_args)
+        log.warning(log_msg, *log_args)
         from sentry_setup import capture_exception
 
         capture_exception(

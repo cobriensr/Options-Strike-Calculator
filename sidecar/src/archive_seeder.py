@@ -450,12 +450,14 @@ def seed_from_manifest(
                 except Exception as exc:
                     result.failed += 1
                     result.errors.append(f"{path}: {exc}")
+                    # capture_exception logs the failure, with the file and
+                    # manifest URL from its context, and files the one Sentry
+                    # event. A log.error here would file a second one.
                     capture_exception(
                         exc,
                         context={"file": path, "manifest_url": manifest_url},
                         tags={"component": "archive_seeder"},
                     )
-                    log.error("Failed to seed %s: %s", path, exc)
 
     finally:
         result.elapsed_ms = int((time.monotonic() - start) * 1000)

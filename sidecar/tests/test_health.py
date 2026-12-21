@@ -1388,6 +1388,65 @@ class TestArchive500Sentry:
         # Caller-supplied tags (`**tags` in _archive_500) reach Sentry too.
         assert kwargs["tags"]["date"] == "2024-01-01..2024-01-02"
 
+    @pytest.mark.parametrize(
+        ("path", "query", "route"),
+        [
+            ("/archive/day-summary?date=2024-01-15", "day_summary_text", "day-summary"),
+            (
+                "/archive/day-features?date=2024-01-15",
+                "day_features_vector",
+                "day-features",
+            ),
+            (
+                "/archive/day-summary-batch?from=2024-01-01&to=2024-01-02",
+                "day_summary_batch",
+                "day-summary-batch",
+            ),
+            (
+                "/archive/day-features-batch?from=2024-01-01&to=2024-01-02",
+                "day_features_batch",
+                "day-features-batch",
+            ),
+            (
+                "/archive/day-summary-prediction-batch?from=2024-01-01&to=2024-01-02",
+                "day_summary_prediction_batch",
+                "day-summary-prediction-batch",
+            ),
+        ],
+    )
+    def test_a_failing_query_files_one_event_and_answers_500(
+        self,
+        configure_base_callables,
+        sentry_events,
+        path: str,
+        query: str,
+        route: str,
+    ) -> None:
+        """One failed route, one Sentry event.
+
+        The SDK's logging integration turns an ERROR log into an event, so the
+        route's own line stays below that level (the October DuckDB binder
+        failures filed three events each). It still reaches the Railway logs, and
+        rides along as a breadcrumb on the exception event.
+        """
+        transport = sentry_events()
+
+        with patch(
+            f"archive_query.{query}", side_effect=RuntimeError("duckdb crashed")
+        ):
+            status, body = _run_request(path)
+
+        assert status == 500
+        assert body == {"error": "query failed"}
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "RuntimeError"
+        assert event["tags"]["route"] == route
+        (crumb,) = [
+            c for c in event["breadcrumbs"]["values"] if c["category"] == "sidecar"
+        ]
+        assert crumb["level"] == "warning"
+        assert "duckdb crashed" in crumb["message"]
+
 
 # ---------------------------------------------------------------------------
 # Failed secret checks are reported: the surface and the client address
