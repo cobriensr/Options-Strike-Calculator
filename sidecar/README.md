@@ -100,7 +100,7 @@ railway logs --service sidecar
 railway redeploy --service sidecar -y
 ```
 
-The Railway service sets the watch path (`/sidecar/**`) and the health check (`healthcheckPath` = `/health`) itself; there is no `railway.toml` (removed 2026-12-20, because Railway stops reading config-as-code files for existing services on 2027-01-01). The image's Docker `HEALTHCHECK` also curls `/health`, with an 8 s timeout so it agrees with the probe's 6 s bound; Railway uses `healthcheckPath` instead, so the `HEALTHCHECK` matters only for a local `docker run`. The [Dockerfile](Dockerfile) is the source of truth for the build.
+The Railway service sets the watch path (`/sidecar/**`) and the health check (`healthcheckPath` = `/health`) itself; there is no `railway.toml` (removed 2026-12-20, because Railway stops reading config-as-code files for existing services on 2027-01-01). The image's Docker `HEALTHCHECK` also curls `/health`, with an 8 s timeout so it agrees with the probe's 6 s bound; Railway uses `healthcheckPath` instead, so the `HEALTHCHECK` matters only for a local `docker run`. Leave Railway's Liveness Checks off for this service: they would run the Neon probe continuously, keeping Neon awake overnight, and restart the sidecar on a Neon outage. The [Dockerfile](Dockerfile) is the source of truth for the build.
 
 ## Source layout
 

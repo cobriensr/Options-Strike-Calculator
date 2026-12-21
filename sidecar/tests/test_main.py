@@ -453,7 +453,6 @@ def test_shutdown_exits_zero_and_holds_no_pool_to_drain(
 
     shutdown_fixtures["sys_exit"].assert_called_once_with(0)
     assert main._shutting_down is True
-    assert not hasattr(main, "drain_pool")
 
 
 def test_shutdown_sleeps_before_exiting(

@@ -684,7 +684,7 @@ See [sidecar/README.md](../sidecar/README.md) for the deployment + local-dev pat
   ├─ archive_query.py    — DuckDB layer over the frozen Parquet archive
   ├─ front_month.py      — shared front-month-contract CTE builder for archive_query
   ├─ health.py           — /health + /takeit/* + /archive/* + /admin/seed-archive HTTP server
-  ├─ db.py               — psycopg2 pool for the /health db check only
+  ├─ db.py               — the /health database probe (fresh connection per probe, timeouts, 6 s wall, one at a time)
   ├─ config.py           — env settings
   ├─ logger_setup.py     — logging setup
   └─ sentry_setup.py     — Sentry init (separate DSN from Vercel side)

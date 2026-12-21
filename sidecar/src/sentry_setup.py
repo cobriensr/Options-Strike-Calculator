@@ -452,9 +452,8 @@ def capture_message(
 ) -> None:
     """Report a non-exception event to Sentry and the structured log.
 
-    Used for things like reconnect gaps, definition-lag summaries, and
-    pool saturation warnings that aren't exceptions but should still be
-    visible in Sentry.
+    Used for things like reconnect gaps and definition-lag summaries that
+    aren't exceptions but should still be visible in Sentry.
 
     `tags` become Sentry scope tags (filterable in the Sentry UI).
     `context` becomes scope extras.
