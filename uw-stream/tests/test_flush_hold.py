@@ -1100,6 +1100,88 @@ async def test_a_hold_that_fails_on_a_bad_row_and_meets_an_outage_in_its_split_h
     assert [msg for msg, _ in reports.infos] == ["flush hold recovered"]  # the second hold's
 
 
+async def test_a_chain_goes_on_from_the_step_after_the_hold_before_it_left_off(
+    reports, pauses, wall
+):
+    """The first hold has waited 1 s and 2 s (two outage retries) when its third retry
+    fails on a bad row; the split meets the outage; the second hold's first wait is the
+    step after, 4 s: not the first step (1 s), not the second again (2 s). One message."""
+    wall.times = [_T0, _T0 + timedelta(minutes=1)]  # one clock read per hold
+    h = _Held(_outage(), _outage())  # the first write, then the first hold's first retry
+    h.bad = {3}
+
+    async def outage_on_the_right_half_once(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7] and h.calls.count(seqs) == 1:
+            raise _outage()
+
+    h.on_call = outage_on_the_right_half_once
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [
+        list(range(8)),  # the first write: an outage, held
+        list(range(8)),  # the first retry: an outage
+        list(range(8)),  # the second retry: row 3 is bad
+        [0, 1, 2, 3],  # the split
+        [0, 1],
+        [2, 3],
+        [2],
+        [3],  # row 3 dropped
+        [4, 5, 6, 7],  # an outage: held again
+        [4, 5, 6, 7],  # the second hold's retry lands
+    ]
+    assert pauses.seconds == [1, 2, 4]
+    assert h.written == [0, 1, 2, 4, 5, 6, 7]
+    m = state.handler(h.name)
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (8, 7, 1)
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 1)  # one failed retry
+    assert len(_hold_messages(reports)) == 1
+
+
+async def test_a_chain_of_three_holds_steps_on_through_each_round(reports, pauses, wall):
+    """Two rounds of hold, split and hold again, each with an outage retry before its bad
+    row: the waits run 1, 2 | 4, 8 | 15 s, so a round continues from where the one before
+    it stopped, however many retries each made. Still one message."""
+    wall.times = [_T0 + timedelta(minutes=n) for n in range(3)]  # one clock read per hold
+    h = _Held(_outage(), _outage())  # the first write, then the first hold's first retry
+    h.bad = {3, 6}
+
+    async def outage_on_the_right_halves(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7] and h.calls.count(seqs) <= 2:
+            raise _outage()  # the first split's sub-call, then the second hold's first retry
+        if seqs == [7] and h.calls.count(seqs) == 1:
+            raise _outage()  # the second split's last sub-call
+
+    h.on_call = outage_on_the_right_halves
+
+    await h._safe_flush(_rows(8))
+
+    assert h.calls == [
+        list(range(8)),  # the first write: an outage, held
+        list(range(8)),  # the first hold's retry: an outage
+        list(range(8)),  # its next retry: rows 3 and 6 are bad
+        [0, 1, 2, 3],  # the first split
+        [0, 1],
+        [2, 3],
+        [2],
+        [3],  # row 3 dropped
+        [4, 5, 6, 7],  # an outage: held again
+        [4, 5, 6, 7],  # the second hold's retry: an outage
+        [4, 5, 6, 7],  # its next retry: row 6 is bad
+        [4, 5],  # the second split
+        [6, 7],
+        [6],  # row 6 dropped
+        [7],  # an outage: held a third time
+        [7],  # the third hold's retry lands
+    ]
+    assert pauses.seconds == [1, 2, 4, 8, 15]
+    assert h.written == [0, 1, 2, 4, 5, 7]
+    m = state.handler(h.name)
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (8, 6, 2)
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 2)  # one failed retry a hold
+    assert len(_hold_messages(reports)) == 1
+
+
 async def test_a_shutdown_stop_that_dropped_a_row_reports_it_and_hands_back_the_rest(
     reports, pauses
 ):

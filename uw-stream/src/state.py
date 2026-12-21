@@ -89,8 +89,10 @@ class HandlerMetrics:
 
     For a ``hold_on_outage`` handler, the rows its hold takes are not counted:
     a batch, or the rows a split left unresolved, whether held through the
-    outage or handed back to the drain's final flush. Only a retry that fails
-    with an error the hold can neither hold nor split counts.
+    outage or handed back to the drain's final flush. They count later only as
+    any flush's rows do: the whole batch when a hold retry fails with an error
+    the hold can neither hold nor split, the rows a split of that retry drops,
+    or a handed-back slice that the drain's final flush fails to write.
 
     ``held_rows``, ``held_since`` and ``held_retries`` are the gauges of a handler
     that holds rows, and cover two kinds of hold; they stay 0, None and 0 for a

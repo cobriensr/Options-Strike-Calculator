@@ -532,9 +532,10 @@ class Handler(ABC):
           5. Call ``_safe_flush`` with everything we collected, in slices of
              at most ``BACKLOG_BATCH_MAX`` rows, each a single DB attempt
              with no transient retry. Each hand-back is a slice of its own,
-             oldest first, ahead of the rest: it can hold the bad row that
-             started a split, and a slice that fails on row data is lost
-             whole now, so it must not share one with newer rows.
+             in the order they were handed back, ahead of the rest: it can
+             hold the bad row that started a split, and a slice that fails
+             on row data is lost whole now, so it must not share one with
+             newer rows.
 
         Capped at ``deadline_s`` total so the drain finishes inside
         Railway's SIGTERM-to-SIGKILL window (see ``DRAIN_DEADLINE_S``). The
@@ -682,10 +683,11 @@ class Handler(ABC):
         #    slices not yet started as lost, and nothing already written.
         #    Each hand-back is a slice of its own (cut to BACKLOG_BATCH_MAX only if a
         #    batch ever exceeded it: ``_take_backlog`` stops at the cap, but
-        #    ``ws_batch_size`` has no bound), oldest first, and the rest follows in
-        #    BACKLOG_BATCH_MAX slices. A hand-back can hold the bad row that started a
-        #    split; with ``_stopping`` set a slice that fails on row data is lost whole
-        #    (``_may_split``), so it must not share one with the newer rows.
+        #    ``ws_batch_size`` has no bound), in the order they were handed back, and
+        #    the rest follows in BACKLOG_BATCH_MAX slices. A hand-back can hold the bad
+        #    row that started a split; with ``_stopping`` set a slice that fails on row
+        #    data is lost whole (``_may_split``), so it must not share one with the
+        #    newer rows.
         cuts: list[int] = []
         for size in hand_back_sizes:
             full, rest = divmod(size, BACKLOG_BATCH_MAX)

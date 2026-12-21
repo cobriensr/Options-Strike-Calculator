@@ -299,7 +299,9 @@ own (Part 1 step 7).
      - Their docstring changes to say they cover both.
    - **Wait.** Wait `HOLD_BACKOFF_S[min(n, len - 1)]` before retry n, where `HOLD_BACKOFF_S = (1, 2, 4, 8, 15, 30)`
      and 30 s repeats. The wait is on a new `self._stop_requested: asyncio.Event`, which `_drain_inner` sets in step
-     1 next to `_stopping = True`, so a drain wakes it at once.
+     1 next to `_stopping = True`, so a drain wakes it at once. A hold that continues a chain (its retry failed on row
+     data, and the split that followed met the outage again) starts at the step after its last wait, not at retry 0,
+     so the chain keeps its pace.
    - **Retry.** Each retry calls `self._flush(rows)` inside `db.single_attempt()`, so the hold loop alone sets the
      pace. One attempt can take a connect timeout (asyncpg's default 60 s; `create_pool` sets none) plus one
      `command_timeout`.
@@ -343,7 +345,7 @@ own (Part 1 step 7).
    - In `_drain_inner`, right after step 2a (every flush task has finished) and before step 3 reads the queue,
      prepend the handed-back rows to the batch and clear the list: `self._batch[:0] = self._handed_back` and
      `self._handed_back = []`, with no `await` between them.
-   - The final flush then writes them under `single_attempt()`: each hand-back as a slice of its own, oldest first, then the rest in `BACKLOG_BATCH_MAX` slices as today. A hand-back can hold the bad row that started a split, and once the drain has begun a slice that fails on row data is lost whole (`_may_split` is False), so a shared slice would lose newer good rows that today's code writes (Phase 3 review, 2026-12-21).
+   - The final flush then writes them under `single_attempt()`: each hand-back as a slice of its own, in the order they were handed back, then the rest in `BACKLOG_BATCH_MAX` slices as today. A hand-back can hold the bad row that started a split, and once the drain has begun a slice that fails on row data is lost whole (`_may_split` is False), so a shared slice would lose newer good rows that today's code writes (Phase 3 review, 2026-12-21).
    - The order matters for `gex_strike_expiry`, whose in-batch dedupe keeps the last row for a key. Handed-back
      rows are always older than the rows built after them.
    - The deadline handler in `drain()` adds `len(self._handed_back)` to its in-memory count. Rows handed back before
@@ -351,7 +353,8 @@ own (Part 1 step 7).
 6. **Reporting.**
    - One Sentry `capture_message` at level `warning` (tags `component=handler`, `channel`, `stage=hold`) when a
      handler's `held_rows` goes from 0 to more than 0. It carries the exception class and SQLSTATE. Nothing more
-     until it returns to 0 and a new hold starts.
+     until it returns to 0 and a new hold starts. A hold that continues a chain sends nothing either, though
+     `held_rows` returned to 0 while the split ran.
    - When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED` in its detail or its message, that capture is level
      `error` with `reason=neon_spending_limit`, because only the owner can end it. Neon's docs say "error detail";
      checking both costs nothing. `exc.detail` is None on an error built in code rather than read off the wire,
