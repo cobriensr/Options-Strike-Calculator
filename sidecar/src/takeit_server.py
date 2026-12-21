@@ -5,11 +5,12 @@ Version contract: docs/superpowers/specs/2026-12-20-sidecar-shap-version-and-sen
 
 Phase 3d: the Vercel cron api/cron/takeit-fill-shap.ts POSTs batches of
 feature rows here. Each row names the model version that scored it, and we run
-shap.TreeExplainer against the joblib bundle of that version (downloaded from
-Vercel Blob the first time a request names it, then kept in memory: see
-takeit_bundles.py) and return the top-K positive + top-K negative contributors
-per row. The sidecar never explains a row with a version other than the one it
-was sent: it reads no manifest and has no "latest" to fall back to.
+shap.TreeExplainer against the model of that version, loaded from its
+classifier JSON (the file Vercel scores from, downloaded from Vercel Blob the
+first time a request names it, then kept in memory: see takeit_bundles.py) and
+return the top-K positive + top-K negative contributors per row. The sidecar
+never explains a row with a version other than the one it was sent: it reads no
+manifest and has no "latest" to fall back to.
 
 Architecturally: this module exposes pure handler functions
 (`handle_explain_payload`, `handle_health_payload`) that the sidecar's
@@ -37,7 +38,7 @@ Endpoint (wired in sidecar/src/health.py):
            {"alert_id", "version", "reason"}, and the other rows are still
            explained. `reason` is "unknown_version" (no such file in Blob) or
            "load_failed" (the model file could not be loaded: Blob unreachable,
-           or the file would not unpickle or lacks its model or feature list).
+           or the file could not be loaded or parsed, or fails its checks).
            The cron's response schema accepts exactly those two: it must change
            before the sidecar sends any other reason.
     → 400: a body that is not a JSON object, or a row without an alert_id, a
@@ -178,14 +179,13 @@ def is_enabled() -> bool:
     if os.environ.get("TAKEIT_SERVER_ENABLED", "0") != "1":
         return False
     try:
-        import joblib  # noqa: F401
         import numpy  # noqa: F401
         import pandas  # noqa: F401
         import shap  # noqa: F401
         import xgboost  # noqa: F401
     except ImportError as e:
         logger.warning(
-            "takeit_server: missing dep %s; install xgboost/shap/joblib in sidecar venv",
+            "takeit_server: missing dep %s; install xgboost/shap in the sidecar venv",
             e.name,
         )
         return False

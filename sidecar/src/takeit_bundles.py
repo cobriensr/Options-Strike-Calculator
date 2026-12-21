@@ -4,15 +4,16 @@ Split out of takeit_server.py, which keeps request validation, grouping by
 version, SHAP explaining and the handlers. Spec:
 docs/superpowers/specs/2026-12-20-sidecar-shap-version-and-sentry-dedupe-design.md
 
-`load_bundle(alert_type, version)` returns the joblib bundle of one version,
-with its SHAP TreeExplainer attached, from the cache or downloaded from private
-Vercel Blob (`takeit/{alert_type}_joblib_{version}.joblib`). It reads no
-manifest and never substitutes another version.
+`load_bundle(alert_type, version)` returns the bundle of one version, from the
+cache or built from its classifier JSON, downloaded from private Vercel Blob
+(`takeit/{alert_type}_classifier_{version}.json`, the file Vercel scores from):
+`{"model": xgboost.Booster, "feature_cols": list[str], "explainer":
+shap.TreeExplainer}`. It reads no manifest and never substitutes another
+version.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
@@ -32,18 +33,25 @@ LOAD_FAILED = "load_failed"
 
 # Two alert types, two versions each while a retrain is rolling out.
 BUNDLE_CACHE_MAX = 4
-# A failed load (Blob unreachable, a file that will not unpickle or is not a
-# bundle) is remembered this long, so it costs one download and one Sentry event
-# per 30 minutes, not one per cron tick (every 2 minutes). The 30 minutes count
-# from the failure and are absolute: a lookup does not renew them. A missing
-# file (BundleNotFoundError) is not remembered: every request asks Blob again,
-# so a file uploaded after the cron sent its version is used by the next request.
+# The `xgb_json_schema` values of the classifier JSON this module reads. Two
+# other files list the same values, so that every reader refuses the same files:
+# `SUPPORTED_XGB_JSON_SCHEMA` in ml/src/takeit/export_model.py (the writer) and
+# `SUPPORTED_XGB_JSON_SCHEMAS` in api/_lib/takeit-score.ts (Vercel's scorer).
+SUPPORTED_XGB_JSON_SCHEMAS: frozenset[str] = frozenset({"2.1"})
+
+# A failed load (Blob unreachable, a file that could not be loaded or parsed, or
+# that fails its checks) is remembered this long, so it costs one download and
+# one Sentry event per 30 minutes, not one per cron tick (every 2 minutes). The
+# 30 minutes count from the failure and are absolute: a lookup does not renew
+# them. A missing file (BundleNotFoundError) is not remembered: every request
+# asks Blob again, so a file uploaded after the cron sent its version is used by
+# the next request.
 FAILURE_TTL_S = 30 * 60
 FAILURE_CACHE_MAX = 8
 
 
 class BundleNotFoundError(Exception):
-    """Blob holds no joblib bundle at the path the row's version names."""
+    """Blob holds no classifier JSON at the path the row's version names."""
 
 
 class CachedFailureError(Exception):
@@ -72,7 +80,7 @@ class _LoadSlot:
 #   _load_slots    one entry per key being loaded right now, removed when its last
 #                  user leaves (also on an exception).
 # `_bundle_lock` guards reads and writes of all three and is never held across a
-# Blob call or an unpickle. A load holds only its own key's `_LoadSlot.lock`, so a
+# Blob call or a model load. A load holds only its own key's `_LoadSlot.lock`, so a
 # slow version never holds up a cache hit or the load of another version.
 _bundle_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
 _failures: OrderedDict[tuple[str, str], float] = OrderedDict()
@@ -100,62 +108,93 @@ def _fetch_blob(url: str, token: str) -> bytes:
         return resp.read()
 
 
-def _check_bundle(bundle: object, path: str) -> None:
-    """Raise ValueError unless `bundle` is what the explainer reads.
+def _check_document(doc: object, alert_type: str, version: str, path: str) -> None:
+    """Raise ValueError, naming `path` and the rule, unless `doc` is the classifier
+    JSON of `alert_type` at `version` and holds what the sidecar reads.
 
-    That is a dict with a `model` and a non-empty list of str `feature_cols`.
-    A file that unpickles into anything else would be cached as good and then
-    fail `_explain_group` on every request, so it is refused here, before it is
-    cached: the load fails like one that will not unpickle.
+    The rules, in order: a dict; `version` and `alert_type` are the ones asked
+    for; `xgb_json_schema` is in SUPPORTED_XGB_JSON_SCHEMAS; `feature_cols` is a
+    non-empty list of str; `xgb_model` is a dict. A file that fails any of them
+    would be cached as good and then fail `_explain_group` on every request, or
+    explain another version's model, so it is refused here, before it is cached:
+    the load fails like one XGBoost cannot load.
     """
-    if not isinstance(bundle, dict):
-        raise ValueError(f"{path}: the joblib is not a dict")
-    if bundle.get("model") is None:
-        raise ValueError(f"{path}: the bundle has no model")
-    feature_cols = bundle.get("feature_cols")
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: the document is not a JSON object")
+    if doc.get("version") != version:
+        raise ValueError(f"{path}: version is not {version!r}")
+    if doc.get("alert_type") != alert_type:
+        raise ValueError(f"{path}: alert_type is not {alert_type!r}")
+    schema = doc.get("xgb_json_schema")
+    # `isinstance`: a list or dict as the schema is unhashable, so `in` would
+    # raise TypeError instead of failing the rule.
+    if not (isinstance(schema, str) and schema in SUPPORTED_XGB_JSON_SCHEMAS):
+        raise ValueError(
+            f"{path}: xgb_json_schema is not one of {sorted(SUPPORTED_XGB_JSON_SCHEMAS)}"
+        )
+    feature_cols = doc.get("feature_cols")
     if not (
         isinstance(feature_cols, list)
         and feature_cols
         and all(isinstance(c, str) for c in feature_cols)
     ):
         raise ValueError(f"{path}: feature_cols is not a non-empty list of str")
+    if not isinstance(doc.get("xgb_model"), dict):
+        raise ValueError(f"{path}: xgb_model is not a JSON object")
 
 
 def _download_bundle(alert_type: str, version: str) -> dict:
-    """Download and joblib.load() the bundle of `version`, with its explainer.
+    """Download the classifier JSON of `version` and build its bundle: the
+    Booster loaded from its `xgb_model`, `feature_cols`, and the SHAP explainer.
 
     Raises BundleNotFoundError when Blob holds no file at the exact path, and
-    ValueError when the file is not a bundle (see `_check_bundle`).
+    ValueError when the file is not JSON, fails `_check_document`, cannot be
+    loaded by XGBoost, or loads with feature names other than its `feature_cols`.
     """
     token = os.environ["BLOB_READ_WRITE_TOKEN"]
-    # The uploader (scripts/upload_takeit_bundles.mjs) puts the joblib at this
-    # path next to the JSON bundle, under the same version string. The list call
-    # matches by prefix, so only an exact pathname is the bundle: the prefix of
-    # `..._v1.joblib` also lists `..._v1.joblib.bak`.
-    joblib_path = f"takeit/{alert_type}_joblib_{version}.joblib"
+    # The uploader (scripts/upload_takeit_bundles.mjs) puts the classifier JSON
+    # at this path, the file Vercel scores from (api/_lib/takeit-bundle-loader.ts).
+    # The list call matches by prefix, so only an exact pathname is the bundle:
+    # the prefix of `..._v1.json` also lists `..._v1.json.bak`.
+    path = f"takeit/{alert_type}_classifier_{version}.json"
     # `.get`: an entry with no pathname cannot be the bundle and is skipped; it
     # must not fail the lookup of a match listed after it.
-    joblib_entry = next(
-        (b for b in _list_blob(joblib_path, token) if b.get("pathname") == joblib_path),
+    entry = next(
+        (b for b in _list_blob(path, token) if b.get("pathname") == path),
         None,
     )
-    if joblib_entry is None:
-        raise BundleNotFoundError(f"no bundle at {joblib_path}")
-    import joblib
+    if entry is None:
+        raise BundleNotFoundError(f"no bundle at {path}")
+    doc = json.loads(_fetch_blob(entry["url"], token))
+    _check_document(doc, alert_type, version, path)
+    # The ML deps are imported lazily so the bundle loader still works when they
+    # are missing (the dep check happens earlier in `is_enabled()`).
+    import xgboost as xgb
 
-    bundle = joblib.load(io.BytesIO(_fetch_blob(joblib_entry["url"], token)))
-    _check_bundle(bundle, joblib_path)
+    booster = xgb.Booster()
+    booster.load_model(bytearray(json.dumps(doc["xgb_model"]).encode("utf-8")))
+    # shap calls XGBoost without validating feature names, so a `feature_cols`
+    # in another order than the model's would explain the wrong features without
+    # an error. The export trains on a named DataFrame, so a real file carries
+    # its names; one without them fails here too.
+    if booster.feature_names != doc["feature_cols"]:
+        raise ValueError(
+            f"{path}: the model's feature names are not feature_cols, in the same order"
+        )
     # Build the SHAP TreeExplainer once at bundle load. Reconstructing
     # it per request walked every tree path in the XGBoost ensemble
     # — measurably heavy CPU + transient memory work that compounded
     # at 500 rows/batch and produced the Railway 502s observed on
-    # /takeit/explain. We import shap lazily so the bundle loader
-    # still works when ML deps are missing (the dep check happens
-    # earlier in `is_enabled()`).
+    # /takeit/explain.
     import shap
 
-    bundle["explainer"] = shap.TreeExplainer(bundle["model"])
-    return bundle
+    # The bundle keeps neither `doc` nor the bytes it came in (the cache holds up
+    # to 4 bundles and the JSON is several MB).
+    return {
+        "model": booster,
+        "feature_cols": list(doc["feature_cols"]),
+        "explainer": shap.TreeExplainer(booster),
+    }
 
 
 def _lookup(key: tuple[str, str]) -> dict | None:
@@ -212,15 +251,16 @@ def _remember_failure(key: tuple[str, str]) -> None:
 
 
 def load_bundle(alert_type: str, version: str) -> dict:
-    """The bundle of `version` for `alert_type`: from the cache, else downloaded.
+    """The bundle of `version` for `alert_type`: from the cache, else built from
+    its classifier JSON downloaded from Blob (see `_download_bundle`).
 
     Raises BundleNotFoundError when Blob has no such file: not remembered, so the
-    next call asks Blob again. Any other exception the download or unpickle
-    raised is remembered for FAILURE_TTL_S, and a call within that time raises
-    CachedFailureError without a Blob call. Loads of one key are serialized, so a
-    second caller waits for the first and takes its result (a bundle, or a
-    remembered failure) instead of downloading again; after a missing file it
-    asks Blob itself.
+    next call asks Blob again. Any other exception the download, the parse, the
+    checks or the model load raised is remembered for FAILURE_TTL_S, and a call
+    within that time raises CachedFailureError without a Blob call. Loads of one
+    key are serialized, so a second caller waits for the first and takes its
+    result (a bundle, or a remembered failure) instead of downloading again;
+    after a missing file it asks Blob itself.
     """
     key = (alert_type, version)
     with _bundle_lock:

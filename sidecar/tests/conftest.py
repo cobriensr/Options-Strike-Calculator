@@ -102,13 +102,20 @@ def watched_slots(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def blobs(monkeypatch: pytest.MonkeyPatch) -> Blobs:
-    """Vercel Blob and the ML deps replaced by `Blobs`, as `takeit_bundles` calls
-    them: its two Blob functions, and `joblib` and `shap` in `sys.modules`."""
+def blob_store(monkeypatch: pytest.MonkeyPatch) -> Blobs:
+    """Vercel Blob replaced by `Blobs`, as `takeit_bundles` calls it: its two Blob
+    functions and the token. The ML deps stay real (see `blobs` for the fakes)."""
     fake = Blobs()
     monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "tok")
     monkeypatch.setattr(takeit_bundles, "_list_blob", fake.list_blob)
     monkeypatch.setattr(takeit_bundles, "_fetch_blob", fake.fetch_blob)
-    monkeypatch.setitem(sys.modules, "joblib", fake.joblib)
-    monkeypatch.setitem(sys.modules, "shap", fake.shap)
     return fake
+
+
+@pytest.fixture
+def blobs(blob_store: Blobs, monkeypatch: pytest.MonkeyPatch) -> Blobs:
+    """`blob_store`, and `xgboost` and `shap` in `sys.modules` replaced by the
+    fakes `Blobs` carries. `joblib` is not faked: nothing here imports it."""
+    monkeypatch.setitem(sys.modules, "xgboost", blob_store.xgboost)
+    monkeypatch.setitem(sys.modules, "shap", blob_store.shap)
+    return blob_store

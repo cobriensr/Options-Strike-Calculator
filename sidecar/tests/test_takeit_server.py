@@ -234,7 +234,7 @@ def test_a_blob_outage_is_load_failed_with_one_event_and_no_raise(
         (b"<html>502 Bad Gateway</html>", "JSONDecodeError", "Expecting value"),
         (b'{"cursor": null, "hasMore": false}', "KeyError", "blobs"),
         (
-            b'{"blobs": [{"pathname": "takeit/lottery_joblib_v1.joblib"}]}',
+            b'{"blobs": [{"pathname": "takeit/lottery_classifier_v1.json"}]}',
             "KeyError",
             "url",
         ),
@@ -274,44 +274,34 @@ def test_a_malformed_blob_list_answer_is_load_failed_with_one_event(
     assert takeit_server.handle_health_payload()["bundles_loaded"] == []
 
 
+def _with_document(**changes: Any) -> dict[str, Any]:
+    """The valid document for ("lottery", "v-bad"), with `changes` applied."""
+    return {**Blobs.document("lottery", "v-bad"), **changes}
+
+
 @pytest.mark.parametrize(
-    ("bundle", "error_text"),
+    ("document", "error_text"),
     [
-        (["not", "a", "bundle"], "not a dict"),
-        ({"feature_cols": ["f1", "f2"]}, "no model"),
-        ({"feature_cols": ["f1", "f2"], "model": None}, "no model"),
-        ({"model": "m"}, "feature_cols"),
-        ({"model": "m", "feature_cols": None}, "feature_cols"),
-        ({"model": "m", "feature_cols": "f1f2"}, "feature_cols"),
-        ({"model": "m", "feature_cols": {"f1": 0, "f2": 1}}, "feature_cols"),
-        ({"model": "m", "feature_cols": ["f1", 2]}, "feature_cols"),
-        ({"model": "m", "feature_cols": []}, "feature_cols"),
+        (_with_document(version="v1"), "version"),
+        (_with_document(xgb_json_schema="2.2"), "xgb_json_schema"),
+        (_with_document(feature_cols=[]), "feature_cols"),
     ],
-    ids=[
-        "not-a-dict",
-        "no-model",
-        "model-none",
-        "no-feature-cols",
-        "feature-cols-none",
-        "feature-cols-str",
-        "feature-cols-dict",
-        "feature-cols-non-str",
-        "feature-cols-empty",
-    ],
+    ids=["version-mismatch", "unsupported-schema", "feature-cols-empty"],
 )
-def test_a_bundle_without_a_model_or_feature_list_is_load_failed_and_never_cached(
-    blobs: Blobs, sentry_events, bundle: Any, error_text: str
+def test_a_document_that_fails_its_checks_is_load_failed_and_never_cached(
+    blobs: Blobs, sentry_events, document: Any, error_text: str
 ) -> None:
-    """A joblib that unpickles but is not a bundle (no model, no usable
-    `feature_cols`) used to be cached as good and then raise `KeyError` in the
-    explainer on every request, a 500 and an event each cron run that also failed
-    the other versions' rows. Now it is `load_failed` like a file that will not
-    unpickle: remembered, never cached, one event, and the other version's rows
-    are still explained."""
+    """A classifier file that parses but is not what the row's version names
+    (another version's file, a schema the sidecar does not read, no usable
+    `feature_cols`) would be cached as good and then fail in the explainer on
+    every request, a 500 and an event each cron run that also failed the other
+    versions' rows. It is `load_failed` like a file XGBoost cannot load:
+    remembered, never cached, one event, and the other version's rows are still
+    explained."""
     transport = sentry_events()
     blobs.add("lottery", "v1")
     bad = blobs.add("lottery", "v-bad")
-    blobs.replaced[bad] = bundle
+    blobs.replaced[bad] = document
 
     status, body = _post("lottery", [_row(1, "v1"), _row(2, "v-bad")])
 
@@ -398,7 +388,7 @@ def test_unexplained_reasons_are_the_two_the_cron_accepts(blobs: Blobs) -> None:
 def test_a_failed_load_is_not_retried_for_30_minutes(
     blobs: Blobs, sentry_events
 ) -> None:
-    """A joblib that will not unpickle costs one download and one event per 30
+    """A model file XGBoost cannot load costs one download and one event per 30
     minutes, not one per request: within that time the version's rows go straight
     to `unexplained`, with no Blob call and no new event. At 30 minutes it
     retries."""
@@ -444,7 +434,8 @@ def test_an_unknown_version_is_looked_up_again_on_every_request(
         assert _post("lottery", rows)[1]["unexplained"] == expected
         # One list call and one WARNING per request, however many rows name it.
         assert (
-            blobs.list_calls == ["takeit/lottery_joblib_v-gone.joblib"] * request_number
+            blobs.list_calls
+            == ["takeit/lottery_classifier_v-gone.json"] * request_number
         )
         assert [
             r.getMessage() for r in caplog.records if r.name == "takeit_server"
@@ -456,9 +447,9 @@ def test_an_unknown_version_is_looked_up_again_on_every_request(
 def test_a_model_file_uploaded_between_two_requests_is_used_by_the_second(
     blobs: Blobs,
 ) -> None:
-    """The cron sends a version before its joblib is uploaded: the first request
-    reports the row `unknown_version`, the next request, with no wait, finds the
-    file and explains it."""
+    """The cron sends a version before its classifier JSON is uploaded: the first
+    request reports the row `unknown_version`, the next request, with no wait,
+    finds the file and explains it."""
     rows = [_row(1, "v-new")]
     assert _post("lottery", rows)[1]["unexplained"] == [
         {"alert_id": 1, "version": "v-new", "reason": "unknown_version"}
@@ -693,7 +684,6 @@ def test_is_enabled_false_when_shared_secret_missing() -> None:
         patch.dict(
             sys.modules,
             {
-                "joblib": MagicMock(),
                 "numpy": MagicMock(),
                 "pandas": MagicMock(),
                 "shap": MagicMock(),
@@ -715,7 +705,31 @@ def test_is_enabled_true_when_flag_deps_and_secret_present() -> None:
         patch.dict(
             sys.modules,
             {
-                "joblib": MagicMock(),
+                "numpy": MagicMock(),
+                "pandas": MagicMock(),
+                "shap": MagicMock(),
+                "xgboost": MagicMock(),
+            },
+        ),
+    ):
+        assert takeit_server.is_enabled() is True
+
+
+def test_is_enabled_needs_no_joblib() -> None:
+    """The sidecar loads the classifier JSON, not a pickle: a venv without joblib
+    still opens the gate. The module fakes keep this independent of test order:
+    real shap imports joblib, so a real shap in `sys.modules` would hide the
+    dependency, and `None` makes `import joblib` raise ImportError."""
+    with (
+        patch.dict(
+            "os.environ",
+            {"TAKEIT_SERVER_ENABLED": "1", "TAKEIT_SIDECAR_SHARED_SECRET": "s"},
+            clear=False,
+        ),
+        patch.dict(
+            sys.modules,
+            {
+                "joblib": None,
                 "numpy": MagicMock(),
                 "pandas": MagicMock(),
                 "shap": MagicMock(),
@@ -849,7 +863,9 @@ def test_handle_explain_503_on_runtime_error() -> None:
         patch.object(
             takeit_server,
             "_explain_rows",
-            side_effect=RuntimeError("bundle gone at takeit/lottery_joblib_v1"),
+            side_effect=RuntimeError(
+                "bundle gone at takeit/lottery_classifier_v1.json"
+            ),
         ),
     ):
         status, body = takeit_server.handle_explain_payload(

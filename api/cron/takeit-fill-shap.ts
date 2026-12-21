@@ -46,8 +46,8 @@
  *     a model per version sends) stay unfilled for the next tick:
  *     `unknown_version` (its model file is missing, which someone must fix)
  *     is an 'error' with one Sentry error naming the versions; `load_failed`
- *     (the model file could not be loaded: Blob unreachable, or the file would
- *     not unpickle or lacks its model or feature list; the sidecar reports
+ *     (the model file could not be loaded: Blob unreachable, or the file could
+ *     not be loaded or parsed, or fails its checks; the sidecar reports
  *     that itself) is a 'partial' with no message of its own.
  *   - DB write failure → captured once here. A Neon blip (retryable, the
  *     same classifier the detect crons use) is a warning and 'partial': the
@@ -144,7 +144,7 @@ const contributionSchema = z.object({
 // A row the sidecar could not explain, with why (the contract of Task 5 of the
 // 2026-12-20 sidecar spec): `unknown_version` is a model file that is not
 // there, `load_failed` one that could not be loaded (Blob unreachable, or the
-// file would not unpickle or lacks its model or feature list). Anything else is
+// file could not be loaded or parsed, or fails its checks). Anything else is
 // the contract broken.
 const unexplainedSchema = z.object({
   alert_id: z.union([z.string(), z.number()]),
@@ -551,7 +551,7 @@ async function fillForAlertType(
   }
   if (loadFailed > 0) {
     // The sidecar could not load the model file (Blob unreachable, or the file
-    // would not unpickle or lacks its model or feature list). It reports that
+    // could not be loaded or parsed, or fails its checks). It reports that
     // itself (it files the exception), so there is nothing more to say from here.
     problems.push({ status: 'partial', reason: 'load_failed' });
   }
