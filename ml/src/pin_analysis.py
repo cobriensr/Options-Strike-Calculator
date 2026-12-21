@@ -63,8 +63,6 @@ CHECKPOINTS = {
     "Final snapshot": "20:00",
 }
 
-HIT_THRESHOLDS = [5, 10, 15, 20, 30]
-
 
 # ── Data Loading ─────────────────────────────────────────────
 
@@ -2046,8 +2044,6 @@ def generate_plots(df: pd.DataFrame) -> None:
         )
 
     if len(scatter_rows) >= 3:
-        pd.DataFrame(scatter_rows)
-
         # Compute confidence tiers: need both 0DTE and 1DTE data.
         # Load 1DTE for confidence tiers.
         try:
@@ -2474,43 +2470,14 @@ def main() -> None:
                 "n_days": len(dists_list),
             }
 
-    # Gamma asymmetry correlation with settlement direction
-    asym_corr = None
-    if "settlement_direction" in df.columns:
-        try:
-            from scipy.stats import pointbiserialr
-
-            day_asymmetries = []
-            day_directions = []
-            for date in dates:
-                day_data = df[df["date"] == date]
-                settlement_dir = day_data["settlement"].iloc[0]
-                day_open = day_data["day_open"].iloc[0]
-                snapshot = find_nearest_snapshot(day_data, "19:30")
-                if snapshot is None:
-                    continue
-                profile = compute_gamma_profile(snapshot)
-                if not profile:
-                    continue
-                asym = profile["pos_gamma_above"] - profile["pos_gamma_below"]
-                settled_up = float(settlement_dir) > float(day_open)
-                day_asymmetries.append(asym)
-                day_directions.append(1.0 if settled_up else 0.0)
-            if len(day_asymmetries) >= 5:
-                r, p = pointbiserialr(day_directions, day_asymmetries)
-                asym_corr = {
-                    "r": round(float(r), 3),
-                    "p": round(float(p), 3),
-                    "n": len(day_asymmetries),
-                }
-        except Exception:
-            pass
-
     save_section_findings(
         "pin_analysis",
         {
             "pin_accuracy_by_method": pin_accuracy,
-            "asymmetry_correlation": asym_corr,
+            # Never computed: the block that would have filled it ran only when
+            # the strike rows had a settlement_direction column, which the
+            # query never selects. The key stays for the section's readers.
+            "asymmetry_correlation": None,
             "n_days": len(dates),
         },
     )
