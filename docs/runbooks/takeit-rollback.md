@@ -13,20 +13,28 @@ Prints the current `takeit/latest.json` contents (lottery + silentboom paths).
 
 ## Find a prior bundle path
 
-The Python pipeline uploads bundles to `takeit/lottery-vYYYY-MM-DD.json` and
-`takeit/silentboom-vYYYY-MM-DD.json` (see `ml/src/takeit/export_model.py`).
+`scripts/upload_takeit_bundles.mjs` uploads each bundle's JSON to
+`takeit/lottery_classifier_vYYYY-MM-DD.json` and
+`takeit/silentboom_classifier_vYYYY-MM-DD.json` (the version comes from
+`ml/src/takeit/export_model.py`). The manifest points at these JSON paths; the
+`takeit/{feed}_joblib_*.joblib` files beside them are the SHAP sidecar's, not
+what you roll back to.
 List prior blobs in the Vercel Blob console at the project's Blob store, or
 via the Vercel CLI:
 
 ```bash
-vercel blob list --prefix takeit/lottery-
+vercel blob list --prefix takeit/lottery_classifier_
+vercel blob list --prefix takeit/silentboom_classifier_
 ```
 
 ## Flip the pointer
 
+The script writes `PATH_OVERRIDE` into the manifest without checking that the
+blob exists, so copy a path from the list above.
+
 ```bash
-make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery-v2026-05-10.json
-make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom-v2026-05-10.json
+make takeit-rollback FEED=lottery PATH_OVERRIDE=takeit/lottery_classifier_vYYYY-MM-DD.json
+make takeit-rollback FEED=silentboom PATH_OVERRIDE=takeit/silentboom_classifier_vYYYY-MM-DD.json
 ```
 
 Dry-run first (`DRY_RUN=1`) to verify the JSON you're about to write.

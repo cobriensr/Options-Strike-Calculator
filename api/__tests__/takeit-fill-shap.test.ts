@@ -607,7 +607,7 @@ describe('takeit-fill-shap cron', () => {
     });
   });
 
-  describe('a version the sidecar would refuse -> error (invalid_version)', () => {
+  describe('a version outside VERSION_PATTERN -> error (invalid_version)', () => {
     it.each([
       ['nothing before the +', '+backfill-strict-v1'],
       ['an empty string', ''],
@@ -1304,7 +1304,7 @@ describe('takeit-fill-shap cron', () => {
     });
 
     it.each<AlertKind>(['lottery', 'silentboom'])(
-      'load_failed on a %s row: partial and no message of its own (the sidecar filed the exception), only the explained rows written',
+      'load_failed on a %s row: partial and no message of its own (a sidecar that reports it files the exception itself), only the explained rows written',
       async (alertType) => {
         enableSidecar();
         queueLeg(
@@ -1338,8 +1338,8 @@ describe('takeit-fill-shap cron', () => {
           ['3', '1'],
           [storedJson('3'), storedJson('1')],
         ]);
-        // Nothing from the cron: the sidecar already filed the exception,
-        // and a partial run raises no cron_health event.
+        // Nothing from the cron: a sidecar that reports load_failed files the
+        // exception itself, and a partial run raises no cron_health event.
         expect(Sentry.captureMessage).not.toHaveBeenCalled();
         expect(Sentry.captureException).not.toHaveBeenCalled();
         expect(reportedRun()).toMatchObject({
