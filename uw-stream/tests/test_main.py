@@ -200,11 +200,16 @@ def _stub_pipeline(monkeypatch) -> None:
     monkeypatch.setattr(socket_stats, "_registry", {})
     monkeypatch.setattr(socket_stats, "_twins", {})
 
-    async def _noop_pool() -> None:
+    # A None from init_pool means "stopped before the database answered", which ends
+    # _run before the lease: the fake hands back a stand-in pool.
+    async def _fake_pool(*, stop: asyncio.Event) -> object:
+        return object()
+
+    async def _noop_close() -> None:
         return None
 
-    monkeypatch.setattr(main, "init_pool", _noop_pool)
-    monkeypatch.setattr(main, "close_pool", _noop_pool)
+    monkeypatch.setattr(main, "init_pool", _fake_pool)
+    monkeypatch.setattr(main, "close_pool", _noop_close)
     monkeypatch.setattr(main.settings, "ws_lease_enabled", False, raising=False)
     monkeypatch.setattr(main, "_build_handlers", lambda _ch: {})
 
@@ -304,8 +309,9 @@ async def test_run_exits_nonzero_when_lease_acquire_times_out(monkeypatch):
 
     pool_calls: list[str] = []
 
-    async def _fake_init_pool() -> None:
+    async def _fake_init_pool(*, stop: asyncio.Event) -> object:
         pool_calls.append("init")
+        return object()
 
     async def _fake_close_pool() -> None:
         pool_calls.append("close")
@@ -488,6 +494,80 @@ async def test_run_exits_zero_on_normal_sigterm(monkeypatch):
     await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
     # The stop event was the last created; lease_lost (first) stayed unset.
     assert created_events[0].is_set() is False
+
+
+@pytest.mark.asyncio
+async def test_run_installs_the_signal_handlers_before_init_pool(monkeypatch):
+    """A SIGTERM during the boot database wait must reach ``stop``: on PID 1 a signal with
+    no handler is ignored, and the wait would run on to Railway's SIGKILL."""
+    _stub_pipeline(monkeypatch)
+    events: list[str] = []
+
+    async def _recording_init_pool(*, stop: asyncio.Event) -> object:
+        events.append("init_pool")
+        return object()
+
+    def _record_signal(sig, _callback) -> None:
+        events.append(f"signal:{sig.name}")
+
+    monkeypatch.setattr(main, "init_pool", _recording_init_pool)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", _record_signal)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events[:3] == ["signal:SIGTERM", "signal:SIGINT", "init_pool"]
+
+
+@pytest.mark.asyncio
+async def test_run_hands_init_pool_the_event_the_signal_handlers_set(monkeypatch):
+    """The ``stop`` that ``init_pool`` waits on is the one a SIGTERM sets, and the one the
+    run waits on afterwards: one event, created before the pool."""
+    _stub_pipeline(monkeypatch)
+    handlers: list[tuple[object, object]] = []
+    seen: list[asyncio.Event] = []
+
+    async def _recording_init_pool(*, stop: asyncio.Event) -> object:
+        seen.append(stop)
+        return object()
+
+    monkeypatch.setattr(main, "init_pool", _recording_init_pool)
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "add_signal_handler",
+        lambda sig, callback: handlers.append((sig, callback)),
+    )
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert [callback for _sig, callback in handlers] == [seen[0].set, seen[0].set]
+
+
+@pytest.mark.asyncio
+async def test_run_exits_zero_when_stopped_before_the_database_answers(
+    monkeypatch, service_log_records
+):
+    """A SIGTERM during the boot wait leaves init_pool with no pool. _run returns (no
+    SystemExit, so Railway does not restart it) before the lease, any session or any socket."""
+    _stub_pipeline(monkeypatch)
+
+    async def _stopped_init_pool(*, stop: asyncio.Event) -> None:
+        stop.set()
+
+    built: list[str] = []
+    monkeypatch.setattr(main, "init_pool", _stopped_init_pool)
+    monkeypatch.setattr(main.settings, "ws_lease_enabled", True, raising=False)
+    monkeypatch.setattr(main, "WsLease", lambda **_kwargs: built.append("WsLease"))
+    monkeypatch.setattr(main.aiohttp, "ClientSession", lambda *_a, **_k: built.append("session"))
+    monkeypatch.setattr(main, "Connector", lambda *_a, **_k: built.append("Connector"))
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)  # no SystemExit
+
+    assert built == []
+    assert "stopped before the database answered; exiting" in [
+        r.getMessage() for r in service_log_records
+    ]
 
 
 @pytest.mark.asyncio
@@ -1133,8 +1213,9 @@ async def test_a_short_metrics_token_is_reported_once_sentry_is_up_and_boot_goes
     _stub_pipeline(monkeypatch)
     events: list[object] = []
 
-    async def _recording_pool() -> None:
+    async def _recording_pool(*, stop: asyncio.Event) -> object:
         events.append("init_pool")
+        return object()
 
     monkeypatch.setattr(main, "init_sentry", lambda: events.append("init_sentry"))
     monkeypatch.setattr(main, "init_pool", _recording_pool)
@@ -1793,8 +1874,9 @@ async def test_run_does_not_wait_on_a_lease_release_that_never_returns(monkeypat
     monkeypatch.setattr(main, "init_sentry", lambda: None)
     pool_calls: list[str] = []
 
-    async def _fake_init_pool() -> None:
+    async def _fake_init_pool(*, stop: asyncio.Event) -> object:
         pool_calls.append("init")
+        return object()
 
     async def _fake_close_pool() -> None:
         pool_calls.append("close")

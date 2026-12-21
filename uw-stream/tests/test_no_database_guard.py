@@ -12,6 +12,7 @@ guard.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import socket
@@ -61,7 +62,7 @@ def test_asyncpg_entry_points_are_blocked_and_recorded(target, kind, db_block_at
 async def test_init_pool_cannot_reach_a_database(db_block_attempts):
     # The production path: src/db.py's init_pool with the fake settings.
     with pytest.raises(DatabaseAccessBlocked, match=MESSAGE):
-        await db.init_pool()
+        await db.init_pool(stop=asyncio.Event())
     assert db_block_attempts.new == ["asyncpg.create_pool"]
     assert db._pool is None
     db_block_attempts.discard()
@@ -73,7 +74,7 @@ async def test_a_test_that_patches_create_pool_replaces_the_stub(monkeypatch):
     monkeypatch.setattr(asyncpg, "create_pool", AsyncMock(return_value=fake_pool))
     # init_pool's boot check goes through fetch; patch it so no acquire runs.
     monkeypatch.setattr(db, "fetch", AsyncMock())
-    assert await db.init_pool() is fake_pool
+    assert await db.init_pool(stop=asyncio.Event()) is fake_pool
 
 
 def test_blocked_error_is_not_an_exception():

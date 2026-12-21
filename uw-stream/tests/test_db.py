@@ -10,13 +10,20 @@ connection is exempt from the 300 s inactive close (spec:
 docs/superpowers/specs/2026-11-16-uw-stream-pool-floor.md).
 
 With no floor, ``create_pool`` opens no connection, so ``init_pool`` runs
-``SELECT 1`` once to keep a bad DATABASE_URL failing at boot.
+``SELECT 1`` to keep a bad DATABASE_URL failing at boot and to wait out a Neon
+outage: one attempt per try, a pause between tries, and a return of None once
+the stop event is set.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import errno
+import gc
+import itertools
+import socket
+from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
@@ -78,7 +85,7 @@ async def test_pool_size_supports_handler_count():
     create_pool_mock = AsyncMock(return_value=fake_pool)
 
     with patch("db.asyncpg.create_pool", create_pool_mock), patch("db.fetch", AsyncMock()):
-        result = await db.init_pool()
+        result = await db.init_pool(stop=asyncio.Event())
 
     assert result is fake_pool
     create_pool_mock.assert_awaited_once()
@@ -94,8 +101,8 @@ async def test_init_pool_is_idempotent():
     create_pool_mock = AsyncMock(return_value=fake_pool)
 
     with patch("db.asyncpg.create_pool", create_pool_mock), patch("db.fetch", AsyncMock()):
-        first = await db.init_pool()
-        second = await db.init_pool()
+        first = await db.init_pool(stop=asyncio.Event())
+        second = await db.init_pool(stop=asyncio.Event())
 
     assert first is second
     # Only the first call hit asyncpg.create_pool.
@@ -114,7 +121,7 @@ async def test_boot_check_runs_once_on_success():
         patch("db.asyncpg.create_pool", AsyncMock(return_value=fake_pool)),
         patch("db.fetch", fetch_mock),
     ):
-        result = await db.init_pool()
+        result = await db.init_pool(stop=asyncio.Event())
 
     assert result is fake_pool
     assert db._pool is fake_pool
@@ -130,18 +137,19 @@ async def test_second_init_pool_does_not_rerun_the_boot_check():
         patch("db.asyncpg.create_pool", AsyncMock(return_value=_fake_pool())),
         patch("db.fetch", fetch_mock),
     ):
-        await db.init_pool()
-        await db.init_pool()
+        await db.init_pool(stop=asyncio.Event())
+        await db.init_pool(stop=asyncio.Event())
 
     assert fetch_mock.await_count == 1
 
 
 @pytest.mark.asyncio
-async def test_failed_boot_check_terminates_the_pool_and_propagates():
+async def test_failed_boot_check_terminates_the_pool_and_propagates(boot_wait):
     """A bad DATABASE_URL must still fail the boot: the check's error reaches the
     caller, the pool is terminated (nothing to drain, so no wait on ``close``),
     and ``_pool`` is back to None so nothing holds a half-made pool.
     """
+    boot_wait.stop_on_pause = 1  # were the error waited out, the test would fail, not loop
     fake_pool = _fake_pool()
     failure = asyncpg.InvalidPasswordError("password authentication failed")
     fetch_mock = AsyncMock(side_effect=failure)
@@ -151,7 +159,7 @@ async def test_failed_boot_check_terminates_the_pool_and_propagates():
         patch("db.fetch", fetch_mock),
         pytest.raises(asyncpg.InvalidPasswordError) as caught,
     ):
-        await db.init_pool()
+        await db.init_pool(stop=asyncio.Event())
 
     assert caught.value is failure
     fake_pool.terminate.assert_called_once_with()
@@ -162,11 +170,14 @@ async def test_failed_boot_check_terminates_the_pool_and_propagates():
 
 
 @pytest.mark.asyncio
-async def test_a_failing_terminate_does_not_replace_the_boot_check_error(service_log_records):
+async def test_a_failing_terminate_does_not_replace_the_boot_check_error(
+    boot_wait, service_log_records
+):
     """If the cleanup itself raises, the caller still sees the check's error (a bad
     DATABASE_URL must not surface as a terminate error), ``_pool`` is None, and the
     cleanup failure is logged.
     """
+    boot_wait.stop_on_pause = 1  # were the error waited out, the test would fail, not loop
     fake_pool = _fake_pool()
     fake_pool.terminate.side_effect = RuntimeError("terminate blew up")
     failure = asyncpg.InvalidPasswordError("password authentication failed")
@@ -176,7 +187,7 @@ async def test_a_failing_terminate_does_not_replace_the_boot_check_error(service
         patch("db.fetch", AsyncMock(side_effect=failure)),
         pytest.raises(asyncpg.InvalidPasswordError) as caught,
     ):
-        await db.init_pool()
+        await db.init_pool(stop=asyncio.Event())
 
     assert caught.value is failure
     fake_pool.terminate.assert_called_once_with()
@@ -186,21 +197,64 @@ async def test_a_failing_terminate_does_not_replace_the_boot_check_error(service
     assert warnings[0].err == "terminate blew up"
 
 
+@pytest.fixture
+def boot_wait(monkeypatch):
+    """Run the boot wait on a fake clock, without waiting.
+
+    ``db.pause_or_stop`` becomes a recorder: it notes the pause, advances the fake
+    clock by it and, like the real one, returns ``stop.is_set()``. Setting
+    ``stop_on_pause`` to a 1-based pause count sets ``stop`` inside that pause, as a
+    SIGTERM would. ``db.time`` reads the fake clock, and ``db.capture_message`` collects
+    the Sentry events with the clock reading each came at.
+    """
+    clock = SimpleNamespace(t=1000.0)
+    wait = SimpleNamespace(pauses=[], messages=[], message_times=[], stop_on_pause=None)
+
+    async def _pause(stop: asyncio.Event, seconds: float) -> bool:
+        wait.pauses.append(seconds)
+        clock.t += seconds
+        if len(wait.pauses) == wait.stop_on_pause:
+            stop.set()
+        return stop.is_set()
+
+    def _capture(message: str, **kwargs) -> None:
+        wait.messages.append((message, kwargs))
+        wait.message_times.append(clock.t)
+
+    monkeypatch.setattr(db, "pause_or_stop", _pause)
+    monkeypatch.setattr(db, "time", SimpleNamespace(monotonic=lambda: clock.t))
+    monkeypatch.setattr(db, "capture_message", _capture)
+    return wait
+
+
+async def _init_pool_through(outcomes, stop=None):
+    """Run ``init_pool`` with a fresh pool for every try and ``db.fetch`` answering
+    ``outcomes`` in order (an exception instance is raised). Returns the result and
+    the pools, in the order they were made.
+    """
+    pools = [_fake_pool() for _ in outcomes]
+    with (
+        patch("db.asyncpg.create_pool", AsyncMock(side_effect=pools)),
+        patch("db.fetch", AsyncMock(side_effect=list(outcomes))),
+    ):
+        result = await db.init_pool(stop=stop or asyncio.Event())
+    return result, pools
+
+
 @pytest.mark.asyncio
-async def test_init_pool_retries_from_scratch_after_a_failed_boot_check():
-    """A failed boot check leaves no singleton behind, so the next call builds a
-    new pool and runs the check again.
+async def test_init_pool_waits_out_a_failed_boot_check_with_a_fresh_pool(boot_wait):
+    """A failed boot check leaves no singleton behind: the same call terminates the
+    pool, builds a new one and runs the check again.
     """
     first_pool, second_pool = _fake_pool(), _fake_pool()
     create_pool_mock = AsyncMock(side_effect=[first_pool, second_pool])
     fetch_mock = AsyncMock(side_effect=[OSError("network unreachable"), None])
 
     with patch("db.asyncpg.create_pool", create_pool_mock), patch("db.fetch", fetch_mock):
-        with pytest.raises(OSError, match="network unreachable"):
-            await db.init_pool()
-        result = await db.init_pool()
+        result = await db.init_pool(stop=asyncio.Event())
 
     assert result is second_pool
+    assert db._pool is second_pool
     assert create_pool_mock.await_count == 2
     assert fetch_mock.await_count == 2
     first_pool.terminate.assert_called_once_with()
@@ -208,20 +262,337 @@ async def test_init_pool_retries_from_scratch_after_a_failed_boot_check():
 
 
 @pytest.mark.asyncio
-async def test_pool_ready_is_logged_only_after_the_boot_check_passes(service_log_records):
-    fetch_mock = AsyncMock(side_effect=[OSError("network unreachable"), None])
+async def test_pool_ready_is_logged_only_after_the_boot_check_passes(
+    boot_wait, service_log_records
+):
+    ready_when_checked: list[bool] = []
+
+    async def _fetch(*_args):
+        ready_when_checked.append(any("pool ready" in r.getMessage() for r in service_log_records))
+        if len(ready_when_checked) == 1:
+            raise OSError("network unreachable")
 
     with (
         patch("db.asyncpg.create_pool", AsyncMock(side_effect=[_fake_pool(), _fake_pool()])),
-        patch("db.fetch", fetch_mock),
+        patch("db.fetch", _fetch),
     ):
-        with pytest.raises(OSError):
-            await db.init_pool()
-        assert not any("pool ready" in r.getMessage() for r in service_log_records)
-        await db.init_pool()
+        await db.init_pool(stop=asyncio.Event())
 
+    assert ready_when_checked == [False, False]
     ready = [r.getMessage() for r in service_log_records if "pool ready" in r.getMessage()]
     assert ready == ["asyncpg pool ready (min=0 max=10)"]
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [
+        asyncpg.CannotConnectNowError("57P03"),
+        socket.gaierror("dns"),
+        TimeoutError("command_timeout"),
+        OSError(errno.ENETUNREACH, "unreachable"),
+        OSError("Multiple exceptions: [Errno 111] ..., [Errno 111] ..."),
+        asyncpg.exceptions.InternalServerError("XX000"),
+    ],
+    ids=["57P03", "dns", "timeout", "enetunreach", "multiple-exceptions", "XX000"],
+)
+@pytest.mark.asyncio
+async def test_an_outage_at_boot_is_waited_out(outage, boot_wait):
+    result, pools = await _init_pool_through([outage, outage, outage, None])
+
+    assert result is pools[3]
+    assert db._pool is pools[3]
+    assert boot_wait.pauses == [0.5, 1.0, 2.0]
+    assert [p.terminate.call_count for p in pools[:3]] == [1, 1, 1]
+    pools[3].terminate.assert_not_called()
+    assert len(boot_wait.messages) == 1  # sent at the 3rd failure
+    _msg, kw = boot_wait.messages[0]
+    assert kw["level"] == "error"
+    assert kw["tags"] == {"component": "db", "reason": "boot_db_unreachable"}
+    assert kw["context"] == {"err_type": type(outage).__name__, "err": str(outage), "failures": 3}
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.asyncio
+async def test_one_or_two_failures_report_nothing(failures, boot_wait):
+    result, pools = await _init_pool_through([OSError("network unreachable")] * failures + [None])
+
+    assert result is pools[-1]
+    assert len(boot_wait.pauses) == failures
+    assert boot_wait.messages == []
+
+
+@pytest.mark.asyncio
+async def test_the_pause_grows_to_five_seconds(boot_wait):
+    await _init_pool_through([OSError("network unreachable")] * 7 + [None])
+
+    assert boot_wait.pauses == [0.5, 1, 2, 4, 5, 5, 5]
+
+
+@pytest.mark.asyncio
+async def test_a_long_outage_reports_again_every_ten_minutes(boot_wait):
+    # 300 failures, the fake clock advanced by every pause: 1,487.5 s in all.
+    await _init_pool_through([OSError("network unreachable")] * 300 + [None])
+
+    assert len(boot_wait.messages) == 3
+    assert boot_wait.messages[0][1]["context"]["failures"] == 3
+    times = boot_wait.message_times
+    assert all(later - earlier >= 600.0 for earlier, later in itertools.pairwise(times))
+
+
+@pytest.mark.asyncio
+async def test_every_failed_try_goes_through_the_rate_limited_logger(boot_wait, monkeypatch):
+    limiter = MagicMock()
+    monkeypatch.setattr(db, "rate_limited_log", limiter)
+
+    await _init_pool_through([OSError("net down"), asyncpg.CannotConnectNowError("57P03"), None])
+
+    calls = [call.kwargs for call in limiter.warning.call_args_list]
+    assert [(c["scope"], c["kind"]) for c in calls] == [("db", "boot_check_failed")] * 2
+    assert [c["extra"]["failures"] for c in calls] == [1, 2]
+    assert [c["extra"]["err_type"] for c in calls] == ["OSError", "CannotConnectNowError"]
+    assert [c["extra"]["err"] for c in calls] == ["net down", "57P03"]
+
+
+@pytest.mark.asyncio
+async def test_success_after_failures_is_logged_once(boot_wait, service_log_records):
+    await _init_pool_through([OSError("network unreachable")] * 2 + [None])
+
+    (answered,) = [
+        r
+        for r in service_log_records
+        if r.getMessage() == "database answered after boot check failures"
+    ]
+    assert answered.failures == 2
+    assert answered.waited_s == 1.5  # the fake clock moved by the two pauses, 0.5 + 1.0
+
+
+@pytest.mark.asyncio
+async def test_a_clean_boot_logs_no_wait_line(boot_wait, service_log_records):
+    await _init_pool_through([None])
+
+    assert not any("after boot check failures" in r.getMessage() for r in service_log_records)
+    assert boot_wait.pauses == []
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        asyncpg.InvalidPasswordError("28P01"),
+        asyncpg.InvalidAuthorizationSpecificationError("28000"),
+        asyncpg.InvalidCatalogNameError("3D000"),
+        asyncpg.exceptions.ClientConfigurationError("bad dsn"),
+        TypeError("t"),
+    ],
+    ids=["28P01", "28000", "3D000", "bad-dsn", "TypeError"],
+)
+@pytest.mark.asyncio
+async def test_a_configuration_error_still_fails_the_boot_at_once(config, boot_wait):
+    boot_wait.stop_on_pause = 1  # were the error waited out, the test would fail, not loop
+    pool = _fake_pool()
+    create_pool_mock = AsyncMock(return_value=pool)
+
+    with (
+        patch("db.asyncpg.create_pool", create_pool_mock),
+        patch("db.fetch", AsyncMock(side_effect=config)),
+        pytest.raises(type(config)) as caught,
+    ):
+        await db.init_pool(stop=asyncio.Event())
+
+    assert caught.value is config
+    assert create_pool_mock.await_count == 1
+    pool.terminate.assert_called_once_with()
+    assert db._pool is None
+    assert boot_wait.pauses == []
+    assert boot_wait.messages == []
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_dies_with_a_base_exception_is_not_waited_out(boot_wait):
+    """Only an ``Exception`` waits. The no-database guard raises a ``BaseException``, and
+    the wait must not swallow it (or the suite hangs where it should fail)."""
+
+    class _Blocked(BaseException):
+        pass
+
+    boot_wait.stop_on_pause = 1  # were the error waited out, the test would fail, not loop
+    blocked = _Blocked("no database in tests")
+    pool = _fake_pool()
+
+    with (
+        patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)),
+        patch("db.fetch", AsyncMock(side_effect=blocked)),
+        pytest.raises(_Blocked) as caught,
+    ):
+        await db.init_pool(stop=asyncio.Event())
+
+    assert caught.value is blocked
+    pool.terminate.assert_called_once_with()
+    assert db._pool is None
+    assert boot_wait.pauses == []
+
+
+@pytest.mark.asyncio
+async def test_init_pool_returns_none_when_stop_is_set_during_the_wait(boot_wait):
+    boot_wait.stop_on_pause = 2
+
+    result, pools = await _init_pool_through([OSError("network unreachable")] * 5)
+
+    assert result is None
+    assert db._pool is None
+    assert boot_wait.pauses == [0.5, 1.0]
+    assert [p.terminate.call_count for p in pools] == [1, 1, 0, 0, 0]  # a pool is made per try
+
+
+@pytest.mark.asyncio
+async def test_init_pool_returns_none_when_stop_is_already_set(boot_wait):
+    stop = asyncio.Event()
+    stop.set()
+    create_pool_mock = AsyncMock(return_value=_fake_pool())
+
+    with patch("db.asyncpg.create_pool", create_pool_mock), patch("db.fetch", AsyncMock()) as fetch:
+        result = await db.init_pool(stop=stop)
+
+    assert result is None
+    assert db._pool is None
+    create_pool_mock.assert_not_awaited()
+    fetch.assert_not_awaited()
+
+
+def _hanging_conn(started: asyncio.Event, cancelled: list[str]) -> MagicMock:
+    """A connection whose ``fetch`` never answers and notes the cancel that ends it."""
+
+    async def _hang(*_args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append("check")
+            raise
+
+    conn = MagicMock()
+    conn.fetch = AsyncMock(side_effect=_hang)
+    return conn
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_check_ends_when_stop_is_set():
+    cancelled: list[str] = []
+    pool = _pool_with_conn(_hanging_conn(asyncio.Event(), cancelled))
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.01, stop.set)
+    tasks_before = asyncio.all_tasks()
+
+    with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
+        result = await asyncio.wait_for(db.init_pool(stop=stop), timeout=1.0)
+    await asyncio.sleep(0)  # a cancelled task finishes unwinding on the next loop turn
+
+    assert result is None
+    assert cancelled == ["check"]
+    pool.terminate.assert_called_once_with()
+    assert db._pool is None
+    assert asyncio.all_tasks() == tasks_before
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_ignores_the_cancel_is_abandoned_after_one_second():
+    """``stop`` cancels the check and waits at most 1 s for it to unwind (asyncpg can sit in
+    a connect that ignores a cancel); the pool's ``terminate`` then ends what is stuck."""
+    release = asyncio.Event()
+
+    async def _stubborn(*_args):
+        while not release.is_set():
+            # a connect that ignores the cancel
+            with suppress(asyncio.CancelledError):
+                await release.wait()
+
+    conn = MagicMock()
+    conn.fetch = AsyncMock(side_effect=_stubborn)
+    pool = _pool_with_conn(conn)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.01, stop.set)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
+        result = await db.init_pool(stop=stop)
+    elapsed = loop.time() - started
+    release.set()  # let the stuck check finish so the test leaves no task behind
+    await asyncio.sleep(0)
+
+    assert result is None
+    assert 0.9 <= elapsed < 3.0
+    pool.terminate.assert_called_once_with()
+    assert db._pool is None
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_fails_answering_the_cancel_is_not_left_unretrieved():
+    """The check lost the race to ``stop`` and then died with an error of its own. Nobody
+    awaits it, so without a read of its error the loop logs it as never retrieved."""
+
+    async def _fails_on_cancel(*_args):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("connection closed under the cancel") from None
+
+    conn = MagicMock()
+    conn.fetch = AsyncMock(side_effect=_fails_on_cancel)
+    pool = _pool_with_conn(conn)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.01, stop.set)
+    unretrieved: list[str] = []
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context["message"]))
+
+    with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
+        result = await db.init_pool(stop=stop)
+    await asyncio.sleep(0)
+    gc.collect()  # a task that nobody read is reported when it is collected
+
+    assert result is None
+    assert unretrieved == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_of_init_pool_leaves_no_task_or_pool():
+    started = asyncio.Event()
+    cancelled: list[str] = []
+    pool = _pool_with_conn(_hanging_conn(started, cancelled))
+    tasks_before = asyncio.all_tasks()
+
+    with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
+        boot = asyncio.ensure_future(db.init_pool(stop=asyncio.Event()))
+        await started.wait()
+        boot.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await boot
+    await asyncio.sleep(0)  # a cancelled task finishes unwinding on the next loop turn
+
+    assert cancelled == ["check"]
+    pool.terminate.assert_called_once_with()
+    assert db._pool is None
+    assert asyncio.all_tasks() == tasks_before
+
+
+@pytest.mark.asyncio
+async def test_the_boot_check_makes_one_attempt_per_try(boot_wait):
+    """The loop sets the pace, so a try must not retry inside ``fetch``. The check runs in
+    a task, which reads ``single_attempt()`` only if it was created inside the block."""
+    attempts: list[bool] = []
+
+    async def _fetch(*_args):
+        attempts.append(db._single_attempt.get())
+        if len(attempts) == 1:
+            raise OSError("network unreachable")
+
+    with (
+        patch("db.asyncpg.create_pool", AsyncMock(side_effect=[_fake_pool(), _fake_pool()])),
+        patch("db.fetch", _fetch),
+    ):
+        await db.init_pool(stop=asyncio.Event())
+
+    assert attempts == [True, True]
 
 
 # The tests below leave ``db.fetch`` unpatched, so the boot check runs the real
@@ -241,7 +612,7 @@ async def test_boot_check_goes_through_the_pool_when_fetch_is_not_patched():
     pool = _pool_with_conn(conn)
 
     with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
-        result = await db.init_pool()
+        result = await db.init_pool(stop=asyncio.Event())
 
     assert result is pool
     assert db._pool is pool
@@ -251,10 +622,9 @@ async def test_boot_check_goes_through_the_pool_when_fetch_is_not_patched():
 
 
 @pytest.mark.asyncio
-async def test_boot_check_retries_a_transient_error_and_keeps_the_pool(instant_retries):
-    """Two ``InterfaceError`` (a connection torn down under the pool) then a
-    success: the retry policy absorbs them, so the boot goes on.
-    """
+async def test_boot_check_waits_out_two_dropped_connections(boot_wait):
+    """Two ``InterfaceError`` (a connection torn down under the pool) then a success:
+    each is one try, the pool is terminated after each, and the boot goes on."""
     conn = _conn(
         asyncpg.InterfaceError("connection is closed"),
         asyncpg.InterfaceError("connection is closed"),
@@ -263,32 +633,28 @@ async def test_boot_check_retries_a_transient_error_and_keeps_the_pool(instant_r
     pool = _pool_with_conn(conn)
 
     with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
-        result = await db.init_pool()
+        result = await db.init_pool(stop=asyncio.Event())
 
     assert result is pool
     assert db._pool is pool
     assert conn.fetch.await_count == 3
-    pool.terminate.assert_not_called()
+    assert pool.terminate.call_count == 2
+    assert boot_wait.pauses == [0.5, 1.0]
+    assert boot_wait.messages == []  # two failures stay quiet
 
 
 @pytest.mark.asyncio
-async def test_boot_check_fails_the_boot_when_the_transient_error_persists(instant_retries):
-    """Three transient errors exhaust the retries: the last one surfaces, the pool
-    is terminated and ``_pool`` is None.
-    """
-    errors = [asyncpg.InterfaceError(f"connection is closed {n}") for n in range(3)]
-    conn = _conn(*errors)
+async def test_a_persisting_dropped_connection_is_waited_out_until_stop(boot_wait):
+    """The wait has no limit of its own: it ends when ``stop`` is set, with no exception."""
+    boot_wait.stop_on_pause = 3
+    conn = _conn(*[asyncpg.InterfaceError(f"connection is closed {n}") for n in range(3)])
     pool = _pool_with_conn(conn)
 
-    with (
-        patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)),
-        pytest.raises(asyncpg.InterfaceError) as caught,
-    ):
-        await db.init_pool()
+    with patch("db.asyncpg.create_pool", AsyncMock(return_value=pool)):
+        result = await db.init_pool(stop=asyncio.Event())
 
-    assert caught.value is errors[-1]
+    assert result is None
     assert conn.fetch.await_count == 3
-    pool.terminate.assert_called_once_with()
     assert db._pool is None
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,8 +22,10 @@ import asyncpg
 import asyncpg.exceptions
 import orjson
 
+from bounded import pause_or_stop
 from config import settings
-from logger_setup import log
+from logger_setup import log, rate_limited_log
+from sentry_setup import capture_message
 
 # SQL identifiers are interpolated into the INSERT template as a literal
 # (parameterized SQL doesn't accept table or column names as bind values).
@@ -433,55 +436,186 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
     )
 
 
-async def init_pool() -> asyncpg.Pool:
-    """Create the global pool and prove the database answers. Idempotent.
+# The boot check waits out a database outage instead of exiting: every Railway
+# restart spends part of a fixed budget, and an exit during a Neon outage spent
+# one per cycle. The pause between tries doubles from the first value to the
+# cap. The third failure in a row is where the three attempts of the old boot gave
+# up, so it is the first one reported; one still-failing check then reports again
+# each ``_BOOT_CHECK_REPORT_S``.
+_BOOT_CHECK_RETRY_INITIAL_S: Final = 0.5
+_BOOT_CHECK_RETRY_MAX_S: Final = 5.0
+_BOOT_CHECK_REPORT_S: Final = 600.0
 
-    The pool opens no connection at creation (``min_size=0``), so a boot
-    check runs ``SELECT 1`` through ``fetch``. A failing check terminates the
-    pool, leaves ``_pool`` None and re-raises the check's error: a bad
-    ``DATABASE_URL`` still stops the boot, and a retry builds a fresh pool.
+# What fails the boot at once, because only a redeploy fixes it. Class 28 of SQLSTATE
+# (``InvalidAuthorizationSpecificationError``) includes ``InvalidPasswordError``; 3D000 is
+# an unknown database. ``ValueError`` includes asyncpg's ``ClientConfigurationError``
+# (a bad DSN) and ``ssl.SSLCertVerificationError``. Every other ``Exception`` waits,
+# not only ``_TRANSIENT_DB_EXC``: at boot that set misses a plain network ``OSError``
+# (``ENETUNREACH``, ``EHOSTUNREACH``), asyncio's ``OSError('Multiple exceptions: ...')``
+# when every address refuses, and a ``XX000`` from a compute that failed to start.
+_BOOT_CONFIG_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    asyncpg.InvalidAuthorizationSpecificationError,
+    asyncpg.InvalidCatalogNameError,
+    ValueError,
+    TypeError,
+)
+
+
+def _discard_pool(pool: asyncpg.Pool) -> None:
+    """Forget ``pool`` and terminate it: a pool whose boot check did not pass is not kept."""
+    global _pool
+    _pool = None
+    # terminate(), not close(): a failed check leaves nothing to drain, and
+    # close() waits for every connection to be released. terminate() also ends a
+    # check that is still stuck in a connect. A cleanup failure is logged and must
+    # not replace the check's error (a bad DATABASE_URL has to surface as itself).
+    try:
+        pool.terminate()
+    except Exception as cleanup_exc:
+        log.warning(
+            "asyncpg pool terminate failed after a failed boot check",
+            extra={"err_type": type(cleanup_exc).__name__, "err": str(cleanup_exc)},
+        )
+
+
+def _mark_retrieved(task: asyncio.Future) -> None:
+    """Read a finished boot check's error, so one that nobody awaits (the check lost the
+    race to ``stop``, or died answering the cancel) is not logged as never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _race_boot_check(stop: asyncio.Event) -> asyncio.Future | None:
+    """Run one boot check and wait for it or for ``stop``, whichever comes first.
+
+    Returns the finished check, or None when ``stop`` came first, after cancelling the
+    check and giving it up to a second to unwind. ``asyncio.wait`` cancels neither task,
+    so the ``finally`` does, on every path including a cancel of the caller.
+    """
+    # Created inside the block: a task reads ``_single_attempt`` from the context it
+    # was created in, so the check is one attempt and this loop sets the pace.
+    with single_attempt():
+        check = asyncio.ensure_future(fetch("boot_check", "SELECT 1"))
+    check.add_done_callback(_mark_retrieved)
+    stop_wait = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({check, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        if check.done():
+            return check
+        check.cancel()
+        # asyncpg can sit in a connect that ignores a cancel for a while, so the wait is
+        # bounded: init_pool then terminates the pool, which ends a check still stuck.
+        await asyncio.wait({check}, timeout=1.0)
+        return None
+    finally:
+        stop_wait.cancel()
+        if not check.done():
+            check.cancel()
+
+
+async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
+    """Create the global pool and prove the database answers, waiting out an outage.
+
+    Idempotent. The pool opens no connection at creation (``min_size=0``), so a boot
+    check runs ``SELECT 1`` through ``fetch``, one attempt per try, raced against ``stop``.
+
+    - The check passes: the pool is returned.
+    - It fails with a configuration error (``_BOOT_CONFIG_ERRORS``: a bad
+      ``DATABASE_URL``, role or database): the pool is terminated, ``_pool`` is left
+      None and the error is raised, because only a redeploy fixes it. So is any
+      ``BaseException`` that is not an ``Exception``; the test suite's no-database guard
+      is one, and waiting on it would hang.
+    - It fails with anything else: the pool is terminated and, after a pause that
+      doubles from 0.5 s to 5 s, a fresh pool is built and the check run again. The
+      wait has no limit; it is reported to Sentry from the third failure in a row and
+      every ``_BOOT_CHECK_REPORT_S`` after.
+    - ``stop`` is set, before a try or during a pause or a check: the pool is
+      terminated, ``_pool`` is left None and None is returned.
+    - ``init_pool`` is cancelled: the same cleanup, then the cancel goes on.
     """
     global _pool
     if _pool is not None:
         return _pool
-    # max_size: 5 handlers x 2 + headroom for health check + manual queries.
-    #
-    # min_size is 0 so Neon can suspend its compute when nothing writes
-    # (weekends, the CME 16:00-17:00 CT break). In asyncpg 0.32 a floor above 0
-    # reconnects the moment Neon closes the idle connections (Pool.
-    # _schedule_min_size_maintenance runs whenever get_size() < min_size), and
-    # floor connections are exempt from the 300 s max_inactive_connection_lifetime
-    # close, so the pool woke the compute on every suspend. With 0 both stop:
-    # idle connections close after 300 s and the next write opens one (the
-    # reconnect is covered by _with_db_retry). Spec:
-    # docs/superpowers/specs/2026-11-16-uw-stream-pool-floor.md.
-    pool = await asyncpg.create_pool(
-        dsn=settings.database_url,
-        min_size=0,
-        max_size=10,
-        command_timeout=30,
-        init=_init_connection,
-    )
-    # fetch() reads the pool through get_pool(), so _pool is set before the check.
-    _pool = pool
-    try:
-        await fetch("boot_check", "SELECT 1")
-    except BaseException:
-        _pool = None
-        # terminate(), not close(): a failed check leaves nothing to drain, and
-        # close() waits for every connection to be released. A cleanup failure
-        # is logged and must not replace the check's error (a bad DATABASE_URL
-        # has to surface as itself), so the bare raise below re-raises that.
+    started = time.monotonic()
+    delay = _BOOT_CHECK_RETRY_INITIAL_S
+    failures = 0
+    last_report: float | None = None
+    while not stop.is_set():
+        # max_size: 5 handlers x 2 + headroom for health check + manual queries.
+        #
+        # min_size is 0 so Neon can suspend its compute when nothing writes
+        # (weekends, the CME 16:00-17:00 CT break). In asyncpg 0.32 a floor above 0
+        # reconnects the moment Neon closes the idle connections (Pool.
+        # _schedule_min_size_maintenance runs whenever get_size() < min_size), and
+        # floor connections are exempt from the 300 s max_inactive_connection_lifetime
+        # close, so the pool woke the compute on every suspend. With 0 both stop:
+        # idle connections close after 300 s and the next write opens one (the
+        # reconnect is covered by _with_db_retry). Spec:
+        # docs/superpowers/specs/2026-11-16-uw-stream-pool-floor.md.
+        pool = await asyncpg.create_pool(
+            dsn=settings.database_url,
+            min_size=0,
+            max_size=10,
+            command_timeout=30,
+            init=_init_connection,
+        )
+        # fetch() reads the pool through get_pool(), so _pool is set before the check.
+        _pool = pool
         try:
-            pool.terminate()
-        except Exception as cleanup_exc:
-            log.warning(
-                "asyncpg pool terminate failed after a failed boot check",
-                extra={"err_type": type(cleanup_exc).__name__, "err": str(cleanup_exc)},
+            check = await _race_boot_check(stop)
+        except BaseException:
+            # init_pool itself was cancelled: no unchecked pool may stay set.
+            _discard_pool(pool)
+            raise
+        if check is None:
+            _discard_pool(pool)
+            return None
+        exc = check.exception()
+        if exc is None:
+            log.info("asyncpg pool ready (min=0 max=10)")
+            if failures:
+                log.info(
+                    "database answered after boot check failures",
+                    extra={
+                        "failures": failures,
+                        "waited_s": round(time.monotonic() - started, 1),
+                    },
+                )
+            return pool
+        _discard_pool(pool)
+        if not isinstance(exc, Exception) or isinstance(exc, _BOOT_CONFIG_ERRORS):
+            raise exc
+        failures += 1
+        rate_limited_log.warning(
+            scope="db",
+            kind="boot_check_failed",
+            message="boot database check failed; waiting to try again",
+            extra={
+                "err_type": type(exc).__name__,
+                "err": str(exc)[:300],
+                "failures": failures,
+                "retry_in_s": delay,
+            },
+        )
+        now = time.monotonic()
+        if failures >= _DB_RETRY_MAX_ATTEMPTS and (
+            last_report is None or now - last_report >= _BOOT_CHECK_REPORT_S
+        ):
+            capture_message(
+                "uw-stream boot check: database unreachable; waiting",
+                level="error",
+                tags={"component": "db", "reason": "boot_db_unreachable"},
+                context={
+                    "err_type": type(exc).__name__,
+                    "err": str(exc)[:300],
+                    "failures": failures,
+                },
             )
-        raise
-    log.info("asyncpg pool ready (min=0 max=10)")
-    return pool
+            last_report = now
+        # A ``stop`` that ends the pause ends the loop at its condition.
+        await pause_or_stop(stop, delay)
+        delay = min(delay * 2, _BOOT_CHECK_RETRY_MAX_S)
+    return None
 
 
 def get_pool() -> asyncpg.Pool:

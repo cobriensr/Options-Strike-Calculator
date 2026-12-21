@@ -313,7 +313,32 @@ async def _run() -> None:
         },
     )
 
-    await init_pool()
+    # Install signal handlers for clean Railway shutdown, BEFORE the boot database
+    # check and the lease wait: both can wait out an outage, and on PID 1 a SIGTERM
+    # with no handler is ignored, so the wait would run on to Railway's SIGKILL.
+    # SIGTERM is what Railway sends on deploy / restart; SIGINT is for local Ctrl-C.
+    #
+    # ``lease_lost`` distinguishes the two shutdown triggers: a confirmed
+    # lease loss (set below via on_lost) must exit NON-ZERO so Railway's
+    # ON_FAILURE policy restarts the container and it re-acquires the lease;
+    # a normal SIGTERM (deploy supersession) leaves ``lease_lost`` unset →
+    # clean exit 0 (no restart loop on every deploy). Created before
+    # ``stop`` so the on_lost callback can set both.
+    lease_lost = asyncio.Event()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        # add_signal_handler is unavailable on Windows; fine to skip
+        # because this runs in macOS dev and Linux containers only.
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
+
+    # None means ``stop`` was set before the database answered (a deploy that
+    # superseded this process during a Neon outage): no pool, no lease, no socket,
+    # and a clean exit 0 so Railway does not restart it.
+    if await init_pool(stop=stop) is None:
+        log.info("stopped before the database answered; exiting")
+        return
 
     # Acquire the WS connection lease BEFORE building any Connector, so a
     # booting deploy waits for the prior generation to release (or for its
@@ -482,24 +507,6 @@ async def _run() -> None:
                 "started handler drain",
                 extra={"handler": handler.name, "first_channel": ch_name},
             )
-
-        # Install signal handlers for clean Railway shutdown. SIGTERM is
-        # what Railway sends on deploy / restart; SIGINT is for local Ctrl-C.
-        #
-        # ``lease_lost`` distinguishes the two shutdown triggers: a confirmed
-        # lease loss (set below via on_lost) must exit NON-ZERO so Railway's
-        # ON_FAILURE policy restarts the container and it re-acquires the lease;
-        # a normal SIGTERM (deploy supersession) leaves ``lease_lost`` unset →
-        # clean exit 0 (no restart loop on every deploy). Created before
-        # ``stop`` so the on_lost callback can set both.
-        lease_lost = asyncio.Event()
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            # add_signal_handler is unavailable on Windows; fine to skip
-            # because this runs in macOS dev and Linux containers only.
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, stop.set)
 
         # Renew the lease for the process lifetime. A confirmed loss of
         # ownership (CAS sees another gen's id, or Upstash is unreachable
