@@ -125,11 +125,13 @@ class OptionTradesHandler(Handler):
     # with no state shared between calls, and ON CONFLICT (ws_trade_id) DO NOTHING
     # lets two batches commit in either order. Neon used about half its compute
     # during that backlog, so a second connection can use the rest; the pool's
-    # maximum of 10 leaves room for it. The Interval B/A subclasses set both
-    # back to the defaults (handlers/interval_ba.py).
+    # maximum of 10 leaves room for it. The Interval B/A subclasses set
+    # ``queue_size = None`` (the Handler default) and ``flush_concurrency = 1``
+    # (handlers/interval_ba.py).
     flush_concurrency = 2
     # Safe to flush a subset again: one sorted DO NOTHING insert, and the dedupe lives
-    # in ``enqueue``. The Interval B/A subclasses set it back to False (interval_ba.py).
+    # in ``enqueue``. The Interval B/A subclasses set it to True themselves
+    # (interval_ba.py), for reasons of their own.
     isolate_bad_rows = True
     # A held batch can run again: one sorted DO NOTHING insert, and sorted() leaves rows alone.
     # The Interval B/A subclasses set it back to False (interval_ba.py).

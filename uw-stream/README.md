@@ -224,17 +224,18 @@ Single asyncio process:
 
      **Outage hold.** Five handlers (`option_trades`, `flow-alerts`,
      `off_lit_trades`, `net_flow` and `gex_strike_expiry`) hold a batch whose
-     write fails because Neon is down or full, instead of counting it in
-     `lost_rows`. They set `hold_on_outage`, which is safe only where writing
-     the same rows again leaves the same end state: each is a `DO NOTHING`
-     insert or a last-write-wins upsert, and none edits its list of rows. A
-     hold starts on a connection error, a timeout (a Neon that does not
-     answer) or SQLSTATE 53200 or 53300. It does not start on a bad row (the
-     split above takes that), on 53100 (the project is full and only the
-     owner can clear it), on 53400 or on 57014. The held batch is written
-     again after waits of 1, 2, 4, 8, 15, then 30 s and 30 s again
-     (`HOLD_BACKOFF_S`), until a write lands; those rows show in `held_rows`
-     and `held_since` while they wait, each failed retry adds to
+     write fails because Neon is down or out of connections or memory,
+     instead of counting it in `lost_rows`. They set `hold_on_outage`, which
+     is safe only where writing the same rows again leaves the same end
+     state: each is a `DO NOTHING` insert or a last-write-wins upsert, and
+     none edits its list of rows. A hold starts on a connection error, a
+     timeout (a Neon that does not answer) or SQLSTATE 53200 or 53300. It
+     does not start on a bad row (the split above takes that), on 53100
+     (the project is full and only the owner can clear it), on 53400 or on
+     57014. The held batch is written again after waits of 1, 2, 4, 8, 15,
+     then 30 s on every later retry (`HOLD_BACKOFF_S`), until a write
+     lands; those rows show in `held_rows` and `held_since` while they
+     wait, each failed retry adds to
      `held_retries`, and the batch joins `write_count`, not `lost_rows`.
      A hold sends one Sentry warning, `uw-stream flush held: database
      unavailable` (tag `stage=hold`, with `err_type`, `sqlstate` and

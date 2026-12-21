@@ -80,8 +80,11 @@ class NetFlowHandler(Handler):
         # The newest tick stamp among the rows this handler has finished with:
         # each was written, skipped by ON CONFLICT because the table already held
         # it, or lost to a failed flush (those are not retried, so the next good
-        # batch moves the mark past them). Batches flush in arrival order, so once
-        # the mark reaches a stamp, nothing that arrived earlier is still waiting.
+        # batch moves the mark past them). A flush that fails on an outage error is
+        # the exception: ``hold_on_outage`` holds that batch and retries it, so while
+        # one writer holds, no newer batch flushes and the mark waits. Batches flush
+        # in arrival order, so once the mark reaches a stamp, nothing that arrived
+        # earlier is still waiting.
         # One value for the whole family, never per ticker, so it stays bounded.
         # It only moves forward, and only after an insert returns, so a flush that
         # raises leaves it where it was. It is capped at the wall clock when the
