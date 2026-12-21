@@ -572,10 +572,13 @@ class TestIsTransientDbError:
 _exc = asyncpg.exceptions
 
 
-class _TransientTypeError(TypeError, ConnectionError):
-    """A bad value that ``is_transient_db_error`` calls transient through its ConnectionError
-    base: no class in ``_TRANSIENT_DB_EXC`` is a TypeError today, so this stands in for a
-    future widening of that tuple."""
+class _TransientTypeError(asyncpg.exceptions.InterfaceError, TypeError):
+    """A ``TypeError`` that ``is_transient_db_error`` calls transient (it is an
+    ``InterfaceError``). No class in ``_TRANSIENT_DB_EXC`` is a ``TypeError`` today, so
+    this stands in for a future widening of that tuple: it is the only way to reach the
+    ``TypeError`` rule of ``is_outage_db_error`` (``TestIsOutageDbError``) and of
+    ``refusal_retry()`` (``TestRefusalRetry``). The one class serves both, so the guard
+    that it stays transient checks the instance those cases use."""
 
 
 _OUTAGE_ERRORS = [
@@ -616,8 +619,12 @@ class TestIsOutageDbError:
         assert db.is_outage_db_error(exc) is False
 
     def test_the_transient_type_error_stand_in_is_transient_by_class(self):
-        """The case above only means something if the predicate it narrows says True."""
-        assert is_transient_db_error(_TransientTypeError("bad value"))
+        """The ``transient-TypeError`` case above only means something if the predicate it
+        narrows says True. Reads the very instance that case uses."""
+        (stand_in,) = [p.values[0] for p in _NOT_OUTAGE_ERRORS if p.id == "transient-TypeError"]
+
+        assert isinstance(stand_in, TypeError)
+        assert is_transient_db_error(stand_in)
 
     def test_the_sqlstates_are_exactly_out_of_memory_and_too_many_connections(self):
         assert db._OUTAGE_SQLSTATES == ("53200", "53300")
@@ -1082,12 +1089,6 @@ class TestConnectionRetryOnly:
 
         assert pool.acquire.call_count == 3
         assert [call.args[0] for call in sleep_mock.await_args_list] == [0.5, 1.5]
-
-
-class _TransientTypeError(asyncpg.exceptions.InterfaceError, TypeError):
-    """A ``TypeError`` that ``is_transient_db_error`` calls transient (it is an
-    ``InterfaceError``). No class in ``_TRANSIENT_DB_EXC`` is a ``TypeError`` today, so
-    this is the only way to reach the ``TypeError`` rule of ``refusal_retry()``."""
 
 
 class TestRefusalRetry:

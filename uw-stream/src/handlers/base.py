@@ -494,8 +494,10 @@ class Handler(ABC):
              of, and for every flush task it started (when
              ``flush_concurrency`` is above 1), so none of them writes rows
              the final flush writes too. A batch held through an outage
-             (``hold_on_outage``) is handed back here: the wait for the
-             consumer ends at once (``_stop_requested``) and its rows wait in
+             (``hold_on_outage``) is handed back here: its backoff wait ends
+             at once (``_stop_requested``), and once any retry already in
+             flight returns (it may run to its connect timeout plus
+             ``command_timeout``, or to the deadline), its rows wait in
              ``_handed_back``. They then go to the front of the in-memory
              batch, ahead of the queued rows, which are newer, and the
              hand-back closes (``_hand_back_closed``).
@@ -667,10 +669,11 @@ class Handler(ABC):
         when the subclass returns an int; otherwise it falls back to
         ``len(rows)`` so legacy subclasses without a return value are
         unaffected. A flush that raises adds ``len(rows)`` to
-        ``lost_rows``: those rows are not retried after this, unless the split
-        below takes them up. The exception is a task that is being cancelled:
-        whatever the flush raised then is the cancel unwinding, so it is
-        re-raised and nothing is counted.
+        ``lost_rows``: those rows are not retried after this, unless the split or
+        the hold below takes them up (the hold adds to ``lost_rows`` only when a
+        retry later fails with an error it can neither hold nor split). The
+        exception is a task that is being cancelled: whatever the flush raised
+        then is the cancel unwinding, so it is re-raised and nothing is counted.
 
         The flush stats (``flushes``, ``flush_rows``, ``flush_seconds`` and the
         interval maxima, see ``HandlerMetrics``) time the ``await
@@ -873,6 +876,7 @@ class Handler(ABC):
             self._end_hold(hold_id)
         # Only a ``break`` leaves the loop, and it sets ``failure``. Outside the
         # ``except`` and the ``finally``, so a split's errors don't chain to this one.
+        assert failure is not None
         if self._may_split(rows, failure):
             await self._flush_split(rows, failure, attempt_started)
         else:
