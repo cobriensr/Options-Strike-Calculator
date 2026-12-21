@@ -213,6 +213,7 @@
     "scripts/_lib/etf-candle-refresh.test.ts",
     "scripts/_lib/ct-clock.ts",
     "scripts/_lib/ct-clock.test.ts",
-    "scripts/_probe-stocks-uw-schwab.ts"
+    "scripts/_probe-stocks-uw-schwab.ts",
+    "scripts/_probe-stocks-sec-1a.ts"
   ]
 }
