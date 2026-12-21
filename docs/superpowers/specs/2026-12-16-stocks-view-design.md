@@ -1119,3 +1119,74 @@ Three filings (AAPL, JPM, O): the five filing readers on `claude-opus-5-5` (effo
    - The symbol forms.
    - XOM's changed CIK.
    - 10-KT in "the latest annual report".
+
+### Phase 1a: SEC (2026-12-20)
+
+The probe is `scripts/_probe-stocks-sec-1a.ts`. It ran from the main checkout against live SEC data: 466 `data.sec.gov` requests in 116 s (178 through Task 4's and 4b's client, 288 raw `companyconcept` and `frames`); 317 answered 200 and 149 answered 404, with no 403 or 429. It makes no FMP call. The limiter ran in its per-instance fallback (4 a second), as the run used no Redis. Its output is in `docs/tmp/stocks-research/probe-out/sec-1a/` (gitignored, on the dev box only): `run.log`, `lease-survey.json`, `share-coverage.json`, `xom.json`, `combined-line-candidates.json`, `requests.json` and one verbatim `companyconcept` body. The 19 surveyed filers are the plan's 14, XOM on both CIKs, and VZ, T and CMCSA as the combined-line filers (the three largest `LongTermDebtAndCapitalLeaseObligations` values in `frames/…/CY2025Q4I`, which served 457 filers, whose latest 10-K carries the fact). GOOGL, META, BRK-B and NVDA were checked for share counts only.
+
+#### Stop: Task 13c's premise fails for 8 of 18 single-class filers
+
+The check was the last 12 balance-sheet ends of each filer: which has a `CommonStockSharesOutstanding` fact within 7 days, and its ratio to EDGAR's `WeightedAverageNumberOfDilutedSharesOutstanding` (the three-month figure, or the fiscal year's for a fourth quarter). The split rule was applied to the count and to the average, each by its own `filed` date.
+
+| Filer                                          | Quarters with an EDGAR count | In 0.75–1.33× the average                            |
+| ---------------------------------------------- | ---------------------------: | ---------------------------------------------------- |
+| AAPL, AMZN, COST, TGT, HD, UAL, CVS, DUK       |                     12 of 12 | 12 of 12 (ratios 0.975 to 1.005)                     |
+| GOOGL (multi-class, but all-class facts exist) |                     12 of 12 | 12 of 12 (0.979 to 0.994)                            |
+| XOM, CIK 34088                                 |                     12 of 12 | none checkable: no diluted average (unchecked)       |
+| XOM, CIK 2115436                               |                       3 of 3 | none checkable: its average returned 404 (unchecked) |
+| **WMT, KR, FDX, DAL, KO, VZ, T**               |                  **0 of 12** | none                                                 |
+| **NVDA**                                       |                  **3 of 12** | 3 of 3                                               |
+| UPS, META, BRK-B, CMCSA (multi-class)          |                      0 of 12 | none                                                 |
+
+- **Why they are missing.** A raw `companyconcept` request for the tag gives HTTP 404 for KR, FDX, DAL, KO, VZ and T, and for the multi-class UPS, META, BRK-B and CMCSA. WMT has 6 rows, the last at 2012-01-31. NVDA tags it at fiscal year-ends only (18 facts, none from a 10-Q), so its three counts are the year-ends. For all 23 filers the raw request returns the same number of periodic instant facts as the client, so the client's projection dropped none.
+- **What it means for 13c.** 8 of the 18 single-class filers have no usable balance-sheet count in most quarters. The spec's fallback (the diluted weighted average, labeled) would be the usual path for them, and the point-in-time basis would hold for 10 of 18. The plan was not changed.
+- **A candidate fix, measured but not built (the `dei` cover page).** `EntityCommonStockSharesOutstanding` in the filing that first reported each balance sheet, matched by accession. It exists for 12 of 12 quarters, all in the band, for each of the 8 stop filers (median days after the quarter end: WMT 33, KR 31, FDX 18, DAL 0, KO 26, VZ 0, T 23, NVDA 26) and for AAPL, AMZN, COST, TGT, HD, UAL, CVS and DUK. XOM has 3 of 3 and 12 of 12 cover facts, with no average to check them. It is absent for UPS, GOOGL, META, BRK-B and CMCSA. Its date is the cover page's, from 0 to 33 days after the period end (a median per filer), not always the period end, so whether it counts as point-in-time is for the owner and Task 13c to decide.
+- **NVDA's split check (real data).**
+  - Raw rows for 2024-01-28: 2,464M filed 2024-02-21 (before the 2024-06-10 split) and 24,643M filed 2025-02-26 (restated). The client keeps the last-filed one.
+  - Task 13c's rule (× 10 when the fact was filed before the split) turns 2023-01-29's 2,466M, filed 2024-02-21, into 24,660M: ratio 0.984 against 0.098 without the rule. 2022-01-30's 2,506M, filed 2023-02-24, becomes 25,060M and its 2,535M average is multiplied by the same rule, giving 0.989.
+  - 2024-01-28, 2025-01-26 and 2026-01-25 were filed after the split and are not multiplied: ratios 0.988, 0.987 and 0.991.
+  - Every row of one end agrees once the rule is applied (2024-01-28: 24,640M and 24,643M). So the rule holds on real data, and it must be applied to the diluted average by its own `filed` date too: NVDA's FY2022 average was last filed before the split.
+
+#### Leases
+
+- **Pre-842 tag names (WMT).** `CapitalLeaseObligations`, `…Current` and `…Noncurrent` all answered 200. At 2018-01-31: 7,447M = 667M + 6,780M. The tag names in `LEASE_TAGS_PRE842` are right. At 2026-01-31 WMT's `FinanceLeaseLiability` is 6,761M (current 856M, non-current 5,905M).
+- **Pre-2019 tags on the other filers.** None of the three pre-842 tags exist (404) for AAPL, KR and KO, and XOM (34088) has no fact at its 2018 year-end. The rest differ: all three (VZ), current and non-current only (AMZN, COST, HD, UPS), the total only (FDX, CVS, DUK), the `FinanceLease*` names already (DAL, CMCSA), or a mix of both (TGT, UAL, T). Task 13b can't assume the total tag.
+- **The newest fiscal year's tags.**
+  - All three of `FinanceLeaseLiability`, `…Current` and `…Noncurrent`: WMT, AAPL, AMZN, COST, KR, TGT, HD, FDX, UPS, DAL, UAL, CVS, DUK, VZ and T.
+  - The total only: XOM (CIK 34088).
+  - None: KO and CMCSA. KO's finance leases sit inside `LongTermDebtAndCapitalLeaseObligations` (42,119M at 2025-12-31). XOM (CIK 2115436) has one 10-Q and no 10-K.
+- **The extensible list.** `FinanceLeaseLiabilityCurrentStatementOfFinancialPositionExtensibleList` and its `Noncurrent` pair gave HTTP 404 for all 19 filers (38 requests). `companyconcept` does not serve them, so the balance-sheet line that holds the leases can't be read from it.
+- **The combined line.** `LongTermDebtAndCapitalLeaseObligations` is present at the newest fiscal year for 14 of the 18 filers with a 10-K (all but WMT, AAPL, AMZN and COST), and 12 of the 16 that tag finance leases separately carry both. Where a debt figure is the combined line, adding `FinanceLeaseLiability` to it would count the leases twice. Task 6b checks what FMP's `shortTermDebt` and `longTermDebt` hold.
+- **Which forms carry the lease facts (last three fiscal years).**
+  - Every 10-Q and 10-K: WMT, AMZN, HD, FDX, UPS.
+  - 10-Ks only: AAPL, COST, TGT, DAL, DUK, VZ and XOM (34088).
+  - Some quarters: KR (2 of 12 quarter ends), UAL (6 of 12), CVS (6 of 12), T (3 of 12).
+  - No lease fact: KO and CMCSA.
+- **The longest gap between two lease facts in the last three fiscal years: none over 380 days.**
+
+  | Gap (days) | Filers                         |
+  | ---------: | ------------------------------ |
+  |        371 | KR, TGT (53-week fiscal years) |
+  |        366 | DAL, DUK, XOM (34088), VZ, T   |
+  |        365 | UAL                            |
+  |        364 | AAPL, COST                     |
+  |        273 | CVS                            |
+  |        122 | FDX                            |
+  |         98 | HD                             |
+  |         92 | WMT, AMZN, UPS                 |
+
+  `LEASE_FACT_CARRY_DAYS` = 380 holds, with 9 days spare for a 53-week year. Outside that window two filers go over: **COST** has no lease fact between 2021-08-29 and 2024-09-01 (1,099 days; none for FY2022 or FY2023), so a balance-sheet end of 2024-05-12 would need a carry of 987 days. **CVS** has 1,826 days between 2010-12-31 and 2015-12-31, before ASC 842. CMCSA's newest lease fact is dated 2019-01-01, so none carries to its 2026-09-30 end (2,829 days). Those quarters would show no lease figure. AAPL's carry is 273 days (2024-06-29 from 2023-09-30), as the plan says.
+
+- **EDGAR's lag.** 17 of the 19 filers had the newest periodic filing's accession in their `Assets` facts (0 days behind). **DUK** is 183 days behind: its facts end 2026-03-31, and the 10-Qs for 2026-06-30 and 2026-09-30 (newest filed 2026-11-05) are missing. **XOM (34088)** is 91 days behind: the 10-Q of 2026-06-30, filed 2026-08-03, is missing. Phase 0 found both gaps on `companyfacts`; they are still there three days later. Both are under `EDGAR_LAG_DAYS` = 200, DUK by 17 days.
+- **Request times.** The 57 finance-lease requests: median 90 ms, slowest 400 ms, median body 2.4K. All 294 `companyconcept` answers: median 84 ms, 95th percentile 157 ms, slowest 400 ms, body median 10.4K and largest 49.0K. `submissions` (22): median 25 ms, slowest 135 ms, median body 155.9K. The `frames` request took 83 ms for 59.3K.
+- **Every body scanned.** 294 `companyconcept` bodies and 25,393 fact rows: none has a null or non-numeric `val`. Top-level keys are `cik, taxonomy, tag, label, description, entityName, units`, and row keys `end, val, accn, fy, fp, form, filed`, plus `frame` and `start` on some. Every USD tag has a single `USD` unit and the share tags a single `shares` unit.
+
+#### XOM, the SEC half
+
+- **CIK 2115436, "ExxonMobil Holdings Corp"** (Texas, SIC 2911, ticker XOM on NYSE): first filing 2026-07-01, 18 rows kept, one 10-Q (2026-09-30, filed 2026-11-02) and no 10-K. **It carries an 8-K12B** filed 2026-07-01 (accession 0001193125-26-291990, items 1.01, 2.01, 2.03, 3.03, 5.02, 5.03 and 9.01), so Task 9's redomicile label applies to it.
+- **CIK 34088, "EXXON MOBIL CORP"** (New Jersey): first filing 1994-03-04, latest 10-K 2025-12-31 (filed 2026-02-18), latest 10-Q 2026-06-30 (filed 2026-08-03), a 25-NSE row, no 8-K12B, 149 rows kept. The tickers file no longer lists it.
+- Share counts: CIK 2115436 has 8 all-class facts (2024-12-31 to 2026-09-30) and CIK 34088 has 62 (to 2026-03-31). CIK 2115436's diluted-average request returned 404, and CIK 34088's 31 rows match none of its last 12 quarters, so no count can be checked and both stand as unchecked.
+
+#### The Vercel preview
+
+Pending G1a: Step 3 (`api/stocks/edgar-probe.ts` on the branch `probe/stocks-edgar`) needs `SEC_USER_AGENT` on Vercel. It has not run, so the plan's "EDGAR refusing Vercel's IPs" stop is still unchecked.
