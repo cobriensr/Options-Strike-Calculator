@@ -2247,7 +2247,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_settlement',
         tag: 'analysis_guidance',
         old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
-        next: "what fraction of points fall within the green +/-10 pt band; the chart uses each day's 19:00 UTC snapshot, not the T-30min snapshot behind the stored pin_accuracy_by_method rates, so the two need not match; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance",
+        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (19:30 UTC) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 19:00 UTC snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance",
       },
       {
         clause: 'the checkpoints are fixed UTC times',
@@ -2261,7 +2261,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_time_decay',
         tag: 'analysis_guidance',
         old: 'the final checkpoint distance — if it is still > 15 pts at the final snapshot, the gamma centroid is not a reliable settlement predictor for this dataset',
-        next: 'the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff',
+        next: 'the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; on daylight-time days the final snapshot is taken at the 4:00 PM ET close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that',
       },
       {
         clause: 'the earliest reliable BWB entry time',
@@ -2308,6 +2308,18 @@ describe('plot-analysis-prompts.ts', () => {
         expectReworded(row);
       },
     );
+
+    // generate_plots takes each day's 19:30 UTC snapshot and falls back to
+    // 19:00 only on a day without one (find_nearest_snapshot(day_data, "19:30")
+    // then "19:00"), so the scatter and the stored rates differ only by those
+    // days. The first wording of the pin_settlement row said the chart used 19:00.
+    it('pin_settlement guidance does not say the chart uses the 19:00 UTC snapshot instead of the stored rates’ 19:30 one', () => {
+      const g = tagText(plotBlock('pin_settlement'), 'analysis_guidance');
+
+      expect(g).not.toContain("the chart uses each day's 19:00 UTC snapshot");
+      expect(g).not.toContain('not the T-30min snapshot behind the stored');
+      expect(g).not.toContain('so the two need not match');
+    });
 
     // Everything after the directive is the plot blocks and the feature
     // groups; the framework rules above it may use the words (they define

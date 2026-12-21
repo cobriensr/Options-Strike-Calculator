@@ -127,7 +127,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // nope_eda.py and pin_analysis.py), and nothing checks them
 // against those files. When a plot changes there, change its block here too, or
 // the analysis reads code that no longer produced the picture.
-// Last synced for the flow_reliability source figures (2026-12-19,
+// Last synced for the pin_time_decay title (2026-12-20, T6 of
+// docs/superpowers/specs/
+// 2026-12-20-plot-writeup-test-reading-and-pin-charts.md), the
+// flow_reliability source figures (2026-12-19,
 // wilson_star_bounds in ml/src/utils/__init__.py and eda.save_findings in
 // ml/src/eda.py, which store each drawn source's counts, Wilson interval,
 // printed percent and star thresholds as eda.flow_reliability; the guidance
@@ -149,6 +152,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the pin_time_decay chart is titled "Avg Distance to Settlement by
+//     Checkpoint", which matches its y label, in both the plot code and the
+//     excerpt (2026-12-20, the second set_title call in generate_plots in
+//     ml/src/pin_analysis.py);
 //   - eda.save_findings stores each drawn flow_reliability source as
 //     eda.flow_reliability[source label] with correct, total, rate, wilson_95,
 //     printed_pct, star_at_or_above and star_at_or_below (the star thresholds
@@ -950,14 +957,14 @@ ${plotRefBlock(
   'pin_settlement',
   SRC_PIN_SETTLEMENT,
   'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis, signed pts from settlement) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
-  "Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart uses each day's 19:00 UTC snapshot, not the T-30min snapshot behind the stored pin_accuracy_by_method rates, so the two need not match; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal.",
+  "Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (19:30 UTC) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 19:00 UTC snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal.",
 )}
 
 ${plotRefBlock(
   'pin_time_decay',
   SRC_PIN_TIME_DECAY,
   'Line chart showing average distance from prox-weighted centroid to settlement at 5 checkpoints taken at fixed UTC times: T-4hr (16:00 UTC), T-2hr (18:00 UTC), T-1hr (19:00 UTC), T-30min (19:30 UTC) and Final snapshot (20:00 UTC). That is 12:00, 2:00, 3:00, 3:30 and 4:00 PM ET on daylight-time days, and an hour earlier on standard-time days (about November to early March). Line color is cyan with area fill below. Each point is annotated with its average distance value. A declining line suggests that gamma profiles become more predictive as expiration approaches; say whether a test in the data checks it, and if none does, call it a hypothesis.',
-  'Focus on: (1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? (2) the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff, (3) any non-monotonic behavior (accuracy getting worse at an intermediate checkpoint) — this would indicate a regime shift or data quality issue, (4) the practical implication for BWB timing, without naming an entry time: each checkpoint falls at a different ET time on standard-time and daylight-time days, the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis.',
+  'Focus on: (1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? (2) the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; on daylight-time days the final snapshot is taken at the 4:00 PM ET close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that, (3) any non-monotonic behavior (accuracy getting worse at an intermediate checkpoint) — this would indicate a regime shift or data quality issue, (4) the practical implication for BWB timing, without naming an entry time: each checkpoint falls at a different ET time on standard-time and daylight-time days, the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis.',
 )}
 
 ${plotRefBlock(
