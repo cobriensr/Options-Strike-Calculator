@@ -19,7 +19,15 @@
  * 500-row statements.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS, type Migration } from '../_lib/db-migrations.js';
@@ -100,6 +108,37 @@ async function applyStatements(
   });
 }
 
+/** The table as stood before the contract column: migrations 42 and 193. */
+async function buildBeforeContract(db: PGlite): Promise<void> {
+  await applyStatements(db, 42, (text) => !/\bes_bars\b/.test(text));
+  await applyStatements(db, 193);
+}
+
+/** The table as production has it: the two above, then migration 204. */
+async function buildFuturesBars(db: PGlite): Promise<void> {
+  await buildBeforeContract(db);
+  await applyStatements(db, 204);
+}
+
+/**
+ * Runs `fn` against a PGlite of its own, with `pg.db` pointing at it, for a
+ * test that changes the table's schema (the shared database's table is only
+ * emptied between tests, so a dropped or half-built one would leak into every
+ * test after it). The shared database is put back and the local one closed
+ * whether `fn` passes or throws.
+ */
+async function withOwnDb(fn: (db: PGlite) => Promise<void>): Promise<void> {
+  const shared = pg.db;
+  const own = new PGlite();
+  pg.db = own;
+  try {
+    await fn(own);
+  } finally {
+    pg.db = shared;
+    await own.close();
+  }
+}
+
 interface StoredRow {
   symbol: string;
   ts: string;
@@ -144,17 +183,23 @@ const T1 = '2026-09-04T00:01:00.000Z';
 const T2 = '2026-09-04T00:02:00.000Z';
 
 describe('futures-bars SQL (pglite)', () => {
-  beforeEach(async () => {
+  // One PGlite for the whole file, emptied between tests. Booting one per
+  // test (54 instances) made a CI shard's worker die in Node 24's V8
+  // (nodejs/node#66366; see vite.config.ts), and the file took 151 s there.
+  // A test that changes the schema uses `withOwnDb`.
+  beforeAll(async () => {
     pg.db = new PGlite();
-    pg.queries = [];
-    await applyStatements(pg.db, 42, (text) => !/\bes_bars\b/.test(text));
-    await applyStatements(pg.db, 193);
-    await applyStatements(pg.db, 204);
+    await buildFuturesBars(pg.db);
   });
 
-  afterEach(async () => {
+  afterAll(async () => {
     await pg.db?.close();
     pg.db = null;
+  });
+
+  beforeEach(async () => {
+    await pg.db!.exec('TRUNCATE futures_bars RESTART IDENTITY');
+    pg.queries = [];
   });
 
   describe('insertFuturesBars', () => {
@@ -396,34 +441,33 @@ describe('futures-bars SQL (pglite)', () => {
 
   describe('migration #204', () => {
     it('re-runs cleanly: a row from before the column keeps a NULL contract, and the CHECK stays NOT VALID and still binds new writes', async () => {
-      // A table as it stood before #204, with one bar already in it.
-      await pg.db!.close();
-      pg.db = new PGlite();
-      await applyStatements(pg.db, 42, (text) => !/\bes_bars\b/.test(text));
-      await applyStatements(pg.db, 193);
-      await pg.db.query(
-        `INSERT INTO futures_bars (symbol, ts, open, high, low, close, volume)
+      await withOwnDb(async (db) => {
+        // A table as it stood before #204, with one bar already in it.
+        await buildBeforeContract(db);
+        await db.query(
+          `INSERT INTO futures_bars (symbol, ts, open, high, low, close, volume)
          VALUES ('ES', $1, 1, 1, 1, 1, 5)`,
-        [T0],
-      );
+          [T0],
+        );
 
-      await applyStatements(pg.db, 204);
-      await applyStatements(pg.db, 204);
+        await applyStatements(db, 204);
+        await applyStatements(db, 204);
 
-      expect((await rows()).map((r) => [r.ts, r.contract])).toEqual([
-        ['2026-09-04T00:00:00Z', null],
-      ]);
-      const { rows: chk } = await pg.db.query<{ convalidated: boolean }>(
-        `SELECT convalidated FROM pg_constraint
+        expect((await rows()).map((r) => [r.ts, r.contract])).toEqual([
+          ['2026-09-04T00:00:00Z', null],
+        ]);
+        const { rows: chk } = await db.query<{ convalidated: boolean }>(
+          `SELECT convalidated FROM pg_constraint
           WHERE conname = 'futures_bars_contract_chk'`,
-      );
-      expect(chk).toEqual([{ convalidated: false }]);
-      await expect(
-        insertFuturesBars('ES', [bar(1, { contract: 'NQZ6' })]),
-      ).rejects.toThrow(/futures_bars_contract_chk/);
-      await expect(
-        insertFuturesBars('ES', [bar(1, { contract: 'ESZ6' })]),
-      ).resolves.toBe(1);
+        );
+        expect(chk).toEqual([{ convalidated: false }]);
+        await expect(
+          insertFuturesBars('ES', [bar(1, { contract: 'NQZ6' })]),
+        ).rejects.toThrow(/futures_bars_contract_chk/);
+        await expect(
+          insertFuturesBars('ES', [bar(1, { contract: 'ESZ6' })]),
+        ).resolves.toBe(1);
+      });
     });
   });
 
@@ -476,11 +520,14 @@ describe('futures-bars SQL (pglite)', () => {
     });
 
     it('a rejected SELECT propagates', async () => {
-      await pg.db!.query('DROP TABLE futures_bars');
+      await withOwnDb(async (db) => {
+        await buildFuturesBars(db);
+        await db.query('DROP TABLE futures_bars');
 
-      await expect(fetchFuturesBars('ES', T0, T2)).rejects.toThrow(
-        /futures_bars/,
-      );
+        await expect(fetchFuturesBars('ES', T0, T2)).rejects.toThrow(
+          /futures_bars/,
+        );
+      });
     });
   });
 
@@ -844,13 +891,16 @@ describe('futures-bars SQL (pglite)', () => {
     });
 
     it('a rejected DELETE propagates', async () => {
-      await insertFuturesBars('ES', [bar(0)]);
-      const [g0] = await guards();
-      await pg.db!.query('DROP TABLE futures_bars');
+      await withOwnDb(async (db) => {
+        await buildFuturesBars(db);
+        await insertFuturesBars('ES', [bar(0)]);
+        const [g0] = await guards();
+        await db.query('DROP TABLE futures_bars');
 
-      await expect(deleteFuturesBars('ES', [g0!])).rejects.toThrow(
-        /futures_bars/,
-      );
+        await expect(deleteFuturesBars('ES', [g0!])).rejects.toThrow(
+          /futures_bars/,
+        );
+      });
     });
   });
 
