@@ -17,7 +17,6 @@ import sys
 import types
 from collections.abc import Mapping
 from datetime import UTC
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -392,8 +391,8 @@ class TestArchiveBearerGate:
 
 class TestArchiveRouteTable:
     def test_every_route_sits_under_the_gated_prefix(self) -> None:
-        """do_GET gates `/archive/` paths only, so a route outside that prefix
-        would be dispatched without the bearer check."""
+        """`_route_get` gates `/archive/` paths only, so a route outside that
+        prefix would be dispatched without the bearer check."""
         assert HealthHandler._ARCHIVE_ROUTES
         assert all(
             route.startswith("/archive/") for route in HealthHandler._ARCHIVE_ROUTES
@@ -776,7 +775,9 @@ class TestSeedArchivePost:
         assert status == 423
         assert body["error"] == "seed already in progress"
 
-    def test_post_unknown_exception_returns_500(self) -> None:
+    def test_post_unknown_exception_returns_500_with_fixed_text(self) -> None:
+        """The exception's text stays in the logs; the caller gets the same
+        answer whatever failed."""
 
         def boom() -> dict:
             raise RuntimeError("disk full")
@@ -785,7 +786,7 @@ class TestSeedArchivePost:
         os.environ["ARCHIVE_SEED_TOKEN"] = "tok"
         status, body = _run_post_request(headers={"X-Admin-Token": "tok"})
         assert status == 500
-        assert body["error"] == "disk full"
+        assert body == {"error": "seed failed"}
 
     @pytest.mark.parametrize("token", ["caf\xe9", "\xff"])
     def test_post_401_on_non_ascii_token(self, token: str) -> None:
@@ -1093,29 +1094,28 @@ class TestQuietThreadingHTTPServer:
     ) -> None:
         transport = sentry_events()
         server = self._make_server()
-        with patch.object(ThreadingHTTPServer, "handle_error") as super_handle_error:
-            try:
-                raise fault
-            except OSError:
-                server.handle_error(object(), ("127.0.0.1", 0))
-        super_handle_error.assert_not_called()
+        try:
+            raise fault
+        except OSError:
+            server.handle_error(object(), ("127.0.0.1", 0))
         assert transport.events() == []
+        # The default `handle_error` prints its traceback to stderr: calling it
+        # for a disconnect would show here.
         assert capsys.readouterr().err == ""
 
     def test_files_an_unrelated_exception_in_place_of_the_default_traceback(
-        self, sentry_events
+        self, sentry_events, capsys: pytest.CaptureFixture[str]
     ) -> None:
         transport = sentry_events()
         server = self._make_server()
-        with patch.object(ThreadingHTTPServer, "handle_error") as super_handle_error:
-            try:
-                raise ValueError("bad input")
-            except ValueError:
-                server.handle_error(object(), ("127.0.0.1", 0))
-        super_handle_error.assert_not_called()
+        try:
+            raise ValueError("bad input")
+        except ValueError:
+            server.handle_error(object(), ("127.0.0.1", 0))
         (event,) = transport.events()
         assert event["exception"]["values"][0]["type"] == "ValueError"
         assert event["tags"] == {"component": "http", "where": "handle_error"}
+        assert capsys.readouterr().err == ""
 
     def test_files_nothing_when_no_exception_is_being_handled(
         self, sentry_events
@@ -1836,9 +1836,13 @@ class _Served:
 
     @property
     def body(self) -> dict[str, Any]:
-        """The JSON body of the first response, or {} when it has none."""
+        """The JSON body of the first response, or {} when it has none.
+
+        Whatever follows that body (the next response on the connection) is
+        left unread.
+        """
         _, _, text = self.raw.partition("\r\n\r\n")
-        return json.loads(text) if text else {}
+        return json.JSONDecoder().raw_decode(text)[0] if text else {}
 
 
 def _serve_raw(
@@ -1888,6 +1892,25 @@ def _serve_raw(
     else:
         _H(object(), ("127.0.0.1", 0), None)  # type: ignore[arg-type]
     return _Served(out.getvalue().decode(), closed_after)
+
+
+class _WriterFailingAfterHeaders(io.BytesIO):
+    """A connection that takes the response headers, then fails every write.
+
+    `end_headers` sends the status line and headers in one write, so the first
+    write that fails is the body's.
+    """
+
+    def __init__(self, fault: OSError) -> None:
+        super().__init__()
+        self._fault = fault
+        self._writes = 0
+
+    def write(self, data: Any) -> int:
+        self._writes += 1
+        if self._writes > 1:
+            raise self._fault
+        return super().write(data)
 
 
 def _assert_filed_once(
@@ -1981,26 +2004,60 @@ class TestRequestBoundary:
     def test_a_fault_after_the_response_started_writes_nothing_more(
         self, sentry_events
     ) -> None:
-        """A 200 is already out when the body fails to serialise: a 500 on top
-        would be a second status line in the same stream."""
+        """A 200 is already out when the body write fails (not with a client
+        disconnect): a 500 on top would be a second status line in the same
+        stream."""
         transport = sentry_events()
-        with patch(
-            "takeit_server.handle_health_payload", return_value={"bad": object()}
-        ):
-            served = _serve_raw(
-                _raw_request("GET", "/takeit/health"),
-                keep_alive=True,
-                via_server=True,
-            )
+        served = _serve_raw(
+            _raw_request("GET", "/takeit/health"),
+            keep_alive=True,
+            via_server=True,
+            output=_WriterFailingAfterHeaders(OSError(5, "I/O error")),
+        )
         assert served.statuses == [200]
         assert served.raw.endswith("\r\n\r\n")  # the headers, then nothing
         assert served.closed_after == [True]
         (event,) = transport.events()
-        assert event["exception"]["values"][0]["type"] == "TypeError"
+        assert event["exception"]["values"][0]["type"] == "OSError"
         assert event["tags"] == {
             "component": "http",
             "method": "GET",
             "route": "/takeit/health",
+        }
+
+    @pytest.mark.parametrize(
+        ("method", "path", "patched"),
+        [
+            ("GET", "/takeit/health", "takeit_server.handle_health_payload"),
+            ("POST", "/takeit/explain", "takeit_server.handle_explain_payload"),
+        ],
+        ids=["takeit-health", "takeit-explain"],
+    )
+    def test_a_body_that_cannot_be_encoded_is_a_clean_500(
+        self, sentry_events, method: str, path: str, patched: str
+    ) -> None:
+        """The body is built before the status line, so a failure there still
+        has a 500 to answer with. Built after, the 200 was already out and the
+        500 followed it as a second status line."""
+        transport = sentry_events()
+        bad = {"bad": object()}
+        result = bad if method == "GET" else (200, bad)
+        body = b"{}" if method == "POST" else b""
+        with (
+            patch("takeit_server.is_enabled", return_value=True),
+            patch(patched, return_value=result),
+        ):
+            served = _serve_raw(
+                _raw_request(method, path, VALID_BEARER, body), via_server=True
+            )
+        assert served.statuses == [500]
+        assert served.body == {"error": "internal error"}
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "TypeError"
+        assert event["tags"] == {
+            "component": "http",
+            "method": method,
+            "route": path,
         }
 
     def test_each_request_on_a_connection_starts_with_no_response_sent(
@@ -2017,6 +2074,7 @@ class TestRequestBoundary:
                 via_server=True,
             )
         assert served.statuses == [200, 500]
+        assert served.body == {"status": "ok", "checks": {"db": True}}
         (event,) = transport.events()
         assert event["tags"]["route"] == "/takeit/health"
 
@@ -2081,9 +2139,34 @@ class TestRoutesStillReportOnce:
             via_server=True,
         )
         assert served.statuses == [500]
-        assert served.body == {"error": "disk full"}
+        assert served.body == {"error": "seed failed"}
         (event,) = transport.events()
         assert event["logentry"]["formatted"] == "Seed request failed: disk full"
+
+    def test_a_seed_result_that_cannot_be_encoded_is_a_clean_500(
+        self, sentry_events, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The result is encoded before the status line goes out, so the fault
+        reaches the request boundary's 500. Encoded after, the 200 was already
+        out and the 500 followed it as a second status line."""
+        transport = sentry_events()
+        monkeypatch.setenv("ARCHIVE_SEED_TOKEN", "tok")
+        HealthHandler.seed_archive = staticmethod(
+            lambda: {"failed": 0, "bad": object()}
+        )
+        served = _serve_raw(
+            _raw_request("POST", "/admin/seed-archive", {"X-Admin-Token": "tok"}),
+            via_server=True,
+        )
+        assert served.statuses == [500]
+        assert served.body == {"error": "internal error"}
+        (event,) = transport.events()
+        assert event["exception"]["values"][0]["type"] == "TypeError"
+        assert event["tags"] == {
+            "component": "http",
+            "method": "POST",
+            "route": "/admin/seed-archive",
+        }
 
     def test_a_failing_archive_query_files_one_event(
         self, sentry_events, configure_base_callables
@@ -2102,6 +2185,90 @@ class TestRoutesStillReportOnce:
         assert served.body == {"error": "query failed"}
         (event,) = transport.events()
         assert event["tags"]["component"] == "archive"
+
+
+_GONE = [BrokenPipeError(32, "broken pipe"), ConnectionResetError(104, "reset")]
+_GONE_IDS = ["broken-pipe", "connection-reset"]
+
+
+class TestAClientThatLeavesIsNotAFailure:
+    """A caller that hangs up while a good response is being written has caused
+    no fault: nothing is filed or printed, and the server drops the error."""
+
+    @pytest.mark.parametrize("fault", _GONE, ids=_GONE_IDS)
+    @pytest.mark.parametrize(
+        ("path", "query", "result"),
+        [
+            ("/archive/day-summary?date=2024-01-15", "day_summary_text", "text"),
+            ("/archive/day-features?date=2024-01-15", "day_features_vector", [0.5]),
+            (
+                "/archive/day-summary-batch?from=2024-01-01&to=2024-01-02",
+                "day_summary_batch",
+                [],
+            ),
+            (
+                "/archive/day-features-batch?from=2024-01-01&to=2024-01-02",
+                "day_features_batch",
+                [],
+            ),
+            (
+                "/archive/day-summary-prediction-batch?from=2024-01-01&to=2024-01-02",
+                "day_summary_prediction_batch",
+                [],
+            ),
+        ],
+        ids=[
+            "day-summary",
+            "day-features",
+            "day-summary-batch",
+            "day-features-batch",
+            "day-summary-prediction-batch",
+        ],
+    )
+    def test_an_archive_response_to_a_gone_client_files_nothing(
+        self,
+        configure_base_callables,
+        sentry_events,
+        capsys: pytest.CaptureFixture[str],
+        path: str,
+        query: str,
+        result: object,
+        fault: OSError,
+    ) -> None:
+        """The write sits in the handler's `try` beside the query. It was filed
+        as an archive failure (`_archive_500`): an event for a good query."""
+        transport = sentry_events()
+        with patch(f"archive_query.{query}", return_value=result):
+            served = _serve_raw(
+                _raw_request("GET", path, VALID_BEARER),
+                via_server=True,
+                output=_WriterFailingAfterHeaders(fault),
+            )
+        assert served.statuses == [200]  # the headers went out, the body did not
+        assert transport.events() == []
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("fault", _GONE, ids=_GONE_IDS)
+    def test_a_seed_response_to_a_gone_client_files_nothing(
+        self,
+        sentry_events,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        fault: OSError,
+    ) -> None:
+        """The write was inside the seed route's `try`: `Seed request failed`
+        was logged at ERROR (an event) and a 500 followed the 200 on the wire."""
+        transport = sentry_events()
+        monkeypatch.setenv("ARCHIVE_SEED_TOKEN", "tok")
+        HealthHandler.seed_archive = staticmethod(lambda: {"failed": 0})
+        served = _serve_raw(
+            _raw_request("POST", "/admin/seed-archive", {"X-Admin-Token": "tok"}),
+            via_server=True,
+            output=_WriterFailingAfterHeaders(fault),
+        )
+        assert served.statuses == [200]
+        assert transport.events() == []
+        assert capsys.readouterr().err == ""
 
 
 class TestMalformedExplainRequests:

@@ -441,13 +441,13 @@ def test_handle_explain_200_forwards_explain_results() -> None:
 
 def test_handle_explain_503_on_runtime_error() -> None:
     """A RuntimeError from `_explain_rows` (bundle/model unreachable) maps to
-    a 503 with the error message forwarded."""
+    a 503 with fixed text: the exception's own text stays in the logs."""
     with (
         patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False),
         patch.object(
             takeit_server,
             "_explain_rows",
-            side_effect=RuntimeError("bundle gone"),
+            side_effect=RuntimeError("bundle gone at takeit/lottery_joblib_v1"),
         ),
     ):
         status, body = takeit_server.handle_explain_payload(
@@ -457,14 +457,16 @@ def test_handle_explain_503_on_runtime_error() -> None:
             _bearer("s"),
         )
     assert status == 503
-    assert body == {"error": "bundle gone"}
+    assert body == {"error": "bundle unavailable"}
 
 
 def test_handle_explain_500_on_unexpected_error() -> None:
-    """Any non-RuntimeError exception maps to a 500."""
+    """Any non-RuntimeError exception maps to a 500 with fixed text."""
     with (
         patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False),
-        patch.object(takeit_server, "_explain_rows", side_effect=ValueError("boom")),
+        patch.object(
+            takeit_server, "_explain_rows", side_effect=ValueError("boom in column x")
+        ),
     ):
         status, body = takeit_server.handle_explain_payload(
             json.dumps(
@@ -473,7 +475,7 @@ def test_handle_explain_500_on_unexpected_error() -> None:
             _bearer("s"),
         )
     assert status == 500
-    assert body == {"error": "boom"}
+    assert body == {"error": "explain failed"}
 
 
 @pytest.mark.parametrize(
@@ -525,3 +527,71 @@ def test_an_unexpected_explain_error_still_files_exactly_one_event(
     assert status == 500
     (event,) = transport.events()
     assert event["logentry"]["formatted"] == "takeit explain failed: unexpected"
+
+
+@pytest.mark.parametrize(
+    ("row", "problem"),
+    [
+        (3, "must be a JSON object"),
+        (None, "must be a JSON object"),
+        ("alert", "must be a JSON object"),
+        ([1, 2], "must be a JSON object"),
+        ({"features": {}}, "needs an alert_id"),
+        ({"alert_id": None, "features": {}}, "needs an alert_id"),
+        ({"alert_id": 1}, "needs a features object"),
+        ({"alert_id": 1, "features": None}, "needs a features object"),
+        ({"alert_id": 1, "features": [1.0]}, "needs a features object"),
+        ({"alert_id": 1, "features": "f1"}, "needs a features object"),
+    ],
+    ids=[
+        "number",
+        "null",
+        "string",
+        "list",
+        "no-alert-id",
+        "null-alert-id",
+        "no-features",
+        "null-features",
+        "list-features",
+        "string-features",
+    ],
+)
+def test_handle_explain_400_when_a_row_cannot_be_explained(
+    row: object, problem: str, sentry_events
+) -> None:
+    """A row that is not an object with an alert_id and a features object is a
+    client error: a 400 naming the row, no event, and no SHAP work. It was an
+    AttributeError, KeyError or TypeError inside `_explain_rows`: a 500 and an
+    event for the caller's mistake."""
+    transport = sentry_events()
+    good = {"alert_id": 1, "features": {"f1": 1.0}}
+    with (
+        patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False),
+        patch.object(takeit_server, "_explain_rows") as explain,
+    ):
+        status, resp = takeit_server.handle_explain_payload(
+            json.dumps({"alert_type": "lottery", "rows": [good, row]}).encode(),
+            _bearer("s"),
+        )
+    assert status == 400
+    assert resp == {"error": f"rows[1] {problem}"}
+    explain.assert_not_called()
+    assert transport.events() == []
+
+
+def test_handle_explain_accepts_string_and_number_alert_ids() -> None:
+    """The cron sends the id as a string or a number (`AlertId`)."""
+    rows = [
+        {"alert_id": "7", "features": {}},
+        {"alert_id": 8, "features": {"f1": None}},
+    ]
+    with (
+        patch.dict("os.environ", {"TAKEIT_SIDECAR_SHARED_SECRET": "s"}, clear=False),
+        patch.object(takeit_server, "_explain_rows", return_value=[]) as explain,
+    ):
+        status, _resp = takeit_server.handle_explain_payload(
+            json.dumps({"alert_type": "silentboom", "rows": rows}).encode(),
+            _bearer("s"),
+        )
+    assert status == 200
+    explain.assert_called_once_with("silentboom", rows)

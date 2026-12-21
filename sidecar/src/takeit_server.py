@@ -28,8 +28,11 @@ Endpoint (wired in sidecar/src/health.py):
       }, ...]
     }
     → 200: { "results": [...] }
+    → 400: a body that is not a JSON object, or a row without an alert_id and
+           a features object
     → 401: bad/missing bearer
-    → 503: bundle unreachable
+    → 500: unexpected failure ({"error": "explain failed"})
+    → 503: bundle unreachable ({"error": "bundle unavailable"})
 """
 
 from __future__ import annotations
@@ -220,6 +223,22 @@ def handle_health_payload() -> dict:
     }
 
 
+def _row_problem(row: object) -> str | None:
+    """Why one request row cannot be explained, or None when it can.
+
+    Every per-row check lives here, so a new required field is one more `if`.
+    A row `_explain_rows` cannot read is the caller's mistake: it must answer
+    400, not fail in there as a 500 and an event.
+    """
+    if not isinstance(row, dict):
+        return "must be a JSON object"
+    if row.get("alert_id") is None:
+        return "needs an alert_id"
+    if not isinstance(row.get("features"), dict):
+        return "needs a features object"
+    return None
+
+
 def handle_explain_payload(body_bytes: bytes, auth_header: str) -> tuple[int, dict]:
     """Parse + dispatch a POST /takeit/explain body. Returns (http_status, body).
 
@@ -249,13 +268,20 @@ def handle_explain_payload(body_bytes: bytes, auth_header: str) -> tuple[int, di
         return 400, {"error": "rows must be a list"}
     if not rows:
         return 200, {"results": []}
+    for index, row in enumerate(rows):
+        problem = _row_problem(row)
+        if problem is not None:
+            return 400, {"error": f"rows[{index}] {problem}"}
 
+    # The failures below are logged with their traceback and filed once (the
+    # ERROR record is the event). The caller gets fixed text, not the
+    # exception's own.
     try:
         results = _explain_rows(alert_type, rows)
-    except RuntimeError as e:
+    except RuntimeError:
         logger.exception("takeit explain failed: bundle/model error")
-        return 503, {"error": str(e)}
-    except Exception as e:
+        return 503, {"error": "bundle unavailable"}
+    except Exception:
         logger.exception("takeit explain failed: unexpected")
-        return 500, {"error": str(e)}
+        return 500, {"error": "explain failed"}
     return 200, {"results": results}

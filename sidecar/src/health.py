@@ -164,6 +164,12 @@ def _aq() -> Any:
     return _archive_query_module
 
 
+# A caller that has hung up while we write to it. Not a fault of ours: the
+# request boundary re-raises these, the archive handlers let them through, and
+# `_QuietThreadingHTTPServer.handle_error` drops them without a word.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError)
+
+
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that swallows client-disconnect errors.
 
@@ -187,7 +193,7 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exception()
-        if exc is None or isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        if exc is None or isinstance(exc, _CLIENT_GONE):
             return
 
         from sentry_setup import capture_exception
@@ -265,7 +271,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self._response_started = False
         try:
             route()
-        except (BrokenPipeError, ConnectionResetError):
+        except _CLIENT_GONE:
             raise
         except Exception as exc:
             from sentry_setup import capture_exception
@@ -384,32 +390,29 @@ class HealthHandler(BaseHTTPRequestHandler):
 
         try:
             result = self.seed_archive()
-            has_failures = bool(result.get("failed", 0))
-            status = 500 if has_failures else 200
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
         except SeedBusyError:
             # Lost the race against another in-flight seed — return 423.
             self._send_busy_response()
+            return
         except Exception as exc:
+            # The text is logged, not answered: the caller gets the same body
+            # whatever failed.
             log.error("Seed request failed: %s", exc)
-            self.send_response(500)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": str(exc)}).encode())
+            self._send_json(500, {"error": "seed failed"})
+            return
+
+        # Outside the `try`: encoding or writing the result is not a seed
+        # failure. A client that has gone is dropped by the server, and any
+        # other fault reaches the request boundary's 500.
+        has_failures = bool(result.get("failed", 0))
+        self._send_json(500 if has_failures else 200, result)
 
     def _handle_takeit_health(self) -> None:
         """GET /takeit/health — cheap liveness + readiness probe for the
         take-it SHAP explainer. Wraps takeit_server.handle_health_payload."""
         import takeit_server  # heavy imports stay lazy
 
-        body = takeit_server.handle_health_payload()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
+        self._send_json(200, takeit_server.handle_health_payload())
 
     def _handle_takeit_explain(self) -> None:
         """POST /takeit/explain — Phase 3d SHAP top-K explainer. Wraps
@@ -455,10 +458,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         # handle_explain_payload checks the bearer again: it is the payload
         # boundary and stays safe to call from anywhere.
         status, body = takeit_server.handle_explain_payload(body_bytes, auth_header)
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
+        self._send_json(status, body)
 
     def _client_ip(self) -> str:
         """The client address to log with a failed secret check.
@@ -697,7 +697,14 @@ class HealthHandler(BaseHTTPRequestHandler):
         event for the same failure, because `capture_exception` files the
         exception's event. The line stays in the Railway logs and rides along
         as a breadcrumb on that event. The 500 JSON response shape is unchanged.
+
+        A client that hung up while the handler wrote a good response lands
+        here too, because the handlers write inside the `try` that guards the
+        query. That is no archive failure: it is raised again, unlogged and
+        unreported, for the server to drop.
         """
+        if isinstance(exc, _CLIENT_GONE):
+            raise exc
         log.warning(log_msg, *log_args)
         from sentry_setup import capture_exception
 
@@ -708,10 +715,17 @@ class HealthHandler(BaseHTTPRequestHandler):
         self._send_json(500, {"error": "query failed"})
 
     def _send_json(self, status: int, body: dict[str, object]) -> None:
+        """Answer with ``body`` as JSON.
+
+        The body is encoded before the status line goes out: a body that can't
+        be encoded then fails while a clean 500 is still possible, instead of
+        after a 200 that is already on the wire.
+        """
+        payload = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
+        self.wfile.write(payload)
 
     def _send_busy_response(self) -> None:
         self.send_response(423)
