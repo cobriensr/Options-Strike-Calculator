@@ -281,6 +281,44 @@ def is_transient_db_error(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_DB_EXC)
 
 
+# SQLSTATEs that start a flush hold besides the transient classes: 53200 (``out_of_memory``)
+# and 53300 (``too_many_connections``). Not the whole 53 class, see ``is_outage_db_error``.
+_OUTAGE_SQLSTATES: Final = ("53200", "53300")
+
+
+def is_outage_db_error(exc: BaseException) -> bool:
+    """Return True iff ``exc`` means Neon is down or full, so a write waits and runs again.
+
+    It decides which failed flushes ``Handler`` holds (a handler with ``hold_on_outage``;
+    spec ``2026-12-20-uw-stream-lease-acquire-and-flush-hold-design``, Part 3.2). True when
+    either of these holds:
+
+    - ``is_transient_db_error(exc)`` and ``exc`` is not a ``ValueError`` or ``TypeError``,
+      as in ``_NEVER_RETRIED_CONNECTION_ONLY``. asyncpg's ``_base.DataError`` is an
+      ``InterfaceError`` (transient by class) and a ``ValueError`` (a bad value), and a bad
+      value held would wait for ever. A ``TimeoutError`` is held: asyncpg's
+      ``command_timeout`` fires first on a Neon that does not answer.
+    - ``exc`` is a ``PostgresError`` whose SQLSTATE is in ``_OUTAGE_SQLSTATES``. It reads
+      the instance's ``sqlstate``, which ``PostgresError.new`` sets from the wire, so a
+      code asyncpg has no class for is judged by its text.
+
+    Never starts a hold, because waiting does not help:
+
+    - 53100 (``disk_full``): it clears only when the owner acts, since the review traced it
+      to Neon's size quota. 53400 (``configuration_limit_exceeded``) never clears.
+    - 57014 (``query_canceled``): no server-side ``statement_timeout`` is known to be set
+      for uw-stream's role (unverified), and a statement that is merely too slow raises
+      the ``TimeoutError`` above, which is held.
+    - Row data (``is_row_data_error``): the split takes those, and a bad row held would
+      block every row behind it.
+
+    The boot check in ``init_pool`` uses a wider rule of its own (spec Part 1, step 7).
+    """
+    if is_transient_db_error(exc) and not isinstance(exc, (ValueError, TypeError)):
+        return True
+    return isinstance(exc, asyncpg.exceptions.PostgresError) and exc.sqlstate in _OUTAGE_SQLSTATES
+
+
 def is_row_data_error(exc: BaseException) -> bool:
     """Return True iff ``exc`` says the rows of a write are bad, not the statement.
 

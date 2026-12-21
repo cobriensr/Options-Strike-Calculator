@@ -31,22 +31,36 @@ and may implement two optional ones:
     _held_row_count(self) -> int
         0 by default. A subclass that holds rows outside ``_batch`` returns how
         many, so the drain deadline event counts them as lost rows too.
+
+and may set three class attributes, each an opt-in that is safe only when calling
+``_flush`` again does what the attribute needs (see the attribute's comment):
+
+    flush_concurrency: int = 1
+        Flushes in flight at once.
+    isolate_bad_rows: bool = False
+        A flush that fails on bad rows is split so the rest are written.
+    hold_on_outage: bool = False
+        A flush that fails because Neon is down or full is held and retried, not lost
+        (``_hold_batch``). Its ``_flush`` must leave the same end state when it runs again
+        on the same rows.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from datetime import UTC, datetime
+from typing import Final, Literal
 
-from bounded import run_bounded
+from bounded import pause_or_stop, run_bounded
 from config import settings
-from db import is_row_data_error, single_attempt
-from logger_setup import log
+from db import is_outage_db_error, is_row_data_error, single_attempt
+from logger_setup import log, rate_limited_log
 from sentry_setup import capture_exception, capture_message
 from state import state
 
@@ -102,6 +116,17 @@ SPLIT_TIME_LIMIT_S = 30.0
 # minute per writer: two on option_trades (``flush_concurrency`` 2), where both flush
 # tasks can pass the cooldown check before either split ends and starts it.
 SPLIT_COOLDOWN_S = 60.0
+
+# How long a held batch waits before retry n (``Handler._hold_batch``): index
+# ``min(n, len - 1)``, so it doubles from 1 s and stays at 30 s, the length of one asyncpg
+# ``command_timeout``. A held write retries about twice a minute at the end, light enough
+# for a Neon that is waking and prompt enough that the queue behind it is short when it
+# lands. The wait ends at once when a drain begins. A bound on the pace, not a knob.
+HOLD_BACKOFF_S: Final = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+
+# What Neon puts in a 57P03's detail when the project reached its spending limit. Only
+# the owner can end that outage, so the hold reports it as an error (``_report_hold``).
+_SPENDING_LIMIT_MARKER: Final = "SPENDING_LIMIT_EXCEEDED"
 
 # Why ``Handler._isolate_bad_rows`` stopped: ``done`` when it reached every row.
 SplitStop = Literal["done", "budget", "time", "error", "shutdown"]
@@ -165,6 +190,16 @@ class Handler(ABC):
     # its ``_flush`` again on a subset of the same rows, in order, is safe.
     isolate_bad_rows: bool = False
 
+    # Whether a first write that fails because Neon is down or full (``db.is_outage_db_error``)
+    # is held and retried, so the batch survives the outage, instead of counted lost. Then
+    # ``_safe_flush`` hands the batch to ``_hold_batch``, which waits (``HOLD_BACKOFF_S``) and
+    # calls ``_flush`` again on the same rows until one write lands. A subclass sets it True
+    # only when its ``_flush`` can run again on the same rows and leave the same end state: the
+    # first attempt may have written part or all of them before it failed. Not for a handler
+    # that must keep transforming in real time (the consumer waits inside the hold), nor for
+    # one whose write has side effects beyond its rows.
+    hold_on_outage: bool = False
+
     def __init__(self, name: str) -> None:
         if self.flush_concurrency < 1:
             raise ValueError(f"flush_concurrency must be at least 1, got {self.flush_concurrency}")
@@ -216,6 +251,19 @@ class Handler(ABC):
         # a failed flush, or a failed night-hold write, is counted lost without a split.
         # None until a split first starts one.
         self._split_cooldown_until: float | None = None
+        # The hold (``hold_on_outage``). ``_stop_requested`` is set by ``_drain_inner`` beside
+        # ``_stopping`` and wakes a held batch's wait at once. ``_handed_back`` collects the
+        # rows of a batch the hold gave up to the drain (``_hand_back``): a flat list, at
+        # most ``flush_concurrency`` batches of ``BACKLOG_BATCH_MAX`` rows, which the drain
+        # moves to the front of its batch and then sets ``_hand_back_closed``, so a write made
+        # after that is lost as today (``_takes_hold``). ``_active_holds`` maps each running
+        # hold's id (from ``_hold_ids``) to its row count and UTC start, at most one entry per
+        # flush in flight, and feeds the ``held_*`` gauges.
+        self._stop_requested: asyncio.Event = asyncio.Event()
+        self._handed_back: list[tuple] = []
+        self._hand_back_closed: bool = False
+        self._active_holds: dict[int, tuple[int, datetime]] = {}
+        self._hold_ids = itertools.count()
 
     # ------------------------------------------------------------------
     # Producer side — called by the router on every payload.
@@ -445,7 +493,12 @@ class Handler(ABC):
           2. Wait for it to exit, including any flush it is in the middle
              of, and for every flush task it started (when
              ``flush_concurrency`` is above 1), so none of them writes rows
-             the final flush writes too.
+             the final flush writes too. A batch held through an outage
+             (``hold_on_outage``) is handed back here: the wait for the
+             consumer ends at once (``_stop_requested``) and its rows wait in
+             ``_handed_back``. They then go to the front of the in-memory
+             batch, ahead of the queued rows, which are newer, and the
+             hand-back closes (``_hand_back_closed``).
           3. Drain whatever is still in ``self.queue``.
           4. Append the drained items to the in-memory batch (after
              ``_transform``-ing them — same pipeline as the steady-state
@@ -478,11 +531,17 @@ class Handler(ABC):
             # flush, the slices after it) and in the batches of the flush
             # tasks still running (flush_concurrency above 1; a finished task
             # has no rows left to lose), plus whatever a subclass holds outside
-            # the batch. The wake-up sentinel is not a row.
+            # the batch. The wake-up sentinel is not a row. So are the rows a hold
+            # handed back that the drain has not yet moved into ``_batch`` (before
+            # that move they are in ``_handed_back``, after it in ``_batch``, where
+            # the same reads count them once). A batch still inside a hold is in
+            # ``_batch`` (at 1) or its task's batch (above 1), counted there.
             # Nothing awaits between the deadline and these reads, so the
             # cancelled inner drain has not touched the batch or the queue yet.
             in_flight = [rows for task, rows in self._flush_tasks.items() if not task.done()]
-            in_memory = len(self._batch) + sum(len(rows) for rows in in_flight)
+            in_memory = (
+                len(self._batch) + sum(len(rows) for rows in in_flight) + len(self._handed_back)
+            )
             queued = self.queue.qsize() - (1 if self._sentinel_queued else 0)
             # Rows a subclass holds outside ``_batch`` are lost too. Read with the
             # other two counts, before anything awaits.
@@ -522,6 +581,8 @@ class Handler(ABC):
         # 1. Signal the consumer to exit. ``run()`` checks the flag
         #    between iterations and also short-circuits on the sentinel.
         self._stopping = True
+        # Wakes a held batch's wait (``_hold_batch``), which hands its rows back.
+        self._stop_requested.set()
         self._drain_stage = "consumer_busy"
         # 1a. Wake the consumer if it's parked in ``wait_for(queue.get())``
         #     — otherwise it would sleep up to ``_batch_interval`` (default
@@ -546,6 +607,19 @@ class Handler(ABC):
         while self._flush_tasks:
             await asyncio.wait(list(self._flush_tasks))
         self._drain_stage = "final_flush"
+        # 2b. Move the rows a hold handed back to the front of the batch: they are older
+        #     than every row built after them, which matters to a last-write-wins key
+        #     (gex_strike_expiry). No hold can be running: step 2a waited out every flush
+        #     task, and at concurrency 1 the consumer has returned. Close the hand-back
+        #     here too, so a write made from now on, this method's own final flush or
+        #     whatever a subclass writes after ``super()._drain_inner()`` returns (the
+        #     night hold's held write, Periscope's finalize), is lost as today if it
+        #     fails (``_takes_hold``): nothing would collect a hand-back made then. No
+        #     ``await`` between the three lines, so the deadline handler in ``drain()``
+        #     sees each row in ``_handed_back`` or in ``_batch``, never both or neither.
+        self._batch[:0] = self._handed_back
+        self._handed_back = []
+        self._hand_back_closed = True
 
         # 3. Drain remaining payloads from the queue and run them
         #    through the same _transform path as steady-state. Skip the
@@ -613,9 +687,23 @@ class Handler(ABC):
         dropped or left unresolved, and one flush record timed over the first
         call and the split. It reports one capture and one ``flush failed`` line
         only when it lost rows. Every other failure takes the path above.
+
+        The hold (``hold_on_outage``; spec
+        2026-12-20-uw-stream-lease-acquire-and-flush-hold-design, Part 3): a first
+        write that fails with an outage error (``db.is_outage_db_error``) is not lost.
+        ``_takes_hold`` decides, before the split, and ``_hold_batch`` runs below the
+        ``except`` for the same reason the split does. The first write is counted as
+        above (``write_attempted`` once, one flush record). The hold's retries add to
+        ``write_count`` and the flush stats but not to ``write_attempted``; a failure
+        it leaves for today's path is counted lost or split as above, from the retry's
+        error, and a hold sends no per-attempt ``flush failed`` capture. A batch the
+        hold hands back to the drain (``_handed_back``) is counted again by the drain's
+        final flush, which is a new attempt: ``write_attempted`` counts first attempts
+        and drain attempts, not distinct rows.
         """
         flush_s: float | None = None  # set once _flush has returned or raised
         split_after: Exception | None = None  # a row-data error the split takes up
+        hold_after: Exception | None = None  # an outage error the hold takes up
         # Read before the try, so the split below can time the first call with it.
         started = time.monotonic()
         try:
@@ -640,7 +728,14 @@ class Handler(ABC):
             # lost a second time (the deadline event already reported them).
             if (task := asyncio.current_task()) is not None and task.cancelling():
                 raise
-            if self._may_split(rows, exc):
+            if self._takes_hold(exc):
+                # Only note the error here. The hold runs below, outside this block,
+                # as the split does: its own errors must not carry this one as their
+                # ``__context__``. The first write's flush record goes in now.
+                if flush_s is not None:
+                    self._record_flush(len(rows), flush_s)
+                hold_after = exc
+            elif self._may_split(rows, exc):
                 # Only note the error here. The split runs below, outside this
                 # block: an exception raised inside it would carry this batch-wide
                 # error as its ``__context__``, which Sentry sends with every event.
@@ -648,18 +743,203 @@ class Handler(ABC):
             else:
                 if flush_s is not None:
                     self._record_flush(len(rows), flush_s)
-                state.handler(self.name).lost_rows += len(rows)
-                capture_exception(
-                    exc,
-                    tags={"component": "handler", "channel": self.name, "stage": "flush"},
-                    context={"batch_size": len(rows)},
-                )
-                log.error(
-                    "flush failed",
-                    extra={"channel": self.name, "batch_size": len(rows), "err": str(exc)},
-                )
-        if split_after is not None:
+                self._report_lost(rows, exc)
+        if hold_after is not None:
+            await self._hold_batch(rows, hold_after)
+        elif split_after is not None:
             await self._flush_split(rows, split_after, started)
+
+    def _report_lost(self, rows: list[tuple], exc: BaseException) -> None:
+        """Count a batch whose write failed lost, and report it: today's lost path.
+
+        ``lost_rows`` by the batch size, one ``stage=flush`` capture and one ``flush
+        failed`` log line. Shared by ``_safe_flush`` and the hold, whose retry can fail
+        with an error that takes this path.
+        """
+        state.handler(self.name).lost_rows += len(rows)
+        capture_exception(
+            exc,
+            tags={"component": "handler", "channel": self.name, "stage": "flush"},
+            context={"batch_size": len(rows)},
+        )
+        log.error(
+            "flush failed",
+            extra={"channel": self.name, "batch_size": len(rows), "err": str(exc)},
+        )
+
+    def _takes_hold(self, exc: BaseException) -> bool:
+        """Whether a failed first write of a batch is held, not lost or split.
+
+        True for a handler that opted in (``hold_on_outage``), an outage error
+        (``db.is_outage_db_error``) and a hand-back that is still open. The last
+        keeps every write after the drain's move of ``_handed_back`` into its batch
+        (``_drain_inner`` 2b) on today's path: the base final flush, which runs with
+        ``_stopping`` set and would hand its rows back to a list nothing writes or
+        counts, and any write a subclass makes once ``super()._drain_inner()`` returns.
+        It keys on ``_hand_back_closed``, not on ``_drain_stage``, which subclasses set
+        to stages of their own (the night hold's is ``held_write``).
+        """
+        return self.hold_on_outage and not self._hand_back_closed and is_outage_db_error(exc)
+
+    async def _hold_batch(self, rows: list[tuple], exc: BaseException) -> None:
+        """Keep a batch whose write failed on an outage until a write lands, or hand it back.
+
+        ``exc`` is the outage error of the first write (or, for a caller that holds rows
+        a split left unresolved, the error that stopped the split). The batch is held,
+        and written again after each wait of ``HOLD_BACKOFF_S`` (the last repeats), each
+        retry a ``_flush`` of the same rows under ``single_attempt()`` so this loop alone
+        sets the pace. A retry that fails with an outage error waits and tries again
+        (``held_retries``, a rate limited warning). One that fails with anything else
+        leaves the hold and takes today's path for that error: the split when
+        ``_may_split`` allows, else the batch is lost and reported. One that lands adds
+        to ``write_count`` and logs ``flush hold recovered``. Each attempt is recorded
+        with ``_record_flush``; none adds to ``write_attempted``. A hold sends one
+        Sentry message, when it starts with none other running (``_start_hold``), and
+        no per-attempt capture.
+
+        Once ``_stopping`` is set, at the start or after a wait, the batch is handed
+        back (``_hand_back``) for the drain's final flush, and the hold ends. The wait
+        ends at once on ``_stop_requested``, which ``_drain_inner`` sets beside
+        ``_stopping``. A cancel (the drain deadline) clears this hold from the gauges
+        and passes up; the deadline event counts the rows, which are still in
+        ``_batch`` or the flush task's batch.
+
+        The order of the statements is deliberate. The ``_stopping`` check and
+        ``_hand_back`` have no ``await`` between them and the return, so the batch
+        moves from the consumer's or the task's batch to ``_handed_back`` in one step,
+        and the deadline accounting counts it once. The split below runs after the
+        ``try``/``finally``, outside the ``except``, so its errors do not chain to
+        the retry's, and its one flush record covers this attempt and its sub-calls as
+        ``_safe_flush``'s covers a first write.
+        """
+        if self._stopping:
+            self._hand_back(rows)
+            return
+        hold_id = self._start_hold(rows, exc)
+        failure: Exception | None = None
+        retry = 0
+        started = time.monotonic()
+        try:
+            while True:
+                await pause_or_stop(
+                    self._stop_requested, HOLD_BACKOFF_S[min(retry, len(HOLD_BACKOFF_S) - 1)]
+                )
+                if self._stopping:
+                    self._hand_back(rows)  # no await between this and the return
+                    return
+                attempt_started = time.monotonic()
+                try:
+                    with single_attempt():
+                        inserted = await self._flush(rows)
+                except Exception as err:
+                    if (task := asyncio.current_task()) is not None and task.cancelling():
+                        raise
+                    attempt_s = time.monotonic() - attempt_started
+                    if not is_outage_db_error(err):
+                        failure = err  # recorded below: once by the split, or once before the loss
+                        break
+                    self._record_flush(len(rows), attempt_s)
+                    state.handler(self.name).held_retries += 1
+                    retry += 1
+                    rate_limited_log.warning(
+                        scope="handler",
+                        kind="flush_hold_retry",
+                        message="held flush failed again; waiting to retry",
+                        extra={
+                            "channel": self.name,
+                            "batch_size": len(rows),
+                            "retry": retry,
+                            "err_type": type(err).__name__,
+                            "err": str(err)[:300],
+                        },
+                        key=self.name,
+                    )
+                    continue
+                self._record_flush(len(rows), time.monotonic() - attempt_started)
+                state.handler(self.name).write_count += (
+                    inserted if isinstance(inserted, int) else len(rows)
+                )
+                log.info(
+                    "flush hold recovered",
+                    extra={
+                        "channel": self.name,
+                        "batch_size": len(rows),
+                        "held_s": time.monotonic() - started,
+                        "retries": retry + 1,  # the retry that landed counts
+                    },
+                )
+                return
+        finally:
+            self._end_hold(hold_id)
+        # Only a ``break`` leaves the loop, and it sets ``failure``. Outside the
+        # ``except`` and the ``finally``, so a split's errors don't chain to this one.
+        if self._may_split(rows, failure):
+            await self._flush_split(rows, failure, attempt_started)
+        else:
+            self._record_flush(len(rows), attempt_s)
+            self._report_lost(rows, failure)
+
+    def _start_hold(self, rows: list[tuple], exc: BaseException) -> int:
+        """Register a hold in the gauges and return its id; report when none was running.
+
+        ``held_rows`` and ``held_since`` follow ``_active_holds`` (``_sync_hold_gauges``).
+        The Sentry message (``_report_hold``) goes out when ``held_rows`` goes from 0 to
+        more than 0, so a second hold that overlaps the first (concurrency 2) sends none.
+        """
+        first = not self._active_holds
+        hold_id = next(self._hold_ids)
+        self._active_holds[hold_id] = (len(rows), datetime.now(UTC))
+        self._sync_hold_gauges()
+        if first:
+            self._report_hold(rows, exc)
+        return hold_id
+
+    def _end_hold(self, hold_id: int) -> None:
+        """Take a hold out of the gauges, however it ended: landed, handed back or cancelled."""
+        self._active_holds.pop(hold_id, None)
+        self._sync_hold_gauges()
+
+    def _sync_hold_gauges(self) -> None:
+        """Set ``held_rows`` to the rows of every running hold, ``held_since`` to the oldest start."""
+        metrics = state.handler(self.name)
+        metrics.held_rows = sum(count for count, _ in self._active_holds.values())
+        oldest = min((start for _, start in self._active_holds.values()), default=None)
+        metrics.held_since = None if oldest is None else oldest.isoformat()
+
+    def _report_hold(self, rows: list[tuple], exc: BaseException) -> None:
+        """Send the hold's one Sentry message: the error's class and SQLSTATE, and the batch size.
+
+        A warning. When the error is 57P03 and its message or detail names
+        ``SPENDING_LIMIT_EXCEEDED``, Neon has suspended the project at its spending
+        limit and only the owner can end it, so it is an error with ``reason``
+        ``neon_spending_limit``. Neon's docs say "error detail"; both are read.
+        ``detail`` is None on an error built in code rather than read off the wire.
+        """
+        sqlstate = getattr(exc, "sqlstate", None)
+        tags = {"component": "handler", "channel": self.name, "stage": "hold"}
+        context = {"err_type": type(exc).__name__, "sqlstate": sqlstate, "batch_size": len(rows)}
+        detail = getattr(exc, "detail", None) or ""
+        if sqlstate == "57P03" and _SPENDING_LIMIT_MARKER in f"{exc}\n{detail}":
+            capture_message(
+                "uw-stream flush held: Neon spending limit reached",
+                level="error",
+                tags={**tags, "reason": "neon_spending_limit"},
+                context=context,
+            )
+            return
+        capture_message(
+            "uw-stream flush held: database unavailable",
+            level="warning",
+            tags=tags,
+            context=context,
+        )
+
+    def _hand_back(self, rows: list[tuple]) -> None:
+        """Give a held batch up to the drain, which writes it first (``_drain_inner`` 2b).
+
+        ``extend``, not ``append``, so ``_handed_back`` stays a flat list of rows.
+        """
+        self._handed_back.extend(rows)
 
     def _may_split(self, rows: list[tuple], exc: Exception) -> bool:
         """Whether a failed flush of ``rows`` is split instead of lost whole (D4).

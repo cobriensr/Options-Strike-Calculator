@@ -569,6 +569,77 @@ class TestIsTransientDbError:
         assert not is_transient_db_error(RuntimeError("logic bug"))
 
 
+_exc = asyncpg.exceptions
+
+
+class _TransientTypeError(TypeError, ConnectionError):
+    """A bad value that ``is_transient_db_error`` calls transient through its ConnectionError
+    base: no class in ``_TRANSIENT_DB_EXC`` is a TypeError today, so this stands in for a
+    future widening of that tuple."""
+
+
+_OUTAGE_ERRORS = [
+    pytest.param(TimeoutError("t"), id="TimeoutError"),
+    pytest.param(ConnectionRefusedError("r"), id="ConnectionRefusedError"),
+    pytest.param(socket.gaierror("dns"), id="gaierror"),
+    pytest.param(_exc.CannotConnectNowError("57P03"), id="CannotConnectNow-57P03"),
+    pytest.param(_exc.AdminShutdownError("57P01"), id="AdminShutdown-57P01"),
+    pytest.param(_exc.TooManyConnectionsError("53300"), id="TooManyConnections-53300"),
+    pytest.param(_exc.OutOfMemoryError("53200"), id="OutOfMemory-53200"),
+    pytest.param(_exc.InterfaceError("connection is closed"), id="InterfaceError"),
+]
+_NOT_OUTAGE_ERRORS = [
+    pytest.param(_exc.DiskFullError("53100"), id="DiskFull-53100"),
+    pytest.param(_exc.ConfigurationLimitExceededError("53400"), id="ConfigLimit-53400"),
+    pytest.param(_exc.QueryCanceledError("57014"), id="QueryCanceled-57014"),
+    pytest.param(_exc.UniqueViolationError("23505"), id="UniqueViolation-23505"),
+    pytest.param(_exc.DataError("22000"), id="DataError-22000"),
+    # An InterfaceError by class (transient) and a ValueError (a bad value): never held.
+    pytest.param(asyncpg.exceptions._base.DataError("bad value"), id="base-DataError"),
+    pytest.param(ValueError("v"), id="ValueError"),
+    pytest.param(TypeError("t"), id="TypeError"),
+    pytest.param(_TransientTypeError("bad value"), id="transient-TypeError"),
+    pytest.param(aiohttp.ClientConnectionResetError("not postgres"), id="aiohttp-reset"),
+]
+
+
+class TestIsOutageDbError:
+    """Which errors start a flush hold (spec Part 3.2): a Neon outage, nothing the owner or
+    the row data decides. Every case is a real asyncpg class."""
+
+    @pytest.mark.parametrize("exc", _OUTAGE_ERRORS)
+    def test_outage_errors_start_a_hold(self, exc):
+        assert db.is_outage_db_error(exc) is True
+
+    @pytest.mark.parametrize("exc", _NOT_OUTAGE_ERRORS)
+    def test_other_errors_do_not(self, exc):
+        assert db.is_outage_db_error(exc) is False
+
+    def test_the_transient_type_error_stand_in_is_transient_by_class(self):
+        """The case above only means something if the predicate it narrows says True."""
+        assert is_transient_db_error(_TransientTypeError("bad value"))
+
+    def test_the_sqlstates_are_exactly_out_of_memory_and_too_many_connections(self):
+        assert db._OUTAGE_SQLSTATES == ("53200", "53300")
+
+    @pytest.mark.parametrize(
+        ("sqlstate", "expected"),
+        [("53200", True), ("53300", True), ("53100", False), ("53400", False)],
+    )
+    def test_an_unlisted_sqlstate_read_off_the_wire_is_judged_by_its_text(self, sqlstate, expected):
+        """``PostgresError.new`` sets ``sqlstate`` on the instance from the server's ``C``
+        field, as it does for a code asyncpg has no class for."""
+        exc = _exc.PostgresError.new({"C": sqlstate, "M": "from the wire"})
+
+        assert db.is_outage_db_error(exc) is expected
+
+    def test_a_postgres_error_with_no_sqlstate_is_not_an_outage(self):
+        exc = _exc.UnknownPostgresError("no code")
+        assert exc.sqlstate is None
+
+        assert db.is_outage_db_error(exc) is False
+
+
 class TestBulkInsertRetry:
     @pytest.mark.asyncio
     async def test_retries_after_transient_timeout_then_succeeds(self):

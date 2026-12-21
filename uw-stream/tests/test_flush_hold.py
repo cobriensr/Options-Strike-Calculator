@@ -1,0 +1,853 @@
+"""Tests for the flush hold: an opted-in handler holds a failed batch through a Neon outage.
+
+Spec: docs/superpowers/specs/2026-12-20-uw-stream-lease-acquire-and-flush-hold-design.md,
+Part 3 (the mechanism in ``Handler``). No real handler opts in during this phase, so the
+tests drive a test-local ``_Held`` handler with ``hold_on_outage`` set, whose ``_flush``
+follows a script of outcomes (an exception to raise, or ``"ok"``).
+
+The waits are patched at ``base_mod.pause_or_stop`` (see the ``pauses`` fixture), the wall
+clock at ``base_mod.datetime`` (``wall``) and the monotonic clock at ``base_mod.time``
+(``clock``); nothing sleeps. Every database error is a real asyncpg class, so ``sqlstate``
+is set as in production. No test touches a database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import asyncpg.exceptions
+import asyncpg.exceptions._base
+import pytest
+
+import handlers.base as base_mod
+from conftest import retry_policy
+from handlers.base import Handler
+from state import state
+
+_exc = asyncpg.exceptions
+
+_HANDLER = "flush-hold-test"
+_FLUSH_TAGS = {"component": "handler", "channel": _HANDLER, "stage": "flush"}
+_HOLD_TAGS = {"component": "handler", "channel": _HANDLER, "stage": "hold"}
+_T0 = datetime(2026, 12, 21, 15, 0, tzinfo=UTC)
+
+_DEFAULT_POLICY = (False, False, False)  # (refusal, connection_only, single)
+_SINGLE_ATTEMPT = (False, False, True)
+
+
+def _outage() -> Exception:
+    return _exc.CannotConnectNowError("57P03")
+
+
+def _rows(n: int) -> list[tuple]:
+    return [(seq,) for seq in range(n)]
+
+
+@pytest.fixture
+def reports(monkeypatch):
+    """A clean handlers map; Sentry captures and log lines recorded, not sent.
+
+    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``, ``messages``
+    every ``capture_message`` call as ``(msg, kwargs)``, ``errors`` and ``infos`` every
+    ``log.error`` and ``log.info`` call as ``(msg, extra)``, and ``retry_warnings`` the
+    keyword arguments of every ``rate_limited_log.warning`` call.
+    """
+    saved = dict(state.handlers)
+    state.handlers.clear()
+    seen = SimpleNamespace(captured=[], messages=[], errors=[], infos=[], retry_warnings=[])
+    monkeypatch.setattr(
+        base_mod, "capture_exception", lambda exc, **kw: seen.captured.append((exc, kw))
+    )
+    monkeypatch.setattr(
+        base_mod, "capture_message", lambda msg, **kw: seen.messages.append((msg, kw))
+    )
+    monkeypatch.setattr(
+        base_mod.log, "error", lambda msg, *_a, **kw: seen.errors.append((msg, kw.get("extra")))
+    )
+    monkeypatch.setattr(
+        base_mod.log, "info", lambda msg, *_a, **kw: seen.infos.append((msg, kw.get("extra")))
+    )
+    monkeypatch.setattr(
+        base_mod,
+        "rate_limited_log",
+        SimpleNamespace(warning=lambda **kw: seen.retry_warnings.append(kw)),
+    )
+    yield seen
+    state.handlers.clear()
+    state.handlers.update(saved)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """``handlers.base``'s monotonic clock, at ``clock.t`` until the test moves it."""
+    now = SimpleNamespace(t=1_000.0)
+    monkeypatch.setattr(base_mod, "time", SimpleNamespace(monotonic=lambda: now.t))
+    return now
+
+
+@pytest.fixture
+def wall(monkeypatch):
+    """``handlers.base``'s ``datetime``, whose ``now(tz)`` gives the next of ``wall.times``.
+
+    ``wall.tz`` records the zone each call asked for. An empty script raises, so a call
+    the test did not expect fails loudly.
+    """
+    script = SimpleNamespace(times=[], tz=[])
+
+    def now(tz=None):
+        script.tz.append(tz)
+        return script.times.pop(0)
+
+    monkeypatch.setattr(base_mod, "datetime", SimpleNamespace(now=now))
+    return script
+
+
+@pytest.fixture
+def pauses(monkeypatch, clock):
+    """``base_mod.pause_or_stop``, recording each wait's ``seconds`` in ``pauses.seconds``.
+
+    ``pauses.mode`` is ``"return"`` (the default: advance ``clock`` by the wait and give
+    back ``stop.is_set()`` at once), ``"wait"`` (wait for the stop event, then give back
+    True) or ``"never"`` (wait on an event nobody sets, so only a cancel ends it).
+    """
+    rec = SimpleNamespace(seconds=[], mode="return")
+
+    async def pause_or_stop(stop: asyncio.Event, seconds: float) -> bool:
+        rec.seconds.append(seconds)
+        if rec.mode == "wait":
+            await stop.wait()
+            return True
+        if rec.mode == "never":
+            await asyncio.Event().wait()
+        clock.t += seconds
+        return stop.is_set()
+
+    monkeypatch.setattr(base_mod, "pause_or_stop", pause_or_stop)
+    return rec
+
+
+class _Held(Handler):
+    """Opted in to the hold and to the split. ``_flush`` follows ``script``.
+
+    Each call takes the next outcome of ``script``: an exception is raised, ``"ok"`` or an
+    empty script writes. A call that holds a seq in ``bad`` raises a client-side
+    ``DataError`` after the script. ``calls`` records each call's seqs, ``policies`` the
+    retry contexts it ran in (``conftest.retry_policy``), ``written`` the seqs written. A
+    write returns ``len(rows)``, or ``inserted`` when that is set. ``on_call`` runs first on
+    every call and may block.
+    """
+
+    hold_on_outage = True
+    isolate_bad_rows = True
+
+    def __init__(self, *script: Exception | str, name: str = _HANDLER) -> None:
+        super().__init__(name=name)
+        self.script: list[Exception | str] = list(script)
+        self.bad: set[int] = set()
+        self.inserted: int | None = None
+        self.on_call: Callable[[list[int]], Awaitable[None]] | None = None
+        self.calls: list[list[int]] = []
+        self.policies: list[tuple[bool, bool, bool]] = []
+        self.written: list[int] = []
+
+    def _transform(self, payload: dict) -> tuple | None:
+        return (payload["seq"],)
+
+    async def _flush(self, rows: list[tuple]) -> int:
+        seqs = [row[0] for row in rows]
+        self.calls.append(seqs)
+        self.policies.append(retry_policy())
+        if self.on_call is not None:
+            await self.on_call(seqs)
+        outcome = self.script.pop(0) if self.script else "ok"
+        if isinstance(outcome, Exception):
+            raise outcome
+        if bad := [seq for seq in seqs if seq in self.bad]:
+            raise _exc.DataError(f"invalid input in rows {bad}")
+        self.written.extend(seqs)
+        return len(rows) if self.inserted is None else self.inserted
+
+
+class _NotOptedIn(_Held):
+    hold_on_outage = False
+
+
+async def _until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
+    """Poll until ``predicate()`` holds; fail with a plain message, not a hang."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            pytest.fail("condition not reached within the timeout")
+        await asyncio.sleep(0.005)
+
+
+async def _cancel(task: asyncio.Task) -> None:
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(BaseException):
+        await task
+
+
+def _start(monkeypatch, h: Handler, batch_size: int = 5) -> asyncio.Task:
+    """Run the real consumer; a batch is ``batch_size`` rows, and no timed flush fires."""
+    monkeypatch.setattr(h, "_batch_size", batch_size)
+    monkeypatch.setattr(h, "_batch_interval", 60.0)
+    return asyncio.create_task(h.run())
+
+
+async def _enqueue(h: Handler, seqs: range) -> None:
+    for seq in seqs:
+        await h.enqueue({"seq": seq})
+
+
+def _assert_lost_as_today(reports, exc: BaseException, batch_size: int) -> None:
+    """Today's report of a failed flush: one capture, one ``flush failed`` line."""
+    assert reports.captured == [(exc, {"tags": _FLUSH_TAGS, "context": {"batch_size": batch_size}})]
+    assert reports.errors == [
+        ("flush failed", {"channel": _HANDLER, "batch_size": batch_size, "err": str(exc)})
+    ]
+    metrics = state.handler(_HANDLER)
+    assert metrics.lost_rows == batch_size
+    assert metrics.write_count == 0
+
+
+def _hold_messages(reports) -> list[tuple[str, dict]]:
+    """The ``stage=hold`` Sentry messages, leaving out a drain deadline event."""
+    return [(msg, kw) for msg, kw in reports.messages if kw["tags"]["stage"] == "hold"]
+
+
+def test_the_owner_numbers():
+    """Spec Part 3.3: wait 1, 2, 4, 8, 15, then 30 s; and nothing opts in by default."""
+    assert base_mod.HOLD_BACKOFF_S == (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+    assert Handler.hold_on_outage is False
+
+
+# ----------------------------------------------------------------------
+# The hold at concurrency 1: retries, gauges, reports
+# ----------------------------------------------------------------------
+
+
+async def test_an_outage_holds_the_batch_and_writes_it_once_on_recovery(reports, pauses):
+    h = _Held(_outage(), _outage(), _outage(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    m = state.handler(h.name)
+    assert pauses.seconds == [1, 2, 4]
+    assert h.written == [0, 1, 2, 3, 4]
+    assert h.calls == [[0, 1, 2, 3, 4]] * 4  # the first write and three retries
+    assert (m.lost_rows, m.write_count, m.write_attempted) == (0, 5, 5)
+    assert (m.held_rows, m.held_since, m.held_retries, m.flushes) == (0, None, 2, 4)
+    assert m.flush_rows == 20
+    assert len(reports.messages) == 1
+    msg, kw = reports.messages[0]
+    assert msg == "uw-stream flush held: database unavailable"
+    assert kw["level"] == "warning"
+    assert kw["tags"] == _HOLD_TAGS
+    assert kw["context"] == {
+        "err_type": "CannotConnectNowError",
+        "sqlstate": "57P03",
+        "batch_size": 5,
+    }
+    assert reports.infos == [
+        (
+            "flush hold recovered",
+            {"channel": _HANDLER, "batch_size": 5, "held_s": 7.0, "retries": 3},
+        )
+    ]
+    assert reports.captured == []  # no per-attempt flush-failed capture
+    assert reports.errors == []
+
+
+async def test_the_first_write_keeps_the_default_retry_and_each_retry_is_one_attempt(
+    reports, pauses
+):
+    """The first write runs as today. A retry runs under ``single_attempt()``, so the hold
+    loop alone sets the pace and a retry cannot add its own backoff."""
+    h = _Held(_outage(), _outage(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert h.policies == [_DEFAULT_POLICY, _SINGLE_ATTEMPT, _SINGLE_ATTEMPT]
+
+
+async def test_the_gauges_show_the_hold_while_it_waits(reports, pauses, wall):
+    wall.times = [_T0]
+    h = _Held(_outage(), _outage(), _outage(), "ok")
+    m = state.handler(h.name)
+    seen: list[tuple[int, str | None, int]] = []
+
+    async def snapshot(_seqs: list[int]) -> None:
+        seen.append((m.held_rows, m.held_since, m.held_retries))
+
+    h.on_call = snapshot
+
+    await h._safe_flush(_rows(5))
+
+    held = (5, _T0.isoformat())
+    assert seen == [(0, None, 0), (*held, 0), (*held, 1), (*held, 2)]
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 2)
+    assert wall.tz == [UTC]
+
+
+async def test_the_gauges_stay_up_while_the_wait_lasts(reports, pauses, wall):
+    pauses.mode = "never"
+    wall.times = [_T0]
+    h = _Held(_outage())
+    m = state.handler(h.name)
+
+    task = asyncio.create_task(h._safe_flush(_rows(5)))
+    await _until(lambda: pauses.seconds == [1])
+
+    assert (m.held_rows, m.held_since, m.lost_rows) == (5, _T0.isoformat(), 0)
+    await _cancel(task)
+    assert (m.held_rows, m.held_since) == (0, None)
+
+
+async def test_the_backoff_holds_at_thirty_seconds(reports, pauses):
+    h = _Held(*[_outage() for _ in range(9)], "ok")  # the first write and 8 retries fail
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == [1, 2, 4, 8, 15, 30, 30, 30, 30]
+    assert h.written == [0, 1, 2, 3, 4]
+    m = state.handler(h.name)
+    assert (m.held_retries, m.lost_rows, m.write_count) == (8, 0, 5)
+
+
+async def test_each_failed_retry_logs_through_the_rate_limiter_and_sends_nothing(reports, pauses):
+    h = _Held(_outage(), _outage(), _outage(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert len(reports.retry_warnings) == 2  # the two retries that failed
+    for retry, warning in enumerate(reports.retry_warnings, start=1):
+        assert (warning["scope"], warning["kind"], warning["key"]) == (
+            "handler",
+            "flush_hold_retry",
+            _HANDLER,
+        )
+        assert warning["extra"]["channel"] == _HANDLER
+        assert warning["extra"]["retry"] == retry
+        assert warning["extra"]["err_type"] == "CannotConnectNowError"
+    assert len(reports.messages) == 1  # only the hold's own report
+    assert reports.captured == []
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: _exc.OutOfMemoryError("53200"), id="OutOfMemory-53200"),
+        pytest.param(lambda: _exc.TooManyConnectionsError("53300"), id="TooManyConnections-53300"),
+        pytest.param(lambda: TimeoutError("command_timeout"), id="TimeoutError"),
+    ],
+)
+async def test_these_errors_are_held(make, reports, pauses):
+    h = _Held(make(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == [1]
+    assert h.written == [0, 1, 2, 3, 4]
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.write_count, m.held_rows) == (0, 5, 0)
+    assert len(_hold_messages(reports)) == 1
+    assert reports.captured == []
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: _exc.DiskFullError("53100"), id="DiskFull-53100"),
+        pytest.param(lambda: _exc.ConfigurationLimitExceededError("53400"), id="ConfigLimit-53400"),
+        pytest.param(lambda: asyncpg.exceptions._base.DataError("bad value"), id="base-DataError"),
+        pytest.param(lambda: _exc.DeadlockDetectedError("40P01"), id="Deadlock-40P01"),
+    ],
+)
+async def test_these_errors_are_lost_as_today(make, reports, pauses):
+    error = make()
+    h = _Held(error)
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == []
+    assert h.calls == [[0, 1, 2, 3, 4]]  # no retry, no split
+    _assert_lost_as_today(reports, error, 5)
+    assert reports.messages == []
+    m = state.handler(h.name)
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
+
+
+_SPENDING_LIMIT = "SPENDING_LIMIT_EXCEEDED: the project reached its limit"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(
+            lambda: _exc.PostgresError.new(
+                {"C": "57P03", "M": "the compute is suspended", "D": _SPENDING_LIMIT}
+            ),
+            id="in-the-detail",
+        ),
+        pytest.param(
+            lambda: _exc.CannotConnectNowError(_SPENDING_LIMIT),
+            id="in-the-message-detail-None",
+        ),
+    ],
+)
+async def test_a_spending_limit_suspension_is_held_and_reported_as_an_error(make, reports, pauses):
+    error = make()
+    assert error.sqlstate == "57P03"
+    h = _Held(error, "ok")
+
+    await h._safe_flush(_rows(5))
+
+    assert h.written == [0, 1, 2, 3, 4]  # held, then written once the owner raises the limit
+    ((msg, kw),) = reports.messages
+    assert msg == "uw-stream flush held: Neon spending limit reached"
+    assert kw["level"] == "error"
+    assert kw["tags"] == {**_HOLD_TAGS, "reason": "neon_spending_limit"}
+    assert kw["context"]["sqlstate"] == "57P03"
+    assert kw["context"]["err_type"] == "CannotConnectNowError"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: _exc.CannotConnectNowError("starting up"), id="57P03-other-text"),
+        pytest.param(lambda: _exc.TooManyConnectionsError(_SPENDING_LIMIT), id="other-sqlstate"),
+    ],
+)
+async def test_the_spending_limit_report_needs_57p03_and_its_text(make, reports, pauses):
+    h = _Held(make(), "ok")
+
+    await h._safe_flush(_rows(5))
+
+    ((msg, kw),) = reports.messages
+    assert msg == "uw-stream flush held: database unavailable"
+    assert kw["level"] == "warning"
+    assert kw["tags"] == _HOLD_TAGS
+
+
+async def test_a_retry_that_returns_a_count_adds_that_count_to_write_count(reports, pauses):
+    h = _Held(_outage(), "ok")
+    h.inserted = 3  # DO NOTHING skipped two rows it already had
+
+    await h._safe_flush(_rows(5))
+
+    m = state.handler(h.name)
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (5, 3, 0)
+
+
+async def test_overlapping_holds_sum_the_gauges_and_report_once(reports, pauses, wall):
+    """At concurrency 2 two holds can overlap: ``held_rows`` is their sum and
+    ``held_since`` the oldest start. Only a hold that starts at 0 reports."""
+    pauses.mode = "never"
+    later = _T0 + timedelta(minutes=1)
+    wall.times = [_T0, later, _T0 + timedelta(minutes=2)]
+    h = _Held(_outage(), _outage(), _outage())
+    m = state.handler(h.name)
+
+    first = asyncio.create_task(h._safe_flush(_rows(3)))
+    await _until(lambda: m.held_rows == 3)
+    second = asyncio.create_task(h._safe_flush(_rows(4)))
+    await _until(lambda: m.held_rows == 7)
+
+    assert m.held_since == _T0.isoformat()
+    assert len(_hold_messages(reports)) == 1
+    await _cancel(first)
+    assert (m.held_rows, m.held_since) == (4, later.isoformat())
+    await _cancel(second)
+    assert (m.held_rows, m.held_since) == (0, None)
+
+    third = asyncio.create_task(h._safe_flush(_rows(2)))  # back from 0: a new hold reports
+    await _until(lambda: m.held_rows == 2)
+    assert len(_hold_messages(reports)) == 2
+    await _cancel(third)
+
+
+# ----------------------------------------------------------------------
+# A retry that fails differently
+# ----------------------------------------------------------------------
+
+
+async def test_a_row_data_error_on_a_retry_takes_the_split(reports, pauses):
+    h = _Held(_outage())
+    h.bad = {2}
+
+    await h._safe_flush(_rows(5))
+
+    assert h.written == [0, 1, 3, 4]
+    assert h.calls == [
+        [0, 1, 2, 3, 4],  # the first write
+        [0, 1, 2, 3, 4],  # the retry, which failed on the bad row
+        [0, 1],  # the split: halves, not repeating the retry
+        [2, 3, 4],
+        [2],
+        [3, 4],
+    ]
+    m = state.handler(h.name)
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (5, 4, 1)
+    assert (m.held_rows, m.held_since) == (0, None)
+    assert (m.flushes, m.flush_rows) == (2, 10)  # the first write, and the retry with its split
+    assert [kw["tags"]["stage"] for _, kw in reports.messages] == ["hold"]
+    ((error, kw),) = reports.captured
+    assert isinstance(error, _exc.DataError)
+    assert kw["tags"] == _FLUSH_TAGS
+    assert kw["context"]["lost_rows"] == 1
+    assert kw["context"]["sample"] == str((2,))
+
+
+async def test_another_error_on_a_retry_is_lost_as_today(reports, pauses):
+    boom = RuntimeError("boom")
+    h = _Held(_outage(), boom)
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == [1]
+    assert h.written == []
+    _assert_lost_as_today(reports, boom, 5)
+    assert [kw["tags"]["stage"] for _, kw in reports.messages] == ["hold"]
+    m = state.handler(h.name)
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
+    assert (m.flushes, m.write_attempted) == (2, 5)  # one record for the first write, one here
+    assert reports.infos == []  # no "recovered" line
+
+
+async def test_a_retry_that_unwinds_a_cancel_is_not_a_failed_retry(reports, pauses):
+    """asyncpg raises InterfaceError while a cancelled query unwinds. That is the cancel
+    we asked for: not counted as a retry, not lost, and the hold leaves the gauges clean."""
+    h = _Held(_outage())
+    in_retry = asyncio.Event()
+    unwound = False
+
+    async def block_the_retry(_seqs: list[int]) -> None:
+        nonlocal unwound
+        if len(h.calls) < 2:
+            return  # the first write
+        in_retry.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if unwound:
+                raise  # only the first cancel unwinds as an InterfaceError
+            unwound = True
+            raise _exc.InterfaceError("connection is closed") from None
+
+    h.on_call = block_the_retry
+    task = asyncio.create_task(h._safe_flush(_rows(5)))
+    await asyncio.wait_for(in_retry.wait(), timeout=2.0)
+
+    task.cancel()
+    with pytest.raises(_exc.InterfaceError):
+        # A hold that took the error for an outage would go on to a second retry, and
+        # this wait would time out.
+        await asyncio.wait_for(task, timeout=2.0)
+
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.held_retries, m.write_count) == (0, 0, 0)
+    assert (m.held_rows, m.held_since) == (0, None)
+    assert reports.captured == []
+    assert reports.errors == []
+    assert h._handed_back == []
+
+
+# ----------------------------------------------------------------------
+# A stop: hand the batch back for the drain
+# ----------------------------------------------------------------------
+
+
+async def test_a_first_write_that_fails_after_stopping_is_handed_back(reports, pauses):
+    h = _Held(_outage())
+    h._stopping = True
+    rows = _rows(5)
+
+    await h._safe_flush(rows)
+
+    assert h._handed_back == rows  # a flat list of rows, extended not appended
+    assert h._hand_back_closed is False
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.write_attempted, m.write_count, m.flushes) == (0, 5, 0, 1)
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
+    assert reports.messages == []
+    assert reports.captured == []
+    assert pauses.seconds == []
+
+
+async def test_a_stop_during_the_wait_hands_the_batch_back_without_another_write(reports, pauses):
+    pauses.mode = "wait"
+    h = _Held(_outage())
+    m = state.handler(h.name)
+    task = asyncio.create_task(h._safe_flush(_rows(5)))
+    await _until(lambda: m.held_rows == 5)
+
+    h._stopping = True
+    h._stop_requested.set()
+    await task
+
+    assert h._handed_back == _rows(5)
+    assert h.calls == [[0, 1, 2, 3, 4]]  # only the first write: no retry after the stop
+    assert (m.lost_rows, m.held_rows, m.held_since, m.held_retries) == (0, 0, None, 0)
+    assert reports.infos == []  # not "recovered"
+
+
+async def test_a_stop_set_during_a_failed_retry_hands_the_batch_back_at_the_next_wait(
+    reports, pauses
+):
+    h = _Held(_outage(), _outage(), "ok")
+
+    async def stop_during_the_retry(_seqs: list[int]) -> None:
+        if len(h.calls) == 2:
+            h._stopping = True
+            h._stop_requested.set()
+
+    h.on_call = stop_during_the_retry
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == [1, 2]
+    assert h.calls == [[0, 1, 2, 3, 4]] * 2  # no third write
+    assert h._handed_back == _rows(5)
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.held_rows, m.held_since, m.held_retries) == (0, 0, None, 1)
+
+
+async def test_a_first_write_that_fails_during_a_drain_is_written_once_by_it(
+    reports, pauses, monkeypatch
+):
+    h = _Held(_outage())
+    gate = asyncio.Event()
+
+    async def hold_the_first_write(_seqs: list[int]) -> None:
+        await gate.wait()
+
+    h.on_call = hold_the_first_write
+    consumer = _start(monkeypatch, h)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: h.calls == [[0, 1, 2, 3, 4]])
+        await _enqueue(h, range(5, 7))
+        drain = asyncio.create_task(h.drain(deadline_s=5.0))
+        await _until(lambda: h._stopping)
+
+        gate.set()  # the first write now raises the outage, with the drain running
+        flushed = await drain
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 7
+    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6]]  # handed back ahead of the queue
+    assert h.written == [0, 1, 2, 3, 4, 5, 6]  # each row once
+    m = state.handler(h.name)
+    assert (m.lost_rows, m.write_count, m.held_rows) == (0, 7, 0)
+    assert h._handed_back == []
+    assert h._hand_back_closed is True
+    assert reports.messages == []  # no stage=hold message: it never held
+    assert reports.captured == []
+    assert pauses.seconds == []
+
+
+async def test_a_drain_during_a_hold_writes_the_batch_once_before_newer_rows(
+    reports, pauses, monkeypatch
+):
+    pauses.mode = "wait"
+    h = _Held(_outage())
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: m.held_rows == 5)
+        await _enqueue(h, range(5, 8))
+
+        flushed = await h.drain(deadline_s=5.0)
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 8
+    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7]]
+    assert h.written == [0, 1, 2, 3, 4, 5, 6, 7]  # the held batch first, each row once
+    assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 8, 0, None)
+    assert len(_hold_messages(reports)) == 1
+    assert reports.captured == []
+
+
+async def test_at_concurrency_two_the_hand_back_goes_ahead_of_the_rows_the_consumer_built(
+    reports, pauses, monkeypatch
+):
+    """A flush task holds batch 0-4 while the consumer, free at concurrency 2, builds the
+    newer rows 5-7 into ``_batch``. The drain writes the handed-back rows first, so a
+    last-write-wins key keeps the newer row."""
+
+    class _TwoWriters(_Held):
+        flush_concurrency = 2
+
+    pauses.mode = "wait"
+    h = _TwoWriters(_outage())
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: m.held_rows == 5)
+        await _enqueue(h, range(5, 8))
+        await _until(lambda: h._batch == [(5,), (6,), (7,)])
+
+        flushed = await h.drain(deadline_s=5.0)
+    finally:
+        await _cancel(consumer)
+
+    assert flushed == 8
+    assert h.calls == [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7]]
+    assert h.written == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 8, 0, None)
+    assert h._handed_back == []
+
+
+async def test_an_outage_in_the_final_flush_is_lost_as_today(reports, pauses):
+    """Review Focus 1. The drain's own final flush runs with ``_stopping`` set. Its rows
+    must not be handed back: nothing writes or counts what is handed back after the drain
+    has moved the hand-back into its batch."""
+    h = _Held(_outage())
+    h._stopped.set()  # no consumer was started
+    await _enqueue(h, range(4))
+    error = h.script[0]
+
+    await h.drain(deadline_s=5.0)
+
+    assert h._handed_back == []
+    _assert_lost_as_today(reports, error, 4)
+    assert reports.messages == []
+    assert pauses.seconds == []
+    assert h.calls == [[0, 1, 2, 3]]  # one attempt, no retry
+
+
+async def test_a_write_after_the_hand_back_closes_is_lost_as_today(reports, pauses):
+    """NightHold's held write and Periscope's finalize run after ``super()._drain_inner()``.
+    A hand-back made then would sit in ``_handed_back`` with nothing to write it."""
+
+    class _AfterSuper(_Held):
+        async def _drain_inner(self) -> int:
+            flushed = await super()._drain_inner()
+            await self._safe_flush(_rows(3))
+            return flushed
+
+    error = _outage()
+    h = _AfterSuper(error)
+    h._stopped.set()
+
+    await h.drain(deadline_s=5.0)
+
+    assert h._handed_back == []
+    _assert_lost_as_today(reports, error, 3)
+    assert reports.messages == []  # no stage=hold message
+    assert pauses.seconds == []
+
+
+async def test_write_attempted_counts_the_first_write_and_the_drain(reports, pauses):
+    h = _Held(_outage())
+    h._stopping = True
+    await h._safe_flush(_rows(5))  # fails and is handed back
+    h._stopped.set()
+
+    await h.drain(deadline_s=5.0)
+
+    m = state.handler(h.name)
+    assert h.written == [0, 1, 2, 3, 4]
+    assert (m.write_attempted, m.write_count, m.lost_rows) == (10, 5, 0)  # 2 * 5, not 5
+
+
+# ----------------------------------------------------------------------
+# The drain deadline
+# ----------------------------------------------------------------------
+
+
+async def test_the_drain_deadline_during_a_hold_counts_the_rows_lost_once(
+    reports, pauses, monkeypatch
+):
+    pauses.mode = "never"
+    h = _Held(_outage())
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: m.held_rows == 5)
+
+        assert await h.drain(deadline_s=0.05) == 0
+        await _until(lambda: consumer.done())  # the drain cancelled it; the hold unwinds
+    finally:
+        await _cancel(consumer)
+
+    ((_msg, kw),) = [(msg, kw) for msg, kw in reports.messages if "drain deadline" in msg]
+    assert kw["tags"]["stage"] == "consumer_busy"
+    assert kw["context"]["in_memory_batch"] == 5
+    assert kw["context"]["lost_rows"] == 5  # counted once, here
+    assert (m.held_rows, m.held_since) == (0, None)
+    assert m.lost_rows == 0  # the hold's unwind adds nothing to it
+    assert h._handed_back == []
+
+
+async def test_the_drain_deadline_after_a_hand_back_counts_the_handed_back_rows(
+    reports, pauses, monkeypatch
+):
+    pauses.mode = "wait"
+    ticking = asyncio.Event()
+
+    class _BlockedTick(_Held):
+        async def _on_tick(self) -> None:
+            if self._handed_back:
+                ticking.set()
+                await asyncio.Event().wait()
+
+    h = _BlockedTick(_outage())
+    m = state.handler(h.name)
+    consumer = _start(monkeypatch, h)
+    try:
+        await _enqueue(h, range(5))
+        await _until(lambda: m.held_rows == 5)
+
+        drain = asyncio.create_task(h.drain(deadline_s=0.2))
+        await asyncio.wait_for(ticking.wait(), timeout=2.0)  # handed back; the tick never ends
+        assert h._handed_back == _rows(5)
+        assert await drain == 0
+    finally:
+        await _cancel(consumer)
+
+    ((_msg, kw),) = [(msg, kw) for msg, kw in reports.messages if "drain deadline" in msg]
+    assert kw["context"]["in_memory_batch"] == 5  # the handed-back rows, not in _batch
+    assert kw["context"]["lost_rows"] == 5
+    assert (m.held_rows, m.held_since) == (0, None)
+
+
+# ----------------------------------------------------------------------
+# Not opted in
+# ----------------------------------------------------------------------
+
+
+async def test_a_handler_that_has_not_opted_in_loses_the_batch_as_today(reports, pauses):
+    error = _outage()
+    h = _NotOptedIn(error)
+
+    await h._safe_flush(_rows(5))
+
+    assert pauses.seconds == []
+    assert h.calls == [[0, 1, 2, 3, 4]]
+    _assert_lost_as_today(reports, error, 5)
+    assert reports.messages == []
+    m = state.handler(h.name)
+    assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 0)
+    assert h._handed_back == []
+
+
+async def test_a_handler_that_has_not_opted_in_does_not_hand_back_after_stopping(reports, pauses):
+    error = _outage()
+    h = _NotOptedIn(error)
+    h._stopping = True
+
+    await h._safe_flush(_rows(5))
+
+    assert h._handed_back == []
+    _assert_lost_as_today(reports, error, 5)

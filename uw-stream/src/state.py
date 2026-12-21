@@ -53,7 +53,11 @@ class HandlerMetrics:
     Every handler registers a zeroed row at construction.
 
     ``write_attempted`` counts every row the handler tried to flush
-    (i.e. the size of the batch passed into the bulk-insert helper).
+    (i.e. the size of the batch passed into the bulk-insert helper). It counts
+    first attempts and drain attempts, not distinct rows: a batch held through an
+    outage is counted once at its first write, its retries add nothing, and a
+    batch handed back to the shutdown drain is counted again by the drain's final
+    flush, which is a new attempt.
     ``write_count`` counts the rows the database actually inserted /
     updated, parsed from asyncpg's ``"INSERT 0 N"`` status string. The
     delta ``write_attempted - write_count`` is the dedup rate — useful
@@ -84,12 +88,17 @@ class HandlerMetrics:
     hold either unit.
 
     ``held_rows``, ``held_since`` and ``held_retries`` are the gauges of a handler
-    that holds rows overnight (``NightHoldHandler``); they stay 0, None and 0 for
-    every other handler. ``held_rows`` is how many rows it holds now, unwritten,
+    that holds rows, and cover two kinds of hold; they stay 0, None and 0 for a
+    handler that does neither. ``NightHoldHandler`` holds rows overnight. A handler
+    with ``hold_on_outage`` holds a batch whose write failed because Neon is down
+    or full (``Handler._hold_batch``). ``held_rows`` is how many rows it holds
+    now, unwritten (summed over every hold running at once, two at concurrency 2),
     and ``held_since`` the UTC time (ISO 8601) the oldest of them was held, None
-    while it holds none. ``held_retries`` counts the held writes that failed with
-    a transient error and were put back for a retry 60 s later. All three are on
-    ``/metrics``, so rows held overnight are never mistaken for rows lost.
+    while it holds none. ``held_retries`` counts the held writes that failed and
+    were put back for a retry: for the night hold, a transient error retried 60 s
+    later; for an outage hold, each retry that failed with an outage error, after
+    a wait of 1 s growing to 30 s. All three are on ``/metrics``, so rows held
+    overnight or through an outage are never mistaken for rows lost.
 
     ``dupes_dropped`` and ``single_copy`` are the redundant-socket counters of
     the option-trade handlers (``option_trades`` and the Interval B/A
