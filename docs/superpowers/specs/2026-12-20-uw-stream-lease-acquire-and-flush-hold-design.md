@@ -462,6 +462,12 @@ five-file phase limit is a soft rule in this repo.
 - **Phase 3:** pushed 2026-12-21 15:50 CT, `8ebbebcd9..d0a0878e4` (7 commits). The phase review found that a
   hand-back could carry a split's bad row into a shared drain slice and lose newer rows. Part 3 step 5 now writes
   each hand-back as a slice of its own. Deploy SUCCESS, lease handoff 0.65 s, no warn or error lines.
+- **Phase 4:** pushed 2026-12-21 17:43 CT, `8e99a55fa..df8c7918a` (9 commits). The whole-branch review found no
+  Critical or Important issue; two README sentences were corrected. Deploy SUCCESS, lease handoff 0.65 s, no warn or
+  error lines, uw-stream CI green.
+- **After Phase 4:** a hold that started on another error never sent the spending-limit report, so Sentry rule
+  6550371 (created 2026-12-21, emails the owner on `reason=neon_spending_limit`) would stay silent. The owner chose
+  the fix the same evening: a held retry that meets the limit sends the report (Part 3 step 6, Review log).
 
 ## Tests (written first)
 
