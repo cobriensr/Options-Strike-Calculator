@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Any
 
 import orjson
@@ -58,6 +59,30 @@ async def test_join_ack_marks_subscribed_and_skips_handler(router: Router, fake:
     await router.dispatch(_wire("flow-alerts", {"response": {}, "status": "ok"}))
     assert fake.received == []
     assert state.channel("flow-alerts").subscribed is True
+
+
+@pytest.mark.asyncio
+async def test_join_ack_records_subscribed_at(router: Router, monkeypatch):
+    """The ack's wall-clock time is what an Interval B/A handler anchors its
+    first judged bucket on. A later ack (a reconnect) moves it."""
+    first = datetime(2026, 5, 12, 15, 7, 15, tzinfo=UTC)
+    second = datetime(2026, 5, 12, 15, 9, 0, tzinfo=UTC)
+    assert state.channel("flow-alerts").subscribed_at is None
+
+    monkeypatch.setattr(router_module, "_now", lambda: first)
+    await router.dispatch(_wire("flow-alerts", {"response": {}, "status": "ok"}))
+    assert state.channel("flow-alerts").subscribed is True
+    assert state.channel("flow-alerts").subscribed_at == first
+
+    monkeypatch.setattr(router_module, "_now", lambda: second)
+    await router.dispatch(_wire("flow-alerts", {"response": {}, "status": "ok"}))
+    assert state.channel("flow-alerts").subscribed_at == second
+
+
+@pytest.mark.asyncio
+async def test_a_data_frame_does_not_set_subscribed_at(router: Router, fake: FakeHandler):
+    await router.dispatch(_wire("flow-alerts", {"x": 1}))
+    assert state.channel("flow-alerts").subscribed_at is None
 
 
 @pytest.mark.asyncio

@@ -51,9 +51,10 @@ from handlers.base import SplitOutcome
 from handlers.option_trades import _COLUMNS as _RAW_COLUMNS
 from handlers.option_trades import OptionTradesHandler
 from handlers.recent_fires import lookup_confluence, record
-from logger_setup import log
+from logger_setup import log, rate_limited_log
 from notify import build_payload, schedule_notify
 from sentry_setup import capture_exception, capture_message
+from state import state
 from utils import numbers
 
 # Hot-path lookup: column name → tuple index in the raw-tick row built
@@ -187,6 +188,16 @@ _settings_recorded = False
 _settings_failure_reported = False
 
 
+def _now() -> datetime:
+    """Wall-clock UTC: where a handler with no recorded ack time starts watching.
+
+    Module-level so tests can pin it, the same seam as ``periscope._now``. Not
+    ``utils.timestamps._now_ms``: that clock also drives ``parse_timestamp``'s
+    future-skew check.
+    """
+    return datetime.now(UTC)
+
+
 @dataclass(slots=True, frozen=True)
 class _Tick:
     """A single options trade reduced to the fields the bucket needs."""
@@ -244,11 +255,18 @@ class IntervalBAHandler(OptionTradesHandler):
     # Set here to override the True that ``OptionTradesHandler`` gives; a test pins it.
     hold_on_outage = False
 
-    # Buckets older than this many windows are pruned per-chain on
-    # every observe call. 3 = current + previous + one ahead-of-time
-    # slot for clock skew, which is generous given UW's monotonic
-    # delivery in steady state. Out-of-order ticks across more than 2
-    # windows are extremely rare and would arrive too late to alert.
+    # Buckets are pruned per-chain on every observe call, keeping the newest
+    # and the two windows before it: a bucket 3 windows behind the newest is
+    # dropped. 3 = current + previous + one ahead-of-time slot for clock skew,
+    # which is generous given UW's monotonic delivery in steady state.
+    #
+    # A late tick for a bucket no longer held is not judged (``_observe``): a
+    # bucket recreated for it would hold that one tick and be judged on it
+    # alone. The tick is still stored as a raw row. The cutoff assumes the
+    # window (``interval_ba_window_sec``, 300 s) is at least the future-skew
+    # allowance (``MAX_FUTURE_SKEW_MS``, 5 minutes): with a shorter window, one
+    # tick stamped ahead could move the newest bucket far enough to push
+    # on-time ticks below the cutoff.
     _BUCKETS_TO_KEEP = 3
 
     # Soft cap on the dedupe set. When exceeded, prune entries older
@@ -306,6 +324,15 @@ class IntervalBAHandler(OptionTradesHandler):
         # (~2s max latency, far inside the 5-min signal window).
         self._pending_alerts: list[tuple] = []
 
+        # Late ticks ``_observe`` stored but did not judge (their bucket was no
+        # longer held). A pre-start skip is not counted: see ``_watching_since``.
+        self.late_ticks_skipped = 0
+        # The time this handler began watching: it judges no bucket that began
+        # before it, because a restart leaves ``_ticks`` empty and the bucket in
+        # progress would be judged on what came after the start alone. None until
+        # the first ``_observe`` (``_begin_watching``).
+        self._watching_since: datetime | None = None
+
         # Tuning resolved once at construction. Decimal cast preserves
         # exact comparison against premium sums (which are also Decimal).
         #
@@ -357,6 +384,9 @@ class IntervalBAHandler(OptionTradesHandler):
 
     def _observe(self, payload: dict, row: tuple) -> None:
         """Update rolling state for one tick; queue alert if it fires."""
+        watching_since = self._watching_since
+        if watching_since is None:
+            watching_since = self._begin_watching()
         chain: str = row[_C["option_chain"]]
         # Guard on the OCC ROOT (authoritative contract identity), NOT the
         # underlying-symbol-derived ``ticker`` column. Production stores
@@ -391,6 +421,39 @@ class IntervalBAHandler(OptionTradesHandler):
         dedupe_key = (chain, bucket_start_epoch)
         if dedupe_key in self._fired:
             return
+
+        # A bucket that began before this handler did is not judged: a restart
+        # leaves ``_ticks`` empty, so the bucket in progress holds only what came
+        # after the start. Not counted, and no bucket is built for the tick.
+        if bucket_start_epoch < watching_since.timestamp():
+            return
+
+        # A late tick for a bucket no longer held is stored as a raw row but not
+        # judged. Building the bucket again would give it that one tick, and an
+        # ask print could then fire at 100% in a bucket whose whole ratio was 37.5%.
+        # "No longer held" covers a bucket that was pruned and one the chain never
+        # held (its earlier ticks, if any, were never seen). A bucket still held
+        # below the cutoff (a sparse chain whose prune never ran) keeps its earlier
+        # ticks and is judged below, as before.
+        held = self._ticks.get(chain)
+        if held and bucket_start_epoch not in held:
+            newest_held = max(held)
+            if bucket_start_epoch < newest_held - (self._BUCKETS_TO_KEEP - 1) * self._bucket_sec:
+                self.late_ticks_skipped += 1
+                rate_limited_log.warning(
+                    scope="interval_ba",
+                    kind="late_tick_skipped",
+                    message="interval_ba late tick skipped: its bucket is no longer held",
+                    # One window per ticker: the three handlers share this logger.
+                    key=self.name,
+                    extra={
+                        "channel": self.name,
+                        "option_chain": chain,
+                        "bucket_start_epoch": bucket_start_epoch,
+                        "newest_bucket_epoch": newest_held,
+                    },
+                )
+                return
 
         # Bucket the tick by its own bucket epoch, NOT by the contract's
         # "current" bucket. An out-of-order tick from a previous bucket
@@ -535,6 +598,36 @@ class IntervalBAHandler(OptionTradesHandler):
                 "enabled": self._enabled,
             },
         )
+
+    def _begin_watching(self) -> datetime:
+        """Fix the time this handler began watching, at its first tick, and log it.
+
+        The time its channel's join was last acked (``ChannelMetrics.subscribed_at``,
+        set by the router), else the wall clock now. Not the import time or the
+        handler's construction: boot waits out a Neon outage and the lease before any
+        socket opens, so a bucket that began after either would still be judged on a
+        few seconds of ticks. Not the first tick either, when an ack is on record:
+        SPY and QQQ options print nothing from 15:15 to 08:30 CT, so after an
+        evening deploy their first tick is at 08:30:00 and the opening bucket would
+        never be judged.
+
+        Read with ``.get``: ``state.channel`` would make an entry, and /metrics lists
+        every entry. ``main`` pre-registers each channel at boot with no ack time; it
+        falls back like a missing entry.
+        """
+        entry = state.channels.get(self.name)
+        acked_at = entry.subscribed_at if entry is not None else None
+        watching_since = acked_at if acked_at is not None else _now()
+        self._watching_since = watching_since
+        log.info(
+            "interval_ba judging starts",
+            extra={
+                "channel": self.name,
+                "watching_since": watching_since.isoformat(),
+                "source": "ack" if acked_at is not None else "first_tick",
+            },
+        )
+        return watching_since
 
     def _bounded_alert_row(self, row: tuple) -> tuple | None:
         """``row`` as it may be queued, or None when it must not be.

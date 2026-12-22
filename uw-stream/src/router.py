@@ -21,6 +21,7 @@ import asyncio
 import random
 import time
 from collections import deque
+from datetime import UTC, datetime
 from typing import Protocol
 
 import orjson
@@ -175,7 +176,9 @@ class Router:
         # with `["channel", {"response": {}, "status": "ok"}]` shortly
         # after a join frame.
         if _is_join_ack(payload):
-            state.channel(channel).subscribed = True
+            acked = state.channel(channel)
+            acked.subscribed = True
+            acked.subscribed_at = _now()
             # Debug, not info: a connect brings one per channel inside a second,
             # and Railway drops log lines past 500 a second. The connector logs
             # one line per shard (``Connector._report_join``).
@@ -219,6 +222,15 @@ class Router:
                 exc,
                 tags={"component": "router", "channel": channel},
             )
+
+
+def _now() -> datetime:
+    """Wall-clock UTC, stamped on a channel's join ack (``ChannelMetrics.subscribed_at``).
+
+    Module-level so the router's test can set the time of each ack: on Windows the clock
+    ticks every 15.6 ms, so two back-to-back acks can read the same instant.
+    """
+    return datetime.now(UTC)
 
 
 def _is_join_ack(payload: object) -> bool:

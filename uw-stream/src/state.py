@@ -35,10 +35,17 @@ class ChannelMetrics:
     named after their channel FAMILY (``option_trades`` / ``net_flow`` /
     ``gex_strike_expiry``), which is not a channel, and keying their counters
     here minted phantom ``subscribed=False`` entries the watchdog flagged (E5).
+
+    ``subscribed_at`` is the UTC wall-clock time of the channel's latest join ack,
+    set by the router beside ``subscribed = True`` and left alone by a reconnect's
+    ``subscribed = False``, so it reads as the last ack, not as the current state.
+    An Interval B/A handler reads it once, at its first tick, as the time it began
+    watching: it judges no bucket that began before it. None until the first ack.
     """
 
     subscribed: bool = False
     last_message_ts: datetime | None = None
+    subscribed_at: datetime | None = None
 
 
 @dataclass

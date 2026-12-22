@@ -71,6 +71,31 @@ for the option_trades consumer (Phase 1.4 cron), and
 `docs/superpowers/specs/uw-cron-to-websocket-migration-2026-05-02.md`
 for the cron retirement plan that depends on this service.
 
+### Interval B/A: ticks that are stored but not judged
+
+An Interval B/A handler judges a contract's 5-minute bucket on the ticks it
+has seen in it. Two kinds of tick still reach `ws_option_trades` as raw rows
+but are never judged, because the bucket they would be judged on is incomplete
+(spec `docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md`, S4):
+
+- A late tick for a bucket the contract no longer holds. A contract keeps its
+  newest bucket and the two before it, so a bucket 3 windows behind the newest
+  is dropped, and a late tick for it would rebuild the bucket from that one
+  tick: a $300,000 ask print could fire at 100% in a bucket whose whole ratio
+  was 37.5%. The handler counts these in `late_ticks_skipped` (a handler
+  attribute, not a `/metrics` field) and logs one `late_tick_skipped` warning
+  per ticker a minute, with the contract and both bucket times. A late tick for
+  a bucket the contract still holds is judged with that bucket's earlier ticks.
+- A tick in a bucket that began before the handler's channel was subscribed.
+  The handler starts watching at the router's record of the channel's last join
+  ack (`subscribed_at`), or at its first tick's wall-clock time when there is
+  none, and logs one `interval_ba judging starts` line with the time and its
+  `source` (`ack` or `first_tick`). After a restart the tick store is empty,
+  so the bucket in progress would be judged on what came after the start: after
+  a mid-session restart that is up to 5 minutes with no alert. After an evening
+  deploy nothing is skipped, because the ack came the evening before and the
+  08:30 CT opening bucket began after it. These are not counted.
+
 ## Architecture
 
 ```text

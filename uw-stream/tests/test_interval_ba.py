@@ -21,6 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import asyncpg
 import pytest
@@ -41,6 +42,7 @@ from handlers.interval_ba import (
     _has_flag,
     _occ_root,
 )
+from logger_setup import RateLimitedLogger
 from state import state
 from utils import timestamps
 from utils.timestamps import MAX_FUTURE_SKEW_MS
@@ -3597,6 +3599,253 @@ class TestOutOfOrderTicks:
             )
         chain_buckets = handler._ticks["SPXW260512C07360000"]
         assert len(chain_buckets) == handler._BUCKETS_TO_KEEP
+
+
+# ----------------------------------------------------------------------
+# Late and pre-start ticks: a tick is judged only on a bucket this handler has
+# watched from its start. Spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md
+# (S4). Before this, a late tick for a pruned bucket recreated it holding that one
+# tick, and a $300,000 ask print in a bucket whose real ratio was 37.5% fired at 100%.
+# ----------------------------------------------------------------------
+
+_CT = ZoneInfo("America/Chicago")
+_ANCHOR_EPOCH = _BUCKET_ANCHOR_MS // 1000
+
+
+def _bucket_ms(index: int, offset_s: int = 10) -> int:
+    """Epoch ms ``offset_s`` into the bucket ``index`` windows after the anchor's."""
+    return _BUCKET_ANCHOR_MS + index * _BUCKET_SECONDS * 1000 + offset_s * 1000
+
+
+def _bucket_epoch(index: int) -> int:
+    return _ANCHOR_EPOCH + index * _BUCKET_SECONDS
+
+
+def _ct_stamp(
+    hour: int, minute: int, second: int = 0, *, millis: int = 0, day: int = 12
+) -> datetime:
+    """A moment on 2026-05-12 (``day`` to change it) at the given Central time."""
+    return datetime(2026, 5, day, hour, minute, second, millis * 1000, tzinfo=_CT)
+
+
+def _epoch_ms(moment: datetime) -> int:
+    return int(moment.timestamp() * 1000)
+
+
+def _print(base: dict, ms: int, dollars: int, *, side: str = "ask_side") -> dict:
+    """One print on the anchor's chain: ``dollars`` of premium (1,000 contracts x 100)."""
+    return _payload(
+        base,
+        chain=_CHAIN_A,
+        executed_at_ms=ms,
+        price=f"{dollars / 100_000:.2f}",
+        size=1000,
+        tags=[side],
+    )
+
+
+class TestLateTicks:
+    def test_late_tick_for_a_pruned_bucket_does_not_fire(self, handler, base_payload):
+        """The probe's case. Bucket A held a $500,000 mid print (ratio 0%), then three
+        windows of tiny ticks pruned it. A late $300,000 ask print for A used to recreate
+        A holding only itself and fire at 100%, where the whole bucket was 37.5%."""
+        handler._transform(_print(base_payload, _bucket_ms(0), 500_000, side="mid_side"))
+        for index in (1, 2, 3):
+            handler._transform(_tiny_tick(base_payload, _CHAIN_A, index))
+        assert _bucket_epoch(0) not in handler._ticks[_CHAIN_A]  # pruned, as the premise needs
+
+        row = handler._transform(_print(base_payload, _bucket_ms(0, 50), 300_000))
+
+        assert row is not None
+        assert handler._pending_alerts == []
+        assert handler.late_ticks_skipped == 1
+        assert _bucket_epoch(0) not in handler._ticks[_CHAIN_A]
+
+    def test_late_tick_does_not_recreate_a_bucket_in_a_sparse_chain(self, handler, base_payload):
+        """A, +1, +2, +3, +6: the prunes leave only +6, so the chain holds one bucket and the
+        prune cannot run on the next one. A late tick for A used to recreate A and stay."""
+        for index in (0, 1, 2, 3, 6):
+            handler._transform(_tiny_tick(base_payload, _CHAIN_A, index))
+        assert set(handler._ticks[_CHAIN_A]) == {_bucket_epoch(6)}
+
+        handler._transform(_print(base_payload, _bucket_ms(0, 50), 300_000))
+
+        assert handler._pending_alerts == []
+        assert _bucket_epoch(0) not in handler._ticks[_CHAIN_A]
+        assert handler.late_ticks_skipped == 1
+
+    def test_late_tick_for_a_bucket_never_held_does_not_fire(self, handler, base_payload):
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 5))  # the chain holds only B
+
+        handler._transform(_print(base_payload, _bucket_ms(5) - 900_000, 1_000_000))
+
+        assert handler._pending_alerts == []
+        assert set(handler._ticks[_CHAIN_A]) == {_bucket_epoch(5)}
+        assert handler.late_ticks_skipped == 1
+
+    def test_late_tick_for_a_held_bucket_below_the_cutoff_is_judged(self, handler, base_payload):
+        """A sparse chain whose prune never ran still holds B - 900 s: a late tick for it is
+        judged with that bucket's earlier ticks, as before."""
+        handler._transform(_print(base_payload, _bucket_ms(2), 200_000))  # under the floor
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 5))
+        assert set(handler._ticks[_CHAIN_A]) == {_bucket_epoch(2), _bucket_epoch(5)}
+        assert handler._pending_alerts == []
+
+        handler._transform(_print(base_payload, _bucket_ms(2, 50), 200_000))
+
+        assert len(handler._pending_alerts) == 1
+        assert handler._pending_alerts[0][_AI["trade_count"]] == 2
+        assert handler.late_ticks_skipped == 0
+
+    @pytest.mark.parametrize("behind_s", [300, 600], ids=["B-300s", "B-600s-the-cutoff"])
+    def test_tick_not_held_at_the_cutoff_or_above_is_judged(self, handler, base_payload, behind_s):
+        """The cutoff is B - 600 s and 'older than' is a strict <, as the prune uses."""
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 5))  # the chain holds only B
+
+        handler._transform(_print(base_payload, _bucket_ms(5) - behind_s * 1000, 300_000))
+
+        assert len(handler._pending_alerts) == 1
+        assert handler.late_ticks_skipped == 0
+
+    def test_future_stamped_tick_does_not_skip_an_on_time_tick(self, handler, base_payload):
+        """A tick stamped one window ahead (within the future-skew allowance) moves the newest
+        bucket to B+1, which puts B at the cutoff's edge, still judged."""
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 6))
+
+        handler._transform(_print(base_payload, _bucket_ms(5), 300_000))
+
+        assert len(handler._pending_alerts) == 1
+        assert handler.late_ticks_skipped == 0
+
+    def test_skipped_tick_still_returns_its_row(self, handler, base_payload):
+        """The raw tick is written whatever ``_observe`` decided."""
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 5))
+        late = _print(base_payload, _bucket_ms(5) - 900_000, 300_000)
+
+        row = handler._transform(late)
+
+        assert handler.late_ticks_skipped == 1
+        assert row is not None
+        assert str(row[interval_ba_mod._C["ws_trade_id"]]) == late["id"]
+
+    def test_a_skipped_tick_is_logged_through_the_throttle(
+        self, handler, base_payload, monkeypatch, service_log_records
+    ):
+        monkeypatch.setattr(interval_ba_mod, "rate_limited_log", RateLimitedLogger())
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 5))
+
+        handler._transform(_print(base_payload, _bucket_ms(5) - 900_000, 300_000))
+        handler._transform(_print(base_payload, _bucket_ms(4) - 900_000, 300_000))
+
+        assert handler.late_ticks_skipped == 2  # counted every time ...
+        (record,) = [
+            r for r in service_log_records if getattr(r, "kind", "") == "late_tick_skipped"
+        ]
+        assert record.levelname == "WARNING"  # ... logged once in the window
+        assert record.scope == "interval_ba"
+        assert record.channel == handler.name
+        assert record.option_chain == _CHAIN_A
+        assert record.bucket_start_epoch == _bucket_epoch(5) - 900
+        assert record.newest_bucket_epoch == _bucket_epoch(5)
+
+    # A handler judges a bucket only if it began at or after its channel's join was
+    # acked: a restart leaves ``_ticks`` empty, so the bucket in progress would hold
+    # only what came after the start.
+
+    def test_bucket_begun_before_the_ack_is_not_judged(
+        self, handler, base_payload, service_log_records
+    ):
+        acked = _ct_stamp(10, 7, 15).astimezone(UTC)  # the router stores UTC
+        state.channel(handler.name).subscribed_at = acked
+
+        handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 8)), 300_000))
+        assert handler._pending_alerts == []  # the 10:05 bucket began before the ack
+        handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 11)), 300_000))
+        assert len(handler._pending_alerts) == 1  # the 10:10 bucket did not
+
+        assert handler.late_ticks_skipped == 0  # a pre-start skip is not a late tick
+        (start,) = [
+            r for r in service_log_records if r.getMessage() == "interval_ba judging starts"
+        ]
+        assert start.levelname == "INFO"
+        assert start.channel == handler.name
+        assert start.source == "ack"
+        assert start.watching_since == acked.isoformat()
+
+    def test_pre_start_tick_builds_no_bucket_and_still_returns_its_row(self, handler, base_payload):
+        state.channel(handler.name).subscribed_at = _ct_stamp(10, 7, 15)
+
+        row = handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 8)), 300_000))
+
+        assert row is not None  # the raw tick still reaches the batch
+        assert handler._ticks == {}  # but no bucket is built for it
+
+    def test_opening_bucket_is_judged_after_an_evening_ack(self, handler, base_payload):
+        """SPY and QQQ options print nothing from 15:15 to 08:30 CT. The ack came the evening
+        before, so the 08:30 bucket began after it and is judged. The first-tick rule would
+        have skipped it every morning after a deploy."""
+        state.channel(handler.name).subscribed_at = _ct_stamp(15, 35, day=11)
+
+        handler._transform(
+            _print(base_payload, _epoch_ms(_ct_stamp(8, 30, 0, millis=200)), 300_000)
+        )
+
+        assert len(handler._pending_alerts) == 1
+
+    def test_no_ack_falls_back_to_the_first_tick_clock(
+        self, handler, base_payload, monkeypatch, service_log_records
+    ):
+        monkeypatch.setattr(interval_ba_mod, "_now", lambda: _ct_stamp(10, 7, 15).astimezone(UTC))
+        assert handler.name not in state.channels
+
+        handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 8)), 300_000))
+        assert handler._pending_alerts == []  # the 10:05 bucket began before the first tick's clock
+        handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 11)), 300_000))
+        assert len(handler._pending_alerts) == 1
+
+        assert handler.name not in state.channels  # read with .get: no entry made
+        (start,) = [
+            r for r in service_log_records if r.getMessage() == "interval_ba judging starts"
+        ]
+        assert start.source == "first_tick"
+
+    def test_a_channel_entry_with_no_ack_time_falls_back_too(
+        self, handler, base_payload, monkeypatch
+    ):
+        """``main`` pre-registers every channel as unsubscribed at boot, so an entry can
+        exist with no ack time."""
+        state.channel(handler.name).subscribed = False
+        monkeypatch.setattr(interval_ba_mod, "_now", lambda: _ct_stamp(10, 7, 15).astimezone(UTC))
+
+        handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 8)), 300_000))
+
+        assert handler._pending_alerts == []
+
+    def test_the_anchor_is_read_once_at_the_first_tick(self, handler, base_payload):
+        """A later ack (a reconnect) does not move a running handler's anchor."""
+        state.channel(handler.name).subscribed_at = _ct_stamp(10, 7, 15)
+        handler._transform(
+            _payload(
+                base_payload,
+                chain=_CHAIN_A,
+                executed_at_ms=_epoch_ms(_ct_stamp(10, 12)),
+                price="0.10",
+                size=1,
+            )
+        )
+        state.channel(handler.name).subscribed_at = _ct_stamp(14, 0)
+
+        # Same 10:10 bucket: judged, because the anchor is still 10:07:15.
+        handler._transform(_print(base_payload, _epoch_ms(_ct_stamp(10, 13)), 300_000))
+
+        assert len(handler._pending_alerts) == 1
+
+    def test_judging_starts_is_logged_once(self, handler, base_payload, service_log_records):
+        for index in (0, 1, 2):
+            handler._transform(_tiny_tick(base_payload, _CHAIN_A, index))
+
+        starts = [r for r in service_log_records if r.getMessage() == "interval_ba judging starts"]
+        assert len(starts) == 1
 
 
 # ----------------------------------------------------------------------

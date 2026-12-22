@@ -42,12 +42,16 @@ runs in, for the Periscope and futures handler tests.
 Also holds `sentry_alerts`, which gives the handler tests a real throttled logger on a
 fake clock and records the Sentry events it sends for a value no column can hold,
 `service_log_records`, the fixture that captures what the service
-logger emits, shared by the connector and Sentry-setup tests, and three autouse
+logger emits, shared by the connector and Sentry-setup tests, and five autouse
 fixtures: one gives every test an empty `memory_stats` gauge registry (every
 handler constructor registers gauges there), one resets the Interval B/A
-live-settings flags so every test starts as a freshly booted process, and one
-pins `night_window.now` to 10:00 CDT so every test runs in day mode unless it
-sets the clock itself.
+live-settings flags so every test starts as a freshly booted process, one pins
+`handlers.interval_ba._now` to 2000-01-01 so a tick stamped at any later instant
+counts as after the handler began watching, one removes the three Interval B/A
+channels from `state.channels` before and after each test so one test's join ack
+cannot decide whether the next test's ticks are pre-start, and one pins
+`night_window.now` to 10:00 CDT so every test runs in day mode unless it sets the
+clock itself.
 """
 
 from __future__ import annotations
@@ -125,6 +129,11 @@ os.environ.setdefault("LOG_LEVEL", "WARNING")
 
 # The instant ``night_window.now`` is pinned to in every test: 10:00 CDT, day mode.
 _DAY_MODE_NOW = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)
+
+# The instant ``handlers.interval_ba._now`` is pinned to in every test, and the three
+# channels whose ``state.channels`` entries are cleared around each one.
+_INTERVAL_BA_NOW = datetime(2000, 1, 1, tzinfo=UTC)
+_INTERVAL_BA_CHANNELS = ("option_trades:SPY", "option_trades:SPXW", "option_trades:QQQ")
 
 # Postgres INTEGER (int4) and BIGINT (int8) bounds, and the values an INTEGER
 # column cannot hold, shared by the tests of every handler that bounds an integer
@@ -325,6 +334,49 @@ def _fresh_interval_ba_process(monkeypatch: pytest.MonkeyPatch) -> None:
     if module is not None:
         monkeypatch.setattr(module, "_settings_recorded", False)
         monkeypatch.setattr(module, "_settings_failure_reported", False)
+
+
+@pytest.fixture(autouse=True)
+def _pin_the_interval_ba_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with ``handlers.interval_ba._now`` at 2000-01-01 00:00 UTC.
+
+    An Interval B/A handler with no join ack on record starts watching at the wall
+    clock of its first tick, and judges no bucket that began before it. The tests feed
+    ticks stamped at a fixed past instant (2026-05-12 in ``test_interval_ba.py`` and
+    ``test_option_trades_dedupe.py``), which the real clock would make all pre-start.
+    Not ``utils.timestamps._now_ms``: that clock also drives ``parse_timestamp``'s
+    future-skew check. A test of the fallback sets ``_now`` itself.
+
+    Looked up in ``sys.modules`` for the same reason as ``_fresh_interval_ba_process``
+    above.
+    """
+    module = sys.modules.get("handlers.interval_ba")
+    if module is not None:
+        monkeypatch.setattr(module, "_now", lambda: _INTERVAL_BA_NOW)
+
+
+@pytest.fixture(autouse=True)
+def _no_interval_ba_ack_carries_over() -> Iterator[None]:
+    """Remove the three Interval B/A channels from ``state.channels``, before and after each test.
+
+    ``state`` is a module-level singleton. The router now stamps ``subscribed_at`` on every
+    join ack at the real time, and an Interval B/A handler reads it at its first tick as
+    the time it began watching, so an ack left by one test would make the next test's
+    ticks (stamped in the past) pre-start skips, by test order.
+
+    Looked up in ``sys.modules`` for the same reason as ``_fresh_interval_ba_process``
+    above.
+    """
+
+    def drop() -> None:
+        module = sys.modules.get("state")
+        if module is not None:
+            for name in _INTERVAL_BA_CHANNELS:
+                module.state.channels.pop(name, None)
+
+    drop()
+    yield
+    drop()
 
 
 @pytest.fixture(autouse=True)
