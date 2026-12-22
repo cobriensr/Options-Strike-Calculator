@@ -505,7 +505,7 @@ ON CONFLICT …`: the same text for every batch size, so asyncpg caches it, and 
   and check that both array tables still take the VALUES path. No uw-stream test may reach a database
   (`uw-stream/conftest.py`), so this is a probe, not a test.
 - **Watch the first live flushes.** Few option trades print after 15:15 CT, so a statement that fails only on
-  live data could first fail at 08:30 the next morning. Push in the 16:00–17:00 CT break as usual, then check the first
+  live data could first fail at 08:30 the next morning. Push 16:00–16:45 CT, in the futures break, as usual, then check the first
   `off_lit_trades` and `futures_trades` flushes that evening (futures trade from 17:00 CT and write each flush
   until 18:00) and the first option_trades, flow-alerts and net_flow flushes at the open. A statement that fails on every row is not an outage, so the hold does not keep the batch: the
   split loses it row by row. The plan gives the revert to use if the first flushes fail.
@@ -529,7 +529,7 @@ No.
 | 1. S4     | uw-stream               | yes           | Strict             | after 15:00 CT, after the owner's yes                                  |
 | 2. S1     | uw-stream               | no            | Full               | after 15:00 CT                                                         |
 | 3. F1 (b) | Vercel (api/, scripts/) | 3b yes, 3a no | 3a Full, 3b Strict | after the owner's yes; not near 06:00 or 12:00 UTC, when the cron runs |
-| 4. P4     | uw-stream               | no            | Full               | 16:00–17:00 CT (the futures break; owner, 2026-12-22)                  |
+| 4. P4     | uw-stream               | no            | Full               | 16:00–16:45 CT (the futures break; owner, 2026-12-22)                  |
 
 - No migration, no new env var, no new table in any phase.
 - The owner gates each phase's push.
