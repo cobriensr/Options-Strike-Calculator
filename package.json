@@ -120,7 +120,7 @@
     "eslint-plugin-react-refresh": "^0.5.8",
     "eslint-plugin-sonarjs": "^4.0.2",
     "globals": "^17.15.0",
-    "jsdom": "^29.1.1",
+    "jsdom": "^31.3.0",
     "pino-pretty": "^13.2.0",
     "prettier": "^3.10.2",
     "prettier-plugin-tailwindcss": "^0.8.1",
