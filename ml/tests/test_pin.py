@@ -1334,10 +1334,8 @@ class TestRemovedPredictorsAreNotPrinted:
         analyze_all_predictors(df)
 
         out = capsys.readouterr().out
-        for label in ("SPXW 0DTE max pain", "SPXW 0DTE OI pin"):
+        for label in (*_SPXW_ROW_LABELS, _BASELINE_LABEL):
             assert f"  {label} " in out, label
-        assert "  SPXW 0DTE OI centroid " in out
-        assert f"  {_BASELINE_LABEL} " in out
         labels = list(_first_table(out))
         assert labels[: len(_GAMMA_ROW_LABELS)] == _GAMMA_ROW_LABELS
         assert labels[-1] == _BASELINE_LABEL
@@ -1809,10 +1807,39 @@ class TestSection4SpxwPredictors:
         assert "SPXW 0DTE cache: 1 of 2 analysis days have no cache file" in out
         assert _first_table(out)["SPXW 0DTE OI pin"]["n"] == 1
 
-    def test_the_header_line_still_names_the_gamma_predictors(self, capsys):
+    def test_the_header_line_names_the_pin_predictors(self, capsys):
+        """The table holds the open-interest predictors and the baseline too,
+        so the line over it no longer says "Gamma"."""
         analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
 
-        assert "  Gamma predictors at T-30min\n" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "  Pin predictors at T-30min\n" in out
+        assert "Gamma predictors" not in out
+
+    def test_an_unreadable_cache_file_stops_the_run_with_its_error(self, monkeypatch):
+        """load_day raises ValueError for a day file it cannot read, as opposed
+        to one that is missing. That is a fault to see: the run stops with the
+        loader's message, and the day is not counted as one more with no file."""
+
+        def unreadable(day):
+            raise ValueError(f"the cache file for {day} is unreadable")
+
+        monkeypatch.setattr(pin_analysis, "load_day", unreadable)
+
+        with pytest.raises(ValueError, match="the cache file for 2026-03-02 is unread"):
+            analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+    def test_a_corrupt_file_in_the_real_cache_stops_the_run_naming_its_date(
+        self, monkeypatch, tmp_path
+    ):
+        """End to end with pin_0dte_cache.load_day on a made-up folder: the
+        second day (2026-03-03) is cached as truncated JSON, the others are missing."""
+        monkeypatch.setattr(pin_0dte_cache, "CACHE_DIR", tmp_path)
+        monkeypatch.setattr(pin_analysis, "load_day", pin_0dte_cache.load_day)
+        (tmp_path / "2026-03-03.json").write_text('{"date": "2026-03-03", "contr')
+
+        with pytest.raises(ValueError, match="the cache file for 2026-03-03 is unread"):
+            analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
 
 
 class TestSection4TheBaselineAndTheBest:
@@ -1880,6 +1907,66 @@ class TestSection4TheBaselineAndTheBest:
         analyze_all_predictors(_snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS))
 
         assert "Best: SPXW 0DTE OI pin (6.7 pts avg)" in capsys.readouterr().out
+
+
+class TestSection4TablesLineUp:
+    """Every row of both tables, the baseline's 25-character label included,
+    lines up with the headings over it."""
+
+    @pytest.fixture
+    def tables(self, capsys, monkeypatch) -> dict[str, list[str]]:
+        """Section 4's two tables as lines: the heading, the dashes under it,
+        then the rows. Four days share every row, so both tables hold all
+        eleven."""
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(4)})
+        analyze_all_predictors(_snapshot_df([5801.0] * 4, price=5801.0))
+        out = capsys.readouterr().out
+        found = {}
+        for name, text in (
+            ("first", _between(out, "  Predictor", "Best:")),
+            ("shared", _between(out, "Days shared by every row", "Which predictor")),
+        ):
+            lines = text.splitlines()
+            head = next(i for i, line in enumerate(lines) if "Predictor" in line)
+            found[name] = [
+                *lines[head : head + 2],
+                *(line for line in lines[head + 2 :] if _ROW.match(line)),
+            ]
+            assert len(found[name]) == 2 + len(_GAMMA_ROW_LABELS) + 4, name
+        return found
+
+    @pytest.mark.parametrize("table", ["first", "shared"])
+    def test_every_rows_first_number_is_under_the_avg_heading(self, tables, table):
+        header, _dashes, *rows = tables[table]
+        avg = header.index("Avg")
+
+        # The column in which each row's first number ends, by label
+        ends = {m[1]: m.end(2) for m in map(_ROW.match, rows)}
+
+        assert len(ends) == len(_GAMMA_ROW_LABELS) + 4
+        assert len(set(ends.values())) == 1, ends
+        # The number's last digit sits under a letter of "Avg"
+        assert avg < ends[_BASELINE_LABEL] <= avg + len("Avg"), (avg, ends)
+
+    @pytest.mark.parametrize("table", ["first", "shared"])
+    def test_the_dashes_under_each_heading_end_where_it_ends(self, tables, table):
+        header, dashes, *rows = tables[table]
+
+        words = [m.span() for m in re.finditer(r"\S+", header)]
+        runs = [m.span() for m in re.finditer(r"─+", dashes)]
+
+        assert len(words) == len(runs) == 7
+        assert words[0][0] == runs[0][0]
+        assert [end for _, end in words[1:]] == [end for _, end in runs[1:]]
+
+    @pytest.mark.parametrize("table", ["first", "shared"])
+    def test_the_name_column_is_as_wide_as_the_longest_label(self, tables, table):
+        _header, dashes, *rows = tables[table]
+        labels = [m[1] for m in map(_ROW.match, rows)]
+
+        (start, end) = re.search(r"─+", dashes).span()
+
+        assert end - start == max(map(len, labels)) == len(_BASELINE_LABEL)
 
 
 # ── main's findings ─────────────────────────────────────────
@@ -2022,6 +2109,25 @@ class TestMainStoresTheSpxwPredictors:
 
         assert set(asked) == {_day(0), _day(1), _day(2)}
         assert all(type(day) is datetime.date for day in asked)
+
+    def test_an_unreadable_cache_file_stops_the_findings_loop_too(
+        self, tmp_path, monkeypatch
+    ):
+        """The findings loop reads the cache by its own call, after section 4.
+        Section 4 is stubbed out here, so the loop's read is the one that
+        raises; the error must reach the caller, on the first day."""
+        monkeypatch.setattr(pin_analysis, "analyze_all_predictors", lambda df: None)
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+        asked: list[datetime.date] = []
+
+        def unreadable(day):
+            asked.append(day)
+            raise ValueError(f"the cache file for {day} is unreadable")
+
+        with pytest.raises(ValueError, match="the cache file for 2026-03-02 is unread"):
+            self._run(tmp_path, days, unreadable)
+
+        assert asked == [_day(0)]
 
 
 # ── gamma_concentration ─────────────────────────────────────

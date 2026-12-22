@@ -757,20 +757,45 @@ def analyze_directional_bias(df: pd.DataFrame) -> None:
         )
 
 
+#: Section 4's predictors in print order: the label and the column of the
+#: results frame that holds each one's distance to settlement.
+_PREDICTORS = [
+    ("Pos γ Peak (pin)", "pp_dist"),
+    ("Neg γ Peak (repel)", "np_dist"),
+    ("Abs γ Peak", "pg_dist"),
+    ("All-γ Centroid", "gc_dist"),
+    ("Pos-γ Centroid", "pc_dist"),
+    ("Prox-wt Centroid", "prox_dist"),
+    ("Charm-wt Centroid", "charm_dist"),
+    ("SPXW 0DTE max pain", "spxw_max_pain_dist"),
+    ("SPXW 0DTE OI pin", "spxw_oi_pin_dist"),
+    ("SPXW 0DTE OI centroid", "spxw_oi_centroid_dist"),
+]
+#: The snapshot-price baseline: printed after the predictors, and in none of
+#: the choices made among them ("Best", the winner counts, the takeaway).
+_BASELINE = ("Snapshot price (baseline)", "snapshot_price_dist")
+#: The name column of section 4's tables is as wide as the longest label, so
+#: every number lines up under its heading.
+_NAME_WIDTH = max(len(name) for name, _ in [*_PREDICTORS, _BASELINE])
+
+
 def _print_distance_header() -> None:
     """The column headings of section 4's tables."""
     print(
-        f"  {'Predictor':<22s} {'Avg':>7s} {'Med':>7s} "
+        f"  {'Predictor':<{_NAME_WIDTH}s} {'Avg':>7s} {'Med':>7s} "
         f"{'±10':>5s} {'±20':>5s} {'±30':>5s} {'n':>4s}"
     )
-    print(f"  {'─' * 22} {'─' * 7} {'─' * 7} {'─' * 5} {'─' * 5} {'─' * 5} {'─' * 4}")
+    print(
+        f"  {'─' * _NAME_WIDTH} {'─' * 7} {'─' * 7} {'─' * 5} {'─' * 5} {'─' * 5} "
+        f"{'─' * 4}"
+    )
 
 
 def _print_distance_row(name: str, valid: pd.Series) -> None:
     """One row of section 4's tables, from a predictor's distances to
-    settlement (no NaN). A name over 22 characters pushes its row right."""
+    settlement (no NaN)."""
     print(
-        f"  {name:<22s} {valid.mean():>6.1f} {valid.median():>6.1f} "
+        f"  {name:<{_NAME_WIDTH}s} {valid.mean():>6.1f} {valid.median():>6.1f} "
         f"{(valid <= 10).mean():>4.0%} {(valid <= 20).mean():>4.0%} "
         f"{(valid <= 30).mean():>4.0%} {len(valid):>4d}"
     )
@@ -787,7 +812,7 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     all share.
     """
     section("4. ALL PREDICTORS HEAD-TO-HEAD")
-    print("  Gamma predictors at T-30min\n")
+    print("  Pin predictors at T-30min\n")
 
     dates = sorted(df["date"].unique())
     # Read once per analysis day, so the line below counts every day, one the
@@ -839,23 +864,10 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     results = pd.DataFrame(rows)
     n = len(results)
 
-    # Head-to-head comparison
-    all_predictors = [
-        ("Pos γ Peak (pin)", "pp_dist"),
-        ("Neg γ Peak (repel)", "np_dist"),
-        ("Abs γ Peak", "pg_dist"),
-        ("All-γ Centroid", "gc_dist"),
-        ("Pos-γ Centroid", "pc_dist"),
-        ("Prox-wt Centroid", "prox_dist"),
-        ("Charm-wt Centroid", "charm_dist"),
-        ("SPXW 0DTE max pain", "spxw_max_pain_dist"),
-        ("SPXW 0DTE OI pin", "spxw_oi_pin_dist"),
-        ("SPXW 0DTE OI centroid", "spxw_oi_centroid_dist"),
-    ]
-    # Filter to predictors that have data
+    # Head-to-head comparison: filter to predictors that have data
     predictors = {
         name: (col, results[col])
-        for name, col in all_predictors
+        for name, col in _PREDICTORS
         if col in results.columns and results[col].notna().sum() > 0
     }
 
@@ -865,10 +877,10 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
 
     # The baseline is printed after the predictors and is in none of the
     # choices below: "Best", the winner counts and the takeaway.
-    baseline = ("Snapshot price (baseline)", "snapshot_price_dist")
+    baseline_name, baseline_col = _BASELINE
     printed = dict(predictors)
-    if results[baseline[1]].notna().sum() > 0:
-        printed[baseline[0]] = (baseline[1], results[baseline[1]])
+    if results[baseline_col].notna().sum() > 0:
+        printed[baseline_name] = (baseline_col, results[baseline_col])
 
     _print_distance_header()
 
