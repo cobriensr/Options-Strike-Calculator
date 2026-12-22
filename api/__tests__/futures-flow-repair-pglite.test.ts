@@ -12,7 +12,15 @@
  * no-op, and the detection query's LAG flags where each NULL run starts.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS, type Migration } from '../_lib/db-migrations.js';
@@ -130,15 +138,21 @@ const T2 = '2026-10-28T14:02:00.000Z';
 const T3 = '2026-10-28T14:03:00.000Z';
 
 describe('futures-flow-repair SQL (pglite)', () => {
-  beforeEach(async () => {
+  // One PGlite for the whole file, emptied between tests: no test changes the
+  // table's schema.
+  beforeAll(async () => {
     pg.db = new PGlite();
     await applyStatements(pg.db, 42, (text) => !/\bes_bars\b/.test(text));
     await applyStatements(pg.db, 193);
   });
 
-  afterEach(async () => {
+  afterAll(async () => {
     await pg.db?.close();
     pg.db = null;
+  });
+
+  beforeEach(async () => {
+    await pg.db!.exec('TRUNCATE futures_bars RESTART IDENTITY');
   });
 
   it('writes flow only onto NULL-flow bars of the symbol, never over websocket flow, and a re-run is a no-op', async () => {
