@@ -206,28 +206,28 @@ Coverage floors: global 90/80/90/90 (statements/branches/functions/lines); per f
 
 ### ML Pipeline
 
-| Command                  | Description                                                                                               |
-| ------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `make -C ml all`         | Full ML pipeline: health → eda → cluster → visualize → early → backtest → pin → nope → flow               |
-| `make -C ml full`        | health + all + backtest + milestone                                                                       |
-| `make -C ml health`      | Pipeline health check (freshness, stationarity)                                                           |
-| `make -C ml eda`         | Exploratory data analysis only                                                                            |
-| `make -C ml cluster`     | Clustering analysis with plots                                                                            |
-| `make -C ml visualize`   | Generate all visualization plots                                                                          |
-| `make -C ml early`       | Phase 2 early feasibility experiment                                                                      |
-| `make -C ml early-shap`  | Phase 2 with SHAP importance plots                                                                        |
-| `make -C ml backtest`    | Simplified P&L backtest                                                                                   |
-| `make -C ml pin`         | Settlement pin risk / gamma correlation                                                                   |
-| `make -C ml nope`        | NOPE EDA                                                                                                  |
-| `make -C ml flow`        | Flow EDA                                                                                                  |
-| `make -C ml milestone`   | Data milestones + script recommendations                                                                  |
-| `make -C ml lint`        | ruff lint + format check                                                                                  |
-| `make -C ml format`      | Auto-fix formatting and lint issues                                                                       |
-| `make -C ml test`        | Run ML pytest suite                                                                                       |
-| `make -C ml test-cov`    | ML tests with coverage report (fails under 70%)                                                           |
-| `make -C ml test-html`   | Same, with an HTML coverage report                                                                        |
-| `make -C ml review`      | lint + test-cov                                                                                           |
-| `make -C ml clean`       | Remove generated plots                                                                                    |
+| Command                 | Description                                                                                                                                                                                                 |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `make -C ml all`        | Full ML pipeline: health → eda → cluster → visualize → early → backtest → pin → nope → flow. Includes `pin`, so it also runs `pin-cache` first: it needs `UW_API_KEY` and skips the UW fetch 08:30–15:00 CT |
+| `make -C ml full`       | health + all + backtest + milestone                                                                                                                                                                         |
+| `make -C ml health`     | Pipeline health check (freshness, stationarity)                                                                                                                                                             |
+| `make -C ml eda`        | Exploratory data analysis only                                                                                                                                                                              |
+| `make -C ml cluster`    | Clustering analysis with plots                                                                                                                                                                              |
+| `make -C ml visualize`  | Generate all visualization plots                                                                                                                                                                            |
+| `make -C ml early`      | Phase 2 early feasibility experiment                                                                                                                                                                        |
+| `make -C ml early-shap` | Phase 2 with SHAP importance plots                                                                                                                                                                          |
+| `make -C ml backtest`   | Simplified P&L backtest                                                                                                                                                                                     |
+| `make -C ml pin`        | Settlement pin risk / gamma correlation. Runs `pin-cache` first (`src/pin_0dte_cache.py`): it needs `UW_API_KEY` and skips the UW fetch 08:30–15:00 CT                                                      |
+| `make -C ml nope`       | NOPE EDA                                                                                                                                                                                                    |
+| `make -C ml flow`       | Flow EDA                                                                                                                                                                                                    |
+| `make -C ml milestone`  | Data milestones + script recommendations                                                                                                                                                                    |
+| `make -C ml lint`       | ruff lint + format check                                                                                                                                                                                    |
+| `make -C ml format`     | Auto-fix formatting and lint issues                                                                                                                                                                         |
+| `make -C ml test`       | Run ML pytest suite                                                                                                                                                                                         |
+| `make -C ml test-cov`   | ML tests with coverage report (fails under 70%)                                                                                                                                                             |
+| `make -C ml test-html`  | Same, with an HTML coverage report                                                                                                                                                                          |
+| `make -C ml review`     | lint + test-cov                                                                                                                                                                                             |
+| `make -C ml clean`      | Remove generated plots                                                                                                                                                                                      |
 
 ### Backfill Scripts
 

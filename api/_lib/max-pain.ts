@@ -31,7 +31,7 @@ export interface MaxPainEntry {
 // ── Fetch ────────────────────────────────────────────────────
 
 /**
- * Fetch max pain for all SPX expirations.
+ * Fetch max pain for every expiration UW lists (SPX: monthlies only).
  *
  * Returns a discriminated union so callers can distinguish:
  *   - `ok`    — entries successfully fetched

@@ -62,7 +62,7 @@ ml/
   findings.json       consolidated pipeline findings (also upserted into the ml_findings table)
   notebooks/          exploratory scripts
   *.py at ml/ root    IV-anomaly study scripts (2026-04-25)
-  data/               local training data, model bundles and the SPXW 0DTE cache, pin_0dte/ (gitignored)
+  data/               local training data, model bundles and the SPXW 0DTE open-interest cache, pin_0dte/ (gitignored; written by pin_0dte_cache.py, read by pin_analysis.py)
   .venv/              virtual environment (gitignored)
 ```
 
@@ -352,7 +352,6 @@ On Windows, use `ml/.venv/Scripts/python` (or `.venv/Scripts/python` from `ml/`)
 | `outcomes`                                   | Classic scripts                                                                                                     | Settlement, OHLC, VIX close for labeling                |
 | `day_labels`                                 | Classic scripts                                                                                                     | Range and settlement labels, review grade               |
 | `strike_exposures`                           | pin_analysis.py                                                                                                     | Per-strike gamma profiles at time checkpoints           |
-| `ml/data/pin_0dte/` (gitignored)             | `pin_0dte_cache.py` (write), `pin_analysis.py` (read)                                                               | SPXW 0DTE open interest by contract, start of day       |
 | `oi_per_strike`                              | none (the `fetch-oi-per-strike` cron still writes it)                                                               | Daily open interest by strike, summed over every expiry |
 | `lottery_finder_fires`, `silent_boom_alerts` | `takeit/build_training_set.py`, `lottery_scoring.py`, `scripts/enrich_lottery_outcomes.py`, `cross_section_eda*.py` | Fire features and outcomes                              |
 | `takeit_health_daily`                        | `takeit_drift_monitor.py`                                                                                           | Drift metrics (write)                                   |
@@ -393,7 +392,7 @@ These tables contain data that could be engineered into future features:
 
 ## Automation
 
-`.github/workflows/ml-pipeline.yml` was built to run `make lint` and `make all` on a schedule (01:45 UTC Tue–Sat), upload `ml/plots/*.png` to private Vercel Blob under `ml-plots/latest/`, ask the app for a Claude read of each plot, and commit `findings.json` and the plots. A second job retrains the Take-It models, warns when a model's out-of-fold Brier score is above 0.27, and uploads new bundles. **The workflow is disabled (`disabled_manually`); its last run was 2026-04-17.** Run the steps by hand with `make all`.
+`.github/workflows/ml-pipeline.yml` was built to run `make lint` and `make all` on a schedule (01:45 UTC Tue–Sat), upload `ml/plots/*.png` to private Vercel Blob under `ml-plots/latest/`, ask the app for a Claude read of each plot, and commit `findings.json` and the plots. A second job retrains the Take-It models, warns when a model's out-of-fold Brier score is above 0.27, and uploads new bundles. **The workflow is disabled (`disabled_manually`); its last run was 2026-04-17.** Run the steps by hand with `make all`. The workflow's `make all` step has only `DATABASE_URL` in its env and no step restores or saves `ml/data/pin_0dte/`, so re-enabling it needs `UW_API_KEY` in that env and a persisted cache, or each run refetches the whole window.
 
 The daily research refresh lives in the repo-root `Makefile`: `make nightly` (EOD options-flow ingest, plots, enrichment) and `make update` (enrich, refit, Take-It drift).
 
