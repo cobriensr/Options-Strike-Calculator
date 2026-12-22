@@ -351,11 +351,33 @@ function alertContext(
  * `captureMessage` receives it: the text, then the context. `lost` is in
  * `NET_FLOW_SOURCES` order; the `source` tag joins it with `,`, the text with
  * `, `. Unlike every other alert it is not per source and day, so its
- * fingerprint has no source.
+ * fingerprint has no source. A lost shadow check is marked `(shadow)` in the
+ * text and gets its own closing sentence: it reads and writes no `flow_data`,
+ * so "stays as its own run left it" does not apply to it. `shadow` names the
+ * lost sources that were shadow checks; it defaults to `spx_flow`, which is a
+ * shadow check in every test that leaves its start date at `'not_yet'`.
  */
-function uncheckedAlert(lost: readonly (Source | 'spx_flow')[], date: string) {
+function uncheckedAlert(
+  lost: readonly (Source | 'spx_flow')[],
+  date: string,
+  shadow: readonly (Source | 'spx_flow')[] = lost.filter(
+    (s) => s === 'spx_flow',
+  ),
+) {
+  const real = lost.filter((s) => !shadow.includes(s));
+  const shadowed = lost.filter((s) => shadow.includes(s));
+  const names = lost
+    .map((s) => (shadow.includes(s) ? `${s} (shadow)` : s))
+    .join(', ');
+  const forReal = shadowed.length > 0 ? ` for ${real.join(', ')}` : '';
+  const stays =
+    real.length === 0 ? '' : ` ${date} stays as its own run left it${forReal}.`;
+  const note =
+    shadowed.length === 0
+      ? ''
+      : ` A shadow check reads and writes no flow_data, so for ${shadowed.join(', ')} only the report is missing.`;
   return [
-    `net-flow repair: the next-day re-check of ${date} did not run for ${lost.join(', ')}: Neon unavailable. ${date} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
     {
       level: 'warning',
       tags: {
@@ -1170,6 +1192,72 @@ describe('fetch-net-flow-history', () => {
         expect(json.message).toBe(
           `net-flow repair: ${notReChecked('spx_flow')}, stopped early: Neon unavailable`,
         );
+      });
+
+      it('the unchecked message marks a lost shadow check and says only its report is missing', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        // The third check is spx_flow previous, a shadow check: its websocket read blips.
+        mockReadWs.mockImplementation(
+          async (tickers: readonly string[], startIso: string) => {
+            if (
+              tickers.join() === 'SPX,SPXW' &&
+              startIso === netFlowSessionStartIso(PREVIOUS)
+            ) {
+              throw new TransientDbError(new Error('fetch failed'));
+            }
+            return primedWsRead(tickers, startIso);
+          },
+        );
+
+        await runCron();
+
+        const [text, context] = repairAlerts()[0] ?? [];
+        expect(repairAlerts()).toHaveLength(1);
+        // Written out, so a change to the shadow mark cannot pass by changing the helper too.
+        expect(text).toBe(
+          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spx_flow (shadow): Neon unavailable. A shadow check reads and writes no flow_data, so for spx_flow only the report is missing. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+        );
+        expect(text).not.toContain('stays as its own run left it');
+        expect(context).toMatchObject({ tags: { source: 'spx_flow' } });
+      });
+
+      it('with every re-check lost, the unchecked message keeps its line for the real checks and marks the shadow one', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        // The first check is spy_flow previous, and its first read is the websocket's.
+        mockReadWs.mockRejectedValueOnce(
+          new TransientDbError(new Error('fetch failed')),
+        );
+
+        await runCron();
+
+        const [text, context] = repairAlerts()[0] ?? [];
+        expect(repairAlerts()).toHaveLength(1);
+        expect(text).toBe(
+          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spy_flow, qqq_flow, spx_flow (shadow): Neon unavailable. ${PREVIOUS} stays as its own run left it for spy_flow, qqq_flow. A shadow check reads and writes no flow_data, so for spx_flow only the report is missing. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+        );
+        // The tag names the sources only; the mark is in the text.
+        expect(context).toMatchObject({
+          tags: { source: 'spy_flow,qqq_flow,spx_flow' },
+        });
+      });
+
+      it('past its start, a lost spx_flow re-check is a real one and carries no shadow mark', async () => {
+        setSpxCheckFrom(PREVIOUS);
+        setUpDay(TODAY, AFTER_CLOSE);
+        mockReadWs.mockRejectedValueOnce(
+          new TransientDbError(new Error('fetch failed')),
+        );
+
+        await runCron();
+
+        const [text] = repairAlerts()[0] ?? [];
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert(['spy_flow', 'qqq_flow', 'spx_flow'], PREVIOUS, []),
+        ]);
+        expect(text).toBe(
+          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spy_flow, qqq_flow, spx_flow: Neon unavailable. ${PREVIOUS} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+        );
+        expect(text).not.toContain('shadow');
       });
 
       it('with a start date on today, checks the previous day in shadow and today against the stored rows', async () => {

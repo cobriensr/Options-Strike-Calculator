@@ -473,14 +473,13 @@ function problemAlert(
  * (the text, and the `shadow` tag). It alerts and counts as a problem exactly
  * as a real check does.
  *
- * A throw
- * anywhere in it (a rejected read, a malformed row, an out-of-range amount) is
- * the `failed` outcome with an error alert, never a throw out of the run. The
- * one exception is a read rejected with a `TransientDbError`, a Neon blip that
- * outlasted the read's retries: that is `neon_unavailable` with no alert and no
- * problem here, and `neonBlip` tells the run to skip its later checks. (Whether
- * a previous day's `neon_unavailable` is then a problem, and alerts, is the
- * run's call, in `runRepair`.)
+ * A throw anywhere in it (a rejected read, a malformed row, an out-of-range
+ * amount) is the `failed` outcome with an error alert, never a throw out of the
+ * run. The one exception is a read rejected with a `TransientDbError`, a Neon
+ * blip that outlasted the read's retries: that is `neon_unavailable` with no
+ * alert and no problem here, and `neonBlip` tells the run to skip its later
+ * checks. (Whether a previous day's `neon_unavailable` is then a problem, and
+ * alerts, is the run's call, in `runRepair`.)
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the three silent checks (Neon down, holiday, too early) come first, so
@@ -707,17 +706,37 @@ function sendRepairAlert(
  * The previous day's check is that day's last look: the next run moves on to
  * its own previous day, so nothing re-checks it unless someone runs the cron
  * again (before ET midnight, which is 23:00 CT).
+ *
+ * A lost shadow check is marked `(shadow)` in the text. "Stays as its own run
+ * left it" is true of a real check's `flow_data` rows only: a shadow check
+ * reads and writes none, so the text says that only its report is missing.
  */
-function sendUncheckedAlert(lost: readonly string[], date: string): void {
+function sendUncheckedAlert(
+  lost: readonly { source: string; shadow: boolean }[],
+  date: string,
+): void {
   const kind: RepairAlertKind = 'net_flow_repair_unchecked';
+  const real = lost.filter((l) => !l.shadow).map((l) => l.source);
+  const shadowed = lost.filter((l) => l.shadow).map((l) => l.source);
+  const names = lost
+    .map((l) => (l.shadow ? `${l.source} (shadow)` : l.source))
+    .join(', ');
+  // With a shadow check in the list, say which sources the line is about.
+  const forReal = shadowed.length > 0 ? ` for ${real.join(', ')}` : '';
+  const stays =
+    real.length === 0 ? '' : ` ${date} stays as its own run left it${forReal}.`;
+  const note =
+    shadowed.length === 0
+      ? ''
+      : ` A shadow check reads and writes no flow_data, so for ${shadowed.join(', ')} only the report is missing.`;
   Sentry.captureMessage(
-    `net-flow repair: the next-day re-check of ${date} did not run for ${lost.join(', ')}: Neon unavailable. ${date} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
     {
       level: 'warning',
       tags: {
         component: 'rollups',
         alert: kind,
-        source: lost.join(','),
+        source: lost.map((l) => l.source).join(','),
         repair_day: 'previous',
       },
       fingerprint: ['net-flow-repair', kind],
@@ -738,9 +757,9 @@ function sendUncheckedAlert(lost: readonly string[], date: string): void {
  * `TransientDbError` stops the rest: that check and every later one is
  * `neon_unavailable` with no read, the way a failed history insert stops them
  * all up front. The stop is a per-run local. Previous first, because that
- * day's check is its last look
- * (tomorrow's run moves on a day) while tomorrow's run checks today again, so a
- * blip on a today check can no longer cost a previous-day check.
+ * day's check is its last look (tomorrow's run moves on a day) while tomorrow's
+ * run checks today again, so a blip on a today check can no longer cost a
+ * previous-day check.
  *
  * So today's `neon_unavailable` is silent and no problem, and the run's status
  * comes from the problems alone. Each source whose previous-day check ended
@@ -834,10 +853,10 @@ async function runRepair(a: {
 
   const lost = checked
     .filter((c) => c.previous.outcome === 'neon_unavailable')
-    .map((c) => c.source);
+    .map((c) => ({ source: c.source, shadow: c.previous.shadow === true }));
   if (lost.length > 0) {
     sendUncheckedAlert(lost, previousDate);
-    for (const source of lost) {
+    for (const { source } of lost) {
       addProblem(
         source,
         previousDate,

@@ -44,8 +44,9 @@ export interface NetFlowSource {
    * normal gap between the two series. So a day before it is a SHADOW check: the
    * same check, but against the websocket-only rebuild (what the rollup would
    * have stored) instead of `flow_data`. It shows what REST's replacement of
-   * short minutes would change, with live sessions behind the owner's yes on
-   * writing the source (owner, 2026-12-22).
+   * short minutes would change. The owner chose this (2026-12-22) so that live
+   * SPX check sessions exist before they decide whether the repair may write the
+   * source.
    */
   checkFrom: NetFlowCheckFrom;
 }

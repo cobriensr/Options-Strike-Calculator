@@ -643,7 +643,7 @@ export function repairAlertText(a: {
 }): string {
   const wouldWrite = a.kind === 'net_flow_repair_would_write';
   const verb = wouldWrite ? 'would write' : 'wrote';
-  const recheck =
+  const suffix =
     (a.day === 'previous' ? ' (next-day re-check)' : '') +
     (a.shadow === true ? ' ' + SHADOW_NOTE : '');
   const first = a.short[0];
@@ -653,7 +653,7 @@ export function repairAlertText(a: {
       ? ''
       : ` (${centralClock(first)}–${centralClock(last)} CT)`;
   const parts = [
-    `net-flow repair ${verb} ${a.source} ${a.date}${recheck}: ${a.inserted} inserted, ${a.updated} updated`,
+    `net-flow repair ${verb} ${a.source} ${a.date}${suffix}: ${a.inserted} inserted, ${a.updated} updated`,
     `${a.short.length} short minutes${range}`,
     largestChangeText('ncp', a.decision.largestNcp),
     largestChangeText('npp', a.decision.largestNpp),
