@@ -71,10 +71,9 @@ logger = logging.getLogger(__name__)
 
 TOP_K = 3
 
-# The only versions the sidecar will load: the pattern the cron checks before it
-# sends one. Matched with `fullmatch` (`$` would also accept a trailing "\n").
-# takeit_bundles._MANIFEST_VALUE_RE holds the same class: keep the two equal.
-_VERSION_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# The only versions the sidecar will load. Matched with `fullmatch` (`$` would
+# also accept a trailing "\n").
+_VERSION_RE = re.compile(takeit_bundles.VERSION_PATTERN)
 
 
 def _load_or_reason(alert_type: str, version: str) -> tuple[dict | None, str | None]:

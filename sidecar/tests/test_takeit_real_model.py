@@ -72,12 +72,14 @@ def test_a_real_model_loads_and_explains_as_its_golden_file(
     frame = pd.DataFrame(
         [r["features"] for r in golden["rows"]], columns=doc["feature_cols"]
     ).astype(float)
-    # Never hand-edit a fixture to make this pass: the old ones are the proof.
+    # Never hand-edit a fixture or golden file to make this pass: the old ones are
+    # the proof that a new release still reads what an older one wrote.
     drifted = (
-        f"the golden values come from {golden['golden_stack']}: if this stack was "
-        "upgraded on purpose, write a new fixture and golden with "
-        "tests/fixtures/takeit/generate_fixture.py, and never hand-edit an "
-        "existing one"
+        f"the golden values come from {golden['golden_stack']}. If only shap or "
+        "numpy moved, re-run `generate_fixture.py golden` (in "
+        "tests/fixtures/takeit) on each existing fixture. If xgboost itself "
+        "moved, `write` a new fixture with it and run `golden` on that one. "
+        "Never hand-edit a fixture or golden file."
     )
     np.testing.assert_allclose(
         np.asarray(bundle["explainer"].shap_values(frame)),
@@ -101,3 +103,43 @@ def test_a_real_model_loads_and_explains_as_its_golden_file(
     ):
         assert [f["name"] for f in got["top_positive"]] == want["top_positive"]
         assert [f["name"] for f in got["top_negative"]] == want["top_negative"]
+
+
+@pytest.mark.parametrize("fixture", FIXTURES, ids=lambda p: p.name)
+def test_a_real_model_explains_the_row_the_boot_warm_up_sends(
+    blob_store: Blobs, fresh_bundle_state: None, fixture: Path
+) -> None:
+    """`warm_current_versions` explains one row with no features, so every value is
+    missing. A shap or xgboost release that breaks on it must fail CI, not the
+    deploy."""
+    doc = json.loads(fixture.read_bytes())
+    blob_store.put(Blobs.path(doc["alert_type"], doc["version"]), fixture.read_bytes())
+    bundle = takeit_bundles.load_bundle(doc["alert_type"], doc["version"])
+
+    results = takeit_server._explain_group(
+        bundle, [{"alert_id": "warm-up", "features": {}}]
+    )
+
+    assert len(results) == 1
+    assert results[0]["alert_id"] == "warm-up"
+    assert isinstance(results[0]["top_positive"], list)
+    assert isinstance(results[0]["top_negative"], list)
+
+
+@pytest.mark.parametrize("fixture", FIXTURES, ids=lambda p: p.name)
+def test_a_real_booster_whose_names_are_not_feature_cols_is_refused(
+    blob_store: Blobs, fresh_bundle_state: None, fixture: Path
+) -> None:
+    """The names check reads the real Booster. shap does not validate names, so a
+    file whose `feature_cols` list the model's names in another order would
+    explain the wrong features without an error."""
+    doc = json.loads(fixture.read_bytes())
+    doc["feature_cols"].reverse()
+    # Under its own version, so that the document is checked by what it holds.
+    doc["version"] += "-reversed"
+    blob_store.put(
+        Blobs.path(doc["alert_type"], doc["version"]), json.dumps(doc).encode()
+    )
+
+    with pytest.raises(ValueError, match="feature names are not feature_cols"):
+        takeit_bundles.load_bundle(doc["alert_type"], doc["version"])

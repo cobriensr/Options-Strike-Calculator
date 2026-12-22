@@ -498,7 +498,7 @@ def test_current_versions_accepts_every_version_the_cron_may_send(
     blobs: Blobs, version: str
 ) -> None:
     """A-Z a-z 0-9 . _ -, from 1 to 64 characters: the pattern the cron checks and
-    `takeit_server._VERSION_RE` holds."""
+    `takeit_bundles.VERSION_PATTERN` holds."""
     _serve_manifest(blobs, {"lottery": Blobs.path("lottery", version)})
 
     assert takeit_bundles.current_versions() == {"lottery": version}

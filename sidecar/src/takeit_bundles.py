@@ -52,12 +52,16 @@ MANIFEST_PATH = "takeit/latest.json"
 # The alert types, the one list: the request check in takeit_server.py and the
 # manifest checks below read it.
 ALERT_TYPES = ("lottery", "silentboom")
-# A manifest value. The version class is the one of `_VERSION_RE` in
-# takeit_server.py (the pattern the cron checks before it sends a version): keep
-# the two equal. Matched with `fullmatch` (`$` would also accept a trailing "\n").
+# A model version: 1 to 64 characters from A-Za-z0-9._-, the pattern the cron
+# checks before it sends one (`VERSION_PATTERN` in api/cron/takeit-fill-shap.ts).
+# takeit_server.py checks a request's version with it, and the manifest check
+# below builds on it. Match it with `fullmatch` (`$` would also accept a trailing
+# "\n").
+VERSION_PATTERN = r"[A-Za-z0-9._-]{1,64}"
+# A manifest value: the path of one alert type's classifier JSON.
 _MANIFEST_VALUE_RE = re.compile(
     rf"takeit/({'|'.join(map(re.escape, ALERT_TYPES))})_classifier_"
-    r"([A-Za-z0-9._-]{1,64})\.json"
+    rf"({VERSION_PATTERN})\.json"
 )
 
 # A failed load (Blob unreachable, a file that could not be loaded or parsed, or
