@@ -7,8 +7,9 @@ Python or NumPy that moves the SHAP values by more than the test's 1e-6, needs
 `golden` again on each fixture. A fixture is added, never replaced: the older
 ones prove that the new release still loads what an older one wrote.
 
-Two subcommands, each in its own venv. Paths are placeholders: `<scratch>` is
-a folder outside the repo, `<worktree>` the checkout.
+Two subcommands. `write` runs in a venv that has the XGBoost release that should
+write the fixture; `golden` runs in the sidecar's venv. Paths are placeholders:
+`<scratch>` is a folder outside the repo, `<worktree>` the checkout.
 
 `write` makes the classifier document, `xgb-<xgboost version>_classifier.json`,
 with the XGBoost of the venv it runs in. It needs xgboost, scikit-learn, numpy
@@ -232,7 +233,9 @@ def golden(fixture: Path) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     write_cmd = commands.add_parser("write", help="write a fixture classifier")
     write_cmd.add_argument("--out", type=Path, required=True)

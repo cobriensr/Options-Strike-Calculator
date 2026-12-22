@@ -9,6 +9,10 @@ pytest-cov>=7.1.0
 # DuckDB's own COPY writes TIMESTAMPTZ as microseconds, which hid the
 # DuckDB 2.0 TIMESTAMPTZ_NS binding change from the suite.
 pyarrow>=26.0.1
+# tests/test_takeit_version_rule.py compares versions with packaging.version.
+# It also arrives with shap, but the import should not rest on shap's own
+# dependency list. The floor is the version requirements.txt locks.
+packaging>=26.4
 # Capped at the minor: ruff adds/promotes stable rules only in minor releases,
 # so new findings arrive as a Dependabot bump PR, not in an unrelated change.
 ruff>=0.17.7,<0.18

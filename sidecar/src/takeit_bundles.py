@@ -40,6 +40,7 @@ BUNDLE_CACHE_MAX = 4
 # other files list the same values, so that every reader refuses the same files:
 # `SUPPORTED_XGB_JSON_SCHEMA` in ml/src/takeit/export_model.py (the writer) and
 # `SUPPORTED_XGB_JSON_SCHEMAS` in api/_lib/takeit-score.ts (Vercel's scorer).
+# tests/test_takeit_schema_parity.py fails when the three lists differ.
 SUPPORTED_XGB_JSON_SCHEMAS: frozenset[str] = frozenset({"2.1"})
 
 # The manifest the uploader (scripts/upload_takeit_bundles.mjs) writes and the

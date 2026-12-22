@@ -3,10 +3,10 @@
 Three files decide which classifier JSON a reader accepts: the writer
 (`SUPPORTED_XGB_JSON_SCHEMA` in ml/src/takeit/export_model.py), Vercel's scorer
 (`SUPPORTED_XGB_JSON_SCHEMAS` in api/_lib/takeit-score.ts) and the sidecar
-(`takeit_bundles.SUPPORTED_XGB_JSON_SCHEMAS`). They are three languages and two
-deploy targets, so nothing imports one from another. This test reads the other
-two files as text and fails when they drift: a reader that accepts a file the
-others refuse would explain, or score, a model its siblings cannot use.
+(`takeit_bundles.SUPPORTED_XGB_JSON_SCHEMAS`). They are three files in two
+languages, deployed apart, so nothing imports one from another. This test reads
+the other two files as text and fails when they drift: a reader that accepts a
+file the others refuse would explain, or score, a model its siblings cannot use.
 CI runs it when either file changes (the `sidecar` filter in
 .github/workflows/ci.yml).
 """

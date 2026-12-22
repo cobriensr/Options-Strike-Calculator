@@ -51,6 +51,16 @@ def test_a_real_model_loads_and_explains_as_its_golden_file(
     golden = json.loads(
         fixture.with_name(fixture.name.replace("_classifier", "_golden")).read_bytes()
     )
+    # The three labels of the XGBoost that wrote the model must agree: the version
+    # rule looks fixtures up by file name, and the golden file says who wrote it.
+    writer = ".".join(map(str, doc["xgb_model"]["version"]))
+    assert fixture.name == f"xgb-{writer}_classifier.json", (
+        f"{fixture.name} holds a model written by xgboost {writer}"
+    )
+    assert golden["writer_xgboost"] == writer, (
+        f"the golden file says xgboost {golden['writer_xgboost']} wrote the "
+        f"model, the model says {writer}"
+    )
     blob_store.put(
         f"takeit/{doc['alert_type']}_classifier_{doc['version']}.json",
         fixture.read_bytes(),
@@ -62,17 +72,26 @@ def test_a_real_model_loads_and_explains_as_its_golden_file(
     frame = pd.DataFrame(
         [r["features"] for r in golden["rows"]], columns=doc["feature_cols"]
     ).astype(float)
+    # Never hand-edit a fixture to make this pass: the old ones are the proof.
+    drifted = (
+        f"the golden values come from {golden['golden_stack']}: if this stack was "
+        "upgraded on purpose, write a new fixture and golden with "
+        "tests/fixtures/takeit/generate_fixture.py, and never hand-edit an "
+        "existing one"
+    )
     np.testing.assert_allclose(
         np.asarray(bundle["explainer"].shap_values(frame)),
         [r["shap_values"] for r in golden["rows"]],
         rtol=0,
         atol=1e-6,
+        err_msg=drifted,
     )
     np.testing.assert_allclose(
         float(np.ravel(bundle["explainer"].expected_value)[0]),
         golden["expected_value"],
         rtol=0,
         atol=1e-6,
+        err_msg=drifted,
     )
     rows = [
         {"alert_id": i, "features": r["features"]} for i, r in enumerate(golden["rows"])
