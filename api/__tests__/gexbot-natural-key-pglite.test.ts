@@ -9,13 +9,16 @@
  * The table comes from replaying the REAL migration #156 on pglite (real
  * Postgres in WASM); #192 then runs in one transaction, as migrateDb() runs
  * it. The mocked-DB tests can only see the SQL text; this one runs it.
+ *
+ * One PGlite serves the file; each test starts from a reset public schema,
+ * replays #156 and seeds the same nine rows.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS, type Migration } from '../_lib/db-migrations.js';
-import { applyMigration } from './pglite-migrations.js';
+import { applyMigration, resetPublicSchema } from './pglite-migrations.js';
 
 type NeonSql = Parameters<NonNullable<Migration['statements']>>[0];
 
@@ -90,8 +93,16 @@ async function unnestInsert(
 describe('migration #192: gexbot_api_capture natural key (pglite)', () => {
   let db: PGlite;
 
-  beforeEach(async () => {
+  beforeAll(() => {
     db = new PGlite();
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  beforeEach(async () => {
+    await resetPublicSchema(db);
     await applyMigration(db, 156);
     // ids 1-3: a 3-row duplicate group; 4-6: same timestamp under another
     // category / endpoint / ticker (distinct keys); 7-8: a NULL pair;
@@ -108,10 +119,6 @@ describe('migration #192: gexbot_api_capture natural key (pglite)', () => {
         ('SPX','state','gamma_zero',NULL,'{}'),
         ('SPX','state','gamma_zero',200,'{}');
     `);
-  });
-
-  afterEach(async () => {
-    await db.close();
   });
 
   const migrate = (sql = pgSql(db)) => sql.transaction(statements192(sql));
