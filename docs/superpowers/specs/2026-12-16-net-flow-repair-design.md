@@ -259,7 +259,7 @@ The cron's metadata gains, per source and day:
 ### Not in scope
 
 - **Days before ship.** The cron repairs today and the previous trading day only, so its first run also covers the session before it. Phase 0 lists the short minutes on every session since the cutover (2026-12-16). If an earlier one has some, the owner decides.
-- **The previous day's history rows.** The re-check fetches only SPY and QQQ for the previous day, so it doesn't re-store `net_flow_per_ticker_history`. When Vercel skips a run, no cron stores that day's history for any of the 86 tickers, as today; `scripts/backfill-net-prem-ticks.mjs --from --to` fills it by hand. Re-storing it automatically would take the full 86-call fetch a second time each day. That gap predates this spec.
+- **The previous day's history rows.** The re-check fetches only SPY, QQQ and SPX for the previous day, so it doesn't re-store `net_flow_per_ticker_history`. When Vercel skips a run, no cron stores that day's history for any of the 87 tickers, as today; `scripts/backfill-net-prem-ticks.mjs --from --to` fills it by hand. Re-storing it automatically would take the full 87-call fetch a second time each day. That gap predates this spec.
 - **A `?date=` override** for re-running an older day (see open question 6).
 - **`spx_flow`** (see Parity).
   - _As decided (2026-12-21):_ the owner chose "SPX joins the repair" when the parent plan's Task 11 retired the SPX cron. It joins report-only, with its websocket read on `SPX` and `SPXW`, because REST's `SPX` is their sum. It writes only after Phase 0's replay has been run on SPX and the owner says yes to that source. The parent plan's Task 11 (commit B1) and this plan's Phase 3 gate carry the details.
