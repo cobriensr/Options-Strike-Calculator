@@ -3748,6 +3748,45 @@ class TestLateTicks:
         assert record.bucket_start_epoch == _bucket_epoch(5) - 900
         assert record.newest_bucket_epoch == _bucket_epoch(5)
 
+    def test_each_ticker_gets_its_own_throttle_window(
+        self, handler, base_payload, monkeypatch, service_log_records
+    ):
+        """The three handlers share one throttled logger. SPY's first skip logs even when
+        SPXW's already did in the same window; a second SPXW skip in it does not."""
+        monkeypatch.setattr(interval_ba_mod, "rate_limited_log", RateLimitedLogger())
+        spy = SPYIntervalBAHandler()
+        spy_chain = "SPY260512C00580000"
+        handler._transform(_tiny_tick(base_payload, _CHAIN_A, 5))
+        spy._transform(
+            _payload(
+                base_payload,
+                underlying_symbol="SPY",
+                chain=spy_chain,
+                executed_at_ms=_bucket_ms(5),
+                price="0.10",
+                size=1,
+            )
+        )
+        late_ms = _bucket_ms(5) - 900_000
+
+        handler._transform(_print(base_payload, late_ms, 300_000))
+        spy._transform(
+            _payload(
+                base_payload,
+                underlying_symbol="SPY",
+                chain=spy_chain,
+                executed_at_ms=late_ms,
+                price="2.50",
+                size=1200,
+                tags=["ask_side"],
+            )
+        )
+        handler._transform(_print(base_payload, late_ms, 300_000))
+
+        assert (handler.late_ticks_skipped, spy.late_ticks_skipped) == (2, 1)
+        logged = [r for r in service_log_records if getattr(r, "kind", "") == "late_tick_skipped"]
+        assert sorted(r.channel for r in logged) == [handler.name, spy.name]
+
     # A handler judges a bucket only if it began at or after its channel's join was
     # acked: a restart leaves ``_ticks`` empty, so the bucket in progress would hold
     # only what came after the start.
@@ -3780,17 +3819,32 @@ class TestLateTicks:
         assert row is not None  # the raw tick still reaches the batch
         assert handler._ticks == {}  # but no bucket is built for it
 
-    def test_opening_bucket_is_judged_after_an_evening_ack(self, handler, base_payload):
+    def test_opening_bucket_is_judged_after_an_evening_ack(
+        self, handler, base_payload, monkeypatch, service_log_records
+    ):
         """SPY and QQQ options print nothing from 15:15 to 08:30 CT. The ack came the evening
-        before, so the 08:30 bucket began after it and is judged. The first-tick rule would
-        have skipped it every morning after a deploy."""
-        state.channel(handler.name).subscribed_at = _ct_stamp(15, 35, day=11)
+        before, so the 08:30 bucket began after it and is judged.
+
+        The wall clock is set to 08:30:00.3, just after the tick's stamp (08:30:00.2): a tick
+        arrives a moment after its stamp, and an anchor taken from the clock at the first tick
+        would put the 08:30 bucket (which began at 08:30:00) before the start and skip it, every
+        morning after an evening deploy. Under the suite's default pin (2000-01-01) the clock
+        would also judge it, so this test sets the clock itself.
+        """
+        state.channel(handler.name).subscribed_at = _ct_stamp(15, 35, day=11).astimezone(UTC)
+        monkeypatch.setattr(
+            interval_ba_mod, "_now", lambda: _ct_stamp(8, 30, 0, millis=300).astimezone(UTC)
+        )
 
         handler._transform(
             _print(base_payload, _epoch_ms(_ct_stamp(8, 30, 0, millis=200)), 300_000)
         )
 
         assert len(handler._pending_alerts) == 1
+        (start,) = [
+            r for r in service_log_records if r.getMessage() == "interval_ba judging starts"
+        ]
+        assert start.source == "ack"
 
     def test_no_ack_falls_back_to_the_first_tick_clock(
         self, handler, base_payload, monkeypatch, service_log_records

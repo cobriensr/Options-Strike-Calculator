@@ -255,9 +255,10 @@ class IntervalBAHandler(OptionTradesHandler):
     # Set here to override the True that ``OptionTradesHandler`` gives; a test pins it.
     hold_on_outage = False
 
-    # Buckets are pruned per-chain on every observe call, keeping the newest
-    # and the two windows before it: a bucket 3 windows behind the newest is
-    # dropped. 3 = current + previous + one ahead-of-time slot for clock skew,
+    # Each chain is checked for stale buckets on every observe call (the prune
+    # runs once it holds more than this many), keeping the newest and the two
+    # windows before it: a bucket 3 windows behind the newest is dropped.
+    # 3 = current + previous + one ahead-of-time slot for clock skew,
     # which is generous given UW's monotonic delivery in steady state.
     #
     # A late tick for a bucket no longer held is not judged (``_observe``): a
@@ -304,8 +305,9 @@ class IntervalBAHandler(OptionTradesHandler):
 
         # Per-contract, per-bucket tick storage. Bucketing by epoch
         # makes out-of-order ticks (UW WS reconnect can deliver up to
-        # ~1 window late) idempotent — each tick lands in its correct
-        # bucket regardless of arrival order.
+        # ~1 window late) idempotent — each tick lands in its own
+        # bucket while that bucket is held. ``_observe`` skips a tick
+        # for a bucket that was pruned or began before the handler did.
         self._ticks: dict[str, dict[int, deque[_Tick]]] = {}
         # Sizes of ``_ticks`` for the memory line and /metrics, next to the
         # ``dedupe_keys`` gauge the parent registered. ``memory_stats`` calls them
