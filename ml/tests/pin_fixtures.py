@@ -39,11 +39,15 @@ from decimal import Decimal
 from itertools import islice
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
 UTC = dt.UTC
+#: The market clock, and how far behind UTC it is in daylight time (hours).
+CENTRAL = ZoneInfo("America/Chicago")
+_DAYLIGHT_UTC_OFFSET = 5
 
 #: The WHERE clause of each DTE mode in load_strike_data, and the expiries it
 #: keeps, as a test on (date, expiry).
@@ -69,9 +73,12 @@ class Day:
     """One trading day: its outcome and the snapshots stored per expiry.
 
     `snapshots` maps an expiry, as days after the date (0 is 0DTE), to the
-    UTC times ("HH:MM:SS") of the snapshots stored for it. `zero_gamma` names
-    (expiry offset, time) snapshots whose gamma is all zero, and `null_charm`
-    marks a day whose charm is NULL on every third strike.
+    times ("HH:MM:SS") of the snapshots stored for it, each a daylight-time UTC
+    time (a session from 15:30Z to 20:10Z): FakeStrikeDb stores it at the same
+    market-clock time on the day, so on a standard-time day it sits an hour
+    later in UTC. `zero_gamma` names (expiry offset, time) snapshots whose
+    gamma is all zero, and `null_charm` marks a day whose charm is NULL on
+    every third strike.
     """
 
     date: dt.date
@@ -168,9 +175,14 @@ class FakeStrikeDb:
     ) -> list[tuple]:
         """One snapshot's rows, by strike, with the columns the read selects."""
         hour, minute, second = (int(x) for x in time.split(":"))
-        timestamp = dt.datetime.combine(
-            day.date, dt.time(hour, minute, second), tzinfo=UTC
-        )
+        # The string is a daylight-time UTC time. Store the snapshot at that
+        # time on the market clock, on its own day: a standard-time day's
+        # snapshots then sit an hour later in UTC, as a live day's do. The
+        # draws below stay keyed on the string.
+        market_clock = dt.datetime.combine(
+            day.date, dt.time(hour, minute, second)
+        ) - dt.timedelta(hours=_DAYLIGHT_UTC_OFFSET)
+        timestamp = market_clock.replace(tzinfo=CENTRAL).astimezone(UTC)
         rng = np.random.default_rng(
             [day.date.toordinal(), offset, hour * 3600 + minute * 60 + second]
         )
@@ -279,7 +291,10 @@ def _frame(rows: list[tuple], columns: list[str], dtype) -> pd.DataFrame:
 
 
 def _every_15_min(shift_min: int, shift_sec: int) -> tuple[str, ...]:
-    """Snapshots every 15 minutes, 15:30 to 20:00 plus 20:10, shifted."""
+    """Snapshots every 15 minutes, 15:30 to 20:00 plus 20:10, shifted.
+
+    The strings are daylight-time UTC times, 10:30 AM to 3:10 PM CT.
+    """
     start = dt.datetime(2026, 1, 1, 15, 30) + dt.timedelta(
         minutes=shift_min, seconds=shift_sec
     )
@@ -288,17 +303,18 @@ def _every_15_min(shift_min: int, shift_sec: int) -> tuple[str, ...]:
     return tuple(t.strftime("%H:%M:%S") for t in times)
 
 
-#: Only after 20:05 UTC, as the backfilled days are.
+#: Only after 3:05 PM CT (20:05 in daylight-time UTC), as the backfilled days are.
 LATE_ONLY = ("20:08:00", "20:12:30")
 #: Nothing within 15 minutes of any time an analysis looks up.
 MORNING_ONLY = ("14:30:00", "15:00:00", "15:20:00")
-#: Ties at 18:00 (17:58 and 18:02) and inside the 19:29 minute, a 19:44 that
-#: is 14 minutes from 19:30 and 16 from 20:00, and nothing near 19:00.
+#: Ties at 1:00 PM CT (17:58 and 18:02) and inside the 2:29 PM CT minute (19:29),
+#: a 2:44 PM CT snapshot (19:44) that is 14 minutes from 2:30 PM and 16 from
+#: 3:00 PM, and nothing near 2:00 PM.
 GAPPY = ("16:05:00", "17:58:00", "18:02:00", "19:29:10", "19:29:50", "19:44:00")
-#: Nothing within 15 minutes of 19:30, 19:00 or 20:00, so of SNAP_CASCADE only
-#: its last step, 20:15, finds a snapshot. The 16:00 one comes first, so a cut
-#: that kept no 20:15 snapshot would not keep 20:20 by its first-snapshot
-#: fallback either, and the goldens would show it.
+#: Nothing within 15 minutes of 2:30 PM, 2:00 PM or 3:00 PM CT (19:30, 19:00 or
+#: 20:00), so of SNAP_CASCADE only its last step, 3:15 PM CT, finds a snapshot.
+#: The 16:00 one comes first, so a cut that kept no 3:15 PM CT snapshot would not
+#: keep 20:20 by its first-snapshot fallback either, and the goldens would show it.
 AFTER_CLOSE = ("16:00:00", "20:20:00")
 
 

@@ -57,21 +57,25 @@ from utils import (
 PLOT_DIR = ML_ROOT / "plots"
 
 
-# ── Time checkpoints (UTC) for analysis ──────────────────────
-# Market hours: 13:30-20:00 UTC (9:30 AM - 4:00 PM ET)
-# We analyze gamma profiles at several horizons before close.
+# ── Time checkpoints (Central time) for analysis ─────────────
+# Market hours: 8:30 AM - 3:00 PM CT. Every lookup time below is a clock time
+# in MARKET_TZ on the day being read, so a checkpoint is the same market time
+# in standard time and in daylight time (11:00 AM CT is 17:00Z in winter and
+# 16:00Z in summer). We analyze gamma profiles at several horizons before close.
+
+MARKET_TZ = "America/Chicago"
 
 CHECKPOINTS = {
-    "T-4hr (12:00 ET)": "16:00",
-    "T-2hr (2:00 PM ET)": "18:00",
-    "T-1hr (3:00 PM ET)": "19:00",
-    "T-30min (3:30 PM ET)": "19:30",
-    "Final snapshot": "20:00",
+    "T-4hr (11:00 AM CT)": "11:00",
+    "T-2hr (1:00 PM CT)": "13:00",
+    "T-1hr (2:00 PM CT)": "14:00",
+    "T-30min (2:30 PM CT)": "14:30",
+    "Final snapshot": "15:00",
 }
 
 # The snapshots the 0 DTE vs 1 DTE sections fall back through, in order. The
-# backfilled days have only a ~20:10 UTC snapshot, hence the late entries.
-SNAP_CASCADE = ("19:30", "19:00", "20:00", "20:15")
+# backfilled days have only a 3:10 PM CT snapshot, hence the late entries.
+SNAP_CASCADE = ("14:30", "14:00", "15:00", "15:15")
 
 # Every time of day an analysis looks a snapshot up at. load_strike_data keeps
 # only the snapshots nearest these times, so a lookup at any other time would
@@ -92,7 +96,8 @@ class StrikeData:
     reads a day through those lookups and its first row (settlement and
     day_open, the same on every row of the day), so it computes on `rows` what
     it computed on the full read. A day with no snapshot near any of those
-    times keeps its first snapshot, so that it still counts as a day.
+    times keeps its first snapshot taken on its own Central date (its first
+    snapshot when none was), so that it still counts as a day.
     `n_source_rows` is how many rows the read returned, for the printed counts.
     """
 
@@ -241,18 +246,24 @@ def _read_snapshots(day: pd.DataFrame) -> pd.DataFrame:
     """One day's rows, cut to the snapshots a lookup at SNAPSHOT_TIMES returns.
 
     find_nearest_snapshot picks the first timestamp, in row order, nearest the
-    target. The nearest one for each time is kept and every kept timestamp is
-    one of the day's, so on the cut rows each of those lookups returns the
-    same snapshot, or none, as on the full day. A day with no snapshot near
-    any of the times keeps its first, which no lookup returns either.
+    target on the day's Central clock. The nearest one for each time is kept
+    and every kept timestamp is one of the day's, so on the cut rows each of
+    those lookups returns the same snapshot, or none, as on the full day. A
+    snapshot an earlier session took is never near a time on this day, so it
+    is never kept by a lookup. A day with no snapshot near any of the times
+    keeps its first snapshot taken on its own Central date, or with none its
+    first, which no lookup returns either.
     """
     timestamps = day["timestamp"].unique()
+    session = day["date"].iat[0]
     read = {
         ts
         for target in SNAPSHOT_TIMES
-        if (ts := _nearest_timestamp(timestamps, target)) is not None
+        if (ts := _nearest_timestamp(timestamps, session, target)) is not None
     }
-    return day[day["timestamp"].isin(read or {timestamps[0]})]
+    return day[
+        day["timestamp"].isin(read or {_first_own_timestamp(timestamps, session)})
+    ]
 
 
 # ── Gamma Profile Analysis ───────────────────────────────────
@@ -393,37 +404,60 @@ def find_nearest_snapshot(
     day_data: pd.DataFrame,
     target_time: str,
 ) -> pd.DataFrame | None:
-    """Find the snapshot closest to target_time (HH:MM UTC) for a given day."""
+    """Find the snapshot closest to target_time (HH:MM Central time) on a day.
+
+    The day is the frame's `date` column, which holds one date: the lookup
+    targets that Central clock time on that date, so a snapshot taken on
+    another date is never near it.
+    """
     if len(day_data) == 0:
         return None
 
-    best_ts = _nearest_timestamp(day_data["timestamp"].unique(), target_time)
+    best_ts = _nearest_timestamp(
+        day_data["timestamp"].unique(), day_data["date"].iat[0], target_time
+    )
     if best_ts is None:
         return None
 
     return day_data[day_data["timestamp"] == best_ts]
 
 
-def _nearest_timestamp(timestamps, target_time: str):
-    """The first of `timestamps` nearest target_time (HH:MM UTC), by minute.
+def _nearest_timestamp(timestamps, day, target_time: str):
+    """The first of `timestamps` nearest target_time (HH:MM Central) on `day`.
 
-    None when none is within 15 minutes. find_nearest_snapshot and the cut in
+    The target is the instant `day` at that time by the Central clock;
+    `timestamps` are UTC-aware. Each timestamp is floored to its minute, and the
+    distance is whole minutes, so a timestamp 15 minutes before the target to
+    the end of the 15th minute after it is within reach. None when none is. The
+    first in row order wins a tie. find_nearest_snapshot and the cut in
     load_strike_data both pick through this, so they cannot disagree.
     """
-    target_h, target_m = (int(x) for x in target_time.split(":"))
-
-    best_ts = None
-    best_diff = float("inf")
-    for ts in timestamps:
-        ts_dt = pd.Timestamp(ts)
-        diff = abs(ts_dt.hour * 60 + ts_dt.minute - (target_h * 60 + target_m))
-        if diff < best_diff:
-            best_diff = diff
-            best_ts = ts
-
-    if best_ts is None or best_diff > 15:  # within 15 min tolerance
+    target = _central_instant(day, target_time)
+    whole_minutes = pd.DatetimeIndex(timestamps).floor("min") - target
+    minutes_off = np.abs(whole_minutes / pd.Timedelta("1min")).to_numpy()
+    best = int(np.argmin(minutes_off))  # the first of equal minima
+    if minutes_off[best] > 15:  # within 15 min tolerance
         return None
-    return best_ts
+    return timestamps[best]
+
+
+def _central_instant(day, clock: str) -> pd.Timestamp:
+    """The instant `clock` (HH:MM) on `day` (a date or Timestamp) in MARKET_TZ."""
+    hour, minute = (int(x) for x in clock.split(":"))
+    wall = pd.Timestamp(day).normalize() + pd.Timedelta(hours=hour, minutes=minute)
+    return wall.tz_localize(MARKET_TZ)
+
+
+def _first_own_timestamp(timestamps, day):
+    """The first of `timestamps` taken on `day` by the Central clock.
+
+    The day's first timestamp when none was: the day then keeps the snapshot it
+    came with, so that it still counts as a day.
+    """
+    local = pd.DatetimeIndex(timestamps).tz_convert(MARKET_TZ).tz_localize(None)
+    own = local.normalize() == pd.Timestamp(day).normalize()
+    # argmax of a mask with no True is 0: the first timestamp
+    return timestamps[int(np.argmax(own))]
 
 
 # ── SPXW 0DTE open-interest predictors ───────────────────────
@@ -683,9 +717,9 @@ def analyze_directional_bias(df: pd.DataFrame) -> None:
         settlement = float(day_data["settlement"].iloc[0])
         day_open = float(day_data["day_open"].iloc[0])
 
-        # Use T-2hr snapshot (18:00 UTC / 2 PM ET) — before close but
+        # Use T-2hr snapshot (1 PM CT) — before close but
         # after enough intraday data accumulates
-        snapshot = find_nearest_snapshot(day_data, "18:00")
+        snapshot = find_nearest_snapshot(day_data, "13:00")
         if snapshot is None:
             continue
         profile = compute_gamma_profile(snapshot)
@@ -837,9 +871,9 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
         settlement = float(day_data["settlement"].iloc[0])
 
         # T-30min gamma snapshot
-        snapshot = find_nearest_snapshot(day_data, "19:30")
+        snapshot = find_nearest_snapshot(day_data, "14:30")
         if snapshot is None:
-            snapshot = find_nearest_snapshot(day_data, "19:00")
+            snapshot = find_nearest_snapshot(day_data, "14:00")
         if snapshot is None:
             continue
 
@@ -974,9 +1008,9 @@ def analyze_per_day_detail(df: pd.DataFrame) -> None:
         settlement = float(day_data["settlement"].iloc[0])
 
         # Use final snapshot
-        snapshot = find_nearest_snapshot(day_data, "20:00")
+        snapshot = find_nearest_snapshot(day_data, "15:00")
         if snapshot is None:
-            snapshot = find_nearest_snapshot(day_data, "19:30")
+            snapshot = find_nearest_snapshot(day_data, "14:30")
         if snapshot is None:
             continue
 
@@ -1009,7 +1043,7 @@ def key_findings(df: pd.DataFrame) -> None:
     for date in dates:
         day_data = df[df["date"] == date]
         settlement = float(day_data["settlement"].iloc[0])
-        snapshot = find_nearest_snapshot(day_data, "19:30")
+        snapshot = find_nearest_snapshot(day_data, "14:30")
         if snapshot is None:
             continue
         profile = compute_gamma_profile(snapshot)
@@ -1065,7 +1099,7 @@ def key_findings(df: pd.DataFrame) -> None:
 
         best_name, best_val = min(candidates, key=lambda x: x[1])
         print(f"  Best BWB anchor: {best_name} ({best_val:.1f} pts avg)")
-        print("  Compute the proximity-weighted gamma centroid at 3:30 PM ET:")
+        print("  Compute the proximity-weighted gamma centroid at 2:30 PM CT:")
         print("    weight = |gamma| / distance_from_price²")
         print("    centroid = sum(strike * weight) / sum(weight)")
     else:
@@ -1308,7 +1342,8 @@ def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
     section("7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?")
     print("  Identifying features that predict which gamma profile to trust\n")
 
-    # Both datasets (snapshot cascade: backfill has 20:10 UTC, cron has 19:30)
+    # Both datasets (snapshot cascade: backfill has a 3:10 PM CT snapshot, cron
+    # has 2:30 PM CT)
     df_0dte = strike_data.get("0dte").rows
     df_1dte = strike_data.get("1dte").rows
 
@@ -2136,9 +2171,9 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
         day_data = df[df["date"] == date]
         settlement = float(day_data["settlement"].iloc[0])
 
-        snapshot = find_nearest_snapshot(day_data, "19:30")
+        snapshot = find_nearest_snapshot(day_data, "14:30")
         if snapshot is None:
-            snapshot = find_nearest_snapshot(day_data, "19:00")
+            snapshot = find_nearest_snapshot(day_data, "14:00")
         if snapshot is None:
             continue
 
@@ -2169,9 +2204,9 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             day_data = df[df["date"] == date]
             settlement = float(day_data["settlement"].iloc[0])
 
-            snap_0 = find_nearest_snapshot(day_data, "19:30")
+            snap_0 = find_nearest_snapshot(day_data, "14:30")
             if snap_0 is None:
-                snap_0 = find_nearest_snapshot(day_data, "19:00")
+                snap_0 = find_nearest_snapshot(day_data, "14:00")
             if snap_0 is None:
                 continue
 
@@ -2552,7 +2587,7 @@ def main() -> None:
     for date in dates:
         day_data = df[df["date"] == date]
         settlement = float(day_data["settlement"].iloc[0])
-        snapshot = find_nearest_snapshot(day_data, "19:30")
+        snapshot = find_nearest_snapshot(day_data, "14:30")
         if snapshot is None:
             continue
         profile = compute_gamma_profile(snapshot)

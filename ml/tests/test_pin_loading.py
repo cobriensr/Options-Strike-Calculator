@@ -11,6 +11,7 @@ test_pin_golden.py shows the analyses print, save and plot the same as before.
 
 from __future__ import annotations
 
+import datetime as dt
 import gc
 import re
 import weakref
@@ -24,6 +25,8 @@ from pin_fixtures import Day, FakeStrikeDb, golden_days, run_main
 
 import pin_analysis
 from pin_analysis import (
+    CHECKPOINTS,
+    SNAP_CASCADE,
     SNAPSHOT_TIMES,
     StrikeData,
     StrikeDataByMode,
@@ -32,8 +35,12 @@ from pin_analysis import (
     reduce_strike_chunks,
 )
 
-#: The date of the golden day with snapshots only before 15:30 UTC.
+#: The date of the golden day with snapshots only before 10:30 AM CT.
 MORNING_ONLY_DATE = pd.Timestamp("2026-03-12")
+
+#: A Central standard-time day (UTC-6) and a daylight-time day (UTC-5).
+STANDARD_DAY = "2026-01-14"
+DAYLIGHT_DAY = "2026-06-10"
 
 
 def _load(db: FakeStrikeDb, mode: str = "0dte") -> tuple[StrikeData, MagicMock]:
@@ -243,6 +250,169 @@ class TestRowsKept:
 
         assert times
         assert times <= set(SNAPSHOT_TIMES)
+
+
+def _instants(day: str, first: str, last: str) -> list[str]:
+    """Every 5 minutes from `first` to `last` (UTC "HH:MM") on `day`."""
+    stamps = pd.date_range(f"{day} {first}", f"{day} {last}", freq="5min")
+    return [f"{stamp:%Y-%m-%d %H:%M}" for stamp in stamps]
+
+
+def _day_frame(day: str, instants: list[str]) -> pd.DataFrame:
+    """One day's rows as the loader gives them: `day` in the date column, and two
+    strikes at each UTC instant ("YYYY-MM-DD HH:MM"), in the order given."""
+    return pd.DataFrame(
+        [
+            {
+                "date": pd.Timestamp(day),
+                "timestamp": pd.Timestamp(instant, tz="UTC"),
+                "strike": strike,
+            }
+            for instant in instants
+            for strike in (5800.0, 5810.0)
+        ]
+    )
+
+
+def _stamp(snapshot: pd.DataFrame | None) -> str | None:
+    """The UTC instant ("YYYY-MM-DD HH:MM") of the one snapshot a lookup
+    returned, or None when it found none."""
+    if snapshot is None:
+        return None
+    [stamp] = snapshot["timestamp"].unique()
+    return f"{stamp:%Y-%m-%d %H:%M}"
+
+
+def _cut(frame: pd.DataFrame) -> list[str]:
+    """The UTC instants the per-day cut keeps of one day, sorted."""
+    kept = reduce_strike_chunks([frame.copy()]).rows
+    return sorted({f"{stamp:%Y-%m-%d %H:%M}" for stamp in kept["timestamp"]})
+
+
+class TestCentralClock:
+    """Every lookup time is a Central clock time on the frame's own day."""
+
+    def test_the_checkpoints_and_the_cascade_are_central_times(self):
+        assert CHECKPOINTS == {
+            "T-4hr (11:00 AM CT)": "11:00",
+            "T-2hr (1:00 PM CT)": "13:00",
+            "T-1hr (2:00 PM CT)": "14:00",
+            "T-30min (2:30 PM CT)": "14:30",
+            "Final snapshot": "15:00",
+        }
+        assert SNAP_CASCADE == ("14:30", "14:00", "15:00", "15:15")
+
+    def test_a_standard_time_day_reads_each_checkpoint_at_its_central_time(self):
+        frame = _day_frame(STANDARD_DAY, _instants(STANDARD_DAY, "14:30", "21:05"))
+
+        got = {
+            name: _stamp(find_nearest_snapshot(frame, t))
+            for name, t in CHECKPOINTS.items()
+        }
+
+        assert got == {
+            "T-4hr (11:00 AM CT)": "2026-01-14 17:00",
+            "T-2hr (1:00 PM CT)": "2026-01-14 19:00",
+            "T-1hr (2:00 PM CT)": "2026-01-14 20:00",
+            "T-30min (2:30 PM CT)": "2026-01-14 20:30",
+            "Final snapshot": "2026-01-14 21:00",
+        }
+
+    def test_a_standard_time_day_is_cut_to_the_five_checkpoints_and_the_15_15_step(
+        self,
+    ):
+        """15:15 CT is 21:15Z, which the day's last snapshot, 21:05Z, is nearest."""
+        frame = _day_frame(STANDARD_DAY, _instants(STANDARD_DAY, "14:30", "21:05"))
+
+        assert _cut(frame) == [
+            f"2026-01-14 {hhmm}"
+            for hhmm in ("17:00", "19:00", "20:00", "20:30", "21:00", "21:05")
+        ]
+
+    def test_a_daylight_time_day_reads_the_utc_snapshots_it_always_has(self):
+        frame = _day_frame(DAYLIGHT_DAY, _instants(DAYLIGHT_DAY, "13:30", "20:05"))
+
+        got = [_stamp(find_nearest_snapshot(frame, t)) for t in CHECKPOINTS.values()]
+
+        assert got == [
+            f"2026-06-10 {hhmm}"
+            for hhmm in ("16:00", "18:00", "19:00", "19:30", "20:00")
+        ]
+        assert _cut(frame) == [
+            f"2026-06-10 {hhmm}"
+            for hhmm in ("16:00", "18:00", "19:00", "19:30", "20:00", "20:05")
+        ]
+
+    def test_a_stray_at_20_00_the_day_before_is_not_the_final_snapshot(self):
+        """The stray comes first in the day's rows, as the query orders them, and
+        is the same time of day as the real 20:00Z snapshot."""
+        stray = "2026-06-09 20:00"
+        frame = _day_frame(
+            DAYLIGHT_DAY, [stray, *_instants(DAYLIGHT_DAY, "13:30", "20:05")]
+        )
+
+        assert _stamp(find_nearest_snapshot(frame, "15:00")) == "2026-06-10 20:00"
+        kept = _cut(frame)
+        assert "2026-06-10 20:00" in kept
+        assert stray not in kept
+
+    def test_a_stray_at_21_10_the_day_before_is_not_the_15_15_step(self):
+        """In winter 21:10Z is 3:10 PM CT, five minutes from the 15:15 target,
+        and the day's own 21:00Z snapshot is exactly 15 minutes from it."""
+        stray = "2026-01-13 21:10"
+        frame = _day_frame(
+            STANDARD_DAY, [stray, *_instants(STANDARD_DAY, "14:30", "21:00")]
+        )
+
+        assert _stamp(find_nearest_snapshot(frame, "15:15")) == "2026-01-14 21:00"
+        assert stray not in _cut(frame)
+        for target in SNAPSHOT_TIMES:
+            assert _stamp(find_nearest_snapshot(frame, target)) != stray, target
+
+    def test_a_stray_at_20_10_the_day_before_is_not_the_15_15_step(self):
+        stray = "2026-06-09 20:10"
+        near = _day_frame(
+            DAYLIGHT_DAY, [stray, *_instants(DAYLIGHT_DAY, "13:30", "20:05")]
+        )
+        far = _day_frame(
+            DAYLIGHT_DAY, [stray, *_instants(DAYLIGHT_DAY, "13:30", "19:00")]
+        )
+
+        assert _stamp(find_nearest_snapshot(near, "15:15")) == "2026-06-10 20:05"
+        assert find_nearest_snapshot(far, "15:15") is None
+
+    def test_a_day_no_lookup_reaches_keeps_its_own_first_snapshot_not_a_stray(self):
+        morning = ["2026-01-14 14:30", "2026-01-14 15:00", "2026-01-14 15:20"]
+        frame = _day_frame(STANDARD_DAY, ["2026-01-13 21:10", *morning])
+
+        assert _cut(frame) == ["2026-01-14 14:30"]
+
+    def test_a_day_of_only_a_stray_still_keeps_one_snapshot(self):
+        frame = _day_frame(STANDARD_DAY, ["2026-01-13 21:10"])
+
+        assert _cut(frame) == ["2026-01-13 21:10"]
+
+    def test_a_snapshot_is_its_days_own_by_its_central_date_not_its_utc_date(self):
+        """03:00Z on the 14th is 9 PM CT on the 13th; 03:00Z on the 15th is 9 PM
+        CT on the 14th."""
+        frame = _day_frame(STANDARD_DAY, ["2026-01-14 03:00", "2026-01-15 03:00"])
+
+        assert _cut(frame) == ["2026-01-15 03:00"]
+
+    def test_the_fake_stores_each_snapshot_at_its_market_clock_time(self):
+        """The fixture's "19:30:00" is a daylight-time UTC time, 2:30 PM CT: a
+        standard-time day's snapshot sits an hour later in UTC."""
+        rows = {}
+        for date in (dt.date(2026, 3, 2), dt.date(2026, 3, 9)):
+            day = Day(date, Decimal("5800"), Decimal("5795"), {0: ("19:30:00",)})
+            rows[date] = FakeStrikeDb([day]).mode_frame("0dte")
+
+        assert set(rows[dt.date(2026, 3, 2)]["timestamp"]) == {
+            pd.Timestamp("2026-03-02 20:30", tz="UTC")
+        }
+        assert set(rows[dt.date(2026, 3, 9)]["timestamp"]) == {
+            pd.Timestamp("2026-03-09 19:30", tz="UTC")
+        }
 
 
 class TestStrikeDataByMode:

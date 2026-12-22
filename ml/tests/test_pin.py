@@ -49,6 +49,16 @@ def _no_real_oi_cache(monkeypatch):
     monkeypatch.setattr(pin_analysis, "load_day", lambda day: None)
 
 
+def _ct(day, clock: str) -> pd.Timestamp:
+    """The UTC instant at `clock` ("HH:MM", Central time) on `day`.
+
+    pin_analysis reads every lookup time on the Central clock, so a test day's
+    snapshots are written on it too: 2:30 PM CT is 20:30Z in winter and 19:30Z
+    after the clock change on 2026-03-08.
+    """
+    return pd.Timestamp(f"{day} {clock}", tz="America/Chicago").tz_convert("UTC")
+
+
 def _gamma_snapshot(
     strikes: list[float],
     call_gamma_oi: list[float],
@@ -406,20 +416,29 @@ class TestComputeGammaProfile:
 # ── find_nearest_snapshot ─────────────────────────────────────
 
 
-class TestFindNearestSnapshot:
-    """Tests for find_nearest_snapshot."""
+@pytest.fixture(params=["2026-01-14", "2026-06-10"], ids=["standard", "daylight"])
+def day(request) -> str:
+    """A Central standard-time day, then a daylight-time day (UTC-6, UTC-5)."""
+    return request.param
 
-    def _make_day_data(self, times: list[str]) -> pd.DataFrame:
+
+class TestFindNearestSnapshot:
+    """Tests for find_nearest_snapshot: the Central clock, on both kinds of day."""
+
+    def _make_day_data(self, day: str, times: list[str]) -> pd.DataFrame:
         """Build a DataFrame with multiple timestamps for one day.
 
-        Each timestamp gets two strikes so the result is a proper snapshot.
+        `times` are Central clock times, "HH:MM" or "HH:MM:SS", on `day`, which
+        is also the date column. Each timestamp gets two strikes so the result is
+        a proper snapshot.
         """
         rows = []
         for t in times:
-            ts = pd.Timestamp(f"2026-03-15 {t}", tz="UTC")
+            ts = _ct(day, t)
             for strike in [5800, 5810]:
                 rows.append(
                     {
+                        "date": pd.Timestamp(day),
                         "timestamp": ts,
                         "strike": strike,
                         "price": 5800,
@@ -429,73 +448,128 @@ class TestFindNearestSnapshot:
                 )
         return pd.DataFrame(rows)
 
-    def test_exact_match(self):
+    def test_exact_match(self, day):
         """When a snapshot has the exact target time, return it."""
-        df = self._make_day_data(["16:00", "18:00", "19:30"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, ["11:00", "13:00", "14:30"])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is not None
         assert len(result) == 2  # two strikes
-        ts = result["timestamp"].iloc[0]
-        assert ts.hour == 18 and ts.minute == 0
+        assert result["timestamp"].iloc[0] == _ct(day, "13:00")
 
-    def test_closest_within_tolerance(self):
+    def test_one_central_time_is_a_different_utc_hour_in_winter_and_summer(self):
+        """1:00 PM CT is 19:00Z on a standard-time day and 18:00Z on a daylight one."""
+        for day, utc_hour in (("2026-01-14", 19), ("2026-06-10", 18)):
+            df = self._make_day_data(day, ["11:00", "13:00", "14:30"])
+            result = find_nearest_snapshot(df, "13:00")
+            assert result is not None
+            assert result["timestamp"].iloc[0].hour == utc_hour
+
+    def test_closest_within_tolerance(self, day):
         """When no exact match exists, return the closest within 15 min."""
-        df = self._make_day_data(["17:52", "18:07"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, ["12:52", "13:07"])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is not None
-        ts = result["timestamp"].iloc[0]
-        assert ts.hour == 18 and ts.minute == 7
+        assert result["timestamp"].iloc[0] == _ct(day, "13:07")
 
-    def test_returns_none_beyond_tolerance(self):
+    def test_returns_none_beyond_tolerance(self, day):
         """Snapshots >15 min from target should yield None."""
-        df = self._make_day_data(["16:00", "17:00"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, ["11:00", "12:00"])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is None
 
     def test_returns_none_for_empty_dataframe(self):
         """An empty DataFrame must return None."""
         df = pd.DataFrame(
-            columns=["timestamp", "strike", "price", "call_gamma_oi", "put_gamma_oi"]
+            columns=[
+                "date",
+                "timestamp",
+                "strike",
+                "price",
+                "call_gamma_oi",
+                "put_gamma_oi",
+            ]
         )
-        result = find_nearest_snapshot(df, "18:00")
+        result = find_nearest_snapshot(df, "13:00")
         assert result is None
 
-    def test_multiple_equidistant_picks_one(self):
+    def test_multiple_equidistant_picks_one(self, day):
         """When two timestamps are equidistant, one is returned (deterministic)."""
-        df = self._make_day_data(["17:55", "18:05"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, ["12:55", "13:05"])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is not None
-        # Both are 5 min away; implementation iterates in order, so 17:55 wins
-        ts = result["timestamp"].iloc[0]
-        assert ts.hour == 17 and ts.minute == 55
+        # Both are 5 min away; the first in row order wins
+        assert result["timestamp"].iloc[0] == _ct(day, "12:55")
 
-    def test_boundary_exactly_15_min(self):
+    def test_the_first_in_row_order_wins_a_tie_inside_one_minute(self, day):
+        """Both floor to 14:29, 1 min from the target, though the second is
+        nearer by the second."""
+        df = self._make_day_data(day, ["14:29:10", "14:29:50"])
+        result = find_nearest_snapshot(df, "14:30")
+        assert result is not None
+        assert result["timestamp"].iloc[0] == _ct(day, "14:29:10")
+
+    def test_the_first_in_row_order_wins_whichever_is_earlier(self, day):
+        df = self._make_day_data(day, ["13:05", "12:55"])
+        result = find_nearest_snapshot(df, "13:00")
+        assert result is not None
+        assert result["timestamp"].iloc[0] == _ct(day, "13:05")
+
+    @pytest.mark.parametrize("clock", ["12:45", "13:15"])
+    def test_boundary_exactly_15_min(self, day, clock):
         """A snapshot exactly 15 min away should still be returned (<=15 check)."""
-        df = self._make_day_data(["17:45"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, [clock])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is not None
+        assert result["timestamp"].iloc[0] == _ct(day, clock)
 
-    def test_boundary_16_min_returns_none(self):
+    @pytest.mark.parametrize("clock", ["12:44", "13:16"])
+    def test_boundary_16_min_returns_none(self, day, clock):
         """A snapshot 16 min away exceeds tolerance and should return None."""
-        df = self._make_day_data(["17:44"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, [clock])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is None
 
-    def test_returned_dataframe_is_filtered(self):
+    @pytest.mark.parametrize("clock", ["12:45:00", "13:15:59"])
+    def test_the_window_runs_to_the_end_of_the_15th_minute(self, day, clock):
+        """Each timestamp is floored to its minute before it is compared."""
+        df = self._make_day_data(day, [clock])
+        result = find_nearest_snapshot(df, "13:00")
+        assert result is not None
+
+    @pytest.mark.parametrize("clock", ["12:44:59", "13:16:00"])
+    def test_the_window_ends_at_the_16th_minute(self, day, clock):
+        df = self._make_day_data(day, [clock])
+        result = find_nearest_snapshot(df, "13:00")
+        assert result is None
+
+    def test_returned_dataframe_is_filtered(self, day):
         """The returned DataFrame must contain only rows from the chosen timestamp."""
-        df = self._make_day_data(["16:00", "18:00", "19:30"])
-        result = find_nearest_snapshot(df, "18:00")
+        df = self._make_day_data(day, ["11:00", "13:00", "14:30"])
+        result = find_nearest_snapshot(df, "13:00")
         assert result is not None
         unique_ts = result["timestamp"].unique()
         assert len(unique_ts) == 1
 
-    def test_late_day_target(self):
-        """Target near close (20:00) picks the final snapshot correctly."""
-        df = self._make_day_data(["19:55", "20:00"])
-        result = find_nearest_snapshot(df, "20:00")
+    def test_late_day_target(self, day):
+        """Target at the close (15:00 CT) picks the final snapshot correctly."""
+        df = self._make_day_data(day, ["14:55", "15:00"])
+        result = find_nearest_snapshot(df, "15:00")
         assert result is not None
-        ts = result["timestamp"].iloc[0]
-        assert ts.hour == 20 and ts.minute == 0
+        assert result["timestamp"].iloc[0] == _ct(day, "15:00")
+
+    def test_the_day_is_the_date_column_whether_a_timestamp_or_a_date(self, day):
+        """The loader's date column is datetime64; some helpers here hold dates."""
+        df = self._make_day_data(day, ["11:00", "13:00", "14:30"])
+        df["date"] = datetime.date.fromisoformat(day)
+        result = find_nearest_snapshot(df, "13:00")
+        assert result is not None
+        assert result["timestamp"].iloc[0] == _ct(day, "13:00")
+
+    def test_a_snapshot_from_another_day_is_never_near(self, day):
+        """The same time of day, 24 hours off: the calendar date counts."""
+        df = self._make_day_data(day, ["13:00"])
+        df["date"] = df["date"] + pd.Timedelta(days=1)
+        assert find_nearest_snapshot(df, "13:00") is None
 
 
 # ── High-level analysis functions ────────────────────────────
@@ -509,15 +583,19 @@ from pin_analysis import (
 
 
 def _make_strike_df(n_days=3, n_strikes=5):
-    """Build a DataFrame matching load_strike_data output format."""
+    """Build a DataFrame matching load_strike_data output format.
+
+    Each day has a snapshot at every checkpoint's Central time, so the days
+    from 2026-03-08 are an hour earlier in UTC than the days before it.
+    """
     rng = np.random.default_rng(42)
     rows = []
     for day_offset in range(n_days):
         date = pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)
         settlement = 5800 + int(rng.integers(-20, 20))
         day_open = settlement + int(rng.integers(-10, 10))
-        for hour_min in ["16:00", "18:00", "19:00", "19:30", "20:00"]:
-            ts = pd.Timestamp(f"{date.date()} {hour_min}", tz="UTC")
+        for hour_min in ["11:00", "13:00", "14:00", "14:30", "15:00"]:
+            ts = _ct(date.date(), hour_min)
             price = 5800 + int(rng.integers(-15, 15))
             for i in range(n_strikes):
                 strike = 5780 + i * 10
@@ -596,10 +674,10 @@ class TestAnalyzeSettlementGravity:
 
     def test_no_data_at_checkpoint_handled(self, capsys):
         """When data has no timestamps near a checkpoint, print 'No data'."""
-        # Build data with only 16:00 timestamps — other checkpoints miss
+        # Build data with only 11:00 AM CT timestamps — other checkpoints miss
         rows = []
         date = pd.Timestamp("2026-03-01").date()
-        ts = pd.Timestamp("2026-03-01 16:00", tz="UTC")
+        ts = _ct("2026-03-01", "11:00")
         for strike in [5790, 5800, 5810]:
             rows.append(
                 {
@@ -652,7 +730,7 @@ class TestAnalyzeTimeImprovement:
         # Build data with timestamps far from all checkpoints
         rows = []
         date = pd.Timestamp("2026-03-01").date()
-        ts = pd.Timestamp("2026-03-01 14:00", tz="UTC")
+        ts = _ct("2026-03-01", "09:00")
         for strike in [5790, 5800, 5810]:
             rows.append(
                 {
@@ -677,7 +755,7 @@ class TestAnalyzeTimeImprovement:
         """With data only at one checkpoint, should run without crash."""
         rows = []
         date = pd.Timestamp("2026-03-01").date()
-        ts = pd.Timestamp("2026-03-01 19:30", tz="UTC")
+        ts = _ct("2026-03-01", "14:30")
         for strike in [5790, 5800, 5810]:
             rows.append(
                 {
@@ -732,10 +810,10 @@ class TestAnalyzeDirectionalBias:
         assert "TAKEAWAY" in captured.out
 
     def test_no_data_handled(self, capsys):
-        """When no snapshots match 18:00 UTC, print 'No data available'."""
+        """When no snapshots match 1:00 PM CT, print 'No data available'."""
         rows = []
         date = pd.Timestamp("2026-03-01").date()
-        ts = pd.Timestamp("2026-03-01 14:00", tz="UTC")
+        ts = _ct("2026-03-01", "09:00")
         for strike in [5790, 5800, 5810]:
             rows.append(
                 {
@@ -763,7 +841,7 @@ class TestAnalyzeDirectionalBias:
             # settlement > day_open => settled_up = True
             settlement = 5810.0
             day_open = 5790.0
-            ts = pd.Timestamp(f"2026-03-{1 + day_offset:02d} 18:00", tz="UTC")
+            ts = _ct(date, "13:00")
             # More positive gamma above price => more_gamma_above = True
             # Price = 5800, strikes above: 5810, 5820 (high call gamma)
             for strike, cg, pg in [
@@ -798,7 +876,7 @@ class TestAnalyzeDirectionalBias:
             # settlement < day_open => settled_up = False
             settlement = 5790.0
             day_open = 5810.0
-            ts = pd.Timestamp(f"2026-03-{1 + day_offset:02d} 18:00", tz="UTC")
+            ts = _ct(date, "13:00")
             # More positive gamma above price => more_gamma_above = True
             # But settled DOWN, so anti-correlation
             for strike, cg, pg in [
@@ -877,7 +955,7 @@ class TestAnalyzeAllPredictors:
         """When no snapshots match T-30min or T-1hr, print no-data message."""
         rows = []
         date = pd.Timestamp("2026-03-01").date()
-        ts = pd.Timestamp("2026-03-01 14:00", tz="UTC")
+        ts = _ct("2026-03-01", "09:00")
         for strike in [5790, 5800, 5810]:
             rows.append(
                 {
@@ -996,7 +1074,7 @@ class TestKeyFindings:
         """When no T-30min snapshots, prints appropriate message."""
         rows = []
         date = pd.Timestamp("2026-03-01").date()
-        ts = pd.Timestamp("2026-03-01 14:00", tz="UTC")
+        ts = _ct("2026-03-01", "09:00")
         for strike in [5790, 5800, 5810]:
             rows.append(
                 {
@@ -1022,7 +1100,7 @@ class TestKeyFindings:
 def _centroid_vs_peak_df() -> pd.DataFrame:
     """Five days whose peak gamma strike is far from the gamma centroid.
 
-    One 19:30 snapshot a day, on strikes 5700 to 5900 with net gamma 60, 10,
+    One 2:30 PM CT snapshot a day, on strikes 5700 to 5900 with net gamma 60, 10,
     10, 10, 10. The peak is at 5700 and the centroid at 5750. Price sits at
     5900, so the proximity and charm centroids land near 5900, far from every
     settlement, and the all-gamma centroid is the best anchor.
@@ -1035,7 +1113,7 @@ def _centroid_vs_peak_df() -> pd.DataFrame:
     rows = []
     for day_offset, settlement in enumerate(settlements):
         date = pd.Timestamp("2026-03-02") + pd.Timedelta(days=day_offset)
-        ts = pd.Timestamp(f"{date.date()} 19:30", tz="UTC")
+        ts = _ct(date.date(), "14:30")
         rows.extend(
             {
                 "date": date.date(),
@@ -1208,15 +1286,16 @@ def _snapshot_df(
 ) -> pd.DataFrame:
     """One snapshot a day (day i is _day(i)), one day per settlement.
 
-    The snapshot is at 19:30 UTC unless `times` gives the day's own, and holds
-    one row per strike with `call_gamma` (10 on each by default) and no put
-    gamma. The date column holds datetime.date, as the other helpers here do.
+    The snapshot is at 2:30 PM CT unless `times` gives the day's own (Central
+    clock times, "HH:MM"), and holds one row per strike with `call_gamma` (10 on
+    each by default) and no put gamma. The date column holds datetime.date, as
+    the other helpers here do.
     """
     call_gamma = call_gamma or (10.0,) * len(strikes)
     rows = []
-    times = times or ["19:30"] * len(settlements)
+    times = times or ["14:30"] * len(settlements)
     for i, settlement in enumerate(settlements):
-        ts = pd.Timestamp(f"{_day(i)} {times[i]}", tz="UTC")
+        ts = _ct(_day(i), times[i])
         rows.extend(
             {
                 "date": _day(i),
@@ -1707,9 +1786,9 @@ class TestSection4SpxwPredictors:
     def test_the_cache_line_counts_every_analysis_day_even_one_the_gamma_skips(
         self, capsys
     ):
-        """A day with only a 14:00 snapshot gives no gamma profile, but it is an
-        analysis day, and it has no cache file."""
-        df = _snapshot_df(self.SETTLEMENTS, times=["19:30"] * 4 + ["14:00"])
+        """A day with only a 9:00 AM CT snapshot gives no gamma profile, but it is
+        an analysis day, and it has no cache file."""
+        df = _snapshot_df(self.SETTLEMENTS, times=["14:30"] * 4 + ["09:00"])
 
         analyze_all_predictors(df)
 
@@ -1717,7 +1796,7 @@ class TestSection4SpxwPredictors:
         assert "SPXW 0DTE cache: 5 of 5 analysis days have no cache file" in out
 
     def test_the_cache_line_prints_even_when_no_day_has_a_snapshot(self, capsys):
-        df = _snapshot_df([5800.0, 5810.0], times=["14:00", "14:00"])
+        df = _snapshot_df([5800.0, 5810.0], times=["09:00", "09:00"])
 
         analyze_all_predictors(df)
 
@@ -1728,9 +1807,10 @@ class TestSection4SpxwPredictors:
     def test_a_day_the_gamma_methods_skip_is_skipped_for_the_new_predictors(
         self, capsys, monkeypatch
     ):
-        """Day 3 has a 14:00 snapshot only and day 4 an all-zero gamma profile.
-        Both have a cache file with open interest, and neither is counted."""
-        df = _snapshot_df(self.SETTLEMENTS, times=["19:30"] * 3 + ["14:00", "19:30"])
+        """Day 3 has a 9:00 AM CT snapshot only and day 4 an all-zero gamma
+        profile. Both have a cache file with open interest, and neither is
+        counted."""
+        df = _snapshot_df(self.SETTLEMENTS, times=["14:30"] * 3 + ["09:00", "14:30"])
         df.loc[df["date"] == _day(4), "call_gamma_oi"] = 0.0
         _serve_cache(monkeypatch, {i: _split_chain() for i in range(5)})
 
@@ -1740,15 +1820,15 @@ class TestSection4SpxwPredictors:
         assert rows["SPXW 0DTE OI pin"]["n"] == 3
         assert rows[_BASELINE_LABEL]["n"] == 3
 
-    def test_the_19_00_snapshot_is_the_fallback_and_sets_the_range(
+    def test_the_2_00_pm_snapshot_is_the_fallback_and_sets_the_range(
         self, capsys, monkeypatch
     ):
-        """Day 1 has a 19:00 snapshot only, over strikes 5700 to 5800, so its
-        pin and centroid see 5800 alone (5800), not 5850."""
+        """Day 1 has a 2:00 PM CT snapshot only, over strikes 5700 to 5800, so
+        its pin and centroid see 5800 alone (5800), not 5850."""
         df = _snapshot_df(
             [5800.0, 5800.0],
             strikes=(5700.0, 5750.0, 5800.0),
-            times=["19:30", "19:00"],
+            times=["14:30", "14:00"],
         )
         _serve_cache(monkeypatch, {0: _split_chain(), 1: _split_chain()})
 
@@ -2109,7 +2189,11 @@ _SPXW_METHODS = {"spxw_max_pain", "spxw_oi_pin", "spxw_oi_centroid"}
 
 
 def _day_at(i: int, settlement: str, snapshot: str = "19:30:00") -> Day:
-    """A trading day with one 0DTE snapshot, on the fake's strikes 5700-5900."""
+    """A trading day with one 0DTE snapshot, on the fake's strikes 5700-5900.
+
+    `snapshot` is the fixture's daylight-time UTC string: "19:30:00" is 2:30 PM
+    CT, which the fake stores at that market-clock time on every day.
+    """
     return Day(
         date=_day(i),
         settlement=Decimal(settlement),
@@ -2205,11 +2289,11 @@ class TestMainStoresTheSpxwPredictors:
         # |S - 5000| = 800, 812 and 790.5: 2402.5 / 3 = 800.83
         assert stored["spxw_max_pain"]["avg_distance"] == 800.8
 
-    def test_the_findings_use_the_19_30_snapshot_only_but_section_4_falls_back(
+    def test_the_findings_use_the_2_30_pm_snapshot_only_but_section_4_falls_back(
         self, tmp_path
     ):
-        """Day 3 has a 19:00 snapshot only: section 4 reads it, the findings
-        do not."""
+        """Day 3 has a 2:00 PM CT snapshot only (the fixture's "19:00:00"):
+        section 4 reads it, the findings do not."""
         days = [
             *(_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)),
             _day_at(3, "5800", snapshot="19:00:00"),
@@ -2496,7 +2580,7 @@ class TestAnalyzeDirectionalBiasNonPredictive:
             else:
                 settlement = 5790.0  # settled down
                 day_open = 5810.0
-            ts = pd.Timestamp(f"{date} 18:00", tz="UTC")
+            ts = _ct(date, "13:00")
             # Always more gamma above (above 5800)
             for strike, cg, pg in [
                 (5780, 1.0, -1.0),
@@ -2531,8 +2615,8 @@ class TestAnalyzeSettlementGravityEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            for hour_min in ["16:00", "18:00", "19:00", "19:30", "20:00"]:
-                ts = pd.Timestamp(f"{date} {hour_min}", tz="UTC")
+            for hour_min in ["11:00", "13:00", "14:00", "14:30", "15:00"]:
+                ts = _ct(date, hour_min)
                 for strike in [5790, 5800, 5810]:
                     rows.append(
                         {
@@ -2561,8 +2645,8 @@ class TestAnalyzeTimeImprovementEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            for hour_min in ["16:00", "18:00", "19:00", "19:30", "20:00"]:
-                ts = pd.Timestamp(f"{date} {hour_min}", tz="UTC")
+            for hour_min in ["11:00", "13:00", "14:00", "14:30", "15:00"]:
+                ts = _ct(date, hour_min)
                 for strike in [5790, 5800, 5810]:
                     rows.append(
                         {
@@ -2590,7 +2674,7 @@ class TestAnalyzeDirectionalBiasEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            ts = pd.Timestamp(f"{date} 18:00", tz="UTC")
+            ts = _ct(date, "13:00")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
@@ -2618,8 +2702,8 @@ class TestAnalyzeAllPredictorsEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            for hour_min in ["19:00", "19:30"]:
-                ts = pd.Timestamp(f"{date} {hour_min}", tz="UTC")
+            for hour_min in ["14:00", "14:30"]:
+                ts = _ct(date, hour_min)
                 for strike in [5790, 5800, 5810]:
                     rows.append(
                         {
@@ -2643,12 +2727,12 @@ class TestAnalyzePerDayDetailFallback:
     """Test the snapshot fallback paths in analyze_per_day_detail."""
 
     def test_fallback_to_t30min_when_no_20(self, capsys):
-        """When no 20:00 snapshot, should fall back to 19:30."""
+        """When no 3:00 PM CT snapshot, should fall back to 2:30 PM CT."""
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            # Only provide 19:30 timestamp, not 20:00
-            ts = pd.Timestamp(f"{date} 19:30", tz="UTC")
+            # Only provide a 2:30 PM CT timestamp, not 3:00 PM
+            ts = _ct(date, "14:30")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
@@ -2670,11 +2754,11 @@ class TestAnalyzePerDayDetailFallback:
         assert "2026-03" in captured.out
 
     def test_no_snapshot_at_all_skips_day(self, capsys):
-        """When no snapshot near 20:00 or 19:30, skip the day."""
+        """When no snapshot near 3:00 PM or 2:30 PM CT, skip the day."""
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            ts = pd.Timestamp(f"{date} 14:00", tz="UTC")
+            ts = _ct(date, "09:00")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
@@ -2703,7 +2787,7 @@ class TestAnalyzePerDayDetailFallback:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            ts = pd.Timestamp(f"{date} 20:00", tz="UTC")
+            ts = _ct(date, "15:00")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
@@ -2731,7 +2815,7 @@ class TestKeyFindingsEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            ts = pd.Timestamp(f"{date} 19:30", tz="UTC")
+            ts = _ct(date, "14:30")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
