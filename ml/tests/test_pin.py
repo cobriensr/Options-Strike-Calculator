@@ -2003,8 +2003,11 @@ class TestSection4TheBaselineAndTheBest:
 
     def test_with_no_shared_day_nothing_is_ranked(self, capsys, monkeypatch):
         """Days 0 and 1 have a cache file and no price at the snapshot, days 2
-        to 4 a price and no file: no day has a value for every row. The OI pin's
-        5.0 on its two days, the lowest, is not named."""
+        to 4 a price and no file: no day has a value for every row (the
+        baseline's days count toward the shared days, so days 0 and 1 are not
+        shared though every predictor has a value on them). The OI pin's 5.0 on
+        its two days, the lowest, is not named. The shared-days table keeps its
+        heading and prints one line in place of its column header and rows."""
         _serve_cache(monkeypatch, {0: _split_chain(), 1: _split_chain()})
         df = _snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS)
         df.loc[df["date"].isin([_day(0), _day(1)]), "price"] = float("nan")
@@ -2014,6 +2017,14 @@ class TestSection4TheBaselineAndTheBest:
         out = capsys.readouterr().out
         assert _first_table(out)["SPXW 0DTE OI pin"]["avg"] == 5.0
         assert "--- Days shared by every row (n=0) ---" in out
+        assert "\n  No day has a value for every row.\n" in out
+        assert not re.search(r"\bnan\b", out)
+        assert _shared_table(out) == {}
+        assert _between(out, "--- Days shared", "--- Which predictor").strip() == (
+            "--- Days shared by every row (n=0) ---\n\n"
+            "  No day has a value for every row.\n\n"
+            "  Best: none (no day has a value for every row)"
+        )
         assert "\n  Best: none (no day has a value for every row)\n" in out
         assert out.endswith(
             "\n  TAKEAWAY: No predictor can be ranked: no day has a value for "

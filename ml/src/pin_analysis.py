@@ -771,9 +771,11 @@ _PREDICTORS = [
     ("SPXW 0DTE OI pin", "spxw_oi_pin_dist"),
     ("SPXW 0DTE OI centroid", "spxw_oi_centroid_dist"),
 ]
-#: The snapshot-price baseline: printed after the predictors, and in none of
-#: the choices made among them ("Best", the winner counts, the takeaway). "Best"
-#: and the takeaway are taken over the days every printed row shares.
+#: The snapshot-price baseline: printed after the predictors. It is never a
+#: candidate for "Best" or the takeaway and never in the winner counts, but its
+#: days count toward the days every printed row shares, which "Best" and the
+#: takeaway are taken over: while its row is printed, a day with no snapshot
+#: price is not one of them.
 _BASELINE = ("Snapshot price (baseline)", "snapshot_price_dist")
 #: The name column of section 4's tables is as wide as the longest label, so
 #: every number lines up under its heading.
@@ -810,9 +812,11 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     distance from settlement to the price the gamma methods read. The baseline
     is no predictor, so it is never "Best", never in the winner counts and
     never the takeaway. A second table repeats the rows over the days they
-    all share. "Best" and the takeaway are taken over those shared days, so a
-    predictor scored on fewer days is not ranked on days the others lack; with
-    no shared day, none is named. The winner counts stay per day.
+    all share, the baseline's days included: while its row is printed, a day
+    with no snapshot price is not shared. "Best" and the takeaway are taken
+    over those shared days, so a predictor scored on fewer days is not ranked
+    on days the others lack; with no shared day, the table gives way to one
+    line and none is named. The winner counts stay per day.
     """
     section("4. ALL PREDICTORS HEAD-TO-HEAD")
     print("  Pin predictors at T-30min\n")
@@ -878,8 +882,9 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
         print("  No predictor data available.")
         return
 
-    # The baseline is printed after the predictors and is in none of the
-    # choices below: "Best", the winner counts and the takeaway.
+    # The baseline is printed after the predictors. It is never a candidate for
+    # "Best" or the takeaway and never in the winner counts, but its days count
+    # toward the shared days below.
     baseline_name, baseline_col = _BASELINE
     printed = dict(predictors)
     if results[baseline_col].notna().sum() > 0:
@@ -897,9 +902,12 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     shared = results[[col for col, _ in printed.values()]].notna().all(axis=1)
     n_shared = int(shared.sum())
     subsection(f"Days shared by every row (n={n_shared})")
-    _print_distance_header()
-    for name, (col, _) in printed.items():
-        _print_distance_row(name, results.loc[shared, col])
+    if n_shared:
+        _print_distance_header()
+        for name, (col, _) in printed.items():
+            _print_distance_row(name, results.loc[shared, col])
+    else:
+        print("  No day has a value for every row.")
 
     # "Best" and the takeaway rank the predictors on those days alone, so one
     # scored on fewer days is not compared on days the others have no value
