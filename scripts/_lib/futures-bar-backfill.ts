@@ -74,6 +74,7 @@
  * `--repair` is in `futures-bar-repair.ts`.
  */
 
+import { storableContract, toBar } from '../../api/_lib/futures-bar-rules.js';
 import {
   fetchFuturesBars,
   insertFuturesBars,
@@ -84,7 +85,6 @@ import {
   cmeTradeDate,
   type FuturesRoot,
 } from '../../api/_lib/futures-contracts.js';
-import { storableContract, toBar } from '../../api/_lib/futures-bar-rules.js';
 import { isFuturesMarketOpen } from '../../src/utils/timezone.js';
 import {
   PRICE_FIELDS,

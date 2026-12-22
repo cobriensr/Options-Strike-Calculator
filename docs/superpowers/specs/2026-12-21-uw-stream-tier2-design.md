@@ -367,8 +367,11 @@ has the same reach.
   (mean) and 120 (12-21, the heavier day), both within the 200 that keeps a third of the pass's 300 spare.
 - Every flagged minute was really short (59 of 59; in the 18 hand-check rows the prints equal the candle
   exactly), and no bar was set aside, so the contract spelling agrees with `pickScheduledFront`'s.
-- The flags fall on the same few minutes across roots (12-18 at 15:01 and 21:02 UTC, 12-20 at 23:08 UTC), which
-  points at a feed-wide event such as a reconnect rather than one root's tape; the cause is not checked.
+- The flags fall on the same few minutes across roots because every root's prints arrive on one socket, conn1, and
+  futures has no second socket to cover a drop. Railway's logs name each cause. 12-18 21:02 UTC was a uw-stream
+  deploy (4e6d2f7e, a README-only commit): the new process started each bar afresh at 21:02:16, so ES kept 74% of
+  the minute's volume. 12-18 15:01 UTC was UW's edge resetting conn1 for 3.6 s. 12-20 23:08 UTC was conn1 closing
+  on its own. The deploy is why uw-stream pushes now go in the futures break (CLAUDE.md, Deployment).
 - **Roots that go ahead (`SHORT_BAR_ROOTS`): ES, NQ, RTY, CL, GC, ZN.**
 
 ### F1: the options (owner question 1)

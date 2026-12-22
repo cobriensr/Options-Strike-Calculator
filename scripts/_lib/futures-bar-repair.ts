@@ -60,6 +60,7 @@ import { dirname, join, resolve } from 'node:path';
 
 import { z } from 'zod';
 
+import { storableContract, toBar } from '../../api/_lib/futures-bar-rules.js';
 import {
   deleteFuturesBars,
   fetchFuturesBars,
@@ -69,7 +70,6 @@ import {
   type FuturesBarRow,
   type StoredFuturesBar,
 } from '../../api/_lib/futures-bars.js';
-import { storableContract, toBar } from '../../api/_lib/futures-bar-rules.js';
 import type { FuturesRoot } from '../../api/_lib/futures-contracts.js';
 import { isFuturesMarketOpen } from '../../src/utils/timezone.js';
 import type { BarBackfillOptions } from './futures-bar-backfill.js';

@@ -51,18 +51,6 @@ describe('toBar', () => {
     expect(bar).toBeNull();
   });
 
-  it('copies the minute, the prices as sent, and the volume', () => {
-    const bar = toBar(minute());
-    expect(bar).toMatchObject({
-      ts: '2026-12-01T15:30:00.000Z',
-      open: '5000.250000000',
-      high: '5001.500000000',
-      low: '4999.750000000',
-      close: '5001.000000000',
-      volume: 120,
-    });
-  });
-
   it('carries the four flow numbers when a print had a known side', () => {
     expect(toBar(minute({ sideSeen: true }))).toEqual({
       ts: '2026-12-01T15:30:00.000Z',
