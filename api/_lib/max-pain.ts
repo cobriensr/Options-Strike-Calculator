@@ -1,7 +1,7 @@
 /**
  * SPX Max Pain
  *
- * Fetches max pain levels for all SPX expirations from Unusual Whales API.
+ * Fetches max pain levels per expiration from the Unusual Whales API.
  * Max pain is the strike where total option holder losses are maximized (and
  * MM profits are maximized). UW's SPX endpoint lists monthly expirations only,
  * so callers get the day's own (0DTE) value only on a monthly's expiry day,

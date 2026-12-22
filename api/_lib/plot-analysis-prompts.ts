@@ -127,7 +127,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // nope_eda.py and pin_analysis.py), and nothing checks them
 // against those files. When a plot changes there, change its block here too, or
 // the analysis reads code that no longer produced the picture.
-// Last synced for the pin_time_decay title (2026-12-20, T6 of
+// Last synced for the pin_settlement and pin_composite guidance on the SPXW
+// open-interest predictors (2026-12-22, Phase 2e of
+// docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md), the
+// pin_time_decay title (2026-12-20, T6 of
 // docs/superpowers/specs/
 // 2026-12-20-plot-writeup-test-reading-and-pin-charts.md), the
 // flow_reliability source figures (2026-12-19,
@@ -152,6 +155,11 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the pin_settlement and pin_composite guidance each end with one sentence
+//     (PIN_OI_PREDICTORS_NOTE) on spxw_max_pain, spxw_oi_pin and
+//     spxw_oi_centroid, which pin_analysis.py stores in pin_accuracy_by_method
+//     beside the gamma methods: open-interest predictors, not gamma methods,
+//     whose n_days can be smaller (2026-12-22, Phase 2e);
 //   - the pin_time_decay chart is titled "Avg Distance to Settlement by
 //     Checkpoint", which matches its y label, in both the plot code and the
 //     excerpt (2026-12-20, the second set_title call in generate_plots in
@@ -793,6 +801,16 @@ ${sourceCode}
 </plot_reference>`;
 }
 
+/**
+ * The last sentence of the pin_settlement and pin_composite guidance, which
+ * both name the stored pin_accuracy_by_method rates (P6 of
+ * docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md). pin_analysis.py
+ * stores the three SPXW open-interest predictors beside the gamma methods, each
+ * on the days it has a cache file for.
+ */
+const PIN_OI_PREDICTORS_NOTE =
+  "pin_accuracy_by_method also holds spxw_max_pain, spxw_oi_pin and spxw_oi_centroid, which are open-interest predictors built from the day's start-of-day SPXW 0DTE open interest, not gamma methods, and whose n_days can be smaller than the gamma methods', so do not set a rate from one against a gamma method's rate as if the two covered the same days.";
+
 // ── Assembled System Prompt ─────────────────────────────────
 
 export const PLOT_ANALYSIS_SYSTEM_PROMPT = `You are an ML pipeline analyst for a 0DTE SPX options trading system. You analyze visualization output from a Python ML pipeline that processes 100+ daily features spanning volatility, GEX, flow, dark pool, options volume, and IV dynamics. Your analyses will be read by the system developer and may inform future trading rules and prompt calibration for the live trading assistant.
@@ -957,7 +975,7 @@ ${plotRefBlock(
   'pin_settlement',
   SRC_PIN_SETTLEMENT,
   'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis, signed pts from settlement) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
-  "Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (19:30 UTC) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 19:00 UTC snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal.",
+  `Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (19:30 UTC) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 19:00 UTC snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(
@@ -971,7 +989,7 @@ ${plotRefBlock(
   'pin_composite',
   SRC_PIN_COMPOSITE,
   'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 65%, otherwise switches to 1DTE gamma. Hit rates (+/-10 pts) are annotated inside each bar. Lower bars = better prediction accuracy.',
-  "Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings), (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with both 0DTE and 1DTE data, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with both 0DTE and 1DTE strike data, which may be a subset of the full dataset.",
+  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings), (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with both 0DTE and 1DTE data, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with both 0DTE and 1DTE strike data, which may be a subset of the full dataset. ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(

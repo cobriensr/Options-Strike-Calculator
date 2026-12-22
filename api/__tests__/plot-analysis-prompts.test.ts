@@ -2386,6 +2386,31 @@ describe('plot-analysis-prompts.ts', () => {
       );
     });
 
+    // P6, Phase 2e (docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md):
+    // pin_analysis.py stores spxw_max_pain, spxw_oi_pin and spxw_oi_centroid in
+    // pin_accuracy_by_method beside the gamma methods. Both pin write-ups name
+    // those stored rates, so each says what the three are and that a rate from
+    // one is not set against a gamma method's as if the two covered the same
+    // days. The sentence closes the guidance, after the numbered items.
+    const OI_PREDICTORS_NOTE =
+      "pin_accuracy_by_method also holds spxw_max_pain, spxw_oi_pin and spxw_oi_centroid, which are open-interest predictors built from the day's start-of-day SPXW 0DTE open interest, not gamma methods, and whose n_days can be smaller than the gamma methods', so do not set a rate from one against a gamma method's rate as if the two covered the same days.";
+
+    it.each(['pin_settlement', 'pin_composite'])(
+      '%s guidance says the three spxw_ keys are open-interest predictors with a smaller n_days, as its last sentence',
+      (plot) => {
+        const g = tagText(plotBlock(plot), 'analysis_guidance');
+
+        for (const key of [
+          'spxw_max_pain',
+          'spxw_oi_pin',
+          'spxw_oi_centroid',
+        ]) {
+          expect(names(g, key), key).toBe(true);
+        }
+        expect(g.endsWith(` ${OI_PREDICTORS_NOTE}`)).toBe(true);
+      },
+    );
+
     // Everything after the directive is the plot blocks and the feature
     // groups; the framework rules above it may use the words (they define
     // them).
