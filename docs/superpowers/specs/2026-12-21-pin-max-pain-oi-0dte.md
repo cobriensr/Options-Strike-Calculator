@@ -198,6 +198,22 @@ Phase 2 runs as five phases, in order. Runs that need `.env`, `ml/.venv` or the 
 - **Run:** a weekday, 05:30–08:30 CT, from the main checkout. It also fetches and caches 2026-12-21 and checks for 586 contracts.
 - **Check:** the `verifier` agent recomputes one sampled day's match rates by hand from the raw rows before the result is used.
 - **Committed:** this doc's "As run" note only. If the result is "stop", Phase 2d waits for the owner.
+- **As run, 2026-12-22. Result: start-of-day. The predictors use `open_interest`.**
+  - **The first run (05:33 CT) stopped on two cache defects, not on P4's numbers.**
+    - 8 of the 586 contracts on 12-21 have a null `prev_oi`. They are strikes listed that day, all with OI 0, so they have no previous-day record.
+    - The SPXW route also returns a third Friday's AM-settled `SPX`-root contracts.
+    - Fixed in 866548640 and 56b151916. A null `prev_oi` is now stored as null. `SPX`-root rows are skipped and counted in `skipped_spx_root`. A day with only `SPX`-root rows fails. The second run started at 06:12 CT.
+  - **Schwab at 08:30 CT** against UW, exact match on the shared contracts:
+    - `open_interest` matched 118/118 on 12-21, 137/137 on 06-15, 147/147 on 09-15 and 169/169 on 11-17.
+    - `prev_oi` matched on 0%, 0%, 7.5% and 0%. The 7.5% are contracts whose OI didn't change from the day before.
+  - **Schwab held still:** between 08:30 and 14:00 CT, 0% of contracts changed on every day. On 09-15, 0 of 212 contracts changed across all 401 snapshots.
+  - **February, against the R2 tape (2026-02-02):** `open_interest` matched 274/274, and `prev_oi` 10.2%.
+  - **Max pain:** max pain computed from each column matched UW's `/stock/SPXW/max-pain` in all 8 comparisons. Those are `open_interest` with `date = D`, and `prev_oi` with `date` = the previous trading day.
+  - **The 586 check:** the cached 12-21 holds 586 contracts (293 calls, 293 puts). It is identical to the 17:53 CT capture of 12-21, so UW's record for a day is fixed by that evening.
+  - **12-18 (third Friday):** 1,072 SPXW contracts cached and 1,216 `SPX`-root contracts skipped.
+  - **Verifier:** it recomputed 09-15 from its own query and join and confirmed every figure.
+  - **The sample's limits:** Schwab stores only out-of-the-money strikes with OI of 50 or more, so the shared sets are 118–169 contracts per day.
+  - 33 UW calls in all, every one answered 200. Reports in `docs/tmp/` (gitignored): `pin-0dte-lookahead-check-2026-12-22.md`, plus `.run1.md` for the first run.
 
 #### Phase 2d: the backfill and the predictors (P5, P6)
 
