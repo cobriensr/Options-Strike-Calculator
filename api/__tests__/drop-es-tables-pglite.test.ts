@@ -9,13 +9,14 @@
  * migrateDb() runs it, and must leave futures_bars and its rows intact:
  * the #42 copy is data only, not a dependency. The drops carry no CASCADE,
  * so an object that depends on either table fails the migration and rolls
- * it back with both tables in place. Each test gets a fresh PGlite.
+ * it back with both tables in place. One PGlite serves the file; each test
+ * starts from a reset public schema and replays the migrations on it.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
-import { applyMigration } from './pglite-migrations.js';
+import { applyMigration, resetPublicSchema } from './pglite-migrations.js';
 
 async function runInTransaction(pg: PGlite): Promise<void> {
   await pg.exec('BEGIN');
@@ -39,8 +40,16 @@ async function tableExists(pg: PGlite, table: string): Promise<boolean> {
 describe('migration #200 (drop es_overnight_summaries and es_bars)', () => {
   let pg: PGlite;
 
-  beforeEach(async () => {
+  beforeAll(() => {
     pg = new PGlite();
+  });
+
+  afterAll(async () => {
+    await pg.close();
+  });
+
+  beforeEach(async () => {
+    await resetPublicSchema(pg);
     await applyMigration(pg, 12);
     await applyMigration(pg, 13);
     await pg.exec(
@@ -48,10 +57,6 @@ describe('migration #200 (drop es_overnight_summaries and es_bars)', () => {
        VALUES ('2026-09-28 13:30:00+00', 5700, 5701, 5699, 5700.5, 10)`,
     );
     await applyMigration(pg, 42);
-  });
-
-  afterEach(async () => {
-    await pg.close();
   });
 
   it('starts with both tables and the copied ES bar in futures_bars', async () => {

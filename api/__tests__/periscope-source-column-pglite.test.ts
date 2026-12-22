@@ -4,13 +4,14 @@
  * REAL-SQL test for migration #194: periscope_snapshots gets a nullable
  * `source` column with no default, so rows written before it exist read NULL.
  * The table comes from replaying the REAL migration #140 on pglite; #194 then
- * runs on top of existing rows.
+ * runs on top of existing rows. One PGlite serves the file; each test starts
+ * from a reset public schema and replays #140 on it.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
-import { applyMigration } from './pglite-migrations.js';
+import { applyMigration, resetPublicSchema } from './pglite-migrations.js';
 
 async function sourceColumn(db: PGlite) {
   const r = await db.query<{
@@ -28,17 +29,21 @@ async function sourceColumn(db: PGlite) {
 describe('migration #194: periscope_snapshots.source (pglite)', () => {
   let db: PGlite;
 
-  beforeEach(async () => {
+  beforeAll(() => {
     db = new PGlite();
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  beforeEach(async () => {
+    await resetPublicSchema(db);
     await applyMigration(db, 140);
     await db.exec(`
       INSERT INTO periscope_snapshots (captured_at, expiry, panel, strike, value)
       VALUES ('2026-05-01T14:00:00Z', '2026-05-01', 'gamma', 5000, 1.5);
     `);
-  });
-
-  afterEach(async () => {
-    await db.close();
   });
 
   it('has no source column before the migration', async () => {
