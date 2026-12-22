@@ -4,23 +4,49 @@ Unit tests for pin_analysis.py pure functions.
 Covers:
   - compute_gamma_profile: gamma metrics from a strike-level snapshot
   - find_nearest_snapshot: timestamp proximity lookup
+  - spxw_max_pain, spxw_oi_pin, spxw_oi_centroid, spxw_oi_predictions: the
+    three SPXW 0DTE open-interest predictors, on made-up cached days
   - analyze_all_predictors, analyze_per_day_detail, key_findings: the printed
-    head-to-head, day detail and findings, which cover the gamma predictors
-    only (no OI pin, OI centroid or max pain row, column or block)
+    head-to-head, day detail and findings. Section 4 prints the gamma
+    predictors, the three SPXW 0DTE ones and a snapshot-price baseline, and
+    no row, column or block of the removed OI pin, OI centroid and max pain
+    (the ones that summed every expiry, or took the nearest monthly's)
+  - main's findings: the three SPXW predictors are stored, the baseline is not
+
+No test here reads ml/data/pin_0dte: an autouse fixture serves a cache with no
+file for any day, and a test that wants one serves its own.
 
 Run:
     cd ml && .venv/Scripts/python -m pytest test_pin.py -v
 """
 
+import datetime
+import json
 import re
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
 import pytest
+from pin_fixtures import Day, FakeStrikeDb, run_main
 
+import pin_0dte_cache
+import pin_analysis
 from pin_analysis import compute_gamma_profile, find_nearest_snapshot
 
 # ── Helpers ───────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _no_real_oi_cache(monkeypatch):
+    """Serve a cache with no file for any day, in every test.
+
+    analyze_all_predictors and main read each analysis day's SPXW 0DTE open
+    interest through pin_analysis.load_day, which on a machine that has run
+    the fill reads ml/data/pin_0dte. A test that wants a cache serves its own
+    (_serve_cache); one that forgets still never reads the real folder.
+    """
+    monkeypatch.setattr(pin_analysis, "load_day", lambda day: None)
 
 
 def _gamma_snapshot(
@@ -1094,15 +1120,166 @@ class TestKeyFindingsAllGammaCentroid:
         assert "Best BWB anchor: All-gamma centroid (22.4 pts avg)" in out
 
 
-# ── the removed predictors are not printed ──────────────────
+# ── the SPXW 0DTE cache, as the tests below serve it ────────
+
+
+def _oi_frame(
+    calls: dict[float, int] | None = None, puts: dict[float, int] | None = None
+) -> pd.DataFrame:
+    """One cached day as pin_0dte_cache.load_day gives it: strike -> open interest.
+
+    `prev_oi` is 7777 on every row, a figure the predictors must never read.
+    """
+    rows = [
+        (f"SPXW260302{side}{int(strike * 1000):08d}", float(strike), side, oi, 7777)
+        for side, chain in (("C", calls or {}), ("P", puts or {}))
+        for strike, oi in chain.items()
+    ]
+    frame = pd.DataFrame(
+        rows, columns=["option_symbol", "strike", "side", "open_interest", "prev_oi"]
+    )
+    return frame.astype(
+        {
+            "option_symbol": "str",
+            "strike": "float64",
+            "side": "str",
+            "open_interest": "int64",
+            "prev_oi": "Int64",
+        }
+    )
+
+
+def _split_chain() -> pd.DataFrame:
+    """A cached day whose three predictors all differ, worked by hand.
+
+    Calls: 5800 x 10. Puts: 5800 x 40 and 5900 x 50.
+    Max pain: pain(5800) = the puts at 5900 pay 50 * 100 = 5000, and
+    pain(5900) = the call at 5800 pays 10 * 100 = 1000, so it is 5900.
+    OI pin: the totals are 5800: 10 + 40 = 50 and 5900: 50, a tie, so the
+    lowest, 5800. Centroid: (5800 * 50 + 5900 * 50) / 100 = 5850.
+    """
+    return _oi_frame({5800: 10}, {5800: 40, 5900: 50})
+
+
+def _serve_cache(
+    monkeypatch, by_day: dict[int, pd.DataFrame | None]
+) -> list[datetime.date]:
+    """Serve the cache of day i (see _day) from `by_day`, None for any other.
+
+    Returns the list that records each date the code asked for.
+    """
+    asked: list[datetime.date] = []
+
+    def load(day):
+        asked.append(day)
+        for index, frame in by_day.items():
+            if _day(index) == day:
+                return frame
+        return None
+
+    monkeypatch.setattr(pin_analysis, "load_day", load)
+    return asked
+
+
+def _day(i: int) -> datetime.date:
+    return datetime.date(2026, 3, 2) + datetime.timedelta(days=i)
+
+
+_STRIKES = (5700.0, 5750.0, 5800.0, 5850.0, 5900.0)
+
+
+def _snapshot_df(
+    settlements: list[float],
+    *,
+    price: float = 5800.0,
+    call_gamma: tuple[float, ...] | None = None,
+    strikes: tuple[float, ...] = _STRIKES,
+    times: list[str] | None = None,
+) -> pd.DataFrame:
+    """One snapshot a day (day i is _day(i)), one day per settlement.
+
+    The snapshot is at 19:30 UTC unless `times` gives the day's own, and holds
+    one row per strike with `call_gamma` (10 on each by default) and no put
+    gamma. The date column holds datetime.date, as the other helpers here do.
+    """
+    call_gamma = call_gamma or (10.0,) * len(strikes)
+    rows = []
+    times = times or ["19:30"] * len(settlements)
+    for i, settlement in enumerate(settlements):
+        ts = pd.Timestamp(f"{_day(i)} {times[i]}", tz="UTC")
+        rows.extend(
+            {
+                "date": _day(i),
+                "timestamp": ts,
+                "strike": strike,
+                "price": price,
+                "call_gamma_oi": gamma,
+                "put_gamma_oi": 0.0,
+                "settlement": settlement,
+                "day_open": settlement,
+            }
+            for strike, gamma in zip(strikes, call_gamma)
+        )
+    return pd.DataFrame(rows)
+
+
+_ROW = re.compile(
+    r"^  (\S.*?)\s+(\d+\.\d)\s+(\d+\.\d)\s+(\d+)%\s+(\d+)%\s+(\d+)%\s+(\d+)$",
+    flags=re.MULTILINE,
+)
+
+
+def _rows(text: str) -> dict[str, dict]:
+    """Every table row in `text` by label, in print order: avg, median, the
+    three rates in percent, and n."""
+    return {
+        m[1]: {
+            "avg": float(m[2]),
+            "med": float(m[3]),
+            "within_10": int(m[4]),
+            "within_20": int(m[5]),
+            "within_30": int(m[6]),
+            "n": int(m[7]),
+        }
+        for m in _ROW.finditer(text)
+    }
+
+
+def _between(text: str, start: str, end: str) -> str:
+    head = text.index(start)
+    return text[head : text.index(end, head)]
+
+
+def _first_table(out: str) -> dict[str, dict]:
+    return _rows(_between(out, "Predictor", "Best:"))
+
+
+def _shared_table(out: str) -> dict[str, dict]:
+    return _rows(_between(out, "Days shared by every row", "Which predictor won"))
+
+
+def _winners(out: str) -> dict[str, int]:
+    """The per-day winner counts: name -> days won."""
+    return {
+        name.strip(): int(rest.split("/")[0])
+        for name, rest in (
+            line.split("  won ")
+            for line in out.splitlines()
+            if "  won " in line and " days (" in line
+        )
+    }
+
+
+# ── the removed predictors are not printed, the new ones are ─
 
 #: Labels of the predictors taken out of the head-to-head. The OI pin and OI
 #: centroid summed open interest over every expiry, and max pain was the
-#: nearest monthly's, so none of them measured the 0DTE expiry.
+#: nearest monthly's, so none of them measured the 0DTE expiry. The labels of
+#: their replacements differ in case ("SPXW 0DTE OI centroid"), so these stay
+#: absent as written.
 _REMOVED_LABELS = ("OI Pin Strike", "OI Centroid", "Max Pain")
 
-#: Every row of section 4's table, in print order, and so every name its
-#: winner counts can show.
+#: The gamma rows of section 4's table, in print order.
 _GAMMA_ROW_LABELS = [
     "Pos γ Peak (pin)",
     "Neg γ Peak (repel)",
@@ -1112,53 +1289,81 @@ _GAMMA_ROW_LABELS = [
     "Prox-wt Centroid",
     "Charm-wt Centroid",
 ]
+#: The rows that follow them, which measure the 0DTE expiry's own open
+#: interest, and the price baseline after those.
+_SPXW_ROW_LABELS = [
+    "SPXW 0DTE max pain",
+    "SPXW 0DTE OI pin",
+    "SPXW 0DTE OI centroid",
+]
+_BASELINE_LABEL = "Snapshot price (baseline)"
+#: Every name the winner counts and "Best" can show: the baseline is no
+#: predictor, so it is not among them.
+_ELIGIBLE_LABELS = [*_GAMMA_ROW_LABELS, *_SPXW_ROW_LABELS]
 
 
 class TestRemovedPredictorsAreNotPrinted:
-    """Sections 4 and 5 and the key findings print only gamma predictors."""
+    """Section 4 prints no row of the removed predictors and every new one."""
 
     N_DAYS = 5
 
-    def test_section_4_has_no_row_for_a_removed_predictor(self, capsys):
+    def _serve_every_day(self, monkeypatch):
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(self.N_DAYS)})
+
+    def test_section_4_has_no_row_for_a_removed_predictor(self, capsys, monkeypatch):
         df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+        self._serve_every_day(monkeypatch)
 
         analyze_all_predictors(df)
 
         out = capsys.readouterr().out
         for label in _REMOVED_LABELS:
             assert label not in out, label
-        # The header line names none of them either.
-        assert "oi pin" not in out.lower()
-        assert "max pain" not in out.lower()
-
-    def test_section_4_table_has_the_gamma_rows_and_nothing_else(self, capsys):
-        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
-
-        analyze_all_predictors(df)
-
-        lines = capsys.readouterr().out.splitlines()
-        header = next(i for i, line in enumerate(lines) if "Predictor" in line)
-        table = []
-        for line in lines[header + 2 :]:  # past the header and its rule
-            if not line.strip():
-                break
-            table.append(line[2:24].strip())  # the name column
-        assert table == _GAMMA_ROW_LABELS
-
-    def test_the_winner_counts_run_over_the_gamma_methods_only(self, capsys):
-        """Every day has a gamma winner, so the counts add up to the days."""
-        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
-
-        analyze_all_predictors(df)
-
-        won = [
-            line.split("  won ")
-            for line in capsys.readouterr().out.splitlines()
-            if "  won " in line and " days (" in line
+        assert list(_first_table(out)) == [
+            *_GAMMA_ROW_LABELS,
+            *_SPXW_ROW_LABELS,
+            _BASELINE_LABEL,
         ]
+
+    def test_section_4_prints_the_four_new_labels_after_the_gamma_rows(
+        self, capsys, monkeypatch
+    ):
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+        self._serve_every_day(monkeypatch)
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        for label in ("SPXW 0DTE max pain", "SPXW 0DTE OI pin"):
+            assert f"  {label} " in out, label
+        assert "  SPXW 0DTE OI centroid " in out
+        assert f"  {_BASELINE_LABEL} " in out
+        labels = list(_first_table(out))
+        assert labels[: len(_GAMMA_ROW_LABELS)] == _GAMMA_ROW_LABELS
+        assert labels[-1] == _BASELINE_LABEL
+
+    def test_a_cache_with_no_file_leaves_the_gamma_rows_and_the_baseline(self, capsys):
+        """The autouse cache has no file for any day, so no OI row has data."""
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+
+        analyze_all_predictors(df)
+
+        labels = list(_first_table(capsys.readouterr().out))
+        assert labels == [*_GAMMA_ROW_LABELS, _BASELINE_LABEL]
+
+    def test_the_winner_counts_run_over_the_eligible_methods_only(
+        self, capsys, monkeypatch
+    ):
+        """Every day has a winner, so the counts add up to the days."""
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+        self._serve_every_day(monkeypatch)
+
+        analyze_all_predictors(df)
+
+        won = _winners(capsys.readouterr().out)
         assert won
-        assert {name.strip() for name, _ in won} <= set(_GAMMA_ROW_LABELS)
-        assert sum(int(rest.split("/")[0]) for _, rest in won) == self.N_DAYS
+        assert set(won) <= set(_ELIGIBLE_LABELS)
+        assert sum(won.values()) == self.N_DAYS
 
     def test_section_5_has_no_max_pain_column_or_its_distance(self, capsys):
         df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
@@ -1183,6 +1388,640 @@ class TestRemovedPredictorsAreNotPrinted:
         assert "max pain" not in out.lower()
         assert "build-features" not in out
         assert "Best BWB anchor:" in out
+
+
+# ── the SPXW 0DTE open-interest predictors ──────────────────
+
+
+class TestSpxwMaxPain:
+    """The strike that minimizes what call and put holders are owed."""
+
+    def test_a_chain_worked_by_hand(self):
+        """A call at `strike` is owed max(0, K - strike) a contract, a put
+        max(0, strike - K), and each is weighted by its open interest.
+
+        Calls 100 x 10, 110 x 20, 120 x 5 and puts 100 x 5, 110 x 15, 120 x 10:
+          K=100: calls 0; puts 110 pay 15 * 10 = 150 and 120 pay 10 * 20 = 200
+                 -> 350
+          K=110: calls 100 pay 10 * 10 = 100; puts 120 pay 10 * 10 = 100 -> 200
+          K=120: calls 100 pay 10 * 20 = 200 and 110 pay 20 * 10 = 200;
+                 puts 0 -> 400
+        """
+        oi = _oi_frame({100: 10, 110: 20, 120: 5}, {100: 5, 110: 15, 120: 10})
+
+        assert pin_analysis.spxw_max_pain(oi) == 110.0
+
+    def test_a_tie_takes_the_lowest_strike(self):
+        """Calls 100 x 10 and puts 110 x 10: K=100 owes the puts 10 * 10 = 100
+        and K=110 owes the calls 10 * 10 = 100."""
+        oi = _oi_frame({100: 10}, {110: 10})
+
+        assert pin_analysis.spxw_max_pain(oi) == 100.0
+
+    def test_the_lowest_tie_does_not_depend_on_the_row_order(self):
+        oi = _oi_frame({100: 10}, {110: 10}).iloc[::-1].reset_index(drop=True)
+
+        assert pin_analysis.spxw_max_pain(oi) == 100.0
+
+    @pytest.mark.parametrize(
+        ("calls", "puts", "expected"),
+        [
+            # K=100: the puts at 110 pay 20 * 10 = 200; K=110: the calls at 100
+            # pay 10 * 10 = 100. The winner has put open interest only.
+            ({100: 10}, {110: 20}, 110.0),
+            # K=100: the puts at 120 pay 5 * 20 = 100; K=110: calls 100 pay
+            # 10 * 10 = 100 and puts 5 * 10 = 50 -> 150; K=120: calls pay
+            # 10 * 20 + 10 * 10 = 300. The winner has call open interest only.
+            ({100: 10, 110: 10}, {120: 5}, 100.0),
+        ],
+    )
+    def test_every_strike_of_either_side_is_a_candidate(self, calls, puts, expected):
+        assert pin_analysis.spxw_max_pain(_oi_frame(calls, puts)) == expected
+
+    def test_it_reads_open_interest_and_never_prev_oi(self):
+        """Every row's prev_oi is 7777. Weighted by it, calls 100 x 10 and puts
+        110 x 20 would tie and give 100; by open_interest, K=110 wins."""
+        oi = _oi_frame({100: 10}, {110: 20})
+
+        assert pin_analysis.spxw_max_pain(oi) == 110.0
+
+    @pytest.mark.parametrize(
+        "oi",
+        [None, _oi_frame(), _oi_frame({100: 0}, {110: 0})],
+        ids=["no file", "cached as empty", "total open interest 0"],
+    )
+    def test_no_value(self, oi):
+        assert np.isnan(pin_analysis.spxw_max_pain(oi))
+
+
+class TestSpxwOiPin:
+    """The strike with the most call + put open interest inside a range."""
+
+    def test_the_strike_with_the_most_call_plus_put_open_interest(self):
+        # 100: 5 + 5 = 10, 110: 20, 120: 8 + 7 = 15
+        oi = _oi_frame({100: 5, 110: 20, 120: 8}, {100: 5, 120: 7})
+
+        assert pin_analysis.spxw_oi_pin(oi, 100.0, 120.0) == 110.0
+
+    def test_calls_and_puts_add_on_a_strike(self):
+        # 100: 10 on one side; 110: 6 + 6 = 12
+        oi = _oi_frame({100: 10, 110: 6}, {110: 6})
+
+        assert pin_analysis.spxw_oi_pin(oi, 100.0, 120.0) == 110.0
+
+    def test_a_huge_strike_outside_the_range_is_ignored(self):
+        oi = _oi_frame({100: 5, 110: 20, 200: 5000}, {80: 9000, 120: 7})
+
+        assert pin_analysis.spxw_oi_pin(oi, 100.0, 120.0) == 110.0
+
+    def test_a_tie_takes_the_lowest_strike(self):
+        oi = _oi_frame({100: 10, 110: 5, 120: 10})
+
+        assert pin_analysis.spxw_oi_pin(oi, 100.0, 120.0) == 100.0
+
+    def test_the_lowest_tie_does_not_depend_on_the_row_order(self):
+        oi = _oi_frame({100: 10, 110: 5, 120: 10}).iloc[::-1].reset_index(drop=True)
+
+        assert pin_analysis.spxw_oi_pin(oi, 100.0, 120.0) == 100.0
+
+    def test_both_ends_of_the_range_are_inside_it(self):
+        assert pin_analysis.spxw_oi_pin(_oi_frame({100: 50, 110: 1}), 100.0, 120.0) == (
+            100.0
+        )
+        assert pin_analysis.spxw_oi_pin(_oi_frame({110: 1, 120: 50}), 100.0, 120.0) == (
+            120.0
+        )
+
+    @pytest.mark.parametrize(
+        "oi",
+        [
+            None,
+            _oi_frame(),
+            _oi_frame({200: 500}, {50: 500}),
+            _oi_frame({110: 0}, {200: 500}),
+        ],
+        ids=[
+            "no file",
+            "cached as empty",
+            "no strike in the range",
+            "no open interest in the range",
+        ],
+    )
+    def test_no_value(self, oi):
+        assert np.isnan(pin_analysis.spxw_oi_pin(oi, 100.0, 120.0))
+
+
+class TestSpxwOiCentroid:
+    """The open-interest-weighted mean strike inside a range."""
+
+    def test_each_strike_is_weighted_by_its_calls_plus_puts(self):
+        # 100: 4 + 6 = 10, 110: 30 -> (100 * 10 + 110 * 30) / 40 = 107.5
+        oi = _oi_frame({100: 4, 110: 30}, {100: 6})
+
+        assert pin_analysis.spxw_oi_centroid(oi, 100.0, 120.0) == 107.5
+
+    def test_a_strike_outside_the_range_has_no_weight(self):
+        oi = _oi_frame({100: 4, 110: 30, 200: 5000}, {100: 6, 80: 900})
+
+        assert pin_analysis.spxw_oi_centroid(oi, 100.0, 120.0) == 107.5
+
+    def test_both_ends_of_the_range_are_inside_it(self):
+        # 100: 10 and 120: 30 -> (1000 + 3600) / 40 = 115
+        oi = _oi_frame({100: 10, 120: 30})
+
+        assert pin_analysis.spxw_oi_centroid(oi, 100.0, 120.0) == 115.0
+
+    @pytest.mark.parametrize(
+        "oi",
+        [
+            None,
+            _oi_frame(),
+            _oi_frame({200: 500}, {50: 500}),
+            _oi_frame({110: 0}, {200: 500}),
+        ],
+        ids=[
+            "no file",
+            "cached as empty",
+            "no strike in the range",
+            "no open interest in the range",
+        ],
+    )
+    @pytest.mark.filterwarnings("error")
+    def test_no_value(self, oi):
+        """NaN by the guard, not by a 0 / 0 division that warns."""
+        assert np.isnan(pin_analysis.spxw_oi_centroid(oi, 100.0, 120.0))
+
+
+class TestSpxwOiPredictions:
+    """The three predictors at one snapshot, over that snapshot's strikes."""
+
+    def test_the_range_is_the_snapshots_strikes_and_max_pain_has_none(self):
+        # The snapshot spans 5700 to 5800; the chain holds 5800 and 5900 (see
+        # _split_chain). Pin and centroid see only 5800; max pain sees both.
+        snapshot = _gamma_snapshot([5700.0, 5750.0, 5800.0], [1.0] * 3, [0.0] * 3)
+
+        got = pin_analysis.spxw_oi_predictions(_split_chain(), snapshot)
+
+        assert got == {
+            "spxw_max_pain": 5900.0,
+            "spxw_oi_pin": 5800.0,
+            "spxw_oi_centroid": 5800.0,
+        }
+
+    def test_a_day_with_no_file_has_no_value_for_any_predictor(self):
+        snapshot = _gamma_snapshot([5700.0, 5800.0], [1.0] * 2, [0.0] * 2)
+
+        got = pin_analysis.spxw_oi_predictions(None, snapshot)
+
+        assert list(got) == ["spxw_max_pain", "spxw_oi_pin", "spxw_oi_centroid"]
+        assert all(np.isnan(value) for value in got.values())
+
+
+class TestSection4SpxwPredictors:
+    """Section 4's rows, tables, counts and cache line for the new predictors."""
+
+    SETTLEMENTS = [5800.0, 5810.0, 5790.0, 5760.0, 5850.0]
+
+    def _serve_split_chain_on_three_days(self, monkeypatch):
+        """Days 0 to 2 have the split chain, day 3 no file, day 4 an empty file."""
+        return _serve_cache(
+            monkeypatch,
+            {0: _split_chain(), 1: _split_chain(), 2: _split_chain(), 4: _oi_frame()},
+        )
+
+    def test_each_row_is_on_its_own_n_with_the_hand_computed_figures(
+        self, capsys, monkeypatch
+    ):
+        """Settlements 5800, 5810 and 5790 meet the split chain (max pain 5900,
+        pin 5800, centroid 5850); the baseline reads price 5800 on all five.
+        """
+        self._serve_split_chain_on_three_days(monkeypatch)
+
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        rows = _first_table(capsys.readouterr().out)
+        # |S - 5900| = 100, 90, 110
+        assert rows["SPXW 0DTE max pain"] == {
+            "avg": 100.0,
+            "med": 100.0,
+            "within_10": 0,
+            "within_20": 0,
+            "within_30": 0,
+            "n": 3,
+        }
+        # |S - 5800| = 0, 10, 10
+        assert rows["SPXW 0DTE OI pin"] == {
+            "avg": 6.7,
+            "med": 10.0,
+            "within_10": 100,
+            "within_20": 100,
+            "within_30": 100,
+            "n": 3,
+        }
+        # |S - 5850| = 50, 40, 60
+        assert rows["SPXW 0DTE OI centroid"] == {
+            "avg": 50.0,
+            "med": 50.0,
+            "within_10": 0,
+            "within_20": 0,
+            "within_30": 0,
+            "n": 3,
+        }
+        # |S - 5800| over all five days = 0, 10, 10, 40, 50
+        assert rows[_BASELINE_LABEL] == {
+            "avg": 22.0,
+            "med": 10.0,
+            "within_10": 60,
+            "within_20": 60,
+            "within_30": 60,
+            "n": 5,
+        }
+        assert {rows[label]["n"] for label in _GAMMA_ROW_LABELS} == {5}
+
+    def test_the_second_table_is_the_days_every_row_shares(self, capsys, monkeypatch):
+        self._serve_split_chain_on_three_days(monkeypatch)
+
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        out = capsys.readouterr().out
+        assert "--- Days shared by every row (n=3) ---" in out
+        shared = _shared_table(out)
+        assert list(shared) == [
+            *_GAMMA_ROW_LABELS,
+            *_SPXW_ROW_LABELS,
+            _BASELINE_LABEL,
+        ]
+        assert {row["n"] for row in shared.values()} == {3}
+        # The baseline on days 0 to 2 only: |S - 5800| = 0, 10, 10
+        assert shared[_BASELINE_LABEL]["avg"] == 6.7
+        assert shared["SPXW 0DTE max pain"]["avg"] == 100.0
+
+    def test_both_tables_leave_out_a_row_with_no_data(self, capsys, monkeypatch):
+        """Open interest only at 5000 is outside every gamma strike: max pain
+        has a value on every day and the two ranged predictors on none."""
+        _serve_cache(
+            monkeypatch,
+            {i: _oi_frame({5000: 10}, {5000: 10}) for i in range(5)},
+        )
+
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        out = capsys.readouterr().out
+        expected = [*_GAMMA_ROW_LABELS, "SPXW 0DTE max pain", _BASELINE_LABEL]
+        assert list(_first_table(out)) == expected
+        assert list(_shared_table(out)) == expected
+        assert "--- Days shared by every row (n=5) ---" in out
+
+    def test_with_no_cache_the_second_table_is_every_day(self, capsys):
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        out = capsys.readouterr().out
+        assert "--- Days shared by every row (n=5) ---" in out
+        assert list(_shared_table(out)) == [*_GAMMA_ROW_LABELS, _BASELINE_LABEL]
+
+    def test_the_cache_line_counts_the_days_with_no_file(self, capsys, monkeypatch):
+        """Day 3 has no file; day 4 is cached as empty, which is a file."""
+        self._serve_split_chain_on_three_days(monkeypatch)
+
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        out = capsys.readouterr().out
+        assert "SPXW 0DTE cache: 1 of 5 analysis days have no cache file" in out
+
+    def test_the_cache_line_prints_when_no_day_is_missing(self, capsys, monkeypatch):
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(5)})
+
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        out = capsys.readouterr().out
+        assert "SPXW 0DTE cache: 0 of 5 analysis days have no cache file" in out
+
+    def test_the_cache_line_counts_every_analysis_day_even_one_the_gamma_skips(
+        self, capsys
+    ):
+        """A day with only a 14:00 snapshot gives no gamma profile, but it is an
+        analysis day, and it has no cache file."""
+        df = _snapshot_df(self.SETTLEMENTS, times=["19:30"] * 4 + ["14:00"])
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert "SPXW 0DTE cache: 5 of 5 analysis days have no cache file" in out
+
+    def test_the_cache_line_prints_even_when_no_day_has_a_snapshot(self, capsys):
+        df = _snapshot_df([5800.0, 5810.0], times=["14:00", "14:00"])
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert "SPXW 0DTE cache: 2 of 2 analysis days have no cache file" in out
+        assert "No days with strike data" in out
+
+    def test_a_day_the_gamma_methods_skip_is_skipped_for_the_new_predictors(
+        self, capsys, monkeypatch
+    ):
+        """Day 3 has a 14:00 snapshot only and day 4 an all-zero gamma profile.
+        Both have a cache file with open interest, and neither is counted."""
+        df = _snapshot_df(self.SETTLEMENTS, times=["19:30"] * 3 + ["14:00", "19:30"])
+        df.loc[df["date"] == _day(4), "call_gamma_oi"] = 0.0
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(5)})
+
+        analyze_all_predictors(df)
+
+        rows = _first_table(capsys.readouterr().out)
+        assert rows["SPXW 0DTE OI pin"]["n"] == 3
+        assert rows[_BASELINE_LABEL]["n"] == 3
+
+    def test_the_19_00_snapshot_is_the_fallback_and_sets_the_range(
+        self, capsys, monkeypatch
+    ):
+        """Day 1 has a 19:00 snapshot only, over strikes 5700 to 5800, so its
+        pin and centroid see 5800 alone (5800), not 5850."""
+        df = _snapshot_df(
+            [5800.0, 5800.0],
+            strikes=(5700.0, 5750.0, 5800.0),
+            times=["19:30", "19:00"],
+        )
+        _serve_cache(monkeypatch, {0: _split_chain(), 1: _split_chain()})
+
+        analyze_all_predictors(df)
+
+        rows = _first_table(capsys.readouterr().out)
+        # Both days: the centroid is 5800 and the settlement 5800
+        assert rows["SPXW 0DTE OI centroid"] == {
+            "avg": 0.0,
+            "med": 0.0,
+            "within_10": 100,
+            "within_20": 100,
+            "within_30": 100,
+            "n": 2,
+        }
+        # Max pain is not confined to the gamma strikes: 5900 lies outside them
+        assert rows["SPXW 0DTE max pain"]["avg"] == 100.0
+
+    def test_the_loader_is_asked_for_each_day_as_a_date_not_a_timestamp(
+        self, capsys, monkeypatch
+    ):
+        """Days read from the database are Timestamps, whose isoformat would
+        name a file that does not exist."""
+        df = _snapshot_df(self.SETTLEMENTS)
+        df["date"] = pd.to_datetime(df["date"])
+        asked = _serve_cache(monkeypatch, {i: _split_chain() for i in range(5)})
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert sorted(set(asked)) == [_day(i) for i in range(5)]
+        assert all(type(day) is datetime.date for day in asked)
+        assert "SPXW 0DTE cache: 0 of 5 analysis days" in out
+
+    def test_the_real_loader_finds_a_day_file_from_a_timestamp_date(
+        self, capsys, monkeypatch, tmp_path
+    ):
+        """End to end with pin_0dte_cache.load_day on a made-up folder: the
+        file of 2026-03-02 is found for a Timestamp in the date column."""
+        monkeypatch.setattr(pin_0dte_cache, "CACHE_DIR", tmp_path)
+        monkeypatch.setattr(pin_analysis, "load_day", pin_0dte_cache.load_day)
+        contracts = [
+            {
+                "option_symbol": f"SPXW260302{side}{int(strike * 1000):08d}",
+                "strike": strike,
+                "side": side,
+                "open_interest": oi,
+                "prev_oi": 7777,
+            }
+            for side, strike, oi in (
+                ("C", 5800.0, 10),
+                ("P", 5800.0, 40),
+                ("P", 5900.0, 50),
+            )
+        ]
+        (tmp_path / "2026-03-02.json").write_text(
+            json.dumps({"date": "2026-03-02", "contracts": contracts}),
+            encoding="utf-8",
+        )
+        df = _snapshot_df(self.SETTLEMENTS[:2])
+        df["date"] = pd.to_datetime(df["date"])
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert "SPXW 0DTE cache: 1 of 2 analysis days have no cache file" in out
+        assert _first_table(out)["SPXW 0DTE OI pin"]["n"] == 1
+
+    def test_the_header_line_still_names_the_gamma_predictors(self, capsys):
+        analyze_all_predictors(_snapshot_df(self.SETTLEMENTS))
+
+        assert "  Gamma predictors at T-30min\n" in capsys.readouterr().out
+
+
+class TestSection4TheBaselineAndTheBest:
+    """The snapshot-price baseline is printed and is no candidate."""
+
+    def _baseline_beats_everyone(self, monkeypatch) -> pd.DataFrame:
+        """Price and settlement are both 5801 on four days, so the baseline is
+        off by 0. All the gamma is on 5700, so every gamma method is off by
+        101. The split chain gives max pain 5900 (off by 99), pin 5800 (off
+        by 1) and centroid 5850 (off by 49).
+        """
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(4)})
+        return _snapshot_df(
+            [5801.0] * 4, price=5801.0, call_gamma=(10.0, 0.0, 0.0, 0.0, 0.0)
+        )
+
+    def test_the_baseline_is_printed_last_with_the_smallest_average(
+        self, capsys, monkeypatch
+    ):
+        analyze_all_predictors(self._baseline_beats_everyone(monkeypatch))
+
+        rows = _first_table(capsys.readouterr().out)
+        assert list(rows)[-1] == _BASELINE_LABEL
+        assert rows[_BASELINE_LABEL]["avg"] == 0.0
+        assert rows["SPXW 0DTE OI pin"]["avg"] == 1.0
+        assert {rows[label]["avg"] for label in _GAMMA_ROW_LABELS} == {101.0}
+
+    def test_the_baseline_is_never_best_or_the_takeaway(self, capsys, monkeypatch):
+        analyze_all_predictors(self._baseline_beats_everyone(monkeypatch))
+
+        out = capsys.readouterr().out
+        assert "Best: SPXW 0DTE OI pin (1.0 pts avg)" in out
+        assert (
+            "TAKEAWAY: SPXW 0DTE OI pin is the best predictor by avg distance "
+            "(1.0 pts)." in out
+        )
+        assert "Best: Snapshot" not in out
+        assert "TAKEAWAY: Snapshot" not in out
+
+    def test_the_baseline_is_not_in_the_winner_counts(self, capsys, monkeypatch):
+        analyze_all_predictors(self._baseline_beats_everyone(monkeypatch))
+
+        out = capsys.readouterr().out
+        assert _winners(out) == {"SPXW 0DTE OI pin": 4}
+        assert not [
+            line for line in out.splitlines() if " won " in line and "Snapshot" in line
+        ]
+
+    def test_with_no_price_at_the_snapshot_the_baseline_row_is_left_out(self, capsys):
+        """Like any row with no data: the gamma methods carry on without it."""
+        df = _snapshot_df([5801.0] * 4, price=float("nan"))
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert list(_first_table(out)) == _GAMMA_ROW_LABELS
+        assert list(_shared_table(out)) == _GAMMA_ROW_LABELS
+        assert "Snapshot price" not in out
+
+    def test_best_is_taken_on_each_rows_own_n(self, capsys, monkeypatch):
+        """The pin's 6.7 on three days beats the gamma centroids' 22.0 on all
+        five, though on the three days they share the two are level."""
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(3)})
+
+        analyze_all_predictors(_snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS))
+
+        assert "Best: SPXW 0DTE OI pin (6.7 pts avg)" in capsys.readouterr().out
+
+
+# ── main's findings ─────────────────────────────────────────
+
+_GAMMA_METHODS = {
+    "peak_gamma",
+    "pos_peak",
+    "pos_centroid",
+    "prox_centroid",
+    "charm_centroid",
+    "gamma_centroid",
+}
+_SPXW_METHODS = {"spxw_max_pain", "spxw_oi_pin", "spxw_oi_centroid"}
+
+
+def _day_at(i: int, settlement: str, snapshot: str = "19:30:00") -> Day:
+    """A trading day with one 0DTE snapshot, on the fake's strikes 5700-5900."""
+    return Day(
+        date=_day(i),
+        settlement=Decimal(settlement),
+        day_open=Decimal("5795"),
+        snapshots={0: (snapshot,)},
+    )
+
+
+def _pin_accuracy(result: dict) -> dict[str, dict]:
+    ((name, data),) = result["findings"]
+    assert name == "pin_analysis"
+    return data["pin_accuracy_by_method"]
+
+
+class TestMainStoresTheSpxwPredictors:
+    """pin_accuracy_by_method holds the three predictors, and not the baseline."""
+
+    SETTLEMENTS = ["5800", "5812", "5790.5"]
+
+    def _run(self, tmp_path, days, oi_cache) -> dict:
+        db = FakeStrikeDb(days)
+        return run_main(
+            pin_analysis, db, plot=False, plot_dir=tmp_path, oi_cache=oi_cache
+        )
+
+    def test_the_three_predictors_are_stored_with_the_gamma_methods_fields(
+        self, tmp_path
+    ):
+        """Against the split chain (max pain 5900, pin 5800, centroid 5850):
+        max pain is off by 100, 88 and 109.5, the pin by 0, 12 and 9.5, and
+        the centroid by 50, 38 and 59.5."""
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+
+        result = self._run(tmp_path, days, lambda day: _split_chain())
+
+        stored = _pin_accuracy(result)
+        assert stored["spxw_max_pain"] == {
+            "avg_distance": 99.2,  # 297.5 / 3 = 99.17
+            "median_distance": 100.0,
+            "within_10": 0.0,
+            "within_20": 0.0,
+            "n_days": 3,
+        }
+        assert stored["spxw_oi_pin"] == {
+            "avg_distance": 7.2,  # 21.5 / 3 = 7.17
+            "median_distance": 9.5,
+            "within_10": 0.667,  # 0 and 9.5
+            "within_20": 1.0,
+            "n_days": 3,
+        }
+        assert stored["spxw_oi_centroid"] == {
+            "avg_distance": 49.2,  # 147.5 / 3 = 49.17
+            "median_distance": 50.0,
+            "within_10": 0.0,
+            "within_20": 0.0,
+            "n_days": 3,
+        }
+
+    def test_the_baseline_is_not_stored(self, tmp_path):
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+
+        result = self._run(tmp_path, days, lambda day: _split_chain())
+
+        assert set(_pin_accuracy(result)) == _GAMMA_METHODS | _SPXW_METHODS
+
+    def test_a_day_with_no_file_lowers_that_predictors_n_days_only(self, tmp_path):
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+        chains = {_day(0): _split_chain(), _day(1): _split_chain()}
+
+        result = self._run(tmp_path, days, chains.get)
+
+        stored = _pin_accuracy(result)
+        assert {stored[m]["n_days"] for m in _SPXW_METHODS} == {2}
+        assert {stored[m]["n_days"] for m in _GAMMA_METHODS} == {3}
+
+    def test_a_predictor_with_no_days_is_left_out(self, tmp_path):
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+
+        result = self._run(tmp_path, days, lambda day: None)
+
+        assert set(_pin_accuracy(result)) == _GAMMA_METHODS
+
+    def test_a_predictor_with_value_on_some_days_only_is_kept(self, tmp_path):
+        """Open interest at 5000 alone gives max pain a value and the ranged
+        predictors none."""
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+        far = _oi_frame({5000: 10}, {5000: 10})
+
+        result = self._run(tmp_path, days, lambda day: far)
+
+        stored = _pin_accuracy(result)
+        assert set(stored) == _GAMMA_METHODS | {"spxw_max_pain"}
+        # |S - 5000| = 800, 812 and 790.5: 2402.5 / 3 = 800.83
+        assert stored["spxw_max_pain"]["avg_distance"] == 800.8
+
+    def test_the_findings_use_the_19_30_snapshot_only_but_section_4_falls_back(
+        self, tmp_path
+    ):
+        """Day 3 has a 19:00 snapshot only: section 4 reads it, the findings
+        do not."""
+        days = [
+            *(_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)),
+            _day_at(3, "5800", snapshot="19:00:00"),
+        ]
+
+        result = self._run(tmp_path, days, lambda day: _split_chain())
+
+        stored = _pin_accuracy(result)
+        assert {stored[m]["n_days"] for m in _SPXW_METHODS | _GAMMA_METHODS} == {3}
+        section_4 = result["stdout"].split("ALL PREDICTORS HEAD-TO-HEAD")[1]
+        assert _first_table(section_4)["SPXW 0DTE OI pin"]["n"] == 4
+
+    def test_the_cache_is_read_by_date_in_a_run_of_main(self, tmp_path):
+        asked: list[datetime.date] = []
+
+        def load(day):
+            asked.append(day)
+            return _split_chain()
+
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+
+        self._run(tmp_path, days, load)
+
+        assert set(asked) == {_day(0), _day(1), _day(2)}
+        assert all(type(day) is datetime.date for day in asked)
 
 
 # ── gamma_concentration ─────────────────────────────────────

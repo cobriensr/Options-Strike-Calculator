@@ -10,6 +10,9 @@ Questions this script answers:
 2. Does the gamma magnet become more predictive in the last hour?
 3. Is the gamma-weighted centroid a better predictor than peak gamma?
 4. How does gamma asymmetry (above vs below ATM) predict settlement direction?
+5. Do the 0DTE expiry's own open-interest figures (max pain, the OI pin and
+   the OI centroid, from the cache pin_0dte_cache.py fills) predict it better,
+   and does any of it beat the plain snapshot price (the baseline)?
 
 Usage:
     python3 ml/pin_analysis.py            # Analysis only
@@ -39,6 +42,7 @@ except ImportError:
     )
     sys.exit(1)
 
+from pin_0dte_cache import load_day
 from utils import (
     MIN_FEATURE_COMPLETENESS,
     ML_ROOT,
@@ -422,6 +426,96 @@ def _nearest_timestamp(timestamps, target_time: str):
     return best_ts
 
 
+# ── SPXW 0DTE open-interest predictors ───────────────────────
+#
+# Each reads a day's cached SPXW contracts (pin_0dte_cache.load_day: strike,
+# side and open_interest, UW's start-of-day figure; prev_oi is never used) and
+# gives a predicted settlement strike, or NaN when the day has no value: no
+# cache file, a day cached as empty, or no open interest to weigh.
+
+
+def _cached_oi(date) -> pd.DataFrame | None:
+    """A day's cached SPXW 0DTE contracts, or None when it has no file.
+
+    `date` comes from a frame's date column (a Timestamp or numpy datetime);
+    load_day names the day's file from datetime.date.isoformat(), so it takes
+    the plain date.
+    """
+    return load_day(pd.Timestamp(date).date())
+
+
+def spxw_max_pain(oi: pd.DataFrame | None) -> float:
+    """The cached strike K that minimizes what the day's holders are owed.
+
+    Over every cached strike (calls and puts together), K owes each call
+    open_interest * max(0, K - strike) and each put open_interest *
+    max(0, strike - K). Not confined to a range. A tie takes the lowest strike.
+    NaN when there is no file or the total open interest is 0.
+    """
+    if oi is None or oi["open_interest"].sum() == 0:
+        return float("nan")
+    candidates = np.sort(oi["strike"].unique())[:, None]
+    calls = oi[oi["side"] == "C"]
+    puts = oi[oi["side"] == "P"]
+    owed = (
+        calls["open_interest"].to_numpy()
+        * np.maximum(0, candidates - calls["strike"].to_numpy())
+    ).sum(axis=1) + (
+        puts["open_interest"].to_numpy()
+        * np.maximum(0, puts["strike"].to_numpy() - candidates)
+    ).sum(axis=1)
+    # argmin takes the first minimum, and the candidates ascend: the lowest tie.
+    return float(candidates[np.argmin(owed), 0])
+
+
+def _oi_per_strike(oi: pd.DataFrame | None, low: float, high: float) -> pd.Series:
+    """Call + put open interest by strike, over the cached strikes in
+    [low, high], ascending by strike. Empty when there is no file or no
+    strike in the range."""
+    if oi is None:
+        return pd.Series(dtype="int64")
+    inside = oi[(oi["strike"] >= low) & (oi["strike"] <= high)]
+    return inside.groupby("strike")["open_interest"].sum()
+
+
+def spxw_oi_pin(oi: pd.DataFrame | None, low: float, high: float) -> float:
+    """The strike in [low, high] with the most call + put open interest.
+
+    A tie takes the lowest strike. NaN when there is no file, no cached strike
+    in the range, or no open interest in it.
+    """
+    per_strike = _oi_per_strike(oi, low, high)
+    if per_strike.sum() == 0:
+        return float("nan")
+    # idxmax takes the first maximum, and the strikes ascend: the lowest tie.
+    return float(per_strike.idxmax())
+
+
+def spxw_oi_centroid(oi: pd.DataFrame | None, low: float, high: float) -> float:
+    """The open-interest-weighted mean strike over the cached strikes in
+    [low, high], calls and puts together. NaN when there is no file, no cached
+    strike in the range, or no open interest in it."""
+    per_strike = _oi_per_strike(oi, low, high)
+    if per_strike.sum() == 0:
+        return float("nan")
+    return float(
+        (per_strike.index.to_numpy() * per_strike.to_numpy()).sum() / per_strike.sum()
+    )
+
+
+def spxw_oi_predictions(oi: pd.DataFrame | None, snapshot: pd.DataFrame) -> dict:
+    """The three predicted strikes for one day, over the strikes the gamma
+    profile of `snapshot` was computed on (the pin and centroid; max pain
+    takes every cached strike). A predictor with no value is NaN."""
+    low = float(snapshot["strike"].min())
+    high = float(snapshot["strike"].max())
+    return {
+        "spxw_max_pain": spxw_max_pain(oi),
+        "spxw_oi_pin": spxw_oi_pin(oi, low, high),
+        "spxw_oi_centroid": spxw_oi_centroid(oi, low, high),
+    }
+
+
 # ── Main Analysis ────────────────────────────────────────────
 
 
@@ -663,12 +757,47 @@ def analyze_directional_bias(df: pd.DataFrame) -> None:
         )
 
 
+def _print_distance_header() -> None:
+    """The column headings of section 4's tables."""
+    print(
+        f"  {'Predictor':<22s} {'Avg':>7s} {'Med':>7s} "
+        f"{'±10':>5s} {'±20':>5s} {'±30':>5s} {'n':>4s}"
+    )
+    print(f"  {'─' * 22} {'─' * 7} {'─' * 7} {'─' * 5} {'─' * 5} {'─' * 5} {'─' * 4}")
+
+
+def _print_distance_row(name: str, valid: pd.Series) -> None:
+    """One row of section 4's tables, from a predictor's distances to
+    settlement (no NaN). A name over 22 characters pushes its row right."""
+    print(
+        f"  {name:<22s} {valid.mean():>6.1f} {valid.median():>6.1f} "
+        f"{(valid <= 10).mean():>4.0%} {(valid <= 20).mean():>4.0%} "
+        f"{(valid <= 30).mean():>4.0%} {len(valid):>4d}"
+    )
+
+
 def analyze_all_predictors(df: pd.DataFrame) -> None:
-    """Compare the gamma settlement predictors head to head."""
+    """Compare the settlement predictors head to head at T-30min.
+
+    The gamma methods, then the three SPXW 0DTE open-interest predictors, each
+    on its own days, then a snapshot-price baseline that is printed only: the
+    distance from settlement to the price the gamma methods read. The baseline
+    is no predictor, so it is never "Best", never in the winner counts and
+    never the takeaway. A second table repeats the rows over the days they
+    all share.
+    """
     section("4. ALL PREDICTORS HEAD-TO-HEAD")
     print("  Gamma predictors at T-30min\n")
 
     dates = sorted(df["date"].unique())
+    # Read once per analysis day, so the line below counts every day, one the
+    # gamma methods skip included.
+    oi_by_day = {date: _cached_oi(date) for date in dates}
+    n_missing = sum(oi is None for oi in oi_by_day.values())
+    print(
+        f"  SPXW 0DTE cache: {n_missing} of {len(dates)} analysis days "
+        "have no cache file\n"
+    )
     rows = []
 
     for date in dates:
@@ -696,7 +825,11 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
             "pc_dist": abs(settlement - profile["pos_centroid"]),
             "prox_dist": abs(settlement - profile["prox_centroid"]),
             "charm_dist": abs(settlement - profile["charm_centroid"]),
+            "snapshot_price_dist": abs(settlement - profile["price"]),
         }
+        # NaN where the day has no value; the table drops it from that row's n.
+        for key, strike in spxw_oi_predictions(oi_by_day[date], snapshot).items():
+            row[f"{key}_dist"] = abs(settlement - strike)
         rows.append(row)
 
     if not rows:
@@ -715,6 +848,9 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
         ("Pos-γ Centroid", "pc_dist"),
         ("Prox-wt Centroid", "prox_dist"),
         ("Charm-wt Centroid", "charm_dist"),
+        ("SPXW 0DTE max pain", "spxw_max_pain_dist"),
+        ("SPXW 0DTE OI pin", "spxw_oi_pin_dist"),
+        ("SPXW 0DTE OI centroid", "spxw_oi_centroid_dist"),
     ]
     # Filter to predictors that have data
     predictors = {
@@ -727,33 +863,35 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
         print("  No predictor data available.")
         return
 
-    print(
-        f"  {'Predictor':<22s} {'Avg':>7s} {'Med':>7s} "
-        f"{'±10':>5s} {'±20':>5s} {'±30':>5s} {'n':>4s}"
-    )
-    print(f"  {'─' * 22} {'─' * 7} {'─' * 7} {'─' * 5} {'─' * 5} {'─' * 5} {'─' * 4}")
+    # The baseline is printed after the predictors and is in none of the
+    # choices below: "Best", the winner counts and the takeaway.
+    baseline = ("Snapshot price (baseline)", "snapshot_price_dist")
+    printed = dict(predictors)
+    if results[baseline[1]].notna().sum() > 0:
+        printed[baseline[0]] = (baseline[1], results[baseline[1]])
+
+    _print_distance_header()
 
     best_name = ""
     best_avg = float("inf")
 
-    for name, (_col, dists) in predictors.items():
+    for name, (_col, dists) in printed.items():
         valid = dists.dropna()
         if len(valid) == 0:
             continue
-        avg = valid.mean()
-        med = valid.median()
-        w10 = (valid <= 10).mean()
-        w20 = (valid <= 20).mean()
-        w30 = (valid <= 30).mean()
-        if avg < best_avg:
-            best_avg = avg
+        if name in predictors and valid.mean() < best_avg:
+            best_avg = valid.mean()
             best_name = name
-        print(
-            f"  {name:<22s} {avg:>6.1f} {med:>6.1f} "
-            f"{w10:>4.0%} {w20:>4.0%} {w30:>4.0%} {len(valid):>4d}"
-        )
+        _print_distance_row(name, valid)
 
     print(f"\n  Best: {best_name} ({best_avg:.1f} pts avg)")
+
+    # The same rows over the days every printed row has a value on
+    shared = results[[col for col, _ in printed.values()]].notna().all(axis=1)
+    subsection(f"Days shared by every row (n={int(shared.sum())})")
+    _print_distance_header()
+    for name, (col, _) in printed.items():
+        _print_distance_row(name, results.loc[shared, col])
 
     # Per-day winner count
     subsection("Which predictor won each day?")
@@ -2369,6 +2507,10 @@ def main() -> None:
         "gamma_centroid": "gamma_centroid",
     }
     method_dists: dict[str, list[float]] = {k: [] for k in predictor_methods}
+    # The SPXW 0DTE open-interest predictors join them on the same days and
+    # snapshot, each on the days it has a value for. One with no day is left
+    # out below. The snapshot-price baseline is printed in section 4 and not
+    # stored.
     for date in dates:
         day_data = df[df["date"] == date]
         settlement = float(day_data["settlement"].iloc[0])
@@ -2380,6 +2522,13 @@ def main() -> None:
             continue
         for method_name, key in predictor_methods.items():
             method_dists[method_name].append(abs(settlement - profile[key]))
+        for method_name, strike in spxw_oi_predictions(
+            _cached_oi(date), snapshot
+        ).items():
+            if not np.isnan(strike):
+                method_dists.setdefault(method_name, []).append(
+                    abs(settlement - strike)
+                )
 
     pin_accuracy: dict[str, dict] = {}
     for method_name, dists_list in method_dists.items():

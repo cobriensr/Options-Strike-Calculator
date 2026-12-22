@@ -16,6 +16,10 @@ tuples at a time (its `fetchmany` path). The rows are generated day by day on
 demand, never stored, so a memory measurement sees what the reader holds, not
 the fake's table.
 
+`synthetic_oi_day` takes the place of `pin_0dte_cache.load_day` the same way:
+a small made-up cache of SPXW 0DTE open interest, so no run of main() reads
+the real folder ml/data/pin_0dte.
+
 The WHERE clause picks the DTE mode, as the three clauses of
 `load_strike_data` do, and the rows come in the query's ORDER BY. Rows that tie
 on (date, timestamp, strike), which the database returns in no set order, come
@@ -349,6 +353,68 @@ def golden_days(with_1dte: str = "all") -> list[Day]:
     return days
 
 
+# ── The SPXW 0DTE open-interest cache, as pin_0dte_cache.load_day gives it ──
+
+#: The sixteen dates of golden_days, in order.
+_GOLDEN_DATES = [d.date() for d in pd.bdate_range("2026-03-02", periods=16)]
+#: By position among them: the days that have no cache file, the day cached as
+#: empty, a day whose open interest all lies outside the gamma strikes
+#: (5700 to 5900), a day whose strikes inside them hold none, and a day whose
+#: open interest is all zero.
+_NO_FILE = frozenset({1, 5, 12})
+_EMPTY = frozenset({4})
+_ALL_OUTSIDE = frozenset({6})
+_NONE_INSIDE = frozenset({9})
+_ALL_ZERO = frozenset({10})
+_CACHE_COLUMNS = {
+    "option_symbol": "str",
+    "strike": "float64",
+    "side": "str",
+    "open_interest": "int64",
+    "prev_oi": "Int64",
+}
+
+
+def synthetic_oi_day(day: dt.date) -> pd.DataFrame | None:
+    """A made-up cached day for a golden date, in load_day's shape.
+
+    It stands in for `pin_0dte_cache.load_day` in `run_main`, so no run of
+    main() reads ml/data/pin_0dte. A golden date is treated by its position
+    among the sixteen (see _NO_FILE and the sets after it): no file, empty,
+    open interest only outside the gamma strikes, none inside them, all
+    zero. Any other day gets a chain from 5600 to 6000 in steps of 5 with
+    random open interest, the same on every run. `prev_oi` is made up too,
+    and differs from `open_interest`: the predictors must not read it.
+    """
+    position = _GOLDEN_DATES.index(day) if day in _GOLDEN_DATES else -1
+    if position in _NO_FILE:
+        return None
+    rng = np.random.default_rng([day.toordinal(), 8])
+    if position in _ALL_OUTSIDE:
+        strikes = np.arange(5000, 5101, 5, dtype=float)
+    elif position in _NONE_INSIDE:
+        strikes = np.arange(5600, 6001, 5, dtype=float)
+    elif position in _EMPTY:
+        strikes = np.array([], dtype=float)
+    else:
+        strikes = np.arange(5600, 6001, 5, dtype=float)
+    rows = []
+    for side in ("C", "P"):
+        for strike in strikes:
+            open_interest = int(rng.uniform(0, 1) ** 3 * 5000)
+            if position in _ALL_ZERO or (
+                position in _NONE_INSIDE and 5700 <= strike <= 5900
+            ):
+                open_interest = 0
+            symbol = f"SPXW{day:%y%m%d}{side}{int(strike * 1000):08d}"
+            rows.append((symbol, strike, side, open_interest, open_interest + 7))
+    frame = pd.DataFrame(
+        rows,
+        columns=["option_symbol", "strike", "side", "open_interest", "prev_oi"],
+    )
+    return frame.astype(_CACHE_COLUMNS)
+
+
 # ── Running main() against the fake ─────────────────────────
 
 
@@ -372,12 +438,20 @@ def run_golden_scenario(module, name: str, plot_dir: Path) -> dict:
     return run_main(module, db, plot=plot, plot_dir=plot_dir)
 
 
-def run_main(module, db: FakeStrikeDb, *, plot: bool, plot_dir: Path) -> dict:
+def run_main(
+    module,
+    db: FakeStrikeDb,
+    *,
+    plot: bool,
+    plot_dir: Path,
+    oi_cache=synthetic_oi_day,
+) -> dict:
     """Run `module.main()` on `db`; return its stdout, findings and plot data.
 
     Every read and write main reaches is replaced: the strike read by `db`,
-    the regime-context loader by `db`'s frame, save_section_findings by a
-    recorder, and PLOT_DIR by `plot_dir`. The data
+    the regime-context loader by `db`'s frame, the cached open interest by
+    `oi_cache` (a function of a date, as pin_0dte_cache.load_day is),
+    save_section_findings by a recorder, and PLOT_DIR by `plot_dir`. The data
     each scatter, line and bar plot draws is recorded, then drawn as usual.
     """
     findings: list[list] = []
@@ -404,6 +478,9 @@ def run_main(module, db: FakeStrikeDb, *, plot: bool, plot_dir: Path) -> dict:
                 side_effect=lambda name, data: findings.append([name, data]),
             )
         )
+        # create=True: capture_pin_goldens.py runs this on modules as of older
+        # commits too, and those predate the cache and have no load_day.
+        enter(patch.object(module, "load_day", oi_cache, create=True))
         enter(patch.object(module, "PLOT_DIR", plot_dir))
         enter(
             patch.object(
