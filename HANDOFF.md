@@ -28,9 +28,14 @@ Clear the dependency work that the routine Dependabot passes held back:
 - **Gate:** `npm run review` from PowerShell at the uppercase `F:\` path. Add
   `npm run test:e2e` for browser-runtime packages (React, Vite,
   vite-plugin-pwa, Playwright).
-- **Audit locally** with `node node_modules/audit-ci/dist/bin.js --config
-  audit-ci.jsonc` (`npm run audit` dies on `EALLOWSCRIPTS` here). Never
-  `npm audit fix --force`, `--legacy-peer-deps` or `--force`.
+- **Audit locally** with the command below (`npm run audit` dies on
+  `EALLOWSCRIPTS` here). Never `npm audit fix --force`, `--legacy-peer-deps`
+  or `--force`.
+
+  ```bash
+  node node_modules/audit-ci/dist/bin.js --config audit-ci.jsonc
+  ```
+
 - **A Dependabot PR is a pointer.** Apply the bump on main and don't merge its
   branch. Dependabot closes its own PR once main passes its version.
 
@@ -39,16 +44,66 @@ Clear the dependency work that the routine Dependabot passes held back:
 Checked 2026-12-21 with `npm outdated` and `gh pr list`. Re-run both first:
 versions and PR numbers move weekly.
 
-| Set | Installed → latest | Open PR | What's known |
-| --- | --- | --- | --- |
-| vitest, `@vitest/coverage-v8`, `@vitest/ui` | 4.1.12 → 5.1.2 | #344, #322 (none for coverage-v8) | vitest 5.1.2 accepts `vite ^7`, so it needn't wait for vite 8. Both Vitest configs set `test.execArgv: ['--no-wasm-code-gc']` (`vite.config.ts`, `vitest.scripts.config.ts`) against a Node 24 V8 crash under PGlite (nodejs/node#66366). The guards `api/__tests__/vitest-wasm-code-gc.test.ts` and `scripts/_lib/vitest-scripts-wasm-code-gc.test.mjs` fail if the workers stop getting it. coverage-v8 5 may count lines differently: set floors from CI-equivalent runs, and never lower one to make a run pass. |
-| `@sentry/node`, `@sentry/react`, `@sentry/vite-plugin` | 10.78.0 / 10.78.0 / 5.3.0 → 11.29.0 | #368 (react), #365 (vite-plugin), none for node | Move all three together. The 12-02 measurement found a type error at `sendDefaultPii` in `src/main.tsx`; not re-checked against 11.29. vite-plugin 11 depends on `@sentry/bundler-plugins` instead of `@sentry/bundler-plugin-core`, so the `glob` override keyed to the old name in `package.json` stops applying. Re-check the glob advisory GHSA-qxr8-q827-836c. `allowScripts` approves `@sentry/cli@2.58.6` only; re-approve if the CLI version moves. Sentry runs only in production, so check that events and cron check-ins arrive after the deploy. |
-| vite, `@vitejs/plugin-react`, `vite-plugin-pwa`, `@vercel/speed-insights` | 7.3.8 → 8.4.5; 5.2.0 → 6.3.1; 1.3.0 → 2.0.0; 2.1.0 → 2.1.1 | #345 (plugin-react) | plugin-react 6 needs `vite ^8`. vite-plugin-pwa 2.0 accepts vite 7 or 8, so it can go on its own. speed-insights 2.1.1 waits for vite 8 (its optional peer `@sveltejs/kit` needs it). Run the e2e suite; for the PWA, load the `progressive-web-app` skill. |
-| `@vercel/node` (devDependency) | 5.10.2 → 43.0.0 | #367 (40.0.0) | Tangled with the audit `overrides` (`undici ^6.29.1` under `@vercel/node`). Their removal conditions are written in `audit-ci.jsonc`. |
-| jsdom | 29.1.1 → 31.3.0 | #366 | The test environment for about 305 files. |
-| `@testing-library/jest-dom` | 6.9.1 → 8.0.0 | #312 | |
-| `@axiomhq/js` | 1.8.0 → 2.0.0 | #316 | Cron events. Keep CLAUDE.md's `AXIOM_TOP_LEVEL_KEYS` column-cap rule. |
-| No open PR yet | | | `@vercel/functions` 4 (3.13 is used for `getDeadline()`), `@vercel/blob` 3, openai 7, web-push 4, TypeScript 6 (the repo pins `~5.9.3`; TypeScript 7 is blocked because typescript-eslint supports below 6.1), `@electric-sql/pglite` 0.6 (a 0.x minor is a breaking change), audit-ci 8. `@types/node` 26 is optional: 25 is already a major ahead of the Node 24 runtime. |
+**vitest, `@vitest/coverage-v8`, `@vitest/ui`** (4.1.12 → 5.1.2; open PRs
+are #344 and #322, none for coverage-v8)
+
+- vitest 5.1.2 accepts `vite ^7`, so it needn't wait for vite 8.
+- Both Vitest configs set `test.execArgv: ['--no-wasm-code-gc']`
+  (`vite.config.ts`, `vitest.scripts.config.ts`) against a Node 24 V8 crash
+  under PGlite (nodejs/node#66366). The guards
+  `api/__tests__/vitest-wasm-code-gc.test.ts` and
+  `scripts/_lib/vitest-scripts-wasm-code-gc.test.mjs` fail if the workers stop
+  getting it.
+- coverage-v8 5 may count lines differently. Set floors from CI-equivalent
+  runs, and never lower one to make a run pass.
+
+**`@sentry/node`, `@sentry/react`, `@sentry/vite-plugin`** (10.78.0 / 10.78.0 /
+5.3.0 → 11.29.0; PRs #368 for react and #365 for vite-plugin, none for node)
+
+- Move all three together.
+- The 12-02 measurement found a type error at `sendDefaultPii` in
+  `src/main.tsx`; not re-checked against 11.29.
+- vite-plugin 11 depends on `@sentry/bundler-plugins` instead of
+  `@sentry/bundler-plugin-core`, so the `glob` override in `package.json`,
+  keyed to the old name, stops applying. Re-check the glob advisory
+  GHSA-qxr8-q827-836c.
+- `allowScripts` approves `@sentry/cli@2.58.6` only. Re-approve if the CLI
+  version moves.
+- Sentry runs only in production, so check that events and cron check-ins
+  arrive after the deploy.
+
+**vite, `@vitejs/plugin-react`, `vite-plugin-pwa`, `@vercel/speed-insights`**
+(7.3.8 → 8.4.5; 5.2.0 → 6.3.1; 1.3.0 → 2.0.0; 2.1.0 → 2.1.1; PR #345 for
+plugin-react)
+
+- plugin-react 6 needs `vite ^8`.
+- vite-plugin-pwa 2.0 accepts vite 7 or 8, so it can go on its own.
+- speed-insights 2.1.1 waits for vite 8: its optional peer `@sveltejs/kit`
+  needs it.
+- Run the e2e suite. For the PWA, load the `progressive-web-app` skill.
+
+**`@vercel/node`**, a devDependency (5.10.2 → 43.0.0; PR #367 for 40.0.0)
+
+- Tangled with the audit `overrides` (`undici ^6.29.1` under `@vercel/node`).
+  Their removal conditions are written in `audit-ci.jsonc`.
+
+**jsdom** (29.1.1 → 31.3.0; PR #366): the test environment for about 305
+files.
+
+**`@testing-library/jest-dom`** (6.9.1 → 8.0.0; PR #312).
+
+**`@axiomhq/js`** (1.8.0 → 2.0.0; PR #316): cron events. Keep CLAUDE.md's
+`AXIOM_TOP_LEVEL_KEYS` column-cap rule.
+
+**No open PR yet:**
+
+- `@vercel/functions` 4 (3.13 is used for `getDeadline()`).
+- `@vercel/blob` 3, openai 7, web-push 4, audit-ci 8.
+- TypeScript 6. The repo pins `~5.9.3`. TypeScript 7 is blocked, because
+  typescript-eslint supports TypeScript below 6.1.
+- `@electric-sql/pglite` 0.6 (a 0.x minor is a breaking change).
+- `@types/node` 26 is optional: 25 is already a major ahead of the Node 24
+  runtime.
 
 ### The lint chain (typescript-eslint)
 
