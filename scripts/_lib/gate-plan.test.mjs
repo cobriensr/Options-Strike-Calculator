@@ -55,6 +55,9 @@ const DEPLOY_GATE_TEST = 'scripts/_lib/deploy-gate.test.mjs';
 const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
 const FOMC_TEST = 'api/__tests__/fomc-schedule.test.ts';
 const CALENDAR_PY = 'ml/src/options_features/calendar.py';
+const TAKEIT_SYNC_TEST = 'api/__tests__/takeit-model-sync.test.ts';
+const TAKEIT_FIXTURES = 'sidecar/tests/fixtures/takeit';
+const XGB_CLASSIFIER = `${TAKEIT_FIXTURES}/xgb-*_classifier.json`;
 
 // The chain's two scripts-run segments: the marker that opens the scripts
 // tests' zone in the summary, and the scripts Vitest run itself (the app
@@ -136,6 +139,12 @@ describe('matchesPath', () => {
     ['.githooks/pre-commit', '.githooks/pre-commit', true],
     ['ml/data/takeit/a.json', 'ml/data/takeit/*', true],
     ['ml/data/takeit/sub/a.json', 'ml/data/takeit/*', false],
+    // a * inside a file name stays within that name
+    [`${TAKEIT_FIXTURES}/xgb-3.4.1_classifier.json`, XGB_CLASSIFIER, true],
+    [`${TAKEIT_FIXTURES}/xgb-3.4_classifier.json`, XGB_CLASSIFIER, true],
+    [`${TAKEIT_FIXTURES}/xgb-3.4.1_golden.json`, XGB_CLASSIFIER, false],
+    [`${TAKEIT_FIXTURES}/generate_fixture.py`, XGB_CLASSIFIER, false],
+    [`${TAKEIT_FIXTURES}/sub/xgb-3.4.1_classifier.json`, XGB_CLASSIFIER, false],
   ])('%s against %s is %s', (filePath, pattern, expected) => {
     expect(matchesPath(filePath, pattern)).toBe(expected);
   });
@@ -197,6 +206,11 @@ describe('classifyPath', () => {
     ['uw-stream/src/futures_front_month.py', 'guarded'],
     ['ml/tests/fixtures/takeit_parity_fixture.json', 'guarded'],
     ['ml/data/takeit/model.json', 'guarded'],
+    ['ml/src/takeit/export_model.py', 'guarded'],
+    ['ml/requirements.txt', 'guarded'],
+    ['sidecar/src/takeit_bundles.py', 'guarded'],
+    ['sidecar/requirements.txt', 'guarded'],
+    [`${TAKEIT_FIXTURES}/xgb-3.4.1_classifier.json`, 'guarded'],
     ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md', 'guarded'],
     ['.github/workflows/ci.yml', 'guarded'],
     // app: what the browser, Vercel and the app suite load
@@ -236,7 +250,11 @@ describe('classifyPath', () => {
     // python: ml/, the Railway services, .py anywhere, non-JS under scripts/
     ['ml/src/x.py', 'python'],
     ['ml/plots/periscope-eda/.gitkeep', 'python'],
-    ['sidecar/requirements.txt', 'python'],
+    ['ml/src/takeit/train.py', 'python'],
+    ['sidecar/requirements.in', 'python'],
+    ['sidecar/src/takeit_server.py', 'python'],
+    [`${TAKEIT_FIXTURES}/xgb-3.4.1_golden.json`, 'python'],
+    [`${TAKEIT_FIXTURES}/generate_fixture.py`, 'python'],
     ['sidecar/.env.example', 'python'],
     ['uw-stream/.gitignore', 'python'],
     ['nightly/src/other.py', 'python'],
@@ -525,6 +543,21 @@ describe('rulesFor', () => {
       ['ml/data/takeit/model.json'],
       ['api/__tests__/takeit-score.parity.test.ts'],
     ],
+    [['ml/src/takeit/export_model.py'], [TAKEIT_SYNC_TEST]],
+    [['ml/requirements.txt'], [TAKEIT_SYNC_TEST]],
+    [['sidecar/src/takeit_bundles.py'], [TAKEIT_SYNC_TEST]],
+    [['sidecar/requirements.txt'], [TAKEIT_SYNC_TEST]],
+    [[`${TAKEIT_FIXTURES}/xgb-3.4.1_classifier.json`], [TAKEIT_SYNC_TEST]],
+    // the rest of the Take-It sidecar and fixture files read by no Vitest test
+    [
+      [
+        'sidecar/requirements.in',
+        'ml/src/takeit/train.py',
+        `${TAKEIT_FIXTURES}/xgb-3.4.1_golden.json`,
+        `${TAKEIT_FIXTURES}/generate_fixture.py`,
+      ],
+      [],
+    ],
     [['nightly/Dockerfile'], [NIGHTLY_TEST]],
     [['nightly/src/main.py'], [NIGHTLY_TEST]],
     [['nightly/src/constants.py'], [NIGHTLY_TEST]],
@@ -592,6 +625,21 @@ describe('buildPlan', () => {
       areas: ['guarded'],
       extraTests: [NIGHTLY_TEST],
     });
+  });
+
+  it('plans a change to only ml/requirements.txt as guarded, not full, with the model-sync test', () => {
+    expect(planFor(['ml/requirements.txt'])).toMatchObject({
+      full: false,
+      areas: ['guarded'],
+      extraTests: [TAKEIT_SYNC_TEST],
+      vitest: ['vitest'],
+    });
+  });
+
+  it('keeps a Take-It fixture the model-sync test never reads seal-only', () => {
+    expect(planFor([`${TAKEIT_FIXTURES}/xgb-3.4.1_golden.json`])).toMatchObject(
+      { full: false, areas: ['python'], extraTests: [], vitest: [] },
+    );
   });
 
   it('plans ci.yml as guarded, with the ci-split and deploy-gate tests', () => {

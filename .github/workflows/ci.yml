@@ -92,6 +92,17 @@ jobs:
               # with the trained bundles under ml/data/takeit/.
               - 'ml/tests/fixtures/takeit_parity_fixture.json'
               - 'ml/data/takeit/**'
+              # api/__tests__/takeit-model-sync.test.ts reads the supported
+              # classifier-JSON schemas from export_model.py and
+              # takeit_bundles.py (api/_lib/takeit-score.ts is under api/**),
+              # and holds the trainer's xgboost pin in ml/requirements.txt to
+              # the sidecar's lock and to a fixture model written by that
+              # release.
+              - 'ml/src/takeit/export_model.py'
+              - 'ml/requirements.txt'
+              - 'sidecar/src/takeit_bundles.py'
+              - 'sidecar/requirements.txt'
+              - 'sidecar/tests/fixtures/takeit/xgb-*_classifier.json'
               # scripts/_lib/nightly-push-window.test.mjs reads the image's
               # Dockerfile, the cron literal in main.py and the seconds in
               # constants.py, and runs the real .githooks/pre-push.

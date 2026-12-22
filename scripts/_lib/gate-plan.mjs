@@ -144,6 +144,11 @@ export const AREA_PATTERNS = Object.freeze({
     'uw-stream/src/futures_front_month.py',
     'ml/tests/fixtures/takeit_parity_fixture.json',
     'ml/data/takeit/*',
+    'ml/src/takeit/export_model.py',
+    'ml/requirements.txt',
+    'sidecar/src/takeit_bundles.py',
+    'sidecar/requirements.txt',
+    'sidecar/tests/fixtures/takeit/xgb-*_classifier.json',
     'nightly/Dockerfile',
     'nightly/src/main.py',
     'nightly/src/constants.py',
@@ -221,6 +226,31 @@ export const RULES = Object.freeze(
       pattern: 'ml/data/takeit/*',
       tests: ['api/__tests__/takeit-score.parity.test.ts'],
       why: 'takeit-score.parity.test.ts loads the bundle from this folder',
+    },
+    {
+      pattern: 'ml/src/takeit/export_model.py',
+      tests: ['api/__tests__/takeit-model-sync.test.ts'],
+      why: 'takeit-model-sync.test.ts parses the schema the writer stamps from it',
+    },
+    {
+      pattern: 'ml/requirements.txt',
+      tests: ['api/__tests__/takeit-model-sync.test.ts'],
+      why: 'takeit-model-sync.test.ts reads the trainer xgboost pin from it',
+    },
+    {
+      pattern: 'sidecar/src/takeit_bundles.py',
+      tests: ['api/__tests__/takeit-model-sync.test.ts'],
+      why: 'takeit-model-sync.test.ts parses the sidecar schema set from it',
+    },
+    {
+      pattern: 'sidecar/requirements.txt',
+      tests: ['api/__tests__/takeit-model-sync.test.ts'],
+      why: "takeit-model-sync.test.ts reads the sidecar's locked xgboost from it",
+    },
+    {
+      pattern: 'sidecar/tests/fixtures/takeit/xgb-*_classifier.json',
+      tests: ['api/__tests__/takeit-model-sync.test.ts'],
+      why: 'takeit-model-sync.test.ts lists this folder for the pinned release fixture',
     },
     {
       pattern: 'nightly/Dockerfile',
