@@ -1,29 +1,138 @@
-# regime-0dte — Handoff (paused 2026-06-07)
+# Handoff: held dependency majors and the CI E2E runner pin (2026-12-21)
 
-**Branch:** `feat/regime-0dte` (worktree `/private/tmp/regime-0dte`, off `origin/main`, pushed).
-**Spec:** `docs/superpowers/specs/2026-06-07-regime-0dte-panel-design.md`
-**Plan:** `docs/superpowers/plans/2026-06-07-regime-0dte-panel.md` (13 tasks, 4 phases)
+Written Mon 2026-12-21, evening CT. It replaces the June regime-0dte handoff;
+that feature shipped in #174.
 
-## Done
-- **Phase 1 — pure evaluator COMPLETE, reviewed (pass), pushed.**
-  - `api/_lib/regime-0dte.ts`: `gradeGate`, `gexNear`, `flipStrike`, `countCandles`, `ivBreak`, `evaluateRegime0dte` + types/constants. Fully pure (no DB/network/clock).
-  - `api/__tests__/regime-0dte.test.ts`: 15 tests pass; `npm run lint` clean.
-  - Commits: ec3f8446, 2389b62f, 4816bfc9, e9671319.
+## Goal
 
-## NEXT (do this first when resuming) — Plan Task 12: calibrate `GATE_DEEP_NEG`
-`GATE_DEEP_NEG = -0.15` in `api/_lib/regime-0dte.ts` is in the **EOD-parquet study's units**. The live `gex_strike_0dte` columns (`call_gamma_oi`, `put_gamma_oi`) are a DIFFERENT scale. The gate SIGN (calm vs negative) is correct already; only the deep-neg MAGNITUDE needs re-fitting.
+Clear the dependency work that the routine Dependabot passes held back:
 
-1. Against **prod Neon** (read-only), compute per-day `gexNear` (sum of `call_gamma_oi - put_gamma_oi` within ±1% of that minute's `price`) at the latest minute. Query sketch in plan Task 12 Step 1.
-2. Set `GATE_DEEP_NEG` to the **~12th percentile** (most-negative ~12% of days, matching 13/106 from the study). If history < ~30 days, use an interim (median of negative-GEX days) + a dated TODO.
-3. Re-run `npm run test:run -- regime-0dte.test.ts` (signs are scale-invariant; fixtures should still pass).
+1. **The npm majors** (vitest 5, Sentry 11, vite 8 and the rest in the table
+   below), one coupled set at a time.
+2. **The lint chain** (typescript-eslint with eslint, eslint-plugin-import-x
+   and eslint-plugin-sonarjs), held together on purpose.
+3. **The CI E2E runner pin** to `ubuntu-24.04`.
 
-## Then: Phases 2–4 (subagent-driven, per the plan)
-- **P2:** migration `flow_regime_0dte_daily` (Task 4, update `db.test.ts`) → read helpers `regime-0dte-queries.ts` (Task 5) → endpoint `api/regime-0dte.ts` (Task 6) → nightly cron `capture-regime-0dte` + `vercel.json` (Task 7).
-- **P3:** `useRegime0dte` hook + `Regime0dte/` rich panel (4 sub-viz) (Tasks 8–10).
-- **P4:** wire into `App.tsx` + e2e + optional history seed from `docs/tmp/crash-autopsy/master_scorecard.csv` (Tasks 11, 13).
+## Rules that bind this work
 
-## Notes
-- Live tables (all 1-min crons, no new capture cron needed): `gex_strike_0dte`, `strike_iv_snapshots` (SPXW puts, ±12% band keeps ATM), `index_candles_1m` (SPX).
-- Mirror patterns: Opening Flow Signal triad (`useOpeningFlowSignal`/`api/opening-flow-signal.ts`/`OpeningFlowSignal.tsx`), `withCronInstrumentation`, `guardOwnerOrGuestEndpoint`.
-- Research harness + 106-day baseline: `docs/tmp/crash-autopsy/` (on the `fix/feed-never-vanish` branch / main checkout, not this worktree).
-- Pre-existing baseline test failure unrelated to this work: `takeit-score.parity.test.ts` (missing generated ML artifact in fresh worktrees).
+- **One spec per major** (or coupled set) in `docs/superpowers/specs/`,
+  reviewed by the `spec-reviewer` agent on Opus before any code (CLAUDE.md,
+  "Plan First"). One implementer at a time.
+- **Load the `dependency-upgrade` skill.** Read the migration guide for every
+  major you cross. Context7 failed to connect on 12-21 with an OAuth error; if
+  it still does, read the package's own changelog.
+- **Work in a worktree off `origin/main` with its own `npm ci`.** Never use a
+  `node_modules` junction for an upgrade: an install through it changes the
+  main checkout's packages for every session. Create and remove worktrees with
+  absolute paths, from the main folder.
+- **Gate:** `npm run review` from PowerShell at the uppercase `F:\` path. Add
+  `npm run test:e2e` for browser-runtime packages (React, Vite,
+  vite-plugin-pwa, Playwright).
+- **Audit locally** with `node node_modules/audit-ci/dist/bin.js --config
+  audit-ci.jsonc` (`npm run audit` dies on `EALLOWSCRIPTS` here). Never
+  `npm audit fix --force`, `--legacy-peer-deps` or `--force`.
+- **A Dependabot PR is a pointer.** Apply the bump on main and don't merge its
+  branch. Dependabot closes its own PR once main passes its version.
+
+## Where things stand
+
+Checked 2026-12-21 with `npm outdated` and `gh pr list`. Re-run both first:
+versions and PR numbers move weekly.
+
+| Set | Installed → latest | Open PR | What's known |
+| --- | --- | --- | --- |
+| vitest, `@vitest/coverage-v8`, `@vitest/ui` | 4.1.12 → 5.1.2 | #344, #322 (none for coverage-v8) | vitest 5.1.2 accepts `vite ^7`, so it needn't wait for vite 8. Both Vitest configs set `test.execArgv: ['--no-wasm-code-gc']` (`vite.config.ts`, `vitest.scripts.config.ts`) against a Node 24 V8 crash under PGlite (nodejs/node#66366). The guards `api/__tests__/vitest-wasm-code-gc.test.ts` and `scripts/_lib/vitest-scripts-wasm-code-gc.test.mjs` fail if the workers stop getting it. coverage-v8 5 may count lines differently: set floors from CI-equivalent runs, and never lower one to make a run pass. |
+| `@sentry/node`, `@sentry/react`, `@sentry/vite-plugin` | 10.78.0 / 10.78.0 / 5.3.0 → 11.29.0 | #368 (react), #365 (vite-plugin), none for node | Move all three together. The 12-02 measurement found a type error at `sendDefaultPii` in `src/main.tsx`; not re-checked against 11.29. vite-plugin 11 depends on `@sentry/bundler-plugins` instead of `@sentry/bundler-plugin-core`, so the `glob` override keyed to the old name in `package.json` stops applying. Re-check the glob advisory GHSA-qxr8-q827-836c. `allowScripts` approves `@sentry/cli@2.58.6` only; re-approve if the CLI version moves. Sentry runs only in production, so check that events and cron check-ins arrive after the deploy. |
+| vite, `@vitejs/plugin-react`, `vite-plugin-pwa`, `@vercel/speed-insights` | 7.3.8 → 8.4.5; 5.2.0 → 6.3.1; 1.3.0 → 2.0.0; 2.1.0 → 2.1.1 | #345 (plugin-react) | plugin-react 6 needs `vite ^8`. vite-plugin-pwa 2.0 accepts vite 7 or 8, so it can go on its own. speed-insights 2.1.1 waits for vite 8 (its optional peer `@sveltejs/kit` needs it). Run the e2e suite; for the PWA, load the `progressive-web-app` skill. |
+| `@vercel/node` (devDependency) | 5.10.2 → 43.0.0 | #367 (40.0.0) | Tangled with the audit `overrides` (`undici ^6.29.1` under `@vercel/node`). Their removal conditions are written in `audit-ci.jsonc`. |
+| jsdom | 29.1.1 → 31.3.0 | #366 | The test environment for about 305 files. |
+| `@testing-library/jest-dom` | 6.9.1 → 8.0.0 | #312 | |
+| `@axiomhq/js` | 1.8.0 → 2.0.0 | #316 | Cron events. Keep CLAUDE.md's `AXIOM_TOP_LEVEL_KEYS` column-cap rule. |
+| No open PR yet | | | `@vercel/functions` 4 (3.13 is used for `getDeadline()`), `@vercel/blob` 3, openai 7, web-push 4, TypeScript 6 (the repo pins `~5.9.3`; TypeScript 7 is blocked because typescript-eslint supports below 6.1), `@electric-sql/pglite` 0.6 (a 0.x minor is a breaking change), audit-ci 8. `@types/node` 26 is optional: 25 is already a major ahead of the Node 24 runtime. |
+
+### The lint chain (typescript-eslint)
+
+- typescript-eslint 8.60.1 → 8.77.0 (#364) is a minor, held with eslint
+  10.4 → 10.17, eslint-plugin-import-x 4.16 → 4.20 and eslint-plugin-sonarjs
+  4.0 → 4.2. The 12-13 in-range refresh left this set out on purpose
+  (`docs/superpowers/specs/2026-12-13-in-range-dependency-refresh.md`).
+- The plan already exists:
+  `docs/superpowers/specs/2026-12-02-sonarjs-4.2-adoption-design.md`.
+  - Its status is "Proposed, not scheduled". On 12-02 the owner kept the two
+    minimatch allowlist entries (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4) and
+    left the upgrade for later.
+  - Q4–Q7 are decided; Q1–Q3 keep their defaults.
+  - Its counts drift: re-measure with its "Reproduce" section before starting.
+- **Ask the owner before starting it.** Scheduling it is their call.
+
+### The CI E2E runner pin
+
+- `.github/workflows/ci.yml` (job `e2e`) and `.github/workflows/e2e-nightly.yml`
+  run on `ubuntu-24.04`. Commit `de61996f5` (2026-11-05) pinned them, because
+  `ubuntu-latest` moved to 26.04 on 11-05 and Playwright 1.60 couldn't install
+  its browsers there.
+- Installed Playwright is now 1.65.2 (1.66.1 is out). A 12-19 note says 1.65
+  supports Ubuntu 26.04. **Unverified:** check Playwright's release notes.
+- **Care:** the Deploy Gate has `needs: [changes, app, e2e]`. A broken E2E leg
+  on main holds Vercel's production build until a re-run passes.
+- A safe order, with no branch needed:
+  1. Unpin `e2e-nightly.yml` only. It isn't in the Deploy Gate. Push it, then
+     run it on demand with `gh workflow run e2e-nightly.yml --ref main`. It runs
+     all three browsers, more than CI's Chromium; WebKit is the usual trouble
+     on a new Ubuntu.
+  2. When it's green, unpin the `e2e` job in `ci.yml` and watch both legs.
+  3. In both files, delete the "Pinned: …" comment along with the pin.
+  4. The scheduled nightly runs weekdays at 23:00 UTC (17:00 CT): watch the
+     next one too.
+
+## What worked
+
+- One coupled set per commit, with `package.json` and `package-lock.json`
+  together. The 12-13 in-range refresh spec is a good template for scope and
+  checks.
+- Checking production-only packages after the deploy: after the Sentry 10.78.0
+  bump, 10.78.0 spans and cron check-ins were seen arriving (the 12-13 spec's
+  as-built note for group 3c).
+- Keeping each override's removal condition in `audit-ci.jsonc`, and checking
+  it with `npm view <parent> dependencies.<dep>` before dropping the override.
+
+## What didn't work (don't repeat)
+
+- **Playwright 1.60 on ubuntu-26.04:** it couldn't install its browsers. Hence
+  the pin.
+- **`@sentry/vite-plugin` 5.4 on its own:** its package swap would orphan the
+  `glob` override. It was held for Sentry 11.
+- **minimatch 11 through an override:** it breaks eslint-plugin-import-x (no
+  `makeRe` export) and ts-morph. The advisories were allowlisted instead.
+- **`npm audit fix --force`:** it downgrades majors (`@vercel/node` 5 → 3.0.1).
+
+## Work in flight from the 12-21 session that touches this ground
+
+Check `git log origin/main` to see whether each has landed.
+
+- **parse5 8.1.1 (GHSA-wp8c-jm64-5g84).** It moves `entities` 8 → 9 under
+  jsdom → parse5 and was being committed from `.worktrees/parse5-audit`. Until
+  it's pushed, main's Security Audit job is red. That job isn't in the Deploy
+  Gate.
+- **The `@sentry/node` test stub** (Phase 4.1 of
+  `docs/superpowers/specs/test-speed-2026-12-02.md`). If it's adopted,
+  `src/__tests__/sentry-stubs.ts` stands in for both Sentry SDKs in tests. Its
+  guard test then fails whenever app code reads a member the stub lacks, which
+  matters for Sentry 11. The unmeasured draft is saved as
+  `docs/tmp/worktree-docs/speed-e1/uncommitted-on-aa36aaf6b.patch`.
+
+## Next steps (suggested order; the owner picks)
+
+1. The CI pin (small and separate from the rest).
+2. vitest 5 with coverage-v8 and ui.
+3. Sentry 11 (all three packages).
+4. vite 8 with plugin-react 6 (then vite-plugin-pwa 2 and speed-insights 2.1.1).
+5. jsdom 31 and jest-dom 8.
+6. `@vercel/node`.
+7. The rest of the table.
+
+The lint chain goes whenever the owner schedules it.
+
+Also open, routine and outside this handoff: the 12-21 Python Dependabot batch
+(#359–#363: ml certifi, contourpy and hypothesis; boto3 1.45.0 in nightly and
+uw-stream).
