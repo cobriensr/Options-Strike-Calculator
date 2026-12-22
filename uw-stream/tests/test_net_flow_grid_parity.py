@@ -6,7 +6,9 @@ source and each of six sample days, the (label, cutoff) pairs of that day's sess
 (``api/_lib/net-flow-labels.ts``) against it. This file asserts the Python writer
 (``rollups._label_grid``, ``NET_FLOW_SOURCES`` and ``NET_FLOW_SESSION_START``) against
 the same file, so a grid rule, a source or a session start changed on one side fails a
-test until the other side and the fixture follow.
+test until the other side and the fixture follow. The writer rolls ``spx_flow`` already,
+as the sum of two tickers, while the TypeScript repair does not carry it yet: the
+fixture's ``repaired`` says so, and this side checks every source, repaired or not.
 
 The fixture holds the labels as UTC ISO strings and the cutoffs in whole seconds.
 """
@@ -40,8 +42,10 @@ _CASES = [(source, day) for source, entry in _SOURCES.items() for day in entry["
 
 
 def test_fixture_sources_match_net_flow_sources():
-    # ticker -> flow_data source, the direction ``rollups.NET_FLOW_SOURCES`` is keyed in.
-    assert {entry["ticker"]: source for source, entry in _SOURCES.items()} == (
+    # flow_data source -> the ws_net_flow_per_ticker tickers it sums, as
+    # ``rollups.NET_FLOW_SOURCES`` is keyed. ``ticker`` (the REST ticker) and ``repaired``
+    # belong to the TypeScript side; this test reads ``wsTickers`` of every source.
+    assert {source: tuple(entry["wsTickers"]) for source, entry in _SOURCES.items()} == (
         rollups.NET_FLOW_SOURCES
     )
 

@@ -1253,21 +1253,23 @@ class _FlowDb:
             day, source = args
             return [{"label": lab} for lab in sorted(self.rows.get((source, day), ()))]
         if sql == rollups.NET_FLOW_NEWEST_TICK_SQL:
-            (ticker,) = args
-            visible = self._visible(ticker)
-            return [{"newest": max(visible)}] if visible else []
+            (tickers,) = args
+            # One row per ticker asked for, NULL for a ticker with no tick: what the
+            # LEFT JOIN LATERAL returns.
+            newest = [(t, self._visible(t)) for t in tickers]
+            return [{"ticker": t, "newest": max(v) if v else None} for t, v in newest]
         raise AssertionError(f"an unexpected read: {sql!r}")
 
     async def execute(self, _label: str, sql: str, *args) -> str:
         self._record("execute", sql, args)
         assert sql == rollups.NET_FLOW_INSERT_SQL, f"an unexpected write: {sql!r}"
-        day, labels, source, ticker, session_start, cutoff = args
+        day, labels, source, tickers, session_start, cutoff = args
         if source in self.fail_writes:
             raise self.fail_writes[source]
         if self.before_write is not None:
             self.before_write(args)
         present = self.rows.setdefault((source, day), set())
-        visible = self._visible(ticker)
+        visible = [stamp for ticker in tickers for stamp in self._visible(ticker)]
         written = 0
         for lab in labels:
             if lab not in present and any(session_start <= t < lab + cutoff for t in visible):
@@ -1314,9 +1316,14 @@ def _labels_through(at: datetime, day: date = _DAY) -> set[datetime]:
     return {label for label, _cutoff in rollups.due_labels(day, at)}
 
 
+def _all_tickers() -> list[str]:
+    """Every ticker a source is summed from: SPY, QQQ, SPX and SPXW."""
+    return [ticker for tickers in rollups.NET_FLOW_SOURCES.values() for ticker in tickers]
+
+
 def _stream(flow_db: _FlowDb, start: datetime, end: datetime) -> None:
-    """A tick every 10 s on both tickers."""
-    for ticker in rollups.NET_FLOW_SOURCES:
+    """A tick every 10 s on every ticker."""
+    for ticker in _all_tickers():
         flow_db.ticks[ticker] = _ticks(start, end)
 
 
@@ -1330,7 +1337,7 @@ def test_net_flow_constants_are_the_owners_picks():
         rollups.NET_FLOW_FINAL_SWEEP_CT,
     )
     assert picked == (
-        {"SPY": "spy_flow", "QQQ": "qqq_flow"},
+        {"spy_flow": ("SPY",), "qqq_flow": ("QQQ",), "spx_flow": ("SPX", "SPXW")},
         timedelta(seconds=90),
         "et_midnight",
         time(7, 30),  # 06:30 CT
@@ -1470,11 +1477,32 @@ def test_every_sql_param_is_cast():
     }
     for name, sql in queries.items():
         assert re.findall(r"\$\d+(?!\d)(?!::)", sql) == [], f"{name} has an uncast parameter"
-    # The insert's six parameters, each cast to the type the plan names.
-    for cast in ("$1::date", "$2::timestamptz[]", "$3::text", "$4::text"):
+    # The insert's six parameters, each cast to the type the plan names. ``$4`` is the
+    # source's list of tickers.
+    for cast in ("$1::date", "$2::timestamptz[]", "$3::text", "$4::text[]"):
         assert cast in rollups.NET_FLOW_INSERT_SQL
     assert "$5::timestamptz" in rollups.NET_FLOW_INSERT_SQL
     assert "$6::interval" in rollups.NET_FLOW_INSERT_SQL
+    # The newest-tick read's one parameter is that same list.
+    assert "$1::text[]" in rollups.NET_FLOW_NEWEST_TICK_SQL
+
+
+def test_the_insert_joins_on_any_of_the_sources_tickers():
+    sql = _flat(rollups.NET_FLOW_INSERT_SQL)
+
+    assert "ON t.ticker = ANY($4::text[])" in sql
+    assert "t.ticker = $4" not in sql  # the single-ticker join is gone
+
+
+def test_the_newest_tick_read_keeps_the_backward_scan_per_ticker_and_one_row_each():
+    sql = _flat(rollups.NET_FLOW_NEWEST_TICK_SQL)
+
+    # One lateral probe per ticker (ORDER BY ts DESC LIMIT 1 rides the covering unique
+    # index backward), and a LEFT join so a ticker with no tick still returns its row.
+    assert "FROM unnest($1::text[]) AS k(ticker) LEFT JOIN LATERAL (" in sql
+    assert "WHERE t.ticker = k.ticker ORDER BY t.ts DESC LIMIT 1" in sql
+    assert sql.endswith(") n ON true")
+    assert "MIN(" not in sql.upper()  # SQL MIN skips NULLs and would lose the no-tick case
 
 
 def test_tick_at_cutoff_excluded():
@@ -1523,9 +1551,10 @@ async def test_pre_open_labels_are_written_with_their_own_cutoff_in_two_statemen
         (_et(7, 30), _et(9, 20), 23, _WHOLE),  # the 09:15 label among them: a whole window
         (_et(9, 25), _et(9, 25), 1, _CUTOFF),
     ]
-    assert {(a[0], a[2], a[3], a[4]) for a in spy_writes} == {
-        (_DAY, "spy_flow", "SPY", _et(0, 0))  # the session starts at ET midnight
+    assert {(a[0], a[2], a[4]) for a in spy_writes} == {
+        (_DAY, "spy_flow", _et(0, 0))  # the session starts at ET midnight
     }
+    assert {tuple(a[3]) for a in spy_writes} == {("SPY",)}
 
 
 async def test_a_source_is_read_then_written_then_read_again(start_clock, flow_db):
@@ -1543,7 +1572,7 @@ async def test_a_source_is_read_then_written_then_read_again(start_clock, flow_d
         ("fetch", rollups.NET_FLOW_PRESENT_SQL),  # which of them got a row
     ]
     assert spy_calls[0][2] == (_DAY, "spy_flow")
-    assert spy_calls[1][2] == ("SPY",)
+    assert spy_calls[1][2] == (["SPY"],)  # the tickers go as a list, even a source's one
     assert type(spy_calls[0][2][0]) is date  # a date, not a datetime
 
 
@@ -1580,19 +1609,24 @@ async def test_late_fill_after_restart(start_clock, flow_db):
 async def test_missing_close_label_filled_after_close(start_clock, flow_db):
     start_clock(_et(16, 30))
     _stream(flow_db, _et(7, 0), _et(16, 0, 10))  # the feed stopped just after the close
-    for source in rollups.NET_FLOW_SOURCES.values():
+    for source in rollups.NET_FLOW_SOURCES:
         flow_db.rows[(source, _DAY)] = _labels_through(_et(16, 0))  # through 15:55
 
     # The writer has gone on to 16:20 (other tickers), so rule (b) holds.
     await _net_flow(lambda: _et(16, 20)).run(_et(16, 30))
 
-    assert [a[1] for a in flow_db.writes] == [[_et(16, 0)], [_et(16, 0)]]  # SPY then QQQ
+    assert [(a[2], a[1]) for a in flow_db.writes] == [
+        ("spy_flow", [_et(16, 0)]),
+        ("qqq_flow", [_et(16, 0)]),
+        ("spx_flow", [_et(16, 0)]),
+    ]
     assert _et(16, 0) in flow_db.rows[("spy_flow", _DAY)]
+    assert _et(16, 0) in flow_db.rows[("spx_flow", _DAY)]
 
 
 async def test_session_done_once_the_close_label_is_present(start_clock, flow_db):
     start_clock(_et(16, 10))
-    flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(16, 20))  # QQQ has no ticks at all
+    flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(16, 20))  # QQQ, SPX and SPXW have none
     net_flow = _net_flow()
 
     await net_flow.run(_et(16, 10))
@@ -1602,10 +1636,13 @@ async def test_session_done_once_the_close_label_is_present(start_clock, flow_db
 
     await net_flow.run(_et(16, 11))
 
-    # Only QQQ (not done: no tick, no mark) is asked about; SPY makes no db call.
+    # Only QQQ and SPX (not done: no tick, no mark) are asked about; SPY makes no db call.
+    # The tickers travel as a list, so SPY's read is the argument ``["SPY"]``.
     new_calls = flow_db.calls[first_run:]
     assert new_calls
-    assert all("spy_flow" not in args and "SPY" not in args for _k, _s, args in new_calls)
+    assert all("spy_flow" not in args and ["SPY"] not in args for _k, _s, args in new_calls)
+    assert any(["QQQ"] in args for _k, _s, args in new_calls)
+    assert any(["SPX", "SPXW"] in args for _k, _s, args in new_calls)
 
 
 async def test_a_present_close_label_does_not_finish_a_source_with_a_gap(start_clock, flow_db):
@@ -1763,8 +1800,9 @@ async def test_a_tick_stamped_ahead_of_the_clock_does_not_ready_a_label(start_cl
     # would be frozen early.
     start_clock(_et(10, 1, 31))
     _stream(flow_db, _et(7, 0), _et(10, 1, 20))
-    for ticker, source in rollups.NET_FLOW_SOURCES.items():
+    for ticker in _all_tickers():
         flow_db.ticks[ticker].append(_et(10, 5))
+    for source in rollups.NET_FLOW_SOURCES:
         flow_db.rows[(source, _DAY)] = _labels_through(_et(10, 0))  # through 09:55
     net_flow = _net_flow()
 
@@ -1775,7 +1813,7 @@ async def test_a_tick_stamped_ahead_of_the_clock_does_not_ready_a_label(start_cl
     # By the clock the label is 5 s past its cutoff at 10:01:35: the tick counts as then.
     await net_flow.run(_et(10, 1, 35))
 
-    assert {args[2] for args in flow_db.writes} == {"spy_flow", "qqq_flow"}
+    assert {args[2] for args in flow_db.writes} == {"spy_flow", "qqq_flow", "spx_flow"}
     assert _et(10, 0) in flow_db.rows[("spy_flow", _DAY)]
 
 
@@ -1809,8 +1847,8 @@ async def test_a_label_left_empty_after_a_written_one_in_a_statement_raises_the_
     await _net_flow().run(_et(10, 3))
 
     gaps = _only(events, _GAP)
-    assert len(gaps) == 2  # one alarm per source
-    assert {kw["tags"]["source"] for _t, kw in gaps} == {"spy_flow", "qqq_flow"}
+    assert len(gaps) == 3  # one alarm per source
+    assert {kw["tags"]["source"] for _t, kw in gaps} == {"spy_flow", "qqq_flow", "spx_flow"}
     assert {kw["tags"]["alert"] for _t, kw in gaps} == {"net_flow_gap"}
     assert _event_for(gaps, "spy_flow")["params"] == (
         "spy_flow",
@@ -1861,13 +1899,13 @@ async def test_a_read_that_raises_surfaces_and_writes_nothing(start_clock, flow_
 
 async def test_state_older_than_today_is_evicted(start_clock, flow_db):
     start_clock(_et(16, 10))
-    flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(16, 20))  # QQQ is quiet all day
+    flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(16, 20))  # QQQ and SPX are quiet all day
     net_flow = _net_flow(lambda: _et(16, 20))  # the writer is past the close
     state = net_flow.run.__self__
     await net_flow.run(_et(16, 10))
     # Each of the three is keyed by the session date, so each has Monday in it.
     assert {day for _src, day in state._done} == {_DAY}
-    assert {day for _src, day, _label in state._empty} == {_DAY}  # QQQ's labels hold no tick
+    assert {day for _src, day, _label in state._empty} == {_DAY}  # their labels hold no tick
     assert {day for _src, day in state._present} == {_DAY}
 
     tuesday = date(2026, 12, 15)
@@ -1904,7 +1942,7 @@ def test_no_pass_on_holiday_or_after_1730_ct(at, active):
 async def test_next_wake_every_5s_while_a_label_waits(start_clock, flow_db):
     start_clock(_et(10, 1, 31))
     _stream(flow_db, _et(7, 0), _et(10, 1, 20))  # the stream is a little behind
-    for source in rollups.NET_FLOW_SOURCES.values():
+    for source in rollups.NET_FLOW_SOURCES:
         flow_db.rows[(source, _DAY)] = _labels_through(_et(10, 0))  # through 09:55
     net_flow = _net_flow()
     now = _et(10, 1, 31)
@@ -1914,7 +1952,7 @@ async def test_next_wake_every_5s_while_a_label_waits(start_clock, flow_db):
     # The 10:00 label was due at 10:01:30 and cannot be ready yet.
     assert net_flow.next_wake(now) == now + _secs(5)
 
-    for ticker in rollups.NET_FLOW_SOURCES:
+    for ticker in _all_tickers():
         flow_db.ticks[ticker].append(_et(10, 1, 40))
     later = _et(10, 1, 41)
     await net_flow.run(later)
@@ -1940,7 +1978,7 @@ async def test_scheduler_wakes_every_5s_while_a_label_waits_and_writes_it(
     clock = start_clock(_et(10, 0, 30))
     flow_db.clock = lambda: clock.now
     _stream(flow_db, _et(7, 0), _et(10, 5))
-    for source in rollups.NET_FLOW_SOURCES.values():
+    for source in rollups.NET_FLOW_SOURCES:
         flow_db.rows[(source, _DAY)] = _labels_through(_et(10, 0, 30))  # through 09:55
 
     spawn(run_rollups(lambda: None))
@@ -1970,7 +2008,7 @@ async def test_scheduler_wakes_every_5s_while_a_label_waits_and_writes_it(
         for (kind, _s, _a), at in zip(flow_db.calls, flow_db.at, strict=True)
         if kind == "execute"
     ]
-    assert written_at == [_et(10, 1, 45), _et(10, 1, 45)]  # SPY and QQQ
+    assert written_at == [_et(10, 1, 45)] * 3  # SPY, QQQ and SPX
     assert fresh.rollup_last_success["net_flow"] == _et(10, 2, 0)
     assert events == []
 
@@ -1998,7 +2036,8 @@ async def test_no_behind_alarm_on_the_first_run_at_the_open(start_clock, flow_db
     start_clock(_et(9, 30))
     _stream(flow_db, _et(7, 0), _et(9, 40))
 
-    await _net_flow().run(_et(9, 30))
+    # The handler has a mark: without one the alarm would wait, whatever the labels say.
+    await _net_flow(lambda: _et(9, 30)).run(_et(9, 30))
 
     # The pre-open labels were due long before the pass began; its first run writes them
     # before it judges, so nothing is behind.
@@ -2012,7 +2051,8 @@ async def test_no_behind_alarm_while_no_label_is_due_yet(monkeypatch, start_cloc
     monkeypatch.setattr(rollups, "NET_FLOW_FIRST_LABEL", time(9, 30))
     start_clock(_et(9, 30))
 
-    await _net_flow().run(_et(9, 30))
+    # With a mark, so the quiet comes from the clock and not from the missing mark.
+    await _net_flow(lambda: _et(9, 30)).run(_et(9, 30))
 
     assert _only(events, _BEHIND) == []
 
@@ -2023,7 +2063,8 @@ async def test_behind_alarm_silent_until_first_label_due(monkeypatch, start_cloc
     # label before it, 09:25, and the alarm needs a gap of more than 600 s.
     monkeypatch.setattr(rollups, "NET_FLOW_FIRST_LABEL", time(9, 30))
     start_clock(_et(9, 30))
-    net_flow = _net_flow()
+    # The handler wrote once, at the open, and no label has reached its cutoff since.
+    net_flow = _net_flow(lambda: _et(9, 30))
 
     for now in (_et(9, 34, 29), _et(9, 34, 30), _et(9, 39, 30), _et(9, 44, 29)):
         await net_flow.run(now)
@@ -2034,7 +2075,11 @@ async def test_behind_alarm_silent_until_first_label_due(monkeypatch, start_cloc
     await net_flow.run(_et(9, 44, 30))  # 09:40 is: 900 s over the 09:25 baseline
 
     fired = _only(events, _BEHIND)
-    assert sorted(kwargs["params"][0] for _t, kwargs in fired) == ["qqq_flow", "spy_flow"]
+    assert sorted(kwargs["params"][0] for _t, kwargs in fired) == [
+        "qqq_flow",
+        "spx_flow",
+        "spy_flow",
+    ]
     spy = _event_for(fired, "spy_flow")
     assert spy["params"] == ("spy_flow", _et(9, 25).isoformat(), _et(9, 40).isoformat())
     assert spy["tags"] == {"component": "rollups", "alert": "net_flow_behind", "source": "spy_flow"}
@@ -2042,15 +2087,16 @@ async def test_behind_alarm_silent_until_first_label_due(monkeypatch, start_cloc
 
     for now in (_et(9, 50), _et(10, 30)):  # once per source per session
         await net_flow.run(now)
-    assert len(_only(events, _BEHIND)) == 2
+    assert len(_only(events, _BEHIND)) == 3
 
 
 async def test_behind_alarm_compares_with_the_newest_written_label(start_clock, flow_db, events):
     # The stream stops at 10:02, so the labels through 10:00 are written, and 10:05 on
-    # cannot be ready: nothing is stored past 10:02, and no mark says otherwise.
+    # cannot be ready: nothing is stored past 10:02, and the mark (the handler's last
+    # write, 10:02) is short of those labels' cutoffs.
     start_clock(_et(10, 0))
     _stream(flow_db, _et(7, 0), _et(10, 2))
-    net_flow = _net_flow()
+    net_flow = _net_flow(lambda: _et(10, 2))
 
     await net_flow.run(_et(10, 3))
     assert _et(10, 0) in flow_db.rows[("spy_flow", _DAY)]
@@ -2059,23 +2105,27 @@ async def test_behind_alarm_compares_with_the_newest_written_label(start_clock, 
     await net_flow.run(_et(10, 19, 30))  # 10:15 should be written; the newest is 10:00
 
     fired = _only(events, _BEHIND)
-    assert len(fired) == 2
+    assert len(fired) == 3
     spy = _event_for(fired, "spy_flow")
     assert spy["params"] == ("spy_flow", _et(10, 0).isoformat(), _et(10, 15).isoformat())
 
 
 async def test_an_empty_label_counts_as_resolved_for_the_behind_alarm(start_clock, flow_db, events):
-    # QQQ is quiet all day while the writer (other tickers) has reached 10:30. Rule (b)
-    # makes its labels ready, and none has a tick: each is marked empty, which is as
-    # resolved as a written row. Counting only written rows would call QQQ behind.
+    # QQQ and SPX are quiet all day while the writer (other tickers) has reached 10:30.
+    # Rule (b) makes their labels ready, and none has a tick: each is marked empty, which
+    # is as resolved as a written row. Counting only written rows would call them behind.
     start_clock(_et(10, 30))
     flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(10, 30))
 
     await _net_flow(lambda: _et(10, 30)).run(_et(10, 30))
 
     assert flow_db.rows.get(("qqq_flow", _DAY), set()) == set()  # nothing written for QQQ
+    assert flow_db.rows.get(("spx_flow", _DAY), set()) == set()  # nor for SPX
     assert _only(events, _BEHIND) == []
-    assert [kw["params"][0] for _t, kw in _only(events, _STALE)] == ["qqq_flow"]  # it is quiet
+    assert [kw["params"][0] for _t, kw in _only(events, _STALE)] == [
+        "qqq_flow",
+        "spx_flow",
+    ]  # they are quiet
 
 
 async def test_stale_alarm_silent_until_open_plus_stale_tick_s(start_clock, flow_db, events):
@@ -2089,24 +2139,31 @@ async def test_stale_alarm_silent_until_open_plus_stale_tick_s(start_clock, flow
     await net_flow.run(_et(9, 32))  # open + STALE_TICK_S
 
     fired = _only(events, _STALE)
-    assert sorted(kwargs["params"][0] for _t, kwargs in fired) == ["qqq_flow", "spy_flow"]
+    assert sorted(kwargs["params"][0] for _t, kwargs in fired) == [
+        "qqq_flow",
+        "spx_flow",
+        "spy_flow",
+    ]
     spy = _event_for(fired, "spy_flow")
     assert spy["params"] == ("spy_flow", _et(9, 25).isoformat(), 120)
     assert spy["tags"] == {"component": "rollups", "alert": "net_flow_stale", "source": "spy_flow"}
 
     for now in (_et(9, 33), _et(11, 0)):  # once per source per session
         await net_flow.run(now)
-    assert len(_only(events, _STALE)) == 2
+    assert len(_only(events, _STALE)) == 3
 
 
 async def test_stale_alarm_reports_a_source_with_no_tick_at_all(start_clock, flow_db, events):
     start_clock(_et(9, 40))
-    flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(9, 40))  # QQQ never sent one
+    flow_db.ticks["SPY"] = _ticks(_et(7, 0), _et(9, 40))  # QQQ and SPX never sent one
 
     await _net_flow().run(_et(9, 40))
 
-    ((_t, kwargs),) = _only(events, _STALE)
-    assert kwargs["params"] == ("qqq_flow", "none", 120)
+    fired = _only(events, _STALE)
+    assert sorted(kwargs["params"] for _t, kwargs in fired) == [
+        ("qqq_flow", "none", 120),
+        ("spx_flow", "none", 120),
+    ]
 
 
 @pytest.mark.parametrize(("age_s", "fires"), [(120, False), (121, True)])
@@ -2123,26 +2180,28 @@ async def test_stale_alarm_needs_a_tick_older_than_the_limit(
 
 
 async def test_each_alarm_fires_again_on_the_next_session(start_clock, flow_db, events):
-    # A dead stream: the stale and the falling-behind alarm, for each of two sources.
-    net_flow = _net_flow()
+    # A dead stream: the stale and the falling-behind alarm, for each of three sources.
+    # The handler wrote once at 07:00, long before any label's cutoff, and has not since.
+    net_flow = _net_flow(lambda: _et(7, 0))
     start_clock(_et(10, 0))
     await net_flow.run(_et(10, 0))
-    assert len(events) == 4
+    assert len(events) == 6
 
     tuesday = date(2026, 12, 15)
     start_clock(_et(10, 0, day=tuesday))
     await net_flow.run(_et(10, 0, day=tuesday))
 
-    assert len(events) == 8
+    assert len(events) == 12
 
 
 @pytest.mark.parametrize(
     ("day", "close_hour"), [(_DAY, 16), (_HALF_DAY, 13)], ids=["full day", "early close"]
 )
 async def test_no_alarm_after_close(start_clock, flow_db, events, day, close_hour):
-    # A dead stream all day: both alarms fire right up to the close, and not after it.
+    # A dead stream all day (the handler's last write was at 07:00): both alarms fire right
+    # up to the close, and not after it.
     start_clock(_et(close_hour - 1, 59, 59, day=day))
-    net_flow = _net_flow()
+    net_flow = _net_flow(lambda: _et(7, 0, day=day))
 
     await net_flow.run(_et(close_hour - 1, 59, 59, day=day))
     assert {kw["tags"]["alert"] for _t, kw in events} == {"net_flow_stale", "net_flow_behind"}
@@ -2153,6 +2212,209 @@ async def test_no_alarm_after_close(start_clock, flow_db, events, day, close_hou
     await net_flow.run(_et(close_hour, 30, day=day))
 
     assert events == []
+
+
+# ----------------------------------------------------------------------
+# spx_flow: one source summed from two tickers (SPX and SPXW)
+#
+# REST's ``SPX`` net-premium ticks are both chains, so the source reads two tickers of
+# ``ws_net_flow_per_ticker``. Its newest tick is the oldest of the two, which makes a label
+# wait for the slower ticker and one stalled ticker raise the stale alarm.
+# ----------------------------------------------------------------------
+
+_SPX = ["SPX", "SPXW"]
+_NEWEST_NOW = _et(10, 1, 31)
+
+
+async def test_spx_flow_sums_spx_and_spxw(start_clock, flow_db):
+    start_clock(_et(10, 3))
+    _stream(flow_db, _et(7, 0), _et(10, 3))
+
+    await _net_flow().run(_et(10, 3))
+
+    spx_writes = [args for args in flow_db.writes if args[2] == "spx_flow"]
+    assert spx_writes
+    assert [args[3] for args in spx_writes] == [_SPX] * len(spx_writes)  # a list, not a tuple
+    # SPY and QQQ still read one ticker each.
+    assert {tuple(a[3]) for a in flow_db.writes if a[2] == "spy_flow"} == {("SPY",)}
+    assert {tuple(a[3]) for a in flow_db.writes if a[2] == "qqq_flow"} == {("QQQ",)}
+    # The statement joins every ticker of the list, and the newest-tick read is one statement.
+    assert "ON t.ticker = ANY($4::text[])" in _flat(rollups.NET_FLOW_INSERT_SQL)
+    assert flow_db.reads_of(rollups.NET_FLOW_NEWEST_TICK_SQL).count((_SPX,)) == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param([("SPX", _et(10, 1, 20)), ("SPXW", None)], None, id="a NULL from the join"),
+        pytest.param([("SPX", _et(10, 1, 20))], None, id="a ticker with no row"),
+        pytest.param([], None, id="no rows at all"),
+        pytest.param(
+            [("SPX", _et(10, 1, 20)), ("SPXW", _et(10, 1, 10))],
+            _et(10, 1, 10),
+            id="the oldest of the two",
+        ),
+        pytest.param(
+            [("SPXW", _et(10, 1, 10)), ("SPX", _et(10, 1, 20))],
+            _et(10, 1, 10),
+            id="whatever order the rows come in",
+        ),
+        pytest.param(
+            [("SPX", _et(10, 5)), ("SPXW", _et(10, 1, 10))],
+            _et(10, 1, 10),
+            id="one ahead of the clock",
+        ),
+        pytest.param(
+            [("SPX", _et(10, 5)), ("SPXW", _et(10, 6))],
+            _NEWEST_NOW,
+            id="both ahead of the clock are held to it",
+        ),
+    ],
+)
+async def test_newest_is_none_when_one_ticker_has_no_tick(monkeypatch, rows, expected):
+    # The oldest of the tickers' newest ticks, each capped at ``now``; None when any ticker
+    # has no tick (a missing row or a NULL), which SQL's MIN would skip.
+    async def fetch(_label: str, sql: str, *args):
+        assert sql == rollups.NET_FLOW_NEWEST_TICK_SQL
+        assert args == (_SPX,)
+        return [{"ticker": ticker, "newest": newest} for ticker, newest in rows]
+
+    monkeypatch.setattr(rollups.db, "fetch", fetch)
+
+    assert await rollups._read_newest_tick(("SPX", "SPXW"), _NEWEST_NOW) == expected
+
+
+async def test_label_waits_for_the_slower_ticker(start_clock, flow_db):
+    # The 10:00 label's cutoff is 10:01:30, so rule (a) wants both tickers' newest tick at
+    # 10:01:35 or later. SPXW is past it; SPX is one second short.
+    now = _et(10, 3)  # before the 180 s of rule (b)
+    start_clock(now)
+    for source in rollups.NET_FLOW_SOURCES:
+        flow_db.rows[(source, _DAY)] = _labels_through(_et(10, 0))  # through 09:55
+    for ticker in ("SPY", "QQQ", "SPXW"):
+        flow_db.ticks[ticker] = _ticks(_et(7, 0), _et(10, 2))
+    flow_db.ticks["SPX"] = [*_ticks(_et(7, 0), _et(10, 1, 20)), _et(10, 1, 34)]
+    net_flow = _net_flow()
+
+    await net_flow.run(now)
+
+    assert {args[2] for args in flow_db.writes} == {"spy_flow", "qqq_flow"}  # not spx_flow
+    assert _et(10, 0) not in flow_db.rows[("spx_flow", _DAY)]
+    assert net_flow.next_wake(now) == now + _secs(5)  # the label still waits
+
+    flow_db.ticks["SPX"].append(_et(10, 1, 35))  # SETTLE_S past the cutoff
+    later = _et(10, 3, 5)
+    await net_flow.run(later)
+
+    assert [args[1] for args in flow_db.writes if args[2] == "spx_flow"] == [[_et(10, 0)]]
+    assert _et(10, 0) in flow_db.rows[("spx_flow", _DAY)]
+    assert net_flow.next_wake(later) == _et(10, 6, 30)
+
+
+async def test_a_ticker_with_no_tick_holds_the_label_and_the_alarm_says_none(
+    start_clock, flow_db, events
+):
+    # SPX ticks all day and SPXW never has: the source has no newest tick, so rule (a)
+    # never readies a label, and the stale alarm names none.
+    now = _et(10, 3)
+    start_clock(now)
+    flow_db.ticks["SPX"] = _ticks(_et(7, 0), now)
+    flow_db.rows[("spx_flow", _DAY)] = _labels_through(_et(10, 0))  # through 09:55
+
+    await _net_flow().run(now)
+
+    assert [args for args in flow_db.writes if args[2] == "spx_flow"] == []
+    assert _event_for(_only(events, _STALE), "spx_flow")["params"] == ("spx_flow", "none", 120)
+
+
+@pytest.mark.parametrize("stalled", ["SPX", "SPXW"])
+async def test_stale_alarm_when_one_ticker_is_stale(start_clock, flow_db, events, stalled):
+    # One ticker stopped three minutes ago and the other ticks on: the source's newest
+    # tick is the older one, so the source is stale. SPY and QQQ are not.
+    now = _et(10, 0)
+    start_clock(now)
+    _stream(flow_db, _et(7, 0), now)
+    flow_db.ticks[stalled] = _ticks(_et(7, 0), now - _secs(180))
+
+    await _net_flow().run(now)
+
+    ((_t, kwargs),) = _only(events, _STALE)
+    assert kwargs["params"] == ("spx_flow", flow_db.ticks[stalled][-1].isoformat(), 120)
+
+
+async def test_spx_pre_open_labels_resolve_empty_without_alarm(start_clock, flow_db, events):
+    # The first SPX and SPXW ticks of a session come at 08:30:02 CT (09:30:02 ET), so the
+    # 06:30-08:25 CT labels (07:30-09:25 ET) hold no tick. SPY and QQQ have pre-open flow.
+    start_clock(_et(9, 30))
+    _stream(flow_db, _et(7, 0), _et(9, 40))
+    flow_db.ticks["SPX"] = []
+    flow_db.ticks["SPXW"] = []
+    net_flow = _net_flow(lambda: _et(9, 30))  # the handler has been writing other tickers
+    state = net_flow.run.__self__
+    pre_open = {label for label, _cutoff in rollups.due_labels(_DAY, _et(9, 30))}
+    assert len(pre_open) == 24
+
+    await net_flow.run(_et(9, 30))  # 08:30:00 CT, two seconds before the first tick
+
+    # No newest tick today: rule (b) readies each label, and none has a tick, so each is
+    # marked empty. Nothing is written for SPX, and nothing alarms.
+    assert {lab for source, _d, lab in state._empty if source == "spx_flow"} == pre_open
+    assert flow_db.rows.get(("spx_flow", _DAY), set()) == set()
+    assert events == []
+
+    for ticker in ("SPX", "SPXW"):
+        flow_db.ticks[ticker] = _ticks(_et(9, 30, 2), _et(9, 40))
+    await net_flow.run(_et(9, 40))
+
+    # 08:30 CT onward is written; the 08:25 CT label (window closed at 09:26:30 ET) is not.
+    assert flow_db.rows[("spx_flow", _DAY)] == {_et(9, 30), _et(9, 35)}
+    assert events == []  # no gap, stale or falling-behind alarm
+
+
+async def test_no_behind_alarm_before_the_handler_has_a_mark(start_clock, flow_db, events):
+    # uw-stream restarts at 08:29:58 CT. SPX and SPXW have no tick today: their newest is
+    # the previous session's, so rule (a) cannot ready a pre-open label, and rule (b) needs
+    # the handler's mark. With no mark nothing can resolve, which is not "falling behind".
+    start_clock(_et(9, 30))
+    _stream(flow_db, _et(7, 0), _et(9, 40))  # SPY and QQQ resolve through rule (a)
+    friday = date(2026, 12, 11)
+    for ticker in _SPX:
+        flow_db.ticks[ticker] = [_et(15, 59, day=friday)]
+    mark: list[datetime | None] = [None]
+    net_flow = _net_flow(lambda: mark[0])
+
+    await net_flow.run(_et(9, 30))  # the 08:30 CT run: no mark
+
+    assert _only(events, _BEHIND) == []
+    assert events == []
+    assert flow_db.rows.get(("spx_flow", _DAY), set()) == set()
+    assert net_flow.next_wake(_et(9, 30)) == _et(9, 30, 5)  # the labels still wait
+
+    mark[0] = _et(9, 30, 5)  # the handler's first flush
+    await net_flow.run(_et(9, 30, 10))
+
+    # Now (b) holds: the pre-open labels resolve empty, still without an alarm.
+    state = net_flow.run.__self__
+    assert {lab for source, _d, lab in state._empty if source == "spx_flow"} == {
+        label for label, _cutoff in rollups.due_labels(_DAY, _et(9, 30))
+    }
+    assert events == []
+
+
+async def test_a_handler_that_never_writes_is_the_stale_alarms_case(start_clock, flow_db, events):
+    # No tick and no mark all morning: the stale alarm says so for every source, and the
+    # falling-behind alarm, which waits for a mark, stays quiet.
+    start_clock(_et(10, 0))
+
+    await _net_flow().run(_et(10, 0))
+
+    assert _only(events, _BEHIND) == []
+    stale = _only(events, _STALE)
+    assert sorted(kwargs["params"][0] for _t, kwargs in stale) == [
+        "qqq_flow",
+        "spx_flow",
+        "spy_flow",
+    ]
 
 
 # ----------------------------------------------------------------------

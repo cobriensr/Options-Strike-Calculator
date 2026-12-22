@@ -428,15 +428,24 @@ async def run_rollups(
 # Net flow into flow_data
 #
 # The REST cron ``fetch-net-flow`` wrote one ``flow_data`` row per 5-minute label for
-# SPY and QQQ: the running total of the day's ticks as of about a minute and a half past
-# the label. This pass writes the same rows from the websocket's ticks in
+# SPY, QQQ and SPX: the running total of the day's ticks as of about a minute and a half
+# past the label. This pass writes the same rows from the websocket's ticks in
 # ``ws_net_flow_per_ticker``, so the cron can stop. Spec: "Net flow -> flow_data" in
 # docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md.
 # ----------------------------------------------------------------------
 
-# The ``ws_net_flow_per_ticker`` ticker each ``flow_data`` source is summed from. The
-# SPX source joins this map in Phase 4.
-NET_FLOW_SOURCES: dict[str, str] = {"SPY": "spy_flow", "QQQ": "qqq_flow"}
+# The ``ws_net_flow_per_ticker`` tickers each ``flow_data`` source is summed from, keyed by
+# source. ``spx_flow`` sums two: REST's ``SPX`` net-premium ticks are both chains, which the
+# websocket stores as ``SPX`` and ``SPXW`` (Phase 4b: ``SPX`` alone missed the net-flow gate
+# on 3 of 5 sessions, the sum passed on all). SPX has no tick before the open, so its
+# 06:30-08:25 CT labels (07:30-09:25 ET) hold none and resolve empty. Until the day's first
+# tick arrives the newest tick is the previous session's, so only rule (b) of ``ready`` can
+# resolve them, and rule (b) needs the handler's mark (see ``_NetFlowPass._judge``).
+NET_FLOW_SOURCES: dict[str, tuple[str, ...]] = {
+    "spy_flow": ("SPY",),
+    "qqq_flow": ("QQQ",),
+    "spx_flow": ("SPX", "SPXW"),
+}
 # A label's value sums the ticks stamped before label + this. Phase 0a fit it to the REST
 # rows, where it is the cron's own write time (``created_at`` is label + 89.5 s), and the
 # owner chose it over 60 s on 2026-12-14 (the spec's Phase 0 results).
@@ -455,7 +464,7 @@ NET_FLOW_FINAL_SWEEP_CT = time(17, 0)
 # The pass runs from the session open until this time (CT).
 NET_FLOW_PASS_END_CT = time(17, 30)
 
-# How far past a label's cutoff the ticker's newest stored tick must be (stream time).
+# How far past a label's cutoff the source's newest stored tick must be (stream time).
 SETTLE_S = 5
 # How long past a label's cutoff the wall clock must be before the mark can ready it.
 MAX_WAIT_S = 180
@@ -481,19 +490,27 @@ FROM flow_data f
 WHERE f.date = $1::date AND f.source = $2::text
 """
 
-# The newest stored tick of one ticker. The covering unique index
-# ``ws_net_flow_per_ticker_cov_uq`` (ticker, ts) serves it with a backward index scan.
+# The newest stored tick of each of a source's tickers ($1, a list): one row per ticker, with
+# ``newest`` NULL for a ticker that has no tick. Each ticker's own lateral probe keeps the
+# backward scan of the covering unique index ``ws_net_flow_per_ticker_cov_uq`` (ticker, ts),
+# and the LEFT join keeps a ticker with no tick in the result. A SQL ``MIN`` over the rows
+# would skip the NULLs and lose that case, so ``_read_newest_tick`` takes the minimum.
 NET_FLOW_NEWEST_TICK_SQL = """
-SELECT t.ts AS newest
-FROM ws_net_flow_per_ticker t
-WHERE t.ticker = $1::text
-ORDER BY t.ts DESC
-LIMIT 1
+SELECT k.ticker, n.newest
+FROM unnest($1::text[]) AS k(ticker)
+LEFT JOIN LATERAL (
+    SELECT t.ts AS newest
+    FROM ws_net_flow_per_ticker t
+    WHERE t.ticker = k.ticker
+    ORDER BY t.ts DESC
+    LIMIT 1
+) n ON true
 """
 
 # One statement writes every ready missing label of one (source, cutoff): $1 the session
-# date, $2 the labels, $3 the ``flow_data`` source, $4 the ticker, $5 the session start,
-# $6 the cutoff. A tick at label + cutoff belongs to the next label (strict ``<``).
+# date, $2 the labels, $3 the ``flow_data`` source, $4 the source's tickers (a list, summed
+# together), $5 the session start, $6 the cutoff. A tick at label + cutoff belongs to the
+# next label (strict ``<``).
 # ``created_at`` is the moment the value is complete, not a default: labels written in one
 # statement would tie on NOW(), and the prior-day reader takes the newest ``created_at``.
 # An inner join leaves out a label with no tick at all. The conflict target is the
@@ -505,7 +522,7 @@ SELECT $1::date, l.label, $3::text,
        l.label + $6::interval
 FROM unnest($2::timestamptz[]) AS l(label)
 JOIN ws_net_flow_per_ticker t
-  ON t.ticker = $4::text
+  ON t.ticker = ANY($4::text[])
  AND t.ts >= $5::timestamptz
  AND t.ts < l.label + $6::interval
 GROUP BY l.label
@@ -556,9 +573,12 @@ def ready(
     The insert keeps the first value for good, so a label written early stays wrong.
     Either:
 
-    - (a) the ticker's newest stored tick is ``SETTLE_S`` past the cutoff. Per daemon
-      generation, the handler stores in order, so a stored tick past the cutoff means the
-      earlier ones are stored too. That does not hold across a deploy handoff:
+    - (a) the source's newest stored tick is ``SETTLE_S`` past the cutoff. For a source
+      summed from more than one ticker that is the oldest of their newest ticks, and None
+      when any of them has none (``_read_newest_tick``), so a label waits for the slower
+      ticker. Per daemon generation, the handler stores in order, so a stored tick past
+      the cutoff means the earlier ones are stored too. That does not hold across a deploy
+      handoff:
       ``main._shutdown`` releases the WS lease (step 1b) before it drains the handlers
       (step 2), so the new generation can store a tick past the cutoff while the old
       one's drain still holds earlier ones, and a label read in that moment can freeze
@@ -589,8 +609,8 @@ def _final_sweep(label: datetime) -> datetime:
 def _session_start(day: date, open_utc: datetime) -> datetime:
     """Where ``day``'s running total starts, as a UTC instant."""
     # Keep the ``rth_open`` branch although nothing selects it today: ``NET_FLOW_SESSION_START``
-    # is "et_midnight" (Phase 0a's fit for SPY and QQQ), so only a test reaches it. The plan's
-    # Task 11 (SPX net flow) refits ``$session_start`` for SPX and may pick it.
+    # is "et_midnight" (Phase 0a's fit for SPY and QQQ, and Phase 4b's for SPX: 09:30 ET gives
+    # identical values there), so only a test reaches it.
     if NET_FLOW_SESSION_START == "rth_open":
         return open_utc
     return datetime.combine(day, time.min, tzinfo=_ET).astimezone(UTC)
@@ -601,8 +621,14 @@ async def _read_present(source: str, day: date) -> set[datetime]:
     return {row["label"] for row in rows}
 
 
-async def _read_newest_tick(ticker: str, now: datetime) -> datetime | None:
-    """The ticker's newest stored tick, no later than ``now``; None when it has none.
+async def _read_newest_tick(tickers: tuple[str, ...], now: datetime) -> datetime | None:
+    """The source's newest stored tick, no later than ``now``; None when it has none.
+
+    The oldest of its tickers' newest ticks, each capped at ``now``: a label is complete
+    only once the slower ticker has passed it. None when any ticker has no tick, a ticker
+    with a NULL ``newest`` and one with no row alike. The minimum is taken here, not in
+    SQL, whose ``MIN`` skips NULLs and would turn "one ticker has no tick" into "the
+    other's tick".
 
     The handler accepts a stamp up to 5 minutes ahead of the clock, and one such tick would
     make rule (a) of ``ready`` true early. The cap is the pass's own clock (not the
@@ -610,8 +636,15 @@ async def _read_newest_tick(ticker: str, now: datetime) -> datetime | None:
     (``NetFlowHandler.flushed_through``). A tick that lands after ``now`` is held to ``now``
     too, which only holds a label back for a run.
     """
-    rows = await db.fetch("rollups:net_flow_newest_tick", NET_FLOW_NEWEST_TICK_SQL, ticker)
-    return min(rows[0]["newest"], now) if rows else None
+    rows = await db.fetch("rollups:net_flow_newest_tick", NET_FLOW_NEWEST_TICK_SQL, list(tickers))
+    newest = {row["ticker"]: row["newest"] for row in rows}
+    capped: list[datetime] = []
+    for ticker in tickers:
+        stamp = newest.get(ticker)
+        if stamp is None:
+            return None
+        capped.append(min(stamp, now))
+    return min(capped)
 
 
 def _by_cutoff(labels: list[tuple[datetime, timedelta]]) -> dict[timedelta, list[datetime]]:
@@ -662,8 +695,9 @@ def _alarm_on_gap(
 class _NetFlowPass:
     """The net-flow pass: state, the three ``RollupPass`` callables, and the alarms.
 
-    ``run`` rolls each source in turn: it reads the labels present and the ticker's
-    newest tick, writes every ready missing label (one statement per cutoff), and
+    ``run`` rolls each source in turn: it reads the labels present and the source's
+    newest tick (the oldest of its tickers' newest ticks, see ``_read_newest_tick``),
+    writes every ready missing label (one statement per cutoff), and
     judges the stale and falling-behind alarms (a write that leaves a hole raises a third,
     ``net_flow_gap``). A source with an error does not stop the next one: the first
     error is raised once every source has had its turn, so the heartbeat and the
@@ -708,7 +742,7 @@ class _NetFlowPass:
         grid = _label_grid(day)
         due = due_labels(day, now)
         soonest = now + _NO_EARLY_WAKE
-        for source in NET_FLOW_SOURCES.values():
+        for source in NET_FLOW_SOURCES:
             resolved = self._resolved(source, day)
             if any(label not in resolved for label, _cutoff in due):
                 return now + timedelta(seconds=_NET_FLOW_WAKE_S)
@@ -726,11 +760,11 @@ class _NetFlowPass:
         if bounds is None:
             return
         errors: list[Exception] = []
-        for ticker, source in NET_FLOW_SOURCES.items():
+        for source, tickers in NET_FLOW_SOURCES.items():
             if (source, day) in self._done:
                 continue
             try:
-                await self._roll(ticker, source, day, now, bounds)
+                await self._roll(tickers, source, day, now, bounds)
             except Exception as exc:
                 rate_limited_log.warning(
                     scope="rollups",
@@ -758,7 +792,7 @@ class _NetFlowPass:
 
     async def _roll(
         self,
-        ticker: str,
+        tickers: tuple[str, ...],
         source: str,
         day: date,
         now: datetime,
@@ -771,7 +805,7 @@ class _NetFlowPass:
         """
         grid = _label_grid(day)
         present = await _read_present(source, day)
-        newest = await _read_newest_tick(ticker, now)
+        newest = await _read_newest_tick(tickers, now)
         mark = self._mark()
         resolved = present | self._empties(source, day)
 
@@ -783,7 +817,7 @@ class _NetFlowPass:
             if label not in resolved and ready(label, cutoff, newest, now, mark)
         ]
         if ready_missing:
-            await self._write(ticker, source, day, bounds[0], ready_missing)
+            await self._write(tickers, source, day, bounds[0], ready_missing)
             present = await self._note_outcome(source, day, ready_missing)
         self._present[(source, day)] = present
 
@@ -793,11 +827,11 @@ class _NetFlowPass:
         # present beside a gap that is not yet ready.
         if all(label in resolved for label, _cutoff in grid):
             self._done.add((source, day))
-        self._judge(source, day, now, bounds, grid, newest, resolved)
+        self._judge(source, day, now, bounds, grid, newest, mark, resolved)
 
     async def _write(
         self,
-        ticker: str,
+        tickers: tuple[str, ...],
         source: str,
         day: date,
         open_utc: datetime,
@@ -812,7 +846,7 @@ class _NetFlowPass:
                 day,
                 group,
                 source,
-                ticker,
+                list(tickers),
                 start,
                 cutoff,
             )
@@ -856,6 +890,7 @@ class _NetFlowPass:
         bounds: tuple[datetime, datetime],
         grid: list[tuple[datetime, timedelta]],
         newest: datetime | None,
+        mark: datetime | None,
         resolved: set[datetime],
     ) -> None:
         """The stale-source and falling-behind alarms, each once per source and session.
@@ -868,6 +903,12 @@ class _NetFlowPass:
         With nothing resolved yet, the newest resolved label counts as the one before the
         first label, so a first label before the open does not alarm on a pass that has
         only just begun.
+
+        It also waits while the handler has no ``mark``. Nothing can resolve through rule
+        (b) of ``ready`` then, and a source with no tick yet today (``spx_flow`` before
+        08:30 CT: its newest tick is the previous session's) resolves its pre-open labels
+        only through (b). A restart before the open would otherwise leave them all
+        unresolved and alarm. A handler that never writes is the stale alarm's case.
         """
         open_utc, close_utc = bounds
         if now >= close_utc:
@@ -883,6 +924,8 @@ class _NetFlowPass:
                 "none" if newest is None else newest.isoformat(),
                 STALE_TICK_S,
             )
+        if mark is None:
+            return
         wait = timedelta(seconds=MAX_WAIT_S)
         first_label, first_cutoff = grid[0]
         if now < first_label + first_cutoff + wait:

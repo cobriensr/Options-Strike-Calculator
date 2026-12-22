@@ -11,8 +11,13 @@ import {
 
 // The fixture pins this module to `_label_grid` and `NET_FLOW_SOURCES` in
 // uw-stream/src/rollups.py: uw-stream/tests/test_net_flow_grid_parity.py reads the same file.
+// `ticker` and `repaired` are read here; `wsTickers` is the Python test's. The writer rolls
+// `spx_flow` already while the repair does not carry it yet (`repaired: false`), so the
+// source map is compared over the repaired sources only and the grid over all of them.
 interface FixtureSource {
   ticker: string;
+  wsTickers: string[];
+  repaired: boolean;
   sessionStart: string;
   days: Record<string, [string, number][]>;
 }
@@ -37,12 +42,25 @@ const cases = Object.entries(fx.sources).flatMap(([source, e]) =>
 );
 
 describe('net-flow label grid fixture parity', () => {
-  it('maps every fixture source to its ticker, both ways', () => {
+  it('maps every repaired fixture source to its ticker, both ways', () => {
     expect(
       Object.fromEntries(
-        Object.entries(fx.sources).map(([source, e]) => [e.ticker, source]),
+        Object.entries(fx.sources)
+          .filter(([, e]) => e.repaired)
+          .map(([source, e]) => [e.ticker, source]),
       ),
     ).toEqual(NET_FLOW_SOURCES);
+  });
+
+  it('keeps spx_flow in the fixture, so its grid is checked below', () => {
+    // The map test above reads the repaired sources only, so a dropped spx_flow entry would
+    // pass it; the grid cases below are built from whatever the fixture holds.
+    expect(Object.keys(fx.sources).sort()).toEqual([
+      'qqq_flow',
+      'spx_flow',
+      'spy_flow',
+    ]);
+    expect(fx.sources.spx_flow?.ticker).toBe('SPX');
   });
 
   it('starts every source at the fixture session start', () => {
