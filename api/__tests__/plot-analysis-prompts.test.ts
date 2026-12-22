@@ -497,6 +497,46 @@ describe('plot-analysis-prompts.ts', () => {
   });
 
   // ============================================================
+  // Max-pain feature group: what max_pain_0dte actually holds
+  // ============================================================
+  describe('max-pain feature group', () => {
+    // max_pain_0dte is the max pain of the nearest monthly SPX expiry on or
+    // after the day (UW lists SPX monthlies only), and max_pain_dist is
+    // measured from the SPX open. The old text called the first the level
+    // settlement gravitates to and the second a distance from current price.
+    const MAX_PAIN_0DTE_LINE =
+      "  max_pain_0dte — Despite its name, the max pain of the nearest monthly SPX expiry on or after the day (Unusual Whales lists SPX monthlies only), not the day's 0DTE expiry. Fetched by the after-close feature build; whether Unusual Whales computes it from that morning's or that evening's open interest is undocumented.";
+    const MAX_PAIN_DIST_LINE =
+      '  max_pain_dist — max_pain_0dte minus the SPX open (pts). Negative = the open was above that max pain.';
+
+    /** The MAX_PAIN_FEATURES group: its heading line to the blank line after it. */
+    function maxPainGroup(): string {
+      const heading = '\nMAX_PAIN_FEATURES:\n';
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(heading);
+      expect(start).toBeGreaterThan(-1);
+      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('\n\n', start + 1);
+      expect(end).toBeGreaterThan(start);
+      return PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+    }
+
+    it('gives max_pain_0dte and max_pain_dist as two lines, verbatim, under the MAX_PAIN_FEATURES heading', () => {
+      const lines = maxPainGroup().split('\n');
+
+      expect(lines).toContain(MAX_PAIN_0DTE_LINE);
+      expect(lines).toContain(MAX_PAIN_DIST_LINE);
+    });
+
+    it('no longer says settlement gravitates to max_pain_0dte, or that max_pain_dist is from the current price', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'Settlement gravitates here in the final 2 hours',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'Distance from current price to max pain',
+      );
+    });
+  });
+
+  // ============================================================
   // Options-volume feature groups: what a 10:00 CT model may read
   // ============================================================
   describe('options-volume feature groups', () => {

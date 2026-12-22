@@ -464,7 +464,10 @@ export async function addEventFeatures(
 }
 
 /**
- * Max pain features: 0DTE max pain strike + distance from spx_open.
+ * Max pain features: the max pain of the nearest monthly SPX expiry on or after
+ * the day (UW's SPX endpoint lists monthlies only, so it is the 0DTE value only
+ * on a monthly's expiry day; the column keeps its historical name
+ * max_pain_0dte) + distance from spx_open.
  * Skipped (not stamped null) when outside the UW 30-trading-day rolling
  * window — the cron sets `UW_API_KEY`; if missing, the entire phase is
  * a no-op. Errors are logged but never propagated; downstream models

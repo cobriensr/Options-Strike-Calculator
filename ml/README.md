@@ -195,7 +195,7 @@ Source: `iv_monitor` and `flow_ratio_monitor`, aggregated by `api/_lib/build-fea
 
 `max_pain_0dte`, `max_pain_dist`
 
-Source: `oi_per_strike` table via max pain calculation in `build-features.ts`.
+Source: Unusual Whales `/stock/SPX/max-pain`, through `addMaxPainFeatures` in `api/_lib/build-features-phase2.ts`. Despite the name, `max_pain_0dte` is the nearest monthly expiry's max pain (UW lists SPX monthlies only); `max_pain_dist` is that minus the SPX open.
 
 ### OI Change (11 features), Vol Surface (1 feature)
 
@@ -306,7 +306,6 @@ Settlement pin risk analysis:
 - Measures how often settlement lands near peak gamma strike
 - Compares gamma-weighted centroid vs peak gamma as predictors
 - Gamma asymmetry vs settlement direction analysis
-- Integrates `oi_per_strike` and `max_pain_0dte` data
 
 ## Other modules
 
@@ -337,20 +336,20 @@ On Windows, use `ml/.venv/Scripts/python` (or `.venv/Scripts/python` from `ml/`)
 
 ## Database Tables Used
 
-| Table                                        | Script                                                                                                              | Usage                                         |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| `training_features`                          | Classic scripts                                                                                                     | Daily feature vector (primary data source)    |
-| `outcomes`                                   | Classic scripts                                                                                                     | Settlement, OHLC, VIX close for labeling      |
-| `day_labels`                                 | Classic scripts                                                                                                     | Range and settlement labels, review grade     |
-| `strike_exposures`                           | pin_analysis.py                                                                                                     | Per-strike gamma profiles at time checkpoints |
-| `oi_per_strike`                              | pin_analysis.py                                                                                                     | Daily open interest by strike                 |
-| `lottery_finder_fires`, `silent_boom_alerts` | `takeit/build_training_set.py`, `lottery_scoring.py`, `scripts/enrich_lottery_outcomes.py`, `cross_section_eda*.py` | Fire features and outcomes                    |
-| `takeit_health_daily`                        | `takeit_drift_monitor.py`                                                                                           | Drift metrics (write)                         |
-| `periscope_analyses`                         | `compute_realized_outcomes.py`, `periscope_eda/`                                                                    | Periscope read outcomes                       |
-| `flow_alerts`                                | `load_flow_alerts.py`                                                                                               | Flow alerts                                   |
-| `futures_bars`                               | `day_analog_parity.py`, `setups_backtest/`, `nq_flow_leadership/`                                                   | 1-min futures bars                            |
-| `economic_events`                            | `cross_section_eda*.py`                                                                                             | Event calendar                                |
-| `ml_findings`                                | `utils.save_section_findings`                                                                                       | Findings (write; one section per save)        |
+| Table                                        | Script                                                                                                              | Usage                                                   |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `training_features`                          | Classic scripts                                                                                                     | Daily feature vector (primary data source)              |
+| `outcomes`                                   | Classic scripts                                                                                                     | Settlement, OHLC, VIX close for labeling                |
+| `day_labels`                                 | Classic scripts                                                                                                     | Range and settlement labels, review grade               |
+| `strike_exposures`                           | pin_analysis.py                                                                                                     | Per-strike gamma profiles at time checkpoints           |
+| `oi_per_strike`                              | none (the `fetch-oi-per-strike` cron still writes it)                                                               | Daily open interest by strike, summed over every expiry |
+| `lottery_finder_fires`, `silent_boom_alerts` | `takeit/build_training_set.py`, `lottery_scoring.py`, `scripts/enrich_lottery_outcomes.py`, `cross_section_eda*.py` | Fire features and outcomes                              |
+| `takeit_health_daily`                        | `takeit_drift_monitor.py`                                                                                           | Drift metrics (write)                                   |
+| `periscope_analyses`                         | `compute_realized_outcomes.py`, `periscope_eda/`                                                                    | Periscope read outcomes                                 |
+| `flow_alerts`                                | `load_flow_alerts.py`                                                                                               | Flow alerts                                             |
+| `futures_bars`                               | `day_analog_parity.py`, `setups_backtest/`, `nq_flow_leadership/`                                                   | 1-min futures bars                                      |
+| `economic_events`                            | `cross_section_eda*.py`                                                                                             | Event calendar                                          |
+| `ml_findings`                                | `utils.save_section_findings`                                                                                       | Findings (write; one section per save)                  |
 
 ## Database Tables NOT Yet Used by ML
 

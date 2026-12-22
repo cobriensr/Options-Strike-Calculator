@@ -2,14 +2,18 @@
  * SPX Max Pain
  *
  * Fetches max pain levels for all SPX expirations from Unusual Whales API.
- * The 0DTE max pain is a settlement attractor — the strike where total
- * option holder losses are maximized (and MM profits are maximized).
+ * Max pain is the strike where total option holder losses are maximized (and
+ * MM profits are maximized). UW's SPX endpoint lists monthly expirations only,
+ * so callers get the day's own (0DTE) value only on a monthly's expiry day,
+ * and the nearest monthly otherwise.
  *
+ * The analyze guidance assumes the 0DTE max pain:
  * On neutral/low-gamma days, settlement gravitates toward max pain.
  * On high-gamma days, the dominant gamma wall typically overrides max pain.
  * On bearish GEX days, the straddle cone lower boundary overrides both.
  *
- * Called on-demand at analysis time — not a cron job.
+ * Called at analysis time (fetchMaxPainContext) and by the after-close
+ * build-features cron (addMaxPainFeatures).
  * Uses the existing UW_API_KEY.
  */
 import logger from './logger.js';

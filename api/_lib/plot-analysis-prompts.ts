@@ -92,8 +92,8 @@ IV_PCR_FEATURES (end-of-day figures and the retired IV monitor, so no ML model r
   A plot that sets one of these against the same day's outcome compares that day's own figures with how it ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
 
 MAX_PAIN_FEATURES:
-  max_pain_0dte — The strike where total option holder losses are maximized. Settlement gravitates here in the final 2 hours.
-  max_pain_dist — Distance from current price to max pain (pts). Negative = price above max pain.
+  max_pain_0dte — Despite its name, the max pain of the nearest monthly SPX expiry on or after the day (Unusual Whales lists SPX monthlies only), not the day's 0DTE expiry. Fetched by the after-close feature build; whether Unusual Whales computes it from that morning's or that evening's open interest is undocumented.
+  max_pain_dist — max_pain_0dte minus the SPX open (pts). Negative = the open was above that max pain.
 
 OI_CHANGE_FEATURES:
   oic_net_oi_change — Net change in open interest (new positions being opened).
