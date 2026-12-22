@@ -19,11 +19,12 @@ morning's open and so are no part of the afternoon pin: they are skipped, and
 `skipped_spx_root` counts them (0 on a normal day; a file written before the key
 existed has none and loads all the same). Any other root fails the day.
 
-An empty day (UW answered with no contracts on either side) is `"contracts": []`,
-which tells it apart from a day that failed and has no file. A file that is not
-a dict with a contracts list (zero bytes, a truncated write) is no day: the fill
-fetches it again, and load_day raises an error naming the date. ml/data/ is
-gitignored: UW's per-day data stays local.
+An empty day (UW answered with no rows at all on either side) is
+`"contracts": []`, which tells it apart from a day that failed and has no file. A
+day whose rows are all SPX-root, with no SPXW contract on either side, fails
+instead. A file that is not a dict with a contracts list (zero bytes, a truncated
+write) is no day: the fill fetches it again, and load_day raises an error naming
+the date. ml/data/ is gitignored: UW's per-day data stays local.
 
 Usage (from ml/):
     make pin-cache        # fill every covered day that has no file yet
@@ -307,10 +308,10 @@ def fetch_day(api_key: str, day: datetime.date) -> FetchedDay:
     `contracts`: dicts of option_symbol, strike (float), side ("C" or "P"),
     open_interest (int) and prev_oi (int, or None for a strike with no
     previous-day record), sorted by strike, then side. `skipped_spx_root`: the
-    SPX-root symbols left out, both sides together. Both sides empty is an empty
-    day. Raises UWFetchError (or its UWAuthError) on any failure, and
-    MarketHoursError when a request falls in 08:30-15:00 CT: nothing partial is
-    returned.
+    SPX-root symbols left out, both sides together. No rows at all on both sides
+    is an empty day; SPX-root rows and no SPXW on both sides fail it. Raises
+    UWFetchError (or its UWAuthError) on any failure, and MarketHoursError when a
+    request falls in 08:30-15:00 CT: nothing partial is returned.
     """
     by_side = {
         option_type: _fetch_side(api_key, day, option_type) for option_type in _SIDES
@@ -323,9 +324,14 @@ def fetch_day(api_key: str, day: datetime.date) -> FetchedDay:
             f"the {empty[0]} side has no contracts but the other side has some"
         )
     contracts = [contract for rows, _ in by_side.values() for contract in rows]
+    skipped = sum(count for _, count in by_side.values())
+    # A third Friday always has SPXW rows next to the SPX ones, so SPX rows and
+    # no SPXW on either side is a read that went wrong, the same as one empty
+    # side. Only a day with no rows at all is an empty day.
+    if not contracts and skipped:
+        raise UWFetchError("the day has only SPX-root contracts")
     return FetchedDay(
-        sorted(contracts, key=lambda c: (c["strike"], c["side"])),
-        sum(skipped for _, skipped in by_side.values()),
+        sorted(contracts, key=lambda c: (c["strike"], c["side"])), skipped
     )
 
 

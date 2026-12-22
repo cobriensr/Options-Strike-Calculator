@@ -565,6 +565,24 @@ def test_a_page_of_only_new_spx_symbols_is_not_an_error(uw):
     assert fetched.skipped_spx_root == 3
 
 
+@pytest.mark.parametrize("put_rows", [chain(DAY, "put", 2, root="SPX"), []])
+def test_a_day_with_only_spx_root_contracts_fails_and_writes_nothing(
+    uw, cache_dir, put_rows
+):
+    """A third Friday always has SPXW rows: SPX rows and no SPXW on either side
+    is a read that went wrong, and an empty day written from it would never be
+    fetched again."""
+    uw(serve(calls=chain(DAY, "call", 3, root="SPX"), puts=put_rows))
+
+    with pytest.raises(cache.UWFetchError, match="the day has only SPX-root"):
+        cache.fetch_day(API_KEY, DAY)
+
+    result = cache.fill([DAY], API_KEY)
+    assert result.failed_days == [DAY]
+    assert (result.fetched, result.empty) == (0, 0)
+    assert listing(cache_dir) == []
+
+
 def test_a_repeated_page_made_only_of_spx_symbols_is_an_error(uw):
     fake = uw(repeat_route(chain(DAY, "call", 500, root="SPX")))
 
