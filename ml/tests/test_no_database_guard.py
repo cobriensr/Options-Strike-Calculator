@@ -2,27 +2,36 @@
 
 The guard replaces psycopg2._connect (and asyncpg.connect / create_pool when
 asyncpg is installed) with a stub that records the attempt and raises a
-BaseException. Each block is proven here: the in-process tests provoke an
-attempt directly, and the subprocess tests run a probe suite under a copy of
-the real conftest, because the env scrub and the session-end check cannot be
-observed from inside the session they guard.
+BaseException. It does the same for the connect of the HTTP clients, so a test
+cannot reach an outside host, and it strips UW_API_KEY. Each block is proven
+here: the in-process tests provoke an attempt directly, and the subprocess
+tests run a probe suite under a copy of the real conftest, because the env
+scrub and the session-end check cannot be observed from inside the session
+they guard.
 
 Twin of scripts/test_no_database_guard.py (same guard, root scripts suite).
 """
 
 from __future__ import annotations
 
+import http.client
+import http.server
 import importlib
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psycopg2
 import psycopg2.pool
 import pytest
+import requests
 from sqlalchemy import create_engine
 
 from conftest import _STORE_ENV_NAMES, BLOCKED_ENV_NAMES, DatabaseAccessBlocked
@@ -127,13 +136,17 @@ def test_env_names_cover_the_database_and_writable_stores():
         assert name in BLOCKED_ENV_NAMES
 
 
+def test_env_names_cover_the_unusual_whales_key():
+    assert "UW_API_KEY" in BLOCKED_ENV_NAMES
+
+
 # ── The env file: store credentials never come back through a loader ───────
 
 
-def _write_fake_env_file(tmp_path: Path) -> None:
+def _write_fake_env_file(tmp_path: Path, extra_lines=()) -> None:
     """A repo-root .env holding every store name next to two harmless names."""
     lines = [f"{name}=fake-{name.lower()}" for name in _STORE_ENV_NAMES]
-    lines += ["HARMLESS=kept", f"DATABASE_URL={DSN}"]
+    lines += ["HARMLESS=kept", f"DATABASE_URL={DSN}", *extra_lines]
     (tmp_path / ".env").write_text("\n".join(lines) + "\n")
 
 
@@ -170,14 +183,15 @@ def test_the_loader_the_spread_regime_extractor_calls_is_wrapped(monkeypatch, tm
     import src.utils
     from src.spread_regime import extract
 
-    assert hasattr(extract.load_env, "_without_store_names")
+    assert hasattr(extract.load_env, "_without_secret_names")
 
-    _write_fake_env_file(tmp_path)
+    _write_fake_env_file(tmp_path, ["UW_API_KEY=fake-uw-key"])
     monkeypatch.setattr(src.utils, "ML_ROOT", tmp_path / "ml")
 
     env = extract.load_env()
 
     assert [name for name in _STORE_ENV_NAMES if name in env] == []
+    assert [name for name in ("UW_API_KEY",) if name in env] == []
     assert env["HARMLESS"] == "kept"
 
 
@@ -188,10 +202,35 @@ def test_load_env_drops_a_store_credential_that_came_from_os_environ(monkeypatch
     assert "R2_SECRET_ACCESS_KEY" not in utils.load_env()
 
 
+@pytest.mark.parametrize("module_name", ["utils", "src.utils"])
+def test_load_env_drops_the_uw_api_key_of_the_env_file(
+    module_name, monkeypatch, tmp_path
+):
+    # The key sits in the repo-root .env, which load_env overlays on os.environ,
+    # so the per-test scrub never sees it. A module that reads the key through
+    # load_env would otherwise get the real one inside a test.
+    module = importlib.import_module(module_name)
+    _write_fake_env_file(tmp_path, ["UW_API_KEY=fake-uw-key"])
+    monkeypatch.setattr(module, "ML_ROOT", tmp_path / "ml")
+
+    env = module.load_env()
+
+    assert [name for name in ("UW_API_KEY",) if name in env] == []
+    assert env["HARMLESS"] == "kept"
+    assert env["DATABASE_URL"] == DSN
+
+
+def test_load_env_drops_a_uw_api_key_that_came_from_os_environ(monkeypatch):
+    import utils
+
+    monkeypatch.setenv("UW_API_KEY", "set-by-this-test")
+    assert [name for name in ("UW_API_KEY",) if name in utils.load_env()] == []
+
+
 # ── Subprocess probes ────────────────────────────────────────────────────────
 
 
-def _run_probe(tmp_path: Path, probe_source: str, extra_files=None):
+def _run_probe(tmp_path: Path, probe_source: str, extra_files=None, extra_env=None):
     """Run a probe suite under a copy of the real conftest in an empty dir."""
     shutil.copy(Path(__file__).resolve().parent.parent / "conftest.py", tmp_path)
     (tmp_path / "test_probe.py").write_text(textwrap.dedent(probe_source))
@@ -201,6 +240,7 @@ def _run_probe(tmp_path: Path, probe_source: str, extra_files=None):
         target.write_text(textwrap.dedent(source))
     env = dict(os.environ)
     env.update({name: "set-by-the-parent-run" for name in BLOCKED_ENV_NAMES})
+    env.update(extra_env or {})
     return subprocess.run(
         [
             sys.executable,
@@ -231,6 +271,24 @@ def test_env_is_scrubbed_before_each_test(tmp_path):
             leaked = [n for n in BLOCKED_ENV_NAMES if n in os.environ]
             assert leaked == []
         """,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_uw_api_key_is_scrubbed_before_each_test(tmp_path):
+    # The name is written out here, not read from BLOCKED_ENV_NAMES, so the
+    # test fails whenever the guard stops stripping the key, whatever the list
+    # of names holds.
+    result = _run_probe(
+        tmp_path,
+        """
+        import os
+
+        def test_the_uw_key_is_gone():
+            leaked = [n for n in ("UW_API_KEY",) if n in os.environ]
+            assert leaked == []
+        """,
+        extra_env={"UW_API_KEY": "set-by-the-parent-run"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -477,11 +535,12 @@ def test_a_swallowed_store_call_fails_the_session_and_names_both_rules(tmp_path)
 
 def test_the_env_file_loader_is_wrapped_once_where_the_module_exists(tmp_path):
     # The probe brings a stand-in `utils` whose load_env returns every store
-    # name next to a harmless one and a database URL, the way the real one does
-    # when the repo-root .env holds them.
+    # name and the UW key next to a harmless one and a database URL, the way
+    # the real one does when the repo-root .env holds them.
     stand_in = f"""
         def load_env():
             env = {{name: "fake" for name in {list(_STORE_ENV_NAMES)!r}}}
+            env["UW_API_KEY"] = "fake"
             env["HARMLESS"] = "kept"
             env["DATABASE_URL"] = "postgresql://x@invalid.invalid/db"
             return env
@@ -492,7 +551,7 @@ def test_the_env_file_loader_is_wrapped_once_where_the_module_exists(tmp_path):
         import utils
         from conftest import _install_env_file_strip
 
-        def test_store_names_are_dropped_and_the_rest_kept():
+        def test_secret_names_are_dropped_and_the_rest_kept():
             assert sorted(utils.load_env()) == ["DATABASE_URL", "HARMLESS"]
 
         def test_installing_again_does_not_wrap_twice():
@@ -503,3 +562,266 @@ def test_the_env_file_loader_is_wrapped_once_where_the_module_exists(tmp_path):
         extra_files={"utils.py": stand_in},
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# ── Outbound HTTP: no test reaches an outside host ───────────────────────────
+
+OUTSIDE_MESSAGE = "tests must not reach an outside host"
+UW_HOST = "api.unusualwhales.com"
+UW_URL = f"https://{UW_HOST}/api/stock/SPXW/max-pain"
+
+
+def _requests_get(url, headers=None):
+    return requests.get(url, headers=headers, timeout=5)
+
+
+def _urlopen(url, headers=None):
+    request = urllib.request.Request(url, headers=headers or {})
+    return urllib.request.urlopen(request, timeout=5)
+
+
+def _http_client(url, headers=None):
+    parts = urlsplit(url)
+    connection_class = (
+        http.client.HTTPSConnection
+        if parts.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    path = f"{parts.path}?{parts.query}" if parts.query else parts.path
+    connection_class(parts.hostname, parts.port, timeout=5).request(
+        "GET", path, headers=headers or {}
+    )
+
+
+# Each client with the guard's label for the library that connects for it:
+# requests goes through urllib3, urllib.request and http.client through
+# http.client.
+CLIENTS = [
+    pytest.param(_requests_get, "urllib3.connect", id="requests"),
+    pytest.param(_urlopen, "http.client.connect", id="urllib.request"),
+    pytest.param(_http_client, "http.client.connect", id="http.client"),
+]
+
+
+@pytest.fixture
+def no_real_network(monkeypatch):
+    """Record every socket-level call and refuse it, so a guard that fails to
+    block cannot reach a real server while a test proves it blocks.
+
+    The returned list is empty when the guard stopped the call first.
+    """
+    reached: list[str] = []
+
+    def refuse(name):
+        def stub(*args, **kwargs):
+            reached.append(name)
+            raise OSError(f"{name} reached the network")
+
+        return stub
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
+    monkeypatch.setattr(socket, "create_connection", refuse("create_connection"))
+    monkeypatch.setattr(socket.socket, "connect", refuse("connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse("connect_ex"))
+    return reached
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize(("client", "kind"), CLIENTS)
+def test_an_outside_host_is_blocked_before_any_socket_call(
+    client, kind, scheme, no_real_network, db_block_attempts
+):
+    with pytest.raises(DatabaseAccessBlocked, match=OUTSIDE_MESSAGE) as caught:
+        client(UW_URL.replace("https", scheme, 1))
+    assert db_block_attempts.new == [kind]
+    assert no_real_network == []
+    # The host is named so a failing test says where it tried to go.
+    assert UW_HOST in str(caught.value)
+    db_block_attempts.discard()
+
+
+@pytest.mark.parametrize(("client", "kind"), CLIENTS)
+def test_the_block_does_not_echo_the_query_or_the_headers(
+    client, kind, no_real_network, db_block_attempts
+):
+    # A key can ride in either; only the host is recorded or named.
+    with pytest.raises(DatabaseAccessBlocked) as caught:
+        client(
+            f"{UW_URL}?token=hunter2",
+            {"Authorization": "Bearer hunter2-bearer"},
+        )
+    attempts = list(db_block_attempts.new)
+    db_block_attempts.discard()
+    assert "hunter2" not in str(caught.value)
+    assert all("hunter2" not in attempt for attempt in attempts)
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST", "::1"]
+)
+def test_a_loopback_host_reaches_the_real_connect(
+    host, no_real_network, db_block_attempts
+):
+    # The stub lets the call through to the library, which then asks the socket
+    # layer (refused here), so the only trace is the socket-level call.
+    with pytest.raises(OSError, match="create_connection"):
+        http.client.HTTPConnection(host, 80, timeout=5).request("GET", "/")
+    assert db_block_attempts.new == []
+    assert no_real_network == ["create_connection"]
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        UW_HOST,
+        "10.0.0.5",
+        "0.0.0.0",
+        "localhost.example.com",
+        "127.0.0.1.example.com",
+    ],
+)
+def test_a_host_that_is_not_loopback_is_blocked(
+    host, no_real_network, db_block_attempts
+):
+    with pytest.raises(DatabaseAccessBlocked, match=OUTSIDE_MESSAGE):
+        http.client.HTTPConnection(host, 80, timeout=5).request("GET", "/")
+    assert db_block_attempts.new == ["http.client.connect"]
+    assert no_real_network == []
+    db_block_attempts.discard()
+
+
+def test_a_tunnel_through_a_loopback_proxy_to_an_outside_host_is_blocked(
+    no_real_network, db_block_attempts
+):
+    connection = http.client.HTTPConnection("127.0.0.1", 3128, timeout=5)
+    connection.set_tunnel(UW_HOST)
+    with pytest.raises(DatabaseAccessBlocked, match=OUTSIDE_MESSAGE):
+        connection.request("GET", "/")
+    assert db_block_attempts.new == ["http.client.connect"]
+    assert no_real_network == []
+    db_block_attempts.discard()
+
+
+@pytest.fixture
+def loopback_url():
+    """A one-route HTTP server on 127.0.0.1, closed when the test ends."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _requests_text(url):
+    with requests.Session() as session:
+        session.trust_env = False  # a proxy in the environment is not the test
+        return session.get(url, timeout=5).text
+
+
+def _urlopen_text(url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=5) as response:
+        return response.read().decode()
+
+
+def _http_client_text(url):
+    parts = urlsplit(url)
+    connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+    try:
+        connection.request("GET", parts.path)
+        return connection.getresponse().read().decode()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "fetch",
+    [
+        pytest.param(_requests_text, id="requests"),
+        pytest.param(_urlopen_text, id="urllib.request"),
+        pytest.param(_http_client_text, id="http.client"),
+    ],
+)
+def test_a_loopback_server_still_answers(fetch, loopback_url, db_block_attempts):
+    # Tests may run a throwaway server on this machine; only outside hosts are
+    # blocked.
+    assert fetch(loopback_url) == "ok"
+    assert db_block_attempts.new == []
+
+
+def test_a_swallowed_outside_host_attempt_fails_the_session_and_names_its_rule(
+    tmp_path,
+):
+    # The probe's host ends in .invalid, which never resolves, so a guard that
+    # failed to block would still reach no server.
+    result = _run_probe(
+        tmp_path,
+        """
+        import http.client
+        import requests
+
+        def test_swallows_an_http_client_call():
+            try:
+                http.client.HTTPSConnection("outside.invalid", timeout=5).request("GET", "/")
+            except BaseException:
+                pass
+
+        def test_swallows_a_requests_call():
+            try:
+                requests.get("https://outside.invalid/", timeout=5)
+            except BaseException:
+                pass
+        """,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "http.client.connect" in output
+    assert "urllib3.connect" in output
+    assert OUTSIDE_MESSAGE in output
+    # The summary names the rule of the kinds that were tried, and no other.
+    assert MESSAGE not in output
+    assert STORE_MESSAGE not in output
+    assert "tried 2 time(s)" in output
+
+
+def test_an_outside_host_attempt_and_a_database_attempt_name_both_rules(tmp_path):
+    result = _run_probe(
+        tmp_path,
+        """
+        import http.client
+        import psycopg2
+
+        def test_swallows_an_outside_host_call():
+            try:
+                http.client.HTTPSConnection("outside.invalid", timeout=5).request("GET", "/")
+            except BaseException:
+                pass
+
+        def test_swallows_a_database_call():
+            try:
+                psycopg2.connect("postgresql://x@invalid.invalid/db")
+            except BaseException:
+                pass
+        """,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert OUTSIDE_MESSAGE in output
+    assert MESSAGE in output
+    assert "tried 2 time(s)" in output
