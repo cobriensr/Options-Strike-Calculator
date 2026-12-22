@@ -199,9 +199,9 @@ ceiling; the in-session count is unmeasured). 64 frames are 2 to 4 snapshots, so
   of its own: `drop_reporter._report_new` already sends `component=backpressure` with `handler=periscope` in
   the minute `lost_rows` rises, and rule 6347141 emails it, so a new event would mean two emails per drop.
 - **`_finalize`** no longer awaits anything Neon-side. It returns nothing; `_flush` returns 0, and `_reap`,
-  `_on_tick` and `_drain_inner` stop adding to `write_count` (the writer does). The `periscope snapshot
-  finalized` line's `written` field becomes `queued` or `outside`; the writer logs `periscope snapshot written`
-  with the outcome (`yes`, `no (guard)`, `no (db error)`), the write's seconds and the job's wait in the queue.
+  `_on_tick` and `_drain_inner` stop adding to `write_count` (the writer does). The
+  `periscope snapshot finalized` line's `written` field becomes `queued` or `outside`; the writer logs
+  `periscope snapshot written` with the outcome (`yes`, `no (guard)`, `no (db error)`), the write's seconds and the job's wait in the queue.
 - **The incomplete alert** stays in `_finalize`: it reads `complete` and `stored`, both known before the write.
 
 ### S1: shutdown
@@ -503,12 +503,12 @@ No.
 
 ## Phases, review tiers and deploy
 
-| Phase | Ships | Owner read | Review tier | Push |
-| --- | --- | --- | --- | --- |
-| 1. S4 | uw-stream | yes | Strict | after 15:00 CT, after the owner's yes |
-| 2. S1 | uw-stream | no | Full | after 15:00 CT |
+| Phase     | Ships                   | Owner read    | Review tier        | Push                                                                   |
+| --------- | ----------------------- | ------------- | ------------------ | ---------------------------------------------------------------------- |
+| 1. S4     | uw-stream               | yes           | Strict             | after 15:00 CT, after the owner's yes                                  |
+| 2. S1     | uw-stream               | no            | Full               | after 15:00 CT                                                         |
 | 3. F1 (b) | Vercel (api/, scripts/) | 3b yes, 3a no | 3a Full, 3b Strict | after the owner's yes; not near 06:00 or 12:00 UTC, when the cron runs |
-| 4. P4 | uw-stream | no | Full | after 15:00 CT |
+| 4. P4     | uw-stream               | no            | Full               | after 15:00 CT                                                         |
 
 - No migration, no new env var, no new table in any phase.
 - The owner gates each phase's push.
