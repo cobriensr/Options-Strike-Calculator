@@ -17,6 +17,7 @@ import datetime
 import json
 import os
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -97,14 +98,14 @@ class FakeUW:
         return {c.params["date"] for c in self.calls}
 
 
-def symbol(day: datetime.date, letter: str, strike: float) -> str:
-    return f"SPXW{day:%y%m%d}{letter}{round(strike * 1000):08d}"
+def symbol(day: datetime.date, letter: str, strike: float, root: str = "SPXW") -> str:
+    return f"{root}{day:%y%m%d}{letter}{round(strike * 1000):08d}"
 
 
-def raw_contract(day, letter, strike, oi=10, prev_oi=8) -> dict:
+def raw_contract(day, letter, strike, oi=10, prev_oi=8, root="SPXW") -> dict:
     """One row as UW sends it, with fields the cache drops."""
     return {
-        "option_symbol": symbol(day, letter, strike),
+        "option_symbol": symbol(day, letter, strike, root),
         "open_interest": oi,
         "prev_oi": prev_oi,
         "volume": 5,
@@ -112,9 +113,9 @@ def raw_contract(day, letter, strike, oi=10, prev_oi=8) -> dict:
     }
 
 
-def chain(day, side: str, n: int, first: int = 1000) -> list[dict]:
+def chain(day, side: str, n: int, first: int = 1000, root="SPXW") -> list[dict]:
     """n contracts of one side at distinct strikes."""
-    return [raw_contract(day, LETTER[side], first + i) for i in range(n)]
+    return [raw_contract(day, LETTER[side], first + i, root=root) for i in range(n)]
 
 
 def serve(calls=(), puts=()):
@@ -290,7 +291,7 @@ def test_strike_and_side_come_from_the_symbol(uw):
         )
     )
 
-    contracts = cache.fetch_day(API_KEY, day)
+    contracts = cache.fetch_day(API_KEY, day).contracts
 
     assert [(c["option_symbol"], c["side"], c["strike"]) for c in contracts] == [
         ("SPXW261221P00005000", "P", 5.0),
@@ -313,7 +314,7 @@ def test_fetch_day_returns_the_five_fields_sorted_by_strike_then_side(uw):
         )
     )
 
-    contracts = cache.fetch_day(API_KEY, DAY)
+    contracts = cache.fetch_day(API_KEY, DAY).contracts
 
     assert contracts == [
         {
@@ -358,7 +359,9 @@ def test_open_interest_arrives_as_a_number_or_a_numeric_string(uw, sent, expecte
     row["prev_oi"] = sent
     uw(serve(calls=[row], puts=chain(DAY, "put", 1)))
 
-    [contract] = [c for c in cache.fetch_day(API_KEY, DAY) if c["side"] == "C"]
+    [contract] = [
+        c for c in cache.fetch_day(API_KEY, DAY).contracts if c["side"] == "C"
+    ]
 
     assert contract["open_interest"] == expected
     assert contract["prev_oi"] == expected
@@ -366,22 +369,74 @@ def test_open_interest_arrives_as_a_number_or_a_numeric_string(uw, sent, expecte
     assert type(contract["prev_oi"]) is int
 
 
+UNUSABLE_COUNTS = ["", "abc", 1.5, "2.5", -3, True, float("nan"), float("inf")]
+
+
 @pytest.mark.parametrize("field", ["open_interest", "prev_oi"])
-@pytest.mark.parametrize(
-    "value",
-    [MISSING, None, "", "abc", 1.5, "2.5", -3, True, float("nan"), float("inf")],
-)
+@pytest.mark.parametrize("value", UNUSABLE_COUNTS)
 def test_an_unusable_open_interest_fails_the_day(uw, field, value):
     # On the put side, so the calls have parsed fine before it fails.
     bad = raw_contract(DAY, "P", 4990)
-    if value is MISSING:
-        del bad[field]
-    else:
-        bad[field] = value
+    bad[field] = value
     uw(serve(calls=chain(DAY, "call", 2), puts=[bad]))
 
     with pytest.raises(cache.UWFetchError, match=f"no usable {field}"):
         cache.fetch_day(API_KEY, DAY)
+
+
+@pytest.mark.parametrize("value", [MISSING, None])
+def test_a_missing_or_null_open_interest_fails_the_day(uw, value):
+    """open_interest stays required: it is the start-of-day figure the pin
+    analysis measures. Only prev_oi may be null."""
+    bad = raw_contract(DAY, "P", 4990)
+    if value is MISSING:
+        del bad["open_interest"]
+    else:
+        bad["open_interest"] = value
+    uw(serve(calls=chain(DAY, "call", 2), puts=[bad]))
+
+    with pytest.raises(cache.UWFetchError, match="no usable open_interest"):
+        cache.fetch_day(API_KEY, DAY)
+
+
+@pytest.mark.parametrize("value", [MISSING, None])
+def test_a_null_or_missing_prev_oi_is_cached_as_null(uw, value):
+    """A strike listed that day has no previous-day record: UW sends
+    "prev": null for it, and that is a fact about the strike, not a fault."""
+    bare = raw_contract(DAY, "P", 4990, oi=0)
+    if value is MISSING:
+        del bare["prev_oi"]
+    else:
+        bare["prev_oi"] = value
+    uw(serve(calls=chain(DAY, "call", 2), puts=[bare, raw_contract(DAY, "P", 4995)]))
+
+    fetched = cache.fetch_day(API_KEY, DAY)
+
+    by_symbol = {c["option_symbol"]: c for c in fetched.contracts}
+    assert by_symbol[symbol(DAY, "P", 4990)]["prev_oi"] is None
+    assert by_symbol[symbol(DAY, "P", 4990)]["open_interest"] == 0
+    assert by_symbol[symbol(DAY, "P", 4995)]["prev_oi"] == 8
+    assert len(fetched.contracts) == 4
+
+
+def test_a_null_prev_oi_is_written_as_json_null_and_loads_as_na(uw, cache_dir):
+    bare = raw_contract(DAY, "P", 4990, oi=0, prev_oi=None)
+    uw(serve(calls=chain(DAY, "call", 1), puts=[bare, raw_contract(DAY, "P", 4995)]))
+
+    result = cache.fill([DAY], API_KEY)
+
+    assert (result.fetched, result.failed) == (1, 0)
+    text = day_file(cache_dir, DAY).read_text()
+    stored = {c["option_symbol"]: c for c in json.loads(text)["contracts"]}
+    assert stored[symbol(DAY, "P", 4990)]["prev_oi"] is None
+    assert '"prev_oi": null' in text
+    frame = cache.load_day(DAY)
+    assert frame["prev_oi"].dtype == "Int64"
+    assert frame["open_interest"].dtype == "int64"
+    by_symbol = frame.set_index("option_symbol")["prev_oi"]
+    assert by_symbol[symbol(DAY, "P", 4990)] is pd.NA
+    assert by_symbol[symbol(DAY, "P", 4995)] == 8
+    assert int(frame["prev_oi"].isna().sum()) == 1
 
 
 @pytest.mark.parametrize(
@@ -392,7 +447,10 @@ def test_an_unusable_open_interest_fails_the_day(uw, field, value):
         "SPXW26122C07240000",  # date is one digit short
         "SPXW261221C0724000",  # strike is one digit short
         "SPXW261221C072400000",  # strike is one digit long
-        "SPX261221C07240000",  # the AM-settled root, not SPXW
+        "SPX261221C072400000",  # an SPX symbol with its strike one digit long
+        "SPXQ261221C07240000",  # a root that is neither SPXW nor SPX
+        "SPXWW261221C07240000",  # one letter too many in the root
+        "XSP261221C07240000",  # another index's root
         "SPXW261222C07240000",  # expires a day other than the one asked for
         "",
         None,
@@ -418,6 +476,115 @@ def test_a_contract_on_the_wrong_side_fails_the_day(uw):
 
     with pytest.raises(cache.UWFetchError, match="side"):
         cache.fetch_day(API_KEY, DAY)
+
+
+# ── SPX-root symbols (a third Friday) ─────────────────────────────────────
+
+
+def mixed(day, side, spxw, spx, first=1000):
+    """One side's rows as UW sends them on a third Friday: `spxw` SPXW and
+    `spx` AM-settled SPX contracts, interleaved."""
+    wide = chain(day, side, spxw, first=first)
+    am = chain(day, side, spx, first=first + 3000, root="SPX")
+    return [row for pair in zip_longest(wide, am) for row in pair if row is not None]
+
+
+def test_spx_root_symbols_are_skipped_and_counted_across_both_sides(uw):
+    uw(
+        serve(
+            calls=mixed(DAY, "call", 2, 3),
+            puts=mixed(DAY, "put", 2, 4),
+        )
+    )
+
+    fetched = cache.fetch_day(API_KEY, DAY)
+
+    assert len(fetched.contracts) == 4
+    assert all(c["option_symbol"].startswith("SPXW") for c in fetched.contracts)
+    assert fetched.skipped_spx_root == 7  # 3 on the call side, 4 on the put side
+
+
+def test_a_normal_day_skips_no_spx_symbol(uw):
+    uw(basic_route)
+
+    assert cache.fetch_day(API_KEY, DAY).skipped_spx_root == 0
+
+
+def test_an_spx_row_with_the_wrong_expiry_fails_the_day(uw):
+    other = raw_contract(DAY + datetime.timedelta(days=1), "C", 5000, root="SPX")
+    uw(serve(calls=[*chain(DAY, "call", 2), other], puts=chain(DAY, "put", 2)))
+
+    with pytest.raises(cache.UWFetchError, match="another day"):
+        cache.fetch_day(API_KEY, DAY)
+
+
+def test_an_spx_row_on_the_wrong_side_fails_the_day(uw):
+    wrong = raw_contract(DAY, "P", 5000, root="SPX")
+    uw(serve(calls=[*chain(DAY, "call", 2), wrong], puts=chain(DAY, "put", 2)))
+
+    with pytest.raises(cache.UWFetchError, match="side"):
+        cache.fetch_day(API_KEY, DAY)
+
+
+def test_an_unreadable_root_among_spx_rows_fails_the_day_and_writes_nothing(
+    uw, cache_dir
+):
+    odd = raw_contract(DAY, "C", 5000, root="SPXQ")
+    uw(serve(calls=[*mixed(DAY, "call", 2, 2), odd], puts=chain(DAY, "put", 2)))
+
+    result = cache.fill([DAY], API_KEY)
+
+    assert result.failed_days == [DAY]
+    assert listing(cache_dir) == []
+
+
+def test_a_full_page_that_is_mostly_spx_is_followed_to_the_next_page(uw):
+    """The short-page rule counts the rows UW returned, not the SPXW ones: 500
+    rows with 400 of them SPX is a full page, and the side goes on."""
+    page_0 = mixed(DAY, "call", 100, 400)
+    assert len(page_0) == 500
+    page_1 = chain(DAY, "call", 30, first=2000)
+    fake = uw(serve(calls=page_0 + page_1, puts=chain(DAY, "put", 2)))
+
+    fetched = cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]
+    assert len([c for c in fetched.contracts if c["side"] == "C"]) == 130
+    assert fetched.skipped_spx_root == 400
+
+
+def test_a_page_of_only_new_spx_symbols_is_not_an_error(uw):
+    """A skipped symbol counts as seen: the page brought something new."""
+    page_1 = chain(DAY, "call", 3, first=6000, root="SPX")
+    fake = uw(serve(calls=chain(DAY, "call", 500) + page_1, puts=chain(DAY, "put", 2)))
+
+    fetched = cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]
+    assert len(fetched.contracts) == 502
+    assert fetched.skipped_spx_root == 3
+
+
+def test_a_repeated_page_made_only_of_spx_symbols_is_an_error(uw):
+    fake = uw(repeat_route(chain(DAY, "call", 500, root="SPX")))
+
+    with pytest.raises(cache.UWFetchError, match="no new"):
+        cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]
+
+
+def test_an_spx_symbol_repeated_on_a_later_page_is_counted_once(uw):
+    """A tie at the page edge repeats one contract: it is counted once."""
+    page_0 = [*chain(DAY, "call", 499), raw_contract(DAY, "C", 6000, root="SPX")]
+    page_1 = [page_0[-1], *chain(DAY, "call", 2, first=6001, root="SPX")]
+    fake = uw(serve(calls=page_0 + page_1, puts=chain(DAY, "put", 2)))
+
+    fetched = cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]
+    assert len(fetched.contracts) == 501  # 499 calls and 2 puts
+    assert fetched.skipped_spx_root == 3  # 6000 once, then 6001 and 6002
 
 
 # ── The request ───────────────────────────────────────────────────────────
@@ -488,7 +655,7 @@ def test_every_request_names_its_user_agent_and_has_a_timeout(uw):
 def test_paging_stops_on_a_short_page(uw):
     fake = uw(serve(calls=chain(DAY, "call", 503), puts=chain(DAY, "put", 3)))
 
-    contracts = cache.fetch_day(API_KEY, DAY)
+    contracts = cache.fetch_day(API_KEY, DAY).contracts
 
     assert fake.pages("call") == [0, 1]  # 500, then 3: no page 2
     assert fake.pages("put") == [0]  # 3: no page 1
@@ -498,7 +665,7 @@ def test_paging_stops_on_a_short_page(uw):
 def test_a_side_of_exactly_500_ends_on_the_empty_page(uw):
     fake = uw(serve(calls=chain(DAY, "call", 500), puts=chain(DAY, "put", 2)))
 
-    contracts = cache.fetch_day(API_KEY, DAY)
+    contracts = cache.fetch_day(API_KEY, DAY).contracts
 
     assert fake.pages("call") == [0, 1]  # 500, then 0: the normal end
     assert len(contracts) == 502
@@ -507,7 +674,7 @@ def test_a_side_of_exactly_500_ends_on_the_empty_page(uw):
 def test_page_zero_empty_on_both_sides_is_an_empty_day(uw):
     fake = uw(serve())
 
-    assert cache.fetch_day(API_KEY, DAY) == []
+    assert cache.fetch_day(API_KEY, DAY).contracts == []
     assert len(fake.calls) == 2
 
 
@@ -546,7 +713,7 @@ def test_pages_are_deduplicated_by_option_symbol(uw):
 
     fake = uw(route)
 
-    contracts = cache.fetch_day(API_KEY, DAY)
+    contracts = cache.fetch_day(API_KEY, DAY).contracts
 
     symbols = [c["option_symbol"] for c in contracts]
     assert len(symbols) == 504
@@ -628,7 +795,7 @@ def test_a_429_is_retried_with_a_growing_backoff(uw, sleeps):
 
     fake = uw(route)
 
-    contracts = cache.fetch_day(API_KEY, DAY)
+    contracts = cache.fetch_day(API_KEY, DAY).contracts
 
     assert len(contracts) == 4
     assert len(sleeps) == 2
@@ -776,12 +943,14 @@ def test_fill_writes_one_json_file_a_day_in_the_documented_format(uw, cache_dir)
 
     assert result.fetched == 1
     payload = json.loads(day_file(cache_dir, DAY).read_text())
-    assert list(payload) == ["date", "fetched_at", "contracts"]
+    assert list(payload) == ["date", "fetched_at", "contracts", "skipped_spx_root"]
     assert payload["date"] == "2026-03-04"
     fetched_at = datetime.datetime.fromisoformat(payload["fetched_at"])
     assert fetched_at.utcoffset() == datetime.timedelta(0)
     assert before <= fetched_at <= after
     assert len(payload["contracts"]) == 4
+    assert payload["skipped_spx_root"] == 0
+    assert type(payload["skipped_spx_root"]) is int
     assert set(payload["contracts"][0]) == {
         "option_symbol",
         "strike",
@@ -789,6 +958,55 @@ def test_fill_writes_one_json_file_a_day_in_the_documented_format(uw, cache_dir)
         "open_interest",
         "prev_oi",
     }
+
+
+def test_a_third_friday_is_written_with_only_spxw_and_the_skipped_count(
+    uw, cache_dir, capsys
+):
+    uw(
+        serve(
+            calls=mixed(DAY, "call", 2, 276),
+            puts=mixed(DAY, "put", 2, 276),
+        )
+    )
+
+    result = cache.fill([DAY], API_KEY)
+
+    assert (result.fetched, result.failed) == (1, 0)
+    payload = json.loads(day_file(cache_dir, DAY).read_text())
+    assert list(payload) == ["date", "fetched_at", "contracts", "skipped_spx_root"]
+    assert payload["skipped_spx_root"] == 552
+    assert len(payload["contracts"]) == 4
+    assert all(c["option_symbol"].startswith("SPXW") for c in payload["contracts"])
+    assert capsys.readouterr().out.splitlines() == [
+        "  2026-03-04: 4 contracts (552 SPX-root skipped)"
+    ]
+
+
+def test_a_day_with_no_spx_symbol_prints_no_skipped_count(uw, cache_dir, capsys):
+    uw(basic_route)
+
+    cache.fill([DAY], API_KEY)
+
+    assert capsys.readouterr().out.splitlines() == ["  2026-03-04: 4 contracts"]
+
+
+def test_a_day_file_without_the_skipped_count_still_loads_and_counts_as_cached(
+    uw, cache_dir
+):
+    """The three files written at 05:33 on 2026-12-22 have three keys."""
+    fake = uw(basic_route)
+    path = write_cached(cache_dir, DAY, [CONTRACT_A])
+    assert "skipped_spx_root" not in json.loads(path.read_text())
+
+    frame = cache.load_day(DAY)
+    result = cache.fill([DAY], API_KEY)
+
+    assert len(frame) == 1
+    assert frame["prev_oi"].dtype == "Int64"
+    assert frame["prev_oi"].tolist() == [2]
+    assert (result.cached, result.fetched) == (1, 0)
+    assert fake.calls == []
 
 
 def test_the_cache_folder_is_made_when_it_is_missing(uw, cache_dir, monkeypatch):
@@ -1179,9 +1397,21 @@ def test_load_day_reads_a_cached_day_as_a_typed_frame(uw, cache_dir):
     assert len(frame) == 4
     assert frame["strike"].dtype == "float64"
     assert frame["open_interest"].dtype == "int64"
-    assert frame["prev_oi"].dtype == "int64"
+    assert frame["prev_oi"].dtype == "Int64"  # nullable: a new strike has none
     assert sorted(frame["side"]) == ["C", "C", "P", "P"]
     assert sorted(frame["strike"]) == [4990.0, 4995.0, 5000.0, 5005.0]
+
+
+def test_load_day_gives_na_when_every_prev_oi_in_a_file_is_null(cache_dir):
+    """A column of nothing but nulls still comes back as Int64, not object."""
+    only_null = {**CONTRACT_A, "prev_oi": None}
+    write_cached(cache_dir, DAY, [only_null])
+
+    frame = cache.load_day(DAY)
+
+    assert frame["prev_oi"].dtype == "Int64"
+    assert frame["prev_oi"].isna().tolist() == [True]
+    assert frame["open_interest"].tolist() == [3]
 
 
 def test_load_day_gives_an_empty_frame_for_a_day_recorded_empty(uw, cache_dir):

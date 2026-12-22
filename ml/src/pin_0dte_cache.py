@@ -8,7 +8,16 @@ fetched twice, so a day is cached only once it is over (see `covered_days`).
 
     ml/data/pin_0dte/YYYY-MM-DD.json
     {"date": "YYYY-MM-DD", "fetched_at": <UTC ISO>, "contracts": [
-        {"option_symbol", "strike", "side": "C" | "P", "open_interest", "prev_oi"}]}
+        {"option_symbol", "strike", "side": "C" | "P", "open_interest", "prev_oi"}],
+     "skipped_spx_root": <int>}
+
+`prev_oi` is null for a strike listed that day, which has no previous-day
+record (JSON null, or a missing key, is stored as null; load_day gives it as
+<NA> in a nullable Int64 column). `open_interest` is never null. On a third
+Friday UW also lists AM-settled contracts with the root SPX, which settle at the
+morning's open and so are no part of the afternoon pin: they are skipped, and
+`skipped_spx_root` counts them (0 on a normal day; a file written before the key
+existed has none and loads all the same). Any other root fails the day.
 
 An empty day (UW answered with no contracts on either side) is `"contracts": []`,
 which tells it apart from a day that failed and has no file. A file that is not
@@ -49,6 +58,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -79,14 +89,17 @@ _SESSION_CLOSE_MIN = 15 * 60  # 15:00 CT, exclusive
 _CT = ZoneInfo("America/Chicago")
 
 # OCC symbol: root, YYMMDD expiry, C or P, the strike times 1000 in 8 digits.
-_SYMBOL = re.compile(r"SPXW(\d{6})([CP])(\d{8})")
+# The root is SPXW (the PM-settled contracts the cache keeps) or SPX (AM-settled:
+# skipped); any other root does not match.
+_SYMBOL = re.compile(r"(SPXW?)(\d{6})([CP])(\d{8})")
 
+# prev_oi is null for a strike with no previous-day record, so it is nullable.
 _COLUMNS = {
     "option_symbol": "str",
     "strike": "float64",
     "side": "str",
     "open_interest": "int64",
-    "prev_oi": "int64",
+    "prev_oi": "Int64",
 }
 
 
@@ -104,6 +117,14 @@ class MarketHoursError(RuntimeError):
     Not a UWFetchError: nothing failed, and the day is simply left for a later
     run.
     """
+
+
+class FetchedDay(NamedTuple):
+    """One day as UW reported it: the SPXW contracts, and how many SPX-root
+    symbols were skipped (both sides together)."""
+
+    contracts: list[dict]
+    skipped_spx_root: int
 
 
 @dataclass
@@ -202,37 +223,56 @@ def _count(raw: dict, name: str) -> int:
     return int(number)
 
 
-def _parse_contract(raw: object, day: datetime.date, option_type: str) -> dict:
-    """One UW row as a cache row; any row that doesn't parse fails the day."""
+def _parse_contract(
+    raw: object, day: datetime.date, option_type: str
+) -> tuple[str, dict | None]:
+    """One UW row as (option symbol, cache row); any row that doesn't parse
+    fails the day. The cache row is None for an SPX-root symbol, which is
+    skipped: the symbol is still returned, so the paging rules see it."""
     if not isinstance(raw, dict):
         raise UWFetchError("a contract row is not an object")
     option_symbol = raw.get("option_symbol")
     match = _SYMBOL.fullmatch(option_symbol) if isinstance(option_symbol, str) else None
     if match is None:
         raise UWFetchError("a contract has an unreadable option symbol")
-    expiry, letter, strike = match.groups()
+    root, expiry, letter, strike = match.groups()
+    # The expiry and side checks cover a skipped symbol too.
     if expiry != f"{day:%y%m%d}":
         raise UWFetchError("a contract symbol expires on another day than asked")
     if letter != _SIDE_LETTER[option_type]:
         raise UWFetchError("a contract has the wrong side for its request")
-    return {
+    if root == "SPX":
+        return option_symbol, None
+    # A null (or missing) prev_oi is a strike listed that day: no record before.
+    prev_oi = None if raw.get("prev_oi") is None else _count(raw, "prev_oi")
+    return option_symbol, {
         "option_symbol": option_symbol,
         "strike": int(strike) / 1000,
         "side": letter,
         "open_interest": _count(raw, "open_interest"),
-        "prev_oi": _count(raw, "prev_oi"),
+        "prev_oi": prev_oi,
     }
 
 
-def _fetch_side(api_key: str, day: datetime.date, option_type: str) -> list[dict]:
-    """Every contract of one side, paged until a short or an empty page.
+def _fetch_side(
+    api_key: str, day: datetime.date, option_type: str
+) -> tuple[list[dict], int]:
+    """Every SPXW contract of one side, and the count of SPX-root symbols
+    skipped, paged until a short or an empty page.
 
     Each side is requested alone, ordered by expiry, which with one expiry is
     the strike and so total. UW's default order is volume, and the many
     zero-volume 0DTE contracts tie: a page boundary inside a tie can repeat
     one contract and drop another, and de-duplicating would hide the drop.
+    A skipped symbol counts as seen, and the short-page rule counts every row
+    UW returned, skipped or not.
     """
-    seen: dict[str, dict] = {}
+    seen: dict[str, dict | None] = {}  # symbol -> cache row, None if skipped
+
+    def result() -> tuple[list[dict], int]:
+        kept = [row for row in seen.values() if row is not None]
+        return kept, len(seen) - len(kept)
+
     for page in range(_MAX_PAGES):
         rows = _get_page(
             api_key,
@@ -247,26 +287,28 @@ def _fetch_side(api_key: str, day: datetime.date, option_type: str) -> list[dict
             },
         )
         if not rows:
-            return list(seen.values())  # the normal end after a full page
+            return result()  # the normal end after a full page
         added = 0
         for raw in rows:
-            contract = _parse_contract(raw, day, option_type)
-            if contract["option_symbol"] not in seen:
-                seen[contract["option_symbol"]] = contract
+            option_symbol, contract = _parse_contract(raw, day, option_type)
+            if option_symbol not in seen:
+                seen[option_symbol] = contract
                 added += 1
         if added == 0:
             raise UWFetchError(f"{option_type} page {page} has no new contracts")
         if len(rows) < _PAGE_LIMIT:
-            return list(seen.values())
+            return result()
     raise UWFetchError(f"{option_type} side reached a tenth page")
 
 
-def fetch_day(api_key: str, day: datetime.date) -> list[dict]:
+def fetch_day(api_key: str, day: datetime.date) -> FetchedDay:
     """Every SPXW contract expiring `day`, as UW reported it at date=`day`.
 
-    Each dict: option_symbol, strike (float), side ("C" or "P"), open_interest
-    and prev_oi (ints). Sorted by strike, then side. Both sides empty is an
-    empty day: []. Raises UWFetchError (or its UWAuthError) on any failure, and
+    `contracts`: dicts of option_symbol, strike (float), side ("C" or "P"),
+    open_interest (int) and prev_oi (int, or None for a strike with no
+    previous-day record), sorted by strike, then side. `skipped_spx_root`: the
+    SPX-root symbols left out, both sides together. Both sides empty is an empty
+    day. Raises UWFetchError (or its UWAuthError) on any failure, and
     MarketHoursError when a request falls in 08:30-15:00 CT: nothing partial is
     returned.
     """
@@ -275,13 +317,16 @@ def fetch_day(api_key: str, day: datetime.date) -> list[dict]:
     }
     # SPXW 0DTE always has calls and puts, so one empty side is a read that
     # went wrong, and a day written from it would never be fetched again.
-    empty = [option_type for option_type, rows in by_side.items() if not rows]
+    empty = [option_type for option_type, (rows, _) in by_side.items() if not rows]
     if len(empty) == 1:
         raise UWFetchError(
             f"the {empty[0]} side has no contracts but the other side has some"
         )
-    contracts = [contract for rows in by_side.values() for contract in rows]
-    return sorted(contracts, key=lambda c: (c["strike"], c["side"]))
+    contracts = [contract for rows, _ in by_side.values() for contract in rows]
+    return FetchedDay(
+        sorted(contracts, key=lambda c: (c["strike"], c["side"])),
+        sum(skipped for _, skipped in by_side.values()),
+    )
 
 
 # ── The files ────────────────────────────────────────────────────────────
@@ -293,12 +338,13 @@ def _day_path(day: datetime.date) -> Path:
     return CACHE_DIR / f"{day.isoformat()}.json"
 
 
-def _write_day(day: datetime.date, contracts: list[dict]) -> None:
+def _write_day(day: datetime.date, fetched: FetchedDay) -> None:
     """Write a day whole: a temp file in the folder, then os.replace over it."""
     payload = {
         "date": day.isoformat(),
         "fetched_at": datetime.datetime.now(datetime.UTC).isoformat(),
-        "contracts": contracts,
+        "contracts": fetched.contracts,
+        "skipped_spx_root": fetched.skipped_spx_root,
     }
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
@@ -402,7 +448,7 @@ def fill(days: Iterable[datetime.date], api_key: str) -> FillResult:
     for position, day in enumerate(missing):
         try:
             _require_outside_market_hours()
-            contracts = fetch_day(api_key, day)
+            fetched = fetch_day(api_key, day)
         except MarketHoursError:
             print(
                 "UW fill skipped: it never calls UW during 08:30-15:00 CT "
@@ -419,12 +465,17 @@ def fill(days: Iterable[datetime.date], api_key: str) -> FillResult:
                 print("  Stopping the fill: UW refused the key or the agent.")
                 break
             continue
-        _write_day(day, contracts)
-        if contracts:
+        _write_day(day, fetched)
+        if fetched.contracts:
             result.fetched += 1
         else:
             result.empty += 1
-        print(f"  {day}: {len(contracts)} contracts", flush=True)
+        skipped = (
+            f" ({fetched.skipped_spx_root} SPX-root skipped)"
+            if fetched.skipped_spx_root
+            else ""
+        )
+        print(f"  {day}: {len(fetched.contracts)} contracts{skipped}", flush=True)
     return result
 
 
