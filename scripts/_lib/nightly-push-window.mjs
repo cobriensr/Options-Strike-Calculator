@@ -34,7 +34,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { text } from 'node:stream/consumers';
-import { git } from './git-run.mjs';
+import { git, hasCommit } from './git-run.mjs';
 
 /**
  * The override a person sets for one push. An operational knob, not a
@@ -268,25 +268,6 @@ class UnfetchedRemoteError extends Error {
     super(`the remote's main is at ${oid}, a commit this clone does not have`);
     this.name = 'UnfetchedRemoteError';
   }
-}
-
-/**
- * Whether this repository holds `oid` as a commit. `rev-parse --verify
- * --quiet` exits 1 for an object it lacks, and any other failure (no
- * repository) is a GitError from the runner.
- *
- * @param {string} oid
- * @param {NodeJS.ProcessEnv} env
- */
-function hasCommit(oid, env) {
-  const found = git(
-    ['rev-parse', '--verify', '--quiet', `${oid}^{commit}`],
-    env,
-    {
-      okStatuses: [0, 1],
-    },
-  );
-  return found.trim() !== '';
 }
 
 /**

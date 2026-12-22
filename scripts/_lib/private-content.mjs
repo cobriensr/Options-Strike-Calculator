@@ -7,14 +7,19 @@
  *
  *   node scripts/_lib/private-content.mjs               scan the staged diff
  *   node scripts/_lib/private-content.mjs --files <p>…  scan whole files
+ *   node scripts/_lib/private-content.mjs --push <r>    scan what a push sends
  *
  * .githooks/pre-commit runs the first form, for every commit, from the root of
  * the repository being committed. `--files` scans every line of the files it is
- * given, for a tree that is not staged yet. Nothing is printed when the check
- * passes. A block prints the file, line and rule, with the matched name or id
- * masked, and exits 1. There is no bypass flag, and the check fails closed: a
- * git call that fails, a folder it cannot read or any other exception blocks
- * the commit, with the reason on stderr.
+ * given, for a tree that is not staged yet. `--push <remote>` reads git's
+ * pre-push ref lines on stdin and scans the commits the push would send (see
+ * "The push scan" below); .githooks/private-content-push.sh runs it, as a
+ * config hook registered once per clone (scripts/README.md, "Push scan setup").
+ * Nothing is printed when the check passes. A block prints the file, line and
+ * rule, with the matched name or id masked, and exits 1. There is no bypass
+ * flag, and the check fails closed: a git call that fails, a folder it cannot
+ * read or any other exception blocks the commit or the push, with the reason
+ * on stderr.
  *
  * What it reads. The added lines of the staged diff (`git diff --cached -U0`,
  * with every option that git config could change set on the command line) and
@@ -46,6 +51,46 @@
  * does any id on a machine with no such folder. A run that is part of a longer
  * run of hex digits (a commit id, say) is not a candidate.
  *
+ * The push scan (`--push <remote>`). Git feeds a pre-push hook one line a ref,
+ * `<local ref> <local sha> <remote ref> <remote sha>`, and the remote's name as
+ * its first argument. For each ref that is not a delete, it scans the commits
+ * the push would send: `git rev-list <local sha> ^<remote sha> --not
+ * --remotes=<remote>`, where `^<remote sha>` is there only when that commit
+ * exists here. What the remote already has is left out, so a rebased and
+ * force-pushed branch does not re-scan main's public history. For every commit
+ * in that set, merges included, it scans:
+ *  - the added lines, from `git log -p` with `--diff-merges=remerge`. A merge
+ *    then shows only what the merge itself did (a conflict resolved by hand,
+ *    edits made during the merge), not what the other side gained since the
+ *    branch point: those commits are scanned on their own, when they are in the
+ *    set, and a leak that main published before this guard would otherwise
+ *    block every later merge. Git's docs say that output may change. What the
+ *    scan checks of it is the framing only: the NUL-separated records group in
+ *    threes with a full sha for each id, the commits listed are the commits
+ *    `git rev-list` named, and the name list has its shape. A diff line it does
+ *    not know it skips without a word (parseAddedLines), so the merge cases of
+ *    private-content.hook.test.mjs are the canary: they run with the scripts
+ *    tests on a git that has config hooks (2.54 or later), and fail first if a
+ *    git release changes what a merge prints.
+ *  - the added, copied and renamed file names, from a second `git log
+ *    --name-only -z` call: a patch has no `+++` line for an empty file, a
+ *    binary file or a pure rename.
+ *  - the message, every line.
+ * A commit that adds a leak and a later one that removes it are both in the
+ * set, so the leak blocks: history is public too. The push is blocked, not
+ * scanned, when `<remote>` is no configured remote (a URL), has no
+ * remote-tracking branch here (never fetched, or empty), when a pushed ref
+ * points at no commit (a tree or a blob, or a tag on one: rev-list would list
+ * nothing and the push would pass unread), or when the set holds an octopus
+ * merge, which remerge skips. A block prints each finding as `<short
+ * sha> <file>:<line>` or `<short sha> (message):<line>`, then what to change:
+ * amend, when only the last commit is affected, else `git reset --soft <sha>`
+ * with the id of the commit the push starts from (never a ref name: another
+ * session's push can move origin/main, and a reset to the name could then undo
+ * that work). Both act on the checked-out branch, so when the pushed ref is
+ * another branch, a tag or a commit expression, the remedy first says what to
+ * check out (the branch) or create (a branch on the commit).
+ *
  * Limits. A clean pass is not more than this:
  *  - Prompt, task and tool-use ids are not checked: they name no file on disk.
  *  - An id whose transcript Claude Code has already cleaned up passes.
@@ -58,11 +103,29 @@
  *  - Copied session text with no id or path in it passes. The rule in
  *    CLAUDE.md covers that, not this check.
  *  - The replay skip also passes lines written while a conflicted merge is
- *    resolved, or at a rebase edit stop.
+ *    resolved, or at a rebase edit stop. The push scan reads both when they
+ *    are pushed from a clone where it is registered: a merge through its
+ *    remerge diff, a rebased commit like any other.
  *  - A commit made where this script is absent (a branch cut before it landed)
- *    or with the hooks skipped is never checked, and a clean merge, rebase or
- *    cherry-pick that brings it in does not run pre-commit.
- *  - Commit messages are not scanned: pre-commit cannot see them.
+ *    or with the hooks skipped is never checked at commit time, and a clean
+ *    merge, rebase or cherry-pick that brings it in does not run pre-commit.
+ *    The push scan checks it when it is pushed from a clone where the scan is
+ *    registered, from any worktree. A push made with the hooks skipped is not
+ *    checked.
+ *  - Commit messages are not scanned at commit time: pre-commit cannot see
+ *    them. The push scan reads them.
+ *  - A clone without the push scan's setup lines, or with a git older than
+ *    2.54, is not scanned on push; pre-commit says so when it is not set up.
+ *  - Annotated tag messages are not scanned. The commits a tag points at are.
+ *  - A push to a URL, to a remote never fetched or to a remote with no
+ *    branches, a push of a ref that points at a tree or a blob (or a tag on
+ *    one), and a push whose set holds an octopus merge, are blocked, not
+ *    scanned.
+ *  - A file with a NUL past its first 8000 bytes (git calls it text) makes the
+ *    log unreadable: the push is blocked, with the advice to mark the file
+ *    `binary` in .gitattributes, which also means its content is not read.
+ *  - Merges are read through git's remerge diff. A change in which file names
+ *    a merge lists would only narrow what the push scan sees.
  *
  * Node builtins and git-run.mjs only: the hook runs this in worktrees with no
  * node_modules.
@@ -71,7 +134,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { git } from './git-run.mjs';
+import { git, GitError, hasCommit } from './git-run.mjs';
 
 /** How many findings a block lists before it says how many more there were. */
 const MAX_SHOWN = 50;
@@ -115,8 +178,61 @@ const NAME_ARGS = [
   '--diff-filter=ACR',
 ];
 
+/**
+ * The push scan's log call: each commit as NUL, id, NUL, message, NUL, then its
+ * diff. A message cannot hold NUL, so a message line that looks like a diff
+ * header cannot end the message early. `-M` pins rename detection whatever
+ * `diff.renames` says (a renamed file would show its whole text as added), and
+ * `--irreversible-delete` drops the text of deleted files, which add nothing.
+ * Every option is on the command line, as in DIFF_ARGS. `--no-replace-objects`
+ * (a global option, so before the subcommand) keeps git from reading a
+ * `refs/replace/*` replacement for a pushed commit: pack-objects sends the
+ * objects as they are, and the scan has to read the same ones. The same holds
+ * for the name call and the rev-list call.
+ */
+const PUSH_LOG_ARGS = [
+  '--no-replace-objects',
+  '-c',
+  'core.quotePath=false',
+  '-c',
+  'log.showRoot=true',
+  'log',
+  '--no-show-signature',
+  '-p',
+  '-U0',
+  '-M',
+  '--irreversible-delete',
+  '--no-color',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+  '--diff-merges=remerge',
+  '--format=%x00%H%x00%B%x00',
+];
+
+/**
+ * The push scan's name call: each commit as a SOH and its id, a NUL, a
+ * newline, then its added, copied and renamed names, each ended by a NUL.
+ */
+const PUSH_NAME_ARGS = [
+  '--no-replace-objects',
+  '-c',
+  'core.quotePath=false',
+  '-c',
+  'log.showRoot=true',
+  'log',
+  '--no-show-signature',
+  '--name-only',
+  '-z',
+  '--diff-filter=ACR',
+  '-M',
+  '--diff-merges=remerge',
+  '--format=%x01%H',
+];
+
 const USAGE =
-  'usage: node scripts/_lib/private-content.mjs [--files <path>...]';
+  'usage: node scripts/_lib/private-content.mjs [--files <path>... | --push <remote>]';
 
 // --- Rule A ---------------------------------------------------------------
 
@@ -465,6 +581,22 @@ export function scanPaths(paths, scanner) {
 const BINARY_SNIFF_BYTES = 8000;
 
 /**
+ * The findings in every line of `text`, as `{ file, shown, line, rule, masked }`
+ * with `file` and `shown` as given (`line` counts from 1).
+ */
+function scanLines(text, file, shown, scanner) {
+  return text.split('\n').flatMap((lineText, index) =>
+    distinct(scanner.scanLine(lineText)).map(({ rule, masked }) => ({
+      file,
+      shown,
+      line: index + 1,
+      rule,
+      masked,
+    })),
+  );
+}
+
+/**
  * The findings in whole files: each path, and every line of each text file.
  * A binary file's contents are skipped. Throws, naming the file, for one that
  * cannot be read.
@@ -483,18 +615,12 @@ export function scanFiles(files, scanner) {
       });
     }
     const scannedPath = scanPath(file, scanner);
-    const { shown } = scannedPath;
     const findings = pathFindings(file, scannedPath);
     if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return findings;
-    bytes
-      .toString('utf8')
-      .split('\n')
-      .forEach((text, index) => {
-        for (const { rule, masked } of distinct(scanner.scanLine(text))) {
-          findings.push({ file, shown, line: index + 1, rule, masked });
-        }
-      });
-    return findings;
+    return [
+      ...findings,
+      ...scanLines(bytes.toString('utf8'), file, scannedPath.shown, scanner),
+    ];
   });
 }
 
@@ -518,54 +644,452 @@ export function scanStaged(scanner) {
   return [...scanDiff(diff, scanner), ...scanPaths(names, scanner)];
 }
 
+// --- The push scan --------------------------------------------------------
+
+/** A full object id, as git prints it in a pre-push line and in the log. */
+const OBJECT_ID = /^[0-9a-f]{40}$/;
+
+/** The id git writes for "no object": a ref that is new, or one being deleted. */
+const isZeroId = (id) => /^0{40}$/.test(id);
+
+/** What a commit message is called in a finding, where a file name would be. */
+const MESSAGE = '(message)';
+
+/** What the name call prints before each commit id: a SOH (%x01 in PUSH_NAME_ARGS). */
+const NAME_MARK = '\u0001';
+
+/**
+ * The refs of a push, from git's pre-push stdin: one line a ref, `<local ref>
+ * <local sha> <remote ref> <remote sha>`. The local ref is what was typed, so
+ * it can hold spaces (`main@{2 hours ago}`); the last three fields are the
+ * rest. Throws on a line that does not have that shape.
+ *
+ * @param {string} stdinText
+ * @returns {Array<{ localRef: string, localSha: string, remoteRef: string, remoteSha: string }>}
+ */
+export function parsePushRefs(stdinText) {
+  const refs = [];
+  for (const line of stdinText.split(/\r?\n/)) {
+    if (line === '') continue;
+    const fields = line.split(' ');
+    const [localSha, remoteRef, remoteSha] = fields.slice(-3);
+    if (
+      fields.length < 4 ||
+      !OBJECT_ID.test(localSha) ||
+      !OBJECT_ID.test(remoteSha)
+    ) {
+      throw new Error(`unexpected pre-push line (${fields.length} fields)`);
+    }
+    refs.push({
+      localRef: fields.slice(0, -3).join(' '),
+      localSha,
+      remoteRef,
+      remoteSha,
+    });
+  }
+  return refs;
+}
+
+/**
+ * What to do about a log the scan cannot read when a file holds a NUL: git
+ * reads a file as text unless a NUL is among its first 8000 bytes, so one with
+ * a NUL later puts NULs in the diff, and the person who pushes would have no
+ * way to act on "the fields do not group in threes".
+ */
+const NUL_ADVICE =
+  'A file in the push probably holds a NUL byte past its first 8000 bytes: mark it `binary` (or `-diff`) in .gitattributes, then push again.';
+
+/** The error for a log that is not the shape this scan reads: it blocks. */
+const unrecognizedLog = (why, advice = '') =>
+  new Error(
+    advice === ''
+      ? `unrecognized git log output: ${why}`
+      : `unrecognized git log output: ${why}. ${advice}`,
+  );
+
+/**
+ * The commits of the log call (PUSH_LOG_ARGS), as `{ sha, message, diff }`.
+ * Each commit is NUL, id, NUL, message, NUL and the diff, so the output splits
+ * on NUL into a leading empty field and groups of three. A file whose first NUL
+ * comes after the 8000 bytes git looks at can still put NULs in a diff; they
+ * shift the groups, and the parser blocks when the fields do not group in
+ * threes or an id field is not a full sha, saying what to do about such a file
+ * (NUL_ADVICE). Throws on any other shape.
+ *
+ * @param {string} text
+ * @returns {Array<{ sha: string, message: string, diff: string }>}
+ */
+export function parsePushLog(text) {
+  if (text === '') return [];
+  const parts = text.split('\0');
+  if (parts[0] !== '') throw unrecognizedLog('text before the first commit');
+  if ((parts.length - 1) % 3 !== 0) {
+    throw unrecognizedLog('the fields do not group in threes', NUL_ADVICE);
+  }
+  const commits = [];
+  for (let at = 1; at < parts.length; at += 3) {
+    const [sha, message, diff] = parts.slice(at, at + 3);
+    if (!OBJECT_ID.test(sha)) {
+      throw unrecognizedLog('a commit id is not a sha', NUL_ADVICE);
+    }
+    commits.push({ sha, message, diff });
+  }
+  return commits;
+}
+
+/**
+ * The names of the name call (PUSH_NAME_ARGS), by commit id: each commit is a
+ * SOH and its id, a NUL, then the names each ended by a NUL, the first after
+ * the newline git prints. A commit with no names does not appear. Throws on a
+ * shape it does not know.
+ *
+ * @param {string} text
+ * @returns {Map<string, string[]>}
+ */
+export function parsePushNames(text) {
+  const names = new Map();
+  let current;
+  let afterRecord = false;
+  for (const token of text.split('\0')) {
+    if (token.startsWith(NAME_MARK) && OBJECT_ID.test(token.slice(1))) {
+      current = [];
+      names.set(token.slice(1), current);
+      afterRecord = true;
+      continue;
+    }
+    if (token === '') continue;
+    if (current === undefined)
+      throw unrecognizedLog('a name before any commit');
+    let name = token;
+    if (afterRecord) {
+      if (!name.startsWith('\n')) {
+        throw unrecognizedLog('no newline before the first name');
+      }
+      name = name.slice(1);
+      afterRecord = false;
+    }
+    if (name !== '') current.push(name);
+  }
+  for (const [id, list] of names) if (list.length === 0) names.delete(id);
+  return names;
+}
+
+/**
+ * Why `remote` cannot be scanned against, with what to do; undefined when it
+ * can. The scan needs to know what the remote already has, and it learns that
+ * from the remote-tracking refs of a configured remote. The reason never
+ * repeats the name: a URL can hold a password.
+ *
+ * @param {string} remote
+ * @returns {{ reason: string, remedy: string } | undefined}
+ */
+function remoteProblem(remote) {
+  const configured = git(['remote'], process.env).split(/\r?\n/);
+  if (!configured.includes(remote)) {
+    return {
+      reason:
+        'the push was given a URL, or a name that is not a configured remote, so the scan cannot tell which commits are already public.',
+      remedy:
+        'Push through a configured remote instead (git remote lists them), for example git push origin <branch>.',
+    };
+  }
+  const tracking = git(
+    [
+      'for-each-ref',
+      '--count=1',
+      '--format=%(refname)',
+      `refs/remotes/${remote}`,
+    ],
+    process.env,
+  );
+  if (tracking.trim() === '') {
+    return {
+      reason: `${remote} has no remote-tracking branch in this clone (never fetched, or empty), so the scan cannot tell which commits are already public.`,
+      remedy: `Run git fetch ${remote} first, then push again.`,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * The commit the push starts from, by id, for the remedy: the merge base of
+ * the pushed tip and the remote's old commit when that commit is here, else of
+ * the tip and the remote's main. '' when git cannot say (no such ref, no common
+ * ancestor): the remedy is advice, so that never hides the findings.
+ */
+function resetBase(remote, localSha, remoteSha, remoteHere) {
+  const other = remoteHere ? remoteSha : `refs/remotes/${remote}/main`;
+  try {
+    return git(['merge-base', localSha, other], process.env, {
+      okStatuses: [0, 1],
+    }).trim();
+  } catch (error) {
+    if (error instanceof GitError) return '';
+    throw error;
+  }
+}
+
+const MADE_UP = 'with made-up names and ids';
+
+const BRANCH_PREFIX = 'refs/heads/';
+
+/**
+ * The full name of the checked-out branch; '' for a detached HEAD (git exits 1
+ * for it, a GitError here) and when git cannot say: the remedy is advice, so
+ * that never hides the findings.
+ */
+function checkedOutRef() {
+  try {
+    return git(['symbolic-ref', '--quiet', 'HEAD'], process.env).trim();
+  } catch (error) {
+    if (error instanceof GitError) return '';
+    throw error;
+  }
+}
+
+/**
+ * What to do before the advice of pushRemedy when the pushed ref is not what
+ * is checked out: `git commit --amend` and `git reset --soft` act on the
+ * checked-out branch, so after `git push origin topic` from main, or a push of
+ * a tag or of `HEAD~2:refs/heads/x`, they would rewrite the wrong commits.
+ * '' when the pushed ref is HEAD or the checked-out branch. The ref name is
+ * what the pre-push line holds, as for the remote ref in the report.
+ */
+function checkoutStep(localRef, localSha) {
+  if (localRef === 'HEAD' || localRef === checkedOutRef()) return '';
+  if (localRef.startsWith(BRANCH_PREFIX)) {
+    const branch = localRef.slice(BRANCH_PREFIX.length);
+    return `These commits are on ${branch}, not on the checked-out branch: run git switch ${branch} first. `;
+  }
+  return `These commits are ${localRef}, not a checked-out branch: put a branch on them first (git switch -c <new-branch> ${localSha}). `;
+}
+
+/** What to change, for the findings of one ref. */
+function pushRemedy({
+  findings,
+  tip,
+  remote,
+  localRef,
+  localSha,
+  remoteSha,
+  remoteHere,
+}) {
+  const step = checkoutStep(localRef, localSha);
+  if (findings.every(({ sha }) => sha === tip)) {
+    return `${step}Only the last commit is affected: amend it (git commit --amend) ${MADE_UP}, then push again.`;
+  }
+  const base = resetBase(remote, localSha, remoteSha, remoteHere);
+  return base === ''
+    ? `${step}Change those commits before pushing: git reset --soft to the last commit the remote already has, then commit again ${MADE_UP}.`
+    : `${step}Change those commits before pushing: git reset --soft ${base}, then commit again ${MADE_UP}, then push again.`;
+}
+
+/**
+ * The commits one ref of the push sends: the pushed tip first.
+ *
+ * @returns {{ listed: string[][], range: string[], remoteHere: boolean }}
+ */
+function pushedCommits(remote, { localSha, remoteSha }) {
+  const remoteHere = !isZeroId(remoteSha) && hasCommit(remoteSha, process.env);
+  // `^<remote sha>` goes before --not, which flips every ^ after it.
+  const range = [
+    localSha,
+    ...(remoteHere ? [`^${remoteSha}`] : []),
+    '--not',
+    `--remotes=${remote}`,
+    '--',
+  ];
+  const listed = git(
+    ['--no-replace-objects', 'rev-list', '--topo-order', '--parents', ...range],
+    process.env,
+  )
+    .split(/\r?\n/)
+    .filter((line) => line !== '')
+    .map((line) => line.split(' '));
+  return { listed, range, remoteHere };
+}
+
+/** The findings in one ref of the push, as a list of blocks (none when it is clean). */
+function scanPushedRef(remote, ref, scanner) {
+  const { localRef, localSha, remoteRef, remoteSha } = ref;
+  // rev-list prints nothing, and exits 0, for a tree, a blob or a tag on one:
+  // the push would pass with its content unread. `^{commit}` peels a tag on a
+  // commit, so a normal tag is still scanned.
+  if (!hasCommit(localSha, process.env)) {
+    return [
+      {
+        kind: 'problem',
+        ref: remoteRef,
+        reason: `${remoteRef} would send an object that is not a commit (a tree or a blob, or a tag on one), which the scan cannot read.`,
+        remedy: 'Push a commit, or a tag on a commit.',
+      },
+    ];
+  }
+  const { listed, range, remoteHere } = pushedCommits(remote, ref);
+  if (listed.length === 0) return [];
+  // sha plus three parents: git's remerge diff skips an octopus merge.
+  if (listed.some((ids) => ids.length > 3)) {
+    return [
+      {
+        kind: 'problem',
+        ref: remoteRef,
+        reason: `${remoteRef} would send an octopus merge (three or more parents), whose own edits git's remerge diff cannot show, so the scan cannot read it.`,
+        remedy: 'Redo that merge as two-parent merges, then push again.',
+      },
+    ];
+  }
+  const commits = parsePushLog(git([...PUSH_LOG_ARGS, ...range], process.env));
+  const names = parsePushNames(git([...PUSH_NAME_ARGS, ...range], process.env));
+  const expected = new Set(listed.map(([id]) => id));
+  if (
+    commits.length !== expected.size ||
+    [...commits.map(({ sha }) => sha), ...names.keys()].some(
+      (id) => !expected.has(id),
+    )
+  ) {
+    throw new Error(
+      `git log listed commits that are not the commits git rev-list named. ${NUL_ADVICE}`,
+    );
+  }
+  const findings = commits.flatMap(({ sha, message, diff }) =>
+    [
+      ...scanDiff(diff, scanner),
+      ...scanPaths(names.get(sha) ?? [], scanner),
+      ...scanLines(message, MESSAGE, MESSAGE, scanner),
+    ].map((finding) => ({ sha, ...finding })),
+  );
+  if (findings.length === 0) return [];
+  const [tip] = listed[0];
+  const remedy = pushRemedy({
+    findings,
+    tip,
+    remote,
+    localRef,
+    localSha,
+    remoteSha,
+    remoteHere,
+  });
+  return [{ kind: 'findings', ref: remoteRef, findings, remedy }];
+}
+
+/**
+ * The blocks for a push: what stops it, in two kinds. `{ kind: 'problem', ref?,
+ * reason, remedy }` is a push it cannot scan (a URL, a remote with nothing
+ * fetched, an octopus merge, a ref that points at a tree, a blob or a tag on
+ * one). `{ kind: 'findings', ref, findings, remedy }` is
+ * a ref whose commits hold a private value; each finding is `{ sha, file,
+ * shown, line, rule, masked }`. None when the push is clean. Throws on a git
+ * failure or a line or log it cannot read.
+ *
+ * @param {string} remote The remote's name, git's first argument to the hook.
+ * @param {string} stdinText Git's pre-push lines.
+ * @param {ReturnType<typeof createScanner>} scanner
+ */
+export function scanPush(remote, stdinText, scanner) {
+  const refs = parsePushRefs(stdinText).filter(
+    ({ localSha }) => !isZeroId(localSha),
+  );
+  if (refs.length === 0) return [];
+  const problem = remoteProblem(remote);
+  if (problem) return [{ kind: 'problem', ...problem }];
+  return refs.flatMap((ref) => scanPushedRef(remote, ref, scanner));
+}
+
 // --- The command ----------------------------------------------------------
 
 const WHAT = { A: 'home-folder path', B: 'Claude Code transcript id' };
 
+/** A finding as one report line, without its indent. */
+const describeFinding = ({ line, rule, masked, shown }) =>
+  line === null
+    ? `${shown}  rule ${rule}: ${WHAT[rule]} (${masked}), in the file name`
+    : `${shown}:${line}  rule ${rule}: ${WHAT[rule]} (${masked})`;
+
+/** `  ... and N more` when the list was cut at MAX_SHOWN, else nothing. */
+const moreLines = (count) =>
+  count > MAX_SHOWN ? [`  ... and ${count - MAX_SHOWN} more`] : [];
+
 /** The report of a block: one line a finding, at most MAX_SHOWN of them. */
 function report(findings) {
   const count = findings.length;
-  const lines = [
+  return [
     `private-content: commit blocked, ${count} private value${count === 1 ? '' : 's'} found:`,
     ...findings
       .slice(0, MAX_SHOWN)
-      .map(({ line, rule, masked, shown }) =>
-        line === null
-          ? `  ${shown}  rule ${rule}: ${WHAT[rule]} (${masked}), in the file name`
-          : `  ${shown}:${line}  rule ${rule}: ${WHAT[rule]} (${masked})`,
+      .map((finding) => `  ${describeFinding(finding)}`),
+    ...moreLines(count),
+    'Use made-up names and ids, then commit again.',
+  ].join('\n');
+}
+
+/** The report of one push block, as `scanPush` returns it. */
+function pushBlockReport(block) {
+  if (block.kind === 'problem') {
+    return `private-content: push blocked, ${block.reason}\n${block.remedy}`;
+  }
+  const count = block.findings.length;
+  return [
+    `private-content: push blocked, ${count} private value${count === 1 ? '' : 's'} found in what it sends to ${block.ref}:`,
+    ...block.findings
+      .slice(0, MAX_SHOWN)
+      .map(
+        ({ sha, ...finding }) =>
+          `  ${sha.slice(0, 10)} ${describeFinding(finding)}`,
       ),
-  ];
-  if (count > MAX_SHOWN) lines.push(`  ... and ${count - MAX_SHOWN} more`);
-  lines.push('Use made-up names and ids, then commit again.');
-  return lines.join('\n');
+    ...moreLines(count),
+    block.remedy,
+  ].join('\n');
+}
+
+/**
+ * What argv asks for: the staged diff, `--files <path>...` or `--push
+ * <remote>`; undefined for anything else.
+ */
+function parseMode(argv) {
+  if (argv.length === 0) return { kind: 'staged' };
+  if (argv[0] === '--files' && argv.length > 1) {
+    return { kind: 'files', files: argv.slice(1) };
+  }
+  if (argv[0] === '--push' && argv.length === 2 && argv[1] !== '') {
+    return { kind: 'push', remote: argv[1] };
+  }
+  return undefined;
 }
 
 /**
  * Run the check for `argv` (the arguments after the script name); returns the
- * exit code. Prints nothing when it passes.
+ * exit code. Prints nothing when it passes. `--push` reads git's ref lines from
+ * stdin.
  *
  * @param {string[]} argv
  * @returns {number}
  */
 export function main(argv) {
-  const filesMode = argv[0] === '--files';
-  const files = filesMode ? argv.slice(1) : [];
-  if ((filesMode && files.length === 0) || (!filesMode && argv.length > 0)) {
+  const mode = parseMode(argv);
+  if (mode === undefined) {
     process.stderr.write(`private-content: ${USAGE}\n`);
     return 1;
   }
   try {
     const scanner = createScanner();
-    const findings = filesMode
-      ? scanFiles(files, scanner)
-      : scanStaged(scanner);
+    if (mode.kind === 'push') {
+      const blocks = scanPush(mode.remote, readFileSync(0, 'utf8'), scanner);
+      if (blocks.length === 0) return 0;
+      process.stderr.write(`${blocks.map(pushBlockReport).join('\n')}\n`);
+      return 1;
+    }
+    const findings =
+      mode.kind === 'files'
+        ? scanFiles(mode.files, scanner)
+        : scanStaged(scanner);
     if (findings.length === 0) return 0;
     process.stderr.write(`${report(findings)}\n`);
     return 1;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    const what = mode.kind === 'push' ? 'push' : 'commit';
     process.stderr.write(
-      `private-content: commit blocked, the check failed: ${reason}\n`,
+      `private-content: ${what} blocked, the check failed: ${reason}\n`,
     );
     return 1;
   }

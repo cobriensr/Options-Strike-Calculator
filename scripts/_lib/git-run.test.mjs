@@ -18,6 +18,7 @@ import {
   LOCAL_ENV_VARS,
   git,
   gitEnv,
+  hasCommit,
   runGit,
 } from './git-run.mjs';
 import {
@@ -241,6 +242,65 @@ describe('runGit', () => {
 
   it('throws a TypeError when env is missing, instead of using process.env', () => {
     expectMissingEnv(thrownBy(() => runGit(['--version'], undefined)));
+  });
+});
+
+describe('hasCommit', () => {
+  /** A made-up id that no repository holds. */
+  const ABSENT = '0123456789abcdef0123456789abcdef01234567';
+
+  /**
+   * A scratch repository with one commit; returns its env (GIT_DIR aims git at
+   * it) and the commit's id. Fixture commits share one date, so two repos with
+   * the same message would share the commit's id too.
+   */
+  function repoWithCommit(message = 'one') {
+    const dir = makeTempDir('git-run-commit-');
+    scratchGit(dir, 'init', '-q');
+    scratchGit(dir, 'commit', '--allow-empty', '-q', '-m', message);
+    return {
+      env: cleanEnv({ GIT_DIR: path.join(dir, '.git') }),
+      id: scratchGit(dir, 'rev-parse', 'HEAD'),
+      dir,
+    };
+  }
+
+  it('is true for a commit the repository holds', () => {
+    const { env, id } = repoWithCommit();
+
+    expect(hasCommit(id, env)).toBe(true);
+  });
+
+  it('is false for an id the repository lacks, and for an object that is not a commit', () => {
+    const { env, dir } = repoWithCommit();
+    const blob = scratchGit(dir, 'hash-object', '-w', '--stdin');
+
+    expect(hasCommit(ABSENT, env)).toBe(false);
+    expect(hasCommit(blob, env)).toBe(false);
+  });
+
+  it('reads the object as it is, not through a replace ref that turns a blob into a commit', () => {
+    // pack-objects sends the blob, so the answer must be that it is no commit.
+    const { env, id, dir } = repoWithCommit();
+    const blob = scratchGit(dir, 'hash-object', '-w', '--stdin');
+    scratchGit(dir, 'replace', '-f', blob, id);
+
+    expect(hasCommit(blob, env)).toBe(false);
+  });
+
+  it('asks the repository of the env it is given, not process.env', () => {
+    const { env, id } = repoWithCommit();
+    const other = repoWithCommit('two');
+
+    // The id is in `env`'s repository only; another repository's env says no.
+    expect(hasCommit(id, env)).toBe(true);
+    expect(hasCommit(id, other.env)).toBe(false);
+  });
+
+  it('throws a GitError, and does not answer false, when there is no repository to ask', () => {
+    const env = cleanEnv({ GIT_DIR: makeTempDir('git-run-no-repo-') });
+
+    expect(thrownBy(() => hasCommit(ABSENT, env))).toBeInstanceOf(GitError);
   });
 });
 

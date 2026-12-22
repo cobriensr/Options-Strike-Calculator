@@ -134,7 +134,7 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 
 **Commit gate.** `.githooks/pre-commit` blocks a Claude commit that the last passing `npm run review` didn't cover, and says why. Re-run the review and commit again. Specs: `docs/superpowers/specs/commit-gate-2026-10-28.md`, `gate-lock-2026-11-21.md` and `2026-12-04-gate-tiers-design.md` in the same folder.
 
-- Hooks need `git config core.hooksPath .githooks` once per clone.
+- Hooks need `git config core.hooksPath .githooks` once per clone. The push scan needs two more `git config` lines and a `git hook list pre-push` check, also once per clone: `scripts/README.md`, "Push scan setup". Pre-commit warns while they're missing.
 - One gate runs at a time across every worktree and session, so yours may wait its turn. If it gives up after 120 min, tell the owner; never stop another session's process.
 
 **CPU load (owner rule).** The owner works on this machine while sessions and subagents run.
@@ -175,7 +175,7 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 ### Testing
 
 - **No test touches a real database, production store or outside host.** Guards in each suite's setup fail the run that tries (sidecar's covers databases only). Use pglite or `vi.mock`; a new suite or client extends its guard. Known gaps: `docs/superpowers/specs/tests-no-db-2026-11-04.md`.
-- Test data is made up: never copy a real session's payload, id or home path into a fixture. `.githooks/pre-commit` blocks the home path and real transcript ids.
+- Test data is made up: never copy a real session's payload, id or home path into a fixture. `.githooks/pre-commit` blocks the home path and real transcript ids, and the push scan (`.githooks/private-content-push.sh`) checks the same in everything a push sends.
 - **Where tests live.** Frontend tests mostly in `src/__tests__/` (some in a hook's or component's own `__tests__/`), backend in `api/__tests__/`, E2E in `e2e/`. Name them `.test.ts(x)` (unit) or `.spec.ts` (E2E).
 - **Cron tests** mock the DB module with a factory, `vi.mock('../_lib/db.js', () => ({ getDb: vi.fn(() => mockSql), … }))`, queue `mockSql.mockResolvedValueOnce` in the handler's query order, and set `CRON_SECRET`.
 - **E2E selectors** are semantic: `getByRole`, `getByLabel`, `data-testid`.

@@ -16,7 +16,10 @@
 #     rebase) and any repo that holds no such script. A replayed line was
 #     checked only if its own commit ran this step: one made without the script
 #     (a branch cut before it landed) or with the hooks skipped was never
-#     checked. What it checks, and what it cannot: the script's header.
+#     checked at commit time. The push scan (.githooks/private-content-push.sh,
+#     a config hook) checks it when it is pushed. This step also warns, on
+#     every commit, when that scan is not registered in the clone. What it
+#     checks, and what it cannot: the script's header.
 #  1. Spec review: blocks a commit that adds a spec or plan under
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits
@@ -50,11 +53,21 @@ if [ -f scripts/format-staged.mjs ]; then node scripts/format-staged.mjs; fi
 # prints nothing when it passes. Without node on the hook's PATH (a GUI git
 # client that does not load the shell profile, say) it is skipped with a line
 # on stderr, as .githooks/pre-push does, rather than blocking every commit.
+# It then checks that the push scan is registered (a config hook, set up once
+# per clone, in the shared git config): a fresh clone, a removed config section
+# or a git older than 2.54 all turn the scan off without a word, and nothing
+# else would notice. `git hook list pre-push` prints a registered hook by its
+# bare name and a disabled one as `disabled<TAB>name`, so a whole-line match
+# counts only an enabled one; on a git with no `git hook list` the command
+# fails, which counts as missing. The commit goes ahead either way.
 if [ -f scripts/_lib/private-content.mjs ]; then
   if command -v node >/dev/null 2>&1; then
     node scripts/_lib/private-content.mjs || exit 1
   else
     echo 'pre-commit: node not found, private-content check skipped' >&2
+  fi
+  if ! git hook list pre-push 2>/dev/null | grep -qx private-content-push; then
+    echo 'pre-commit: the push scan is not registered in this clone, so pushes go out unscanned; see "Push scan setup" in scripts/README.md' >&2
   fi
 fi
 

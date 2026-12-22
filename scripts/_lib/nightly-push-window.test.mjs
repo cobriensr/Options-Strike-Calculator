@@ -33,6 +33,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { NODE_OPTIONS } from './clock-preload.fixtures.mjs';
 import {
   imageSources,
   inBlockedWindow,
@@ -800,17 +801,9 @@ describe('.githooks/pre-push in this repo', () => {
 });
 
 describe('git push through the real hook', () => {
-  /**
-   * The hook's node process gets a fixed clock: a preload that makes
-   * `new Date()` and Date.now() answer FIXED_NOW_MS. The only way to run the
-   * unchanged entry inside or outside the window whatever the time of day.
-   */
-  const CLOCK_PRELOAD =
-    'const t=Number(process.env.FIXED_NOW_MS);const D=Date;' +
-    'globalThis.Date=class extends D{constructor(...a){super(...(a.length?a:[t]))}' +
-    'static now(){return t}};';
-  const NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(CLOCK_PRELOAD)}`;
-
+  // The hook's node process gets a fixed clock (NODE_OPTIONS and FIXED_NOW_MS
+  // in hookedPush below): the only way to run the unchanged entry inside or
+  // outside the window whatever the time of day.
   let work;
   let base;
   let remote;

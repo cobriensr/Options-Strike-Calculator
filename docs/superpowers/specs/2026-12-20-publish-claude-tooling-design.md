@@ -167,18 +167,19 @@ Only Phase 3's push depends on it: Phase 2's Tasks 2–4 sit on a branch that no
 
 ```sh
 git config --local hook.private-content-push.event pre-push
-git config --local hook.private-content-push.command 'sh "$(git rev-parse --path-format=absolute --git-common-dir)/../.githooks/private-content-push.sh"'
+git config --local hook.private-content-push.command 'f() { p="$(git rev-parse --path-format=absolute --git-common-dir)/../.githooks/private-content-push.sh"; if [ -f "$p" ]; then sh "$p" "$@"; else echo "pre-push: the push scan (.githooks/private-content-push.sh) is missing from the main folder, push refused; put the main folder back on main" >&2; exit 1; fi; }; f'
 git hook list pre-push   # must list private-content-push
 ```
 
 - Every linked worktree reads the same `.git/config`, so every push from the main folder or any worktree runs the scan, whatever the pushed branch holds.
 - Git runs config hooks first, then the hooks folder's own `pre-push` (the nightly window check, unchanged). Each gets git's arguments and the full ref list on stdin. A non-zero exit from either refuses the push.
-- From any worktree, `--git-common-dir` is the main folder's `.git`, so the command always runs the main folder's wrapper and scanner. They're as current as the main folder, which `main-ff-after-push.sh` fast-forwards after each push. If they're missing, as when the main folder has another branch checked out, the command fails and the push is refused.
+- From any worktree, `--git-common-dir` is the main folder's `.git`, so the command always runs the main folder's wrapper and scanner. They're as current as the main folder, which `main-ff-after-push.sh` fast-forwards after each push. If the wrapper is missing, as when the main folder has a branch from before 1b checked out, the command prints one line naming the push scan and the fix (put the main folder back on main) and exits 1, so the push is refused. A bare `sh <missing file>` would refuse too, but with only sh's "No such file or directory", which names nothing. (Without the test, the owner or a session would have a push that fails and no clue why.)
+- Git appends `"$@"` (the remote's name and URL) to the end of a config hook's command. A command that ends in `fi` would then be a syntax error, so the command defines a function and ends by calling it: `f` becomes `f "$@"`, and the function passes them on to the wrapper.
 - `--local` only. A global entry would run in every repository on the machine, the tests' scratch repositories included.
 - A git older than 2.54 ignores the entry without a word. That's why the setup ends with `git hook list`.
-- Checked on this machine, in scratch repositories, on 2026-12-21:
+- Checked on this machine, in scratch repositories, on 2026-12-21. These hand checks ran with the earlier one-line form of the command (`sh "$(git rev-parse --path-format=absolute --git-common-dir)/../.githooks/private-content-push.sh"`). The spawn tests cover the current function form: `setupConfig` registers the very line `scripts/README.md` gives, and the cases push for real, from the main folder and from a linked worktree.
   - In a real `git push` with both a config hook and a hooks-folder `pre-push` installed, both got the arguments and every ref line. When the config hook exited 1, the hooks-folder hook still ran, and the push was refused.
-  - From a linked worktree whose branch had no hooks folder, the command above found the main folder's script, got `origin <url>` as its arguments and every ref line on stdin, and its exit 1 refused the push.
+  - From a linked worktree whose branch had no hooks folder, the one-line command found the main folder's script, got `origin <url>` as its arguments and every ref line on stdin, and its exit 1 refused the push.
   - `git hook run --to-stdin=<file> pre-push -- <remote> <url>` runs the same hooks from a file of ref lines.
 
 **`node` missing (owner decision).** The push is refused. The wrapper prints one line saying node wasn't found, so the scan can't run, and exits 1. Pre-commit keeps its skip-with-warning (owner question 2): a push is the last check before content goes public.
@@ -237,7 +238,10 @@ It prints nothing on a pass. Any failure (a git error, an unreadable projects fo
 - Annotated tag messages aren't scanned. The commits a tag points at are.
 - A push to a URL, to a remote never fetched or to a remote with no branches is blocked, not scanned.
 - A push whose set holds an octopus merge is blocked, not scanned.
-- Merges are read through git's remerge diff. Git's docs say its output, and how it interacts with other options, may change. An output the parser doesn't recognize blocks. A change in which file names a merge lists would only narrow coverage, and the merge-added-file spawn case below catches it.
+- A push of a ref that points at no commit (a tree or a blob, or a tag on one) is blocked, not scanned. `git rev-list` prints nothing and exits 0 for such an object, so without the check the push would pass with its content unread. The check is `rev-parse --verify --quiet <local sha>^{commit}`, which peels an annotated tag on a commit, so a normal tag is still scanned.
+- A file with a NUL byte past its first 8000 bytes, which git still takes for text, puts the NUL in the diff and breaks the log's framing. The push is blocked with the advice to mark the file `binary` (or `-diff`) in `.gitattributes`, and a file marked that way is then not read.
+- Merges are read through git's remerge diff. Git's docs say its output, and how it interacts with other options, may change. The scan checks the framing of what git prints, not each line: the NUL-separated records group in threes with a full sha for each id, the commits listed are the commits `git rev-list` named, and the name list has its shape. It skips a diff line it doesn't know without a word. So a change to what a merge prints could narrow coverage unseen, and the merge spawn cases (a clean merge that brings in a public leak, a conflicted merge's resolution, a merge-added file) are the canary: they run with the scripts tests on a git that has config hooks, and fail first.
+- The scan reads the objects as they are: every git call that reads an object takes `--no-replace-objects` as a global option, because `pack-objects` sends objects without applying `refs/replace/*`. That is the `rev-list` call, the two `log` calls, and the two `rev-parse --verify --quiet <sha>^{commit}` checks (`hasCommit` in `git-run.mjs`: the pushed commit is a commit, the remote's commit is here). Without it on the check, `git replace -f <blob> <commit>` would make a blob read as a commit, the `rev-list` would list nothing, and the push would go out unread. The nightly window guard's `hasCommit` call gets it too.
 
 **Tests (R4 included).** Unit tests:
 
@@ -275,6 +279,10 @@ Cases:
 - a clean push: passes with empty stderr;
 - the owner's case: a push from a linked worktree whose branch has no `private-content.mjs`, no wrapper and no hooks folder is still scanned, and a leak blocks it;
 - the second hook still gets the ref lines. The repo's real `.githooks/pre-push` is installed, with no bypass, and the clock is set inside the nightly window by the shared preload fixture. A clean commit that touches a nightly watch path is pushed. The scan stays silent, and the nightly check refuses, naming the path. If git fed stdin only to the first hook, the nightly check would read nothing and pass;
+- a lightweight tag on a blob that holds a leak: blocked, since the object is no commit;
+- a replace ref that shows a clean twin of a leaking commit: the leak is still found;
+- a file with a NUL past its first 8000 bytes: blocked with the `.gitattributes` advice, and passes once the file is marked `binary`;
+- the main folder holds no wrapper, from the main folder and from a linked worktree: the push is refused with the command's one line, not sh's "No such file or directory";
 - `node` missing from PATH: the push is refused with the wrapper's line;
 - the lost-setup warning, through the real pre-commit: with the entry missing, a clean commit prints the one warning line and succeeds. With it registered, a clean commit's stderr stays empty. Phase 1's existing pre-commit cases register the entry, so their empty-stderr checks hold. On a git without config hooks, they expect the warning line instead.
 
@@ -282,8 +290,9 @@ Cases:
 
 1. Land 1b on main. Its own push isn't scanned, since the entry isn't registered yet; its content passed pre-commit's scan.
 2. Check the main folder fast-forwarded and holds the wrapper and the `--push` mode.
-3. Register the entry in this clone with the setup lines. From then on every session's next push runs it, which is the owner's choice.
-4. Verify from a worktree cut before 1b, with no commit made for the check:
+3. Before registering, run the scan read-only, from inside each worktree: `node <main folder>/scripts/_lib/private-content.mjs --push origin`, with one constructed ref line on stdin per worktree's unpushed branch (`<ref> <tip sha> refs/heads/<branch> <remote sha, or 40 zeros>`). It writes nothing and pushes nothing. Tell the owner which sessions' next push would be blocked, and for what.
+4. Register the entry in this clone with the setup lines. From then on every session's next push runs it, which is the owner's choice.
+5. Verify from a worktree cut before 1b, with no commit made for the check:
    - `git hook list pre-push` lists the entry;
    - `git hook run --to-stdin=<file> pre-push -- origin <url>`, with a line for that branch's unpushed commits, passes;
    - the same run with a URL as the remote name blocks, with the URL remedy. That proves the scan ran in that worktree. The spawn tests cover the leak cases.

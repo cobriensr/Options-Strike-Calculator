@@ -10,9 +10,11 @@
  * three modules the guard reaches out to are mocked at their module boundary:
  * `node:os` (the user name and the home folder), `node:child_process` (the git
  * calls) and, as a call counter that still reads the real files, `node:fs`
- * (`readdirSync`, to show when the transcript folder is read). Nothing here
- * starts git: the real hook, git config and git's own diff output are in
- * private-content.hook.test.mjs, which is why this file stays in scripts-main.
+ * (`readdirSync`, to show when the transcript folder is read; `readFileSync`,
+ * which answers file descriptor 0, git's stdin of `--push`, with the text a
+ * test gives it). Nothing here starts git: the real hook, git config and
+ * git's own diff output are in private-content.hook.test.mjs, which is why
+ * this file stays in scripts-main.
  *
  * Every user name and id below is made up. A path-shaped fixture is built from
  * the mocked user name at run time, so no real name sits in this file.
@@ -22,6 +24,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -41,9 +44,13 @@ import {
   createScanner,
   main,
   parseAddedLines,
+  parsePushLog,
+  parsePushNames,
+  parsePushRefs,
   scanDiff,
   scanFiles,
   scanPaths,
+  scanPush,
   scanStaged,
 } from './private-content.mjs';
 
@@ -55,8 +62,15 @@ vi.mock('node:os', async (importOriginal) => ({
 vi.mock('node:child_process', () => ({ spawnSync: vi.fn() }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+  return {
+    ...actual,
+    readdirSync: vi.fn(actual.readdirSync),
+    readFileSync: vi.fn(actual.readFileSync),
+  };
 });
+
+/** The real readFileSync, which the mocked one falls back to for every file. */
+const { readFileSync: realReadFileSync } = await vi.importActual('node:fs');
 
 /** The mocked user name, and the folder name the mocked home ends in. */
 const NAME = 'quill-tester';
@@ -98,6 +112,13 @@ beforeEach(() => {
   userInfo.mockReturnValue({ username: NAME });
   spawnSync.mockReset();
   readdirSync.mockClear();
+  readFileSync.mockReset();
+  // The one fd 0 a test may read is the stdin it gave (setStdin below): a real
+  // read would wait on the test runner's own stdin.
+  readFileSync.mockImplementation((target, ...rest) => {
+    if (target === 0) throw new Error('stdin was read');
+    return realReadFileSync(target, ...rest);
+  });
 });
 
 afterEach(() => {
@@ -994,10 +1015,1185 @@ describe('scanStaged and main, with the git calls mocked', () => {
       ['--files with no path', ['--files']],
       ['an option it does not know', ['--bogus']],
       ['a stray argument', ['somefile.txt']],
+      ['--push with no remote', ['--push']],
+      ['--push with an empty remote', ['--push', '']],
+      ['--push with a second remote', ['--push', 'origin', 'upstream']],
     ])('refuses %s, printing usage', (_label, argv) => {
       expect(main(argv)).toBe(1);
       expect(written()).toContain('usage:');
       expect(spawnSync).not.toHaveBeenCalled();
+    });
+  });
+});
+
+// --- The push scan (--push <remote>) ----------------------------------------
+
+const ZERO_ID = '0'.repeat(40);
+const sha = (digit) => digit.repeat(40);
+/** The pushed tip, the remote's old tip, a shared base and three more parents. */
+const TIP = sha('1');
+const REMOTE_OLD = sha('2');
+const BASE = sha('3');
+const PARENT_A = sha('4');
+const PARENT_B = sha('5');
+const PARENT_C = sha('6');
+
+const refLine = (localRef, localSha, remoteRef, remoteSha) =>
+  `${localRef} ${localSha} ${remoteRef} ${remoteSha}`;
+/** The one ref line most tests push: an update of main. */
+const UPDATE_MAIN = `${refLine('refs/heads/main', TIP, 'refs/heads/main', REMOTE_OLD)}\n`;
+const NEW_BRANCH = `${refLine('refs/heads/topic', TIP, 'refs/heads/topic', ZERO_ID)}\n`;
+
+/** What `git log` prints for one commit: NUL, id, NUL, message, NUL, newline, a blank line, the diff. */
+const logRecord = (id, message, diff = '') => {
+  const body = diff === '' ? '' : `\n${diff}`;
+  return `\0${id}\0${message}\0\n${body}`;
+};
+
+/** What `git log --name-only -z` prints for one commit with names. */
+const nameRecord = (id, ...names) => {
+  const list = names.map((name, index) => {
+    const newline = index === 0 ? '\n' : '';
+    return `${newline}${name}\0`;
+  });
+  return `\u0001${id}\0${list.join('')}`;
+};
+
+/** The diff of a new file that holds `lines`. */
+const addedFile = (file, ...lines) =>
+  [
+    `diff --git a/${file} b/${file}`,
+    'new file mode 100644',
+    '--- /dev/null',
+    `+++ b/${file}`,
+    `@@ -0,0 +1,${lines.length} @@`,
+    ...lines.map((line) => `+${line}`),
+    '',
+  ].join('\n');
+
+describe('parsePushRefs', () => {
+  it('reads an update, a new ref and a delete', () => {
+    expect(
+      parsePushRefs(
+        [
+          refLine('refs/heads/main', TIP, 'refs/heads/main', REMOTE_OLD),
+          refLine('refs/heads/topic', TIP, 'refs/heads/topic', ZERO_ID),
+          refLine('(delete)', ZERO_ID, 'refs/heads/old', REMOTE_OLD),
+          '',
+        ].join('\n'),
+      ),
+    ).toEqual([
+      {
+        localRef: 'refs/heads/main',
+        localSha: TIP,
+        remoteRef: 'refs/heads/main',
+        remoteSha: REMOTE_OLD,
+      },
+      {
+        localRef: 'refs/heads/topic',
+        localSha: TIP,
+        remoteRef: 'refs/heads/topic',
+        remoteSha: ZERO_ID,
+      },
+      {
+        localRef: '(delete)',
+        localSha: ZERO_ID,
+        remoteRef: 'refs/heads/old',
+        remoteSha: REMOTE_OLD,
+      },
+    ]);
+  });
+
+  it('takes the last three fields and keeps a local ref that holds spaces whole', () => {
+    expect(
+      parsePushRefs(
+        refLine('main@{2 hours ago}', TIP, 'refs/heads/main', REMOTE_OLD),
+      ),
+    ).toEqual([
+      {
+        localRef: 'main@{2 hours ago}',
+        localSha: TIP,
+        remoteRef: 'refs/heads/main',
+        remoteSha: REMOTE_OLD,
+      },
+    ]);
+  });
+
+  it('reads CRLF line ends, skips blank lines, and reads no lines as none', () => {
+    expect(
+      parsePushRefs(`\r\n${UPDATE_MAIN.trimEnd()}\r\n\r\n`).map(
+        ({ remoteRef }) => remoteRef,
+      ),
+    ).toEqual(['refs/heads/main']);
+    expect(parsePushRefs('')).toEqual([]);
+  });
+
+  it.each([
+    ['too few fields', `refs/heads/main ${TIP} refs/heads/main`],
+    ['one field', 'refs/heads/main'],
+    ['no local ref', `${TIP} refs/heads/main ${REMOTE_OLD}`],
+    [
+      'a local id that is too short',
+      refLine('refs/heads/main', TIP.slice(1), 'refs/heads/main', REMOTE_OLD),
+    ],
+    [
+      'a remote id that is not hex',
+      refLine('refs/heads/main', TIP, 'refs/heads/main', 'g'.repeat(40)),
+    ],
+    [
+      'an id in capitals',
+      refLine('refs/heads/main', TIP, 'refs/heads/main', 'A'.repeat(40)),
+    ],
+    [
+      'a line with a good line before it',
+      `${UPDATE_MAIN}refs/heads/x ${TIP} refs/heads/x\n`,
+    ],
+  ])('throws on a line with %s', (_label, text) => {
+    expect(() => parsePushRefs(text)).toThrow('unexpected pre-push line');
+  });
+});
+
+describe('parsePushLog', () => {
+  const ADDED = addedFile('src/a.ts', 'one', 'two');
+
+  it('reads the id, message and diff of each commit', () => {
+    const text =
+      logRecord(sha('a'), 'first\n\nbody\n', ADDED) +
+      logRecord(sha('b'), 'second\n');
+
+    expect(parsePushLog(text)).toEqual([
+      { sha: sha('a'), message: 'first\n\nbody\n', diff: `\n\n${ADDED}` },
+      { sha: sha('b'), message: 'second\n', diff: '\n' },
+    ]);
+    expect(parsePushLog('')).toEqual([]);
+  });
+
+  it('does not let a message line that looks like a diff header end the message or start a diff', () => {
+    const message = `fix\n\ndiff --git a/x b/x\n+++ b/evil\n@@ -0,0 +1 @@\n+/home/${NAME}/x\n`;
+    const [commit] = parsePushLog(logRecord(sha('a'), message, ADDED));
+
+    expect(commit.message).toBe(message);
+    expect(parseAddedLines(commit.diff).map(({ file }) => file)).toEqual([
+      'src/a.ts',
+      'src/a.ts',
+    ]);
+  });
+
+  it("gives a merge's remerge diff to parseAddedLines, the removed conflict markers not counted", () => {
+    const remerge = [
+      'diff --git a/a.txt b/a.txt',
+      'remerge CONFLICT (content): Merge conflict in a.txt',
+      'index ed02c90..326fb09 100644',
+      '--- a/a.txt',
+      '+++ b/a.txt',
+      '@@ -1,5 +1 @@',
+      '-<<<<<<< e3fdc0f (main change)',
+      '-main',
+      '-=======',
+      '-side',
+      '->>>>>>> e212260 (side change)',
+      '+resolved',
+      '',
+    ].join('\n');
+    const [commit] = parsePushLog(logRecord(sha('a'), 'merge\n', remerge));
+
+    expect(parseAddedLines(commit.diff)).toEqual([
+      { file: 'a.txt', line: 1, text: 'resolved' },
+    ]);
+  });
+
+  it('reads a root commit, whose diff is all additions', () => {
+    const [commit] = parsePushLog(logRecord(sha('a'), 'base\n', ADDED));
+
+    expect(parseAddedLines(commit.diff)).toHaveLength(2);
+  });
+
+  it.each([
+    ['text before the first NUL', `x${logRecord(sha('a'), 'm\n')}`],
+    ['an id that is too short', logRecord(sha('a').slice(1), 'm\n')],
+    ['an id that is not hex', logRecord('z'.repeat(40), 'm\n')],
+    ['an id in capitals', logRecord('A'.repeat(40), 'm\n')],
+    [
+      'a NUL late in a file that leaves the fields short',
+      logRecord(sha('a'), 'm\n', `${ADDED}+text\0more\n`),
+    ],
+    [
+      'three NULs late in a file, with another commit after, which line the fields up in threes with an id that is no id',
+      logRecord(sha('a'), 'm\n', `${ADDED}+t\0x\0y\0z\n`) +
+        logRecord(sha('b'), 'n\n'),
+    ],
+    ['a record that stops after the id', `\0${sha('a')}`],
+  ])('throws on %s', (_label, text) => {
+    expect(() => parsePushLog(text)).toThrow('git log');
+  });
+
+  // git reads a file as text from its first 8000 bytes, so a NUL after them
+  // lands in the diff: nobody could act on "the fields do not group", so the
+  // error says which file to mark.
+  const NUL_ADVICE =
+    'A file in the push probably holds a NUL byte past its first 8000 bytes: mark it `binary` (or `-diff`) in .gitattributes, then push again.';
+
+  it.each([
+    [
+      'fields that do not group in threes',
+      logRecord(sha('a'), 'm\n', `${ADDED}+text\0more\n`),
+    ],
+    [
+      'an id field that is no id',
+      logRecord(sha('a'), 'm\n', `${ADDED}+t\0x\0y\0z\n`) +
+        logRecord(sha('b'), 'n\n'),
+    ],
+  ])('says what to do about %s, a NUL in a file', (_label, text) => {
+    expect(() => parsePushLog(text)).toThrow(NUL_ADVICE);
+  });
+
+  it('gives no such advice for text before the first record, which no file causes', () => {
+    let message = '';
+    try {
+      parsePushLog(`x${logRecord(sha('a'), 'm\n')}`);
+    } catch (error) {
+      message = error.message;
+    }
+
+    expect(message).toContain('text before the first commit');
+    expect(message).not.toContain('.gitattributes');
+  });
+});
+
+describe('parsePushNames', () => {
+  it('lists the names of each commit, the first one after the newline git prints after the id', () => {
+    const text =
+      nameRecord(sha('a'), 'src/a.ts', 'docs/b.md') +
+      nameRecord(sha('b'), 'c.txt');
+
+    expect(parsePushNames(text)).toEqual(
+      new Map([
+        [sha('a'), ['src/a.ts', 'docs/b.md']],
+        [sha('b'), ['c.txt']],
+      ]),
+    );
+    expect(parsePushNames('')).toEqual(new Map());
+  });
+
+  it('keeps a name that ends in 40 hex digits, which is no commit marker without the SOH', () => {
+    const text = nameRecord(sha('a'), 'first.txt', `z${sha('b')}`);
+
+    expect(parsePushNames(text)).toEqual(
+      new Map([[sha('a'), ['first.txt', `z${sha('b')}`]]]),
+    );
+  });
+
+  it('leaves out a commit with no names, and keeps a name with a space or a leading newline whole', () => {
+    const text =
+      nameRecord(sha('a')) +
+      nameRecord(sha('b'), 'with space.txt', '\nodd.txt');
+
+    expect(parsePushNames(text)).toEqual(
+      new Map([[sha('b'), ['with space.txt', '\nodd.txt']]]),
+    );
+  });
+
+  it.each([
+    ['a name before any commit', 'src/a.ts\0'],
+    ['a first name with no newline before it', `\u0001${sha('a')}\0src/a.ts\0`],
+  ])('throws on %s', (_label, text) => {
+    expect(() => parsePushNames(text)).toThrow('git log');
+  });
+});
+
+describe('scanPush and main --push, with the git calls mocked', () => {
+  let stderr;
+
+  const done = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+  const written = () => stderr.mock.calls.map(([text]) => text).join('');
+  const setStdin = (text) =>
+    readFileSync.mockImplementation((target, ...rest) =>
+      target === 0 ? text : realReadFileSync(target, ...rest),
+    );
+
+  /**
+   * The git calls of a push scan, answered by what each one asks for. `log`
+   * defaults to a clean commit for each commit `listed` names.
+   */
+  function answerGit({
+    remotes = 'origin\n',
+    tracking = 'refs/remotes/origin/main\n',
+    remoteHere = true,
+    listed = [[TIP, PARENT_A]],
+    log = listed.map(([id]) => logRecord(id, 'clean\n')).join(''),
+    names = '',
+    mergeBase = BASE,
+    checkedOut = 'refs/heads/main',
+    symbolicRefBroken = false,
+    notCommits = [],
+  } = {}) {
+    spawnSync.mockImplementation((_command, args) => {
+      if (args[0] === 'remote') return done(remotes);
+      if (args[0] === 'for-each-ref') return done(tracking);
+      if (args[0] === 'symbolic-ref') {
+        // `checkedOut: null` is a detached HEAD, which `--quiet` exits 1 for.
+        if (symbolicRefBroken) {
+          return {
+            status: 128,
+            stdout: '',
+            stderr: 'fatal: not a git repository',
+          };
+        }
+        return checkedOut === null
+          ? { status: 1, stdout: '', stderr: '' }
+          : done(`${checkedOut}\n`);
+      }
+      if (subcommand(args) === 'rev-parse') {
+        // `rev-parse --verify --quiet <id>^{commit}`: the id when it is a
+        // commit here, exit 1 when it is not (or is not here at all).
+        const asked = args.at(-1).replace('^{commit}', '');
+        const isCommit =
+          asked === REMOTE_OLD ? remoteHere : !notCommits.includes(asked);
+        return isCommit
+          ? done(`${asked}\n`)
+          : { status: 1, stdout: '', stderr: '' };
+      }
+      if (args.includes('rev-list')) {
+        return done(listed.map((ids) => `${ids.join(' ')}\n`).join(''));
+      }
+      if (args[0] === 'merge-base') {
+        return mergeBase === null
+          ? {
+              status: 128,
+              stdout: '',
+              stderr: 'fatal: Not a valid object name',
+            }
+          : done(`${mergeBase}\n`);
+      }
+      if (args.includes('--name-only')) return done(names);
+      if (args.includes('log')) return done(log);
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    });
+  }
+
+  /**
+   * The arguments of every git call of the subcommand `word`: the first
+   * argument that is no option and no `-c` value (the scan puts global options
+   * before it).
+   */
+  const subcommand = (args) =>
+    args.find((arg, at) => !arg.startsWith('-') && args[at - 1] !== '-c');
+  const callsTo = (word) =>
+    spawnSync.mock.calls
+      .map(([, args]) => args)
+      .filter((args) => subcommand(args) === word);
+  const logCalls = () =>
+    spawnSync.mock.calls
+      .map(([, args]) => args)
+      .filter((args) => args.includes('log'));
+
+  beforeEach(() => {
+    stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  });
+
+  describe('which commits it scans', () => {
+    it('leaves out what the remote has: the remote commit before --not, then the remote-tracking refs', () => {
+      answerGit();
+
+      scanPush('origin', UPDATE_MAIN, createScanner());
+
+      const range = [TIP, `^${REMOTE_OLD}`, '--not', '--remotes=origin', '--'];
+      // --no-replace-objects: pack-objects sends the objects as they are, so
+      // the scan must not read a replacement for them.
+      expect(callsTo('rev-list')).toEqual([
+        [
+          '--no-replace-objects',
+          'rev-list',
+          '--topo-order',
+          '--parents',
+          ...range,
+        ],
+      ]);
+    });
+
+    it('asks for the log and the file names over that same range', () => {
+      answerGit({
+        log: logRecord(TIP, 'm\n'),
+        names: nameRecord(TIP),
+      });
+
+      scanPush('origin', UPDATE_MAIN, createScanner());
+
+      const range = [TIP, `^${REMOTE_OLD}`, '--not', '--remotes=origin', '--'];
+      expect(logCalls()).toHaveLength(2);
+      for (const args of logCalls()) expect(args.slice(-5)).toEqual(range);
+    });
+
+    it('leaves ^<remote sha> out when the remote commit is not in this clone', () => {
+      answerGit({ remoteHere: false });
+
+      scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(callsTo('rev-list')[0].slice(-4)).toEqual([
+        TIP,
+        '--not',
+        '--remotes=origin',
+        '--',
+      ]);
+    });
+
+    it('asks nothing about the remote commit of a new ref, and leaves ^ out', () => {
+      answerGit();
+
+      scanPush('origin', NEW_BRANCH, createScanner());
+
+      // Only the pushed commit is asked about (that it is a commit).
+      expect(callsTo('rev-parse')).toEqual([
+        [
+          '--no-replace-objects',
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `${TIP}^{commit}`,
+        ],
+      ]);
+      expect(callsTo('rev-list')[0].slice(-4)).toEqual([
+        TIP,
+        '--not',
+        '--remotes=origin',
+        '--',
+      ]);
+    });
+
+    it('scans the remote of the name it was given, not just origin', () => {
+      answerGit({
+        remotes: 'origin\nfork\n',
+        tracking: 'refs/remotes/fork/main\n',
+      });
+
+      scanPush('fork', NEW_BRANCH, createScanner());
+
+      expect(callsTo('for-each-ref')[0].at(-1)).toBe('refs/remotes/fork');
+      expect(callsTo('rev-list')[0]).toContain('--remotes=fork');
+    });
+
+    it('skips a delete without asking git anything, whatever the remote is', () => {
+      answerGit();
+      const line = refLine('(delete)', ZERO_ID, 'refs/heads/old', REMOTE_OLD);
+
+      expect(
+        scanPush('https://example.invalid/r.git', line, createScanner()),
+      ).toEqual([]);
+      expect(spawnSync).not.toHaveBeenCalled();
+    });
+
+    it('scans nothing for a commit set that is empty, and passes', () => {
+      answerGit({ listed: [] });
+
+      expect(scanPush('origin', UPDATE_MAIN, createScanner())).toEqual([]);
+      expect(logCalls()).toHaveLength(0);
+    });
+  });
+
+  describe('what it blocks without scanning', () => {
+    it('blocks a push to a URL, a name that is no configured remote, and says to push through a remote', () => {
+      answerGit();
+
+      const [block] = scanPush(
+        'https://user:secret@example.invalid/r.git',
+        UPDATE_MAIN,
+        createScanner(),
+      );
+
+      expect(block.kind).toBe('problem');
+      expect(block.reason).toContain('not a configured remote');
+      expect(block.remedy).toContain('configured remote');
+      expect(JSON.stringify(block)).not.toContain('secret');
+      expect(callsTo('rev-list')).toHaveLength(0);
+    });
+
+    it('blocks a push to a remote with no remote-tracking branch (never fetched, or empty), and says to fetch it first', () => {
+      answerGit({ tracking: '' });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.kind).toBe('problem');
+      expect(block.reason).toContain('no remote-tracking branch');
+      expect(block.remedy).toContain('git fetch origin');
+      expect(callsTo('rev-list')).toHaveLength(0);
+    });
+
+    it('blocks an octopus merge, which the remerge diff cannot show, and names the ref', () => {
+      answerGit({
+        listed: [
+          [TIP, PARENT_A, PARENT_B, PARENT_C],
+          [PARENT_A, BASE],
+        ],
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.kind).toBe('problem');
+      expect(block.ref).toBe('refs/heads/main');
+      expect(block.reason).toContain('octopus');
+      expect(logCalls()).toHaveLength(0);
+    });
+
+    it('blocks a ref that points at no commit (a tree, a blob, or a tag on one), which rev-list would pass in silence', () => {
+      answerGit({ notCommits: [TIP] });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block).toEqual({
+        kind: 'problem',
+        ref: 'refs/heads/main',
+        reason:
+          'refs/heads/main would send an object that is not a commit (a tree or a blob, or a tag on one), which the scan cannot read.',
+        remedy: 'Push a commit, or a tag on a commit.',
+      });
+      expect(callsTo('rev-parse')).toContainEqual([
+        '--no-replace-objects',
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `${TIP}^{commit}`,
+      ]);
+      expect(callsTo('rev-list')).toHaveLength(0);
+      expect(logCalls()).toHaveLength(0);
+    });
+
+    it('reads the pushed commit and the remote commit as they are, without replace refs', () => {
+      answerGit();
+
+      scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(callsTo('rev-parse')).toEqual([
+        [
+          '--no-replace-objects',
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `${TIP}^{commit}`,
+        ],
+        [
+          '--no-replace-objects',
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          `${REMOTE_OLD}^{commit}`,
+        ],
+      ]);
+    });
+
+    it('checks every ref of the push for that, and scans the others', () => {
+      const BLOB = sha('7');
+      answerGit({
+        notCommits: [BLOB],
+        log: logRecord(TIP, `leak /home/${NAME}/x\n`),
+      });
+      const stdin = `${refLine('refs/heads/topic', TIP, 'refs/heads/topic', ZERO_ID)}\n${refLine('refs/tags/t', BLOB, 'refs/tags/t', ZERO_ID)}\n`;
+
+      const blocks = scanPush('origin', stdin, createScanner());
+
+      expect(blocks.map(({ kind, ref }) => [kind, ref])).toEqual([
+        ['findings', 'refs/heads/topic'],
+        ['problem', 'refs/tags/t'],
+      ]);
+      expect(callsTo('rev-list')).toHaveLength(1);
+    });
+
+    it('lets a two-parent merge through to the scan', () => {
+      answerGit({
+        listed: [[TIP, PARENT_A, PARENT_B]],
+        log: logRecord(TIP, 'merge\n'),
+      });
+
+      expect(scanPush('origin', UPDATE_MAIN, createScanner())).toEqual([]);
+      expect(logCalls()).toHaveLength(2);
+    });
+
+    it('blocks when the log names other commits than the range lists, and says what a NUL in a file does', () => {
+      answerGit({ log: logRecord(sha('9'), 'm\n') });
+
+      expect(() => scanPush('origin', UPDATE_MAIN, createScanner())).toThrow(
+        'not the commits git rev-list named. A file in the push probably holds a NUL byte past its first 8000 bytes: mark it `binary` (or `-diff`) in .gitattributes, then push again.',
+      );
+    });
+
+    it('blocks when the log names fewer commits than the range lists', () => {
+      answerGit({
+        listed: [
+          [TIP, PARENT_A],
+          [PARENT_A, BASE],
+        ],
+        log: logRecord(TIP, 'm\n'),
+      });
+
+      expect(() => scanPush('origin', UPDATE_MAIN, createScanner())).toThrow(
+        'not the commits',
+      );
+    });
+
+    it('blocks when the file names are for a commit that is not in the range', () => {
+      answerGit({
+        log: logRecord(TIP, 'm\n'),
+        names: nameRecord(sha('9'), 'a.txt'),
+      });
+
+      expect(() => scanPush('origin', UPDATE_MAIN, createScanner())).toThrow(
+        'not the commits',
+      );
+    });
+
+    it('asks git for the log and for the names with options that ignore the user config', () => {
+      answerGit({ log: logRecord(TIP, 'm\n') });
+
+      scanPush('origin', UPDATE_MAIN, createScanner());
+
+      const [diffArgs, nameArgs] = logCalls();
+      expect(diffArgs.slice(0, -5)).toEqual([
+        '--no-replace-objects',
+        '-c',
+        'core.quotePath=false',
+        '-c',
+        'log.showRoot=true',
+        'log',
+        '--no-show-signature',
+        '-p',
+        '-U0',
+        '-M',
+        '--irreversible-delete',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        '--diff-merges=remerge',
+        '--format=%x00%H%x00%B%x00',
+      ]);
+      expect(nameArgs.slice(0, -5)).toEqual([
+        '--no-replace-objects',
+        '-c',
+        'core.quotePath=false',
+        '-c',
+        'log.showRoot=true',
+        'log',
+        '--no-show-signature',
+        '--name-only',
+        '-z',
+        '--diff-filter=ACR',
+        '-M',
+        '--diff-merges=remerge',
+        '--format=%x01%H',
+      ]);
+    });
+
+    it('keeps git away from the hook stdin, and allows output past the 1 MB default', () => {
+      answerGit({ log: logRecord(TIP, 'm\n') });
+
+      scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(spawnSync.mock.calls.length).toBeGreaterThan(0);
+      for (const [, , options] of spawnSync.mock.calls) {
+        expect(options.input).toBeUndefined();
+        expect(options.maxBuffer).toBeGreaterThanOrEqual(64 * 1024 * 1024);
+      }
+    });
+  });
+
+  describe('what it finds', () => {
+    it('finds the added lines, the message and the added file names of each commit, with the id of the commit', () => {
+      addTranscripts();
+      answerGit({
+        listed: [
+          [TIP, PARENT_A],
+          [PARENT_A, BASE],
+        ],
+        log:
+          logRecord(
+            TIP,
+            `fix it\nsee ${SESSION_FILE_ID}\n`,
+            addedFile('src/a.ts', 'clean', `const dir = '/home/${NAME}/proj';`),
+          ) + logRecord(PARENT_A, 'clean\n'),
+        names:
+          nameRecord(TIP, `docs/C--Users-${NAME}-x.txt`) +
+          nameRecord(PARENT_A, 'ok.txt'),
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.kind).toBe('findings');
+      expect(block.ref).toBe('refs/heads/main');
+      expect(
+        block.findings.map(({ sha: id, shown, line, rule }) => ({
+          id,
+          shown,
+          line,
+          rule,
+        })),
+      ).toEqual([
+        { id: TIP, shown: 'src/a.ts', line: 2, rule: 'A' },
+        { id: TIP, shown: 'docs/C--Users-q***-x.txt', line: null, rule: 'A' },
+        { id: TIP, shown: '(message)', line: 2, rule: 'B' },
+      ]);
+    });
+
+    it('reports the message of a commit that changes no file, a line at a time', () => {
+      answerGit({
+        log: logRecord(TIP, `first\nsecond /home/${NAME}/x\n`),
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.findings).toHaveLength(1);
+      expect(block.findings[0]).toMatchObject({
+        shown: '(message)',
+        line: 2,
+        rule: 'A',
+      });
+    });
+
+    it('scans a binary or empty file by its name, and a text file by its lines', () => {
+      addTranscripts();
+      answerGit({
+        log: logRecord(
+          TIP,
+          'add files\n',
+          [
+            'diff --git a/blob.bin b/blob.bin',
+            'new file mode 100644',
+            'index 0000000..87ae6b6',
+            `Binary files /dev/null and b/blob.bin differ`,
+            '',
+          ].join('\n'),
+        ),
+        names: nameRecord(TIP, `blob-${SESSION_FILE_ID}.bin`),
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.findings).toHaveLength(1);
+      expect(block.findings[0]).toMatchObject({
+        shown: 'blob-5b0e….bin',
+        line: null,
+        rule: 'B',
+      });
+    });
+
+    it('returns nothing for a clean push', () => {
+      answerGit({
+        log: logRecord(TIP, 'clean\n', addedFile('a.ts', 'clean')),
+        names: nameRecord(TIP, 'a.ts'),
+      });
+
+      expect(scanPush('origin', UPDATE_MAIN, createScanner())).toEqual([]);
+    });
+
+    it('scans every ref of the push, and reports only the refs with a finding', () => {
+      answerGit({
+        log: logRecord(TIP, `leak /home/${NAME}/x\n`),
+      });
+      const stdin =
+        `${refLine('refs/heads/a', TIP, 'refs/heads/a', ZERO_ID)}\n` +
+        `${refLine('refs/heads/b', TIP, 'refs/heads/b', ZERO_ID)}\n`;
+
+      const blocks = scanPush('origin', stdin, createScanner());
+
+      expect(blocks.map(({ ref }) => ref)).toEqual([
+        'refs/heads/a',
+        'refs/heads/b',
+      ]);
+      expect(callsTo('rev-list')).toHaveLength(2);
+    });
+  });
+
+  describe('the remedy', () => {
+    const LEAK_IN_TIP = logRecord(TIP, `leak /home/${NAME}/x\n`);
+    const TWO_COMMITS = [
+      [TIP, PARENT_A],
+      [PARENT_A, BASE],
+    ];
+
+    it('says to amend when only the last commit is affected, and asks for no base', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        log: LEAK_IN_TIP + logRecord(PARENT_A, 'clean\n'),
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.remedy).toContain('git commit --amend');
+      expect(block.remedy).not.toContain('reset');
+      expect(callsTo('merge-base')).toHaveLength(0);
+    });
+
+    it('says to reset, not to amend, when the last commit and an older one are both affected', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        log:
+          logRecord(TIP, `leak /home/${NAME}/x\n`) +
+          logRecord(PARENT_A, `leak /home/${NAME}/y\n`),
+        mergeBase: BASE,
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.findings).toHaveLength(2);
+      expect(block.remedy).toContain(`git reset --soft ${BASE}`);
+      expect(block.remedy).not.toContain('git commit --amend');
+    });
+
+    it('says to reset to the merge base, by its id, when an older commit is affected', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        log:
+          logRecord(TIP, 'clean\n') +
+          logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
+        mergeBase: BASE,
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.remedy).toContain(`git reset --soft ${BASE}`);
+      expect(block.remedy).not.toContain('origin/main');
+    });
+
+    it.each([
+      [
+        'an update of a remote ref whose commit is here, or a force push over one',
+        UPDATE_MAIN,
+        true,
+        ['merge-base', TIP, REMOTE_OLD],
+      ],
+      [
+        'a force push over a remote commit that was never fetched',
+        UPDATE_MAIN,
+        false,
+        ['merge-base', TIP, 'refs/remotes/origin/main'],
+      ],
+      [
+        'a new ref',
+        NEW_BRANCH,
+        true,
+        ['merge-base', TIP, 'refs/remotes/origin/main'],
+      ],
+    ])('finds the base for %s', (_label, stdin, remoteHere, expectedCall) => {
+      answerGit({
+        remoteHere,
+        listed: TWO_COMMITS,
+        log:
+          logRecord(TIP, 'clean\n') +
+          logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
+        mergeBase: BASE,
+      });
+
+      const [block] = scanPush('origin', stdin, createScanner());
+
+      expect(callsTo('merge-base')).toEqual([expectedCall]);
+      expect(block.remedy).toContain(`git reset --soft ${BASE}`);
+    });
+
+    it('still reports the findings, with a remedy that names no id, when there is no merge base', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        log:
+          logRecord(TIP, 'clean\n') +
+          logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
+        mergeBase: null,
+      });
+
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+      expect(block.findings).toHaveLength(1);
+      expect(block.remedy).toContain('git reset --soft');
+      expect(block.remedy).not.toMatch(/[0-9a-f]{40}/);
+    });
+
+    describe('which commits the advice acts on', () => {
+      // `git commit --amend` and `git reset --soft` act on the checked-out
+      // branch: the remedy says so when the pushed ref is another one.
+      const PUSH_TOPIC = `${refLine('refs/heads/topic', TIP, 'refs/heads/topic', REMOTE_OLD)}\n`;
+      const AMEND = {
+        listed: TWO_COMMITS,
+        log: LEAK_IN_TIP + logRecord(PARENT_A, 'clean\n'),
+      };
+      const RESET = {
+        listed: TWO_COMMITS,
+        log:
+          logRecord(TIP, 'clean\n') +
+          logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
+      };
+
+      it.each([
+        ['amend', AMEND, 'git commit --amend'],
+        ['reset', RESET, `git reset --soft ${BASE}`],
+      ])(
+        'gives no check-out step for the checked-out branch (%s advice)',
+        (_label, answers, advice) => {
+          answerGit({ ...answers, checkedOut: 'refs/heads/main' });
+
+          const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+
+          expect(block.remedy).toContain(advice);
+          expect(block.remedy).not.toContain('git switch');
+          expect(block.remedy).not.toContain('checked-out');
+        },
+      );
+
+      it.each([
+        ['amend', AMEND, 'git commit --amend'],
+        ['reset', RESET, `git reset --soft ${BASE}`],
+      ])(
+        'names the pushed branch and says to check it out first when another branch is checked out (%s advice)',
+        (_label, answers, advice) => {
+          answerGit({ ...answers, checkedOut: 'refs/heads/main' });
+
+          const [block] = scanPush('origin', PUSH_TOPIC, createScanner());
+
+          expect(block.remedy).toMatch(
+            /^These commits are on topic, not on the checked-out branch: run git switch topic first\. /,
+          );
+          // The advice follows the step, and is still the one for this case.
+          expect(block.remedy).toContain(advice);
+          expect(block.remedy.indexOf('git switch topic')).toBeLessThan(
+            block.remedy.indexOf(advice),
+          );
+        },
+      );
+
+      it('gives the check-out step before the reset advice that has no base id, too', () => {
+        answerGit({ ...RESET, mergeBase: null });
+
+        const [block] = scanPush('origin', PUSH_TOPIC, createScanner());
+
+        expect(block.remedy).toMatch(
+          /^These commits are on topic, not on the checked-out branch: run git switch topic first\. Change those commits before pushing: git reset --soft to the last commit/,
+        );
+      });
+
+      it('says to check the branch out when HEAD is detached, and reads the branch from the ref line', () => {
+        answerGit({ ...AMEND, checkedOut: null });
+
+        const [block] = scanPush('origin', PUSH_TOPIC, createScanner());
+
+        expect(block.remedy).toContain('run git switch topic first');
+      });
+
+      it('gives no check-out step when the pushed ref is HEAD, detached or not', () => {
+        const pushHead = `${refLine('HEAD', TIP, 'refs/heads/fix', REMOTE_OLD)}\n`;
+        for (const checkedOut of [null, 'refs/heads/main']) {
+          answerGit({ ...AMEND, checkedOut });
+
+          const [block] = scanPush('origin', pushHead, createScanner());
+
+          expect(block.remedy).toContain('git commit --amend');
+          expect(block.remedy).not.toContain('git switch');
+        }
+      });
+
+      it.each([
+        ['a commit named by an expression', 'HEAD~2'],
+        ['a tag', 'refs/tags/v1'],
+      ])(
+        'tells %s to be given a branch first, naming the ref and the commit it points at',
+        (_label, localRef) => {
+          answerGit({ ...AMEND, checkedOut: 'refs/heads/main' });
+          const stdin = `${refLine(localRef, TIP, 'refs/heads/fix', REMOTE_OLD)}\n`;
+
+          const [block] = scanPush('origin', stdin, createScanner());
+
+          expect(block.remedy).toContain(
+            `These commits are ${localRef}, not a checked-out branch: put a branch on them first (git switch -c <new-branch> ${TIP}). `,
+          );
+          expect(block.remedy).toContain('git commit --amend');
+        },
+      );
+
+      it('still gives the advice, with the check-out step, when git cannot tell which branch is checked out', () => {
+        answerGit({ ...AMEND, symbolicRefBroken: true });
+
+        const [block] = scanPush('origin', PUSH_TOPIC, createScanner());
+
+        expect(block.findings).toHaveLength(1);
+        expect(block.remedy).toContain('run git switch topic first');
+        expect(block.remedy).toContain('git commit --amend');
+      });
+
+      it('asks git for the checked-out branch once per ref that has findings, and not for a clean ref', () => {
+        answerGit({ ...AMEND });
+        scanPush('origin', PUSH_TOPIC, createScanner());
+        expect(callsTo('symbolic-ref')).toEqual([
+          ['symbolic-ref', '--quiet', 'HEAD'],
+        ]);
+
+        spawnSync.mockClear();
+        answerGit();
+        scanPush('origin', PUSH_TOPIC, createScanner());
+        expect(callsTo('symbolic-ref')).toHaveLength(0);
+      });
+    });
+  });
+
+  describe('main --push', () => {
+    it('passes a clean push and prints nothing', () => {
+      answerGit({
+        log: logRecord(TIP, 'clean\n', addedFile('a.ts', 'clean')),
+        names: nameRecord(TIP, 'a.ts'),
+      });
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(0);
+      expect(written()).toBe('');
+    });
+
+    it('prints "push blocked", each finding with the short id, file, line and rule, the name masked, then the remedy', () => {
+      answerGit({
+        log: logRecord(
+          TIP,
+          'fix\n',
+          addedFile('src/a.ts', 'clean', `const dir = '/home/${NAME}/proj';`),
+        ),
+      });
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain(
+        'private-content: push blocked, 1 private value found',
+      );
+      expect(written()).toContain('refs/heads/main');
+      expect(written()).toContain(
+        `  ${TIP.slice(0, 10)} src/a.ts:2  rule A: home-folder path (/home/q***)`,
+      );
+      expect(written()).toContain('git commit --amend');
+      expect(written()).not.toContain(NAME);
+      expect(written()).not.toContain('const dir');
+    });
+
+    it('prints a message finding as <short id> (message):<line>, and a file name finding with no line', () => {
+      addTranscripts();
+      answerGit({
+        log: logRecord(TIP, `a\nsee ${SESSION_FILE_ID}\n`),
+        names: nameRecord(TIP, `docs/${SESSION_FILE_ID}.md`),
+      });
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain(`  ${TIP.slice(0, 10)} (message):2  rule B`);
+      expect(written()).toContain(
+        `  ${TIP.slice(0, 10)} docs/5b0e….md  rule B: Claude Code transcript id (5b0e…), in the file name`,
+      );
+      expect(written()).not.toContain(SESSION_FILE_ID);
+    });
+
+    it('lists at most 50 findings of a ref and says how many more there were', () => {
+      const lines = Array.from(
+        { length: 60 },
+        (_, index) => `/home/${NAME}/${index}`,
+      );
+      answerGit({ log: logRecord(TIP, 'm\n', addedFile('a.ts', ...lines)) });
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written().match(/rule A/g)).toHaveLength(50);
+      expect(written()).toContain('10 more');
+    });
+
+    it('prints why for a blocked push to a URL, with the remedy, and no finding', () => {
+      answerGit();
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', '/some/where/remote.git'])).toBe(1);
+      expect(written()).toContain('private-content: push blocked, ');
+      expect(written()).toContain('not a configured remote');
+      expect(written()).toContain('Push through a configured remote');
+      expect(written()).not.toContain('/some/where');
+    });
+
+    it('blocks and says why when the ref list on stdin has a malformed line', () => {
+      answerGit();
+      setStdin(`${UPDATE_MAIN}refs/heads/x ${TIP}\n`);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain(
+        'private-content: push blocked, the check failed',
+      );
+      expect(written()).toContain('unexpected pre-push line');
+      expect(spawnSync).not.toHaveBeenCalled();
+    });
+
+    it('blocks and says why when stdin cannot be read', () => {
+      answerGit();
+      readFileSync.mockImplementation((target, ...rest) => {
+        if (target === 0) throw new Error('EOF: end of file, read');
+        return realReadFileSync(target, ...rest);
+      });
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain('push blocked, the check failed');
+      expect(written()).toContain('EOF');
+    });
+
+    it('blocks and says why when git cannot list the log', () => {
+      spawnSync.mockImplementation((_command, args) => {
+        if (args.includes('log')) {
+          return {
+            status: 128,
+            stdout: '',
+            stderr: 'fatal: bad object HEAD\n',
+          };
+        }
+        return done(
+          args[0] === 'remote'
+            ? 'origin\n'
+            : args[0] === 'for-each-ref'
+              ? 'refs/remotes/origin/main\n'
+              : `${TIP}\n`,
+        );
+      });
+      setStdin(NEW_BRANCH);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain('push blocked, the check failed');
+      expect(written()).toContain('fatal: bad object HEAD');
+    });
+
+    it('blocks and says why when the output outgrows the buffer', () => {
+      spawnSync.mockImplementation((_command, args) => {
+        if (args.includes('log')) {
+          return {
+            error: Object.assign(new Error('spawnSync git ENOBUFS'), {
+              code: 'ENOBUFS',
+            }),
+            status: null,
+            stdout: '',
+            stderr: '',
+          };
+        }
+        return done(
+          args[0] === 'remote'
+            ? 'origin\n'
+            : args[0] === 'for-each-ref'
+              ? 'refs/remotes/origin/main\n'
+              : `${TIP}\n`,
+        );
+      });
+      setStdin(NEW_BRANCH);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain('push blocked, the check failed');
+      expect(written()).toContain('ENOBUFS');
+    });
+
+    it('blocks and says why when the log has text git does not print before its first record', () => {
+      answerGit({ log: `junk${logRecord(TIP, 'm\n')}` });
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain('push blocked, the check failed');
+      expect(written()).toContain('git log');
+    });
+
+    it('does not read stdin for --files', () => {
+      const file = path.join(root, `no-stdin-${homeSeq}.txt`);
+      writeFileSync(file, 'clean\n');
+
+      expect(main(['--files', file])).toBe(0);
+      expect(readFileSync).not.toHaveBeenCalledWith(0, expect.anything());
     });
   });
 });

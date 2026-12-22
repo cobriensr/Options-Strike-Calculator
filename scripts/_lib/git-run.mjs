@@ -166,3 +166,31 @@ export function git(args, env, { input, okStatuses = [0] } = {}) {
   }
   return stdout;
 }
+
+/**
+ * Whether this repository holds `oid` as a commit. `rev-parse --verify
+ * --quiet` exits 1 for an object it lacks, and any other failure (no
+ * repository) is a GitError from the runner. The pre-push scans use it to tell
+ * a remote commit this clone has fetched from one it has not, and a pushed
+ * commit from a tree or a blob. `--no-replace-objects` (a global option, so
+ * before the subcommand) reads the object as it is: pack-objects sends it
+ * without applying `refs/replace/*`, and a replace ref could otherwise turn a
+ * blob into a "commit".
+ *
+ * @param {string} oid
+ * @param {NodeJS.ProcessEnv} env
+ */
+export function hasCommit(oid, env) {
+  const found = git(
+    [
+      '--no-replace-objects',
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      `${oid}^{commit}`,
+    ],
+    env,
+    { okStatuses: [0, 1] },
+  );
+  return found.trim() !== '';
+}
