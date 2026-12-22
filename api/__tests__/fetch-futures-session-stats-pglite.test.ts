@@ -12,7 +12,15 @@
  * run for the same settlement date updates the row in place.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { mockRequest, mockResponse } from './helpers';
 
@@ -170,16 +178,22 @@ async function fetchedAtValues(): Promise<Set<number>> {
 }
 
 describe('fetch-futures-session-stats upsert (pglite)', () => {
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockCronGuard.mockReturnValue({ apiKey: 'k', today: '2026-10-29' });
+  // One PGlite for the whole file, emptied between tests: no test changes the
+  // table's schema.
+  beforeAll(async () => {
     pg.db = new PGlite();
     await applyMigration(pg.db, 198);
   });
 
-  afterEach(async () => {
+  afterAll(async () => {
     await pg.db!.close();
     pg.db = null;
+  });
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockCronGuard.mockReturnValue({ apiKey: 'k', today: '2026-10-29' });
+    await pg.db!.exec('TRUNCATE futures_session_stats RESTART IDENTITY');
   });
 
   it('writes one row per contract with the settlement at scale 8, never touching session high/low', async () => {
