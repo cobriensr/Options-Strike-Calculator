@@ -8,12 +8,15 @@
  *
  * The tables come from replaying the REAL MIGRATIONS entries on pglite (real
  * Postgres in WASM); #191 then runs in one transaction, as migrateDb() runs it.
+ * One PGlite serves the file; each test starts from a reset public schema and
+ * replays the schema migrations on it.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS, type Migration } from '../_lib/db-migrations.js';
+import { resetPublicSchema } from './pglite-migrations.js';
 
 type NeonSql = Parameters<NonNullable<Migration['statements']>>[0];
 
@@ -163,14 +166,18 @@ async function relfilenodes(db: PGlite): Promise<Record<string, string>> {
 let db: PGlite;
 let sql: PgSql;
 
-beforeEach(async () => {
+beforeAll(async () => {
   db = await PGlite.create();
   sql = pgSql(db);
-  await replaySchema(sql);
 });
 
-afterEach(async () => {
+afterAll(async () => {
   await db.close();
+});
+
+beforeEach(async () => {
+  await resetPublicSchema(db);
+  await replaySchema(sql);
 });
 
 describe('migration #191: widen GEX greek columns to NUMERIC(30,4)', () => {
