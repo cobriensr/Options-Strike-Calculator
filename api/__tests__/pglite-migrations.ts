@@ -58,6 +58,30 @@ export function neonOverPglite(pg: PGlite) {
   });
 }
 
+/**
+ * Put the `public` schema back as a fresh PGlite has it, so a migration test
+ * can keep one instance for its whole file and replay its migrations from
+ * `beforeEach`. It costs a few milliseconds; booting an instance costs about
+ * 0.7 s.
+ *
+ * Dropping the schema takes every table, sequence, index, view, function,
+ * type and trigger a replay created, and each table's storage options with
+ * it. A bare `CREATE SCHEMA public` would hand it to the connecting user with
+ * no ACL and no comment; a fresh instance has it owned by `pg_database_owner`
+ * with USAGE for everyone and the comment 'standard public schema', so those
+ * are set too (pglite-migrations.test.ts compares the two).
+ * Session settings (`SET TimeZone`) are not undone: a test that changes one
+ * sets it again after the reset.
+ */
+export async function resetPublicSchema(pg: PGlite): Promise<void> {
+  await pg.exec(`
+    DROP SCHEMA public CASCADE;
+    CREATE SCHEMA public AUTHORIZATION pg_database_owner;
+    GRANT USAGE ON SCHEMA public TO PUBLIC;
+    COMMENT ON SCHEMA public IS 'standard public schema';
+  `);
+}
+
 /** Apply migration `id` (its `statements` in order, or its `run`). */
 export async function applyMigration(pg: PGlite, id: number): Promise<void> {
   const migration = MIGRATIONS.find((m) => m.id === id);
