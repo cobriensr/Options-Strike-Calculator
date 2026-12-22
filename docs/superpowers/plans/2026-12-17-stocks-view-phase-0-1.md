@@ -1079,7 +1079,7 @@ export function notApplicableReason(
 
 **The matrix:**
 
-- `notApplicableReason` encodes §18's "Do not compute" column for each type, with ranges expanded (`1.8–1.12` covers 1.8, 1.9, 1.10, 1.11 and 1.12).
+- `notApplicableReason` encodes §18's "Do not compute" column for each type, with ranges expanded (`1.8–1.12` covers 1.8, 1.9, 1.10, 1.11 and 1.12). A mention of part of a row (1.13's `EBIT ÷ EV`, and the rows in §18's "Parts of rows" note) isn't the row: the matrix leaves that row computed, and the row's own computer drops the part.
 - **§19's extra rows.** §19 marks more rows `n/a` for banks and insurers than §18 lists, and the Safety tab and the Summary must agree. The matrix adds them:
   - bank: 1.24, 2.8, 2.20, 3.7, 4.9 to 4.11, 6.12, 6.13, and the Altman, Beneish, Sloan-accruals, G-score and Piotroski rows (by their catalog ids);
   - insurer: 1.24, 2.20 and 4.9 to 4.11, plus the bank's rows wherever §19's insurer cell reads "The same" (items 2 and 7: 2.8, 6.12 and 6.13);
@@ -1106,6 +1106,8 @@ export function notApplicableReason(
     - REIT: `1.1`, `1.7` and `1.9` give reasons;
     - utility: `1.7` gives a reason;
     - an unprofitable general company: `1.1` and `1.4` give reasons.
+    - parts of rows stay computed: a utility's `3.30`, an unprofitable general company's `1.34`, and a bank's `1.33` and `5.17` give null;
+    - the value pass's whole rows: a REIT's `1.33`, `1.34`, `2.27`, `2.28` and `5.17` give reasons, and an unprofitable general company's `2.28` gives a reason.
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/company-type.test.ts src/__tests__/stocks/applicability.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them,** importing the JSON `with { type: 'json' }`.
 - [ ] **Step 4: Run them again.** Expected: PASS.
@@ -1895,7 +1897,9 @@ export function buildTraits(
   b: BuildingBlocks,
 ): CompanyTraits;
 // unprofitable: TTM net income to common ≤ 0 AND the latest fiscal year's ≤ 0. Both must agree, so one
-//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead
+//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead.
+//   A REIT reads 7.20's code FFO (net income + depreciation and amortization) in place of net income: depreciation
+//   makes GAAP losses common, and its dividend rows rest on FFO (catalog §18)
 // recentIpo: security.labels holds the recent-IPO label
 ```
 
@@ -1935,7 +1939,7 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `excess cash leaves 2% of revenue`.
   - `FCF = CFO − capex with capex positive`.
   - `EV adds no operating-lease liability`.
-  - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; the IPO label → recentIpo`.
+  - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; a REIT with both net losses but positive FFO (net income + D&A) → not unprofitable; the IPO label → recentIpo`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
@@ -1984,7 +1988,7 @@ export function computeAll(
 
 **`catalog.json`:**
 
-- One entry per id in the metrics doc: 461 numbered rows plus B1–B17.
+- One entry per id in the metrics doc: 467 numbered rows plus B1–B17.
 - `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series") keeps the row's phase.
 - `tab` comes from "Groups by tab".
 - `formula` is the Formula cell as plain text.
@@ -2005,7 +2009,7 @@ export function computeAll(
       - Take only lines under `## Shared building blocks` and under the group headings `## 1.` to `## 24.`.
       - Read only tables whose header row's first cell is `Id`. That leaves out Damodaran's rating-band tables in 4g, whose first cells include `4.25` (checked: reading every table there counts 4.25 twice), and the shapes under the score and pack tables.
       - Keep a row when its first cell is `B<n>` (in the building-blocks section) or `<g>.<n>`, where `<g>` is that section's group number.
-      - Expect 461 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, and the same reading gives 461.)
+      - Expect 467 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, and the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, so the same reading gives 467.)
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
     - `every row has a tab from Groups by tab`.
@@ -2034,7 +2038,7 @@ export function computeAll(
 - Computed: 3.1 (both figures; the "leases capitalized (ROIC only)" figure shows `missing` "no FMP field for operating lease liabilities", as 4.10's lease-adjusted figure does, until the parity source lands: it needs operating-lease right-of-use assets and liabilities, which Phase 1 doesn't fetch, and never reads FMP's `capitalLeaseObligations*` or the finance-lease figure in their place; the WACC spread is `not_built` P3), 3.2 to 3.13, 3.16 to 3.23, 3.24 (the unstandardized level only; the standardized form is `not_built` P7, as the catalog says), 3.25, 3.27 (from the `employees` block, `unavailable` when it is) and 3.29.
 - Elsewhere: 3.14 and 3.26 are Task 19's.
 - 3.12's figures include `rdToSales` (R&D ÷ revenue), which 3.26's top-third cut ranks (Phase 1c intro, "Figure keys").
-- `not_built`: 3.15 (P5) and 3.28 (P3).
+- `not_built`: 3.15 (P5), 3.28 (P3) and 3.30 (P2).
 - `R_AND_D_LIFE_YEARS` for 3.2 defaults to 5 for every industry until a later phase sets values by industry. Plan call: the spec leaves the industry table open.
 - **Produces** `ownerEarningsRange(ctx): { a: NormValue; b: NormValue; c: NormValue }` (3.16), which Task 17 uses for 1.24.
 
@@ -2065,7 +2069,7 @@ export function computeAll(
 
 - Computed: 1.1, 1.4 (labeled "on history"), 1.5 to 1.13, 1.14 (real EPS deflated with `CPIAUCSL` from `inputs.macro`), 1.18, 1.23, 1.24 (from 3.16's range), 1.25, 1.26, 1.27, 1.28 and 1.29.
 - Elsewhere: 1.16, 1.17 and 1.20 are Task 19's.
-- `not_built`: 1.2 (P5), 1.15 (P3), 1.19 (P3), 1.21 (P5), 1.22 (P2), 1.30 (P3), 1.31 (P2), 1.32 (P2) and 1.33 (P2).
+- `not_built`: 1.2 (P5), 1.15 (P3), 1.19 (P3), 1.21 (P5), 1.22 (P2), 1.30 (P3), 1.31 (P2), 1.32 (P2), 1.33 (P2), 1.34 (P2) and 1.35 (P2).
 - 1.3 is a tombstone and is skipped.
 
 - [ ] **Step 0: Check the unverified forms** (Phase 1c intro). They are 1.27, whose catalog row says "read the paper before coding" because the net-debt sign is in doubt; 1.28's NNWC weights; and any other row in this task the catalog marks `unverified`.
@@ -2074,7 +2078,7 @@ export function computeAll(
   - `1.1 with TTM NI −20 → na "undefined: earnings are negative; see 1.13"`.
   - `1.6 shows P/B and P/TBV as figures pb and ptbv; negative equity → na`.
   - `1.7's figures pfcf, fcfYield, pfcfAfterSbc and fcfYieldAfterSbc`.
-  - `1.13's figures ey and ebitEv; a bank's ebitEv is na`.
+  - `1.13's figures ey and ebitEv; a bank's ebitEv is na, and so is a REIT's`.
   - `1.8 EV ÷ TTM EBITDA`.
   - `1.13 earnings yield is defined when earnings are negative`.
   - `1.14 with 6 years of EPS → missing "needs 7 years; has 6"`.
@@ -2269,7 +2273,7 @@ export function computePeerFigures(
 - Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS and BVPS rebuilt per B2 (the DPS series is `not_built`, "arrives in P2": catalog 5.1 and 5.2 read the payment record), plus `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
   - 5.8 uses its payout inline (`commonDividendsPaid ÷ netIncome`), since 7.8 is P2.
   - 5.1's FCF-per-share series is `na` for a bank, lender_broker or insurer (§19 item 7; Task 8).
-- `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.16 (P2).
+- `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.17 (P2).
 
 - [ ] **Step 1: Write the failing tests:**
   - `5.1 CAGR: 100 → 161.05 over 5 years = 10%`.
