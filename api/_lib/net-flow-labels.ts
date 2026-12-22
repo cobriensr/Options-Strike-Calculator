@@ -10,6 +10,12 @@
  * `api/__tests__/net-flow-labels.test.ts` and `uw-stream/tests/test_net_flow_grid_parity.py`
  * both assert it, so a rule changed on one side fails a test. A change to the
  * grid runs both suites and regenerates the fixture.
+ *
+ * The writer also rolls `spx_flow`, summed from the websocket tickers `SPX` and
+ * `SPXW` (REST's `SPX` is both chains), on this same grid. The repair does not
+ * carry it yet, so `NET_FLOW_SOURCES` below stays SPY and QQQ; the fixture
+ * marks `spx_flow` `repaired: false`, and the repair takes it on in a later
+ * commit (Task 11, commit B1).
  */
 import {
   getMarketCloseHourET,

@@ -975,43 +975,57 @@ scheduler, the heartbeat and the three generic alarms are described in
 Architecture, item 11. Today there are four passes: `flow_alerts_watch`, then
 `net_flow`, `trade_volume_evening` and `trade_volume_catchup`.
 
-**Net flow into `flow_data` (pass `net_flow`, SPY and QQQ).** It writes the rows
-the REST cron `fetch-net-flow` wrote, from the websocket ticks in
+**Net flow into `flow_data` (pass `net_flow`, SPY, QQQ and SPX).** It writes the
+rows the REST cron `fetch-net-flow` wrote, from the websocket ticks in
 `ws_net_flow_per_ticker`. It exists only when a `net_flow:` channel is joined:
 without one, `build_passes` leaves it out and the service logs
 `rollups: no net_flow channel is joined, so the net-flow pass is off` once.
 
-- **The rows.** `spy_flow` (from ticker `SPY`) and `qqq_flow` (`QQQ`), one row per
-  5-minute label L, from 07:30 ET (06:30 CT, `NET_FLOW_FIRST_LABEL`: where the
-  REST rows begin) through the close label (16:00 ET, 13:00 ET on an early close).
+- **The rows.** `spy_flow` (from ticker `SPY`), `qqq_flow` (`QQQ`) and `spx_flow`
+  (`SPX` and `SPXW`, summed), one row per 5-minute label L, from 07:30 ET (06:30
+  CT, `NET_FLOW_FIRST_LABEL`: where the REST rows begin) through the close label
+  (16:00 ET, 13:00 ET on an early close). `NET_FLOW_SOURCES` maps each source to
+  its tickers. `spx_flow` sums two because REST's `SPX` net-premium ticks are both
+  chains, which the websocket stores as `SPX` and `SPXW`: `SPX` alone missed the
+  net-flow gate on 3 of 5 sessions, the sum passed on all (spec, Phase 4b).
   `ncp` and `npp` are the sums of `net_call_prem` and `net_put_prem` over the
-  ticks stamped from ET midnight (`NET_FLOW_SESSION_START`) up to but not
-  including `L + NET_FLOW_CUTOFF` (90 s: the owner's pick on 2026-12-14, the cron's
-  own write time). `net_volume` is the sum of call and put volume. A tick stamped
-  exactly at `L + 90 s` belongs to the next label. `created_at` is `L + 90 s`, not
-  a default, so that labels written together keep their order for the prior-day
-  reader (`DISTINCT ON (source) … ORDER BY created_at DESC`). `otm_ncp` and
-  `otm_npp` stay NULL, as the cron leaves them.
+  ticks of the source's tickers stamped from ET midnight (`NET_FLOW_SESSION_START`)
+  up to but not including `L + NET_FLOW_CUTOFF` (90 s: the owner's pick on
+  2026-12-14, the cron's own write time). `net_volume` is the sum of call and put
+  volume. A tick stamped exactly at `L + 90 s` belongs to the next label.
+  `created_at` is `L + 90 s`, not a default, so that labels written together keep
+  their order for the prior-day reader (`DISTINCT ON (source) … ORDER BY
+  created_at DESC`). `otm_ncp` and `otm_npp` stay NULL, as the cron leaves them.
+  Until the cron is deleted (Task 11, commit B2) `spx_flow` has two writers; both
+  insert `ON CONFLICT DO NOTHING`, so the first one to a label keeps it.
 - **Pre-open labels.** A label whose whole window closed by 09:26 ET, the cron's
   first run (`NET_FLOW_FIRST_LIVE_RUN`), holds the whole window in the REST rows,
   so it is written with a 5-minute cutoff. The label's own statement carries its
-  own `$6`: a run can write two statements for one source, never more.
+  own `$6`: a run can write two statements for one source, never more. SPX and
+  SPXW send no tick before 08:30 CT, so `spx_flow`'s 06:30-08:25 CT labels hold
+  none: each resolves empty (no row) and raises no alarm.
 - **The key.** `flow_data` has `UNIQUE (date, timestamp, source)` (migration #4);
   the statement's `ON CONFLICT` names it. No migration and no new setting.
 - **Hours.** Trading days, from the 09:30 ET open until 17:30 CT. The first run
   writes every label already ready, pre-open ones included. After the close it
   fills any label still missing, such as a close label a restart skipped.
 - **When a label is ready.** The insert keeps its first value for good, so a label
-  waits until its ticks are in. It is ready when either (a) the ticker's newest
+  waits until its ticks are in. It is ready when either (a) the source's newest
   stored tick is `SETTLE_S` (5 s) past `L + cutoff`, or (b) the wall clock is
   `MAX_WAIT_S` (180 s) past it and the net-flow handler has written a row, for any
   ticker, stamped at or past `L + cutoff` (`NetFlowHandler.flushed_through`), or
   it is past 17:00 CT. The mark is None after a restart until the handler's first
   flush, and None is never counted as reached. The newest tick is capped at the
   pass's own clock when it is read (`min(newest, now)`), the way the handler caps
-  the mark, so a tick stamped ahead of the clock cannot ready a label early.
+  the mark, so a tick stamped ahead of the clock cannot ready a label early. A
+  source's newest tick is the oldest of its tickers' newest ticks, each capped,
+  and none if any of them has no tick: `spx_flow` waits for the slower of `SPX`
+  and `SPXW`. One statement reads one row per ticker (`unnest` over the tickers
+  with a `LEFT JOIN LATERAL`), so each ticker keeps its backward index scan and a
+  ticker with no tick still returns its row; the minimum is taken in Python, since
+  SQL `MIN` skips NULLs.
 - **What a run does, per source.** (1) Reads the labels already in `flow_data` for
-  the date and the ticker's newest tick. (2) Writes the ready missing labels, one
+  the date and the source's newest tick. (2) Writes the ready missing labels, one
   statement per cutoff, then reads the labels again: a ready label with still no
   row has no tick in its window and no replay will bring one, so it is marked
   empty and not tried again. A label the other generation wrote first is not
@@ -1027,12 +1041,19 @@ without one, `build_passes` leaves it out and the service logs
   warnings through `fire_once`, so `component=rollups` routes them to the owner's
   email (workflow 6507899). The stale and behind alarms stop at the close.
   - `net_flow_stale`: from 09:32 ET (open + `STALE_TICK_S`, 120 s), the source's
-    newest tick is more than 120 s old, or there is none.
+    newest tick is more than 120 s old, or there is none. For `spx_flow` that is
+    the older of its two tickers, so a stalled `SPX` channel alarms while `SPXW`
+    still ticks.
   - `net_flow_behind`: from the moment the first label is due (its cutoff plus
     `MAX_WAIT_S`), the newest resolved label (written or marked empty) is more
     than `BEHIND_S` (600 s) older than the latest label whose cutoff plus
     `MAX_WAIT_S` has passed. With nothing resolved yet, the newest resolved label
-    counts as the one before `NET_FLOW_FIRST_LABEL`.
+    counts as the one before `NET_FLOW_FIRST_LABEL`. It waits while the handler
+    has no mark: nothing can resolve through rule (b) then, and `spx_flow`'s
+    pre-open labels resolve only through (b) until its first tick of the day
+    (their newest tick is the previous session's), so a restart before 08:30 CT
+    would otherwise alarm on all 24. A handler that never writes is the stale
+    alarm's case.
   - `net_flow_gap`: one statement wrote a label and left a later label of its own
     cutoff group empty. Every label sums the ticks from the same session start, so a
     later label's window holds the earlier one's: that pattern means the statement
@@ -2048,9 +2069,9 @@ comment in `marketHours.ts` says so.
   what there is. The Periscope socket (`conn6`) is not covered by this watchdog
   either, but its handler watches it: a stale-feed alert, and a forced reconnect
   when no snapshot has closed for 5 minutes. One exception on `conn2` to `conn5`:
-  the rollups net-flow pass alarms when the `net_flow` ticks of SPY or QQQ go
-  stale during the session (`net_flow_stale`, see Rollups). No other ticker is
-  watched.
+  the rollups net-flow pass alarms when the `net_flow` ticks of SPY, QQQ, SPX or
+  SPXW go stale during the session (`net_flow_stale`, see Rollups). No other
+  ticker is watched.
 - A feed that stops outside the trade window.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with
