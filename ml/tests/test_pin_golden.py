@@ -2,17 +2,19 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of 58dc80249, before the strike read was
-streamed. Each scenario runs main() on pin_fixtures' synthetic table with
-every read and write patched (pin_fixtures.run_golden_scenario), so no
-database is reached and nothing is written outside tmp_path.
+captured from pin_analysis.py as of 52880ab1a, which took the OI pin, OI
+centroid and max pain predictors out of the printed output. Before that commit
+the goldens came from 58dc80249, before the strike read was streamed. Each
+scenario runs main() on pin_fixtures' synthetic table with every read and
+write patched (pin_fixtures.run_golden_scenario), so no database is reached
+and nothing is written outside tmp_path.
 
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
 the module as of a named commit, never the working tree. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 58dc80249
+    .venv/Scripts/python tests/capture_pin_goldens.py 52880ab1a
 
-Re-capture from the original module whenever golden_days changes, then run
+Re-capture from the module at 52880ab1a whenever golden_days changes, then run
 this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
