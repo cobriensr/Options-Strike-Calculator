@@ -359,13 +359,16 @@ def golden_days(with_1dte: str = "all") -> list[Day]:
 _GOLDEN_DATES = [d.date() for d in pd.bdate_range("2026-03-02", periods=16)]
 #: By position among them: the days that have no cache file, the day cached as
 #: empty, a day whose open interest all lies outside the gamma strikes
-#: (5700 to 5900), a day whose strikes inside them hold none, and a day whose
-#: open interest is all zero.
+#: (5700 to 5900), a day whose strikes inside them hold none, a day whose
+#: open interest is all zero, and the days with a huge open interest on the
+#: strike nearest settlement, which the three predictors can win.
 _NO_FILE = frozenset({1, 5, 12})
 _EMPTY = frozenset({4})
 _ALL_OUTSIDE = frozenset({6})
 _NONE_INSIDE = frozenset({9})
 _ALL_ZERO = frozenset({10})
+_PINNED = frozenset({0, 7, 13})
+_GOLDEN_SETTLEMENT = {d.date: float(d.settlement) for d in golden_days()}
 _CACHE_COLUMNS = {
     "option_symbol": "str",
     "strike": "float64",
@@ -382,22 +385,21 @@ def synthetic_oi_day(day: dt.date) -> pd.DataFrame | None:
     main() reads ml/data/pin_0dte. A golden date is treated by its position
     among the sixteen (see _NO_FILE and the sets after it): no file, empty,
     open interest only outside the gamma strikes, none inside them, all
-    zero. Any other day gets a chain from 5600 to 6000 in steps of 5 with
-    random open interest, the same on every run. `prev_oi` is made up too,
-    and differs from `open_interest`: the predictors must not read it.
+    zero, or a huge open interest on the strike nearest settlement. Any
+    other day gets a chain from 5600 to 6000 in steps of 5 with random open
+    interest, the same on every run. `prev_oi` is made up too, and differs
+    from `open_interest`: the predictors must not read it.
     """
     position = _GOLDEN_DATES.index(day) if day in _GOLDEN_DATES else -1
     if position in _NO_FILE:
         return None
     rng = np.random.default_rng([day.toordinal(), 8])
+    strikes = np.arange(5600, 6001, 5, dtype=float)
     if position in _ALL_OUTSIDE:
         strikes = np.arange(5000, 5101, 5, dtype=float)
-    elif position in _NONE_INSIDE:
-        strikes = np.arange(5600, 6001, 5, dtype=float)
-    elif position in _EMPTY:
-        strikes = np.array([], dtype=float)
-    else:
-        strikes = np.arange(5600, 6001, 5, dtype=float)
+    if position in _EMPTY:
+        strikes = strikes[:0]
+    pinned = round(_GOLDEN_SETTLEMENT[day] / 5) * 5 if position in _PINNED else None
     rows = []
     for side in ("C", "P"):
         for strike in strikes:
@@ -406,6 +408,8 @@ def synthetic_oi_day(day: dt.date) -> pd.DataFrame | None:
                 position in _NONE_INSIDE and 5700 <= strike <= 5900
             ):
                 open_interest = 0
+            if strike == pinned:
+                open_interest += 20000
             symbol = f"SPXW{day:%y%m%d}{side}{int(strike * 1000):08d}"
             rows.append((symbol, strike, side, open_interest, open_interest + 7))
     frame = pd.DataFrame(

@@ -2,22 +2,26 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of b473df689, which made the key findings'
-ALL-GAMMA CENTROID block print the centroid's own distances, not the peak
-gamma strike's. Before that commit the goldens came from 9741b0c4c, which took
-the OI pin, OI centroid and max pain predictors out of the printed output, and
-before that from 58dc80249, before the strike read was streamed. Each
-scenario runs main() on pin_fixtures' synthetic table with every read and
-write patched (pin_fixtures.run_golden_scenario), so no database is reached
-and nothing is written outside tmp_path.
+captured from pin_analysis.py as of 62409a91d, which added the three SPXW
+0DTE open-interest predictors, a second table over the days every row shares,
+the cache line and the printed-only snapshot-price baseline to section 4.
+Before that commit the goldens came from b473df689, which made the key
+findings' ALL-GAMMA CENTROID block print the centroid's own distances, not the
+peak gamma strike's; before that from 9741b0c4c, which took the OI pin, OI
+centroid and max pain predictors out of the printed output, and before that
+from 58dc80249, before the strike read was streamed. Each scenario runs main()
+on pin_fixtures' synthetic table with every read and write patched
+(pin_fixtures.run_golden_scenario), the cache of SPXW 0DTE open interest
+included (pin_fixtures.synthetic_oi_day), so no database is reached, no file
+of ml/data/pin_0dte is read and nothing is written outside tmp_path.
 
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
 the module as of a named commit, never the working tree. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py b473df689
+    .venv/Scripts/python tests/capture_pin_goldens.py 62409a91d
 
-Re-capture from the module at b473df689 whenever golden_days changes, then run
-this file on the changed one.
+Re-capture from the module at 62409a91d whenever golden_days or
+synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
 --plot; 1DTE rows on two days only. Sixteen dates, with days whose snapshots
@@ -93,6 +97,26 @@ def test_the_full_scenario_reaches_the_dte_sections():
     assert "Strategy summary" in stdout
     assert "Saved: ml/plots/pin_composite.png" in stdout
     assert len(GOLDEN["all_1dte_with_plots"]["plots"]) == 5
+
+
+def test_the_full_scenario_reaches_the_spxw_predictors():
+    """The goldens are only a check of the SPXW 0DTE rows if some days have a
+    value for each, some have none, and a predictor wins a day."""
+    stdout = GOLDEN["all_1dte_with_plots"]["stdout"]
+    stored = GOLDEN["all_1dte_with_plots"]["findings"][0][1]["pin_accuracy_by_method"]
+    n_gamma = stored["prox_centroid"]["n_days"]
+
+    assert "SPXW 0DTE cache: 3 of 15 analysis days have no cache file" in stdout
+    assert "--- Days shared by every row (n=5) ---" in stdout
+    assert "  Snapshot price (baseline) " in stdout
+    won = [line for line in stdout.splitlines() if "  won " in line]
+    assert any("SPXW 0DTE" in line for line in won)
+    assert not any("Snapshot price" in line for line in won)
+    spxw = {k: v["n_days"] for k, v in stored.items() if k.startswith("spxw_")}
+    # Max pain has a value on days the two ranged predictors have none
+    assert spxw["spxw_oi_pin"] == spxw["spxw_oi_centroid"] < spxw["spxw_max_pain"]
+    assert spxw["spxw_max_pain"] < n_gamma
+    assert "snapshot_price" not in stored
 
 
 def test_the_time_decay_chart_is_titled_by_its_y_axis(tmp_path):
