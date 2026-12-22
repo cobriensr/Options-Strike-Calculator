@@ -124,7 +124,7 @@ Every task's requirements include these.
   - A Phase 0 or 1a probe contradicts something the spec relies on. Examples: FMP's cash-flow signs are mixed within a field; FMP's `capitalLeaseObligations*` include operating leases (Task 0.5); forced `tool_choice` doesn't return 400; EDGAR blocks Vercel's IPs.
     - Phase 0 fired three: leases (the owner chose EDGAR's finance leases, 2026-12-18), two cash-flow fields that change sign (the owner kept the fixed multipliers and added the Q4 rule, 2026-12-19), and `enterprise-values` `numberOfShares` being the basic weighted average, not a count at period end (the owner chose EDGAR's `CommonStockSharesOutstanding` for past periods, 2026-12-19: Task 13c).
     - Task 6a adds one: Task 13c's premise fails, a single-class filer with most quarters lacking an EDGAR share count (Task 6a Step 4). EDGAR refusing Vercel's IPs is checked there too.
-    - Task 6b adds two: FMP refuses `BRK-B`; or FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6b Step 3).
+    - Task 6b adds five: FMP refuses `BRK-B`; FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6b Step 3); KO's first full calendar year of payments is after 1975, so no 50-year streak can show; KO's or PG's `/splits` stops short of a split the payment record shows (a fall the size of a split ratio with no split listed); or FMP's `dividend` is split-adjusted for some splits and not others (by `adjDividend ÷ dividend`). For the last three, the owner decides whether streaks need another source or read "at least N years", and Task 13's pass-through rule is amended to match.
   - The R2 lifecycle can't be set.
   - The measured lookup exceeds 3 MB.
 
@@ -416,7 +416,7 @@ export function partitionRecords<T>(
 
 - **Who checks a record.** The client checks only that the body is an array of objects, and strips `FMP_ANALYST_FIELDS` from each object. It doesn't check records against their schemas, because what to do with a bad record differs by caller:
   - The statements (Task 12) and the screener (Task 23) call `partitionRecords`, keep the good records, and decide about the bad ones themselves.
-  - Every other caller calls `parseRecords`, which throws on any bad record.
+  - Every other caller calls `parseRecords`, which throws on any bad record, except dividends (Task 24): the record is read back to its start, and one malformed old payment would blank the whole block, current yield included.
 - Each endpoint's schema in `FMP_RECORD_SCHEMAS` is a Zod `z.looseObject` holding the fields the catalog reads, as Phase 0 found them.
   - **Required fields are only the ones a record means nothing without.** For a statement: `date`, `period`, `acceptedDate`, `filingDate` and `reportedCurrency`. Every value field is `z.number().nullable().optional()`. A null or absent value is not a malformed record: Task 12 turns it into `missing` ("FMP sent no value"). Otherwise one null R&D figure in a recent quarter would fail every lookup of that company with a 502.
   - A value of the wrong type, such as a string where a number belongs, is still malformed.
@@ -751,6 +751,14 @@ export async function getSharesOutstandingFacts(
     - For NVDA (10-for-1, 2024-06-10), AAPL (4-for-1, 2020-08-31) and WMT (3-for-1, 2024-02-26): print the quarterly `weightedAverageShsOutDil` with each record's `acceptedDate`, around the split.
     - Print NVDA's `/dividends` `dividend` before the split.
     - For TR and CBSH: print `/splits` with `splitType`, and diluted shares around each stock dividend.
+  - **The dividend record** (catalog 7.29 to 7.32). Call `/dividends` and `/splits` with `limit: 1000`. For KO, O, COST and F, print:
+    - the number of records and whether it reached the limit, and the oldest `date`;
+    - every distinct `frequency` value, and how many records have an empty `declarationDate` or `recordDate`;
+    - how many records fail Task 2's `dividends` schema, and their dates;
+    - COST's December 2023 special, which should show as `Special`;
+    - F's 2023 and 2024 records, when it paid supplemental dividends with its regular ones: one record per payment, or one for both;
+    - duplicate ex-dates, and records whose `dividend` is zero or less;
+    - for KO and PG, the split depth: the oldest `/splits` date against the oldest `/dividends` date, each payment's `adjDividend ÷ dividend` against code's cumulative split factor, and every fall from one payment to the next within 2% of a split ratio on a date with no listed split.
   - **Share basis.** For BRK-B and GOOGL: print `weightedAverageShsOutDil`, `shares-float` `outstandingShares` and profile `marketCap` against price × shares.
   - **FMP's symbol form.** `profile` and `quote` for `BRK-B` and `BF-B`. A refusal is a stop: the canonical form (Task 1) assumes FMP takes the hyphen. Also Schwab's quote for `BRK/B` sent URL-encoded (`BRK%2FB`), as Task 22 sends it: Phase 0 sent it raw.
   - **Lease survey, the FMP half.** For Task 6a's filers and periods, read from `probe-out/sec-1a/`, print:
@@ -773,6 +781,7 @@ export async function getSharesOutstandingFacts(
 - [ ] **Step 3: Record "As found, Phase 1a: FMP"** in the design spec with Edit:
   - each test-set symbol's flags, and which field catches it;
   - the split and dividend findings, including whether FMP's `dividend` is already split-adjusted, and the stock-dividend rule;
+  - the dividend record's depth, its `frequency` values, its empty dates, its schema failures, its duplicates, how F's paired payments are stored, and whether `/splits` and `adjDividend` reach as far back as the payments;
   - the share basis;
   - the screener path and fields;
   - the industry names;
@@ -915,8 +924,15 @@ export interface DailyClose {
 }
 export interface DividendPayment {
   exDate: string;
+  declarationDate: string | null; // FMP sends "" when unknown; null here
+  recordDate: string | null;
   paymentDate: string | null;
   amount: number; // per share, on today's share basis (Task 13)
+  frequency: string | null; // FMP's label as sent ("Quarterly", "Monthly", "Special", …); Phase 2's catalog 7.30 and 7.32 read it
+}
+export interface DividendRecord {
+  payments: DividendPayment[]; // adjustDividendPayments' output (Task 13)
+  leftOut: string[]; // ex-dates of records that failed FMP's schema, each over 24 months old (Task 24); Phase 2 reads each as paid, amount unknown
 }
 export interface SharesOutstanding {
   count: number; // class-converted (share-classes.json)
@@ -932,7 +948,7 @@ export interface PeerFigures {
 }
 ```
 
-**Shared types.** The browser engine can't import from `api/`, so every type both sides read is declared in `types.ts`. That covers `CompanyType`, `CompanyTypeResult`, `RefusalCode`, `WatchedForm`, `SecurityRecord`, `NormalizedStatements`, `SplitEvent`, `PeerInputs`, `PeerFigures`, `PeerSet`, `FigureKey`, `OwnHistory`, `PeerRank`, `FigureRank`, `StockInputs`, `Curve`, `MacroHistory`, `DividendPayment`, `DailyClose`, `SharesOutstanding`, `LookupResponse` and `LookupResult`.
+**Shared types.** The browser engine can't import from `api/`, so every type both sides read is declared in `types.ts`. That covers `CompanyType`, `CompanyTypeResult`, `RefusalCode`, `WatchedForm`, `SecurityRecord`, `NormalizedStatements`, `SplitEvent`, `PeerInputs`, `PeerFigures`, `PeerSet`, `FigureKey`, `OwnHistory`, `PeerRank`, `FigureRank`, `StockInputs`, `Curve`, `MacroHistory`, `DividendPayment`, `DividendRecord`, `DailyClose`, `SharesOutstanding`, `LookupResponse` and `LookupResult`.
 
 - A later task that shows one of these in its Interfaces block imports it from `types.ts` and doesn't declare it again. The block's field list is the spec for its fields.
 - `StockInputs` is exactly this. Every task uses these slot names:
@@ -943,7 +959,7 @@ export interface StockInputs {
   statements: NormalizedStatements;
   splits: SplitEvent[];
   sharesOutstanding: SharesOutstanding | { missing: string } | null; // null when shares-float fails: B2 falls back (Task 14). { missing } after a split Task 24 can't settle: B3 is missing, no fallback
-  dividends: Block<DividendPayment[]>;
+  dividends: Block<DividendRecord>;
   priceHistory: Block<DailyClose[]>;
   peers: Block<PeerSet>;
   rates: Block<Curve>;
@@ -1551,8 +1567,16 @@ export function detectSplitAdjustment(
   today: string,
 ): SplitAdjustment;
 export function adjustDividendPayments(
-  payments: { date: string; dividend: number; paymentDate: string | null }[],
+  payments: {
+    date: string;
+    dividend: number;
+    declarationDate?: string | null;
+    recordDate?: string | null;
+    paymentDate?: string | null;
+    frequency?: string | null;
+  }[], // as FMP's schema passes them; an empty or missing date or frequency becomes null in the output
   splits: SplitEvent[],
+  today: string, // a split still ahead of today adjusts only the declared payments on or after it (× its factor)
 ): DividendPayment[];
 // statements.ts gains:
 export function applyShareAdjustments(
@@ -1586,7 +1610,7 @@ for each split (oldest first):
 
 **Which counts.** `applyShareAdjustments` scales every share count a period holds: `weightedAverageShsOut` and `weightedAverageShsOutDil`, but not Task 13c's EDGAR count, which applies its own splits and class ratio.
 
-**Dividends.** `adjustDividendPayments` divides each payment dated before a split by that split's factor, unless As found 1a says FMP's `dividend` is already adjusted. In that case it passes the payment through, and the test says why.
+**Dividends.** `adjustDividendPayments` divides each payment dated before a split (one dated on or before today) by that split's factor, and multiplies a declared payment dated on or after a split still ahead of today by its factor, unless As found 1a says FMP's `dividend` is already adjusted. In that case it passes the payment through, and the test says why.
 
 - [ ] **Step 1: Write the failing tests:**
   - `NVDA: quarters filed before 2024-06-10 with ~2.5B diluted shares then ~25B → earlier records × 10`.
@@ -1603,7 +1627,7 @@ for each split (oldest first):
   - `quarterly records restated and annual ones not → only the annual records are adjusted`.
   - `both weighted averages are scaled`.
   - `BRK-B counts × 1,500`.
-  - Dividends: `a $0.40 payment before a 10-for-1 → $0.04`, or the As found pass-through case.
+  - Dividends: `a $0.40 payment before a 10-for-1 → $0.04`, or the As found pass-through case; `declaration, record and payment dates and frequency pass through unchanged`; `an empty or missing declarationDate, recordDate, paymentDate or frequency → null`; `a split still ahead of today: payments before it stay as paid, and a declared payment dated on or after it is multiplied by its factor, onto today's basis (NVDA's $0.01 declared for 2024-06-11, read on 2024-06-01 → $0.10)`.
 - [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-splits.test.ts api/__tests__/stocks-dividends.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
 - [ ] **Step 4: Run them again.** Expected: PASS.
@@ -1960,8 +1984,8 @@ export function computeAll(
 
 **`catalog.json`:**
 
-- One entry per id in the metrics doc: 441 numbered rows plus B1–B17.
-- `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase.
+- One entry per id in the metrics doc: 461 numbered rows plus B1–B17.
+- `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series") keeps the row's phase.
 - `tab` comes from "Groups by tab".
 - `formula` is the Formula cell as plain text.
 - Generate it once with a scratch script (not committed), then check the phases against each Phase line by hand.
@@ -1981,7 +2005,7 @@ export function computeAll(
       - Take only lines under `## Shared building blocks` and under the group headings `## 1.` to `## 24.`.
       - Read only tables whose header row's first cell is `Id`. That leaves out Damodaran's rating-band tables in 4g, whose first cells include `4.25` (checked: reading every table there counts 4.25 twice), and the shapes under the score and pack tables.
       - Keep a row when its first cell is `B<n>` (in the building-blocks section) or `<g>.<n>`, where `<g>` is that section's group number.
-      - Expect 441 numbered ids plus B1–B17, with no id twice. (This reading was run on the catalog on 2026-12-17 and gives exactly that.)
+      - Expect 461 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, and the same reading gives 461.)
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
     - `every row has a tab from Groups by tab`.
@@ -2242,7 +2266,7 @@ export function computePeerFigures(
 
 **Rows:**
 
-- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS, DPS and BVPS rebuilt per B2, plus `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
+- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS and BVPS rebuilt per B2 (the DPS series is `not_built`, "arrives in P2": catalog 5.1 and 5.2 read the payment record), plus `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
   - 5.8 uses its payout inline (`commonDividendsPaid ÷ netIncome`), since 7.8 is P2.
   - 5.1's FCF-per-share series is `na` for a bank, lender_broker or insurer (§19 item 7; Task 8).
 - `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.16 (P2).
@@ -2251,6 +2275,7 @@ export function computePeerFigures(
   - `5.1 CAGR: 100 → 161.05 over 5 years = 10%`.
   - `5.1 with 2 years of history → 3-, 5- and 10-year all missing "needs N years; has 2"`.
   - `5.1 on a negative start value → na`.
+  - `5.1 and 5.2 on dividends per share → not_built, "arrives in P2"`.
   - `5.3 per-share minus total`.
   - `5.5 flags years with acquisitions above 5% of revenue`.
   - `5.7 compares the same quarter a year earlier; semi-annual compares halves`.
@@ -2487,6 +2512,7 @@ export async function selectPeers(
 **Files:**
 
 - Create `api/_lib/stocks/lookup.ts`, `api/stocks/lookup.ts` and `api/stocks/quote.ts`
+- Modify `api/_lib/stocks/fmp-schemas.ts` (the dividends schema and the header comment)
 - Modify `src/main.tsx` (two `protect` entries)
 - Test: `api/__tests__/stocks-lookup-build.test.ts` and `api/__tests__/endpoint-stocks.test.ts`
 
@@ -2525,7 +2551,7 @@ export async function buildLookup(
 
 1. Call `resolveSecurity`. A refusal returns at once.
 2. Fetch in parallel:
-   - **Fresh every time:** splits, dividends, `earnings` (keeping `date` only) and `shares-float`.
+   - **Fresh every time:** splits (with `limit: 1000`), dividends, `earnings` (keeping `date` only) and `shares-float`. Dividends are fetched with `limit: 1000`, so the record reaches back to its start, and go through `partitionRecords`. The block is `unavailable` when every record fails, or when a failed record's `date` is unreadable or within the 24 months before today (the statements' rule, scaled to a payment record). Otherwise the good records go on to step 4, the failed records' dates go in `leftOut`, and a data-quality note gives their count and dates. Update the header comment of `api/_lib/stocks/fmp-schemas.ts`, which names the statements and the screener as the only `partitionRecords` callers. In the same file, `FMP_RECORD_SCHEMAS.dividends` drops `yield` and `adjDividend`, which nothing reads, so a wrong type in either can't drop a record. An empty `/dividends` answer makes the block `unavailable` unless the latest four quarters' `commonDividendsPaid` sum to zero, when it is `ok` with no payments.
    - **Through the raw cache:** annual and quarterly statements (the annual `limit` is 30, the quarterly 120), and the long history.
    - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` and `getSharesOutstandingFacts(security.cik, newestFilingDate)` (Task 4b), and `getCoverShareFacts(security.cik, newestFilingDate)` (Task 13c), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When the share facts or the cover facts throw, or there's no CIK, step 4 passes that one as `{ unavailable }` to `applyPointInTimeShares`, past periods fall back to the weighted average, and the lookup still succeeds. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
    - **The rest:** `getQuote`, `getCurve`, `getMacroHistory`, `selectPeers`, and `historical-employee-count` as the `employees` block.
@@ -2552,7 +2578,7 @@ export async function buildLookup(
    - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`. A cold fetch (no cached copy) made while the statement already lags writes `refetched-at` too, equal to its `fetched-at`. Without it the throttle has no timestamp to read, and every lookup in the next 12 h would refetch.
    - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
-4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments`.
+4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments` on the dividend block's good records, with today's date.
 5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
 6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 4 adds the chain's as-of time.
 
@@ -2606,9 +2632,17 @@ export async function buildLookup(
     - `a split after the source filing with EDGAR 503 on the dei request → sharesOutstanding { missing } with the reason`;
     - `cik null → finance leases unavailable ("no CIK"), and the lookup succeeds`;
     - `the response carries 30 annual periods and the latest 48 quarters out of 120`;
-    - `a full-size synthetic response is under 2 MB serialized`: 30 annual and 48 quarterly periods of 114 fields each, 20 peers' figures, 30 years of daily closes and 20 years of the weekly macro series. This measures the body before Task 33 does it for real;
+    - `a full-size synthetic response is under 2 MB serialized`: 30 annual and 48 quarterly periods of 114 fields each, 20 peers' figures, 30 years of daily closes, 20 years of the weekly macro series and 1,000 dividend records. This measures the body before Task 33 does it for real;
     - `raw-cache puts go to waitUntil, and buildLookup resolves while they are pending` (`vi.mock('@vercel/functions')`);
     - `dividends 500 → dividends block unavailable, the rest ok`;
+    - `the dividends request sends limit=1000`;
+    - `a dividend record failing the schema, dated 30 months ago → left out, its date in leftOut and in a note, the rest ok`;
+    - `a failing dividend record dated 6 months ago → dividends unavailable, naming its date`;
+    - `a failing dividend record with no readable date → dividends unavailable`;
+    - `every dividend record failing → dividends unavailable, not ok with no payments`;
+    - `/dividends [] with dividends paid in the last four quarters → dividends unavailable`; `/dividends [] with none paid → ok, no payments`;
+    - `a dividend record whose yield is a string → kept`;
+    - `the splits request sends limit=1000`;
     - `peers failure → peers unavailable`;
     - `Redis down → answers uncached`;
     - `R2 get throws → refetches from FMP`;
