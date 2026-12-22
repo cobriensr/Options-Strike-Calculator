@@ -45,7 +45,7 @@ File counts are as of 2026-10-29.
 │   │   ├── embeddings.ts                 # OpenAI text-embedding-3-large (2000-dim) + vector search
 │   │   ├── lessons.ts                    # Lessons CRUD + curation logic
 │   │   ├── darkpool.ts                   # Unusual Whales SPY dark pool fetcher (called at analysis time)
-│   │   ├── max-pain.ts                   # Max pain from all SPX expirations
+│   │   ├── max-pain.ts                   # Max pain per expiration (UW's SPX endpoint: monthlies only)
 │   │   ├── overnight-gap.ts              # ES overnight gap analysis
 │   │   ├── spx-candles.ts                # 1-min SPX candles (index_candles_1m first, UW live fallback)
 │   │   ├── futures-context.ts            # Futures + VIX term-structure block for analyze

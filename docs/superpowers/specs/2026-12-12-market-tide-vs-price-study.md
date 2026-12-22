@@ -435,7 +435,7 @@ Each phase ships on its own and ends with its tests passing and a commit. All co
 
 - **Create** `ml/src/market_tide/rest.py` and `ml/tests/test_market_tide_rest.py`.
 - **Modify** `ml/conftest.py` and `scripts/conftest.py` together. Their guard sections must stay identical (`scripts/test_guard_twins.py` fails if they drift). Three changes:
-  - add `UW_API_KEY` to `_STORE_ENV_NAMES`, so the guard drops it from what `load_env` reads out of the repo-root `.env`;
+  - add `UW_API_KEY` to `_STORE_ENV_NAMES`, so the guard drops it from what `load_env` reads out of the repo-root `.env` (as built 2026-12-21: it went into its own `_API_KEY_ENV_NAMES`, which the env scrub (`BLOCKED_ENV_NAMES`) and the loader wrap (`_LOADER_DROPPED_NAMES`) both use, in `ml/conftest.py` and `scripts/conftest.py`);
   - (done 2026-12-13, commit 52b62d285: `("src.utils", "load_env")` is in `_ENV_FILE_LOADERS`, so modules that import `from src.utils import load_env` get the wrapped loader too);
   - refuse any connection to `api.unusualwhales.com`, so a test can't reach UW even without the key.
 - **Extend** `ml/tests/test_no_database_guard.py` with a case for each change.

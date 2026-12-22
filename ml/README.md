@@ -21,21 +21,24 @@ make all           # health eda cluster visualize early pin nope flow
 
 The Makefile defaults `PYTHON` to `.venv/Scripts/python` on Windows and `.venv/bin/python` elsewhere (chosen by `$(OS)`), so no override is needed on either. To run one script directly: `ml/.venv/bin/python ml/src/eda.py` (Windows: `ml/.venv/Scripts/python ml/src/eda.py`).
 
-| make target                    | Runs                                                        |
-| ------------------------------ | ----------------------------------------------------------- |
-| `health`                       | `src/health.py` (a failure doesn't stop `make all`)         |
-| `eda`                          | `src/eda.py`                                                |
-| `cluster`                      | `src/clustering.py --plot`                                  |
-| `visualize`                    | `src/visualize.py`                                          |
-| `early` / `early-shap`         | `src/phase2_early.py` (`--shap` adds SHAP beeswarm plots)   |
-| `pin`                          | `src/pin_analysis.py --plot`                                |
-| `nope`                         | `src/nope_eda.py`                                           |
-| `flow`                         | `src/flow_eda.py`                                           |
-| `milestone`                    | `src/milestone_check.py`                                    |
-| `full`                         | health + all + milestone                                    |
-| `test` / `test-cov` / `review` | pytest / pytest with a 70% coverage floor / lint + test-cov |
-| `lint` / `format`              | `ruff check --fix` + `ruff format` (write mode)             |
-| `clean`                        | deletes `plots/*.png`                                       |
+`make all` includes `pin`, which runs `pin-cache` first, so `make all` now calls Unusual Whales and needs `UW_API_KEY` (in the environment or the repo-root `.env`): without it the run stops at `pin-cache`. From 08:30 to 15:00 CT `pin-cache` makes no request, so a day with no cache file stays missing, and section 4 of `pin_analysis.py` counts those days. Run `make pin-cache` or `make all` outside that window to fill the cache.
+
+| make target                    | Runs                                                                                                                                       |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `health`                       | `src/health.py` (a failure doesn't stop `make all`)                                                                                        |
+| `eda`                          | `src/eda.py`                                                                                                                               |
+| `cluster`                      | `src/clustering.py --plot`                                                                                                                 |
+| `visualize`                    | `src/visualize.py`                                                                                                                         |
+| `early` / `early-shap`         | `src/phase2_early.py` (`--shap` adds SHAP beeswarm plots)                                                                                  |
+| `pin-cache`                    | `src/pin_0dte_cache.py` (fills the SPXW 0DTE open-interest cache from Unusual Whales; needs `UW_API_KEY`; makes no request 08:30-15:00 CT) |
+| `pin`                          | `pin-cache`, then `src/pin_analysis.py --plot`                                                                                             |
+| `nope`                         | `src/nope_eda.py`                                                                                                                          |
+| `flow`                         | `src/flow_eda.py`                                                                                                                          |
+| `milestone`                    | `src/milestone_check.py`                                                                                                                   |
+| `full`                         | health + all + milestone                                                                                                                   |
+| `test` / `test-cov` / `review` | pytest / pytest with a 70% coverage floor / lint + test-cov                                                                                |
+| `lint` / `format`              | `ruff check --fix` + `ruff format` (write mode)                                                                                            |
+| `clean`                        | deletes `plots/*.png`                                                                                                                      |
 
 ## Architecture
 
@@ -59,7 +62,7 @@ ml/
   findings.json       consolidated pipeline findings (also upserted into the ml_findings table)
   notebooks/          exploratory scripts
   *.py at ml/ root    IV-anomaly study scripts (2026-04-25)
-  data/               local training data and model bundles (gitignored)
+  data/               local training data, model bundles and the SPXW 0DTE cache, pin_0dte/ (gitignored)
   .venv/              virtual environment (gitignored)
 ```
 
@@ -306,6 +309,13 @@ Settlement pin risk analysis:
 - Measures how often settlement lands near peak gamma strike
 - Compares gamma-weighted centroid vs peak gamma as predictors
 - Gamma asymmetry vs settlement direction analysis
+- Section 4 adds three SPXW 0DTE open-interest predictors, read from the cache `pin_0dte_cache.py` fills (`ml/data/pin_0dte/`, one JSON per day from UW's `/api/stock/SPXW/option-contracts`) and measured at the same T-30min snapshot as the gamma methods:
+  - `SPXW 0DTE max pain`: max pain over every cached strike
+  - `SPXW 0DTE OI pin` and `SPXW 0DTE OI centroid`: the strike with the most call + put open interest, and the open-interest-weighted mean strike, over the strikes inside the gamma profile's strike range at that snapshot
+- All three read UW's `open_interest`, which the 2026-12-22 check showed is the start-of-day figure (`prev_oi` is never used)
+- They are stored in `pin_accuracy_by_method` as `spxw_max_pain`, `spxw_oi_pin` and `spxw_oi_centroid`, each with its own `n_days`: a day with no cache file has no value, so a predictor's `n_days` can be smaller than the gamma methods'
+- "Snapshot price (baseline)", the distance from settlement to the price the gamma methods read at the snapshot, is printed and not stored; it is no predictor, so it is left out of "Best" and the winner counts
+- Section 4 also prints the days every row shares, and a count of the analysis days with no cache file
 
 ## Other modules
 
@@ -342,6 +352,7 @@ On Windows, use `ml/.venv/Scripts/python` (or `.venv/Scripts/python` from `ml/`)
 | `outcomes`                                   | Classic scripts                                                                                                     | Settlement, OHLC, VIX close for labeling                |
 | `day_labels`                                 | Classic scripts                                                                                                     | Range and settlement labels, review grade               |
 | `strike_exposures`                           | pin_analysis.py                                                                                                     | Per-strike gamma profiles at time checkpoints           |
+| `ml/data/pin_0dte/` (gitignored)             | `pin_0dte_cache.py` (write), `pin_analysis.py` (read)                                                               | SPXW 0DTE open interest by contract, start of day       |
 | `oi_per_strike`                              | none (the `fetch-oi-per-strike` cron still writes it)                                                               | Daily open interest by strike, summed over every expiry |
 | `lottery_finder_fires`, `silent_boom_alerts` | `takeit/build_training_set.py`, `lottery_scoring.py`, `scripts/enrich_lottery_outcomes.py`, `cross_section_eda*.py` | Fire features and outcomes                              |
 | `takeit_health_daily`                        | `takeit_drift_monitor.py`                                                                                           | Drift metrics (write)                                   |
