@@ -10,20 +10,24 @@ fetched twice, so a day is cached only once it is over (see `covered_days`).
     {"date": "YYYY-MM-DD", "fetched_at": <UTC ISO>, "contracts": [
         {"option_symbol", "strike", "side": "C" | "P", "open_interest", "prev_oi"}]}
 
-An empty day (UW answered with no contracts) is `"contracts": []`, which tells
-it apart from a day that failed and has no file. ml/data/ is gitignored: UW's
-per-day data stays local.
+An empty day (UW answered with no contracts on either side) is `"contracts": []`,
+which tells it apart from a day that failed and has no file. A file that is not
+a dict with a contracts list (zero bytes, a truncated write) is no day: the fill
+fetches it again, and load_day raises an error naming the date. ml/data/ is
+gitignored: UW's per-day data stays local.
 
 Usage (from ml/):
     make pin-cache        # fill every covered day that has no file yet
     python src/pin_0dte_cache.py
 
 Rules (spec: docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md, P3):
-  - one request at a time, never during 08:30-15:00 CT: the production crons
-    share UW's 3-concurrent plan limit and a local script can't see their
-    semaphore;
+  - one request at a time, and none that would start during 08:30-15:00 CT (the
+    clock is checked before every request, a retry after a 429 wait included):
+    the production crons share UW's 3-concurrent plan limit and a local script
+    can't see their semaphore;
   - a day is written only once both sides finished all their pages, by a write
-    to a temp file and an os.replace;
+    to a temp file and an os.replace; a day where exactly one side came back
+    empty fails instead, because SPXW 0DTE always has both;
   - an HTTP error, a timeout or a 429 that keeps failing is never cached: the
     day is logged (date and status only, never the key or a header) and the
     next run retries it;
@@ -61,7 +65,9 @@ _USER_AGENT = "strike-calculator-pin-cache/1.0"
 _TIMEOUT_S = 30
 _PAGE_LIMIT = 500
 # Pages 0 to 8. A tenth page (index 9) is an error: 0DTE SPXW holds about 600
-# contracts a day, so nine full pages of one side mean `page` is being ignored.
+# contracts a day, so a side that is still on full pages after nine of them has
+# no end in sight. This is a runaway guard only. A `page` that UW ignores is
+# caught far sooner: page 1 repeats page 0 and fails the no-new-contracts rule.
 _MAX_PAGES = 9
 # The waits before each retry of a 429: three retries, four tries in all.
 _RETRY_WAITS_S = (2.0, 8.0, 30.0)
@@ -90,6 +96,14 @@ class UWFetchError(RuntimeError):
 
 class UWAuthError(UWFetchError):
     """UW answered 401 or 403: the key or the agent is wrong."""
+
+
+class MarketHoursError(RuntimeError):
+    """A request was due in 08:30-15:00 CT, so none was made.
+
+    Not a UWFetchError: nothing failed, and the day is simply left for a later
+    run.
+    """
 
 
 @dataclass
@@ -121,6 +135,12 @@ def _in_market_hours(now: datetime.datetime) -> bool:
     return _SESSION_OPEN_MIN <= minutes < _SESSION_CLOSE_MIN
 
 
+def _require_outside_market_hours() -> None:
+    """Raise MarketHoursError when the clock is in 08:30-15:00 CT."""
+    if _in_market_hours(_now_ct()):
+        raise MarketHoursError("a request was due in 08:30-15:00 CT")
+
+
 # ── Fetching ─────────────────────────────────────────────────────────────
 
 
@@ -128,7 +148,10 @@ def _get_page(api_key: str, params: dict) -> list:
     """One page of UW's option-contracts route; a 429 is retried with a backoff.
 
     Raises UWAuthError on 401/403 and UWFetchError on anything else wrong. The
-    key goes in the Authorization header only, and no message carries it.
+    key goes in the Authorization header only, and no message carries it. The
+    clock is checked before every request, a retry after a backoff wait
+    included, and MarketHoursError is raised in place of one that would start
+    in 08:30-15:00 CT.
     """
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -137,6 +160,7 @@ def _get_page(api_key: str, params: dict) -> list:
     }
     tries = len(_RETRY_WAITS_S) + 1
     for attempt in range(tries):
+        _require_outside_market_hours()
         try:
             resp = requests.get(
                 _URL, params=params, headers=headers, timeout=_TIMEOUT_S
@@ -241,56 +265,95 @@ def fetch_day(api_key: str, day: datetime.date) -> list[dict]:
     """Every SPXW contract expiring `day`, as UW reported it at date=`day`.
 
     Each dict: option_symbol, strike (float), side ("C" or "P"), open_interest
-    and prev_oi (ints). Sorted by strike, then side. Raises UWFetchError (or
-    its UWAuthError) on any failure: nothing partial is returned.
+    and prev_oi (ints). Sorted by strike, then side. Both sides empty is an
+    empty day: []. Raises UWFetchError (or its UWAuthError) on any failure, and
+    MarketHoursError when a request falls in 08:30-15:00 CT: nothing partial is
+    returned.
     """
-    contracts = [
-        contract
-        for option_type in _SIDES
-        for contract in _fetch_side(api_key, day, option_type)
-    ]
+    by_side = {
+        option_type: _fetch_side(api_key, day, option_type) for option_type in _SIDES
+    }
+    # SPXW 0DTE always has calls and puts, so one empty side is a read that
+    # went wrong, and a day written from it would never be fetched again.
+    empty = [option_type for option_type, rows in by_side.items() if not rows]
+    if len(empty) == 1:
+        raise UWFetchError(
+            f"the {empty[0]} side has no contracts but the other side has some"
+        )
+    contracts = [contract for rows in by_side.values() for contract in rows]
     return sorted(contracts, key=lambda c: (c["strike"], c["side"]))
 
 
 # ── The files ────────────────────────────────────────────────────────────
 
 
-def _day_path(day: datetime.date, cache_dir: Path) -> Path:
-    return cache_dir / f"{day.isoformat()}.json"
+def _day_path(day: datetime.date) -> Path:
+    # CACHE_DIR is read when called, never bound as a default, so a test can
+    # point the whole module at a temp folder by patching it.
+    return CACHE_DIR / f"{day.isoformat()}.json"
 
 
-def _write_day(day: datetime.date, contracts: list[dict], cache_dir: Path) -> None:
+def _write_day(day: datetime.date, contracts: list[dict]) -> None:
     """Write a day whole: a temp file in the folder, then os.replace over it."""
     payload = {
         "date": day.isoformat(),
         "fetched_at": datetime.datetime.now(datetime.UTC).isoformat(),
         "contracts": contracts,
     }
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
-        dir=cache_dir, prefix=f".{day.isoformat()}.", suffix=".tmp"
+        dir=CACHE_DIR, prefix=f".{day.isoformat()}.", suffix=".tmp"
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_name, _day_path(day, cache_dir))
+        os.replace(temp_name, _day_path(day))
     except BaseException:
         Path(temp_name).unlink(missing_ok=True)
         raise
 
 
-def load_day(day: datetime.date, cache_dir: Path = CACHE_DIR) -> pd.DataFrame | None:
-    """A cached day as a frame, or None when the day has no file.
+def _read_contracts(day: datetime.date) -> list | None:
+    """The contracts list of a cached day; None when the day has no file.
 
-    A day recorded as empty gives an empty frame with the same columns.
+    A file counts only if it parses to a dict whose "contracts" is a list.
+    Anything else (zero bytes, a truncated write, another program's JSON) raises
+    ValueError naming the date, and never a half-read result.
     """
     try:
-        text = _day_path(day, cache_dir).read_text(encoding="utf-8")
+        payload = json.loads(_day_path(day).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    contracts = json.loads(text)["contracts"]
+    except ValueError:  # not JSON, or not UTF-8: both are ValueErrors
+        payload = None
+    contracts = payload.get("contracts") if isinstance(payload, dict) else None
+    if not isinstance(contracts, list):
+        raise ValueError(f"the cache file for {day} is unreadable")
+    return contracts
+
+
+def _is_cached(day: datetime.date) -> bool:
+    """True when the day has a readable file. An unreadable one is said so and
+    does not count: the day is fetched again, and os.replace overwrites it."""
+    try:
+        return _read_contracts(day) is not None
+    except ValueError:
+        print(f"  {day}: cache file is unreadable, fetching it again", flush=True)
+        return False
+
+
+def load_day(day: datetime.date) -> pd.DataFrame | None:
+    """A cached day as a frame, or None when the day has no file.
+
+    A day recorded as empty gives an empty frame with the same columns. A file
+    that is not a readable day raises ValueError naming the date (see
+    _read_contracts); run the fill again and it is fetched anew.
+    """
+    contracts = _read_contracts(day)
+    if contracts is None:
+        return None
     return pd.DataFrame(contracts, columns=list(_COLUMNS)).astype(_COLUMNS)
 
 
@@ -319,24 +382,28 @@ def covered_days(today_ct: datetime.date) -> list[datetime.date]:
     return [stamp.date() for stamp in frame.index]
 
 
-def fill(
-    days: Iterable[datetime.date], api_key: str, cache_dir: Path = CACHE_DIR
-) -> FillResult:
+def fill(days: Iterable[datetime.date], api_key: str) -> FillResult:
     """Fetch and write each day that has no file; one day, one request at a time.
 
-    A day that is not before today in CT is left alone, and nothing is fetched
-    in 08:30-15:00 CT (the clock is read again before each day). A failed day is
-    logged and the fill goes on; a 401 or 403 stops it.
+    A day that is not before today in CT is left alone. A day whose file is
+    unreadable is fetched again (see _is_cached). Nothing is requested in
+    08:30-15:00 CT: the clock is read before each day and before every request
+    in it, so a day that crosses 08:30 stops there, writes nothing and is not
+    counted as failed. A failed day is logged and the fill goes on; a 401 or 403
+    stops it.
     """
     result = FillResult()
     today = _now_ct().date()
     wanted = set(days)
     due = sorted(day for day in wanted if day < today)
     result.too_recent = len(wanted) - len(due)
-    missing = [day for day in due if not _day_path(day, cache_dir).exists()]
+    missing = [day for day in due if not _is_cached(day)]
     result.cached = len(due) - len(missing)
     for position, day in enumerate(missing):
-        if _in_market_hours(_now_ct()):
+        try:
+            _require_outside_market_hours()
+            contracts = fetch_day(api_key, day)
+        except MarketHoursError:
             print(
                 "UW fill skipped: it never calls UW during 08:30-15:00 CT "
                 f"({len(missing) - position} day(s) not fetched).",
@@ -344,8 +411,6 @@ def fill(
             )
             result.skipped_market_hours = True
             break
-        try:
-            contracts = fetch_day(api_key, day)
         except UWFetchError as exc:
             result.failed_days.append(day)
             print(f"  {day}: failed ({exc})", flush=True)
@@ -354,7 +419,7 @@ def fill(
                 print("  Stopping the fill: UW refused the key or the agent.")
                 break
             continue
-        _write_day(day, contracts, cache_dir)
+        _write_day(day, contracts)
         if contracts:
             result.fetched += 1
         else:
