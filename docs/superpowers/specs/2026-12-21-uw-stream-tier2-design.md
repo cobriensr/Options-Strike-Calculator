@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-21
 **Status:** approved by the owner 2026-12-21, after adversarial reviews 1 and 2 and the owner's four answers
-(all defaults). Plan: to be written (`docs/superpowers/plans/2026-12-21-uw-stream-tier2.md`).
+(all defaults); answers 2 and 4 revised by the owner after the plan's review 1. Plan:
+`docs/superpowers/plans/2026-12-21-uw-stream-tier2.md`.
 **Source:** the uw-stream audit of 2026-12-20 (`docs/tmp/uw-stream-review-2026-12-20/findings.md`, Tier 2),
 findings S4, S1, F1 and P4. Each was checked again against the code at `d75443621` on 2026-12-21 by a
 verifier; the notes are in `docs/tmp/uw-stream-tier2-2026-12-21/verify-{S4,S1,F1,P4}.md` (git-ignored). The
@@ -28,6 +29,10 @@ Four independent fixes, each shippable alone, in this order:
 4. After review 2: F1 is option (b); its record is old values in Axiom `meta`, and a REST read failure in its
    pass warns without failing the run; P4 Step 3 is built only past the proposed bar; S4 includes the restart
    rule. See "Questions the owner settled".
+5. After the plan's review 1 (2026-12-21, ~22:35 CT), two of those answers changed, both on facts the review
+   found: S4's restart rule starts from the channel's subscription ack, not the first tick (the first-tick rule
+   muted the SPY/QQQ 08:30 bucket after every evening deploy), and F1's record is a JSONL backup in R2, written
+   before the rewrite (200 rows do not fit Axiom's 16,000-character `meta`). See "Questions the owner settled".
 
 ---
 
@@ -88,6 +93,9 @@ creating a bucket and without judging.
   never held is one whose earlier ticks, if any, were never seen, so judging it is the same risk.
 - A late tick whose bucket the chain still holds, even below the cutoff (a sparse chain whose prune never ran),
   is judged as today, with that bucket's earlier ticks.
+- The cutoff assumes the window (`interval_ba_window_sec`, 300 s) is at least the future-skew allowance
+  (`MAX_FUTURE_SKEW_MS`, 5 minutes). With a shorter window, one tick stamped ahead could move the newest bucket
+  far enough to put on-time ticks below the cutoff. Both are 300 s today; the class comment says so.
 - The raw tick is still written: `_transform` returns the row after `_observe` whatever it decided.
 - Count the skips (`late_ticks_skipped` on the handler) and log them through `rate_limited_log` with kind
   `late_tick_skipped`, so a feed that starts arriving late shows up rather than going quiet.
@@ -95,13 +103,20 @@ creating a bucket and without judging.
 
 **Restart (owner question 4).** After a restart, `_ticks` is empty, so the bucket in progress holds only the
 ticks seen since the start: a crash at 10:02:30 CT leaves the 10:00 bucket judged on 2.5 minutes of it, the same
-false alert from another cause. Proposed: the handler records the wall-clock time of the **first tick it
-observes** (`_watching_since`), and skips judging any tick whose bucket began before that (at most one bucket
-per chain, up to 5 minutes of no alerts after a start). Not the import time (`_PROCESS_STARTED_AT`) and not the
-handler's construction: the boot waits out a Neon outage and the lease before any socket opens, so a crash at
-10:02:30 CT during an outage could open its sockets at 10:07:15, and a bucket that began after either of those
-instants would still be judged on 15 seconds of ticks. Restarts are after 15:00 CT by policy, so this matters
-only for a crash.
+false alert from another cause. Decided (owner, after the plan's review 1): the handler starts watching at the
+time its channel's join was **acknowledged** (`_watching_since`), and skips judging any tick whose bucket began
+before that (at most one bucket per chain, up to 5 minutes of no alerts after a mid-session start). The router
+already sets `state.channel(ch).subscribed` on each ack; it also records the ack's wall-clock time
+(`subscribed_at`), and the handler reads it at its first tick. With no ack time recorded, it falls back to the
+first tick's wall-clock time.
+
+- Not the import time (`_PROCESS_STARTED_AT`) and not the handler's construction: the boot waits out a Neon
+  outage and the lease before any socket opens, so a crash at 10:02:30 CT during an outage could open its sockets
+  at 10:07:15, and a bucket that began after either of those instants would still be judged on 15 seconds of
+  ticks.
+- Not the first tick (the rule first approved): SPY and QQQ options print nothing from 15:15 to 08:30 CT, so
+  after an evening deploy their first tick is at 08:30:00, and the 08:30 bucket would never be judged, the
+  morning after every deploy. Anchored at the ack (the evening before), it is judged.
 
 Out of scope:
 
@@ -122,8 +137,9 @@ Out of scope:
 - Not held, at or above the cutoff: a chain holding only B; a $300,000 ask print for B − 300 s, and another for
   B − 600 s (exactly at the cutoff: "older than" is a strict `<`, as the prune uses), are each judged as today.
 - An on-time tick in a fresh newest bucket fires as today.
-- If owner question 4 is yes: with the first observed tick at 10:07:15 CT, a tick in the 10:05 bucket is not
-  judged and a tick in the 10:10 bucket is.
+- Restart: with the channel's ack at 10:07:15 CT, a tick in the 10:05 bucket is not judged and a tick in the
+  10:10 bucket is. With the ack the evening before and the first tick at 08:30:00.2, the 08:30 bucket is judged.
+  With no ack time, the first tick's wall-clock time is the anchor.
 
 ### S4: owner read
 
@@ -134,6 +150,8 @@ branch for the owner's yes.
 
 - Modify: `uw-stream/src/handlers/interval_ba.py`, `uw-stream/tests/test_interval_ba.py`, `uw-stream/README.md`
   (the Interval B/A section, one line on the skip).
+- Modify, for the restart anchor: `uw-stream/src/state.py` (`ChannelMetrics.subscribed_at`),
+  `uw-stream/src/router.py` (set it on the ack) and the router's test.
 
 ---
 
@@ -358,8 +376,9 @@ minutes per root, about 1%) was never recorded and is not trusted.
   - It finds short bars by their outcome, so it catches every cause, including ones uw-stream cannot see, and
     readers never meet a hole. uw-stream does not change.
   - The record of what it overwrote, and whether a REST read failure in this pass fails the run, are owner
-    question 2. Today a root with no gaps makes no UW calls; under (b) all six load candles every run, so a UW
-    candle outage would mark every root failed twice a day if it counted.
+    question 2 (settled: a JSONL backup in R2 written before the rewrite; REST read failures warn). Today a root
+    with no gaps makes no UW calls; under (b) all six load candles every run, so a UW candle outage would mark
+    every root failed twice a day if it counted.
   - Cost: readers see the short bar until the next cron run; the cron does more REST work. It rewrites bars
     after the fact, which `futures-uw-migration-2026-09-08.md` asks to revisit ("Do not introduce an
     `ON CONFLICT DO UPDATE` path without revisiting this decision"). That sentence protects the live insert,
@@ -386,6 +405,8 @@ In `api/__tests__/futures-short-bars.test.ts` (the new module) and `api/__tests_
 - The page budget: the pass stops at its 300 pages and reports `budget`; the flow pass still runs.
 - Past `FLOW_DEADLINE_MS` the pass starts no new root.
 - The run's status and Axiom `meta` counts: flagged, rewritten, unchanged, guard-skipped, per root.
+- Each root's old values go to R2 before its rewrite; when that write fails, the root rewrites nothing and the
+  failure is a warning.
 - `toBar` and `storableContract` behave the same from their new home (the existing script tests pass
   unchanged).
 
@@ -532,12 +553,25 @@ as warnings; the P4 bar as proposed; and the S4 restart rule. The questions as a
 4. **S4: the restart case.** Default yes: after a start, skip judging the bucket that was in progress (up to
    5 minutes of no Interval B/A alerts after a crash restart).
 
+**Revised after the plan's review 1 (2026-12-21, ~22:35 CT).** The review found two answers rested on false
+premises; the owner chose the recommended replacement for each:
+
+- **Question 2:** 200 rows of old values are about 27,000 characters, over Axiom's 16,000-character `meta` cap
+  (`MAX_META_CHARS`, `api/_lib/axiom.ts`), and an overflow replaces the whole `meta`. Now: each root's old values
+  go to a JSONL file in R2 (`r2PutObject`) **before** that root's rewrite, as the hand-run repair writes its
+  backup first; if the R2 write fails, that root rewrites nothing and the run warns. `meta` keeps the counts and
+  the R2 key. REST read failures still warn.
+- **Question 4:** "restarts are after 15:00 CT, so this matters only for a crash" was wrong: SPY and QQQ print
+  nothing from 15:15 to 08:30 CT, so a first-tick anchor muted their 08:30 bucket after every evening deploy.
+  Now: the anchor is the channel's subscription ack (see S4, Restart).
+
 ## Calls made in this spec (the owner may overrule any)
 
 - S4 skips a late tick whose bucket the chain does not hold and that is older than its cutoff, whether the bucket
   was pruned or never held. A wall-clock "too late" rule would also silence alerts during a slow flush, a change
   nobody asked for.
-- S4's restart rule (if yes) starts from the first tick the handler observes.
+- S4's restart rule starts from the channel's subscription ack (owner, after the plan's review 1), falling back
+  to the first tick's wall-clock time when no ack time was recorded.
 - S1 uses a writer task, started by its first job in a context saved at construction, with 8 queued snapshots and
   drop-oldest. A failed write is not retried (as today); R2 holds the snapshot. A drop sends no Sentry event of
   its own: the existing backpressure event already emails it once.
@@ -592,3 +626,5 @@ as warnings; the P4 bar as proposed; and the S4 restart rule. The questions as a
   - F1 measures against the scheduled contract and sets bars with another contract aside.
   - Review limit reached (two). What review 2 did not check is listed in its report: the `service` tag's use in
     any Sentry rule, today's print density, and the runtime behaviour of the unnest statements (Step 3's probe).
+- **The plan's review 1 (spec-reviewer, opus, 2026-12-21): revise.** Two findings changed owner answers 2 and 4
+  (above); the rest were plan-level and are settled in the plan.
