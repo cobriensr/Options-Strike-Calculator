@@ -23,7 +23,11 @@ import {
 } from '../../src/data/marketHours.js';
 import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
 
-/** The `flow_data` source each ticker is summed into: twin of `rollups.NET_FLOW_SOURCES`. */
+/**
+ * The `flow_data` source of each REST ticker the repair carries (SPY, QQQ). Not
+ * a twin of `rollups.NET_FLOW_SOURCES`: that one is keyed by source and lists
+ * websocket tickers.
+ */
 export const NET_FLOW_SOURCES: Readonly<Record<string, string>> = {
   SPY: 'spy_flow',
   QQQ: 'qqq_flow',

@@ -1747,20 +1747,28 @@ async def test_a_label_another_writer_filled_meanwhile_is_not_marked_empty(start
     assert net_flow.run.__self__._empty == set()  # it has a row, so it is not empty
 
 
-async def test_one_source_failing_does_not_stop_the_other(start_clock, flow_db):
+_NET_FLOW_SOURCE_NAMES = ["spy_flow", "qqq_flow", "spx_flow"]  # spx_flow's insert gets two tickers
+
+
+@pytest.mark.parametrize("failing", _NET_FLOW_SOURCE_NAMES)
+async def test_one_source_failing_does_not_stop_the_others(start_clock, flow_db, failing):
     start_clock(_et(10, 3))
     _stream(flow_db, _et(7, 0), _et(10, 3))
-    flow_db.fail_writes["spy_flow"] = RuntimeError("insert broke")
+    flow_db.fail_writes[failing] = RuntimeError("insert broke")
 
     with pytest.raises(RuntimeError, match="insert broke"):
         await _net_flow().run(_et(10, 3))
 
-    assert _et(10, 0) in flow_db.rows[("qqq_flow", _DAY)]  # QQQ still rolled
+    for source in _NET_FLOW_SOURCE_NAMES:
+        if source == failing:
+            assert flow_db.rows.get((source, _DAY), set()) == set()  # the failing one wrote nothing
+        else:
+            assert _et(10, 0) in flow_db.rows[(source, _DAY)]  # every other source still rolled
 
 
-@pytest.mark.parametrize(("failing", "other"), [("spy_flow", "qqq_flow"), ("qqq_flow", "spy_flow")])
+@pytest.mark.parametrize("failing", _NET_FLOW_SOURCE_NAMES)
 async def test_a_failing_net_flow_write_is_reported_by_name_through_the_scheduler(
-    start_clock, fresh, events, spawn, flow_db, failure_logs, failing, other
+    start_clock, fresh, events, spawn, flow_db, failure_logs, failing
 ):
     clock = start_clock(_et(10, 3))
     _stream(flow_db, _et(7, 0), _et(10, 3))
@@ -1781,8 +1789,10 @@ async def test_a_failing_net_flow_write_is_reported_by_name_through_the_schedule
     assert failed[1]["params"][1] == "RuntimeError: insert broke"
     assert len(events) == 1
     assert fresh.rollup_last_success["net_flow"] == _et(9, 55)
-    # The other source is rolled in the same run; the failing one has no rows.
-    assert _et(10, 0) in flow_db.rows[(other, _DAY)]
+    # The other sources are rolled in the same run; the failing one has no rows.
+    for other in _NET_FLOW_SOURCE_NAMES:
+        if other != failing:
+            assert _et(10, 0) in flow_db.rows[(other, _DAY)]
     assert flow_db.rows.get((failing, _DAY), set()) == set()
     # The failing source is named in its own log line, each run, ahead of the pass failure.
     source_failed = [kw for kw in failure_logs if kw["kind"] == "net_flow_source_failed"]

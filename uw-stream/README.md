@@ -1059,9 +1059,9 @@ without one, `build_passes` leaves it out and the service logs
     later label's window holds the earlier one's: that pattern means the statement
     itself is wrong, and the rows it wrote with it. Labels empty before the first
     written one are the normal case (a stream that joined late) and do not alarm.
-  - A source whose statement raises does not stop the other source. The first
-    error is raised after both have run, so `rollup_failed` and the heartbeat see
-    it.
+  - A source whose statement raises does not stop the other sources. The first
+    error is raised after every source has run, so `rollup_failed` and the
+    heartbeat see it.
 - **Logs.** One INFO line, `rollups: net flow rolled`, per write: the source, the
   date, how many labels were tried, written and empty, and the first and last
   label.
