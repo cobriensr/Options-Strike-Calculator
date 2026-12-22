@@ -106,10 +106,13 @@ class FredStub:
 def no_real_fred(monkeypatch: pytest.MonkeyPatch) -> None:
     """No FRED key, no read of the real .env and no real urlopen, every test.
 
-    scripts/conftest.py blocks no sockets and does not clear FRED_API_KEY, so
-    a test that forgets the `fred` fixture must stop on the missing key
-    instead of reaching FRED. A test that sets the key itself gets past that
-    stop, so urlopen also raises; the `fred` fixture replaces it with a stub.
+    scripts/conftest.py blocks an outside host at the connect, through
+    requests, urllib and http.client, so a real urlopen to FRED would fail the
+    run as DatabaseAccessBlocked. It does not clear FRED_API_KEY and does not
+    stop the .env read, so a test that forgets the `fred` fixture must stop on
+    the missing key instead of building a request with a real one. A test that
+    sets the key itself gets past that stop, so urlopen also raises, before
+    any connect; the `fred` fixture replaces it with a stub.
     """
 
     def refuse(*_args: object, **_kwargs: object) -> None:

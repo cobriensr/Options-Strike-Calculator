@@ -69,6 +69,15 @@ The failure is asynchronous, in the shape of an offline one: `fetch` rejects wit
 
 **Self-tests.** `api/__tests__/no-network-guard.test.ts` (fetch, `http`, `https`, `net` in each overload, `tls`; a swallowed error is still recorded; the failure message names the network rule and counts repeats; loopback and IPC pass; a stubbed or spied `fetch` never records; the install is idempotent) and `src/__tests__/no-network-guard.jsdom.test.ts` (XHR and `fetch` under jsdom). Every target is a `.invalid` host, so nothing leaves the machine even with the block disabled. Mutation check, as for the other blocks: remove the `installNetworkBlock()` call in `setup.ts` and every case that provokes an attempt fails; loosen `isLoopback`, drop the prefix rule or the repeat count, or throw synchronously, and the case for each fails.
 
+## As built, 2026-12-21: outside hosts and `UW_API_KEY` in the ml and scripts guards
+
+Source: Phase 2a of `docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md`. It extends the ml and root scripts rows above and the "Python stores" gap in "Known gaps" below, which it leaves as written.
+
+- **Outside hosts.** `ml/conftest.py` and `scripts/conftest.py` (the same guard section, twin-checked) block a connect to any host that is not `localhost` or a loopback address, from `requests`, `urllib.request` and `http.client`. The stubs sit on `http.client.HTTPConnection.connect` (where `urllib.request` ends) and on urllib3's `HTTPConnection.connect` and `HTTPSConnection.connect` (where `requests` ends; urllib3 2.x gives each its own `connect`, and the HTTPS one never calls the plain one). That is below `requests`, so a test that patches `requests.get` or a module's own fetch function never reaches it. An attempt records `http.client.connect` or `urllib3.connect` and raises `DatabaseAccessBlocked` ("tests must not reach an outside host"), naming only the host, never a query or header; a tunnel target behind a loopback proxy counts. The session-end check names this rule like the others.
+- **`UW_API_KEY`.** The per-test env scrub deletes it, and the `utils.load_env` / `src.utils.load_env` wrap drops it from the repo-root `.env` file, beside the store names.
+- **Left open.** Raw sockets and asyncio streams; clients with a network stack of their own (DuckDB httpfs, and in the venv `curl_cffi` for yfinance, `httpx2` and `httpcore2` for anthropic, and `websockets`); a plain-http request through a loopback forwarding proxy (from the environment or the Windows registry), where the stub sees only the proxy; and the non-HTTP handlers of `urllib.request` such as `ftp://`, which use ftplib's raw socket.
+- **Self-tests.** The same set in `ml/tests/test_no_database_guard.py` and `scripts/test_no_database_guard.py`: each client over http and https, the host-only message, the loopback pass-through and a real loopback server, tunnels (`http.client` and `requests`), the swallowed-attempt session failure, and the env and loader strip.
+
 ## Phases
 
 - **A (pushable now, no Railway folder touched):** ml, root scripts, Vitest, Playwright, the workflow, the deleted live-DB test, and this doc.
