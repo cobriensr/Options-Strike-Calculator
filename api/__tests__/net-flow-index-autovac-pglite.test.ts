@@ -12,17 +12,32 @@
  * the other seven tables are stubs (only the table has to exist for an
  * ALTER ... SET). Each migration runs in one transaction, as migrateDb() runs
  * it, and twice, because on prod it is a no-op over the hand-applied change.
+ *
+ * One PGlite serves the whole file. Every test starts from a reset public
+ * schema (a test that needs a second pristine world resets again), so none
+ * sees another's tables, indexes or storage options.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS } from '../_lib/db-migrations.js';
 import {
   applyMigration,
   neonOverPglite,
+  resetPublicSchema,
   type PgliteQuery,
 } from './pglite-migrations.js';
+
+let pg: PGlite;
+
+beforeAll(() => {
+  pg = new PGlite();
+});
+
+afterAll(async () => {
+  await pg.close();
+});
 
 const INSERT_TUNED = [
   'ws_net_flow_per_ticker',
@@ -79,15 +94,9 @@ async function indexNames(pg: PGlite): Promise<string[]> {
 }
 
 describe('migration #199 (net-flow index drop + autovacuum)', () => {
-  let pg: PGlite;
-
   beforeEach(async () => {
-    pg = new PGlite();
+    await resetPublicSchema(pg);
     await buildNetFlowFixture(pg);
-  });
-
-  afterEach(async () => {
-    await pg.close();
   });
 
   it('starts with the redundant DESC index in place', async () => {
@@ -256,17 +265,11 @@ async function writeTick(
 }
 
 describe('migration #210 (covering unique index on ws_net_flow_per_ticker)', () => {
-  let pg: PGlite;
-
   beforeEach(async () => {
-    pg = new PGlite();
+    await resetPublicSchema(pg);
     await buildNetFlowFixture(pg);
     // Prod's state before M1: #121's indexes after #199.
     await runInTransaction(pg, 199);
-  });
-
-  afterEach(async () => {
-    await pg.close();
   });
 
   it('starts from the plain unique index and the 0.01 insert factor', async () => {
@@ -397,26 +400,24 @@ describe('migration #210 (covering unique index on ws_net_flow_per_ticker)', () 
       options: await reloptions(pg, 'ws_net_flow_per_ticker'),
     };
 
-    const handed = new PGlite();
-    try {
-      await buildNetFlowFixture(handed);
-      await runInTransaction(handed, 199);
-      await applyHandSteps(handed);
-      const { relfilenode: seededFile, ...seededShape } = seeded.shape;
-      const { relfilenode: handedFile, ...handedShape } = await indexShape(
-        handed,
-        COV_INDEX,
-      );
-      expect(seededFile).toBeTruthy();
-      expect(handedFile).toBeTruthy();
-      expect(seededShape).toEqual(handedShape);
-      expect(seeded.names).toEqual(await indexNames(handed));
-      expect(seeded.options).toEqual(
-        await reloptions(handed, 'ws_net_flow_per_ticker'),
-      );
-    } finally {
-      await handed.close();
-    }
+    // `seeded` is plain data by now, so the same instance can be reset and
+    // rebuilt as the hand-applied database.
+    await resetPublicSchema(pg);
+    await buildNetFlowFixture(pg);
+    await runInTransaction(pg, 199);
+    await applyHandSteps(pg);
+    const { relfilenode: seededFile, ...seededShape } = seeded.shape;
+    const { relfilenode: handedFile, ...handedShape } = await indexShape(
+      pg,
+      COV_INDEX,
+    );
+    expect(seededFile).toBeTruthy();
+    expect(handedFile).toBeTruthy();
+    expect(seededShape).toEqual(handedShape);
+    expect(seeded.names).toEqual(await indexNames(pg));
+    expect(seeded.options).toEqual(
+      await reloptions(pg, 'ws_net_flow_per_ticker'),
+    );
   });
 
   it('is idempotent when run twice in a row', async () => {
@@ -483,17 +484,14 @@ describe('migration #210 (covering unique index on ws_net_flow_per_ticker)', () 
     await expect(runInTransaction(pg, 210)).resolves.toBeUndefined();
     expect(await indexShape(pg, COV_INDEX)).toMatchObject({ valid: true });
 
-    const above = new PGlite();
-    try {
-      await buildNetFlowFixture(above);
-      await runInTransaction(above, 199);
-      await setReltuples(above, 1_000_001);
-      await expect(runInTransaction(above, 210)).rejects.toThrow(
-        LARGE_UNBUILT_MESSAGE,
-      );
-    } finally {
-      await above.close();
-    }
+    // A second pristine world for the row count one above the limit.
+    await resetPublicSchema(pg);
+    await buildNetFlowFixture(pg);
+    await runInTransaction(pg, 199);
+    await setReltuples(pg, 1_000_001);
+    await expect(runInTransaction(pg, 210)).rejects.toThrow(
+      LARGE_UNBUILT_MESSAGE,
+    );
   });
 
   it('propagates the build error and leaves no covering index when a duplicate (ticker, ts) blocks it', async () => {
