@@ -41,12 +41,17 @@ def patched_subsystems(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
         "is_db_healthy": MagicMock(return_value=True),
         "start_health_server": MagicMock(),
         "wait_for_shutdown": MagicMock(),
+        # `threading.Thread` as `main` sees it: the Take-It warm-up thread.
+        "Thread": MagicMock(),
     }
 
     monkeypatch.setattr(main, "init_sentry", mocks["init_sentry"])
     monkeypatch.setattr(main, "is_db_healthy", mocks["is_db_healthy"])
     monkeypatch.setattr(main, "start_health_server", mocks["start_health_server"])
     monkeypatch.setattr(main, "wait_for_shutdown", mocks["wait_for_shutdown"])
+    # Replace the name `threading` inside `main`, not an attribute of the shared
+    # module: a test below starts a real `threading.Thread` of its own.
+    monkeypatch.setattr(main, "threading", MagicMock(Thread=mocks["Thread"]))
     # Signal registration is process-global; never let a test install
     # the real shutdown handler into the pytest process.
     monkeypatch.setattr(main.signal, "signal", MagicMock())
@@ -233,6 +238,38 @@ def test_main_serves_and_registers_signals_before_the_first_probe(
     main.main()
 
     assert order == ["server", "signal", "signal", "probe", "wait"]
+
+
+def test_main_starts_the_takeit_warm_up_after_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_subsystems: dict[str, MagicMock],
+) -> None:
+    """The warm-up (a load failure of a new image shows up at deploy time) runs
+    on a daemon thread, so it neither holds up the probe nor outlives the
+    process, and starts once the server is up and SIGTERM has a handler."""
+    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
+    order: list[str] = []
+    patched_subsystems["start_health_server"].side_effect = lambda **_kw: order.append(
+        "server"
+    )
+    monkeypatch.setattr(
+        main.signal, "signal", MagicMock(side_effect=lambda *_a: order.append("signal"))
+    )
+    thread = patched_subsystems["Thread"]
+    thread.return_value.start.side_effect = lambda: order.append("warm-up")
+    patched_subsystems["is_db_healthy"].side_effect = lambda: (
+        order.append("probe") or True
+    )
+
+    main.main()
+
+    thread.assert_called_once_with(
+        target=main.takeit_server.warm_current_versions,
+        name="takeit-warm-up",
+        daemon=True,
+    )
+    thread.return_value.start.assert_called_once_with()
+    assert order == ["server", "signal", "signal", "warm-up", "probe"]
 
 
 def test_main_starts_the_server_while_the_probe_is_still_blocked(

@@ -36,9 +36,10 @@ blob exists, so copy a path from the list above.
 The SHAP sidecar needs no flip of its own. It explains each row with the model
 of the version that row names, loaded from
 `takeit/{feed}_classifier_{version}.json` (the same file the TS scorer reads),
-and reads no manifest. If that file is gone, the earlier version's rows come
-back `unknown_version` and their SHAP flags stay empty until it is uploaded
-again.
+and never uses the manifest to choose a row's model (at boot it reads the
+manifest only to load and check the versions it names). If that file is gone,
+the earlier version's rows come back `unknown_version` and their SHAP flags stay
+empty until it is uploaded again.
 
 The code has a rollback order too: once the sidecar requires each row's
 `version`, never roll Vercel back past the `takeit-fill-shap` change that sends

@@ -33,6 +33,12 @@ from tests.takeit_fakes import Blobs, Call
 pytestmark = pytest.mark.usefixtures("fresh_bundle_state")
 
 
+def _serve_manifest(blobs: Blobs, manifest: Any) -> None:
+    """Serve `manifest` at `MANIFEST_PATH`: bytes as they are, anything else as JSON."""
+    body = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode()
+    blobs.put(takeit_bundles.MANIFEST_PATH, body)
+
+
 # ── _fetch_blob ────────────────────────────────────────────────────────
 
 
@@ -98,17 +104,22 @@ def test_load_bundle_attaches_tree_explainer_once(blobs: Blobs) -> None:
 def test_load_bundle_reads_the_version_it_is_given_and_never_the_manifest(
     blobs: Blobs,
 ) -> None:
-    """The bundle path comes from the row's version: one list call for that
-    exact classifier path, and no read of `takeit/latest.json`."""
-    blobs.add("silentboom", "v2026-05-23")
+    """The bundle path comes from the row's version, not from the manifest: even
+    with a manifest in Blob that names another version, a load lists and fetches
+    only the exact classifier path and never `MANIFEST_PATH`."""
+    path = blobs.add("silentboom", "v2026-05-23")
+    blobs.add("silentboom", "v-live")
+    _serve_manifest(blobs, {"silentboom": Blobs.path("silentboom", "v-live")})
 
-    takeit_bundles.load_bundle("silentboom", "v2026-05-23")
+    bundle = takeit_bundles.load_bundle("silentboom", "v2026-05-23")
 
+    assert bundle["model"].source == path
     assert blobs.list_calls == ["takeit/silentboom_classifier_v2026-05-23.json"]
     assert blobs.fetch_calls == [
         "https://blob.test/takeit/silentboom_classifier_v2026-05-23.json"
     ]
-    assert not hasattr(takeit_bundles, "MANIFEST_PATH")
+    assert takeit_bundles.MANIFEST_PATH not in blobs.list_calls
+    assert takeit_bundles.loaded_bundle_names() == ["silentboom@v2026-05-23"]
 
 
 def test_load_bundle_fetches_the_classifier_json_at_the_exact_path(
@@ -191,7 +202,11 @@ _BROKEN: dict[str, tuple[Any, str]] = {
 }
 
 
-@pytest.mark.parametrize("case", ["not-json", *_BROKEN])
+# Bodies that are not JSON at all, served as they are: the case id and the bytes.
+_NOT_JSON: dict[str, bytes] = {"not-json": b'{"version": ', "empty": b""}
+
+
+@pytest.mark.parametrize("case", [*_NOT_JSON, *_BROKEN])
 def test_a_malformed_document_is_refused_and_remembered(
     blobs: Blobs, case: str
 ) -> None:
@@ -200,8 +215,8 @@ def test_a_malformed_document_is_refused_and_remembered(
     and never cached. Every check runs before the explainer is built."""
     path = blobs.add("lottery", "v1")
     rule = ""
-    if case == "not-json":
-        blobs.put(path, b'{"version": ')
+    if case in _NOT_JSON:
+        blobs.put(path, _NOT_JSON[case])
     else:
         blobs.replaced[path], rule = _BROKEN[case]
 
@@ -461,6 +476,138 @@ def test_a_key_lock_is_released_after_a_load_a_miss_and_a_failure(
     with pytest.raises(takeit_bundles.CachedFailureError):
         takeit_bundles.load_bundle("lottery", "v-bad")
     assert takeit_bundles._load_slots == {}
+
+
+# ── current_versions ───────────────────────────────────────────────────
+
+_LOTTERY_V1 = "takeit/lottery_classifier_v1.json"
+_SILENTBOOM_V2 = "takeit/silentboom_classifier_v2.json"
+
+
+def test_current_versions_reads_the_manifest(blobs: Blobs) -> None:
+    """The version of each alert type, taken from the path the manifest holds. The
+    manifest is found by its exact pathname and is the only blob read."""
+    _serve_manifest(blobs, {"lottery": _LOTTERY_V1, "silentboom": _SILENTBOOM_V2})
+
+    assert takeit_bundles.current_versions() == {"lottery": "v1", "silentboom": "v2"}
+    assert takeit_bundles.MANIFEST_PATH == "takeit/latest.json"
+    assert blobs.list_calls == ["takeit/latest.json"]
+    assert blobs.fetch_calls == ["https://blob.test/takeit/latest.json"]
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["v2026-05-23", "v1.2_3-4", "A", "0", "x" * 64, "_", ".", "-"],
+)
+def test_current_versions_accepts_every_version_the_cron_may_send(
+    blobs: Blobs, version: str
+) -> None:
+    """A-Z a-z 0-9 . _ -, from 1 to 64 characters: the pattern the cron checks and
+    `takeit_server._VERSION_RE` holds."""
+    _serve_manifest(blobs, {"lottery": Blobs.path("lottery", version)})
+
+    assert takeit_bundles.current_versions() == {"lottery": version}
+
+
+def test_current_versions_accepts_a_manifest_that_names_one_alert_type(
+    blobs: Blobs,
+) -> None:
+    _serve_manifest(blobs, {"silentboom": _SILENTBOOM_V2})
+
+    assert takeit_bundles.current_versions() == {"silentboom": "v2"}
+
+
+def test_current_versions_ignores_keys_that_are_not_alert_types(
+    blobs: Blobs,
+) -> None:
+    """The rollback script adds `rolled_back_at` beside the two alert types."""
+    _serve_manifest(
+        blobs,
+        {
+            "lottery": _LOTTERY_V1,
+            "silentboom": _SILENTBOOM_V2,
+            "rolled_back_at": "2026-12-21T22:00:00Z",
+            "note": 5,
+        },
+    )
+
+    assert takeit_bundles.current_versions() == {"lottery": "v1", "silentboom": "v2"}
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [[], ["takeit/latest.json.bak"], ["takeit/latest.json5"]],
+    ids=["nothing", "longer-suffix", "longer-name"],
+)
+def test_current_versions_raises_bundle_not_found_without_a_manifest(
+    blobs: Blobs, listed: list[str]
+) -> None:
+    """The list call matches by prefix, so a longer name can come back with the
+    manifest missing: only the exact pathname is the manifest."""
+    for path in listed:
+        blobs.put(path, json.dumps({"lottery": _LOTTERY_V1}).encode())
+
+    with pytest.raises(takeit_bundles.BundleNotFoundError):
+        takeit_bundles.current_versions()
+
+    assert blobs.fetch_calls == []
+
+
+_BAD_MANIFESTS: dict[str, tuple[Any, str]] = {
+    "a-list": ([_LOTTERY_V1], "the manifest is not a JSON object"),
+    "a-string": (_LOTTERY_V1, "the manifest is not a JSON object"),
+    "empty-dict": ({}, "names neither lottery nor silentboom"),
+    "only-other-keys": (
+        {"rolled_back_at": "2026-12-21T22:00:00Z"},
+        "names neither lottery nor silentboom",
+    ),
+    "path-of-the-other-type": ({"lottery": _SILENTBOOM_V2}, "lottery is not"),
+    "joblib-path": ({"lottery": "takeit/lottery_joblib_v1.joblib"}, "lottery is not"),
+    "version-with-a-slash": (
+        {"lottery": "takeit/lottery_classifier_v1/x.json"},
+        "lottery is not",
+    ),
+    "version-of-65-characters": (
+        {"lottery": f"takeit/lottery_classifier_{'v' * 65}.json"},
+        "lottery is not",
+    ),
+    "empty-version": ({"lottery": "takeit/lottery_classifier_.json"}, "lottery is not"),
+    "suffix-after-json": ({"lottery": f"{_LOTTERY_V1}.bak"}, "lottery is not"),
+    "trailing-newline": ({"lottery": f"{_LOTTERY_V1}\n"}, "lottery is not"),
+    "no-takeit-folder": (
+        {"lottery": "lottery_classifier_v1.json"},
+        "lottery is not",
+    ),
+    "not-a-str": ({"lottery": 5}, "lottery is not"),
+    "null": ({"silentboom": None}, "silentboom is not"),
+    "one-good-one-bad": (
+        {"lottery": _LOTTERY_V1, "silentboom": "takeit/lottery_classifier_v2.json"},
+        "silentboom is not",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", ["not-json", "empty-body", *_BAD_MANIFESTS])
+def test_current_versions_refuses_a_malformed_manifest(blobs: Blobs, case: str) -> None:
+    """A manifest that is not JSON, not an object, names no alert type, or holds a
+    path that is not that alert type's classifier JSON is refused as a whole, with
+    a ValueError that names the manifest and the rule (a body that is not JSON
+    raises the parser's own JSONDecodeError, a ValueError)."""
+    rule = ""
+    if case == "not-json":
+        _serve_manifest(blobs, b"<html>502 Bad Gateway</html>")
+    elif case == "empty-body":
+        _serve_manifest(blobs, b"")
+    else:
+        manifest, rule = _BAD_MANIFESTS[case]
+        _serve_manifest(blobs, manifest)
+
+    with pytest.raises(ValueError) as refused:
+        takeit_bundles.current_versions()
+
+    if rule:
+        assert takeit_bundles.MANIFEST_PATH in str(refused.value)
+        assert rule in str(refused.value)
 
 
 # ── _list_blob ─────────────────────────────────────────────────────────

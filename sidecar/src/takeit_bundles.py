@@ -8,8 +8,10 @@ docs/superpowers/specs/2026-12-20-sidecar-shap-version-and-sentry-dedupe-design.
 cache or built from its classifier JSON, downloaded from private Vercel Blob
 (`takeit/{alert_type}_classifier_{version}.json`, the file Vercel scores from):
 `{"model": xgboost.Booster, "feature_cols": list[str], "explainer":
-shap.TreeExplainer}`. It reads no manifest and never substitutes another
-version.
+shap.TreeExplainer}`. It never uses the manifest to choose a row's model and
+never substitutes another version. `current_versions()` reads the manifest, and
+only so the sidecar can load the live models at boot (takeit_server.py,
+`warm_current_versions`).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -39,6 +42,20 @@ BUNDLE_CACHE_MAX = 4
 # `SUPPORTED_XGB_JSON_SCHEMAS` in api/_lib/takeit-score.ts (Vercel's scorer).
 SUPPORTED_XGB_JSON_SCHEMAS: frozenset[str] = frozenset({"2.1"})
 
+# The manifest the uploader (scripts/upload_takeit_bundles.mjs) writes and the
+# rollback script (scripts/takeit-rollback.mjs) edits: `{"lottery": <path>,
+# "silentboom": <path>}`, each path that alert type's classifier JSON, which Vercel
+# reads to pick what it scores with. The sidecar reads it only at boot, to warm
+# those versions (`current_versions`); a row's model never comes from it.
+MANIFEST_PATH = "takeit/latest.json"
+_ALERT_TYPES = ("lottery", "silentboom")
+# A manifest value. The version class is the one of `_VERSION_RE` in
+# takeit_server.py (the pattern the cron checks before it sends a version): keep
+# the two equal. Matched with `fullmatch` (`$` would also accept a trailing "\n").
+_MANIFEST_VALUE_RE = re.compile(
+    r"takeit/(lottery|silentboom)_classifier_([A-Za-z0-9._-]{1,64})\.json"
+)
+
 # A failed load (Blob unreachable, a file that could not be loaded or parsed, or
 # that fails its checks) is remembered this long, so it costs one download and
 # one Sentry event per 30 minutes, not one per cron tick (every 2 minutes). The
@@ -51,7 +68,8 @@ FAILURE_CACHE_MAX = 8
 
 
 class BundleNotFoundError(Exception):
-    """Blob holds no classifier JSON at the path the row's version names."""
+    """Blob holds no file at the exact path asked for: the classifier JSON a row's
+    version names, or the manifest."""
 
 
 class CachedFailureError(Exception):
@@ -108,6 +126,23 @@ def _fetch_blob(url: str, token: str) -> bytes:
         return resp.read()
 
 
+def _read_blob(path: str, token: str) -> bytes:
+    """The body of the blob at exactly `path`; BundleNotFoundError when Blob has none.
+
+    The list call matches by prefix, so only an exact pathname is the file: the
+    prefix of `..._v1.json` also lists `..._v1.json.bak`.
+    """
+    # `.get`: an entry with no pathname cannot be the file and is skipped; it
+    # must not fail the lookup of a match listed after it.
+    entry = next(
+        (b for b in _list_blob(path, token) if b.get("pathname") == path),
+        None,
+    )
+    if entry is None:
+        raise BundleNotFoundError(f"no blob at {path}")
+    return _fetch_blob(entry["url"], token)
+
+
 def _check_document(doc: object, alert_type: str, version: str, path: str) -> None:
     """Raise ValueError, naming `path` and the rule, unless `doc` is the classifier
     JSON of `alert_type` at `version` and holds what the sidecar reads.
@@ -154,18 +189,8 @@ def _download_bundle(alert_type: str, version: str) -> dict:
     token = os.environ["BLOB_READ_WRITE_TOKEN"]
     # The uploader (scripts/upload_takeit_bundles.mjs) puts the classifier JSON
     # at this path, the file Vercel scores from (api/_lib/takeit-bundle-loader.ts).
-    # The list call matches by prefix, so only an exact pathname is the bundle:
-    # the prefix of `..._v1.json` also lists `..._v1.json.bak`.
     path = f"takeit/{alert_type}_classifier_{version}.json"
-    # `.get`: an entry with no pathname cannot be the bundle and is skipped; it
-    # must not fail the lookup of a match listed after it.
-    entry = next(
-        (b for b in _list_blob(path, token) if b.get("pathname") == path),
-        None,
-    )
-    if entry is None:
-        raise BundleNotFoundError(f"no bundle at {path}")
-    doc = json.loads(_fetch_blob(entry["url"], token))
+    doc = json.loads(_read_blob(path, token))
     _check_document(doc, alert_type, version, path)
     # The ML deps are imported lazily so the bundle loader still works when they
     # are missing (the dep check happens earlier in `is_enabled()`).
@@ -195,6 +220,40 @@ def _download_bundle(alert_type: str, version: str) -> dict:
         "feature_cols": list(doc["feature_cols"]),
         "explainer": shap.TreeExplainer(booster),
     }
+
+
+def current_versions() -> dict[str, str]:
+    """The version of each alert type that the manifest at `MANIFEST_PATH` names,
+    e.g. `{"lottery": "v1", "silentboom": "v2"}`.
+
+    Raises BundleNotFoundError when Blob has no manifest, and ValueError when the
+    body is not JSON or the manifest is not what the uploader writes: a JSON
+    object holding `lottery`, `silentboom` or both, each value the path
+    `takeit/{alert_type}_classifier_{version}.json` of that alert type. One bad
+    value refuses the whole manifest. Other keys are ignored (the rollback script
+    adds `rolled_back_at`). Not cached and not remembered: it is read once, at boot.
+    """
+    manifest = json.loads(
+        _read_blob(MANIFEST_PATH, os.environ["BLOB_READ_WRITE_TOKEN"])
+    )
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{MANIFEST_PATH}: the manifest is not a JSON object")
+    named = [alert_type for alert_type in _ALERT_TYPES if alert_type in manifest]
+    if not named:
+        raise ValueError(
+            f"{MANIFEST_PATH}: the manifest names neither lottery nor silentboom"
+        )
+    versions: dict[str, str] = {}
+    for alert_type in named:
+        path = manifest[alert_type]
+        match = _MANIFEST_VALUE_RE.fullmatch(path) if isinstance(path, str) else None
+        if match is None or match.group(1) != alert_type:
+            raise ValueError(
+                f"{MANIFEST_PATH}: {alert_type} is not "
+                f"takeit/{alert_type}_classifier_<version>.json"
+            )
+        versions[alert_type] = match.group(2)
+    return versions
 
 
 def _lookup(key: tuple[str, str]) -> dict | None:

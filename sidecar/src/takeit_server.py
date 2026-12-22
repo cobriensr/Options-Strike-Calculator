@@ -9,8 +9,11 @@ shap.TreeExplainer against the model of that version, loaded from its
 classifier JSON (the file Vercel scores from, downloaded from Vercel Blob the
 first time a request names it, then kept in memory: see takeit_bundles.py) and
 return the top-K positive + top-K negative contributors per row. The sidecar
-never explains a row with a version other than the one it was sent: it reads no
-manifest and has no "latest" to fall back to.
+never explains a row with a version other than the one it was sent: it never
+uses the manifest to choose a row's model and has no "latest" to fall back to.
+At boot `warm_current_versions` loads the versions the manifest names and
+explains one empty row with each, so a model that will not load is reported when
+the image deploys, not when the cron first asks for it.
 
 Architecturally: this module exposes pure handler functions
 (`handle_explain_payload`, `handle_health_payload`) that the sidecar's
@@ -37,7 +40,7 @@ Endpoint (wired in sidecar/src/health.py):
            `unexplained` lists each row whose version has no usable bundle, as
            {"alert_id", "version", "reason"}, and the other rows are still
            explained. `reason` is "unknown_version" (no such file in Blob) or
-           "load_failed" (the model file could not be loaded: Blob unreachable,
+           "load_failed" (the model file could not be used: Blob unreachable,
            or the file could not be loaded or parsed, or fails its checks).
            The cron's response schema accepts exactly those two: it must change
            before the sidecar sends any other reason.
@@ -58,13 +61,19 @@ import re
 
 import takeit_bundles
 from auth import bearer_ok, shared_secret
+from logger_setup import log
 
+# Failures go through `logger` (the module's own logger), which Sentry captures.
+# Its level is the root's, so an INFO line on it would be dropped: the one success
+# line of the warm-up goes through `log`, the `sidecar` logger, which keeps INFO
+# and writes to the production logs.
 logger = logging.getLogger(__name__)
 
 TOP_K = 3
 
 # The only versions the sidecar will load: the pattern the cron checks before it
 # sends one. Matched with `fullmatch` (`$` would also accept a trailing "\n").
+# takeit_bundles._MANIFEST_VALUE_RE holds the same class: keep the two equal.
 _VERSION_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
@@ -294,3 +303,38 @@ def handle_explain_payload(body_bytes: bytes, auth_header: str) -> tuple[int, di
         logger.exception("takeit explain failed: unexpected")
         return 500, {"error": "explain failed"}
     return 200, {"results": results, "unexplained": unexplained}
+
+
+def warm_current_versions() -> None:
+    """Load the model of each version the manifest names and explain one empty
+    row with it, so a file that will not load is reported when the image deploys,
+    not when the cron first sends a row. Never raises.
+
+    Run on a daemon thread from `main.main`. It does nothing, and makes no Blob
+    call, while the server is disabled. A version that does not load is reported
+    once by `_load_or_reason` (and remembered, so the cron's first request for it
+    files no second event), and a model that loads but cannot explain is reported
+    here; either way the next alert type is still warmed. An unreadable manifest
+    is one event and nothing is warmed. The explain step is `_explain_group`
+    itself: it is where a model that loads but cannot score fails. Each version
+    that works logs one INFO line on the `sidecar` logger.
+    """
+    if not is_enabled():
+        return
+    try:
+        versions = takeit_bundles.current_versions()
+    except Exception:
+        logger.exception("takeit warm-up: manifest unreadable")
+        return
+    for alert_type, version in sorted(versions.items()):
+        bundle, _reason = _load_or_reason(alert_type, version)
+        if bundle is None:
+            continue  # reported by `_load_or_reason`
+        try:
+            _explain_group(bundle, [{"alert_id": "warm-up", "features": {}}])
+        except Exception:
+            logger.exception(
+                "takeit warm-up explain failed: %s@%s", alert_type, version
+            )
+            continue
+        log.info("takeit bundle warmed: %s@%s", alert_type, version)

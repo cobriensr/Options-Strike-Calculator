@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -327,6 +328,59 @@ def test_a_document_that_fails_its_checks_is_load_failed_and_never_cached(
     assert len(transport.events()) == 1
 
 
+@pytest.mark.parametrize(
+    ("served", "error_type", "error_text"),
+    [
+        (b'{"version": ', "JSONDecodeError", "Expecting value"),
+        (
+            _with_document(
+                xgb_model={
+                    **Blobs.document("lottery", "v-bad")["xgb_model"],
+                    "feature_names": list(reversed(Blobs.FEATURES)),
+                }
+            ),
+            "ValueError",
+            "feature names are not feature_cols",
+        ),
+    ],
+    ids=["body-is-not-json", "feature-names-reordered"],
+)
+def test_a_file_that_will_not_parse_or_match_its_names_is_load_failed_once(
+    blobs: Blobs, sentry_events, served: Any, error_type: str, error_text: str
+) -> None:
+    """Two more ways a downloaded file fails, end to end through the request: a
+    body that is not JSON, and a model whose feature names are not the document's
+    `feature_cols` in the same order (shap would explain the wrong features without
+    an error). Each is `load_failed` with one event, never cached, the other
+    version's rows are still explained, and a second request makes no Blob call."""
+    transport = sentry_events()
+    blobs.add("lottery", "v1")
+    bad = blobs.add("lottery", "v-bad")
+    if isinstance(served, bytes):
+        blobs.put(bad, served)
+    else:
+        blobs.replaced[bad] = served
+
+    status, body = _post("lottery", [_row(1, "v1"), _row(2, "v-bad")])
+
+    assert status == 200
+    assert [r["alert_id"] for r in body["results"]] == [1]
+    assert body["unexplained"] == [
+        {"alert_id": 2, "version": "v-bad", "reason": "load_failed"}
+    ]
+    (event,) = transport.events()
+    last = event["exception"]["values"][-1]
+    assert last["type"] == error_type
+    assert error_text in last["value"]
+    assert takeit_server.handle_health_payload()["bundles_loaded"] == ["lottery@v1"]
+
+    calls = blobs.blob_calls
+    again = _post("lottery", [_row(3, "v-bad")])[1]
+    assert again["unexplained"][0]["reason"] == "load_failed"
+    assert blobs.blob_calls == calls
+    assert len(transport.events()) == 1
+
+
 def test_a_listed_entry_without_a_pathname_never_matches(
     blobs: Blobs, caplog: pytest.LogCaptureFixture, sentry_events
 ) -> None:
@@ -619,6 +673,251 @@ def test_bundles_loaded_lists_alert_type_at_version_sorted(blobs: Blobs) -> None
         "lottery@v9",
         "silentboom@v2",
     ]
+
+
+# ── warm_current_versions ──────────────────────────────────────────────
+
+
+@pytest.fixture
+def takeit_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server switched on. The secret is set for every test, and `blobs` puts
+    the module fakes in place for the dependency check of `is_enabled`."""
+    monkeypatch.setenv("TAKEIT_SERVER_ENABLED", "1")
+
+
+@pytest.fixture
+def sidecar_records() -> Iterator[list[logging.LogRecord]]:
+    """Every record the `sidecar` logger emits, which a handler on that logger
+    collects. No level is changed: a test that lowered the logger's level would
+    pass on a line production drops."""
+
+    class Collect(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    handler = Collect()
+    logger = logging.getLogger("sidecar")
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+
+
+def _warmed(records: list[logging.LogRecord]) -> list[tuple[int, str]]:
+    """(level, message) of each `takeit bundle warmed` record."""
+    return [
+        (r.levelno, r.getMessage())
+        for r in records
+        if r.getMessage().startswith("takeit bundle warmed")
+    ]
+
+
+def _serve_current_versions(blobs: Blobs) -> tuple[str, str]:
+    """Bundles for lottery@v1 and silentboom@v2 and a manifest naming them, with
+    the keys in reverse order. Returns the two bundle paths."""
+    lottery = blobs.add("lottery", "v1")
+    silentboom = blobs.add("silentboom", "v2")
+    blobs.put(
+        takeit_bundles.MANIFEST_PATH,
+        json.dumps({"silentboom": silentboom, "lottery": lottery}).encode(),
+    )
+    return lottery, silentboom
+
+
+@pytest.mark.usefixtures("takeit_enabled")
+def test_warm_up_loads_and_explains_each_manifest_version(
+    blobs: Blobs, sentry_events, sidecar_records: list[logging.LogRecord]
+) -> None:
+    """Each version the manifest names is loaded and explains one empty row, in
+    alert-type order whatever the manifest's key order, with no event. The
+    success line is INFO on the `sidecar` logger, the one production keeps:
+    `takeit_server`'s own logger has no level, so its INFO lines are dropped."""
+    transport = sentry_events()
+    lottery, silentboom = _serve_current_versions(blobs)
+
+    with patch.object(
+        takeit_server, "_explain_group", wraps=takeit_server._explain_group
+    ) as explain:
+        takeit_server.warm_current_versions()
+
+    assert takeit_bundles.loaded_bundle_names() == ["lottery@v1", "silentboom@v2"]
+    assert [c.args[0]["model"].source for c in explain.call_args_list] == [
+        lottery,
+        silentboom,
+    ]
+    assert [c.args[1] for c in explain.call_args_list] == [
+        [{"alert_id": "warm-up", "features": {}}]
+    ] * 2
+    assert _warmed(sidecar_records) == [
+        (logging.INFO, "takeit bundle warmed: lottery@v1"),
+        (logging.INFO, "takeit bundle warmed: silentboom@v2"),
+    ]
+    assert transport.events() == []
+
+
+@pytest.mark.usefixtures("takeit_enabled")
+def test_warm_up_goes_through_the_versions_in_sorted_order(
+    blobs: Blobs, sidecar_records: list[logging.LogRecord]
+) -> None:
+    """The order of the log lines does not depend on the order `current_versions`
+    returns the alert types in."""
+    _serve_current_versions(blobs)
+
+    with patch.object(
+        takeit_bundles,
+        "current_versions",
+        return_value={"silentboom": "v2", "lottery": "v1"},
+    ):
+        takeit_server.warm_current_versions()
+
+    assert [message for _level, message in _warmed(sidecar_records)] == [
+        "takeit bundle warmed: lottery@v1",
+        "takeit bundle warmed: silentboom@v2",
+    ]
+
+
+@pytest.mark.usefixtures("takeit_enabled")
+def test_warm_up_reports_a_load_failure_once_and_warms_the_rest(
+    blobs: Blobs, sentry_events, sidecar_records: list[logging.LogRecord]
+) -> None:
+    """A model file that will not load is one event at boot, naming the version,
+    and the other alert type is still warmed. The failure is the remembered one:
+    the cron's first request for that version makes no Blob call and files no
+    second event."""
+    transport = sentry_events()
+    lottery, _silentboom = _serve_current_versions(blobs)
+    blobs.unloadable.add(lottery)
+
+    takeit_server.warm_current_versions()
+
+    (event,) = transport.events()
+    assert event["logentry"]["formatted"] == "takeit bundle load failed: lottery@v1"
+    assert event["exception"]["values"][-1]["type"] == "ValueError"
+    assert takeit_bundles.loaded_bundle_names() == ["silentboom@v2"]
+    assert _warmed(sidecar_records) == [
+        (logging.INFO, "takeit bundle warmed: silentboom@v2")
+    ]
+
+    calls = blobs.blob_calls
+    _status, body = _post("lottery", [_row(1, "v1")])
+    assert body["unexplained"] == [
+        {"alert_id": 1, "version": "v1", "reason": "load_failed"}
+    ]
+    assert blobs.blob_calls == calls
+    assert len(transport.events()) == 1
+
+
+@pytest.mark.usefixtures("takeit_enabled")
+def test_warm_up_warns_about_a_manifest_version_with_no_file_and_warms_the_rest(
+    blobs: Blobs,
+    caplog: pytest.LogCaptureFixture,
+    sidecar_records: list[logging.LogRecord],
+) -> None:
+    """A manifest that names a file Blob does not hold is the same WARNING a
+    request for it logs (the cron reports such rows as an error); the warm-up
+    goes on to the next alert type."""
+    lottery, _silentboom = _serve_current_versions(blobs)
+    del blobs.contributions[lottery]  # the manifest still names it; Blob has no file
+    caplog.set_level(logging.WARNING, logger="takeit_server")
+
+    takeit_server.warm_current_versions()
+
+    assert [r.getMessage() for r in caplog.records if r.name == "takeit_server"] == [
+        "takeit bundle not found: lottery@v1"
+    ]
+    assert takeit_bundles.loaded_bundle_names() == ["silentboom@v2"]
+    assert _warmed(sidecar_records) == [
+        (logging.INFO, "takeit bundle warmed: silentboom@v2")
+    ]
+
+
+def _no_manifest(_blobs: Blobs, _monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing to do: `blobs` holds no manifest until one is put."""
+
+
+def _malformed_manifest(blobs: Blobs, _monkeypatch: pytest.MonkeyPatch) -> None:
+    blobs.put(takeit_bundles.MANIFEST_PATH, b'{"lottery": 5}')
+
+
+def _blob_outage(_blobs: Blobs, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        takeit_bundles, "_list_blob", MagicMock(side_effect=OSError("blob unreachable"))
+    )
+
+
+@pytest.mark.usefixtures("takeit_enabled")
+@pytest.mark.parametrize(
+    ("break_manifest", "error_type"),
+    [
+        (_no_manifest, "BundleNotFoundError"),
+        (_malformed_manifest, "ValueError"),
+        (_blob_outage, "OSError"),
+    ],
+    ids=["no-manifest", "malformed-manifest", "blob-outage"],
+)
+def test_warm_up_reports_an_unreadable_manifest_once(
+    blobs: Blobs,
+    sentry_events,
+    sidecar_records: list[logging.LogRecord],
+    monkeypatch: pytest.MonkeyPatch,
+    break_manifest: Callable[[Blobs, pytest.MonkeyPatch], None],
+    error_type: str,
+) -> None:
+    """No manifest, one that is not what a manifest is, or Blob down: one event,
+    no bundle loaded, nothing raised (a raised exception would end the thread
+    with a traceback instead)."""
+    transport = sentry_events()
+    blobs.add("lottery", "v1")
+    break_manifest(blobs, monkeypatch)
+
+    takeit_server.warm_current_versions()
+
+    (event,) = transport.events()
+    assert event["logentry"]["formatted"] == "takeit warm-up: manifest unreadable"
+    assert event["exception"]["values"][-1]["type"] == error_type
+    assert takeit_bundles.loaded_bundle_names() == []
+    assert _warmed(sidecar_records) == []
+
+
+@pytest.mark.usefixtures("takeit_enabled")
+def test_warm_up_reports_an_explain_failure_once(
+    blobs: Blobs, sentry_events, sidecar_records: list[logging.LogRecord]
+) -> None:
+    """A model that loads but cannot explain a row is one event naming the
+    version and no `warmed` line for it, and the next alert type is still warmed."""
+    transport = sentry_events()
+    lottery, _silentboom = _serve_current_versions(blobs)
+    blobs.explain_errors[lottery] = ValueError("bad column")
+
+    takeit_server.warm_current_versions()
+
+    (event,) = transport.events()
+    assert event["logentry"]["formatted"] == "takeit warm-up explain failed: lottery@v1"
+    assert event["exception"]["values"][-1]["type"] == "ValueError"
+    assert _warmed(sidecar_records) == [
+        (logging.INFO, "takeit bundle warmed: silentboom@v2")
+    ]
+
+
+def test_warm_up_does_nothing_when_disabled(
+    blobs: Blobs, monkeypatch: pytest.MonkeyPatch, sentry_events
+) -> None:
+    """With the server off, boot makes no Blob call (nothing may reach Blob that
+    `/takeit/explain` would not) and files no event."""
+    transport = sentry_events()
+    monkeypatch.delenv("TAKEIT_SERVER_ENABLED", raising=False)
+    _serve_current_versions(blobs)
+
+    takeit_server.warm_current_versions()
+
+    assert blobs.blob_calls == 0
+    assert takeit_bundles.loaded_bundle_names() == []
+    assert transport.events() == []
 
 
 # ── _json_safe ─────────────────────────────────────────────────────────

@@ -27,12 +27,14 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import threading
 import time
 
 # Ensure src/ is on the Python path for local imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import archive_seeder
+import takeit_server
 from auth import weak_secret_names
 from config import settings
 from db import is_db_healthy
@@ -128,6 +130,16 @@ def main() -> None:
     # Register signal handlers
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
+
+    # Load and explain the live Take-It models now, off this thread, so a model
+    # that will not load is reported when the image deploys. It makes no Blob call
+    # unless TAKEIT_SERVER_ENABLED=1, never raises, and a daemon thread cannot hold
+    # the process open at shutdown.
+    threading.Thread(
+        target=takeit_server.warm_current_versions,
+        name="takeit-warm-up",
+        daemon=True,
+    ).start()
 
     # Only now touch Neon, and NON-fatally: SHAP (/takeit/*) and the archive
     # (/archive/*) don't use it, so a Neon outage during a restart must not
