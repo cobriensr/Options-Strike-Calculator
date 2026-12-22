@@ -9,7 +9,7 @@ VENV_BIN := bin
 endif
 PYTHON ?= .venv/$(VENV_BIN)/python
 
-.PHONY: all eda cluster visualize health milestone early pin nope flow lint format test test-cov test-html review clean help
+.PHONY: all eda cluster visualize health milestone early pin-cache pin nope flow lint format test test-cov test-html review clean help
 
 all: health eda cluster visualize early pin nope flow ## Run full analysis pipeline
 
@@ -34,7 +34,10 @@ early: ## Run Phase 2 early feasibility experiment
 early-shap: ## Run Phase 2 early experiment with SHAP plots
 	$(PYTHON) src/phase2_early.py --shap
 
-pin: ## Run settlement pin risk / gamma correlation analysis, with plots
+pin-cache: ## Fill the SPXW 0DTE open-interest cache from Unusual Whales (not 08:30-15:00 CT)
+	$(PYTHON) src/pin_0dte_cache.py
+
+pin: pin-cache ## Run settlement pin risk / gamma correlation analysis, with plots
 	$(PYTHON) src/pin_analysis.py --plot
 
 nope: ## Run NOPE EDA (directional, agreement, regime plots)

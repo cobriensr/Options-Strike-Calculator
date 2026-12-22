@@ -1,0 +1,1198 @@
+"""The 0DTE open-interest cache: one file a day of SPXW contracts from UW.
+
+pin_0dte_cache pages UW's option-contracts route once for calls and once for
+puts, parses strike and side from each OCC symbol, and writes a day to
+ml/data/pin_0dte/ only when both sides finished. Every request goes to the
+FakeUW below, which stands in for requests.get at the module boundary (the
+conftest guard would stop a real one). The contracts are made up, and the
+cache folder is always tmp_path: the autouse fixture at the top fails a test
+that touched the real one. Inside a test load_env() never returns UW_API_KEY
+(the guard's loader wrap drops it), so the tests that reach the key patch the
+module's own load_env. Spec: docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md,
+decision P3.
+"""
+
+import datetime
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+import requests
+
+import pin_0dte_cache as cache
+import pin_analysis
+
+CT = ZoneInfo("America/Chicago")
+API_KEY = "fake-key-0000-1111-2222"
+LETTER = {"call": "C", "put": "P"}
+
+# Made-up days. TODAY is the date the clock fixture starts on, so the days
+# before it can be fetched.
+TODAY = datetime.date(2026, 3, 5)
+DAY = datetime.date(2026, 3, 4)
+DAY2 = datetime.date(2026, 3, 3)
+DAY3 = datetime.date(2026, 3, 2)
+
+# The real function, kept before the clock fixture replaces it.
+REAL_NOW_CT = cache._now_ct
+
+MISSING = object()
+
+
+# ── Fakes ─────────────────────────────────────────────────────────────────
+
+
+class FakeResponse:
+    """The two things pin_0dte_cache reads off a requests response."""
+
+    def __init__(self, status_code=200, body=None, json_error=None):
+        self.status_code = status_code
+        self._body = body
+        self._json_error = json_error
+
+    def json(self):
+        if self._json_error is not None:
+            raise self._json_error
+        return self._body
+
+
+@dataclass
+class Call:
+    url: str
+    params: dict
+    headers: dict
+    timeout: object
+
+
+class FakeUW:
+    """requests.get, answering from `route(call)` and recording every call.
+
+    A route returns a FakeResponse, or an exception to raise.
+    """
+
+    def __init__(self, route):
+        self.route = route
+        self.calls: list[Call] = []
+
+    def __call__(self, url, params=None, headers=None, timeout=None):
+        call = Call(url, dict(params or {}), dict(headers or {}), timeout)
+        self.calls.append(call)
+        outcome = self.route(call)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def pages(self, side: str) -> list[int]:
+        return [c.params["page"] for c in self.calls if c.params["option_type"] == side]
+
+    def days(self) -> set[str]:
+        return {c.params["date"] for c in self.calls}
+
+
+def symbol(day: datetime.date, letter: str, strike: float) -> str:
+    return f"SPXW{day:%y%m%d}{letter}{round(strike * 1000):08d}"
+
+
+def raw_contract(day, letter, strike, oi=10, prev_oi=8) -> dict:
+    """One row as UW sends it, with fields the cache drops."""
+    return {
+        "option_symbol": symbol(day, letter, strike),
+        "open_interest": oi,
+        "prev_oi": prev_oi,
+        "volume": 5,
+        "nbbo_bid": "1.25",
+    }
+
+
+def chain(day, side: str, n: int, first: int = 1000) -> list[dict]:
+    """n contracts of one side at distinct strikes."""
+    return [raw_contract(day, LETTER[side], first + i) for i in range(n)]
+
+
+def serve(calls=(), puts=()):
+    """A route that pages as UW does: `limit` rows a page, the rest later."""
+    rows = {"call": list(calls), "put": list(puts)}
+
+    def route(call):
+        side = rows[call.params["option_type"]]
+        page, limit = call.params["page"], call.params["limit"]
+        return FakeResponse(body={"data": side[page * limit : (page + 1) * limit]})
+
+    return route
+
+
+def basic_route(call):
+    """Two calls and two puts for whatever date is asked, on page 0 only."""
+    day = datetime.date.fromisoformat(call.params["date"])
+    side = call.params["option_type"]
+    strikes = (5000, 5005) if side == "call" else (4990, 4995)
+    rows = [raw_contract(day, LETTER[side], s) for s in strikes]
+    return FakeResponse(body={"data": rows if call.params["page"] == 0 else []})
+
+
+def day_file(cache_dir: Path, day: datetime.date) -> Path:
+    return cache_dir / f"{day.isoformat()}.json"
+
+
+def covered_frame(days) -> pd.DataFrame:
+    """What utils.load_data returns for a one-column date query."""
+    return pd.DataFrame(index=pd.DatetimeIndex(pd.to_datetime(list(days)), name="date"))
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def real_cache_untouched():
+    """Fail a test that wrote to the real cache folder. It is gitignored, so
+    nothing else would notice, and it will hold the owner's data."""
+
+    def listing():
+        if not cache.CACHE_DIR.exists():
+            return None
+        return sorted(p.name for p in cache.CACHE_DIR.glob("*"))
+
+    before = listing()
+    yield
+    assert listing() == before, "a test wrote to the real cache folder"
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """The module's clock, at 06:00 CT on TODAY; a test moves it with .at()."""
+
+    class Clock:
+        now = datetime.datetime(2026, 3, 5, 6, 0, tzinfo=CT)
+
+        def at(self, hour, minute=0):
+            self.now = self.now.replace(hour=hour, minute=minute)
+
+    fake = Clock()
+    monkeypatch.setattr(cache, "_now_ct", lambda: fake.now)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def sleeps(monkeypatch):
+    """No test sleeps for real: the backoff's waits are recorded instead."""
+    waited: list[float] = []
+    monkeypatch.setattr(cache.time, "sleep", waited.append)
+    return waited
+
+
+@pytest.fixture
+def uw(monkeypatch):
+    """Install a route as requests.get; returns the FakeUW that records calls."""
+
+    def install(route):
+        fake = FakeUW(route)
+        monkeypatch.setattr(cache.requests, "get", fake)
+        return fake
+
+    return install
+
+
+@pytest.fixture
+def main_run(monkeypatch, tmp_path):
+    """main() with a fake key, a covered-days read that answers what run() is
+    given, and the cache in tmp_path. run(*days) returns main's exit code."""
+    real_fill = cache.fill
+    queries: list[str] = []
+    monkeypatch.setattr(cache, "load_env", lambda: {"UW_API_KEY": API_KEY})
+    monkeypatch.setattr(cache, "fill", lambda days, key: real_fill(days, key, tmp_path))
+
+    def run(*covered):
+        def load_data(query):
+            queries.append(" ".join(query.split()))
+            return covered_frame(covered)
+
+        monkeypatch.setattr(cache, "load_data", load_data)
+        return cache.main()
+
+    return SimpleNamespace(run=run, queries=queries, cache_dir=tmp_path)
+
+
+# ── Parsing ───────────────────────────────────────────────────────────────
+
+
+def test_strike_and_side_come_from_the_symbol(uw):
+    day = datetime.date(2026, 12, 21)
+    uw(
+        serve(
+            calls=[
+                {
+                    "option_symbol": "SPXW261221C07240000",
+                    "open_interest": 3,
+                    "prev_oi": 2,
+                },
+                {
+                    "option_symbol": "SPXW261221C07242500",
+                    "open_interest": 1,
+                    "prev_oi": 1,
+                },
+            ],
+            puts=[
+                {
+                    "option_symbol": "SPXW261221P00005000",
+                    "open_interest": 4,
+                    "prev_oi": 5,
+                }
+            ],
+        )
+    )
+
+    contracts = cache.fetch_day(API_KEY, day)
+
+    assert [(c["option_symbol"], c["side"], c["strike"]) for c in contracts] == [
+        ("SPXW261221P00005000", "P", 5.0),
+        ("SPXW261221C07240000", "C", 7240.0),
+        ("SPXW261221C07242500", "C", 7242.5),
+    ]
+
+
+def test_fetch_day_returns_the_five_fields_sorted_by_strike_then_side(uw):
+    uw(
+        serve(
+            calls=[
+                raw_contract(DAY, "C", 5005, oi=7, prev_oi=6),
+                raw_contract(DAY, "C", 5000, oi=9, prev_oi=2),
+            ],
+            puts=[
+                raw_contract(DAY, "P", 5000, oi=1, prev_oi=0),
+                raw_contract(DAY, "P", 4995, oi=4, prev_oi=3),
+            ],
+        )
+    )
+
+    contracts = cache.fetch_day(API_KEY, DAY)
+
+    assert contracts == [
+        {
+            "option_symbol": symbol(DAY, "P", 4995),
+            "strike": 4995.0,
+            "side": "P",
+            "open_interest": 4,
+            "prev_oi": 3,
+        },
+        {
+            "option_symbol": symbol(DAY, "C", 5000),
+            "strike": 5000.0,
+            "side": "C",
+            "open_interest": 9,
+            "prev_oi": 2,
+        },
+        {
+            "option_symbol": symbol(DAY, "P", 5000),
+            "strike": 5000.0,
+            "side": "P",
+            "open_interest": 1,
+            "prev_oi": 0,
+        },
+        {
+            "option_symbol": symbol(DAY, "C", 5005),
+            "strike": 5005.0,
+            "side": "C",
+            "open_interest": 7,
+            "prev_oi": 6,
+        },
+    ]
+    assert all(type(c["strike"]) is float for c in contracts)
+
+
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [(12, 12), ("34", 34), (56.0, 56), (" 78 ", 78), ("0", 0), ("1200.0", 1200)],
+)
+def test_open_interest_arrives_as_a_number_or_a_numeric_string(uw, sent, expected):
+    row = raw_contract(DAY, "C", 5000)
+    row["open_interest"] = sent
+    row["prev_oi"] = sent
+    uw(serve(calls=[row]))
+
+    [contract] = cache.fetch_day(API_KEY, DAY)
+
+    assert contract["open_interest"] == expected
+    assert contract["prev_oi"] == expected
+    assert type(contract["open_interest"]) is int
+    assert type(contract["prev_oi"]) is int
+
+
+@pytest.mark.parametrize("field", ["open_interest", "prev_oi"])
+@pytest.mark.parametrize(
+    "value",
+    [MISSING, None, "", "abc", 1.5, "2.5", -3, True, float("nan"), float("inf")],
+)
+def test_an_unusable_open_interest_fails_the_day(uw, field, value):
+    # On the put side, so the calls have parsed fine before it fails.
+    bad = raw_contract(DAY, "P", 4990)
+    if value is MISSING:
+        del bad[field]
+    else:
+        bad[field] = value
+    uw(serve(calls=chain(DAY, "call", 2), puts=[bad]))
+
+    with pytest.raises(cache.UWFetchError, match=f"no usable {field}"):
+        cache.fetch_day(API_KEY, DAY)
+
+
+@pytest.mark.parametrize(
+    "bad_symbol",
+    [
+        "garbage",
+        "SPXW261221X07240000",  # side is neither C nor P
+        "SPXW26122C07240000",  # date is one digit short
+        "SPXW261221C0724000",  # strike is one digit short
+        "SPXW261221C072400000",  # strike is one digit long
+        "SPX261221C07240000",  # the AM-settled root, not SPXW
+        "SPXW261222C07240000",  # expires a day other than the one asked for
+        "",
+        None,
+        MISSING,
+    ],
+)
+def test_a_symbol_that_will_not_parse_fails_the_day(uw, bad_symbol):
+    day = datetime.date(2026, 12, 21)
+    bad = raw_contract(day, "C", 7240)
+    if bad_symbol is MISSING:
+        del bad["option_symbol"]
+    else:
+        bad["option_symbol"] = bad_symbol
+    uw(serve(calls=[bad], puts=chain(day, "put", 2)))
+
+    with pytest.raises(cache.UWFetchError, match="symbol"):
+        cache.fetch_day(API_KEY, day)
+
+
+def test_a_contract_on_the_wrong_side_fails_the_day(uw):
+    """A put in the call request means UW ignored option_type."""
+    uw(serve(calls=[raw_contract(DAY, "P", 5000)]))
+
+    with pytest.raises(cache.UWFetchError, match="side"):
+        cache.fetch_day(API_KEY, DAY)
+
+
+# ── The request ───────────────────────────────────────────────────────────
+
+
+def test_both_sides_are_requested_by_expiry_order_with_the_day_as_date_and_expiry(
+    uw,
+):
+    fake = uw(basic_route)
+
+    cache.fetch_day(API_KEY, DAY)
+
+    assert [c.params["option_type"] for c in fake.calls] == ["call", "put"]
+    for call in fake.calls:
+        assert call.url == (
+            "https://api.unusualwhales.com/api/stock/SPXW/option-contracts"
+        )
+        assert call.params == {
+            "date": "2026-03-04",
+            "expiry": "2026-03-04",
+            "option_type": call.params["option_type"],
+            "order": "expiry",
+            "direction": "asc",
+            "limit": 500,
+            "page": 0,
+        }
+
+
+def test_the_first_request_of_each_side_carries_page_zero(uw):
+    fake = uw(basic_route)
+
+    cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0]
+    assert fake.pages("put") == [0]
+
+
+def test_the_key_goes_in_the_authorization_header_and_nowhere_else(uw):
+    fake = uw(basic_route)
+
+    cache.fetch_day(API_KEY, DAY)
+
+    for call in fake.calls:
+        assert call.headers["Authorization"] == f"Bearer {API_KEY}"
+        assert API_KEY not in call.url
+        assert API_KEY not in json.dumps(call.params)
+        others = {k: v for k, v in call.headers.items() if k != "Authorization"}
+        assert API_KEY not in json.dumps(others)
+
+
+def test_every_request_names_its_user_agent_and_has_a_timeout(uw):
+    """UW's edge answers the default Python-urllib agent with 403."""
+    fake = uw(basic_route)
+
+    cache.fetch_day(API_KEY, DAY)
+
+    for call in fake.calls:
+        agent = call.headers["User-Agent"]
+        assert agent.startswith("strike-calculator-pin-cache/")
+        assert "python" not in agent.lower()
+        assert isinstance(call.timeout, int | float)
+        assert 0 < call.timeout <= 120
+
+
+# ── Paging ────────────────────────────────────────────────────────────────
+
+
+def test_paging_stops_on_a_short_page(uw):
+    fake = uw(serve(calls=chain(DAY, "call", 503), puts=chain(DAY, "put", 3)))
+
+    contracts = cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]  # 500, then 3: no page 2
+    assert fake.pages("put") == [0]  # 3: no page 1
+    assert len(contracts) == 506
+
+
+def test_a_side_of_exactly_500_ends_on_the_empty_page(uw):
+    fake = uw(serve(calls=chain(DAY, "call", 500), puts=chain(DAY, "put", 2)))
+
+    contracts = cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]  # 500, then 0: the normal end
+    assert len(contracts) == 502
+
+
+def test_page_zero_empty_on_both_sides_is_an_empty_day(uw):
+    fake = uw(serve())
+
+    assert cache.fetch_day(API_KEY, DAY) == []
+    assert len(fake.calls) == 2
+
+
+def test_a_side_with_no_contracts_leaves_the_other_side_in_the_day(uw):
+    uw(serve(calls=chain(DAY, "call", 2)))
+
+    contracts = cache.fetch_day(API_KEY, DAY)
+
+    assert [c["side"] for c in contracts] == ["C", "C"]
+
+
+def test_pages_are_deduplicated_by_option_symbol(uw):
+    calls = chain(DAY, "call", 500)
+    # Page 1 repeats the last contract of page 0 and adds two.
+    second_page = [calls[-1], *chain(DAY, "call", 2, first=5000)]
+
+    def route(call):
+        if call.params["option_type"] == "put":
+            return FakeResponse(body={"data": []})
+        page = call.params["page"]
+        return FakeResponse(body={"data": calls if page == 0 else second_page})
+
+    fake = uw(route)
+
+    contracts = cache.fetch_day(API_KEY, DAY)
+
+    symbols = [c["option_symbol"] for c in contracts]
+    assert len(symbols) == 502
+    assert len(set(symbols)) == 502
+    assert fake.pages("call") == [0, 1]
+
+
+def repeat_route(first_page):
+    """Page 0 is `first_page`; page 1 is three of its rows again."""
+
+    def route(call):
+        if call.params["option_type"] == "put":
+            return FakeResponse(body={"data": []})
+        page = call.params["page"]
+        return FakeResponse(body={"data": first_page if page == 0 else first_page[:3]})
+
+    return route
+
+
+def test_a_page_with_no_new_contracts_is_an_error(uw):
+    # Page 1 is short and non-empty, but every row was on page 0.
+    fake = uw(repeat_route(chain(DAY, "call", 500)))
+
+    with pytest.raises(cache.UWFetchError, match="no new"):
+        cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]
+
+
+def test_a_page_parameter_the_server_ignores_is_an_error(uw):
+    """Every page the same 500 rows: page 1 adds nothing, so stop there."""
+    first = chain(DAY, "call", 500)
+    fake = uw(
+        lambda call: FakeResponse(
+            body={"data": first if call.params["option_type"] == "call" else []}
+        )
+    )
+
+    with pytest.raises(cache.UWFetchError, match="no new"):
+        cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == [0, 1]
+
+
+def test_a_tenth_page_is_an_error(uw):
+    """Nine full pages of new contracts: the tenth (index 9) is never taken."""
+
+    def route(call):
+        page = call.params["page"]
+        return FakeResponse(
+            body={"data": chain(DAY, "call", 500, first=1000 + page * 500)}
+        )
+
+    fake = uw(route)
+
+    with pytest.raises(cache.UWFetchError, match="tenth page"):
+        cache.fetch_day(API_KEY, DAY)
+
+    assert fake.pages("call") == list(range(9))
+
+
+def test_a_failed_paging_rule_leaves_no_file(uw, tmp_path):
+    uw(repeat_route(chain(DAY, "call", 500)))
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+
+    assert result.failed_days == [DAY]
+    assert list(tmp_path.iterdir()) == []
+
+
+# ── Failures ──────────────────────────────────────────────────────────────
+
+
+def test_a_429_is_retried_with_a_growing_backoff(uw, sleeps):
+    answers = [FakeResponse(429), FakeResponse(429)]
+
+    def route(call):
+        return answers.pop(0) if answers else basic_route(call)
+
+    fake = uw(route)
+
+    contracts = cache.fetch_day(API_KEY, DAY)
+
+    assert len(contracts) == 4
+    assert len(sleeps) == 2
+    assert 0 < sleeps[0] < sleeps[1]
+    # The two 429s repeated the call side's page 0; nothing was skipped.
+    assert fake.pages("call") == [0, 0, 0]
+
+
+def test_a_429_that_keeps_failing_fails_the_day(uw, sleeps, tmp_path):
+    fake = uw(lambda call: FakeResponse(429))
+
+    with pytest.raises(cache.UWFetchError, match="429"):
+        cache.fetch_day(API_KEY, DAY)
+
+    assert 3 <= len(fake.calls) <= 6  # a few attempts
+    assert len(sleeps) == len(fake.calls) - 1
+    assert sleeps == sorted(sleeps)
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+    assert result.failed_days == [DAY]
+    assert list(tmp_path.iterdir()) == []
+
+
+FAILURES = {
+    # A body that would read as an empty day, so only the status gives it away.
+    "http 500": lambda call: FakeResponse(500, {"data": []}),
+    "http 502": lambda call: FakeResponse(502, None),
+    "http 404": lambda call: FakeResponse(404, {"data": []}),
+    "http 422": lambda call: FakeResponse(422, {"error": "bad param"}),
+    "timeout": lambda call: requests.Timeout("slow"),
+    "connection": lambda call: requests.ConnectionError("down"),
+    "not json": lambda call: FakeResponse(200, json_error=ValueError("no json")),
+    "no data key": lambda call: FakeResponse(200, {"error": "x"}),
+    "data not a list": lambda call: FakeResponse(200, {"data": "x"}),
+    "body not an object": lambda call: FakeResponse(200, [1, 2]),
+    "row not an object": lambda call: FakeResponse(200, {"data": ["x"]}),
+    "429 forever": lambda call: FakeResponse(429),
+}
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+def test_a_failed_day_is_not_cached_and_the_fill_moves_on(
+    uw, tmp_path, capsys, failure
+):
+    def route(call):
+        if call.params["date"] == DAY2.isoformat():
+            return FAILURES[failure](call)
+        return basic_route(call)
+
+    uw(route)
+
+    result = cache.fill([DAY3, DAY2, DAY], API_KEY, tmp_path)
+
+    assert result.failed_days == [DAY2]
+    assert result.failed == 1
+    assert result.fetched == 2
+    assert not result.auth_failed
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "2026-03-02.json",
+        "2026-03-04.json",
+    ]
+    out = capsys.readouterr().out
+    assert "2026-03-03" in out  # the failed day is named
+    assert API_KEY not in out
+
+
+def test_a_failure_on_the_put_side_writes_nothing_for_the_day(uw, tmp_path):
+    def route(call):
+        if call.params["option_type"] == "put":
+            return FakeResponse(500, {})
+        return basic_route(call)
+
+    uw(route)
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+
+    assert result.failed_days == [DAY]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failure_is_logged_with_the_date_and_status_only(uw, tmp_path, capsys):
+    uw(lambda call: FakeResponse(503, {"detail": f"token {API_KEY} rejected"}))
+
+    cache.fill([DAY], API_KEY, tmp_path)
+
+    out = capsys.readouterr()
+    assert "2026-03-04" in out.out
+    assert "503" in out.out
+    assert API_KEY not in out.out + out.err
+    assert "rejected" not in out.out + out.err
+
+
+def test_an_exception_message_is_never_printed(uw, tmp_path, capsys):
+    """Only the exception's type is logged: its text can carry a URL or key."""
+    uw(lambda call: requests.ConnectionError(f"leaked {API_KEY} in the message"))
+
+    cache.fill([DAY], API_KEY, tmp_path)
+
+    out = capsys.readouterr()
+    assert "ConnectionError" in out.out
+    assert "leaked" not in out.out + out.err
+    assert API_KEY not in out.out + out.err
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_fetch_day_raises_the_auth_error_for_401_and_403(uw, status):
+    uw(lambda call: FakeResponse(status, {"reason": "unrecognized_token"}))
+
+    with pytest.raises(cache.UWAuthError, match=str(status)):
+        cache.fetch_day(API_KEY, DAY)
+
+    assert issubclass(cache.UWAuthError, cache.UWFetchError)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_401_or_403_stops_the_whole_fill(uw, tmp_path, status):
+    def route(call):
+        if call.params["date"] == DAY2.isoformat():
+            return FakeResponse(status, {"reason": "unrecognized_token"})
+        return basic_route(call)
+
+    fake = uw(route)
+
+    result = cache.fill([DAY3, DAY2, DAY], API_KEY, tmp_path)
+
+    assert result.auth_failed
+    assert result.fetched == 1
+    assert result.failed_days == [DAY2]
+    # DAY3 was fetched (2 calls), DAY2 got the refusal on its first call, and
+    # DAY was never tried.
+    assert len(fake.calls) == 3
+    assert fake.days() == {"2026-03-02", "2026-03-03"}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["2026-03-02.json"]
+
+
+# ── The files ─────────────────────────────────────────────────────────────
+
+
+def test_fill_writes_one_json_file_a_day_in_the_documented_format(uw, tmp_path):
+    uw(basic_route)
+
+    before = datetime.datetime.now(datetime.UTC)
+    result = cache.fill([DAY], API_KEY, tmp_path)
+    after = datetime.datetime.now(datetime.UTC)
+
+    assert result.fetched == 1
+    payload = json.loads(day_file(tmp_path, DAY).read_text())
+    assert list(payload) == ["date", "fetched_at", "contracts"]
+    assert payload["date"] == "2026-03-04"
+    fetched_at = datetime.datetime.fromisoformat(payload["fetched_at"])
+    assert fetched_at.utcoffset() == datetime.timedelta(0)
+    assert before <= fetched_at <= after
+    assert len(payload["contracts"]) == 4
+    assert set(payload["contracts"][0]) == {
+        "option_symbol",
+        "strike",
+        "side",
+        "open_interest",
+        "prev_oi",
+    }
+
+
+def test_the_cache_folder_is_made_when_it_is_missing(uw, tmp_path):
+    uw(basic_route)
+    folder = tmp_path / "nested" / "pin_0dte"
+
+    cache.fill([DAY], API_KEY, folder)
+
+    assert day_file(folder, DAY).exists()
+
+
+def test_the_write_goes_through_a_temp_file_in_the_same_folder_then_replace(
+    uw, tmp_path, monkeypatch
+):
+    uw(basic_route)
+    seen = []
+    real_replace = os.replace
+
+    def spy(src, dst):
+        src, dst = Path(src), Path(dst)
+        seen.append((src, dst, dst.exists(), json.loads(src.read_text())))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(cache.os, "replace", spy)
+
+    cache.fill([DAY], API_KEY, tmp_path)
+
+    [(src, dst, final_existed, content)] = seen
+    assert src.parent == dst.parent == tmp_path
+    assert src != dst
+    assert dst == day_file(tmp_path, DAY)
+    assert not final_existed  # the day is not there until it is whole
+    assert content["date"] == "2026-03-04"
+    assert len(content["contracts"]) == 4  # the temp file was complete
+    assert [p.name for p in tmp_path.iterdir()] == ["2026-03-04.json"]
+
+
+def test_a_write_that_fails_leaves_no_file_and_no_temp_file(uw, tmp_path, monkeypatch):
+    uw(basic_route)
+
+    def broken(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cache.os, "replace", broken)
+
+    with pytest.raises(OSError, match="disk full"):
+        cache.fill([DAY], API_KEY, tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_empty_day_is_recorded_as_empty(uw, tmp_path):
+    uw(serve())
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+
+    assert (result.fetched, result.empty, result.failed) == (0, 1, 0)
+    payload = json.loads(day_file(tmp_path, DAY).read_text())
+    assert payload["contracts"] == []
+    assert payload["date"] == "2026-03-04"
+
+
+def test_an_empty_day_is_not_fetched_again(uw, tmp_path):
+    fake = uw(serve())
+    cache.fill([DAY], API_KEY, tmp_path)
+    calls_after_first_fill = len(fake.calls)
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+
+    assert result.cached == 1
+    assert len(fake.calls) == calls_after_first_fill
+
+
+def test_a_resume_skips_the_cached_days(uw, tmp_path):
+    fake = uw(basic_route)
+    first = cache.fill([DAY3, DAY2], API_KEY, tmp_path)
+    assert (first.fetched, first.cached) == (2, 0)
+    assert len(fake.calls) == 4
+    kept = day_file(tmp_path, DAY3).read_text()
+
+    second = cache.fill([DAY3, DAY2, DAY], API_KEY, tmp_path)
+
+    assert (second.fetched, second.cached) == (1, 2)
+    assert len(fake.calls) == 6  # only DAY, two more calls
+    assert {c.params["date"] for c in fake.calls[4:]} == {"2026-03-04"}
+    assert day_file(tmp_path, DAY3).read_text() == kept  # not rewritten
+
+
+def test_fill_takes_the_days_in_date_order_and_each_once(uw, tmp_path):
+    fake = uw(basic_route)
+
+    result = cache.fill(iter([DAY, DAY3, DAY, DAY2]), API_KEY, tmp_path)
+
+    assert result.fetched == 3
+    order = []
+    for call in fake.calls:
+        if call.params["date"] not in order:
+            order.append(call.params["date"])
+    assert order == ["2026-03-02", "2026-03-03", "2026-03-04"]
+
+
+# ── Today, and the market-hours rule ──────────────────────────────────────
+
+
+def test_today_and_later_days_are_never_fetched(uw, tmp_path):
+    fake = uw(basic_route)
+    tomorrow = TODAY + datetime.timedelta(days=1)
+
+    result = cache.fill([DAY, TODAY, tomorrow], API_KEY, tmp_path)
+
+    assert result.fetched == 1
+    assert result.too_recent == 2
+    assert fake.days() == {"2026-03-04"}
+    assert [p.name for p in tmp_path.iterdir()] == ["2026-03-04.json"]
+
+
+@pytest.mark.parametrize(
+    ("utc_now", "today_ct"),
+    [
+        # 21:00 CT on 12-21: the day in UTC has already turned over.
+        (datetime.datetime(2026, 12, 22, 3, 0, tzinfo=datetime.UTC), "2026-12-21"),
+        # The same in daylight time (UTC-5), on a date no run is ever on.
+        (datetime.datetime(2027, 6, 2, 3, 0, tzinfo=datetime.UTC), "2027-06-01"),
+    ],
+)
+def test_after_the_close_in_chicago_the_day_in_utc_is_not_today(
+    uw, clock, main_run, utc_now, today_ct
+):
+    fake = uw(basic_route)
+    clock.now = utc_now.astimezone(CT)
+    today = datetime.date.fromisoformat(today_ct)
+    assert clock.now.date() == today
+    yesterday = today - datetime.timedelta(days=1)
+
+    code = main_run.run(yesterday, today)
+
+    assert code == 0
+    assert fake.days() == {yesterday.isoformat()}
+    assert f"DATE '{today_ct}'" in main_run.queries[0]
+
+
+def test_now_ct_is_the_current_time_in_chicago():
+    now = REAL_NOW_CT()
+
+    assert now.tzinfo is not None
+    assert now.tzinfo.key == "America/Chicago"
+    assert abs(now - datetime.datetime.now(datetime.UTC)) < datetime.timedelta(
+        seconds=5
+    )
+
+
+def test_the_fill_skips_during_market_hours_and_says_so(uw, tmp_path, clock, capsys):
+    fake = uw(basic_route)
+    clock.at(10, 0)
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+
+    assert fake.calls == []
+    assert result.skipped_market_hours
+    assert result.fetched == 0
+    assert list(tmp_path.iterdir()) == []
+    out = capsys.readouterr().out
+    assert "skipp" in out
+    assert "08:30" in out
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "fetches"),
+    [
+        (5, 0, True),
+        (8, 29, True),
+        (8, 30, False),
+        (10, 0, False),
+        (14, 59, False),
+        (15, 0, True),
+        (17, 45, True),
+    ],
+)
+def test_the_market_hours_boundaries(uw, tmp_path, clock, hour, minute, fetches):
+    fake = uw(basic_route)
+    clock.at(hour, minute)
+
+    result = cache.fill([DAY], API_KEY, tmp_path)
+
+    assert bool(fake.calls) is fetches
+    assert result.skipped_market_hours is (not fetches)
+    assert day_file(tmp_path, DAY).exists() is fetches
+
+
+def test_cached_days_are_counted_even_during_market_hours(uw, tmp_path, clock):
+    uw(basic_route)
+    cache.fill([DAY2], API_KEY, tmp_path)
+    clock.at(9, 0)
+
+    result = cache.fill([DAY2, DAY], API_KEY, tmp_path)
+
+    assert result.cached == 1
+    assert result.skipped_market_hours
+
+
+def test_the_clock_is_read_again_before_each_day(uw, tmp_path, clock):
+    """A run that starts at 08:29 must not carry on into the session."""
+
+    def route(call):
+        answer = basic_route(call)
+        if call.params["date"] == "2026-03-02" and call.params["option_type"] == "put":
+            clock.at(8, 30)  # the first day's last request
+        return answer
+
+    fake = uw(route)
+
+    result = cache.fill([DAY3, DAY2, DAY], API_KEY, tmp_path)
+
+    assert result.fetched == 1
+    assert result.skipped_market_hours
+    assert fake.days() == {"2026-03-02"}
+    assert [p.name for p in tmp_path.iterdir()] == ["2026-03-02.json"]
+
+
+# ── load_day ──────────────────────────────────────────────────────────────
+
+
+def test_load_day_is_none_when_the_day_has_no_file(tmp_path):
+    assert cache.load_day(DAY, tmp_path) is None
+
+
+def test_load_day_reads_a_cached_day_as_a_typed_frame(uw, tmp_path):
+    uw(basic_route)
+    cache.fill([DAY], API_KEY, tmp_path)
+
+    frame = cache.load_day(DAY, tmp_path)
+
+    assert list(frame.columns) == [
+        "option_symbol",
+        "strike",
+        "side",
+        "open_interest",
+        "prev_oi",
+    ]
+    assert len(frame) == 4
+    assert frame["strike"].dtype == "float64"
+    assert frame["open_interest"].dtype == "int64"
+    assert frame["prev_oi"].dtype == "int64"
+    assert sorted(frame["side"]) == ["C", "C", "P", "P"]
+    assert sorted(frame["strike"]) == [4990.0, 4995.0, 5000.0, 5005.0]
+
+
+def test_load_day_gives_an_empty_frame_for_a_day_recorded_empty(uw, tmp_path):
+    uw(serve())
+    cache.fill([DAY], API_KEY, tmp_path)
+    uw(basic_route)
+    cache.fill([DAY2], API_KEY, tmp_path)
+
+    empty = cache.load_day(DAY, tmp_path)
+    full = cache.load_day(DAY2, tmp_path)
+
+    assert empty is not None
+    assert len(empty) == 0
+    assert list(empty.columns) == list(full.columns)
+    assert empty.dtypes.to_dict() == full.dtypes.to_dict()
+
+
+def test_the_cache_folder_is_ml_data_pin_0dte():
+    ml_root = Path(__file__).resolve().parents[1]
+
+    assert cache.CACHE_DIR == ml_root / "data" / "pin_0dte"
+
+
+# ── covered_days ──────────────────────────────────────────────────────────
+
+
+def test_covered_days_reads_the_spx_0dte_days_joined_to_outcomes_before_today(
+    monkeypatch,
+):
+    queries = []
+
+    def load_data(query):
+        queries.append(" ".join(query.split()))
+        return covered_frame(["2026-03-02", "2026-03-03"])
+
+    monkeypatch.setattr(cache, "load_data", load_data)
+
+    days = cache.covered_days(datetime.date(2026, 12, 21))
+
+    assert days == [datetime.date(2026, 3, 2), datetime.date(2026, 3, 3)]
+    assert all(type(d) is datetime.date for d in days)
+    [sql] = queries
+    assert sql.startswith("SELECT DISTINCT se.date FROM strike_exposures se")
+    assert "JOIN outcomes o ON o.date = se.date" in sql
+    where = sql.split(" WHERE ", 1)[1].split(" ORDER BY ", 1)[0].split(" AND ")
+    assert "se.ticker = 'SPX'" in where
+    assert "se.expiry = se.date" in where
+    assert "se.date < DATE '2026-12-21'" in where
+    assert sql.endswith("ORDER BY se.date")
+
+
+def test_covered_days_mirrors_the_where_of_load_strike_data(monkeypatch):
+    """If load_strike_data's 0dte read changes, this one has to change too."""
+    sqls = []
+
+    def read(sql, con, **kwargs):
+        sqls.append(" ".join(str(sql).split()))
+        return iter([])
+
+    with (
+        patch.object(pin_analysis, "load_env", return_value={"DATABASE_URL": "x"}),
+        patch.object(pin_analysis, "make_engine", return_value=MagicMock()),
+        patch.object(pin_analysis.pd, "read_sql_query", read),
+    ):
+        pin_analysis.load_strike_data("0dte")
+    [strike_sql] = sqls
+    strike_where = strike_sql.split(" WHERE ", 1)[1].split(" ORDER BY ", 1)[0]
+    strike_from = strike_sql.split(" FROM ", 1)[1].split(" WHERE ", 1)[0]
+
+    mine = []
+    monkeypatch.setattr(
+        cache,
+        "load_data",
+        lambda query: mine.append(" ".join(query.split())) or covered_frame([]),
+    )
+    cache.covered_days(datetime.date(2026, 12, 21))
+
+    [my_sql] = mine
+    assert f" FROM {strike_from} WHERE {strike_where} AND " in my_sql
+
+
+def test_covered_days_is_empty_when_no_day_is_covered(monkeypatch):
+    monkeypatch.setattr(cache, "load_data", lambda query: covered_frame([]))
+
+    assert cache.covered_days(datetime.date(2026, 12, 21)) == []
+
+
+# ── main ──────────────────────────────────────────────────────────────────
+
+
+def test_main_fills_every_covered_day_missing_from_the_cache(uw, main_run, capsys):
+    fake = uw(basic_route)
+    day_file(main_run.cache_dir, DAY3).write_text("kept")
+
+    code = main_run.run(DAY3, DAY2, DAY)
+
+    assert code == 0
+    assert fake.days() == {"2026-03-03", "2026-03-04"}
+    assert day_file(main_run.cache_dir, DAY3).read_text() == "kept"
+    assert day_file(main_run.cache_dir, DAY2).exists()
+    assert day_file(main_run.cache_dir, DAY).exists()
+    out = capsys.readouterr().out
+    assert "2 fetched" in out
+    assert "1 cached" in out
+    assert "failed" not in out
+
+
+def test_main_exits_0_and_names_the_days_that_failed(uw, main_run, capsys):
+    def route(call):
+        if call.params["date"] == "2026-03-03":
+            return FakeResponse(500, {})
+        return basic_route(call)
+
+    uw(route)
+
+    code = main_run.run(DAY2, DAY)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "1 day failed" in out
+    assert "2026-03-03" in out
+    assert day_file(main_run.cache_dir, DAY).exists()
+    assert not day_file(main_run.cache_dir, DAY2).exists()
+
+
+def test_main_says_how_many_days_failed(uw, main_run, capsys):
+    uw(lambda call: FakeResponse(500, {}))
+
+    code = main_run.run(DAY2, DAY)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "2 days failed" in out
+    assert "2026-03-03" in out
+    assert "2026-03-04" in out
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_main_returns_1_when_uw_refuses_the_key(uw, main_run, capsys, status):
+    fake = uw(lambda call: FakeResponse(status, {"reason": "unrecognized_token"}))
+
+    code = main_run.run(DAY2, DAY)
+
+    assert code == 1
+    assert len(fake.calls) == 1  # the fill stopped at the first refusal
+    out = capsys.readouterr()
+    assert str(status) in out.out + out.err
+    assert "UW_API_KEY" in out.out + out.err
+    assert API_KEY not in out.out + out.err
+
+
+def test_main_returns_1_without_a_key_and_reads_nothing(
+    uw, main_run, monkeypatch, capsys
+):
+    fake = uw(basic_route)
+    monkeypatch.setattr(cache, "load_env", lambda: {"UW_API_KEY": "  "})
+
+    code = main_run.run(DAY)
+
+    assert code == 1
+    out = capsys.readouterr()
+    assert "UW_API_KEY" in out.out + out.err
+    assert fake.calls == []
+    assert main_run.queries == []  # no Neon read either
+
+
+def test_main_returns_1_when_the_key_is_not_in_the_environment_at_all(
+    uw, main_run, monkeypatch, capsys
+):
+    monkeypatch.setattr(cache, "load_env", dict)
+
+    assert main_run.run(DAY) == 1
+    assert "UW_API_KEY" in capsys.readouterr().out
+
+
+def test_main_exits_0_when_the_fill_skips_for_market_hours(uw, main_run, clock, capsys):
+    fake = uw(basic_route)
+    clock.at(9, 15)
+
+    code = main_run.run(DAY)
+
+    assert code == 0
+    assert fake.calls == []
+    assert "skipp" in capsys.readouterr().out
+
+
+def test_main_stops_when_the_covered_days_read_fails(uw, main_run, monkeypatch):
+    """utils.load_data exits 1 on a failed query: main lets that through."""
+    fake = uw(basic_route)
+
+    def broken(query):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(cache, "load_data", broken)
+
+    with pytest.raises(SystemExit) as stopped:
+        cache.main()
+
+    assert stopped.value.code == 1
+    assert fake.calls == []
+
+
+def test_the_key_appears_in_no_output_whatever_fails(uw, main_run, capsys):
+    """Run main past every failure the fill survives; the key is never shown."""
+    routes = [
+        lambda call: FakeResponse(500, {"detail": API_KEY}),
+        lambda call: FakeResponse(429, {"detail": API_KEY}),
+        lambda call: requests.ConnectionError(API_KEY),
+        lambda call: requests.Timeout(f"Bearer {API_KEY}"),
+        lambda call: FakeResponse(200, {"data": [{"option_symbol": API_KEY}]}),
+        lambda call: FakeResponse(401, {"detail": API_KEY}),
+    ]
+    for route in routes:
+        uw(route)
+        main_run.run(DAY)
+    seen = capsys.readouterr()
+
+    assert seen.out.count("2026-03-04") >= len(routes)  # each run did report
+    assert API_KEY not in seen.out + seen.err
