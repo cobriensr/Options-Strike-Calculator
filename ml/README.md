@@ -315,7 +315,7 @@ Settlement pin risk analysis:
 - All three read UW's `open_interest`, which the 2026-12-22 check showed is the start-of-day figure (`prev_oi` is never used)
 - They are stored in `pin_accuracy_by_method` as `spxw_max_pain`, `spxw_oi_pin` and `spxw_oi_centroid`, each with its own `n_days`: a day with no cache file has no value, so a predictor's `n_days` can be smaller than the gamma methods'
 - "Snapshot price (baseline)", the distance from settlement to the price the gamma methods read at the snapshot, is printed and not stored; it is no predictor, so it is left out of "Best" and the winner counts
-- Section 4 also prints the days every row shares, and a count of the analysis days with no cache file
+- Section 4 also prints the days every row shares, and a count of the analysis days with no cache file. "Best" and the takeaway are ranked over those shared days (with no shared day, none is named), so a predictor scored on fewer days is not compared on days the others lack; the winner counts stay per day
 
 ## Other modules
 

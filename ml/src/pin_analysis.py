@@ -772,7 +772,8 @@ _PREDICTORS = [
     ("SPXW 0DTE OI centroid", "spxw_oi_centroid_dist"),
 ]
 #: The snapshot-price baseline: printed after the predictors, and in none of
-#: the choices made among them ("Best", the winner counts, the takeaway).
+#: the choices made among them ("Best", the winner counts, the takeaway). "Best"
+#: and the takeaway are taken over the days every printed row shares.
 _BASELINE = ("Snapshot price (baseline)", "snapshot_price_dist")
 #: The name column of section 4's tables is as wide as the longest label, so
 #: every number lines up under its heading.
@@ -809,7 +810,9 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     distance from settlement to the price the gamma methods read. The baseline
     is no predictor, so it is never "Best", never in the winner counts and
     never the takeaway. A second table repeats the rows over the days they
-    all share.
+    all share. "Best" and the takeaway are taken over those shared days, so a
+    predictor scored on fewer days is not ranked on days the others lack; with
+    no shared day, none is named. The winner counts stay per day.
     """
     section("4. ALL PREDICTORS HEAD-TO-HEAD")
     print("  Pin predictors at T-30min\n")
@@ -884,26 +887,38 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
 
     _print_distance_header()
 
-    best_name = ""
-    best_avg = float("inf")
-
     for name, (_col, dists) in printed.items():
         valid = dists.dropna()
         if len(valid) == 0:
             continue
-        if name in predictors and valid.mean() < best_avg:
-            best_avg = valid.mean()
-            best_name = name
         _print_distance_row(name, valid)
-
-    print(f"\n  Best: {best_name} ({best_avg:.1f} pts avg)")
 
     # The same rows over the days every printed row has a value on
     shared = results[[col for col, _ in printed.values()]].notna().all(axis=1)
-    subsection(f"Days shared by every row (n={int(shared.sum())})")
+    n_shared = int(shared.sum())
+    subsection(f"Days shared by every row (n={n_shared})")
     _print_distance_header()
     for name, (col, _) in printed.items():
         _print_distance_row(name, results.loc[shared, col])
+
+    # "Best" and the takeaway rank the predictors on those days alone, so one
+    # scored on fewer days is not compared on days the others have no value
+    # for. Strict <: a tie keeps the earlier row of _PREDICTORS. With no shared
+    # day nothing is ranked.
+    best_name = ""
+    best_avg = float("inf")
+    if n_shared:
+        for name, (col, _) in predictors.items():
+            avg = results.loc[shared, col].mean()
+            if avg < best_avg:
+                best_avg = avg
+                best_name = name
+        print(
+            f"\n  Best over the {n_shared} shared days: "
+            f"{best_name} ({best_avg:.1f} pts avg)"
+        )
+    else:
+        print("\n  Best: none (no day has a value for every row)")
 
     # Per-day winner count
     subsection("Which predictor won each day?")
@@ -923,11 +938,14 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
         if count > 0:
             print(f"  {name:<22s}  won {count}/{n} days ({count / n:.0%})")
 
-    takeaway(
-        f"{best_name} is the best predictor by avg distance "
-        f"({best_avg:.1f} pts).\n"
-        "            Use it as the primary BWB sweet-spot anchor."
-    )
+    if n_shared:
+        takeaway(
+            f"{best_name} is the best predictor by avg distance over the "
+            f"{n_shared} days every row shares ({best_avg:.1f} pts).\n"
+            "            Use it as the primary BWB sweet-spot anchor."
+        )
+    else:
+        takeaway("No predictor can be ranked: no day has a value for every row.")
 
 
 def analyze_per_day_detail(df: pd.DataFrame) -> None:

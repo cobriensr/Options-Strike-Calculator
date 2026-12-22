@@ -843,11 +843,15 @@ class TestAnalyzeAllPredictors:
         assert "ALL PREDICTORS HEAD-TO-HEAD" in captured.out
 
     def test_prints_best_line(self, capsys):
-        """Output should contain a 'Best:' line."""
+        """Output should contain a 'Best over the n shared days:' line."""
         df = _make_strike_df(n_days=5, n_strikes=5)
         analyze_all_predictors(df)
         captured = capsys.readouterr()
-        assert "Best:" in captured.out
+        assert re.search(
+            r"^  Best over the \d+ shared days: \S.* \(\d+\.\d pts avg\)$",
+            captured.out,
+            flags=re.MULTILINE,
+        )
 
     def test_prints_per_day_winner(self, capsys):
         """Output should contain the per-day winner section."""
@@ -857,11 +861,17 @@ class TestAnalyzeAllPredictors:
         assert "predictor won each day" in captured.out
 
     def test_prints_takeaway(self, capsys):
-        """TAKEAWAY should be printed."""
+        """TAKEAWAY should be printed, and name the days every row shares."""
         df = _make_strike_df(n_days=5, n_strikes=5)
         analyze_all_predictors(df)
         captured = capsys.readouterr()
-        assert "TAKEAWAY" in captured.out
+        assert re.search(
+            r"^  TAKEAWAY: \S.* is the best predictor by avg distance over the "
+            r"\d+ days every row shares \(\d+\.\d pts\)\.\n"
+            r"            Use it as the primary BWB sweet-spot anchor\.$",
+            captured.out,
+            flags=re.MULTILINE,
+        )
 
     def test_no_data_at_checkpoint_handled(self, capsys):
         """When no snapshots match T-30min or T-1hr, print no-data message."""
@@ -1251,7 +1261,7 @@ def _between(text: str, start: str, end: str) -> str:
 
 
 def _first_table(out: str) -> dict[str, dict]:
-    return _rows(_between(out, "Predictor", "Best:"))
+    return _rows(_between(out, "Predictor", "Days shared by every row"))
 
 
 def _shared_table(out: str) -> dict[str, dict]:
@@ -1871,12 +1881,12 @@ class TestSection4TheBaselineAndTheBest:
         analyze_all_predictors(self._baseline_beats_everyone(monkeypatch))
 
         out = capsys.readouterr().out
-        assert "Best: SPXW 0DTE OI pin (1.0 pts avg)" in out
+        assert "Best over the 4 shared days: SPXW 0DTE OI pin (1.0 pts avg)" in out
         assert (
             "TAKEAWAY: SPXW 0DTE OI pin is the best predictor by avg distance "
-            "(1.0 pts)." in out
+            "over the 4 days every row shares (1.0 pts)." in out
         )
-        assert "Best: Snapshot" not in out
+        assert "Best over the 4 shared days: Snapshot" not in out
         assert "TAKEAWAY: Snapshot" not in out
 
     def test_the_baseline_is_not_in_the_winner_counts(self, capsys, monkeypatch):
@@ -1899,14 +1909,119 @@ class TestSection4TheBaselineAndTheBest:
         assert list(_shared_table(out)) == _GAMMA_ROW_LABELS
         assert "Snapshot price" not in out
 
-    def test_best_is_taken_on_each_rows_own_n(self, capsys, monkeypatch):
-        """The pin's 6.7 on three days beats the gamma centroids' 22.0 on all
-        five, though on the three days they share the two are level."""
+    def _oi_pin_wins_its_own_days_only(self, monkeypatch) -> pd.DataFrame:
+        """The OI pin has the lowest average on its own three days, and the
+        all-gamma centroid beats it on those three days.
+
+        Gamma is +10 on 5700 and -10 on 5800, so the centroid (absolute
+        weights) is 5750; the other gamma rows read 5700 or 5800. The split
+        chain gives max pain 5900, pin 5800 and centroid 5850, on days 0 to 2
+        only. Those three days settle at 5745, 5750 and 5755, days 3 and 4
+        at 5990.
+
+        On the three shared days: centroid 5, 0, 5 (3.3), pin 55, 50, 45 (50.0).
+        On each row's own days: pin 50.0 on three, centroid 5, 0, 5, 240, 240
+        (98.0) on five.
+        """
         _serve_cache(monkeypatch, {i: _split_chain() for i in range(3)})
+        df = _snapshot_df(
+            [5745.0, 5750.0, 5755.0, 5990.0, 5990.0],
+            call_gamma=(10.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        df.loc[df["strike"] == 5800.0, "put_gamma_oi"] = -10.0
+        return df
 
-        analyze_all_predictors(_snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS))
+    def test_best_is_ranked_on_the_days_every_row_shares(self, capsys, monkeypatch):
+        """On its own three days the pin's 50.0 is the lowest average of any
+        predictor, but the centroid beats it on the days they share."""
+        analyze_all_predictors(self._oi_pin_wins_its_own_days_only(monkeypatch))
 
-        assert "Best: SPXW 0DTE OI pin (6.7 pts avg)" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        own = _first_table(out)
+        shared = _shared_table(out)
+        assert own["SPXW 0DTE OI pin"]["avg"] == 50.0
+        assert own["SPXW 0DTE OI pin"]["n"] == 3
+        assert own["All-γ Centroid"]["avg"] == 98.0
+        assert own["All-γ Centroid"]["n"] == 5
+        assert min(row["avg"] for row in own.values()) == 50.0
+        assert shared["All-γ Centroid"]["avg"] == 3.3
+        assert shared["SPXW 0DTE OI pin"]["avg"] == 50.0
+        best = "\n  Best over the 3 shared days: All-γ Centroid (3.3 pts avg)\n"
+        takeaway = (
+            "\n  TAKEAWAY: All-γ Centroid is the best predictor by avg distance "
+            "over the 3 days every row shares (3.3 pts).\n"
+            "            Use it as the primary BWB sweet-spot anchor.\n"
+        )
+        assert best in out
+        assert out.endswith(takeaway)
+        best_line = next(line for line in out.splitlines() if "  Best" in line)
+        assert "OI pin" not in best_line
+        assert "OI pin" not in out[out.index("TAKEAWAY") :]
+
+    def test_the_best_line_follows_the_shared_days_table(self, capsys, monkeypatch):
+        analyze_all_predictors(self._oi_pin_wins_its_own_days_only(monkeypatch))
+
+        out = capsys.readouterr().out
+        assert "Best:" not in out
+        assert (
+            out.index("Days shared by every row")
+            < out.index("Best over the")
+            < out.index("Which predictor won each day?")
+        )
+
+    def test_the_winner_counts_stay_per_day(self, capsys, monkeypatch):
+        """The counts are over each day's own values, not the shared days: the
+        centroid wins days 0 to 2 and the 5800 reading of the -γ peak wins
+        days 3 and 4, which have no cache file."""
+        analyze_all_predictors(self._oi_pin_wins_its_own_days_only(monkeypatch))
+
+        out = capsys.readouterr().out
+        assert _winners(out) == {"All-γ Centroid": 3, "Neg γ Peak (repel)": 2}
+
+    def test_a_tie_on_the_shared_days_keeps_the_earlier_row(self, capsys, monkeypatch):
+        """A chain of one strike makes max pain, the OI pin and the OI centroid
+        all 5800, off by 1 on four days. They tie, and max pain, the first of
+        them in the table, is Best (the baseline, off by 0, is no candidate)."""
+        _serve_cache(monkeypatch, {i: _oi_frame({5800: 10}) for i in range(4)})
+        df = _snapshot_df(
+            [5801.0] * 4, price=5801.0, call_gamma=(10.0, 0.0, 0.0, 0.0, 0.0)
+        )
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        shared = _shared_table(out)
+        assert [shared[label]["avg"] for label in _SPXW_ROW_LABELS] == [1.0] * 3
+        assert shared[_BASELINE_LABEL]["avg"] == 0.0
+        assert (
+            "\n  Best over the 4 shared days: SPXW 0DTE max pain (1.0 pts avg)\n" in out
+        )
+        assert (
+            "TAKEAWAY: SPXW 0DTE max pain is the best predictor by avg distance "
+            "over the 4 days every row shares (1.0 pts)." in out
+        )
+
+    def test_with_no_shared_day_nothing_is_ranked(self, capsys, monkeypatch):
+        """Days 0 and 1 have a cache file and no price at the snapshot, days 2
+        to 4 a price and no file: no day has a value for every row. The OI pin's
+        5.0 on its two days, the lowest, is not named."""
+        _serve_cache(monkeypatch, {0: _split_chain(), 1: _split_chain()})
+        df = _snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS)
+        df.loc[df["date"].isin([_day(0), _day(1)]), "price"] = float("nan")
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert _first_table(out)["SPXW 0DTE OI pin"]["avg"] == 5.0
+        assert "--- Days shared by every row (n=0) ---" in out
+        assert "\n  Best: none (no day has a value for every row)\n" in out
+        assert out.endswith(
+            "\n  TAKEAWAY: No predictor can be ranked: no day has a value for "
+            "every row.\n"
+        )
+        assert "Best over" not in out
+        assert "best predictor" not in out
+        assert "OI pin (5.0" not in out
 
 
 class TestSection4TablesLineUp:
@@ -1923,7 +2038,7 @@ class TestSection4TablesLineUp:
         out = capsys.readouterr().out
         found = {}
         for name, text in (
-            ("first", _between(out, "  Predictor", "Best:")),
+            ("first", _between(out, "  Predictor", "Days shared by every row")),
             ("shared", _between(out, "Days shared by every row", "Which predictor")),
         ):
             lines = text.splitlines()
