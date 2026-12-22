@@ -189,6 +189,36 @@ git hook list pre-push   # must list private-content-push
 - When it doesn't, step 0b prints one line pointing at the setup steps in `scripts/README.md`, and the commit goes ahead.
 - On a git with no `git hook list`, the command fails, and that counts as missing too.
 
+**The main folder's copy must match `origin/main` (owner decision, 2026-12-21, after 1b landed).** Every push runs the main folder's wrapper and scanner as they sit on disk. An edit there, by hand, by a session or left behind by a branch switch, would govern every session's pushes. A broken edit fails loudly. An edit that quietly lets everything through would go unnoticed. The rule: change the push scan only in a worktree, and land it on main from there. The wrapper enforces it before it starts node:
+
+- It finds the main folder from its own path (`$(dirname "$0")/..`), and refuses unless:
+  - the main folder's `HEAD` is `refs/heads/main`;
+  - each scan file in the main folder's working tree equals the file in `refs/remotes/origin/main`. One working-tree-to-commit compare (`git diff --quiet <origin/main> -- <files>`) catches an uncommitted edit, a staged one, a local commit on `main` not yet pushed, and a deleted file.
+- The scan files are the wrapper itself, `scripts/_lib/private-content.mjs`, and every local module it imports, directly or through another. The list lives in one place, the wrapper. A test reads the import graph from `private-content.mjs` and fails when a local import is missing from the list, so a new import can't escape the check.
+- Inside a hook, git's environment (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_WORK_TREE` and the like) can point at the pushing worktree. The check clears it, so its git calls read the main folder.
+- A refusal prints one line on stderr. It names the push scan and what differs (the branch, or the files), and gives the fix: land scanner changes from a worktree, and put the main folder back on main. Then the wrapper exits 1.
+  - A main folder that is behind gets its own line and fix. When the scan files equal the main folder's `HEAD` and `HEAD` is an ancestor of `origin/main` (a change landed and the main folder isn't fast-forwarded yet), the fix is `git merge --ff-only origin/main`, not "put the files back": checking them out of `origin/main` leaves staged changes, and `main-ff-after-push.sh` skips every fast-forward while the main folder has a tracked change. Any other result of those two probes, a git failure included, keeps the "differs" line.
+- The check runs in the wrapper, in shell, not in the scanner, so an edit to the scanner can't also remove its own check. It catches mistakes, not a session set on getting around it. Editing the check out of the wrapper on disk is the same choice as skipping the hooks.
+- A push that changes the scan runs the old copy, which still equals `origin/main` at pre-push time, and passes. `main-ff-after-push.sh` then fast-forwards the main folder. Between git updating `origin/main` and that fast-forward, another session's push is refused once, and passes on retry. If the fast-forward fails, every push is refused until the main folder is back on main. That's loud, by design.
+- Files:
+  - `.githooks/private-content-push.sh`: the check;
+  - `scripts/_lib/private-content.hook.test.mjs`: spawn cases;
+  - `scripts/README.md`: a "Push scan setup" bullet;
+  - `CLAUDE.md`: one line on the commit-gate setup bullet.
+  The spawn fixture's scratch main folder must commit the scan files and push them to its bare remote, so the existing cases keep passing.
+- Spawn cases (R4), each asserting the refusal line by name and that the remote didn't move:
+  - main folder on another branch;
+  - an uncommitted edit to `private-content.mjs` in the main folder;
+  - the same edit, staged;
+  - an edit to an imported module;
+  - a local commit on the main folder's `main` that changes a scan file;
+  - a dirty main-folder scanner refusing a push from a linked worktree;
+  - a scan change landing from a worktree passes, the next push is refused as behind, and it passes once the main folder is fast-forwarded;
+  - behind plus an edit, and behind plus a local commit, keep the "differs" line;
+  - a scan file with only a new modification time passes.
+  The existing clean cases still pass. Removing either half of the check fails a case.
+- **As built (2026-12-22):** the scan list is the wrapper's `SCAN_FILES` line (the wrapper, the scanner and every local module it imports), and the hook test fails when the scanner's import graph, or git-run.mjs's `LOCAL_ENV_VARS` against the wrapper's `unset` line, drifts from it. The check's git calls also run with `core.fsmonitor` off and read `/dev/null` for standard input: a `core.fsmonitor` command in the main folder's config could hang the push, vouch for an edited file, or read the ref lines meant for the scanner (a case shows it does). The spawn cases push from a linked worktree of the scratch main folder, which stays on main, as in real use.
+
 **Files.** Nine. That's past the soft five-file rule, for three reasons: the wrapper is new, the clock preload becomes one shared fixture rather than a copy, and two docs carry the setup step.
 
 - New `.githooks/private-content-push.sh`, the wrapper. It refuses when `node` is missing, then `exec`s `node "$(dirname "$0")/../scripts/_lib/private-content.mjs" --push "$1"`. It has the same line endings and mode (100755) as the other hooks. Its name matches no git hook, so the hooks folder never runs it on its own.
@@ -414,7 +444,7 @@ The branch is `.worktrees/publish-claude-tooling`, off `origin/main`. It lands a
 
 **Owner answers, 2026-12-21, 13:05 CT:** the default on 1, 2, 3, 4, 6, 7 and 8. On 5, the owner recalled a community pack but not which. A text comparison (2026-12-21) found the four shared agent names in affaan-m/ECC (formerly everything-claude-code, MIT) and Anthropic's pr-review-toolkit (Apache-2.0), with no shared line of 30 characters or more and one shared phrase in `silent-failure-hunter`'s description. Neither license requires a notice for that, and the owner chose one credit line in `.claude/README.md` anyway: "Four agent names (and the starting idea for them) come from public packs: affaan-m/ECC (MIT) and Anthropic's pr-review-toolkit (Apache-2.0); the text here is this repo's own."
 
-**Owner answers, 2026-12-21, later the same day (Phase 1b):** register the push scan once per clone in the shared git config rather than rebasing other sessions' worktrees, and refuse a push when `node` is missing. Question 2's skip-with-warning stays for commits only. After the third review, the owner also chose a pre-commit warning whenever the push scan isn't registered.
+**Owner answers, 2026-12-21, later the same day (Phase 1b):** register the push scan once per clone in the shared git config rather than rebasing other sessions' worktrees, and refuse a push when `node` is missing. Question 2's skip-with-warning stays for commits only. After the third review, the owner also chose a pre-commit warning whenever the push scan isn't registered. After 1b landed, the owner chose to change the push scan only in worktrees. The wrapper enforces it, refusing a push while the main folder isn't on main or its scan files differ from `origin/main` (see "The main folder's copy must match `origin/main`" in Phase 1b).
 
 1. **How are `.claude/` files edited after publishing?**
    - Once tracked, an edit made in place in the main folder leaves uncommitted tracked changes. `main-ff-after-push.sh` then skips every fast-forward until someone commits, which brings back the "main folder days behind" problem it was built to fix.

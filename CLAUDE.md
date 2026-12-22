@@ -134,7 +134,7 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 
 **Commit gate.** `.githooks/pre-commit` blocks a Claude commit that the last passing `npm run review` didn't cover, and says why. Re-run the review and commit again. Specs: `docs/superpowers/specs/commit-gate-2026-10-28.md`, `gate-lock-2026-11-21.md` and `2026-12-04-gate-tiers-design.md` in the same folder.
 
-- Hooks need `git config core.hooksPath .githooks` once per clone. The push scan needs two more `git config` lines and a `git hook list pre-push` check, also once per clone: `scripts/README.md`, "Push scan setup". Pre-commit warns while they're missing.
+- Hooks need `git config core.hooksPath .githooks` once per clone. The push scan needs two more `git config` lines and a `git hook list pre-push` check, also once per clone: `scripts/README.md`, "Push scan setup". Pre-commit warns while they're missing. Change the push scan only in a worktree: every push runs the main folder's copy, and the scan refuses while that copy differs from `origin/main`.
 - One gate runs at a time across every worktree and session, so yours may wait its turn. If it gives up after 120 min, tell the owner; never stop another session's process.
 
 **CPU load (owner rule).** The owner works on this machine while sessions and subagents run.
