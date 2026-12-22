@@ -2,7 +2,7 @@
 
 **Goal:** Make `ml/src/pin_analysis.py` read every checkpoint at its stated market time on every day, standard time and daylight time alike, and never take a snapshot from an earlier session for day D's. Then redraw the pin charts and re-run their write-ups.
 
-**Status:** draft, 2026-12-22. The owner chose to fix this (dialog 2026-12-22 ~16:40 CT, "Checkpoint DST fix"). It resolves open question 7 of `2026-12-21-pin-max-pain-oi-0dte.md`. The adversarial review (2026-12-22) returned "revise" with eight author findings, all settled in this doc: minute-floored matching (D3), the fixture shift inside `_snapshot_rows`, the committed goldens as the baseline, the six-snapshot cut, Phase 3's "before", Phase 1 split into 1a and 1b, where D comes from, and the approvals list. It raised no owner findings.
+**Status:** APPROVED 2026-12-22 ~17:15 CT ("Approve, CT labels"), with every default pick. The owner chose to fix this (dialog 2026-12-22 ~16:40 CT, "Checkpoint DST fix"). It resolves open question 7 of `2026-12-21-pin-max-pain-oi-0dte.md`. The adversarial review (2026-12-22) returned "revise" with eight author findings, all settled in this doc: minute-floored matching (D3), the fixture shift inside `_snapshot_rows`, the committed goldens as the baseline, the six-snapshot cut, Phase 3's "before", Phase 1 split into 1a and 1b, where D comes from, and the approvals list. It raised no owner findings.
 
 **Follows:** `2026-12-21-pin-max-pain-oi-0dte.md` (open question 7) and `2026-12-20-plot-writeup-test-reading-and-pin-charts.md` (the chart and write-up re-run steps reused in Phase 3).
 
