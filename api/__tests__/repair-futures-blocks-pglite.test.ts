@@ -12,7 +12,16 @@
  * unnest arrays, decimal strings at NUMERIC(18,8), and the JSONB casts.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 import { mockRequest, mockResponse } from './helpers';
 
@@ -164,18 +173,27 @@ const WS_QUOTES: [string, string, string] = [
 ];
 
 describe('repair-futures-blocks upsert (pglite)', () => {
-  beforeEach(async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date(NOW));
-    mockCronGuard.mockReturnValue({ apiKey: 'k', today: '2026-10-29' });
+  // One PGlite for the whole file, emptied between tests: no test changes the
+  // table's schema.
+  beforeAll(async () => {
     pg.db = new PGlite();
     await applyMigration(pg.db, 196);
   });
 
-  afterEach(async () => {
-    vi.useRealTimers();
+  afterAll(async () => {
     await pg.db?.close();
     pg.db = null;
+  });
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(NOW));
+    mockCronGuard.mockReturnValue({ apiKey: 'k', today: '2026-10-29' });
+    await pg.db!.exec('TRUNCATE futures_blocks RESTART IDENTITY');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('inserts REST blocks: NUMERIC(18,8) decimals, NULLs from the arrays, JSONB legs and raw payload', async () => {
