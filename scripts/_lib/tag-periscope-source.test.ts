@@ -15,9 +15,21 @@
  * day 2026-05-26 holds both feeds (last scraper slice 17:13:26Z, first
  * GEXBot slice 17:29:32Z). Owner decision D1 revised (2026-10-29): the
  * backfill only tags rows; no value changes, in either feed.
+ *
+ * One PGlite serves the file and each test starts with the table emptied (the
+ * one test that needs the table without #194 builds a PGlite of its own).
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import {
@@ -128,11 +140,20 @@ function key(capturedAt: string): string {
 let db: PGlite;
 let logs: string[];
 
-beforeEach(async () => {
+beforeAll(async () => {
   db = new PGlite();
   await applyMigration(db, 140);
   await applyMigration(db, 141);
   await applyMigration(db, 194);
+});
+
+afterAll(async () => {
+  await db.close();
+});
+
+beforeEach(async () => {
+  await db.exec('TRUNCATE periscope_snapshots RESTART IDENTITY');
+  // A fresh client each test: some tests replace its `transaction`.
   holder.sql = neonOverPglite(db);
   logs = [];
   const capture = (...args: unknown[]) => {
@@ -143,9 +164,8 @@ beforeEach(async () => {
   vi.spyOn(console, 'error').mockImplementation(capture);
 });
 
-afterEach(async () => {
+afterEach(() => {
   vi.restoreAllMocks();
-  await db.close();
 });
 
 /** Wrap the client's transaction() so a test can act around one call. */
