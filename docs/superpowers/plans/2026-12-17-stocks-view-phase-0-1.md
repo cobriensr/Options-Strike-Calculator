@@ -46,7 +46,7 @@ Every task's requirements include these.
 - A blank input is never 0. Every metric returns a `MetricState`: `'ok' | 'na' | 'stale' | 'missing' | 'disputed' | 'unavailable' | 'not_built'`.
   - `unavailable` means the source failed. Its `reason` names the source.
   - `not_built` names the phase, as in "arrives in P3".
-- A value undefined by the arithmetic gets state `na` with the condition as its reason. Examples: a P/E on negative earnings, or ROIC on negative capital ("n/a, negative capital"). The page never shows `Infinity` or `NaN`. Plan call: the spec's states have no separate "undefined".
+- A value undefined by the arithmetic gets state `na` with the condition as its reason. Examples: a P/E on negative earnings, or ROIC on negative capital ("n/a, negative capital"). The page never shows `Infinity` or `NaN`. Plan call: the spec's states have no separate "undefined". One exception, for Phase 2 to build: a dividend payout on a loss is "not covered (loss)" (catalog group 7, "Payouts on a loss"), which its grades read as above 100%. Phase 2 extends `MetricFigure` and `MetricResult` (Task 7) to carry it, since a `null` value would read as a pass; no Phase 1 row produces it.
 
 **Code rules**
 
@@ -1104,8 +1104,8 @@ export function notApplicableReason(
     - lender_broker matches bank on `1.8`, and on §19's `4.9` and `3.7`;
     - fee_financial: `3.16` gives a reason, and `1.8` gives null;
     - REIT: `1.1`, `1.7` and `1.9` give reasons;
-    - utility: `1.7` gives a reason;
-    - an unprofitable general company: `1.1` and `1.4` give reasons.
+    - utility: `1.7` gives a reason, and so do its `7.9` and `7.10`; a REIT's `7.9` and a bank's `7.10` give reasons;
+    - an unprofitable general company: `1.1` and `1.4` give reasons, and its `7.1`, `7.8` and `7.29` give null (a loss-making payer keeps group 7; 7.8's own computer shows "not covered" on a loss).
     - parts of rows stay computed: a utility's `3.30`, an unprofitable general company's `1.34`, and a bank's `1.33` and `5.17` give null;
     - the value pass's whole rows: a REIT's `1.33`, `1.34`, `2.27`, `2.28` and `5.17` give reasons, and an unprofitable general company's `2.28` gives a reason.
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/company-type.test.ts src/__tests__/stocks/applicability.test.ts`. Expected: FAIL.
@@ -1897,9 +1897,7 @@ export function buildTraits(
   b: BuildingBlocks,
 ): CompanyTraits;
 // unprofitable: TTM net income to common ≤ 0 AND the latest fiscal year's ≤ 0. Both must agree, so one
-//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead.
-//   A REIT reads 7.20's code FFO (net income + depreciation and amortization) in place of net income: depreciation
-//   makes GAAP losses common, and its dividend rows rest on FFO (catalog §18)
+//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead
 // recentIpo: security.labels holds the recent-IPO label
 ```
 
@@ -1939,7 +1937,7 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `excess cash leaves 2% of revenue`.
   - `FCF = CFO − capex with capex positive`.
   - `EV adds no operating-lease liability`.
-  - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; a REIT with both net losses but positive FFO (net income + D&A) → not unprofitable; the IPO label → recentIpo`.
+  - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; the IPO label → recentIpo`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
