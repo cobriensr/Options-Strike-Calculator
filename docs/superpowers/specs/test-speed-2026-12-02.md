@@ -584,6 +584,36 @@ worktree's first full run is a warm-up that isn't measured.
      today. A file's own `vi.mock` overrides `setup.ts`'s, as `setup.ts`
      already relies on for Neon; check what `importOriginal` returns beside a
      setup-level stub.
+   - **Result (2026-12-21): not adopted.** The 12-05 prototype (stand-ins for
+     `@sentry/node` and `@sentry/react` installed by `setup.ts`, plus a guard
+     test that fails, naming the member, when app code reads an SDK member the
+     stand-in lacks) was ported to `d75443621` as `e162c2c92`, kept on the
+     local branch `test/sentry-stub`. It passed `npm run review` and needed no
+     new member. The 8 files that mock `@sentry/*` themselves passed
+     unchanged, `sentry-envelope`'s `importOriginal` included, and no file had
+     to opt out.
+     - Not measured: wall time. From 21:26 to 22:58 CT the box never fell
+       below 43% busy (337 samples, mean 90%), so none of the B A B A runs
+       started.
+     - Measured, one file at a time (vitest, no coverage, arms alternated):
+       import fell from 1.2 s to 0.2 s in an `api/` file that reaches
+       `@sentry/node`, and from 0.6–0.8 s to about 0.27 s in two `src/` hooks
+       that reach `@sentry/react`. A file that reaches neither was unchanged.
+     - Estimated, not measured: about 90 CPU-seconds over the 109 files that
+       load the SDK, so about 6 s of a 300 s run on an idle box (2%). On the
+       same figures, the 12-05 summed-import drop (B 339–431 s against A
+       664–1179 s) was mostly CPU queueing on a box 78–86% busy; that is an
+       inference.
+     - Why not adopted: there is no measured gain, which this phase requires,
+       and an expected 2% doesn't pay for a 581-line guard that every new SDK
+       member read must pass. The stand-ins would also reach the scripts
+       suite, whose config loads `setup.ts`: about 76 of its 157 files reach
+       `@sentry/node` through app code.
+     - To retry: wait for a box with nothing else running (other sessions'
+       runs, VS Code TypeScript servers pinned at a core each), apply the
+       branch or
+       `docs/tmp/worktree-docs/speed-e1/e162c2c92-sentry-stub-on-d75443621.patch`,
+       and run B A B A with at least three pairs.
 2. **happy-dom instead of jsdom** for the jsdom files (1809 s of environment
    setup).
    - Adopt it per file or globally only if those files pass unchanged.
@@ -599,6 +629,16 @@ worktree's first full run is a warm-up that isn't measured.
    - Compare the default (cores − 1 = 15) with 8 under similar `cpuBefore`.
    - Today's default doesn't look at load, so on a box already 69% busy it
      starts 15 workers on about 5 free cores.
+
+**Outside the phases (2026-12-21): one PGlite per file.** Eleven test files
+that booted a PGlite in `beforeEach` (ten in `api/__tests__/`, plus
+`scripts/_lib/tag-periscope-source.test.ts`) now boot one per file. A file that
+keeps a fixed schema truncates its tables per test. A file that replays
+migrations resets the schema with `resetPublicSchema`
+(`api/__tests__/pglite-migrations.ts`), which
+`api/__tests__/pglite-migrations.test.ts` checks against a fresh instance's
+catalog. The eleven files' summed solo time fell from about 81.5 s to 21.7 s,
+and their PGlite boots from 91 to 12. Commits `877500d4d` to `d75443621`.
 
 ## Files
 
