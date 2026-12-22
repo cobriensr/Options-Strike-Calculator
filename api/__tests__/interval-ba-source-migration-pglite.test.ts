@@ -7,14 +7,15 @@
  *
  * interval_ba_alerts comes from the REAL migrations #144 and #147, so the
  * ALTER, the CHECK and the UPDATE run against the production shape. #212
- * runs in one transaction, as migrateDb() runs it. Each test gets a fresh
- * PGlite.
+ * runs in one transaction, as migrateDb() runs it. One PGlite serves the
+ * file; each test starts from a reset public schema and replays #144 and #147
+ * on it.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
-import { applyMigration } from './pglite-migrations.js';
+import { applyMigration, resetPublicSchema } from './pglite-migrations.js';
 
 async function runInTransaction(pg: PGlite): Promise<void> {
   await pg.exec('BEGIN');
@@ -80,14 +81,18 @@ async function columns(
 describe('migration #212 (interval_ba source, live settings, tape days)', () => {
   let pg: PGlite;
 
-  beforeEach(async () => {
+  beforeAll(() => {
     pg = new PGlite();
-    await applyMigration(pg, 144);
-    await applyMigration(pg, 147);
   });
 
-  afterEach(async () => {
+  afterAll(async () => {
     await pg.close();
+  });
+
+  beforeEach(async () => {
+    await resetPublicSchema(pg);
+    await applyMigration(pg, 144);
+    await applyMigration(pg, 147);
   });
 
   describe('interval_ba_alerts.source', () => {
