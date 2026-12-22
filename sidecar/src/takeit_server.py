@@ -317,17 +317,21 @@ def warm_current_versions() -> None:
     once by `_load_or_reason` (and remembered, so the cron's first request for it
     files no second event), and a model that loads but cannot explain is reported
     here; either way the next alert type is still warmed. An unreadable manifest,
-    or an `is_enabled` check that raises, is one event and nothing is warmed. The
-    explain step is `_explain_group` itself: it is where a model that loads but
-    cannot score fails. Each version that works logs one INFO line on the
-    `sidecar` logger.
+    or an `is_enabled` check that raises, is one event (each with its own message)
+    and nothing is warmed. The explain step is `_explain_group` itself: it is where
+    a model that loads but cannot score fails. Each version that works logs one
+    INFO line on the `sidecar` logger.
     """
     try:
-        # `is_enabled` is inside the try: it catches only ImportError, so a binary
-        # that will not load (a ValueError out of numpy, say) would end the thread
-        # with a traceback. The event's exception names the real cause.
-        if not is_enabled():
-            return
+        # `is_enabled` catches only ImportError, so a binary that will not load (a
+        # ValueError out of numpy, say) would end the thread with a traceback.
+        enabled = is_enabled()
+    except Exception:
+        logger.exception("takeit warm-up: is_enabled check failed")
+        return
+    if not enabled:
+        return
+    try:
         versions = takeit_bundles.current_versions()
     except Exception:
         logger.exception("takeit warm-up: manifest unreadable")

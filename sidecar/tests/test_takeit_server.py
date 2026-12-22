@@ -925,7 +925,7 @@ def test_warm_up_reports_a_dependency_that_will_not_import_once_and_never_raises
         takeit_server.warm_current_versions()
 
     (event,) = transport.events()
-    assert event["logentry"]["formatted"] == "takeit warm-up: manifest unreadable"
+    assert event["logentry"]["formatted"] == "takeit warm-up: is_enabled check failed"
     assert event["exception"]["values"][-1]["type"] == "ValueError"
     assert "size changed" in event["exception"]["values"][-1]["value"]
     assert blobs.blob_calls == 0
