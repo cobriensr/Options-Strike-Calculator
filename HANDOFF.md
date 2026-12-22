@@ -99,6 +99,14 @@ files.
 
 - `@vercel/functions` 4 (3.13 is used for `getDeadline()`).
 - `@vercel/blob` 3, openai 7, web-push 4, audit-ci 8.
+  - `@vercel/blob` 3 also closes the zod alert (GHSA-mrhx-c7xc-m3w5, the
+    one open npm alert in production dependencies). Blob 3.0.1 depends on
+    `@vercel/oidc ^6.0.4`, whose `@vercel/cli-config` 0.6.3 asks for
+    `zod ^4.6.6` (checked 2026-12-22). Blob 2.9.0, the latest 2.x, keeps
+    zod 4.1.11. After the upgrade, `npm ls zod` should show no copy below
+    4.6.6. Then delete the zod entry and its comment block from
+    `audit-ci.jsonc`; that comment's "No fix exists" was written before
+    blob 3 existed.
 - TypeScript 6. The repo pins `~5.9.3`. TypeScript 7 is blocked, because
   typescript-eslint supports TypeScript below 6.1.
 - `@electric-sql/pglite` 0.6 (a 0.x minor is a breaking change).
