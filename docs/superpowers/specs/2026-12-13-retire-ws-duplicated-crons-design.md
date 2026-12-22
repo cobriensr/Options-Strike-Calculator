@@ -376,6 +376,7 @@ Gate: 0a passes for both.
       - Its websocket read takes the source's tickers (`SPX` and `SPXW`), and its REST fetch takes `SPX`.
       - It checks `spx_flow` only on days from the rollup cutover on. Before then the stored rows are REST's, and comparing them with websocket sums would trip on the normal gap between the two series.
       - It writes nothing for `spx_flow` until the repair's Phase 0 replay has been run on SPX and the owner says yes, because its rule was measured on SPY and QQQ only.
+    - The cron is deleted only once the repair can write `spx_flow` (owner, 2026-12-21 17:40 CT: "Keep it until repair can"). Until then it runs beside the rollup and writes each label first. Without it, nothing could refill an `spx_flow` session the websocket lost part of.
 
 ### Phase 5: fill `strike_trade_volume` after each close, then delete `fetch-strike-trade-volume`
 
