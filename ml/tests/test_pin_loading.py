@@ -369,6 +369,22 @@ class TestCentralClock:
         for target in SNAPSHOT_TIMES:
             assert _stamp(find_nearest_snapshot(frame, target)) != stray, target
 
+    def test_a_stray_at_21_10_ahead_of_a_day_running_to_21_05_is_returned_by_no_lookup(
+        self,
+    ):
+        """The day's own snapshots run every 5 minutes from 14:30Z to 21:05Z. The
+        15:15 target is 21:15Z, so the stray (5 minutes off) is nearer it than
+        the day's last snapshot (10 minutes off): only its date keeps it out."""
+        stray = "2026-01-13 21:10"
+        frame = _day_frame(
+            STANDARD_DAY, [stray, *_instants(STANDARD_DAY, "14:30", "21:05")]
+        )
+
+        for target in [*CHECKPOINTS.values(), *SNAP_CASCADE]:
+            assert _stamp(find_nearest_snapshot(frame, target)) != stray, target
+        assert _stamp(find_nearest_snapshot(frame, "15:15")) == "2026-01-14 21:05"
+        assert stray not in _cut(frame)
+
     def test_a_stray_at_20_10_the_day_before_is_not_the_15_15_step(self):
         stray = "2026-06-09 20:10"
         near = _day_frame(
