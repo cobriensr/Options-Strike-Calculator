@@ -25,16 +25,16 @@
  * metadata, and a `net_flow_repair_would_write` Sentry message for a day that
  * trips. NOTHING IS WRITTEN; the writes come in a later phase, behind the
  * owner's read. `spx_flow` is the sum of websocket SPX and SPXW, read against
- * REST's SPX (both chains), and its writes wait for a replay on SPX's sessions
- * and the owner's yes on top of that. A source is checked against its stored
- * rows from its `checkFrom` session on (`NET_FLOW_SOURCES`); a day before it
- * is a SHADOW check: the same check against the websocket-only rebuild, since
- * the stored rows are still the REST cron's (for `spx_flow`, until Task 11's
- * commit B2 deletes the cron). Its report carries `shadow: true`, its alerts say
- * so, and it reads no `flow_data`. Today's check uses the
- * same REST answers the history part fetched (before the session filter); the
- * previous day costs one more fetch per source and no history rows.
- * The history part and the repair are
+ * REST's SPX (both chains), and its writes wait for 5 clean shadow sessions
+ * and a replay on SPX's sessions, and then for the owner's yes. A source is
+ * checked against its stored rows from its `checkFrom` session on
+ * (`NET_FLOW_SOURCES`); a day before it is a SHADOW check: the same check
+ * against the websocket-only rebuild, since the stored rows are still the REST
+ * cron's (for `spx_flow`, until Task 11's commit B2 deletes the cron). Its
+ * report carries `shadow: true`, its alerts say so, and it reads no
+ * `flow_data`. Today's check uses the same REST answers the history part
+ * fetched (before the session filter); the previous day costs one more fetch
+ * per source and no history rows. The history part and the repair are
  * independent: a rejected history insert is recorded per ticker and the
  * repair still runs, except after a transient Neon failure, which skips it.
  * The previous day's checks run first, then today's. A transient Neon failure
