@@ -44,7 +44,7 @@ Two long-running Railway services, each with its own Dockerfile, env vars and wa
 
 Watch paths: `sidecar/**`, `uw-stream/**`, and for nightly only its image inputs, which include shared files under `scripts/` and `ml/src/` (listed in [nightly/README.md](../nightly/README.md), "Schedule and Railway settings").
 
-Hold pushes that touch `uw-stream/` or `sidecar/` until after the 15:00 CT close: a redeploy drops the websocket mid-session and briefly takes down Take-It scoring. Push a change to a nightly watch path after 15:00 CT too, and outside its run window (about 07:15 to 12:30 UTC): a redeploy can stop the run, and a stopped run waits for the next night unless someone runs `railway cron run --service nightly`.
+Push a change that touches `uw-stream/` in the CME futures break: 16:00 to 17:00 CT on a weekday, or from Friday 16:00 to Sunday 17:00 CT. A redeploy drops every websocket for a few seconds, and the new process starts each futures bar afresh, so outside the break the minute of the handoff is stored short (on 2026-12-18 a 15:02 CT deploy left ES's bar at 74% of its volume). Any file under `uw-stream/` redeploys it, a README included. A fix for a broken live feed goes out at once. Hold pushes that touch `sidecar/` until after the 15:00 CT close: a redeploy briefly takes down Take-It scoring. Push a change to a nightly watch path after 15:00 CT too, and outside its run window (about 07:15 to 12:30 UTC): a redeploy can stop the run, and a stopped run waits for the next night unless someone runs `railway cron run --service nightly`.
 
 ### Post-Deploy Setup
 

@@ -211,5 +211,6 @@ Never edit `.env*` files with Claude. Never commit secrets.
 ## Deployment
 
 - **Pushing to `main` deploys.** Vercel (Fluid Compute, Node 24) skips a push that only changes `sidecar/`, `uw-stream/`, `nightly/`, `ml/`, `scripts/`, `pine/`, `docs/` or `*.md` files. A Railway service redeploys when a file under its watch paths changes.
-- **Push `uw-stream/` and `sidecar/` changes after 15:00 CT**, because a redeploy drops the live feed or Take-It scoring.
+- **Push `uw-stream/` changes in the CME futures break: 16:00–17:00 CT on a weekday, or from Friday 16:00 to Sunday 17:00 CT** (owner rule, 2026-12-22). A redeploy drops every socket, and outside the break it leaves a short futures bar. Any file under `uw-stream/` redeploys it, a README included. A fix for a broken live feed goes out at once.
+- **Push `sidecar/` changes after 15:00 CT**, because a redeploy briefly takes Take-It scoring down.
 - **Push a change to a `nightly` watch path after 15:00 CT and outside 07:15–12:30 UTC**, because a redeploy can kill a run. Easy to miss: the watch paths (listed in `nightly/README.md`) include ordinary-looking files under `scripts/` and `ml/src/`. A pre-push hook enforces only the UTC window.

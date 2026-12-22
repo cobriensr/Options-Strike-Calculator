@@ -33,7 +33,8 @@ Neon via `getDb()`, R2 via `api/_lib/r2.ts`, vitest.
   none of these. `api/` and `scripts/` changes: `npm run review` passes.
 - No test reaches a real database, Neon, R2, UW or any outside host (`uw-stream/conftest.py`, the vitest setup
   guards). Test data is made up.
-- Every push waits for the owner's go; uw-stream pushes only after 15:00 CT. Task 1 (S4) and Task 6 (F1 3b) are
+- Every push waits for the owner's go; uw-stream pushes only in the 16:00–17:00 CT futures break (owner, 2026-12-22;
+  before that, after 15:00 CT). Task 1 (S4) and Task 6 (F1 3b) are
   owner reads: hold them on their branch until the owner says yes to the diff.
 - Neon reads (the measurements) only between 05:00 and 18:00 CT.
 - Axiom: never add a name to `AXIOM_TOP_LEVEL_KEYS`; new fields go in `meta`, which `serializeMeta` replaces whole
@@ -125,7 +126,7 @@ None` (None until the first `_observe`). At the first `_observe` it is set from
       is not judged; `handler.name not in state.channels` afterwards.
     - `test_skipped_tick_still_returns_its_row`: the late tick's `_transform` result is the built row.
 - [ ] **Step 2: Run them and see them fail:** `-m pytest tests/test_interval_ba.py tests/test_router.py -q
-    -o addopts="" -p no:cacheprovider -k "TestLateTicks or subscribed_at"`.
+  -o addopts="" -p no:cacheprovider -k "TestLateTicks or subscribed_at"`.
 - [ ] **Step 3: Implement.**
   - Router: set `subscribed_at` beside `subscribed = True`. State: the field, documented in `ChannelMetrics`'s
     docstring.
@@ -500,7 +501,7 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
 - [ ] **Step 2: Run them; they fail. Step 3: Implement** in `_insert_chunks_with_retry`: when the rows make one
       chunk, run its statement on the acquired connection without `conn.transaction()`; otherwise as today.
 - [ ] **Step 4: Run the uw-stream checks; commit:** `perf(uw-stream): Skip the pool reset and the transaction
-around a one-statement flush`. Full-tier review, then push after 15:00 CT on the owner's go.
+around a one-statement flush`. Full-tier review, then push in the 16:00–17:00 CT break on the owner's go.
 
 ### Task 9 (controller): Measure again and decide Step 3
 
