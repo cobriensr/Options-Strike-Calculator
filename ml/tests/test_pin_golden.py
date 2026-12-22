@@ -2,9 +2,11 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of e36cab697, which widened the name column
-of section 4's tables to the longest label and renamed the line over them
-"Pin predictors at T-30min". Before that commit the goldens came from
+captured from pin_analysis.py as of 8fc07dfa2, which ranks section 4's "Best"
+and takeaway over the days every row shares and prints the Best line after the
+shared-days table. Before that commit the goldens came from e36cab697, which
+widened the name column of section 4's tables to the longest label and renamed
+the line over them "Pin predictors at T-30min"; before that from
 62409a91d, which added the three SPXW 0DTE open-interest predictors, a second
 table over the days every row shares, the cache line and the printed-only
 snapshot-price baseline to section 4; before that from b473df689, which made
@@ -21,9 +23,9 @@ of ml/data/pin_0dte is read and nothing is written outside tmp_path.
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
 the module as of a named commit, never the working tree. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py e36cab697
+    .venv/Scripts/python tests/capture_pin_goldens.py 8fc07dfa2
 
-Re-capture from the module at e36cab697 whenever golden_days or
+Re-capture from the module at 8fc07dfa2 whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
