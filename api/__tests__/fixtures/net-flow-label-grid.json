@@ -1,10 +1,9 @@
 {
-  "_comment": "Pins the TypeScript label grid (api/_lib/net-flow-labels.ts) to uw-stream/src/rollups.py _label_grid, NET_FLOW_SOURCES and NET_FLOW_SESSION_START. Read by api/__tests__/net-flow-labels.test.ts and uw-stream/tests/test_net_flow_grid_parity.py: change a grid rule, a source or a session start on one side and both suites must change with this file. Each day lists [label as UTC ISO, cutoff in seconds]; the 2026-12-25 holiday has no labels. Per source: `ticker` is the REST ticker and `repaired` says whether the net-flow repair carries the source; the TypeScript test reads both against NET_FLOW_SOURCES in api/_lib/net-flow-labels.ts, over the repaired sources only. `wsTickers` are the ws_net_flow_per_ticker tickers the rollup sums into the source; the Python test reads it against rollups.NET_FLOW_SOURCES, over every source. `sessionStart` and `days` are read by both.",
+  "_comment": "Pins the TypeScript label grid (api/_lib/net-flow-labels.ts) to uw-stream/src/rollups.py _label_grid, NET_FLOW_SOURCES and NET_FLOW_SESSION_START. Read by api/__tests__/net-flow-labels.test.ts and uw-stream/tests/test_net_flow_grid_parity.py: change a grid rule, a source or a session start on one side and both suites must change with this file. Each day lists [label as UTC ISO, cutoff in seconds]; the 2026-12-25 holiday has no labels. Per source: `ticker` is the REST ticker and `wsTickers` are the ws_net_flow_per_ticker tickers the rollup sums into the source (REST's SPX is both chains, so spx_flow sums SPX and SPXW). The TypeScript test reads both against NET_FLOW_SOURCES in api/_lib/net-flow-labels.ts, over every source, and the net-flow repair reads the same map; the Python test reads `wsTickers` against rollups.NET_FLOW_SOURCES, over every source. `sessionStart` and `days` are read by both.",
   "sources": {
     "spy_flow": {
       "ticker": "SPY",
       "wsTickers": ["SPY"],
-      "repaired": true,
       "sessionStart": "et_midnight",
       "days": {
         "2026-10-30": [
@@ -502,7 +501,6 @@
     "qqq_flow": {
       "ticker": "QQQ",
       "wsTickers": ["QQQ"],
-      "repaired": true,
       "sessionStart": "et_midnight",
       "days": {
         "2026-10-30": [
@@ -1000,7 +998,6 @@
     "spx_flow": {
       "ticker": "SPX",
       "wsTickers": ["SPX", "SPXW"],
-      "repaired": false,
       "sessionStart": "et_midnight",
       "days": {
         "2026-10-30": [

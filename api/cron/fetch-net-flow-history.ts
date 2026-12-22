@@ -2,12 +2,15 @@
  * GET /api/cron/fetch-net-flow-history
  *
  * Daily post-close fetch of `/stock/{ticker}/net-prem-ticks` for the
- * Lottery Finder universe (V3 ∪ EXTENDED). Writes per-minute net-flow
- * deltas into `net_flow_per_ticker_history` with source='rest'. This
- * keeps the table current so the nightly Full Tape inversion pass
- * (scripts/enrich_lottery_outcomes.py, `load_matched_flow`) can compute
- * `realized_flow_inversion_pct` for the day's fires, a night after the
- * session. `enrich-lottery-outcomes` no longer reads this table.
+ * Lottery Finder universe (V3 ∪ EXTENDED) and for each net-flow source's REST
+ * ticker (SPX, which the Lottery sets lack: they hold SPXW). Writes
+ * per-minute net-flow deltas into `net_flow_per_ticker_history` with
+ * source='rest'. This keeps the table current so the nightly Full Tape
+ * inversion pass (scripts/enrich_lottery_outcomes.py, `load_matched_flow`) can
+ * compute `realized_flow_inversion_pct` for the day's fires, a night after the
+ * session. `enrich-lottery-outcomes` no longer reads this table. SPX rows
+ * start the day this fetch includes it (no backfill): they are the REST
+ * history the repair's replay on SPX's sessions needs.
  *
  * Schedule: 21:25 UTC Mon-Fri: 15:25 CT in winter, 16:25 CT under daylight
  * time, after the close either way. Idempotent via ON CONFLICT (ticker, ts,
@@ -16,14 +19,22 @@
  * Phase 2 of docs/superpowers/specs/lottery-flow-inversion-automation-2026-05-05.md.
  *
  * Net-flow repair, report only. After the history part, the run also checks
- * the `spy_flow` and `qqq_flow` labels (uw-stream's running net-premium
- * totals) for today and for the previous trading day against UW's REST
- * answer, and reports what a repair would write: the `netFlowRepair`
+ * the `spy_flow`, `qqq_flow` and `spx_flow` labels (uw-stream's running
+ * net-premium totals) for today and for the previous trading day against UW's
+ * REST answer, and reports what a repair would write: the `netFlowRepair`
  * metadata, and a `net_flow_repair_would_write` Sentry message for a day that
  * trips. NOTHING IS WRITTEN; the writes come in a later phase, behind the
- * owner's read. Today's check uses the same SPY and QQQ answers the history
- * part fetched (before the session filter); the previous day costs two more
- * fetches and no history rows. The history part and the repair are
+ * owner's read. `spx_flow` is the sum of websocket SPX and SPXW, read against
+ * REST's SPX (both chains), and its writes wait for a replay on SPX's sessions
+ * and the owner's yes on top of that. A source is checked against its stored
+ * rows from its `checkFrom` session on (`NET_FLOW_SOURCES`); a day before it
+ * is a SHADOW check: the same check against the websocket-only rebuild, since
+ * the stored rows are still the REST cron's (for `spx_flow`, until Task 11's
+ * commit B2 deletes the cron). Its report carries `shadow: true`, its alerts say
+ * so, and it reads no `flow_data`. Today's check uses the
+ * same REST answers the history part fetched (before the session filter); the
+ * previous day costs one more fetch per source and no history rows.
+ * The history part and the repair are
  * independent: a rejected history insert is recorded per ticker and the
  * repair still runs, except after a transient Neon failure, which skips it.
  * The previous day's checks run first, then today's. A transient Neon failure
@@ -59,9 +70,15 @@ import {
   LOTTERY_V3_TICKERS,
   LOTTERY_EXTENDED_TICKERS,
 } from '../_lib/lottery-finder.js';
-import { NET_FLOW_SOURCES, netFlowLabelGrid } from '../_lib/net-flow-labels.js';
+import {
+  NET_FLOW_SOURCES,
+  isBeforeCheckFrom,
+  netFlowLabelGrid,
+} from '../_lib/net-flow-labels.js';
+import type { NetFlowSource } from '../_lib/net-flow-labels.js';
 import {
   REPAIR_START_DELAY_MS,
+  SHADOW_NOTE,
   classifyShortMinutes,
   decideRepair,
   repairAlertText,
@@ -69,6 +86,7 @@ import {
   repairedValues,
   shortMinuteCounts,
   summarizeRest,
+  valuesAsStored,
 } from '../_lib/net-flow-repair.js';
 import type {
   RepairAlertKind,
@@ -84,9 +102,15 @@ import { TransientDbError } from '../_lib/transient-db-error.js';
 const SOURCE = 'rest';
 
 // Union of V3 + EXTENDED universes — same set the WS daemon subscribes
-// to and the EDA backfill script targets. Set form dedupes SPY/IWM.
+// to and the EDA backfill script targets — plus each net-flow source's REST
+// ticker: the repair takes today's REST answer from this fetch, and SPX is the
+// one the Lottery sets lack (they hold SPXW). Set form dedupes SPY/IWM/QQQ.
 const TICKERS: string[] = Array.from(
-  new Set([...LOTTERY_V3_TICKERS, ...LOTTERY_EXTENDED_TICKERS]),
+  new Set([
+    ...LOTTERY_V3_TICKERS,
+    ...LOTTERY_EXTENDED_TICKERS,
+    ...Object.values(NET_FLOW_SOURCES).map((s) => s.restTicker),
+  ]),
 );
 
 interface NetPremTick {
@@ -242,8 +266,8 @@ interface TickerResult {
  * One run's note that Neon is down. `fetchAndStore` sets it on the first
  * insert that rejects with a `TransientDbError` and checks it before every
  * later insert. Why: an insert retries for about 33 s (`withDbRetry(…, 2,
- * 10_000)` in `storeRows`), so a hung Neon across the 86 tickers (`TICKERS`
- * on 2026-12-17) at concurrency 3, 29 rounds of up to three, would take about
+ * 10_000)` in `storeRows`), so a hung Neon across the 87 tickers (`TICKERS`
+ * on 2026-12-22) at concurrency 3, 29 rounds of up to three, would take about
  * 950 s (29 x 33 s), and the function would be killed at its 300 s limit
  * before the repair or the rethrow. With the note, at most the 3 inserts in
  * flight wait out their retries.
@@ -276,7 +300,7 @@ async function fetchAndStore(
       'fetch-net-flow-history: UW fetch failed',
     );
     // Surface to Sentry — the prior version only logger.warned and
-    // returned a zero-stored tuple, so a UW outage across the 86 tickers
+    // returned a zero-stored tuple, so a UW outage across the 87 tickers
     // looked like a healthy zero-row run. This table feeds the nightly
     // tape pass's realized_flow_inversion_pct; silent zeros corrupt the
     // day's fires. Matches fetch-net-flow.ts.
@@ -355,11 +379,19 @@ type RepairOutcome =
  * reading the answer threw). `restOtherDay` is the first tick `date` that is
  * not the requested day, or null. The fields from `shortMinutes` through
  * `changedWithoutShort` (`shortMinutesWithoutRest` among them) are present
- * only on `evaluated`; `error` only on `failed`.
+ * only on `evaluated`; `error` only on `failed`; `shadow` only on a shadow
+ * check, whatever its outcome.
  */
 interface RepairReport {
   date: string;
   outcome: RepairOutcome;
+  /**
+   * The day is before the source's `checkFrom`, so the stored rows are not the
+   * rollup's yet and the check ran against the websocket-only rebuild instead
+   * (`valuesAsStored`). On a shadow check `changedWithoutShort` is false by
+   * construction (stored = plain), so late-arriving ticks are not exercised.
+   */
+  shadow?: true;
   restTicks: number;
   restDuplicates: number;
   restMisaligned: number;
@@ -417,18 +449,31 @@ function problemAlert(
   kind: 'net_flow_repair_failed' | 'net_flow_repair_skipped',
   a: { source: string; date: string; day: RepairDay },
   detail: string,
+  shadow: boolean,
 ): RepairAlert {
   const verb = kind === 'net_flow_repair_failed' ? 'failed' : 'skipped';
+  const note = shadow ? ` ${SHADOW_NOTE}` : '';
   return {
     kind,
-    text: `net-flow repair ${verb} ${a.source} ${a.date} (${a.day}): ${detail}`,
+    text: `net-flow repair ${verb} ${a.source} ${a.date} (${a.day})${note}: ${detail}`,
   };
 }
 
 /**
  * One source's check on one day, in the spec's order: Neon down, holiday,
  * too early, REST fetch failed, no REST ticks, a tick dated another day, then
- * the reads and the decision. It reads and reports; it writes nothing. A throw
+ * the reads and the decision. It reads and reports; it writes nothing.
+ *
+ * A day before the source's `checkFrom` is a SHADOW check: the same checks and
+ * the same decision, but the stored side is not `flow_data` (those rows are
+ * still the REST cron's) but the websocket-only rebuild, the rows the rollup
+ * would have stored (`valuesAsStored` of `plain`). So it shows what REST's
+ * replacement of short minutes would change in what the rollup writes. It reads
+ * no `flow_data`; its report carries `shadow: true` and its alerts say so
+ * (the text, and the `shadow` tag). It alerts and counts as a problem exactly
+ * as a real check does.
+ *
+ * A throw
  * anywhere in it (a rejected read, a malformed row, an out-of-range amount) is
  * the `failed` outcome with an error alert, never a throw out of the run. The
  * one exception is a read rejected with a `TransientDbError`, a Neon blip that
@@ -443,11 +488,11 @@ function problemAlert(
  * have looked at anyway. Only after them does the held error fail the day.
  */
 async function evaluateRepair(a: {
-  ticker: string;
   source: string;
+  config: NetFlowSource;
   day: RepairDay;
   date: string;
-  /** UW's answer for `date`, before any session filter; null when the fetch failed. */
+  /** UW's answer for `date`, before any session filter; null when the fetch failed or was not made. */
   raw: NetPremTick[] | null;
   /**
    * A history insert, or an earlier check's read, failed with a
@@ -456,7 +501,8 @@ async function evaluateRepair(a: {
   neonDown: boolean;
   nowMs: number;
 }): Promise<RepairResult> {
-  const { ticker, source, day, date, raw, neonDown, nowMs } = a;
+  const { source, config, day, date, raw, neonDown, nowMs } = a;
+  const shadow = isBeforeCheckFrom(config.checkFrom, date);
   let summary: RestSummary | null = null;
   // An answer that makes `summarizeRest` throw: held here, raised below only
   // once the silent checks have passed.
@@ -474,7 +520,13 @@ async function evaluateRepair(a: {
     alert: RepairAlert | null = null,
     problem: string | null = null,
   ): RepairResult => ({
-    report: { date, outcome, ...restFields(summary), ...extra },
+    report: {
+      date,
+      outcome,
+      ...(shadow && { shadow: true as const }),
+      ...restFields(summary),
+      ...extra,
+    },
     alert,
     problem,
     neonBlip: false,
@@ -488,7 +540,7 @@ async function evaluateRepair(a: {
     return done(
       'failed',
       { error: message },
-      problemAlert('net_flow_repair_failed', a, message),
+      problemAlert('net_flow_repair_failed', a, message, shadow),
       'repair failed',
     );
   };
@@ -514,7 +566,7 @@ async function evaluateRepair(a: {
       return done(
         'fetch_failed',
         {},
-        problemAlert('net_flow_repair_failed', a, reason),
+        problemAlert('net_flow_repair_failed', a, reason, shadow),
         reason,
       );
     }
@@ -523,7 +575,7 @@ async function evaluateRepair(a: {
       return done(
         'no_rest_ticks',
         {},
-        problemAlert('net_flow_repair_skipped', a, reason),
+        problemAlert('net_flow_repair_skipped', a, reason, shadow),
         reason,
       );
     }
@@ -532,13 +584,16 @@ async function evaluateRepair(a: {
       return done(
         'other_day',
         {},
-        problemAlert('net_flow_repair_skipped', a, reason),
+        problemAlert('net_flow_repair_skipped', a, reason, shadow),
         reason,
       );
     }
 
-    const ws = await readWsNetFlow(ticker, window.startIso, window.endIso);
-    const stored = await readStoredLabels(date, source);
+    const ws = await readWsNetFlow(
+      config.wsTickers,
+      window.startIso,
+      window.endIso,
+    );
     const short = classifyShortMinutes({
       rest: summary.minutes,
       buckets: ws.buckets,
@@ -548,6 +603,11 @@ async function evaluateRepair(a: {
     });
     const repaired = repairedValues(grid, ws.buckets, summary.minutes, short);
     const plain = repairedValues(grid, ws.buckets, summary.minutes, []);
+    // A shadow day's stored side is the rollup's own rebuild: `flow_data` still
+    // holds the REST cron's rows for this source.
+    const stored = shadow
+      ? valuesAsStored(plain)
+      : await readStoredLabels(date, source);
     const decision = decideRepair({ grid, repaired, plain, stored });
     const counts = shortMinuteCounts(short, date, window.closeCutoffMs);
     return done(
@@ -577,6 +637,7 @@ async function evaluateRepair(a: {
               updated: decision.updates.length,
               short,
               decision,
+              shadow,
             }),
           }
         : null,
@@ -623,10 +684,17 @@ function sendRepairAlert(
   alert: RepairAlert,
   source: string,
   day: RepairDay,
+  shadow: boolean,
 ): void {
   Sentry.captureMessage(alert.text, {
     level: alert.kind === 'net_flow_repair_failed' ? 'error' : 'warning',
-    tags: { component: 'rollups', alert: alert.kind, source, repair_day: day },
+    tags: {
+      component: 'rollups',
+      alert: alert.kind,
+      source,
+      repair_day: day,
+      ...(shadow && { shadow: 'true' }),
+    },
     fingerprint: ['net-flow-repair', alert.kind, source],
   });
 }
@@ -660,14 +728,17 @@ function sendUncheckedAlert(lost: readonly string[], date: string): void {
 /**
  * The previous trading day's and today's repair check for each source, with
  * its alerts sent. `results` holds the history part's answers, which carry
- * today's raw REST bodies. The previous day's two fetches go through the same
- * in-flight cap of 3 as the history fetches.
+ * today's raw REST bodies. The previous day's fetches, one per source, go
+ * through the same in-flight cap of 3 as the history fetches.
  *
- * The checks run one after another, the previous day's first (SPY, QQQ), then
- * today's (SPY, QQQ). The first read rejected with a `TransientDbError` stops
- * the rest: that check and every later one is `neon_unavailable` with no read,
- * the way a failed history insert stops them all up front. The stop is a
- * per-run local. Previous first, because that day's check is its last look
+ * The checks run one after another, the previous day's first (SPY, QQQ, SPX),
+ * then today's (SPY, QQQ, SPX). A source before its `checkFrom` is checked in
+ * shadow (`evaluateRepair`): it fetches and reads the websocket like the
+ * others, and only its stored side differs. The first read rejected with a
+ * `TransientDbError` stops the rest: that check and every later one is
+ * `neon_unavailable` with no read, the way a failed history insert stops them
+ * all up front. The stop is a per-run local. Previous first, because that
+ * day's check is its last look
  * (tomorrow's run moves on a day) while tomorrow's run checks today again, so a
  * blip on a today check can no longer cost a previous-day check.
  *
@@ -690,8 +761,8 @@ async function runRepair(a: {
 }> {
   const previousDate = priorTradingDay(a.today);
   const sources = Object.entries(NET_FLOW_SOURCES);
-  const previousRaw = await mapWithConcurrency(sources, 3, ([ticker]) =>
-    fetchPreviousDay(a.apiKey, ticker, previousDate),
+  const previousRaw = await mapWithConcurrency(sources, 3, ([, config]) =>
+    fetchPreviousDay(a.apiKey, config.restTicker, previousDate),
   );
   const nowMs = Date.now();
   const problems: string[] = [];
@@ -709,15 +780,15 @@ async function runRepair(a: {
   // narrowed to the initial `false`.
   const stop = { neonBlip: false };
   const evaluate = async (
-    ticker: string,
     source: string,
+    config: NetFlowSource,
     day: RepairDay,
     date: string,
     raw: NetPremTick[] | null,
   ): Promise<RepairReport> => {
     const result = await evaluateRepair({
-      ticker,
       source,
+      config,
       day,
       date,
       raw,
@@ -725,24 +796,26 @@ async function runRepair(a: {
       nowMs,
     });
     if (result.neonBlip) stop.neonBlip = true;
-    if (result.alert != null) sendRepairAlert(result.alert, source, day);
+    if (result.alert != null) {
+      sendRepairAlert(result.alert, source, day, result.report.shadow === true);
+    }
     if (result.problem != null) addProblem(source, date, day, result.problem);
     return result.report;
   };
 
   // Yesterday first, then today (see above).
   const checked: {
-    ticker: string;
     source: string;
+    config: NetFlowSource;
     previous: RepairReport;
   }[] = [];
-  for (const [index, [ticker, source]] of sources.entries()) {
+  for (const [index, [source, config]] of sources.entries()) {
     checked.push({
-      ticker,
       source,
+      config,
       previous: await evaluate(
-        ticker,
         source,
+        config,
         'previous',
         previousDate,
         previousRaw[index] ?? null,
@@ -750,10 +823,11 @@ async function runRepair(a: {
     });
   }
   const reports: Record<string, Record<RepairDay, RepairReport>> = {};
-  for (const { ticker, source, previous } of checked) {
-    const todayRaw = a.results.find((r) => r.ticker === ticker)?.raw ?? null;
+  for (const { source, config, previous } of checked) {
+    const todayRaw =
+      a.results.find((r) => r.ticker === config.restTicker)?.raw ?? null;
     reports[source] = {
-      today: await evaluate(ticker, source, 'today', a.today, todayRaw),
+      today: await evaluate(source, config, 'today', a.today, todayRaw),
       previous,
     };
   }
@@ -833,8 +907,8 @@ export default withCronInstrumentation(
     const { apiKey, today } = ctx;
     await cronJitter();
 
-    // UW caps in-flight at 3; any higher reliably 429s. 86 tickers at
-    // concurrency 3 → 29 sequential rounds (`TICKERS.length` on 2026-12-17).
+    // UW caps in-flight at 3; any higher reliably 429s. 87 tickers at
+    // concurrency 3 → 29 sequential rounds (`TICKERS.length` on 2026-12-22).
     // At the ~0.5–1 s a round was estimated to take, that is about 15–30 s
     // (an estimate, not a measurement), far inside the 300 s limit.
     const storeGate: StoreGate = { transientError: null };

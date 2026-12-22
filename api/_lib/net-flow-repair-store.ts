@@ -4,31 +4,38 @@
  * (`fetch-net-flow-history`) calls these two and hands their output to it.
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
- *  - `readWsNetFlow(ticker, startIso, endIso)`: what the websocket stored for
- *    one ticker over `[start, end)`, as 30-second bucket sums (`WsBucket`:
- *    premiums in integer cents, volumes as integers) and every no-tick stretch
- *    of at least `SHORT_GAP_S` seconds (`WsGap`). The window's start and end
- *    count as ticks, so a window with no ticks at all is one stretch from start
- *    to end, and the silence before the first tick and after the last shows up.
+ *  - `readWsNetFlow(tickers, startIso, endIso)`: what the websocket stored for
+ *    a source's tickers over `[start, end)` (one for SPY and QQQ, SPX and SPXW
+ *    for `spx_flow`), as 30-second bucket sums over the tickers together
+ *    (`WsBucket`: premiums in integer cents, volumes as integers) and every
+ *    no-tick stretch of at least `SHORT_GAP_S` seconds (`WsGap`). A stretch is
+ *    one where none of the tickers ticks. The window's start and end count as
+ *    ticks, so a window with no ticks at all is one stretch from start to end,
+ *    and the silence before the first tick and after the last shows up.
  *  - `readStoredLabels(date, source)`: the `flow_data` rows of one date and
- *    source (`spy_flow` or `qqq_flow`) as `StoredLabel`s: the label instant in
- *    epoch ms, premiums in cents, and null where the column is null.
+ *    source (`spy_flow`, `qqq_flow` or `spx_flow`) as `StoredLabel`s: the label
+ *    instant in epoch ms, premiums in cents, and null where the column is null.
  *
- * The websocket read filters on `ticker = X AND ts >= start AND ts < end`, one
- * ticker-day at a time. The covering unique index `ws_net_flow_per_ticker_cov_uq
- * (ticker, ts) INCLUDE (net_call_prem, net_put_prem, net_call_vol, net_put_vol)`
- * (migration #210) serves it: EXPLAIN on production on 2026-12-17 (SPY, the
- * 2026-12-16 window) gave an Index Only Scan using that index. The stored read
+ * The websocket read filters on `ticker = ANY(list) AND ts >= start AND ts <
+ * end`, one source-day at a time. The covering unique index
+ * `ws_net_flow_per_ticker_cov_uq (ticker, ts) INCLUDE (net_call_prem,
+ * net_put_prem, net_call_vol, net_put_vol)` (migration #210) serves it: EXPLAIN
+ * on production on 2026-12-17 (SPY, the 2026-12-16 window, as `ticker = $1`)
+ * gave an Index Only Scan using that index. No EXPLAIN of the list form has run
+ * on production; the rollup's own insert reads `ticker = ANY($4::text[])` on
+ * that index (checked 2026-12-21, plan Task 11, Step 2). The stored read
  * filters on `(date, source)` and orders by `timestamp`; production serves it
  * from `idx_flow_data_date_source_ts_desc` (migration #40,
  * `flow_data(date, source, timestamp DESC)`), scanned backward: EXPLAIN on
  * production on 2026-12-17 (`qqq_flow`, 2026-12-16) read about 62 rows that way.
  *
  * Both statements are positional ($1...) and every parameter carries an
- * explicit cast. `WS_NET_FLOW_SQL` is the text Phase 0's replay ran
- * (docs/tmp/net-flow-repair/read-ws.mjs), so the replay and production read
- * the same thing. Neither statement depends on the session time zone as long
- * as the window bounds carry an offset (see `readWsNetFlow`).
+ * explicit cast. `WS_NET_FLOW_SQL` is Phase 0's replay text
+ * (docs/tmp/net-flow-repair/read-ws.mjs) with its one-ticker filter `ticker =
+ * $1::text` widened to `ticker = ANY($1::text[])`: a one-ticker list reads the
+ * same rows, so the replay and production still read the same thing for SPY and
+ * QQQ. Neither statement depends on the session time zone as long as the window
+ * bounds carry an offset (see `readWsNetFlow`).
  *
  * A row that does not have the shape the statement promises (an unknown
  * `kind`, a value that is not a finite number, a volume that is not an
@@ -48,17 +55,19 @@ import type {
 
 /**
  * One row per 30-second bucket (`kind` 'bucket') and one per no-tick stretch
- * of at least $4 seconds (`kind` 'gap'). $1 ticker, $2 start, $3 end,
- * $4 the shortest stretch in seconds. `ts` is exclusive at the end. The `30`
- * and `30000` in the bucket expression are `BUCKET_S` (net-flow-repair.ts) in
- * seconds and in ms; the text stays as the replay ran it, so a change to
- * `BUCKET_S` has to change the statement too (a test pins the two together).
+ * of at least $4 seconds (`kind` 'gap'). $1 the tickers (a text array), $2
+ * start, $3 end, $4 the shortest stretch in seconds. `ts` is exclusive at the
+ * end. Buckets sum over every listed ticker, and a stretch is one where none
+ * of them ticks. The `30` and `30000` in the bucket expression are `BUCKET_S`
+ * (net-flow-repair.ts) in seconds and in ms; the text stays as the replay ran
+ * it, so a change to `BUCKET_S` has to change the statement too (a test pins
+ * the two together).
  */
 const WS_NET_FLOW_SQL = `
 WITH t AS (
   SELECT ts, net_call_prem, net_put_prem, net_call_vol, net_put_vol
   FROM ws_net_flow_per_ticker
-  WHERE ticker = $1::text AND ts >= $2::timestamptz AND ts < $3::timestamptz
+  WHERE ticker = ANY($1::text[]) AND ts >= $2::timestamptz AND ts < $3::timestamptz
 ), edges AS (
   SELECT ts FROM t UNION ALL SELECT $2::timestamptz UNION ALL SELECT $3::timestamptz
 ), stretch AS (
@@ -133,9 +142,10 @@ function nullableCents(row: Row, column: string, where: string): number | null {
 }
 
 /**
- * The websocket's buckets and no-tick stretches for `ticker` over
+ * The websocket's buckets and no-tick stretches for `tickers` together over
  * `[startIso, endIso)`, each sorted by start. Premiums are integer cents and
- * volumes integers. Throws on a rejected query and on a row of an unexpected
+ * volumes integers. Throws on an empty list (it would read as a day the
+ * websocket never ticked), on a rejected query and on a row of an unexpected
  * shape.
  *
  * `startIso` and `endIso` must be ISO instants that carry an offset or `Z`
@@ -144,20 +154,23 @@ function nullableCents(row: Row, column: string, where: string): number | null {
  * a bare `2026-12-16T05:00:00` would shift the window by the zone's offset.
  */
 export async function readWsNetFlow(
-  ticker: string,
+  tickers: readonly string[],
   startIso: string,
   endIso: string,
 ): Promise<WsDayRead> {
+  if (tickers.length === 0) {
+    throw new Error('net-flow-repair-store: readWsNetFlow: no tickers');
+  }
   const sql = getDb();
   const rows = (await withDbRetry(
-    () => sql.query(WS_NET_FLOW_SQL, [ticker, startIso, endIso, SHORT_GAP_S]),
+    () => sql.query(WS_NET_FLOW_SQL, [tickers, startIso, endIso, SHORT_GAP_S]),
     2,
     10_000,
   )) as Row[];
   const buckets: WsBucket[] = [];
   const gaps: WsGap[] = [];
   rows.forEach((row, index) => {
-    const where = `${ticker} ws row ${index}`;
+    const where = `${tickers.join('+')} ws row ${index}`;
     if (row.kind === 'bucket') {
       buckets.push({
         startMs: finiteNumber(row, 'start_ms', where),

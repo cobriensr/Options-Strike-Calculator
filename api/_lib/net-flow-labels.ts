@@ -1,6 +1,7 @@
 /**
- * The net-flow label grid: the (label, cutoff) pairs one session's `spy_flow`
- * and `qqq_flow` rows are written on, and where the running total starts.
+ * The net-flow label grid: the (label, cutoff) pairs one session's `spy_flow`,
+ * `qqq_flow` and `spx_flow` rows are written on, and where the running total
+ * starts.
  *
  * The live writer is uw-stream's `rollups.py`; this module is its TypeScript
  * twin, so an after-close repair in `api/` rebuilds rows on the same grid.
@@ -12,10 +13,9 @@
  * grid runs both suites and regenerates the fixture.
  *
  * The writer also rolls `spx_flow`, summed from the websocket tickers `SPX` and
- * `SPXW` (REST's `SPX` is both chains), on this same grid. The repair does not
- * carry it yet, so `NET_FLOW_SOURCES` below stays SPY and QQQ; the fixture
- * marks `spx_flow` `repaired: false`, and the repair takes it on in a later
- * commit (Task 11, commit B1).
+ * `SPXW` (REST's `SPX` is both chains), on this same grid. `NET_FLOW_SOURCES`
+ * below carries all three sources, each with its REST ticker and its websocket
+ * tickers, and the fixture holds the same three.
  */
 import {
   getMarketCloseHourET,
@@ -24,14 +24,56 @@ import {
 import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
 
 /**
- * The `flow_data` source of each REST ticker the repair carries (SPY, QQQ). Not
- * a twin of `rollups.NET_FLOW_SOURCES`: that one is keyed by source and lists
- * websocket tickers.
+ * The first session the repair checks a source against its stored rows:
+ * `always` (no limit), `not_yet` (no date is picked, so every day is before it)
+ * or an ISO date. A day before it is still checked, in shadow (see
+ * `NetFlowSource.checkFrom`).
  */
-export const NET_FLOW_SOURCES: Readonly<Record<string, string>> = {
-  SPY: 'spy_flow',
-  QQQ: 'qqq_flow',
+export type NetFlowCheckFrom =
+  'always' | 'not_yet' | `${number}-${number}-${number}`;
+
+export interface NetFlowSource {
+  /** The ticker UW's REST `net-prem-ticks` is asked for; REST's `SPX` is both chains. */
+  restTicker: string;
+  /** The `ws_net_flow_per_ticker` tickers the rollup sums into the source (`rollups.NET_FLOW_SOURCES`). */
+  wsTickers: readonly string[];
+  /**
+   * Until this session the stored rows are not the rollup's. `spx_flow` is the
+   * cron's REST value until the cron is deleted (Task 11, commit B2, which sets
+   * the date), and a comparison of that with websocket sums would trip on the
+   * normal gap between the two series. So a day before it is a SHADOW check: the
+   * same check, but against the websocket-only rebuild (what the rollup would
+   * have stored) instead of `flow_data`. It shows what REST's replacement of
+   * short minutes would change, with live sessions behind the owner's yes on
+   * writing the source (owner, 2026-12-22).
+   */
+  checkFrom: NetFlowCheckFrom;
+}
+
+/**
+ * The repair's sources, keyed by `flow_data` source as `rollups.NET_FLOW_SOURCES`
+ * is. Not a twin of it: this one adds the REST ticker and the start date, and the
+ * fixture pins the keys and the websocket tickers.
+ */
+export const NET_FLOW_SOURCES: Readonly<Record<string, NetFlowSource>> = {
+  spy_flow: { restTicker: 'SPY', wsTickers: ['SPY'], checkFrom: 'always' },
+  qqq_flow: { restTicker: 'QQQ', wsTickers: ['QQQ'], checkFrom: 'always' },
+  spx_flow: {
+    restTicker: 'SPX',
+    wsTickers: ['SPX', 'SPXW'],
+    checkFrom: 'not_yet',
+  },
 };
+
+/** Whether `date` (an ISO date) is a session before the source's first checked one. */
+export function isBeforeCheckFrom(
+  checkFrom: NetFlowCheckFrom,
+  date: string,
+): boolean {
+  if (checkFrom === 'always') return false;
+  if (checkFrom === 'not_yet') return true;
+  return date < checkFrom;
+}
 
 /** Where the running total starts: ET midnight, not the 09:30 open (`rollups.NET_FLOW_SESSION_START`). */
 export const NET_FLOW_SESSION_START = 'et_midnight' as const;

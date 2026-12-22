@@ -5,19 +5,19 @@ import { describe, it, expect } from 'vitest';
 import {
   NET_FLOW_SESSION_START,
   NET_FLOW_SOURCES,
+  isBeforeCheckFrom,
   netFlowLabelGrid,
   netFlowSessionStartIso,
 } from '../_lib/net-flow-labels.js';
 
 // The fixture pins this module to `_label_grid` and `NET_FLOW_SOURCES` in
 // uw-stream/src/rollups.py: uw-stream/tests/test_net_flow_grid_parity.py reads the same file.
-// `ticker` and `repaired` are read here; `wsTickers` is the Python test's. The writer rolls
-// `spx_flow` already while the repair does not carry it yet (`repaired: false`), so the
-// source map is compared over the repaired sources only and the grid over all of them.
+// Both sides carry every source the writer rolls. `ticker` (the REST ticker) and `wsTickers`
+// are compared here, `wsTickers` there too; `checkFrom` is the repair's own and is not in
+// the fixture.
 interface FixtureSource {
   ticker: string;
   wsTickers: string[];
-  repaired: boolean;
   sessionStart: string;
   days: Record<string, [string, number][]>;
 }
@@ -42,25 +42,57 @@ const cases = Object.entries(fx.sources).flatMap(([source, e]) =>
 );
 
 describe('net-flow label grid fixture parity', () => {
-  it('maps every repaired fixture source to its ticker, both ways', () => {
+  it('holds every fixture source, with its REST ticker and its websocket tickers, and no other', () => {
     expect(
       Object.fromEntries(
-        Object.entries(fx.sources)
-          .filter(([, e]) => e.repaired)
-          .map(([source, e]) => [e.ticker, source]),
+        Object.entries(NET_FLOW_SOURCES).map(([source, e]) => [
+          source,
+          { ticker: e.restTicker, wsTickers: e.wsTickers },
+        ]),
       ),
-    ).toEqual(NET_FLOW_SOURCES);
+    ).toEqual(
+      Object.fromEntries(
+        Object.entries(fx.sources).map(([source, e]) => [
+          source,
+          { ticker: e.ticker, wsTickers: e.wsTickers },
+        ]),
+      ),
+    );
   });
 
-  it('keeps spx_flow in the fixture, so its grid is checked below', () => {
-    // The map test above reads the repaired sources only, so a dropped spx_flow entry would
-    // pass it; the grid cases below are built from whatever the fixture holds.
+  it('keeps all three sources in the fixture, so every grid is checked below', () => {
+    // The map test above compares whatever the fixture holds, so a source dropped from both
+    // would pass it; the grid cases below are built from the fixture too.
     expect(Object.keys(fx.sources).sort()).toEqual([
       'qqq_flow',
       'spx_flow',
       'spy_flow',
     ]);
-    expect(fx.sources.spx_flow?.ticker).toBe('SPX');
+  });
+
+  it('reads spx_flow from REST SPX, which is both chains, and sums websocket SPX and SPXW', () => {
+    expect(NET_FLOW_SOURCES.spx_flow).toMatchObject({
+      restTicker: 'SPX',
+      wsTickers: ['SPX', 'SPXW'],
+    });
+  });
+
+  // Commit B2 of Task 11 sets spx_flow's date (the session after its push) and changes this
+  // pin with it. Until then every day is before the start, so the repair checks spx_flow in
+  // shadow, against the websocket rebuild and not the stored rows (fetch-net-flow-history.test.ts).
+  it('has no start date for spx_flow yet, and none for SPY and QQQ', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(NET_FLOW_SOURCES).map(([source, e]) => [
+          source,
+          e.checkFrom,
+        ]),
+      ),
+    ).toEqual({
+      spy_flow: 'always',
+      qqq_flow: 'always',
+      spx_flow: 'not_yet',
+    });
   });
 
   it('starts every source at the fixture session start', () => {
@@ -79,6 +111,22 @@ describe('net-flow label grid fixture parity', () => {
     expect(netFlowLabelGrid(day).map((g) => [g.label, g.cutoffS])).toEqual(
       expected,
     );
+  });
+});
+
+describe('isBeforeCheckFrom', () => {
+  it.each([
+    ['always', '2026-12-15', false],
+    ['always', '1999-01-01', false],
+    ['not_yet', '2026-12-15', true],
+    ['not_yet', '2099-12-31', true],
+    ['2026-12-23', '2026-12-22', true],
+    ['2026-12-23', '2026-12-23', false],
+    ['2026-12-23', '2026-12-24', false],
+    ['2026-12-23', '2027-01-04', false],
+    ['2026-12-23', '2026-11-30', true],
+  ] as const)('%s on %s is %s', (checkFrom, date, expected) => {
+    expect(isBeforeCheckFrom(checkFrom, date)).toBe(expected);
   });
 });
 

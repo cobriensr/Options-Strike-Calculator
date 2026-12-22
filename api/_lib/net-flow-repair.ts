@@ -1,6 +1,6 @@
 /**
- * The net-flow repair: after the close, which `spy_flow` / `qqq_flow` labels
- * did the websocket leave short, and what should they have been?
+ * The net-flow repair: after the close, which `spy_flow`, `qqq_flow` and
+ * `spx_flow` labels did the websocket leave short, and what should they have been?
  *
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
@@ -58,6 +58,10 @@ export const REPAIR_START_DELAY_MS = 15 * 60_000;
 export const BUCKET_S = 30;
 
 const MINUTE_MS = 60_000;
+
+/** What an alert of a shadow check says it was (see `valuesAsStored`). */
+export const SHADOW_NOTE =
+  '(shadow check: compared with the websocket-only rebuild, not flow_data)';
 
 export type RepairDay = 'today' | 'previous';
 export type RepairAlertKind =
@@ -434,6 +438,25 @@ export function repairedValues(
   return values;
 }
 
+/**
+ * `values` as the rows a rollup that wrote exactly them would have stored, in
+ * the shape `decideRepair` takes for what is stored. The shadow check of a
+ * source whose stored rows are not the rollup's yet (`spx_flow` while the REST
+ * cron still writes it) passes the plain websocket recompute through this, so
+ * the decision shows only what REST's replacement of short minutes would change.
+ * A label with no value has no row, as the rollup leaves a label with no tick.
+ */
+export function valuesAsStored(
+  values: ReadonlyMap<string, LabelValue>,
+): StoredLabel[] {
+  return [...values].map(([label, v]) => ({
+    labelMs: Date.parse(label),
+    ncp: v.ncp,
+    npp: v.npp,
+    netVolume: v.netVolume,
+  }));
+}
+
 function exceedsFloor(diff: number, largest: number): boolean {
   return diff !== 0 && Math.abs(diff) * 100 >= largest * REPAIR_FLOOR_PERCENT;
 }
@@ -604,7 +627,8 @@ function largestChangeText(
  * The alert text for one source and day. `inserted` and `updated` are what the
  * write reported (or would have), not the decision's counts. Times are
  * Central. Sign convention: a positive change means the stored value was too
- * low and the repair raises it.
+ * low and the repair raises it. A `shadow` check (see `valuesAsStored`) says so,
+ * because its "stored" side is the websocket-only rebuild, not `flow_data`.
  */
 export function repairAlertText(a: {
   kind: 'net_flow_repaired' | 'net_flow_repair_would_write';
@@ -615,10 +639,13 @@ export function repairAlertText(a: {
   updated: number;
   short: readonly number[];
   decision: RepairDecision;
+  shadow?: boolean;
 }): string {
   const wouldWrite = a.kind === 'net_flow_repair_would_write';
   const verb = wouldWrite ? 'would write' : 'wrote';
-  const recheck = a.day === 'previous' ? ' (next-day re-check)' : '';
+  const recheck =
+    (a.day === 'previous' ? ' (next-day re-check)' : '') +
+    (a.shadow === true ? ' ' + SHADOW_NOTE : '');
   const first = a.short[0];
   const last = a.short.at(-1);
   const range =

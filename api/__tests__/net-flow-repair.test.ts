@@ -16,6 +16,7 @@ import {
   shortMinuteCounts,
   summarizeRest,
   toCents,
+  valuesAsStored,
 } from '../_lib/net-flow-repair.js';
 import type {
   LabelValue,
@@ -694,6 +695,73 @@ describe('repairedValues', () => {
   });
 });
 
+describe('valuesAsStored', () => {
+  it('turns each label value into the row a rollup that wrote exactly it would have stored', () => {
+    const plain = repairedValues(
+      GRID,
+      [bucket('10:03:00', usd(30), usd(-5), 4, 1)],
+      rest([['10:03:00', usd(30)]]),
+      [],
+    );
+
+    const stored = valuesAsStored(plain);
+
+    // Every label from 10:05 ET on has the one tick; the ones before it have no tick, so no row.
+    expect(stored).toHaveLength(plain.size);
+    expect(stored.length).toBeGreaterThan(0);
+    expect(stored.find((s) => s.labelMs === at('10:00:00'))).toBeUndefined();
+    expect(stored.find((s) => s.labelMs === at('10:05:00'))).toEqual({
+      labelMs: at('10:05:00'),
+      ncp: usd(30),
+      npp: usd(-5),
+      netVolume: 5,
+    });
+  });
+
+  it('is empty for no values', () => {
+    expect(valuesAsStored(new Map())).toEqual([]);
+  });
+
+  it('a decision against it is the REST replacement alone: nothing without a short minute, updates and a trip with one', () => {
+    const ws = [bucket('10:01:00', usd(100)), bucket('10:03:00', usd(100))];
+    const restMinutes = rest([
+      ['10:01:00', usd(100)],
+      ['10:03:00', usd(400)],
+    ]);
+    const plain = repairedValues(GRID, ws, restMinutes, []);
+
+    const healthy = decideRepair({
+      grid: GRID,
+      repaired: repairedValues(GRID, ws, restMinutes, []),
+      plain,
+      stored: valuesAsStored(plain),
+    });
+    const withShort = decideRepair({
+      grid: GRID,
+      repaired: repairedValues(GRID, ws, restMinutes, [at('10:03:00')]),
+      plain,
+      stored: valuesAsStored(plain),
+    });
+
+    expect(healthy).toMatchObject({
+      tripped: false,
+      missing: 0,
+      largestNcp: null,
+      changedWithoutShort: false,
+    });
+    expect(healthy.updates).toEqual([]);
+    // The 10:05 label onward takes REST's 400.00 for 10:03 in place of the websocket's 100.00.
+    expect(withShort.tripped).toBe(true);
+    expect(withShort.updates.length).toBeGreaterThan(0);
+    expect(withShort.largestNcp).toEqual({
+      label: labelAt('10:05:00'),
+      cents: usd(300),
+    });
+    // The stored side is the plain rebuild, so a change never equals it.
+    expect(withShort.changedWithoutShort).toBe(false);
+  });
+});
+
 describe('decideRepair', () => {
   const val = (ncp: number, npp = 0, netVolume = 0): LabelValue => ({
     ncp,
@@ -1177,6 +1245,24 @@ describe('repairAlertText', () => {
     expect(text).toContain('no ncp change');
     expect(text).toContain('no npp change');
     expect(text).not.toContain('largest');
+  });
+
+  it('says a shadow check was compared with the websocket-only rebuild, not flow_data', () => {
+    const text = repairAlertText({
+      ...base,
+      shadow: true,
+      decision: decision(),
+    });
+    expect(text).toContain(
+      'would write spy_flow 2026-12-15 (next-day re-check) (shadow check: compared with the websocket-only rebuild, not flow_data): ',
+    );
+    expect(text).toContain('report only; nothing written');
+    expect(
+      repairAlertText({ ...base, shadow: false, decision: decision() }),
+    ).not.toContain('shadow');
+    expect(repairAlertText({ ...base, decision: decision() })).not.toContain(
+      'shadow',
+    );
   });
 
   it('names no minute range when no minute was short, and pads a morning hour', () => {

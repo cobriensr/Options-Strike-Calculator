@@ -104,7 +104,7 @@ describe('readWsNetFlow', () => {
     await insertTick('SPY', '10:00:31', '0.30', '0.25', -1, 9);
 
     const { buckets } = await readWsNetFlow(
-      'SPY',
+      ['SPY'],
       iso('10:00:00'),
       iso('10:01:00'),
     );
@@ -128,7 +128,7 @@ describe('readWsNetFlow', () => {
     await insertTick('SPY', '10:00:30.000', '2.00', '0.00');
 
     const { buckets } = await readWsNetFlow(
-      'SPY',
+      ['SPY'],
       iso('10:00:00'),
       iso('10:01:00'),
     );
@@ -144,7 +144,7 @@ describe('readWsNetFlow', () => {
     await insertTick('SPY', '10:00:02', '0.01', '0.01');
 
     const { buckets } = await readWsNetFlow(
-      'SPY',
+      ['SPY'],
       iso('10:00:00'),
       iso('10:01:00'),
     );
@@ -161,8 +161,8 @@ describe('readWsNetFlow', () => {
     await insertTick('SPY', '10:01:00.000', '4.00', '0.00'); // at end: out
     await insertTick('QQQ', '10:00:30', '16.00', '0.00'); // another ticker: out
 
-    const spy = await readWsNetFlow('SPY', iso('10:00:00'), iso('10:01:00'));
-    const qqq = await readWsNetFlow('QQQ', iso('10:00:00'), iso('10:01:00'));
+    const spy = await readWsNetFlow(['SPY'], iso('10:00:00'), iso('10:01:00'));
+    const qqq = await readWsNetFlow(['QQQ'], iso('10:00:00'), iso('10:01:00'));
 
     expect(spy.buckets.map((b) => [b.startMs, b.ncp])).toEqual([
       [at('10:00:00'), 100],
@@ -180,7 +180,7 @@ describe('readWsNetFlow', () => {
     await insertTick('SPY', '10:01:30', '1.00', '0.00');
 
     const { gaps } = await readWsNetFlow(
-      'SPY',
+      ['SPY'],
       iso('10:00:00'),
       iso('10:02:00'),
     );
@@ -200,7 +200,7 @@ describe('readWsNetFlow', () => {
     await insertTick('SPY', '10:00:19.999', '1.00', '0.00');
 
     const { gaps } = await readWsNetFlow(
-      'SPY',
+      ['SPY'],
       iso('10:00:00'),
       iso('10:00:20'),
     );
@@ -213,11 +213,143 @@ describe('readWsNetFlow', () => {
   it('a window with no ticks is one stretch from start to end and no buckets', async () => {
     await insertTick('QQQ', '10:00:30', '1.00', '0.00'); // another ticker only
 
-    const read = await readWsNetFlow('SPY', iso('10:00:00'), iso('10:01:00'));
+    const read = await readWsNetFlow(['SPY'], iso('10:00:00'), iso('10:01:00'));
 
     expect(read).toEqual({
       buckets: [],
       gaps: [{ startMs: at('10:00:00'), endMs: at('10:01:00') }],
+    });
+  });
+
+  describe('a list of tickers (spx_flow sums SPX and SPXW)', () => {
+    // Window 10:00:00 to 10:01:00. SPX ticks at :02, :20 and :50; SPXW at :11, :35
+    // and, with SPX, at :50. SPY ticks too, and is never in the list.
+    async function seedSpx() {
+      await insertTick('SPX', '10:00:02', '1.00', '-0.50', 3, -1);
+      await insertTick('SPX', '10:00:20', '0.10', '0.20', 2, 2);
+      await insertTick('SPX', '10:00:50', '4.00', '1.00', 5, -3);
+      await insertTick('SPXW', '10:00:11', '0.20', '-0.10', 7, 1);
+      await insertTick('SPXW', '10:00:35', '8.00', '2.00', 1, 1);
+      await insertTick('SPXW', '10:00:50', '0.50', '0.00', 1, 1);
+      await insertTick('SPY', '10:00:25', '100.00', '100.00', 99, 99);
+    }
+
+    it('sums each bucket over the tickers, in exact cents', async () => {
+      await seedSpx();
+
+      const { buckets } = await readWsNetFlow(
+        ['SPX', 'SPXW'],
+        iso('10:00:00'),
+        iso('10:01:00'),
+      );
+
+      // :00 bucket: 1.00 + 0.10 + 0.20 = 1.30 and -0.50 + 0.20 - 0.10 = -0.40.
+      // :30 bucket: 4.00 + 8.00 + 0.50 = 12.50 and 1.00 + 2.00 + 0.00 = 3.00.
+      expect(buckets).toEqual([
+        { startMs: at('10:00:00'), ncp: 130, npp: -40, callVol: 12, putVol: 2 },
+        {
+          startMs: at('10:00:30'),
+          ncp: 1250,
+          npp: 300,
+          callVol: 7,
+          putVol: -1,
+        },
+      ]);
+    });
+
+    it('has a stretch only where neither ticker ticks, and none for two ticks at one instant', async () => {
+      await seedSpx();
+
+      const { gaps } = await readWsNetFlow(
+        ['SPX', 'SPXW'],
+        iso('10:00:00'),
+        iso('10:01:00'),
+      );
+
+      // SPX alone is silent from :02 to :20 (18 s), but SPXW's tick at :11 cuts that
+      // into 9 s and 9 s, both under the 10 s floor. Both tick at :50, so the zero-length
+      // stretch between them is no stretch at all.
+      expect(gaps).toEqual([
+        { startMs: at('10:00:20'), endMs: at('10:00:35') },
+        { startMs: at('10:00:35'), endMs: at('10:00:50') },
+        { startMs: at('10:00:50'), endMs: at('10:01:00') },
+      ]);
+    });
+
+    it('reads a one-ticker list as the ticker alone, whatever the other tickers did', async () => {
+      await seedSpx();
+
+      const spx = await readWsNetFlow(
+        ['SPX'],
+        iso('10:00:00'),
+        iso('10:01:00'),
+      );
+      const spxw = await readWsNetFlow(
+        ['SPXW'],
+        iso('10:00:00'),
+        iso('10:01:00'),
+      );
+
+      expect(spx.buckets).toEqual([
+        { startMs: at('10:00:00'), ncp: 110, npp: -30, callVol: 5, putVol: 1 },
+        { startMs: at('10:00:30'), ncp: 400, npp: 100, callVol: 5, putVol: -3 },
+      ]);
+      expect(spx.gaps).toEqual([
+        { startMs: at('10:00:02'), endMs: at('10:00:20') },
+        { startMs: at('10:00:20'), endMs: at('10:00:50') },
+        { startMs: at('10:00:50'), endMs: at('10:01:00') },
+      ]);
+      expect(spxw.buckets).toEqual([
+        { startMs: at('10:00:00'), ncp: 20, npp: -10, callVol: 7, putVol: 1 },
+        { startMs: at('10:00:30'), ncp: 850, npp: 200, callVol: 2, putVol: 2 },
+      ]);
+      expect(spxw.gaps).toEqual([
+        { startMs: at('10:00:00'), endMs: at('10:00:11') },
+        { startMs: at('10:00:11'), endMs: at('10:00:35') },
+        { startMs: at('10:00:35'), endMs: at('10:00:50') },
+        { startMs: at('10:00:50'), endMs: at('10:01:00') },
+      ]);
+    });
+
+    it('is one stretch from start to end when no listed ticker ticks', async () => {
+      await insertTick('SPY', '10:00:30', '1.00', '0.00');
+
+      const read = await readWsNetFlow(
+        ['SPX', 'SPXW'],
+        iso('10:00:00'),
+        iso('10:01:00'),
+      );
+
+      expect(read).toEqual({
+        buckets: [],
+        gaps: [{ startMs: at('10:00:00'), endMs: at('10:01:00') }],
+      });
+    });
+
+    it('throws on an empty list instead of reading it as a silent day (R4)', async () => {
+      await insertTick('SPX', '10:00:30', '1.00', '0.00');
+
+      await expect(
+        readWsNetFlow([], iso('10:00:00'), iso('10:01:00')),
+      ).rejects.toThrow(/no tickers/);
+    });
+
+    it('names every ticker of the list in a bad row error', async () => {
+      answerWith([
+        {
+          kind: 'bucket',
+          start_ms: 1_000,
+          end_ms: null,
+          ncp: null,
+          npp: '2.00',
+          call_vol: 3,
+          put_vol: 4,
+        },
+      ]);
+
+      await expect(
+        readWsNetFlow(['SPX', 'SPXW'], iso('10:00:00'), iso('10:01:00')),
+      ).rejects.toThrow(/SPX\+SPXW ws row 0: ncp/);
     });
   });
 
@@ -250,7 +382,7 @@ describe('readWsNetFlow', () => {
       bucket(30_000),
     ]);
 
-    const read = await readWsNetFlow('SPY', iso('10:00:00'), iso('10:01:00'));
+    const read = await readWsNetFlow(['SPY'], iso('10:00:00'), iso('10:01:00'));
 
     expect(read.buckets.map((b) => b.startMs)).toEqual([0, 30_000, 60_000]);
     expect(read.gaps).toEqual([
@@ -260,7 +392,7 @@ describe('readWsNetFlow', () => {
   });
 
   it('runs inside withDbRetry with 2 retries and a 10 s attempt timeout', async () => {
-    await readWsNetFlow('SPY', iso('10:00:00'), iso('10:01:00'));
+    await readWsNetFlow(['SPY'], iso('10:00:00'), iso('10:01:00'));
 
     expect(mocks.withDbRetry).toHaveBeenCalledTimes(1);
     expect(mocks.withDbRetry).toHaveBeenCalledWith(
@@ -274,7 +406,7 @@ describe('readWsNetFlow', () => {
     await pg.query('DROP TABLE ws_net_flow_per_ticker');
     try {
       await expect(
-        readWsNetFlow('SPY', iso('10:00:00'), iso('10:01:00')),
+        readWsNetFlow(['SPY'], iso('10:00:00'), iso('10:01:00')),
       ).rejects.toThrow(/ws_net_flow_per_ticker/);
     } finally {
       await applyMigration(pg, 121);
@@ -339,7 +471,7 @@ describe('readWsNetFlow', () => {
       answerWith([BUCKET, GAP, bad]);
 
       await expect(
-        readWsNetFlow('SPY', iso('10:00:00'), iso('10:01:00')),
+        readWsNetFlow(['SPY'], iso('10:00:00'), iso('10:01:00')),
       ).rejects.toThrow(message);
     });
   });
