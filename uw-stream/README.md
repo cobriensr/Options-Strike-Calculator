@@ -252,10 +252,11 @@ Single asyncio process:
      start message. A hold sends one Sentry warning, `uw-stream flush held:
      database unavailable` (tag `stage=hold`, with `err_type`, `sqlstate` and
      `batch_size`), when a handler's `held_rows` goes from 0 to more than 0,
-     and nothing more until it is back to 0; a failed retry only logs, at
-     most once a minute. When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED`
-     in its message or detail, Neon has suspended the project at its spending
-     limit and only the owner can end it, so that report is an error, tagged
+     and nothing more until it is back to 0, except the spending-limit
+     report below; a failed retry otherwise only logs, at most once a minute.
+     When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED` in its message or
+     detail, Neon has suspended the project at its spending limit and only
+     the owner can end it, so that report is an error, tagged
      `reason=neon_spending_limit`, which is what emails the owner. A hold that
      starts on another error, a timeout say, sends the warning, and the first
      retry that meets the spending limit then sends the error report too.
@@ -263,11 +264,10 @@ Single asyncio process:
      start was already that one. A round of a chain sends no start message,
      so its own first retry that meets the limit sends it. Two holds that
      overlap (`option_trades` has two writers) may each send it, and Sentry
-     groups them. At shutdown a
-     held batch is handed back: its wait ends at once and the drain writes
-     it, each hand-back as a slice of its own, ahead of the rows that
-     arrived after it. That write is one attempt, so a Neon that is still
-     down loses it, as it does any drain write.
+     groups them. At shutdown a held batch is handed back: its wait ends at
+     once and the drain writes it, each hand-back as a slice of its own,
+     ahead of the rows that arrived after it. That write is one attempt, so
+     a Neon that is still down loses it, as it does any drain write.
 
      The cost: at one writer the consumer waits inside the hold, so the
      handler's queue is not read, and a queue that fills drops payloads under

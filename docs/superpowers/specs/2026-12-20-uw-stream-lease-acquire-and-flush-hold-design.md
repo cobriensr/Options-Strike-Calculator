@@ -353,8 +353,8 @@ own (Part 1 step 7).
 6. **Reporting.**
    - One Sentry `capture_message` at level `warning` (tags `component=handler`, `channel`, `stage=hold`) when a
      handler's `held_rows` goes from 0 to more than 0. It carries the exception class and SQLSTATE. Nothing more
-     until it returns to 0 and a new hold starts. A hold that continues a chain sends nothing either, though
-     `held_rows` returned to 0 while the split ran.
+     until it returns to 0 and a new hold starts, except the spending-limit report below. A hold that continues a
+     chain sends no start message either, though `held_rows` returned to 0 while the split ran.
    - When the error is 57P03 with `SPENDING_LIMIT_EXCEEDED` in its detail or its message, that capture is level
      `error` with `reason=neon_spending_limit`, because only the owner can end it. Neon's docs say "error detail";
      checking both costs nothing. `exc.detail` is None on an error built in code rather than read off the wire,
@@ -520,7 +520,9 @@ five-file phase limit is a soft rule in this repo.
   warning, then one `error` report from the first such retry, and the rows are written once. A hold that starts on
   the limit sends no second one on its retries. A retry that fails with a plain 57P03, or with the marker under
   another SQLSTATE, sends none. A chain round (`report=False`) whose retry meets the limit sends the one report,
-  whether its own start error was the limit or not. The marker found only in the detail on a retry counts.
+  whether its own start error was the limit or not. A hold that starts on the limit while another hold is running
+  sends no start message, and its first retry that meets the limit sends the report. The marker found only in the
+  detail (an error whose text leaves the detail out) counts on a retry.
 - A row-data error on the first write or on a retry takes today's split path; another error that is not an outage
   is lost as today.
 - At concurrency 2, one task holds while the other writes. When both hold, the consumer waits and the queue's
