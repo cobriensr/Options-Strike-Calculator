@@ -10,14 +10,19 @@
  * and #123, so the ALTER, its CHECK and the seed run against the production
  * shape. Rows are put in the table before #216 runs, which is what its seed
  * statement does on a database that holds data. #216 runs in one transaction,
- * as migrateDb() runs it. Each test gets a fresh PGlite.
+ * as migrateDb() runs it. One PGlite serves the file; each test starts from a
+ * reset public schema and rebuilds the table and its rows on it.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS } from '../_lib/db-migrations.js';
-import { applyMigration, neonOverPglite } from './pglite-migrations.js';
+import {
+  applyMigration,
+  neonOverPglite,
+  resetPublicSchema,
+} from './pglite-migrations.js';
 
 let pg: PGlite;
 
@@ -99,14 +104,23 @@ const POST_MARKET: Bar = {
   createdAt: '2026-12-01T22:01:00Z',
 };
 
-beforeEach(async () => {
+beforeAll(async () => {
   pg = await PGlite.create();
+});
+
+afterAll(async () => {
+  await pg.close();
+});
+
+beforeEach(async () => {
+  await resetPublicSchema(pg);
   await applyMigration(pg, 52);
   await applyMigration(pg, 54);
   await applyMigration(pg, 112);
   await applyMigration(pg, 113);
   await applyMigration(pg, 114);
   await applyMigration(pg, 123);
+  // A session setting: the schema reset leaves it as it was, set it anyway.
   await pg.query(`SET TimeZone = 'UTC'`);
   // Two regular-session rows, one pre-market row and one post-market row, all
   // written before the migration exists.
@@ -115,10 +129,6 @@ beforeEach(async () => {
   await putBar(PRE_MARKET);
   await putBar(POST_MARKET);
 }, 60_000);
-
-afterEach(async () => {
-  await pg.close();
-});
 
 interface RevisionRow {
   symbol: string;
