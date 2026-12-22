@@ -345,6 +345,32 @@ numbers go back to the owner, who may raise the budget. A fixed share that is ov
 minutes and let newer short bars age out of the window unrepaired. The audit's 10-30 figure (8 to 15 short
 minutes per root, about 1%) was never recorded and is not trusted.
 
+### F1: as measured (2026-12-22, 16:52 CT)
+
+Read-only script `docs/tmp/uw-stream-tier2-2026-12-21/measure-f1.ts` (git-ignored), CME trade dates 12-17, 12-18
+and 12-21, all six roots, every flagged minute paged (none hit the 50 cap), 66 UW trade pages in all. UW's
+candle call (`range=5d`) reached back only to 23:00 UTC 12-17, the start of the 12-18 trade date, so 12-17 had no
+candles for any root and was not checked: the counts below cover two sessions, 12-18 and 12-21. The cron's call
+has the same reach.
+
+| Root | Checked | Set aside (NULL / other) | Flagged | Really short | Candle-only | Pages per run | Runs per day | Projected pages per run (mean / 12-21 alone) |
+| ---- | ------: | -----------------------: | ------: | -----------: | ----------: | ------------: | -----------: | -------------------------------------------: |
+| ES   |    2760 |                    0 / 0 |      10 |           10 |           0 |           1.7 |          5.0 |                                      26 / 27 |
+| NQ   |    2760 |                    0 / 0 |      10 |           10 |           0 |           1.7 |          5.0 |                                      26 / 27 |
+| RTY  |    2729 |                    0 / 0 |      10 |           10 |           0 |           1.0 |          5.0 |                                      15 / 21 |
+| CL   |    2744 |                    0 / 0 |      10 |           10 |           0 |           1.0 |          5.0 |                                      15 / 24 |
+| GC   |    2759 |                    0 / 0 |       7 |            7 |           0 |           1.0 |          3.5 |                                      11 / 15 |
+| ZN   |    2542 |                    0 / 0 |       5 |            5 |           0 |           1.0 |          2.5 |                                        8 / 6 |
+
+- Projected pages per run = runs per day × 3 (`LOOKBACK_DAYS`) × pages per run, with runs per day over the two
+  checked sessions; the second figure uses 12-21's runs and pages alone. Summed over the six roots: about 99
+  (mean) and 120 (12-21, the heavier day), both within the 200 that keeps a third of the pass's 300 spare.
+- Every flagged minute was really short (59 of 59; in the 18 hand-check rows the prints equal the candle
+  exactly), and no bar was set aside, so the contract spelling agrees with `pickScheduledFront`'s.
+- The flags fall on the same few minutes across roots (12-18 at 15:01 and 21:02 UTC, 12-20 at 23:08 UTC), which
+  points at a feed-wide event such as a reconnect rather than one root's tape; the cause is not checked.
+- **Roots that go ahead (`SHORT_BAR_ROOTS`): ES, NQ, RTY, CL, GC, ZN.**
+
 ### F1: the options (owner question 1)
 
 - **(a) Skip the minutes uw-stream knows are partial,** so they become gaps the existing cron refills.
