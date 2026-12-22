@@ -14,6 +14,10 @@
 
 **Phase 4 go:** 2026-12-21, about 20:15 CT: "Go: next 3 dailies (Recommended)". A live reading uses that morning's open interest, so Phase 4 doesn't wait for Phase 2. It runs right after Phase 1a, and the owner reads its diff before the push.
 
+**Phase 4 hold:** 2026-12-21, about 21:21 CT, owner: "lets hold the phase 4 push until then". Phase 4 is built and reviewed now, then parked on its own branch. It is pushed only after Phase 2e reports the `spxw_max_pain` row, because the analyze guidance's "pull toward max pain" lines would then fire on a number that hasn't yet been tested against settlement. The owner then reads the diff and decides. Meanwhile Phase 1b fixes the `max-pain.ts` header for today's SPX behavior.
+
+**Phase 1c:** 2026-12-21, about 21:20 CT, owner: "Fix it after Phase 4". `key_findings`' ALL-GAMMA CENTROID block and its "All-gamma centroid" candidate read peak-gamma distances (`pg_dists`) under the centroid's name. A verifier confirmed it. The output is print-only, and `pin_accuracy_by_method` is correct. Phase 1c points them at `profile["gamma_centroid"]`.
+
 **Follows:** `2026-12-20-plot-writeup-test-reading-and-pin-charts.md`, open question 7, which listed these printed distances as unverified.
 
 **Reviews:** two spec-reviewer passes (opus), both "revise". Their author findings are settled below. That reaches the cap of two, so what is still open goes to the owner.
