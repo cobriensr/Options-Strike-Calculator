@@ -827,9 +827,7 @@ def key_findings(df: pd.DataFrame) -> None:
     dates = sorted(df["date"].unique())
 
     # Compute T-30min stats for all gamma predictors
-    pg_dists = []
-    pos_peak_dists = []
-    pos_centroid_dists = []
+    gc_dists = []
     prox_dists = []
     charm_dists = []
     for date in dates:
@@ -841,9 +839,7 @@ def key_findings(df: pd.DataFrame) -> None:
         profile = compute_gamma_profile(snapshot)
         if not profile:
             continue
-        pg_dists.append(abs(settlement - profile["peak_gamma_strike"]))
-        pos_peak_dists.append(abs(settlement - profile["pos_peak_strike"]))
-        pos_centroid_dists.append(abs(settlement - profile["pos_centroid"]))
+        gc_dists.append(abs(settlement - profile["gamma_centroid"]))
         prox_dists.append(abs(settlement - profile["prox_centroid"]))
         charm_dists.append(abs(settlement - profile["charm_centroid"]))
 
@@ -869,11 +865,11 @@ def key_findings(df: pd.DataFrame) -> None:
     else:
         print("    No data at T-30min checkpoint")
 
-    print(f"\n  ALL-GAMMA CENTROID (at T-30min, n={len(pg_dists)}):")
-    if pg_dists:
-        avg_gc = np.mean(pg_dists)
-        w10_gc = sum(1 for d in pg_dists if d <= 10) / len(pg_dists)
-        w20_gc = sum(1 for d in pg_dists if d <= 20) / len(pg_dists)
+    print(f"\n  ALL-GAMMA CENTROID (at T-30min, n={len(gc_dists)}):")
+    if gc_dists:
+        avg_gc = np.mean(gc_dists)
+        w10_gc = sum(1 for d in gc_dists if d <= 10) / len(gc_dists)
+        w20_gc = sum(1 for d in gc_dists if d <= 20) / len(gc_dists)
         print(f"    Within ±10 pts: {w10_gc:.0%}")
         print(f"    Within ±20 pts: {w20_gc:.0%}")
         print(f"    Avg distance:   {avg_gc:.1f} pts")
@@ -883,7 +879,7 @@ def key_findings(df: pd.DataFrame) -> None:
     if prox_dists:
         prox_avg = np.mean(prox_dists)
         charm_avg = np.mean(charm_dists) if charm_dists else float("inf")
-        gc_avg = np.mean(pg_dists) if pg_dists else float("inf")
+        gc_avg = np.mean(gc_dists) if gc_dists else float("inf")
 
         candidates = [
             ("Prox-weighted centroid", prox_avg),

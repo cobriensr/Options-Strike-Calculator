@@ -12,6 +12,8 @@ Run:
     cd ml && .venv/Scripts/python -m pytest test_pin.py -v
 """
 
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -976,6 +978,120 @@ class TestKeyFindings:
         key_findings(df)
         captured = capsys.readouterr()
         assert "No data at T-30min" in captured.out
+
+
+# ── key_findings: the all-gamma centroid block ──────────────
+
+
+def _centroid_vs_peak_df() -> pd.DataFrame:
+    """Five days whose peak gamma strike is far from the gamma centroid.
+
+    One 19:30 snapshot a day, on strikes 5700 to 5900 with net gamma 60, 10,
+    10, 10, 10. The peak is at 5700 and the centroid at 5750. Price sits at
+    5900, so the proximity and charm centroids land near 5900, far from every
+    settlement, and the all-gamma centroid is the best anchor.
+    """
+    strikes = [5700, 5750, 5800, 5850, 5900]
+    net_gamma = [60.0, 10.0, 10.0, 10.0, 10.0]
+    # Distances from the centroid (5750): 5, 15, 40, 2 and 50 pts. From the
+    # peak (5700) they are 55, 65, 90, 48 and 100 pts.
+    settlements = [5755, 5765, 5790, 5748, 5800]
+    rows = []
+    for day_offset, settlement in enumerate(settlements):
+        date = pd.Timestamp("2026-03-02") + pd.Timedelta(days=day_offset)
+        ts = pd.Timestamp(f"{date.date()} 19:30", tz="UTC")
+        rows.extend(
+            {
+                "date": date.date(),
+                "timestamp": ts,
+                "strike": strike,
+                "price": 5900,
+                "call_gamma_oi": gamma,
+                "put_gamma_oi": 0.0,
+                "settlement": settlement,
+                "day_open": settlement,
+            }
+            for strike, gamma in zip(strikes, net_gamma)
+        )
+    return pd.DataFrame(rows)
+
+
+def _section_4_row(out: str, label: str) -> dict:
+    """One row of section 4's table, parsed: avg, ±10 and ±20 rates, n."""
+    row = re.search(
+        rf"^\s*{re.escape(label)}\s+([\d.]+)\s+[\d.]+\s+(\d+)%\s+(\d+)%\s+\d+%\s+(\d+)$",
+        out,
+        flags=re.MULTILINE,
+    )
+    assert row, f"no {label!r} row in section 4"
+    return {
+        "avg": float(row[1]),
+        "within_10": int(row[2]),
+        "within_20": int(row[3]),
+        "n": int(row[4]),
+    }
+
+
+def _all_gamma_block(out: str) -> dict:
+    """The key findings' ALL-GAMMA CENTROID block, parsed."""
+    block = re.search(
+        r"ALL-GAMMA CENTROID \(at T-30min, n=(\d+)\):\n"
+        r"\s+Within ±10 pts: (\d+)%\n"
+        r"\s+Within ±20 pts: (\d+)%\n"
+        r"\s+Avg distance:\s+([\d.]+) pts",
+        out,
+    )
+    assert block, "no ALL-GAMMA CENTROID block in the key findings"
+    return {
+        "n": int(block[1]),
+        "within_10": int(block[2]),
+        "within_20": int(block[3]),
+        "avg": float(block[4]),
+    }
+
+
+class TestKeyFindingsAllGammaCentroid:
+    """The ALL-GAMMA CENTROID block measures the centroid, not the peak.
+
+    It was filled with the peak gamma strike's distances under the centroid's
+    name, so it printed 68.5 pts where section 4's All-γ Centroid row printed
+    17.7, and the recommendation weighed the peak's average as the centroid's.
+    """
+
+    def test_the_block_matches_section_4s_all_gamma_centroid_row(self, capsys):
+        df = _centroid_vs_peak_df()
+
+        analyze_all_predictors(df)
+        section_4 = capsys.readouterr().out
+        key_findings(df)
+        findings = capsys.readouterr().out
+
+        row = _section_4_row(section_4, "All-γ Centroid")
+        block = _all_gamma_block(findings)
+        # Section 4 prints the centroid's own distances, so the block must too.
+        assert block == row
+        assert block == {"n": 5, "within_10": 40, "within_20": 60, "avg": 22.4}
+
+    def test_the_peak_gamma_strike_is_a_different_predictor_here(self, capsys):
+        """The check above means something only if the peak is not the centroid."""
+        df = _centroid_vs_peak_df()
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        peak = _section_4_row(out, "Abs γ Peak")
+        centroid = _section_4_row(out, "All-γ Centroid")
+        assert peak["avg"] == 71.6
+        assert peak["within_10"] == peak["within_20"] == 0
+        assert centroid["avg"] == 22.4
+
+    def test_the_recommendation_weighs_the_centroids_average(self, capsys):
+        df = _centroid_vs_peak_df()
+
+        key_findings(df)
+
+        out = capsys.readouterr().out
+        assert "Best BWB anchor: All-gamma centroid (22.4 pts avg)" in out
 
 
 # ── the removed predictors are not printed ──────────────────
