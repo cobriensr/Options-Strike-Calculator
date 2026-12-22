@@ -33,7 +33,14 @@ same BaseException, with its own message ("tests must not reach an outside
 host"), naming only the host, never the query or the headers. A test that
 patches requests.get or a script's own fetch function never reaches the block.
 Left open: a raw socket, asyncio streams, and clients with a network stack of
-their own (DuckDB httpfs).
+their own. In the venv those are DuckDB httpfs, curl_cffi (yfinance, which
+ml/src/moc_gex_regime.py, moc_regime_vix.py and options_features/vix.py use),
+httpx2 and httpcore2 (anthropic) and websockets. Also open: a plain-http request
+through a loopback forwarding proxy (a proxy from the environment or the Windows
+registry), where the connect names only the proxy and the stub sees nothing
+else; and the non-HTTP handlers of urllib.request, such as ftp://, which use
+ftplib's raw socket. A test that sets a proxy, or reaches a host by one of
+these, is not stopped.
 
 Run the suite the way the test docstrings say, from the repo root:
 
@@ -138,8 +145,9 @@ _STORE_POINTS = (
 # through super(). A socket-level block would also catch raw sockets, but it
 # fires after the name lookup, so offline the lookup's own error would reach the
 # test first unless getaddrinfo were blocked too, and ordinary code calls that.
-# Loopback has to pass (asyncio's Windows socketpair emulation connects to
-# 127.0.0.1, and a test may run a throwaway server), which this block allows.
+# Loopback passes so that a test can run a throwaway server. A socket-level block
+# would also have had to let loopback through, because asyncio's Windows
+# socketpair emulation connects to 127.0.0.1; this block never sees that.
 _HTTP_POINTS = (
     ("http.client", "HTTPConnection.connect", "http.client.connect"),
     ("urllib3.connection", "HTTPConnection.connect", "urllib3.connect"),

@@ -476,13 +476,19 @@ UW_HOST = 'api.unusualwhales.com'
 UW_URL = f'https://{UW_HOST}/api/stock/SPXW/max-pain'
 
 
+# Both helpers ignore a proxy from the environment or the Windows registry, which
+# requests and urllib.request follow by default: on a machine with one, the
+# connect would name the proxy host, or an http URL would not be blocked at all.
 def _requests_get(url, headers=None):
-    return requests.get(url, headers=headers, timeout=5)
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(url, headers=headers, timeout=5)
 
 
 def _urlopen(url, headers=None):
     request = urllib.request.Request(url, headers=headers or {})
-    return urllib.request.urlopen(request, timeout=5)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(request, timeout=5)
 
 
 def _http_client(url, headers=None):
@@ -603,6 +609,21 @@ def test_a_tunnel_through_a_loopback_proxy_to_an_outside_host_is_blocked(
     with pytest.raises(DatabaseAccessBlocked, match=OUTSIDE_MESSAGE):
         connection.request('GET', '/')
     assert db_block_attempts.new == ['http.client.connect']
+    assert no_real_network == []
+    db_block_attempts.discard()
+
+
+def test_a_tunnel_through_requests_to_an_outside_host_is_blocked(
+    no_real_network, db_block_attempts
+):
+    # requests sends an https URL through an http proxy as a CONNECT tunnel.
+    # urllib3's connection is then built for the proxy, a loopback address, and
+    # names the real target as its tunnel host. (requests.get here follows the
+    # proxy it is given, so the environment's proxies do not matter.)
+    with pytest.raises(DatabaseAccessBlocked, match=OUTSIDE_MESSAGE) as caught:
+        requests.get(UW_URL, proxies={'https': 'http://127.0.0.1:3128'}, timeout=5)
+    assert db_block_attempts.new == ['urllib3.connect']
+    assert UW_HOST in str(caught.value)
     assert no_real_network == []
     db_block_attempts.discard()
 
