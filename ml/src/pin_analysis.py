@@ -663,146 +663,12 @@ def analyze_directional_bias(df: pd.DataFrame) -> None:
         )
 
 
-def load_oi_per_strike() -> pd.DataFrame:
-    """Load per-strike OI data from oi_per_strike table."""
-    env = load_env()
-    database_url = env.get("DATABASE_URL", "")
-    if not database_url:
-        return pd.DataFrame()
-
-    engine = make_engine(database_url)
-    try:
-        # Check if table exists first
-        check = pd.read_sql_query(
-            text(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-                "WHERE table_name = 'oi_per_strike')"
-            ),
-            engine,
-        )
-        if not check.iloc[0, 0]:
-            return pd.DataFrame()
-
-        df = pd.read_sql_query(
-            text("""
-            SELECT date, strike, call_oi, put_oi,
-                   COALESCE(call_oi, 0) + COALESCE(put_oi, 0) AS total_oi
-            FROM oi_per_strike
-            ORDER BY date, strike
-        """),
-            engine,
-        )
-    except Exception:
-        return pd.DataFrame()
-    finally:
-        engine.dispose()
-
-    if len(df) == 0:
-        return df
-
-    df["date"] = pd.to_datetime(df["date"])
-    return df
-
-
-def compute_oi_pin(oi_day: pd.DataFrame) -> dict:
-    """
-    From a single day's OI data, compute the OI-based pin strike.
-
-    Returns dict with:
-      oi_pin_strike: strike with highest total OI (traditional pin)
-      oi_pin_total: total OI at that strike
-      oi_centroid: OI-weighted average strike
-      oi_put_call_ratio: total put OI / total call OI
-      oi_concentration: fraction of total OI in top 3 strikes
-    """
-    if len(oi_day) == 0:
-        return {}
-
-    df = oi_day.copy()
-    df["total_oi"] = df["call_oi"].fillna(0) + df["put_oi"].fillna(0)
-
-    if df["total_oi"].sum() == 0:
-        return {}
-
-    # Peak OI strike (traditional pin)
-    peak_idx = df["total_oi"].idxmax()
-    pin_strike = float(df.loc[peak_idx, "strike"])
-    pin_total = int(df.loc[peak_idx, "total_oi"])
-
-    # OI-weighted centroid
-    weights = df["total_oi"]
-    total_weight = weights.sum()
-    centroid = float((df["strike"].astype(float) * weights).sum() / total_weight)
-
-    # Put/call ratio
-    total_calls = df["call_oi"].fillna(0).sum()
-    total_puts = df["put_oi"].fillna(0).sum()
-    pcr = float(total_puts / total_calls) if total_calls > 0 else 0.0
-
-    # OI concentration (top 3 strikes as fraction of total)
-    top3 = df.nlargest(3, "total_oi")["total_oi"].sum()
-    concentration = float(top3 / total_weight) if total_weight > 0 else 0.0
-
-    return {
-        "oi_pin_strike": pin_strike,
-        "oi_pin_total": pin_total,
-        "oi_centroid": centroid,
-        "oi_put_call_ratio": pcr,
-        "oi_concentration": concentration,
-    }
-
-
-def load_max_pain() -> pd.DataFrame:
-    """Load max pain values from training_features.
-
-    Only days at 80% completeness or more: like every other reader, this drops
-    the holidays, the days with no 10:00 view and the January 2026 days whose
-    values are leftovers of unknown time of day. The result is only looked up by
-    date for the days of the strike data, so a day left out here keeps its
-    place in the gamma and OI comparisons and has no max pain value.
-    """
-    env = load_env()
-    database_url = env.get("DATABASE_URL", "")
-    if not database_url:
-        return pd.DataFrame()
-
-    engine = make_engine(database_url)
-    try:
-        df = pd.read_sql_query(
-            text("""
-            SELECT date, max_pain_0dte, max_pain_dist, spx_open
-            FROM training_features
-            WHERE max_pain_0dte IS NOT NULL
-              AND feature_completeness >= :min_completeness
-            ORDER BY date
-        """),
-            engine,
-            params={"min_completeness": MIN_FEATURE_COMPLETENESS},
-        )
-    except Exception:
-        return pd.DataFrame()
-    finally:
-        engine.dispose()
-
-    if len(df) == 0:
-        return df
-
-    df["date"] = pd.to_datetime(df["date"])
-    return df
-
-
-def analyze_all_predictors(
-    df: pd.DataFrame,
-    max_pain_df: pd.DataFrame,
-    oi_df: pd.DataFrame,
-) -> None:
-    """Compare ALL settlement predictors: gamma, OI, max pain."""
+def analyze_all_predictors(df: pd.DataFrame) -> None:
+    """Compare the gamma settlement predictors head to head."""
     section("4. ALL PREDICTORS HEAD-TO-HEAD")
-    print("  Gamma (6 variants) vs OI Pin vs Max Pain at T-30min\n")
+    print("  Gamma predictors at T-30min\n")
 
     dates = sorted(df["date"].unique())
-    mp_dates = set(max_pain_df["date"].values) if len(max_pain_df) > 0 else set()
-    oi_dates = set(oi_df["date"].values) if len(oi_df) > 0 else set()
     rows = []
 
     for date in dates:
@@ -831,28 +697,6 @@ def analyze_all_predictors(
             "prox_dist": abs(settlement - profile["prox_centroid"]),
             "charm_dist": abs(settlement - profile["charm_centroid"]),
         }
-
-        # Max pain
-        if date in mp_dates:
-            mp_row = max_pain_df[max_pain_df["date"] == date].iloc[0]
-            row["mp_dist"] = abs(settlement - float(mp_row["max_pain_0dte"]))
-        else:
-            row["mp_dist"] = np.nan
-
-        # OI pin
-        if date in oi_dates:
-            oi_day = oi_df[oi_df["date"] == date]
-            oi_pin = compute_oi_pin(oi_day)
-            if oi_pin:
-                row["oi_pin_dist"] = abs(settlement - oi_pin["oi_pin_strike"])
-                row["oi_centroid_dist"] = abs(settlement - oi_pin["oi_centroid"])
-            else:
-                row["oi_pin_dist"] = np.nan
-                row["oi_centroid_dist"] = np.nan
-        else:
-            row["oi_pin_dist"] = np.nan
-            row["oi_centroid_dist"] = np.nan
-
         rows.append(row)
 
     if not rows:
@@ -871,9 +715,6 @@ def analyze_all_predictors(
         ("Pos-γ Centroid", "pc_dist"),
         ("Prox-wt Centroid", "prox_dist"),
         ("Charm-wt Centroid", "charm_dist"),
-        ("OI Pin Strike", "oi_pin_dist"),
-        ("OI Centroid", "oi_centroid_dist"),
-        ("Max Pain", "mp_dist"),
     ]
     # Filter to predictors that have data
     predictors = {
@@ -939,22 +780,18 @@ def analyze_all_predictors(
     )
 
 
-def analyze_per_day_detail(df: pd.DataFrame, max_pain_df: pd.DataFrame) -> None:
+def analyze_per_day_detail(df: pd.DataFrame) -> None:
     """Show per-day detail for the most recent 10 days."""
     section("5. RECENT DAY DETAIL")
     print("  Per-day settlement attractors for the last 10 trading days\n")
 
     dates = sorted(df["date"].unique())[-10:]
-    mp_dates = set(max_pain_df["date"].values) if len(max_pain_df) > 0 else set()
 
     print(
         f"  {'Date':<12s} {'Settle':>8s} {'+γ Peak':>8s} {'Dist':>6s} "
-        f"{'-γ Peak':>8s} {'Dist':>6s} {'MaxPain':>8s} {'Dist':>6s}"
+        f"{'-γ Peak':>8s} {'Dist':>6s}"
     )
-    print(
-        f"  {'─' * 12} {'─' * 8} {'─' * 8} {'─' * 6} "
-        f"{'─' * 8} {'─' * 6} {'─' * 8} {'─' * 6}"
-    )
+    print(f"  {'─' * 12} {'─' * 8} {'─' * 8} {'─' * 6} {'─' * 8} {'─' * 6}")
 
     for date in dates:
         day_data = df[df["date"] == date]
@@ -976,24 +813,14 @@ def analyze_per_day_detail(df: pd.DataFrame, max_pain_df: pd.DataFrame) -> None:
         pp_dist = abs(settlement - pos_peak)
         np_dist = abs(settlement - neg_peak)
 
-        # Max pain if available
-        mp_str = "—"
-        mp_dist_str = "—"
-        if date in mp_dates:
-            mp_row = max_pain_df[max_pain_df["date"] == date].iloc[0]
-            mp_val = float(mp_row["max_pain_0dte"])
-            mp_str = f"{mp_val:>.0f}"
-            mp_dist_str = f"{abs(settlement - mp_val):>.1f}"
-
         date_str = pd.Timestamp(date).strftime("%Y-%m-%d")
         print(
             f"  {date_str:<12s} {settlement:>8.1f} {pos_peak:>8.0f} "
-            f"{pp_dist:>5.1f} {neg_peak:>8.0f} {np_dist:>5.1f} "
-            f"{mp_str:>8s} {mp_dist_str:>6s}"
+            f"{pp_dist:>5.1f} {neg_peak:>8.0f} {np_dist:>5.1f}"
         )
 
 
-def key_findings(df: pd.DataFrame, max_pain_df: pd.DataFrame) -> None:
+def key_findings(df: pd.DataFrame) -> None:
     """Print actionable summary."""
     section("KEY FINDINGS — BWB PLACEMENT")
 
@@ -1019,17 +846,6 @@ def key_findings(df: pd.DataFrame, max_pain_df: pd.DataFrame) -> None:
         pos_centroid_dists.append(abs(settlement - profile["pos_centroid"]))
         prox_dists.append(abs(settlement - profile["prox_centroid"]))
         charm_dists.append(abs(settlement - profile["charm_centroid"]))
-
-    # Compute max pain stats
-    mp_dates = set(max_pain_df["date"].values) if len(max_pain_df) > 0 else set()
-    mp_dists = []
-    for date in dates:
-        if date not in mp_dates:
-            continue
-        day_data = df[df["date"] == date]
-        settlement = float(day_data["settlement"].iloc[0])
-        mp_row = max_pain_df[max_pain_df["date"] == date].iloc[0]
-        mp_dists.append(abs(settlement - float(mp_row["max_pain_0dte"])))
 
     print(f"\n  PROX-WEIGHTED CENTROID (at T-30min, n={len(prox_dists)}):")
     if prox_dists:
@@ -1062,32 +878,18 @@ def key_findings(df: pd.DataFrame, max_pain_df: pd.DataFrame) -> None:
         print(f"    Within ±20 pts: {w20_gc:.0%}")
         print(f"    Avg distance:   {avg_gc:.1f} pts")
 
-    print(f"\n  MAX PAIN (n={len(mp_dists)}):")
-    if mp_dists:
-        mp_avg = np.mean(mp_dists)
-        mp_w10 = sum(1 for d in mp_dists if d <= 10) / len(mp_dists)
-        mp_w20 = sum(1 for d in mp_dists if d <= 20) / len(mp_dists)
-        print(f"    Within ±10 pts: {mp_w10:.0%}")
-        print(f"    Within ±20 pts: {mp_w20:.0%}")
-        print(f"    Avg distance:   {mp_avg:.1f} pts")
-    else:
-        print("    No max pain data yet — run build-features?backfill=true")
-
     # Recommendation
     print("\n  RECOMMENDATION:")
     if prox_dists:
         prox_avg = np.mean(prox_dists)
         charm_avg = np.mean(charm_dists) if charm_dists else float("inf")
         gc_avg = np.mean(pg_dists) if pg_dists else float("inf")
-        mp_avg = np.mean(mp_dists) if mp_dists else float("inf")
 
         candidates = [
             ("Prox-weighted centroid", prox_avg),
             ("Charm-weighted centroid", charm_avg),
             ("All-gamma centroid", gc_avg),
         ]
-        if mp_dists:
-            candidates.append(("Max pain", mp_avg))
 
         best_name, best_val = min(candidates, key=lambda x: x[1])
         print(f"  Best BWB anchor: {best_name} ({best_val:.1f} pts avg)")
@@ -2544,28 +2346,12 @@ def main() -> None:
         print("Error: Need at least 3 days with strike + settlement data.")
         sys.exit(1)
 
-    print("Loading max pain data from training_features ...")
-    max_pain_df = load_max_pain()
-    mp_count = len(max_pain_df)
-    if mp_count > 0:
-        print(f"  {mp_count} days with max pain data")
-    else:
-        print("  No max pain data yet (run build-features?backfill=true after deploy)")
-
-    print("Loading OI per-strike data ...")
-    oi_df = load_oi_per_strike()
-    oi_count = oi_df["date"].nunique() if len(oi_df) > 0 else 0
-    if oi_count > 0:
-        print(f"  {oi_count} days with per-strike OI ({len(oi_df):,} total rows)")
-    else:
-        print("  No OI data yet (run backfill-oi-per-strike.mjs after deploy)")
-
     analyze_settlement_gravity(df)
     analyze_time_improvement(df)
     analyze_directional_bias(df)
-    analyze_all_predictors(df, max_pain_df, oi_df)
-    analyze_per_day_detail(df, max_pain_df)
-    key_findings(df, max_pain_df)
+    analyze_all_predictors(df)
+    analyze_per_day_detail(df)
+    key_findings(df)
     analyze_dte_comparison(strike_data)
     strike_data.release("combined")  # read by section 6 only
     analyze_dte_regime(strike_data)

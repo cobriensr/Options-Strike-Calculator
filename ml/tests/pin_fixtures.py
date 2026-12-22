@@ -208,46 +208,7 @@ class FakeStrikeDb:
             rows.append(tuple(row))
         return rows
 
-    # ── The other reads, as frames the patched loaders return ──
-
-    def max_pain(self) -> pd.DataFrame:
-        """load_max_pain's frame: most days, one left without max pain."""
-        days = [d for i, d in enumerate(self._dated()) if i % 5 != 3]
-        frame = pd.DataFrame(
-            {
-                "date": [d.date for d in days],
-                "max_pain_0dte": [
-                    float(d.settlement) + 5 * (i % 4 - 2) for i, d in enumerate(days)
-                ],
-                "max_pain_dist": 5.0,
-                "spx_open": [float(d.day_open) for d in days],
-            }
-        )
-        frame["date"] = pd.to_datetime(frame["date"])
-        return frame
-
-    def oi(self) -> pd.DataFrame:
-        """load_oi_per_strike's frame: per-strike OI, one day all zero."""
-        rows = []
-        for i, day in enumerate(self._dated()):
-            if i % 4 == 1:
-                continue
-            for j, strike in enumerate(self.strikes):
-                zero = i % 7 == 2
-                call_oi = 0.0 if zero else float((j * 37 + i * 11) % 500)
-                put_oi = 0.0 if zero else float((j * 53 + i * 7) % 450)
-                rows.append(
-                    {
-                        "date": day.date,
-                        "strike": strike,
-                        "call_oi": call_oi,
-                        "put_oi": put_oi,
-                        "total_oi": call_oi + put_oi,
-                    }
-                )
-        frame = pd.DataFrame(rows)
-        frame["date"] = pd.to_datetime(frame["date"])
-        return frame
+    # ── The other read, as the frame the patched loader returns ──
 
     def regime_context(self) -> pd.DataFrame:
         """load_regime_context's frame: a row per day, some with no context."""
@@ -415,8 +376,8 @@ def run_main(module, db: FakeStrikeDb, *, plot: bool, plot_dir: Path) -> dict:
     """Run `module.main()` on `db`; return its stdout, findings and plot data.
 
     Every read and write main reaches is replaced: the strike read by `db`,
-    the max pain, OI and regime-context loaders by `db`'s frames,
-    save_section_findings by a recorder, and PLOT_DIR by `plot_dir`. The data
+    the regime-context loader by `db`'s frame, save_section_findings by a
+    recorder, and PLOT_DIR by `plot_dir`. The data
     each scatter, line and bar plot draws is recorded, then drawn as usual.
     """
     findings: list[list] = []
@@ -431,8 +392,6 @@ def run_main(module, db: FakeStrikeDb, *, plot: bool, plot_dir: Path) -> dict:
         )
         enter(patch.object(module, "make_engine", return_value=MagicMock()))
         enter(patch.object(module.pd, "read_sql_query", db))
-        enter(patch.object(module, "load_max_pain", return_value=db.max_pain()))
-        enter(patch.object(module, "load_oi_per_strike", return_value=db.oi()))
         enter(
             patch.object(
                 module, "load_regime_context", return_value=db.regime_context()

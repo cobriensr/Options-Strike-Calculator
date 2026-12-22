@@ -4,7 +4,9 @@ Unit tests for pin_analysis.py pure functions.
 Covers:
   - compute_gamma_profile: gamma metrics from a strike-level snapshot
   - find_nearest_snapshot: timestamp proximity lookup
-  - compute_oi_pin: OI-based pin strike and concentration
+  - analyze_all_predictors, analyze_per_day_detail, key_findings: the printed
+    head-to-head, day detail and findings, which cover the gamma predictors
+    only (no OI pin, OI centroid or max pain row, column or block)
 
 Run:
     cd ml && .venv/Scripts/python -m pytest test_pin.py -v
@@ -14,7 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pin_analysis import compute_gamma_profile, compute_oi_pin, find_nearest_snapshot
+from pin_analysis import compute_gamma_profile, find_nearest_snapshot
 
 # ── Helpers ───────────────────────────────────────────────────
 
@@ -38,21 +40,6 @@ def _gamma_snapshot(
         "put_charm_oi": put_charm_oi if put_charm_oi is not None else [0.0] * n,
     }
     return pd.DataFrame(data)
-
-
-def _oi_snapshot(
-    strikes: list[float],
-    call_oi: list[float],
-    put_oi: list[float],
-) -> pd.DataFrame:
-    """Build a minimal DataFrame for compute_oi_pin."""
-    return pd.DataFrame(
-        {
-            "strike": strikes,
-            "call_oi": call_oi,
-            "put_oi": put_oi,
-        }
-    )
 
 
 # ── compute_gamma_profile ─────────────────────────────────────
@@ -483,168 +470,6 @@ class TestFindNearestSnapshot:
         assert ts.hour == 20 and ts.minute == 0
 
 
-# ── compute_oi_pin ────────────────────────────────────────────
-
-
-class TestComputeOiPin:
-    """Tests for compute_oi_pin."""
-
-    def test_empty_dataframe_returns_empty_dict(self):
-        """An empty OI snapshot must return {}."""
-        df = pd.DataFrame(columns=["strike", "call_oi", "put_oi"])
-        assert compute_oi_pin(df) == {}
-
-    def test_all_zero_oi_returns_empty_dict(self):
-        """When every OI value is zero, return {}."""
-        df = _oi_snapshot(
-            strikes=[5780, 5790, 5800, 5810, 5820],
-            call_oi=[0, 0, 0, 0, 0],
-            put_oi=[0, 0, 0, 0, 0],
-        )
-        assert compute_oi_pin(df) == {}
-
-    def test_pin_strike_is_highest_total_oi(self):
-        """oi_pin_strike must be the strike with the highest combined OI."""
-        df = _oi_snapshot(
-            strikes=[5780, 5790, 5800, 5810, 5820],
-            call_oi=[100, 200, 500, 300, 100],
-            put_oi=[50, 100, 400, 200, 50],
-        )
-        result = compute_oi_pin(df)
-        assert result["oi_pin_strike"] == 5800
-        assert result["oi_pin_total"] == 900  # 500 + 400
-
-    def test_oi_centroid_is_weighted_average(self):
-        """oi_centroid should be the total-OI-weighted average strike."""
-        df = _oi_snapshot(
-            strikes=[5790, 5810],
-            call_oi=[100, 100],
-            put_oi=[0, 0],
-        )
-        result = compute_oi_pin(df)
-        # Equal weights at 5790 and 5810 => centroid = 5800
-        assert result["oi_centroid"] == pytest.approx(5800.0)
-
-    def test_oi_centroid_skewed(self):
-        """Centroid pulls toward the heavier OI strike."""
-        df = _oi_snapshot(
-            strikes=[5790, 5800, 5810],
-            call_oi=[300, 100, 0],
-            put_oi=[0, 0, 0],
-        )
-        result = compute_oi_pin(df)
-        # centroid = (5790*300 + 5800*100) / 400 = 5792.5
-        assert result["oi_centroid"] == pytest.approx(5792.5)
-
-    def test_put_call_ratio(self):
-        """oi_put_call_ratio = total_puts / total_calls."""
-        df = _oi_snapshot(
-            strikes=[5790, 5800, 5810],
-            call_oi=[100, 200, 100],
-            put_oi=[200, 400, 200],
-        )
-        result = compute_oi_pin(df)
-        # total_calls = 400, total_puts = 800 => ratio = 2.0
-        assert result["oi_put_call_ratio"] == pytest.approx(2.0)
-
-    def test_put_call_ratio_zero_calls(self):
-        """When there are no calls, put_call_ratio should be 0.0."""
-        df = _oi_snapshot(
-            strikes=[5790, 5800],
-            call_oi=[0, 0],
-            put_oi=[100, 200],
-        )
-        result = compute_oi_pin(df)
-        assert result["oi_put_call_ratio"] == pytest.approx(0.0)
-
-    def test_oi_concentration_top3(self):
-        """oi_concentration = sum of top 3 total_oi / overall total."""
-        df = _oi_snapshot(
-            strikes=[5780, 5790, 5800, 5810, 5820],
-            call_oi=[10, 20, 50, 30, 10],
-            put_oi=[10, 20, 50, 30, 10],
-        )
-        result = compute_oi_pin(df)
-        # total_oi per strike: 20, 40, 100, 60, 20 => total = 240
-        # top 3: 100, 60, 40 = 200
-        # concentration = 200 / 240
-        assert result["oi_concentration"] == pytest.approx(200 / 240)
-
-    def test_oi_concentration_with_fewer_than_3_strikes(self):
-        """When there are <3 strikes, top3 is just all of them."""
-        df = _oi_snapshot(
-            strikes=[5800, 5810],
-            call_oi=[100, 50],
-            put_oi=[0, 0],
-        )
-        result = compute_oi_pin(df)
-        # Only 2 strikes; concentration = (100 + 50) / 150 = 1.0
-        assert result["oi_concentration"] == pytest.approx(1.0)
-
-    def test_nan_oi_treated_as_zero(self):
-        """NaN OI values should be filled to 0."""
-        df = _oi_snapshot(
-            strikes=[5790, 5800, 5810],
-            call_oi=[np.nan, 100, np.nan],
-            put_oi=[np.nan, 50, np.nan],
-        )
-        result = compute_oi_pin(df)
-        assert result["oi_pin_strike"] == 5800
-        assert result["oi_pin_total"] == 150
-
-    def test_result_keys_complete(self):
-        """All expected keys must be present."""
-        df = _oi_snapshot(
-            strikes=[5790, 5800, 5810],
-            call_oi=[100, 200, 100],
-            put_oi=[50, 100, 50],
-        )
-        result = compute_oi_pin(df)
-        expected_keys = {
-            "oi_pin_strike",
-            "oi_pin_total",
-            "oi_centroid",
-            "oi_put_call_ratio",
-            "oi_concentration",
-        }
-        assert set(result.keys()) == expected_keys
-
-    def test_pin_total_is_int(self):
-        """oi_pin_total should be an integer count."""
-        df = _oi_snapshot(
-            strikes=[5800],
-            call_oi=[1000],
-            put_oi=[500],
-        )
-        result = compute_oi_pin(df)
-        assert isinstance(result["oi_pin_total"], int)
-        assert result["oi_pin_total"] == 1500
-
-    def test_single_strike(self):
-        """A single-strike OI snapshot should produce valid results."""
-        df = _oi_snapshot(
-            strikes=[5800],
-            call_oi=[500],
-            put_oi=[300],
-        )
-        result = compute_oi_pin(df)
-        assert result["oi_pin_strike"] == pytest.approx(5800.0)
-        assert result["oi_pin_total"] == 800
-        assert result["oi_centroid"] == pytest.approx(5800.0)
-        assert result["oi_concentration"] == pytest.approx(1.0)
-
-    def test_tie_at_pin_strike(self):
-        """When two strikes have equal total OI, idxmax picks the first."""
-        df = _oi_snapshot(
-            strikes=[5790, 5800],
-            call_oi=[100, 100],
-            put_oi=[100, 100],
-        )
-        result = compute_oi_pin(df)
-        # idxmax returns first occurrence
-        assert result["oi_pin_strike"] == pytest.approx(5790.0)
-
-
 # ── High-level analysis functions ────────────────────────────
 
 
@@ -979,105 +804,34 @@ class TestAnalyzeDirectionalBias:
 from pin_analysis import analyze_all_predictors
 
 
-def _make_max_pain_df(dates: list, strikes: list[float] | None = None):
-    """Build a max_pain_df matching load_max_pain output format."""
-    if strikes is None:
-        strikes = [5800.0] * len(dates)
-    rows = []
-    for date, mp in zip(dates, strikes):
-        rows.append(
-            {
-                "date": date,
-                "max_pain_0dte": mp,
-                "max_pain_dist": abs(5800 - mp),
-                "spx_open": 5795.0,
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def _make_oi_df(dates: list):
-    """Build an oi_df matching load_oi_per_strike output format."""
-    rows = []
-    for date in dates:
-        for strike in [5780, 5790, 5800, 5810, 5820]:
-            rows.append(
-                {
-                    "date": date,
-                    "strike": float(strike),
-                    "call_oi": 500.0,
-                    "put_oi": 300.0,
-                    "total_oi": 800.0,
-                }
-            )
-    return pd.DataFrame(rows)
-
-
 class TestAnalyzeAllPredictors:
-    """Tests for analyze_all_predictors(df, max_pain_df, oi_df)."""
+    """Tests for analyze_all_predictors(df)."""
 
-    def test_runs_with_all_data(self, capsys):
-        """Runs without error when all three data sources present."""
+    def test_runs_without_error(self, capsys):
+        """Runs without error on valid data."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        oi_df = _make_oi_df(dates)
-        analyze_all_predictors(df, max_pain_df, oi_df)
-        captured = capsys.readouterr()
-        assert "ALL PREDICTORS HEAD-TO-HEAD" in captured.out
-
-    def test_runs_with_empty_max_pain(self, capsys):
-        """Runs without error when max_pain_df is empty."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        oi_df = _make_oi_df(dates)
-        analyze_all_predictors(df, pd.DataFrame(), oi_df)
-        captured = capsys.readouterr()
-        assert "ALL PREDICTORS HEAD-TO-HEAD" in captured.out
-
-    def test_runs_with_empty_oi(self, capsys):
-        """Runs without error when oi_df is empty."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        analyze_all_predictors(df, max_pain_df, pd.DataFrame())
-        captured = capsys.readouterr()
-        assert "ALL PREDICTORS HEAD-TO-HEAD" in captured.out
-
-    def test_runs_with_both_empty(self, capsys):
-        """Runs without error when both max_pain and OI are empty."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        analyze_all_predictors(df, pd.DataFrame(), pd.DataFrame())
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert "ALL PREDICTORS HEAD-TO-HEAD" in captured.out
 
     def test_prints_best_line(self, capsys):
         """Output should contain a 'Best:' line."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        oi_df = _make_oi_df(dates)
-        analyze_all_predictors(df, max_pain_df, oi_df)
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert "Best:" in captured.out
 
     def test_prints_per_day_winner(self, capsys):
         """Output should contain the per-day winner section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        oi_df = _make_oi_df(dates)
-        analyze_all_predictors(df, max_pain_df, oi_df)
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert "predictor won each day" in captured.out
 
     def test_prints_takeaway(self, capsys):
         """TAKEAWAY should be printed."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        oi_df = _make_oi_df(dates)
-        analyze_all_predictors(df, max_pain_df, oi_df)
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert "TAKEAWAY" in captured.out
 
@@ -1100,17 +854,14 @@ class TestAnalyzeAllPredictors:
                 }
             )
         df = pd.DataFrame(rows)
-        analyze_all_predictors(df, pd.DataFrame(), pd.DataFrame())
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert "No days with strike data" in captured.out
 
     def test_gamma_predictors_present_in_output(self, capsys):
         """All gamma predictor names should appear in output."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        oi_df = _make_oi_df(dates)
-        analyze_all_predictors(df, max_pain_df, oi_df)
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         for pred in [
             "Pos γ Peak",
@@ -1129,30 +880,19 @@ from pin_analysis import analyze_per_day_detail
 
 
 class TestAnalyzePerDayDetail:
-    """Tests for analyze_per_day_detail(df, max_pain_df)."""
+    """Tests for analyze_per_day_detail(df)."""
 
     def test_runs_without_error(self, capsys):
         """Runs without error with valid data."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        analyze_per_day_detail(df, max_pain_df)
-        captured = capsys.readouterr()
-        assert "RECENT DAY DETAIL" in captured.out
-
-    def test_runs_with_empty_max_pain(self, capsys):
-        """Runs without error when max_pain_df is empty."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        analyze_per_day_detail(df, pd.DataFrame())
+        analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "RECENT DAY DETAIL" in captured.out
 
     def test_limits_to_10_days(self, capsys):
         """With >10 days, should only show last 10."""
         df = _make_strike_df(n_days=15, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        analyze_per_day_detail(df, max_pain_df)
+        analyze_per_day_detail(df)
         captured = capsys.readouterr()
         # Count date lines in output (YYYY-MM-DD pattern)
         import re
@@ -1164,21 +904,10 @@ class TestAnalyzePerDayDetail:
     def test_prints_column_headers(self, capsys):
         """Output should contain column headers."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        analyze_per_day_detail(df, pd.DataFrame())
+        analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "Settle" in captured.out
         assert "Dist" in captured.out
-
-    def test_max_pain_dashes_when_missing(self, capsys):
-        """When max pain data is missing, show dashes."""
-        df = _make_strike_df(n_days=3, n_strikes=5)
-        analyze_per_day_detail(df, pd.DataFrame())
-        captured = capsys.readouterr()
-        # The dash character should appear for missing max pain values
-        lines = captured.out.split("\n")
-        # Check that some data lines contain the em-dash
-        data_lines = [line for line in lines if "2026-03" in line]
-        assert any("—" in line for line in data_lines)
 
 
 # ── key_findings ────────────────────────────────────────────
@@ -1188,69 +917,42 @@ from pin_analysis import key_findings
 
 
 class TestKeyFindings:
-    """Tests for key_findings(df, max_pain_df)."""
+    """Tests for key_findings(df)."""
 
     def test_runs_without_error(self, capsys):
         """Runs without error with valid data."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates)
-        key_findings(df, max_pain_df)
-        captured = capsys.readouterr()
-        assert "KEY FINDINGS" in captured.out
-
-    def test_runs_with_empty_max_pain(self, capsys):
-        """Runs without error when max_pain_df is empty."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "KEY FINDINGS" in captured.out
 
     def test_prints_prox_centroid_section(self, capsys):
         """Output should contain prox-weighted centroid section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "PROX-WEIGHTED CENTROID" in captured.out
 
     def test_prints_gamma_centroid_section(self, capsys):
         """Output should contain all-gamma centroid section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "ALL-GAMMA CENTROID" in captured.out
-
-    def test_prints_max_pain_section(self, capsys):
-        """Output should mention max pain."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df, pd.DataFrame())
-        captured = capsys.readouterr()
-        assert "MAX PAIN" in captured.out
 
     def test_prints_recommendation(self, capsys):
         """Output should contain a recommendation section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "RECOMMENDATION" in captured.out
 
     def test_prints_within_stats(self, capsys):
         """Output should show within +-10/+-20 stats."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "Within" in captured.out
-
-    def test_with_max_pain_data(self, capsys):
-        """When max pain data is present, it should appear in the output."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        max_pain_df = _make_max_pain_df(dates, [5800.0] * len(dates))
-        key_findings(df, max_pain_df)
-        captured = capsys.readouterr()
-        assert "MAX PAIN" in captured.out
-        # Should NOT say "No max pain data"
-        assert "No max pain data" not in captured.out
 
     def test_no_data_at_checkpoint(self, capsys):
         """When no T-30min snapshots, prints appropriate message."""
@@ -1271,9 +973,100 @@ class TestKeyFindings:
                 }
             )
         df = pd.DataFrame(rows)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "No data at T-30min" in captured.out
+
+
+# ── the removed predictors are not printed ──────────────────
+
+#: Labels of the predictors taken out of the head-to-head. The OI pin and OI
+#: centroid summed open interest over every expiry, and max pain was the
+#: nearest monthly's, so none of them measured the 0DTE expiry.
+_REMOVED_LABELS = ("OI Pin Strike", "OI Centroid", "Max Pain")
+
+#: Every row of section 4's table, in print order, and so every name its
+#: winner counts can show.
+_GAMMA_ROW_LABELS = [
+    "Pos γ Peak (pin)",
+    "Neg γ Peak (repel)",
+    "Abs γ Peak",
+    "All-γ Centroid",
+    "Pos-γ Centroid",
+    "Prox-wt Centroid",
+    "Charm-wt Centroid",
+]
+
+
+class TestRemovedPredictorsAreNotPrinted:
+    """Sections 4 and 5 and the key findings print only gamma predictors."""
+
+    N_DAYS = 5
+
+    def test_section_4_has_no_row_for_a_removed_predictor(self, capsys):
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        for label in _REMOVED_LABELS:
+            assert label not in out, label
+        # The header line names none of them either.
+        assert "oi pin" not in out.lower()
+        assert "max pain" not in out.lower()
+
+    def test_section_4_table_has_the_gamma_rows_and_nothing_else(self, capsys):
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+
+        analyze_all_predictors(df)
+
+        lines = capsys.readouterr().out.splitlines()
+        header = next(i for i, line in enumerate(lines) if "Predictor" in line)
+        table = []
+        for line in lines[header + 2 :]:  # past the header and its rule
+            if not line.strip():
+                break
+            table.append(line[2:24].strip())  # the name column
+        assert table == _GAMMA_ROW_LABELS
+
+    def test_the_winner_counts_run_over_the_gamma_methods_only(self, capsys):
+        """Every day has a gamma winner, so the counts add up to the days."""
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+
+        analyze_all_predictors(df)
+
+        won = [
+            line.split("  won ")
+            for line in capsys.readouterr().out.splitlines()
+            if "  won " in line and " days (" in line
+        ]
+        assert won
+        assert {name.strip() for name, _ in won} <= set(_GAMMA_ROW_LABELS)
+        assert sum(int(rest.split("/")[0]) for _, rest in won) == self.N_DAYS
+
+    def test_section_5_has_no_max_pain_column_or_its_distance(self, capsys):
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+
+        analyze_per_day_detail(df)
+
+        out = capsys.readouterr().out
+        assert "MaxPain" not in out
+        header = next(line for line in out.splitlines() if "Settle" in line)
+        assert header.split() == [
+            *("Date", "Settle", "+γ", "Peak", "Dist"),
+            *("-γ", "Peak", "Dist"),
+        ]
+
+    def test_the_key_findings_have_no_max_pain_block_or_candidate(self, capsys):
+        df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
+
+        key_findings(df)
+
+        out = capsys.readouterr().out
+        assert "MAX PAIN" not in out
+        assert "max pain" not in out.lower()
+        assert "build-features" not in out
+        assert "Best BWB anchor:" in out
 
 
 # ── gamma_concentration ─────────────────────────────────────
@@ -1432,7 +1225,7 @@ class TestGammaConcentration:
 
 from unittest.mock import MagicMock, patch
 
-from pin_analysis import load_max_pain, load_oi_per_strike, load_strike_data
+from pin_analysis import load_strike_data
 
 
 class TestLoadStrikeData:
@@ -1494,185 +1287,7 @@ class TestLoadStrikeData:
         engine_instance.dispose.assert_called_once()
 
 
-class TestLoadOiPerStrike:
-    """Tests for load_oi_per_strike (mocked DB)."""
-
-    @patch("pin_analysis.load_env")
-    def test_returns_empty_without_database_url(self, mock_env):
-        """Should return empty DataFrame when DATABASE_URL is missing."""
-        mock_env.return_value = {}
-        result = load_oi_per_strike()
-        assert isinstance(result, pd.DataFrame)
-        assert len(result) == 0
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_returns_empty_when_table_missing(self, mock_env, mock_engine):
-        """Should return empty DataFrame when oi_per_strike table doesn't exist."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        # First call: EXISTS check returns False
-        check_df = pd.DataFrame({0: [False]})
-        with patch("pin_analysis.pd.read_sql_query", return_value=check_df):
-            result = load_oi_per_strike()
-
-        assert len(result) == 0
-        engine_instance.dispose.assert_called_once()
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_returns_empty_on_exception(self, mock_env, mock_engine):
-        """Should return empty DataFrame on SQL exception."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        with patch(
-            "pin_analysis.pd.read_sql_query",
-            side_effect=Exception("DB error"),
-        ):
-            result = load_oi_per_strike()
-
-        assert len(result) == 0
-        engine_instance.dispose.assert_called_once()
-
-
-class TestLoadMaxPain:
-    """Tests for load_max_pain (mocked DB)."""
-
-    @patch("pin_analysis.load_env")
-    def test_returns_empty_without_database_url(self, mock_env):
-        """Should return empty DataFrame when DATABASE_URL is missing."""
-        mock_env.return_value = {}
-        result = load_max_pain()
-        assert isinstance(result, pd.DataFrame)
-        assert len(result) == 0
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_returns_dataframe_on_success(self, mock_env, mock_engine):
-        """Should return DataFrame with converted date column."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        fake_df = pd.DataFrame(
-            {
-                "date": ["2026-03-01", "2026-03-02"],
-                "max_pain_0dte": [5800.0, 5810.0],
-                "max_pain_dist": [5.0, 3.0],
-                "spx_open": [5795.0, 5807.0],
-            }
-        )
-
-        with patch("pin_analysis.pd.read_sql_query", return_value=fake_df):
-            result = load_max_pain()
-
-        assert len(result) == 2
-        assert pd.api.types.is_datetime64_any_dtype(result["date"])
-        engine_instance.dispose.assert_called_once()
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_returns_empty_on_exception(self, mock_env, mock_engine):
-        """Should return empty DataFrame on SQL exception."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        with patch(
-            "pin_analysis.pd.read_sql_query",
-            side_effect=Exception("DB error"),
-        ):
-            result = load_max_pain()
-
-        assert len(result) == 0
-        engine_instance.dispose.assert_called_once()
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_returns_empty_when_no_rows(self, mock_env, mock_engine):
-        """Should return empty DataFrame when query returns 0 rows."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        empty_df = pd.DataFrame(
-            columns=["date", "max_pain_0dte", "max_pain_dist", "spx_open"]
-        )
-
-        with patch("pin_analysis.pd.read_sql_query", return_value=empty_df):
-            result = load_max_pain()
-
-        assert len(result) == 0
-
-
 # ── Additional edge-case tests for uncovered branches ───────
-
-
-class TestLoadOiPerStrikeSuccess:
-    """Tests for the successful load path in load_oi_per_strike."""
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_successful_load_returns_data(self, mock_env, mock_engine):
-        """When table exists and has data, return converted DataFrame."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        # First call: EXISTS check returns True
-        check_df = pd.DataFrame({0: [True]})
-        # Second call: actual data
-        data_df = pd.DataFrame(
-            {
-                "date": ["2026-03-01", "2026-03-01"],
-                "strike": [5800.0, 5810.0],
-                "call_oi": [500.0, 300.0],
-                "put_oi": [200.0, 400.0],
-                "total_oi": [700.0, 700.0],
-            }
-        )
-
-        with patch(
-            "pin_analysis.pd.read_sql_query",
-            side_effect=[check_df, data_df],
-        ):
-            result = load_oi_per_strike()
-
-        assert len(result) == 2
-        assert pd.api.types.is_datetime64_any_dtype(result["date"])
-        engine_instance.dispose.assert_called_once()
-
-    @patch("pin_analysis.make_engine")
-    @patch("pin_analysis.load_env")
-    def test_empty_table_returns_empty(self, mock_env, mock_engine):
-        """When table exists but has no rows, return empty DataFrame."""
-        mock_env.return_value = {"DATABASE_URL": "postgresql://fake"}
-
-        engine_instance = MagicMock()
-        mock_engine.return_value = engine_instance
-
-        check_df = pd.DataFrame({0: [True]})
-        empty_df = pd.DataFrame(
-            columns=["date", "strike", "call_oi", "put_oi", "total_oi"]
-        )
-
-        with patch(
-            "pin_analysis.pd.read_sql_query",
-            side_effect=[check_df, empty_df],
-        ):
-            result = load_oi_per_strike()
-
-        assert len(result) == 0
 
 
 class TestAnalyzeDirectionalBiasNonPredictive:
@@ -1832,31 +1447,9 @@ class TestAnalyzeAllPredictorsEmptyProfile:
                         }
                     )
         df = pd.DataFrame(rows)
-        analyze_all_predictors(df, pd.DataFrame(), pd.DataFrame())
+        analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert "No days with strike data" in captured.out
-
-    def test_oi_with_zero_oi_at_dates(self, capsys):
-        """When OI data exists but compute_oi_pin returns empty."""
-        df = _make_strike_df(n_days=5, n_strikes=5)
-        dates = sorted(df["date"].unique())
-        # Build OI df with all zeros (so compute_oi_pin returns {})
-        oi_rows = []
-        for date in dates:
-            for strike in [5780, 5790, 5800, 5810, 5820]:
-                oi_rows.append(
-                    {
-                        "date": date,
-                        "strike": float(strike),
-                        "call_oi": 0.0,
-                        "put_oi": 0.0,
-                        "total_oi": 0.0,
-                    }
-                )
-        oi_df = pd.DataFrame(oi_rows)
-        analyze_all_predictors(df, pd.DataFrame(), oi_df)
-        captured = capsys.readouterr()
-        assert "ALL PREDICTORS HEAD-TO-HEAD" in captured.out
 
 
 class TestAnalyzePerDayDetailFallback:
@@ -1883,7 +1476,7 @@ class TestAnalyzePerDayDetailFallback:
                     }
                 )
         df = pd.DataFrame(rows)
-        analyze_per_day_detail(df, pd.DataFrame())
+        analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "RECENT DAY DETAIL" in captured.out
         # Should still produce date lines
@@ -1909,7 +1502,7 @@ class TestAnalyzePerDayDetailFallback:
                     }
                 )
         df = pd.DataFrame(rows)
-        analyze_per_day_detail(df, pd.DataFrame())
+        analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "RECENT DAY DETAIL" in captured.out
         # No date lines in output since all days skipped
@@ -1938,7 +1531,7 @@ class TestAnalyzePerDayDetailFallback:
                     }
                 )
         df = pd.DataFrame(rows)
-        analyze_per_day_detail(df, pd.DataFrame())
+        analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "RECENT DAY DETAIL" in captured.out
 
@@ -1966,18 +1559,18 @@ class TestKeyFindingsEmptyProfile:
                     }
                 )
         df = pd.DataFrame(rows)
-        key_findings(df, pd.DataFrame())
+        key_findings(df)
         captured = capsys.readouterr()
         assert "No data at T-30min" in captured.out
 
 
-# ── training_features reads keep only complete days ─────────
+# ── the training_features read keeps only complete days ─────
 
 
 def _sqlite_training_features(table: pd.DataFrame):
     """An in-memory SQLite engine holding `table` as training_features.
 
-    The two reads are plain SELECTs, so the real query text runs on it and the
+    The read is a plain SELECT, so the real query text runs on it and the
     filter in its WHERE clause is exercised, not mocked. No database is reached.
     """
     from sqlalchemy import create_engine
@@ -1985,62 +1578,6 @@ def _sqlite_training_features(table: pd.DataFrame):
     engine = create_engine("sqlite://")
     table.to_sql("training_features", engine, index=False)
     return engine
-
-
-#: 0.08 and 0.79 are below the threshold, 0.80 is at it, None has none.
-_COMPLETENESS = [0.08, 0.79, 0.80, 0.95, None]
-
-
-class TestMaxPainKeepsCompleteDays:
-    """load_max_pain only lends max pain to the strike-data days.
-
-    A day below 80% completeness is left out of it, so that day has no max
-    pain value in the head-to-head, and the other predictors keep it.
-    """
-
-    def test_drops_rows_below_080_and_keeps_080(self):
-        dates = pd.date_range("2026-01-26", periods=5, freq="B")
-        engine = _sqlite_training_features(
-            pd.DataFrame(
-                {
-                    "date": dates.strftime("%Y-%m-%d"),
-                    "max_pain_0dte": [5800.0, 5805.0, 5810.0, 5815.0, 5820.0],
-                    "max_pain_dist": 5.0,
-                    "spx_open": 5800.0,
-                    "feature_completeness": _COMPLETENESS,
-                }
-            )
-        )
-
-        with (
-            patch("pin_analysis.load_env", return_value={"DATABASE_URL": "x"}),
-            patch("pin_analysis.make_engine", return_value=engine),
-        ):
-            result = load_max_pain()
-
-        assert list(result["date"]) == [dates[2], dates[3]]
-        assert list(result["max_pain_0dte"]) == [5810.0, 5815.0]
-
-    def test_still_leaves_out_a_day_with_no_max_pain(self):
-        engine = _sqlite_training_features(
-            pd.DataFrame(
-                {
-                    "date": ["2026-03-02", "2026-03-03"],
-                    "max_pain_0dte": [None, 5800.0],
-                    "max_pain_dist": 5.0,
-                    "spx_open": 5800.0,
-                    "feature_completeness": [0.95, 0.95],
-                }
-            )
-        )
-
-        with (
-            patch("pin_analysis.load_env", return_value={"DATABASE_URL": "x"}),
-            patch("pin_analysis.make_engine", return_value=engine),
-        ):
-            result = load_max_pain()
-
-        assert list(result["max_pain_0dte"]) == [5800.0]
 
 
 class TestRegimeContextKeepsCompleteDays:
