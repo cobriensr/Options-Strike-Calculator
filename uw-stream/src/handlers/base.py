@@ -658,7 +658,7 @@ class Handler(ABC):
         #     task, and at concurrency 1 the consumer has returned. Close the hand-back
         #     here too, so a write made from now on, this method's own final flush or
         #     whatever a subclass writes after ``super()._drain_inner()`` returns (the
-        #     night hold's held write, Periscope's finalize), is lost as today if it
+        #     night hold's held write, Periscope's writer), is lost as today if it
         #     fails (``_takes_hold``): nothing would collect a hand-back made then. No
         #     ``await`` between these lines, so the deadline handler in ``drain()``
         #     sees each row in ``_handed_back`` or in ``_batch``, never both or neither.

@@ -948,29 +948,31 @@ class PeriscopeHandler(Handler):
         return flushed
 
     async def drain(self, deadline_s: float = DRAIN_DEADLINE_S) -> int:
-        """The base drain, then stop a writer it left running.
+        """The base drain, then count the jobs it left and stop a writer it left running.
 
-        A writer is still running only when the deadline hit while it wrote or waited (or
-        ``_drain_inner`` raised): the base abandons the inner drain at the deadline and does
-        not await it. The jobs the writer would not reach are counted in ``lost_rows`` (the
-        queued ones, and the one being written) and logged, and the writer is cancelled,
-        not awaited: a write stuck in asyncpg can take longer than the deadline to unwind,
-        and ``close_pool`` is bounded at 1 s as it is for a flush the base abandons. The
-        base's own "drain deadline hit" event counts frames, so it shows ``lost_rows: 0``
-        for Periscope; read this line beside it.
+        A normal drain leaves nothing: ``_drain_inner`` joined the queue and stopped the
+        writer. A job is left only when the deadline hit (or ``_drain_inner`` raised): the
+        base abandons the inner drain there and does not await it. Those jobs, the queued
+        ones and the one being written, are counted in ``lost_rows`` and logged, whatever
+        the writer's state: a writer that died with jobs queued, before ``_drain_inner``
+        reached the point where it starts it again, loses them just the same. A writer still
+        running is then cancelled, not awaited: a write stuck in asyncpg can take longer
+        than the deadline to unwind, and ``close_pool`` is bounded at 1 s as it is for a
+        flush the base abandons. The base's own "drain deadline hit" event counts frames, so
+        it shows ``lost_rows: 0`` for Periscope; read this line beside it.
         """
         try:
             return await super().drain(deadline_s)
         finally:
+            abandoned = self._writes.qsize() + (1 if self._writing else 0)
+            if abandoned:
+                state.handler(self.name).lost_rows += abandoned
+                log.warning(
+                    "periscope writes abandoned at drain deadline",
+                    extra={"channel": self.name, "jobs": abandoned},
+                )
             writer = self._writer
             if writer is not None and not writer.done():
-                abandoned = self._writes.qsize() + (1 if self._writing else 0)
-                if abandoned:
-                    state.handler(self.name).lost_rows += abandoned
-                    log.warning(
-                        "periscope writes abandoned at drain deadline",
-                        extra={"channel": self.name, "jobs": abandoned},
-                    )
                 writer.cancel()
 
 

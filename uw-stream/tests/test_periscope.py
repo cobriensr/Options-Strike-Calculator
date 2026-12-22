@@ -1338,6 +1338,32 @@ async def test_a_drain_deadline_with_an_idle_writer_abandons_no_job(
     assert state.handler(handler.name).lost_rows == 0
 
 
+async def test_a_drain_deadline_counts_the_jobs_a_dead_writer_left_queued(
+    handler, clock, upsert, service_log_records
+):
+    await handler._flush(_minutes(handler, clock, 0, 2))  # two jobs queued, the writer not yet run
+    writer = handler._writer
+    assert writer is not None
+    writer.cancel()
+    await _finished(writer)
+    assert writer.cancelled()
+    assert handler._writes.qsize() == 2
+    # ``_stopped`` is never set (run() was never started), so the base drain waits on it until
+    # the deadline, before ``_drain_inner`` reaches the point where it restarts the writer.
+
+    assert await asyncio.wait_for(handler.drain(deadline_s=0.1), timeout=5.0) == 0
+
+    upsert.assert_not_awaited()  # nothing was written: the writer was never started again
+    (line,) = [
+        r
+        for r in service_log_records
+        if r.getMessage() == "periscope writes abandoned at drain deadline"
+    ]
+    assert line.levelno == logging.WARNING
+    assert line.jobs == 2
+    assert state.handler(handler.name).lost_rows == 2
+
+
 async def test_drain_inner_returns_with_the_writer_ended(handler, upsert):
     await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))  # written: the writer is idle
     assert handler._writer is not None and not handler._writer.done()

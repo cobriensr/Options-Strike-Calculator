@@ -841,8 +841,8 @@ queue full: the oldest queued snapshot's Neon write dropped`, with
 is rate-limited, so a long stall logs the first drop of each window, and the
 suppressed count follows. It sends no Sentry event of its own: the drop
 reporter's backpressure event (`component=backpressure`, `handler=periscope`,
-rule 6347141) emails the rise in `lost_rows`, so one drop is one email. The gap is
-in `ws_periscope_snapshots` only; the board is in R2.
+rule 6347141) emails the rise in `lost_rows`, so a drop never adds a second email.
+The gap is in `ws_periscope_snapshots` only; the board is in R2.
 
 **What the lines say.** `periscope snapshot finalized` has `written=queued` for a
 snapshot inside the Neon window (the write is queued, not yet made) and
@@ -862,13 +862,15 @@ queue, finalizes the snapshots still in flight (reason `drain`; both only queue
 jobs), logs `periscope drain` with `inflight_snapshots` and `queued_jobs` (the jobs
 already queued when the drain began), and waits for the writer to write every job
 inside `DRAIN_DEADLINE_S` (30 s). A write already in progress when the drain
-begins finishes as it started, retries included, so it can take up to about 20 s of
-the 30. The writer is stopped after the last job. At the deadline the writer is
-cancelled instead, and the jobs it did not reach, the queued ones plus the one
-being written, are added to `lost_rows` and logged as `periscope writes abandoned
-at drain deadline`, with `jobs`. The base drain's `drain deadline hit` event counts
-frames, not jobs, so its `lost_rows` is 0 for Periscope: read the abandoned-jobs
-line beside it.
+begins finishes as it started, retries included: up to about 20 s on a refused
+connection; on a Neon that accepts the connection and never answers, each attempt
+costs the 30 s `command_timeout`, so it runs into the deadline, below. The writer
+is stopped after the last job. At the deadline a running writer is cancelled
+instead, and the jobs not written, the queued ones plus the one being written, are
+added to `lost_rows` and logged as `periscope writes abandoned at drain deadline`,
+with `jobs`; that holds when the writer had died with jobs queued, too. The base
+drain's `drain deadline hit` event counts frames, not jobs, so its `lost_rows` is 0
+for Periscope: read the abandoned-jobs line beside it.
 
 **On and off.** The archive never keeps the service from booting.
 
