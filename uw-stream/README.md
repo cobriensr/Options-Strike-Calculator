@@ -813,19 +813,62 @@ each snapshot when it finalizes, and `main.py` starts it (`_start_archive`) and
 stops it (`_shutdown`). Spec: "Phase 2: the raw board in R2" in
 `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`.
 
-**The Neon write.** The snapshot upsert (`db.upsert_periscope_snapshot`, called
-from `PeriscopeHandler._write`) runs inside `db.refusal_retry()`. A refused
+**The Neon write.** A writer task makes it, not the code that folds frames. A
+snapshot that finalizes inside the Neon window is handed to the archive first;
+then one write job (the header and the front two expiries' rows) goes on the
+writer's queue and the fold goes on, so a slow or hung Neon never holds the fold,
+the reaper or the R2 hand-off. The queue holds `PERISCOPE_WRITE_QUEUE_SIZE` (8)
+jobs, about eight minutes of a Neon that has stopped answering. The writer takes
+the jobs in order, so a snapshot that is re-opened and finalized again is written
+after its first version. It starts with the first job and again with the next one
+if it ended; it runs in a copy of the context saved when the handler was built,
+so the retry mode of the code that queued a job never reaches it.
+
+The upsert (`db.upsert_periscope_snapshot`, called from
+`PeriscopeHandler._write_job`) runs inside `db.refusal_retry()`. A refused
 connection is retried for about 20 s (sleeps of 0.5, 1, 2, then 4 s) before the
 snapshot counts as lost, with a `lost_rows` count and a Sentry exception tagged
 `stage=periscope_write`. A `TimeoutError` keeps the default rule of 3 attempts
-that ended in a timeout. A drain still makes one attempt: `db.single_attempt()`
-wins over `refusal_retry()`, because the drain has a fixed deadline. On a Neon
-restart the retry can stall the handler's fold for up to about 20 s. Its queue
-holds `PERISCOPE_QUEUE_SIZE` (64) frames and a snapshot is about 17 frames a
-minute, so the queue covers the stall. A drain that arrives while the consumer
-is mid-retry on a snapshot write waits for that write, up to about 20 s of its
-30 s deadline (`DRAIN_DEADLINE_S`), before its own final flush. The wait was
-about 2 s before.
+that ended in a timeout. The retry delays the writer only: the handler's queue
+(`PERISCOPE_QUEUE_SIZE`, 64 frames) no longer has to cover it. A Neon that
+accepts the connection and never answers costs the writer about 182 s a job.
+
+**When Neon stalls longer than the queue.** A full queue drops the oldest queued
+job: the newest minute matters most to a live reader, and R2 already holds every
+snapshot. The drop adds 1 to `lost_rows` and logs the warning `periscope write
+queue full: the oldest queued snapshot's Neon write dropped`, with
+`kind=periscope_write_dropped`, `ticker` and the dropped `snapshot_ts`. The line
+is rate-limited, so a long stall logs the first drop of each window, and the
+suppressed count follows. It sends no Sentry event of its own: the drop
+reporter's backpressure event (`component=backpressure`, `handler=periscope`,
+rule 6347141) emails the rise in `lost_rows`, so one drop is one email. The gap is
+in `ws_periscope_snapshots` only; the board is in R2.
+
+**What the lines say.** `periscope snapshot finalized` has `written=queued` for a
+snapshot inside the Neon window (the write is queued, not yet made) and
+`written=outside` for one outside it. The writer logs `periscope snapshot
+written` for each job it finishes, with `ticker`, `snapshot_ts`, `outcome` (`yes`,
+`no (guard)` when the stored version won, or `no (db error)`), `seconds` (the
+write) and `waited_s` (the job's wait in the queue). `write_count` rises when the
+writer lands a snapshot, not at the finalize. `stage=periscope_writer` is a bug in
+a job outside the database call (the writer goes on); `stage=periscope_writer_died`
+is the writer task ending on an exception (the next job starts it again). Neither
+carries an `alert` tag.
+
+**Drain.** `drain` first sets the writer to one attempt per job (`db.single_attempt()`
+wins over `refusal_retry()`, because the drain has a fixed deadline), so the jobs
+the handler's own flush queues are single attempts too. It flushes the handler
+queue, finalizes the snapshots still in flight (reason `drain`; both only queue
+jobs), logs `periscope drain` with `inflight_snapshots` and `queued_jobs` (the jobs
+already queued when the drain began), and waits for the writer to write every job
+inside `DRAIN_DEADLINE_S` (30 s). A write already in progress when the drain
+begins finishes as it started, retries included, so it can take up to about 20 s of
+the 30. The writer is stopped after the last job. At the deadline the writer is
+cancelled instead, and the jobs it did not reach, the queued ones plus the one
+being written, are added to `lost_rows` and logged as `periscope writes abandoned
+at drain deadline`, with `jobs`. The base drain's `drain deadline hit` event counts
+frames, not jobs, so its `lost_rows` is 0 for Periscope: read the abandoned-jobs
+line beside it.
 
 **On and off.** The archive never keeps the service from booting.
 
@@ -947,6 +990,9 @@ below.
 - `periscope snapshot finalized` now has an `archive_key` field: the key the
   snapshot was queued under, or `null` when it was not queued (no archive, the
   archive refused it, or `submit` raised).
+- The Neon writer's lines (`periscope snapshot written`, `periscope drain`,
+  `periscope writes abandoned at drain deadline`, and the `periscope_write_dropped`
+  warning) are under "The Neon write", above.
 
 **Sentry.** Rule 6476937 emails every event whose `alert` tag starts with
 `periscope_`, so each of these three emails the owner:

@@ -225,7 +225,7 @@ def refusal_retry() -> Iterator[None]:
     """Retry a refusal for up to ``CONNECTION_RETRY_BUDGET_S``; a timeout keeps 3 attempts.
 
     Meant for the three writes that cannot hold a batch through an outage: the
-    Periscope snapshot upsert in ``PeriscopeHandler._write`` and the bodies of
+    Periscope snapshot upsert in ``PeriscopeHandler._write_job`` and the bodies of
     ``FuturesTradesHandler._write_rows`` and ``FuturesBlocksHandler._write_rows``. A
     Neon restart or a compute waking from suspend refuses connections for longer than
     the default policy's ~2 s of retry covers, and those writes have nowhere to wait.

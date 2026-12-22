@@ -5,8 +5,11 @@ Spec: docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md, "Phase 1
 The database write is mocked at its module boundary (``db.upsert_periscope_snapshot``,
 whose SQL has its own tests in test_db_bulk.py), the clock through the module's
 ``_now`` and the timestamp plausibility bound through ``utils.timestamps._now_ms``.
-The R2 archive (src/archive.py, tested in test_archive.py) is a recording fake that
-main would bind to ``handler.archive``; these tests cover what the handler hands it.
+The write runs on the handler's writer task, so a test that reaches a finalize through
+``_flush``, ``_on_tick`` or the reaper waits for it with ``_feed`` or ``_settle`` before it
+asserts on the patched helper. The R2 archive (src/archive.py, tested in test_archive.py)
+is a recording fake that main would bind to ``handler.archive``; these tests cover what
+the handler hands it.
 Frames are built by hand in the documented shape:
 
     ["periscope:SPX", {"ticker": "SPX", "timestamp": <ms>, "total_rows": N,
@@ -21,7 +24,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
+import time
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -198,8 +204,25 @@ def _taken(h: PeriscopeHandler, payloads: list[dict]) -> list[tuple]:
     return frames
 
 
+# A write that has not finished by now never will: a failed test, not a slow one.
+_SETTLE_TIMEOUT_S = 5.0
+
+
+async def _settle(h: PeriscopeHandler) -> None:
+    """Wait until the writer has finished every job queued so far.
+
+    For a test that reaches ``_finalize`` through ``_on_tick`` or the reaper, whose callers
+    queue the write and return.
+    """
+    await asyncio.wait_for(h._writes.join(), timeout=_SETTLE_TIMEOUT_S)
+
+
 async def _feed(h: PeriscopeHandler, payloads: list[dict]) -> int:
-    return await h._flush(_taken(h, payloads))
+    """Fold the payloads as one flush, wait for the writer, and return the snapshots it wrote."""
+    before = state.handler(h.name).write_count
+    await h._flush(_taken(h, payloads))
+    await _settle(h)
+    return state.handler(h.name).write_count - before
 
 
 def _header(call) -> dict:
@@ -212,6 +235,11 @@ def _expiry_rows(call) -> list[dict]:
 
 def _finalized_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
     return [r for r in records if r.getMessage() == "periscope snapshot finalized"]
+
+
+def _written_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    """The writer's line, one for each job it finished."""
+    return [r for r in records if r.getMessage() == "periscope snapshot written"]
 
 
 def _alerts(sentry: SimpleNamespace, alert: str) -> list:
@@ -239,8 +267,10 @@ async def test_complete_snapshot_written_with_front_two_sorted_arrays(handler, c
     last_received = frames[-1][5]
     assert last_received == _T0 + timedelta(seconds=0.16)
 
-    assert await handler._flush(frames) == 1
+    assert await handler._flush(frames) == 0  # the writer task writes it, and counts it
+    await _settle(handler)
 
+    assert state.handler(handler.name).write_count == 1
     upsert.assert_awaited_once()
     call = upsert.await_args_list[0]
     assert _header(call) == {
@@ -295,8 +325,10 @@ async def test_snapshot_split_across_two_flushes_finalizes_once(handler, upsert)
     frames = _taken(handler, _delivery(TS, _TUESDAY_BOARD, 17))
 
     assert await handler._flush(frames[:8]) == 0
+    await _settle(handler)
     upsert.assert_not_awaited()
-    assert await handler._flush(frames[8:]) == 1
+    assert await handler._flush(frames[8:]) == 0
+    await _settle(handler)
 
     upsert.assert_awaited_once()
     header = _header(upsert.await_args_list[0])
@@ -328,6 +360,7 @@ async def test_reaper_finalizes_stale_on_tick(handler, clock, upsert):
 
     clock.advance(181)
     await handler._on_tick()
+    await _settle(handler)
 
     upsert.assert_awaited_once()
     header = _header(upsert.await_args_list[0])
@@ -344,6 +377,7 @@ async def test_every_row_but_no_closing_frame_is_incomplete(handler, clock, upse
     clock.advance(181)
 
     await handler._on_tick()
+    await _settle(handler)
 
     header = _header(upsert.await_args_list[0])
     assert header["received_rows"] == header["total_rows"] == 36
@@ -367,6 +401,7 @@ async def test_reaper_runs_at_the_start_of_every_flush(handler, clock, upsert):
 
     # A frame of an unrelated, older key: nothing to add, but the reaper still runs.
     await handler._flush([])
+    await _settle(handler)
 
     upsert.assert_awaited_once()
     assert _header(upsert.await_args_list[0])["finalize_reason"] == "stale"
@@ -419,6 +454,7 @@ async def test_reaper_cut_replay_then_tail_completes_by_merge(handler, clock, up
     await _feed(handler, payloads[:10])
     clock.advance(181)
     await handler._on_tick()
+    await _settle(handler)
     cut = _header(upsert.await_args_list[0])
     assert cut["finalize_reason"] == "stale"
     assert cut["complete"] is False
@@ -572,7 +608,12 @@ async def test_finalized_snapshot_logs_one_line_with_the_counts(
 
     (line,) = _finalized_lines(service_log_records)
     assert line.levelno == logging.INFO
-    assert (line.ticker, line.reason, line.complete, line.written) == ("SPX", "closed", True, "yes")
+    assert (line.ticker, line.reason, line.complete, line.written) == (
+        "SPX",
+        "closed",
+        True,
+        "queued",
+    )
     assert (line.total, line.received, line.invalid, line.repeated) == (36, 36, 0, 0)
     assert (line.nonzero, line.stored, line.expiries, line.frames) == (24, 16, 3, 17)
     assert line.frame_problems == 0
@@ -584,8 +625,8 @@ async def test_guard_rejection_counts_nothing_and_says_so(handler, upsert, servi
 
     assert await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)) == 0
 
-    (line,) = _finalized_lines(service_log_records)
-    assert line.written == "no (guard)"
+    (line,) = _written_lines(service_log_records)
+    assert line.outcome == "no (guard)"
     assert state.handler(handler.name).lost_rows == 0
 
 
@@ -633,8 +674,10 @@ async def test_outside_window_makes_no_db_call(handler, upsert, service_log_reco
 
     upsert.assert_not_awaited()
     (line,) = _finalized_lines(service_log_records)
-    assert line.written == "no (outside window)"
+    assert line.written == "outside"
     assert line.complete is True
+    assert handler._writes.empty()
+    assert _written_lines(service_log_records) == []
     assert state.handler(handler.name).write_count == 0
 
 
@@ -751,7 +794,7 @@ async def test_the_snapshot_write_runs_inside_refusal_retry(handler, upsert):
 
 
 async def test_the_reaper_write_runs_inside_refusal_retry(handler, clock, upsert):
-    """Every path to the write goes through ``_write``, so the reaper's does too."""
+    """Every path to the write goes through the writer's ``_write_job``, so the reaper's does too."""
     await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)[:5])
     seen: list[tuple[bool, bool, bool]] = []
 
@@ -763,6 +806,7 @@ async def test_the_reaper_write_runs_inside_refusal_retry(handler, clock, upsert
     clock.advance(181)
 
     await handler._on_tick()
+    await _settle(handler)
 
     assert seen == [(True, False, False)]
 
@@ -804,7 +848,8 @@ async def test_a_refused_connection_is_retried_for_about_20_s_before_the_snapsho
     monkeypatch.setattr(db.asyncio, "sleep", sleep)
     clock.advance(181)
 
-    await h._on_tick()  # the reaper writes the snapshot that went quiet; nothing raises
+    await h._on_tick()  # the reaper queues the snapshot that went quiet; nothing raises
+    await _settle(h)  # the writer makes the attempts
 
     assert pool.acquire.call_count == 8
     assert [call.args[0] for call in sleep.await_args_list] == [0.5, 1.0, 2.0, 4.0, 4.0, 4.0, 4.0]
@@ -838,6 +883,496 @@ async def test_drain_logs_how_many_snapshots_were_in_flight(handler, upsert, ser
     lines = [r for r in service_log_records if r.getMessage() == "periscope drain"]
     (line,) = lines
     assert line.inflight_snapshots == 1
+    assert line.queued_jobs == 0
+
+
+# ----------------------------------------------------------------------
+# The writer task
+# ----------------------------------------------------------------------
+
+
+def _hang_writes(upsert: AsyncMock) -> tuple[asyncio.Event, asyncio.Event]:
+    """Make the patched write wait for ``release``: ``(entered, release)``.
+
+    ``entered`` is set when a write begins, so a test can wait until the writer holds its
+    first job. Once ``release`` is set every write, queued or not, returns at once.
+    """
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def _hang(header, expiry_rows):
+        entered.set()
+        await release.wait()
+        return True
+
+    upsert.side_effect = _hang
+    return entered, release
+
+
+def _record_retry_policy(upsert: AsyncMock) -> list[tuple[bool, bool, bool]]:
+    """Make the patched write record ``(refusal, connection_only, single)`` on each call."""
+    seen: list[tuple[bool, bool, bool]] = []
+
+    async def _record(header, expiry_rows):
+        seen.append(retry_policy())
+        return True
+
+    upsert.side_effect = _record
+    return seen
+
+
+def _minutes(h: PeriscopeHandler, clock: _Clock, first: int, count: int) -> list[tuple]:
+    """The frames of ``count`` complete snapshots, stamped ``first``, ``first + 1``, ... minutes
+    after ``_SNAP``, 17 frames each. Moves the clock past the last stamp, so none is rejected as
+    stamped in the future."""
+    clock.now = _T0 + timedelta(minutes=first + count)
+    payloads: list[dict] = []
+    for minute in range(first, first + count):
+        payloads += _delivery(TS + minute * 60_000, _TUESDAY_BOARD, 17)
+    return _taken(h, payloads)
+
+
+def _minute_ts(minute: int) -> datetime:
+    return _SNAP + timedelta(minutes=minute)
+
+
+async def _until(predicate: Callable[[], bool], what: str) -> None:
+    """Yield to the loop until ``predicate`` holds. Bounded, so a failure reads as one."""
+    for _ in range(1000):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    pytest.fail(f"never became true: {what}")
+
+
+async def _finished(task: asyncio.Task) -> None:
+    """Wait for a task to end, without cancelling it or raising what it raised.
+
+    Bounded, so a task that does not end (a cancel swallowed, a writer not cancelled) is a
+    failed assertion and not a test that never returns.
+    """
+    _done, pending = await asyncio.wait({task}, timeout=_SETTLE_TIMEOUT_S)
+    assert not pending, f"{task.get_name()} is still running"
+
+
+async def _flush_bounded(h: PeriscopeHandler, frames: list[tuple]) -> None:
+    """``_flush`` that fails after 2 s, for a test whose write may hang: a fold held up by
+    the write is the failure the writer task removes."""
+    await asyncio.wait_for(h._flush(frames), timeout=2.0)
+
+
+async def test_hung_write_does_not_stop_the_fold(handler, archive, clock, upsert):
+    entered, release = _hang_writes(upsert)
+    try:
+        # A write that never returns used to hold ``_flush`` with it: three snapshots'
+        # frames could not be folded, and the archive saw none of them.
+        await _flush_bounded(handler, _minutes(handler, clock, 0, 3))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        assert [s.metadata["complete"] for s in archive.submitted] == ["true"] * 3
+        assert handler._tickers["SPX"].inflight == {}
+        assert upsert.await_count == 1  # job 1 is in its write
+        assert handler._writes.qsize() == 2  # jobs 2 and 3 wait behind it
+    finally:
+        release.set()
+    await _settle(handler)
+
+    assert upsert.await_count == 3
+    assert state.handler(handler.name).write_count == 3
+
+
+async def test_jobs_are_written_in_queue_order(handler, clock, upsert):
+    entered, release = _hang_writes(upsert)
+    first, second, third = (
+        _delivery(TS + minute * 60_000, _TUESDAY_BOARD, 17) for minute in range(3)
+    )
+    try:
+        await _flush_bounded(handler, _taken(handler, [*first, *second, *third[:5]]))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)  # job 1 holds the writer
+        clock.advance(181)
+        await asyncio.wait_for(
+            handler._on_tick(), timeout=2.0
+        )  # the third, cut short, finalizes stale: job 3
+        await _flush_bounded(
+            handler, _taken(handler, third)
+        )  # the replay re-opens and closes it: job 4
+        assert handler._writes.qsize() == 3  # jobs 2, 3 and 4 wait behind job 1
+    finally:
+        release.set()
+    await _settle(handler)
+
+    headers = [_header(c) for c in upsert.await_args_list]
+    assert [h["snapshot_ts"] for h in headers] == [
+        _minute_ts(0),
+        _minute_ts(1),
+        _minute_ts(2),
+        _minute_ts(2),
+    ]
+    assert [h["finalize_reason"] for h in headers] == ["closed", "closed", "stale", "closed"]
+    assert [h["complete"] for h in headers] == [True, True, False, True]
+
+
+async def test_full_queue_drops_the_oldest_job(handler, clock, upsert, sentry, monkeypatch):
+    limiter = MagicMock()
+    monkeypatch.setattr(periscope, "rate_limited_log", limiter)
+    entered, release = _hang_writes(upsert)
+    try:
+        await _flush_bounded(handler, _minutes(handler, clock, 0, 1))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)  # job 1 holds the writer
+        await _flush_bounded(handler, _minutes(handler, clock, 1, 10))  # 8 fit, so 2 are dropped
+        assert handler._writes.qsize() == periscope.PERISCOPE_WRITE_QUEUE_SIZE == 8
+    finally:
+        release.set()
+    await _settle(handler)
+
+    # The oldest two queued (minutes 1 and 2) were never written; job 1 and the newest 8 were.
+    written = [_header(c)["snapshot_ts"] for c in upsert.await_args_list]
+    assert written == [_minute_ts(m) for m in (0, *range(3, 11))]
+    assert state.handler(handler.name).lost_rows == 2
+    dropped = [
+        c for c in limiter.warning.call_args_list if c.kwargs["kind"] == "periscope_write_dropped"
+    ]
+    assert [c.kwargs["scope"] for c in dropped] == ["periscope", "periscope"]
+    assert [c.kwargs["extra"]["snapshot_ts"] for c in dropped] == [
+        _minute_ts(m).astimezone(UTC).isoformat() for m in (1, 2)
+    ]
+    # No event of its own: the backpressure event, sent when ``lost_rows`` rises, is the one.
+    sentry.exception.assert_not_called()
+    sentry.message.assert_not_called()
+
+
+async def test_writer_ignores_the_retry_mode_of_the_code_that_queued_it(handler, upsert):
+    seen = _record_retry_policy(upsert)
+
+    with db.single_attempt():  # as in a drain's final flush
+        await handler._flush(_taken(handler, _delivery(TS, _TUESDAY_BOARD, 17)))
+    await _settle(handler)
+
+    assert seen == [(True, False, False)]  # refusal_retry only: the writer's context is its own
+
+
+async def test_writer_uses_single_attempt_once_final(handler, upsert):
+    seen = _record_retry_policy(upsert)
+    handler._writes_final = True
+
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))
+
+    assert seen == [(True, False, True)]  # both set; ``single_attempt()`` wins in the helper
+
+
+async def test_writer_sees_context_set_before_construction(clock, upsert, sentry):
+    # Stands in for Sentry's isolation scope, which ``init_sentry`` sets before the handler
+    # is built: an empty context would send the writer's events untagged.
+    marker = contextvars.ContextVar("periscope_writer_marker", default="empty")
+    seen: list[str] = []
+
+    async def _record(header, expiry_rows):
+        seen.append(marker.get())
+        return True
+
+    upsert.side_effect = _record
+    before = marker.set("set before construction")
+    try:
+        h = PeriscopeHandler()
+        marker.set("set by the code that queued the job")
+        await _feed(h, _delivery(TS, _TUESDAY_BOARD, 17))
+    finally:
+        marker.reset(before)
+
+    assert seen == ["set before construction"]
+
+
+async def test_failed_write_counts_lost_and_the_next_job_is_written(
+    handler, upsert, sentry, service_log_records
+):
+    upsert.side_effect = [RuntimeError("neon down"), True]
+    both = _delivery(TS, _TUESDAY_BOARD, 17) + _delivery(TS1, _TUESDAY_BOARD, 17)
+
+    await handler._safe_flush(_taken(handler, both))
+    await _settle(handler)
+
+    assert upsert.await_count == 2  # the failure did not stop the second job
+    sentry.exception.assert_called_once()
+    assert isinstance(sentry.exception.call_args.args[0], RuntimeError)
+    assert sentry.exception.call_args.kwargs["tags"] == {
+        "component": "handler",
+        "channel": handler.name,
+        "stage": "periscope_write",
+    }
+    metrics = state.handler(handler.name)
+    assert metrics.lost_rows == 1
+    assert metrics.write_count == 1  # only the one that landed
+    assert [r.outcome for r in _written_lines(service_log_records)] == ["no (db error)", "yes"]
+
+
+async def test_a_bug_in_one_job_is_reported_and_the_writer_goes_on(
+    handler, upsert, sentry, monkeypatch
+):
+    real = handler._write_job
+    attempts: list[datetime] = []
+
+    async def _fails_once(job):
+        attempts.append(job.snapshot_ts)
+        if len(attempts) == 1:
+            raise ValueError("a bug outside the database call")
+        await real(job)
+
+    monkeypatch.setattr(handler, "_write_job", _fails_once)
+    both = _delivery(TS, _TUESDAY_BOARD, 17) + _delivery(TS1, _TUESDAY_BOARD, 17)
+
+    await handler._flush(_taken(handler, both))
+    await _settle(handler)
+
+    sentry.exception.assert_called_once()
+    assert isinstance(sentry.exception.call_args.args[0], ValueError)
+    assert sentry.exception.call_args.kwargs["tags"] == {
+        "component": "handler",
+        "channel": handler.name,
+        "stage": "periscope_writer",
+    }
+    assert _header(upsert.await_args_list[0])["snapshot_ts"] == _minute_ts(1)  # job 2 was written
+    assert handler._writer is not None
+    assert not handler._writer.done()  # the same writer, still taking jobs
+
+
+async def test_a_dead_writer_is_replaced_by_the_next_job(handler, upsert):
+    assert await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17)) == 1
+    dead = handler._writer
+    assert dead is not None
+    dead.cancel()
+    await _finished(dead)
+    assert dead.cancelled()
+
+    assert await _feed(handler, _delivery(TS1, _TUESDAY_BOARD, 17)) == 1
+
+    assert handler._writer is not dead
+    assert [_header(c)["snapshot_ts"] for c in upsert.await_args_list] == [
+        _minute_ts(0),
+        _minute_ts(1),
+    ]
+
+
+async def test_writer_that_died_with_an_exception_is_reported(handler, sentry):
+    async def _dies() -> None:
+        raise RuntimeError("the loop broke")
+
+    died = asyncio.ensure_future(_dies())
+    await asyncio.wait({died})
+
+    handler._on_writer_done(died)
+
+    sentry.exception.assert_called_once()
+    assert sentry.exception.call_args.args[0] is died.exception()
+    assert sentry.exception.call_args.kwargs["tags"] == {
+        "component": "handler",
+        "channel": handler.name,
+        "stage": "periscope_writer_died",
+    }
+
+    sentry.exception.reset_mock()
+    cancelled = asyncio.ensure_future(asyncio.sleep(3600))
+    cancelled.cancel()
+    await asyncio.wait({cancelled})
+
+    handler._on_writer_done(cancelled)
+
+    sentry.exception.assert_not_called()
+
+
+async def test_finalize_says_queued_and_the_writer_says_written(
+    handler, upsert, service_log_records
+):
+    early = _ms(_ct(2026, 12, 8, 7, 59))  # outside the Neon window
+
+    await _feed(handler, _delivery(early, _TUESDAY_BOARD, 17))
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))
+
+    outside, queued = _finalized_lines(service_log_records)
+    assert (outside.written, queued.written) == ("outside", "queued")
+    (line,) = _written_lines(service_log_records)  # only the in-window snapshot is written
+    assert line.levelno == logging.INFO
+    assert (line.ticker, line.snapshot_ts, line.outcome) == (
+        "SPX",
+        _SNAP.astimezone(UTC).isoformat(),
+        "yes",
+    )
+    assert line.seconds >= 0
+    assert line.waited_s >= 0
+
+
+async def test_the_written_line_gives_the_seconds_in_the_queue(
+    handler, upsert, service_log_records
+):
+    header = tuple(object() for _ in db.PERISCOPE_HEADER_COLUMNS)
+    job = periscope._WriteJob("SPX", _SNAP, header, [], time.monotonic() - 5.0)
+
+    await handler._write_job(job)
+
+    (line,) = _written_lines(service_log_records)
+    assert 5.0 <= line.waited_s < 60.0
+    upsert.assert_awaited_once_with(header, [])
+
+
+# ----------------------------------------------------------------------
+# Drain and the writer
+# ----------------------------------------------------------------------
+
+
+async def test_drain_writes_queued_jobs_and_in_flight_snapshots_then_stops_the_writer(
+    handler, clock, upsert
+):
+    entered, release = _hang_writes(upsert)
+    drain: asyncio.Task | None = None
+    try:
+        await _flush_bounded(
+            handler, _minutes(handler, clock, 0, 3)
+        )  # job 1 in its write, 2 and 3 queued
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await _flush_bounded(
+            handler, _taken(handler, _delivery(TS + 3 * 60_000, _TUESDAY_BOARD, 17)[:5])
+        )
+        handler._stopped.set()  # run() was never started in this test
+        drain = asyncio.create_task(handler.drain())
+        await _until(lambda: handler._writes.qsize() == 3, "the drain queued the in-flight one")
+    finally:
+        release.set()
+    assert drain is not None
+    await asyncio.wait_for(drain, timeout=5.0)
+
+    headers = [_header(c) for c in upsert.await_args_list]
+    assert [(h["snapshot_ts"], h["finalize_reason"]) for h in headers] == [
+        (_minute_ts(0), "closed"),
+        (_minute_ts(1), "closed"),
+        (_minute_ts(2), "closed"),
+        (_minute_ts(3), "drain"),
+    ]
+    assert state.handler(handler.name).write_count == 4
+    assert handler._tickers["SPX"].inflight == {}
+    assert handler._writes.qsize() == 0
+    assert handler._writer is not None
+    assert handler._writer.done()  # no writer is left running
+
+
+async def test_jobs_from_the_drain_flush_run_as_single_attempts(handler, upsert):
+    seen = _record_retry_policy(upsert)
+    t = _delivery(TS, _TUESDAY_BOARD, 17)
+    await _feed(handler, t[:5])  # in flight; the writer has not started
+    for payload in t[5:]:  # the rest sit in the queue: the base drain's flush closes it
+        handler.queue.put_nowait(payload)
+    handler._stopped.set()
+
+    await handler.drain()
+
+    assert _header(upsert.await_args_list[0])["finalize_reason"] == "closed"
+    assert seen == [(True, False, True)]
+
+
+async def test_drain_restarts_a_dead_writer_before_waiting(handler, clock, upsert):
+    await handler._flush(_minutes(handler, clock, 0, 2))  # two jobs queued, the writer not yet run
+    writer = handler._writer
+    assert writer is not None
+    writer.cancel()
+    await _finished(writer)
+    assert writer.cancelled()
+    assert handler._writes.qsize() == 2
+    handler._stopped.set()
+
+    await handler.drain(deadline_s=2.0)
+
+    assert [_header(c)["snapshot_ts"] for c in upsert.await_args_list] == [
+        _minute_ts(0),
+        _minute_ts(1),
+    ]
+    assert handler._writer is not writer
+    assert handler._writer is not None
+    assert handler._writer.done()
+    assert state.handler(handler.name).lost_rows == 0
+
+
+async def test_drain_with_a_full_queue_and_a_hung_write_ends_at_the_deadline(
+    handler, clock, upsert, service_log_records
+):
+    entered, release = _hang_writes(upsert)
+    try:
+        await _flush_bounded(handler, _minutes(handler, clock, 0, 1))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)  # job 1 is hung in its write
+        await _flush_bounded(
+            handler, _minutes(handler, clock, 1, 8)
+        )  # the queue is full: 8 waiting
+        assert handler._writes.qsize() == periscope.PERISCOPE_WRITE_QUEUE_SIZE
+        writer = handler._writer
+        assert writer is not None
+        handler._stopped.set()
+
+        flushed = await asyncio.wait_for(handler.drain(deadline_s=0.2), timeout=5.0)
+
+        assert flushed == 0
+        await _finished(writer)
+        assert writer.cancelled()
+    finally:
+        release.set()
+    (line,) = [
+        r
+        for r in service_log_records
+        if r.getMessage() == "periscope writes abandoned at drain deadline"
+    ]
+    assert line.levelno == logging.WARNING
+    assert line.jobs == 9  # 8 queued, and the one being written
+    assert state.handler(handler.name).lost_rows == 9
+
+
+async def test_a_drain_deadline_with_an_idle_writer_abandons_no_job(
+    handler, upsert, service_log_records
+):
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))  # written: the writer is idle
+    writer = handler._writer
+    assert writer is not None and not writer.done()
+    # ``_stopped`` is never set (run() was never started), so the base drain waits on it
+    # until its deadline, with nothing queued and nothing being written.
+
+    assert await handler.drain(deadline_s=0.1) == 0
+
+    await _finished(writer)
+    assert writer.cancelled()  # the writer is stopped all the same
+    abandoned = [r for r in service_log_records if "abandoned" in r.getMessage()]
+    assert abandoned == []
+    assert state.handler(handler.name).lost_rows == 0
+
+
+async def test_drain_inner_returns_with_the_writer_ended(handler, upsert):
+    await _feed(handler, _delivery(TS, _TUESDAY_BOARD, 17))  # written: the writer is idle
+    assert handler._writer is not None and not handler._writer.done()
+    handler._stopped.set()  # the consumer is done, so the base drain does not wait
+
+    await asyncio.wait_for(handler._drain_inner(), timeout=5.0)
+
+    # Awaited, not only asked to stop: the cancel has been delivered when the drain returns.
+    assert handler._writer is not None
+    assert handler._writer.done()
+
+
+async def test_drain_line_reports_jobs_queued_when_it_began(
+    handler, clock, upsert, service_log_records
+):
+    entered, release = _hang_writes(upsert)
+    drain: asyncio.Task | None = None
+    try:
+        await _flush_bounded(
+            handler, _minutes(handler, clock, 0, 3)
+        )  # job 1 in its write, 2 and 3 queued
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        # One more snapshot closes in the base drain's flush: queued after the drain began.
+        for payload in _delivery(TS + 3 * 60_000, _TUESDAY_BOARD, 17):
+            handler.queue.put_nowait(payload)
+        handler._stopped.set()
+        drain = asyncio.create_task(handler.drain())
+        await _until(lambda: handler._writes.qsize() == 3, "the base flush queued its job")
+    finally:
+        release.set()
+    assert drain is not None
+    await asyncio.wait_for(drain, timeout=5.0)
+
+    (line,) = [r for r in service_log_records if r.getMessage() == "periscope drain"]
+    assert (line.queued_jobs, line.inflight_snapshots) == (2, 0)
 
 
 # ----------------------------------------------------------------------
@@ -1363,31 +1898,15 @@ async def test_at_most_one_snapshot_in_flight(handler, name):
 # ----------------------------------------------------------------------
 
 
-async def test_db_failure_reported_not_counted_and_next_written(handler, upsert, sentry):
+async def test_flush_returns_zero_and_the_writer_counts_the_snapshots_written(handler, upsert):
     upsert.side_effect = [RuntimeError("neon down"), True]
     both = _delivery(TS, _TUESDAY_BOARD, 17) + _delivery(TS1, _TUESDAY_BOARD, 17)
 
-    await handler._safe_flush(_taken(handler, both))
+    assert await handler._flush(_taken(handler, both)) == 0
+    assert state.handler(handler.name).write_count == 0  # queued, not yet written
+    await _settle(handler)
 
-    assert upsert.await_count == 2  # the failure did not stop the second snapshot
-    sentry.exception.assert_called_once()
-    exc = sentry.exception.call_args.args[0]
-    assert isinstance(exc, RuntimeError)
-    assert sentry.exception.call_args.kwargs["tags"] == {
-        "component": "handler",
-        "channel": handler.name,
-        "stage": "periscope_write",
-    }
-    metrics = state.handler(handler.name)
-    assert metrics.lost_rows == 1
-    assert metrics.write_count == 1  # only the one that landed
-
-
-async def test_flush_returns_the_count_of_snapshots_written(handler, upsert):
-    upsert.side_effect = [RuntimeError("neon down"), True]
-    both = _delivery(TS, _TUESDAY_BOARD, 17) + _delivery(TS1, _TUESDAY_BOARD, 17)
-
-    assert await handler._flush(_taken(handler, both)) == 1
+    assert state.handler(handler.name).write_count == 1
 
 
 async def test_db_failure_while_cancelling_reraises(handler, upsert, sentry):
@@ -1401,14 +1920,17 @@ async def test_db_failure_while_cancelling_reraises(handler, upsert, sentry):
             raise RuntimeError("connection is closed") from None  # as asyncpg unwinds
 
     upsert.side_effect = _write_that_turns_a_cancel_into_an_error
-    frames = _taken(handler, _delivery(TS, _TUESDAY_BOARD, 17))
-    task = asyncio.create_task(handler._flush(frames))
+    await _flush_bounded(handler, _taken(handler, _delivery(TS, _TUESDAY_BOARD, 17)))
     await asyncio.wait_for(in_write.wait(), timeout=5.0)
+    writer = handler._writer
+    assert writer is not None
 
-    task.cancel()
+    writer.cancel()
+    await _finished(writer)
     with pytest.raises(RuntimeError, match="connection is closed"):
-        await task
+        writer.result()  # the cancel unwound as an error, and the writer ended with it
 
+    # Neither the write nor the writer's done callback reports the cancel as a failure.
     sentry.exception.assert_not_called()
     assert state.handler(handler.name).lost_rows == 0
 
@@ -1419,6 +1941,7 @@ async def test_reaper_write_failure_is_reported_not_raised(handler, clock, upser
     clock.advance(181)
 
     await handler._on_tick()  # does not raise
+    await _settle(handler)
 
     sentry.exception.assert_called_once()
     assert sentry.exception.call_args.kwargs["tags"]["stage"] == "periscope_write"
@@ -1476,6 +1999,7 @@ async def test_every_finalized_snapshot_is_archived_inside_and_outside_the_windo
     await _feed(handler, cut)
     clock.advance(181)
     await handler._on_tick()
+    await _settle(handler)
 
     stale = archive.submitted[1]
     assert stale.lines == _lines(cut)
@@ -1666,7 +2190,7 @@ async def test_archive_error_never_blocks_the_neon_write(
         "stage": "periscope_archive",
     }
     (line,) = _finalized_lines(service_log_records)
-    assert (line.archive_key, line.written) == (None, "yes")
+    assert (line.archive_key, line.written) == (None, "queued")
     assert state.handler(handler.name).lost_rows == 0  # an archive failure loses no Neon row
 
     # The next snapshot is archived as usual.
@@ -1704,7 +2228,7 @@ async def test_no_archive_bound_holds_no_frame_bytes(handler, upsert, sentry, se
     assert await _feed(handler, t[5:]) == 1
     upsert.assert_awaited_once()
     (line,) = _finalized_lines(service_log_records)
-    assert (line.written, line.archive_key) == ("yes", None)
+    assert (line.written, line.archive_key) == ("queued", None)
     sentry.exception.assert_not_called()
     sentry.message.assert_not_called()
 
@@ -1732,8 +2256,8 @@ async def test_submit_comes_before_the_neon_write(handler, archive, upsert):
 
 
 async def test_a_cancelled_neon_write_still_leaves_the_snapshot_archived(handler, archive, upsert):
-    # _write re-raises when its task is being cancelled; a submit placed after it would
-    # be skipped on exactly the shutdown path that finalizes the most snapshots.
+    # The hand-off to the archive is in ``_finalize``, before the write job is queued, so a
+    # write cancelled on the writer task (the drain deadline) cannot skip it.
     in_write = asyncio.Event()
 
     async def _write_that_turns_a_cancel_into_an_error(header, expiry_rows):
@@ -1744,12 +2268,15 @@ async def test_a_cancelled_neon_write_still_leaves_the_snapshot_archived(handler
             raise RuntimeError("connection is closed") from None  # as asyncpg unwinds
 
     upsert.side_effect = _write_that_turns_a_cancel_into_an_error
-    task = asyncio.create_task(handler._flush(_taken(handler, _delivery(TS, _TUESDAY_BOARD, 17))))
+    await _flush_bounded(handler, _taken(handler, _delivery(TS, _TUESDAY_BOARD, 17)))
     await asyncio.wait_for(in_write.wait(), timeout=5.0)
+    writer = handler._writer
+    assert writer is not None
 
-    task.cancel()
+    writer.cancel()
+    await _finished(writer)
     with pytest.raises(RuntimeError, match="connection is closed"):
-        await task
+        writer.result()
 
     assert len(archive.submitted) == 1
 
@@ -1832,6 +2359,12 @@ def test_registry_resolves_periscope_spx():
 def test_handler_queue_is_a_memory_bound(handler):
     assert handler.queue.maxsize == periscope.PERISCOPE_QUEUE_SIZE == 64
     assert handler.flush_concurrency == 1
+
+
+def test_write_queue_is_a_bound_of_8_jobs_and_starts_with_no_writer(handler):
+    assert handler._writes.maxsize == periscope.PERISCOPE_WRITE_QUEUE_SIZE == 8
+    assert handler._writer is None  # the first job starts it
+    assert handler._writes_final is False
 
 
 def test_constants_match_the_spec_table():

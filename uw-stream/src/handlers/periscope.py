@@ -48,17 +48,35 @@ re-opened by rule 3 counts from the frame that re-opened it, not from its
 first frame: the first frame is minutes old by then, and measured from it the
 reaper would cut every replayed tail short.
 
-Nothing here is retried on a failed write: the next minute's snapshot is
-independent, and a gap shows in the header table. ``flush_concurrency`` stays
-1, so ``_flush``, ``_on_tick`` and the drain run one at a time and the
-assembly state needs no lock.
+The Neon write is not made by the code that finalizes (spec
+docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md, "Phase 2: S1"). A finalize
+inside the Neon window builds the header and the front expiry rows and queues one
+``_WriteJob`` on ``_writes``, a queue of ``PERISCOPE_WRITE_QUEUE_SIZE`` jobs, then goes on:
+a Neon that accepts the connection and never answers cannot hold the fold, the reaper or
+the archive hand-off. One writer task takes the jobs in order (``_write_loop``), so a
+snapshot re-opened by rule 3 is written after its first version. It starts with the first
+job, in a context saved at construction (``_writer_context``) so no retry mode of the
+code that queued the job leaks into it, and the next job starts it again if it ended.
+With the queue full the oldest job is dropped: the newest minute matters most to a live
+reader, and R2 has every snapshot. The drop adds 1 to ``lost_rows``, which the drop
+reporter sends as the backpressure event, and logs ``periscope_write_dropped``.
+
+A failed write is not retried beyond ``db.refusal_retry()``: the next minute's snapshot is
+independent, and a gap shows in the header table. ``flush_concurrency`` stays 1, so
+``_flush``, ``_on_tick`` and the drain run one at a time and the assembly state needs no
+lock; the writer touches only the job it holds and the handler's counters. At shutdown
+``drain`` (``_drain_inner``) has the writer write every queued job, as single attempts,
+then stops it, and at the deadline cancels it and counts the jobs it abandons.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import math
 import re
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -71,7 +89,7 @@ import orjson
 import db
 import memory_stats
 from archive import ArchiveSnapshot, PeriscopeArchive
-from handlers.base import Handler
+from handlers.base import DRAIN_DEADLINE_S, Handler
 from logger_setup import log, rate_limited_log
 from market_calendar import EARLY_CLOSE_DATES, MARKET_CLOSED_DATES
 from sentry_setup import capture_exception, capture_message
@@ -91,6 +109,12 @@ PERISCOPE_QUEUE_SIZE = 64
 
 # A snapshot's frames land within ~0.1 s; three missed minutes is a lost tail.
 INFLIGHT_STALE_S = 180
+
+# Write jobs the writer's queue holds. A job is the header and the two front expiries'
+# arrays, a few tens of KB, so the queue is a memory bound too. Eight is a stall of about
+# eight minutes at a snapshot a minute, after which those minutes are written as soon as
+# Neon answers; past it the oldest job is dropped (``_queue_write``).
+PERISCOPE_WRITE_QUEUE_SIZE: int = 8
 
 # Finalized keys remembered per ticker, for rules 3 and 4.
 RECENT_FINALIZED_PER_TICKER = 4
@@ -134,11 +158,15 @@ _ONE_MS = timedelta(milliseconds=1)
 # The reason handed to ``reconnect``; the connector's disconnect line carries it.
 _RECONNECT_REASON = "periscope_silent"
 
-# What the finalized line says about the write.
+# What the finalized line says about the write: queued for the writer, or outside the Neon
+# window and never queued.
+_QUEUED = "queued"
+_OUTSIDE = "outside"
+
+# What the writer's ``periscope snapshot written`` line says about the write.
 _WRITTEN = "yes"
 _GUARD = "no (guard)"
 _FAILED = "no (db error)"
-_OUTSIDE = "no (outside window)"
 
 _Values = tuple[float, float, float]
 
@@ -232,6 +260,22 @@ class _TickerState:
     recent: dict[int, _Finalized] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _WriteJob:
+    """One snapshot's Neon write, built at its finalize and queued for the writer.
+
+    ``header`` and ``expiry_rows`` are built fresh from the snapshot's rows, so a snapshot
+    that rule 3 re-opens afterwards changes nothing in a job already queued.
+    ``queued_at`` is ``time.monotonic()`` when it was queued, for the written line's wait.
+    """
+
+    ticker: str
+    snapshot_ts: datetime
+    header: tuple
+    expiry_rows: list[tuple]
+    queued_at: float
+
+
 class PeriscopeHandler(Handler):
     """periscope:SPX → ws_periscope_snapshots / ws_periscope_expiries."""
 
@@ -255,6 +299,22 @@ class PeriscopeHandler(Handler):
         self._last_stale_alert_at: datetime | None = None
         self._last_incomplete_alert_at: datetime | None = None
         self._unbound_logged = False
+        # The writer (see the module docstring). ``_writes`` holds at most
+        # ``PERISCOPE_WRITE_QUEUE_SIZE`` jobs, so the handler's memory stays bounded. The writer
+        # task is created by the first job, not here: a handler built outside a running loop
+        # has none, and ``_ensure_writer`` starts it again after it ends. It runs in a copy of
+        # the context saved now, so a ContextVar set before construction (Sentry's isolation
+        # scope, which carries the service tag) is visible to it, and one set later by the code
+        # that queues the first job (a drain's ``single_attempt()``) is not.
+        self._writes: asyncio.Queue[_WriteJob] = asyncio.Queue(maxsize=PERISCOPE_WRITE_QUEUE_SIZE)
+        self._writer: asyncio.Task | None = None
+        self._writer_context: contextvars.Context = contextvars.copy_context()
+        # Set first thing in a drain: every job the writer starts from then on makes one
+        # attempt, as the drain's writes always did.
+        self._writes_final = False
+        # True while the writer is inside ``_write_job``: a drain deadline then abandons that
+        # job as well as the queued ones.
+        self._writing = False
         memory_stats.register_gauge(f"{self.name}.inflight_rows", self._inflight_rows)
         memory_stats.register_gauge(f"{self.name}.inflight_frame_bytes", self._inflight_frame_bytes)
 
@@ -387,16 +447,19 @@ class PeriscopeHandler(Handler):
     # Assembly
     # ------------------------------------------------------------------
     async def _flush(self, frames: list[tuple]) -> int:
-        """Fold the frames in order; returns the number of snapshots written to Neon."""
-        written = await self._reap()
-        for frame in frames:
-            written += await self._fold(frame)
-        return written
+        """Fold the frames in order. Returns 0: no snapshot is written here.
 
-    async def _fold(self, frame: tuple) -> int:
+        A finalize queues its Neon write for the writer task, which counts what lands in
+        ``write_count`` itself, so the base's count of rows written adds nothing for it.
+        """
+        self._reap()
+        for frame in frames:
+            self._fold(frame)
+        return 0
+
+    def _fold(self, frame: tuple) -> None:
         ticker, snapshot_ms, total_rows, has_more, rows, received_at, line = frame
         tk = self._tickers.setdefault(ticker, _TickerState())
-        written = 0
         snap = tk.inflight.get(snapshot_ms)  # rule 1
         if snap is None:
             if tk.newest_ms is None or snapshot_ms > tk.newest_ms:  # rule 2
@@ -405,7 +468,7 @@ class PeriscopeHandler(Handler):
                 for finalized in tk.recent.values():
                     finalized.kept = None  # only the newest key's rows are worth keeping
                 for old in older:
-                    written += await self._finalize(tk, old, "superseded")
+                    self._finalize(tk, old, "superseded")
                 snap = _Snapshot(
                     ticker=ticker,
                     snapshot_ms=snapshot_ms,
@@ -426,7 +489,7 @@ class PeriscopeHandler(Handler):
                         message="periscope frame dropped: snapshot already finalized or superseded",
                         extra={"ticker": ticker, "snapshot_ts": _from_ms(snapshot_ms).isoformat()},
                     )
-                    return written
+                    return
 
         snap.frames += 1
         snap.received_at = received_at
@@ -440,8 +503,7 @@ class PeriscopeHandler(Handler):
         if not has_more:
             snap.last_frame_seen = True
             self._last_closed_at = received_at
-            written += await self._finalize(tk, snap, "closed")
-        return written
+            self._finalize(tk, snap, "closed")
 
     @staticmethod
     def _warn_lines_capped(snap: _Snapshot) -> None:
@@ -501,22 +563,19 @@ class PeriscopeHandler(Handler):
     # ------------------------------------------------------------------
     # Finalizing and writing
     # ------------------------------------------------------------------
-    async def _reap(self) -> int:
+    def _reap(self) -> None:
         """Finalize every snapshot in flight longer than ``INFLIGHT_STALE_S`` as ``stale``."""
         now = _now()
-        written = 0
         for tk in self._tickers.values():
             for snap in list(tk.inflight.values()):
                 if (now - snap.inflight_since).total_seconds() > INFLIGHT_STALE_S:
-                    written += await self._finalize(tk, snap, "stale")
-        return written
+                    self._finalize(tk, snap, "stale")
 
-    async def _finalize(self, tk: _TickerState, snap: _Snapshot, reason: str) -> int:
-        """Close a snapshot: archive it, log it, alert on it, write it when gated.
+    def _finalize(self, tk: _TickerState, snap: _Snapshot, reason: str) -> None:
+        """Close a snapshot: archive it, queue its Neon write when gated, alert, log it.
 
-        Returns 1 if written to Neon. The archive gets every snapshot, in any window and
-        for any reason, before the Neon write: ``_write`` re-raises when its task is being
-        cancelled, and a submit placed after it would then be skipped.
+        Nothing here waits on Neon: the write is queued for the writer task. The archive
+        gets every snapshot, in any window and for any reason, before the job is queued.
         """
         tk.inflight.pop(snap.snapshot_ms, None)
         complete = snap.last_frame_seen and len(snap.rows) == snap.total_rows
@@ -524,11 +583,14 @@ class PeriscopeHandler(Handler):
         archive_key = self._archive_snapshot(snap, complete, reason)
         gated = in_neon_window(snap.snapshot_ts)
         stored = 0
-        written, outcome = 0, _OUTSIDE
+        outcome = _OUTSIDE
         if gated:
             expiry_rows, stored = _front_expiry_rows(snap, expiries)
             header = _header_tuple(snap, complete, reason, nonzero, stored, len(expiries))
-            written, outcome = await self._write(snap, header, expiry_rows)
+            self._queue_write(
+                _WriteJob(snap.ticker, snap.snapshot_ts, header, expiry_rows, time.monotonic())
+            )
+            outcome = _QUEUED
             # A snapshot with nothing stored is as useless as an incomplete one, and
             # "complete" can hold for it (total_rows 0, or the front two expiries all
             # zero), so it alerts too without ``complete`` changing meaning.
@@ -560,7 +622,6 @@ class PeriscopeHandler(Handler):
         tk.recent[snap.snapshot_ms] = _Finalized(complete=complete, kept=keep)
         while len(tk.recent) > RECENT_FINALIZED_PER_TICKER:
             del tk.recent[next(iter(tk.recent))]
-        return written
 
     def _archive_snapshot(self, snap: _Snapshot, complete: bool, reason: str) -> str | None:
         """Hand a finalized snapshot to the R2 archive; returns its key, or None.
@@ -597,23 +658,120 @@ class PeriscopeHandler(Handler):
             )
             return None
 
-    async def _write(
-        self, snap: _Snapshot, header: tuple, expiry_rows: list[tuple]
-    ) -> tuple[int, str]:
-        """The one write path: ``_flush``, the reaper and the drain all end here.
+    # ------------------------------------------------------------------
+    # The writer task
+    # ------------------------------------------------------------------
+    def _queue_write(self, job: _WriteJob) -> None:
+        """Hand a job to the writer, and start the writer if it is not running.
 
-        Returns ``(1, "yes")`` when the snapshot was written, ``(0, "no (guard)")``
-        when the helper's guard kept the stored version, and ``(0, "no (db error)")``
-        after a failure. A failure is reported to Sentry and counted in ``lost_rows``,
-        never raised, so one failed snapshot cannot stop the others in its batch; the
-        exception is a task being cancelled, where whatever the write raised is the
-        cancel unwinding (asyncpg raises InterfaceError mid-query), so it is re-raised.
+        With the queue full, the oldest job goes first: the newest minute matters most to
+        a live reader, and R2 already has every snapshot. The drop adds 1 to ``lost_rows``
+        (Periscope counts snapshots there) and logs ``periscope_write_dropped``, rate
+        limited, naming the dropped snapshot. It sends no Sentry event of its own: the
+        drop reporter sends ``component=backpressure`` in the minute ``lost_rows`` rises,
+        and a second event would email twice. ``task_done()`` for the dropped job keeps
+        ``_writes.join()`` honest.
         """
+        if self._writes.full():
+            dropped = self._writes.get_nowait()
+            self._writes.task_done()
+            state.handler(self.name).lost_rows += 1
+            rate_limited_log.warning(
+                scope="periscope",
+                kind="periscope_write_dropped",
+                message="periscope write queue full: the oldest queued snapshot's Neon write dropped",
+                extra={
+                    "ticker": dropped.ticker,
+                    "snapshot_ts": dropped.snapshot_ts.isoformat(),
+                    "queue_size": self._writes.maxsize,
+                },
+            )
+        self._writes.put_nowait(job)
+        self._ensure_writer()
+
+    def _ensure_writer(self) -> None:
+        """Start the writer task when none is running: the first job, or after one ended.
+
+        Created in a copy of the context saved at construction, not the caller's: whatever
+        retry mode the code that queued the job is in (a drain's ``single_attempt()``) must
+        not decide how the writer writes every later job. ``self._writer`` holds the task,
+        as the loop keeps only a weak reference.
+        """
+        writer = self._writer
+        if writer is not None and not writer.done():
+            return
+        writer = asyncio.create_task(
+            self._write_loop(), name="periscope-writer", context=self._writer_context.copy()
+        )
+        writer.add_done_callback(self._on_writer_done)
+        self._writer = writer
+
+    def _on_writer_done(self, task: asyncio.Task) -> None:
+        """Report a writer that ended on an exception; nobody awaits it.
+
+        ``_write_loop`` catches every ``Exception`` a job raises, so this is a failure of the
+        loop itself, and the next job starts a new writer. A task that was cancelled, or that
+        ended with an exception while being cancelled (asyncpg turns a cancel into
+        InterfaceError mid-unwind), is the cancel we asked for, not a failure, as in
+        ``Handler._on_flush_task_done``.
+        """
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is None or task.cancelling():
+            return
+        capture_exception(
+            exc,
+            tags={"component": "handler", "channel": self.name, "stage": "periscope_writer_died"},
+        )
+        log.error("periscope writer died", extra={"channel": self.name, "err": str(exc)})
+
+    async def _write_loop(self) -> None:
+        """Write the queued jobs in order, forever; one job's failure never ends the loop.
+
+        ``_write_job`` reports a failed write itself. What escapes it is a bug, reported here
+        as ``stage=periscope_writer``, except in a task being cancelled, where it is the
+        cancel unwinding (asyncpg raises InterfaceError mid-query) and is re-raised. Every job
+        gets its ``task_done()``, so ``_writes.join()`` counts it however it ended.
+        """
+        while True:
+            job = await self._writes.get()
+            self._writing = True
+            try:
+                await self._write_job(job)
+            except Exception as exc:
+                if (task := asyncio.current_task()) is not None and task.cancelling():
+                    raise
+                capture_exception(
+                    exc,
+                    tags={
+                        "component": "handler",
+                        "channel": self.name,
+                        "stage": "periscope_writer",
+                    },
+                    context={"ticker": job.ticker, "snapshot_ts": job.snapshot_ts.isoformat()},
+                )
+            finally:
+                self._writing = False
+                self._writes.task_done()
+
+    async def _write_job(self, job: _WriteJob) -> None:
+        """The one write path: write one queued snapshot to Neon, and log how it went.
+
+        Runs inside ``db.refusal_retry()``: a snapshot cannot wait out an outage (nothing
+        holds it), so a refused connection gets the longer retry instead. Once
+        ``_writes_final`` is set it also runs inside ``db.single_attempt()``, which wins:
+        the drain has a fixed deadline. ``write_count`` rises by 1 when the snapshot is
+        written, and not when the helper's guard kept the stored version. A failure is
+        reported to Sentry and counted in ``lost_rows``, never raised, so one failed
+        snapshot cannot stop the jobs behind it; the exception is a task being cancelled,
+        where whatever the write raised is the cancel unwinding, so it is re-raised.
+        """
+        started = time.monotonic()
+        mode = db.single_attempt() if self._writes_final else contextlib.nullcontext()
         try:
-            # A snapshot cannot wait out an outage (nothing holds it), so a refused
-            # connection gets the longer retry instead; the drain's single_attempt() wins.
-            with db.refusal_retry():
-                stored = await db.upsert_periscope_snapshot(header, expiry_rows)
+            with db.refusal_retry(), mode:
+                stored = await db.upsert_periscope_snapshot(job.header, job.expiry_rows)
         except Exception as exc:
             if (task := asyncio.current_task()) is not None and task.cancelling():
                 raise
@@ -621,18 +779,30 @@ class PeriscopeHandler(Handler):
             capture_exception(
                 exc,
                 tags={"component": "handler", "channel": self.name, "stage": "periscope_write"},
-                context={"ticker": snap.ticker, "snapshot_ts": snap.snapshot_ts.isoformat()},
+                context={"ticker": job.ticker, "snapshot_ts": job.snapshot_ts.isoformat()},
             )
-            return 0, _FAILED
-        return (1, _WRITTEN) if stored else (0, _GUARD)
+            outcome = _FAILED
+        else:
+            outcome = _WRITTEN if stored else _GUARD
+            if stored:
+                state.handler(self.name).write_count += 1
+        log.info(
+            "periscope snapshot written",
+            extra={
+                "channel": self.name,
+                "ticker": job.ticker,
+                "snapshot_ts": job.snapshot_ts.isoformat(),
+                "outcome": outcome,
+                "seconds": round(time.monotonic() - started, 3),
+                "waited_s": round(started - job.queued_at, 3),
+            },
+        )
 
     # ------------------------------------------------------------------
     # The tick: reaper, self-heal, stale alert
     # ------------------------------------------------------------------
     async def _on_tick(self) -> None:
-        written = await self._reap()
-        if written:
-            state.handler(self.name).write_count += written
+        self._reap()
         now = _now()
         self._alert_if_stale(now)
         self._heal_if_silent(now)
@@ -739,28 +909,69 @@ class PeriscopeHandler(Handler):
     # Shutdown
     # ------------------------------------------------------------------
     async def _drain_inner(self) -> int:
-        """Flush the queue as the base does, then write what is still in flight.
+        """Flush the queue as the base does, then have the writer write every job.
 
-        ``drain`` stays the base class's, so its ``run_bounded`` deadline covers both,
-        and no write can race the consumer, which the base has stopped by then. Each
-        in-flight snapshot is finalized with reason ``drain`` and written (when gated)
-        in a single DB attempt. The count is logged first: if the deadline hits
-        mid-write, the base class's deadline event counts only the batch and the queue,
-        so this line is what shows the at most one snapshot lost.
+        ``drain`` below keeps the base class's ``run_bounded`` deadline over all of it, and
+        no write can race the consumer, which the base has stopped by then. First
+        ``_writes_final`` is set, so every job the writer starts from then on, among them
+        the ones the base's flush queues, makes one DB attempt: a retry only pushes the
+        write past the deadline. Then the base's flush, then each in-flight snapshot is
+        finalized with reason ``drain``; both only queue jobs. The counts are logged
+        first, the jobs already queued when the drain began and the snapshots in flight:
+        if the deadline hits, the base class's event counts frames, not jobs, so this line
+        and the one ``drain`` logs are what show the jobs lost. A writer that died with jobs
+        queued is started again (``_ensure_writer``), then ``_writes.join()`` waits for every
+        job, with no stop marker on the queue, so a full queue never blocks or drops here.
+        The writer is idle after that and is cancelled and awaited.
         """
+        self._writes_final = True
+        queued_jobs = self._writes.qsize()
         flushed = await super()._drain_inner()
         pending = [(tk, s) for tk in self._tickers.values() for s in list(tk.inflight.values())]
         log.info(
             "periscope drain",
-            extra={"channel": self.name, "inflight_snapshots": len(pending)},
+            extra={
+                "channel": self.name,
+                "inflight_snapshots": len(pending),
+                "queued_jobs": queued_jobs,
+            },
         )
-        written = 0
-        with db.single_attempt():
-            for tk, snap in pending:
-                written += await self._finalize(tk, snap, "drain")
-        if written:
-            state.handler(self.name).write_count += written
+        for tk, snap in pending:
+            self._finalize(tk, snap, "drain")
+        if not self._writes.empty():
+            self._ensure_writer()
+        await self._writes.join()
+        writer = self._writer
+        if writer is not None and not writer.done():
+            writer.cancel()
+            await asyncio.wait({writer})
         return flushed
+
+    async def drain(self, deadline_s: float = DRAIN_DEADLINE_S) -> int:
+        """The base drain, then stop a writer it left running.
+
+        A writer is still running only when the deadline hit while it wrote or waited (or
+        ``_drain_inner`` raised): the base abandons the inner drain at the deadline and does
+        not await it. The jobs the writer would not reach are counted in ``lost_rows`` (the
+        queued ones, and the one being written) and logged, and the writer is cancelled,
+        not awaited: a write stuck in asyncpg can take longer than the deadline to unwind,
+        and ``close_pool`` is bounded at 1 s as it is for a flush the base abandons. The
+        base's own "drain deadline hit" event counts frames, so it shows ``lost_rows: 0``
+        for Periscope; read this line beside it.
+        """
+        try:
+            return await super().drain(deadline_s)
+        finally:
+            writer = self._writer
+            if writer is not None and not writer.done():
+                abandoned = self._writes.qsize() + (1 if self._writing else 0)
+                if abandoned:
+                    state.handler(self.name).lost_rows += abandoned
+                    log.warning(
+                        "periscope writes abandoned at drain deadline",
+                        extra={"channel": self.name, "jobs": abandoned},
+                    )
+                writer.cancel()
 
 
 # ----------------------------------------------------------------------

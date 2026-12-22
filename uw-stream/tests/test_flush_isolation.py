@@ -1190,7 +1190,7 @@ _ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
     ),
     "handlers.periscope.PeriscopeHandler": (
         False,
-        "folds frames into snapshot state, archives and alerts; _write already loses one "
+        "folds frames into snapshot state, archives and alerts; _write_job already loses one "
         "snapshot at a time",
     ),
 }
