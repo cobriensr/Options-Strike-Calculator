@@ -2,7 +2,7 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of b2bbf2d2d, which reads every checkpoint on
+captured from pin_analysis.py as of 52eefedae, which reads every checkpoint on
 the Central clock and labels them in Central time. Against the goldens before
 it, only the four checkpoint labels and the KEY FINDINGS clock line (2:30 PM
 CT) moved: every figure, finding and plot value is the same, because the
@@ -28,9 +28,9 @@ of ml/data/pin_0dte is read and nothing is written outside tmp_path.
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
 the module as of a named commit, never the working tree. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py b2bbf2d2d
+    .venv/Scripts/python tests/capture_pin_goldens.py 52eefedae
 
-Re-capture from the module at b2bbf2d2d whenever golden_days or
+Re-capture from the module at 52eefedae whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
