@@ -2,9 +2,14 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of 78558a63c, which ranks section 4's "Best"
-and takeaway over the days every row shares and prints the Best line after the
-shared-days table. Before that commit the goldens came from e36cab697, which
+captured from pin_analysis.py as of b2bbf2d2d, which reads every checkpoint on
+the Central clock and labels them in Central time. Against the goldens before
+it, only the four checkpoint labels and the KEY FINDINGS clock line (2:30 PM
+CT) moved: every figure, finding and plot value is the same, because the
+fixture stores each standard-time day's snapshots at their market-clock time.
+Before that commit the goldens came from 78558a63c, which ranks section 4's
+"Best" and takeaway over the days every row shares and prints the Best line
+after the shared-days table; before that from e36cab697, which
 widened the name column of section 4's tables to the longest label and renamed
 the line over them "Pin predictors at T-30min"; before that from
 62409a91d, which added the three SPXW 0DTE open-interest predictors, a second
@@ -23,18 +28,18 @@ of ml/data/pin_0dte is read and nothing is written outside tmp_path.
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
 the module as of a named commit, never the working tree. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 78558a63c
+    .venv/Scripts/python tests/capture_pin_goldens.py b2bbf2d2d
 
-Re-capture from the module at 78558a63c whenever golden_days or
+Re-capture from the module at b2bbf2d2d whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
 --plot; 1DTE rows on two days only. Sixteen dates, with days whose snapshots
 are late only, morning only (nothing near any lookup time), after the close
-(reached only by the last 0 vs 1 DTE fallback, 20:15), tied at a lookup time,
-or zero gamma, and a date with only 1DTE rows. The fake serves the streamed
-read in chunks of at most 37 rows, so days and snapshots straddle chunk
-boundaries.
+(reached only by the last 0 vs 1 DTE fallback, 3:15 PM CT), tied at a lookup
+time, or zero gamma, and a date with only 1DTE rows. The fake serves the
+streamed read in chunks of at most 37 rows, so days and snapshots straddle
+chunk boundaries.
 
 The comparison is exact: same text, same floats.
 """
@@ -55,7 +60,7 @@ GOLDEN = json.loads(
     )
 )
 
-#: The golden day whose snapshots only the 20:15 fallback reaches.
+#: The golden day whose snapshots only the 3:15 PM CT fallback reaches.
 AFTER_CLOSE_DATE = "2026-03-23"
 
 
@@ -149,7 +154,7 @@ def test_the_time_decay_chart_is_titled_by_its_y_axis(tmp_path):
 
 
 def test_the_after_close_day_reaches_sections_7_and_8():
-    """Its snapshots are found only at 20:15, the last step of SNAP_CASCADE."""
+    """Its snapshots are found only at 15:15, the last step of SNAP_CASCADE."""
     sections = split_sections(GOLDEN["all_1dte_with_plots"]["stdout"])
 
     for title in (
