@@ -403,7 +403,11 @@ _SPENDING_LIMIT = "SPENDING_LIMIT_EXCEEDED: the project reached its limit"
 
 
 def _limit_in_the_detail() -> Exception:
-    """As read off the wire: 57P03 whose message is plain and whose detail has the marker."""
+    """As read off the wire: 57P03 whose message is plain and whose detail has the marker.
+
+    asyncpg's ``str()`` of such an error appends ``DETAIL:  <detail>``, so the marker is in
+    ``str(error)`` too; ``_limit_only_in_the_detail`` is the one that needs the detail read.
+    """
     return _exc.PostgresError.new(
         {"C": "57P03", "M": "the compute is suspended", "D": _SPENDING_LIMIT}
     )
@@ -412,6 +416,23 @@ def _limit_in_the_detail() -> Exception:
 def _limit_in_the_message() -> Exception:
     """As built in code: the marker is the message and ``detail`` is None."""
     return _exc.CannotConnectNowError(_SPENDING_LIMIT)
+
+
+class _StrWithoutTheDetail(_exc.CannotConnectNowError):
+    """A 57P03 whose ``str()`` is its message alone, as asyncpg's is not.
+
+    Stands for any error whose text leaves the detail out: only reading ``detail``
+    finds the marker in it.
+    """
+
+    def __str__(self) -> str:
+        return self.args[0]
+
+
+def _limit_only_in_the_detail() -> Exception:
+    error = _StrWithoutTheDetail("the compute is suspended")
+    error.detail = _SPENDING_LIMIT
+    return error
 
 
 _LIMIT_REPORT = "uw-stream flush held: Neon spending limit reached"
@@ -568,9 +589,10 @@ async def test_a_chain_round_sends_the_spending_limit_report_when_its_retry_meet
 
 
 async def test_a_marker_only_in_the_detail_counts_on_a_retry(reports, pauses):
-    error = _limit_in_the_detail()
-    assert _SPENDING_LIMIT not in error.message  # the message is plain; only the detail has it
+    error = _limit_only_in_the_detail()
+    assert _SPENDING_LIMIT not in str(error)  # the text has no marker: only ``detail`` does
     assert error.detail == _SPENDING_LIMIT
+    assert error.sqlstate == "57P03"
     h = _Held(TimeoutError("command_timeout"), error, "ok")
 
     await h._safe_flush(_rows(5))
@@ -642,6 +664,53 @@ async def test_overlapping_holds_sum_the_gauges_and_report_once(reports, pauses,
     await _until(lambda: m.held_rows == 2)
     assert len(_hold_messages(reports)) == 2
     await _cancel(third)
+
+
+async def test_an_overlapping_hold_that_starts_on_the_limit_reports_it_from_its_first_retry(
+    reports, monkeypatch
+):
+    """``option_trades`` at concurrency 2: hold A starts on a timeout and is still waiting
+    when hold B starts on the spending limit. B's start sends nothing (A is running), so
+    B's first retry that meets the limit owes the report. Only B's retry sends it: the
+    message count is read as each write begins, to tell that from B's start sending it."""
+    waits = 0
+
+    async def a_waits_for_ever_b_goes_straight_to_its_retry(
+        stop: asyncio.Event, seconds: float
+    ) -> bool:
+        nonlocal waits
+        waits += 1
+        if waits == 1:  # A
+            await asyncio.Event().wait()
+        return stop.is_set()  # B: no wait
+
+    monkeypatch.setattr(base_mod, "pause_or_stop", a_waits_for_ever_b_goes_straight_to_its_retry)
+    h = _Held(TimeoutError("command_timeout"), _limit_in_the_message(), _limit_in_the_message())
+    m = state.handler(h.name)
+    seen: list[int] = []
+
+    async def count_messages(_seqs: list[int]) -> None:
+        seen.append(len(reports.messages))
+
+    h.on_call = count_messages
+    a_rows, b_rows = _rows(3), [(seq,) for seq in range(10, 14)]
+
+    a = asyncio.create_task(h._safe_flush(a_rows))
+    await _until(lambda: m.held_rows == 3)
+    b = asyncio.create_task(h._safe_flush(b_rows))
+    await _until(lambda: h.written == [10, 11, 12, 13])  # B's third write lands
+    try:
+        assert seen == [0, 1, 1, 2]  # A's write, B's write, B's retry, B's second retry
+        assert [(msg, kw["level"]) for msg, kw in reports.messages] == [
+            ("uw-stream flush held: database unavailable", "warning"),  # A's start
+            (_LIMIT_REPORT, "error"),  # B's first retry
+        ]
+        assert reports.messages[1][1]["tags"] == _LIMIT_TAGS
+        assert reports.messages[1][1]["context"]["batch_size"] == 4  # B's rows
+        assert m.held_rows == 3  # A is still held
+    finally:
+        await _cancel(a)
+        await _cancel(b)
 
 
 # ----------------------------------------------------------------------
