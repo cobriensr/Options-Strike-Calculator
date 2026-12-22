@@ -306,8 +306,10 @@ class IntervalBAHandler(OptionTradesHandler):
         # Per-contract, per-bucket tick storage. Bucketing by epoch
         # makes out-of-order ticks (UW WS reconnect can deliver up to
         # ~1 window late) idempotent — each tick lands in its own
-        # bucket while that bucket is held. ``_observe`` skips a tick
-        # for a bucket that was pruned or began before the handler did.
+        # bucket while the chain holds it. ``_observe`` skips a tick whose
+        # bucket the chain does not hold and that is older than the cutoff
+        # (pruned, or never held), and a tick whose bucket began before
+        # the handler started watching.
         self._ticks: dict[str, dict[int, deque[_Tick]]] = {}
         # Sizes of ``_ticks`` for the memory line and /metrics, next to the
         # ``dedupe_keys`` gauge the parent registered. ``memory_stats`` calls them
