@@ -12,6 +12,8 @@
 
 **Approved:** 2026-12-21, about 19:57 CT, with every default pick: "Approve (Recommended)". Phases 3 and 4 still wait for the owner's go, and open question 7 is decided later.
 
+**Phase 4 go:** 2026-12-21, about 20:15 CT: "Go: next 3 dailies (Recommended)". A live reading uses that morning's open interest, so Phase 4 doesn't wait for Phase 2. It runs right after Phase 1a, and the owner reads its diff before the push.
+
 **Follows:** `2026-12-20-plot-writeup-test-reading-and-pin-charts.md`, open question 7, which listed these printed distances as unverified.
 
 **Reviews:** two spec-reviewer passes (opus), both "revise". Their author findings are settled below. That reaches the cap of two, so what is still open goes to the owner.
@@ -224,6 +226,7 @@ Phase 2 runs as five phases, in order. Runs that need `.env`, `ml/.venv` or the 
 - The analyze path asks `fetchMaxPain` for SPXW. `formatMaxPainForClaude` then finds the exact 0DTE match every trading day, so the heading becomes true.
 - Its "next 3 expiries" become the next 3 daily expiries instead of the next 3 monthlies. That changes what Claude reads beyond the heading, and the owner decides whether to keep that list as it is, show monthlies, or drop it.
 - The heading and guidance text stay as the owner wrote them. The "UW API returns monthly expirations only" comment is corrected.
+- As approved: the list shows the next 3 dailies. `fetchMaxPain` takes a required ticker, so `addMaxPainFeatures` keeps SPX until Phase 3. The formatter's fallback label "nearest monthly (date)" becomes "nearest expiry (date)", because with SPXW the fallback is a daily. The `max-pain.ts` header is rewritten here instead of in Phase 1b.
 - It is an owner read before it ships.
 
 ## Data dependencies
