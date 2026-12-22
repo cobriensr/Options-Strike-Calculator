@@ -105,8 +105,8 @@ def test_load_bundle_reads_the_version_it_is_given_and_never_the_manifest(
     blobs: Blobs,
 ) -> None:
     """The bundle path comes from the row's version, not from the manifest: even
-    with a manifest in Blob that names another version, a load lists and fetches
-    only the exact classifier path and never `MANIFEST_PATH`."""
+    with a manifest in Blob that names another version, the load is the version
+    it was given (which Blob calls it made is pinned by the exact-path test)."""
     path = blobs.add("silentboom", "v2026-05-23")
     blobs.add("silentboom", "v-live")
     _serve_manifest(blobs, {"silentboom": Blobs.path("silentboom", "v-live")})
@@ -114,11 +114,6 @@ def test_load_bundle_reads_the_version_it_is_given_and_never_the_manifest(
     bundle = takeit_bundles.load_bundle("silentboom", "v2026-05-23")
 
     assert bundle["model"].source == path
-    assert blobs.list_calls == ["takeit/silentboom_classifier_v2026-05-23.json"]
-    assert blobs.fetch_calls == [
-        "https://blob.test/takeit/silentboom_classifier_v2026-05-23.json"
-    ]
-    assert takeit_bundles.MANIFEST_PATH not in blobs.list_calls
     assert takeit_bundles.loaded_bundle_names() == ["silentboom@v2026-05-23"]
 
 

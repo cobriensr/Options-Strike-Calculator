@@ -904,6 +904,34 @@ def test_warm_up_reports_an_explain_failure_once(
     ]
 
 
+@pytest.mark.usefixtures("takeit_enabled")
+def test_warm_up_reports_a_dependency_that_will_not_import_once_and_never_raises(
+    blobs: Blobs, sentry_events
+) -> None:
+    """`is_enabled` catches only ImportError, so a binary that is imported but
+    broken (here a ValueError out of `import shap`, as a numpy ABI mismatch
+    raises) would end the thread with a traceback. It is one event, nothing is
+    loaded and no Blob call is made."""
+    transport = sentry_events()
+    _serve_current_versions(blobs)
+    real_import = __import__
+
+    def broken_shap(name: str, *args: object, **kwargs: object):
+        if name == "shap":
+            raise ValueError("numpy.dtype size changed, may indicate incompatibility")
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=broken_shap):
+        takeit_server.warm_current_versions()
+
+    (event,) = transport.events()
+    assert event["logentry"]["formatted"] == "takeit warm-up: manifest unreadable"
+    assert event["exception"]["values"][-1]["type"] == "ValueError"
+    assert "size changed" in event["exception"]["values"][-1]["value"]
+    assert blobs.blob_calls == 0
+    assert takeit_bundles.loaded_bundle_names() == []
+
+
 def test_warm_up_does_nothing_when_disabled(
     blobs: Blobs, monkeypatch: pytest.MonkeyPatch, sentry_events
 ) -> None:

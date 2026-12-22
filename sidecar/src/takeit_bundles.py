@@ -48,12 +48,15 @@ SUPPORTED_XGB_JSON_SCHEMAS: frozenset[str] = frozenset({"2.1"})
 # reads to pick what it scores with. The sidecar reads it only at boot, to warm
 # those versions (`current_versions`); a row's model never comes from it.
 MANIFEST_PATH = "takeit/latest.json"
-_ALERT_TYPES = ("lottery", "silentboom")
+# The alert types, the one list: the request check in takeit_server.py and the
+# manifest checks below read it.
+ALERT_TYPES = ("lottery", "silentboom")
 # A manifest value. The version class is the one of `_VERSION_RE` in
 # takeit_server.py (the pattern the cron checks before it sends a version): keep
 # the two equal. Matched with `fullmatch` (`$` would also accept a trailing "\n").
 _MANIFEST_VALUE_RE = re.compile(
-    r"takeit/(lottery|silentboom)_classifier_([A-Za-z0-9._-]{1,64})\.json"
+    rf"takeit/({'|'.join(map(re.escape, ALERT_TYPES))})_classifier_"
+    r"([A-Za-z0-9._-]{1,64})\.json"
 )
 
 # A failed load (Blob unreachable, a file that could not be loaded or parsed, or
@@ -238,10 +241,10 @@ def current_versions() -> dict[str, str]:
     )
     if not isinstance(manifest, dict):
         raise ValueError(f"{MANIFEST_PATH}: the manifest is not a JSON object")
-    named = [alert_type for alert_type in _ALERT_TYPES if alert_type in manifest]
+    named = [alert_type for alert_type in ALERT_TYPES if alert_type in manifest]
     if not named:
         raise ValueError(
-            f"{MANIFEST_PATH}: the manifest names neither lottery nor silentboom"
+            f"{MANIFEST_PATH}: the manifest names neither {' nor '.join(ALERT_TYPES)}"
         )
     versions: dict[str, str] = {}
     for alert_type in named:

@@ -279,8 +279,10 @@ def handle_explain_payload(body_bytes: bytes, auth_header: str) -> tuple[int, di
         return 400, {"error": "body must be a JSON object"}
 
     alert_type = payload.get("alert_type")
-    if alert_type not in ("lottery", "silentboom"):
-        return 400, {"error": "alert_type must be lottery|silentboom"}
+    if alert_type not in takeit_bundles.ALERT_TYPES:
+        return 400, {
+            "error": f"alert_type must be {'|'.join(takeit_bundles.ALERT_TYPES)}"
+        }
     rows = payload.get("rows") or []
     if not isinstance(rows, list):
         return 400, {"error": "rows must be a list"}
@@ -314,14 +316,18 @@ def warm_current_versions() -> None:
     call, while the server is disabled. A version that does not load is reported
     once by `_load_or_reason` (and remembered, so the cron's first request for it
     files no second event), and a model that loads but cannot explain is reported
-    here; either way the next alert type is still warmed. An unreadable manifest
-    is one event and nothing is warmed. The explain step is `_explain_group`
-    itself: it is where a model that loads but cannot score fails. Each version
-    that works logs one INFO line on the `sidecar` logger.
+    here; either way the next alert type is still warmed. An unreadable manifest,
+    or an `is_enabled` check that raises, is one event and nothing is warmed. The
+    explain step is `_explain_group` itself: it is where a model that loads but
+    cannot score fails. Each version that works logs one INFO line on the
+    `sidecar` logger.
     """
-    if not is_enabled():
-        return
     try:
+        # `is_enabled` is inside the try: it catches only ImportError, so a binary
+        # that will not load (a ValueError out of numpy, say) would end the thread
+        # with a traceback. The event's exception names the real cause.
+        if not is_enabled():
+            return
         versions = takeit_bundles.current_versions()
     except Exception:
         logger.exception("takeit warm-up: manifest unreadable")
