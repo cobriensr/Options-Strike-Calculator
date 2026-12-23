@@ -177,10 +177,6 @@
       "reason": "legacy .mjs backfill that inserts per-strike exposure rows for the lottery universe; port to TypeScript per owner preference 2026-11-13"
     },
     {
-      "file": "scripts/backfill-strike-exposure.mjs",
-      "reason": "legacy .mjs backfill that inserts per-strike exposure rows; port to TypeScript per owner preference 2026-11-13"
-    },
-    {
       "file": "scripts/backfill-takeit-scores.mjs",
       "reason": "legacy .mjs backfill that updates Take-It scores on lottery_finder_fires and imports api/ scoring code; port to TypeScript per owner preference 2026-11-13"
     },
