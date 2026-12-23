@@ -10,7 +10,9 @@ key, a variable or an error code, never a value: the store sees to that.
 
 `init` writes the three lock canaries once, after the bucket's lock rule on
 `research-ledger/` exists. `verify-lock` asks the bucket whether the rule holds,
-and writes no run record.
+and writes no run record. Its probes are real writes, though: without the lock
+rule the overwrite probe rewrites a canary (same body and checksum) and the
+delete probe deletes it, so the run then needs `init` again.
 """
 
 from __future__ import annotations
@@ -33,28 +35,32 @@ def _init() -> int:
     return 0
 
 
-def _report(key: str, check: str, result: str) -> bool:
-    """Print one check's line; True when the check passed."""
+def _report(key: str, check: str, result: str) -> str:
+    """Print one check's line and return its result."""
     print(f"{key}: {check}: {result}")
-    return result in ("present", "locked")
+    return result
 
 
 def _verify_lock() -> int:
     """Check each canary is there and refuses an overwrite and a delete.
 
-    A canary that `head` does not find is not probed. A plain PUT over a key that
-    is not there would create it with no sha256 metadata, so `init` would later
-    call it a conflict, and the lock rule would keep it for good.
+    The probes are real writes. Without the bucket's lock rule the overwrite
+    probe rewrites the canary (same body and checksum as `init` wrote) and the
+    delete probe deletes it, so the run then needs `init` again; the failure
+    message says so.
+
+    A canary that `head` does not find is not probed: a probe over a key that is
+    not there would create it, and a lock rule would then keep it.
     """
     ledger = store.open_store()
-    passed = True
+    missing = unlocked = False
     for key in constants.CANARY_KEYS:
         if ledger.head(key) is None:
             _report(key, "head", "missing: run init")
-            passed = False
+            missing = True
             continue
-        checks = [
-            _report(key, "head", "present"),
+        _report(key, "head", "present")
+        probes = [
             _report(
                 key,
                 "overwrite",
@@ -62,10 +68,16 @@ def _verify_lock() -> int:
             ),
             _report(key, "delete", ledger.probe_delete(key)),
         ]
-        passed = passed and all(checks)
-    if not passed:
+        unlocked = unlocked or probes != ["locked", "locked"]
+    if missing or unlocked:
         print("research-ledger: verify-lock failed", file=sys.stderr)
-    return 0 if passed else 1
+    if unlocked:
+        print(
+            "research-ledger: a probe is a real write: without the lock rule it "
+            "rewrote or deleted a canary, so run init again",
+            file=sys.stderr,
+        )
+    return 1 if missing or unlocked else 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -80,7 +92,11 @@ def _parser() -> argparse.ArgumentParser:
     ).set_defaults(run=_init)
     commands.add_parser(
         "verify-lock",
-        help="check each canary is present and refuses an overwrite and a delete",
+        help=(
+            "check each canary is present and refuses an overwrite and a delete. "
+            "The probes are real writes: without the lock rule they rewrite and "
+            "delete the canaries, so run init again"
+        ),
     ).set_defaults(run=_verify_lock)
     return parser
 

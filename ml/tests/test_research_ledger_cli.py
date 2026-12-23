@@ -8,6 +8,7 @@ so none sleeps. Nothing here reaches R2.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -171,6 +172,7 @@ def test_verify_lock_fails_naming_each_unlocked_canary(monkeypatch, capsys):
 def test_verify_lock_fails_when_only_one_probe_is_unlocked(
     unlocked,
     ledger_store,  # noqa: F811
+    sleeps,
     capsys,
 ):
     # A refusal of the other probe on the same canary does not hide it. A 412 is
@@ -191,6 +193,44 @@ def test_verify_lock_fails_when_only_one_probe_is_unlocked(
     )
     assert lines == expected
     assert "verify-lock failed" in err
+    assert sleeps == []  # a 412 answers at once; only a failed try backs off
+
+
+def test_verify_lock_without_the_lock_rule_rewrites_and_deletes_so_init_repairs_it(
+    monkeypatch, capsys
+):
+    # The probes are real writes. With no lock rule the overwrite probe rewrites
+    # a canary with its own body and checksum, and the delete probe deletes it;
+    # the failure message says so, and `init` then puts the canaries back.
+    ledger, fake = make_store(locked_prefixes=("research-ledger/runs/",))
+    monkeypatch.setattr("research_ledger.store.open_store", lambda: ledger)
+
+    code, _, err = run(capsys, "verify-lock")
+
+    assert code == 1
+    assert "run init again" in err
+    assert set(fake.objects) == {RUNS}
+    [probe] = [kw for op, key, kw in fake.calls if op == "put_object" and key == PLANS]
+    assert probe["Metadata"] == {
+        "sha256": hashlib.sha256(store.canary_body(PLANS)).hexdigest()
+    }
+
+    assert run(capsys, "init") == (
+        0,
+        [f"{CANARY}: written", f"{PLANS}: written", f"{RUNS}: already"],
+        "",
+    )
+
+
+def test_a_missing_canary_alone_does_not_say_the_probes_wrote_anything(
+    ledger_store,  # noqa: F811
+    capsys,
+):
+    del ledger_store.client.objects[PLANS]
+
+    _, _, err = run(capsys, "verify-lock")
+
+    assert "run init again" not in err
 
 
 def test_verify_lock_reports_a_missing_canary(
@@ -363,3 +403,5 @@ def test_the_module_entry_point_prints_help():
     assert result.returncode == 0, result.stderr
     assert "init" in result.stdout
     assert "verify-lock" in result.stdout
+    # The help warns that verify-lock's probes are real writes.
+    assert "probes are real writes" in " ".join(result.stdout.split())
