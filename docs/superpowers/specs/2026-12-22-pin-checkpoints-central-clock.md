@@ -185,6 +185,8 @@ Two commits, pushed together. The first leaves `test_pin_golden.py` red until th
 - step 5's commit and push;
 - step 6's write-up re-run (Anthropic calls, three rows in `ml_plot_analyses`).
 
+**As run (2026-12-23):** this phase ran as Phase 2 of `2026-12-22-pin-fallback-before-close.md`, one re-run carrying both fixes, published in 7f35a9eb1. The "Clock fix" column of `docs/tmp/pin-phase2-table-2026-12-23.md` is this spec's change alone, on 184 days. At T-30min the prox-weighted centroid moves 11.1 → 10.1 pts, within ±10 61% → 64%, n 142 → 143. The Final snapshot now reads the 3:00 PM CT close on 172 days (3.5 pts), the closing-time reading in Q2.
+
 ## Data dependencies
 
 - **Tables:**

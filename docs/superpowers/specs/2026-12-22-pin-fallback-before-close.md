@@ -181,6 +181,16 @@ Evidence: `docs/tmp/pin-cascade-post-close-bias-2026-12-22.md` (verifier report,
   - the commit and push;
   - the write-up re-run (Anthropic calls, three rows in `ml_plot_analyses`).
 
+- **As run (2026-12-23, 05:02–05:25 CT):**
+  - **CI fix first.** Phase 1's push (71f26563e) failed CI's ML Quality Gate. Plot 2's left end label overhung the frame by 3.9 px in DejaVu Sans, the font Linux falls back to when Arial is missing. Fixed in 2770470f2 (`ax.margins(x=0.12)`, the test pinned to DejaVu Sans, prompt quotes updated) and 0b1d5df77 (the test asserts the font). Both pushed, CI green, Vercel Ready on 2770470f2.
+  - **Steps 1–2.** The count query found 176 days in both modes. 52 are left out; 31 of them have only post-close snapshots, and none lacks a snapshot dated D. The cache fill fetched 12-22.
+  - **Steps 3–4.** Both runs exited 0 on 184 days, 2026-02-11 to 2026-12-22. `findings.json` came out identical in the two.
+  - **Step 5.** The check passed: all three left-out lines print 52 with the query's first 10 dates.
+  - **Step 7.** Published in 7f35a9eb1. The three charts match by SHA-256 at the origin and through `/api/ml/plot-image`. The write-ups re-ran 3 of 3, and the check flagged 42 sentences, all read.
+  - **Table:** `docs/tmp/pin-phase2-table-2026-12-23.md`.
+  - **Headline.** On the 124 days, scored at 2:30 PM like a live day, no concentration threshold beats always-0DTE (10.1 pts). The 12-22 run's +2.1 pt composite edge (10.4 vs 12.6) is gone, and 1DTE averages 10.3.
+  - **Plot 2.** The line crosses two of the longer labels ("15.6 (n=143)" and "3.5 (n=172)"); both stay legible. It was published as drawn; the layout fix rides with the next approved re-run.
+
 ### Phase 3: the `strike_exposures` summer refill
 
 - **Approval:** the owner approved it 2026-12-22 22:40 CT.
