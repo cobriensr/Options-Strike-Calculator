@@ -611,9 +611,10 @@ class IntervalBAHandler(OptionTradesHandler):
         handler's construction: boot waits out a Neon outage and the lease before any
         socket opens, so a bucket that began after either would still be judged on a
         few seconds of ticks. Not the first tick either, when an ack is on record:
-        SPY and QQQ options print nothing from 15:15 to 08:30 CT, so after an
-        evening deploy their first tick is at 08:30:00 and the opening bucket would
-        never be judged.
+        SPY and QQQ options print nothing from 15:15 CT until their pre-market session
+        opens at 06:30 CT (UW flags those trades ``extended_hours``; the session ends at
+        08:25 CT), so after an evening deploy their first tick is the session's first
+        print, and the bucket it falls in would never be judged.
 
         Read with ``.get``: ``state.channel`` would make an entry, and /metrics lists
         every entry. ``main`` pre-registers each channel at boot with no ack time; it

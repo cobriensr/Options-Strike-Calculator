@@ -3822,8 +3822,9 @@ class TestLateTicks:
     def test_opening_bucket_is_judged_after_an_evening_ack(
         self, handler, base_payload, monkeypatch, service_log_records
     ):
-        """SPY and QQQ options print nothing from 15:15 to 08:30 CT. The ack came the evening
-        before, so the 08:30 bucket began after it and is judged.
+        """SPY and QQQ options print nothing from 15:15 CT until their 06:30 CT pre-market
+        session. The ack came the evening before, so the morning's first bucket began after it
+        and is judged; this test uses an 08:30 first tick.
 
         The wall clock is set to 08:30:00.3, just after the tick's stamp (08:30:00.2): a tick
         arrives a moment after its stamp, and an anchor taken from the clock at the first tick

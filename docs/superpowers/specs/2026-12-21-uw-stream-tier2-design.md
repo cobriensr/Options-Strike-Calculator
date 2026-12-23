@@ -114,8 +114,10 @@ first tick's wall-clock time.
   outage and the lease before any socket opens, so a crash at 10:02:30 CT during an outage could open its sockets
   at 10:07:15, and a bucket that began after either of those instants would still be judged on 15 seconds of
   ticks.
-- Not the first tick (the rule first approved): SPY and QQQ options print nothing from 15:15 to 08:30 CT, so
-  after an evening deploy their first tick is at 08:30:00, and the 08:30 bucket would never be judged, the
+- Not the first tick (the rule first approved): SPY and QQQ options print nothing from 15:15 CT until their
+  pre-market session opens at 06:30 CT (corrected 12-23: this said 08:30; UW flags those trades
+  `extended_hours`, 06:30 to 08:25 CT), so after an evening deploy their first tick is the session's first
+  print, and the bucket it falls in would never be judged, the
   morning after every deploy. Anchored at the ack (the evening before), it is judged.
 
 Out of scope:
@@ -562,7 +564,8 @@ premises; the owner chose the recommended replacement for each:
   backup first; if the R2 write fails, that root rewrites nothing and the run warns. `meta` keeps the counts and
   the R2 key. REST read failures still warn.
 - **Question 4:** "restarts are after 15:00 CT, so this matters only for a crash" was wrong: SPY and QQQ print
-  nothing from 15:15 to 08:30 CT, so a first-tick anchor muted their 08:30 bucket after every evening deploy.
+  nothing from 15:15 CT until their 06:30 CT pre-market session (corrected 12-23 from 08:30), so a first-tick
+  anchor muted their first morning bucket after every evening deploy.
   Now: the anchor is the channel's subscription ack (see S4, Restart).
 
 ## Calls made in this spec (the owner may overrule any)
