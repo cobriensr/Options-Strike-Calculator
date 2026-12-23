@@ -2968,6 +2968,8 @@ class TestRegimeContextKeepsCompleteDays:
 
 # ── Sections 1, 2 and 6 to 8 and the plots: the days each figure covers ──
 
+import matplotlib.pyplot as plt
+import seaborn
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
@@ -3473,7 +3475,19 @@ class TestPlot2KeepsItsLabelsInsideTheFrame:
     ):
         """120 days make each checkpoint's label as wide as "10.0 (n=120)";
         the end labels must not run past the frame's left or right edge, nor
-        the highest past its top."""
+        the highest past its top.
+
+        Measured in DejaVu Sans, which matplotlib bundles, so the test means
+        the same on every machine. sns.set_theme puts Arial first, and a box
+        without Arial (the Linux CI runner) falls back to DejaVu Sans, which
+        sets "10.0 (n=120)" about a quarter wider."""
+        set_theme = seaborn.set_theme
+
+        def set_theme_in_dejavu(*args, **kwargs):
+            set_theme(*args, **kwargs)
+            plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+
+        monkeypatch.setattr(seaborn, "set_theme", set_theme_in_dejavu)
         clocks = [(clock, 5810.0) for clock in pin_analysis.CHECKPOINTS.values()]
         days = {
             f"{d:%Y-%m-%d}": (5800.0, clocks, [])
@@ -3504,7 +3518,8 @@ class TestPlot2KeepsItsLabelsInsideTheFrame:
         monkeypatch.setattr(Figure, "savefig", measure_then_save)
         monkeypatch.setattr(pin_analysis, "PLOT_DIR", tmp_path)
 
-        generate_plots(strike_data.get("0dte").rows, strike_data)
+        with plt.rc_context():  # the font stays with this test
+            generate_plots(strike_data.get("0dte").rows, strike_data)
 
         assert [label for label, *_ in overhangs] == ["10.0 (n=120)"] * 5
         for label, left, right, top in overhangs:

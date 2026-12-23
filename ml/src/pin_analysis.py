@@ -2378,7 +2378,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             )
         # Room beside the end points and above the highest for their labels,
         # inside the frame and clear of the title
-        ax.margins(x=0.08)
+        ax.margins(x=0.12)
         ax.set_ylim(top=max(cp_avg_dists) * 1.15)
 
         ax.set_xlabel("Time Checkpoint")

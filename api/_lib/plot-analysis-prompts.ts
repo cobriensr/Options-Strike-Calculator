@@ -172,7 +172,7 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //     pin_settlement tier is MEDIUM for a day with no 1DTE snapshot at either
 //     time, so the pin_composite guidance (items 4 and 5) and the pin_settlement
 //     MEDIUM tier say so. Plot 2 labels each point "{val:.1f} (n={n_days})" and
-//     sets ax.margins(x=0.08) and ax.set_ylim(top=max(cp_avg_dists) * 1.15), and
+//     sets ax.margins(x=0.12) and ax.set_ylim(top=max(cp_avg_dists) * 1.15), and
 //     Plot 3 labels each bar "n={n_days}" inside it, so SRC_PIN_TIME_DECAY and
 //     SRC_PIN_COMPOSITE quote those lines and the two descriptions and the
 //     pin_time_decay item (4) name the day counts (2026-12-23). The final
@@ -605,7 +605,7 @@ const SRC_PIN_TIME_DECAY = `# Pin time decay plot generation:
                     ha="center", color=cyan)
     # Room beside the end points and above the highest for their labels,
     # inside the frame and clear of the title
-    ax.margins(x=0.08)
+    ax.margins(x=0.12)
     ax.set_ylim(top=max(cp_avg_dists) * 1.15)
 
     # Uses prox-weighted centroid as the predictor

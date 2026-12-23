@@ -2429,7 +2429,7 @@ describe('plot-analysis-prompts.ts', () => {
         'for label, val, n_days in zip(cp_labels, cp_avg_dists, cp_days)',
       ],
       ['pin_time_decay', 'f"{val:.1f} (n={n_days})"'],
-      ['pin_time_decay', 'ax.margins(x=0.08)'],
+      ['pin_time_decay', 'ax.margins(x=0.12)'],
       ['pin_time_decay', 'ax.set_ylim(top=max(cp_avg_dists) * 1.15)'],
       ['pin_composite', 'n_days = len(dists_always_0)'],
       ['pin_composite', 'f"{avg:.1f} pts"'],
