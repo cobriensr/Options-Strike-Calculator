@@ -890,17 +890,7 @@ for Periscope: read the abandoned-jobs line beside it.
 Set all four variables in one change, so the service never runs with a
 partial set. Land the code first (in the push window, 16:00–16:45 CT on a weekday,
 or from Friday 16:00 to Sunday 16:45 CT, as for any push to `uw-stream/`), then set
-the variables with deploys skipped, then redeploy once.
-
-**Push guard.** `.githooks/pre-push` refuses a push to main that changes anything
-under `uw-stream/`, a README or a test included, outside that window: 16:00–16:45 CT
-on a weekday, or from Friday 16:00 to Sunday 16:45 CT. It is the CME futures break
-less its last 15 minutes before the 17:00 reopen, which leave room for the build and
-the old process's drain; a redeploy drops every socket, and outside the break it
-leaves a short futures bar. `UW_STREAM_PUSH_WINDOW_OK=1` passes one push, and only
-with the owner's go for that push: a fix for a broken live feed, or a holiday when
-the market is already closed. The hook needs `git config core.hooksPath .githooks`
-once per clone.
+the variables with deploys skipped, then redeploy once, also inside that push window.
 
 **Key.** `periscope/raw/{YYYY-MM-DD}/SPX/{snapshot_ms}-{writer_id}-{n}.jsonl.gz`
 
@@ -1161,8 +1151,8 @@ without one, `build_passes` leaves it out and the service logs
   new generation can store a tick past a label's cutoff while the old one's drain
   still holds earlier ticks of that label. A label read in that moment freezes
   short, because the insert keeps its first value. A push in the push window,
-  16:00–16:45 CT on a weekday or from Friday 16:00 to Sunday 16:45 CT, the window
-  for any push to `uw-stream/`, makes the overlap rare:
+  16:00–16:45 CT on a weekday or from Friday 16:00 to Sunday 16:45 CT, makes the
+  overlap rare:
   the labels are normally all resolved by about 15:05 CT, and the pass
   then makes no more database calls for the day. The residual risk is a label
   written during an overlap, which stays short. Nothing repairs it by itself: the
@@ -1292,7 +1282,8 @@ mark, so no `net_flow:` channel is needed.
   the first session's compare, stand in for it. A session written while the tape
   was incomplete (uw-stream down for part of it) stays as written: to refill one
   inside the retention window, delete its `strike_trade_volume` rows and restart
-  the service, since the done set is in process.
+  the service, since the done set is in process. The restart drops every socket, so
+  it goes in the 16:00–17:00 CT futures break, as in "Deploy handoff" above.
 
 **Flow-alerts watch (pass `flow_alerts_watch`).** It writes nothing: it alarms when
 the `flow-alerts` channel goes quiet while its socket stays up. `ws_flow_alerts` is
@@ -1431,10 +1422,10 @@ names and only a commit changes a version. Do not edit it by hand.
   break: 16:00–16:45 CT on a weekday, or from Friday 16:00 to Sunday 16:45 CT. A
   redeploy drops every socket, and outside the break it leaves a short futures bar.
   That holds for a README-only change and for an applied Dependabot PR too: this repo
-  applies those on main rather than merging them on GitHub, because the pre-push hook
-  sees only local pushes. It refuses a push to main that changes anything under
-  `uw-stream/` outside that window (see "Push guard" above), and a merge on GitHub
-  would skip it.
+  applies those on main rather than merging them on GitHub. The pre-push hook, which
+  refuses a push to main that changes anything under `uw-stream/` outside that window
+  (see "Push guard" under Deploy), sees only local pushes, so a merge on GitHub would
+  skip it.
 
 ## Deploy
 
@@ -1453,6 +1444,16 @@ in-process, so an outage spends no restarts (see "WS connection lease" under
 Operational notes). A database configuration error (wrong role or password,
 unknown database, bad DSN) still fails the boot at once, because only a
 redeploy fixes it. There is no `healthcheckPath` (see Health).
+
+**Push guard.** `.githooks/pre-push` refuses a push to main that changes anything
+under `uw-stream/`, a README or a test included, outside the push window: 16:00–16:45
+CT on a weekday, or from Friday 16:00 to Sunday 16:45 CT. It is the CME futures break
+less its last 15 minutes before the 17:00 reopen, which leave room for the build and
+the old process's drain; a redeploy drops every socket, and outside the break it
+leaves a short futures bar. `UW_STREAM_PUSH_WINDOW_OK=1` passes one push, and only
+with the owner's go for that push: a fix for a broken live feed, or a holiday when
+the market is already closed. The hook needs `git config core.hooksPath .githooks`
+once per clone.
 
 Schema is owned by `api/_lib/db-migrations.ts` and applied by
 `migrateDb()`, which runs when the owner calls `POST /api/journal/migrate`
