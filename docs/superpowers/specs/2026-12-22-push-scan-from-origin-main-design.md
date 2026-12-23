@@ -2,7 +2,7 @@
 
 **Goal:** every push runs the private-content push scan as `refs/remotes/origin/main` holds it, read straight from git's objects, so the state of the main folder (its branch, edits, lag or divergence) can no longer block a push or change what the scan does.
 
-**Status:** APPROVED by the owner, 2026-12-22, after one adversarial review. Build it right after the uw-stream push guard's last phase, before Tier 2 Task 5. Owner request, 2026-12-22: "write a spec to fix the diverged main folder case". The owner picked this approach out of three (see Approaches). Owner, same night: the push guards stay hooks-folder files, and their open question 3 is not reopened (see Phase 3).
+**Status:** built and shipped, 2026-12-23 (see the two "As built" notes). APPROVED by the owner, 2026-12-22, after one adversarial review, to be built right after the uw-stream push guard's last phase, before Tier 2 Task 5. Owner request, 2026-12-22: "write a spec to fix the diverged main folder case". The owner picked this approach out of three (see Approaches). Owner, same night: the push guards stay hooks-folder files, and their open question 3 is not reopened (see Phase 3).
 
 ## Why
 
@@ -127,7 +127,7 @@ The temp folders are removed after a pass, a block by the scanner, and every ref
 
 Six files in the public repo, counting this spec's As-built note, plus one local-only test. That is over the soft 5-file guideline: the wrapper, the command and their tests only work together. This phase touches `.githooks/` and `scripts/README.md`, so its gate covers the scripts area, which runs every `scripts/_lib/` test.
 
-**As built, 2026-12-23,** in the commit `feat(hooks): Run the push scan as origin/main holds it, from git's objects` on 72149f35f (its id is in the phase report: a commit cannot name itself), and the local-only test in the `.claude` history.
+**As built, 2026-12-23,** in `b9c403547` (`feat(hooks): Run the push scan as origin/main holds it, from git's objects`) on 72149f35f, its review fix `1d3dd52c8` (the wrapper's traps set before `mktemp`; the README's transition bullet names the old wrapper's refusal), and the local-only test `258f446` in the `.claude` history.
 
 - The wrapper's refusal line, which this spec left open: `pre-push: push refused: the push scan could not be read from origin/main (any message from git is above); run git fetch origin, then push again`. It covers a missing or bad `--scan-commit` value, a scan file missing from the commit, `mktemp` failing and a failed read.
 - Timing, a push of one new commit from a linked worktree to a scratch bare remote through the registered line, five sequential runs each on this machine: before (72149f35f's wrapper under the 12-21 command), median 1020 ms (900 to 1067); after, median 1086 ms (1033 to 1412). A run on a draft that still called `dirname` twice more gave 919 and 1284 ms, so the difference is about the size of this machine's run-to-run spread. The new path starts more small processes (three `rev-parse`, three `cat-file`, two `mktemp`, `rm` and `rmdir`), each tens of milliseconds on Git for Windows; open question 2's `cat-file` default stands.
@@ -141,6 +141,8 @@ Six files in the public repo, counting this spec's As-built note, plus one local
 3. The next real push from any session is the live check. Record its result here.
 4. Tonight's hand-written wrapper in the main folder (an unstaged change, equal to 8bc81ea89's blob) is no longer needed. If it is still there, still unstaged and still equal to that blob, ask the owner in an AskUserQuestion dialog before putting the file back to the main folder's `HEAD` with `git restore --worktree -- .githooks/private-content-push.sh`. That command is a permission ask, but auto mode may settle an ask without showing it (`no-verify-guard.sh` header), and the main folder holds another session's uncommitted work. Otherwise leave it: the session that owns the main folder's commits will fold it in when it rebases.
 5. Update memory: the publish-claude-tooling and main-folder-ff-hook entries.
+
+**As built, 2026-12-23:** step 1 pushed `72149f35f..1d3dd52c8` and re-registered in the same Git Bash command, at about 06:40 CT. Step 2: `git hook list pre-push` lists `private-content-push`, and the registered command equals the README line on origin/main. Step 3: the push of this note is the first through the new command, so its landing is the live check. Step 4 was moot: the main folder was on `main`, even with origin/main, and its scan files equalled origin/main's, so the hand-written wrapper had already been folded in.
 
 ### Phase 3: the push-guard spec's sentence (docs, with that work)
 
