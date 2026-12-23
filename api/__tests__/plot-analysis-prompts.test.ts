@@ -1,5 +1,7 @@
 // @vitest-environment node
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 
 // Mock the calibration module so we can control calibration values
@@ -2299,28 +2301,28 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_settlement',
         tag: 'analysis_guidance',
         old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
-        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (19:30 UTC) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 19:00 UTC snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance",
+        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance",
       },
       {
-        clause: 'the checkpoints are fixed UTC times',
+        clause: 'the checkpoints are Central clock times',
         plot: 'pin_time_decay',
         tag: 'feature_context',
         old: 'at 5 time checkpoints: T-4hr (12:00 ET), T-2hr (2:00 PM ET), T-1hr (3:00 PM ET), T-30min (3:30 PM ET), and Final snapshot (4:00 PM ET).',
-        next: 'at 5 checkpoints taken at fixed UTC times: T-4hr (16:00 UTC), T-2hr (18:00 UTC), T-1hr (19:00 UTC), T-30min (19:30 UTC) and Final snapshot (20:00 UTC). That is 12:00, 2:00, 3:00, 3:30 and 4:00 PM ET on daylight-time days, and an hour earlier on standard-time days (about November to early March).',
+        next: 'at 5 checkpoints: T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT).',
       },
       {
         clause: 'the centroid is not a reliable predictor above 15 pts',
         plot: 'pin_time_decay',
         tag: 'analysis_guidance',
         old: 'the final checkpoint distance — if it is still > 15 pts at the final snapshot, the gamma centroid is not a reliable settlement predictor for this dataset',
-        next: 'the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; on daylight-time days the final snapshot is taken at the 4:00 PM ET close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that',
+        next: 'the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; the final snapshot is taken at the 3:00 PM CT close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that',
       },
       {
         clause: 'the earliest reliable BWB entry time',
         plot: 'pin_time_decay',
         tag: 'analysis_guidance',
         old: 'the practical implication for BWB timing — the checkpoint where accuracy first drops below 10 pts determines the earliest reliable BWB entry time',
-        next: 'the practical implication for BWB timing, without naming an entry time: each checkpoint falls at a different ET time on standard-time and daylight-time days, the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis',
+        next: 'the practical implication for BWB timing, without naming an entry time: the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis',
       },
       {
         clause:
@@ -2361,14 +2363,15 @@ describe('plot-analysis-prompts.ts', () => {
       },
     );
 
-    // generate_plots takes each day's 19:30 UTC snapshot and falls back to
-    // 19:00 only on a day without one (find_nearest_snapshot(day_data, "19:30")
-    // then "19:00"), so the scatter and the stored rates differ only by those
-    // days. The first wording of the pin_settlement row said the chart used 19:00.
-    it('pin_settlement guidance does not say the chart uses the 19:00 UTC snapshot instead of the stored rates’ 19:30 one', () => {
+    // generate_plots takes each day's 2:30 PM CT snapshot and falls back to
+    // 2:00 PM CT only on a day without one (find_nearest_snapshot(day_data,
+    // "14:30") then "14:00"), so the scatter and the stored rates differ only by
+    // those days. The first wording of the pin_settlement row said the chart
+    // used the 2:00 PM CT one.
+    it('pin_settlement guidance does not say the chart uses the 2:00 PM CT snapshot instead of the stored rates’ 2:30 PM CT one', () => {
       const g = tagText(plotBlock('pin_settlement'), 'analysis_guidance');
 
-      expect(g).not.toContain("the chart uses each day's 19:00 UTC snapshot");
+      expect(g).not.toContain("the chart uses each day's 2:00 PM CT snapshot");
       expect(g).not.toContain('not the T-30min snapshot behind the stored');
       expect(g).not.toContain('so the two need not match');
     });
@@ -2580,16 +2583,16 @@ describe('plot-analysis-prompts.ts', () => {
     it('pin_time_decay block contains checkpoint data and the retitled chart', () => {
       const block = plotBlock('pin_time_decay');
 
-      // The feature context names the checkpoints by their UTC times, as the
-      // code takes them.
-      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('T-4hr (16:00 UTC)');
+      // The feature context names the checkpoints by their Central times, as
+      // the code takes them.
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('T-4hr (11:00 AM CT)');
       expect(tagText(block, 'feature_context')).toContain(
-        'T-4hr (16:00 UTC), T-2hr (18:00 UTC), T-1hr (19:00 UTC), T-30min (19:30 UTC) and Final snapshot (20:00 UTC)',
+        'T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT)',
       );
-      // The excerpt copies CHECKPOINTS from pin_analysis.py as it is: its ET
-      // labels are the code's, and the feature context explains them.
+      // The excerpt copies CHECKPOINTS from pin_analysis.py as it is, so its
+      // labels are the code's own.
       expect(tagText(block, 'source_code')).toContain(
-        '"T-4hr (12:00 ET)": "16:00"',
+        '"T-4hr (11:00 AM CT)": "11:00"',
       );
       // T6: the title matches the y label, in the copy and in the prompt.
       expect(tagText(block, 'source_code')).toContain(
@@ -2599,6 +2602,55 @@ describe('plot-analysis-prompts.ts', () => {
         'Settlement Prediction Improves Near Close',
       );
     });
+
+    // Phase 2 of docs/superpowers/specs/2026-12-22-pin-checkpoints-central-
+    // clock.md (D2, D5): pin_analysis.py reads every checkpoint at a Central
+    // clock time, so the excerpt's CHECKPOINTS is the D2 table and the three
+    // pin write-ups carry no UTC or ET time and no standard-time or
+    // daylight-time explanation.
+    const D2_CHECKPOINTS = [
+      ['T-4hr (11:00 AM CT)', '11:00'],
+      ['T-2hr (1:00 PM CT)', '13:00'],
+      ['T-1hr (2:00 PM CT)', '14:00'],
+      ['T-30min (2:30 PM CT)', '14:30'],
+      ['Final snapshot', '15:00'],
+    ];
+
+    /** The `"label": "HH:MM"` entries in `text`, in order. */
+    const checkpointEntries = (text: string): string[][] =>
+      [...text.matchAll(/"([^"]+)":\s*"(\d{2}:\d{2})"/g)].map((m) =>
+        m.slice(1, 3),
+      );
+
+    it('the pin_time_decay excerpt copies CHECKPOINTS as D2 has it, five entries in order', () => {
+      expect(
+        checkpointEntries(tagText(plotBlock('pin_time_decay'), 'source_code')),
+      ).toEqual(D2_CHECKPOINTS);
+    });
+
+    it('the pin_time_decay excerpt matches CHECKPOINTS in ml/src/pin_analysis.py', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const start = py.indexOf('\nCHECKPOINTS = {');
+      expect(start).toBeGreaterThan(-1);
+      const dict = py.slice(start, py.indexOf('\n}', start));
+
+      expect(checkpointEntries(dict)).toEqual(D2_CHECKPOINTS);
+      expect(
+        checkpointEntries(tagText(plotBlock('pin_time_decay'), 'source_code')),
+      ).toEqual(checkpointEntries(dict));
+    });
+
+    it.each(['pin_settlement', 'pin_time_decay', 'pin_composite'])(
+      '%s block has no UTC or ET time and no standard-time or daylight-time text',
+      (plot) => {
+        expect(
+          plotBlock(plot).match(/\bUTC\b|\bET\b|standard-time|daylight/g) ?? [],
+        ).toEqual([]);
+      },
+    );
 
     it('pin_composite block contains strategy comparison', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('Composite (conc-gated)');
