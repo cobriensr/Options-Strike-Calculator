@@ -367,7 +367,9 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
      the rows the UPDATE changed, `guardSkipped` the rest.
      - No upload starts at or after `budget.deadlineMs`, and after the first `backup` failure the remaining
        roots skip R2: each is a `backup` failure with nothing rewritten. An upload can take `R2_TIMEOUT_MS`
-       (120 s), so this keeps at most one upload running past the deadline.
+       (120 s), so this keeps at most one root's upload and UPDATE running past the deadline. As built
+       (f5b00f383, re-review 12-23): that root's UPDATE adds up to 33 s per 500 rewrites (`withDbRetry(…, 2,
+       10_000)`), so 120 + 33 × ⌈n / 500⌉ s; Task 6 caps n at 500 a root a run (153 s).
   - Read the `r2-storage` skill before the R2 call, and add the new prefix to its key list.
 
 - [ ] **Step 1: Write the failing tests** (`vi.mock` the UW fetch module, `../_lib/db.js` and `../_lib/r2.js`):
@@ -399,6 +401,9 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
 
 - Modify: `api/cron/backfill-futures-gaps.ts`, `api/__tests__/backfill-futures-gaps.test.ts`
 - Modify: `docs/superpowers/specs/2026-11-06-futures-session-front-month.md` (Open question 4's answer)
+- Modify (controller rulings below, 12-23; a first commit before the cron's): `api/_lib/futures-short-bars.ts`
+  and its test (the 500 cap), `api/_lib/futures-bars.ts` and `api/__tests__/futures-bars-pglite.test.ts` (the
+  retry-safe guards), `api/_lib/r2.ts` (stale header)
 
 **Interfaces:**
 
@@ -427,8 +432,17 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
   failed rewrite, and a UW outage that fails the other passes' roots still reports `error`, as today. The
   `no gaps` message names the short-bar counts when the pass ran.
 - Update the 800 s comment above `config`: past `FLOW_DEADLINE_MS` the pass may finish one root's loads (as
-  today's comment counts) or one R2 upload (`R2_TIMEOUT_MS` 120 s), not both, since uploads follow the loads;
-  540 + 192 s still bounds it.
+  today's comment counts) or one root's R2 upload and UPDATE (`R2_TIMEOUT_MS` 120 s, plus 33 s per 500-row
+  statement), not both, since uploads follow the loads and nothing starts after the deadline;
+  540 + 192 s still bounds it only because of the cap below (153 s).
+- Ruling (controller, 12-23, after Task 5's re-review): `repairShortBars` keeps at most 500 flagged minutes a
+  root a run (one UPDATE statement), the oldest first; the rest count as `unreached` and wait for the next run.
+  Without it a root's upload and UPDATE could pass 192 s above 1,000 rewrites.
+- Ruling (controller, 12-23, verifier CONFIRMED): `withDbRetry` abandons a timed-out attempt without
+  cancelling it, so a retry can find its rows already written and the guard skips them: `rewritten`
+  undercounts and `guardSkipped` overcounts (data right). `updateFuturesBars` and `tagFuturesBars` also match
+  a row that already holds the values being written, so a retry counts it; `deleteFuturesBars` documents that
+  a retry after an applied delete returns fewer rows.
 
 - [ ] **Step 1: Keep the existing tests as they are.** `vi.mock('../_lib/futures-short-bars.js')` with
       `SHORT_BAR_ROOTS` read from a `vi.hoisted` array, empty by default, and `repairShortBars` a `vi.fn` resolving

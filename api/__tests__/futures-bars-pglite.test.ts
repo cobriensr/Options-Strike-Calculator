@@ -16,7 +16,9 @@
  * `tagFuturesBars`, `deleteFuturesBars`) are checked here too: each
  * touches a row only while its open and close are what the caller read,
  * compares them as numbers, returns the minutes it changed, and runs in
- * 500-row statements.
+ * 500-row statements. The rewrite and the tag also return a row that
+ * already holds what they write (a retry after an attempt that applied),
+ * and still skip one changed to anything else.
  */
 
 import {
@@ -660,6 +662,95 @@ describe('futures-bars SQL (pglite)', () => {
       },
     );
 
+    // A retry of a statement that applied but whose reply was lost:
+    // `withDbRetry` abandons a timed-out attempt without cancelling it, so
+    // the retry carries the guard read before the first attempt and finds
+    // the row already rewritten.
+    describe('a retry after an attempt that applied', () => {
+      /** The rewrite both attempts send: flow, a contract and 1/64 prices the column rounds. */
+      const REWRITE: Partial<FuturesBarRow> = {
+        open: '6700.203125000',
+        high: '6702.515625000',
+        low: '6700.203125000',
+        close: '6702.515625000',
+        volume: 9,
+        buyVolume: 4,
+        sellVolume: 5,
+        buyPrints: 2,
+        sellPrints: 3,
+        contract: 'ESU6',
+      };
+
+      it.each([
+        ['flow, a contract and prices the column rounds to 4 dp', REWRITE],
+        [
+          'NULL flow and a NULL contract over a stored known',
+          {
+            open: 6700.25,
+            high: 6702.5,
+            low: 6700.25,
+            close: 6702.5,
+            volume: 9,
+            contract: null,
+          },
+        ],
+      ])(
+        'returns a minute that already holds the rewrite (%s), and changes nothing more',
+        async (_label, over) => {
+          await insertFuturesBars('ES', [
+            bar(0, {
+              buyVolume: 5,
+              sellVolume: 0,
+              buyPrints: 1,
+              sellPrints: 0,
+              contract: 'ESZ6',
+            }),
+          ]);
+          const [g0] = await guards();
+          const rewrite = { ...bar(0, over), ...g0! };
+
+          await expect(updateFuturesBars('ES', [rewrite])).resolves.toEqual([
+            T0,
+          ]);
+          const applied = await rows();
+
+          await expect(updateFuturesBars('ES', [rewrite])).resolves.toEqual([
+            T0,
+          ]);
+          expect(await rows()).toEqual(applied);
+        },
+      );
+
+      it.each([
+        ['open', 'open = open + 1'],
+        ['high', 'high = high + 1'],
+        ['low', 'low = low - 1'],
+        ['close', 'close = close + 1'],
+        ['volume', 'volume = volume + 1'],
+        ['buy_volume', 'buy_volume = buy_volume + 1'],
+        ['sell_volume', 'sell_volume = NULL'],
+        ['buy_prints', 'buy_prints = buy_prints + 1'],
+        ['sell_prints', 'sell_prints = NULL'],
+        ['contract', "contract = 'ESH7'"],
+      ])(
+        'skips a minute whose %s another writer changed after the attempt applied',
+        async (_column, set) => {
+          await insertFuturesBars('ES', [bar(0)]);
+          const [g0] = await guards();
+          const rewrite = { ...bar(0, REWRITE), ...g0! };
+          await updateFuturesBars('ES', [rewrite]);
+          await pg.db!.query(
+            `UPDATE futures_bars SET ${set} WHERE symbol = 'ES' AND ts = $1`,
+            [T0],
+          );
+          const before = await rows();
+
+          await expect(updateFuturesBars('ES', [rewrite])).resolves.toEqual([]);
+          expect(await rows()).toEqual(before);
+        },
+      );
+    });
+
     it('compares the guard as a number: 6700.25, "6700.25" and "6700.2500" all match the stored 6700.2500', async () => {
       await insertFuturesBars('ES', [
         bar(0, { open: 6700.25, close: 6700.25 }),
@@ -791,6 +882,38 @@ describe('futures-bars SQL (pglite)', () => {
 
         expect(done).toEqual([T1]);
         expect((await rows()).map((r) => r.contract)).toEqual([null, 'ESU6']);
+      },
+    );
+
+    it('a retry after an attempt that applied returns a minute already holding the tag, and still skips one another writer tagged with another contract', async () => {
+      await insertFuturesBars('ES', [bar(0), bar(1)]);
+      const [g0, g1] = await guards();
+      const tags = [
+        { ...g0!, contract: 'ESU6' },
+        { ...g1!, contract: 'ESU6' },
+      ];
+      await tagFuturesBars('ES', tags);
+      await pg.db!.query(
+        `UPDATE futures_bars SET contract = 'ESZ6' WHERE symbol = 'ES' AND ts = $1`,
+        [T1],
+      );
+
+      const done = await tagFuturesBars('ES', tags);
+
+      expect(done).toEqual([T0]);
+      expect((await rows()).map((r) => r.contract)).toEqual(['ESU6', 'ESZ6']);
+    });
+
+    it.each(['open', 'close'] as const)(
+      'a retry skips a minute already holding the tag whose %s changed since the read',
+      async (column) => {
+        await insertFuturesBars('ES', [bar(0)]);
+        const [g0] = await guards();
+        const tags = [{ ...g0!, contract: 'ESU6' }];
+        await tagFuturesBars('ES', tags);
+        await changeBehindBack(column, T0);
+
+        await expect(tagFuturesBars('ES', tags)).resolves.toEqual([]);
       },
     );
 

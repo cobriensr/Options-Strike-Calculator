@@ -26,7 +26,10 @@
  * removes one. Each takes the open and close the caller read and touches a
  * row only while both still hold, so a bar changed since the read is
  * skipped and left for the next run, and a re-run applies nothing that
- * already holds.
+ * already holds. The rewrite and the tag also touch a row that already
+ * holds what they write, so a retry after an attempt that applied still
+ * counts it; the delete cannot (see each one's comment). `repairShortBars`
+ * (`api/_lib/futures-short-bars.ts`) rewrites through the same guard.
  */
 
 import { getDb, withDbRetry } from './db.js';
@@ -133,9 +136,15 @@ function isoTimes(rows: unknown[]): string[] {
  * statement: replaces prices, volume, the four flow columns and the
  * contract with the given values (a NULL flow or contract field overwrites,
  * since unknown is what the caller means), only where the stored open and
- * close still equal the guard. Returns the minutes actually rewritten,
- * oldest first. Throws on a rejected UPDATE, a `contract` that fails the
- * column's CHECK included; batches already applied stay.
+ * close still equal the guard, or where the row already holds every value
+ * being written (prices as the column rounds them, NULL matching NULL).
+ * The second case is a retry: `withDbRetry` abandons a timed-out attempt
+ * without cancelling it, and any retryable error can follow a commit, so
+ * an attempt can apply and its retry find the row already rewritten; it
+ * still counts it. A row changed to anything else is skipped. Returns the
+ * minutes actually rewritten, oldest first. Throws on a rejected UPDATE, a
+ * `contract` that fails the column's CHECK included; batches already
+ * applied stay.
  */
 export async function updateFuturesBars(
   symbol: string,
@@ -172,8 +181,21 @@ export async function updateFuturesBars(
                was_open, was_close)
         WHERE b.symbol = ${symbol}
           AND b.ts = t.ts
-          AND b.open = t.was_open
-          AND b.close = t.was_close
+          AND (
+            (b.open = t.was_open AND b.close = t.was_close)
+            OR (
+              b.open = t.open::numeric(12,4)
+              AND b.high = t.high::numeric(12,4)
+              AND b.low = t.low::numeric(12,4)
+              AND b.close = t.close::numeric(12,4)
+              AND b.volume = t.volume
+              AND b.buy_volume IS NOT DISTINCT FROM t.buy_volume
+              AND b.sell_volume IS NOT DISTINCT FROM t.sell_volume
+              AND b.buy_prints IS NOT DISTINCT FROM t.buy_prints
+              AND b.sell_prints IS NOT DISTINCT FROM t.sell_prints
+              AND b.contract IS NOT DISTINCT FROM t.contract
+            )
+          )
         RETURNING b.ts
       `,
       2,
@@ -186,10 +208,13 @@ export async function updateFuturesBars(
 
 /**
  * Batched `UPDATE … SET contract` of `symbol`'s bars, 500 rows a statement,
- * only where the stored contract is still NULL and the stored open and
- * close still equal the guard. Nothing but `contract` changes. Returns the
- * minutes actually tagged, oldest first. Throws on a rejected UPDATE, a
- * `contract` that fails the column's CHECK included.
+ * only where the stored open and close still equal the guard and the
+ * stored contract is still NULL, or already the one being written: a retry
+ * of an attempt that applied (see `updateFuturesBars`) still counts the
+ * row. A row tagged with another contract is skipped. Nothing but
+ * `contract` changes. Returns the minutes actually tagged, oldest first.
+ * Throws on a rejected UPDATE, a `contract` that fails the column's CHECK
+ * included.
  */
 export async function tagFuturesBars(
   symbol: string,
@@ -211,7 +236,7 @@ export async function tagFuturesBars(
         ) AS t(ts, contract, was_open, was_close)
         WHERE b.symbol = ${symbol}
           AND b.ts = t.ts
-          AND b.contract IS NULL
+          AND (b.contract IS NULL OR b.contract = t.contract)
           AND b.open = t.was_open
           AND b.close = t.was_close
         RETURNING b.ts
@@ -228,7 +253,10 @@ export async function tagFuturesBars(
  * Batched `DELETE … USING unnest(…)` of `symbol`'s bars, 500 rows a
  * statement, only where the stored open and close still equal the guard.
  * Returns the minutes actually deleted, oldest first: a minute with no row,
- * or one changed since the read, is skipped without an error.
+ * or one changed since the read, is skipped without an error. So a retry
+ * after an attempt that applied (see `updateFuturesBars`) finds the rows
+ * gone and returns fewer minutes than were deleted; a deleted row leaves
+ * nothing to match, so no guard can count it.
  */
 export async function deleteFuturesBars(
   symbol: string,
