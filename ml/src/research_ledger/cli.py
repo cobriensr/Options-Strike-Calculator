@@ -17,13 +17,18 @@ delete probe deletes it, so the run may then need `init` again.
 `note` adds an explanation to a run that exists, as a record of its own: a run's
 records are never edited, so a mistake is corrected by a note. `list` prints one
 line per run, newest first. It exits 1 when a record it read was unreadable (its
-integrity check failed, or it is not the JSON the helper writes), after it has
-printed every line: the line shows `unreadable` where the field could not be
-read, and one bad record hides no other run.
+integrity check failed, or it is not the JSON the helper writes), or when the
+listing holds an object that belongs to no run (a run folder with no start.json,
+or a key the helper never writes: tampering or a bug). It prints every run line
+first. A field it could not read shows as `unreadable`, and one bad record hides
+no other run. The message about stray objects gives their count and never a key,
+since a forged key could hold anything.
 
 Every argument is checked before the store is opened, so a usage error (exit 2)
 reads and writes nothing. `list` reads the clock only through `_now`, so a test
-can set it. Times shown are America/Chicago; records store UTC.
+can set it. Times shown are America/Chicago; records store UTC. The one record
+text `list` prints that is not ASCII already is a command name, which it escapes:
+a narrow stdout (a cp1252 pipe) would otherwise fail in the middle of a listing.
 """
 
 from __future__ import annotations
@@ -194,7 +199,7 @@ def _note(args: argparse.Namespace) -> int:
         return 1
     moment = _now()
     # The name has a run id's shape: UTC to the millisecond, then four random bytes.
-    key = _run_key(args.study, args.run_id, f"notes/{ledger._mint_run_id(moment)}.json")
+    key = _run_key(args.study, args.run_id, f"notes/{ledger.mint_run_id(moment)}.json")
     record: dict[str, redact.JsonValue] = {
         "schema": constants.SCHEMA_VERSION,
         "study": args.study,
@@ -203,7 +208,7 @@ def _note(args: argparse.Namespace) -> int:
         "author_kind": args.author_kind,
         "claudecode": os.environ.get("CLAUDECODE"),
         "hostname": socket.gethostname(),
-        "client_time_utc": ledger._utc_text(moment),
+        "client_time_utc": ledger.utc_text(moment),
     }
     result = ledger.put_record(ledger_store, key, record, redact.secret_values())
     print(f"{key}: {result}")
@@ -222,13 +227,15 @@ class _Seen:
     started: datetime | None = None  # the start.json object's LastModified
     finished: bool = False
     notes: int = 0
+    objects: int = 0  # every object of the run folder, whatever its name
 
 
 def _run_parts(key: str) -> tuple[str, str, str] | None:
     """(study, run id, name under the run) of `runs/{study}/{run_id}/{name}`.
 
-    None for any other key: the canary beside the runs, a stray object, a folder
-    whose parts are not a study slug and a run id.
+    None for any other key: a loose object, or a folder whose parts are not a
+    study slug and a run id. (The canary beside the runs never gets here: the
+    store does not list a key with an underscore segment.)
     """
     parts = key.removeprefix(constants.RUNS_PREFIX).split("/", 2)
     if len(parts) != 3:
@@ -243,30 +250,30 @@ def _run_parts(key: str) -> tuple[str, str, str] | None:
 
 
 def _seen_runs(
-    ledger_store: store.LedgerStore, study: str | None
-) -> dict[tuple[str, str], _Seen]:
-    """Every run in the listing, by (study, run id), a page at a time.
+    ledger_store: store.LedgerStore, prefix: str
+) -> tuple[dict[tuple[str, str], _Seen], int]:
+    """Every run in the listing under `prefix`, by (study, run id), a page at a
+    time, and the number of loose objects that belong to no run folder.
 
-    A `study` narrows the listing itself to that study's folder. The state kept
-    is a few fields a run, never a record's body.
+    The state kept is a few fields a run, never a record's body.
     """
-    prefix = (
-        constants.RUNS_PREFIX if study is None else f"{constants.RUNS_PREFIX}{study}/"
-    )
     found: dict[tuple[str, str], _Seen] = {}
+    loose = 0
     for info in ledger_store.list(prefix):
         parts = _run_parts(info.key)
         if parts is None:
+            loose += 1
             continue
         run_study, run_id, name = parts
         seen = found.setdefault((run_study, run_id), _Seen(run_study, run_id))
+        seen.objects += 1
         if name == "start.json":
             seen.started = info.last_modified
         elif name == "finish.json":
             seen.finished = True
         elif name.startswith("notes/"):
             seen.notes += 1
-    return found
+    return found, loose
 
 
 def _read_record(
@@ -274,13 +281,14 @@ def _read_record(
 ) -> dict[str, Any] | None:
     """A run's start or finish record, or None when it cannot be trusted.
 
-    None when the store's integrity check refuses it, or when it is not a JSON
-    object. A record that cannot be read at all (R2 failing) is not that: the
-    error propagates and ends the command.
+    None when the store's integrity check refuses it, when the store refuses the
+    key (a second guard: the patterns a key passes should keep that from
+    happening), or when it is not a JSON object. A record that cannot be read at
+    all (R2 failing) is none of these: the error propagates and ends the command.
     """
     try:
         body = ledger_store.get(_run_key(seen.study, seen.run_id, name))
-    except store.LedgerIntegrityError:
+    except (store.LedgerIntegrityError, store.LedgerKeyError):
         return None
     try:
         record = json.loads(body)
@@ -293,42 +301,46 @@ def _field(record: dict[str, Any] | None, name: str) -> Any:
     return None if record is None else record.get(name)
 
 
-def _word(record: dict[str, Any] | None, name: str) -> str:
+def _word(record: dict[str, Any] | None, name: str) -> str | None:
+    """A mode or a status; None (unreadable) unless it is one lowercase word."""
     value = _field(record, name)
     if isinstance(value, str) and _WORD_RE.fullmatch(value):
         return value
-    return _UNREADABLE
+    return None
 
 
-def _lock(start: dict[str, Any] | None) -> str:
+def _lock(start: dict[str, Any] | None) -> str | None:
     value = _field(start, "lock_verified")
     if isinstance(value, bool):
         return "yes" if value else "no"
-    return _UNREADABLE
+    return None
 
 
-def _argv0(start: dict[str, Any] | None) -> str:
+def _argv0(start: dict[str, Any] | None) -> str | None:
     """The basename of the command's first word, as a Windows or a POSIX path.
 
     `ntpath` splits on `/` and on `\\`, so a record written on one system reads
-    the same on the other. A name with a control character in it is not shown.
+    the same on the other. None (unreadable) for a name with a control character
+    in it. Any other non-ASCII character is escaped (`caf\\xe9.py`), because a
+    record's text is the one thing `list` prints that may not be ASCII, and a
+    narrow stdout would raise in the middle of the listing.
     """
     argv = _field(start, "argv")
     if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
-        return _UNREADABLE
+        return None
     name = ntpath.basename(argv[0])
     if not name.isprintable():
-        return _UNREADABLE
-    return name or "-"
+        return None
+    return (name or "-").encode("ascii", "backslashreplace").decode("ascii")
 
 
 def _status(
     seen: _Seen, started: datetime, finish: dict[str, Any] | None, now: datetime
-) -> str:
+) -> str | None:
     """The finish record's status; with no finish, `running`, then `abandoned`.
 
     A run is abandoned once its start is `ABANDONED_AFTER` old, exactly at the
-    mark included.
+    mark included. None (unreadable) when a finish exists and its status is not.
     """
     if seen.finished:
         return _word(finish, "status")
@@ -342,13 +354,26 @@ def _list(args: argparse.Namespace) -> int:
 
     The order and the `--since` filter come from the listing alone (the start
     object's time). The start and finish records are read one run at a time, as
-    their lines are printed, so no body waits in memory.
+    their lines are printed, so no body waits in memory: an unfiltered `list`
+    reads up to two records per run, and `--study` and `--since` bound the reads.
+
+    An object that belongs to no run (a loose key, a folder that is not a study
+    and a run id, a run folder with no start.json) is counted, in the listed
+    prefix only; `--since` cannot place it, so it never hides one. After every
+    line, one stderr line gives the count, and the exit is 1.
     """
     ledger_store = store.open_store()
     now = _now()
     central = ZoneInfo("America/Chicago")
+    prefix = (
+        constants.RUNS_PREFIX
+        if args.study is None
+        else f"{constants.RUNS_PREFIX}{args.study}/"
+    )
+    found, loose = _seen_runs(ledger_store, prefix)
+    stray = loose + sum(seen.objects for seen in found.values() if seen.started is None)
     shown: list[tuple[datetime, _Seen]] = []
-    for seen in _seen_runs(ledger_store, args.study).values():
+    for seen in found.values():
         if seen.started is None:
             continue
         if (
@@ -374,23 +399,32 @@ def _list(args: argparse.Namespace) -> int:
                 (
                     seen.run_id,
                     seen.study,
-                    mode,
-                    status,
-                    f"lock={lock}",
+                    mode or _UNREADABLE,
+                    status or _UNREADABLE,
+                    f"lock={lock or _UNREADABLE}",
                     f"{started.astimezone(central):%Y-%m-%d %H:%M} CT",
                     f"notes={seen.notes}",
-                    argv0,
+                    argv0 or _UNREADABLE,
                 )
             )
         )
-        unreadable += _UNREADABLE in (mode, status, lock, argv0)
+        # A field is unreadable where `_word`, `_lock` or `_argv0` says None; the
+        # text it prints is a different thing (a script can be named `unreadable`).
+        unreadable += None in (mode, status, lock, argv0)
     if unreadable:
         print(
             f"research-ledger: {unreadable} run(s) have a record that could not be "
             f"read (shown as {_UNREADABLE})",
             file=sys.stderr,
         )
-    return 1 if unreadable else 0
+    if stray:
+        print(
+            f"research-ledger: {stray} object(s) under {prefix} belong to no run: "
+            "a run folder with no start.json, or a key the helper never writes. "
+            "That is tampering or a bug; look in the bucket (the keys are not shown)",
+            file=sys.stderr,
+        )
+    return 1 if unreadable or stray else 0
 
 
 # ── the parser and main ─────────────────────────────────────────────────────

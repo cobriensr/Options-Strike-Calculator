@@ -25,7 +25,10 @@ CANARY_KEYS = (
 
 STUDY_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # 20261222T231500123Z-1a2b3c4d: UTC to the millisecond, then four random bytes.
-RUN_ID_RE = re.compile(r"^\d{8}T\d{9}Z-[0-9a-f]{8}$")
+# `[0-9]`, not `\d`, which also matches full-width and other Unicode digits: the
+# store refuses those in a key segment, so an id that took them would pass a shape
+# check and then fail when the record is read.
+RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{9}Z-[0-9a-f]{8}$")
 VARIANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:=+-]{0,127}$")
 ATTACHMENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=+-]{0,127}$")
 

@@ -12,6 +12,7 @@ secrets, the hostnames and the run ids here are made up. Nothing reaches R2.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -679,6 +680,11 @@ def test_note_outside_a_claude_session_takes_any_author_kind(
 # ── usage errors: no store call ─────────────────────────────────────────────
 
 RUN_ID = run_id_at(SEEN)
+# The same id with its date and time in full-width digits: `\d` matches them.
+_DIGITS, _TAIL = RUN_ID.split("Z-")
+WIDE_RUN_ID = _DIGITS.translate(str.maketrans("0123456789", "０１２３４５６７８９")) + (
+    "Z-" + _TAIL
+)
 
 
 @pytest.mark.parametrize(
@@ -688,6 +694,7 @@ RUN_ID = run_id_at(SEEN)
         pytest.param(note_args("../up", RUN_ID), id="note-study-climbs"),
         pytest.param(note_args(STUDY, "not-a-run-id"), id="note-bad-run-id"),
         pytest.param(note_args(STUDY, RUN_ID.upper()), id="note-upper-case-run-id"),
+        pytest.param(note_args(STUDY, WIDE_RUN_ID), id="note-full-width-run-id"),
         pytest.param(note_args(STUDY, RUN_ID, text=""), id="note-empty-text"),
         pytest.param(note_args(STUDY, RUN_ID, text="  \n "), id="note-blank-text"),
         pytest.param(
@@ -878,30 +885,130 @@ def test_list_narrows_the_listing_to_the_study_it_was_given(fake, capsys):
     assert prefixes == [f"{constants.RUNS_PREFIX}{STUDY}/"]
 
 
-def test_list_skips_keys_that_are_not_a_runs_start_finish_or_notes(
+REAL_LINE = (
+    "{run_id}  " + STUDY + "  exploratory  ok  lock=yes  2026-12-22 17:30 CT"
+    "  notes=0  eda.py"
+)
+LOOSE = f"{constants.RUNS_PREFIX}loose.json"
+STRAY_AT = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
+
+
+def orphan_keys(study: str = STUDY) -> list[str]:
+    """Three objects of one run folder that has no start.json."""
+    folder = f"{constants.RUNS_PREFIX}{study}/{run_id_at(STRAY_AT)}/"
+    return [
+        folder + "finish.json",
+        folder + "files/report.md",
+        folder + "notes/01-bbbbbbbb.json",
+    ]
+
+
+def seed_objects(fake: FakeS3, *keys: str) -> None:
+    fake.now = STRAY_AT
+    for key in keys:
+        fake.seed(key, b"{}")
+
+
+def test_list_counts_the_objects_that_belong_to_no_run_and_exits_1(
     fake, monkeypatch, capsys
 ):
-    # The canaries are in the ledger already, `runs/_lockcheck.json` among them.
+    # The canaries are in the ledger already, `runs/_lockcheck.json` among them;
+    # they are not counted. These are: a loose key, two folders whose names are not
+    # a study slug and a run id, and a run folder with no start.json (3 objects).
     assert RUNS in fake.objects
     real = seed_run(fake, STUDY, SEEN, status="ok")
-    stray = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
-    fake.now = stray
-    for key in (
-        f"{constants.RUNS_PREFIX}loose.json",
-        f"{constants.RUNS_PREFIX}Bad_Study/{run_id_at(stray)}/start.json",
+    seed_objects(
+        fake,
+        LOOSE,
+        f"{constants.RUNS_PREFIX}Bad_Study/{run_id_at(STRAY_AT)}/start.json",
         f"{constants.RUNS_PREFIX}{STUDY}/not-a-run-id/start.json",
-        f"{constants.RUNS_PREFIX}{STUDY}/{run_id_at(stray)}/files/report.md",
-        f"{constants.RUNS_PREFIX}{STUDY}/{run_id_at(stray)}/finish.json",
-        f"{constants.RUNS_PREFIX}{STUDY}/{run_id_at(stray)}/notes/01-bbbbbbbb.json",
-    ):
-        fake.seed(key, b"{}")
+        *orphan_keys(),
+    )
     set_clock(monkeypatch, datetime(2026, 12, 24, tzinfo=UTC))
 
     code, lines, err = run(capsys, "list")
 
-    # Only the run with a start counts; the one with no start is not shown.
-    assert (code, err) == (0, "")
-    assert [line.split("  ")[0] for line in lines] == [real]
+    # Every run line first, then one line that gives the count and no key text.
+    assert code == 1
+    assert lines == [REAL_LINE.format(run_id=real)]
+    assert err.splitlines() == [
+        f"research-ledger: 6 object(s) under {constants.RUNS_PREFIX} belong to no "
+        "run: a run folder with no start.json, or a key the helper never writes. "
+        "That is tampering or a bug; look in the bucket (the keys are not shown)"
+    ]
+    for hidden in ("loose", "Bad_Study", "not-a-run-id", run_id_at(STRAY_AT)):
+        assert hidden not in err
+
+
+def test_list_exits_1_for_a_run_folder_with_no_start(fake, monkeypatch, capsys):
+    seed_objects(fake, orphan_keys()[0])
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert (code, lines) == (1, [])
+    assert "1 object(s)" in err
+
+
+def test_list_exits_1_for_a_loose_key(fake, monkeypatch, capsys):
+    seed_objects(fake, LOOSE)
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert (code, lines) == (1, [])
+    assert "1 object(s)" in err
+
+
+def test_list_does_not_count_the_canaries(fake, monkeypatch, capsys):
+    # `runs/_lockcheck.json` sits beside the runs; the store never lists a key with
+    # an underscore segment, so it is not an object that belongs to no run.
+    assert RUNS in fake.objects
+    set_clock(monkeypatch, STRAY_AT)
+
+    assert run(capsys, "list") == (0, [], "")
+
+
+def test_list_counts_only_the_objects_under_the_study_it_was_given(
+    fake, monkeypatch, capsys
+):
+    seed_objects(fake, LOOSE, *orphan_keys(STUDY), orphan_keys(OTHER)[0])
+    set_clock(monkeypatch, STRAY_AT)
+
+    def counted(*argv: str) -> tuple[int, str]:
+        code, _, err = run(capsys, "list", *argv)
+        return code, err
+
+    assert "5 object(s)" in counted()[1]
+    # The loose key and the other study's folder lie outside the prefix.
+    assert counted("--study", STUDY)[0] == 1
+    assert (
+        "3 object(s) under research-ledger/runs/demo-study/"
+        in counted("--study", STUDY)[1]
+    )
+    assert (
+        "1 object(s) under research-ledger/runs/other-study/"
+        in counted("--study", OTHER)[1]
+    )
+    assert counted("--study", "empty-study") == (0, "")
+    # `--since` cannot place an object that has no start time, so it never hides one.
+    assert "5 object(s)" in counted("--since", "2030-01-01")[1]
+
+
+def test_list_reports_unreadable_records_and_stray_objects_together(
+    fake, monkeypatch, capsys
+):
+    seed_run(fake, STUDY, SEEN, start=b"not json", status="ok")
+    seed_objects(fake, LOOSE)
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert code == 1
+    assert len(lines) == 1
+    assert [line.split()[1] for line in err.splitlines()] == ["1", "1"]
+    assert "run(s) have a record that could not be read" in err
+    assert "belong to no run" in err
 
 
 def test_list_counts_only_the_notes_of_each_run(fake, monkeypatch, capsys):
@@ -1186,6 +1293,104 @@ def test_list_shows_unreadable_for_a_finish_status_that_is_not_a_word(
         f"{run_id}  {STUDY}  exploratory  unreadable  lock=yes  2026-12-22 17:30 CT"
         "  notes=0  eda.py"
     ]
+
+
+def test_a_command_named_unreadable_is_not_an_unreadable_record(
+    fake, monkeypatch, capsys
+):
+    # The word is only what an unreadable field shows. A script that is really
+    # called `unreadable` makes a readable record, so the exit stays 0.
+    run_id = seed_run(fake, STUDY, SEEN, argv=("bin/unreadable",), status="ok")
+    set_clock(monkeypatch, SEEN)
+
+    code, lines, err = run(capsys, "list")
+
+    assert (code, err) == (0, "")
+    assert lines == [
+        f"{run_id}  {STUDY}  exploratory  ok  lock=yes  2026-12-22 17:30 CT"
+        "  notes=0  unreadable"
+    ]
+
+
+def test_list_prints_a_non_ascii_command_name_as_ascii_so_a_narrow_stdout_survives(
+    fake, monkeypatch
+):
+    # The only record text `list` prints that is not ASCII already is `argv[0]`:
+    # the study and the run id passed their patterns, the mode and the status are
+    # one lowercase word, and the rest is yes, no, a time or a number. On a cp1252
+    # pipe `print` would raise mid-listing and the older runs would be lost.
+    older = seed_run(fake, STUDY, SEEN, suffix="a1a1a1a1", status="ok")
+    accent = seed_run(
+        fake,
+        STUDY,
+        SEEN + timedelta(hours=1),
+        suffix="b2b2b2b2",
+        argv=("src/café.py",),
+        status="ok",
+    )
+    wide = seed_run(
+        fake,
+        STUDY,
+        SEEN + timedelta(hours=2),
+        suffix="c3c3c3c3",
+        argv=("src/分析.py",),
+        status="ok",
+    )
+    set_clock(monkeypatch, SEEN + timedelta(hours=3))
+    raw = io.BytesIO()
+    narrow = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", narrow)
+
+    code = cli.main(["list"])
+    narrow.flush()
+
+    assert code == 0
+    lines = raw.getvalue().decode("ascii").splitlines()  # ascii: nothing was lost
+    assert [line.split("  ")[0] for line in lines] == [wide, accent, older]
+    assert lines[0].endswith("  notes=0  \\u5206\\u6790.py")
+    assert lines[1].endswith("  notes=0  caf\\xe9.py")
+    assert lines[2].endswith("  notes=0  eda.py")
+
+
+def test_list_counts_a_run_id_in_full_width_digits_as_no_run_and_lists_the_rest(
+    fake, monkeypatch, capsys
+):
+    # The store refuses such a key as a segment. Were the pattern to take it, `get`
+    # would raise a LedgerKeyError and `list` would end with no line at all.
+    older = seed_run(fake, STUDY, SEEN, status="ok")
+    seed_objects(fake, run_key(STUDY, WIDE_RUN_ID, "start.json"))
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert code == 1
+    assert lines == [REAL_LINE.format(run_id=older)]
+    assert "1 object(s)" in err
+
+
+def test_list_carries_on_when_a_key_the_store_refuses_gets_past_the_pattern(
+    fake, monkeypatch, capsys
+):
+    # A second guard, for a pattern that slips: the key is shown with its record
+    # fields unreadable, and every other run still prints.
+    monkeypatch.setattr(
+        "research_ledger.constants.RUN_ID_RE",
+        re.compile(r"^\d{8}T\d{9}Z-[0-9a-f]{8}$"),
+    )
+    older = seed_run(fake, STUDY, SEEN, status="ok")
+    fake.now = SEEN + timedelta(hours=1)
+    fake.seed(run_key(STUDY, WIDE_RUN_ID, "start.json"), canonical(GOOD_START))
+    set_clock(monkeypatch, SEEN + timedelta(hours=2))
+
+    code, lines, err = run(capsys, "list")
+
+    assert code == 1
+    assert lines == [
+        f"{WIDE_RUN_ID}  {STUDY}  unreadable  running  lock=unreadable  "
+        "2026-12-22 18:30 CT  notes=0  unreadable",
+        REAL_LINE.format(run_id=older),
+    ]
+    assert "unreadable" in err
 
 
 def test_list_exits_2_when_the_listing_cannot_complete(fake, capsys):

@@ -230,6 +230,23 @@ def test_keys_outside_the_prefix_or_with_bad_segments_are_refused(key, operation
     assert fake.calls == []
 
 
+def test_the_run_id_pattern_takes_only_ascii_digits_as_the_store_does():
+    # `\d` also matches full-width digits, which the store refuses in a key segment.
+    # An id the pattern took would pass `list`'s shape check and fail at `get`.
+    wide = RUN_ID.split("Z-")[0].translate(
+        str.maketrans("0123456789", "０１２３４５６７８９")
+    )
+    wide_id = f"{wide}Z-1a2b3c4d"
+    ledger, fake = make_store()
+
+    assert constants.RUN_ID_RE.fullmatch(RUN_ID)
+    assert constants.RUN_ID_RE.fullmatch(wide_id) is None
+    assert ledger.head(KEY) is None  # the store accepts the ASCII id as a segment
+    with pytest.raises(LedgerKeyError):
+        ledger.head(f"research-ledger/runs/demo-study/{wide_id}/start.json")
+    assert [call[0] for call in fake.calls] == ["head_object"]
+
+
 @pytest.mark.parametrize("key", ["", "research-ledger/", "research-ledger/runs/"])
 def test_a_key_with_no_final_name_is_refused(key):
     ledger, fake = make_store()

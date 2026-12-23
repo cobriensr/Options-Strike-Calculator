@@ -840,7 +840,8 @@ def _say(text: str) -> None:
     print(f"research-ledger: {text}", file=sys.stderr)
 
 
-def _utc_text(moment: datetime) -> str:
+def utc_text(moment: datetime) -> str:
+    """`moment` (UTC) as a record's time text: ISO-8601 to the millisecond, then `Z`."""
     return f"{moment:%Y-%m-%dT%H:%M:%S}.{moment.microsecond // 1000:03d}Z"
 
 
@@ -1374,7 +1375,7 @@ class Run:
                 "observed_window": self._observed_window(),
                 "modules": _repo_modules(),
                 "attachments": landed,
-                "client_time_utc": _utc_text(datetime.now(UTC)),
+                "client_time_utc": utc_text(datetime.now(UTC)),
             }
             put_record(ledger_store, f"{self._key_prefix}finish.json", record, known)
         except Exception as failure:
@@ -1476,7 +1477,11 @@ def _checked_slug(study: Any) -> str:
     return study
 
 
-def _mint_run_id(moment: datetime) -> str:
+def mint_run_id(moment: datetime) -> str:
+    """A run id: `moment` (UTC) to the millisecond, then four random bytes.
+
+    A note's file name has the same shape.
+    """
     return f"{moment:%Y%m%dT%H%M%S}{moment.microsecond // 1000:03d}Z-{secrets.token_hex(4)}"
 
 
@@ -1511,7 +1516,7 @@ def _recorded_run(
 
     moment = datetime.now(UTC)
     run = Run(
-        run_id=_mint_run_id(moment),
+        run_id=mint_run_id(moment),
         study=slug,
         mode=mode,
         window=window,
@@ -1538,7 +1543,7 @@ def _recorded_run(
         "claudecode": os.environ.get("CLAUDECODE"),
         "railway_deployment_id": os.environ.get("RAILWAY_DEPLOYMENT_ID"),
         "lock_verified": lock_verified,
-        "client_time_utc": _utc_text(moment),
+        "client_time_utc": utc_text(moment),
     }
     put_record(ledger_store, f"{run._key_prefix}start.json", start, known)
 
