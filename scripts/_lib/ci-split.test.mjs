@@ -802,7 +802,9 @@ function stripComment(value) {
  * The block runs to the first line indented 12 spaces or less: the next
  * filter's key, or a shallower line when `app:` is the last filter. Blank
  * lines and comment lines, at any indent, are skipped and never end it. Every
- * other line must be `- <pattern>`.
+ * other line must be `- <pattern>`. It throws when `app:` is missing, on a
+ * line that is not an entry, and on a block with no entries (entries written
+ * at the key's own indent, which is valid YAML, end it at once).
  *
  * @returns {Array<{ index: number, line: string, entry: string }>}
  */
@@ -824,6 +826,7 @@ function readAppFilter(text) {
     const entry = unquote(stripComment(content.slice(2).trim()));
     rows.push({ index, line, entry });
   }
+  if (rows.length === 0) throw fail('has no entries');
   return rows;
 }
 
@@ -910,6 +913,14 @@ describe('readAppFilter', () => {
       'ci.yml app filter: not found',
     );
   });
+  // Valid compact YAML, but the reader ends the block at once: it would read
+  // as no entries, and the real-files check would blame a missing entry.
+  it('throws on a block whose entries sit at the key indent', () => {
+    const flat = `${' '.repeat(FILTER_INDENT)}- a`;
+    expect(() => readAppFilter(lf([APP_KEY, flat, ML_KEY]))).toThrow(
+      'ci.yml app filter: has no entries',
+    );
+  });
   it.each(['foo: bar', '-a', '-'])(
     'throws on the line "%s" inside the block',
     (content) => {
@@ -922,23 +933,26 @@ describe('readAppFilter', () => {
   );
 });
 
-// The app filter of ci.yml, read once. APP_FILTER_ROWS has each entry with its
-// line index; APP_FILTER holds the patterns alone, and APP_FILTER_LINES the
-// lines as written, trimmed (`- 'src/**'`).
-const APP_FILTER_ROWS = readAppFilter(CI_YML);
-const APP_FILTER = APP_FILTER_ROWS.map((row) => row.entry);
-const APP_FILTER_LINES = APP_FILTER_ROWS.map((row) => row.line.trim());
+// ci.yml's app filter, read on demand like ciJob, so a reformatted filter fails
+// the tests that read it with `ci.yml app filter: ...` and not the whole file.
+// appFilterRows has each entry with its line index; appFilter holds the
+// patterns alone, and appFilterLines the lines as written, trimmed
+// (`- 'src/**'`).
+const appFilterRows = () => readAppFilter(CI_YML);
+const appFilter = () => appFilterRows().map((row) => row.entry);
+const appFilterLines = () => appFilterRows().map((row) => row.line.trim());
 
 // A pull request that edits only the scripts Vitest config must still run the
 // scripts-vitest job, which the app filter starts.
 describe('.github/workflows/ci.yml app path filter', () => {
   it('is found, with src/** in it', () => {
-    expect(APP_FILTER_LINES).toContain("- 'src/**'");
+    expect(appFilterLines()).toContain("- 'src/**'");
   });
   it('lists the scripts Vitest config right after the shard config', () => {
-    const at = APP_FILTER_LINES.indexOf("- 'vitest.shard.config.ts'");
+    const lines = appFilterLines();
+    const at = lines.indexOf("- 'vitest.shard.config.ts'");
     expect(at).toBeGreaterThan(-1);
-    expect(APP_FILTER_LINES[at + 1]).toBe("- 'vitest.scripts.config.ts'");
+    expect(lines[at + 1]).toBe("- 'vitest.scripts.config.ts'");
   });
 });
 
@@ -980,7 +994,7 @@ describe('.github/workflows/ci.yml app path filter against the guarded area', ()
   });
   it('covers every guarded pattern', () => {
     expect(
-      uncoveredGuarded(AREA_PATTERNS.guarded, APP_FILTER),
+      uncoveredGuarded(AREA_PATTERNS.guarded, appFilter()),
       'add a literal entry, or a <dir>/** entry, for each of these to the app: filter in ci.yml',
     ).toEqual([]);
   });
@@ -992,17 +1006,18 @@ describe('.github/workflows/ci.yml app path filter against the guarded area', ()
   it.each(AREA_PATTERNS.guarded)(
     'names %s once its app: lines are deleted from ci.yml',
     (pattern) => {
+      const rows = appFilterRows();
       const covering = new Set(
-        APP_FILTER_ROWS.filter((row) => filterCovers(row.entry, pattern)).map(
-          (row) => row.index,
-        ),
+        rows
+          .filter((row) => filterCovers(row.entry, pattern))
+          .map((row) => row.index),
       );
       expect(covering.size).toBeGreaterThan(0);
       const edited = CI_YML.split(/\r?\n/)
         .filter((_, index) => !covering.has(index))
         .join('\n');
       const left = readAppFilter(edited).map((row) => row.entry);
-      expect(left).toHaveLength(APP_FILTER.length - covering.size);
+      expect(left).toHaveLength(rows.length - covering.size);
       expect(uncoveredGuarded(AREA_PATTERNS.guarded, left)).toContain(pattern);
     },
   );
