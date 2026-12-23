@@ -129,11 +129,17 @@ export interface ShortBarRootResult {
   /** The R2 key of the rows this root overwrote; null when none was written. */
   backupKey: string | null;
   /**
+   * The error a print fetch of this root threw, whatever `failure` ends up
+   * holding, so a later failure that replaces the `uw` one doesn't lose it;
+   * null when no fetch threw.
+   */
+  uwError: unknown | null;
+  /**
    * The root's failure, if any. A `backup` or `rewrite` failure replaces an
-   * earlier `uw` one, since it decides what was written. After a `backup`
-   * or `rewrite` failure the rewrites built count in none of the counts
-   * above; after a rejected UPDATE, chunks of 500 applied before it stay
-   * applied but are not counted.
+   * earlier `uw` one, since it decides what was written (`uwError` keeps the
+   * UW error). After a `backup` or `rewrite` failure the rewrites built
+   * count in none of the counts above; after a rejected UPDATE, chunks of
+   * 500 applied before it stay applied but are not counted.
    */
   failure: { kind: ShortBarFailureKind; error: unknown } | null;
 }
@@ -328,9 +334,11 @@ function backupBody(root: FuturesRoot, planned: readonly PlannedRewrite[]) {
 
 /**
  * Why no upload may start now, or null when one may: past the deadline (an
- * upload can outlast it by `R2_TIMEOUT_MS`, so none starts after it), or
- * after an earlier root's upload failed (R2 is likely down, and each try
- * could cost that much again).
+ * upload and the UPDATE after it can outlast it, so none starts after it;
+ * the bound is on `repairShortBars`), or after an earlier root's upload
+ * failed (R2 is likely down, and each try could cost `R2_TIMEOUT_MS` again).
+ * Checked before each root's upload, so a deadline that passes during one
+ * root's write stops the next.
  */
 function backupBlocked(earlierFailed: boolean, deadlineMs: number) {
   if (Date.now() >= deadlineMs) return "past the run's deadline";
@@ -347,6 +355,7 @@ function emptyResult(root: FuturesRoot): ShortBarRootResult {
     unreached: 0,
     guardSkipped: 0,
     backupKey: null,
+    uwError: null,
     failure: null,
   };
 }
@@ -359,8 +368,18 @@ function emptyResult(root: FuturesRoot): ShortBarRootResult {
  * thrown; the caller decides which warn and which fail the run.
  *
  * No upload starts at or after `budget.deadlineMs`, and after one backup
- * fails the remaining roots skip R2. An upload can take `R2_TIMEOUT_MS`
- * (120 s, `r2.ts`), so at most one runs past the deadline.
+ * fails the remaining roots skip R2. So past the deadline at most one root
+ * is still writing, the one whose upload started before it:
+ *
+ *   - its upload, up to `R2_TIMEOUT_MS` (120 s, `r2.ts`);
+ *   - then its UPDATE. `updateFuturesBars` sends one statement per 500
+ *     rewrites, in turn, each through `withDbRetry(…, 2, 10_000)`: three
+ *     attempts raced against 10 s each, with 1 s and 2 s of backoff between
+ *     them, so up to 33 s a statement.
+ *
+ * With `n` rewrites that is at most 120 + 33 × ⌈n / 500⌉ s past the
+ * deadline: 153 s for a root with 500 or fewer, the usual case (Task 3
+ * measured 5 to 10 flags a root over two sessions).
  */
 export async function repairShortBars(
   apiKey: string,
@@ -413,6 +432,7 @@ export async function repairShortBars(
       );
     } catch (err) {
       result.failure = { kind: 'uw', error: err };
+      result.uwError = err;
       result.unreached += run.minutes.length;
       continue;
     }

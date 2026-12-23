@@ -324,6 +324,7 @@ function rootResult(root: FuturesRoot, over: Record<string, unknown> = {}) {
     unreached: 0,
     guardSkipped: 0,
     backupKey: null,
+    uwError: null,
     failure: null,
     ...over,
   };
@@ -873,10 +874,12 @@ describe('repairShortBars', () => {
           rewritten: 1,
           unreached: 2,
           backupKey: KEY_ES,
+          uwError: expect.any(Error),
           failure: { kind: 'uw', error: expect.any(Error) },
         }),
       );
       expect((run.roots[0]!.failure!.error as Error).message).toBe(message);
+      expect(run.roots[0]!.uwError).toBe(run.roots[0]!.failure!.error);
       expect(run.roots[1]).toEqual(
         rootResult('NQ', { flagged: 1, rewritten: 1, backupKey: KEY_NQ }),
       );
@@ -897,6 +900,96 @@ describe('repairShortBars', () => {
       ]);
     },
   );
+
+  describe('after a uw failure', () => {
+    const uwError = new Error('UW 503 Service Unavailable');
+
+    /** ES 15:01 is short and rebuilt; the page for ES 16:01 throws. */
+    function arrange(): void {
+      storeBar('ES', at('15:01'), 40);
+      storeBar('ES', at('16:01'), 40);
+      print('ESH7', '2026-12-18T15:01:10.000000Z', 212, 'buy');
+      print('ESH7', '2026-12-18T16:01:10.000000Z', 212, 'buy');
+      pageHook = (contract, olderThan) => {
+        if (contract === 'ESH7' && olderThan.startsWith('2026-12-18T16:02')) {
+          throw uwError;
+        }
+        return undefined;
+      };
+    }
+
+    function repairEs() {
+      return repairShortBars(
+        'uw-key',
+        [
+          input('ES', [
+            [at('15:01'), 212],
+            [at('16:01'), 212],
+          ]),
+        ],
+        WINDOW,
+        budget(),
+        RUN_START_MS,
+      );
+    }
+
+    it('a rejected UPDATE is reported as a rewrite failure, and uwError keeps the UW error', async () => {
+      arrange();
+      const dbError = new Error('connection lost');
+      failUpdate = () => dbError;
+      const run = await repairEs();
+      expect(run.roots).toEqual([
+        rootResult('ES', {
+          flagged: 2,
+          unreached: 1,
+          backupKey: KEY_ES,
+          uwError,
+          failure: { kind: 'rewrite', error: dbError },
+        }),
+      ]);
+      expect(run.roots[0]!.uwError).toBe(uwError);
+    });
+
+    it('a rejected put is reported as a backup failure, and uwError keeps the UW error', async () => {
+      arrange();
+      const putError = new Error('R2 PutObject: SlowDown');
+      mockPut.mockRejectedValueOnce(putError);
+      const run = await repairEs();
+      expect(run.roots).toEqual([
+        rootResult('ES', {
+          flagged: 2,
+          unreached: 1,
+          uwError,
+          failure: { kind: 'backup', error: putError },
+        }),
+      ]);
+      expect(run.roots[0]!.uwError).toBe(uwError);
+      expect(updateCalls).toEqual([]);
+    });
+
+    it('an upload the deadline stops is reported as a backup failure, and uwError keeps the UW error', async () => {
+      arrange();
+      const throwing = pageHook!;
+      pageHook = (contract, olderThan) => {
+        if (olderThan.startsWith('2026-12-18T16:02')) clock = DEADLINE_MS;
+        return throwing(contract, olderThan);
+      };
+      const run = await repairEs();
+      expect(run.roots).toEqual([
+        rootResult('ES', {
+          flagged: 2,
+          unreached: 1,
+          uwError,
+          failure: { kind: 'backup', error: expect.any(Error) },
+        }),
+      ]);
+      expect((run.roots[0]!.failure!.error as Error).message).toMatch(
+        /deadline/,
+      );
+      expect(mockPut).not.toHaveBeenCalled();
+      expect(updateCalls).toEqual([]);
+    });
+  });
 
   it('treats a failed R2 write as a backup failure: no UPDATE, and the next root skips R2', async () => {
     storeBar('ES', at('15:01'), 40);
@@ -968,6 +1061,40 @@ describe('repairShortBars', () => {
     expect((run.roots[0]!.failure!.error as Error).message).toMatch(/deadline/);
     expect(mockPut).not.toHaveBeenCalled();
     expect(updateCalls).toEqual([]);
+  });
+
+  it("starts no upload once the deadline passes during an earlier root's upload; that root's UPDATE still runs", async () => {
+    storeBar('ES', at('15:01'), 40);
+    storeBar('NQ', at('15:01'), 40);
+    print('ESH7', '2026-12-18T15:01:10.000000Z', 212, 'buy');
+    print('NQH7', '2026-12-18T15:01:10.000000Z', 212, 'buy');
+    // ES's upload starts in time and finishes past the deadline.
+    mockPut.mockImplementationOnce(async (key: string) => {
+      events.push(`put ${key}`);
+      clock = DEADLINE_MS;
+    });
+    const run = await repairShortBars(
+      'uw-key',
+      [input('ES', [[at('15:01'), 212]]), input('NQ', [[at('15:01'), 212]])],
+      WINDOW,
+      budget(),
+      RUN_START_MS,
+    );
+    expect(run.roots).toEqual([
+      rootResult('ES', { flagged: 1, rewritten: 1, backupKey: KEY_ES }),
+      rootResult('NQ', {
+        flagged: 1,
+        failure: { kind: 'backup', error: expect.any(Error) },
+      }),
+    ]);
+    expect((run.roots[1]!.failure!.error as Error).message).toMatch(/deadline/);
+    expect(mockPut).toHaveBeenCalledTimes(1);
+    expect(events.filter((e) => !e.startsWith('read'))).toEqual([
+      'page ESH7 2026-12-18T15:02:00.000000Z',
+      'page NQH7 2026-12-18T15:02:00.000000Z',
+      `put ${KEY_ES}`,
+      'update ES',
+    ]);
   });
 
   it.each([
