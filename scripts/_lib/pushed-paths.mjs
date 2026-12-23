@@ -1,11 +1,12 @@
 /**
  * What a local push would change in the remote's main: the shared half of the
- * pre-push guards. Each guard (so far the nightly one,
- * scripts/_lib/nightly-push-window.mjs; the uw-stream one joins it) decides
- * for itself which of these paths it guards and when a push may go. They share
- * this code so the git work (parsing git's pre-push lines, picking the right
- * diff for a range or a new branch, telling an unfetched remote from a git
- * failure) is done, and tested, once.
+ * pre-push guards. Each guard (the nightly one,
+ * scripts/_lib/nightly-push-window.mjs, and the uw-stream one,
+ * scripts/_lib/uw-stream-push-window.mjs) decides for itself which of these
+ * paths it guards and when a push may go. They share this code so the git work
+ * (parsing git's pre-push lines, picking the right diff for a range or a new
+ * branch, telling an unfetched remote from a git failure) is done, and tested,
+ * once.
  *
  * Only a push to main is read: Railway deploys from main, so no other ref can
  * redeploy a service. That rests on Railway's source branch being main; if a
@@ -21,6 +22,15 @@ const DEPLOY_REF = 'refs/heads/main';
 
 /** What a main the remote lacks is compared with. */
 const NEW_BRANCH_BASE = 'origin/main';
+
+/**
+ * Added to a guard's refusal when `pushedPaths` says a pushed commit is a
+ * merge: rebasing leaves only the branch's own commits, which drops what a
+ * merge of main brought in. Here, beside `hasMerge`, so both guards say it the
+ * same way.
+ */
+export const REBASE_ADVICE =
+  'If these paths came in through a merge of main, rebase onto origin/main instead of merging, and push again.';
 
 /** A git object id: SHA-1 or SHA-256. */
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;

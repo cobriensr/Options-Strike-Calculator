@@ -34,7 +34,11 @@
  */
 import { readFileSync } from 'node:fs';
 import { text } from 'node:stream/consumers';
-import { pushedPaths, UnfetchedRemoteError } from './pushed-paths.mjs';
+import {
+  pushedPaths,
+  REBASE_ADVICE,
+  UnfetchedRemoteError,
+} from './pushed-paths.mjs';
 
 /**
  * The override a person sets for one push. An operational knob, not a
@@ -57,13 +61,6 @@ const MS_PER_DAY = 86_400_000;
 
 /** Paths in the block message before it says "and N more". */
 const MAX_PATHS_SHOWN = 5;
-
-/**
- * Added to a refusal when a pushed commit is a merge: rebasing leaves only the
- * branch's own commits, which drops what a merge of main brought in.
- */
-const REBASE_ADVICE =
-  'If these paths came in through a merge of main, rebase onto origin/main instead of merging, and push again.';
 
 /**
  * Not named by a COPY but part of the image's build: the Dockerfile itself, and

@@ -16,13 +16,7 @@
  * prove the hook finds the entry, the entry reads git's stdin and git stops
  * the push on its exit code.
  */
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import {
@@ -48,6 +42,13 @@ import {
   makeTempDir,
   setupScratchGit,
 } from './prune-worktrees.fixtures.mjs';
+import {
+  commitOn,
+  mergeOn,
+  pushLine,
+  seededRepo,
+  writeFiles,
+} from './push-repo.fixtures.mjs';
 import { SLOW_CHILD_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
 
 setupScratchGit();
@@ -381,71 +382,6 @@ const BASE_FILES = {
   'api/handler.ts': 'export const handler = 1;\n',
 };
 
-let commitSeq = 0;
-
-/**
- * The scratch repo's base: BASE_FILES in one commit on top of initRepo's.
- * Returns the repo and that commit.
- */
-function seededRepo(prefix) {
-  const repo = initRepo(makeTempDir(prefix));
-  writeFiles(repo, BASE_FILES);
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'base files');
-  return { repo, base: git(repo, 'rev-parse', 'HEAD') };
-}
-
-function writeFiles(repo, files) {
-  for (const [file, body] of Object.entries(files)) {
-    const full = path.join(repo, file);
-    mkdirSync(path.dirname(full), { recursive: true });
-    writeFileSync(full, body);
-  }
-}
-
-/**
- * A commit on `parent` (detached) that writes `changes` (path -> body, or null
- * to delete the file) and moves each [from, to] pair; returns its SHA. Each
- * commit has its own message: fixture commits share one date, so two with the
- * same parent, tree and message would be one commit.
- */
-function commitOn(repo, parent, changes, moves = []) {
-  git(repo, 'checkout', '-q', '--detach', parent);
-  for (const [file, body] of Object.entries(changes)) {
-    if (body === null) rmSync(path.join(repo, file));
-    else writeFiles(repo, { [file]: body });
-  }
-  for (const [from, to] of moves) {
-    mkdirSync(path.dirname(path.join(repo, to)), { recursive: true });
-    git(repo, 'mv', from, to);
-  }
-  git(repo, 'add', '-A');
-  commitSeq += 1;
-  git(repo, 'commit', '-q', '--allow-empty', '-m', `case ${commitSeq}`);
-  return git(repo, 'rev-parse', 'HEAD');
-}
-
-/**
- * A merge commit of `second` into `first` (detached, `first` as its first
- * parent, as `git merge` on a branch makes it); returns its SHA. The sides
- * must not conflict.
- */
-function mergeOn(repo, first, second) {
-  git(repo, 'checkout', '-q', '--detach', first);
-  commitSeq += 1;
-  git(repo, 'merge', '-q', '--no-ff', '-m', `merge ${commitSeq}`, second);
-  return git(repo, 'rev-parse', 'HEAD');
-}
-
-/**
- * One stdin line of git's pre-push hook, `<local ref> <local oid> <remote ref>
- * <remote oid>`. Pushes `local` to the remote's main unless told otherwise:
- * main is the one ref the guard checks.
- */
-function pushLine(local, remote, remoteRef = 'refs/heads/main') {
-  return `refs/heads/work ${local} ${remoteRef} ${remote}`;
-}
-
 describe('main', () => {
   let repo;
   let base;
@@ -453,7 +389,7 @@ describe('main', () => {
   let lonelyHead;
 
   beforeAll(() => {
-    ({ repo, base } = seededRepo('npw-main-'));
+    ({ repo, base } = seededRepo('npw-main-', BASE_FILES));
     // What `git fetch` leaves: the remote-tracking ref a new branch is diffed
     // against. No remote is needed for that.
     git(repo, 'update-ref', 'refs/remotes/origin/main', base);
@@ -1032,7 +968,7 @@ describe('git push through the real hook', () => {
   let branchSeq = 0;
 
   beforeAll(() => {
-    ({ repo: work, base } = seededRepo('npw-work-'));
+    ({ repo: work, base } = seededRepo('npw-work-', BASE_FILES));
   });
 
   // A fresh bare remote with main at base for every test, so that one test's
