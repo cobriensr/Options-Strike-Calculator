@@ -2,7 +2,7 @@
 
 /**
  * Local backfill script for `zero_gamma_levels`. Reads existing
- * `strike_exposures` snapshots written by `backfill-strike-exposure.mjs`
+ * `strike_exposures` snapshots written by `backfill-strike-exposure.ts`
  * (or by the live cron), computes the zero-gamma level + curve in memory
  * using the same `computeZeroGammaLevel` calculator the live cron uses,
  * and inserts one `zero_gamma_levels` row per (ticker, snapshot timestamp).
@@ -41,7 +41,7 @@
  *
  * Prerequisite:
  *   `strike_exposures` must be populated for the target date range. Run
- *   `node scripts/backfill-strike-exposure.mjs N` first.
+ *   `npx tsx scripts/backfill-strike-exposure.ts --from D --to D` first.
  */
 
 import { neon } from '@neondatabase/serverless';

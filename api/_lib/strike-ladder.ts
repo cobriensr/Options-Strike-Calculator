@@ -30,12 +30,13 @@ interface TimedRow {
  * UW's documented maximum `limit` on the strike endpoints
  * (`/spot-exposures/strike` and `/spot-exposures/expiry-strike`). The one
  * constant for the strike crons (`fetch-strike-exposure`, `fetch-strike-all`,
- * `fetch-gex-0dte`) and `fetch-strike-all`'s TypeScript backfill: a windowed
- * page this full is not trusted. The two plain-node backfills
- * (`scripts/backfill-strike-exposure.mjs` and `-lottery.mjs`) cannot import it:
- * this module's runtime import of `src/utils/timezone.js` is a `.js` specifier
- * that Node's type stripping does not map to the `.ts` file. They keep their
- * own `'500'`.
+ * `fetch-gex-0dte`) and the two TypeScript backfills
+ * (`scripts/backfill-strike-all.ts` and `scripts/backfill-strike-exposure.ts`):
+ * a windowed page this full is not trusted. The plain-node lottery backfill
+ * (`scripts/backfill-strike-exposure-lottery.mjs`) cannot import it: this
+ * module's runtime import of `src/utils/timezone.js` is a `.js` specifier that
+ * Node's type stripping does not map to the `.ts` file. It keeps its own
+ * `'500'`.
  */
 export const UW_STRIKE_PAGE_LIMIT = 500;
 
