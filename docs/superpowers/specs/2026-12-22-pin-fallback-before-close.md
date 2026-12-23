@@ -198,6 +198,7 @@ Evidence: `docs/tmp/pin-cascade-post-close-bias-2026-12-22.md` (verifier report,
 - **When:** after Phase 2, in a 05:00–08:15 CT window.
 - **Order:** one day first, then a hand-check of 2 rows, then the other 31 days.
 - A pin re-run that includes the refilled days needs a separate owner go.
+- **As run (2026-12-23, 05:28–05:36 CT):** 07-23 first: 242 rows, then a 2-row hand-check. Then the other 31 days: stored equals the dry run's kept on every day, 7,723 rows in all, 0 failed. Detail: the plan's P3.5 "Done" note.
 
 ## Data dependencies
 

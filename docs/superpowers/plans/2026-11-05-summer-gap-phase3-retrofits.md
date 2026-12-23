@@ -155,3 +155,12 @@ Files: `scripts/backfill-strike-exposure.ts` (the CLI), `scripts/_lib/strike-exp
 - **Commands (controller; after 15:30 CT or at a weekend).** One-day dry-run probe on 2026-07-23, 7 UW requests (3 spots, 4 ladders), which writes nothing: `npx tsx --env-file=.env.local scripts/backfill-strike-exposure.ts --from 2026-07-23 --to 2026-07-23 --dry-run`. Read `kept` per day against a recent live day's rows per ticker-expiry in `strike_exposures`, and read the "skipped ladders" list. The same without `--dry-run` is the one-day write; the gap is `--from 2026-07-23 --to 2026-09-04` (32 trading days, about 224 requests).
 - **Not verified by the tests.** No test reached UW or Neon: the tests answer `fetch` from a stub and the writes go to pglite or a mocked client.
 - **Dry run, 2026-12-22 20:55 CT** (`--from 2026-07-23 --to 2026-09-04 --dry-run`, UW only, no DB client): 32 days run, 0 failed, 0 skipped ladders; fetched 7,851 rows, would store 7,723. So UW honors `date=D` for all four ladders (SPX D and next day, SPY, QQQ) with a snapshot on ET day D, and serves July–September 2026. Each day keeps 4 fewer rows than it fetches: one edge strike per ladder, because `strikeWindow` rounds the request out to whole strikes and `keepWithinRange` stores spot ± range exactly, as the cron does.
+- **Done, 2026-12-23 05:28–05:36 CT** (owner approval 2026-12-22 22:40 CT; run after the pin fallback spec's Phase 2):
+  - **Before:** 0 rows for any ticker on 07-23..09-04.
+  - **07-23 alone first:** stored 242, the dry run's kept. Hand-check of two rows:
+    - SPX 0DTE strike 7410 and SPY strike 739, both at 15:10 CT. Every column is filled, with the live sign pattern.
+    - SPX `price` 7410.00 against a 7408.18 settlement. Live SPX prices are multiples of 5 too.
+  - **Then 07-24..09-04:** 31 days, 0 failed. Stored equals kept on every day, and per-day fetched/kept matches the dry run line for line (7,481 stored).
+  - **Neon after:** 7,723 rows, 32 days, 128 snapshots (4 a day), all at 15:10 CT, none off its ET day.
+  - **Logs:** `docs/tmp/strike-exposure-refill-0723-2026-12-23.log` and `docs/tmp/strike-exposure-refill-rest-2026-12-23.log`.
+  - **Pin analysis:** a re-run that includes these days needs a separate owner go. Each day holds only the post-close 15:10 CT snapshot, so the before-close rule leaves it out of pin sections 6–8, and it reaches only the Final snapshot checkpoint.
