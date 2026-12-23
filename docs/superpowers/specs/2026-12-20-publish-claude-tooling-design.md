@@ -219,6 +219,56 @@ git hook list pre-push   # must list private-content-push
   The existing clean cases still pass. Removing either half of the check fails a case.
 - **As built (2026-12-22):** the scan list is the wrapper's `SCAN_FILES` line (the wrapper, the scanner and every local module it imports), and the hook test fails when the scanner's import graph, or git-run.mjs's `LOCAL_ENV_VARS` against the wrapper's `unset` line, drifts from it. The check's git calls also run with `core.fsmonitor` off and read `/dev/null` for standard input: a `core.fsmonitor` command in the main folder's config could hang the push, vouch for an edited file, or read the ref lines meant for the scanner (a case shows it does). The spawn cases push from a linked worktree of the scratch main folder, which stays on main, as in real use.
 
+**Setup drift (owner decisions, 2026-12-22).** The review of the `no-verify-guard.sh` change found three ways the push scan or the commit gate stops running while nothing says so. Each was probed on git 2.55 in a scratch repo. The owner chose the fix for each:
+
+1. **A rewritten command: warn on each commit.** `git hook list pre-push` lists a hook by name. So a saved `git config` that swaps `hook.private-content-push.command` for a do-nothing command (`true`) passes step 0b's check, and every push goes out unscanned.
+   - Step 0b compares the command git will run (`git config --get hook.private-content-push.command`, so a worktree-scope value counts) with the setup line in `scripts/README.md`.
+   - It reads the README as `refs/remotes/origin/main` holds it (`git show`), not the working copy. Otherwise a branch cut before a change to that line would warn, and the registered command is the one copied from `main` anyway.
+   - When they differ, one line says the registered command differs from the setup line and points at "Push scan setup".
+   - When the line can't be read (no `origin/main`, or the file or the line is missing from it), one line says the command couldn't be checked.
+   - The commit goes ahead either way.
+2. **Another config scope: add an `enabled` line.** A global or system config file that sets `hook.private-content-push.enabled = false` turns the hook off. It can do so for good (`~/.gitconfig`) or for one command (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, or a `HOME`, `USERPROFILE` or `XDG_CONFIG_HOME` redirect). Git reads the clone's own config after those, so a local `enabled = true` beats both (probed).
+   - "Push scan setup" gains `git config --local hook.private-content-push.enabled true`. It was run in the owner's clone on 2026-12-22.
+   - Step 0b warns while `git config --local --get hook.private-content-push.enabled` isn't `true`.
+   - The one-command `-c` form beats the local scope too. `no-verify-guard.sh` denies that form.
+3. **A hooks folder that isn't `.githooks`: refuse the push.** With `core.hooksPath` unset or pointing elsewhere, git runs nothing in `.githooks/`: no commit gate, no step 0b, no nightly push window. Nothing says so, because the hook that would say it is the one not running. The push scan is a config hook and still runs.
+   - In the wrapper, after the main-folder checks and before node starts, the push is refused unless `core.hooksPath` resolves to the `.githooks` folder of the pushing worktree or of the main folder.
+   - The value is read in the pushing repository, with the hook's environment, so a one-command override shows up too.
+   - A relative value is resolved against the pushing worktree's top level, where git runs hooks. A trailing slash and an absolute path to either folder are accepted.
+   - Unset, empty, or any other folder is refused with one line naming `core.hooksPath` and the fix (`git config core.hooksPath .githooks` in the main folder). The line also says that commits made while it was off skipped the hooks, so check them before pushing again.
+   - A git failure other than "unset" refuses, as the wrapper's other checks do.
+
+- Cases (R4). Each warning case also asserts that the commit went ahead. Each refusal case asserts the line by name and that the remote didn't move.
+  - Step 0b:
+    - correctly registered (the README's command, local `enabled = true`) prints nothing;
+    - a command rewritten to `true` prints the mismatch line;
+    - a missing `enabled` line prints its line;
+    - an unreadable README line prints the could-not-check line;
+    - an unregistered hook prints only the existing not-registered line.
+  - Wrapper:
+    - `core.hooksPath` unset refuses;
+    - another folder refuses;
+    - `.githooks` and `.githooks/` pass;
+    - an absolute path to the pushing worktree's `.githooks` passes;
+    - from a linked worktree, an absolute path to the main folder's `.githooks` passes;
+    - a one-command override in the hook's environment refuses.
+  - The README test checks all three config lines.
+- Files:
+  - `.githooks/pre-commit`: step 0b's two new checks and its comment;
+  - `.githooks/private-content-push.sh`: the hooks-folder check;
+  - `scripts/_lib/private-content.hook.test.mjs`: the cases;
+  - `scripts/README.md`: the setup line and bullets;
+  - `CLAUDE.md`: "two more `git config` lines" becomes three.
+  
+  After it lands, the gap list in `no-verify-guard.sh`'s header (local-only) drops the two gaps this closes.
+- **As built (2026-12-22):**
+  - Step 0b runs both new checks inside the branch where the hook is listed. The could-not-check line covers a missing `origin/main`, README or setup line. A worktree-scope command counts as the command.
+  - The wrapper reads `git config --type=path --get core.hooksPath` with the hook's environment and standard input from `/dev/null`. So `~/` expands as git expands it, and a one-command override is seen.
+  - On Git for Windows' shell (`uname -s` matching `MINGW*` or `MSYS*`), a value that starts with `/` is refused. Git Bash treats `/f/…` as the folder, but `git.exe` reads it as a folder at the drive root and runs no hooks (probed: the push went through and `pre-push` never ran). A `//` UNC value is refused for the same reason. The three paths compare without regard to ASCII letter case.
+  - A linked worktree whose checkout has no `.githooks` folder is refused, because git runs no hooks there. A valueless `hooksPath` line refuses as a git failure. The hooks-folder check's git failure has its own line.
+  - The nightly-window spawn test reaches the real `pre-push` through a forwarder in the scratch `.githooks`, in place of a one-command override, which the new check would refuse.
+  - The `no-verify-guard.sh` header was updated with this change (local-only).
+
 **Files.** Nine. That's past the soft five-file rule, for three reasons: the wrapper is new, the clock preload becomes one shared fixture rather than a copy, and two docs carry the setup step.
 
 - New `.githooks/private-content-push.sh`, the wrapper. It refuses when `node` is missing, then `exec`s `node "$(dirname "$0")/../scripts/_lib/private-content.mjs" --push "$1"`. It has the same line endings and mode (100755) as the other hooks. Its name matches no git hook, so the hooks folder never runs it on its own.
@@ -444,7 +494,7 @@ The branch is `.worktrees/publish-claude-tooling`, off `origin/main`. It lands a
 
 **Owner answers, 2026-12-21, 13:05 CT:** the default on 1, 2, 3, 4, 6, 7 and 8. On 5, the owner recalled a community pack but not which. A text comparison (2026-12-21) found the four shared agent names in affaan-m/ECC (formerly everything-claude-code, MIT) and Anthropic's pr-review-toolkit (Apache-2.0), with no shared line of 30 characters or more and one shared phrase in `silent-failure-hunter`'s description. Neither license requires a notice for that, and the owner chose one credit line in `.claude/README.md` anyway: "Four agent names (and the starting idea for them) come from public packs: affaan-m/ECC (MIT) and Anthropic's pr-review-toolkit (Apache-2.0); the text here is this repo's own."
 
-**Owner answers, 2026-12-21, later the same day (Phase 1b):** register the push scan once per clone in the shared git config rather than rebasing other sessions' worktrees, and refuse a push when `node` is missing. Question 2's skip-with-warning stays for commits only. After the third review, the owner also chose a pre-commit warning whenever the push scan isn't registered. After 1b landed, the owner chose to change the push scan only in worktrees. The wrapper enforces it, refusing a push while the main folder isn't on main or its scan files differ from `origin/main` (see "The main folder's copy must match `origin/main`" in Phase 1b).
+**Owner answers, 2026-12-21, later the same day (Phase 1b):** register the push scan once per clone in the shared git config rather than rebasing other sessions' worktrees, and refuse a push when `node` is missing. Question 2's skip-with-warning stays for commits only. After the third review, the owner also chose a pre-commit warning whenever the push scan isn't registered. After 1b landed, the owner chose to change the push scan only in worktrees. The wrapper enforces it, refusing a push while the main folder isn't on main or its scan files differ from `origin/main` (see "The main folder's copy must match `origin/main`" in Phase 1b). On 2026-12-22 the owner chose to have `no-verify-guard.sh` deny one-command overrides of git's hook config. For three setup gaps the review of that change found, the owner chose: a pre-commit warning when the registered command differs from the README's; a local `enabled = true` line, with a pre-commit warning when it's missing; and a refused push while `core.hooksPath` isn't `.githooks` (see "Setup drift" in Phase 1b).
 
 1. **How are `.claude/` files edited after publishing?**
    - Once tracked, an edit made in place in the main folder leaves uncommitted tracked changes. `main-ff-after-push.sh` then skips every fast-forward until someone commits, which brings back the "main folder days behind" problem it was built to fix.

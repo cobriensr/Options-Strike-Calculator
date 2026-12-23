@@ -6,13 +6,17 @@
  * scripts/_lib/private-content.mjs and the git-run.mjs it imports copied in
  * (the step runs only where private-content.mjs exists, which is why no other
  * hook test is touched by it). The step also warns when the push scan is not
- * registered, so every repo here registers it, as scripts/README.md says.
+ * registered, or is registered with another command or with no local
+ * `enabled = true`, so every repo here registers it as scripts/README.md says
+ * and has an origin/main that holds that README, where the step reads the
+ * expected command (the repo's HEAD, until a case moves origin/main).
  *
  * The push scan, through real git pushes: a scratch main folder, on main, holds
  * copies of the wrapper, the scanner and git-run.mjs, committed and pushed to a
  * bare remote, so that origin/main holds them as the wrapper's check needs. The
  * entry is registered with the setup lines of scripts/README.md, read from the
- * file. The pushes come from a linked worktree of that folder, as they do in
+ * file, and core.hooksPath names the folder's `.githooks`, as the wrapper
+ * requires. The pushes come from a linked worktree of that folder, as they do in
  * real use (the main folder has to stay on main), and from the main folder
  * itself where a case needs main. No case reaches an outside host.
  *
@@ -52,6 +56,8 @@ const ROOT = process.cwd();
 // Forward slashes: the hook finds its scripts with `dirname "$0"`, and sh's
 // dirname splits on `/` only.
 const HOOKS_DIR = path.join(ROOT, '.githooks').replaceAll('\\', '/');
+/** A native path with forward slashes, the form sh and git take on every platform. */
+const slashed = (folder) => folder.replaceAll('\\', '/');
 const SCRIPTS = ['private-content.mjs', 'git-run.mjs'];
 const WRAPPER = 'private-content-push.sh';
 /** The scan files as the scratch repos hold them, relative to the repo root. */
@@ -71,6 +77,14 @@ const SKIPPED_NODE =
 /** The line step 0b prints when the push scan is not registered. */
 const LOST_SETUP =
   'pre-commit: the push scan is not registered in this clone, so pushes go out unscanned; see "Push scan setup" in scripts/README.md';
+/**
+ * The lines step 0b prints when the push scan is listed but set up wrongly. The
+ * commit goes ahead after each. They end in the same pointer as LOST_SETUP.
+ */
+const SETUP_POINTER = 'see "Push scan setup" in scripts/README.md';
+const COMMAND_DIFFERS = `pre-commit: the command registered for the push scan differs from the setup line in scripts/README.md, so pushes may go out unscanned; ${SETUP_POINTER}`;
+const COMMAND_UNCHECKED = `pre-commit: could not check the command registered for the push scan, because scripts/README.md on origin/main could not be read or has no setup line for it; ${SETUP_POINTER}`;
+const NOT_ENABLED = `pre-commit: hook.private-content-push.enabled is not true in the local config of this clone, so a global or system setting can turn the push scan off; ${SETUP_POINTER}`;
 /** The line the wrapper prints when node is missing: the push is refused. */
 const REFUSED_NODE =
   'pre-push: node not found, private-content push scan cannot run, push refused';
@@ -103,6 +117,20 @@ const behind = (files) =>
   `pre-push: push refused: the main folder is behind origin/main on the push scan (${files.join(' ')}); fast-forward it (git merge --ff-only origin/main in the main folder; the after-push hook does this after a Claude push), then push again`;
 const GIT_FAILED =
   'pre-push: push refused: git failed while the push scan compared the main folder with origin/main (its message is above); fix that in the main folder, then push again';
+/**
+ * The lines the wrapper prints when core.hooksPath is not the hooks folder of
+ * the pushing worktree or of the main folder (see "Setup drift" in the spec):
+ * git then runs none of the hooks in .githooks, and nothing else would say so.
+ */
+const HOOKS_OFF =
+  'git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly push window)';
+const HOOKS_FIX =
+  'run git config core.hooksPath .githooks in the main folder; commits made while it was off skipped those hooks, so check them before pushing again';
+const HOOKS_UNSET = `pre-push: push refused: core.hooksPath is not set, so ${HOOKS_OFF}; ${HOOKS_FIX}`;
+const hooksElsewhere = (value) =>
+  `pre-push: push refused: core.hooksPath is '${value}', not the .githooks folder of this worktree or of the main folder, so ${HOOKS_OFF}; ${HOOKS_FIX}`;
+const HOOKS_GIT_FAILED =
+  'pre-push: push refused: git failed while the push scan read core.hooksPath (its message is above); fix that, then push again';
 /** A time inside the nightly window (07:15 to 12:30 UTC). */
 const INSIDE_WINDOW = new Date('2026-11-24T09:00:00Z');
 
@@ -204,9 +232,51 @@ function stage(repo, file, body) {
 
 const headSubject = (repo) => git(repo, 'log', '-1', '--format=%s');
 
+/** This repo's scripts/README.md, as text. */
+const readReadme = () =>
+  readFileSync(path.join(ROOT, 'scripts', 'README.md'), 'utf8');
+
+/** The README line that gives the registered command (the one `git config` line for it). */
+const COMMAND_LINE_START =
+  'git config --local hook.private-content-push.command ';
+
+/** `text` with the README's command line swapped for `replacement`, or dropped when it is null. */
+function withCommandLine(text, replacement) {
+  const lines = text.split('\n');
+  const at = lines.findIndex((line) => line.startsWith(COMMAND_LINE_START));
+  if (at === -1) throw new Error('the README has no command line');
+  if (replacement === null) lines.splice(at, 1);
+  else lines[at] = `${COMMAND_LINE_START}${replacement}`;
+  return lines.join('\n');
+}
+
 /**
- * A repo with the guard's scripts and a, b and c.txt committed, the push scan
- * registered, hooked to the real hook once that base commit is made.
+ * Points origin/main of `repo` at a commit of its own that holds `text` as
+ * scripts/README.md, or no README when `text` is null. The commit is made on a
+ * side branch and the repo goes back to main, so its working copy and HEAD are
+ * as they were.
+ */
+function setOriginReadme(repo, text) {
+  const noHooks = makeTempDir('no-hooks-');
+  const quiet = (...args) =>
+    git(repo, '-c', `core.hooksPath=${noHooks}`, ...args);
+  quiet('checkout', '-q', '-b', 'readme-variant');
+  if (text === null) {
+    quiet('rm', '-q', '--', 'scripts/README.md');
+  } else {
+    write(repo, 'scripts/README.md', text);
+    quiet('add', '--', 'scripts/README.md');
+  }
+  quiet('commit', '-q', '-m', 'the README on origin/main');
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  quiet('checkout', '-q', 'main');
+}
+
+/**
+ * A repo with the guard's scripts, scripts/README.md and a, b and c.txt
+ * committed, the push scan registered, hooked to the real hook once that base
+ * commit is made. Its origin/main is that base commit, so step 0b finds the
+ * README's setup line where it reads it (no remote is needed for that ref).
  */
 function makeRepo() {
   const repo = path.join(makeTempDir('private-content-hook-'), 'repo');
@@ -225,10 +295,15 @@ function makeRepo() {
       path.join(repo, 'scripts', '_lib', file),
     );
   }
+  copyFileSync(
+    path.join(ROOT, 'scripts', 'README.md'),
+    path.join(repo, 'scripts', 'README.md'),
+  );
   for (const file of ['a.txt', 'b.txt', 'c.txt'])
     write(repo, file, `${file}\n`);
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', 'base');
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   registerPushScan(repo);
   git(repo, 'config', 'core.hooksPath', HOOKS_DIR);
   return repo;
@@ -559,8 +634,9 @@ describe('.githooks/pre-commit', () => {
       'if [ -f scripts/_lib/private-content.mjs ]; then',
     );
     const check = lines.indexOf(
-      '  if ! git hook list pre-push 2>/dev/null | grep -qx private-content-push; then',
+      '  if git hook list pre-push 2>/dev/null | grep -qx private-content-push; then',
     );
+    const otherwise = lines.indexOf('  else', check);
     const warning = lines.findIndex((line) =>
       line.includes(`echo '${LOST_SETUP}' >&2`),
     );
@@ -568,8 +644,48 @@ describe('.githooks/pre-commit', () => {
 
     expect(guard).toBeGreaterThan(-1);
     expect(check).toBeGreaterThan(guard);
-    expect(warning).toBe(check + 1);
+    // Only a listed hook is checked further; the existing line is the else.
+    expect(otherwise).toBeGreaterThan(check);
+    expect(warning).toBe(otherwise + 1);
     expect(end).toBeGreaterThan(warning);
+  });
+
+  it('reads the expected command from origin/main, not from the working copy, and compares it with the effective value', () => {
+    const text = readHook().join('\n');
+
+    expect(text).toContain(
+      'git show refs/remotes/origin/main:scripts/README.md',
+    );
+    expect(text).toContain(
+      'git config --get hook.private-content-push.command',
+    );
+    expect(text).toContain(
+      'git config --local --get hook.private-content-push.enabled',
+    );
+    expect(text).not.toContain(
+      '--local --get hook.private-content-push.command',
+    );
+  });
+
+  it('warns once per problem, each line ending in the pointer to the setup section, and never exits non-zero for them', () => {
+    const lines = readHook();
+    const start = lines.indexOf(
+      '  if git hook list pre-push 2>/dev/null | grep -qx private-content-push; then',
+    );
+    const stop = lines.indexOf('  else', start);
+    const echoes = lines
+      .slice(start, stop)
+      .filter((line) => line.includes('echo '));
+
+    expect(echoes).toHaveLength(3);
+    for (const [index, expected] of [
+      COMMAND_UNCHECKED,
+      COMMAND_DIFFERS,
+      NOT_ENABLED,
+    ].entries()) {
+      expect(echoes[index]).toContain(`echo '${expected}' >&2`);
+    }
+    expect(lines.slice(start, stop).join('\n')).not.toMatch(/\bexit\b/);
   });
 });
 
@@ -660,6 +776,204 @@ describe('the lost-setup warning of the pre-commit step', () => {
       expect(result.stderr).toBe(`${LOST_SETUP}\n`);
     });
   });
+
+  // The hook is listed, so only the command and the enabled line can be wrong.
+  // Each case stages a clean file: the commit goes ahead every time.
+  describe('with the hook listed', () => {
+    beforeEach(needsConfigHooks);
+
+    /** Stages a clean file, commits, and returns what the commit showed. */
+    const commitClean = (repo) => {
+      stage(repo, 'src/ok.txt', 'nothing private here\n');
+      const result = commit(repo);
+      return {
+        status: result.status,
+        stderr: result.stderr,
+        subject: headSubject(repo),
+      };
+    };
+    /** What a clean commit shows when it goes ahead and prints exactly `lines`. */
+    const wentAhead = (...lines) => ({
+      status: 0,
+      stderr: lines.map((line) => `${line}\n`).join(''),
+      subject: 'the commit',
+    });
+    const setCommand = (repo, value) =>
+      git(
+        repo,
+        'config',
+        '--local',
+        'hook.private-content-push.command',
+        value,
+      );
+
+    it('prints nothing when the command is the README line and enabled is true', () => {
+      const repo = makeRepo();
+      expect(listedHooks(repo)).toContain('private-content-push');
+      expect(
+        git(
+          repo,
+          'config',
+          '--local',
+          '--get',
+          'hook.private-content-push.enabled',
+        ),
+      ).toBe('true');
+
+      expect(commitClean(repo)).toEqual(wentAhead());
+    });
+
+    it('warns that the command differs when it is rewritten to a do-nothing one', () => {
+      const repo = makeRepo();
+      setCommand(repo, 'true');
+      // A rewritten command is still listed by name: only its text gives it away.
+      expect(listedHooks(repo)).toContain('private-content-push');
+
+      expect(commitClean(repo)).toEqual(wentAhead(COMMAND_DIFFERS));
+    });
+
+    it('warns when only a character of the command differs', () => {
+      const repo = makeRepo();
+      setCommand(repo, `${SETUP_COMMAND} `);
+
+      expect(commitClean(repo)).toEqual(wentAhead(COMMAND_DIFFERS));
+    });
+
+    it('compares the README as origin/main holds it: a changed working copy does not warn', () => {
+      const repo = makeRepo();
+      write(
+        repo,
+        'scripts/README.md',
+        withCommandLine(readReadme(), "'something else entirely'"),
+      );
+
+      expect(commitClean(repo)).toEqual(wentAhead());
+    });
+
+    it('warns when the command differs from the README line on origin/main, whatever the working copy says', () => {
+      const repo = makeRepo();
+      setOriginReadme(repo, withCommandLine(readReadme(), "'echo moved on'"));
+
+      expect(commitClean(repo)).toEqual(wentAhead(COMMAND_DIFFERS));
+    });
+
+    it('reads the command git will run, so a value in the worktree config counts', () => {
+      const repo = makeRepo();
+      git(repo, 'config', '--local', 'extensions.worktreeConfig', 'true');
+      const linked = path.join(makeTempDir('private-content-linked-'), 'wt');
+      git(repo, 'worktree', 'add', '-q', '--detach', linked);
+      git(
+        linked,
+        'config',
+        '--worktree',
+        'hook.private-content-push.command',
+        'true',
+      );
+      stage(linked, 'src/ok.txt', 'nothing private here\n');
+
+      const result = commit(linked);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe(`${COMMAND_DIFFERS}\n`);
+      // The shared config is untouched: the main repo is quiet.
+      expect(commitClean(repo)).toEqual(wentAhead());
+    });
+
+    it.each([
+      [
+        'has no origin/main',
+        (repo) => git(repo, 'update-ref', '-d', 'refs/remotes/origin/main'),
+      ],
+      ['holds no scripts/README.md', (repo) => setOriginReadme(repo, null)],
+      [
+        'has no command line in it',
+        (repo) => setOriginReadme(repo, withCommandLine(readReadme(), null)),
+      ],
+      [
+        'has the command line with nothing between the quotes',
+        (repo) => setOriginReadme(repo, withCommandLine(readReadme(), "''")),
+      ],
+    ])(
+      'says it could not check the command, and not that it differs, when origin/main %s',
+      (_label, breakOrigin) => {
+        const repo = makeRepo();
+        breakOrigin(repo);
+
+        expect(commitClean(repo)).toEqual(wentAhead(COMMAND_UNCHECKED));
+      },
+    );
+
+    it('warns that enabled is not true when the local line is missing', () => {
+      const repo = makeRepo();
+      git(
+        repo,
+        'config',
+        '--local',
+        '--unset',
+        'hook.private-content-push.enabled',
+      );
+      expect(listedHooks(repo)).toContain('private-content-push');
+
+      expect(commitClean(repo)).toEqual(wentAhead(NOT_ENABLED));
+    });
+
+    it('wants the local value to be exactly true, though git reads yes as true too', () => {
+      const repo = makeRepo();
+      git(
+        repo,
+        'config',
+        '--local',
+        'hook.private-content-push.enabled',
+        'yes',
+      );
+      expect(listedHooks(repo)).toContain('private-content-push');
+
+      expect(commitClean(repo)).toEqual(wentAhead(NOT_ENABLED));
+    });
+
+    it('prints the command line first, then the enabled line, when both are wrong', () => {
+      const repo = makeRepo();
+      setCommand(repo, 'true');
+      git(
+        repo,
+        'config',
+        '--local',
+        '--unset',
+        'hook.private-content-push.enabled',
+      );
+
+      expect(commitClean(repo)).toEqual(
+        wentAhead(COMMAND_DIFFERS, NOT_ENABLED),
+      );
+    });
+
+    it('prints only the existing line, not the new ones, when the hook is disabled and its command is also rewritten', () => {
+      const repo = makeRepo();
+      setCommand(repo, 'true');
+      git(
+        repo,
+        'config',
+        '--local',
+        'hook.private-content-push.enabled',
+        'false',
+      );
+      expect(listedHooks(repo)).not.toContain('private-content-push');
+
+      expect(commitClean(repo)).toEqual(wentAhead(LOST_SETUP));
+    });
+
+    it('still blocks a leak, whatever the setup warnings say', () => {
+      const repo = makeRepo();
+      setCommand(repo, 'true');
+      stage(repo, 'src/leak.txt', LEAK);
+
+      const result = commit(repo);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('private-content: commit blocked');
+      expect(headSubject(repo)).toBe('base');
+    });
+  });
 });
 
 describe('.githooks/private-content-push.sh in this repo', () => {
@@ -718,6 +1032,58 @@ describe('.githooks/private-content-push.sh in this repo', () => {
     expect(readWrapper()).toContain(
       'exec git -c core.fsmonitor=false -C "$(dirname "$0")/.." "$@" </dev/null',
     );
+  });
+
+  it('reads core.hooksPath with plain git, in the pushing repository and with standard input closed, after the main-folder checks and before node starts', () => {
+    // Plain git sees a one-command override and the pushing worktree; main_git
+    // would not. /dev/null has no known vector left, so its line is pinned here.
+    const lines = readWrapper().split('\n');
+    const mainChecks = lines.findIndex((line) =>
+      line.includes('main_git diff --no-ext-diff'),
+    );
+    // --type=path: git expands a leading ~/ in this value, so the check must
+    // too, or it refuses a folder git finds hooks in.
+    const read = lines.indexOf(
+      'hooks_path="$(git config --type=path --get core.hooksPath </dev/null)"',
+    );
+    const exec = lines.findIndex((line) => line.startsWith('exec node '));
+
+    expect(mainChecks).toBeGreaterThan(-1);
+    expect(read).toBeGreaterThan(mainChecks);
+    expect(read).toBeLessThan(exec);
+    expect(lines.some((line) => /main_git .*core\.hooksPath/.test(line))).toBe(
+      false,
+    );
+  });
+
+  it('refuses a value in the shell form of a path on Git for Windows before it resolves any folder, and compares the folders lowercased there', () => {
+    // git.exe reads /f/dev/x as a folder at the root of the current drive, and
+    // the shell's cd reads it as F:\dev\x: only a refusal ahead of the
+    // canonical-path step keeps the check from vouching for hooks git never
+    // finds. The spawn cases that run it are for win32 only; these pins hold
+    // everywhere.
+    const lines = readWrapper().split('\n');
+    const platform = lines.findIndex((line) =>
+      line.startsWith('case "$(uname -s)" in'),
+    );
+    const shellForm = lines.findIndex((line) =>
+      line.trimStart().startsWith('/*)'),
+    );
+    const resolve = lines.findIndex((line) =>
+      line.startsWith('hooks_dir="$(physical_dir'),
+    );
+    const compare = lines.findIndex((line) =>
+      line.includes('"$worktree_top/.githooks"'),
+    );
+    const lower = lines.findIndex((line) => line.includes("tr '[:upper:]'"));
+
+    expect(platform).toBeGreaterThan(-1);
+    expect(lines[platform]).toContain('MINGW*');
+    expect(lines[platform]).toContain('MSYS*');
+    expect(shellForm).toBeGreaterThan(platform);
+    expect(shellForm).toBeLessThan(resolve);
+    expect(lower).toBeGreaterThan(resolve);
+    expect(lower).toBeLessThan(compare);
   });
 
   it('reads every kind of import the scan-list test follows, and not a comment or a string that looks like one', () => {
@@ -786,18 +1152,40 @@ describe('.githooks/private-content-push.sh in this repo', () => {
 });
 
 describe('the push scan setup in scripts/README.md', () => {
-  it('has the two config lines and the check, so that what the tests register is what the README says', () => {
-    const readme = readFileSync(
-      path.join(ROOT, 'scripts', 'README.md'),
-      'utf8',
-    );
+  it('has the three config lines and the check, so that what the tests register is what the README says', () => {
+    const readme = readReadme();
 
     expect(setupConfig()).toEqual([
       ['hook.private-content-push.event', 'pre-push'],
       ['hook.private-content-push.command', SETUP_COMMAND],
+      ['hook.private-content-push.enabled', 'true'],
     ]);
     expect(readme).toContain('git hook list pre-push');
     expect(readme).toContain('Push scan setup');
+  });
+
+  it('gives the command in a line step 0b can read: between single quotes, with none inside', () => {
+    const lines = readReadme()
+      .split('\n')
+      .filter((line) => line.startsWith(COMMAND_LINE_START));
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe(`${COMMAND_LINE_START}'${SETUP_COMMAND}'`);
+    expect(SETUP_COMMAND).not.toContain("'");
+  });
+
+  it("says in its bullets what step 0b's two new warnings and the hooks-folder refusal mean", () => {
+    const section = readReadme()
+      .split('### Push scan setup')[1]
+      .split('\n## ')[0];
+
+    expect(section).toContain('enabled');
+    expect(section).toContain('differs from the setup line');
+    expect(section).toContain('could not be checked');
+    expect(section).toContain('refuses a push while `core.hooksPath` is unset');
+    expect(section).toContain(
+      '`git config core.hooksPath .githooks` in the main folder',
+    );
   });
 });
 
@@ -823,14 +1211,22 @@ describe('git push through the push scan', () => {
    * commit from before the guard) and, as the last commit, the wrapper, the
    * scanner and git-run.mjs, pushed to a bare remote and fetched, so that
    * origin/main holds the scan files the wrapper compares with. `base` has no
-   * scan files, as a branch cut before the scan landed. The scan is registered.
+   * scan files, as a branch cut before the scan landed. The scan is registered,
+   * and core.hooksPath is the absolute path of the main folder's `.githooks`,
+   * which the wrapper accepts from the main folder and from every linked
+   * worktree, whether or not that worktree's own checkout has a `.githooks`
+   * (the case of a branch cut before the hooks folder). The real clone's
+   * relative `.githooks` resolves per worktree, and the hooks-folder cases set
+   * it themselves.
    * `repo` is the folder the cases push from: a linked worktree of `main`,
    * detached at `published` (the remote's main), as in real use, where the
    * main folder stays on main. A case that needs the main branch uses `main`.
+   * `mainName` is the main folder's name, for the case that needs a letter
+   * whose case is known: the temp folder's random suffix may have none.
    */
-  function makePushRepo() {
+  function makePushRepo({ mainName = 'work' } = {}) {
     const parent = makeTempDir('private-content-push-');
-    const main = path.join(parent, 'work');
+    const main = path.join(parent, mainName);
     const repo = path.join(parent, 'push');
     const remote = path.join(parent, 'remote.git');
     mkdirSync(main);
@@ -856,6 +1252,7 @@ describe('git push through the push scan', () => {
     // No config hook yet, so this goes through and leaves origin/main fetched.
     git(main, 'push', '-q', 'origin', 'main');
     registerPushScan(main);
+    git(main, 'config', 'core.hooksPath', `${slashed(main)}/.githooks`);
     git(main, 'worktree', 'add', '-q', '--detach', repo, published);
     return { parent, repo, main, remote, base, published };
   }
@@ -1315,27 +1712,23 @@ describe('git push through the push scan', () => {
   });
 
   it('still gives the ref lines to the hooks folder pre-push, which refuses a nightly path inside the window', () => {
-    const { repo, published } = makePushRepo();
+    const { repo, main, published } = makePushRepo();
     branch(repo, 'topic', published);
     commitFile(repo, 'nightly/src/new_step.py', 'x\n');
-
-    const result = run(
-      repo,
-      'git',
-      [
-        '-c',
-        `core.hooksPath=${HOOKS_DIR}`,
-        'push',
-        '-q',
-        'origin',
-        'topic:main',
-      ],
-      {
-        NODE_OPTIONS,
-        FIXED_NOW_MS: String(INSIDE_WINDOW.getTime()),
-        NIGHTLY_PUSH_WINDOW_OK: undefined,
-      },
+    // The fixture's core.hooksPath is the main folder's `.githooks`, which the
+    // wrapper accepts. Its pre-push runs this repo's real one (which finds the
+    // nightly script next to its own folder), with the ref lines on stdin.
+    writeFileSync(
+      path.join(main, '.githooks', 'pre-push'),
+      `#!/bin/sh\nexec sh "${HOOKS_DIR}/pre-push" "$@"\n`,
+      { mode: 0o755 },
     );
+
+    const result = run(repo, 'git', ['push', '-q', 'origin', 'topic:main'], {
+      NODE_OPTIONS,
+      FIXED_NOW_MS: String(INSIDE_WINDOW.getTime()),
+      NIGHTLY_PUSH_WINDOW_OK: undefined,
+    });
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('nightly/src/new_step.py');
@@ -1364,6 +1757,35 @@ describe('git push through the push scan', () => {
     expect(remoteHas(repo, 'refs/heads/topic')).toBe(false);
   });
 
+  /** A clean commit on a new topic branch of the pushing worktree. */
+  const cleanTopic = ({ repo, published }) => {
+    branch(repo, 'topic', published);
+    return commitFile(repo, 'src/ok.txt', 'clean\n');
+  };
+  /**
+   * What a push shows, from the folder it came from: the exit status, the
+   * `pre-push:` lines, whether the scan itself started, whether the topic
+   * branch reached the remote, and what the remote's main holds.
+   */
+  const outcome = (result, repo) => ({
+    status: result.status,
+    prePush: prePushLines(result),
+    scanStarted: result.stderr.includes('private-content:'),
+    topicSent: remoteHas(repo, 'refs/heads/topic'),
+    remoteMain: remoteMain(repo),
+  });
+  /**
+   * The outcome of a refusal by the wrapper's checks: exit 1, the one line, the
+   * scan never started, nothing sent, the remote's main still at `published`.
+   */
+  const refused = (line, published) => ({
+    status: 1,
+    prePush: [line],
+    scanStarted: false,
+    topicSent: false,
+    remoteMain: expect.stringContaining(published),
+  });
+
   // Every push runs the main folder's wrapper and scanner as they sit on disk,
   // so the wrapper refuses while the folder is off main or those files differ
   // from origin/main. Each case pushes a clean commit: only the check can
@@ -1378,34 +1800,6 @@ describe('git push through the push scan', () => {
         path.join(main, file),
         `\n${file.endsWith('.sh') ? '#' : '//'} edited in the main folder\n`,
       );
-    /** A clean commit on a new topic branch of the pushing worktree. */
-    const cleanTopic = ({ repo, published }) => {
-      branch(repo, 'topic', published);
-      return commitFile(repo, 'src/ok.txt', 'clean\n');
-    };
-    /**
-     * What a push shows, from the folder it came from: the exit status, the
-     * `pre-push:` lines, whether the scan itself started, whether the topic
-     * branch reached the remote, and what the remote's main holds.
-     */
-    const outcome = (result, repo) => ({
-      status: result.status,
-      prePush: prePushLines(result),
-      scanStarted: result.stderr.includes('private-content:'),
-      topicSent: remoteHas(repo, 'refs/heads/topic'),
-      remoteMain: remoteMain(repo),
-    });
-    /**
-     * The outcome of a refusal by the check: exit 1, the one line, the scan
-     * never started, nothing sent, the remote's main still at `published`.
-     */
-    const refused = (line, published) => ({
-      status: 1,
-      prePush: [line],
-      scanStarted: false,
-      topicSent: false,
-      remoteMain: expect.stringContaining(published),
-    });
 
     it('refuses a push from a linked worktree while the main folder is on another branch', () => {
       const setup = makePushRepo();
@@ -1704,6 +2098,347 @@ describe('git push through the push scan', () => {
       expect(result.status).toBe(0);
       expect(result.stderr).toBe('');
       expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+    });
+  });
+
+  // With core.hooksPath unset or pointing elsewhere, git runs nothing in
+  // .githooks, and no hook there would say so. The wrapper is a config hook, so
+  // it still runs, and refuses the push. Each refusal case pushes a clean
+  // commit: only the check can refuse it.
+  describe('the hooks folder (core.hooksPath)', () => {
+    const setHooksPath = (main, value) =>
+      git(main, 'config', '--local', 'core.hooksPath', value);
+    const unsetHooksPath = (main) =>
+      git(main, 'config', '--local', '--unset', 'core.hooksPath');
+    /** A folder that exists and is none of the push scan's. */
+    const otherFolder = () => slashed(makeTempDir('other-hooks-'));
+
+    it('refuses while core.hooksPath is not set, naming it, the hooks that stop and the fix', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      unsetHooksPath(setup.main);
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(HOOKS_UNSET, setup.published),
+      );
+    });
+
+    it('refuses an empty core.hooksPath the same way', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      setHooksPath(setup.main, '');
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(HOOKS_UNSET, setup.published),
+      );
+    });
+
+    it('refuses a push from the main folder itself while core.hooksPath is not set', () => {
+      const { main, published } = makePushRepo();
+      commitFile(main, 'src/ok.txt', 'clean\n');
+      unsetHooksPath(main);
+
+      const result = push(main, ['origin', 'main']);
+
+      expect(result.status).toBe(1);
+      expect(prePushLines(result)).toEqual([HOOKS_UNSET]);
+      expect(remoteMain(main)).toContain(published);
+    });
+
+    it('refuses another folder, naming the value', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      const other = otherFolder();
+      setHooksPath(setup.main, other);
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(hooksElsewhere(other), setup.published),
+      );
+    });
+
+    it('refuses a folder that does not exist', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      const missing = `${otherFolder()}/not-there`;
+      setHooksPath(setup.main, missing);
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(hooksElsewhere(missing), setup.published),
+      );
+    });
+
+    it("refuses the hooks folder of another worktree, though it is a .githooks, because it is not this worktree's or the main folder's", () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      const sibling = path.join(setup.parent, 'sibling');
+      git(setup.main, 'worktree', 'add', '-q', '--detach', sibling);
+      setHooksPath(setup.main, `${slashed(sibling)}/.githooks`);
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(
+          hooksElsewhere(`${slashed(sibling)}/.githooks`),
+          setup.published,
+        ),
+      );
+    });
+
+    it('refuses a relative value in a worktree whose checkout has no such folder, where git finds no hooks either', () => {
+      const setup = makePushRepo();
+      const worktree = path.join(setup.parent, 'wt');
+      git(
+        setup.repo,
+        'worktree',
+        'add',
+        '-q',
+        worktree,
+        '-b',
+        'old',
+        setup.base,
+      );
+      expect(existsSync(path.join(worktree, '.githooks'))).toBe(false);
+      setHooksPath(setup.main, '.githooks');
+      commitFile(worktree, 'src/ok.txt', 'clean\n');
+
+      const result = push(worktree, ['origin', 'old']);
+
+      expect(result.status).toBe(1);
+      expect(prePushLines(result)).toEqual([hooksElsewhere('.githooks')]);
+      expect(remoteHas(setup.repo, 'refs/heads/old')).toBe(false);
+    });
+
+    it.each([
+      ['a relative .githooks', () => '.githooks'],
+      ['a relative .githooks/ with a trailing slash', () => '.githooks/'],
+      ['a relative ./.githooks', () => './.githooks'],
+      [
+        'an absolute path to the pushing worktree',
+        ({ repo }) => `${slashed(repo)}/.githooks`,
+      ],
+      [
+        'an absolute path to the pushing worktree, with a trailing slash',
+        ({ repo }) => `${slashed(repo)}/.githooks/`,
+      ],
+      [
+        'an absolute path to the main folder',
+        ({ main }) => `${slashed(main)}/.githooks`,
+      ],
+      [
+        'a relative path from the worktree to the main folder',
+        () => '../work/.githooks',
+      ],
+      [
+        // git expands a leading ~/ in this value to the home folder (the
+        // fixture's made-up one, through HOME), so the folder is reached by
+        // walking from there.
+        'a path from the home folder, written ~/',
+        ({ main }) =>
+          `~/${slashed(path.relative(fakeHome, path.join(main, '.githooks')))}`,
+      ],
+    ])(
+      'lets a push from a linked worktree through with %s',
+      (_label, value) => {
+        const setup = makePushRepo();
+        cleanTopic(setup);
+        setHooksPath(setup.main, value(setup));
+
+        const result = push(setup.repo, ['origin', 'topic']);
+
+        expect(result.status).toBe(0);
+        expect(result.stderr).toBe('');
+        expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+      },
+    );
+
+    it.each([
+      ['a relative .githooks', () => '.githooks'],
+      [
+        'an absolute path to the main folder',
+        ({ main }) => `${slashed(main)}/.githooks`,
+      ],
+      [
+        'an absolute path to the main folder, with a trailing slash',
+        ({ main }) => `${slashed(main)}/.githooks/`,
+      ],
+    ])(
+      'lets a push from the main folder itself through with %s',
+      (_label, value) => {
+        const setup = makePushRepo();
+        // The main folder stays on main, as the wrapper's other checks need.
+        const tip = commitFile(setup.main, 'src/ok.txt', 'clean\n');
+        setHooksPath(setup.main, value(setup));
+
+        const result = push(setup.main, ['origin', 'main']);
+
+        expect(result.status).toBe(0);
+        expect(result.stderr).toBe('');
+        expect(remoteMain(setup.main)).toContain(tip);
+      },
+    );
+
+    // Git for Windows: the shell and git.exe read an absolute value two ways.
+    // NTFS ignores letter case, so git finds hooks in a folder named in another
+    // case, while the shell's pwd -P keeps the case as typed. A value in the
+    // shell's own form (/c/Users/...) is a folder to the shell and, to git.exe,
+    // a folder at the root of the current drive, where it finds no hooks.
+    describe.runIf(process.platform === 'win32')('on Git for Windows', () => {
+      it('lets a push through when the absolute value has another letter case than the folder on disk, which NTFS (and so git) takes as the same', () => {
+        // The capital W is fixed, so the shell's pwd -P always prints a capital
+        // that the lowercased value lacks. The rest of the path may not: the
+        // temp folder's prefix collapses into the shell's /tmp mount, and its
+        // random suffix may have no capital.
+        const setup = makePushRepo({ mainName: 'Work' });
+        cleanTopic(setup);
+        const value = `${slashed(setup.main).toLowerCase()}/.githooks`;
+        expect(value).not.toBe(`${slashed(setup.main)}/.githooks`);
+        setHooksPath(setup.main, value);
+
+        const result = push(setup.repo, ['origin', 'topic']);
+
+        expect(result.status).toBe(0);
+        expect(result.stderr).toBe('');
+        expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+      });
+
+      it("refuses the shell's form of the main folder's .githooks, which git.exe reads as a folder at the root of the drive", () => {
+        const setup = makePushRepo();
+        cleanTopic(setup);
+        // The folder as the hook's own shell names it (git's sh is not on the
+        // PATH of every shell that runs this test, so git is asked to run it):
+        // /tmp/... or /c/... here, the form the wrapper's pwd -P prints.
+        const value = run(setup.main, 'git', [
+          '-c',
+          'alias.shell-form=!f() { cd "$1" && pwd -P; }; f',
+          'shell-form',
+          slashed(path.join(setup.main, '.githooks')),
+        ]).stdout.trim();
+        expect(value).toMatch(/^\/[^/]+\/.+\/\.githooks$/);
+        setHooksPath(setup.main, value);
+
+        const result = push(setup.repo, ['origin', 'topic']);
+
+        expect(outcome(result, setup.repo)).toEqual(
+          refused(hooksElsewhere(value), setup.published),
+        );
+      });
+    });
+
+    it('is not thrown off by a CDPATH whose folder holds a .githooks of its own, which cd would print and go to', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      setHooksPath(setup.main, '.githooks');
+      // A relative CDPATH entry, from the pushing worktree (the hook's working
+      // directory): a Windows drive path would split at its colon.
+      mkdirSync(path.join(setup.parent, 'decoy', '.githooks'), {
+        recursive: true,
+      });
+
+      const result = push(setup.repo, ['origin', 'topic'], {
+        CDPATH: '../decoy',
+      });
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it('reads the value of this push, so a one-command override to another folder refuses', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      const other = otherFolder();
+
+      const result = run(setup.repo, 'git', [
+        '-c',
+        `core.hooksPath=${other}`,
+        'push',
+        '-q',
+        'origin',
+        'topic',
+      ]);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(hooksElsewhere(other), setup.published),
+      );
+    });
+
+    it('sees an override that comes in the environment too', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      const other = otherFolder();
+
+      const result = push(setup.repo, ['origin', 'topic'], {
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.hooksPath',
+        GIT_CONFIG_VALUE_0: other,
+      });
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(hooksElsewhere(other), setup.published),
+      );
+    });
+
+    it('lets the push through when an override names the right folder though the config does not', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      unsetHooksPath(setup.main);
+
+      const result = run(setup.repo, 'git', [
+        '-c',
+        `core.hooksPath=${slashed(setup.main)}/.githooks`,
+        'push',
+        '-q',
+        'origin',
+        'topic',
+      ]);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it("refuses for the main folder's state first when it is off main as well", () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      git(setup.main, 'checkout', '-q', '-b', 'elsewhere');
+      unsetHooksPath(setup.main);
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(offMain('elsewhere'), setup.published),
+      );
+    });
+
+    it('refuses, saying git failed, when git cannot read core.hooksPath for this push', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      // The wrapper's own git calls in the main folder clear this variable, so
+      // only the read for this push meets the unreadable setting. The command
+      // is the registered one with that variable set for the wrapper alone.
+      const wrapper = `${slashed(setup.main)}/.githooks/${WRAPPER}`;
+      git(
+        setup.main,
+        'config',
+        '--local',
+        'hook.private-content-push.command',
+        `f() { GIT_CONFIG_PARAMETERS=bogus sh '${wrapper}' "$@"; }; f`,
+      );
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(outcome(result, setup.repo)).toEqual(
+        refused(HOOKS_GIT_FAILED, setup.published),
+      );
+      expect(result.stderr).toContain('fatal:');
     });
   });
 });

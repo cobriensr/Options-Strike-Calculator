@@ -5,7 +5,7 @@
 # worktree. Git passes the remote's name as $1 and the ref lines on stdin;
 # exec passes them through to the node script. This file's name matches no git
 # hook, so the hooks folder never runs it on its own.
-# Register once per clone: the three lines under "Push scan setup" in
+# Register once per clone: the `git config` lines under "Push scan setup" in
 # scripts/README.md.
 #
 # Unlike .githooks/pre-push and the pre-commit step, a missing node refuses the
@@ -24,13 +24,18 @@
 # folder is then fast-forwarded. A test in
 # scripts/_lib/private-content.hook.test.mjs fails when the scanner imports a
 # local module that is not on the list below.
+#
+# After those checks it also refuses the push unless core.hooksPath names the
+# hooks folder (.githooks) of the pushing worktree or of the main folder: see
+# the comment above that check.
 SCAN_FILES='.githooks/private-content-push.sh scripts/_lib/private-content.mjs scripts/_lib/git-run.mjs'
 
 command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, private-content push scan cannot run, push refused' >&2; exit 1; }
 
-# One refusal line on stderr, then exit 1.
+# One refusal line on stderr, then exit 1. printf, not echo: a value in the line
+# may hold a backslash, which some shells' echo reads as an escape.
 refuse() {
-  echo "pre-push: push refused: $1" >&2
+  printf 'pre-push: push refused: %s\n' "$1" >&2
   exit 1
 }
 
@@ -86,6 +91,70 @@ case $? in
     refuse "the push scan in the main folder differs from origin/main (${names% }); put those files back as origin/main has them (change the push scan only in a worktree)"
     ;;
   *) refuse "$git_failed" ;;
+esac
+
+# The hooks folder. With core.hooksPath unset, or set to another folder, git runs
+# nothing in .githooks: no commit gate, no private-content check on commits, no
+# nightly push window. Nothing says so, because the hook that would is one of
+# them. This file is a config hook, so it still runs, and the push is refused
+# unless core.hooksPath resolves to the .githooks folder of the pushing worktree
+# or of the main folder. The value is read with plain git, in the pushing
+# repository and with the hook's environment, not through main_git: the value
+# that counts is the one this push's git used, a one-command override included.
+# git resolves a relative value against the pushing worktree's top level, which
+# is the hook's working directory (git runs every hook there), so it is resolved
+# here against the working directory too. The folders are compared by physical
+# path. A value that is empty or names no folder is refused: git finds no hooks
+# there either. stdin is /dev/null for the git call, as in main_git: the ref
+# lines on it are for the scanner. --type=path: git expands a leading ~/ in this
+# value, so the check does too.
+#
+# On Git for Windows (uname -s says MINGW or MSYS) two things differ between
+# this shell and git.exe, which finds the hooks:
+#  - a value that starts with / is a folder to this shell (/tmp/x, /f/dev/x)
+#    and a folder at the root of the current drive to git.exe, where it finds
+#    no hooks. It is refused before any folder is resolved, or it would pass.
+#    A //server/share value starts with / too, so it is refused as well.
+#  - NTFS ignores letter case, so git.exe finds hooks in a folder named in
+#    another case, while pwd -P keeps the case as typed: the paths are compared
+#    with ASCII letters lowercased there (tr folds no other letters, so a
+#    non-ASCII letter typed in another case is still refused).
+hooks_off='git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly push window)'
+hooks_fix='run git config core.hooksPath .githooks in the main folder; commits made while it was off skipped those hooks, so check them before pushing again'
+
+# The physical path of the folder $1 names, from the current directory; nothing
+# when there is none. CDPATH is unset because cd would print a folder it finds
+# through it.
+physical_dir() (
+  unset CDPATH
+  cd -- "$1" 2>/dev/null && pwd -P
+)
+
+# Exit 1 is no value at all.
+hooks_path="$(git config --type=path --get core.hooksPath </dev/null)"
+case $? in
+  0 | 1) ;;
+  *) refuse 'git failed while the push scan read core.hooksPath (its message is above); fix that, then push again' ;;
+esac
+[ -n "$hooks_path" ] || refuse "core.hooksPath is not set, so $hooks_off; $hooks_fix"
+hooks_elsewhere="core.hooksPath is '$hooks_path', not the .githooks folder of this worktree or of the main folder, so $hooks_off; $hooks_fix"
+case "$(uname -s)" in MINGW* | MSYS*) windows_sh=1 ;; *) windows_sh= ;; esac
+if [ -n "$windows_sh" ]; then
+  case $hooks_path in
+    /*) refuse "$hooks_elsewhere" ;;
+  esac
+fi
+hooks_dir="$(physical_dir "$hooks_path")"
+worktree_top="$(pwd -P)"
+main_folder="$(physical_dir "$(dirname "$0")/..")"
+if [ -n "$windows_sh" ]; then
+  hooks_dir="$(printf '%s' "$hooks_dir" | tr '[:upper:]' '[:lower:]')"
+  worktree_top="$(printf '%s' "$worktree_top" | tr '[:upper:]' '[:lower:]')"
+  main_folder="$(printf '%s' "$main_folder" | tr '[:upper:]' '[:lower:]')"
+fi
+case $hooks_dir in
+  "$worktree_top/.githooks" | "$main_folder/.githooks") ;;
+  *) refuse "$hooks_elsewhere" ;;
 esac
 
 exec node "$(dirname "$0")/../scripts/_lib/private-content.mjs" --push "$1"

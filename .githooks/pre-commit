@@ -18,8 +18,10 @@
 #     (a branch cut before it landed) or with the hooks skipped was never
 #     checked at commit time. The push scan (.githooks/private-content-push.sh,
 #     a config hook) checks it when it is pushed. This step also warns, on
-#     every commit, when that scan is not registered in the clone. What it
-#     checks, and what it cannot: the script's header.
+#     every commit, when that scan is not registered in the clone, or is
+#     registered but would run nothing (its command differs from the README's,
+#     or the clone's own config lacks `enabled = true`). What it checks, and
+#     what it cannot: the script's header.
 #  1. Spec review: blocks a commit that adds a spec or plan under
 #     docs/superpowers/ with no spec-reviewer run or owner waiver on record
 #     (scripts/spec-review-check.mjs). A commit that replays existing commits
@@ -59,14 +61,39 @@ if [ -f scripts/format-staged.mjs ]; then node scripts/format-staged.mjs; fi
 # else would notice. `git hook list pre-push` prints a registered hook by its
 # bare name and a disabled one as `disabled<TAB>name`, so a whole-line match
 # counts only an enabled one; on a git with no `git hook list` the command
-# fails, which counts as missing. The commit goes ahead either way.
+# fails, which counts as missing. Only a listed hook is checked further, for
+# two ways it can still do nothing, each with its own line:
+#  - its command is not the one in the setup line of scripts/README.md. The
+#    listing names the hook and not what it runs, so a saved `git config` that
+#    swapped the command for a do-nothing one passes it. The expected command
+#    is read as refs/remotes/origin/main holds it (`git show`), not from the
+#    working copy: a branch cut before a change to that line would warn, and
+#    the registered command is copied from main. It is the text between the
+#    single quotes of that line (the command holds none) and is compared with
+#    `git config --get`, the value git will run, so a worktree-scope one counts.
+#    An empty extraction (no origin/main, no file or no line there) says the
+#    command could not be checked, not that it differs;
+#  - the clone's own config lacks `enabled = true`. A global or system
+#    `enabled = false` turns the hook off, and the clone's own setting is read
+#    after them, so a local `true` beats both (the setup line in the README).
+# The commit goes ahead after each warning.
 if [ -f scripts/_lib/private-content.mjs ]; then
   if command -v node >/dev/null 2>&1; then
     node scripts/_lib/private-content.mjs || exit 1
   else
     echo 'pre-commit: node not found, private-content check skipped' >&2
   fi
-  if ! git hook list pre-push 2>/dev/null | grep -qx private-content-push; then
+  if git hook list pre-push 2>/dev/null | grep -qx private-content-push; then
+    expected=$(git show refs/remotes/origin/main:scripts/README.md 2>/dev/null | sed -n "s/^git config --local hook\.private-content-push\.command '\([^']*\)'\$/\1/p")
+    if [ -z "$expected" ]; then
+      echo 'pre-commit: could not check the command registered for the push scan, because scripts/README.md on origin/main could not be read or has no setup line for it; see "Push scan setup" in scripts/README.md' >&2
+    elif [ "$(git config --get hook.private-content-push.command)" != "$expected" ]; then
+      echo 'pre-commit: the command registered for the push scan differs from the setup line in scripts/README.md, so pushes may go out unscanned; see "Push scan setup" in scripts/README.md' >&2
+    fi
+    if [ "$(git config --local --get hook.private-content-push.enabled)" != true ]; then
+      echo 'pre-commit: hook.private-content-push.enabled is not true in the local config of this clone, so a global or system setting can turn the push scan off; see "Push scan setup" in scripts/README.md' >&2
+    fi
+  else
     echo 'pre-commit: the push scan is not registered in this clone, so pushes go out unscanned; see "Push scan setup" in scripts/README.md' >&2
   fi
 fi
