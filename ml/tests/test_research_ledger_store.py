@@ -12,10 +12,12 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import urllib3
 from botocore.exceptions import (
     ClientError,
     ConnectionClosedError,
@@ -133,15 +135,20 @@ def test_a_conflict_on_an_object_without_sha256_metadata_is_not_already():
         ledger.put_new(KEY, b"x", content_type="text/plain")
 
 
-def test_a_refused_write_whose_key_is_absent_is_a_conflict_not_already():
+@pytest.mark.parametrize("status", [409, 412])
+def test_a_refused_write_whose_key_is_absent_raises_unavailable_not_conflict(status):
+    """A transient race: a retry finds the object and resolves to "already"."""
     ledger, fake = make_store()
-    fake.fail_next("put_object", client_error(409, "OperationAborted", "PutObject"))
+    fake.fail_next("put_object", client_error(status, "OperationAborted", "PutObject"))
 
-    with pytest.raises(LedgerConflict) as raised:
+    with pytest.raises(LedgerUnavailable) as raised:
         ledger.put_new(KEY, b"x", content_type="text/plain")
 
+    assert not isinstance(raised.value, LedgerConflict)
     assert KEY in str(raised.value)
+    assert str(status) in str(raised.value)
     assert KEY not in fake.objects
+    assert ledger.put_new(KEY, b"x", content_type="text/plain") == "written"
 
 
 def test_a_network_error_raises_unavailable_naming_only_the_key():
@@ -384,6 +391,15 @@ def test_list_is_scoped_to_the_prefix_it_is_given():
     listed = [info.key for info in ledger.list("research-ledger/runs/a/")]
 
     assert listed == ["research-ledger/runs/a/one/start.json"]
+
+
+def test_list_of_an_empty_prefix_is_empty():
+    ledger, fake = make_store()
+    fake.seed("research-ledger/runs/a/one/start.json", b"{}")
+    empty = "research-ledger/runs/none/"
+    assert "Contents" not in fake.list_objects_v2(Prefix=empty)  # as real S3 omits it
+
+    assert list(ledger.list(empty)) == []
 
 
 @pytest.mark.parametrize(
@@ -709,6 +725,64 @@ def test_open_store_refuses_a_non_https_endpoint(monkeypatch, real_open_store):
     assert real_open_store == []
 
 
+@pytest.mark.parametrize("endpoint", ["https://", "https://bad host.example"])
+def test_open_store_refuses_a_malformed_https_endpoint_without_its_value(
+    monkeypatch, endpoint
+):
+    """boto3 raises ValueError("Invalid endpoint: <url>"); the url stays out."""
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: [])
+    for name in R2_NAMES:
+        monkeypatch.setenv(name, "plain-value")
+    monkeypatch.setenv("R2_ENDPOINT_URL", endpoint)  # the real make_client runs
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        rl_store.open_store()
+
+    assert str(raised.value) == "R2_ENDPOINT_URL is not a valid endpoint"
+    assert "bad host" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__  # the ValueError's text stays out
+
+
+def test_open_store_turns_a_botocore_error_from_the_client_into_unavailable(
+    monkeypatch, real_open_store
+):
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: [])
+    for name in R2_NAMES:
+        monkeypatch.setenv(name, "https://account-id.example")
+
+    def refuse(*args):
+        raise EndpointConnectionError(endpoint_url="https://account-id.example")
+
+    monkeypatch.setattr(rl_store, "make_client", refuse)
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        rl_store.open_store()
+
+    assert "account-id" not in str(raised.value)
+    assert raised.value.__suppress_context__
+
+
+def test_open_store_turns_the_unverified_tls_warning_into_an_error(
+    monkeypatch, real_open_store
+):
+    """The store installs the filter itself; pytest's own filters must not pass this."""
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: [])
+    for name in R2_NAMES:
+        monkeypatch.setenv(name, "https://x" if name == "R2_ENDPOINT_URL" else "v")
+    insecure = urllib3.exceptions.InsecureRequestWarning
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a baseline under which the warning is dropped
+        warnings.warn("before", insecure, stacklevel=1)  # no raise
+        rl_store.open_store()
+        with pytest.raises(insecure):
+            warnings.warn("probe", insecure, stacklevel=1)
+
+
 def test_open_store_refuses_inside_a_test_run(monkeypatch):
     assert "PYTEST_CURRENT_TEST" in os.environ  # pytest sets it for this test
     for name in R2_NAMES:
@@ -925,9 +999,15 @@ def hook(event, args):
     elif event == "open" and str(args[0]).replace("\\\\", "/").endswith((".env", ".env.local")):
         events.append("open " + str(args[0]))
 sys.addaudithook(hook)
+import boto3, urllib3, warnings  # these add warning filters of their own, first
+filters_before = list(warnings.filters)
 import research_ledger.store, research_ledger.envfiles
 loaded = [name for name in ("pandas", "polars", "pyarrow") if name in sys.modules]
-print(json.dumps({"loaded": loaded, "events": events}))
+print(json.dumps({
+    "loaded": loaded,
+    "events": events,
+    "filters_changed": warnings.filters != filters_before,
+}))
 """
 
 
@@ -947,7 +1027,11 @@ def test_importing_the_package_does_no_io_and_loads_no_frames():
     )
 
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"loaded": [], "events": []}
+    assert json.loads(result.stdout) == {
+        "loaded": [],
+        "events": [],
+        "filters_changed": False,
+    }
 
 
 # ── the double itself ───────────────────────────────────────────────────────

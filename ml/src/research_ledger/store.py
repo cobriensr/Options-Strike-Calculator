@@ -25,6 +25,7 @@ import json
 import os
 import re
 import time
+import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -135,10 +136,13 @@ class LedgerStore:
         """Write `body` at `key` once.
 
         "already" when the key holds a body with the same sha256, so a retry
-        after a lost answer is safe. A different body is a `LedgerConflict`.
+        after a lost answer is safe. An object with a different sha256, or with
+        none, is a `LedgerConflict`. A refusal (409 or 412) after which the key
+        is not there is `LedgerUnavailable`: a race that a retry settles.
         """
         _check_key(key)
         digest = hashlib.sha256(body).hexdigest()
+        refusal = ""
         try:
             self.client.put_object(
                 Bucket=self.bucket,
@@ -152,17 +156,22 @@ class LedgerStore:
             status, _ = _status_and_code(error)
             if status not in (409, 412):
                 raise _unavailable("write", key, error) from None
+            refusal = _reason(error)
         except BotoCoreError as error:
             raise _unavailable("write", key, error) from None
         else:
             return "written"
         # 409 (locked) or 412 (the key exists): the same body is a repeat.
         existing = self.head(key)
-        if existing is not None and existing.sha256 == digest:
+        if existing is None:
+            # A race (R2 refused, then the key was not there): a retry finds the
+            # object and answers "already", or writes it.
+            raise LedgerUnavailable(
+                f"R2 refused the write of {key} ({refusal}) but the key is not there"
+            )
+        if existing.sha256 == digest:
             return "already"
-        raise LedgerConflict(
-            f"R2 refused the write of {key} and the key does not hold this body"
-        )
+        raise LedgerConflict(f"{key} already holds a different body")
 
     def head(self, key: str) -> ObjectInfo | None:
         """The object's size, time and sha256 metadata; None when it is missing."""
@@ -261,9 +270,10 @@ class LedgerStore:
         """Try a plain DELETE of an existing key.
 
         "locked" only on 409 `ObjectLockedByBucketPolicy`; "unlocked" when the
-        delete succeeds (the key is gone). Any other error is handled as
-        `probe_overwrite` handles one, so a wrong status from real R2 is never
-        read as "locked".
+        delete succeeds (the key is gone). Any other error is classified as
+        `probe_overwrite` classifies it: a 412 reads as "unlocked" (the check
+        then fails closed) and the rest are failed tries, so a wrong status
+        from real R2 is never read as "locked".
         """
         _check_key(key)
         return self._probe(
@@ -346,7 +356,8 @@ def open_store() -> LedgerStore:
     Refuses inside a pytest run: pytest sets `PYTEST_CURRENT_TEST` and a child
     process inherits it, so even a test that starts a study in a subprocess,
     where the in-process fake does not reach, cannot write to the real ledger.
-    Errors name the missing variables, never a value.
+    Errors name the missing variables, never a value. It also turns urllib3's
+    `InsecureRequestWarning` into an error for the process (see below).
     """
     if "PYTEST_CURRENT_TEST" in os.environ:
         raise LedgerUnavailable("a test may not open the real ledger store")
@@ -360,9 +371,23 @@ def open_store() -> LedgerStore:
         raise LedgerUnavailable(f"R2 is not configured: missing {', '.join(missing)}")
     if not values["R2_ENDPOINT_URL"].startswith("https://"):
         raise LedgerUnavailable("R2_ENDPOINT_URL must start with https://")
-    client = make_client(
-        values["R2_ENDPOINT_URL"],
-        values["R2_ACCESS_KEY_ID"],
-        values["R2_SECRET_ACCESS_KEY"],
-    )
+    # urllib3 warns before it sends an unverified HTTPS request, so turning the
+    # warning into an error stops one from going out (botocore wraps it as an
+    # HTTPClientError, which a store call reports as LedgerUnavailable). It is
+    # installed here and not at import: the package changes no filter and
+    # imports nothing until a store is opened. nightly's `ResearchStore` does
+    # the same when it is built.
+    import urllib3.exceptions
+
+    warnings.filterwarnings("error", category=urllib3.exceptions.InsecureRequestWarning)
+    try:
+        client = make_client(
+            values["R2_ENDPOINT_URL"],
+            values["R2_ACCESS_KEY_ID"],
+            values["R2_SECRET_ACCESS_KEY"],
+        )
+    except (BotoCoreError, ValueError):
+        # boto3 raises ValueError("Invalid endpoint: <url>") for a malformed
+        # URL that still starts with https://; its text would carry the value.
+        raise LedgerUnavailable("R2_ENDPOINT_URL is not a valid endpoint") from None
     return LedgerStore(client, values["R2_BUCKET_FULLTAPE"])
