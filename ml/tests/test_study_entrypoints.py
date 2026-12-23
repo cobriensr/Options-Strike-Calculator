@@ -1,6 +1,6 @@
 """Wiring rule 8: a wired study imports the ledger when a person starts it.
 
-pytest puts `ml/src` on `sys.path` for every test (the conftest appends it), so a
+pytest puts `ml/src` on `sys.path` for every test (the conftest does), so a
 test that imports a study never shows that the study, started the way a person
 starts it, can find `research_ledger`. Each case here starts one entry file or one
 `python -m` name in a fresh interpreter, in an empty folder with `PYTHONPATH`
