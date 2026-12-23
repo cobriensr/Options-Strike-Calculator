@@ -16,7 +16,15 @@
  * Spec: docs/superpowers/specs/2026-12-22-uw-stream-push-guard-design.md.
  */
 import path from 'node:path';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {
   cleanEnv,
   git,
@@ -33,6 +41,16 @@ import {
 } from './push-repo.fixtures.mjs';
 import { inBreak, main, touchedStreamPaths } from './uw-stream-push-window.mjs';
 
+// The machine's zone for this file: neither Central nor UTC, so a guard that
+// read the machine's clock, or UTC, instead of Central would fail the window
+// rows on any box, not only on one that runs elsewhere than Chicago. Hoisted
+// above the imports because the guard builds its clock when it loads.
+const { MACHINE_ZONE, originalTz } = vi.hoisted(() => {
+  const originalTz = process.env.TZ;
+  process.env.TZ = 'Asia/Tokyo';
+  return { MACHINE_ZONE: 'Asia/Tokyo', originalTz };
+});
+
 // The real pushedPaths, wrapped so a test can see whether `main` called it:
 // the break and the bypass promise to read neither git's lines nor the repo.
 vi.mock('./pushed-paths.mjs', async (importOriginal) => {
@@ -41,6 +59,11 @@ vi.mock('./pushed-paths.mjs', async (importOriginal) => {
 });
 
 setupScratchGit();
+
+afterAll(() => {
+  if (originalTz === undefined) delete process.env.TZ;
+  else process.env.TZ = originalTz;
+});
 
 const BYPASS = 'UW_STREAM_PUSH_WINDOW_OK';
 const ZERO = '0'.repeat(40);
@@ -127,6 +150,8 @@ describe('inBreak', () => {
   );
 
   it('reads the Central clock, not the zone the date is written in or the machine runs in', () => {
+    // The pin at the top of the file holds: this process is not on Central time.
+    expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe(MACHINE_ZONE);
     // The same instant, Tue 16:00 CT, written three ways.
     expect(inBreak(new Date('2026-11-24T16:00:00-06:00'))).toBe(true);
     expect(inBreak(new Date('2026-11-24T22:00:00Z'))).toBe(true);

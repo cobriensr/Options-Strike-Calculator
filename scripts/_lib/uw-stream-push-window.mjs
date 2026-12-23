@@ -4,15 +4,17 @@
  * a redeploy drops every websocket and starts each futures bar afresh: outside
  * the CME futures break the handoff minute is stored short (2026-12-18: ES's
  * 15:02 CT bar kept 74% of its volume). The owner rule (CLAUDE.md, Deployment)
- * is to push `uw-stream/` changes only in that break. `main` here refuses a
- * push to main that changes a file under `uw-stream/` outside it.
+ * is to push `uw-stream/` changes only early in that break. `main` here
+ * refuses a push to main that changes a file under `uw-stream/` outside the
+ * push window below.
  *
- * The break is read as a weekly clock in Central time, 16:00 to 16:45 CT on a
- * weekday, or from Friday 16:00 to Sunday 16:45 CT; see `inBreak`. The 15
- * minutes before the 17:00 reopen leave room for the build and the old
- * process's drain. Holidays are not read: on one that closes the market early
- * or all day the guard refuses a push the rule would allow, and the override
- * covers it. It never allows a push the rule forbids.
+ * The push window is read as a weekly clock in Central time, 16:00 to 16:45 CT
+ * on a weekday, or from Friday 16:00 to Sunday 16:45 CT; see `inBreak`. It is
+ * the CME break less its last 15 minutes before the 17:00 reopen, which leave
+ * room for the build and the old process's drain. Holidays are not read: on
+ * one that closes the market early or all day the guard refuses a push the
+ * rule would allow, and the override covers it. It never allows a push the rule
+ * forbids.
  *
  * Which paths a push changes, and which pushes are checked (only a push to
  * main), come from scripts/_lib/pushed-paths.mjs, shared with the nightly push
@@ -20,7 +22,7 @@
  * parent included, so a merge of main into a branch cannot carry a uw-stream/
  * file past the guard; a refusal over a push with a merge says to rebase
  * instead. When that module cannot tell what a push changes, the push is
- * refused outside the break: a guard that waved those through would fail open
+ * refused outside the window: a guard that waved those through would fail open
  * on the pushes that matter. The common cause, a remote commit this clone has
  * not fetched, is told apart and its message leads with `git fetch origin`.
  * Every refusal ends by naming the override, UW_STREAM_PUSH_WINDOW_OK=1, and
@@ -54,7 +56,7 @@ const WATCHED_PREFIX = 'uw-stream/';
  */
 const BYPASS_ENV = 'UW_STREAM_PUSH_WINDOW_OK';
 
-/** The clock the break is read in. CST and CDT both hold, with no fixed offset. */
+/** The clock the window is read in. CST and CDT both hold, with no fixed offset. */
 const ZONE = 'America/Chicago';
 
 /** Paths in the block message before it says "and N more". */
@@ -63,8 +65,9 @@ const MAX_PATHS_SHOWN = 5;
 const MS_PER_MINUTE = 60_000;
 
 /**
- * The break, as milliseconds into a Central day: it opens at 16:00 and closes
- * at 16:45, the owner's pick (2026-12-22). The end is exclusive.
+ * The push window, as milliseconds into a Central day: it opens at 16:00, with
+ * the CME break, and closes at 16:45, 15 minutes before the 17:00 reopen (the
+ * owner's pick, 2026-12-22). The end is exclusive.
  */
 const BREAK_OPENS = 16 * 60 * MS_PER_MINUTE;
 const BREAK_CLOSES = (16 * 60 + 45) * MS_PER_MINUTE;
@@ -104,8 +107,9 @@ function centralClock(now) {
 /**
  * True when a push may go: Monday to Friday from 16:00:00.000 up to, not
  * including, 16:45:00.000; Friday from 16:00 on; all of Saturday; Sunday up
- * to, not including, 16:45. Every other time is the futures session, when a
- * redeploy would store a short bar. The edges are exact to the millisecond.
+ * to, not including, 16:45. Every other time is the futures session, or the 15
+ * minutes before a reopen, when a redeploy could land after it. The edges are
+ * exact to the millisecond.
  *
  * @param {Date} now
  */
@@ -141,7 +145,7 @@ function windows() {
 
 /** The last line of every refusal. */
 function overrideAdvice() {
-  return `To push anyway, set ${BYPASS_ENV}=1 for this one push, only with the owner's go for this push: a fix for a broken live feed, or a holiday when the market is already closed.`;
+  return `To push anyway, set ${BYPASS_ENV}=1, only with the owner's go for this push: a fix for a broken live feed, or a holiday when the market is already closed.`;
 }
 
 /**
@@ -168,22 +172,22 @@ function unverifiedMessage(err) {
   if (err instanceof UnfetchedRemoteError) {
     return [
       'uw-stream-push-window: origin has commits this clone has not fetched; run `git fetch origin`, rebase, and push again.',
-      `(${err.message}, so the push cannot be checked, and it is outside the futures break, ${windows()}.)`,
+      `(${err.message}, so the push cannot be checked, and it is outside the push window, ${windows()}.)`,
       overrideAdvice(),
     ].join('\n');
   }
   const why = err instanceof Error ? err.message : String(err);
   return [
     `uw-stream-push-window: could not check this push (${why}).`,
-    `It is refused because it is outside the futures break (${windows()}) and may change files under ${WATCHED_PREFIX}.`,
+    `It is refused because it is outside the push window (${windows()}) and may change files under ${WATCHED_PREFIX}.`,
     overrideAdvice(),
   ].join('\n');
 }
 
 /**
  * The guard's decision: 0 lets the push go, 1 refuses it (the reason is on
- * stderr). The override and the clock are checked first, so a push in the break
- * or with the override reads neither git's lines nor the repository.
+ * stderr). The override and the clock are checked first, so a push inside the
+ * window or with the override reads neither git's lines nor the repository.
  *
  * @param {object} input
  * @param {string} input.pushText git's pre-push lines, read once by the caller.
