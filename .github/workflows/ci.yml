@@ -103,6 +103,9 @@ jobs:
               - 'sidecar/src/takeit_bundles.py'
               - 'sidecar/requirements.txt'
               - 'sidecar/tests/fixtures/takeit/xgb-*_classifier.json'
+              # api/__tests__/plot-analysis-prompts.test.ts compares
+              # SRC_PIN_TIME_DECAY's CHECKPOINTS with the one in this file.
+              - 'ml/src/pin_analysis.py'
               # scripts/_lib/nightly-push-window.test.mjs reads the image's
               # Dockerfile, the cron literal in main.py and the seconds in
               # constants.py, and runs the real .githooks/pre-push.
