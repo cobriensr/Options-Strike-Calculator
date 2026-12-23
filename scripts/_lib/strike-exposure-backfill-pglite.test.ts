@@ -77,8 +77,6 @@ function plan(strikes: string[], timestamp = TIMESTAMP): StorePlan {
     rows: strikes.map(strikeRow),
     timestamp,
     price: 6400.5,
-    strikeMin: 0,
-    strikeMax: 0,
   };
 }
 

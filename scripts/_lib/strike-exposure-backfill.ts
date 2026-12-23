@@ -166,8 +166,6 @@ export interface StorePlan {
   price: number;
   /** Stored as `timestamp`: the newest row time, floored to 5 minutes. */
   timestamp: string;
-  strikeMin: number;
-  strikeMax: number;
 }
 
 export type LadderPlan =
@@ -246,14 +244,11 @@ export function planLadder(
     };
   }
 
-  const strikes = verdict.rows.map((r) => Number.parseFloat(r.strike));
   return {
     action: 'store',
     rows: verdict.rows,
     price,
     timestamp: roundTo5Min(new Date(verdict.snapshotTime)).toISOString(),
-    strikeMin: Math.min(...strikes),
-    strikeMax: Math.max(...strikes),
   };
 }
 

@@ -151,8 +151,6 @@ describe('planLadder', () => {
       timestamp: '2026-07-23T20:10:00.000Z',
       // The helper spot, not the rows' own 6399.
       price: 6400.5,
-      strikeMin: 6300,
-      strikeMax: 6400,
     });
   });
 
@@ -190,6 +188,33 @@ describe('planLadder', () => {
   it('refuses a ladder whose newest row is from the day after', () => {
     const plan = planLadder(
       [row({ time: '2026-07-24T20:15:00Z' })],
+      SPOT.price,
+      'SPX',
+      DATE,
+      DATE,
+    );
+    expect(plan).toMatchObject({ action: 'skip', kind: 'wrong_day' });
+    expect(plan).toMatchObject({
+      message: expect.stringContaining('2026-07-24'),
+    });
+  });
+
+  it('reads the ladder day in ET: a newest row at 21:30 ET is still that day, stored at its own time', () => {
+    // 21:30 ET on 07-23 is 01:30Z on 07-24, a different UTC date.
+    const rows = [row({ time: '2026-07-24T01:30:00Z' })];
+    const plan = planLadder(rows, SPOT.price, 'SPX', DATE, DATE);
+    expect(plan).toEqual({
+      action: 'store',
+      rows,
+      timestamp: '2026-07-24T01:30:00.000Z',
+      price: 6400.5,
+    });
+  });
+
+  it('reads the ladder day in ET: a newest row at 00:30 ET the next day is another day', () => {
+    // 00:30 ET on 07-24 is 04:30Z on 07-24: after the ET midnight, so the day after.
+    const plan = planLadder(
+      [row({ time: '2026-07-24T04:30:00Z' })],
       SPOT.price,
       'SPX',
       DATE,
@@ -275,8 +300,6 @@ describe('toStrikeExposureRows', () => {
     rows: [row({ strike: '6395', price: '6399' }), row({ strike: '6400' })],
     timestamp: '2026-07-23T20:10:00.000Z',
     price: 6400.5,
-    strikeMin: 6395,
-    strikeMax: 6400,
   };
 
   it('maps each row under the day, the ticker, the expiry and the plan timestamp, with the helper spot as price', () => {
@@ -332,8 +355,6 @@ describe('STRIKE_EXPOSURE_TARGET', () => {
       rows: Array.from({ length: 1201 }, (_, i) => row({ strike: String(i) })),
       timestamp: '2026-07-23T20:10:00.000Z',
       price: 6400.5,
-      strikeMin: 0,
-      strikeMax: 1200,
     };
     const sql = makeSql();
 
@@ -754,6 +775,32 @@ describe('processStrikeExposureDay', () => {
       expect(
         requested(fetchMock).filter((u) => u.pathname.includes('/QQQ/')),
       ).toHaveLength(3);
+    });
+
+    it('a ladder body cut off mid-stream: network, after the retries', async () => {
+      const fetchMock = stubUw((url) => {
+        if (url.pathname.endsWith('/QQQ/spot-exposures/expiry-strike')) {
+          // The headers arrived, then the connection dropped during the body.
+          return Object.assign(
+            new Response(JSON.stringify({ data: [] }), { status: 200 }),
+            { json: () => Promise.reject(new TypeError('terminated')) },
+          );
+        }
+        return healthyAnswer(url);
+      });
+      const ctx = makeCtx();
+
+      const day = await runOneDay(ctx);
+
+      expect(day).toMatchObject({ ok: false, failure: { kind: 'network' } });
+      if (day.ok) return;
+      expect(day.failure.detail).toContain('QQQ 2026-07-23');
+      expect(day.failure.detail).toContain('UW API body read failed');
+      // The first try and two retries; the other ladders are still written.
+      expect(
+        ladderRequests(fetchMock).filter((u) => u.pathname.includes('/QQQ/')),
+      ).toHaveLength(3);
+      expect(ctx.sql.query).toHaveBeenCalledTimes(3);
     });
 
     it('no usable spot (UW sent no spot rows): malformed, and no window is guessed', async () => {
