@@ -97,13 +97,18 @@ scan_commit="$(main_git --no-replace-objects rev-parse --verify --quiet "$scan_r
 # child, not with exec, so the shell is still there to run it. The names are
 # fixed, with no space or glob character: SCAN_FILES is split on purpose.
 # Parameter expansion, not dirname, and one mkdir per folder: each process
-# costs tens of milliseconds on Git for Windows, on every push.
+# costs tens of milliseconds on Git for Windows, on every push. The traps are
+# set before mktemp, so an interrupt from the moment scan_dir holds the
+# folder's name leaves no folder behind. Until then scan_dir is empty (cleared
+# here, so a value from the environment never reaches rm) and the EXIT trap
+# removes nothing.
+scan_dir=
+trap '[ -z "$scan_dir" ] || rm -rf -- "$scan_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if ! scan_dir="$(mktemp -d)" || [ -z "$scan_dir" ]; then
   refuse "$read_failed"
 fi
-trap 'rm -rf -- "$scan_dir"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 for file in $SCAN_FILES; do
   case $file in
     .githooks/private-content-push.sh) continue ;;

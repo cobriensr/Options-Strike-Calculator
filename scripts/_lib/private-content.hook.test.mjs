@@ -978,24 +978,26 @@ describe('the lost-setup warning of the pre-commit step', () => {
 describe('.githooks/private-content-push.sh in this repo', () => {
   const FILE = path.join(ROOT, '.githooks', WRAPPER);
 
-  it('is a sh script with LF line ends that refuses without node, then runs the scanner from its temp folder as a child, under a trap that removes the folder', () => {
+  it('is a sh script with LF line ends that refuses without node, then runs the scanner from its temp folder as a child, under traps set before the folder is made', () => {
     // Not exec: the shell must outlive node for its trap to remove the folder.
     // The spawn cases see the folder go after a pass, a block and a refusal;
     // an interrupt cannot be sent to a hook from here, so the INT and TERM
-    // lines are pinned.
+    // lines, and the traps' place ahead of mktemp (an interrupt just after it
+    // would otherwise leave the folder), are pinned.
     const text = readFileSync(FILE, 'utf8');
     const lines = text.split('\n');
     const guard = lines.findIndex((line) =>
       line.includes(`echo '${REFUSED_NODE}' >&2; exit 1; }`),
     );
-    const made = lines.indexOf(
-      'if ! scan_dir="$(mktemp -d)" || [ -z "$scan_dir" ]; then',
-    );
+    const cleared = lines.indexOf('scan_dir=');
     const traps = [
-      `trap 'rm -rf -- "$scan_dir"' EXIT`,
+      `trap '[ -z "$scan_dir" ] || rm -rf -- "$scan_dir"' EXIT`,
       `trap 'exit 130' INT`,
       `trap 'exit 143' TERM`,
     ].map((trap) => lines.indexOf(trap));
+    const made = lines.indexOf(
+      'if ! scan_dir="$(mktemp -d)" || [ -z "$scan_dir" ]; then',
+    );
     const node = lines.indexOf(
       'node "$scan_dir/scripts/_lib/private-content.mjs" --push "$1"',
     );
@@ -1004,11 +1006,12 @@ describe('.githooks/private-content-push.sh in this repo', () => {
     expect(text).not.toContain('\r');
     expect(guard).toBeGreaterThan(0);
     expect(lines[guard]).toMatch(/^command -v node >\/dev\/null 2>&1 \|\| /);
-    expect(made).toBeGreaterThan(guard);
+    expect(cleared).toBeGreaterThan(guard);
     for (const trap of traps) {
-      expect(trap).toBeGreaterThan(made);
-      expect(trap).toBeLessThan(node);
+      expect(trap).toBeGreaterThan(cleared);
+      expect(trap).toBeLessThan(made);
     }
+    expect(made).toBeLessThan(node);
     expect(lines[node + 1]).toBe('exit "$?"');
     expect(lines.some((line) => /^\s*exec node/.test(line))).toBe(false);
   });
