@@ -16,7 +16,7 @@
 - Every write sends `IfNoneMatch="*"` and `Metadata={"sha256": <hex of body>}`. The exception is the canary probes, which are a plain PUT and a plain DELETE by design (spec, "Run records"). Cloudflare's S3 API and conditional-operations pages (read 2026-12-22) say R2 honours `If-None-Match: *` on PutObject: a failed condition returns `412 PreconditionFailed`, and a key protected by a lock rule returns `409 ObjectLockedByBucketPolicy` instead.
 - **Fail closed.** If `start.json` cannot be written, `research_run` raises before the study body runs. There is no offline mode, and no flag or variable that skips recording other than the nightly child variable (Task 5), which Plan 3's audit polices.
 - **Two internal variables, an R7 exception the owner approved (2026-12-23, plan review 3):** `RESEARCH_LEDGER_PARENT_RUN` and `RESEARCH_LEDGER_CHILD_SUMMARY`.
-  - Only the nightly parent sets them, for its own child process. No operator sets them, and no deploy configures them. Set by hand, the first would make a local run record nothing.
+  - In production only the nightly parent sets them, for its own child process. Tests set them too, inside a subprocess env or with `monkeypatch` (Tasks 5, 7, 14). No operator sets them, and no deploy configures them. Set by hand, the first would make a local run record nothing.
   - Task 5 adds one row for both to the table in `docs/ENVIRONMENT.md`, marked internal; the package README documents both. Neither goes in `env.ts` (the TypeScript app never reads them) or `.env.example` (listing them there invites setting them).
   - The spec's "no new env vars" therefore still holds for configuration.
 - Never print, log or record a secret. Error messages name keys, variable names and error codes, never values. Only `envfiles.read_env_files()` reads `.env` and `.env.local`.
@@ -29,7 +29,7 @@
 - Size caps: `daily.parquet` 20 MiB; other attachments 5 MiB each and 25 MiB per run.
 - Attachments come from `docs/tmp/`, `ml/experiments/` and `ml/plots/` of the checkout running the code. A `scheduled_run` instead takes one `attach_root`. Anything else raises.
 - Tests never reach R2. The conftest guard already blocks `botocore.client.BaseClient._make_api_call`, and Task 7's autouse fixture gives every test an in-memory ledger.
-- **Mock at module boundaries (R3).** Tests patch `research_ledger.store.open_store`, `research_ledger.envfiles.read_env_files`, `research_ledger.constants.ATTACHMENT_ROOTS`, `research_ledger.constants.DAILY_MAX_BYTES`, `research_ledger.store.time.sleep` and `research_ledger.cli._now`. The package must therefore look each of these up through its module at call time, e.g. `store.open_store()` and `constants.ATTACHMENT_ROOTS`, never through a `from x import name` binding.
+- **Mock at module boundaries (R3).** Tests patch `research_ledger.store.open_store`, `research_ledger.envfiles.read_env_files`, `research_ledger.constants.ATTACHMENT_ROOTS`, `research_ledger.constants.DAILY_MAX_BYTES`, `research_ledger.store.time.sleep`, `research_ledger.cli._now` and `research_ledger.constants.REPO_ROOT`. The package must therefore look each of these up through its module at call time, e.g. `store.open_store()` and `constants.ATTACHMENT_ROOTS`, never through a `from x import name` binding.
 - **Review tiers.** Tasks 1–7 are owner reads (CLAUDE.md "Owner reads"; Task 6 adds the package to that list) and get the **Strict** tier. Tasks 8–15 get the **Full** tier. Their edits inside the package are only new `STUDIES` entries and the `LEDGER_EPOCH` value, which owner decision 11 leaves out of the owner reads. An implementer who finds a task needs any other change there stops and reports it.
 
 ## Review Focus
@@ -71,28 +71,29 @@
 
 ## File map
 
-| File                                                                                                        | Task     | Responsibility                                                                                          |
-| ----------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------- |
-| `ml/src/research_ledger/__init__.py`                                                                        | 1, 4     | The one-import-name guard; re-exports `research_run`, `scheduled_run`, `current_mode`                   |
-| `ml/src/research_ledger/constants.py`                                                                       | 1, 15    | Prefix, canary keys, patterns, caps, roots, the child variable's name; `LEDGER_EPOCH` (Task 15)         |
-| `ml/src/research_ledger/envfiles.py`                                                                        | 1        | Reads the repo-root `.env` and `.env.local` into a dict, and never prints them                          |
-| `ml/src/research_ledger/store.py`                                                                           | 1        | `LedgerStore` over one boto3 client: key checks, put-once, head, get, list, canary probes, `open_store` |
-| `ml/src/research_ledger/cli.py`, `__main__.py`                                                              | 2, 6     | `init`, `verify-lock`, `note`, `list`                                                                   |
-| `ml/src/research_ledger/redact.py`                                                                          | 3        | Secret values from the environment and the env files; recursive redaction; the text scan                |
-| `ml/src/research_ledger/ledger.py`                                                                          | 4, 5, 7  | `Run`, `research_run`, `scheduled_run`, child mode, records, the daily file, attachments                |
-| `ml/src/research_ledger/registry.py`                                                                        | 7–14     | `STUDIES`, `require_registered`, `study_for_entry`                                                      |
-| `ml/src/research_ledger/README.md`                                                                          | 6        | Wiring a study, running the CLI, reading the records                                                    |
-| `ml/tests/ledger_fakes.py`                                                                                  | 1, 7     | `FakeS3`, an in-memory S3 with R2's lock behaviour and failure injection; `make_store`; `runs()`        |
-| `ml/tests/test_research_ledger_{store,cli,redact,run,registry}.py`                                          | 1–7      | Unit tests                                                                                              |
-| `ml/conftest.py`, `scripts/conftest.py`, `scripts/test_guard_twins.py`                                      | 7        | The autouse in-memory ledger fixture, outside the twin guard section, with its own twin check           |
-| `ml/pyproject.toml`                                                                                         | 7        | Registers the `real_ledger_store` marker                                                                |
-| `ml/src/utils/__init__.py`                                                                                  | 7        | `save_section_findings` writes nothing in the frozen modes                                              |
-| `CLAUDE.md`                                                                                                 | 6        | Owner-reads entry for `ml/src/research_ledger/`                                                         |
-| `docs/ARCHITECTURE.md`                                                                                      | 8        | Re-enable preconditions for `ml-pipeline.yml`                                                           |
-| `docs/ENVIRONMENT.md`                                                                                       | 5        | One row for the two internal child-mode variables                                                       |
-| Study files and their tests                                                                                 | 8–11, 14 | Wiring (each task's table)                                                                              |
-| `nightly/Dockerfile`, `nightly/tests/test_image_layout.py`, `.github/workflows/ci.yml`, `nightly/README.md` | 12       | The image sync                                                                                          |
-| `nightly/src/research_reports.py`, `nightly/tests/test_research_reports.py`                                 | 13       | Parent-written `scheduled` records                                                                      |
+| File                                                                                                                         | Task     | Responsibility                                                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------- |
+| `ml/src/research_ledger/__init__.py`                                                                                         | 1, 4     | The one-import-name guard; re-exports `research_run`, `scheduled_run`, `current_mode`                   |
+| `ml/src/research_ledger/constants.py`                                                                                        | 1, 15    | Prefix, canary keys, patterns, caps, roots, the child variable's name; `LEDGER_EPOCH` (Task 15)         |
+| `ml/src/research_ledger/envfiles.py`                                                                                         | 1        | Reads the repo-root `.env` and `.env.local` into a dict, and never prints them                          |
+| `ml/src/research_ledger/store.py`                                                                                            | 1        | `LedgerStore` over one boto3 client: key checks, put-once, head, get, list, canary probes, `open_store` |
+| `ml/src/research_ledger/cli.py`, `__main__.py`                                                                               | 2, 6     | `init`, `verify-lock`, `note`, `list`                                                                   |
+| `ml/src/research_ledger/redact.py`                                                                                           | 3        | Secret values from the environment and the env files; recursive redaction; the text scan                |
+| `ml/src/research_ledger/ledger.py`                                                                                           | 4, 5, 7  | `Run`, `research_run`, `scheduled_run`, child mode, records, the daily file, attachments                |
+| `ml/src/research_ledger/registry.py`                                                                                         | 7–11, 14 | `STUDIES`, `require_registered`, `study_for_entry`                                                      |
+| `ml/src/research_ledger/README.md`                                                                                           | 6        | Wiring a study, running the CLI, reading the records                                                    |
+| `ml/tests/ledger_fakes.py`                                                                                                   | 1, 7     | `FakeS3`, an in-memory S3 with R2's lock behaviour and failure injection; `make_store`; `runs()`        |
+| `ml/tests/test_research_ledger_{store,cli,redact,run,registry}.py`                                                           | 1–7      | Unit tests                                                                                              |
+| `ml/conftest.py`, `scripts/conftest.py`, `scripts/test_guard_twins.py`                                                       | 7        | The autouse in-memory ledger fixture, outside the twin guard section, with its own twin check           |
+| `ml/tests/test_research_ledger_fixture.py`, `ml/tests/test_study_entrypoints.py`, `ml/tests/capture_pin_goldens.py`          | 7        | The fixture's own tests (7b); the entry-point import probe and the offline pin capture (7e)             |
+| `ml/pyproject.toml`                                                                                                          | 7        | Registers the `real_ledger_store` marker                                                                |
+| `ml/src/utils/__init__.py`                                                                                                   | 7        | `save_section_findings` writes nothing in the frozen modes                                              |
+| `CLAUDE.md`                                                                                                                  | 6        | Owner-reads entry for `ml/src/research_ledger/`                                                         |
+| `docs/ARCHITECTURE.md`                                                                                                       | 8        | Re-enable preconditions for `ml-pipeline.yml`                                                           |
+| `docs/ENVIRONMENT.md`                                                                                                        | 5        | One row for the two internal child-mode variables                                                       |
+| Study files and their tests                                                                                                  | 8–11, 14 | Wiring (each task's table)                                                                              |
+| `nightly/Dockerfile`, `nightly/tests/test_image_layout.py`, `.github/workflows/ci.yml`, `nightly/README.md`, `.dockerignore` | 12       | The image sync                                                                                          |
+| `nightly/src/research_reports.py`, `nightly/tests/test_research_reports.py`, `nightly/conftest.py`                           | 13       | Parent-written `scheduled` records                                                                      |
 
 **Builder call:** `constants.py` and `envfiles.py` arrive in Task 1 (Phase 1a), not 2a, because the store needs them. `LEDGER_EPOCH` still lands in 2d's last commit (Task 15).
 
@@ -284,7 +285,7 @@ def ledger_store(monkeypatch) -> LedgerStore: ...   # make_store()[0]; the fake 
 
 - `put_object` on an existing key under a locked prefix raises a `botocore.exceptions.ClientError`: HTTP 409, code `ObjectLockedByBucketPolicy`. This happens with or without `IfNoneMatch`.
 - `IfNoneMatch="*"` on an existing unlocked key raises 412 `PreconditionFailed`.
-- `delete_object` on an existing locked key raises 409.
+- `delete_object` on an existing locked key raises a `ClientError`: HTTP 409, code `ObjectLockedByBucketPolicy`, as `put_object` does.
 - `head_object` and `get_object` on a missing key raise 404.
 - `list_objects_v2` pages at `MaxKeys` (default 1000) with `NextContinuationToken`.
 - `now` starts at 2026-12-22T00:00:00Z. Each write stamps `LastModified = now`, then advances `now` by 1 ms.
@@ -296,6 +297,8 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
   - `test_put_new_of_the_same_body_is_already` — parametrize over the 409 path (locked) and the 412 path (`locked_prefixes=()`).
   - `test_put_new_of_a_different_body_raises_conflict` — both paths; the message holds the key and never the body.
   - `test_a_network_error_raises_unavailable_naming_only_the_key` — `fail_next("put_object", EndpointConnectionError(endpoint_url="https://x"))`.
+  - `test_keys_with_attachment_name_characters_are_accepted` — `research-ledger/runs/demo-study/<a valid run id>/a=b+c-1.2_x.md` passes the key check. Every segment after the prefix matches `[A-Za-z0-9._=+-]+` and is neither `.` nor `..`; that alphabet holds every name `ATTACHMENT_NAME_RE`, `STUDY_SLUG_RE` and `RUN_ID_RE` allow.
+  - `test_probe_delete_reports_locked_only_for_a_locked_key` — a locked key returns `locked`; an unlocked one (`locked_prefixes=()`) returns `unlocked` and is gone.
   - `test_keys_outside_the_prefix_or_with_bad_segments_are_refused` — parametrize `"other/x"`, `"research-ledger/../x"`, `"research-ledger//x"`, `"research-ledger/./x"`, `"research-ledger/a b"`, `"research-ledger/a\\b"`; each raises `LedgerKeyError`, and `fake.calls == []` afterwards.
   - `test_get_verifies_the_sha256_metadata` — a body seeded with the wrong sha raises `LedgerIntegrityError`.
   - `test_head_returns_none_for_a_missing_key_and_the_info_otherwise` — size, UTC-aware `last_modified`, sha256 from metadata.
@@ -316,6 +319,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
   - `LedgerStore` reads the status from `error.response["ResponseMetadata"]["HTTPStatusCode"]` and the code from `error.response["Error"]["Code"]`.
   - `botocore.exceptions.BotoCoreError` becomes `LedgerUnavailable`.
   - `put_new` handles a 409 or 412 with a `head`: an equal sha256 means `"already"`, anything else `LedgerConflict`.
+  - `probe_delete` returns `locked` when the delete raises 409 `ObjectLockedByBucketPolicy` and `unlocked` when it succeeds; any other error is handled as `probe_overwrite` handles one. A wrong status from real R2 therefore reads as not locked, so `verify-lock` fails closed.
   - `check_lock` probes `CANARY_KEYS` in order with `canary_body(key)`, the canonical JSON of `{"canary": "research-ledger lock check", "key": key}`.
   - `open_store` reads `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_FULLTAPE`, with `os.environ` taking precedence over `dict(envfiles.read_env_files())`.
   - **`open_store` refuses inside a test run.** When `PYTEST_CURRENT_TEST` is in `os.environ`, it raises `LedgerUnavailable("a test may not open the real ledger store")` before reading any variable or file. pytest sets that variable itself, and subprocesses inherit it. So a test that starts a study in a child process, where the in-process fake doesn't reach, still can't write to the real ledger. This extends the suites' no-database guard to the new client (CLAUDE.md, Testing). Review 3 found two such tests (Task 14). The tests of `open_store` itself delete the variable with `monkeypatch.delenv`.
@@ -351,7 +355,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
   - `probe_overwrite` must return `locked`;
   - `probe_delete` must return `locked`.
 
-  It prints one line per check and exits 0 only when all six are `locked`. It writes no run record.
+  It prints one line per check, nine in all: `present` or `missing: run init` for each `head`, and `locked` or `unlocked` for each probe. It exits 0 only when all three canaries are present and all six probes return `locked`. It writes no run record. Every test that makes a probe's put fail patches `research_ledger.store.time.sleep`.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_init_writes_the_three_canaries_then_reports_already`
@@ -364,7 +368,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
 - [ ] **Step 3: Implement** with argparse subcommands. Each subcommand returns an int; `__main__.py` is `raise SystemExit(main())`.
 - [ ] **Step 4: Run.** Expected: PASS. Then `make review`.
 - [ ] **Step 5: Commit** `feat(research-ledger): Add init and verify-lock for the ledger's lock canaries`.
-- [ ] **Step 6 (owner, at O1):** after adding the Cloudflare lock rule, the owner runs `init`, then `verify-lock`, from `.worktrees/research-ledger/ml/src` with the main folder's venv: `F:/dev/strike-calculator/ml/.venv/Scripts/python -m research_ledger init` (the worktree has no venv). The R2 credentials come from the main folder's `.env.local` (Task 1). Expected: six `locked` lines, exit 0. Paste the raw output into the owner-read thread. If `init` fails with any status other than written/already, stop and report.
+- [ ] **Step 6 (owner, at O1):** after adding the Cloudflare lock rule, the owner runs `init`, then `verify-lock`, from `.worktrees/research-ledger/ml/src` with the main folder's venv: `F:/dev/strike-calculator/ml/.venv/Scripts/python -m research_ledger init` (the worktree has no venv). The R2 credentials come from the main folder's `.env.local` (Task 1). Expected: three `present` lines and six `locked` lines, exit 0. Paste the raw output into the owner-read thread. If `init` fails with any status other than written/already, stop and report.
 
 ### Task 3: Redaction (Phase 1b)
 
@@ -420,7 +424,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - `test_a_value_is_redacted_from_every_string_and_key_whatever_its_name` (`REDIS_URL`, `KV_URL`, `RECOVERY_TWILIO_CODE`, from both `os.environ` and the env files)
   - `test_values_shorter_than_eight_characters_are_left`
   - `test_allowlisted_names_are_left`
-  - `test_a_value_held_by_a_non_secret_name_is_left` — `COMPUTERNAME` and `USERDOMAIN_ROAMINGPROFILE` hold the same value; `RAILWAY_ENVIRONMENT_NAME` and `RAILWAY_ENVIRONMENT` both hold `production`.
+  - `test_a_value_held_by_a_non_secret_name_is_left` — `DEMO_API_TOKEN` (a secret name) and `COMPUTERNAME` hold the same 12-character value: the value is left. Control in the same test: `DEMO_API_TOKEN` alone, with a value no other name holds, is replaced. Without the control the test would pass with rule 2 missing.
   - `test_family_names_are_left_unless_they_carry_a_secret_word` — `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` and `GITHUB_SHA` are left; `CLAUDE_CODE_OAUTH_TOKEN`, `GITHUB_TOKEN` and `RAILWAY_PRIVATE_DOMAIN` are redacted.
   - `test_a_value_that_is_an_existing_path_is_left`
   - `test_the_longest_value_is_replaced_first` — `A="abcdefgh12345678"`, `B="abcdefgh"`; `"x abcdefgh12345678 y abcdefgh"` becomes `"x [redacted:A] y [redacted:B]"`.
@@ -441,8 +445,8 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
 
 **Interfaces:**
 
-- Consumes: `store.open_store`, `store.check_lock`, `redact.secret_values`, `redact.redact`.
-- Produces: `research_run`, `Run` (minus `add_daily` and `attach`, which Task 5 adds), `current_mode`, `LedgerWindowError`, the start and finish records.
+- Consumes: `store.open_store`, `store.check_lock`, `redact.secret_values`, `redact.redact`, `redact.find_secret`.
+- Produces: `research_run`, `Run` including `mark_error` (minus `add_daily`, `attach`, `require_attachable_dir` and `adopt_child_summary`, which Task 5 adds), `current_mode`, `LedgerWindowError`, the start and finish records.
 
 **Behaviour:**
 
@@ -474,7 +478,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - a tz-aware value becomes its America/New_York date, and a naive one takes `.date()`;
   - widens the observed min and max;
   - a date outside a bounded side of `declared_window` raises `LedgerWindowError`, naming the date and the window.
-  - **Before raising, it marks the run as failed** (as `mark_error` does, with type `LedgerWindowError`). A study that catches the exception, such as `lottery_exit_study.run_verify`'s per-date `except Exception`, still ends `error`. The same holds for each `LedgerError` raised by `variant`, `metrics` and, in Task 5, `add_daily` and `attach`.
+  - **Before raising, it marks the run as failed** (as `mark_error` does, with type `LedgerWindowError`). A study that catches the exception, such as `lottery_exit_study.run_verify`'s per-date `except Exception`, still ends `error`. The same holds for every exception a `Run` method raises on bad input, whatever its class (`metrics`' `TypeError` included): `variant`, `metrics` and, in Task 5, `add_daily` and `attach`. When a run is already marked failed, a later mark keeps the first type and message, so the record names the root cause. Task 4 owns `mark_error` and its test `test_mark_error_ends_a_clean_run_in_error` (moved from Task 5), plus `test_a_second_mark_error_keeps_the_first_cause`. Each behaviour this task states gets a test, including slug validation, `start <= end` and the params normalisation.
 - **`observe_all_history`:** sets a flag that makes `finish.json`'s `observed_window` null, whatever `observe_dates` saw. A study calls it after any load with no date bound.
 - **`variant`:**
   - the name matches `VARIANT_RE`, and `find_secret` must find nothing in it;
@@ -500,7 +504,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - `test_status_follows_how_the_body_ended` — parametrize: return, `ValueError("boom")`, `KeyboardInterrupt()`, `SystemExit(0)`, `SystemExit(None)`, `SystemExit(3)`, `SystemExit("No fires found")`. Expect `ok`, `error`, `interrupted`, `ok`, `ok`, `error`, `error`, and every exception re-raised.
   - `test_the_error_message_is_redacted`
   - `test_a_failed_lock_check_is_recorded_and_warned` — `locked_prefixes=()`: `lock_verified is False`, the warning is on stderr, and the body ran.
-  - `test_a_lock_check_that_cannot_complete_refuses_the_run` — three `ClientError` 500s on a canary put raise `LedgerUnavailable`; the body never ran.
+  - `test_a_lock_check_that_cannot_complete_refuses_the_run` — `research_ledger.store.time.sleep` patched; three `ClientError` 500s on a canary put raise `LedgerUnavailable`; the body never ran.
   - `test_observe_dates_keeps_min_and_max_across_calls_and_types`. Inputs: a tz-aware `DatetimeIndex` at `2026-03-02T01:00Z`, recorded as `2026-03-01` ET; a polars Series; ISO strings; `date`s.
   - `test_a_date_outside_the_declared_window_ends_the_run_in_error`
   - `test_a_swallowed_window_error_still_ends_the_run_in_error` — the body catches the `LedgerWindowError` and returns normally; finish is `error`, type `LedgerWindowError`.
@@ -529,7 +533,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
 **Interfaces:**
 
 - Consumes: Task 4's `Run`, `redact.find_secret`.
-- Produces: `Run.add_daily`, `Run.attach`, `Run.mark_error`, `scheduled_run`, child mode under `PARENT_RUN_ENV`.
+- Produces: `Run.add_daily`, `Run.attach`, `Run.require_attachable_dir`, `Run.adopt_child_summary`, `AttachmentTooLarge`, `scheduled_run` (and its re-export from `__init__.py`), child mode under `PARENT_RUN_ENV`.
 
 **Behaviour:**
 
@@ -570,7 +574,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - checks the value against `RUN_ID_RE`, raising `LedgerError` on a mismatch;
   - opens no store and writes nothing to R2;
   - when `CHILD_SUMMARY_ENV` names a path, writes there at exit, whatever the status: `{schema, observed_window, all_history, variants, metrics}`, normalised as in a recorded run, through a temp file and `os.replace`. Without the variable it writes no file;
-  - prints `research-ledger: child of run <id> (<study>), recorded by the parent`;
+  - prints `research-ledger: child of run <id> (<study>), recorded by the parent` to **stderr** (test `test_a_child_announces_itself_on_stderr_only`: stdout stays empty);
   - yields a `Run` whose `observe_dates`, `variant`, `add_daily` and `metrics` validate exactly as in a recorded run, and whose `attach` only checks the file exists, because the parent attaches from its own root.
 
   `current_mode()` returns `"scheduled"` inside a child.
@@ -600,7 +604,6 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - `test_require_attachable_dir_is_a_no_op_in_a_child`
   - `test_a_text_attachment_holding_a_secret_is_refused_by_variable_name`
   - `test_an_upload_failure_ends_the_run_in_error`
-  - `test_mark_error_ends_a_clean_run_in_error`
   - `test_child_mode_writes_nothing_and_still_validates` — `fake.calls == []`, and an out-of-window `observe_dates` still raises.
   - `test_child_mode_rejects_a_malformed_parent_run_id`
   - `test_a_child_writes_its_summary_where_the_parent_said_even_on_error`
@@ -629,7 +632,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
 
 - **`note <study> <run_id> --text TEXT --author-kind {owner,claude,other}`:**
   - exits 1 when that run's `start.json` is missing;
-  - with `CLAUDECODE=1`, refuses any author kind but `claude`;
+  - with `CLAUDECODE=1`, refuses any author kind but `claude`, exiting 2 (a usage error);
   - writes a redacted note under `notes/`.
 - **`list [--study SLUG] [--since YYYY-MM-DD]`:**
   - prints one line per run, newest first: run id, study, mode, status, `lock=yes|no`, the start time in CT (from `start.json`'s `LastModified`), the note count, and argv[0]'s basename;
@@ -639,7 +642,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - what the ledger is, linking the spec;
   - wiring a study: the `research_run` block, the window rules, variants, attachments, the registry entry and the test assertion;
   - the CLI invocation;
-  - child mode, and why a Claude session must never set `RESEARCH_LEDGER_PARENT_RUN`;
+  - child mode: what `RESEARCH_LEDGER_PARENT_RUN` and `RESEARCH_LEDGER_CHILD_SUMMARY` do, and why a Claude session must never set either;
   - the record shapes.
 - **CLAUDE.md "Owner reads":** load the `agents-md` skill first. Change "three kinds" to "four kinds", and add one bullet, "**Research ledger:**", naming `ml/src/research_ledger/` except a new entry in `registry.py`'s `STUDIES` and the value of `LEDGER_EPOCH`. The exception is owner decision 11 (2026-12-22, plan review 2). Any other change to `registry.py` or `constants.py`, such as the `Study` fields or the registry functions, stays an owner read.
 
@@ -657,14 +660,14 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
 
 ### Task 7: Registry, the findings guard and the conftest fixture (Phase 2a)
 
-**Files:** this ships as four commits of at most five files each.
+**Files:** this ships as five commits, 7a–7e. Each commit writes its own failing tests first, then implements: the Step 1 list below is split by sub-commit.
 
 - **7a:** create `ml/src/research_ledger/registry.py` and `ml/tests/test_research_ledger_registry.py`.
-  - Modify `ledger.py` so `research_run`, `scheduled_run` and child mode call `registry.require_registered`.
+  - Modify `ledger.py` so `research_run`, `scheduled_run` and child mode call `registry.require_registered` first, before `secret_values`, `open_store` and `check_lock`. `check_lock` puts a canary under `runs/`, so a later call would fail `test_an_unregistered_study_is_refused_before_any_write`.
   - Modify `test_research_ledger_run.py` and `test_research_ledger_cli.py`. Each gets a module-level autouse fixture that adds `demo-study` to `registry.STUDIES` with `monkeypatch.setitem`.
-- **7b:** modify `ml/conftest.py`, `scripts/conftest.py`, `scripts/test_guard_twins.py`, `ml/tests/ledger_fakes.py`, `ml/pyproject.toml`.
+- **7b:** modify `ml/conftest.py`, `scripts/conftest.py`, `scripts/test_guard_twins.py`, `ml/tests/ledger_fakes.py`, `ml/pyproject.toml`; create `ml/tests/test_research_ledger_fixture.py` for `test_each_test_starts_with_only_the_canaries` and `test_a_module_scoped_fixture_run_writes_to_the_fallback_store`. Task 1's `ledger_store` stays in `ledger_fakes.py` until 7d: a module that imports it shadows the conftest fixture there, and both give an in-memory store.
 - **7c:** modify `ml/src/utils/__init__.py` and the existing test module for `save_section_findings` (find it with `grep -rln save_section_findings ml/tests`).
-- **7d:** remove the `from ledger_fakes import ledger_store` lines from the four Task 1–6 test modules, and add the `real_ledger_store` marker where Task 1's tests need the real functions.
+- **7d:** remove the `from ledger_fakes import ledger_store` lines from the four Task 1–6 test modules and delete Task 1's fixture from `ledger_fakes.py` in the same commit, and add the `real_ledger_store` marker where Task 1's tests need the real functions.
 - **7e:** create `ml/tests/test_study_entrypoints.py`; modify `ml/tests/capture_pin_goldens.py`.
 
 **Interfaces:**
@@ -715,7 +718,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
 - **`ml/tests/test_study_entrypoints.py` (7e)** checks Wiring rule 8 outside pytest's paths.
   - It is parametrized over every `entry_files` path and every `modules` name in `registry.STUDIES`. It collects no cases until Task 8 adds the first study.
   - Each case runs a subprocess of the current interpreter in an empty `tmp_path`, with `PYTHONPATH` removed from its env, that copies how a person starts the study:
-    - for a file, `sys.path[0]` is the file's folder, then `runpy.run_path(<file>, run_name="ledger_import_check")`;
+    - for a file, `sys.path[0]` is the file's folder, then `runpy.run_path(<file>, run_name="ledger_import_check")`. A file whose dotted module form (its path under `ml/`, `/` to `.`, `.py` dropped) is in the same entry's `modules` is skipped: it is only ever run with `-m`, and the module case covers it (`ml/src/spread_regime/report.py` imports `src.spread_regime.extract`, so it cannot run as a file);
     - for a module, `sys.path[0]` is `ml/`, then `runpy.run_module(<name>, run_name="ledger_import_check")`.
   - A name other than `__main__` runs the module's top level, imports included, without running `main()`. The case asserts exit 0 and `research_ledger` in the child's `sys.modules`.
   - It is not one of the `test_research_ledger_*.py` files, because CI's nightly job runs those under nightly's venv, which lacks sklearn and the other ml-only imports.
@@ -723,7 +726,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - Why: from Task 8 on, `pin_analysis.main()` opens a run. The script stubs only `utils.load_env` and `save_section_findings`, so a capture would read the real `.env.local`, write permanent synthetic runs to R2, and fail on the `--plot` scenarios' temp-folder PNGs.
   - The extra root admits those PNGs. The module docstring's "reads no database and no .env" stays true.
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: The failing tests, by sub-commit.** Each sub-commit's step writes its own tests first and watches them fail: 7a the registry tests and `test_an_unregistered_study_is_refused_before_any_write`; 7b `test_each_test_starts_with_only_the_canaries`, `test_a_module_scoped_fixture_run_writes_to_the_fallback_store` and `test_the_two_conftests_carry_the_same_ledger_fixture`; 7c the two findings tests; 7e the two probe self-tests (Step 7). The tests:
   - the registry tests above;
   - `test_an_unregistered_study_is_refused_before_any_write` — `fake.calls` holds no put to `runs/`;
   - `test_findings_are_not_written_in_a_frozen_mode` — `research_ledger.current_mode` patched to return `"confirmatory"`; the findings file is unchanged and `_upsert_findings_db` is not called;
@@ -731,7 +734,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - `test_each_test_starts_with_only_the_canaries` — `ledger_store.client.objects` has exactly the three keys in `CANARY_KEYS`;
   - `test_a_module_scoped_fixture_run_writes_to_the_fallback_store` — a module-scoped fixture in the test file registers its own slug, `demo-module-study`, inside `pytest.MonkeyPatch.context()` (the file's function-scoped `demo-study` registration runs too late for it), then calls `research_run`; `HOLDER.fallback.client` holds its start, and no `DatabaseAccessBlocked` is raised;
   - `test_the_two_conftests_carry_the_same_ledger_fixture`.
-- [ ] **Step 2: Run** `cd ml && .venv/Scripts/python -m pytest -q`, then `ml/.venv/Scripts/python -m pytest scripts/test_guard_twins.py -q` from the root. Expected: FAIL.
+- [ ] **Step 2: Run** each sub-commit's new tests before implementing it (`cd ml && .venv/Scripts/python -m pytest <its test files> -q`; for 7b also `ml/.venv/Scripts/python -m pytest scripts/test_guard_twins.py -q` from the root). Expected: FAIL.
 - [ ] **Step 3: Implement 7a**, run the ml suite, `make review`, `npm run review`. Commit `feat(research-ledger): Refuse runs of studies missing from the registry`.
 - [ ] **Step 4: Implement 7b**, then run the whole ml suite and every `scripts/test_*.py` from the root. Expected: PASS, including all 22 guard probes in `ml/tests/test_no_database_guard.py` and `scripts/test_no_database_guard.py` (the inert path), and the session guards stay green: no test reached R2, and no tracked file changed. Commit `test(research-ledger): Give every test an in-memory ledger`.
 - [ ] **Step 5: Implement 7c**, run the ml suite, then commit `feat(ml): Keep frozen-mode runs out of findings.json and ml_findings`.
@@ -777,7 +780,7 @@ These apply to every wired study:
 8. **Importable on its own.** Every wired entry file imports `research_ledger` when run the way a person runs it, without pytest's conftest, which puts `ml/src` on the path for every test.
    - An `ml/src/` study run as `python src/<file>.py` from `ml/` already has `ml/src` first on its path. One run as a module, such as `python -m src.spread_regime.report` from `ml/`, appends `ml/src` to `sys.path` before `from research_ledger import research_run`.
    - A `scripts/` study appends the repo's `ml/src` at module top, before that import, the way `calendar_context_analysis.py` does with `ML_SRC`: append, never insert. Today `context_feature_lift_study.py`, `analyze_interval_ba_cuts.py` and `analyze_confluence_vs_solo.py` never do. `lottery_exit_study.py` does only inside `_load_helpers`, which `tune` and `report` never call. The five image scripts get it from `_report_weights`, which they import first.
-   - `ml/tests/test_study_entrypoints.py` (Task 7e) checks every registry entry this way, so a missed path fails the wiring commit's own tests.
+   - `ml/tests/test_study_entrypoints.py` (Task 7e) checks every registry entry this way, so a missed path fails the wiring commit's own tests. Every wiring commit's Step 4 therefore also runs `ml/tests/test_research_ledger_registry.py` and `ml/tests/test_study_entrypoints.py` with the ml venv, in Tasks 10, 11 and 14 as well.
 9. **Exit codes.**
    - When `main` reports failure by **returning** a nonzero code rather than raising, the block records it before it exits: `if code: run.mark_error("ExitCode", str(code))`. `credit-spread-regime` and `lottery-exit-study` both do this.
    - Every existing test asserting `main(...) == <nonzero>` also asserts `finish.status == "error"`.
@@ -864,7 +867,8 @@ Steps 1–5 run once per study, in the table's order (Wiring rule 6):
 **The new `scripts/test_context_feature_lift_study.py`:**
 
 - patches the module's `load_env` to do nothing, `REPORT_PATH` to a file under `tmp_path`, `psycopg2.connect`, and `pd.read_sql` to return a synthetic frame;
-- asserts that the report is written and that one run is recorded with the frame's first and last date and the report attached.
+- asserts that the report is written and that one run is recorded with the frame's first and last date and the report attached;
+- asserts that the SQL passed to `pd.read_sql` selects `f.date`, so the test fails if the query change is dropped.
 
 `load_env` must be patched: unpatched, it reads the real `.env.local`, or exits when it is missing. The test must never reach Neon; the guard blocks it anyway.
 
@@ -927,7 +931,7 @@ Steps 1–5 run once per study, in the table's order (Wiring rule 6):
 Run `grep -rn -i "twenty-one\|twenty-five" nightly/ .github/workflows/ci.yml .dockerignore` after the edits; it should find none of the old counts.
 
 - [ ] **Step 1:** Add the seven paths to `IMAGE_FILES`. Run `cd nightly && .venv/Scripts/python -m pytest tests/test_image_layout.py -q`. Expected: FAIL (the Dockerfile and README don't list them, and the stem-keyed check sees `constants` twice).
-- [ ] **Step 2:** Make the Dockerfile, README and `test_image_layout.py` changes.
+- [ ] **Step 2:** Make every change in "The places that change together": the Dockerfile, `.dockerignore`, `IMAGE_FILES` in `test_image_layout.py`, the four `ci.yml` lists, the README, and the stale counts. No test reads `ci.yml`, so check those lists by hand against the seven paths.
 - [ ] **Step 3:** Run the image-layout tests, then nightly's ruff check and format check. Expected: PASS.
 - [ ] **Step 4:** Run the five `ml/tests/test_research_ledger_*.py` files from the repo root with nightly's venv, as CI's "ml module tests" step does. This catches Python 3.12 problems. Expected: PASS. Then `npm run review`.
 - [ ] **Step 5:** Commit `build(nightly): Ship the research ledger helper in the nightly image`. Push in the nightly window (Before you start, "Pushes"), only once O5 is done. After the push, confirm in CI that "Build the image" and "Import the steps in the image" passed.
@@ -936,12 +940,12 @@ Run `grep -rn -i "twenty-one\|twenty-five" nightly/ .github/workflows/ci.yml .do
 
 **Files:**
 
-- Modify: `nightly/src/research_reports.py`, `nightly/tests/test_research_reports.py`, `nightly/conftest.py`, `ml/src/research_ledger/registry.py`
+- Modify: `nightly/src/research_reports.py`, `nightly/tests/test_research_reports.py`, `nightly/conftest.py`
 
 **Interfaces:**
 
-- Consumes: `scheduled_run`, `Run.attach`, `Run.mark_error`, `Run.adopt_child_summary`, `registry.study_for_entry`, `PARENT_RUN_ENV`, `CHILD_SUMMARY_ENV`.
-- Produces: registry entries for the five image scripts:
+- Consumes: `scheduled_run`, `Run.run_id`, `Run.attach`, `Run.mark_error`, `Run.adopt_child_summary`, `SecretInAttachment`, `AttachmentTooLarge`, `registry.study_for_entry`, `PARENT_RUN_ENV`, `CHILD_SUMMARY_ENV`.
+- Adds **no** registry entries. Each Task 14 commit adds its script's entry with its wiring (Wiring rule 6), because Task 7e's entry-point probe fails for a registered script that does not import the ledger yet. Until then `study_for_entry` returns `None` for the five scripts and the step runs as today. This task's tests register `lottery-feature-audit` → `scripts/feature_audit.py` with `monkeypatch.setitem(registry.STUDIES, ...)`. The five entries Task 14 adds:
   - `lottery-exit-policy-search` → `scripts/exit_policy_search.py`
   - `lottery-feature-audit` → `scripts/feature_audit.py`
   - `flow-inversion-timing` → `scripts/flow_inversion_timing.py`
@@ -951,7 +955,7 @@ Run `grep -rn -i "twenty-one\|twenty-five" nightly/ .github/workflows/ci.yml .do
 **Behaviour in `run_report`:**
 
 - `study = registry.study_for_entry(report.script)`. With `None` (`whale-plots`), the step runs exactly as today.
-- Otherwise the span from `run_script` through `publish` runs inside `scheduled_run(study.slug, argv=[report.script, *args], params={"step": report.step, "session": ctx.last_session.isoformat()}, attach_root=work)`. `run_report` already names its `ScriptRun` `run`, so call the ledger's `ledger_run`.
+- Otherwise the span from `run_script` through `publish` runs inside `scheduled_run(study.slug, argv=[report.script, *args], params={"step": report.step, "session": ctx.last_session.isoformat()}, attach_root=work)`. Here `args` is the `report.extra_args(...)` list the existing code passes to `run_script` inline: bind it once to a local and pass that to both. `run_report` already names its `ScriptRun` `run`, so call the ledger's `ledger_run`.
   - The child env is `{**script_env(ctx.settings, report.step), PARENT_RUN_ENV: ledger_run.run_id, CHILD_SUMMARY_ENV: str(work / "ledger-child.json")}`. The summary sits in `work`, outside `OUT_DIR`, so `publish` never uploads it. `script_env` itself is unchanged, so `test_script_env_carries_no_store_or_uw_secrets` stays as it is.
   - Right after `run_script` returns, call `ledger_run.adopt_child_summary(work / "ledger-child.json")`.
   - When `failure_detail` returns a phrase, call `ledger_run.mark_error("ScriptFailed", detail)`.
@@ -981,7 +985,7 @@ A test that runs a registered report step gets its store from its rig, which pat
   - `test_an_output_the_ledger_refuses_is_published_as_today_and_fails_the_step` — the stand-in writes two outputs, one holding a value the test puts in `os.environ` under a secret name; both are published under the report family; the finish record is `error` with type `SecretInAttachment` and attaches only the clean file; the step result is `failed`, and its Sentry detail is the class name `SecretInAttachment` only.
   - `test_a_finish_write_failure_fails_the_step_after_publishing` — moto cannot inject a failure, so patch `research_ledger.store.LedgerStore.put_new` with a wrapper that raises `LedgerUnavailable` for a key ending `/finish.json` and calls through otherwise; the step result is `failed` with `LedgerUnavailable`, and the already-published outputs stay published.
 - [ ] **Step 2:** Run `cd nightly && .venv/Scripts/python -m pytest tests/test_research_reports.py -q`. Expected: FAIL.
-- [ ] **Step 3:** Implement, add the conftest fixture, and add the five registry entries.
+- [ ] **Step 3:** Implement and add the conftest fixture.
 - [ ] **Step 4:** Run the whole nightly suite, its ruff check and format check, and the ml registry tests. Expected: PASS. Then `npm run review`.
 - [ ] **Step 5:** Commit `feat(nightly): Record each research report run in the ledger from the parent step`. Push in the nightly window.
 
@@ -997,13 +1001,13 @@ A test that runs a registered report step gets its store from its rig, which pat
 - Both drivers add `PARENT_RUN_ENV` (a fixed id matching `RUN_ID_RE`) to the subprocess env. The scripts then run in child mode, as the nightly runs them: no store is opened, and `require_attachable_dir` does nothing.
 - Task 1's `PYTEST_CURRENT_TEST` refusal in `open_store` is the backstop. A future subprocess test that forgets the variable fails loudly instead of writing permanent runs to R2 from the main folder's `.env.local`.
 
-| Slug                         | Window                     | Observe                                     | Variants                                                                                                                                                                                                                                                                                                                                                     | Attach (local runs; in the image the parent attaches) |
-| ---------------------------- | -------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `lottery-exit-policy-search` | `(None, None)`             | `observe_all_history()` after each load     | each policy searched                                                                                                                                                                                                                                                                                                                                         | its `.md` in `--out-dir`                              |
-| `lottery-feature-audit`      | `(None, None)`             | `observe_all_history()` after each load     | none                                                                                                                                                                                                                                                                                                                                                         | its `.md`                                             |
-| `flow-inversion-timing`      | `(None, None)`             | `observe_all_history()` after each load     | each timing rule compared                                                                                                                                                                                                                                                                                                                                    | its `.md`                                             |
-| `lottery-outcome-mining`     | `(as_of − 90 days, as_of)` | `observe_dates` on the fire dates it loaded | each feature combination `scan_combos` counts in `n_scanned`, as `combo-<ordinal>` with `params={"combo": <its label>}`; their count equals the printed "Total combinations scanned". `scan_combos` stays pure: it gains a fourth return value, the label of every combination it scanned, in scan order, and its direct callers in tests unpack four values | its `.md`                                             |
-| `lottery-score-lineage`      | `(as_of − 30 days, as_of)` | `observe_dates` on the fire dates it loaded | none                                                                                                                                                                                                                                                                                                                                                         | its `.md`                                             |
+| Slug                         | Window                     | Observe                                     | Variants                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Attach (local runs; in the image the parent attaches) |
+| ---------------------------- | -------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `lottery-exit-policy-search` | `(None, None)`             | `observe_all_history()` after each load     | each policy searched                                                                                                                                                                                                                                                                                                                                                                                                                                      | its `.md` in `--out-dir`                              |
+| `lottery-feature-audit`      | `(None, None)`             | `observe_all_history()` after each load     | none                                                                                                                                                                                                                                                                                                                                                                                                                                                      | its `.md`                                             |
+| `flow-inversion-timing`      | `(None, None)`             | `observe_all_history()` after each load     | each timing rule compared                                                                                                                                                                                                                                                                                                                                                                                                                                 | its `.md`                                             |
+| `lottery-outcome-mining`     | `(as_of − 90 days, as_of)` | `observe_dates` on the fire dates it loaded | each feature combination `scan_combos` counts in `n_scanned`, as `combo-<ordinal>` with `params={"combo": <its label>}`; their count equals the printed "Total combinations scanned". `scan_combos` stays pure: it gains a fourth return value, the label of every combination it scanned, in scan order, and its direct callers in tests unpack four values; the stub in `scripts/test_report_cli.py` that patches `scan_combos` returns four values too | its `.md`                                             |
+| `lottery-score-lineage`      | `(as_of − 30 days, as_of)` | `observe_dates` on the fire dates it loaded | none                                                                                                                                                                                                                                                                                                                                                                                                                                                      | its `.md`                                             |
 
 - Each script imports `research_ledger` after the import that puts `ml/src` on `sys.path` (`_report_weights`, per the scripts' own comments). In the image, `PYTHONPATH` already holds `/app/ml/src`.
 - `sys.exit("No fires found ...")` inside the run ends it `error`: the exit code is nonzero, which is correct.
@@ -1014,7 +1018,7 @@ Steps 1–5 run once per script, in the table's order (Wiring rule 6). The first
 
 - [ ] **Step 1:** Add the run assertions to the script's test: `test_feature_audit_writes_into_out_dir`, `test_mining_window_is_anchored_to_as_of`, `test_lineage_window_is_anchored_to_as_of`, or the `EXIT_KIT` or `TIMING_KIT` case at `test_policy_timing_derive.py`'s `main` call.
 - [ ] **Step 2:** Run its test file. Expected: FAIL on the new assertions only.
-- [ ] **Step 3:** Wire the script. Its registry entry already exists (Task 13).
+- [ ] **Step 3:** Wire the script and add its registry entry (Task 13's list), in the same commit (Wiring rule 6).
 - [ ] **Step 4:** Run every file in CI's "Shared image file tests" list with the ml venv, then the same list with nightly's venv from the root. Expected: PASS. Then `npm run review`.
 - [ ] **Step 5:** Commit: `feat(research-ledger): Record runs of the exit-policy search`, `... of the feature audit`, `... of the flow-inversion timing study`, `... of the outcome mining`, `... of the score lineage audit`. Push in the nightly window. After each push, confirm in CI that "Run the report scripts' entry points in the image" passed.
 
@@ -1029,7 +1033,7 @@ Steps 1–5 run once per script, in the table's order (Wiring rule 6). The first
 - `LEDGER_EPOCH: Final[date]` is the CT date of the day **after** this commit is pushed. Pushes land after 15:00 CT, so that day's session could already have been studied by a script that was not wired yet; starting the next day keeps every epoch-day look recorded. Commit and push in the same sitting; if the CT date changes before the push, amend the value.
 - Nothing in this plan reads it. Plan 2's holdout register does.
 
-- [ ] **Step 1:** Write `test_the_epoch_is_set_after_every_study_is_wired`. It asserts:
+- [ ] **Step 1:** Write `test_the_epoch_is_set_and_every_study_is_registered`. It asserts:
   - `LEDGER_EPOCH >= date(2026, 12, 22)`;
   - `set(STUDIES)` holds at least the 17 slugs from Tasks 8–11 and 13 (a superset check, so a later wiring adds its entry without editing this test).
 - [ ] **Step 2:** Run it. Expected: FAIL (`LEDGER_EPOCH` is undefined).
@@ -1041,4 +1045,4 @@ Steps 1–5 run once per script, in the table's order (Wiring rule 6). The first
 
 ## After this plan
 
-Plan 2 covers Phases 3, 4a–4d: verdicts, plans, families, signing and the lock guard. Plan 3 covers Phases 5a–6c: the forward test, the transcript audit, the gate and the rules text. Plan 3's reverse audit must expand the aggregate make targets `all` and `full` (`ml/Makefile`) through their prerequisites: the registry lists only targets whose own recipe runs an entry file, so `make all` would otherwise match no study. Plan 3's audit check 3 (any Claude-written file in the window that holds `research-ledger/`, `put_object` or `PutObject`) must also exempt the helper's own source and tests, `ml/src/research_ledger/` and the ledger's test files, or the ledger's own later work would fail it. Each is written from what this plan actually lands. Plan 2 also adds the `plan` and `forward` parameters to `research_run`.
+Plan 2 covers Phases 3, 4a–4d: verdicts, plans, families, signing and the lock guard. Plan 3 covers Phases 5a–6c: the forward test, the transcript audit, the gate and the rules text. Plan 3's reverse audit must expand the aggregate make targets `all` and `full` (`ml/Makefile`) through their prerequisites: the registry lists only targets whose own recipe runs an entry file, so `make all` would otherwise match no study. Plan 3's audit check 3 (any Claude-written file in the window that holds `research-ledger/`, `put_object` or `PutObject`) must also exempt the helper's own source and tests, plus the test files that set `RESEARCH_LEDGER_PARENT_RUN` or `RESEARCH_LEDGER_CHILD_SUMMARY` in a subprocess env (Tasks 5, 7 and 14), `ml/src/research_ledger/` and the ledger's test files, or the ledger's own later work would fail it. Each is written from what this plan actually lands. Plan 2 also adds the `plan` and `forward` parameters to `research_run`.
