@@ -2509,6 +2509,134 @@ describe('plot-analysis-prompts.ts', () => {
       },
     );
 
+    // 2026-12-23 (docs/superpowers/specs/2026-12-22-pin-fallback-before-close.md,
+    // follow-up): the first re-run's pin_composite and pin_time_decay write-ups
+    // made four mistakes the guidance did not rule out. The composite one
+    // advised raising the 0.65 threshold "to let 0DTE dominate", which switches
+    // MORE days to 1DTE; it said two bars "match on all" days because they print
+    // the same value; the time-decay one said the stored rates fall back to
+    // 2:00 PM CT, and that four points with the same n cover the same days. The
+    // sentences below are static: no day count of any run.
+    const guidance = (plot: string): string =>
+      tagText(plotBlock(plot), 'analysis_guidance');
+
+    // Plot 3 sends a day to 1DTE when its concentration is BELOW the threshold,
+    // so the direction sentence is read against the code, not against the prose.
+    it('pin_analysis.py sends a day to 1DTE when its concentration is below 0.65, the direction the pin_composite guidance states', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+
+      expect(py).toMatch(
+        /if conc < 0\.65:\s+dists_composite\.append\(dist_1\)\s+composite_w10_list\.append\(dist_1 <= 10\)\s+else:\s+dists_composite\.append\(dist_0\)/,
+      );
+      expect(tagText(plotBlock('pin_composite'), 'source_code')).toContain(
+        'if 0DTE gamma concentration < 0.65,',
+      );
+    });
+
+    it('pin_composite guidance says a higher threshold switches more days to 1DTE and rules out advice the other way', () => {
+      const g = guidance('pin_composite');
+
+      expect(g).toContain(
+        'the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.65 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis',
+      );
+    });
+
+    it('pin_composite guidance says nothing shows on how many days the rule switched to 1DTE', () => {
+      const g = guidance('pin_composite');
+
+      expect(g).toContain(
+        'neither the chart nor anything stored says on how many days the rule switched to 1DTE, so give no count or share of days for it',
+      );
+    });
+
+    it('pin_composite guidance says equal printed values are equal at the printed precision only, in item (2)', () => {
+      const g = guidance('pin_composite');
+
+      expect(g).toContain(
+        'each bar prints its average distance to one decimal and its +/-10 pt hit rate as a whole percent, so two bars that print the same value are equal at that precision only, and the chart does not show them equal day by day: do not write that they match, or are identical, on every day, (3) whether 1DTE',
+      );
+    });
+
+    it('pin_composite guidance keeps its five numbered items in order', () => {
+      const g = guidance('pin_composite');
+      const at = ['(1) ', '(2) ', '(3) ', '(4) ', '(5) '].map((n) =>
+        g.indexOf(n),
+      );
+
+      expect(at.every((i) => i > -1)).toBe(true);
+      expect([...at].sort((a, b) => a - b)).toEqual(at);
+      expect(g).not.toContain('(6) ');
+    });
+
+    it('pin_time_decay guidance says the stored rates read the 2:30 PM CT snapshot alone, with no 2:00 PM CT fallback', () => {
+      const g = guidance('pin_time_decay');
+
+      expect(g).toContain(
+        'The stored pin_accuracy_by_method rates read the 2:30 PM CT snapshot alone, with no 2:00 PM CT fallback, and leave out a day without one.',
+      );
+    });
+
+    it('pin_time_decay guidance says an equal n on two points does not show they cover the same days, after item (4)', () => {
+      const g = guidance('pin_time_decay');
+
+      expect(g).toContain(
+        'say what the slope suggests and call it a hypothesis. An equal n on two points does not show that they cover the same days, and nothing on the chart or stored says which days each covers, so do not call two points comparable over the same days.',
+      );
+    });
+
+    // The pin_analysis.n_days against dataset.total_days mistake, in all three
+    // pin write-ups. Where the open-interest sentence closes the guidance (the
+    // test above), this one sits directly before it.
+    const DAY_COUNTS_NOTE =
+      "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at one time counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
+
+    it.each(['pin_settlement', 'pin_composite'])(
+      '%s guidance says the pin day counts and dataset.total_days come from different sources, directly before the open-interest sentence',
+      (plot) => {
+        expect(
+          guidance(plot).endsWith(` ${DAY_COUNTS_NOTE} ${OI_PREDICTORS_NOTE}`),
+        ).toBe(true);
+      },
+    );
+
+    it('pin_time_decay guidance ends with the sentence on the pin day counts and dataset.total_days', () => {
+      expect(guidance('pin_time_decay').endsWith(` ${DAY_COUNTS_NOTE}`)).toBe(
+        true,
+      );
+    });
+
+    it('the three pin guidances carry the day-count sentence once each', () => {
+      for (const plot of [
+        'pin_settlement',
+        'pin_time_decay',
+        'pin_composite',
+      ]) {
+        expect(guidance(plot).split(DAY_COUNTS_NOTE), plot).toHaveLength(2);
+      }
+    });
+
+    // Only pin_composite draws the threshold rule and its bars, and only
+    // pin_time_decay has the checkpoints: each other sentence stays with its
+    // own plot.
+    it.each([
+      ['a higher threshold than the 0.65 drawn here', 'pin_composite'],
+      ['on how many days the rule switched to 1DTE', 'pin_composite'],
+      ['equal at that precision only', 'pin_composite'],
+      ['with no 2:00 PM CT fallback', 'pin_time_decay'],
+      ['comparable over the same days', 'pin_time_decay'],
+    ])('the sentence "%s" is in the %s guidance only', (sentence, owner) => {
+      for (const plot of [
+        'pin_settlement',
+        'pin_time_decay',
+        'pin_composite',
+      ]) {
+        expect(guidance(plot).includes(sentence), plot).toBe(plot === owner);
+      }
+    });
+
     // Everything after the directive is the plot blocks and the feature
     // groups; the framework rules above it may use the words (they define
     // them).
