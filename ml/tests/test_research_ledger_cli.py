@@ -392,6 +392,7 @@ def test_a_command_exits_2_when_the_store_cannot_be_opened(
     assert "missing R2_ENDPOINT_URL" in err
 
 
+@pytest.mark.real_ledger_store
 @pytest.mark.parametrize("command", ["init", "verify-lock"])
 def test_a_command_exits_2_naming_a_worktree_whose_main_checkout_is_missing(
     command, monkeypatch, capsys
@@ -416,8 +417,9 @@ def test_a_command_exits_2_naming_a_worktree_whose_main_checkout_is_missing(
     assert "R2 is not configured" not in err
 
 
+@pytest.mark.real_ledger_store
 def test_a_command_run_in_a_test_never_opens_the_real_store(capsys):
-    # No `ledger_store` fixture here: `open_store` itself refuses under pytest.
+    # The marker puts the real `open_store` back: it refuses under pytest.
     code, lines, err = run(capsys, "verify-lock")
 
     assert code == 2

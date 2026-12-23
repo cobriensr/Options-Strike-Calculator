@@ -43,6 +43,10 @@ from research_ledger.store import (
     LedgerUnavailable,
 )
 
+# This module tests `open_store` and the env-file reader themselves, so every test
+# here gets the real ones, not the conftest's in-memory ledger.
+pytestmark = pytest.mark.real_ledger_store
+
 ML_ROOT = Path(__file__).resolve().parents[1]
 RUN_ID = "20261222T231500123Z-1a2b3c4d"
 KEY = f"research-ledger/runs/demo-study/{RUN_ID}/start.json"
@@ -1540,15 +1544,8 @@ def test_importing_the_package_does_no_io_and_loads_no_frames():
 
 
 # ── the double itself ───────────────────────────────────────────────────────
-
-
-def test_the_ledger_store_fixture_swaps_open_store_and_the_env_reader(
-    ledger_store,  # noqa: F811 (an imported fixture, used as a parameter)
-):
-    assert rl_store.open_store() is ledger_store
-    assert envfiles.read_env_files() == []
-    assert isinstance(ledger_store.client, FakeS3)
-    assert set(ledger_store.client.objects) == set(constants.CANARY_KEYS)
+# What the conftest's `ledger_store` fixture swaps in is tested in
+# test_research_ledger_fixture.py.
 
 
 def test_fake_s3_stamps_each_write_from_its_clock_and_advances_it():

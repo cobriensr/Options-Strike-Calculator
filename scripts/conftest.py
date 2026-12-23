@@ -48,15 +48,24 @@ Run the suite the way the test docstrings say, from the repo root:
 
 scripts/test_no_database_guard.py proves each block.
 
+Every test also runs against an in-memory research ledger, so none opens the real
+R2 store or reads .env.local through the ledger's secret scan (the research
+ledger section below; ml/tests/ledger_fakes.py is the fake). It appends ml/src to
+sys.path for that.
+
 Twin of ml/conftest.py (the ml suite). The guard section, from the
-"No-database guard" rule line to the "End" one, must stay identical in the two
-files; scripts/test_guard_twins.py fails if it drifts. They are not shared
-through an import because the two suites run from different roots and ml/ must
-work without scripts/.
+"No-database guard" rule line to the "End" one, and the research ledger section,
+from the "Research ledger fake" rule line to the "End" one, must each stay
+identical in the two files; scripts/test_guard_twins.py fails if either drifts.
+They are not shared through an import because the two suites run from different
+roots and ml/ must work without scripts/.
 """
 
 import importlib
+import importlib.util
 import ipaddress
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -350,3 +359,107 @@ def _tests_never_reach_a_database():
 
 
 # ── End no-database guard ────────────────────────────────────────────────────
+
+# ── Research ledger fake ─────────────────────────────────────────────────────
+
+# Every test runs against an in-memory research ledger, so none opens the real R2
+# store and none reads .env.local through `redact.secret_values()`. The fake is
+# ml/tests/ledger_fakes.py: this block loads it by path and registers it as
+# `sys.modules["ledger_fakes"]`, so a test module that imports it gets this same
+# object. ml/src goes on the END of sys.path, never the front, so it cannot shadow
+# a scripts/ module; it is what makes `research_ledger` importable. The guard above
+# has already run, so botocore is blocked before the package loads.
+#
+# The block is inert when the package or the fake is not beside this file. The
+# guard's self-tests copy only a conftest into an empty folder, and two of their
+# probes put a stand-in `botocore` package there that `import boto3` would trip
+# on. Then nothing is added to sys.path or imported, and both fixtures yield
+# without patching.
+#
+# `_ledger_session` patches for the whole session, ahead of every module-scoped
+# fixture, so a module fixture that calls a study's `main()` writes to a fake as
+# well: `ledger_fakes.HOLDER.fallback`. `ledger_store` gives each test its own
+# fresh store. A test that asserts on ledger records calls `main()` itself, not
+# through a module fixture. A test that needs the real `open_store` or
+# `read_env_files` carries `@pytest.mark.real_ledger_store`.
+#
+# The same text stands between these two rule lines in ml/conftest.py and
+# scripts/conftest.py; scripts/test_guard_twins.py fails if it drifts.
+
+
+def _ledger_folder() -> Path | None:
+    """The ml/ folder that holds the research_ledger package and its fake.
+
+    It is the folder of the conftest that holds this text (ml/) or, for the scripts
+    conftest, the repo's ml/ beside it. None when neither has both.
+    """
+    here = Path(__file__).resolve().parent
+    for folder in (here, here.parent / "ml"):
+        package = folder / "src" / "research_ledger" / "__init__.py"
+        if package.is_file() and (folder / "tests" / "ledger_fakes.py").is_file():
+            return folder
+    return None
+
+
+def _load_ledger_fakes():
+    """The `ledger_fakes` module, loaded once by path; None when the block is inert."""
+    folder = _ledger_folder()
+    if folder is None:
+        return None
+    if str(folder / "src") not in sys.path:
+        sys.path.append(str(folder / "src"))
+    if "ledger_fakes" not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            "ledger_fakes", folder / "tests" / "ledger_fakes.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["ledger_fakes"] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules["ledger_fakes"]
+            raise
+    return sys.modules["ledger_fakes"]
+
+
+_LEDGER_FAKES = _load_ledger_fakes()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ledger_session(tmp_path_factory):
+    """Run the session against an in-memory ledger; restore everything at the end."""
+    if _LEDGER_FAKES is None:
+        yield
+        return
+    with _LEDGER_FAKES.offline_ledger((tmp_path_factory.getbasetemp(),)):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def ledger_store(request, monkeypatch):
+    """This test's own in-memory ledger store; its fake is `ledger_store.client`.
+
+    With `@pytest.mark.real_ledger_store` the real `open_store` and
+    `read_env_files` are put back for the test instead, and this yields None.
+    """
+    if _LEDGER_FAKES is None:
+        yield None
+        return
+    holder = _LEDGER_FAKES.HOLDER
+    if request.node.get_closest_marker("real_ledger_store") is not None:
+        monkeypatch.setattr(
+            "research_ledger.store.open_store", holder.originals["open_store"]
+        )
+        monkeypatch.setattr(
+            "research_ledger.envfiles.read_env_files",
+            holder.originals["read_env_files"],
+        )
+        yield None
+        return
+    ledger = _LEDGER_FAKES.make_store()[0]
+    holder.current = ledger
+    yield ledger
+    holder.current = holder.fallback
+
+
+# ── End research ledger fake ─────────────────────────────────────────────────

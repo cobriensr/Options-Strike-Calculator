@@ -12,11 +12,16 @@ owner's `verify-lock` (Task 2):
   `PreconditionFailed`;
 - HEAD and GET of a missing key are 404.
 
-A test that wants a failure calls `fail_next`. A test that wants the ledger
-in a module that opens it through `research_ledger.store.open_store` uses the
-`ledger_store` fixture. Until Task 7 replaces it with the conftest's autouse
-fixture, a test module imports it with
-`from ledger_fakes import ledger_store  # noqa: F401`.
+A test that wants a failure calls `fail_next`. Every test runs against an
+in-memory ledger: the conftest's research ledger section (ml/conftest.py and
+scripts/conftest.py) loads this module by path, runs the session inside
+`offline_ledger` and gives each test a fresh store through its autouse
+`ledger_store` fixture. `HOLDER` is what `research_ledger.store.open_store` hands
+out. `runs` reads a fake's records back for a study's test. A test that needs the
+real `open_store` or `read_env_files` carries `@pytest.mark.real_ledger_store`.
+Until the Task 1 fixture at the foot of this file is deleted, a test module that
+imports it with `from ledger_fakes import ledger_store  # noqa: F401` still gets
+the conftest's store through it.
 """
 
 from __future__ import annotations
@@ -24,14 +29,18 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import io
-from dataclasses import dataclass
+import json
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from botocore.exceptions import ClientError
 
-from research_ledger import constants, store
+from research_ledger import constants, envfiles, store
 
 BUCKET = "ledger-test-bucket"
 LOCK_CODE = "ObjectLockedByBucketPolicy"
@@ -219,15 +228,101 @@ def make_store(**fake_kwargs: Any) -> tuple[store.LedgerStore, FakeS3]:
     return store.LedgerStore(fake, BUCKET), fake
 
 
-@pytest.fixture
-def ledger_store(monkeypatch: pytest.MonkeyPatch) -> store.LedgerStore:
-    """The in-memory ledger; the fake is `ledger_store.client`.
+def runs(
+    fake: FakeS3, study: str
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Each run of `study` the fake holds: its parsed start and its parsed finish,
+    or None when it has no finish, by the start object's LastModified, oldest first.
 
-    It also patches `research_ledger.store.open_store` to return this store and
-    `research_ledger.envfiles.read_env_files` to return nothing, so no test
-    reads the real .env.local through `secret_values()`. Task 7 replaces it.
+    A key under a run's `files/` or `notes/`, another study's run and a study whose
+    slug only starts with `study` are not runs of it.
     """
-    ledger, _ = make_store()
-    monkeypatch.setattr("research_ledger.store.open_store", lambda: ledger)
-    monkeypatch.setattr("research_ledger.envfiles.read_env_files", lambda: [])
-    return ledger
+    prefix = f"{constants.RUNS_PREFIX}{study}/"
+    starts = sorted(
+        (stored.last_modified, key)
+        for key, stored in fake.objects.items()
+        if key.startswith(prefix)
+        and key.endswith("/start.json")
+        and key.count("/") == prefix.count("/") + 1
+    )
+    found = []
+    for _, key in starts:
+        finish = fake.objects.get(key.removesuffix("start.json") + "finish.json")
+        found.append(
+            (
+                json.loads(fake.objects[key].body),
+                None if finish is None else json.loads(finish.body),
+            )
+        )
+    return found
+
+
+@dataclass
+class Holder:
+    """What `research_ledger.store.open_store` hands out, while a session is patched.
+
+    `current` is the store of the running test, or the fallback between tests.
+    `fallback` takes everything written outside a test's own fixture, such as a
+    module-scoped fixture's run. `originals` keeps the real `open_store` and
+    `read_env_files`, for the tests that carry `real_ledger_store`.
+    """
+
+    current: store.LedgerStore | None = None
+    fallback: store.LedgerStore | None = None
+    originals: dict[str, Callable[..., Any]] = field(default_factory=dict)
+
+
+HOLDER = Holder()
+
+
+@contextmanager
+def offline_ledger(extra_roots: Sequence[Path] = ()) -> Iterator[Holder]:
+    """Run the block against an in-memory ledger; everything is restored on exit.
+
+    The conftest wraps the whole session in it, and `capture_pin_goldens.py` wraps
+    its scenario loop. Inside it:
+
+    - `store.open_store` returns `HOLDER.current`, and `envfiles.read_env_files`
+      returns nothing, so no `.env.local` is read;
+    - `constants.ATTACHMENT_ROOTS` is the original roots plus `extra_roots`, for
+      a report that lands under a temporary folder;
+    - the nightly child variables are gone from `os.environ`, so a run cannot be
+      taken for a child that records nothing;
+    - `HOLDER.current` and `HOLDER.fallback` are one new store, and
+      `HOLDER.originals` holds the `open_store` and `read_env_files` it replaced.
+    """
+    saved = (HOLDER.current, HOLDER.fallback, HOLDER.originals)
+    with pytest.MonkeyPatch.context() as patches:
+        originals = {
+            "open_store": store.open_store,
+            "read_env_files": envfiles.read_env_files,
+        }
+        patches.setattr(store, "open_store", lambda: HOLDER.current)
+        patches.setattr(envfiles, "read_env_files", lambda: [])
+        patches.setattr(
+            constants,
+            "ATTACHMENT_ROOTS",
+            (
+                *constants.ATTACHMENT_ROOTS,
+                *(Path(root).resolve() for root in extra_roots),
+            ),
+        )
+        patches.delenv(constants.PARENT_RUN_ENV, raising=False)
+        patches.delenv(constants.CHILD_SUMMARY_ENV, raising=False)
+        HOLDER.originals = originals
+        HOLDER.current = HOLDER.fallback = make_store()[0]
+        try:
+            yield HOLDER
+        finally:
+            HOLDER.current, HOLDER.fallback, HOLDER.originals = saved
+
+
+@pytest.fixture
+def ledger_store(ledger_store: store.LedgerStore | None) -> store.LedgerStore | None:
+    """Task 1's fixture, kept until the test modules stop importing it.
+
+    A test module that imports it overrides the conftest's autouse fixture of the
+    same name, and would then run every test with a patch of its own. It hands on
+    the conftest's fixture instead, marker and all.
+    """
+    return ledger_store

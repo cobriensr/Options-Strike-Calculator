@@ -481,6 +481,7 @@ def test_secret_values_fails_closed_when_the_env_files_cannot_be_read(monkeypatc
         redact.secret_values()
 
 
+@pytest.mark.real_ledger_store
 def test_secret_values_raises_when_a_worktrees_main_checkout_cannot_be_found(
     monkeypatch, tmp_path
 ):
@@ -502,6 +503,7 @@ def test_secret_values_raises_when_a_worktrees_main_checkout_cannot_be_found(
         redact.secret_values()
 
 
+@pytest.mark.real_ledger_store
 def test_secret_values_holds_both_forms_of_an_escaped_file_value(monkeypatch, tmp_path):
     # `vercel env pull` writes a real newline as a backslash and `n` inside double
     # quotes; a loader that decodes it holds the other form. Both must be known.
@@ -532,6 +534,7 @@ def test_secret_values_holds_both_forms_of_an_escaped_file_value(monkeypatch, tm
     )
 
 
+@pytest.mark.real_ledger_store
 def test_secret_values_holds_a_value_under_any_key_dotenv_reads(monkeypatch, tmp_path):
     # A key like these is read by python-dotenv, so a study that loads its
     # secrets with it holds the value; a reader that skipped the line would
@@ -561,6 +564,7 @@ def test_secret_values_holds_a_value_under_any_key_dotenv_reads(monkeypatch, tmp
     )
 
 
+@pytest.mark.real_ledger_store
 def test_secret_values_raises_for_a_value_python_dotenv_would_interpolate(
     monkeypatch, tmp_path
 ):
@@ -580,6 +584,7 @@ def test_secret_values_raises_for_a_value_python_dotenv_would_interpolate(
     assert "NOPE_UNSET" not in str(raised.value)
 
 
+@pytest.mark.real_ledger_store
 def test_a_name_that_is_not_plain_text_is_shown_as_unnamed(monkeypatch, tmp_path):
     # A pasted `https://user:pw@host/?token=...` line has the key
     # `https://user:pw@host/?token`; a placeholder is written to permanent records.
@@ -663,6 +668,7 @@ def test_the_collision_error_shows_a_name_only_when_it_looks_like_one():
     assert "user:pw" not in str(raised.value)
 
 
+@pytest.mark.real_ledger_store
 def test_secret_values_raises_for_a_line_no_reader_can_parse(monkeypatch, tmp_path):
     (tmp_path / ".env.local").write_text(
         "FINE=fine-value\nzqxj some words\n", encoding="utf-8"
@@ -677,6 +683,7 @@ def test_secret_values_raises_for_a_line_no_reader_can_parse(monkeypatch, tmp_pa
     assert "zqxj" not in str(raised.value)
 
 
+@pytest.mark.real_ledger_store
 def test_secret_values_raises_for_an_env_file_value_that_does_not_close(
     monkeypatch, tmp_path
 ):

@@ -32,6 +32,7 @@ addopts = [
 ]
 markers = [
   "slow: tests that read from the local Parquet archive (skip with -m 'not slow')",
+  "real_ledger_store: the test needs the real research_ledger open_store and read_env_files, not the conftest's in-memory ledger",
 ]
 filterwarnings = [
   "ignore:vert.*will be deprecated:PendingDeprecationWarning",
