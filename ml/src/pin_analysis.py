@@ -493,8 +493,9 @@ def shared_dte_days(
 def left_out_line(left_out: list) -> str:
     """The line sections 6, 7 and 8 print for the days shared_dte_days leaves
     out: their count, then up to 10 of their dates and a count of the rest."""
+    days = "day" if len(left_out) == 1 else "days"
     line = (
-        f"{len(left_out)} days left out: "
+        f"{len(left_out)} {days} left out: "
         "no 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE"
     )
     if not left_out:
@@ -1219,7 +1220,9 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
     combined = datasets["combined"]
     scored: list[tuple[float, dict[str, dict]]] = []  # (settlement, profiles)
     for day in days:
-        # The combined rows hold the day's 0 DTE snapshot, so this finds one.
+        # The combined cut always keeps a timestamp within reach of 2:30 or
+        # 2:00 PM CT (the day's 0 DTE snapshot is one), so this never returns
+        # None. The one it finds may be a 1 DTE-only timestamp.
         snap_combined = _snapshot_before_close(combined[combined["date"] == day.date])
         profiles = {
             "0dte": compute_gamma_profile(day.snap_0dte),
@@ -1260,7 +1263,7 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
         day_winners.append(min(prox_dists, key=prox_dists.get))
 
     # ── Comparison table ──
-    subsection("Comparison: Avg distance to settlement (T-30min)")
+    subsection("Comparison: Avg distance to settlement (2:30 PM CT, else 2:00 PM CT)")
 
     for pred_name, _ in predictor_defs:
         print(f"\n  {pred_name}:")
@@ -1369,6 +1372,19 @@ def load_regime_context() -> pd.DataFrame:
         engine.dispose()
     tf["date"] = pd.to_datetime(tf["date"])
     return tf
+
+
+def _regime_median_text(median: float) -> str:
+    """A median in section 7's regime table: 4 significant digits, and an
+    exponent from a million up. Below 0.0001, where 4 significant digits would
+    turn to an exponent, it prints to 4 places, so float noise around zero
+    reads 0.0000, not 1.388e-17."""
+    if abs(median) >= 1e6:
+        return f"{median:.2e}"
+    if abs(median) < 1e-4:
+        text = f"{median:.4f}"
+        return "0.0000" if text == "-0.0000" else text
+    return f"{median:.4g}"
 
 
 def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
@@ -1572,8 +1588,8 @@ def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
         elif effect > 0.3:
             sig = "weak"
 
-        fmt_0 = f"{m0:.4g}" if abs(m0) < 1e6 else f"{m0:.2e}"
-        fmt_1 = f"{m1:.4g}" if abs(m1) < 1e6 else f"{m1:.2e}"
+        fmt_0 = _regime_median_text(m0)
+        fmt_1 = _regime_median_text(m1)
         print(f"  {label:<28s} {fmt_0:>11s} {fmt_1:>11s} {sig:>8s}")
 
         if sig:
@@ -2214,9 +2230,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             day_data = df[df["date"] == date]
             settlement = float(day_data["settlement"].iloc[0])
 
-            snap_0 = find_nearest_snapshot(day_data, "14:30")
-            if snap_0 is None:
-                snap_0 = find_nearest_snapshot(day_data, "14:00")
+            snap_0 = _snapshot_before_close(day_data)
             if snap_0 is None:
                 continue
 
@@ -2362,7 +2376,9 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                 color=COLORS["cyan"],
                 fontweight="bold",
             )
-        # Room above the highest point for its label, clear of the title
+        # Room beside the end points and above the highest for their labels,
+        # inside the frame and clear of the title
+        ax.margins(x=0.08)
         ax.set_ylim(top=max(cp_avg_dists) * 1.15)
 
         ax.set_xlabel("Time Checkpoint")

@@ -2969,6 +2969,7 @@ class TestRegimeContextKeepsCompleteDays:
 # ── Sections 1, 2 and 6 to 8 and the plots: the days each figure covers ──
 
 from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from pin_analysis import (
     StrikeData,
@@ -3236,22 +3237,33 @@ class TestASetTooSmallAfterTheLeftOutDays:
 
 
 class TestADayReadAt2PmIsScored:
-    """A day with a 2:00 PM CT snapshot and none at 2:30 PM is scored at 2:00
-    PM, not at its 3:10 PM CT snapshot, in both modes."""
+    """A day with a 2:00 PM CT snapshot and none at 2:30 PM, in both modes or
+    in 1 DTE only, is scored at 2:00 PM in that mode, not at its 3:10 PM CT
+    snapshot, and is not left out."""
 
     TWO_PM = "2026-03-09"
-    DAYS = {
+    OTHER_DAYS = {
         "2026-03-02": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
         "2026-03-03": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
         "2026-03-04": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
         "2026-03-05": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
         "2026-03-06": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
-        TWO_PM: (
-            5800.0,
-            [("14:00", 5820.0), ("15:10", 5770.0)],
-            [("14:00", 5790.0), ("15:10", 5770.0)],
-        ),
     }
+    #: The day's 1 DTE snapshots; 1 DTE gamma sits on 5790 at 2:00 PM CT.
+    TWO_PM_1DTE = [("14:00", 5790.0), ("15:10", 5770.0)]
+
+    @pytest.fixture(
+        params=[
+            pytest.param([("14:00", 5820.0), ("15:10", 5770.0)], id="both-at-2pm"),
+            pytest.param([("14:30", 5820.0), ("15:10", 5770.0)], id="0dte-at-2-30pm"),
+        ]
+    )
+    def days(self, request) -> dict:
+        """The other days plus TWO_PM, its 0 DTE gamma on 5820 at 2:00 or at
+        2:30 PM CT."""
+        return self.OTHER_DAYS | {
+            self.TWO_PM: (5800.0, request.param, self.TWO_PM_1DTE)
+        }
 
     def _row(self, out: str) -> list[str]:
         [row] = [
@@ -3259,30 +3271,37 @@ class TestADayReadAt2PmIsScored:
         ]
         return row.split()
 
-    def test_section_6_scores_it_and_leaves_no_day_out(self, monkeypatch, capsys):
-        analyze_dte_comparison(_serve_modes(monkeypatch, self.DAYS))
-        out = capsys.readouterr().out
+    def test_section_6_scores_it_and_leaves_no_day_out(self, days, monkeypatch, capsys):
+        analyze_dte_comparison(_serve_modes(monkeypatch, days))
+        lines = capsys.readouterr().out.splitlines()
 
         # With no day left out, the line has no list of dates.
-        assert f"  0 {_LEFT_OUT}" in out.splitlines()
-        assert {(m, int(n)) for m, n in _MODE_ROW.findall(out)} == {
+        assert f"  0 {_LEFT_OUT}" in lines
+        assert {(m, int(n)) for m, n in _MODE_ROW.findall("\n".join(lines))} == {
             ("0 DTE", 6),
             ("1 DTE", 6),
             ("Combined", 6),
         }
+        subtitle = (
+            "Comparison: Avg distance to settlement (2:30 PM CT, else 2:00 PM CT)"
+        )
+        assert f"  --- {subtitle} ---" in lines
 
-    def test_section_7_scores_it_at_2_pm(self, monkeypatch, capsys):
-        analyze_dte_regime(_serve_modes(monkeypatch, self.DAYS))
+    def test_section_7_scores_it_at_2_pm(self, days, monkeypatch, capsys):
+        analyze_dte_regime(_serve_modes(monkeypatch, days))
+        out = capsys.readouterr().out
 
+        assert f"  0 {_LEFT_OUT}" in out.splitlines()
         # winner, 0 DTE distance, 1 DTE distance: 5820 and 5790 against 5800
-        assert self._row(capsys.readouterr().out)[1:4] == ["1dte", "20.0", "10.0"]
+        assert self._row(out)[1:4] == ["1dte", "20.0", "10.0"]
 
-    def test_section_8_scores_it_at_2_pm(self, monkeypatch, capsys):
-        backtest_composite_strategy(_serve_modes(monkeypatch, self.DAYS))
+    def test_section_8_scores_it_at_2_pm(self, days, monkeypatch, capsys):
+        backtest_composite_strategy(_serve_modes(monkeypatch, days))
+        out = capsys.readouterr().out
 
+        assert f"  0 {_LEFT_OUT}" in out.splitlines()
         # anchor, its distance, the 0 DTE and the 1 DTE distances
-        row = self._row(capsys.readouterr().out)
-        assert row[4:8] == ["5820", "20.0", "20.0", "10.0"]
+        assert self._row(out)[4:8] == ["5820", "20.0", "20.0", "10.0"]
 
 
 class TestSection6RanksTheModesOnTheSameDays:
@@ -3332,7 +3351,11 @@ class TestTheLeftOutLine:
         ("n", "line"),
         [
             (0, f"0 {_LEFT_OUT}"),
-            (1, f"1 {_LEFT_OUT} (2026-03-02)"),
+            (
+                1,
+                "1 day left out: no 2:30 or 2:00 PM CT snapshot in both 0DTE and "
+                "1DTE (2026-03-02)",
+            ),
             (
                 10,
                 f"10 {_LEFT_OUT} (2026-03-02, 2026-03-03, 2026-03-04, 2026-03-05, "
@@ -3442,3 +3465,72 @@ class TestSection2ComparesT4hrWithT30minOnSharedDays:
             in out.splitlines()
         )
         assert "Gamma magnet" not in out
+
+
+class TestPlot2KeepsItsLabelsInsideTheFrame:
+    def test_labels_with_three_digit_day_counts_stay_inside(
+        self, monkeypatch, tmp_path
+    ):
+        """120 days make each checkpoint's label as wide as "10.0 (n=120)";
+        the end labels must not run past the frame's left or right edge, nor
+        the highest past its top."""
+        clocks = [(clock, 5810.0) for clock in pin_analysis.CHECKPOINTS.values()]
+        days = {
+            f"{d:%Y-%m-%d}": (5800.0, clocks, [])
+            for d in pd.bdate_range("2026-01-05", periods=120)
+        }
+        strike_data = _serve_modes(monkeypatch, days)
+        overhangs: list[tuple[str, float, float, float]] = []
+        save = Figure.savefig
+
+        def measure_then_save(fig, path, *args, **kwargs):
+            if path.name == "pin_time_decay.png":
+                fig.canvas.draw()
+                renderer = fig.canvas.get_renderer()
+                [ax] = fig.axes
+                frame = ax.get_window_extent(renderer)
+                for text in ax.texts:
+                    box = text.get_window_extent(renderer)
+                    overhangs.append(
+                        (
+                            text.get_text(),
+                            frame.x0 - box.x0,
+                            box.x1 - frame.x1,
+                            box.y1 - frame.y1,
+                        )
+                    )
+            return save(fig, path, *args, **kwargs)
+
+        monkeypatch.setattr(Figure, "savefig", measure_then_save)
+        monkeypatch.setattr(pin_analysis, "PLOT_DIR", tmp_path)
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        assert [label for label, *_ in overhangs] == ["10.0 (n=120)"] * 5
+        for label, left, right, top in overhangs:
+            assert max(left, right, top) <= 0, (label, left, right, top)
+
+
+class TestTheRegimeTablePrintsFixedPoint:
+    """Section 7's regime table prints each median to 4 significant digits,
+    and from a million up as an exponent. A median within float noise of zero
+    prints as zero to 4 places, not as an exponent such as 1.388e-17."""
+
+    @pytest.mark.parametrize(
+        ("median", "text"),
+        [
+            (1.3877787807814457e-17, "0.0000"),
+            (-1.3877787807814457e-17, "0.0000"),
+            (0.0, "0.0000"),
+            (0.00004, "0.0000"),
+            (-0.00006, "-0.0001"),
+            (0.00012, "0.00012"),
+            (0.31876, "0.3188"),
+            (20.5, "20.5"),
+            (-0.05, "-0.05"),
+            (-1e9, "-1.00e+09"),
+            (5e8, "5.00e+08"),
+        ],
+    )
+    def test_a_median_prints_as_the_column_does(self, median, text):
+        assert pin_analysis._regime_median_text(median) == text
