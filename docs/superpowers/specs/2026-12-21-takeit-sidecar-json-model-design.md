@@ -124,7 +124,7 @@ Files:
 - `ml/README.md` (the `src/takeit/` row of its source table);
 - the comments in `api/cron/takeit-fill-shap.ts` that say a file "would not unpickle".
 
-**As built (2026-12-22):** the schema-parity and version-rule guards moved from the two pytest files above to the Vitest test `api/__tests__/takeit-model-sync.test.ts`, which the local gate runs, and the `sidecar` paths filter additions went with them (`2026-12-22-takeit-guards-in-local-gate.md`). Steps 2 and 7 below keep the original design as history; the version rule, not yet built, names the new test.
+**As built (2026-12-22):** the schema-parity and version-rule guards moved from the two pytest files above to the Vitest test `api/__tests__/takeit-model-sync.test.ts`, which the local gate runs, and the `sidecar` paths filter additions went with them (`2026-12-22-takeit-guards-in-local-gate.md`). Step 2 below keeps the original design as history; step 7's version-rule bullet and Phase 3 name the new test.
 
 That is more than five files, which CLAUDE.md treats as a soft limit. They are one change: the loader, its fakes, and the text that describes it.
 
