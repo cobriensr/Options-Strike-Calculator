@@ -17,16 +17,17 @@
  *
  * Which paths a push changes, and which pushes are checked (only a push to
  * main: the Railway `nightly` service deploys from its source branch, main),
- * come from scripts/_lib/pushed-paths.mjs, shared with the other push guard.
- * It counts every pushed commit, a merge's changes against its first parent
- * included, so a merge of main into a branch cannot carry an image file past
- * the guard; a refusal over a push with a merge says to rebase instead. When
- * that module cannot tell what a push changes, the push is refused inside the
- * window: a guard that waved those through would fail open on the pushes that
- * matter. The common cause, a remote commit this clone has not fetched, is
- * told apart and its message leads with `git fetch origin`; every refusal ends
- * by naming the override, NIGHTLY_PUSH_WINDOW_OK=1, the owner's last resort
- * for a deploy that has to go out now.
+ * come from scripts/_lib/pushed-paths.mjs, shared with the uw-stream push
+ * guard that joins it. It counts every pushed commit, a merge's changes
+ * against its first parent included, so a merge of main into a branch cannot
+ * carry an image file past the guard; a refusal over a push with a merge says
+ * to rebase instead. When that module cannot tell what a push changes, the
+ * push is refused inside the window: a guard that waved those through would
+ * fail open on the pushes that matter. The common cause, a remote commit this
+ * clone has not fetched, is told apart and its message leads with
+ * `git fetch origin`; every refusal ends by naming the override,
+ * NIGHTLY_PUSH_WINDOW_OK=1, the owner's last resort for a deploy that has to
+ * go out now.
  *
  * Git runs with the env it is given, in the repository the hook is run for.
  * Nothing in the messages comes from the environment.

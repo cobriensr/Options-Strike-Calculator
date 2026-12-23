@@ -67,6 +67,14 @@ function splitPaths(out) {
 }
 
 /**
+ * Starts every git call that reads the pushed commits. `git push` sends the
+ * objects as they are (pack-objects ignores `refs/replace/*`), so a replace
+ * ref in the pushing repo must not change what the guard reads. A global
+ * option, so it goes before the subcommand, as in `hasCommit`.
+ */
+const AS_PUSHED = '--no-replace-objects';
+
+/**
  * Paths that differ across `range`. `--no-renames` lists both names of a
  * rename: git's default shows only the new one, which would hide the
  * removal of an image file that moved somewhere else. `-z` keeps odd file
@@ -77,7 +85,7 @@ function splitPaths(out) {
  */
 function changedPaths(range, env) {
   return splitPaths(
-    git(['diff', '--name-only', '--no-renames', '-z', range], env),
+    git([AS_PUSHED, 'diff', '--name-only', '--no-renames', '-z', range], env),
   );
 }
 
@@ -88,6 +96,8 @@ function changedPaths(range, env) {
  * range shows none of it when the remote already has that side. The flags
  * are `changedPaths`'s, and no `--first-parent` walk: every commit in the
  * range is read, only a merge's diff is taken against its first parent.
+ * `--no-show-signature` keeps a `log.showSignature` setting from writing a
+ * signature check into the output, ahead of the commit's first path.
  *
  * @param {string} range
  * @param {NodeJS.ProcessEnv} env
@@ -96,7 +106,9 @@ function commitPaths(range, env) {
   return splitPaths(
     git(
       [
+        AS_PUSHED,
         'log',
+        '--no-show-signature',
         '--format=',
         '--name-only',
         '--no-renames',
@@ -117,7 +129,7 @@ function commitPaths(range, env) {
  */
 function hasMergeCommit(range, env) {
   const merge = git(
-    ['rev-list', '--min-parents=2', '--max-count=1', range],
+    [AS_PUSHED, 'rev-list', '--min-parents=2', '--max-count=1', range],
     env,
   );
   return merge.trim() !== '';
@@ -126,8 +138,9 @@ function hasMergeCommit(range, env) {
 /**
  * Every path the push would change in the remote's main, and whether it
  * carries a merge. Only the lines whose remote ref is DEPLOY_REF count (a line
- * is still read and checked for form, whatever its ref). Per line, the paths
- * are the union, each once and in first-seen order, of two lists:
+ * is still read and checked for form, whatever its ref). The paths are the
+ * union, each once across every line of the push and in first-seen order, of
+ * two lists per line:
  *
  * - the tree diff. Main exists on the remote: `<remote>..<local>`, which a
  *   force push that drops a remote commit shows (the dropped commit is not in

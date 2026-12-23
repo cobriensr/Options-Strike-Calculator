@@ -495,7 +495,7 @@ describe('main', () => {
       ['a non-ASCII name under nightly/src/', { 'nightly/src/café.py': 'x\n' }],
       ['an exact file the image copies', { 'scripts/_cli_paths.py': 'new\n' }],
       ['the deletion of an image file', { 'scripts/_cli_paths.py': null }],
-    ])('blocks a push to main that changes only %s', async (file, changes) => {
+    ])('blocks a push to main that changes only %s', async (_file, changes) => {
       const tip = commitOn(repo, base, changes);
 
       const { code, output } = await runMain([pushLine(tip, base)]);
@@ -687,18 +687,33 @@ describe('main', () => {
       expect(output).toContain('2 more');
     });
 
-    describe('counts every pushed commit, a merge and a revert included', () => {
+    describe('counts every pushed commit as pushed: a merge, a revert, a replace ref', () => {
       const REBASE_LINE =
         'If these paths came in through a merge of main, rebase onto origin/main instead of merging, and push again.';
 
       /** How many times `text` holds `needle`. */
       const countOf = (text, needle) => text.split(needle).length - 1;
 
-      /** main at a commit that edits an image file; a branch that forked before it. */
+      /** main at a commit that writes `mainChanges`; a branch forked from base. */
       function mainAndBranch(mainChanges) {
         const mainSide = commitOn(repo, base, mainChanges);
         const branchTip = commitOn(repo, base, { 'api/branch.ts': 'mine\n' });
         return { mainSide, branchTip };
+      }
+
+      /**
+       * Run `body` while a replace ref in the scratch repo makes `real` read
+       * as `decoy`. `git push` sends the real objects (pack-objects ignores
+       * replace refs), so a guard that reads through the ref checks something
+       * other than what is pushed.
+       */
+      async function whileReplaced(real, decoy, body) {
+        git(repo, 'replace', real, decoy);
+        try {
+          await body();
+        } finally {
+          git(repo, 'replace', '-d', real);
+        }
       }
 
       it('blocks a merge of main into a branch when main side touched an image file, and says to rebase', async () => {
@@ -828,6 +843,56 @@ describe('main', () => {
         expect(code).toBe(1);
         expect(output).not.toContain('rebase');
         expect(output).not.toContain('merge');
+      });
+
+      it('reads a pushed commit as pushed when a replace ref swaps it for one that touches no image file', async () => {
+        const real = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
+        const decoy = commitOn(repo, base, { 'api/decoy.ts': 'x\n' });
+
+        await whileReplaced(real, decoy, async () => {
+          const { code, output } = await runMain([pushLine(real, base)]);
+
+          expect(code).toBe(1);
+          expect(output).toContain('nightly/src/main.py');
+        });
+      });
+
+      it('reads the remote commit a force push drops as it is, not as a replace ref shows it', async () => {
+        // Only the tree diff reaches the dropped commit: it is not in
+        // remote..local, so the commit list never lists its files.
+        const dropped = commitOn(repo, base, {
+          'scripts/_cli_paths.py': 'remote edit\n',
+        });
+        const decoy = commitOn(repo, base, { 'api/decoy.ts': 'x\n' });
+        const tip = commitOn(repo, base, { 'api/other.ts': 'x\n' });
+
+        await whileReplaced(dropped, decoy, async () => {
+          const { code, output } = await runMain([pushLine(tip, dropped)]);
+
+          expect(code).toBe(1);
+          expect(output).toContain('scripts/_cli_paths.py');
+        });
+      });
+
+      it('reads a pushed merge as a merge when a replace ref swaps it for a commit with one parent', async () => {
+        const { mainSide, branchTip } = mainAndBranch({
+          'nightly/src/main.py': 'from main\n',
+        });
+        const merged = mergeOn(repo, branchTip, mainSide);
+        // The decoy has the merge's tree but one parent, mainSide: read through
+        // the ref, the push adds only api/branch.ts, in the tree and per commit.
+        const decoy = commitOn(repo, mainSide, { 'api/branch.ts': 'mine\n' });
+        expect(git(repo, 'rev-parse', `${decoy}^{tree}`)).toBe(
+          git(repo, 'rev-parse', `${merged}^{tree}`),
+        );
+
+        await whileReplaced(merged, decoy, async () => {
+          const { code, output } = await runMain([pushLine(merged, mainSide)]);
+
+          expect(code).toBe(1);
+          expect(output).toContain('nightly/src/main.py');
+          expect(output).toContain(REBASE_LINE);
+        });
       });
     });
   });
