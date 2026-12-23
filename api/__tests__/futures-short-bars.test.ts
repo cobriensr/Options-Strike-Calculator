@@ -1172,6 +1172,56 @@ describe('repairShortBars', () => {
     ]);
   });
 
+  it('keeps the 500 oldest flagged minutes of a root a run: the newest of 501 is unreached, never paged or written', async () => {
+    const startMs = Date.parse(at('15:00'));
+    const minutes = Array.from({ length: 501 }, (_, i) =>
+      new Date(startMs + i * 60_000).toISOString(),
+    );
+    for (const ts of minutes) {
+      storeBar('ES', ts, 40);
+      print('ESH7', `${ts.slice(0, 19)}.500000Z`, 212, 'buy');
+    }
+    const newest = minutes.at(-1)!;
+
+    const run = await repairShortBars(
+      'uw-key',
+      [
+        input(
+          'ES',
+          minutes.map((ts): [string, number] => [ts, 212]),
+        ),
+      ],
+      WINDOW,
+      budget(),
+      RUN_START_MS,
+    );
+
+    expect(run).toEqual({
+      roots: [
+        rootResult('ES', {
+          flagged: 501,
+          rewritten: 500,
+          unreached: 1,
+          backupKey: KEY_ES,
+        }),
+      ],
+      // 500 minutes are eight runs of 60 and one of 20.
+      pages: 9,
+      stop: 'complete',
+    });
+    // The last run pages back from the minute after the 500th, not the 501st.
+    expect(pagesServed.at(-1)).toBe(`ESH7 ${newest.slice(0, 19)}.000000Z`);
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0]!.rows.map((r) => r.ts)).toEqual(
+      minutes.slice(0, 500),
+    );
+    const body = new TextDecoder().decode(
+      mockPut.mock.calls[0]![1] as Uint8Array,
+    );
+    expect(body.trim().split('\n')).toHaveLength(500);
+    expect(table.find((r) => r.ts === newest)!.volume).toBe(40);
+  });
+
   it('counts a row changed since it was read as guard-skipped, not rewritten', async () => {
     storeBar('ES', at('15:01'), 40);
     const moved = storeBar('ES', at('15:02'), 40);

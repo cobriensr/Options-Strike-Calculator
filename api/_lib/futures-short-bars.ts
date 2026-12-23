@@ -14,7 +14,9 @@
  *      minute's trade date was decided on (`pickScheduledFront`), holds more
  *      than 2% and at least one contract more (`isShort`). A bar whose
  *      `contract` is NULL or another contract is set aside: which contract
- *      it should be is the contract repair's question, not this one's.
+ *      it should be is the contract repair's question, not this one's. A
+ *      root keeps at most 500 flags a run, the oldest; the rest wait for
+ *      the next run (`MAX_FLAGGED_PER_ROOT`).
  *   2. It groups the flags into runs (`groupShortRuns`) and pages each run's
  *      prints, oldest run first, under the cron's page budget
  *      (`fetchContractFlow`).
@@ -76,6 +78,17 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
  */
 const RUN_MAX_MINUTES = 60;
 
+/**
+ * Most flagged minutes of one root a run keeps, the oldest first; the rest
+ * count as `unreached` and wait for the next run. 500 is one
+ * `updateFuturesBars` statement, so the one root whose upload and UPDATE
+ * may still run past the deadline adds at most 120 s (`R2_TIMEOUT_MS`)
+ * plus 33 s (one statement's `withDbRetry`): 153 s, inside the cron's
+ * 192 s past `FLOW_DEADLINE_MS`. Applied at flag time, so no page is spent
+ * on a minute that would not be rewritten.
+ */
+const MAX_FLAGGED_PER_ROOT = 500;
+
 // ── Types ───────────────────────────────────────────────────
 
 /** A scheduled minute's candle, as `pickScheduledFront` returns it. */
@@ -122,7 +135,11 @@ export interface ShortBarRootResult {
   rewritten: number;
   /** Flagged bars the prints do not show short, or cannot rebuild. */
   unchanged: number;
-  /** Flagged bars no print fetch covered: the budget, UW's history or a failure. */
+  /**
+   * Flagged bars no print fetch covered: past the 500 a root keeps a run
+   * (MAX_FLAGGED_PER_ROOT, the newest), the budget, UW's history or a
+   * failure.
+   */
   unreached: number;
   /** Rewrites the UPDATE's guard skipped: the row changed since it was read. */
   guardSkipped: number;
@@ -377,9 +394,9 @@ function emptyResult(root: FuturesRoot): ShortBarRootResult {
  *     attempts raced against 10 s each, with 1 s and 2 s of backoff between
  *     them, so up to 33 s a statement.
  *
- * With `n` rewrites that is at most 120 + 33 × ⌈n / 500⌉ s past the
- * deadline: 153 s for a root with 500 or fewer, the usual case (Task 3
- * measured 5 to 10 flags a root over two sessions).
+ * A root keeps at most MAX_FLAGGED_PER_ROOT (500) flags a run, so it has
+ * at most 500 rewrites, one statement: at most 120 + 33 = 153 s past the
+ * deadline (Task 3 measured 5 to 10 flags a root over two sessions).
  */
 export async function repairShortBars(
   apiKey: string,
@@ -391,7 +408,9 @@ export async function repairShortBars(
   const results = new Map<FuturesRoot, ShortBarRootResult>();
   const flagged = new Map<FuturesRoot, FlaggedMinute[]>();
 
-  // 1. Flag. A root whose bars can't be read takes no further part.
+  // 1. Flag. A root whose bars can't be read takes no further part. The
+  // flags come in the stored bars' order, oldest first, so the ones past
+  // MAX_FLAGGED_PER_ROOT are the newest; they wait for the next run.
   for (const { root, picked } of inputs) {
     const result = emptyResult(root);
     results.set(root, result);
@@ -402,7 +421,9 @@ export async function repairShortBars(
       );
       result.flagged = found.flagged.length;
       result.setAside = found.setAside;
-      flagged.set(root, found.flagged);
+      const kept = found.flagged.slice(0, MAX_FLAGGED_PER_ROOT);
+      result.unreached += found.flagged.length - kept.length;
+      flagged.set(root, kept);
     } catch (err) {
       result.failure = { kind: 'db', error: err };
     }

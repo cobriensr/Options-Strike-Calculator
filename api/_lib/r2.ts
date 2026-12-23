@@ -1,8 +1,11 @@
 /**
  * Private Cloudflare R2 object storage (S3-compatible).
  *
- * Holds the GEXBot end-of-day ZIPs (and the local tape scripts' files). The
- * bucket is private: nothing serves these objects (data-licensing rule).
+ * Holds the GEXBot end-of-day ZIPs, the futures short-bar backups (the
+ * `futures_bars` rows `repairShortBars` in `futures-short-bars.ts` is about
+ * to rewrite, under `futures-short-bars/`), and the local tape scripts'
+ * files. The bucket is private: nothing serves these objects
+ * (data-licensing rule).
  *
  * Config is read lazily, at first use, so importing this module never throws
  * in functions that don't touch R2. One module-level client is reused across
