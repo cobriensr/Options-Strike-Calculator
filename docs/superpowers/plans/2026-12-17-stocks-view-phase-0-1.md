@@ -83,12 +83,12 @@ Every task's requirements include these.
 | Price refresh                   | 60 s while `marketOpen`                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s                                                                                                                                                                                                                                                                                        |
 | `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                                                                                                                                                                                                                                                                                                         |
-| Settings defaults               | hurdle 10%, margin of safety 25%; bounds 1–30% and 0–75%; kept in Redis `prefs:stocks:v1` (Task 24c)                                                                                                                                                                                                                                                                                                                           |
+| Settings defaults               | hurdle 10%, margin of safety none (the entry takes catalog 2.23's tier; owner, 2026-12-22); bounds 1–30% and, for a margin set as an override, 0–75%; kept in Redis `prefs:stocks:v1` (Task 24c)                                                                                                                                                                                                                               |
 | Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request                                                                                                                                                                                                                                                                              |
 | Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                                                                                                                                                                                                                                                                                                    |
 | Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                                                                                                                                                                                                                                                                                                      |
 | Peer fetch cap                  | at most 28 companies' FMP data per lookup (the 20 nearest plus 8 replacements), about 274 FMP calls in the worst case                                                                                                                                                                                                                                                                                                          |
-| EDGAR finance-lease facts       | Redis, fresh for 24 h (sooner after a new filing), kept 7 days (a stale copy serves when a refetch fails); 8 `companyconcept` requests for the subject (the combined debt-and-lease line included, Task 13b), 4 for a peer; one more (`dei` cover shares) only after a recent split                                                                                                                                            |
+| EDGAR finance-lease facts       | Redis, fresh for 24 h (sooner after a new filing), kept 7 days (a stale copy serves when a refetch fails); 9 `companyconcept` requests for the subject (the combined debt-and-lease line and `AssetsCurrent` included, Task 13b), 5 for a peer (`AssetsCurrent` included); one more (`dei` cover shares) only after a recent split                                                                                             |
 | Lease period match              | the EDGAR `end` nearest FMP's period `date`, within 7 days                                                                                                                                                                                                                                                                                                                                                                     |
 | Lease carry-forward             | any period carries the newest earlier EDGAR lease fact, at most 380 days older (annual-only taggers such as AAPL); a 0 needs no lease fact within 380 days either side; a gap longer than the carry shows `missing`, never an older figure (owner, 2026-12-21)                                                                                                                                                                 |
 | EDGAR lag                       | the newest period of a set may run at most 200 days ahead of EDGAR's newest balance sheet                                                                                                                                                                                                                                                                                                                                      |
@@ -913,10 +913,10 @@ export interface StatementPeriod {
 }
 export interface StockSettings {
   hurdleRate: number;
-  marginOfSafety: number;
+  marginOfSafety: number | null; // null: none set, so 2.15 takes 2.23's uncertainty tier (owner, 2026-12-22)
   dcfEdits: Record<string, unknown>;
 }
-export const DEFAULT_SETTINGS: StockSettings; // { hurdleRate: 0.10, marginOfSafety: 0.25, dcfEdits: {} }
+export const DEFAULT_SETTINGS: StockSettings; // { hurdleRate: 0.10, marginOfSafety: null, dcfEdits: {} }
 export interface Quote {
   symbol: string;
   price: number;
@@ -1062,9 +1062,26 @@ export function classifyCompany(i: {
 export interface CompanyTraits {
   unprofitable: boolean;
   recentIpo: boolean;
+  unclassifiedBalanceSheet: boolean; // Task 14's buildTraits sets it
 }
 export function notApplicableReason(
   rowId: string,
+  type: CompanyType,
+  traits: CompanyTraits,
+): string | null;
+export type RuledFigure =
+  | 'gaapEarnings' // GAAP EPS and net income, and what's built on them
+  | 'fcf' // FCF in any form
+  | 'operatingIncome' // EBIT, NOPAT and operating income
+  | 'currentAccounts'; // current assets and liabilities
+export const RULED_OUT_FIGURES: Record<CompanyType, readonly RuledFigure[]>;
+export const BLOCK_FIGURES: Readonly<Record<string, readonly RuledFigure[]>>;
+export function blockFigures(
+  id: string,
+  type: CompanyType,
+): readonly RuledFigure[]; // BLOCK_FIGURES[id], but [] for a REIT's B8 (EBITDAre, from net income up: catalog B8)
+export function figureNotApplicable(
+  figure: RuledFigure,
   type: CompanyType,
   traits: CompanyTraits,
 ): string | null;
@@ -1094,6 +1111,14 @@ export function notApplicableReason(
 - It also covers the unprofitable and recent-IPO rows.
 - The reason names the "Use instead" rows, e.g. `"n/a for banks: use P/TBV against ROTCE (10.9)"`.
 
+**The figures a type can't supply** (catalog §18, "Rows that read what a type can't supply"; owner, 2026-12-22). Task 15's reads rule uses them to carry §18's reasons to every row that reads one:
+
+- `RULED_OUT_FIGURES`: reit, all four; bank, insurer and lender_broker, `fcf`, `operatingIncome` and `currentAccounts`; fee_financial, utility and general, none.
+- `figureNotApplicable` also rules out `currentAccounts` for a fee_financial whose `traits.unclassifiedBalanceSheet` is true.
+- `BLOCK_FIGURES` names the building blocks built on them: B7, B8 and B10, `operatingIncome`; B11, `fcf`; B12, `fcf` and `operatingIncome` (its working-capital term is the cash-flow statement's change, not the current accounts); B13, `currentAccounts`.
+- The reason reads "n/a for {type, plural}: reads {figure}", the figures worded "GAAP earnings", "FCF", "operating income (EBIT)" and "current assets and liabilities": "n/a for REITs: reads GAAP earnings".
+- Every reason `notApplicableReason` and `figureNotApplicable` give starts "n/a for {subject}:", the subject being the type in the plural ("banks", "insurers", "lenders and brokers", "fee businesses", "REITs", "utilities") or the trait ("unprofitable companies", "recent IPOs"). Task 15's reads rule keeps a source reason's subject.
+
 - [ ] **Step 1: Write the failing tests:**
   - `6022 → bank`.
   - `6311 → insurer`.
@@ -1114,6 +1139,14 @@ export function notApplicableReason(
     - an unprofitable general company: `1.1` and `1.4` give reasons, and its `7.1`, `7.8` and `7.29` give null (a loss-making payer keeps group 7; 7.8's own computer shows "not covered" on a loss).
     - parts of rows stay computed: a utility's `3.30`, an unprofitable general company's `1.34`, and a bank's `1.33` and `5.17` give null;
     - the value pass's whole rows: a REIT's `1.33`, `1.34`, `2.27`, `2.28` and `5.17` give reasons, and an unprofitable general company's `2.28` gives a reason.
+  - Figures:
+    - a REIT's `gaapEarnings`, `fcf`, `operatingIncome` and `currentAccounts` give reasons;
+    - a bank's `gaapEarnings` gives null, and its `fcf` gives "n/a for banks: reads FCF";
+    - a utility's four give null;
+    - a fee_financial's `currentAccounts` gives a reason only with `unclassifiedBalanceSheet`;
+    - `BLOCK_FIGURES.B11` is `['fcf']`, and `BLOCK_FIGURES.B12` is `['fcf', 'operatingIncome']`;
+    - `blockFigures('B8', 'reit')` is `[]`, and `blockFigures('B8', 'general')` is `['operatingIncome']`.
+    - every reason starts "n/a for {subject}:": a bank's `1.8` with "banks", an unprofitable company's `1.1` with "unprofitable companies".
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/company-type.test.ts src/__tests__/stocks/applicability.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them,** importing the JSON `with { type: 'json' }`.
 - [ ] **Step 4: Run them again.** Expected: PASS.
@@ -1648,7 +1681,7 @@ for each split (oldest first):
 **Files:**
 
 - Create `api/_lib/stocks/finance-leases.ts`
-- Modify `api/_lib/stocks/edgar-client.ts` (the combined line, below)
+- Modify `api/_lib/stocks/edgar-client.ts` (the combined line and `AssetsCurrent`, below) and `src/utils/stocks/types.ts` (`NormalizedStatements` gains `currentAssetsReported`, under Task 7's shared-types rule), set in `api/_lib/stocks/statements.ts`
 - Test: `api/__tests__/stocks-finance-leases.test.ts`; modify `api/__tests__/stocks-edgar-leases.test.ts`
 
 **Interfaces:**
@@ -1660,6 +1693,8 @@ for each split (oldest first):
 // edgar-client.ts (amended 2026-12-21, owner Q2): scope 'full' also fetches the combined line
 export const COMBINED_DEBT_LEASE_TAG = 'LongTermDebtAndCapitalLeaseObligations';
 // FinanceLeaseFacts gains: combinedLineEnds: string[]; // the end dates of the CIK's combined-line facts, ascending; [] for scope 'recent'
+// and (amended 2026-12-22) currentAssetsEnds: string[]; // the end dates of the CIK's AssetsCurrent facts, ascending, both scopes
+// NormalizedStatements (Task 12) gains currentAssetsReported: boolean | null; normalizeStatements sets null
 // the cache key becomes stocks:edgar:lease:v2:{cik}:{scope}, so a v1 copy without the field is never read as "no combined line"
 
 // finance-leases.ts
@@ -1669,7 +1704,8 @@ export const EDGAR_LAG_DAYS = 200; // how far the newest period may run ahead of
 export function applyFinanceLeases(
   s: NormalizedStatements,
   leases: FinanceLeaseFacts | { unavailable: string }, // the reason, e.g. "EDGAR 503"
-): NormalizedStatements; // sets values.financeLeaseLiability and sources.financeLeaseLiability on every period of both sets
+): NormalizedStatements; // sets values.financeLeaseLiability and sources.financeLeaseLiability on every period of both sets,
+// and currentAssetsReported: true when currentAssetsEnds holds the newest balanceSheetEnds end, false when it doesn't, null when leases is unavailable or balanceSheetEnds is empty (an Assets 404, or a CIK with no filing yet)
 ```
 
 **Why the carry.** Many filers tag the finance-lease liability only in the 10-K's lease note, while `Assets` is tagged every quarter. AAPL tags `FinanceLeaseLiability*` at fiscal year-ends only (1,230M at 2025-09-27, 1,456M at 2026-09-26), and `Assets` at every quarter end. So "a balance sheet with no lease line" doesn't mean "no leases": a quarter between two year-end facts takes the earlier one, labeled with its date. WMT tags every quarter and never needs the carry.
@@ -1690,7 +1726,8 @@ export function applyFinanceLeases(
 - A lease fact after P with none at or before it means the filer may have had the lease at P and not tagged it, so it's `missing`, never 0.
 - **A gap longer than the carry (owner, 2026-12-21).** COST has no lease fact between 2021-08-29 (1,052M) and 2024-09-01 (1,351M non-current), so its four balance sheets 2023-09-03 to 2024-05-12 fall to the "Anything else" row: `missing`, and total debt and the ratios built on it show `missing` with the reason. The owner chose this over carrying the 2021 figure or drawing a line between the two (spec As found, Phase 1a: SEC). `LEASE_FACT_CARRY_DAYS` stays 380.
 - **The combined line (amended 2026-12-21, owner Q2).** KO has never tagged a lease fact and CMCSA's only one is dated 2019-01-01; both tag `LongTermDebtAndCapitalLeaseObligations` (KO 42,119M at 2025-12-31). Their leases sit inside the debt line, so they add 0 from the lease tags, and the note says so instead of "no finance-lease liability". It changes the label only: both rows give 0.
-  - In `edgar-client.ts`, scope `full` makes one more request (8: the six lease tags, `Assets` and `COMBINED_DEBT_LEASE_TAG`), projected as the other tags are (USD, the periodic forms, one fact per end), into `combinedLineEnds`. A 404 gives `[]`. Scope `recent` doesn't fetch it (4 requests, `combinedLineEnds: []`): a peer's figure is 0 either way.
+  - In `edgar-client.ts`, scope `full` makes one more request (8: the six lease tags, `Assets` and `COMBINED_DEBT_LEASE_TAG`; 9 with `AssetsCurrent`, below), projected as the other tags are (USD, the periodic forms, one fact per end), into `combinedLineEnds`. A 404 gives `[]`. Scope `recent` doesn't fetch it (4 requests, 5 with `AssetsCurrent`; `combinedLineEnds: []`): a peer's figure is 0 either way.
+- **Current assets (amended 2026-12-22, catalog §18's fee-business rule).** Both scopes also request `us-gaap/AssetsCurrent` (9 requests for `full`, 5 for `recent`), projected as the other tags, into `currentAssetsEnds`; a 404 gives `[]`. FMP fills `totalCurrentAssets` with figures of its own for filers with no classified balance sheet (spec As found, JPM), so EDGAR decides whether a fee business has one (Task 14's `unclassifiedBalanceSheet`).
 - **Already inside FMP's debt.** If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. 12 of the 16 filers that tag finance leases separately also tag the combined line (As found, Phase 1a: SEC), so adding the lease figure could count it twice where FMP's debt is the combined line. Task 6b also checks that KO's and CMCSA's FMP debt holds the combined line.
 - The rule reads no FMP lease field. A WMT-shaped period whose `capitalLeaseObligations*` (finance plus operating) differ from EDGAR's finance figure takes EDGAR's.
 
@@ -1708,13 +1745,14 @@ export function applyFinanceLeases(
   - `KO-shaped: no lease facts, Assets and a combined-line fact at P → 0, "reported inside the debt line", never "no finance-lease liability"`.
   - `CMCSA-shaped: one lease fact 2,829 days before P, the combined line 90 days before P → 0, inside the debt line`.
   - `COST-shaped: lease facts 735 days before and 364 days after P, Assets at P → missing, never 0 and never the older figure`.
-  - In `stocks-edgar-leases.test.ts`: `full fetches the six lease tags, Assets and the combined line (8 requests) into combinedLineEnds; recent fetches 4 and gives combinedLineEnds []`, `a 404 on the combined line gives []`, and `caches under stocks:edgar:lease:v2:{cik}:{scope}`.
+  - In `stocks-edgar-leases.test.ts`: `full fetches the six lease tags, Assets, the combined line and AssetsCurrent (9 requests); recent fetches the three ASC 842 tags, Assets and AssetsCurrent (5) and gives combinedLineEnds []`, `a 404 on AssetsCurrent gives currentAssetsEnds []`, `a 404 on the combined line gives []`, and `caches under stocks:edgar:lease:v2:{cik}:{scope}`.
   - `WMT-shaped newest quarter missing from EDGAR, last lease fact 92 days earlier → carried, labeled as of its date`.
   - `newest quarter missing from EDGAR, no lease facts, newest Assets 92 days earlier → 0, labeled with that balance sheet's date; 250 days earlier → missing`.
   - `AAPL-shaped EDGAR lag: newest lease fact 2025-09-27, newest Assets 2026-06-27, P 2026-12-27 → 1,230 as of 2025-09-27 (E's carry), never 0`.
   - `an older quarter missing from EDGAR, no lease facts, no Assets at P → missing, never 0` (the lag case is only for the newest period of each set).
   - `an older quarter before a new CIK's first filing (pre-XBRL, or XOM's new CIK) → missing "EDGAR has no finance-lease figure for {date}"`.
   - `leases unavailable → every period missing "unavailable: EDGAR finance leases EDGAR 503", with the note`.
+  - `currentAssetsReported: an AssetsCurrent fact at the newest Assets end → true; none → false; leases unavailable or no Assets end → null`.
 - [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-finance-leases.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
@@ -1825,6 +1863,8 @@ export interface RowContext {
   settings: StockSettings;
   blocks: BuildingBlocks; // Task 14's computed blocks, memoized once per computeAll
   traits: CompanyTraits;
+  typeReason: (id: string) => string | null; // Task 15's reads rule for a row or B id, so a leg can check before it reads one
+  figureReason: (figure: RuledFigure) => string | null; // figureNotApplicable for this company
 }
 export type Need =
   | 'quote'
@@ -1834,11 +1874,21 @@ export type Need =
   | 'rates'
   | 'macro'
   | 'employees';
+export interface RowReads {
+  rows: string[]; // ids whose values every leg uses, B ids included
+  figures: RuledFigure[]; // Task 8's figures that every leg uses
+  legRows?: string[]; // ids only some legs use: the computer marks such a leg na with ctx.typeReason(id)
+  legFigures?: RuledFigure[]; // figures only some legs use: the computer marks such a leg na with ctx.figureReason(figure)
+  definitions?: string[]; // ids the row cites only for a definition: 1.13 cites 1.1 for EPS
+}
 export interface RowDef {
   compute: (ctx: RowContext) => MetricResult;
   needs: Need[]; // the statements are always present, so they aren't a need
+  reads: RowReads;
 }
 ```
+
+**What a row reads** (catalog §18, "Rows that read what a type can't supply"; owner, 2026-12-22). Each row declares it, and Task 15's reads rule turns the row `na` for a company type when anything it reads is `na` for that type, before its computer runs. A citation that only borrows a definition goes in `definitions`, which the rule never follows: 1.13's earnings yield stays defined on a loss, though an unprofitable company's 1.1 is `na`. So do 1.28's citation of 2.13 ("already inside 2.13") and 3.16's of 2.12 (Greenwald's formula): under `rows`, §18's drop of 2.12 and 2.13 for unprofitable companies would take NCAV, owner earnings and 1.24 with them. A row that is `na` only through its legs (a REIT's 1.13) has no type reason, so a row that reads one of those legs declares the leg's figure itself (15.3's `legFigures: ['gaapEarnings']`). What only some legs read goes in `legRows` or `legFigures`: the computer marks that leg `na` with the reason, and the other legs stay. A bank's 1.13 keeps its earnings yield though its `ebitEv` reads B7, and a bank's 3.3 keeps its ROE though its five-part DuPont reads operating income. A row that swaps in a figure the type has keeps the swap in its computer and lists the figure it swaps out under `legFigures`: 5.1 and 5.2 read FFO per share for a REIT. Task 15's `reads.test.ts` checks every declaration against the catalog, so each of Tasks 16–20 is checked by its own gate run.
 
 **Where these live, and no import cycles.** `RowContext`, `Need` and `RowDef` live in `src/utils/stocks/metrics/row-def.ts`, which Task 15 creates. `scripts/_lib/import-cycles.test.mjs` fails the gate on any new import cycle among the files of `src/` and `api/`. `compute.ts` imports `metrics/index.ts`, and that imports every row file. So no file under `metrics/` may value-import `compute.ts`, `metrics/index.ts` or `peer-figures.ts` (Task 19); `import type` is fine, since it is erased.
 
@@ -1878,7 +1928,7 @@ export interface BuildingBlocks {
   netDebtExLongTermSecurities: NormValue;
   ev: NormValue;
   ebit: NormValue;
-  ebitda: NormValue;
+  ebitda: NormValue; // for a REIT, EBITDAre from net income up (catalog B8)
   taxRate: NormValue;
   nopat: NormValue;
   fcf: NormValue;
@@ -1902,9 +1952,12 @@ export function buildTraits(
   inputs: StockInputs,
   b: BuildingBlocks,
 ): CompanyTraits;
-// unprofitable: TTM net income to common ≤ 0 AND the latest fiscal year's ≤ 0. Both must agree, so one
+// unprofitable: TTM net income to common ≤ 0 AND the latest fiscal year's ≤ 0 (for a REIT, FFO instead: net income +
+//   cfDepreciationAndAmortization, 7.20's approximation, since §18 rules out its GAAP earnings). Both must agree, so one
 //   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead
 // recentIpo: security.labels holds the recent-IPO label
+// unclassifiedBalanceSheet: the statements' currentAssetsReported is false (Task 13b: EDGAR has no AssetsCurrent
+//   fact at the newest Assets end); true or null (EDGAR unavailable) reads as classified
 ```
 
 The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled "on restated figures".
@@ -1944,6 +1997,9 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `FCF = CFO − capex with capex positive`.
   - `EV adds no operating-lease liability`.
   - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; the IPO label → recentIpo`.
+  - `traits: currentAssetsReported false → unclassifiedBalanceSheet; true or null → not`.
+  - `traits: a REIT with a GAAP loss and positive FFO in both periods → not unprofitable`.
+  - `a REIT's EBITDA is EBITDAre: net income + interest + taxes + cfDepreciationAndAmortization, and reads no operatingIncome` (catalog B8; owner, 2026-12-22).
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
@@ -1954,7 +2010,7 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 **Files:**
 
 - Create `src/utils/stocks/catalog.json`, `src/utils/stocks/catalog.ts`, `src/utils/stocks/compute.ts`, `src/utils/stocks/metrics/row-def.ts` (the Phase 1c intro's types) and `src/utils/stocks/metrics/index.ts` (the registry: `export const ROW_DEFS: Record<string, RowDef>`, empty until Tasks 16–20 add each file's `ROWS`)
-- Test: `src/__tests__/stocks/catalog.test.ts` and `src/__tests__/stocks/compute.test.ts`
+- Test: `src/__tests__/stocks/catalog.test.ts`, `src/__tests__/stocks/compute.test.ts` and `src/__tests__/stocks/reads.test.ts`
 
 **Interfaces:**
 
@@ -1967,6 +2023,7 @@ export interface CatalogRow {
   phase: Phase;
   tier: 'core' | 'ext' | 'dropped' | 'deferred';
   formula: string;
+  inputs: string; // the Inputs cell as plain text, which Task 15's reads check parses
 }
 export type Tab =
   | 'Summary'
@@ -1992,20 +2049,28 @@ export function computeAll(
 
 **`catalog.json`:**
 
-- One entry per id in the metrics doc: 467 numbered rows plus B1–B17.
+- One entry per id in the metrics doc: 468 numbered rows plus B1–B17.
 - `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series") keeps the row's phase.
 - `tab` comes from "Groups by tab".
 - `formula` is the Formula cell as plain text.
+- `inputs` is the Inputs cell as plain text.
 - Generate it once with a scratch script (not committed), then check the phases against each Phase line by hand.
 
 **`computeAll`'s order:**
 
 1. Build the blocks, and the traits with `buildTraits` (Task 14).
-2. For each catalog row that isn't dropped: apply `notApplicableReason`, then the row's `needs`, then its computer. `10.0` is computed here: its `text` is the security's company type, with the label when SIC and FMP's sector disagree.
+2. For each catalog row that isn't dropped: apply `notApplicableReason`, then the reads rule, then the row's `needs`, then its computer. `10.0` is computed here: its `text` is the security's company type, with the label when SIC and FMP's sector disagree.
 3. A row whose phase is later than P1 returns `notBuilt(phase)`.
 4. Deferred rows return `notBuilt('deferred')`.
 
 **Needs.** For each of a row's `needs`: with `quote` null, the row is `unavailable('quote', 'no price yet')`; with a block marked `unavailable`, the row is `unavailable` with that block's `source` and `reason`. The first need that fails decides.
+
+**The reads rule** (Phase 1c intro, "What a row reads"). A row's type reason, worked out once per id and `computeAll`:
+
+- For a B id: the first figure in `blockFigures(id, type)` that `figureNotApplicable` rules out.
+- For a row: `notApplicableReason`; else the first figure in `reads.figures` that `figureNotApplicable` rules out; else the first id in `reads.rows` that has a type reason.
+- A reason carried from an input keeps that input's subject: "n/a for {subject}: reads {name} ({id})". The name is the input's catalog name with a trailing parenthetical dropped, its first letter lowercased only when its second is lowercase too: "n/a for REITs: reads owner earnings (3.16)", "n/a for banks: reads EBIT (B7)", "n/a for recent IPOs: reads compound growth rates (5.1)".
+- `definitions`, `legRows` and `legFigures` are never followed here. `ctx.typeReason` and `ctx.figureReason` give a computer the same answers for its legs. A row with no `RowDef` yet (a later phase's) gets the matrix only.
 
 - [ ] **Step 1: Write the failing tests:**
   - In `catalog.test.ts`, which uses the real registry:
@@ -2013,7 +2078,7 @@ export function computeAll(
       - Take only lines under `## Shared building blocks` and under the group headings `## 1.` to `## 24.`.
       - Read only tables whose header row's first cell is `Id`. That leaves out Damodaran's rating-band tables in 4g, whose first cells include `4.25` (checked: reading every table there counts 4.25 twice), and the shapes under the score and pack tables.
       - Keep a row when its first cell is `B<n>` (in the building-blocks section) or `<g>.<n>`, where `<g>` is that section's group number.
-      - Expect 467 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, and the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, so the same reading gives 467.)
+      - Expect 468 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, and the owner added 7.49 on 2026-12-22, so the same reading gives 468.)
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
     - `every row has a tab from Groups by tab`.
@@ -2025,7 +2090,25 @@ export function computeAll(
     - `a new quote changes 1.1 but not 3.5`.
     - `priceHistory unavailable → 1.16 unavailable naming FMP; 1.1 still ok`.
     - `quote null → 1.1 unavailable "no price yet"`.
-- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/catalog.test.ts src/__tests__/stocks/compute.test.ts`. Expected: FAIL.
+    - The factory adds fake `3.16` (reads `figures: ['gaapEarnings']`), `1.24` (reads `rows: ['3.16']`), `1.13` (`definitions: ['1.1']`, `legRows: ['B7']`, its computer returning `ctx.typeReason('B7')` as a figure) and `5.4` (reads `rows: ['B11']`; §18 names 5.4 for no type; a fake: the real 5.4 lists B11 under `legRows`, Task 20), and gives every fake a `reads`:
+      - `a REIT's 1.24 → na "n/a for REITs: reads owner earnings (3.16)", and neither computer runs`;
+      - `a general company's 3.16 and 1.24 compute`;
+      - `an unprofitable company's 1.1 is na and its 1.13 computes: 1.1 is only its definition`;
+      - `a bank's 5.4 → na "n/a for banks: reads free cash flow (B11)"`;
+      - `a bank's 1.13 computes, and its ctx.typeReason('B7') is "n/a for banks: reads operating income (EBIT)"`;
+      - `a recent IPO's fake row reading a row §18 turns off for a recent IPO → "n/a for recent IPOs: reads …"`.
+  - In `reads.test.ts`, on the real registry, over every id in `ROW_DEFS` (none until Task 16, so these pass empty here and bite from Task 16):
+    - `every row's reads cover what its catalog cells cite`:
+      - Every catalog id in its Inputs cell's `D (…)` lists and every parenthesized catalog id in its Formula cell (`(3.16)`, `(B11)`; a number that isn't an id, such as `(0.8)`, is skipped), less its own, is in `reads.rows`, `reads.legRows` or `reads.definitions`. An `X: as N.N` entry reads row N.N's Inputs cell in its place.
+      - Every field its Inputs cell names that the test's own map ties to a figure is in `reads.figures` or `reads.legFigures`. The map: `netIncome`, `cfNetIncome`, `eps`, `epsDiluted` and "EPS rebuilt" to `gaapEarnings`; `operatingIncome` and `ebitda` to `operatingIncome`; `freeCashFlow` to `fcf` (no code reads it: FCF is B11, CFO − capex, which the block check covers); `totalCurrentAssets` and `totalCurrentLiabilities` to `currentAccounts`.
+      - A list in the test exempts a figure a row's own text keeps for the types it applies to, each with its reason, starting with 7.20's `gaapEarnings` (FFO starts from net income, and §18 keeps it). The runtime check below reads the same list. A REIT's B8 needs no entry: `blockFigures('B8', 'reit')` is `[]`.
+      - If the reading gets a cell wrong, fix the reading, never the catalog.
+    - `the reads graph has no cycle` (over `rows`, `legRows` and `definitions`).
+    - `no row computes on a field its type can't supply`:
+      - One made-up company per type, with `companyType` set to it and its statements as Task 12 leaves them (`FINANCIAL_NA_FIELDS` `na` for `NO_CLASSIFIED_BALANCE_SHEET`'s types), plus an unprofitable general company, a recent IPO and a fee business whose `currentAssetsReported` is false.
+      - Each period's `values` and the `BuildingBlocks` object are wrapped in Proxies that record what is read, and each `ROW_DEFS[id].compute` is spied on to note which row is running. `buildBlocks` runs with recording paused, step 1's call and 1.16's daily ones alike, so a block's own reads count as the block's, not the row's.
+      - A row that comes back `ok` fails the test when it read a field the map ties to a figure ruled out for that company and not in its `legFigures` (a row that reads both `netCashProvidedByOperatingActivities` and `capitalExpenditure` counts as reading `fcf`: FCF built by hand); when it read a block key whose B id has a type reason for that company and isn't in its `legRows` (the test's table of keys: `ebit` B7, `ebitda` B8, `nopat` B10, `fcf` and `fcfAfterSbc` B11, `fcff` B12, `investedCapitalOperating` B13, `investedCapitalFinancing` B14, and the rest of `BuildingBlocks`); or when an id in its `reads.rows` has a type reason or came back `na` for that company.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/catalog.test.ts src/__tests__/stocks/compute.test.ts src/__tests__/stocks/reads.test.ts`. Expected: FAIL, apart from `reads.test.ts`, which passes on the empty registry.
 - [ ] **Step 3: Implement it.** `ROW_DEFS` stays empty until Tasks 16–20 fill it. The "every P1 row has a computer" test stays `it.todo` until Task 20 turns it on.
 - [ ] **Step 4: Run them again.** Expected: PASS, apart from the todo.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the catalog registry and computeAll`.
@@ -2049,6 +2132,7 @@ export function computeAll(
 - [ ] **Step 0: Check the unverified forms** (Phase 1c intro): 3.23 and 3.29, which the catalog gives "from memory", plus any other row in this task that it marks `unverified`.
 - [ ] **Step 1: Write the failing tests,** one case per row with hand-checked numbers, plus each row's n/a or `missing` branch. These cases are required:
   - `3.1 with and without goodwill on average capital; negative capital → na "n/a, negative capital"`.
+  - `a fee business without current assets: 3.1 divides by B14, labeled "capital from the financing side"` (3.1 lists B13 under `legRows` and swaps in B14 when `ctx.typeReason('B13')` is set; owner, 2026-12-22).
   - `3.1's leases-capitalized figure is missing "no FMP field for operating lease liabilities", never computed from the finance-lease figure`.
   - `3.5 bank with FMP's grossProfit = revenue → na, not 100%` (grossProfit is na for a bank whatever FMP sends, Task 12).
   - `3.6 bank → na, not an EBIT-margin stability`.
@@ -2057,6 +2141,8 @@ export function computeAll(
   - `3.16 shows three estimates and their range`.
   - `3.17 is missing when interest expense is missing (finding 2)`.
   - `3.18 is missing when a balance-sheet item is missing, never zero-filled`.
+  - `a bank's 3.3: ROE and the three-part DuPont compute; the five-part is na "n/a for banks: reads operating income (EBIT)"` (§19 bank item 4 reads 3.3). `A REIT's 3.3 is na, reading GAAP earnings`.
+  - `a bank's 3.4: ROA computes; ROCE and the cash return are na` (`legRows: ['B7', 'B11', 'B13']`, `legFigures: ['currentAccounts', 'gaapEarnings']`: its ROA reads `netIncome`, so a REIT's ROA is `na` too).
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/quality.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
@@ -2083,8 +2169,10 @@ export function computeAll(
   - `1.6 shows P/B and P/TBV as figures pb and ptbv; negative equity → na`.
   - `1.7's figures pfcf, fcfYield, pfcfAfterSbc and fcfYieldAfterSbc`.
   - `1.13's figures ey and ebitEv; a bank's ebitEv is na, and so is a REIT's`.
+  - `a bank's ey computes and its ebitEv is na; a REIT's ey is na "n/a for REITs: reads GAAP earnings", so its whole 1.13 is na` (1.13 declares `rows: ['B6']`, `legRows: ['B7']`, `legFigures: ['gaapEarnings']`, `definitions: ['1.1']`).
+  - `a REIT's 1.14 and 1.24 are na, each reason naming what it reads`.
   - `1.8 EV ÷ TTM EBITDA`.
-  - `1.13 earnings yield is defined when earnings are negative`.
+  - `1.13 earnings yield is defined when earnings are negative, an unprofitable company's included`.
   - `1.14 with 6 years of EPS → missing "needs 7 years; has 6"`.
   - `1.14 deflates each year's EPS by CPIAUCSL`.
   - `1.24 shows the range from 3.16's estimators`.
@@ -2114,10 +2202,12 @@ export function computeAll(
   - `4.10 net debt ÷ EBITDA; bank → na`.
   - `4.13 a bank's current ratio → na`.
   - `4.14 burn from the last two quarters, annualized ÷ 12`.
+  - `4.14 for a bank and for a REIT → na with figureNotApplicable's fcf reason` (4.14 declares `figures: ['fcf']`: its burn, CFO − capex, is FCF in any form, though its Inputs cell cites no B11).
   - `4.23 years to repay = net debt ÷ FCF`.
   - `4.15, 4.23 and 4.24 read B4: on a WMT-shaped company (finance leases 6,761 from EDGAR, operating leases 15,572 not counted), debt ÷ equity uses STD + LTD + 6,761`. FMP's `totalDebt` is never in `values` (Task 12), so a row can't reach it.
   - `15.3's figures fcf = FCF yield − DFII10 and earnings = earnings yield − DFII10`.
   - `15.3 for a bank: fcf is na, earnings computes`.
+  - `15.3 for a REIT: fcf and earnings are both na, earnings with 1.13's ey reason` (15.3 declares `legRows: ['1.7']`, `legFigures: ['gaapEarnings']` and `definitions: ['1.13']`: a REIT's 1.13 is `na` only through its legs, which the reads rule doesn't follow, so 15.3's earnings leg checks the figure itself).
   - `15.3's fcf is na wherever 1.7 is (bank, insurer, lender_broker, reit, utility), with 1.7's reason`. A 15.3 that computed its own FCF yield would show a number where 1.7 shows n/a, and a bar in Summary item 3.
   - `15.3 with rates unavailable → unavailable naming FRED`.
   - `4.9 for a bank or a lender_broker → na` (the matrix, Task 8).
@@ -2208,7 +2298,7 @@ export function computePeerFigures(
 
 - **1.16** (needs `priceHistory`): one entry per `HISTORY_FIGURES` key that applies to the company type, with `own` from `ownHistory`. A key whose row is `na` for the type is left out, so a bank ranks `1.6:ptbv` and `15.3:earnings`, never `1.9`. A `15.3` key with `macro` unavailable gets `own: null` and the reason, and the other keys still rank. Its `value` is the years of history the series spans.
 - **1.17** (needs `peers`): the same keys, with `peers`. The subject's figure comes from `figureValue`, and each peer's from `values[key]`. A `15.3` key ranks through `PEER_RANK_BASIS`, and its label adds "ranked on FCF yield (the real 10-year is the same for every peer)", or "earnings yield" for `15.3:earnings`. Its `value` is N, the peer count.
-- **1.20** (needs `quote`): its figures `ebitEv` and `roc` compute for any company, a peer included. With the peers block ok, `ranks` holds their ranks. Without it, the figures stay and `ranks` gives the reason. Its `value` is `ebitEv`. The catalog marks 1.20 `unverified`, so the Phase 1c intro's check applies, and a 1.20 that ships as `notBuilt(id, 'paper')` leaves `1.20:roc` null for peers.
+- **1.20** (needs `quote`): its figures `ebitEv` and `roc` compute for any company whose type supplies EBIT and current assets (not a bank, insurer, lender or broker, or REIT: Task 15's reads rule), a peer included. With the peers block ok, `ranks` holds their ranks. Without it, the figures stay and `ranks` gives the reason. Its `value` is `ebitEv`. The catalog marks 1.20 `unverified`, so the Phase 1c intro's check applies, and a 1.20 that ships as `notBuilt(id, 'paper')` leaves `1.20:roc` null for peers.
 - **3.14** (needs `peers`): the ranks of 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10 against the peers, as a table. Its `value` is the count of legs ranked.
 - **3.26** computes its five-lag slopes for any company. With the peers block ok, it ranks `3.12:rdToSales`. Outside the top third it is `na` ("n/a: R&D ÷ sales is outside the top third of N peers"). Inside it, the row shows its slopes. Without peers, the slopes show and the reason reads "top-third cut unavailable: {peers reason}".
 
@@ -2277,6 +2367,9 @@ export function computePeerFigures(
 - Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS and BVPS rebuilt per B2 (the DPS series is `not_built`, "arrives in P2": catalog 5.1 and 5.2 read the payment record), plus `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
   - 5.8 uses its payout inline (`commonDividendsPaid ÷ netIncome`), since 7.8 is P2.
   - 5.1's FCF-per-share series is `na` for a bank, lender_broker or insurer (§19 item 7; Task 8).
+  - For a REIT, 5.1's and 5.2's EPS series is `not_built`, "FFO per share arrives in P2", since the catalog swaps in FFO per share (7.20, P2); their EBIT, FCF and FCF-per-share series are `na` (`legFigures` and `legRows: ['B11']`).
+  - 5.3's and 5.4's FCF legs are `na` for a REIT, a bank, a lender_broker and an insurer, and 5.6's and 5.7's EPS legs for a REIT (`legRows: ['B11']`, `legFigures: ['gaapEarnings']`); their revenue and SBC legs compute.
+  - 5.8 declares `legRows: ['3.3', '6.6']` and `definitions: ['7.8']` (its payout is inline).
 - `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.17 (P2).
 
 - [ ] **Step 1: Write the failing tests:**
@@ -2288,6 +2381,8 @@ export function computePeerFigures(
   - `5.5 flags years with acquisitions above 5% of revenue`.
   - `5.7 compares the same quarter a year earlier; semi-annual compares halves`.
   - `5.1 for a bank: the FCF-per-share series is na, EPS and BVPS compute`.
+  - `5.1 for a REIT: EPS is not_built "FFO per share arrives in P2", EBIT, FCF and FCF per share are na, revenue and BVPS compute`.
+  - `a REIT's 5.3, 5.4, 5.6 and 5.7: the revenue and SBC legs compute; the FCF and EPS legs are na`, and `a bank's 5.3 and 5.4: the FCF legs are na`.
 - [ ] **Step 2:** Turn the todo into `it('every P1 row has a computer', …)` in `catalog.test.ts`.
 - [ ] **Step 3: Run them.** `npx vitest run src/__tests__/stocks`. Expected: FAIL.
 - [ ] **Step 4: Implement it.**
@@ -2479,7 +2574,7 @@ export async function selectPeers(
 - **Peers' finance leases.** Each kept peer's `getFinanceLeaseFacts(cik, 'recent')` (Task 4b), then `applyFinanceLeases` (Task 13b), so its B4, net debt and EV count finance leases the way the subject's do.
   - The peer's CIK comes from its screener row when As found 1a shows the row carries one, else from Task 11's `ciksForTickers`, called once per lookup for every kept peer that lacks one, so `company_tickers.json` is read and parsed once, not once per peer.
   - With no CIK, or when the fetch throws, the peer is kept: `applyFinanceLeases(…, { unavailable })` makes its debt-based figures null, so it drops out of those ranks only (`figureValue` is null unless the figure is ok). The labels gain `"{N} peers without EDGAR finance leases: left out of the debt and EV ranks"` when N > 0.
-  - These requests run through the shared EDGAR limiter: at most 4 per peer, 112 for 28 peers, about 14 s at 8 a second on a cold lookup. Task 33 measures it.
+  - These requests run through the shared EDGAR limiter: at most 5 per peer, 140 for 28 peers, about 17.5 s at 8 a second on a cold lookup. Every type requests `AssetsCurrent`: from P2, catalog 10.0's statement test reads it for every company (no `AssetsCurrent` and a `Deposits` tag means bank), and a cached copy then serves whatever type the company reads as. Task 33 measures it.
 - **Peers' splits.** Each peer's `/splits` comes through the raw cache (12 h). `detectSplitAdjustment` runs on each series with `todayShares = { count: marketCap ÷ price, asOf: null }`, then `applyShareAdjustments`. A peer that split within its 8 quarters gets the same correction as a subject, so its per-share figures aren't off by the split factor.
 - **A peer that fails is dropped.** It is left out, and the next nearest candidate takes its place, counting toward the 28, when:
   - its statements or splits fetch throws an `FmpError`;
@@ -2799,7 +2894,7 @@ export const SETTINGS_BOUNDS = {
 } as const;
 export type SettingsPatch =
   | { field: 'hurdleRate'; value: number }
-  | { field: 'marginOfSafety'; value: number }; // Phase 3 adds { field: 'dcf'; symbol; value }
+  | { field: 'marginOfSafety'; value: number | null }; // null clears the override. Phase 3 adds { field: 'dcf'; symbol; value }
 export interface SettingsResponse {
   settings: StockSettings;
   stored: boolean; // false until some setting has been saved
@@ -2819,8 +2914,8 @@ export async function writeSetting(
 - Both use `limiterRedis` from `api/_lib/redis.ts`, never `redis`. The page computes nothing until the first settings read answers, so a hung Redis must give up within 1.5 s, not after the default client's retries (about 64 s in the 2026-09-29 outage, per the `limiterRedis` docblock).
 - **`readSettings`** makes one `limiterRedis.hgetall(SETTINGS_KEY)` call.
   - `null`, Upstash's answer for a missing key (not `{}`), gives `{ settings: DEFAULT_SETTINGS, stored: false }`.
-  - Each known field is checked on its own: a number, or a string of one, within `SETTINGS_BOUNDS`. The client JSON-parses only safe integers (`deserialize4` in `@upstash/redis` 1.41.1), so `"0"` arrives as 0 and `"0.12"` as the string `"0.12"`. A field that fails takes its default and is logged with `logger.warn`. A field the code doesn't know is ignored. `stored` is true when the hash exists.
-- **`writeSetting`** makes one request, `limiterRedis.multi().hset(SETTINGS_KEY, { [field]: String(value) }).hgetall(SETTINGS_KEY).exec()`, and reads the `hgetall` result with the same field checks as `readSettings` (one shared function). A save that landed is never answered 503 by a failed read-back. It writes only that field.
+  - Each known field is checked on its own: a number, or a string of one, within `SETTINGS_BOUNDS`. The client JSON-parses only safe integers (`deserialize4` in `@upstash/redis` 1.41.1), so `"0"` arrives as 0 and `"0.12"` as the string `"0.12"`. A missing `marginOfSafety` reads `null`, its default. A field that fails takes its default and is logged with `logger.warn`. A field the code doesn't know is ignored. `stored` is true when the hash exists.
+- **`writeSetting`** makes one request, `limiterRedis.multi().hset(SETTINGS_KEY, { [field]: String(value) }).hgetall(SETTINGS_KEY).exec()` (for a margin of `null`, `hdel(SETTINGS_KEY, 'marginOfSafety')` in place of the `hset`), and reads the `hgetall` result with the same field checks as `readSettings` (one shared function). A save that landed is never answered 503 by a failed read-back. It writes only that field.
 - **`/api/stocks/settings`** follows `api/panel-prefs.ts`'s shape: `metrics.request('/api/stocks/settings')`; a method other than GET or PUT answers 405; `guardOwnerEndpoint` for both; `rejectIfRateLimited(req, res, 'stocks-settings', 30)`; `Cache-Control: no-store`.
   - GET → 200 with `readSettings()`.
   - PUT → `settingsPatchSchema.safeParse(req.body)` with `respondIfInvalid` (400, nothing written), then 200 with `writeSetting(…)`.
@@ -2836,6 +2931,8 @@ export async function writeSetting(
     - `readSettings: a Redis error throws`;
     - `writeSetting: one multi with an hset of that field only and an hgetall, and one exec; answers the whole set, stored true`;
     - `writeSetting: exec rejecting throws`;
+    - `writeSetting: a margin of null makes one multi with an hdel of marginOfSafety and an hgetall; the answer's margin is null`;
+    - `readSettings: a hash with no marginOfSafety → null`;
     - `readSettings and writeSetting call limiterRedis, never redis`.
   - **Endpoint tests,** in `endpoint-stocks.test.ts`:
     - `settings: guest → 401 and the store not called`;
@@ -2844,7 +2941,8 @@ export async function writeSetting(
     - `settings: rate limited → 429 and done({status:429})`;
     - `settings: GET → 200 with the set and no-store`;
     - `settings: PUT { field: 'hurdleRate', value: 0.12 } → writeSetting with it, 200 with the set`;
-    - `settings: PUT with a hurdle of 0.5, a margin of -0.1, an unknown field or no value → 400, nothing written`;
+    - `settings: PUT { field: 'marginOfSafety', value: null } → writeSetting with it, 200`;
+    - `settings: PUT with a hurdle of 0.5 or null, a margin of -0.1, an unknown field or no value → 400, nothing written`;
     - `settings: the store throws on GET or PUT → 503 settings_unavailable, logged and counted`;
     - `rejectIfRateLimited called with 'stocks-settings', 30`.
 - [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-settings.test.ts api/__tests__/endpoint-stocks.test.ts api/__tests__/botid-protect-sync.test.ts`. Expected: FAIL.
@@ -3073,6 +3171,7 @@ export function useStockSettings(): {
 
 - It reads `/api/stocks/settings` on mount and on each `visibilitychange` to `visible`, unless a save is in flight or waiting. A new read aborts the one in flight; unmount aborts it and removes the listener, and never touches a save (below). A read with no answer after 5 s is aborted and counts as failed.
 - **Only the first read sets `'loading'`.** A later read keeps `status`, `settings` and `stored` as they are until it answers. A good answer sets `'ok'`; a failure sets `'error'`.
+- `settingsResponseSchema` takes the margin as a number within `SETTINGS_BOUNDS` or `null` (none set, so a never-saved hash answers `null`), and the hurdle as a number only.
 - A 200 must pass `settingsResponseSchema`; a failure calls `captureUnlessAuth` once, through `claimReport`. A schema failure, an HTTP error, a body that isn't JSON, a network failure or the 5 s timeout counts as a failure. A later good read clears it.
 - **The browser copy.** Every 200 that carries the whole set, from a read or a save, is written to `localStorage` under `stocks:settings-cache:v1`, by a small writer in `useStockSettings.ts` that the save queue also calls. The copy is read back through the settings part of `settingsResponseSchema`: a copy that fails (corrupt, or an older shape) counts as no copy. On `'error'`, `settings` is that copy (`fromBrowser: true`), or `DEFAULT_SETTINGS` when there is none.
 - An answer whose values equal the settings in use, field by field, keeps the same `settings` object, so `useStockMetrics` doesn't recompute.
@@ -3088,6 +3187,7 @@ export function useStockSettings(): {
   - `a 503 with a cached copy → error, the cached settings, fromBrowser true`.
   - `a failed read with no cache → error, the defaults, fromBrowser false`.
   - `a schema failure → error and one Sentry capture`.
+  - `a 200 with marginOfSafety null → ok, settings.marginOfSafety null, no Sentry capture`.
   - `a 200 whose body isn't JSON → error`.
   - `a read with no answer after 5 s → error with the browser's copy` (fake timers).
   - `every 200, from a read or a save, writes the cache; a later good read clears the error`.
@@ -3234,7 +3334,7 @@ export function RecentList(props: {
   - the state and its reason;
   - `figures`.
     Escape closes it, and focus returns to the row.
-- **`SettingsMenu`** (⚙) takes the `useStockSettings` result and holds the hurdle rate and the margin of safety as percentages, with `min` and `max` from `SETTINGS_BOUNDS`. The DCF edits read "arrive in P3".
+- **`SettingsMenu`** (⚙) takes the `useStockSettings` result and holds the hurdle rate and the margin of safety as percentages, with `min` and `max` from `SETTINGS_BOUNDS`. The DCF edits read "arrive in P3". A margin of `null` reads "By uncertainty (catalog 2.23)" over an empty field: typing one sets the override, and a "Use uncertainty" button, shown while one is set, sends `{ field: 'marginOfSafety', value: null }` (owner, 2026-12-22).
   - A field saves on Enter or when it loses focus, not on each keystroke, by calling `save({ field, value })` with the percentage as a fraction. A value outside the bounds, an empty field or anything that isn't a number isn't sent: the field shows the allowed range. A field left unchanged sends nothing.
   - With status `'ok'`, `stored: false` shows "Using the defaults". `saveError` shows under the fields.
   - While status is `'loading'`, the fields are disabled and the menu says "Loading settings".
@@ -3252,6 +3352,7 @@ export function RecentList(props: {
   - `a hurdle of 45 isn't sent, and the field shows 1–30%`.
   - `an empty hurdle field and a blur with no change send nothing`.
   - `ok with stored false shows "Using the defaults"; saveError shows under the fields`.
+  - `a null margin reads "By uncertainty (catalog 2.23)" with no "Use uncertainty" button; with a margin set, "Use uncertainty" calls save({ field: 'marginOfSafety', value: null })`.
   - `status error disables the fields, names the copy in use, and Retry calls retry; with stored false it doesn't say "Using the defaults"`.
   - `status loading disables the fields and says "Loading settings"`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/metric-drawer.test.tsx`. Expected: FAIL.
@@ -3429,4 +3530,9 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **Own-history percentiles use a daily series** (each day's close against the figures in force that day). The owner chose this on 2026-12-17.
 - **Fixtures are synthetic**, and `cases.json` holds classification flags only.
 - **Phase 1 waits for the settings** though no Phase 1 row reads them. The wait is bounded (about 3 s in a Redis outage, 5 s at most), Phase 3's rows need it, and building it now means its shape never changes.
+- **What a row reads is declared, not parsed** (catalog §18's rule). The catalog's cells cite some ids for a definition only (1.13 cites 1.1 for EPS), so a rule worked out from the cells would turn off an unprofitable company's earnings yield. Task 15's `reads.test.ts` makes each cited id a read, a leg's read or a definition.
+- **Whether a fee business has a classified balance sheet comes from EDGAR** (`AssetsCurrent` at the newest `Assets` end, Task 13b), since FMP fills `totalCurrentAssets` for filers that have none. With EDGAR's facts unavailable, the business reads as classified.
+- **When Phase 3 builds 2.6, B13 goes under its `legRows`**, since §18 gives fee businesses the FCFF DCF: a fee business without current assets divides its sales-to-capital by B14, invested capital from the financing side (owner, 2026-12-22).
+- **Capex alone isn't a ruled figure.** FCF in any form is (B11, B12, `freeCashFlow`), so a bank's capex rows still compute.
+- **A REIT's 5.1 and 5.2 EPS series wait for FFO per share** (P2) rather than show GAAP EPS, as the catalog swaps them.
 - **Task 24b touches 9 files and Task 24c 8** (code, config and tests), past CLAUDE.md's 5-file guide for a phase. Each lands whole: its store, endpoint, schema and `protect` entries are tested together, and the owner treats the guide as soft for a change that only works whole.
