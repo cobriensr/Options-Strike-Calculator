@@ -334,6 +334,8 @@ docker run --rm -v "<worktree>/sidecar:/sidecar" -w /sidecar python:3.12-slim sh
 git add sidecar/tests/fixtures/takeit/generate_fixture.py sidecar/tests/fixtures/takeit/xgb-3.2.0_classifier.json sidecar/tests/fixtures/takeit/xgb-3.2.0_golden.json sidecar/tests/fixtures/takeit/xgb-3.4.1_classifier.json sidecar/tests/fixtures/takeit/xgb-3.4.1_golden.json sidecar/tests/test_takeit_real_model.py sidecar/tests/test_takeit_schema_parity.py sidecar/tests/test_takeit_version_rule.py .github/workflows/ci.yml && git commit -m "test(sidecar): Guard xgboost and shap upgrades with fixture models written by 3.2.0 and 3.4.1, a schema check and the version rule"
 ```
 
+**As built (2026-12-22):** the schema-parity and version-rule guards (Steps 1–2) moved to the Vitest test `api/__tests__/takeit-model-sync.test.ts`, which the local gate runs. Their pytest files and the `sidecar` CI filter paths of Step 3 are gone; the `app:` filter lists the guarded files instead. See `docs/superpowers/specs/2026-12-22-takeit-guards-in-local-gate.md`.
+
 ### Shipping Tasks 2–4 (controller steps, not an implementer task)
 
 1. **Whole-branch review.** Review Tasks 2–4 together with `code-reviewer`, Strict tier, on Sonnet, re-reviewing each fix until `pass`.
@@ -375,7 +377,7 @@ Starts after Tasks 2–4 have been live through one market session with no `load
 - Modify: `ml/README.md` ("Dependencies")
 
 **Interfaces:**
-- Consumes: Task 4's fixture naming and `test_takeit_version_rule.py`.
+- Consumes: Task 4's fixture naming and `api/__tests__/takeit-model-sync.test.ts`.
 - Produces: nothing later tasks use.
 
 - [ ] **Step 1: Confirm nothing imports joblib or sklearn.** Run `git grep -nE "^\s*(import|from) (joblib|sklearn)" -- sidecar/src`. Expected: no hits.
@@ -384,11 +386,11 @@ Starts after Tasks 2–4 have been live through one market session with no `load
   - `shap>=0.45.0` becomes `shap>=0.54.1`, with a comment: the version the 2026-12-21 parity was proven on.
   - The Phase 0 `xgboost==3.4.1` line and its comment become `xgboost>=3.4.1`. The new comment says:
     - the sidecar loads the classifier JSON, which XGBoost promises loads in the writer's version and later;
-    - the floor is at least `ml/requirements.txt`'s pin, and `tests/test_takeit_version_rule.py` enforces that;
+    - the floor is at least `ml/requirements.txt`'s pin, and `api/__tests__/takeit-model-sync.test.ts` enforces that;
     - `tests/test_takeit_real_model.py` fails a bump that changes a load or a SHAP value.
 - [ ] **Step 3: Recompile** with the command in `sidecar/requirements.txt`'s header, without `--upgrade` or `-P`. Then run `git diff -U0 sidecar/requirements.txt | grep -E '^[-+][a-z0-9]'`. Expected: no output. No pin changes, only `# via` annotations.
 - [ ] **Step 4: Edit `ml/requirements.txt` comments.**
-  - The xgboost comment states the version rule: this pin writes every Take-It JSON; the sidecar's xgboost must never be older; moving it means raising the sidecar's floor and adding a fixture in the same commit; `sidecar/tests/test_takeit_version_rule.py` fails otherwise.
+  - The xgboost comment states the version rule: this pin writes every Take-It JSON; the sidecar's xgboost must never be older; moving it means raising the sidecar's floor and adding a fixture in the same commit; `api/__tests__/takeit-model-sync.test.ts` fails otherwise.
   - Add a comment above `scikit-learn==1.8.0`: the pin is for `ml/`'s own local joblibs, and the sidecar no longer depends on it.
 - [ ] **Step 5: Edit `.github/dependabot.yml`.**
   - Delete the `/sidecar` ignores for `scikit-learn` and `xgboost`.

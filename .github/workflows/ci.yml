@@ -162,16 +162,6 @@ jobs:
               - '.github/workflows/ci.yml'
             sidecar:
               - 'sidecar/**'
-              # sidecar/tests/test_takeit_schema_parity.py reads these two files
-              # and fails when their lists of supported classifier-JSON schemas
-              # differ from the sidecar's, so an edit to either must run this job.
-              - 'api/_lib/takeit-score.ts'
-              - 'ml/src/takeit/export_model.py'
-              # sidecar/tests/test_takeit_version_rule.py reads the xgboost pin
-              # from this file and fails when the sidecar's xgboost is older or
-              # no fixture model written by that release exists, so an edit to
-              # it must run this job.
-              - 'ml/requirements.txt'
               - '.github/workflows/ci.yml'
             uw_stream:
               - 'uw-stream/**'

@@ -124,6 +124,8 @@ Files:
 - `ml/README.md` (the `src/takeit/` row of its source table);
 - the comments in `api/cron/takeit-fill-shap.ts` that say a file "would not unpickle".
 
+**As built (2026-12-22):** the schema-parity and version-rule guards moved from the two pytest files above to the Vitest test `api/__tests__/takeit-model-sync.test.ts`, which the local gate runs, and the `sidecar` paths filter additions went with them (`2026-12-22-takeit-guards-in-local-gate.md`). Steps 2 and 7 below keep the original design as history; the version rule, not yet built, names the new test.
+
 That is more than five files, which CLAUDE.md treats as a soft limit. They are one change: the loader, its fakes, and the text that describes it.
 
 1. **Fetch.** `_download_bundle(alert_type, version)` lists and fetches `takeit/{alert_type}_classifier_{version}.json`.
@@ -161,7 +163,7 @@ That is more than five files, which CLAUDE.md treats as a soft limit. They are o
    - This is the guard. A Dependabot bump of xgboost or shap that cannot load a 3.2.0-written model, or that moves a SHAP value or a top-3, fails CI.
    - **Two fixtures ship in Phase 2:** one written by 3.2.0, the writer of the live models, and one written by 3.4.1, `ml/`'s pin since Phase 0 and so the writer of the next retrain.
    - **Fixtures are added, never replaced.** When `ml/`'s xgboost pin moves, a fixture written by the new pin is added in the same commit. Old models stay in Blob, so their fixtures stay too.
-   - **`test_takeit_version_rule.py` enforces the version rule** (Phase 3). It reads `ml/requirements.txt`'s xgboost pin and asserts two things: the pin is no newer than the installed xgboost, and a fixture written by the pin exists. The `sidecar` CI paths filter adds `ml/requirements.txt`, so a pin bump alone runs it.
+   - **`api/__tests__/takeit-model-sync.test.ts` enforces the version rule** (Phase 3). It reads `ml/requirements.txt`'s xgboost pin and asserts two things: the pin is no newer than the xgboost `sidecar/requirements.txt` locks, and a fixture written by the pin exists. The local gate runs it when `ml/requirements.txt` changes, and CI's `app:` paths filter lists that file, so a pin bump alone runs it.
 8. **Before the push, a read-only parity run against production models:**
    - It uses Phase 2's `load_bundle` against Blob, and the joblib for comparison, on 2,000 recent v2026-05-16 rows per type.
    - It must show SHAP max |diff| 0 and no top-3 difference. This bit-identical bar is for this migration only (see Anti-goals).
@@ -196,7 +198,7 @@ Files: `sidecar/requirements.in`, its compiled `sidecar/requirements.txt`, `ml/r
   - That only bites if the PR's CI is read first. `sidecar/README.md` "Dependencies" says these PRs are applied on main by hand. It gains one sentence: apply a sidecar Dependabot PR only after its CI on GitHub is green, because a local gate on a venv that was not reinstalled tests the old versions.
 - **`ml/` and the version rule.**
   - The rule: **`ml/`'s xgboost pin is never newer than the sidecar's locked xgboost.** XGBoost promises a model loads in its own and later versions, not earlier ones, so every reader must be at least as new as the writer.
-  - When `ml/`'s pin moves, in the same commit: raise the sidecar's floor to at least the new pin, and add a fixture written by it (Phase 2 step 7). `test_takeit_version_rule.py` fails a commit that forgets either.
+  - When `ml/`'s pin moves, in the same commit: raise the sidecar's floor to at least the new pin, and add a fixture written by it (Phase 2 step 7). `api/__tests__/takeit-model-sync.test.ts` fails a commit that forgets either.
   - `ml/requirements.txt` keeps its exact xgboost pin and its Dependabot ignore, so the writer moves only by hand. Its comment states the rule above, in place of the pickle reason Phase 0 gave.
   - It keeps the `scikit-learn==1.8.0` pin, and gains a comment: the pin is for `ml/`'s own local joblibs, and the sidecar no longer depends on it.
 - **Stale text Phase 3 also fixes.**
@@ -244,7 +246,7 @@ Files: `scripts/upload_takeit_bundles.mjs`, `docs/runbooks/takeit-rollback.md`. 
   - the schema parity test and CI filter (step 2);
   - goldens computed on the served stack (step 7);
   - the boot warm-up (Phase 2 step 10, Rollout). It replaces a manual smoke request, per the owner's automate-don't-operate rule;
-  - the version rule (Phase 3), enforced by `test_takeit_version_rule.py`, with a 3.4.1 fixture beside the 3.2.0 one.
+  - the version rule (Phase 3), enforced by `api/__tests__/takeit-model-sync.test.ts`, with a 3.4.1 fixture beside the 3.2.0 one.
 
 ## Constants
 
