@@ -108,7 +108,8 @@ jobs:
               - 'ml/src/pin_analysis.py'
               # scripts/_lib/nightly-push-window.test.mjs reads the image's
               # Dockerfile, the cron literal in main.py and the seconds in
-              # constants.py, and runs the real .githooks/pre-push.
+              # constants.py. It and scripts/_lib/pre-push.test.mjs run the
+              # real .githooks/pre-push.
               - 'nightly/Dockerfile'
               - 'nightly/src/main.py'
               - 'nightly/src/constants.py'

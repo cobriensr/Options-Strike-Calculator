@@ -51,6 +51,7 @@ const REVIEW_STEPS = PACKAGE_JSON.scripts['review:steps'];
 const ALL_STAGES = STAGES.map(({ id }) => id);
 
 const NIGHTLY_TEST = 'scripts/_lib/nightly-push-window.test.mjs';
+const PRE_PUSH_TEST = 'scripts/_lib/pre-push.test.mjs';
 const DEPLOY_GATE_TEST = 'scripts/_lib/deploy-gate.test.mjs';
 const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
 const FOMC_TEST = 'api/__tests__/fomc-schedule.test.ts';
@@ -565,7 +566,7 @@ describe('rulesFor', () => {
     [['nightly/Dockerfile'], [NIGHTLY_TEST]],
     [['nightly/src/main.py'], [NIGHTLY_TEST]],
     [['nightly/src/constants.py'], [NIGHTLY_TEST]],
-    [['.githooks/pre-push'], [NIGHTLY_TEST]],
+    [['.githooks/pre-push'], [NIGHTLY_TEST, PRE_PUSH_TEST]],
     [
       ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'],
       ['api/__tests__/cron-schedules.test.ts'],
@@ -683,7 +684,7 @@ describe('buildPlan', () => {
   it('puts the rule tests before the scripts/_lib/ prefix', () => {
     expect(planFor(['.githooks/pre-push', 'scripts/a.mjs'])).toMatchObject({
       areas: ['scripts'],
-      extraTests: [NIGHTLY_TEST, 'scripts/_lib/'],
+      extraTests: [NIGHTLY_TEST, PRE_PUSH_TEST, 'scripts/_lib/'],
     });
   });
 

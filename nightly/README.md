@@ -202,12 +202,16 @@ is never counted against that day; a kill that gives the run no chance to clean 
 (out of memory, SIGKILL) is counted as one failed session of it by the next run (see
 "The derive failure memory").
 
-**Push guard.** `.githooks/pre-push` (`scripts/nightly-push-window.mjs`) refuses a push
-to main that changes a file the image is built from during 07:15 to 12:30 UTC, and
-`NIGHTLY_PUSH_WINDOW_OK=1 git push` passes one push. It does not enforce the 15:00 CT rule,
-and it needs `git config core.hooksPath .githooks` once per clone. A clone that has not
-fetched origin's main is told to `git fetch origin`, rebase and push again. With no `node`
-on the hook's PATH it prints a line and lets the push through.
+**Push guard.** `.githooks/pre-push` runs `scripts/pre-push.mjs`, which runs this guard
+(`scripts/_lib/nightly-push-window.mjs`) and then the uw-stream one. This guard refuses a
+push to main that changes a file the image is built from during 07:15 to 12:30 UTC.
+Every pushed commit counts, a merge's changes against its first parent included, and a
+refusal over a merge says to rebase onto origin/main instead of merging.
+`NIGHTLY_PUSH_WINDOW_OK=1 git push` passes one push, only with the owner's go for that
+push. It does not enforce the 15:00 CT rule, and it needs
+`git config core.hooksPath .githooks` once per clone. A clone that has not fetched
+origin's main is told to `git fetch origin`, rebase and push again. With no `node` on the
+hook's PATH it prints one line and lets the push through, with both guards skipped.
 
 ## Env vars
 

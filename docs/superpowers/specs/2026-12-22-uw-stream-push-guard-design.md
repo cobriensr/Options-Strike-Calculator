@@ -226,6 +226,7 @@ This phase adds:
 - `.github/workflows/ci.yml`: the paths-filter comment that names `nightly-push-window.test.mjs` as the test that runs the real hook names `pre-push.test.mjs` too.
 - `scripts/_lib/clock-preload.fixtures.mjs`: its header comment names the uw-stream break and the new test file.
 - `scripts/_lib/gate-plan.mjs`: the `why` text of the `.githooks/pre-push` rule. This edit makes this phase's gate a full one. It goes last for that reason.
+- This spec's open question 3: its last sentence, corrected once the push-scan-from-origin-main spec landed.
 - `uw-stream/README.md` is not part of this phase, because an edit there redeploys. Its 16:00–17:00 wording sits in the held commit `a45823aae` (branch `docs/uw-stream-push-window`), which is not pushed yet. That commit moves to 16:45 before it goes out, in the break.
 - This phase touches 7 files, all docs or comments, over the 5-file guideline, which the owner treats as soft.
 
@@ -255,9 +256,29 @@ None: no table, migration, env var in `env.ts`, or API. `UW_STREAM_PUSH_WINDOW_O
 
 1. **Holidays.** Default: leave them out. The guard can only over-refuse on a holiday, and the override covers it, with the owner's go.
 2. **Sidecar.** Default: not in this work. If wanted, it becomes a third guard in `PUSH_GUARDS`, with its own spec line.
-3. **A checkout cut before the hook lands runs its old `pre-push`.** Git runs the hook file in the working tree of the checkout that runs `git push`. A push to main must fast-forward `origin/main`, which by then holds the new hook. So a worktree that rebases or merges before pushing its HEAD already runs the new hook. The gap is a push of a ref other than the checked-out HEAD from an old checkout. Default: accept it, as the nightly guard does. A shared config hook, like the push scan, would cover it, but it ties every push to the main folder's copy of the guard.
+3. **A checkout cut before the hook lands runs its old `pre-push`.** Git runs the hook file in the working tree of the checkout that runs `git push`. A push to main must fast-forward `origin/main`, which by then holds the new hook. So a worktree that rebases or merges before pushing its HEAD already runs the new hook. The gap is a push of a ref other than the checked-out HEAD from an old checkout. Default: accept it, as the nightly guard does. A shared config hook, like the push scan, would cover it. The push-scan-from-origin-main spec (2026-12-22) shows such a hook can run `origin/main`'s copy instead of the main folder's, and the owner kept this default anyway (2026-12-22).
 
 Decided after review 1 (owner, 2026-12-22):
 
 - **Who may set the override:** only with the owner's go, each time. See "The override" and Phase 6.
 - **When the window closes:** 16:45 CT, on the weekday edge and the Sunday edge. See "The window".
+
+## As built
+
+Commits by phase:
+
+- Phases 1 and 2: `905de7d6b`, `3a8b924a0`, `08fcbf192`.
+- Phase 3: `8536fb315`, `da1e19fff`.
+- Phase 4a: `dc354d12b`.
+- Phase 4b: `de47aee37` (the feature) and `be5111435` (its review fixes).
+- Phase 5: two commits, the rename of `pushedPaths`' parameter to `pushText` ("Name pushedPaths' parameter pushText, as the guards do") and the docs commit that adds this section.
+- Phase 6: local-only. The hook and its test are in the local-only `.claude` history and the soft-deny entry is in `~/.claude/settings.json`, so it has no public SHA.
+
+Where the build differs from the text above:
+
+- Phase 4a: nightly's `main` is synchronous. It had awaited only the stream read, which the entry now does.
+- Phase 4b: a stdin that cannot be read refuses the push, in or out of either window, with one `pre-push:` line, and runs no guard. "The entry" does not say this. It is recorded here so it is not later undone as an oversight.
+- Phase 4b touched 11 files, not the 9 its section counts: a shared test fixture (`push-repo.fixtures.mjs`) and a comment-only fix in `uw-stream-push-window.test.mjs`.
+- Phase 5: the docs commit touches 9 files, not 7: `gate-plan.test.mjs` and this spec's status lines are the two more. Its `.githooks/pre-push` rule in `gate-plan.mjs` also gains `pre-push.test.mjs` in `tests`, not only a new `why`. Phase 4b left `tests` alone to avoid a full gate, and that reason went once this phase edited the file anyway.
+- Phase 6: `env` and `export` count only at the start of a command, or after assignment, `env` or `export` words. That is narrower than "right after `env `" on purpose, so a message that mentions such an assignment mid-sentence gets no prompt. The hook's header lists the known gaps (a command before `env`, such as `sudo`; quoted names; `eval`).
+- Phase 6: the current Claude Code docs (checked 2026-12-23) say a hook's "ask" normally reaches the prompt in auto mode, which "The override" says it may not. The soft-deny entry stays as a second guard.

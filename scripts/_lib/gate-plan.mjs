@@ -275,8 +275,11 @@ export const RULES = Object.freeze(
     },
     {
       pattern: '.githooks/pre-push',
-      tests: ['scripts/_lib/nightly-push-window.test.mjs'],
-      why: 'nightly-push-window.test.mjs checks the hook file and its mode',
+      tests: [
+        'scripts/_lib/nightly-push-window.test.mjs',
+        'scripts/_lib/pre-push.test.mjs',
+      ],
+      why: 'pre-push.test.mjs checks the hook file and its mode, and it and nightly-push-window.test.mjs push through it',
     },
     {
       pattern: 'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',
