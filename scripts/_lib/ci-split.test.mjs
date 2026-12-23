@@ -776,27 +776,126 @@ describe('.github/workflows/ci.yml against review:steps', () => {
   });
 });
 
-// The `changes` job's `app` path filter, read as the lines between its `app:`
-// key and the next filter's: a pull request that edits only the scripts Vitest
-// config must still run the scripts-vitest job, which the app filter starts.
-describe('.github/workflows/ci.yml app path filter', () => {
-  const lines = CI_YML.split(/\r?\n/);
-  const start = lines.indexOf('            app:');
-  const end = lines.indexOf('            ml:');
-  const app = lines
-    .slice(start + 1, end)
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('- '));
+// The `changes` job's `app` path filter, read once as the lines between its
+// `app:` key and the next filter's. APP_FILTER_LINES keeps each as written
+// (`- 'src/**'`); APP_FILTER holds the patterns alone, unquoted.
+const CI_LINES = CI_YML.split(/\r?\n/);
+const APP_FILTER_START = CI_LINES.indexOf('            app:');
+const APP_FILTER_END = CI_LINES.indexOf('            ml:');
+const APP_FILTER_LINES = CI_LINES.slice(APP_FILTER_START + 1, APP_FILTER_END)
+  .map((line) => line.trim())
+  .filter((line) => line.startsWith('- '));
+const APP_FILTER = APP_FILTER_LINES.map((line) =>
+  unquote(line.slice(2).trim()),
+);
 
+// A pull request that edits only the scripts Vitest config must still run the
+// scripts-vitest job, which the app filter starts.
+describe('.github/workflows/ci.yml app path filter', () => {
   it('is found, between its own key and the ml filter', () => {
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    expect(app).toContain("- 'src/**'");
+    expect(APP_FILTER_START).toBeGreaterThan(-1);
+    expect(APP_FILTER_END).toBeGreaterThan(APP_FILTER_START);
+    expect(APP_FILTER_LINES).toContain("- 'src/**'");
   });
   it('lists the scripts Vitest config right after the shard config', () => {
-    const at = app.indexOf("- 'vitest.shard.config.ts'");
+    const at = APP_FILTER_LINES.indexOf("- 'vitest.shard.config.ts'");
     expect(at).toBeGreaterThan(-1);
-    expect(app[at + 1]).toBe("- 'vitest.scripts.config.ts'");
+    expect(APP_FILTER_LINES[at + 1]).toBe("- 'vitest.scripts.config.ts'");
+  });
+});
+
+// On a pull request the app jobs, which run the Vitest guard tests, start only
+// when a changed file matches the `app:` filter. ci.yml's own comment, "The
+// files below are read by a Vitest test (the `guarded` drift guards)", lists
+// those files by hand, so this block fails when one of AREA_PATTERNS.guarded
+// has no entry there: without it, deleting an entry would quietly stop pull
+// requests from running that guard.
+//
+// An entry covers a pattern in two cases only: the strings are equal, or the
+// entry is `<prefix>/**`, the prefix holds no glob character and the pattern
+// sits under `<prefix>/`. A glob is never matched against another glob as a
+// path (`a/*` matches the string `a/**` but not the path `a/b/c`), and no
+// matcher is imported. When the check is unsure it fails, and the author adds
+// a literal entry.
+const DEEP_SUFFIX = '/**';
+const GLOB_CHARS = /[*?[\]{}!]/;
+
+/** Whether one `app:` filter entry covers one guarded pattern. */
+function filterCovers(entry, pattern) {
+  if (entry.startsWith('!')) return false;
+  if (entry === pattern) return true;
+  if (!entry.endsWith(DEEP_SUFFIX)) return false;
+  const prefix = entry.slice(0, -DEEP_SUFFIX.length);
+  return !GLOB_CHARS.test(prefix) && pattern.startsWith(`${prefix}/`);
+}
+
+/** The guarded patterns that no entry covers, in the order given. */
+function uncoveredGuarded(guarded, entries) {
+  return guarded.filter(
+    (pattern) => !entries.some((entry) => filterCovers(entry, pattern)),
+  );
+}
+
+describe('.github/workflows/ci.yml app path filter against the guarded area', () => {
+  it('has a guarded area to check', () => {
+    expect(AREA_PATTERNS.guarded.length).toBeGreaterThan(0);
+  });
+  it('covers every guarded pattern', () => {
+    expect(uncoveredGuarded(AREA_PATTERNS.guarded, APP_FILTER)).toEqual([]);
+  });
+  // Drops every entry that covers the pattern, as deleting its line would, and
+  // expects the check to name it. toContain, not toEqual([pattern]): a broad
+  // entry that covers two patterns drops both.
+  it.each(AREA_PATTERNS.guarded)(
+    'names %s once its entry is gone',
+    (pattern) => {
+      const kept = APP_FILTER.filter((entry) => !filterCovers(entry, pattern));
+      expect(kept.length).toBeLessThan(APP_FILTER.length);
+      expect(uncoveredGuarded(AREA_PATTERNS.guarded, kept)).toContain(pattern);
+    },
+  );
+  it('lists the patterns it finds uncovered in the order given', () => {
+    expect(uncoveredGuarded(['b/x', 'a/y', 'c/z'], ['a/**'])).toEqual([
+      'b/x',
+      'c/z',
+    ]);
+  });
+
+  it.each([
+    ['an equal string', 'src/**', 'src/**'],
+    ['an equal literal', 'nightly/Dockerfile', 'nightly/Dockerfile'],
+    [
+      'a file under a directory entry',
+      '.github/**',
+      '.github/workflows/ci.yml',
+    ],
+    ['a glob under a directory entry', 'ml/data/takeit/**', 'ml/data/takeit/*'],
+  ])('filterCovers covers %s', (_what, entry, pattern) => {
+    expect(filterCovers(entry, pattern)).toBe(true);
+  });
+  it.each([
+    [
+      'a name that only starts like the directory',
+      '.github/**',
+      '.githubx/a.yml',
+    ],
+    ['a single-star entry over a deeper path', 'ml/*', 'ml/a/b.py'],
+    ['a negated entry', '!ml/**', 'ml/a.py'],
+    ['a negated entry equal to the pattern', '!ml/a.py', '!ml/a.py'],
+    ['a glob in the prefix', 'ml/*/**', 'ml/x/y.py'],
+    ['two different literals', 'ml/a.py', 'ml/b.py'],
+    ['a file entry over a path under its stem', 'src/ab.ts', 'src/ab/x.ts'],
+    ['a directory entry over the bare directory name', 'ml/data/**', 'ml/data'],
+    [
+      'a deeper directory entry over a shallower glob',
+      'ml/data/takeit/**',
+      'ml/data/*',
+    ],
+  ])('filterCovers does not cover %s', (_what, entry, pattern) => {
+    expect(filterCovers(entry, pattern)).toBe(false);
+  });
+  it.each([...'*?[]{}!'])('filterCovers rejects %s in the prefix', (char) => {
+    expect(filterCovers(`ml/${char}x/**`, `ml/${char}x/y.py`)).toBe(false);
   });
 });
 
