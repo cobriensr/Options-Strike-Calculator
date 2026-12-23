@@ -1,0 +1,1024 @@
+"""The research ledger's write-once store, its constants and its env-file reader.
+
+Every store test runs the real `LedgerStore` against `ledger_fakes.FakeS3`, an
+in-memory S3 with R2's lock behaviour. Nothing here reaches R2.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import subprocess
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+)
+from ledger_fakes import (
+    CLOCK_START,
+    LOCK_CODE,
+    FakeS3,
+    client_error,
+    ledger_store,  # noqa: F401
+    make_store,
+)
+
+import research_ledger.store as rl_store
+from research_ledger import constants, envfiles
+from research_ledger.store import (
+    LedgerConflict,
+    LedgerIntegrityError,
+    LedgerKeyError,
+    LedgerStore,
+    LedgerUnavailable,
+)
+
+ML_ROOT = Path(__file__).resolve().parents[1]
+RUN_ID = "20261222T231500123Z-1a2b3c4d"
+KEY = f"research-ledger/runs/demo-study/{RUN_ID}/start.json"
+SLEEP = "research_ledger.store.time.sleep"
+R2_NAMES = (
+    "R2_ENDPOINT_URL",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "R2_BUCKET_FULLTAPE",
+)
+
+
+def sha(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def operations(ledger: LedgerStore) -> dict[str, object]:
+    """Every store call that takes a key, by name, each ready to call with `key`."""
+    return {
+        "put_new": lambda key: ledger.put_new(key, b"x", content_type="text/plain"),
+        "head": ledger.head,
+        "get": ledger.get,
+        "probe_overwrite": lambda key: ledger.probe_overwrite(key, b"x"),
+        "probe_delete": ledger.probe_delete,
+        "list": ledger.list,
+    }
+
+
+# ── put_new ─────────────────────────────────────────────────────────────────
+
+
+def test_put_new_writes_once_with_the_sha256_metadata_and_if_none_match():
+    ledger, fake = make_store()
+
+    assert ledger.put_new(KEY, b"x", content_type="application/json") == "written"
+
+    stored = fake.objects[KEY]
+    assert stored.body == b"x"
+    assert stored.content_type == "application/json"
+    assert stored.metadata == {"sha256": hashlib.sha256(b"x").hexdigest()}
+    [(operation, key, kwargs)] = fake.calls
+    assert (operation, key) == ("put_object", KEY)
+    assert kwargs["IfNoneMatch"] == "*"
+    assert kwargs["Bucket"] == ledger.bucket
+
+
+@pytest.mark.parametrize(
+    "locked_prefixes",
+    [("research-ledger/",), ()],
+    ids=["409-locked", "412-unlocked"],
+)
+def test_put_new_of_the_same_body_is_already(locked_prefixes):
+    ledger, fake = make_store(locked_prefixes=locked_prefixes)
+    ledger.put_new(KEY, b"x", content_type="text/plain")
+    stamped = fake.objects[KEY].last_modified
+    fake.calls.clear()
+
+    assert ledger.put_new(KEY, b"x", content_type="text/plain") == "already"
+
+    assert [operation for operation, _, _ in fake.calls] == [
+        "put_object",
+        "head_object",
+    ]
+    assert fake.objects[KEY].last_modified == stamped  # nothing was rewritten
+
+
+@pytest.mark.parametrize(
+    "locked_prefixes",
+    [("research-ledger/",), ()],
+    ids=["409-locked", "412-unlocked"],
+)
+def test_put_new_of_a_different_body_raises_conflict(locked_prefixes):
+    ledger, fake = make_store(locked_prefixes=locked_prefixes)
+    ledger.put_new(KEY, b"FIRST-BODY-123", content_type="text/plain")
+
+    with pytest.raises(LedgerConflict) as raised:
+        ledger.put_new(KEY, b"OTHER-BODY-456", content_type="text/plain")
+
+    assert KEY in str(raised.value)
+    assert "FIRST-BODY-123" not in str(raised.value)
+    assert "OTHER-BODY-456" not in str(raised.value)
+    assert fake.objects[KEY].body == b"FIRST-BODY-123"
+
+
+def test_a_conflict_on_an_object_without_sha256_metadata_is_not_already():
+    ledger, fake = make_store()
+    fake.seed(KEY, b"x")
+    fake.objects[KEY].metadata = {}
+
+    with pytest.raises(LedgerConflict):
+        ledger.put_new(KEY, b"x", content_type="text/plain")
+
+
+def test_a_refused_write_whose_key_is_absent_is_a_conflict_not_already():
+    ledger, fake = make_store()
+    fake.fail_next("put_object", client_error(409, "OperationAborted", "PutObject"))
+
+    with pytest.raises(LedgerConflict) as raised:
+        ledger.put_new(KEY, b"x", content_type="text/plain")
+
+    assert KEY in str(raised.value)
+    assert KEY not in fake.objects
+
+
+def test_a_network_error_raises_unavailable_naming_only_the_key():
+    ledger, fake = make_store()
+    fake.fail_next("put_object", EndpointConnectionError(endpoint_url="https://x"))
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.put_new(KEY, b"x", content_type="text/plain")
+
+    message = str(raised.value)
+    assert KEY in message
+    assert "https://x" not in message
+    assert raised.value.__cause__ is None  # the original text stays out of a traceback
+    assert raised.value.__suppress_context__
+
+
+def test_an_unexpected_status_on_put_raises_unavailable_with_the_code_only():
+    ledger, fake = make_store()
+    fake.fail_next("put_object", client_error(403, "AccessDenied", "PutObject"))
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.put_new(KEY, b"body that must not be named", content_type="text/plain")
+
+    assert KEY in str(raised.value)
+    assert "AccessDenied" in str(raised.value)
+    assert "body that must not be named" not in str(raised.value)
+    assert KEY not in fake.objects
+
+
+def test_a_head_that_fails_while_confirming_a_refused_write_raises_unavailable():
+    ledger, fake = make_store(locked_prefixes=())
+    ledger.put_new(KEY, b"x", content_type="text/plain")
+    fake.fail_next("head_object", ConnectionClosedError(endpoint_url="https://x"))
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.put_new(KEY, b"x", content_type="text/plain")
+
+    assert KEY in str(raised.value)
+    assert "https://x" not in str(raised.value)
+
+
+# ── keys ────────────────────────────────────────────────────────────────────
+
+
+def test_keys_with_attachment_name_characters_are_accepted():
+    ledger, fake = make_store()
+    key = f"research-ledger/runs/demo-study/{RUN_ID}/a=b+c-1.2_x.md"
+
+    assert ledger.put_new(key, b"x", content_type="text/markdown") == "written"
+
+    assert ledger.head(key) is not None
+    assert fake.objects[key].body == b"x"
+
+
+BAD_KEYS = [
+    "other/x",
+    "other-ledger/runs/demo-study/start.json",  # long enough to hide a prefix slip
+    "Research-Ledger/runs/demo-study/start.json",
+    "research-ledger/../x",
+    "research-ledger//x",
+    "research-ledger/./x",
+    "research-ledger/a b",
+    "research-ledger/a\\b",
+]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["put_new", "head", "get", "probe_overwrite", "probe_delete", "list"],
+)
+@pytest.mark.parametrize("key", BAD_KEYS)
+def test_keys_outside_the_prefix_or_with_bad_segments_are_refused(key, operation):
+    ledger, fake = make_store()
+
+    with pytest.raises(LedgerKeyError):
+        operations(ledger)[operation](key)
+
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("key", ["", "research-ledger/", "research-ledger/runs/"])
+def test_a_key_with_no_final_name_is_refused(key):
+    ledger, fake = make_store()
+
+    for operation in ("put_new", "head", "get", "probe_overwrite", "probe_delete"):
+        with pytest.raises(LedgerKeyError):
+            operations(ledger)[operation](key)
+
+    assert fake.calls == []
+
+
+# ── head and get ────────────────────────────────────────────────────────────
+
+
+def test_head_returns_none_for_a_missing_key_and_the_info_otherwise():
+    ledger, fake = make_store()
+    assert ledger.head(KEY) is None
+
+    ledger.put_new(KEY, b"hello", content_type="text/plain")
+    info = ledger.head(KEY)
+
+    assert info is not None
+    assert info.key == KEY
+    assert info.size == 5
+    assert info.sha256 == sha(b"hello")
+    assert info.last_modified.tzinfo is not None
+    assert info.last_modified.utcoffset().total_seconds() == 0
+    assert info.last_modified == fake.objects[KEY].last_modified
+
+
+def test_head_reads_a_naive_last_modified_as_utc():
+    ledger, fake = make_store()
+    fake.seed(KEY, b"x")
+    fake.objects[KEY].last_modified = CLOCK_START.replace(tzinfo=None)
+
+    info = ledger.head(KEY)
+
+    assert info is not None
+    assert info.last_modified == CLOCK_START
+
+
+def test_head_of_an_object_without_metadata_has_no_sha256():
+    ledger, fake = make_store()
+    fake.seed(KEY, b"x")
+    fake.objects[KEY].metadata = {}
+
+    info = ledger.head(KEY)
+
+    assert info is not None
+    assert info.sha256 is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        client_error(500, "InternalError", "HeadObject"),
+        client_error(403, "403", "HeadObject"),
+        EndpointConnectionError(endpoint_url="https://x"),
+    ],
+    ids=["500", "403", "network"],
+)
+def test_a_head_that_fails_for_any_reason_but_404_raises_unavailable(error):
+    ledger, fake = make_store()
+    fake.fail_next("head_object", error)
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.head(KEY)
+
+    assert KEY in str(raised.value)
+    assert "https://x" not in str(raised.value)
+
+
+def test_get_returns_the_body_when_it_matches_its_sha256_metadata():
+    ledger, _ = make_store()
+    ledger.put_new(KEY, b"the record", content_type="application/json")
+
+    assert ledger.get(KEY) == b"the record"
+
+
+def test_get_verifies_the_sha256_metadata():
+    ledger, fake = make_store()
+    fake.seed(KEY, b"tampered body", sha256=sha(b"the original body"))
+
+    with pytest.raises(LedgerIntegrityError) as raised:
+        ledger.get(KEY)
+
+    assert KEY in str(raised.value)
+    assert "tampered body" not in str(raised.value)
+
+
+def test_get_refuses_an_object_that_carries_no_sha256_metadata():
+    ledger, fake = make_store()
+    fake.seed(KEY, b"x")
+    fake.objects[KEY].metadata = {}
+
+    with pytest.raises(LedgerIntegrityError):
+        ledger.get(KEY)
+
+
+def test_get_of_a_missing_key_raises_unavailable_naming_the_key():
+    ledger, _ = make_store()
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.get(KEY)
+
+    assert KEY in str(raised.value)
+
+
+def test_a_get_that_fails_on_the_network_raises_unavailable():
+    ledger, fake = make_store()
+    ledger.put_new(KEY, b"x", content_type="text/plain")
+    fake.fail_next("get_object", EndpointConnectionError(endpoint_url="https://x"))
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.get(KEY)
+
+    assert KEY in str(raised.value)
+    assert "https://x" not in str(raised.value)
+
+
+# ── list ────────────────────────────────────────────────────────────────────
+
+
+def test_list_pages_and_skips_underscore_segments():
+    ledger, fake = make_store()
+    run_keys = {
+        f"research-ledger/runs/demo-study/{RUN_ID[:-8]}{index:08x}/start.json"
+        for index in range(1005)
+    }
+    for key in run_keys:
+        fake.seed(key, b"{}")
+    fake.seed("research-ledger/_scratch/x.json", b"{}")
+    fake.seed("research-ledger/runs/demo-study/_tmp/x.json", b"{}")
+    assert len(fake.objects) == 1005 + 3 + 2
+
+    listed = list(ledger.list(constants.LEDGER_PREFIX))
+
+    assert {info.key for info in listed} == run_keys
+    assert len(listed) == 1005
+    assert not any(
+        part.startswith("_")
+        for info in listed
+        for part in info.key.removeprefix(constants.LEDGER_PREFIX).split("/")
+    )
+    pages = [
+        kwargs for operation, _, kwargs in fake.calls if operation == "list_objects_v2"
+    ]
+    assert len(pages) == 2
+    assert "ContinuationToken" not in pages[0]
+    assert pages[1]["ContinuationToken"]
+    assert all(info.sha256 is None and info.size == 2 for info in listed)
+    assert all(info.last_modified.tzinfo is not None for info in listed)
+
+
+def test_list_is_scoped_to_the_prefix_it_is_given():
+    ledger, fake = make_store()
+    fake.seed("research-ledger/runs/a/one/start.json", b"{}")
+    fake.seed("research-ledger/runs/b/two/start.json", b"{}")
+
+    listed = [info.key for info in ledger.list("research-ledger/runs/a/")]
+
+    assert listed == ["research-ledger/runs/a/one/start.json"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        client_error(500, "InternalError", "ListObjectsV2"),
+        EndpointConnectionError(endpoint_url="https://x"),
+    ],
+    ids=["500", "network"],
+)
+def test_a_list_that_fails_raises_unavailable_naming_the_prefix(error):
+    ledger, fake = make_store()
+    fake.fail_next("list_objects_v2", error)
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        list(ledger.list("research-ledger/runs/"))
+
+    assert "research-ledger/runs/" in str(raised.value)
+    assert "https://x" not in str(raised.value)
+
+
+# ── the lock probes ─────────────────────────────────────────────────────────
+
+
+def test_probe_overwrite_is_locked_on_409_with_the_lock_code():
+    ledger, fake = make_store()
+    canary = constants.CANARY_KEYS[0]
+
+    assert ledger.probe_overwrite(canary, b"new body") == "locked"
+
+    [(operation, key, kwargs)] = fake.calls
+    assert (operation, key) == ("put_object", canary)
+    assert "IfNoneMatch" not in kwargs  # a plain PUT, by design
+    assert fake.objects[canary].body == rl_store.canary_body(canary)
+
+
+def test_probe_overwrite_is_unlocked_when_the_overwrite_succeeds():
+    ledger, fake = make_store(locked_prefixes=())
+    canary = constants.CANARY_KEYS[0]
+
+    assert ledger.probe_overwrite(canary, b"new body") == "unlocked"
+
+    assert fake.objects[canary].body == b"new body"
+    assert len(fake.calls) == 1
+
+
+def test_probe_overwrite_is_unlocked_on_412():
+    ledger, fake = make_store()
+    fake.fail_next("put_object", client_error(412, "PreconditionFailed", "PutObject"))
+
+    assert ledger.probe_overwrite(constants.CANARY_KEYS[0], b"x") == "unlocked"
+    assert len(fake.calls) == 1
+
+
+def test_probe_counts_409_with_another_code_as_a_failed_try(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(SLEEP, sleeps.append)
+    ledger, fake = make_store()
+    fake.fail_next("put_object", client_error(409, "OperationAborted", "PutObject"))
+
+    assert ledger.probe_overwrite(constants.CANARY_KEYS[0], b"x") == "locked"
+
+    assert len(fake.calls) == 2  # the odd 409 was retried, not read as locked
+    assert sleeps == [1.0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EndpointConnectionError(endpoint_url="https://x"),
+        client_error(500, "InternalError", "PutObject"),
+        client_error(409, "OperationAborted", "PutObject"),
+        client_error(403, "AccessDenied", "PutObject"),
+    ],
+    ids=["network", "500", "409-other-code", "403"],
+)
+def test_probe_tries_three_times_then_raises_unavailable(monkeypatch, error):
+    sleeps: list[float] = []
+    monkeypatch.setattr(SLEEP, sleeps.append)
+    ledger, fake = make_store()
+    fake.fail_next("put_object", error, times=3)
+    canary = constants.CANARY_KEYS[1]
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        ledger.probe_overwrite(canary, b"x")
+
+    assert sleeps == [1.0, 2.0]
+    assert [operation for operation, _, _ in fake.calls] == ["put_object"] * 3
+    assert canary in str(raised.value)
+    assert "https://x" not in str(raised.value)
+    assert fake.objects[canary].body == rl_store.canary_body(canary)
+
+
+def test_probe_succeeds_on_the_third_try_after_two_failures(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(SLEEP, sleeps.append)
+    ledger, fake = make_store()
+    fake.fail_next(
+        "put_object", EndpointConnectionError(endpoint_url="https://x"), times=2
+    )
+
+    assert ledger.probe_overwrite(constants.CANARY_KEYS[0], b"x") == "locked"
+
+    assert sleeps == [1.0, 2.0]
+    assert len(fake.calls) == 3
+
+
+def test_probe_delete_reports_locked_only_for_a_locked_key():
+    ledger, fake = make_store()
+    canary = constants.CANARY_KEYS[0]
+    assert ledger.probe_delete(canary) == "locked"
+    assert canary in fake.objects
+
+    ledger, fake = make_store(locked_prefixes=())
+    assert ledger.probe_delete(canary) == "unlocked"
+    assert canary not in fake.objects
+
+
+def test_probe_delete_is_unlocked_on_412():
+    ledger, fake = make_store()
+    fake.fail_next(
+        "delete_object", client_error(412, "PreconditionFailed", "DeleteObject")
+    )
+
+    assert ledger.probe_delete(constants.CANARY_KEYS[0]) == "unlocked"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        client_error(409, "OperationAborted", "DeleteObject"),
+        client_error(403, "AccessDenied", "DeleteObject"),
+        EndpointConnectionError(endpoint_url="https://x"),
+    ],
+    ids=["409-other-code", "403", "network"],
+)
+def test_probe_delete_treats_any_other_error_as_a_failed_try(monkeypatch, error):
+    sleeps: list[float] = []
+    monkeypatch.setattr(SLEEP, sleeps.append)
+    ledger, fake = make_store()
+    fake.fail_next("delete_object", error, times=3)
+
+    with pytest.raises(LedgerUnavailable):
+        ledger.probe_delete(constants.CANARY_KEYS[0])
+
+    assert sleeps == [1.0, 2.0]
+    assert [operation for operation, _, _ in fake.calls] == ["delete_object"] * 3
+    assert constants.CANARY_KEYS[0] in fake.objects
+
+
+def test_canary_body_is_the_canonical_json_of_the_key():
+    key = constants.CANARY_KEYS[2]
+
+    assert rl_store.canary_body(key) == (
+        b'{"canary":"research-ledger lock check","key":"' + key.encode() + b'"}'
+    )
+
+
+def test_check_lock_is_true_only_when_all_three_canaries_are_locked():
+    ledger, fake = make_store()
+
+    assert rl_store.check_lock(ledger) is True
+
+    probed = [(operation, key) for operation, key, _ in fake.calls]
+    assert probed == [("put_object", key) for key in constants.CANARY_KEYS]
+    assert [kwargs["Body"] for _, _, kwargs in fake.calls] == [
+        rl_store.canary_body(key) for key in constants.CANARY_KEYS
+    ]
+
+    ledger, fake = make_store(locked_prefixes=("research-ledger/runs/",))
+    assert rl_store.check_lock(ledger) is False
+    assert len(fake.calls) == 3  # every canary is tried, not just the first
+
+
+def test_check_lock_raises_when_a_probe_cannot_complete(monkeypatch):
+    monkeypatch.setattr(SLEEP, lambda seconds: None)
+    ledger, fake = make_store()
+    fake.fail_next("put_object", EndpointConnectionError(endpoint_url="https://x"), 3)
+
+    with pytest.raises(LedgerUnavailable):
+        rl_store.check_lock(ledger)
+
+
+# ── the client and open_store ───────────────────────────────────────────────
+
+
+def test_make_client_matches_the_nightly_client(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_client(service, **kwargs):
+        captured["service"] = service
+        captured.update(kwargs)
+        return "client"
+
+    monkeypatch.setattr(rl_store.boto3, "client", fake_client)
+
+    assert (
+        rl_store.make_client("https://r2.example", "key-id", "key-secret") == "client"
+    )
+
+    assert captured["service"] == "s3"
+    assert captured["endpoint_url"] == "https://r2.example"
+    assert captured["aws_access_key_id"] == "key-id"
+    assert captured["aws_secret_access_key"] == "key-secret"
+    assert captured["region_name"] == "auto"
+    assert captured["verify"] is True
+    config = captured["config"]
+    assert config.signature_version == "s3v4"
+    assert config.retries == {"mode": "standard", "max_attempts": 5}
+
+
+def leave_the_test_run(monkeypatch):
+    """Hide the variable pytest sets, as the tests of `open_store` itself must.
+
+    Pytest sets it again at the start of each phase, so a fixture's delete does
+    not last into the test body: each test calls this inside its body.
+    """
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+
+
+@pytest.fixture
+def real_open_store(monkeypatch):
+    """The calls open_store makes to make_client, captured, from a clean R2 env."""
+    for name in R2_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    made: list[tuple] = []
+    monkeypatch.setattr(
+        rl_store, "make_client", lambda *args: made.append(args) or "client"
+    )
+    return made
+
+
+def test_open_store_takes_os_environ_over_the_env_files(monkeypatch, real_open_store):
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(
+        envfiles,
+        "read_env_files",
+        lambda: [
+            ("R2_ENDPOINT_URL", "https://file.example"),
+            ("R2_ACCESS_KEY_ID", "file-id"),
+            ("R2_SECRET_ACCESS_KEY", "file-secret"),
+            ("R2_BUCKET_FULLTAPE", "file-bucket"),
+            ("R2_ACCESS_KEY_ID", "file-id-later"),
+        ],
+    )
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://environ.example")
+    monkeypatch.setenv("R2_BUCKET_FULLTAPE", "environ-bucket")
+
+    ledger = rl_store.open_store()
+
+    assert real_open_store == [
+        ("https://environ.example", "file-id-later", "file-secret")
+    ]
+    assert ledger.client == "client"
+    assert ledger.bucket == "environ-bucket"
+
+
+def test_open_store_reads_every_value_from_the_env_files_when_the_environment_has_none(
+    monkeypatch, real_open_store
+):
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(
+        envfiles,
+        "read_env_files",
+        lambda: [
+            ("R2_ENDPOINT_URL", "https://file.example"),
+            ("R2_ACCESS_KEY_ID", "file-id"),
+            ("R2_SECRET_ACCESS_KEY", "file-secret"),
+            ("R2_BUCKET_FULLTAPE", "file-bucket"),
+        ],
+    )
+
+    ledger = rl_store.open_store()
+
+    assert real_open_store == [("https://file.example", "file-id", "file-secret")]
+    assert ledger.bucket == "file-bucket"
+
+
+def test_open_store_names_missing_variables_and_never_their_values(
+    monkeypatch, real_open_store
+):
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: [])
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://endpoint-value.example")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "access-key-value")
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        rl_store.open_store()
+
+    message = str(raised.value)
+    assert "R2_SECRET_ACCESS_KEY" in message
+    assert "R2_BUCKET_FULLTAPE" in message
+    assert "R2_ENDPOINT_URL" not in message
+    assert "R2_ACCESS_KEY_ID" not in message
+    assert "endpoint-value" not in message
+    assert "access-key-value" not in message
+    assert real_open_store == []
+
+
+def test_open_store_treats_an_empty_value_as_missing(monkeypatch, real_open_store):
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: [])
+    for name in R2_NAMES:
+        monkeypatch.setenv(name, "https://x" if name == "R2_ENDPOINT_URL" else "v")
+    monkeypatch.setenv("R2_BUCKET_FULLTAPE", "")
+
+    with pytest.raises(LedgerUnavailable, match="R2_BUCKET_FULLTAPE"):
+        rl_store.open_store()
+
+
+def test_open_store_refuses_a_non_https_endpoint(monkeypatch, real_open_store):
+    leave_the_test_run(monkeypatch)
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: [])
+    for name in R2_NAMES:
+        monkeypatch.setenv(name, "plain-value")
+    monkeypatch.setenv("R2_ENDPOINT_URL", "http://insecure-value.example")
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        rl_store.open_store()
+
+    assert "R2_ENDPOINT_URL" in str(raised.value)
+    assert "insecure-value" not in str(raised.value)
+    assert real_open_store == []
+
+
+def test_open_store_refuses_inside_a_test_run(monkeypatch):
+    assert "PYTEST_CURRENT_TEST" in os.environ  # pytest sets it for this test
+    for name in R2_NAMES:
+        monkeypatch.setenv(name, "https://x" if name == "R2_ENDPOINT_URL" else "v")
+    calls: list[tuple] = []
+    monkeypatch.setattr(rl_store, "make_client", lambda *args: calls.append(args))
+    reads: list[int] = []
+    monkeypatch.setattr(envfiles, "read_env_files", lambda: reads.append(1) or [])
+
+    with pytest.raises(LedgerUnavailable, match="a test may not open the real ledger"):
+        rl_store.open_store()
+
+    assert calls == []
+    assert reads == []  # refused before any file was read
+
+
+# ── the env-file reader ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_git_above(monkeypatch, tmp_path):
+    """Keep `git rev-parse` from finding a repository above the test's folders."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+
+
+def test_read_env_files_parses_quotes_export_and_comments(
+    monkeypatch, tmp_path, no_git_above
+):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / ".env").write_text(
+        "# a comment\n"
+        "\n"
+        "PLAIN=one\n"
+        'DOUBLE="two words"\n'
+        "SINGLE='three'\n"
+        "export EXPORTED=four\n"
+        "  SPACED  =  five  \n"
+        "MISMATCH=\"six'\n"
+        'LONE_QUOTE="\n'
+        "EMPTY=\n"
+        "EQUALS=a=b=c\n"
+        "not a variable line\n"
+        "1BAD=nope\n"
+        "OVERRIDDEN=from-env\n",
+        encoding="utf-8",
+    )
+    (root / ".env.local").write_text("OVERRIDDEN=from-local\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", root)
+
+    pairs = envfiles.read_env_files()
+
+    assert dict(pairs) == {
+        "PLAIN": "one",
+        "DOUBLE": "two words",
+        "SINGLE": "three",
+        "EXPORTED": "four",
+        "SPACED": "five",
+        "MISMATCH": "\"six'",
+        "LONE_QUOTE": '"',
+        "EMPTY": "",
+        "EQUALS": "a=b=c",
+        "OVERRIDDEN": "from-local",
+    }
+    assert pairs[-1] == ("OVERRIDDEN", "from-local")  # .env.local comes after .env
+
+
+def test_read_env_files_gives_nothing_for_missing_files(
+    monkeypatch, tmp_path, no_git_above
+):
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    assert envfiles.read_env_files() == []
+
+
+def test_read_env_files_reads_a_file_with_a_byte_order_mark(
+    monkeypatch, tmp_path, no_git_above
+):
+    (tmp_path / ".env").write_bytes(b"\xef\xbb\xbfFIRST=one\n")
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    assert envfiles.read_env_files() == [("FIRST", "one")]
+
+
+def _git(folder: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-C",
+            str(folder),
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture
+def repo_and_worktree(tmp_path, no_git_above):
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-b", "main")
+    _git(main, "commit", "--allow-empty", "-m", "start")
+    worktree = tmp_path / "worktree"
+    _git(main, "worktree", "add", "-b", "feature", str(worktree))
+    return main, worktree
+
+
+def test_read_env_files_adds_the_main_checkouts_files_in_a_worktree(
+    monkeypatch, repo_and_worktree
+):
+    main, worktree = repo_and_worktree
+    (main / ".env").write_text("ONLY_IN_MAIN=1\n", encoding="utf-8")
+    (main / ".env.local").write_text("LEDGER_NAME=from-main\n", encoding="utf-8")
+    (worktree / ".env.local").write_text(
+        "LEDGER_NAME=from-worktree\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", worktree)
+
+    pairs = envfiles.read_env_files()
+
+    assert pairs == [
+        ("ONLY_IN_MAIN", "1"),
+        ("LEDGER_NAME", "from-main"),
+        ("LEDGER_NAME", "from-worktree"),
+    ]
+    assert dict(pairs)["LEDGER_NAME"] == "from-worktree"  # this checkout wins
+
+
+def test_read_env_files_reads_the_main_checkout_once(monkeypatch, repo_and_worktree):
+    main, _ = repo_and_worktree
+    (main / ".env.local").write_text("LEDGER_NAME=from-main\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", main)
+
+    assert envfiles.read_env_files() == [("LEDGER_NAME", "from-main")]
+
+
+def test_read_env_files_reads_only_this_checkout_when_git_cannot_answer(
+    monkeypatch, repo_and_worktree
+):
+    main, worktree = repo_and_worktree
+    (main / ".env.local").write_text("LEDGER_NAME=from-main\n", encoding="utf-8")
+    (worktree / ".env.local").write_text(
+        "LEDGER_NAME=from-worktree\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", worktree)
+
+    def no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(envfiles.subprocess, "run", no_git)
+
+    assert envfiles.read_env_files() == [("LEDGER_NAME", "from-worktree")]
+
+
+def test_read_env_files_reads_only_this_checkout_when_git_answers_nothing(
+    monkeypatch, tmp_path, no_git_above
+):
+    root = tmp_path / "checkout"
+    elsewhere = tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    (root / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
+    (elsewhere / ".env.local").write_text("LEDGER_NAME=cwd\n", encoding="utf-8")
+    monkeypatch.chdir(elsewhere)  # an empty answer must not turn into the cwd
+    monkeypatch.setattr(constants, "REPO_ROOT", root)
+    monkeypatch.setattr(
+        envfiles.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout="\n"),
+    )
+
+    assert envfiles.read_env_files() == [("LEDGER_NAME", "here")]
+
+
+def test_read_env_files_reads_only_this_checkout_outside_a_repository(
+    monkeypatch, tmp_path, no_git_above
+):
+    (tmp_path / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    assert envfiles.read_env_files() == [("LEDGER_NAME", "here")]
+
+
+# ── the package ─────────────────────────────────────────────────────────────
+
+
+def test_the_package_refuses_a_second_import_name(monkeypatch):
+    monkeypatch.syspath_prepend(str(ML_ROOT))
+    monkeypatch.delitem(sys.modules, "src", raising=False)
+    importlib.invalidate_caches()
+
+    with pytest.raises(ImportError, match="research_ledger") as raised:
+        importlib.import_module("src.research_ledger")
+
+    assert not isinstance(raised.value, ModuleNotFoundError)
+    assert "must be imported as research_ledger" in str(raised.value)
+    assert "src.research_ledger" not in sys.modules
+
+
+_IMPORT_PROBE = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+events = []
+def hook(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        events.append(event)
+    elif event == "open" and str(args[0]).replace("\\\\", "/").endswith((".env", ".env.local")):
+        events.append("open " + str(args[0]))
+sys.addaudithook(hook)
+import research_ledger.store, research_ledger.envfiles
+loaded = [name for name in ("pandas", "polars", "pyarrow") if name in sys.modules]
+print(json.dumps({"loaded": loaded, "events": events}))
+"""
+
+
+def test_importing_the_package_does_no_io_and_loads_no_frames():
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("R2_") and name != "PYTEST_CURRENT_TEST"
+    }
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _IMPORT_PROBE, str(ML_ROOT / "src")],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"loaded": [], "events": []}
+
+
+# ── the double itself ───────────────────────────────────────────────────────
+
+
+def test_the_ledger_store_fixture_swaps_open_store_and_the_env_reader(
+    ledger_store,  # noqa: F811 (an imported fixture, used as a parameter)
+):
+    assert rl_store.open_store() is ledger_store
+    assert envfiles.read_env_files() == []
+    assert isinstance(ledger_store.client, FakeS3)
+    assert set(ledger_store.client.objects) == set(constants.CANARY_KEYS)
+
+
+def test_fake_s3_stamps_each_write_from_its_clock_and_advances_it():
+    fake = FakeS3()
+    assert fake.now == CLOCK_START
+    fake.put_object(Key="research-ledger/a", Body=b"1")
+    fake.put_object(Key="research-ledger/b", Body=b"2")
+    later = CLOCK_START + timedelta(days=400)
+    fake.now = later
+    fake.put_object(Key="research-ledger/c", Body=b"3")
+
+    stamps = [fake.objects[f"research-ledger/{name}"].last_modified for name in "abc"]
+
+    assert stamps[0] == CLOCK_START
+    assert stamps[1] == CLOCK_START + timedelta(milliseconds=1)
+    assert stamps[2] == later
+    assert fake.now == later + timedelta(milliseconds=1)
+
+
+def test_fake_s3_fail_next_matches_a_key_pattern_and_counts_down():
+    fake = FakeS3(locked_prefixes=())
+    boom = RuntimeError("injected")
+    fake.fail_next("put_object", boom, times=2, key="research-ledger/runs/*/start.json")
+
+    fake.put_object(Key="research-ledger/runs/a/finish.json", Body=b"1")  # no match
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="injected"):
+            fake.put_object(Key="research-ledger/runs/a/start.json", Body=b"1")
+    fake.put_object(Key="research-ledger/runs/a/start.json", Body=b"1")  # used up
+
+    assert [key for _, key, _ in fake.calls].count(
+        "research-ledger/runs/a/start.json"
+    ) == 3
+    assert set(fake.objects) == {
+        "research-ledger/runs/a/finish.json",
+        "research-ledger/runs/a/start.json",
+    }
+
+
+def test_fake_s3_locks_overwrites_and_deletes_only_under_a_locked_prefix():
+    fake = FakeS3(locked_prefixes=("research-ledger/",))
+    fake.seed("research-ledger/x", b"1")
+    fake.seed("elsewhere/x", b"1")
+
+    for call in (
+        lambda: fake.put_object(Key="research-ledger/x", Body=b"2"),
+        lambda: fake.put_object(Key="research-ledger/x", Body=b"2", IfNoneMatch="*"),
+        lambda: fake.delete_object(Key="research-ledger/x"),
+    ):
+        with pytest.raises(ClientError) as raised:
+            call()
+        response = raised.value.response
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 409
+        assert response["Error"]["Code"] == LOCK_CODE
+
+    with pytest.raises(ClientError) as raised:
+        fake.put_object(Key="elsewhere/x", Body=b"2", IfNoneMatch="*")
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    fake.put_object(Key="elsewhere/x", Body=b"3")
+    fake.delete_object(Key="elsewhere/x")
+    assert "elsewhere/x" not in fake.objects
+    assert fake.objects["research-ledger/x"].body == b"1"
