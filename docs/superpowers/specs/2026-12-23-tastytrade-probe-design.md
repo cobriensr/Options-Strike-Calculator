@@ -73,12 +73,13 @@ Found by grepping for `schwabapi.com` and the Schwab paths in `api/` and `script
    - `Trade` with a numeric price
 
    Also: the median number of Greeks updates a minute on near-the-money contracts, and which source gave spot.
+
 2. **Live or delayed.**
    - The quote token's `level`.
    - Whether `dxlink-url` ends in `/delayed`.
    - The median lag between receipt time and event time for each event type that carries a time field.
 3. **Index and internals symbols.** Which names, if any, deliver data for SPX, NDX, RUT, VIX, VIX1D, VIX9D, VIX3M, VVIX, TICK, ADD, VOLD and TRIN. It also checks the components ADD and VOLD could be built from. Each name is tried through REST discovery and over DXLink.
-   - Delivering isn't enough. Schwab's internals failed by sending *wrong* values, not nothing (`api/cron/fetch-market-internals.ts` and `api/_lib/market-internals-settle.ts`):
+   - Delivering isn't enough. Schwab's internals failed by sending _wrong_ values, not nothing (`api/cron/fetch-market-internals.ts` and `api/_lib/market-internals-settle.ts`):
      - zeroed placeholders for `$ADD` and `$VOLD`
      - `$TICK`'s negative values clamped to 0
      - `$TRIN` at the wrong scale
@@ -90,6 +91,7 @@ Found by grepping for `schwabapi.com` and the Schwab paths in `api/` and `script
    - which period syntax worked
 
    If the earliest bar sits at the requested start, the depth reads "at least N days": the request, not the server, set the limit. The control row below shows whether the server honoured `fromTime` at all.
+
 5. **Extras:**
    - which `/market-metrics` IV fields come back filled for SPX and SPY
    - which fields `/market-data/by-type` returns for one SPXW option, which confirms or refutes "no Greeks over REST"
@@ -239,14 +241,14 @@ On a rejection, the runner retries once with the docs' field lists only, on a ne
 
 ### Files (one phase, one implementer)
 
-| File | Role |
-| --- | --- |
-| `scripts/_lib/tastytrade-probe.ts` | New. Pure helpers, with no I/O and no import from `api/` or `src/`. |
-| `scripts/_lib/tastytrade-probe.test.ts` | New. Vitest table tests for every helper, collected by `SCRIPTS_TEST_INCLUDE` in `vitest.scripts.config.ts`. |
-| `scripts/_probe-tastytrade.ts` | New. The runner: network I/O, the report and the output files. Shaped like `scripts/_probe-stocks-uw-schwab.ts`: `dotenv` loads `.env.local`, every printed line passes through redaction, and output goes under `docs/tmp/`, which `.gitignore` ignores. |
-| `tsconfig.scripts.json` | Adds all three new files to `include`. Probe scripts are type-checked only when listed (see the file's header comment). Listing the runner also keeps `scripts/_lib/unchecked-writers.test.mjs` passing, since the runner value-imports `src/`. |
-| `docs/ENVIRONMENT.md` | One row for the three probe variables, marked "local probe script only". |
-| `.env.example` | The three variables, left empty, under a comment. This follows `PERISCOPE_URL`, a script-only variable that has a row in `.env.example` and none in `api/_lib/env.ts`. |
+| File                                    | Role                                                                                                                                                                                                                                                      |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/_lib/tastytrade-probe.ts`      | New. Pure helpers, with no I/O and no import from `api/` or `src/`.                                                                                                                                                                                       |
+| `scripts/_lib/tastytrade-probe.test.ts` | New. Vitest table tests for every helper, collected by `SCRIPTS_TEST_INCLUDE` in `vitest.scripts.config.ts`.                                                                                                                                              |
+| `scripts/_probe-tastytrade.ts`          | New. The runner: network I/O, the report and the output files. Shaped like `scripts/_probe-stocks-uw-schwab.ts`: `dotenv` loads `.env.local`, every printed line passes through redaction, and output goes under `docs/tmp/`, which `.gitignore` ignores. |
+| `tsconfig.scripts.json`                 | Adds all three new files to `include`. Probe scripts are type-checked only when listed (see the file's header comment). Listing the runner also keeps `scripts/_lib/unchecked-writers.test.mjs` passing, since the runner value-imports `src/`.           |
+| `docs/ENVIRONMENT.md`                   | One row for the three probe variables, marked "local probe script only".                                                                                                                                                                                  |
+| `.env.example`                          | The three variables, left empty, under a comment. This follows `PERISCOPE_URL`, a script-only variable that has a row in `.env.example` and none in `api/_lib/env.ts`.                                                                                    |
 
 `api/_lib/env.ts` is not touched: nothing in `api/` reads these variables.
 
@@ -364,17 +366,17 @@ Flags: `--seconds` (chain window, default 120) and `--candle-seconds` (candle wi
 
 For each "index" entry, the probe uses the names that delivered in Pass A. If none did, it uses every candidate form, bare and `$`.
 
-| Symbols | Period | From |
-| --- | --- | --- |
-| SPY (**control row**, for `fromTimeVerdict`) | `{=d}` | 10 days back |
-| SPX index, SPY | `{=1m}` | 400 days back |
-| SPX index | `{=5m}` | 400 days back |
-| NDX index | `{=1m}` | 400 days back |
-| AAPL (stands in for `api/ticker-candles.ts`'s any-stock bars) | `{=1m}` | 30 days back |
-| SPX index, VIX index | `{=d}` and `{=1d}` | 20 years back |
-| VIX3M index | `{=d}` | 20 years back |
-| VIX, VIX1D, VIX9D and VVIX indexes | `{=5m}` | 400 days back |
-| TICK, ADD, VOLD, TRIN, ADVN, DECN, UVOL and DVOL, every form | `{=1m}` | 30 days back |
+| Symbols                                                       | Period             | From          |
+| ------------------------------------------------------------- | ------------------ | ------------- |
+| SPY (**control row**, for `fromTimeVerdict`)                  | `{=d}`             | 10 days back  |
+| SPX index, SPY                                                | `{=1m}`            | 400 days back |
+| SPX index                                                     | `{=5m}`            | 400 days back |
+| NDX index                                                     | `{=1m}`            | 400 days back |
+| AAPL (stands in for `api/ticker-candles.ts`'s any-stock bars) | `{=1m}`            | 30 days back  |
+| SPX index, VIX index                                          | `{=d}` and `{=1d}` | 20 years back |
+| VIX3M index                                                   | `{=d}`             | 20 years back |
+| VIX, VIX1D, VIX9D and VVIX indexes                            | `{=5m}`            | 400 days back |
+| TICK, ADD, VOLD, TRIN, ADVN, DECN, UVOL and DVOL, every form  | `{=1m}`            | 30 days back  |
 
 Every row gets probed, whether or not it delivered in Pass A. After hours an index may send no quotes but still have bar history.
 
@@ -454,7 +456,7 @@ The runner gets no unit test, like every other `scripts/_probe-*.ts`. Its logic 
 - **Owner steps at my.tastytrade.com** (Manage → My Profile → API):
   1. Regenerate the client secret **first**. Regenerating invalidates every active grant, so a grant made before it would die.
   2. Then create the personal grant.
-     - Scopes are set on the OAuth *application* (`read`, `trade`, `openid`); "Create Grant" offers no scope choice. The probe needs `read` only, so leave `trade` off the application if you can edit its scopes.
+     - Scopes are set on the OAuth _application_ (`read`, `trade`, `openid`); "Create Grant" offers no scope choice. The probe needs `read` only, so leave `trade` off the application if you can edit its scopes.
      - Either way, the refresh asks for `read` only.
      - The OAuth docs require 2FA on the account.
   3. The client secret is shown once. Keep a copy in a password manager: a later `vercel env pull .env.local` likely rewrites `.env.local` and drops hand-added keys (unverified).
