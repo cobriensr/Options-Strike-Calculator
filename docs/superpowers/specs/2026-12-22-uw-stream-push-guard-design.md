@@ -227,7 +227,7 @@ This phase adds:
 - `scripts/_lib/clock-preload.fixtures.mjs`: its header comment names the uw-stream break and the new test file.
 - `scripts/_lib/gate-plan.mjs`: the `why` text of the `.githooks/pre-push` rule. This edit makes this phase's gate a full one. It goes last for that reason.
 - This spec's open question 3: its last sentence, corrected once the push-scan-from-origin-main spec landed.
-- `uw-stream/README.md` is not part of this phase, because an edit there redeploys. Its 16:00–17:00 wording sits in the held commit `a45823aae` (branch `docs/uw-stream-push-window`), which is not pushed yet. That commit moves to 16:45 before it goes out, in the break.
+- `uw-stream/README.md` is not part of this phase, because an edit there redeploys. As built: the README wording shipped in its own commits on branch `docs/uw-stream-readme-1645`, which replaced the held commit `a45823aae`, and was pushed in the 16:00–16:45 CT break.
 - This phase touches 7 files, all docs or comments, over the 5-file guideline, which the owner treats as soft.
 
 ### Phase 6: the override needs the owner's go (local-only)
