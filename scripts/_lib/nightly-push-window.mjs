@@ -15,26 +15,22 @@
  * variable, a heredoc) makes `imageSources` throw, which the real-Dockerfile
  * test turns into a failure in review, and `main` into a refused push.
  *
- * Only a push to main is checked: the Railway `nightly` service deploys from
- * its source branch, main, in its one environment (production), so no other
- * ref can redeploy it. That rule rests on Railway's source branch being main;
- * if the service is pointed at another branch, DEPLOY_REF must follow.
- * `main` diffs each line pushing to main, `<remote>..<local>`; when the remote
- * has no main yet, against origin/main instead (see `pushedPaths`). A
- * deletion adds nothing to the remote's tree and is allowed. When it cannot
- * tell what a push changes the push is refused inside the window: a guard
- * that waved those through would fail open on the pushes that matter. The
- * common cause, a remote commit this clone has not fetched, is told apart and
- * its message leads with `git fetch origin`; every refusal ends by naming the
- * override, NIGHTLY_PUSH_WINDOW_OK=1, the owner's last resort for a deploy
- * that has to go out now.
+ * Which paths a push changes, and which pushes are checked (only a push to
+ * main: the Railway `nightly` service deploys from its source branch, main),
+ * come from scripts/_lib/pushed-paths.mjs, shared with the other push guard.
+ * When that cannot tell what a push changes, the push is refused inside the
+ * window: a guard that waved those through would fail open on the pushes that
+ * matter. The common cause, a remote commit this clone has not fetched, is
+ * told apart and its message leads with `git fetch origin`; every refusal ends
+ * by naming the override, NIGHTLY_PUSH_WINDOW_OK=1, the owner's last resort
+ * for a deploy that has to go out now.
  *
  * Git runs with the env it is given, in the repository the hook is run for.
  * Nothing in the messages comes from the environment.
  */
 import { readFileSync } from 'node:fs';
 import { text } from 'node:stream/consumers';
-import { git, hasCommit } from './git-run.mjs';
+import { pushedPaths, UnfetchedRemoteError } from './pushed-paths.mjs';
 
 /**
  * The override a person sets for one push. An operational knob, not a
@@ -53,9 +49,6 @@ const BYPASS_ENV = 'NIGHTLY_PUSH_WINDOW_OK';
 const WINDOW_START = { hour: 7, minute: 15 };
 const WINDOW_END = { hour: 12, minute: 30 };
 
-/** The one ref whose push Railway builds. */
-const DEPLOY_REF = 'refs/heads/main';
-
 const MS_PER_DAY = 86_400_000;
 
 /** Paths in the block message before it says "and N more". */
@@ -66,9 +59,6 @@ const MAX_PATHS_SHOWN = 5;
  * the root .dockerignore (a COPY of an ignored file fails the build).
  */
 const WATCHED_BESIDES_COPY = ['nightly/Dockerfile', '.dockerignore'];
-
-/** What a main the remote lacks is compared with. */
-const NEW_BRANCH_BASE = 'origin/main';
 
 /** nightly/Dockerfile of the checkout this file is in. */
 const DOCKERFILE = new URL('../../nightly/Dockerfile', import.meta.url);
@@ -84,9 +74,6 @@ const REMOTE_SOURCE = /^(?:https?:\/\/|git@)/i;
 
 /** A source this module cannot match by path: a glob, a variable, a heredoc. */
 const UNMATCHABLE_SOURCE = /[*?[\]$<]/;
-
-/** A git object id: SHA-1 or SHA-256. */
-const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
 /** "07:15 UTC". */
 function clock({ hour, minute }) {
@@ -232,89 +219,6 @@ export function touchedImagePaths(changed, sources) {
   return changed.filter((file) =>
     sources.some((source) => covers(source, file)),
   );
-}
-
-/**
- * One line of git's pre-push stdin,
- * `<local ref> <local oid> <remote ref> <remote oid>`.
- *
- * @param {string} line
- * @returns {{ localOid: string, remoteRef: string, remoteOid: string }}
- */
-function parsePushLine(line) {
-  const fields = line.trim().split(/\s+/);
-  const [, localOid, remoteRef, remoteOid] = fields;
-  // The ids go into a git command line: only a real object id may.
-  if (
-    fields.length !== 4 ||
-    !OBJECT_ID.test(localOid) ||
-    !OBJECT_ID.test(remoteOid)
-  ) {
-    throw new Error(`unexpected pre-push line: ${line}`);
-  }
-  return { localOid, remoteRef, remoteOid };
-}
-
-const isZeroOid = (oid) => /^0+$/.test(oid);
-
-/**
- * The remote's main is a commit this clone does not have: someone else pushed
- * to it and this clone has not fetched since. The diff cannot be made, and
- * the fix is `git fetch`, not the override.
- */
-class UnfetchedRemoteError extends Error {
-  /** @param {string} oid */
-  constructor(oid) {
-    super(`the remote's main is at ${oid}, a commit this clone does not have`);
-    this.name = 'UnfetchedRemoteError';
-  }
-}
-
-/**
- * Paths that differ across `range`. `--no-renames` lists both names of a
- * rename: git's default shows only the new one, which would hide the
- * removal of an image file that moved somewhere else. `-z` keeps odd file
- * names unquoted.
- *
- * @param {string} range
- * @param {NodeJS.ProcessEnv} env
- */
-function changedPaths(range, env) {
-  const out = git(['diff', '--name-only', '--no-renames', '-z', range], env);
-  return out.split('\0').filter((file) => file !== '');
-}
-
-/**
- * Every path the push would change in the remote's main. Only the lines whose
- * remote ref is DEPLOY_REF count (a line is still read and checked for form,
- * whatever its ref):
- *
- * - main exists on the remote: `<remote>..<local>`, the commits that would be
- *   added, which is what Railway sees in a push to main. Throws
- *   UnfetchedRemoteError when the remote commit is not in this clone.
- * - the remote has no main: `origin/main...<local>`, the changes since the
- *   local history left origin/main. Three dots, not two: with two, whatever
- *   main gained since the fork would count as this push's.
- * - a deletion: nothing.
- *
- * @param {string} stdinText
- * @param {NodeJS.ProcessEnv} env
- * @returns {string[]}
- */
-function pushedPaths(stdinText, env) {
-  const changed = [];
-  for (const line of stdinText.split(/\r?\n/)) {
-    if (line.trim() === '') continue;
-    const { localOid, remoteRef, remoteOid } = parsePushLine(line);
-    if (remoteRef !== DEPLOY_REF || isZeroOid(localOid)) continue;
-    if (isZeroOid(remoteOid)) {
-      changed.push(...changedPaths(`${NEW_BRANCH_BASE}...${localOid}`, env));
-      continue;
-    }
-    if (!hasCommit(remoteOid, env)) throw new UnfetchedRemoteError(remoteOid);
-    changed.push(...changedPaths(`${remoteOid}..${localOid}`, env));
-  }
-  return changed;
 }
 
 function overrideAdvice() {
