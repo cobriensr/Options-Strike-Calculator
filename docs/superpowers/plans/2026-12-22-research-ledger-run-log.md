@@ -572,7 +572,7 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
 - **Child mode.** When `PARENT_RUN_ENV` is set, `research_run`:
   - checks the value against `RUN_ID_RE`, raising `LedgerError` on a mismatch;
   - opens no store and writes nothing to R2;
-  - when `CHILD_SUMMARY_ENV` names a path, writes there at exit, whatever the status: `{schema, observed_window, all_history, variants, metrics}`, normalised as in a recorded run, through a temp file and `os.replace`. Without the variable it writes no file;
+  - when `CHILD_SUMMARY_ENV` names a path, writes there at exit, whatever the status: `{schema, observed_window, all_history, variants, metrics, error}`, normalised as in a recorded run, through a temp file and `os.replace`. `error` is `{type, message}` or null: the child's own cause as the finish status takes it, a marked failure first, else the body's exception (a clean body and `SystemExit(0)` give null). A child that catches its own `LedgerError` and exits 0 still tells the parent. Without the variable it writes no file;
   - prints `research-ledger: child of run <id> (<study>), recorded by the parent` to **stderr** (test `test_a_child_announces_itself_on_stderr_only`: stdout stays empty);
   - yields a `Run` whose `observe_dates`, `variant`, `add_daily` and `metrics` validate exactly as in a recorded run, and whose `attach` only checks the file exists, because the parent attaches from its own root.
 
@@ -585,7 +585,8 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - everything else as in `research_run`.
 - **`adopt_child_summary(path)`** works in a scheduled run only; anywhere else it raises `LedgerError`.
   - A missing file is a no-op, and the window stays null.
-  - Otherwise it checks the JSON's shape: ISO dates, variant names matching `VARIANT_RE`, and normalised metrics. It then merges the observed window, the all-history flag, the variants and the metrics into the parent's finish record.
+  - Otherwise it checks the JSON's shape: ISO dates, variant names matching `VARIANT_RE`, normalised metrics, and an `error` that is null or exactly `{type, message}` as text. It then merges the observed window, the all-history flag, the variants and the metrics into the parent's finish record.
+  - A set `error` is passed to `mark_error(type, message)` after the merge, so the first cause wins and the message is redacted at finish like any other.
   - A malformed file calls `mark_error("ChildSummaryInvalid", <the first problem>)`, and the run carries on, so the attachments are still recorded.
 
   **Builder call:** this replaces the spec's silent child. Without it, a scheduled record's window is always null ("all history"), though outcome-mining reads 90 days and lineage 30. Its variants would be empty too, though outcome-mining scans about 20,000 combinations a night (review 1, finding 8).
@@ -976,7 +977,7 @@ A test that runs a registered report step gets its store from its rig, which pat
 - [ ] **Step 1: Write the failing tests.** Inside the rig's `mock_aws`, the rig patches `research_ledger.store.open_store` to return `LedgerStore(<the rig's moto client>, BUCKET)`. moto has no lock, so `lock_verified` is `false` there, and that is expected.
   - `test_a_registered_report_writes_scheduled_start_and_finish_around_the_script` — the keys sit under `research-ledger/runs/lottery-feature-audit/<run_id>/`; mode `scheduled`; `argv[0] == "scripts/feature_audit.py"`; finish `ok`; the attachments are the output names.
   - `test_the_child_env_adds_only_the_two_ledger_variables` — spy on `run_script`: `set(env) - set(script_env(...)) == {PARENT_RUN_ENV, CHILD_SUMMARY_ENV}`; the first is the recorded run id, and the second lies in the step's work folder, outside `OUT_DIR`.
-  - `test_the_parent_records_the_child_summary` — the stand-in script writes a summary with a window and two variants to the path in its env; the finish carries both.
+  - `test_the_parent_records_the_child_summary` — the stand-in script writes a six-field summary (`{schema, observed_window, all_history, variants, metrics, error}`, with `error` null) with a window and two variants to the path in its env; the finish carries both.
   - `test_the_child_summary_is_not_published` — no R2 key under the report family ends in `ledger-child.json`.
   - `test_a_failed_script_is_a_scheduled_error_with_the_fixed_phrase`
   - `test_an_unregistered_report_writes_no_ledger_record` (`whale-plots`)

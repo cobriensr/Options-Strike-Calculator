@@ -16,15 +16,21 @@ A run lives in the module-level `_active`. One run at a time per process: a nest
 `research_run` is refused, and a `finally` clears `_active` on every path.
 
 Reports and results go in as files under the run's own key prefix. `Run.attach`
-reads a report's bytes at the call (a text file is scanned for secrets then, and
-again at finish against every secret known by then); `Run.add_daily` collects the
-per-day results of a plan run, which finish writes as one `daily.parquet`. Finish
-uploads the files first, then lists the ones that landed in `finish.json`.
+reads a report's bytes at the call and scans a text file's bytes, and every file's
+name, for secrets; `Run.add_daily` collects the per-day results of a plan run,
+which finish writes as one `daily.parquet`. Finish scans again against every
+secret known by then, one that entered the environment mid-run included: each
+attachment's name (it becomes part of the R2 key), each text attachment's bytes,
+and each variant name that has daily rows (it sits inside the binary Parquet file,
+which no record scan reads). A hit drops that file, or the whole `daily.parquet`,
+and marks the run `SecretInAttachment`. Finish then uploads the files first, and
+lists the ones that landed in `finish.json`.
 
 `scheduled_run` is the nightly parent's run: it records the child command and
 attaches from one root. The child process sets `PARENT_RUN_ENV`, and
 `research_run` then records nothing: it validates as a recorded run does and, at
-exit, writes a small summary the parent reads back with `adopt_child_summary`.
+exit, writes a small summary (window, variants, metrics and its own error, if
+any) that the parent reads back with `adopt_child_summary`.
 
 Records use the checkout this package sits in (`constants.REPO_ROOT`), never the
 current folder. The package looks `REPO_ROOT`, `ATTACHMENT_ROOTS`, the size caps,
