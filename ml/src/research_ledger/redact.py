@@ -15,8 +15,10 @@ real records (owner decision 10, 2026-12-22; the spec,
    and in `USERDOMAIN_ROAMINGPROFILE`; `production` sits in
    `RAILWAY_ENVIRONMENT_NAME`. Another variable that happens to hold it is not
    a secret either.
-3. The value is the path of an existing file or folder. A secret is never one,
-   and every path-valued variable would otherwise mangle `argv` and module paths.
+3. The value is the path of an existing file or folder (`os.path.exists`). A
+   secret is never one, and every path-valued variable would otherwise mangle
+   `argv` and module paths. A relative value is looked up from the current
+   folder, so whether it is left depends on the folder the process runs from.
 
 A value that the rule wrongly calls secret is refused by name, never silently
 written: `SecretInAttachment` names the variable, so the owner can add its name
@@ -96,8 +98,10 @@ def secret_values() -> dict[str, str]:
 
     The union of `os.environ` and every pair `envfiles.read_env_files()`
     returns, so a value from either checkout's files counts even where the two
-    disagree on a name. The module's docstring gives the three exceptions. When
-    two secret names share a value, the alphabetically first one names it.
+    disagree on a name. The module's docstring gives the three exceptions; the
+    third, `os.path.exists`, resolves a relative value against the current
+    folder, so the answer for one depends on where the process runs. When two
+    secret names share a value, the alphabetically first one names it.
 
     A failure to read the env files propagates: with a secret unknown, a record
     could leak it.
@@ -120,34 +124,104 @@ def _longest_first(secrets: Mapping[str, str]) -> list[str]:
     return sorted(secrets, key=lambda value: (-len(value), value))
 
 
+def _starts_pattern(secrets: Mapping[str, str]) -> re.Pattern[str]:
+    """A pattern that finds, at every position, the longest secret that starts there.
+
+    It is a lookahead, so it consumes nothing and `finditer` reports a secret
+    that starts inside another one, as well as the one that contains it. With no
+    secrets it matches nowhere.
+    """
+    if not secrets:
+        return re.compile(r"(?!)")
+    alternatives = "|".join(re.escape(secret) for secret in _longest_first(secrets))
+    return re.compile(f"(?=({alternatives}))")
+
+
+def _replace_in_text(
+    text: str, pattern: re.Pattern[str], secrets: Mapping[str, str]
+) -> tuple[str, list[str]]:
+    """`text` with each secret replaced, and the variable names used, in order.
+
+    The occurrences come in start order. One that ends inside what a placeholder
+    already covers adds nothing; any other writes its placeholder after the
+    plain text before it (none, when it starts inside the covered text). So a
+    secret that overlaps another leaves no fragment, a contained one adds no
+    placeholder, and two that only touch keep one placeholder each. The text
+    is built from pieces, so no backslash in a secret or a name is expanded, and
+    a placeholder is never scanned again.
+    """
+    pieces: list[str] = []
+    names: list[str] = []
+    covered = 0  # text before this index is in `pieces` or under a placeholder
+    for match in pattern.finditer(text):
+        secret = match.group(1)
+        start = match.start()
+        end = start + len(secret)
+        if end <= covered:
+            continue
+        name = secrets[secret]
+        pieces.append(text[covered:start])
+        pieces.append(f"[redacted:{name}]")
+        names.append(name)
+        covered = end
+    pieces.append(text[covered:])
+    return "".join(pieces), names
+
+
+def _walk(item: Any, pattern: re.Pattern[str], secrets: Mapping[str, str]) -> Any:
+    if isinstance(item, str):
+        return _replace_in_text(item, pattern, secrets)[0]
+    if isinstance(item, dict):
+        walked: dict[Any, Any] = {}
+        sources: dict[Any, Any] = {}
+        for key, entry in item.items():
+            new_key = _walk(key, pattern, secrets) if isinstance(key, str) else key
+            if new_key in walked:
+                raise LedgerError(
+                    "two keys of one record redact to the same text; variables "
+                    f"involved: {_names_in(sources[new_key], key, pattern, secrets)}"
+                )
+            walked[new_key] = _walk(entry, pattern, secrets)
+            sources[new_key] = key
+        return walked
+    if isinstance(item, (list, tuple)):
+        return [_walk(entry, pattern, secrets) for entry in item]
+    return item
+
+
+def _names_in(
+    first: str, second: str, pattern: re.Pattern[str], secrets: Mapping[str, str]
+) -> str:
+    """The variable names replaced in two keys, sorted and joined: never a value."""
+    names = {
+        name
+        for key in (first, second)
+        for name in _replace_in_text(key, pattern, secrets)[1]
+    }
+    return ", ".join(sorted(names))
+
+
 def redact(value: JsonValue, secrets: Mapping[str, str]) -> JsonValue:
     """`value` with every secret replaced by `[redacted:<NAME>]`.
 
-    Recurses into dict keys and values and into lists; a tuple becomes a list.
-    The input is not changed. In each string the longest secret is matched
-    first, in one pass, so a secret inside a longer one leaves no part of it and
-    a placeholder is never scanned for secrets again. Any other scalar passes
-    through unchanged.
+    Callers convert values to JSON types first: str, int, float, bool, None,
+    list, tuple and dict. Dict keys that are strings, dict values and list
+    items are walked; a tuple becomes a list, and the input is not changed.
+    Anything else is returned untouched, secrets in it and all: a Path, a
+    datetime, bytes, a set, a mapping that is not a dict, and a dict key that is
+    not a string.
+
+    In each string every occurrence of a secret is found, longest first where
+    several start at one place, and occurrences that overlap are merged: one
+    that reaches past the text already replaced gets its own placeholder, one
+    wholly inside it gets none, so no part of a secret is left. A placeholder is
+    never scanned again.
+
+    Raises `LedgerError` when two keys of one dict redact to the same text, since
+    a record that drops a key is wrong; the message names the variables, never a
+    value.
     """
-    pattern = (
-        re.compile("|".join(re.escape(secret) for secret in _longest_first(secrets)))
-        if secrets
-        else None
-    )
-
-    def replace(match: re.Match[str]) -> str:
-        return f"[redacted:{secrets[match.group(0)]}]"
-
-    def walk(item: Any) -> Any:
-        if isinstance(item, str):
-            return item if pattern is None else pattern.sub(replace, item)
-        if isinstance(item, dict):
-            return {walk(key): walk(entry) for key, entry in item.items()}
-        if isinstance(item, (list, tuple)):
-            return [walk(entry) for entry in item]
-        return item
-
-    return walk(value)
+    return _walk(value, _starts_pattern(secrets), secrets)
 
 
 def find_secret(text: str, secrets: Mapping[str, str]) -> str | None:

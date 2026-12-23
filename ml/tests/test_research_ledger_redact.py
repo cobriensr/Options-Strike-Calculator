@@ -8,12 +8,14 @@ Each test builds its own environment and env-file pairs, so none reads the real
 from __future__ import annotations
 
 import os
+import types
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from research_ledger import constants, redact
-from research_ledger.store import LedgerError
+from research_ledger.store import LedgerError, LedgerUnavailable
 
 # The owner-approved names (plan, Task 3). A test pins the module's sets to these,
 # so adding a name is a change to two files, in front of the reviewer.
@@ -56,6 +58,13 @@ def use_environment(
     monkeypatch.setattr(
         "research_ledger.envfiles.read_env_files", lambda: list(files or [])
     )
+
+
+def assert_no_fragment(output: str, *secrets: str) -> None:
+    """No run of eight characters of any secret survives in `output`."""
+    for secret in secrets:
+        for index in range(len(secret) - 7):
+            assert secret[index : index + 8] not in output
 
 
 def test_a_value_is_redacted_from_every_string_and_key_whatever_its_name(monkeypatch):
@@ -229,6 +238,25 @@ def test_a_value_that_is_an_existing_path_is_left(monkeypatch, tmp_path: Path):
     assert redact.redact(argv, secrets) == argv
 
 
+def test_a_relative_path_is_left_only_from_a_folder_where_it_exists(
+    monkeypatch, tmp_path: Path
+):
+    # `os.path.exists` resolves a relative value against the current folder, so
+    # the same variable is left from one folder and replaced from another.
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / "study-output.json").write_text("{}")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    relative = "reports/study-output.json"
+    use_environment(monkeypatch, {"REPORT_FILE": relative})
+
+    monkeypatch.chdir(tmp_path)
+    assert redact.secret_values() == {}
+
+    monkeypatch.chdir(elsewhere)
+    assert redact.secret_values() == {relative: "REPORT_FILE"}
+
+
 def test_the_longest_value_is_replaced_first(monkeypatch):
     use_environment(monkeypatch, {"A": "abcdefgh12345678", "B": "abcdefgh"})
     secrets = redact.secret_values()
@@ -250,6 +278,75 @@ def test_a_placeholder_is_not_scanned_again(monkeypatch):
     assert redact.redact("x abcdefgh12345678 redacted", secrets) == (
         "x [redacted:A] [redacted:NOTE]"
     )
+
+
+def test_secrets_that_overlap_leave_no_fragment():
+    a = "abcdefgh12345678"
+    # Probe 1: B ends where A begins, inside the text's first run.
+    b = "zzabcdefgh"
+    # Probe 2: B begins inside A and runs past its end.
+    c = "12345678-tail-end"
+
+    for secrets in ({a: "A", b: "B"}, {b: "B", a: "A"}):
+        output = redact.redact("zzabcdefgh12345678", secrets)
+        assert output == "[redacted:B][redacted:A]"
+        assert_no_fragment(output, a, b)
+        framed = redact.redact("pre zzabcdefgh12345678 post", secrets)
+        assert framed == "pre [redacted:B][redacted:A] post"
+    for secrets in ({a: "A", c: "C"}, {c: "C", a: "A"}):
+        output = redact.redact("abcdefgh12345678-tail-end", secrets)
+        assert output == "[redacted:A][redacted:C]"
+        assert_no_fragment(output, a, c)
+
+
+def test_every_overlap_of_two_secrets_gives_two_placeholders():
+    base = "0123456789abcdefghijklmnopqrstuv"  # 32 distinct characters
+    first = base[:16]
+    # Offset 16 is the adjacent case: the second starts where the first ends.
+    for offset in range(1, 17):
+        second = base[offset : offset + 16]
+        text = base[: offset + 16]
+        for secrets in ({first: "A", second: "B"}, {second: "B", first: "A"}):
+            output = redact.redact(text, secrets)
+            assert output == "[redacted:A][redacted:B]", offset
+            assert_no_fragment(output, first, second)
+
+
+def test_a_chain_of_overlaps_gives_one_placeholder_each_and_none_for_one_inside():
+    base = "0123456789abcdefghijklmnopqrstuvwxyzABCDEF"
+    a, b, c = base[0:16], base[8:24], base[20:36]
+    inside_b = base[10:18]  # starts inside A's run and ends inside B's
+    secrets = {a: "A", b: "B", c: "C", inside_b: "D"}
+
+    output = redact.redact(f"x {base[:36]} y", secrets)
+
+    assert output == "x [redacted:A][redacted:B][redacted:C] y"
+    assert_no_fragment(output, a, b, c)
+
+
+def test_a_secret_inside_a_longer_one_adds_no_placeholder():
+    base = "0123456789abcdefghijklmnopqrstuvwxyz"
+    longer = base[:20]
+    head = base[:8]  # starts where `longer` starts
+    middle = base[4:12]  # wholly inside
+    tail = base[12:20]  # ends where `longer` ends
+    secrets = {longer: "A", head: "H", middle: "M", tail: "T"}
+
+    # Alone, a shorter one still gets its own placeholder.
+    text = f"x {longer} y {tail} z"
+    assert redact.redact(text, secrets) == "x [redacted:A] y [redacted:T] z"
+
+
+def test_a_secret_is_matched_literally_and_its_replacement_is_not_expanded():
+    # Regex characters, then the backslash forms that `re.sub` would expand.
+    value = "ab+(cd)*[e]?.f$^1"
+    backslashed = "pw\\1-\\g<0>-end"
+    secrets = {value: "S", backslashed: "T"}
+
+    assert redact.redact(f"x{value}y {backslashed}", secrets) == (
+        "x[redacted:S]y [redacted:T]"
+    )
+    assert redact.redact("abbbcd) and abcdef", secrets) == "abbbcd) and abcdef"
 
 
 def test_two_names_sharing_a_value_are_named_by_the_alphabetically_first(monkeypatch):
@@ -305,6 +402,72 @@ def test_env_file_values_count_when_os_environ_lacks_them(monkeypatch):
     }
 
 
+def test_two_keys_that_redact_to_the_same_text_raise_naming_the_variable(monkeypatch):
+    main = "redis://main-checkout.example.test"
+    this = "redis://this-checkout.example.test"
+    # The two checkouts' files disagree on one name: two values, one variable.
+    use_environment(monkeypatch, {}, files=[("REDIS_URL", main), ("REDIS_URL", this)])
+    secrets = redact.secret_values()
+    assert secrets == {main: "REDIS_URL", this: "REDIS_URL"}
+
+    with pytest.raises(LedgerError) as raised:
+        redact.redact({"keep": 1, "nested": [{main: 1, this: 2}]}, secrets)
+
+    message = str(raised.value)
+    assert "REDIS_URL" in message
+    assert main not in message
+    assert this not in message
+    # A key that is already the placeholder's text collides with the redacted one,
+    # whichever of the two comes first.
+    with pytest.raises(LedgerError, match="REDIS_URL"):
+        redact.redact({"[redacted:REDIS_URL]": 1, main: 2}, secrets)
+    with pytest.raises(LedgerError, match="REDIS_URL"):
+        redact.redact({main: 1, "[redacted:REDIS_URL]": 2}, secrets)
+    # Every variable involved is named, sorted.
+    both = {"abcdefgh12345678": "A", "zyxwvuts87654321": "B"}
+    with pytest.raises(LedgerError, match="involved: A, B$"):
+        redact.redact(
+            {"abcdefgh12345678zyxwvuts87654321": 1, "[redacted:A][redacted:B]": 2},
+            both,
+        )
+    # The same secret in keys that differ elsewhere is no collision.
+    assert redact.redact({f"a-{main}": 1, f"b-{main}": 2}, secrets) == {
+        "a-[redacted:REDIS_URL]": 1,
+        "b-[redacted:REDIS_URL]": 2,
+    }
+
+
+def test_values_that_are_not_json_types_are_returned_untouched():
+    secret = "redis://environment.example.test"
+    secrets = {secret: "REDIS_URL"}
+    untouched = [
+        Path(secret),
+        {secret},
+        secret.encode(),
+        types.MappingProxyType({"url": secret}),
+        datetime(2026, 12, 22, tzinfo=UTC),
+    ]
+
+    # The same object comes back, secret and all: the caller converts first.
+    for item in untouched:
+        assert redact.redact(item, secrets) is item
+    assert redact.redact([*untouched, secret], secrets)[-1] == "[redacted:REDIS_URL]"
+    assert redact.redact({("a", "b"): secret}, secrets) == {
+        ("a", "b"): "[redacted:REDIS_URL]"
+    }
+
+
+def test_with_no_secrets_a_value_comes_back_equal_and_converted():
+    record = {"argv": ("run.py", "--flag"), "count": 3, "name": "plain text"}
+
+    assert redact.redact(record, {}) == {
+        "argv": ["run.py", "--flag"],
+        "count": 3,
+        "name": "plain text",
+    }
+    assert redact.redact("plain text", {}) == "plain text"
+
+
 def test_secret_values_fails_closed_when_the_env_files_cannot_be_read(monkeypatch):
     use_environment(monkeypatch, {"REDIS_URL": "redis://environment.example.test"})
 
@@ -315,6 +478,27 @@ def test_secret_values_fails_closed_when_the_env_files_cannot_be_read(monkeypatc
 
     # No partial answer: a record written without every secret known could leak one.
     with pytest.raises(PermissionError):
+        redact.secret_values()
+
+
+def test_secret_values_raises_when_a_worktrees_main_checkout_cannot_be_found(
+    monkeypatch, tmp_path
+):
+    # The real env-file reader, in a folder marked as a linked worktree: its main
+    # checkout holds the env files, git cannot say where that is, and a partial
+    # answer would drop most secret values without a word.
+    (tmp_path / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        os, "environ", {"REDIS_URL": "redis://environment.example.test"}
+    )
+
+    def no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr("research_ledger.envfiles.subprocess.run", no_git)
+
+    with pytest.raises(LedgerUnavailable, match="main checkout"):
         redact.secret_values()
 
 

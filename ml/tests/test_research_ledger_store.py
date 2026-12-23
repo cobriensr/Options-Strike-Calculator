@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import warnings
@@ -954,59 +955,175 @@ def test_read_env_files_adds_the_main_checkouts_files_in_a_worktree(
     assert dict(pairs)["LEDGER_NAME"] == "from-worktree"  # this checkout wins
 
 
-def test_read_env_files_reads_the_main_checkout_once(monkeypatch, repo_and_worktree):
+@pytest.fixture
+def git_calls(monkeypatch) -> list[tuple]:
+    """Make `git` fail as if it were not installed, and record each attempt."""
+    calls: list[tuple] = []
+
+    def no_git(*args, **kwargs):
+        calls.append(args)
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(envfiles.subprocess, "run", no_git)
+    return calls
+
+
+def test_read_env_files_reads_the_main_checkout_once_without_running_git(
+    monkeypatch, repo_and_worktree, git_calls
+):
     main, _ = repo_and_worktree
     (main / ".env.local").write_text("LEDGER_NAME=from-main\n", encoding="utf-8")
     monkeypatch.setattr(constants, "REPO_ROOT", main)
 
+    # `.git` is a directory here: this is the main checkout, so no git is needed
+    # and a git failure changes nothing.
     assert envfiles.read_env_files() == [("LEDGER_NAME", "from-main")]
+    assert git_calls == []
 
 
-def test_read_env_files_reads_only_this_checkout_when_git_cannot_answer(
+def test_read_env_files_reads_only_this_checkout_when_there_is_no_git_entry(
+    monkeypatch, tmp_path, no_git_above, git_calls
+):
+    # The nightly image: no `.git`, no git binary, no env files to find elsewhere.
+    (tmp_path / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    assert envfiles.read_env_files() == [("LEDGER_NAME", "here")]
+    assert git_calls == []
+
+
+_GIT_FAILURES = [
+    pytest.param(FileNotFoundError("git"), id="git is missing"),
+    pytest.param(subprocess.CalledProcessError(128, ["git"]), id="git exits non-zero"),
+    pytest.param(subprocess.TimeoutExpired(["git"], 10), id="git times out"),
+]
+
+
+@pytest.mark.parametrize("failure", _GIT_FAILURES)
+def test_read_env_files_raises_when_a_worktrees_main_checkout_cannot_be_found(
+    monkeypatch, repo_and_worktree, failure
+):
+    main, worktree = repo_and_worktree
+    (main / ".env.local").write_text("LEDGER_NAME=main-only-value\n", encoding="utf-8")
+    (worktree / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", worktree)
+
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(envfiles.subprocess, "run", failing)
+
+    with pytest.raises(LedgerUnavailable) as raised:
+        envfiles.read_env_files()
+
+    message = str(raised.value)
+    assert "main checkout" in message
+    assert "env files cannot be read" in message
+    # Names the failure, never an env value or a path.
+    assert type(failure).__name__ in message
+    assert "main-only-value" not in message
+    assert str(main) not in message
+    assert str(worktree) not in message
+
+
+def test_read_env_files_raises_for_a_worktree_whose_link_was_pruned(
     monkeypatch, repo_and_worktree
 ):
     main, worktree = repo_and_worktree
     (main / ".env.local").write_text("LEDGER_NAME=from-main\n", encoding="utf-8")
-    (worktree / ".env.local").write_text(
-        "LEDGER_NAME=from-worktree\n", encoding="utf-8"
-    )
+    shutil.rmtree(main / ".git" / "worktrees")  # what `git worktree prune` leaves
     monkeypatch.setattr(constants, "REPO_ROOT", worktree)
 
-    def no_git(*args, **kwargs):
-        raise FileNotFoundError("git")
-
-    monkeypatch.setattr(envfiles.subprocess, "run", no_git)
-
-    assert envfiles.read_env_files() == [("LEDGER_NAME", "from-worktree")]
+    # Real git, which now refuses: the answer is an error, not this checkout alone.
+    with pytest.raises(LedgerUnavailable, match="main checkout"):
+        envfiles.read_env_files()
 
 
-def test_read_env_files_reads_only_this_checkout_when_git_answers_nothing(
-    monkeypatch, tmp_path, no_git_above
+def test_read_env_files_raises_when_git_answers_nothing_in_a_worktree(
+    monkeypatch, repo_and_worktree
 ):
-    root = tmp_path / "checkout"
-    elsewhere = tmp_path / "elsewhere"
-    root.mkdir()
-    elsewhere.mkdir()
-    (root / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
-    (elsewhere / ".env.local").write_text("LEDGER_NAME=cwd\n", encoding="utf-8")
-    monkeypatch.chdir(elsewhere)  # an empty answer must not turn into the cwd
-    monkeypatch.setattr(constants, "REPO_ROOT", root)
+    _, worktree = repo_and_worktree
+    (worktree / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
+    monkeypatch.setattr(constants, "REPO_ROOT", worktree)
     monkeypatch.setattr(
         envfiles.subprocess,
         "run",
         lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout="\n"),
     )
 
-    assert envfiles.read_env_files() == [("LEDGER_NAME", "here")]
+    # An empty answer must not turn into the cwd, or into this checkout alone.
+    with pytest.raises(LedgerUnavailable, match="main checkout"):
+        envfiles.read_env_files()
 
 
-def test_read_env_files_reads_only_this_checkout_outside_a_repository(
+def test_open_store_reports_a_worktree_whose_main_checkout_cannot_be_found(
+    monkeypatch, repo_and_worktree, real_open_store, git_calls
+):
+    leave_the_test_run(monkeypatch)
+    _, worktree = repo_and_worktree
+    monkeypatch.setattr(constants, "REPO_ROOT", worktree)
+
+    # The cause is named, not "R2 is not configured": the credentials may well be
+    # in the main checkout's files.
+    with pytest.raises(LedgerUnavailable, match="main checkout"):
+        rl_store.open_store()
+    assert len(git_calls) == 1
+    assert real_open_store == []
+
+
+def test_read_env_files_cuts_an_inline_comment_as_python_dotenv_does(
     monkeypatch, tmp_path, no_git_above
 ):
-    (tmp_path / ".env.local").write_text("LEDGER_NAME=here\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "PLAIN=aaaa1111bbbb # trailing note\n"
+        'QUOTED="cccc2222dddd" # note\n'
+        "SINGLE='iiii5555jjjj'   # note with 'quotes' in it\n"
+        "TABBED=kkkk6666llll\t# note\n"
+        "NOSPACE=eeee3333#ffff\n"
+        'INSIDE="gggg # hhhh"\n'
+        "HASH_FIRST=#abc\n"
+        "EMPTY_THEN_NOTE= # just a note\n"
+        'NO_SPACE_QUOTED="mmmm7777nnnn"#note\n'
+        "TRAILING_SPACE=oooo8888pppp   \n"
+        'NOT_A_COMMENT="qqqq9999"rrrr"\n'
+        "MISMATCHED=\"ssss0000' # note\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
 
-    assert envfiles.read_env_files() == [("LEDGER_NAME", "here")]
+    assert dict(envfiles.read_env_files()) == {
+        "PLAIN": "aaaa1111bbbb",
+        "QUOTED": "cccc2222dddd",
+        "SINGLE": "iiii5555jjjj",
+        "TABBED": "kkkk6666llll",
+        "NOSPACE": "eeee3333#ffff",
+        "INSIDE": "gggg # hhhh",
+        "HASH_FIRST": "#abc",
+        "EMPTY_THEN_NOTE": "# just a note",
+        "NO_SPACE_QUOTED": "mmmm7777nnnn",
+        "TRAILING_SPACE": "oooo8888pppp",
+        "NOT_A_COMMENT": 'qqqq9999"rrrr',
+        "MISMATCHED": "\"ssss0000'",
+    }
+
+
+def test_open_store_reads_credentials_that_carry_inline_comments(
+    monkeypatch, tmp_path, no_git_above, real_open_store
+):
+    leave_the_test_run(monkeypatch)
+    (tmp_path / ".env.local").write_text(
+        "R2_ENDPOINT_URL=https://file.example # the account endpoint\n"
+        'R2_ACCESS_KEY_ID="file-id" # the key id\n'
+        "R2_SECRET_ACCESS_KEY='file-secret' # the secret\n"
+        "R2_BUCKET_FULLTAPE=file-bucket # the private bucket\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    ledger = rl_store.open_store()
+
+    assert real_open_store == [("https://file.example", "file-id", "file-secret")]
+    assert ledger.bucket == "file-bucket"
 
 
 # ── the package ─────────────────────────────────────────────────────────────

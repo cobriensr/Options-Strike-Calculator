@@ -347,6 +347,30 @@ def test_a_command_exits_2_when_the_store_cannot_be_opened(
     assert "missing R2_ENDPOINT_URL" in err
 
 
+@pytest.mark.parametrize("command", ["init", "verify-lock"])
+def test_a_command_exits_2_naming_a_worktree_whose_main_checkout_is_missing(
+    command, monkeypatch, capsys
+):
+    # The real `open_store`, which reads the env files before it checks R2's
+    # variables; nothing is sent, because the read raises first.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+
+    def unfindable() -> list[tuple[str, str]]:
+        raise store.LedgerUnavailable(
+            "cannot find the main checkout of this worktree (FileNotFoundError "
+            "from git), so its env files cannot be read"
+        )
+
+    monkeypatch.setattr("research_ledger.envfiles.read_env_files", unfindable)
+
+    code, lines, err = run(capsys, command)
+
+    assert code == 2
+    assert lines == []
+    assert "main checkout of this worktree" in err
+    assert "R2 is not configured" not in err
+
+
 def test_a_command_run_in_a_test_never_opens_the_real_store(capsys):
     # No `ledger_store` fixture here: `open_store` itself refuses under pytest.
     code, lines, err = run(capsys, "verify-lock")
