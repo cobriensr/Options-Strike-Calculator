@@ -12,6 +12,7 @@
 6. **Trade-math changes that rest on a research finding carry that finding's raw gate output** before the owner reads them. READY is **not** required: the owner judges each change with the output in front of them. This was clarified after review 2; an earlier draft added a READY requirement the owner had not decided.
 7. **Plan locks are signed** with a dedicated SSH key, protected by a passphrase only the owner knows.
 8. **The lottery weight refit stays exempt** from this gate. It keeps its own code-enforced 10-session shadow test and the owner's `PROMOTION_ENABLED` switch.
+9. **Only runs under a locked plan must attach the `daily` file** (decided during Plan 1's review). Those are the only runs verdicts are computed from. Exploratory and `scheduled` runs record their variants, metrics and reports, and may attach `daily`. Each study's per-day return definition is settled when the study goes under a plan, not before.
 
 ## Goal
 
@@ -145,7 +146,7 @@ The bucket is the existing private one, `R2_BUCKET_FULLTAPE`. One lock rule cove
 | `research-ledger/plans/{study}/{plan_id}.json`                                                                            | `lock` (owner)                           | The plan as canonical JSON plus the raw file, the locked commit SHA, `plan_sha256`, and the owner's SSH signature over `plan_sha256` and the locked SHA (`ssh-keygen -Y sign`, namespace `research-ledger-lock`). Written with `If-None-Match: *`, so the first writer wins and a second lock of the same id fails. |
 | `research-ledger/runs/{study}/{run_id}/start.json`                                                                        | run start, before any data is read       | See "Run records"                                                                                                                                                                                                                                                                                                   |
 | `research-ledger/runs/{study}/{run_id}/finish.json`                                                                       | run end, including on error or interrupt | See "Run records"                                                                                                                                                                                                                                                                                                   |
-| `research-ledger/runs/{study}/{run_id}/files/{name}`                                                                      | at finish                                | Attachments: the required `daily` results file, plus reports                                                                                                                                                                                                                                                        |
+| `research-ledger/runs/{study}/{run_id}/files/{name}`                                                                      | at finish                                | Attachments: the `daily` results file (required in confirmatory and forward runs, owner decision 9), plus reports                                                                                                                                                                                                   |
 | `research-ledger/runs/{study}/{run_id}/notes/{utc_ms}-{rand8}.json`                                                       | `note` command, anyone                   | An explanation of an abandoned or errored run: `text`, plus the self-declared author kind and context. The gate shows notes verbatim.                                                                                                                                                                               |
 
 - **`run_id`:** UTC timestamp to the millisecond plus 8 random hex characters.
@@ -201,7 +202,7 @@ The helper prints `research-ledger: run <run_id> started (<study>, <mode>)` and 
 
 ### The daily results file
 
-Every run that evaluates outcomes attaches `daily` (Parquet). Verdicts are computed from this file alone. One row per (date, variant):
+Every confirmatory and forward run attaches `daily` (Parquet); other runs may (owner decision 9). Verdicts are computed from this file alone. One row per (date, variant):
 
 | Column           | Meaning                                                                                        |
 | ---------------- | ---------------------------------------------------------------------------------------------- |
