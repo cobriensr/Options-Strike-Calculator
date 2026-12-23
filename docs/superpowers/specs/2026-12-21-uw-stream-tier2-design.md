@@ -369,9 +369,10 @@ has the same reach.
   exactly), and no bar was set aside, so the contract spelling agrees with `pickScheduledFront`'s.
 - The flags fall on the same few minutes across roots because every root's prints arrive on one socket, conn1, and
   futures has no second socket to cover a drop. Railway's logs name each cause. 12-18 21:02 UTC was a uw-stream
-  deploy (4e6d2f7e, a README-only commit): the new process started each bar afresh at 21:02:16, so ES kept 74% of
-  the minute's volume. 12-18 15:01 UTC was UW's edge resetting conn1 for 3.6 s. 12-20 23:08 UTC was conn1 closing
-  on its own. The deploy is why uw-stream pushes now go in the futures break (CLAUDE.md, Deployment).
+  deploy (Railway 4e6d2f7e: about 30 commits, the last of them `c70779e2c`): the new process started each bar
+  afresh at 21:02:16, so ES kept 74% of the minute's volume. 12-18 15:01 UTC was UW's edge resetting conn1 for
+  3.6 s. 12-20 23:08 UTC was conn1 closing on its own. The deploy is why uw-stream pushes now go in the futures
+  break (CLAUDE.md, Deployment).
 - **Roots that go ahead (`SHORT_BAR_ROOTS`): ES, NQ, RTY, CL, GC, ZN.**
 
 ### F1: the options (owner question 1)
