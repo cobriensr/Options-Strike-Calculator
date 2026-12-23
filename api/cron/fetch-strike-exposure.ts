@@ -80,13 +80,17 @@ import {
 } from '../_lib/api-helpers.js';
 import { CRON_TICKER_DEFAULT_CONCURRENCY } from '../_lib/constants.js';
 import { reportCronRun } from '../_lib/axiom.js';
-import { isTradingDay } from '../../src/data/marketHours.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 import { reportLadderSkip } from '../_lib/ladder-skip.js';
 import {
+  ATM_RANGE_BY_TICKER,
+  getExpiriesToFetch,
+  strikeExposurePath,
+  type StrikeExposureTicker as Ticker,
+} from '../_lib/strike-exposure-request.js';
+import {
   isBeforeEtDay,
   judgeLadder,
-  strikeWindow,
   UW_STRIKE_PAGE_LIMIT,
   type LadderSkipKind,
 } from '../_lib/strike-ladder.js';
@@ -95,52 +99,6 @@ import {
   ZERO_GAMMA_TICKERS,
   getPrimaryExpiry,
 } from '../_lib/zero-gamma-tickers.js';
-
-// ── Ticker config ───────────────────────────────────────────
-
-// Narrowed to the runtime iteration set so dropping a ticker from
-// `ZERO_GAMMA_TICKERS` without removing its `ATM_RANGE_BY_TICKER` entry —
-// or adding one back without an entry — is a compile error. `ZeroGammaTicker`
-// stays the wider type for `getPrimaryExpiry` callers in other modules.
-type Ticker = (typeof ZERO_GAMMA_TICKERS)[number];
-
-const ATM_RANGE_BY_TICKER: Record<Ticker, number> = {
-  SPX: 200,
-  SPY: 20,
-  QQQ: 20,
-};
-
-// ── Helpers ─────────────────────────────────────────────────
-
-/**
- * The next trading day after `today` in YYYY-MM-DD format, skipping weekends
- * and NYSE holidays: UW lists no expiry on a closed day, so asking for one
- * (the Friday before a Monday holiday) would be an empty ladder every poll.
- */
-function getNextTradingDay(today: string): string {
-  const d = new Date(`${today}T12:00:00Z`);
-  // A run of non-trading days is at most four long; ten steps bounds a bad calendar.
-  for (let step = 0; step < 10; step++) {
-    d.setUTCDate(d.getUTCDate() + 1);
-    const iso = d.toISOString().slice(0, 10);
-    if (isTradingDay(iso)) return iso;
-  }
-  throw new Error(
-    `getNextTradingDay: no trading day within 10 days of ${today}`,
-  );
-}
-
-/**
- * Per-ticker expiry list. SPX keeps the dual-expiry (0DTE + 1DTE) pull
- * because Periscope and build-features-gex still depend on the 1DTE rows.
- * Other tickers fetch only their primary (zero-gamma) expiry.
- */
-function getExpiriesToFetch(ticker: Ticker, today: string): string[] {
-  if (ticker === 'SPX') {
-    return [today, getNextTradingDay(today)];
-  }
-  return [getPrimaryExpiry(ticker, today)];
-}
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -186,21 +144,7 @@ async function fetchStrikeExposure(
   expiry: string,
   spot: number,
 ): Promise<StrikeRow[]> {
-  const { minStrike, maxStrike } = strikeWindow(
-    spot,
-    ATM_RANGE_BY_TICKER[ticker],
-  );
-  const params = new URLSearchParams({
-    'expirations[]': expiry,
-    min_strike: String(minStrike),
-    max_strike: String(maxStrike),
-    limit: String(UW_STRIKE_PAGE_LIMIT),
-  });
-
-  return uwFetch<StrikeRow>(
-    apiKey,
-    `/stock/${ticker}/spot-exposures/expiry-strike?${params}`,
-  );
+  return uwFetch<StrikeRow>(apiKey, strikeExposurePath(ticker, expiry, spot));
 }
 
 // ── Store helper ────────────────────────────────────────────
