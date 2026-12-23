@@ -373,10 +373,10 @@ def open_store() -> LedgerStore:
         raise LedgerUnavailable("R2_ENDPOINT_URL must start with https://")
     # urllib3 warns before it sends an unverified HTTPS request, so turning the
     # warning into an error stops one from going out (botocore wraps it as an
-    # HTTPClientError, which a store call reports as LedgerUnavailable). It is
-    # installed here and not at import: the package changes no filter and
-    # imports nothing until a store is opened. nightly's `ResearchStore` does
-    # the same when it is built.
+    # HTTPClientError, which a store call reports as LedgerUnavailable). The
+    # filter is installed here and not at import, so importing the package
+    # changes no warning filter (a test checks it). nightly's `ResearchStore`
+    # does the same when it is built.
     import urllib3.exceptions
 
     warnings.filterwarnings("error", category=urllib3.exceptions.InsecureRequestWarning)
