@@ -15,20 +15,33 @@ bytes are scanned once more and refused if any secret value is still in them
 A run lives in the module-level `_active`. One run at a time per process: a nested
 `research_run` is refused, and a `finally` clears `_active` on every path.
 
+Reports and results go in as files under the run's own key prefix. `Run.attach`
+reads a report's bytes at the call (a text file is scanned for secrets then, and
+again at finish against every secret known by then); `Run.add_daily` collects the
+per-day results of a plan run, which finish writes as one `daily.parquet`. Finish
+uploads the files first, then lists the ones that landed in `finish.json`.
+
+`scheduled_run` is the nightly parent's run: it records the child command and
+attaches from one root. The child process sets `PARENT_RUN_ENV`, and
+`research_run` then records nothing: it validates as a recorded run does and, at
+exit, writes a small summary the parent reads back with `adopt_child_summary`.
+
 Records use the checkout this package sits in (`constants.REPO_ROOT`), never the
-current folder. The package looks `REPO_ROOT`, `store.open_store`,
-`store.check_lock` and `redact.secret_values` up through their modules at call
-time, so a test can replace each one by module path.
+current folder. The package looks `REPO_ROOT`, `ATTACHMENT_ROOTS`, the size caps,
+`store.open_store`, `store.check_lock` and `redact.secret_values` up through their
+modules at call time, so a test can replace each one by module path.
 
 pandas, polars and numpy are never imported here. A value of one of their types can
 only reach this module if the caller already imported it, so the code asks
-`sys.modules` for each and recognises their values only when it is there.
+`sys.modules` for each and recognises their values only when it is there. pyarrow
+is imported inside the functions that build the daily file.
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
+import io
 import json
 import math
 import numbers
@@ -40,6 +53,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePath
 from typing import Any, Literal
@@ -56,6 +70,13 @@ _MESSAGE_LIMIT = 2000  # characters of an error message kept in finish.json
 _GIT_TIMEOUT_SECONDS = 10
 _UNKNOWN = "unknown"
 _EXCLUDED_MODULE_FOLDERS = frozenset({".venv", "site-packages"})
+_DAILY_COLUMNS = ("date", "n_trades", "sum_return_pct", "n_wins")
+_SUMMARY_FIELDS = frozenset(
+    {"schema", "observed_window", "all_history", "variants", "metrics"}
+)
+_TEXT_TYPE = "text/plain; charset=utf-8"
+_BINARY_TYPE = "application/octet-stream"
+_FINISHED_LINE_NOTE = "research-ledger: the finished line could not be printed ({name})"
 
 # The run this process is in, if any. One slot, set once a start record is
 # written and cleared by a `finally`: nothing else lives between runs.
@@ -64,6 +85,14 @@ _active: Run | None = None
 
 class LedgerWindowError(LedgerError):
     """A study read a date outside the window it declared."""
+
+
+class AttachmentTooLarge(LedgerError):
+    """A file is over the per-file cap, or would take the run past its total cap.
+
+    Apart from `LedgerError` so the nightly parent can tell a refused file from an
+    outage.
+    """
 
 
 # ── dates ───────────────────────────────────────────────────────────────────
@@ -490,6 +519,273 @@ def put_record(
     return ledger_store.put_new(key, body, content_type="application/json")
 
 
+# ── the daily results file ──────────────────────────────────────────────────
+
+
+def _arrow() -> tuple[Any, Any]:
+    """pyarrow and its compute module, imported on first use, never at import."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    return pa, pc
+
+
+def _cast(column: Any, kind: Any, name: str) -> Any:
+    """`column` as `kind`; a value that does not fit it raises `LedgerError`."""
+    pa, _ = _arrow()
+    try:
+        return column.cast(kind)
+    except pa.ArrowInvalid:
+        raise LedgerError(f"{name} is out of range") from None
+
+
+def _iso_day(text: str) -> date:
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise LedgerError("date has a value that is not an ISO date") from None
+    if moment.tzinfo is not None:
+        raise LedgerError("date holds a time zone, which a daily row cannot take")
+    return moment.date()
+
+
+def _daily_dates(column: Any) -> Any:
+    """The `date` column as date32: a date, a naive datetime or an ISO string."""
+    pa, _ = _arrow()
+    if column.null_count:
+        raise LedgerError("date has a missing value")
+    kind = column.type
+    if pa.types.is_date32(kind):
+        return column
+    if pa.types.is_date64(kind):
+        return _cast(column, pa.date32(), "date")
+    if pa.types.is_timestamp(kind):
+        if kind.tz is not None:
+            raise LedgerError("date holds a time zone, which a daily row cannot take")
+        return _cast(column, pa.date32(), "date")  # the time of day is floored away
+    if (
+        pa.types.is_string(kind)
+        or pa.types.is_large_string(kind)
+        or pa.types.is_string_view(kind)  # what polars hands over
+    ):
+        return pa.array(
+            [_iso_day(text) for text in column.to_pylist()], type=pa.date32()
+        )
+    raise LedgerError("date must hold dates, naive datetimes or ISO date strings")
+
+
+def _daily_counts(column: Any, name: str) -> Any:
+    """A count column as int64: whole numbers, none missing, none negative."""
+    pa, pc = _arrow()
+    if column.null_count:
+        raise LedgerError(f"{name} has a missing value")
+    if not pa.types.is_integer(column.type):
+        raise LedgerError(f"{name} must hold whole numbers")
+    counts = _cast(column, pa.int64(), name)
+    if pc.min(counts).as_py() < 0:
+        raise LedgerError(f"{name} must not be negative")
+    return counts
+
+
+def _daily_returns(column: Any) -> Any:
+    """`sum_return_pct` as float64: numbers, all finite."""
+    pa, pc = _arrow()
+    name = "sum_return_pct"
+    if column.null_count:
+        raise LedgerError(f"{name} has a missing or non-finite value")
+    if not (pa.types.is_integer(column.type) or pa.types.is_floating(column.type)):
+        raise LedgerError(f"{name} must hold numbers")
+    returns = _cast(column, pa.float64(), name)
+    if not pc.all(pc.is_finite(returns)).as_py():
+        raise LedgerError(f"{name} has a missing or non-finite value")
+    return returns
+
+
+def _daily_table(
+    variant: str, frame: Any, window: tuple[date | None, date | None]
+) -> tuple[Any, list[int]] | None:
+    """The rows of `frame` as a table in the daily file's layout, and the days
+    (since the epoch) they cover; None when the frame has no rows.
+
+    Every rule of `Run.add_daily` is checked here, before anything is kept.
+    """
+    pa, pc = _arrow()
+    try:
+        table = pa.table(frame)
+    except Exception as error:  # a foreign frame type can fail in its own way
+        raise LedgerError(
+            f"the daily frame could not be read as a table ({type(error).__name__})"
+        ) from None
+    if sorted(table.column_names) != sorted(_DAILY_COLUMNS):
+        raise LedgerError(
+            f"the daily frame's columns must be exactly {', '.join(_DAILY_COLUMNS)}"
+        )
+    if table.num_rows == 0:
+        return None
+    dates = _daily_dates(table.column("date"))
+    trades = _daily_counts(table.column("n_trades"), "n_trades")
+    wins = _daily_counts(table.column("n_wins"), "n_wins")
+    returns = _daily_returns(table.column("sum_return_pct"))
+    if pc.any(pc.greater(wins, trades)).as_py():
+        raise LedgerError("n_wins exceeds n_trades on a row")
+    # With wins held to at most the trades, a row with no trades has no wins.
+    if pc.any(pc.and_(pc.equal(trades, 0), pc.not_equal(returns, 0.0))).as_py():
+        raise LedgerError("a row with no trades must have a sum_return_pct of 0")
+    start, end = window
+    if (start is not None and pc.min(dates).as_py() < start) or (
+        end is not None and pc.max(dates).as_py() > end
+    ):
+        raise LedgerError(
+            f"a daily date is outside the declared window {_window_text(start, end)}"
+        )
+    days = _cast(dates, pa.int32(), "date").to_pylist()
+    if len(set(days)) != len(days):
+        raise LedgerError(f"a date is repeated for variant {variant!r}")
+    rows = pa.table(
+        {
+            "date": dates,
+            "variant": pa.repeat(variant, table.num_rows),
+            "n_trades": trades,
+            "sum_return_pct": returns,
+            "n_wins": wins,
+        }
+    )
+    return rows, days
+
+
+def _daily_parquet(tables: list[Any]) -> bytes:
+    """Every added row, sorted by variant then date, as Parquet bytes in memory."""
+    pa, _ = _arrow()
+    import pyarrow.parquet as pq
+
+    rows = pa.concat_tables(tables).sort_by(
+        [("variant", "ascending"), ("date", "ascending")]
+    )
+    sink = io.BytesIO()
+    pq.write_table(rows, sink)
+    return sink.getvalue()
+
+
+# ── attachments ─────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _Attachment:
+    body: bytes
+    text: bool  # a suffix in `constants.TEXT_SUFFIXES`: scanned for secrets
+
+
+def _shown(path: str | Path) -> str:
+    return str(path)[:200]
+
+
+def _resolve_file(path: str | Path) -> Path:
+    """`path` resolved to the file it names; anything else raises `LedgerError`."""
+    try:
+        target = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise LedgerError(
+            f"cannot attach {_shown(path)}: the path cannot be resolved "
+            f"({type(error).__name__})"
+        ) from None
+    if not target.is_file():
+        raise LedgerError(f"cannot attach {_shown(path)}: it is not a file")
+    return target
+
+
+def _inside_a_root(path: Path, roots: Iterable[Path]) -> bool:
+    """Whether `path` lies in one of `roots`, compared as `os.path.normcase` gives
+    them, so a Windows drive letter in either case matches."""
+    here = Path(os.path.normcase(path))
+    return any(here.is_relative_to(Path(os.path.normcase(root))) for root in roots)
+
+
+# ── a child's summary ───────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _ChildSummary:
+    window: tuple[date, date] | None
+    all_history: bool
+    variants: list[tuple[str, dict[str, JsonValue]]]
+    metrics: dict[str, JsonValue]
+
+
+def _summary_window(value: Any) -> tuple[date, date] | None:
+    problem = ValueError(
+        "has an observed_window that is not null or {start, end} ISO dates, start first"
+    )
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"start", "end"}:
+        raise problem
+    try:
+        start = date.fromisoformat(value["start"])
+        end = date.fromisoformat(value["end"])
+    except (TypeError, ValueError):
+        raise problem from None
+    if start > end:
+        raise problem
+    return start, end
+
+
+def _summary_mapping(value: Any, where: str) -> dict[str, JsonValue]:
+    """A summary's params or metrics as plain JSON values. A parser can read a
+    nesting that `_normalise` cannot, so too deep is invalid, not a crash."""
+    try:
+        return _normalise_mapping(value, where)
+    except RecursionError:
+        raise ValueError(f"has {where} nested too deeply") from None
+
+
+def _summary_variants(value: Any) -> list[tuple[str, dict[str, JsonValue]]]:
+    shape = ValueError("has variants that are not a list of {name, params} objects")
+    if not isinstance(value, list):
+        raise shape
+    found: list[tuple[str, dict[str, JsonValue]]] = []
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) != {"name", "params"}:
+            raise shape
+        name, params = entry["name"], entry["params"]
+        if not isinstance(name, str) or not isinstance(params, dict):
+            raise shape
+        if not constants.VARIANT_RE.fullmatch(name):
+            raise ValueError(
+                f"has a variant name that must match {constants.VARIANT_RE.pattern}"
+            )
+        found.append((name, _summary_mapping(params, f"the params of variant {name}")))
+    return found
+
+
+def _parse_child_summary(raw: bytes) -> _ChildSummary:
+    """The child's summary file, checked. Raises `ValueError` naming the first
+    problem, in words that follow "the child summary"."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise ValueError("is not a JSON object")
+    schema = data.get("schema")
+    if not (_is_whole_number(schema) and schema == constants.SCHEMA_VERSION):
+        raise ValueError("has an unknown schema")
+    if set(data) != _SUMMARY_FIELDS:
+        raise ValueError(
+            f"must hold exactly the fields {', '.join(sorted(_SUMMARY_FIELDS))}"
+        )
+    window = _summary_window(data["observed_window"])
+    all_history = data["all_history"]
+    if not isinstance(all_history, bool):
+        raise ValueError("has an all_history that is not true or false")
+    variants = _summary_variants(data["variants"])
+    metrics = data["metrics"]
+    if not isinstance(metrics, dict):
+        raise ValueError("has metrics that are not an object")
+    return _ChildSummary(
+        window, all_history, variants, _summary_mapping(metrics, "metrics")
+    )
+
+
 # ── the run ─────────────────────────────────────────────────────────────────
 
 
@@ -520,11 +816,49 @@ def _utc_text(moment: datetime) -> str:
     return f"{moment:%Y-%m-%dT%H:%M:%S}.{moment.microsecond // 1000:03d}Z"
 
 
+def _not_stored_note(failure: Exception) -> str:
+    return (
+        f"research-ledger: an attachment was not stored ({type(failure).__name__}); "
+        "finish.json lists only the files that landed"
+    )
+
+
+def _add_notes(target: BaseException, headline: str, failure: BaseException) -> None:
+    """Note a problem on the exception that is propagating anyway."""
+    target.add_note(headline)
+    if isinstance(failure, LedgerError):  # its text names no secret value
+        target.add_note(str(failure))
+
+
+def _report(error: BaseException | None, problems: list[tuple[str, Exception]]) -> None:
+    """Surface what went wrong after the study's own work.
+
+    The study's exception, if it raised one, stays the one that propagates and
+    carries a note for each problem. With none, the first problem is raised,
+    carrying notes for the rest. Each problem is a note's first line and the
+    failure behind it.
+    """
+    if not problems:
+        return
+    if error is not None:
+        for headline, failure in problems:
+            _add_notes(error, headline, failure)
+        return
+    (_, raised), *rest = problems
+    for headline, failure in rest:
+        _add_notes(raised, headline, failure)
+    raise raised
+
+
 class Run:
     """The run a `research_run` block yields: what a study tells the ledger.
 
     Built by `research_run` only. A method that raises on bad input also marks the
     run failed, so catching the exception does not hide it from the record.
+
+    A child run (the nightly parent's subprocess) has no store: it validates as a
+    recorded run does and records nothing, and `_store` being None is what tells
+    the two apart.
     """
 
     run_id: str
@@ -538,15 +872,17 @@ class Run:
         study: str,
         mode: Mode,
         window: tuple[date | None, date | None],
-        ledger_store: store.LedgerStore,
+        ledger_store: store.LedgerStore | None,
         known_secrets: Mapping[str, str],
         environ: Mapping[str, str],
+        attach_root: Path | None = None,
     ) -> None:
         self.run_id = run_id
         self.study = study
         self.mode = mode
         self._window = window
         self._store = ledger_store
+        self._attach_root = attach_root  # a scheduled run's one root, resolved
         # What the run knows to be secret: `_learn_secrets` replaces it with a
         # larger mapping and never changes one in place, so the caller's is safe.
         self._secrets: Mapping[str, str] = known_secrets
@@ -557,6 +893,9 @@ class Run:
         self._variants: dict[str, dict[str, JsonValue]] = {}
         self._metrics: dict[str, JsonValue] = {}
         self._failure: tuple[str, str] | None = None
+        self._daily: list[Any] = []  # the tables `add_daily` accepted
+        self._daily_days: dict[str, set[int]] = {}  # variant -> days with a row
+        self._attachments: dict[str, _Attachment] = {}
 
     @property
     def _key_prefix(self) -> str:
@@ -652,6 +991,177 @@ class Run:
         """
         self._metrics.update(_normalise_mapping(values, "metrics"))
 
+    @_fails_the_run
+    def add_daily(self, variant: str, frame: Any) -> None:
+        """Add one variant's per-day results to the run's daily file.
+
+        `frame` is a pandas or polars frame, a pyarrow table or a dict of lists,
+        with exactly the columns `date`, `n_trades`, `sum_return_pct` and
+        `n_wins`. A pandas index counts as a column of its own: reset it first.
+        `date` holds dates, naive datetimes or ISO date strings, all inside the
+        declared window; `n_trades` and `n_wins` are whole numbers of at least 0,
+        with the wins at most the trades; `sum_return_pct` is finite, and 0 on a
+        day with no trades. A variant may have one row for a date.
+
+        The variant must be declared with `variant()` first. A call that raises
+        adds none of its rows. Finish writes every row as one `daily.parquet`
+        sorted by variant, then date.
+        """
+        if not isinstance(variant, str) or variant not in self._variants:
+            raise LedgerError(
+                "add_daily needs a variant declared with variant(); "
+                f"{str(variant)[:60]!r} is not one"
+            )
+        added = _daily_table(variant, frame, self._window)
+        if added is None:
+            return
+        rows, days = added
+        known = self._daily_days.get(variant, set())
+        if not known.isdisjoint(days):
+            raise LedgerError(f"a date is repeated for variant {variant!r}")
+        self._daily_days[variant] = known | set(days)
+        self._daily.append(rows)
+
+    @_fails_the_run
+    def attach(self, path: str | Path) -> None:
+        """Keep a report or plot with the run, as it is at this call.
+
+        The path must resolve to a file inside one of `constants.ATTACHMENT_ROOTS`
+        (a scheduled run: inside its `attach_root`). The file name must match
+        `ATTACHMENT_NAME_RE`, not be `daily.parquet`, and not repeat one already
+        attached. At most `ATTACHMENT_MAX_BYTES` a file and
+        `RUN_ATTACHMENTS_MAX_BYTES` a run, else `AttachmentTooLarge`. The bytes
+        are read now; finish uploads what was read, whatever the file holds by
+        then. A text file (`TEXT_SUFFIXES`) that holds a secret value raises
+        `SecretInAttachment` naming the variable, as does a name that holds one.
+
+        In a child run the parent attaches from its own root: this only checks
+        that the file exists.
+        """
+        target = _resolve_file(path)
+        if self._store is None:
+            return
+        roots = (
+            constants.ATTACHMENT_ROOTS
+            if self._attach_root is None
+            else (self._attach_root,)
+        )
+        if not _inside_a_root(target, roots):
+            raise LedgerError(
+                f"cannot attach {_shown(path)}: it resolves outside the folders "
+                "this run may attach from"
+            )
+        name = target.name
+        if not constants.ATTACHMENT_NAME_RE.fullmatch(name):
+            raise LedgerError(
+                f"cannot attach {name[:60]!r}: a name must match "
+                f"{constants.ATTACHMENT_NAME_RE.pattern}"
+            )
+        if name == constants.DAILY_NAME:
+            raise LedgerError(
+                f"cannot attach a file named {name}: it is the daily results "
+                "file's name"
+            )
+        if name in self._attachments:
+            raise LedgerError(
+                f"cannot attach {name!r}: this run already has a file of that name"
+            )
+        self._learn_secrets(force=False)
+        found = redact.find_secret(name, self._secrets)
+        if found is not None:
+            raise redact.SecretInAttachment(
+                f"a file name holds the value of {found}; refusing to attach it"
+            )
+        cap = constants.ATTACHMENT_MAX_BYTES
+        with target.open("rb") as handle:
+            body = handle.read(cap + 1)
+        if len(body) > cap:
+            raise AttachmentTooLarge(
+                f"{name} is larger than the {cap}-byte limit for one attachment"
+            )
+        run_cap = constants.RUN_ATTACHMENTS_MAX_BYTES
+        held = sum(len(item.body) for item in self._attachments.values())
+        if held + len(body) > run_cap:
+            raise AttachmentTooLarge(
+                f"attaching {name} would take this run past the {run_cap}-byte "
+                "limit for attachments"
+            )
+        text = target.suffix.lower() in constants.TEXT_SUFFIXES
+        if text:
+            found = redact.find_secret(
+                body.decode("utf-8", errors="replace"), self._secrets
+            )
+            if found is not None:
+                raise redact.SecretInAttachment(
+                    f"{name} holds the value of {found}; refusing to attach it"
+                )
+        self._attachments[name] = _Attachment(body, text)
+
+    @_fails_the_run
+    def require_attachable_dir(self, path: str | Path) -> None:
+        """Raise `LedgerError` unless `path` lies inside a folder `attach` takes from.
+
+        A study that writes its reports to a folder given as an argument calls
+        this first thing in the run block, so no report is written somewhere the
+        ledger would then refuse to keep. The folder need not exist yet. A child
+        run does nothing: the parent attaches from its own root.
+        """
+        if self._store is None:
+            return
+        roots = (
+            constants.ATTACHMENT_ROOTS
+            if self._attach_root is None
+            else (self._attach_root,)
+        )
+        if not _inside_a_root(Path(path).resolve(), roots):
+            raise LedgerError(
+                f"{path} is outside docs/tmp/, ml/experiments/ and ml/plots/: "
+                "the ledger could not keep this run's reports"
+            )
+
+    @_fails_the_run
+    def adopt_child_summary(self, path: Path) -> None:
+        """Merge the summary a child process wrote into this scheduled run.
+
+        The child's observed window widens this run's (earliest start, latest
+        end), `all_history` is true if either side said so, its variants join
+        this run's by name (one name with two sets of params is invalid), and its
+        metrics update this run's. A file that is not there changes nothing. One
+        that cannot be read or checked marks the run `ChildSummaryInvalid` with
+        the first problem and merges nothing: the run carries on, so its
+        attachments are still recorded.
+        """
+        if self.mode != "scheduled":
+            raise LedgerError("adopt_child_summary works in a scheduled run only")
+        try:
+            raw = Path(path).read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            self.mark_error(
+                "ChildSummaryInvalid",
+                f"the child summary could not be read ({type(error).__name__})",
+            )
+            return
+        try:
+            adopted = _parse_child_summary(raw)
+            variants = dict(self._variants)
+            for name, params in adopted.variants:
+                if variants.setdefault(name, params) != params:
+                    raise ValueError(
+                        f"has variant {name!r}, already recorded with other params"
+                    )
+        except ValueError as problem:
+            self.mark_error("ChildSummaryInvalid", f"the child summary {problem}")
+            return
+        if adopted.window is not None:
+            low, high = adopted.window
+            self._first = low if self._first is None else min(self._first, low)
+            self._last = high if self._last is None else max(self._last, high)
+        self._all_history = self._all_history or adopted.all_history
+        self._variants = variants
+        self._metrics.update(adopted.metrics)
+
     def mark_error(self, error_type: str, message: str) -> None:
         """End the run as `error` with this type and message, without an exception.
 
@@ -677,22 +1187,110 @@ class Run:
             return "interrupted", ("KeyboardInterrupt", str(error))
         return "error", (type(error).__name__, str(error))
 
-    def _finish(self, error: BaseException | None) -> None:
-        """Write finish.json for a body that ended with `error` (None: it returned).
+    def _mark_late(
+        self, error: BaseException | None, error_type: str, message: str
+    ) -> None:
+        """Mark a cause found at finish, after the body: the first cause still wins.
 
-        A write that fails leaves the run `running`, then `abandoned`. If the body
-        raised, its exception stays the one that propagates, with a note (and a
-        second note with the reason, when the helper itself refused); if not, the
-        failure is raised. The same holds for an `OSError` from the finished line,
-        printed after the record is complete: it becomes a note on the body's
-        exception, and a clean body raises it.
+        If the body raised and nothing was marked, the body's own error is the
+        first cause, so it is marked before this one (and an interrupted body then
+        ends `error`, as the record could not be completed). A clean body, and
+        `SystemExit(0)`, have no cause of their own.
+        """
+        if self._failure is None:
+            cause = self._outcome(error)[1]
+            if cause is not None:
+                self.mark_error(*cause)
+        self.mark_error(error_type, message)
+
+    def _files_to_store(
+        self, known: Mapping[str, str], error: BaseException | None
+    ) -> list[tuple[str, bytes, str]]:
+        """The files finish uploads, in order: `daily.parquet`, then the attachments.
+
+        A file that must not go is left out and the run marked: a daily file over
+        `DAILY_MAX_BYTES`, or a text attachment that holds a secret value known by
+        now (one that entered the environment after the file was attached).
+        """
+        files: list[tuple[str, bytes, str]] = []
+        if self._daily:
+            body = _daily_parquet(self._daily)
+            cap = constants.DAILY_MAX_BYTES
+            if len(body) > cap:
+                self._mark_late(
+                    error, "LedgerError", f"daily file over {cap / 2**20:g} MiB"
+                )
+            else:
+                files.append((constants.DAILY_NAME, body, _BINARY_TYPE))
+        for name, item in self._attachments.items():
+            found = (
+                redact.find_secret(item.body.decode("utf-8", errors="replace"), known)
+                if item.text
+                else None
+            )
+            if found is not None:
+                self._mark_late(
+                    error,
+                    "SecretInAttachment",
+                    f"{name} was left out of the ledger: it holds the value of {found}",
+                )
+                continue
+            files.append((name, item.body, _TEXT_TYPE if item.text else _BINARY_TYPE))
+        return files
+
+    def _upload(
+        self,
+        ledger_store: store.LedgerStore,
+        files: list[tuple[str, bytes, str]],
+        error: BaseException | None,
+    ) -> tuple[list[JsonValue], Exception | None]:
+        """Put each file once, in order, and list the ones that landed.
+
+        The first failure stops the uploads and marks the run, so `finish.json`
+        still gets written, listing only what is in R2.
+        """
+        landed: list[JsonValue] = []
+        for name, body, content_type in files:
+            try:
+                ledger_store.put_new(
+                    f"{self._key_prefix}files/{name}", body, content_type=content_type
+                )
+            except Exception as failure:
+                self._mark_late(error, type(failure).__name__, str(failure))
+                return landed, failure
+            landed.append(
+                {
+                    "name": name,
+                    "size": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                }
+            )
+        return landed, None
+
+    def _finish(self, error: BaseException | None) -> None:
+        """Upload the run's files, then write finish.json for a body that ended
+        with `error` (None: it returned).
+
+        A file that fails to upload stops the uploads and ends the run `error`;
+        finish.json is still written and lists the files that landed. A finish.json
+        write that fails leaves the run `running`, then `abandoned`. Each problem
+        is raised if the body returned (the first one, with notes for the others),
+        and is a note on the body's exception if the body raised, with a second
+        note carrying the reason when the helper itself refused. An `OSError`
+        from the finished line, printed after the record is complete, is one more
+        such problem.
 
         The finish scans the environment again, whatever it did at the last
         variant: a secret that arrived or left during the run is redacted too.
         """
+        ledger_store = self._store
+        assert ledger_store is not None  # a child ends in `_finish_child`
+        upload_failure: Exception | None = None
         try:
             self._learn_secrets(force=True)
             known = self._secrets
+            files = self._files_to_store(known, error)
+            landed, upload_failure = self._upload(ledger_store, files, error)
             status, cause = self._outcome(error)
             record: dict[str, JsonValue] = {
                 "schema": constants.SCHEMA_VERSION,
@@ -713,35 +1311,85 @@ class Run:
                 ],
                 "observed_window": self._observed_window(),
                 "modules": _repo_modules(),
-                "attachments": [],
+                "attachments": landed,
                 "client_time_utc": _utc_text(datetime.now(UTC)),
             }
-            put_record(self._store, f"{self._key_prefix}finish.json", record, known)
+            put_record(ledger_store, f"{self._key_prefix}finish.json", record, known)
         except Exception as failure:
-            if error is None:
-                raise
-            error.add_note(
-                "research-ledger: finish.json was not written "
-                f"({type(failure).__name__}); the run will show as abandoned"
-            )
-            if isinstance(failure, LedgerError):  # its text names no secret value
-                error.add_note(str(failure))
+            problems: list[tuple[str, Exception]] = [
+                (
+                    "research-ledger: finish.json was not written "
+                    f"({type(failure).__name__}); the run will show as abandoned",
+                    failure,
+                )
+            ]
+            if upload_failure is not None:
+                problems.append((_not_stored_note(upload_failure), upload_failure))
+            _report(error, problems)
             return
+        problems = []
+        if upload_failure is not None:
+            problems.append((_not_stored_note(upload_failure), upload_failure))
         try:
             _say(f"run {self.run_id} finished ({status})")
         except OSError as failure:
             # The record is complete; the study's own error is the one that matters.
-            if error is None:
-                raise
-            error.add_note(
-                "research-ledger: the finished line could not be printed "
-                f"({type(failure).__name__})"
+            problems.append(
+                (_FINISHED_LINE_NOTE.format(name=type(failure).__name__), failure)
+            )
+        _report(error, problems)
+
+    def _finish_child(
+        self, summary_path: str | None, error: BaseException | None
+    ) -> None:
+        """Write the child's summary where the parent said, whatever the status.
+
+        A write that fails is raised if the body returned, and a note on the
+        body's exception if it raised.
+        """
+        if summary_path is None:
+            return
+        try:
+            self._write_summary(Path(summary_path))
+        except Exception as failure:
+            _report(
+                error,
+                [
+                    (
+                        "research-ledger: the child summary could not be written "
+                        f"({type(failure).__name__}); the parent will not see this "
+                        "run's variants",
+                        failure,
+                    )
+                ],
             )
 
-    def _observed_window(self) -> dict[str, JsonValue] | None:
-        if self._all_history or self._first is None or self._last is None:
+    def _write_summary(self, path: Path) -> None:
+        """Write `{schema, observed_window, all_history, variants, metrics}` as
+        canonical JSON, through a temp file in the target's folder and a rename, so
+        the parent never reads half a file."""
+        summary: dict[str, JsonValue] = {
+            "schema": constants.SCHEMA_VERSION,
+            "observed_window": self._bounds(),
+            "all_history": self._all_history,
+            "variants": [
+                {"name": name, "params": params}
+                for name, params in self._variants.items()
+            ],
+            "metrics": self._metrics,
+        }
+        temp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+        temp.write_bytes(_canonical_json(summary))
+        os.replace(temp, path)
+
+    def _bounds(self) -> dict[str, JsonValue] | None:
+        """The earliest and latest date observed, whatever `observe_all_history` said."""
+        if self._first is None or self._last is None:
             return None
         return {"start": self._first.isoformat(), "end": self._last.isoformat()}
+
+    def _observed_window(self) -> dict[str, JsonValue] | None:
+        return None if self._all_history else self._bounds()
 
 
 def current_mode() -> Mode | None:
@@ -761,38 +1409,25 @@ def _mint_run_id(moment: datetime) -> str:
     return f"{moment:%Y%m%dT%H%M%S}{moment.microsecond // 1000:03d}Z-{secrets.token_hex(4)}"
 
 
-@contextmanager
-def research_run(
-    study: str,
-    *,
-    params: Mapping[str, Any],
-    declared_window: tuple[DateLike | None, DateLike | None],
-    seed: int | Sequence[int] | None,
-) -> Iterator[Run]:
-    """Record a study run: `start.json` before the body, `finish.json` after it.
-
-    1. Validate the slug, the window and the params, and read the seed; any
-       failure raises here, before anything is read or written.
-    2. Read the secret values, open the store, check the bucket's lock.
-    3. Mint the run id and put `start.json`.
-    4. Run the body, after the started line. A failure of the print is the run's
-       error: `finish.json` records it and the body never starts.
-
-    Any failure before the put raises before the body runs. A lock check that
-    answers "can be overwritten" does not stop the run: `start.json` records
-    `lock_verified: false` and a warning goes to stderr. When the body ends, in
-    whatever way, `finish.json` is written and then the body's exception, if
-    any, is raised again. If that write fails the body's exception still
-    propagates, with a note; a clean body raises the failure instead.
-    """
-    global _active
+def _refuse_nested() -> None:
     if _active is not None:
         raise LedgerError(f"a run is already active: {_active.run_id}")
-    slug = _checked_slug(study)
-    window = _parse_window(declared_window)
-    recorded_params = _normalise_mapping(params, "params")
-    seeds = _seeds(seed)
 
+
+@contextmanager
+def _recorded_run(
+    slug: str,
+    mode: Mode,
+    argv: list[str],
+    recorded_params: dict[str, JsonValue],
+    window: tuple[date | None, date | None],
+    seeds: list[int] | None,
+    attach_root: Path | None,
+) -> Iterator[Run]:
+    """The recorded half of `research_run` and `scheduled_run`, once the input is
+    checked: open the store, check the lock, put `start.json`, run the body, put
+    `finish.json`."""
+    global _active
     environ = dict(os.environ)  # what `known` was read from, for `_learn_secrets`
     known = redact.secret_values()
     ledger_store = store.open_store()
@@ -807,18 +1442,19 @@ def research_run(
     run = Run(
         run_id=_mint_run_id(moment),
         study=slug,
-        mode="exploratory",
+        mode=mode,
         window=window,
         ledger_store=ledger_store,
         known_secrets=known,
         environ=environ,
+        attach_root=attach_root,
     )
     start: dict[str, JsonValue] = {
         "schema": constants.SCHEMA_VERSION,
         "run_id": run.run_id,
         "study": slug,
         "mode": run.mode,
-        "argv": [str(argument) for argument in sys.argv],
+        "argv": argv,
         "params": recorded_params,
         "declared_window": {
             "start": None if window[0] is None else window[0].isoformat(),
@@ -847,3 +1483,122 @@ def research_run(
             run._finish(None)
     finally:
         _active = None
+
+
+@contextmanager
+def _child_run(
+    slug: str, window: tuple[date | None, date | None], parent_id: str
+) -> Iterator[Run]:
+    """The run of a nightly child process: it records nothing in R2.
+
+    The parent's run id names it. It validates what the study tells it as a
+    recorded run does (it learns the secrets, for `variant`), says on stderr that
+    the parent records it, and at exit writes its summary where
+    `CHILD_SUMMARY_ENV` says, if it names a path.
+    """
+    global _active
+    if not constants.RUN_ID_RE.fullmatch(parent_id):
+        raise LedgerError(f"{constants.PARENT_RUN_ENV} does not hold a run id")
+    summary_path = os.environ.get(constants.CHILD_SUMMARY_ENV) or None
+    environ = dict(os.environ)
+    run = Run(
+        run_id=parent_id,
+        study=slug,
+        mode="scheduled",
+        window=window,
+        ledger_store=None,
+        known_secrets=redact.secret_values(),
+        environ=environ,
+    )
+    _active = run
+    try:
+        try:
+            _say(f"child of run {parent_id} ({slug}), recorded by the parent")
+            yield run
+        except BaseException as error:
+            run._finish_child(summary_path, error)
+            raise
+        else:
+            run._finish_child(summary_path, None)
+    finally:
+        _active = None
+
+
+@contextmanager
+def research_run(
+    study: str,
+    *,
+    params: Mapping[str, Any],
+    declared_window: tuple[DateLike | None, DateLike | None],
+    seed: int | Sequence[int] | None,
+) -> Iterator[Run]:
+    """Record a study run: `start.json` before the body, `finish.json` after it.
+
+    1. Validate the slug, the window and the params, and read the seed; any
+       failure raises here, before anything is read or written.
+    2. Read the secret values, open the store, check the bucket's lock.
+    3. Mint the run id and put `start.json`.
+    4. Run the body, after the started line. A failure of the print is the run's
+       error: `finish.json` records it and the body never starts.
+
+    Any failure before the put raises before the body runs. A lock check that
+    answers "can be overwritten" does not stop the run: `start.json` records
+    `lock_verified: false` and a warning goes to stderr. When the body ends, in
+    whatever way, the run's files are uploaded and `finish.json` is written, and
+    then the body's exception, if any, is raised again. If that write fails the
+    body's exception still propagates, with a note; a clean body raises the
+    failure instead.
+
+    Inside the nightly parent's child process (`PARENT_RUN_ENV` holds the
+    parent's run id) nothing is recorded: see `_child_run`. Only the nightly
+    parent sets that variable.
+    """
+    _refuse_nested()
+    slug = _checked_slug(study)
+    window = _parse_window(declared_window)
+    recorded_params = _normalise_mapping(params, "params")
+    seeds = _seeds(seed)
+    parent_id = os.environ.get(constants.PARENT_RUN_ENV)
+    if parent_id is not None:
+        with _child_run(slug, window, parent_id) as run:
+            yield run
+        return
+    arguments = [str(argument) for argument in sys.argv]
+    with _recorded_run(
+        slug, "exploratory", arguments, recorded_params, window, seeds, None
+    ) as run:
+        yield run
+
+
+def _argv_texts(argv: Any) -> list[str]:
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
+        raise TypeError(
+            f"argv must be a list of arguments, not a {type(argv).__name__}"
+        )
+    return [str(argument) for argument in argv]
+
+
+@contextmanager
+def scheduled_run(
+    study: str,
+    *,
+    argv: Sequence[str],
+    params: Mapping[str, Any],
+    attach_root: Path,
+) -> Iterator[Run]:
+    """Record a nightly step the parent runs as a child process, in mode `scheduled`.
+
+    `argv` is the child's command line, recorded as given. No window is declared
+    and there are no seeds, so both record null; the parent adopts what the child
+    observed with `Run.adopt_child_summary`. Attachments must lie under
+    `attach_root`, resolved once here. Everything else is as in `research_run`.
+    """
+    _refuse_nested()
+    slug = _checked_slug(study)
+    recorded_params = _normalise_mapping(params, "params")
+    arguments = _argv_texts(argv)
+    root = Path(attach_root).resolve()
+    with _recorded_run(
+        slug, "scheduled", arguments, recorded_params, (None, None), None, root
+    ) as run:
+        yield run

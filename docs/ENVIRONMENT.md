@@ -45,6 +45,7 @@ A new variable goes in the code that reads it, `api/_lib/env.ts`, this table and
 | `ARCHIVE_SEED_TOKEN`                                     | Gates seed POST (Railway only)                              |
 | `ARCHIVE_ROOT`                                           | Volume path; default /data/archive                          |
 | `RAILWAY_RUN_UID`                                        | `0` on Railway for volume write                             |
+| `RESEARCH_LEDGER_PARENT_RUN`, `RESEARCH_LEDGER_CHILD_SUMMARY` | Internal: set only by nightly's report step for its child; never set by hand |
 
 The `ARCHIVE_*` and `BLOB_READ_WRITE_TOKEN` vars wire up the frozen
 historical archive (Parquet queried by DuckDB, originally built from

@@ -11,6 +11,7 @@ its own. Every secret, path and name here is made up. Nothing reaches R2.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import platform
@@ -19,6 +20,7 @@ import socket
 import subprocess
 import sys
 import types
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -28,6 +30,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from ledger_fakes import (
     FakeS3,
@@ -37,7 +40,14 @@ from ledger_fakes import (
 )
 
 from research_ledger import constants, ledger, redact, store
-from research_ledger.ledger import LedgerWindowError, current_mode, research_run
+from research_ledger.ledger import (
+    AttachmentTooLarge,
+    LedgerWindowError,
+    current_mode,
+    research_run,
+    scheduled_run,
+)
+from research_ledger.redact import SecretInAttachment
 from research_ledger.store import LedgerError, LedgerUnavailable
 
 ML_ROOT = Path(__file__).resolve().parents[1]
@@ -89,9 +99,10 @@ def stored_runs(fake: FakeS3, study: str = STUDY) -> dict[str, dict[str, Any]]:
     for key, stored in fake.objects.items():
         if key.startswith(prefix):
             run_id, _, name = key[len(prefix) :].partition("/")
-            found.setdefault(run_id, {})[name.removesuffix(".json")] = json.loads(
-                stored.body
-            )
+            if name in ("start.json", "finish.json"):  # not the run's files/
+                found.setdefault(run_id, {})[name.removesuffix(".json")] = json.loads(
+                    stored.body
+                )
     return found
 
 
@@ -2337,6 +2348,7 @@ def test_the_package_re_exports_the_entry_points():
     import research_ledger
 
     assert research_ledger.research_run is ledger.research_run
+    assert research_ledger.scheduled_run is ledger.scheduled_run
     assert research_ledger.current_mode is ledger.current_mode
 
 
@@ -2344,7 +2356,7 @@ _IMPORT_PROBE = """
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import research_ledger
-from research_ledger import current_mode, research_run
+from research_ledger import current_mode, research_run, scheduled_run
 loaded = [n for n in ("numpy", "pandas", "polars", "pyarrow") if n in sys.modules]
 print(json.dumps({"loaded": loaded, "mode": current_mode()}))
 """
@@ -2367,3 +2379,2327 @@ def test_importing_the_package_loads_no_frame_library():
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"loaded": [], "mode": None}
+
+
+# ── the daily results file ──────────────────────────────────────────────────
+
+RUN_ID = "20261222T231500123Z-1a2b3c4d"
+DAILY_TYPES = [pa.date32(), pa.string(), pa.int64(), pa.float64(), pa.int64()]
+DAILY_NAMES = ["date", "variant", "n_trades", "sum_return_pct", "n_wins"]
+
+
+def rows(*entries: tuple[Any, int, float, int]) -> dict[str, list[Any]]:
+    """(date, n_trades, sum_return_pct, n_wins) tuples, as a dict of lists."""
+    return {
+        "date": [entry[0] for entry in entries],
+        "n_trades": [entry[1] for entry in entries],
+        "sum_return_pct": [entry[2] for entry in entries],
+        "n_wins": [entry[3] for entry in entries],
+    }
+
+
+def files_of(fake: FakeS3) -> dict[str, bytes]:
+    """name -> body of every file the sole run uploaded."""
+    run_id = sole_run(fake)[0]
+    prefix = f"research-ledger/runs/{STUDY}/{run_id}/files/"
+    return {
+        key[len(prefix) :]: stored.body
+        for key, stored in fake.objects.items()
+        if key.startswith(prefix)
+    }
+
+
+def upload_order(fake: FakeS3) -> list[str]:
+    """The names of the files put to R2, in the order they were put."""
+    return [
+        key.rsplit("/files/", 1)[1]
+        for operation, key, _ in fake.calls
+        if operation == "put_object" and "/files/" in key
+    ]
+
+
+def read_daily(fake: FakeS3) -> pa.Table:
+    return pq.read_table(io.BytesIO(files_of(fake)["daily.parquet"]))
+
+
+def test_daily_rows_are_written_once_sorted_with_the_schema(
+    fake, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+
+    with run_block(declared_window=("2026-03-01", "2026-03-31")) as run:
+        run.variant("rule-b")
+        run.variant("rule-a")
+        run.add_daily(
+            "rule-b",
+            rows((date(2026, 3, 3), 2, -1.5, 0), (date(2026, 3, 2), 3, 4.0, 2)),
+        )
+        run.add_daily("rule-a", rows((date(2026, 3, 5), 0, -0.0, 0)))
+        run.add_daily("rule-b", rows((date(2026, 3, 1), 1, 0.5, 1)))
+        run.add_daily("rule-a", rows((date(2026, 3, 4), 1, 2.0, 1)))
+
+    table = read_daily(fake)
+    assert table.schema.names == DAILY_NAMES
+    assert table.schema.types == DAILY_TYPES
+    assert table.schema.metadata is None
+    assert table.num_rows == 5
+    assert [
+        (row["variant"], row["date"], row["n_trades"], row["n_wins"])
+        for row in table.to_pylist()
+    ] == [
+        ("rule-a", date(2026, 3, 4), 1, 1),
+        ("rule-a", date(2026, 3, 5), 0, 0),
+        ("rule-b", date(2026, 3, 1), 1, 1),
+        ("rule-b", date(2026, 3, 2), 3, 2),
+        ("rule-b", date(2026, 3, 3), 2, 0),
+    ]
+    assert table.column("sum_return_pct").to_pylist() == [2.0, 0.0, 0.5, 4.0, -1.5]
+
+    # One upload, with the store's write-once checks; finish.json lists it.
+    body = files_of(fake)["daily.parquet"]
+    assert upload_order(fake) == ["daily.parquet"]
+    put = next(c for c in fake.calls if c[1].endswith("/files/daily.parquet"))
+    assert put[2]["IfNoneMatch"] == "*"
+    assert put[2]["ContentType"] == "application/octet-stream"
+    assert put[2]["Metadata"] == {"sha256": hashlib.sha256(body).hexdigest()}
+    assert finish_of(fake)["status"] == "ok"
+    assert finish_of(fake)["attachments"] == [
+        {
+            "name": "daily.parquet",
+            "size": len(body),
+            "sha256": hashlib.sha256(body).hexdigest(),
+        }
+    ]
+    assert list(tmp_path.iterdir()) == []  # built in memory, never written to disk
+
+
+NAIVE_DATES = [datetime(2026, 3, 2, 9, 30), datetime(2026, 3, 3, 16, 0)]
+OTHER_COLUMNS = {
+    "n_trades": [2, 0],
+    "sum_return_pct": [1.5, 0.0],
+    "n_wins": [1, 0],
+}
+DAY_ONE, DAY_TWO = date(2026, 3, 2), date(2026, 3, 3)
+
+FRAME_KINDS = [
+    pytest.param(lambda: {"date": [DAY_ONE, DAY_TWO], **OTHER_COLUMNS}, id="dict"),
+    pytest.param(
+        lambda: {"date": NAIVE_DATES, **OTHER_COLUMNS}, id="dict, naive datetimes"
+    ),
+    pytest.param(
+        lambda: {"date": ["2026-03-02", "2026-03-03T10:00:00"], **OTHER_COLUMNS},
+        id="dict, ISO strings",
+    ),
+    pytest.param(
+        lambda: pd.DataFrame({"date": [DAY_ONE, DAY_TWO], **OTHER_COLUMNS}),
+        id="pandas, dates",
+    ),
+    pytest.param(
+        lambda: pd.DataFrame({"date": pd.to_datetime(NAIVE_DATES), **OTHER_COLUMNS}),
+        id="pandas, datetime64",
+    ),
+    pytest.param(
+        lambda: pd.DataFrame({"date": ["2026-03-02", "2026-03-03"], **OTHER_COLUMNS}),
+        id="pandas, strings",
+    ),
+    pytest.param(
+        lambda: pl.DataFrame({"date": [DAY_ONE, DAY_TWO], **OTHER_COLUMNS}),
+        id="polars, dates",
+    ),
+    pytest.param(
+        lambda: pl.DataFrame({"date": NAIVE_DATES, **OTHER_COLUMNS}),
+        id="polars, datetimes",
+    ),
+    pytest.param(
+        lambda: pl.DataFrame({"date": ["2026-03-02", "2026-03-03"], **OTHER_COLUMNS}),
+        id="polars, strings",
+    ),
+    pytest.param(
+        lambda: pa.table(
+            {"date": pa.array([DAY_ONE, DAY_TWO], type=pa.date64()), **OTHER_COLUMNS}
+        ),
+        id="pyarrow, date64",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_frame", FRAME_KINDS)
+def test_add_daily_accepts_pandas_and_polars_frames(fake, make_frame):
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", make_frame())
+
+    table = read_daily(fake)
+    assert table.schema.types == DAILY_TYPES
+    assert table.column("date").to_pylist() == [DAY_ONE, DAY_TWO]
+    assert table.column("n_trades").to_pylist() == [2, 0]
+    assert table.column("n_wins").to_pylist() == [1, 0]
+    assert table.column("sum_return_pct").to_pylist() == [1.5, 0.0]
+
+
+def test_add_daily_takes_narrow_integers_and_an_integer_return(fake):
+    frame = pd.DataFrame(
+        {
+            "date": [DAY_ONE, DAY_TWO],
+            "n_trades": np.array([2, 0], dtype="uint8"),
+            "sum_return_pct": [3, 0],
+            "n_wins": np.array([1, 0], dtype="int32"),
+        }
+    )
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", frame)
+
+    table = read_daily(fake)
+    assert table.schema.types == DAILY_TYPES
+    assert table.column("sum_return_pct").to_pylist() == [3.0, 0.0]
+
+
+GOOD_ROW = (date(2026, 3, 2), 2, 1.5, 1)
+WINDOW = ("2026-03-01", "2026-03-31")
+
+
+def without(frame: dict[str, list[Any]], column: str) -> dict[str, list[Any]]:
+    return {name: values for name, values in frame.items() if name != column}
+
+
+def with_column(frame: dict[str, list[Any]], column: str, values: list[Any]):
+    return {**frame, column: values}
+
+
+BAD_DAILY = [
+    pytest.param("rule-z", rows(GOOD_ROW), "declared with variant", id="undeclared"),
+    pytest.param(5, rows(GOOD_ROW), "declared with variant", id="variant not text"),
+    pytest.param(
+        ["rule-a"], rows(GOOD_ROW), "declared with variant", id="variant unhashable"
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "extra", [1]),
+        "columns must be exactly",
+        id="extra column",
+    ),
+    pytest.param(
+        "rule-a",
+        without(rows(GOOD_ROW), "n_wins"),
+        "columns must be exactly",
+        id="missing column",
+    ),
+    pytest.param(
+        "rule-a",
+        {"Date" if name == "date" else name: v for name, v in rows(GOOD_ROW).items()},
+        "columns must be exactly",
+        id="a column in the wrong case",
+    ),
+    pytest.param(
+        "rule-a",
+        pd.DataFrame(rows(GOOD_ROW), index=[7]),
+        "columns must be exactly",
+        id="a pandas index that is not a column",
+    ),
+    pytest.param("rule-a", [1, 2, 3], "could not be read", id="a list"),
+    pytest.param("rule-a", None, "could not be read", id="None"),
+    pytest.param("rule-a", "text", "could not be read", id="a string"),
+    pytest.param(
+        "rule-a",
+        {
+            "date": [GOOD_ROW[0]],
+            "n_trades": [1, 2],
+            "sum_return_pct": [1.0],
+            "n_wins": [0],
+        },
+        "could not be read",
+        id="columns of different lengths",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", [date(2026, 3, 2), "2026-03-03"]),
+        "could not be read",
+        id="dates and text in one column",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), -1, 1.5, 0)),
+        "n_trades must not be negative",
+        id="negative trades",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), 3, 1.5, -1)),
+        "n_wins must not be negative",
+        id="negative wins",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), 2, 1.5, 3)),
+        "n_wins exceeds n_trades",
+        id="wins over trades",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), 2, float("nan"), 1)),
+        "missing or non-finite",
+        id="NaN return",
+    ),
+    pytest.param(
+        "rule-a",
+        pd.DataFrame(rows((date(2026, 3, 2), 2, float("nan"), 1))),
+        "missing or non-finite",
+        id="NaN return from pandas, which arrives as a null",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), 2, float("inf"), 1)),
+        "missing or non-finite",
+        id="infinite return",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), 2, -float("inf"), 1)),
+        "missing or non-finite",
+        id="negative infinite return",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 3, 2), 0, 0.01, 0)),
+        "no trades",
+        id="a return with zero trades",
+    ),
+    pytest.param(
+        "rule-a",
+        rows(GOOD_ROW, (date(2026, 3, 3), 0, 0.0, 0), (date(2026, 3, 4), 0, -2.0, 0)),
+        "no trades",
+        id="a return with zero trades on a later row",
+    ),
+    pytest.param(
+        "rule-a",
+        rows(GOOD_ROW, (date(2026, 3, 2), 1, 0.5, 0)),
+        "repeated",
+        id="a repeated date",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW, GOOD_ROW), "date", [DAY_ONE, NAIVE_DATES[0]]),
+        "repeated",
+        id="a repeated date written two ways",
+    ),
+    pytest.param(
+        "rule-a",
+        rows((date(2026, 2, 28), 1, 0.5, 0)),
+        "outside the declared window",
+        id="a date before the window",
+    ),
+    pytest.param(
+        "rule-a",
+        rows(GOOD_ROW, (date(2026, 4, 1), 1, 0.5, 0)),
+        "outside the declared window",
+        id="a date after the window",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", [datetime(2026, 3, 2, 14, 0, tzinfo=UTC)]),
+        "time zone",
+        id="a zoned datetime",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", ["2026-03-02T10:00:00+00:00"]),
+        "time zone",
+        id="an ISO string with an offset",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", ["2026-03-02T10:00:00Z"]),
+        "time zone",
+        id="an ISO string ending in Z",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", ["March 2"]),
+        "not an ISO date",
+        id="text that is not a date",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", [""]),
+        "not an ISO date",
+        id="empty text",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", [None]),
+        "date has a missing value",
+        id="a null date",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "date", [20260302]),
+        "date must hold",
+        id="a date as a number",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "n_trades", [2.0]),
+        "n_trades must hold whole numbers",
+        id="float trades",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "n_trades", [True]),
+        "n_trades must hold whole numbers",
+        id="bool trades",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "n_trades", ["2"]),
+        "n_trades must hold whole numbers",
+        id="text trades",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "n_trades", [None]),
+        "n_trades has a missing value",
+        id="null trades",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "n_wins", [None]),
+        "n_wins has a missing value",
+        id="null wins",
+    ),
+    # A null among real values keeps its column's type, and the aggregates that
+    # check the other rules skip it: only the null count catches it.
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW, GOOD_ROW), "date", [DAY_ONE, None]),
+        "date has a missing value",
+        id="a null date among dates",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW, GOOD_ROW), "n_trades", [2, None]),
+        "n_trades has a missing value",
+        id="a null among trades",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW, GOOD_ROW), "n_wins", [1, None]),
+        "n_wins has a missing value",
+        id="a null among wins",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW, GOOD_ROW), "sum_return_pct", [1.5, None]),
+        "sum_return_pct has a missing or non-finite value",
+        id="a null among returns",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(
+            rows(GOOD_ROW), "n_trades", pa.array([2**63 + 5], type=pa.uint64())
+        ),
+        "n_trades is out of range",
+        id="trades beyond int64",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "n_trades", [2**63 + 5]),
+        "could not be read",
+        id="trades beyond int64 in a dict, which pyarrow cannot read",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "sum_return_pct", ["1.5"]),
+        "sum_return_pct must hold numbers",
+        id="text return",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "sum_return_pct", [True]),
+        "sum_return_pct must hold numbers",
+        id="bool return",
+    ),
+    pytest.param(
+        "rule-a",
+        with_column(rows(GOOD_ROW), "sum_return_pct", [2**60 + 1]),
+        "sum_return_pct is out of range",
+        id="an integer return a float cannot hold",
+    ),
+]
+
+
+@pytest.mark.parametrize(("variant", "frame", "match"), BAD_DAILY)
+def test_add_daily_rejects_bad_rows(fake, variant, frame, match):
+    with run_block(declared_window=WINDOW) as run:
+        run.variant("rule-a")
+        with pytest.raises(LedgerError, match=match) as raised:
+            run.add_daily(variant, frame)
+
+    assert type(raised.value) is LedgerError
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerError"
+    assert match in finish["error"]["message"]
+    assert "daily.parquet" not in files_of(fake)
+    assert finish["attachments"] == []
+
+
+def test_a_date_repeated_in_a_later_call_is_refused_but_another_variant_may_use_it(
+    fake,
+):
+    with run_block() as run:
+        run.variant("rule-a")
+        run.variant("rule-b")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+        run.add_daily("rule-b", rows(GOOD_ROW))  # the same day, another variant
+        with pytest.raises(LedgerError, match="repeated"):
+            run.add_daily("rule-a", rows((date(2026, 3, 9), 1, 0.5, 0), GOOD_ROW))
+
+    assert read_daily(fake).num_rows == 2
+
+
+def test_a_refused_add_daily_adds_none_of_its_rows_and_remembers_none_of_its_dates(
+    fake,
+):
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+        with pytest.raises(LedgerError, match="n_wins exceeds"):
+            run.add_daily(
+                "rule-a",
+                rows((date(2026, 3, 7), 1, 0.5, 1), (date(2026, 3, 8), 1, 0.5, 5)),
+            )
+        run.add_daily("rule-a", rows((date(2026, 3, 7), 1, 0.5, 1)))  # not remembered
+
+    assert read_daily(fake).column("date").to_pylist() == [
+        date(2026, 3, 2),
+        date(2026, 3, 7),
+    ]
+
+
+def test_an_empty_daily_frame_adds_nothing_and_writes_no_file(fake):
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows())
+
+    assert files_of(fake) == {}
+    finish = finish_of(fake)
+    assert finish["status"] == "ok"
+    assert finish["attachments"] == []
+
+
+def test_a_daily_file_over_the_cap_ends_the_run_in_error(fake, monkeypatch, roots):
+    monkeypatch.setattr("research_ledger.constants.DAILY_MAX_BYTES", 1024)
+    report = roots.docs_tmp / "report.md"
+    report.write_bytes(b"findings\n")
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows(GOOD_ROW, (date(2026, 3, 3), 1, 0.5, 1)))
+        run.attach(report)
+
+    assert list(files_of(fake)) == ["report.md"]  # only the daily file is skipped
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerError"
+    assert finish["error"]["message"].startswith("daily file over")
+    assert [item["name"] for item in finish["attachments"]] == ["report.md"]
+
+
+def test_the_daily_cap_message_names_the_real_cap(fake, monkeypatch):
+    def oversize(table, sink, **options):
+        sink.write(b"x" * (constants.DAILY_MAX_BYTES + 1))
+
+    monkeypatch.setattr("pyarrow.parquet.write_table", oversize)
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+
+    assert finish_of(fake)["error"] == {
+        "type": "LedgerError",
+        "message": "daily file over 20 MiB",
+    }
+    assert files_of(fake) == {}
+
+
+def test_the_daily_file_at_the_cap_is_uploaded(fake, monkeypatch):
+    def exact(table, sink, **options):
+        sink.write(b"x" * constants.DAILY_MAX_BYTES)
+
+    monkeypatch.setattr("pyarrow.parquet.write_table", exact)
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+
+    assert finish_of(fake)["status"] == "ok"
+    assert len(files_of(fake)["daily.parquet"]) == constants.DAILY_MAX_BYTES
+
+
+# ── attachments ─────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Roots:
+    base: Path
+    docs_tmp: Path
+    experiments: Path
+    plots: Path
+    outside: Path
+
+    @property
+    def all(self) -> tuple[Path, ...]:
+        return (self.docs_tmp, self.experiments, self.plots)
+
+
+@pytest.fixture
+def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Roots:
+    """Three attachment roots under a made-up checkout, and a folder outside them."""
+    base = tmp_path.resolve() / "checkout"
+    found = Roots(
+        base=base,
+        docs_tmp=base / "docs" / "tmp",
+        experiments=base / "ml" / "experiments",
+        plots=base / "ml" / "plots",
+        outside=tmp_path.resolve() / "elsewhere",
+    )
+    for folder in (*found.all, found.outside):
+        folder.mkdir(parents=True)
+    monkeypatch.setattr("research_ledger.constants.ATTACHMENT_ROOTS", found.all)
+    return found
+
+
+def put(path: Path, data: bytes = b"made-up report\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_attach_stores_the_bytes_seen_at_the_call(fake, roots):
+    report = put(roots.docs_tmp / "report.md", b"first version\n")
+
+    with run_block() as run:
+        run.attach(report)
+        report.write_bytes(b"second version, written after the call\n")
+
+    assert files_of(fake) == {"report.md": b"first version\n"}
+    assert finish_of(fake)["attachments"] == [
+        {
+            "name": "report.md",
+            "size": 14,
+            "sha256": hashlib.sha256(b"first version\n").hexdigest(),
+        }
+    ]
+    key = next(k for k in fake.objects if k.endswith("/files/report.md"))
+    assert key.startswith(f"research-ledger/runs/{STUDY}/{sole_run(fake)[0]}/files/")
+    stored = fake.objects[key]
+    assert stored.metadata == {"sha256": hashlib.sha256(stored.body).hexdigest()}
+    assert stored.content_type == "text/plain; charset=utf-8"
+    assert finish_of(fake)["status"] == "ok"
+
+
+def test_attachments_come_from_every_root_and_follow_the_daily_file_in_order(
+    fake, roots
+):
+    chart = put(roots.plots / "chart.png", b"\x89PNG\r\n\x1a\n\xff\xfe\x00")
+    table = put(roots.experiments / "table.csv", b"a,b\n1,2\n")
+    report = put(roots.docs_tmp / "report.md", b"# findings\n")
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.attach(chart)
+        run.attach(str(table))  # a str is as good as a Path
+        run.attach(report)
+        run.add_daily("rule-a", rows(GOOD_ROW))  # added last, uploaded first
+
+    assert upload_order(fake) == [
+        "daily.parquet",
+        "chart.png",
+        "table.csv",
+        "report.md",
+    ]
+    finish = finish_of(fake)
+    assert [item["name"] for item in finish["attachments"]] == upload_order(fake)
+    assert files_of(fake)["chart.png"] == b"\x89PNG\r\n\x1a\n\xff\xfe\x00"
+    chart_key = next(k for k in fake.objects if k.endswith("/chart.png"))
+    assert fake.objects[chart_key].content_type == "application/octet-stream"
+    for item in finish["attachments"]:
+        body = files_of(fake)[item["name"]]
+        assert item["size"] == len(body)
+        assert item["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_a_relative_path_is_read_from_the_current_folder(fake, roots, monkeypatch):
+    put(roots.docs_tmp / "report.md")
+    monkeypatch.chdir(roots.base)
+
+    with run_block() as run:
+        run.attach(Path("docs") / "tmp" / "report.md")
+
+    assert list(files_of(fake)) == ["report.md"]
+
+
+OUTSIDE_PATHS = [
+    pytest.param(
+        lambda r: r.docs_tmp / ".." / "x.md",
+        "outside the folders",
+        id="a .. escape from docs/tmp",
+    ),
+    pytest.param(
+        lambda r: r.outside / "x.md",
+        "outside the folders",
+        id="an absolute path outside the roots",
+    ),
+    pytest.param(
+        lambda r: r.base / "docs" / "tmp-extra" / "x.md",
+        "outside the folders",
+        id="a sibling whose name starts like a root's",
+    ),
+    pytest.param(
+        lambda r: r.docs_tmp / "missing.md",
+        "cannot be resolved",
+        id="a missing file",
+    ),
+    pytest.param(lambda r: r.docs_tmp, "not a file", id="a folder"),
+    pytest.param(
+        lambda r: "bad\0name.md", "cannot be resolved", id="a NUL in the path"
+    ),
+]
+
+
+@pytest.mark.parametrize(("make_path", "match"), OUTSIDE_PATHS)
+def test_attach_refuses_a_path_that_resolves_outside_the_roots(
+    fake, roots, make_path, match
+):
+    put(roots.base / "docs" / "x.md")
+    put(roots.outside / "x.md")
+    put(roots.base / "docs" / "tmp-extra" / "x.md")
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match=match) as raised:
+            run.attach(make_path(roots))
+
+    assert type(raised.value) is LedgerError
+    assert files_of(fake) == {}
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerError"
+    assert finish["attachments"] == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ValueError("embedded null byte"), RuntimeError("Symlink loop from 'x'")],
+    ids=["a ValueError, as POSIX raises for a NUL", "a RuntimeError, from a loop"],
+)
+def test_attach_reports_whatever_resolve_raises_by_class(
+    fake, roots, monkeypatch, failure
+):
+    """Which of these `resolve` raises depends on the platform and Python."""
+    target = put(roots.docs_tmp / "report.md")
+    real_resolve = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self.name == "report.md":
+            raise failure
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+    with run_block() as run:
+        with pytest.raises(
+            LedgerError, match=rf"cannot be resolved \({type(failure).__name__}\)"
+        ) as raised:
+            run.attach(target)
+
+    assert str(failure) not in str(raised.value)
+    assert files_of(fake) == {}
+    assert finish_of(fake)["error"]["type"] == "LedgerError"
+
+
+def test_attach_refuses_a_symlink_that_points_outside_the_roots(fake, roots):
+    target = put(roots.outside / "target.md")
+    link = roots.docs_tmp / "link.md"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this machine cannot create symlinks")
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match="outside the folders"):
+            run.attach(link)
+
+    assert files_of(fake) == {}
+
+
+def swap_drive_case(path: Path) -> Path:
+    text = str(path)
+    return Path(text[0].swapcase() + text[1:])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters exist on Windows only")
+@pytest.mark.parametrize("swap", ["the file", "the roots"])
+def test_attach_accepts_either_drive_letter_case(fake, roots, monkeypatch, swap):
+    report = put(roots.docs_tmp / "report.md")
+    attached = report
+    if swap == "the file":
+        attached = swap_drive_case(report)
+    else:
+        monkeypatch.setattr(
+            "research_ledger.constants.ATTACHMENT_ROOTS",
+            tuple(swap_drive_case(root) for root in roots.all),
+        )
+
+    with run_block() as run:
+        run.attach(attached)
+
+    assert list(files_of(fake)) == ["report.md"]
+    assert finish_of(fake)["status"] == "ok"
+
+
+def sized(*sizes: int):
+    """Makes files f0.md, f1.md, ... of these sizes in docs/tmp."""
+    return lambda r: [
+        put(r.docs_tmp / f"f{number}.md", b"x" * size)
+        for number, size in enumerate(sizes)
+    ]
+
+
+def two_files_one_name(r: Roots) -> list[Path]:
+    return [
+        put(r.docs_tmp / "a" / "same.md", b"one"),
+        put(r.docs_tmp / "b" / "same.md", b"two"),
+    ]
+
+
+# (per-file cap, run cap, makes the paths, the error type and text of the LAST
+# attach, the names accepted before it); a cap of None leaves the real one.
+RULE_CASES = [
+    pytest.param(
+        10,
+        100,
+        sized(11),
+        AttachmentTooLarge,
+        "one attachment",
+        [],
+        id="over the file cap",
+    ),
+    pytest.param(
+        10,
+        15,
+        sized(10, 6),
+        AttachmentTooLarge,
+        "for attachments",
+        ["f0.md"],
+        id="over the run cap",
+    ),
+    pytest.param(
+        10,
+        25,
+        sized(10, 10, 6),
+        AttachmentTooLarge,
+        "for attachments",
+        ["f0.md", "f1.md"],
+        id="over the run cap on the third file",
+    ),
+    pytest.param(
+        None,
+        None,
+        lambda r: [put(r.docs_tmp / "a.md")] * 2,
+        LedgerError,
+        "already has a file",
+        ["a.md"],
+        id="the same file twice",
+    ),
+    pytest.param(
+        None,
+        None,
+        two_files_one_name,
+        LedgerError,
+        "already has a file",
+        ["same.md"],
+        id="two folders, one name",
+    ),
+    pytest.param(
+        None,
+        None,
+        lambda r: [put(r.docs_tmp / "daily.parquet")],
+        LedgerError,
+        "daily results file",
+        [],
+        id="the daily file's name",
+    ),
+    pytest.param(
+        None,
+        None,
+        lambda r: [put(r.docs_tmp / ".hidden.md")],
+        LedgerError,
+        "must match",
+        [],
+        id="a leading dot",
+    ),
+    pytest.param(
+        None,
+        None,
+        lambda r: [put(r.docs_tmp / "my report.md")],
+        LedgerError,
+        "must match",
+        [],
+        id="a space",
+    ),
+    pytest.param(
+        None,
+        None,
+        lambda r: [put(r.docs_tmp / "résumé.md")],
+        LedgerError,
+        "must match",
+        [],
+        id="non-ASCII",
+    ),
+    pytest.param(
+        None,
+        None,
+        lambda r: [put(r.docs_tmp / ("n" * 126 + ".md"))],
+        LedgerError,
+        "must match",
+        [],
+        id="129 characters",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("per_file", "per_run", "make_paths", "error", "match", "kept"), RULE_CASES
+)
+def test_attach_enforces_the_caps_and_unique_names(
+    fake, roots, monkeypatch, per_file, per_run, make_paths, error, match, kept
+):
+    if per_file is not None:
+        monkeypatch.setattr("research_ledger.constants.ATTACHMENT_MAX_BYTES", per_file)
+    if per_run is not None:
+        monkeypatch.setattr(
+            "research_ledger.constants.RUN_ATTACHMENTS_MAX_BYTES", per_run
+        )
+    paths = make_paths(roots)
+
+    with run_block() as run:
+        for path in paths[:-1]:
+            run.attach(path)
+        with pytest.raises(error, match=match) as raised:
+            run.attach(paths[-1])
+
+    assert type(raised.value) is error
+    assert sorted(files_of(fake)) == sorted(kept)
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == error.__name__
+    assert [item["name"] for item in finish["attachments"]] == kept
+
+
+def test_files_exactly_at_the_caps_are_accepted(fake, roots, monkeypatch):
+    monkeypatch.setattr("research_ledger.constants.ATTACHMENT_MAX_BYTES", 10)
+    monkeypatch.setattr("research_ledger.constants.RUN_ATTACHMENTS_MAX_BYTES", 20)
+
+    with run_block() as run:
+        run.attach(put(roots.docs_tmp / "a.md", b"x" * 10))
+        run.attach(put(roots.docs_tmp / "b.md", b"y" * 10))
+
+    assert finish_of(fake)["status"] == "ok"
+    assert sorted(files_of(fake)) == ["a.md", "b.md"]
+
+
+def test_the_real_caps_are_5_and_25_mib():
+    assert constants.ATTACHMENT_MAX_BYTES == 5 * 1024 * 1024
+    assert constants.RUN_ATTACHMENTS_MAX_BYTES == 25 * 1024 * 1024
+    assert constants.DAILY_MAX_BYTES == 20 * 1024 * 1024
+
+
+def test_the_daily_file_does_not_count_toward_the_attachment_total(
+    fake, roots, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.constants.RUN_ATTACHMENTS_MAX_BYTES", 5)
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+        run.attach(put(roots.docs_tmp / "a.md", b"x" * 5))
+
+    assert finish_of(fake)["status"] == "ok"
+    assert sorted(files_of(fake)) == ["a.md", "daily.parquet"]
+
+
+def test_a_failed_attach_is_not_remembered_by_the_total_or_the_names(
+    fake, roots, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.constants.ATTACHMENT_MAX_BYTES", 10)
+    monkeypatch.setattr("research_ledger.constants.RUN_ATTACHMENTS_MAX_BYTES", 12)
+    big = put(roots.docs_tmp / "same.md", b"x" * 11)
+
+    with run_block() as run:
+        with pytest.raises(AttachmentTooLarge):
+            run.attach(big)
+        big.write_bytes(b"x" * 10)
+        run.attach(big)  # the same name, now small enough
+
+    assert files_of(fake) == {"same.md": b"x" * 10}
+
+
+def test_a_name_of_128_characters_is_accepted(fake, roots):
+    name = "n" * 125 + ".md"
+    assert len(name) == 128
+
+    with run_block() as run:
+        run.attach(put(roots.docs_tmp / name))
+
+    assert list(files_of(fake)) == [name]
+
+
+SECRET_BODY = f"intro\nthe key is {SECRET}\nend\n".encode()
+
+
+@pytest.mark.parametrize("suffix", [".md", ".json", ".csv", ".log", ".MD", ".Txt"])
+def test_a_text_attachment_holding_a_secret_is_refused_by_variable_name(
+    fake, roots, monkeypatch, suffix
+):
+    use_secrets(monkeypatch, SECRETS)
+    leaky = put(roots.docs_tmp / f"leaky{suffix}", SECRET_BODY)
+
+    with run_block() as run:
+        with pytest.raises(SecretInAttachment, match="DEMO_API_KEY") as raised:
+            run.attach(leaky)
+        # Not remembered: once the file is clean, the same name can be attached.
+        leaky.write_bytes(b"clean now\n")
+        run.attach(leaky)
+
+    assert SECRET not in str(raised.value)
+    assert files_of(fake) == {f"leaky{suffix}": b"clean now\n"}
+    finish = finish_of(fake)
+    assert finish["error"]["type"] == "SecretInAttachment"
+    assert "DEMO_API_KEY" in finish["error"]["message"]
+    assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
+
+
+@pytest.mark.parametrize("suffix", [".md", ".png"])
+def test_a_file_name_holding_a_secret_is_refused_by_variable_name(
+    fake, roots, monkeypatch, suffix
+):
+    """The name becomes part of the R2 key, which finish.json also lists."""
+    use_secrets(monkeypatch, SECRETS)
+    named = put(roots.docs_tmp / f"report-{SECRET}{suffix}", b"clean body\n")
+
+    with run_block() as run:
+        with pytest.raises(SecretInAttachment, match="DEMO_API_KEY") as raised:
+            run.attach(named)
+
+    assert SECRET not in str(raised.value)
+    assert files_of(fake) == {}
+    finish = finish_of(fake)
+    assert finish["error"]["type"] == "SecretInAttachment"
+    assert "DEMO_API_KEY" in finish["error"]["message"]
+    assert finish["attachments"] == []
+    assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
+    assert all(SECRET not in key for key in fake.objects)
+
+
+def test_a_secret_in_a_file_that_is_not_text_is_stored_as_the_bytes_it_is(
+    fake, roots, monkeypatch
+):
+    """Only the suffixes in TEXT_SUFFIXES are decoded and scanned."""
+    use_secrets(monkeypatch, SECRETS)
+    body = b"\x89PNG\r\n\x1a\n\xff\xfe\x00 not text \x00"
+    chart = put(roots.plots / "chart.png", body)
+
+    with run_block() as run:
+        run.attach(chart)
+
+    assert files_of(fake) == {"chart.png": body}
+    assert finish_of(fake)["status"] == "ok"
+
+
+def test_a_text_file_that_is_not_utf8_is_scanned_after_replacement(
+    fake, roots, monkeypatch
+):
+    use_secrets(monkeypatch, SECRETS)
+    body = b"\xff\xfe broken " + SECRET.encode() + b" \xc3\x28"
+
+    with run_block() as run:
+        with pytest.raises(SecretInAttachment, match="DEMO_API_KEY"):
+            run.attach(put(roots.docs_tmp / "broken.txt", body))
+
+
+def test_attach_sees_a_secret_added_to_the_environment_mid_run(
+    fake, roots, monkeypatch
+):
+    """The scan at the call learns what arrived since the run began."""
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    leaky = put(roots.docs_tmp / "leaky.md", f"token {LATE}\n".encode())
+    named = put(roots.docs_tmp / f"report-{LATE}.md", b"clean body\n")
+
+    with run_block() as run:
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+        with pytest.raises(SecretInAttachment, match="DEMO_LATE_TOKEN") as in_body:
+            run.attach(leaky)
+        with pytest.raises(SecretInAttachment, match="DEMO_LATE_TOKEN") as in_name:
+            run.attach(named)
+
+    assert LATE not in str(in_body.value) + str(in_name.value)
+    assert files_of(fake) == {}
+    assert finish_of(fake)["attachments"] == []
+
+
+def test_a_secret_that_enters_the_environment_mid_run_is_caught_at_finish(
+    fake, roots, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    leaky = put(roots.docs_tmp / "leaky.md", f"token {LATE}\n".encode())
+    clean = put(roots.docs_tmp / "clean.md", b"nothing to hide\n")
+    chart = put(roots.plots / "chart.png", b"\x89PNG not text")
+
+    with run_block() as run:
+        run.attach(leaky)  # no secret is known yet
+        run.attach(clean)
+        run.attach(chart)
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+
+    assert sorted(files_of(fake)) == ["chart.png", "clean.md"]
+    assert upload_order(fake) == ["clean.md", "chart.png"]  # the rest still land
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "SecretInAttachment",
+        "message": "leaky.md was left out of the ledger: it holds the value of "
+        "DEMO_LATE_TOKEN",
+    }
+    assert [item["name"] for item in finish["attachments"]] == ["clean.md", "chart.png"]
+    assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_every_leaky_file_is_dropped_but_the_first_cause_is_kept(
+    fake, roots, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    one = put(roots.docs_tmp / "one.md", f"a {LATE} b\n".encode())
+    two = put(roots.docs_tmp / "two.md", f"c {ROTATED} d\n".encode())
+
+    with run_block() as run:
+        run.attach(one)
+        run.attach(two)
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+        monkeypatch.setenv("DEMO_ROTATED_TOKEN", ROTATED)
+
+    assert files_of(fake) == {}
+    error = finish_of(fake)["error"]
+    assert error["type"] == "SecretInAttachment"
+    assert error["message"].startswith("one.md was left out")
+    assert "DEMO_LATE_TOKEN" in error["message"]
+
+
+LATE_CAUSES = [
+    pytest.param("clean", "error", ("LedgerError", "daily file over"), id="clean body"),
+    pytest.param(
+        "marked", "error", ("Marked", "first"), id="a cause marked by the body"
+    ),
+    pytest.param("raised", "error", ("ValueError", "boom"), id="a body that raised"),
+    pytest.param(
+        "interrupted",
+        "error",
+        ("KeyboardInterrupt", ""),
+        id="an interrupted body, now an error",
+    ),
+    pytest.param(
+        "exit0", "error", ("LedgerError", "daily file over"), id="SystemExit(0)"
+    ),
+    pytest.param("exit3", "error", ("SystemExit", "3"), id="SystemExit(3)"),
+]
+
+
+@pytest.mark.parametrize(("how", "status", "cause"), LATE_CAUSES)
+def test_a_cause_found_at_finish_never_replaces_an_earlier_one(
+    fake, monkeypatch, how, status, cause
+):
+    monkeypatch.setattr("research_ledger.constants.DAILY_MAX_BYTES", 1024)
+    outcomes = {
+        "raised": ValueError("boom"),
+        "interrupted": KeyboardInterrupt(),
+        "exit0": SystemExit(0),
+        "exit3": SystemExit(3),
+    }
+    error = outcomes.get(how)
+    raises = type(error) if error is not None else Exception
+
+    def body():
+        with run_block() as run:
+            run.variant("rule-a")
+            run.add_daily("rule-a", rows(GOOD_ROW, (date(2026, 3, 3), 1, 0.5, 1)))
+            if how == "marked":
+                run.mark_error("Marked", "first")
+            if error is not None:
+                raise error
+
+    if error is None:
+        body()
+    else:
+        with pytest.raises(raises):
+            body()
+
+    finish = finish_of(fake)
+    assert finish["status"] == status
+    assert finish["error"]["type"] == cause[0]
+    assert finish["error"]["message"].startswith(cause[1])
+    assert files_of(fake) == {}
+
+
+# ── require_attachable_dir ──────────────────────────────────────────────────
+
+
+def test_require_attachable_dir_refuses_a_folder_outside_the_roots_and_accepts_one_inside(
+    fake, roots
+):
+    refused = [
+        roots.outside / "reports",
+        roots.docs_tmp / ".." / "elsewhere",
+        roots.base / "docs" / "tmp-extra",
+        roots.base,
+    ]
+
+    with run_block() as run:
+        run.require_attachable_dir(roots.docs_tmp)  # a root itself
+        run.require_attachable_dir(roots.plots / "new" / "deeper")  # need not exist
+        run.require_attachable_dir(str(roots.experiments / "run-1"))
+        for folder in refused:
+            with pytest.raises(LedgerError) as raised:
+                run.require_attachable_dir(folder)
+            assert type(raised.value) is LedgerError
+            assert str(raised.value) == (
+                f"{folder} is outside docs/tmp/, ml/experiments/ and ml/plots/: "
+                "the ledger could not keep this run's reports"
+            )
+
+    assert not (roots.plots / "new").exists()  # a check, not a mkdir
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "LedgerError",
+        "message": f"{refused[0]} is outside docs/tmp/, ml/experiments/ and "
+        "ml/plots/: the ledger could not keep this run's reports",
+    }
+
+
+def test_require_attachable_dir_accepts_a_folder_inside_a_root_in_any_drive_case(
+    fake, roots
+):
+    if os.name != "nt":
+        pytest.skip("drive letters exist on Windows only")
+
+    with run_block() as run:
+        run.require_attachable_dir(swap_drive_case(roots.plots / "run-1"))
+
+    assert finish_of(fake)["status"] == "ok"
+
+
+# ── a finish that cannot store a file ───────────────────────────────────────
+
+UPLOAD_NOTE = (
+    "research-ledger: an attachment was not stored ({name}); "
+    "finish.json lists only the files that landed"
+)
+FILES_KEY = "research-ledger/runs/demo-study/*/files/{name}"
+
+
+def fail_upload(fake: FakeS3, name: str, error: BaseException | None = None) -> None:
+    fake.fail_next(
+        "put_object",
+        error or client_error(500, "InternalError", "PutObject"),
+        key=FILES_KEY.format(name=name),
+    )
+
+
+def three_reports(roots: Roots) -> list[Path]:
+    return [put(roots.docs_tmp / f"{name}.md", f"{name}\n".encode()) for name in "abc"]
+
+
+UPLOAD_ERROR = (
+    r"R2 write of research-ledger/runs/demo-study/\S+/files/b\.md failed: "
+    r"InternalError, HTTP 500"
+)
+
+
+def test_an_upload_failure_ends_the_run_in_error(fake, roots, capsys):
+    first, second, third = three_reports(roots)
+    fail_upload(fake, "b.md")
+
+    with pytest.raises(LedgerUnavailable, match=UPLOAD_ERROR) as raised:
+        with run_block() as run:
+            run.variant("rule-a")
+            run.add_daily("rule-a", rows(GOOD_ROW))
+            for path in (first, second, third):
+                run.attach(path)
+
+    # The daily file and a.md landed; b.md was tried and failed; c.md was never tried.
+    assert upload_order(fake) == ["daily.parquet", "a.md", "b.md"]
+    assert sorted(files_of(fake)) == ["a.md", "daily.parquet"]
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerUnavailable"
+    assert re.fullmatch(UPLOAD_ERROR, finish["error"]["message"])
+    assert [item["name"] for item in finish["attachments"]] == ["daily.parquet", "a.md"]
+    assert getattr(raised.value, "__notes__", []) == []
+    assert "finished (error)" in capsys.readouterr().err
+    assert current_mode() is None
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (ValueError("boom"), "error"),
+        (KeyboardInterrupt(), "error"),
+        (SystemExit(3), "error"),
+    ],
+    ids=["ValueError", "KeyboardInterrupt", "SystemExit"],
+)
+def test_an_upload_failure_keeps_the_study_exception_with_notes(
+    fake, roots, error, kind
+):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+
+    with pytest.raises(type(error)) as raised, run_block() as run:
+        run.attach(first)
+        run.attach(second)
+        raise error
+
+    assert raised.value is error
+    headline, cause = error.__notes__
+    assert headline == UPLOAD_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(UPLOAD_ERROR, cause)
+    finish = finish_of(fake)
+    assert finish["status"] == kind
+    assert finish["error"]["type"] == type(error).__name__
+    assert [item["name"] for item in finish["attachments"]] == ["a.md"]
+
+
+def test_an_upload_failure_after_a_clean_exit_zero_names_the_upload(fake, roots):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+
+    with pytest.raises(SystemExit) as raised, run_block() as run:
+        run.attach(first)
+        run.attach(second)
+        raise SystemExit(0)
+
+    assert re.fullmatch(UPLOAD_ERROR, raised.value.__notes__[1])
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerUnavailable"
+
+
+def test_an_upload_failure_never_replaces_a_cause_marked_earlier(fake, roots):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+
+    with pytest.raises(LedgerUnavailable):
+        with run_block() as run:
+            run.mark_error("ExitCode", "2")
+            run.attach(first)
+            run.attach(second)
+
+    assert finish_of(fake)["error"] == {"type": "ExitCode", "message": "2"}
+
+
+def test_an_upload_failure_that_is_not_a_ledger_error_is_redacted_and_noted_by_class(
+    fake, roots, monkeypatch
+):
+    use_secrets(monkeypatch, SECRETS)
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md", RuntimeError(f"client bug with {SECRET}"))
+
+    with pytest.raises(RuntimeError, match="client bug"):
+        with run_block() as run:
+            run.attach(first)
+            run.attach(second)
+
+    assert finish_of(fake)["error"] == {
+        "type": "RuntimeError",
+        "message": "client bug with [redacted:DEMO_API_KEY]",
+    }
+    assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
+
+    fail_upload(fake, "b.md", RuntimeError("client bug"))
+    with pytest.raises(ValueError) as raised, run_block() as run:
+        run.attach(first)
+        run.attach(second)
+        raise ValueError("boom")
+
+    assert raised.value.__notes__ == [UPLOAD_NOTE.format(name="RuntimeError")]
+
+
+def test_an_upload_failure_followed_by_a_finish_failure_leaves_the_run_running(
+    fake, roots
+):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+    fake.fail_next(
+        "put_object", client_error(500, "InternalError", "PutObject"), key=FINISH_KEY
+    )
+
+    with pytest.raises(LedgerUnavailable, match="finish.json") as raised:
+        with run_block() as run:
+            run.attach(first)
+            run.attach(second)
+
+    assert set(sole_run(fake)[1]) == {"start"}  # no finish.json: abandoned later
+    assert raised.value.__notes__[0] == UPLOAD_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(UPLOAD_ERROR, raised.value.__notes__[1])
+    assert current_mode() is None
+
+
+def test_an_upload_and_a_finish_failure_after_a_study_error_note_both(fake, roots):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+    fake.fail_next(
+        "put_object", client_error(500, "InternalError", "PutObject"), key=FINISH_KEY
+    )
+
+    with pytest.raises(ValueError) as raised, run_block() as run:
+        run.attach(first)
+        run.attach(second)
+        raise ValueError("boom")
+
+    notes = raised.value.__notes__
+    assert notes[0] == FINISH_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(r"R2 write of \S+/finish\.json failed: .*", notes[1])
+    assert notes[2] == UPLOAD_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(UPLOAD_ERROR, notes[3])
+    assert len(notes) == 4
+
+
+def test_an_upload_failure_and_an_unprintable_finished_line_note_each_other(
+    fake, roots, monkeypatch
+):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+    monkeypatch.setattr(
+        sys, "stderr", _StderrFailingOn("finished", OSError("stderr is closed"))
+    )
+
+    with pytest.raises(LedgerUnavailable, match=UPLOAD_ERROR) as raised:
+        with run_block() as run:
+            run.attach(first)
+            run.attach(second)
+
+    assert raised.value.__notes__ == [FINISHED_LINE_NOTE]
+
+    fail_upload(fake, "b.md")
+    with pytest.raises(ValueError) as study:
+        with run_block() as run:
+            run.attach(first)
+            run.attach(second)
+            raise ValueError("boom")
+
+    headline, cause, printing = study.value.__notes__
+    assert headline == UPLOAD_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(UPLOAD_ERROR, cause)
+    assert printing == FINISHED_LINE_NOTE
+
+
+# ── child mode ──────────────────────────────────────────────────────────────
+
+
+def child_env(
+    monkeypatch: pytest.MonkeyPatch,
+    summary: Path | None = None,
+    parent: str = RUN_ID,
+) -> None:
+    """Set the two internal variables as the nightly parent sets them for a child."""
+    monkeypatch.setenv(constants.PARENT_RUN_ENV, parent)
+    if summary is None:
+        monkeypatch.delenv(constants.CHILD_SUMMARY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(constants.CHILD_SUMMARY_ENV, str(summary))
+
+
+def parent_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(constants.PARENT_RUN_ENV, raising=False)
+    monkeypatch.delenv(constants.CHILD_SUMMARY_ENV, raising=False)
+
+
+def read_summary(path: Path) -> dict[str, Any]:
+    body = path.read_bytes()
+    summary = json.loads(body)
+    assert body == canonical(summary)  # the same canonical JSON as a record
+    return summary
+
+
+def study_body(run: ledger.Run) -> None:
+    run.observe_dates(["2026-03-01", "2026-03-05"])
+    run.variant("rule-1", params={"k": np.int64(5)})
+    run.metrics({"n": np.int64(3), "when": date(2026, 3, 1), "ratio": float("nan")})
+
+
+STUDY_SUMMARY = {
+    "schema": 1,
+    "observed_window": {"start": "2026-03-01", "end": "2026-03-05"},
+    "all_history": False,
+    "variants": [{"name": "rule-1", "params": {"k": 5}}],
+    "metrics": {"n": 3, "when": "2026-03-01", "ratio": None},
+}
+
+
+def test_child_mode_writes_nothing_and_still_validates(
+    fake, monkeypatch, tmp_path, capsys
+):
+    child_env(monkeypatch)
+    use_secrets(monkeypatch, {"secretvariant1": "DEMO_VARIANT_VALUE"})
+    anywhere = put(tmp_path / "anywhere.md")  # outside every root
+
+    with run_block(declared_window=("2026-01-02", "2026-02-03")) as run:
+        assert current_mode() == "scheduled"
+        assert (run.run_id, run.study, run.mode) == (RUN_ID, STUDY, "scheduled")
+        run.observe_dates(["2026-01-15"])
+        with pytest.raises(LedgerWindowError):
+            run.observe_dates(["2026-03-01"])
+        run.variant("rule-1", params={"k": 1})
+        with pytest.raises(LedgerError, match="DEMO_VARIANT_VALUE"):
+            run.variant("rule-secretvariant1-x")  # the child learned the secrets
+        with pytest.raises(LedgerError, match="rule-1"):
+            run.variant("rule-1", params={"k": 2})
+        run.metrics({"n": 1})
+        with pytest.raises(TypeError):
+            run.metrics({"x": b"bytes"})
+        run.add_daily("rule-1", rows((date(2026, 1, 20), 1, 1.0, 1)))
+        with pytest.raises(LedgerError, match="repeated"):
+            run.add_daily("rule-1", rows((date(2026, 1, 20), 1, 1.0, 1)))
+        with pytest.raises(LedgerError, match="outside the declared window"):
+            run.add_daily("rule-1", rows((date(2026, 3, 1), 1, 1.0, 1)))
+        run.attach(anywhere)  # the parent attaches from its own root
+        with pytest.raises(LedgerError, match="cannot be resolved"):
+            run.attach(tmp_path / "missing.md")
+        with pytest.raises(LedgerError, match="not a file"):
+            run.attach(tmp_path)
+
+    assert fake.calls == []
+    assert fake.objects.keys() == set(constants.CANARY_KEYS)
+    assert capsys.readouterr().out == ""
+    assert current_mode() is None
+
+
+def test_a_child_opens_no_store_and_checks_no_lock(fake, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a child must not reach the ledger")
+
+    monkeypatch.setattr("research_ledger.store.open_store", refuse)
+    monkeypatch.setattr("research_ledger.store.check_lock", refuse)
+    child_env(monkeypatch)
+    ran = []
+
+    with run_block():
+        ran.append(True)
+
+    assert ran == [True]
+
+
+def test_a_child_announces_itself_on_stderr_only(fake, monkeypatch, capsys):
+    child_env(monkeypatch)
+
+    with run_block() as run:
+        run.variant("a")
+        run.metrics({"n": 1})
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        f"research-ledger: child of run {RUN_ID} (demo-study), recorded by the parent"
+    ]
+
+
+def test_a_failing_announcement_is_the_childs_error_and_the_body_never_starts(
+    fake, monkeypatch, tmp_path
+):
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+    monkeypatch.setattr(
+        sys, "stderr", _StderrFailingOn("child of run", OSError("stderr is closed"))
+    )
+    ran = []
+
+    with pytest.raises(OSError, match="stderr is closed"), run_block():
+        ran.append(True)
+
+    assert ran == []
+    assert read_summary(summary)["variants"] == []  # the summary is still written
+    assert current_mode() is None
+
+
+MALFORMED_IDS = [
+    pytest.param("", id="empty"),
+    pytest.param("not-a-run-id", id="text"),
+    pytest.param(RUN_ID + "\n", id="a trailing newline"),
+    pytest.param(" " + RUN_ID, id="a leading space"),
+    pytest.param(RUN_ID.upper(), id="upper case"),
+    pytest.param(RUN_ID[:-1], id="one character short"),
+    pytest.param(RUN_ID + "0", id="one character long"),
+]
+
+
+@pytest.mark.parametrize("parent", MALFORMED_IDS)
+def test_child_mode_rejects_a_malformed_parent_run_id(
+    fake, monkeypatch, tmp_path, parent
+):
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary, parent)
+    ran = []
+
+    with pytest.raises(LedgerError, match=constants.PARENT_RUN_ENV) as raised:
+        with run_block():
+            ran.append(True)
+
+    assert type(raised.value) is LedgerError
+    if parent.strip():
+        assert parent.strip() not in str(raised.value)  # the value is never echoed
+    assert ran == []
+    assert fake.calls == []
+    assert not summary.exists()
+    assert current_mode() is None
+
+
+CHILD_ENDINGS = [
+    pytest.param("returns", None, id="the body returns"),
+    pytest.param("raises", ValueError("boom"), id="the body raises"),
+    pytest.param("interrupted", KeyboardInterrupt(), id="the body is interrupted"),
+    pytest.param("exits", SystemExit(2), id="the body exits"),
+    pytest.param("marks", None, id="the body marks an error"),
+]
+
+
+@pytest.mark.parametrize(("how", "error"), CHILD_ENDINGS)
+def test_a_child_writes_its_summary_where_the_parent_said_even_on_error(
+    fake, monkeypatch, tmp_path, how, error
+):
+    summary = tmp_path / "work" / "ledger-child.json"
+    summary.parent.mkdir()
+    child_env(monkeypatch, summary)
+
+    def body():
+        with run_block(declared_window=("2026-03-01", "2026-03-31")) as run:
+            study_body(run)
+            if how == "marks":
+                run.mark_error("ExitCode", "2")
+            if error is not None:
+                raise error
+
+    if error is None:
+        body()
+    else:
+        with pytest.raises(type(error)) as raised:
+            body()
+        assert raised.value is error
+        assert getattr(error, "__notes__", []) == []
+
+    assert read_summary(summary) == STUDY_SUMMARY
+    assert [p.name for p in summary.parent.iterdir()] == ["ledger-child.json"]
+    assert fake.calls == []
+
+
+def test_a_childs_summary_says_so_when_nothing_was_observed_and_when_all_history_was(
+    monkeypatch, tmp_path
+):
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+
+    child_env(monkeypatch, first)
+    with run_block():
+        pass
+    child_env(monkeypatch, second)
+    with run_block() as run:
+        run.observe_dates(["2026-03-01"])
+        run.observe_all_history()
+
+    assert read_summary(first) == {
+        "schema": 1,
+        "observed_window": None,
+        "all_history": False,
+        "variants": [],
+        "metrics": {},
+    }
+    assert read_summary(second) == {
+        "schema": 1,
+        "observed_window": {"start": "2026-03-01", "end": "2026-03-01"},
+        "all_history": True,
+        "variants": [],
+        "metrics": {},
+    }
+
+
+def test_the_summary_replaces_an_older_file_through_a_temp_file_in_its_own_folder(
+    monkeypatch, tmp_path
+):
+    summary = put(tmp_path / "ledger-child.json", b'{"stale": true}')
+    child_env(monkeypatch, summary)
+    seen: list[tuple[Path, Path, bytes, bytes]] = []
+    real_replace = os.replace
+
+    def spy(source, target):
+        if Path(target) == summary:
+            before = Path(target).read_bytes()
+            seen.append((Path(source), Path(target), Path(source).read_bytes(), before))
+        real_replace(source, target)
+
+    monkeypatch.setattr("research_ledger.ledger.os.replace", spy)
+
+    with run_block() as run:
+        study_body(run)
+
+    [(source, target, written, before)] = seen
+    assert target == summary
+    assert source.parent == summary.parent  # a sibling file, in the target's folder
+    assert source != summary
+    assert before == b'{"stale": true}'  # the target held the old bytes until the swap
+    assert json.loads(written) == STUDY_SUMMARY  # the temp file was already complete
+    assert read_summary(summary) == STUDY_SUMMARY
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_a_child_without_a_summary_path_writes_no_file(monkeypatch, tmp_path, value):
+    monkeypatch.chdir(tmp_path)
+    child_env(monkeypatch)
+    if value is not None:
+        monkeypatch.setenv(constants.CHILD_SUMMARY_ENV, value)
+
+    with run_block() as run:
+        study_body(run)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_summary_variable_alone_does_not_make_a_run_a_child(
+    fake, monkeypatch, tmp_path
+):
+    summary = tmp_path / "ledger-child.json"
+    parent_env(monkeypatch)
+    monkeypatch.setenv(constants.CHILD_SUMMARY_ENV, str(summary))
+
+    with run_block() as run:
+        study_body(run)
+
+    assert finish_of(fake)["status"] == "ok"  # recorded as usual
+    assert current_mode() is None
+    assert not summary.exists()
+
+
+def test_a_summary_that_cannot_be_written_is_raised_after_a_clean_body(
+    monkeypatch, tmp_path
+):
+    child_env(monkeypatch, tmp_path / "no-such-folder" / "ledger-child.json")
+
+    with pytest.raises(OSError) as raised, run_block():
+        pass
+
+    assert getattr(raised.value, "__notes__", []) == []
+    assert current_mode() is None
+
+
+def test_a_summary_that_cannot_be_written_is_noted_on_the_study_exception(
+    monkeypatch, tmp_path
+):
+    child_env(monkeypatch, tmp_path / "no-such-folder" / "ledger-child.json")
+
+    with pytest.raises(ValueError) as raised, run_block():
+        raise ValueError("boom")
+
+    assert raised.value.__notes__ == [
+        "research-ledger: the child summary could not be written "
+        "(FileNotFoundError); the parent will not see this run's variants"
+    ]
+    assert current_mode() is None
+
+
+def test_sequential_child_runs_share_no_state(monkeypatch, tmp_path):
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    child_env(monkeypatch, first)
+    with pytest.raises(RuntimeError), run_block() as run:
+        study_body(run)
+        raise RuntimeError("first run failed")
+    child_env(monkeypatch, second)
+    with run_block() as run:
+        run.variant("rule-1", params={"k": 6})  # no conflict: a new run
+
+    assert read_summary(first) == STUDY_SUMMARY
+    assert read_summary(second)["variants"] == [{"name": "rule-1", "params": {"k": 6}}]
+    assert read_summary(second)["observed_window"] is None
+
+
+def test_require_attachable_dir_is_a_no_op_in_a_child(fake, monkeypatch, roots):
+    child_env(monkeypatch)
+
+    with run_block() as run:
+        run.require_attachable_dir(roots.outside / "reports")
+        run.require_attachable_dir(roots.base)
+
+    assert fake.calls == []
+
+
+def test_a_run_inside_another_is_refused_in_every_mode(fake, monkeypatch, tmp_path):
+    with scheduled_block(tmp_path) as outer:
+        with pytest.raises(LedgerError) as raised, run_block():
+            pass
+        with pytest.raises(LedgerError), scheduled_block(tmp_path):
+            pass
+        assert str(raised.value) == f"a run is already active: {outer.run_id}"
+        assert current_mode() == "scheduled"
+    with run_block():
+        with pytest.raises(LedgerError, match="already active"):
+            with scheduled_block(tmp_path):
+                pass
+    child_env(monkeypatch)
+    with run_block():
+        with pytest.raises(LedgerError, match="already active"):
+            with run_block():
+                pass
+
+
+# ── adopting a child's summary ──────────────────────────────────────────────
+
+
+def scheduled_block(root: Path, **overrides: Any):
+    kwargs: dict[str, Any] = {
+        "argv": ["nightly.py", "report"],
+        "params": {},
+        "attach_root": root,
+    }
+    kwargs.update(overrides)
+    return scheduled_run(STUDY, **kwargs)
+
+
+def valid_summary(**changes: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "schema": 1,
+        "observed_window": {"start": "2026-02-01", "end": "2026-02-20"},
+        "all_history": False,
+        "variants": [{"name": "rule-1", "params": {"k": 1}}],
+        "metrics": {"n": 3},
+    }
+    summary.update(changes)
+    return summary
+
+
+def dropped(summary: dict[str, Any], field: str) -> dict[str, Any]:
+    return {name: value for name, value in summary.items() if name != field}
+
+
+def write_summary(path: Path, content: Any) -> Path:
+    return put(
+        path, content if isinstance(content, bytes) else json.dumps(content).encode()
+    )
+
+
+def test_the_parent_adopts_a_child_summary(fake, tmp_path):
+    summary = write_summary(
+        tmp_path / "ledger-child.json",
+        valid_summary(
+            variants=[
+                {"name": "rule-1", "params": {"k": 1}},
+                {"name": "rule-2", "params": {}},
+            ],
+            metrics={"n": 3, "z": 9},
+        ),
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.observe_dates(["2026-02-10", "2026-02-25"])
+        run.variant("rule-0")
+        run.variant("rule-1", params={"k": 1})  # the same name and params: shared
+        run.metrics({"n": 1, "m": 2})
+        run.adopt_child_summary(summary)
+
+    finish = finish_of(fake)
+    assert finish["status"] == "ok"
+    assert finish["observed_window"] == {"start": "2026-02-01", "end": "2026-02-25"}
+    assert finish["variants"] == [
+        {"name": "rule-0", "params": {}},
+        {"name": "rule-1", "params": {"k": 1}},
+        {"name": "rule-2", "params": {}},
+    ]
+    assert finish["metrics"] == {"n": 3, "m": 2, "z": 9}  # the child's value wins
+
+
+WINDOW_MERGES = [
+    pytest.param(
+        None, False, {"start": "2026-02-01", "end": "2026-02-20"}, id="the child's"
+    ),
+    pytest.param(
+        ("2026-02-05", "2026-02-10"),
+        False,
+        {"start": "2026-02-01", "end": "2026-02-20"},
+        id="the parent's inside the child's",
+    ),
+    pytest.param(
+        ("2026-01-10", "2026-03-01"),
+        False,
+        {"start": "2026-01-10", "end": "2026-03-01"},
+        id="the parent's around the child's",
+    ),
+    pytest.param(
+        ("2026-01-10", "2026-02-10"),
+        False,
+        {"start": "2026-01-10", "end": "2026-02-20"},
+        id="the parent's earlier",
+    ),
+    pytest.param(
+        ("2026-02-10", "2026-03-01"),
+        False,
+        {"start": "2026-02-01", "end": "2026-03-01"},
+        id="the parent's later",
+    ),
+    pytest.param(None, True, None, id="the child read all history"),
+    pytest.param(
+        ("2026-02-05", "2026-02-10"), True, None, id="all history, parent dated"
+    ),
+]
+
+
+@pytest.mark.parametrize(("parent_dates", "child_all", "expected"), WINDOW_MERGES)
+def test_adopting_merges_the_window_and_ors_the_all_history_flag(
+    fake, tmp_path, parent_dates, child_all, expected
+):
+    summary = write_summary(
+        tmp_path / "ledger-child.json", valid_summary(all_history=child_all)
+    )
+
+    with scheduled_block(tmp_path) as run:
+        if parent_dates is not None:
+            run.observe_dates(list(parent_dates))
+        run.adopt_child_summary(summary)
+
+    assert window_of(fake) == expected
+
+
+def test_a_child_that_read_nothing_dated_leaves_the_parents_window(fake, tmp_path):
+    summary = write_summary(
+        tmp_path / "ledger-child.json", valid_summary(observed_window=None)
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.observe_dates(["2026-02-05"])
+        run.adopt_child_summary(summary)
+        run.adopt_child_summary(summary)  # a second adoption changes nothing more
+
+    assert window_of(fake) == {"start": "2026-02-05", "end": "2026-02-05"}
+
+
+def test_a_parent_that_read_all_history_stays_all_history(fake, tmp_path):
+    summary = write_summary(tmp_path / "ledger-child.json", valid_summary())
+
+    with scheduled_block(tmp_path) as run:
+        run.observe_all_history()
+        run.adopt_child_summary(summary)
+
+    assert window_of(fake) is None
+
+
+def test_a_real_childs_summary_goes_into_the_parents_finish_record(
+    fake, monkeypatch, tmp_path
+):
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+    with run_block(declared_window=("2026-03-01", "2026-03-31")) as run:
+        study_body(run)
+    parent_env(monkeypatch)
+
+    with scheduled_block(tmp_path) as parent:
+        parent.adopt_child_summary(summary)
+
+    finish = finish_of(fake)
+    assert finish["observed_window"] == STUDY_SUMMARY["observed_window"]
+    assert finish["variants"] == STUDY_SUMMARY["variants"]
+    assert finish["metrics"] == STUDY_SUMMARY["metrics"]
+    assert finish["status"] == "ok"
+
+
+def test_a_missing_child_summary_leaves_the_window_null(fake, tmp_path):
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(tmp_path / "never-written.json")
+
+    finish = finish_of(fake)
+    assert finish["status"] == "ok"
+    assert finish["observed_window"] is None
+    assert finish["variants"] == []
+
+
+def raw(content: Any) -> bytes:
+    return json.dumps(content).encode()
+
+
+def window(**fields: Any) -> dict[str, Any]:
+    return valid_summary(observed_window=fields)
+
+
+def variants(*entries: Any) -> dict[str, Any]:
+    return valid_summary(variants=list(entries))
+
+
+def nested(depth: int, **changes: Any) -> bytes:
+    """A summary with `"NEST"` swapped for a list `depth` levels deep."""
+    deep = "[" * depth + "]" * depth
+    return json.dumps(valid_summary(**changes)).replace('"NEST"', deep).encode()
+
+
+# A parser may read a nesting that the helper cannot normalise: Python 3.14's does
+# at 1,500 levels, where 3.12's gives up first. Either way the run is told.
+TOO_DEEP = "is not valid JSON|nested too deeply"
+
+INVALID_SUMMARIES = [
+    pytest.param(b"{not json", "is not valid JSON", id="bad JSON"),
+    pytest.param(b"\xff\xfe\x00", "is not valid JSON", id="not UTF-8"),
+    pytest.param(b"[" * 100_000, "is not valid JSON", id="nested too deep"),
+    pytest.param(b"", "is not valid JSON", id="empty"),
+    pytest.param(raw([1]), "is not a JSON object", id="a list"),
+    pytest.param(raw("text"), "is not a JSON object", id="text"),
+    pytest.param(raw(valid_summary(schema=2)), "has an unknown schema", id="schema 2"),
+    pytest.param(
+        raw(valid_summary(schema="1")), "has an unknown schema", id="schema text"
+    ),
+    pytest.param(
+        raw(valid_summary(schema=True)), "has an unknown schema", id="schema true"
+    ),
+    pytest.param(
+        raw(valid_summary(schema=1.0)), "has an unknown schema", id="schema 1.0"
+    ),
+    pytest.param(
+        raw(dropped(valid_summary(), "schema")), "has an unknown schema", id="no schema"
+    ),
+    pytest.param(
+        raw(dropped(valid_summary(), "metrics")),
+        "must hold exactly",
+        id="a missing field",
+    ),
+    pytest.param(
+        raw(valid_summary(note="x")), "must hold exactly", id="an extra field"
+    ),
+    pytest.param(
+        raw(valid_summary(observed_window="x")), "observed_window", id="window text"
+    ),
+    pytest.param(
+        raw(window(start="2026-02-01")), "observed_window", id="window without end"
+    ),
+    pytest.param(
+        raw(window(start="2026-02-01", end="2026-02-02", extra=1)),
+        "observed_window",
+        id="window with an extra field",
+    ),
+    pytest.param(
+        raw(window(start="bad", end="2026-02-02")),
+        "observed_window",
+        id="window text date",
+    ),
+    pytest.param(
+        raw(window(start="2026-02-01T10:00:00", end="2026-02-02")),
+        "observed_window",
+        id="window with a time",
+    ),
+    pytest.param(raw(window(start=1, end=2)), "observed_window", id="window numbers"),
+    pytest.param(
+        raw(window(start=None, end="2026-02-02")), "observed_window", id="null start"
+    ),
+    pytest.param(
+        raw(window(start="2026-02-09", end="2026-02-02")),
+        "observed_window",
+        id="window backwards",
+    ),
+    pytest.param(
+        raw(valid_summary(all_history="yes")), "all_history", id="all_history text"
+    ),
+    pytest.param(
+        raw(valid_summary(all_history=1)), "all_history", id="all_history number"
+    ),
+    pytest.param(
+        raw(valid_summary(all_history=None)), "all_history", id="all_history null"
+    ),
+    pytest.param(
+        raw(valid_summary(variants={})),
+        "variants that are not a list",
+        id="variants object",
+    ),
+    pytest.param(
+        raw(variants(5)),
+        "variants that are not a list",
+        id="a variant that is a number",
+    ),
+    pytest.param(
+        raw(variants({"name": "a"})), "variants that are not a list", id="no params"
+    ),
+    pytest.param(
+        raw(variants({"name": "a", "params": {}, "x": 1})),
+        "variants that are not a list",
+        id="a variant with an extra field",
+    ),
+    pytest.param(
+        raw(variants({"name": 5, "params": {}})),
+        "variants that are not a list",
+        id="name number",
+    ),
+    pytest.param(
+        raw(variants({"name": "a", "params": [1]})),
+        "variants that are not a list",
+        id="params list",
+    ),
+    pytest.param(
+        raw(variants({"name": "bad name", "params": {}})),
+        "must match",
+        id="a name that is not a variant name",
+    ),
+    pytest.param(
+        raw(
+            variants(
+                {"name": "a", "params": {"k": 1}}, {"name": "a", "params": {"k": 2}}
+            )
+        ),
+        "other params",
+        id="one name, two params",
+    ),
+    pytest.param(
+        raw(valid_summary(metrics=[])),
+        "metrics that are not an object",
+        id="metrics list",
+    ),
+    pytest.param(
+        raw(valid_summary(metrics=None)),
+        "metrics that are not an object",
+        id="metrics null",
+    ),
+    pytest.param(
+        nested(1500, metrics={"x": "NEST"}), TOO_DEEP, id="metrics nested too deeply"
+    ),
+    pytest.param(
+        nested(1500, variants=[{"name": "a", "params": {"x": "NEST"}}]),
+        TOO_DEEP,
+        id="params nested too deeply",
+    ),
+]
+
+
+@pytest.mark.parametrize(("content", "match"), INVALID_SUMMARIES)
+def test_a_malformed_child_summary_ends_the_parent_in_error_and_keeps_attachments(
+    fake, tmp_path, content, match
+):
+    summary = write_summary(tmp_path / "ledger-child.json", content)
+    before = put(tmp_path / "before.md", b"written before the summary\n")
+    after = put(tmp_path / "after.md", b"written after the summary\n")
+
+    with scheduled_block(tmp_path) as run:
+        run.attach(before)
+        run.adopt_child_summary(summary)  # the run carries on: no exception
+        run.attach(after)
+
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "ChildSummaryInvalid"
+    assert finish["error"]["message"].startswith("the child summary ")
+    assert re.search(match, finish["error"]["message"])
+    assert [item["name"] for item in finish["attachments"]] == ["before.md", "after.md"]
+    # Nothing of a malformed file is merged.
+    assert finish["observed_window"] is None
+    assert finish["variants"] == []
+    assert finish["metrics"] == {}
+
+
+def test_a_summary_that_cannot_be_read_is_invalid_but_a_missing_one_is_not(
+    fake, tmp_path
+):
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(tmp_path)  # a folder: an OSError that is no "missing"
+
+    finish = finish_of(fake)
+    assert finish["error"]["type"] == "ChildSummaryInvalid"
+    assert finish["error"]["message"].startswith(
+        "the child summary could not be read ("
+    )
+    assert tmp_path.name not in finish["error"]["message"]
+
+
+def test_only_the_first_problem_of_a_malformed_summary_is_reported(fake, tmp_path):
+    summary = write_summary(
+        tmp_path / "ledger-child.json",
+        valid_summary(schema=2, observed_window="x", metrics=[]),
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(summary)
+
+    assert finish_of(fake)["error"] == {
+        "type": "ChildSummaryInvalid",
+        "message": "the child summary has an unknown schema",
+    }
+
+
+def test_a_child_variant_that_clashes_with_the_parents_is_invalid_and_merges_nothing(
+    fake, tmp_path
+):
+    summary = write_summary(
+        tmp_path / "ledger-child.json",
+        valid_summary(
+            variants=[
+                {"name": "rule-2", "params": {}},
+                {"name": "rule-1", "params": {"k": 1}},
+            ],
+            metrics={"z": 9},
+        ),
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.variant("rule-1", params={"k": 2})
+        run.adopt_child_summary(summary)
+
+    finish = finish_of(fake)
+    assert finish["error"]["type"] == "ChildSummaryInvalid"
+    assert "rule-1" in finish["error"]["message"]
+    assert finish["variants"] == [{"name": "rule-1", "params": {"k": 2}}]
+    assert finish["metrics"] == {}
+    assert finish["observed_window"] is None
+
+
+def test_an_invalid_child_summary_never_replaces_an_earlier_cause(fake, tmp_path):
+    summary = write_summary(tmp_path / "ledger-child.json", b"{not json")
+
+    with scheduled_block(tmp_path) as run:
+        run.mark_error("ExitCode", "2")
+        run.adopt_child_summary(summary)
+
+    assert finish_of(fake)["error"] == {"type": "ExitCode", "message": "2"}
+
+
+def test_adopt_child_summary_outside_a_scheduled_run_raises(
+    fake, tmp_path, monkeypatch
+):
+    summary = write_summary(tmp_path / "ledger-child.json", valid_summary())
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match="scheduled run") as raised:
+            run.adopt_child_summary(summary)
+
+    assert type(raised.value) is LedgerError
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerError"
+    assert finish["observed_window"] is None
+    assert finish["variants"] == []
+
+
+# ── scheduled_run ───────────────────────────────────────────────────────────
+
+
+def test_scheduled_run_records_the_child_command_and_attaches_from_its_root(
+    fake, monkeypatch, tmp_path, capsys
+):
+    out = tmp_path / "nightly-out"
+    report = put(out / "report.md", b"# nightly report\n")
+    monkeypatch.setattr(sys, "argv", ["the-parent-argv-is-not-recorded"])
+    argv = ["python", "-m", "scripts.report", "--day", "2026-03-02", 7]
+
+    with scheduled_block(
+        out, argv=argv, params={"step": "report", "out": out, "n": np.int64(2)}
+    ) as run:
+        assert current_mode() == "scheduled"
+        assert (run.study, run.mode) == (STUDY, "scheduled")
+        run.observe_dates(["2026-02-27", "2026-03-02"])  # no window was declared
+        run.attach(report)
+
+    run_id, parts = sole_run(fake)
+    start, finish = parts["start"], parts["finish"]
+    assert start["mode"] == "scheduled"
+    assert start["argv"] == [
+        "python",
+        "-m",
+        "scripts.report",
+        "--day",
+        "2026-03-02",
+        "7",
+    ]
+    assert start["declared_window"] == {"start": None, "end": None}
+    assert start["seeds"] is None
+    assert start["params"] == {"step": "report", "out": out.as_posix(), "n": 2}
+    assert start["lock_verified"] is True
+    assert set(start["git"]) == {"head", "modified", "untracked"}
+    assert finish["status"] == "ok"
+    assert finish["observed_window"] == {"start": "2026-02-27", "end": "2026-03-02"}
+    assert [item["name"] for item in finish["attachments"]] == ["report.md"]
+    assert files_of(fake) == {"report.md": b"# nightly report\n"}
+    assert capsys.readouterr().err.splitlines() == [
+        f"research-ledger: run {run_id} started (demo-study, scheduled)",
+        f"research-ledger: run {run_id} finished (ok)",
+    ]
+    assert current_mode() is None
+
+
+def test_a_scheduled_run_attaches_from_its_own_root_only(fake, roots, tmp_path):
+    out = tmp_path / "nightly-out"
+    inside = put(out / "inside.md")
+    default_root = put(roots.docs_tmp / "default-root.md")
+    elsewhere = put(roots.outside / "elsewhere.md")
+    escape = put(tmp_path / "escape.md")
+
+    with scheduled_block(out) as run:
+        run.attach(inside)
+        for refused in (default_root, elsewhere, out / ".." / escape.name):
+            with pytest.raises(LedgerError, match="outside the folders"):
+                run.attach(refused)
+
+    assert list(files_of(fake)) == ["inside.md"]
+    assert finish_of(fake)["error"]["type"] == "LedgerError"
+
+
+def test_a_scheduled_run_resolves_its_attach_root_once_at_the_start(
+    fake, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    report = put(tmp_path / "nightly-out" / "report.md")
+
+    with scheduled_block(Path("nightly-out")) as run:
+        monkeypatch.chdir(tmp_path / "nightly-out")  # a relative root would now move
+        run.attach(report)
+
+    assert list(files_of(fake)) == ["report.md"]
+    assert finish_of(fake)["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        pytest.param({"study": "Bad Slug"}, LedgerError, id="bad slug"),
+        pytest.param({"argv": "python run.py"}, TypeError, id="argv as one string"),
+        pytest.param({"argv": b"python"}, TypeError, id="argv as bytes"),
+        pytest.param({"argv": None}, TypeError, id="argv None"),
+        pytest.param({"argv": {"a": 1}}, TypeError, id="argv a mapping"),
+        pytest.param({"params": [1]}, TypeError, id="params a list"),
+        pytest.param({"params": {"x": b"b"}}, TypeError, id="params with bytes"),
+    ],
+)
+def test_scheduled_run_refuses_bad_input_before_anything_else_runs(
+    fake, tmp_path, overrides, error
+):
+    kwargs: dict[str, Any] = {
+        "argv": ["python", "run.py"],
+        "params": {},
+        "attach_root": tmp_path,
+        **overrides,
+    }
+    study = kwargs.pop("study", STUDY)
+    ran = []
+
+    with pytest.raises(error), scheduled_run(study, **kwargs):
+        ran.append(True)
+
+    assert ran == []
+    assert fake.calls == []
+    assert current_mode() is None
+
+
+def test_a_scheduled_run_ends_like_any_other_when_the_body_raises(fake, tmp_path):
+    with pytest.raises(ValueError, match="boom"), scheduled_block(tmp_path):
+        raise ValueError("boom")
+
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "ValueError", "message": "boom"}
+    assert current_mode() is None

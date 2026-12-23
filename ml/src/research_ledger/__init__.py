@@ -18,6 +18,6 @@ if __name__ != "research_ledger":
         f"not as {__name__}"
     )
 
-from .ledger import current_mode, research_run
+from .ledger import current_mode, research_run, scheduled_run
 
-__all__ = ["current_mode", "research_run"]
+__all__ = ["current_mode", "research_run", "scheduled_run"]
