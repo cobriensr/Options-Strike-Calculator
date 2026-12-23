@@ -31,7 +31,7 @@
  *      QQQ came to 5.4 MB, SPY 5.0 MB and IWM 2.6 MB. A single-day request
  *      for a date with no listed expiry (12-25) answers HTTP 200 with no
  *      contracts, about 850 bytes.
- *   2. Filter to OTM ±3% of spot.
+ *   2. Filter to the ticker's OTM band around spot (`otmRangePctFor`).
  *   3. Filter to per-ticker min OI (see minOiFor).
  *   4. Recompute IV from bid/ask/mid price via Black-Scholes — Schwab's
  *      quoted IV may use a different forward/model, and recomputing keeps
@@ -337,12 +337,12 @@ function minOiFor(ticker: StrikeIVTicker): number {
 
 /**
  * OTM range as a fraction of spot. Four-tier 2026-04-28:
- *   - Cash-index weeklies (SPXW/NDXP): ±12% — captures lottery-ticket
+ *   - Cash-index weeklies (SPXW/NDXP/RUTW): ±12% — captures lottery-ticket
  *     whale prints at 8-12% OTM (e.g. NDXP 27300C +2,155% on
  *     2026-04-24 was 11.4% OTM, invisible to a ±3% gate).
  *   - Broad ETFs (SPY/QQQ/IWM): ±3% — reaction surface, flow
  *     concentrates near ATM.
- *   - High-liq single names (NVDA/TSLA/META/MSFT/GOOGL): ±12% —
+ *   - High-liq single names (NVDA/TSLA/META/MSFT/GOOGL/NFLX/TSM): ±12% —
  *     widened from ±5% to catch deep-OTM whales (TSLA 400C @ 11.4% OTM
  *     was profitable on 2026-04-27 but invisible to the prior ±5% gate).
  *     Liquidity supports it: $1-spaced strikes through ~15% OTM with
@@ -421,7 +421,8 @@ async function fetchChain(
 ): Promise<ApiResult<SchwabChainResponse>> {
   const symbol = encodeURIComponent(schwabSymbol(ticker));
   // `strategy=SINGLE&range=ALL&strikeCount=500` pulls the full strike ladder
-  // across the date window — we filter to the ±3% OTM band downstream.
+  // across the date window — we filter to the ticker's OTM band
+  // (`otmRangePctFor`) downstream.
   const path =
     `/chains?symbol=${symbol}&contractType=ALL&includeUnderlyingQuote=true` +
     `&strategy=SINGLE&range=ALL` +
@@ -466,9 +467,10 @@ async function fetchChain(
 
 /**
  * Convert the nested {put,call}ExpDateMap → flat array of per-strike rows
- * filtered to the allowed expiries, OTM ±3% band, and min OI for the
- * ticker. IV is recomputed from bid/ask/mid prices via Black-Scholes and
- * may be null when the solver can't invert a stale quote.
+ * filtered to the allowed expiries, the ticker's OTM band
+ * (`otmRangePctFor`), and min OI for the ticker. IV is recomputed from
+ * bid/ask/mid prices via Black-Scholes and may be null when the solver can't
+ * invert a stale quote.
  */
 function extractRows(
   chain: SchwabChainResponse,
@@ -505,7 +507,7 @@ function extractRows(
         // OTM gate: strict sense of "out of the money" for the given side.
         //   calls: strike > spot
         //   puts:  strike < spot
-        // Plus the ±3% band.
+        // Plus the ticker's band (`otmRangePctFor`).
         if (side === 'call' && strike <= spot) continue;
         if (side === 'put' && strike >= spot) continue;
         if (strike < lowerBound || strike > upperBound) continue;

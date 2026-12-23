@@ -53,10 +53,12 @@ const UW_BASE = 'https://api.unusualwhales.com/api';
 // already handled by the live cron and backfill-strike-exposure.ts
 // — they are excluded here to avoid double writes on overlap.
 //
-// SPX is not in the lottery universe (SPXW is); NDX is not (NDXP is).
-// SPY and QQQ ARE in the lottery universe but excluded here because
-// the recurring cron already covers them at much finer cadence.
-const RECURRING_CRON_COVERED = new Set(['SPX', 'NDX', 'SPY', 'QQQ']);
+// SPX is not in the lottery universe (SPXW is), so listing it filters
+// nothing; it names the cron's third ticker. SPY and QQQ ARE in the
+// lottery universe but excluded here because the recurring cron already
+// covers them at much finer cadence. NDX is not listed: the cron dropped
+// it on 2026-05-16, and it is not in the lottery universe (NDXP is).
+const RECURRING_CRON_COVERED = new Set(['SPX', 'SPY', 'QQQ']);
 
 // NDXP and RUTW rows are stored under their own labels, but the Greek Heatmap history reads them as NDX and RUT.
 const LOTTERY_TICKERS = [
@@ -162,7 +164,7 @@ if (TICKERS.length === 0) {
   process.exit(1);
 }
 
-// Wider sleep between UW calls than the SPX/NDX/SPY/QQQ script (300ms
+// Wider sleep between UW calls than the SPX/SPY/QQQ script (300ms
 // vs 200ms) because lottery-universe tickers can return larger strike
 // chains and we don't want to compete with the recurring 5-min cron
 // during market hours for the 3-concurrent slot.
