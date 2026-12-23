@@ -23,12 +23,14 @@
  * The history repair (`scripts/backfill-futures-bars.ts --repair`) changes
  * stored bars with three guarded writes: `updateFuturesBars` rewrites a
  * bar, `tagFuturesBars` sets a NULL contract and `deleteFuturesBars`
- * removes one. Each takes the open and close the caller read and touches a
- * row only while both still hold, so a bar changed since the read is
- * skipped and left for the next run, and a re-run applies nothing that
- * already holds. The rewrite and the tag also touch a row that already
- * holds what they write, so a retry after an attempt that applied still
- * counts it; the delete cannot (see each one's comment). `repairShortBars`
+ * removes one. Each takes the open and close the caller read. The delete
+ * touches a row only while both still hold, so a bar changed since the
+ * read is skipped and left for the next run. The rewrite and the tag touch
+ * such a row too, and also one that already holds what they write (the
+ * rewrite: every column it writes; the tag: the contract, its open and
+ * close still holding), so a retry after an attempt that applied still
+ * counts it; a row changed to anything else is skipped. The delete cannot
+ * do the same (see each one's comment). `repairShortBars`
  * (`api/_lib/futures-short-bars.ts`) rewrites through the same guard.
  */
 
@@ -108,8 +110,10 @@ export async function insertFuturesBars(
 
 /**
  * A stored bar's minute and the open and close the caller read for it. A
- * guarded write applies only while the stored open and close still equal
- * these, compared as numbers (`6700.25` matches the stored `6700.2500`).
+ * guarded write applies while the stored open and close still equal these,
+ * compared as numbers (`6700.25` matches the stored `6700.2500`); the
+ * delete only then, the rewrite and the tag also to a row that already
+ * holds what they write (see each one's comment).
  */
 export interface BarGuard {
   /** The minute, `toISOString()` form (UTC). */

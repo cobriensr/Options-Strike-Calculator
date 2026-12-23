@@ -14,11 +14,12 @@
  *
  * The history repair's three guarded writes (`updateFuturesBars`,
  * `tagFuturesBars`, `deleteFuturesBars`) are checked here too: each
- * touches a row only while its open and close are what the caller read,
- * compares them as numbers, returns the minutes it changed, and runs in
- * 500-row statements. The rewrite and the tag also return a row that
- * already holds what they write (a retry after an attempt that applied),
- * and still skip one changed to anything else.
+ * compares the open and close the caller read as numbers, returns the
+ * minutes it changed, and runs in 500-row statements. The delete touches a
+ * row only while its open and close are what the caller read; the rewrite
+ * and the tag also return a row that already holds what they write (a
+ * retry after an attempt that applied), and still skip one changed to
+ * anything else.
  */
 
 import {
