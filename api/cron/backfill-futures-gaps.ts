@@ -77,7 +77,9 @@
  *      Axiom `meta`, keyed by root: short_flagged, short_rewritten,
  *      short_unchanged, short_unreached, short_guard_skipped,
  *      short_set_aside and short_backup_key; plus short_pages, short_stop,
- *      short_read_failures and short_backup_failures.
+ *      short_read_failures, short_backup_failures and short_roots_skipped
+ *      (roots the deadline left unloaded, also logged). Only a root with
+ *      flags, or one that failed by name, counts toward the run's status.
  *   6. Order-flow pass (spec Phase 6), after the OHLC pass so the bars it
  *      just inserted are included: bars in the same window and Globex-open
  *      minutes whose `buy_volume` is NULL (unknown), in runs of
@@ -122,8 +124,9 @@
  * 2026-09-30: `range=1w` → first 09-24 15:16Z, last = the in-progress
  * minute), ≈3.5 trading days. That still reaches the window start of a
  * 06:00 UTC run on every weekday; a capped payload that doesn't reach
- * the oldest minute to repair (for the short-bar pass, the window start)
- * fails the symbol rather than reporting a clean run. The in-progress
+ * the oldest minute to repair fails the symbol rather than reporting a
+ * clean run. In the short-bar pass, where that minute is the window start,
+ * it is a warning instead and fails nothing (step 5). The in-progress
  * minute is never written: the daily window ends at 00:00 UTC and the
  * morning window at 05:00 CT, hours before its run.
  *
@@ -834,16 +837,20 @@ interface ShortPassResult {
   /** What `repairShortBars` returned; null when it was not called. */
   run: ShortBarRun | null;
   /**
-   * Roots for `deriveCronStatus`: each whose reads came back, plus each
-   * that failed by name before `repairShortBars`. A quiet read failure
-   * adds none: it adds no failure line either, and counting it would
-   * dilute the run's failures, so a full UW outage would read 'partial'
-   * instead of 'error'.
+   * Legs for `deriveCronStatus`: each root that had work (a flag) or
+   * failed by name (a `db` or `rewrite` failure, or a loud throw before
+   * `repairShortBars`). An idle root is a no-op leg and stays out, as
+   * `deriveCronStatus` asks: every SHORT_BAR_ROOTS root is read every run,
+   * so counting the idle ones would turn a run whose only gap root failed
+   * from 'error' into 'partial'. A quiet read failure adds none either: it
+   * adds no failure line.
    */
   units: number;
   /** Quiet read failures plus roots whose print fetch failed. */
   readFailures: number;
   backupFailures: number;
+  /** Roots the deadline left unloaded, in FUTURES_ROOTS order. */
+  rootsSkipped: FuturesRoot[];
 }
 
 /** A Sentry warning naming the root, a log line and a metric. */
@@ -863,9 +870,10 @@ function warnShortFailure(
 }
 
 /**
- * Surfaces each root's result. A UW error (`uwError`, kept even when a
- * later failure replaced the `uw` one) and a `backup` failure are warnings;
- * a `db` or `rewrite` failure fails the root.
+ * Surfaces each root's result and counts its leg (`ShortPassResult.units`).
+ * A UW error (`uwError`, kept even when a later failure replaced the `uw`
+ * one) and a `backup` failure are warnings; a `db` or `rewrite` failure
+ * fails the root.
  */
 function reportShortRun(
   ctx: CronContext,
@@ -873,19 +881,22 @@ function reportShortRun(
   run: ShortBarRun,
   short: ShortPassResult,
 ): void {
-  for (const { root, uwError, failure } of run.roots) {
+  for (const { root, flagged, uwError, failure } of run.roots) {
     if (uwError !== null) {
       short.readFailures += 1;
       warnShortFailure(ctx, root, uwError, SHORT_READ_WARNING);
     }
-    // `uw`: warned about above, through `uwError`.
-    if (failure === null || failure.kind === 'uw') continue;
-    if (failure.kind === 'backup') {
+    // A leg: a root that had work, or one that fails by name below.
+    let leg = flagged > 0;
+    if (failure?.kind === 'backup') {
       short.backupFailures += 1;
       warnShortFailure(ctx, root, failure.error, SHORT_BACKUP_WARNING);
-    } else {
+    } else if (failure?.kind === 'db' || failure?.kind === 'rewrite') {
+      leg = true;
       reportRootFailure(ctx, failures, root, failure.error, SHORT_FAILURE);
     }
+    // A `uw` failure was warned about above, through `uwError`.
+    if (leg) short.units += 1;
   }
 }
 
@@ -895,7 +906,8 @@ function reportShortRun(
  * of the window's Globex-open minutes, read quietly (`ReadOptions`), then
  * one `repairShortBars` call takes them all, within SHORT_BAR_PAGE_BUDGET
  * pages. A root that failed in the OHLC pass was reported there and is left
- * out, and no root starts at or after FLOW_DEADLINE_MS.
+ * out, and no root starts at or after FLOW_DEADLINE_MS: the ones left are
+ * logged and counted (`rootsSkipped`), and wait for the next run.
  */
 async function repairShortBarsPass(
   ctx: CronContext,
@@ -909,6 +921,7 @@ async function repairShortBarsPass(
     units: 0,
     readFailures: 0,
     backupFailures: 0,
+    rootsSkipped: [],
   };
   const startMs = windowStart.getTime();
   const endMs = windowEnd.getTime();
@@ -917,9 +930,17 @@ async function repairShortBarsPass(
   if (dates.length === 0) return short;
   const deadlineMs = ctx.startTimeMs + FLOW_DEADLINE_MS;
 
+  const roots = FUTURES_ROOTS.filter((r) => SHORT_BAR_ROOTS.includes(r));
   const inputs: ShortBarInput[] = [];
-  for (const root of FUTURES_ROOTS.filter((r) => SHORT_BAR_ROOTS.includes(r))) {
-    if (Date.now() >= deadlineMs) break;
+  for (const [i, root] of roots.entries()) {
+    if (Date.now() >= deadlineMs) {
+      short.rootsSkipped = roots.slice(i);
+      ctx.logger.warn(
+        { roots: short.rootsSkipped },
+        `${JOB}: short-bar pass reached its deadline, roots left for the next run`,
+      );
+      break;
+    }
     try {
       // Null: the root failed in the OHLC pass, and was reported there.
       const scheduled = loaders.failedRoots.has(root)
@@ -938,7 +959,6 @@ async function repairShortBarsPass(
       }
     }
   }
-  short.units += inputs.length;
   if (inputs.length === 0) return short;
 
   short.run = await repairShortBars(
@@ -995,6 +1015,7 @@ function shortBarMeta(short: ShortPassResult): Record<string, unknown> {
     short_stop: short.run?.stop ?? null,
     short_read_failures: short.readFailures,
     short_backup_failures: short.backupFailures,
+    short_roots_skipped: short.rootsSkipped.length,
   };
 }
 
@@ -1349,10 +1370,13 @@ export default withCronInstrumentation(
     failures.push(...flow.failures);
     const flowSymbols = Object.keys(flow.symbols).length;
 
-    // Legs: each symbol with gaps, each root the short-bar pass read or
-    // failed by name, plus each symbol the flow pass worked on. Minutes
-    // that age out of the window still NULL are a shortfall too: no later
-    // run will repair them.
+    // Legs: each symbol with gaps, each short-bar root that had flags or
+    // failed by name, plus each symbol the flow pass worked on. An idle
+    // short-bar root stays out (`ShortPassResult.units`): all six are read
+    // every run, and counting them would turn a lone failed gap root's
+    // 'error' into 'partial', which turns no monitor red. Minutes that age
+    // out of the window still NULL are a shortfall too: no later run will
+    // repair them.
     let status = deriveCronStatus(
       failures.length,
       gaps.size + short.units + flowSymbols,
