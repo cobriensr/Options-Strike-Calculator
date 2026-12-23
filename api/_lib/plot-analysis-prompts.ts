@@ -129,7 +129,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // api/__tests__/plot-analysis-prompts.test.ts compares with CHECKPOINTS in
 // ml/src/pin_analysis.py. When a plot changes there, change its block here too,
 // or the analysis reads code that no longer produced the picture.
-// Last synced for the pin checkpoints on the Central clock (2026-12-22,
+// Last synced for the pin snapshot fallback that stops before the close
+// (2026-12-23, Phase 1c of docs/superpowers/specs/
+// 2026-12-22-pin-fallback-before-close.md), the pin checkpoints on the
+// Central clock (2026-12-22,
 // Phase 2 of docs/superpowers/specs/
 // 2026-12-22-pin-checkpoints-central-clock.md), the pin_settlement and
 // pin_composite guidance on the SPXW
@@ -160,6 +163,17 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - pin_analysis.py reads sections 6 to 8 and the pin_composite plot at 2:30
+//     PM CT, else 2:00 PM CT (SNAP_CASCADE, no 3:00 or 3:15 PM fallback), on the
+//     days that have one in both 0DTE and 1DTE (shared_dte_days), and its
+//     pin_settlement tier is MEDIUM for a day with no 1DTE snapshot at either
+//     time, so the pin_composite guidance (items 4 and 5) and the pin_settlement
+//     MEDIUM tier say so. Plot 2 labels each point "{val:.1f} (n={n_days})" and
+//     sets ax.margins(x=0.08) and ax.set_ylim(top=max(cp_avg_dists) * 1.15), and
+//     Plot 3 labels each bar "n={n_days}" inside it, so SRC_PIN_TIME_DECAY and
+//     SRC_PIN_COMPOSITE quote those lines and the two descriptions and the
+//     pin_time_decay item (4) name the day counts (2026-12-23). The final
+//     snapshot (3:00 PM CT) stays a closing-time reading on Plot 2 (Q2);
 //   - pin_analysis.py reads every pin checkpoint at a Central clock time
 //     (CHECKPOINTS: 11:00, 13:00, 14:00, 14:30 and 15:00 CT; the pin_settlement
 //     scatter takes 14:30, then 14:00 on a day without it), so SRC_PIN_TIME_DECAY
@@ -167,8 +181,8 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //     pin_analysis.py) and the pin_settlement and pin_time_decay text
 //     name each checkpoint by its Central time. The fixed-UTC explanation is
 //     gone, with the final-snapshot-at-the-ET-close and the
-//     different-ET-time-by-season caveats; pin_composite quotes no checkpoint
-//     (2026-12-22);
+//     different-ET-time-by-season caveats; pin_composite quotes no CHECKPOINTS
+//     label, only the 2:30 and 2:00 PM CT snapshot times (2026-12-22);
 //   - the pin_settlement and pin_composite guidance each end with one sentence
 //     (PIN_OI_PREDICTORS_NOTE) on spxw_max_pain, spxw_oi_pin and
 //     spxw_oi_centroid, which pin_analysis.py stores in pin_accuracy_by_method
@@ -580,7 +594,17 @@ const SRC_PIN_TIME_DECAY = `# Pin time decay plot generation:
             marker="o", markersize=8, linewidth=2.5)
     ax.fill_between(cp_labels, cp_avg_dists, alpha=0.15, color=cyan)
 
-    # Each point annotated with "{val:.1f}" above
+    # Each checkpoint has its own days: cp_days holds each one's day count.
+    # Each point is annotated with its average distance and its day count
+    for label, val, n_days in zip(cp_labels, cp_avg_dists, cp_days):
+        ax.annotate(f"{val:.1f} (n={n_days})", (label, val),
+                    textcoords="offset points", xytext=(0, 12),
+                    ha="center", color=cyan)
+    # Room beside the end points and above the highest for their labels,
+    # inside the frame and clear of the title
+    ax.margins(x=0.08)
+    ax.set_ylim(top=max(cp_avg_dists) * 1.15)
+
     # Uses prox-weighted centroid as the predictor
 
     ax.set_title("Avg Distance to Settlement by Checkpoint")`;
@@ -598,8 +622,17 @@ const SRC_PIN_COMPOSITE = String.raw`# Pin composite strategy comparison:
     fig, ax = plt.subplots(figsize=(8, 6))
     bars = ax.bar(strategies, avgs, color=[blue, orange, green])
 
-    # Value labels on bars: "{avg:.1f} pts"
-    # Inside bars: "+/-10: {w10:.0%}"
+    # Days: those with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE
+    # (each mode is read at 2:30 PM CT, else 2:00 PM CT)
+    # Value labels on bars; every bar covers the same days
+    n_days = len(dists_always_0)
+    for bar, avg, w10 in zip(bars, avgs, w10_rates):
+        # Above the bar: its average distance
+        ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.5,
+                f"{avg:.1f} pts", ha="center", va="bottom")
+        # Inside the bar: its +/-10 pt hit rate and its day count
+        ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() / 2,
+                f"+/-10: {w10:.0%}\nn={n_days}", ha="center", va="center")
 
     ax.set_ylabel("Avg Distance to Settlement (pts)\n(lower is better)")
     ax.set_title("0DTE vs 1DTE vs Composite Strategy")`;
@@ -988,22 +1021,22 @@ ${plotRefBlock(
 ${plotRefBlock(
   'pin_settlement',
   SRC_PIN_SETTLEMENT,
-  'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis, signed pts from settlement) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
+  'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis, signed pts from settlement) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
   `Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(
   'pin_time_decay',
   SRC_PIN_TIME_DECAY,
-  'Line chart showing average distance from prox-weighted centroid to settlement at 5 checkpoints: T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT). Line color is cyan with area fill below. Each point is annotated with its average distance value. A declining line suggests that gamma profiles become more predictive as expiration approaches; say whether a test in the data checks it, and if none does, call it a hypothesis.',
-  'Focus on: (1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? (2) the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; the final snapshot is taken at the 3:00 PM CT close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that, (3) any non-monotonic behavior (accuracy getting worse at an intermediate checkpoint) — this would indicate a regime shift or data quality issue, (4) the practical implication for BWB timing, without naming an entry time: the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis.',
+  'Line chart showing average distance from prox-weighted centroid to settlement at 5 checkpoints: T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT). Line color is cyan with area fill below. Each point is annotated with its average distance and its day count, as "<average distance> (n=<days>)"; the days behind a checkpoint can differ from one checkpoint to the next. A declining line suggests that gamma profiles become more predictive as expiration approaches; say whether a test in the data checks it, and if none does, call it a hypothesis.',
+  'Focus on: (1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? (2) the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; the final snapshot is taken at the 3:00 PM CT close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that, (3) any non-monotonic behavior (accuracy getting worse at an intermediate checkpoint) — this would indicate a regime shift or data quality issue, (4) the practical implication for BWB timing, without naming an entry time: each point prints its own day count (n=), and the checkpoints need not cover the same days, so quote each n off its label and say when two points rest on different days; say what the slope suggests and call it a hypothesis.',
 )}
 
 ${plotRefBlock(
   'pin_composite',
   SRC_PIN_COMPOSITE,
-  'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 65%, otherwise switches to 1DTE gamma. Hit rates (+/-10 pts) are annotated inside each bar. Lower bars = better prediction accuracy.',
-  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings), (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with both 0DTE and 1DTE data, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with both 0DTE and 1DTE strike data, which may be a subset of the full dataset. ${PIN_OI_PREDICTORS_NOTE}`,
+  'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 65%, otherwise switches to 1DTE gamma. Each bar prints its average distance above it ("<average> pts") and, inside it, its +/-10 pt hit rate and its day count ("+/-10: <rate>", then "n=<days>"); all three bars cover the same days, so the n is the same on each. Lower bars = better prediction accuracy.',
+  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings), (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset. ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(

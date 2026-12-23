@@ -2290,11 +2290,12 @@ describe('plot-analysis-prompts.ts', () => {
     // context; the rest change its guidance.
     const T5_ROWS: VerdictRow[] = [
       {
-        clause: 'MEDIUM tier holds every day with no 1DTE snapshot',
+        clause:
+          'MEDIUM tier holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT',
         plot: 'pin_settlement',
         tag: 'feature_context',
         old: 'MEDIUM (orange, <= 20 pts)',
-        next: 'MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot)',
+        next: 'MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT)',
       },
       {
         clause: 'the hit rate for BWB sweet-spot placement',
@@ -2322,7 +2323,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_time_decay',
         tag: 'analysis_guidance',
         old: 'the practical implication for BWB timing — the checkpoint where accuracy first drops below 10 pts determines the earliest reliable BWB entry time',
-        next: 'the practical implication for BWB timing, without naming an entry time: the chart prints no day count per checkpoint, and the checkpoints need not cover the same days, so say what the slope suggests and call it a hypothesis',
+        next: 'the practical implication for BWB timing, without naming an entry time: each point prints its own day count (n=), and the checkpoints need not cover the same days, so quote each n off its label and say when two points rest on different days; say what the slope suggests and call it a hypothesis',
       },
       {
         clause:
@@ -2330,7 +2331,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_composite',
         tag: 'analysis_guidance',
         old: 'the hit rate comparison — +/-10 pt accuracy is the threshold for reliable BWB center placement',
-        next: 'the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with both 0DTE and 1DTE data, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only',
+        next: 'the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only',
       },
       {
         clause: 'a clear GEX threshold below which range explodes',
@@ -2362,6 +2363,100 @@ describe('plot-analysis-prompts.ts', () => {
         expectReworded(row);
       },
     );
+
+    // The pin fallback spec (docs/superpowers/specs/2026-12-22-pin-fallback-
+    // before-close.md, D4 and D5, Phase 1c). pin_analysis.py now scores
+    // sections 6 to 8 and Plot 3 only on days with a 2:30 or 2:00 PM CT
+    // snapshot in both 0DTE and 1DTE, and prints each point's day count on
+    // Plot 2 and each bar's on Plot 3. Three T5 rows above carry the changed
+    // wording of the MEDIUM tier, pin_time_decay item (4) and pin_composite
+    // item (4); the rows below carry the other three, and each `old` is the
+    // wording the 12-22 run's prompt had.
+    const PIN_FALLBACK_ROWS: VerdictRow[] = [
+      {
+        clause: 'each point carries its day count, as the chart draws it',
+        plot: 'pin_time_decay',
+        tag: 'feature_context',
+        old: 'Each point is annotated with its average distance value.',
+        next: 'Each point is annotated with its average distance and its day count, as "<average distance> (n=<days>)"; the days behind a checkpoint can differ from one checkpoint to the next.',
+      },
+      {
+        clause: 'each bar carries its day count, the same on all three',
+        plot: 'pin_composite',
+        tag: 'feature_context',
+        old: 'Hit rates (+/-10 pts) are annotated inside each bar.',
+        next: 'Each bar prints its average distance above it ("<average> pts") and, inside it, its +/-10 pt hit rate and its day count ("+/-10: <rate>", then "n=<days>"); all three bars cover the same days, so the n is the same on each.',
+      },
+      {
+        clause: 'a day needs a 2:30 or 2:00 PM CT snapshot in both modes',
+        plot: 'pin_composite',
+        tag: 'analysis_guidance',
+        old: 'this comparison requires days with both 0DTE and 1DTE strike data',
+        next: 'this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data',
+      },
+    ];
+
+    it.each(
+      PIN_FALLBACK_ROWS.map((row) => [row.plot, row.clause, row] as const),
+    )(
+      '%s rewords "%s": the new text is in its block and the old text is gone',
+      (_plot, _clause, row) => {
+        expectReworded(row);
+      },
+    );
+
+    // The 12-22 wording that the three T5 rows above replaced.
+    it.each([
+      [
+        'pin_time_decay item (4)',
+        'the chart prints no day count per checkpoint',
+      ],
+      [
+        'pin_composite item (4)',
+        'they cover the days with both 0DTE and 1DTE data',
+      ],
+      ['pin_settlement MEDIUM tier', 'and every day with no 1DTE snapshot)'],
+    ])('%s no longer says "%s"', (_where, wording) => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(wording);
+    });
+
+    // The labels' own lines are quoted in the two excerpts, and each is in
+    // pin_analysis.py as quoted, so the excerpt cannot name a label the code no
+    // longer draws. The Python's own \n is the two characters backslash and n.
+    const DRAWN_LABEL_LINES: [plot: string, line: string][] = [
+      [
+        'pin_time_decay',
+        'for label, val, n_days in zip(cp_labels, cp_avg_dists, cp_days)',
+      ],
+      ['pin_time_decay', 'f"{val:.1f} (n={n_days})"'],
+      ['pin_time_decay', 'ax.margins(x=0.08)'],
+      ['pin_time_decay', 'ax.set_ylim(top=max(cp_avg_dists) * 1.15)'],
+      ['pin_composite', 'n_days = len(dists_always_0)'],
+      ['pin_composite', 'f"{avg:.1f} pts"'],
+      ['pin_composite', 'f"+/-10: {w10:.0%}\\nn={n_days}"'],
+    ];
+
+    it.each(DRAWN_LABEL_LINES)(
+      '%s source quotes `%s`, and pin_analysis.py draws it',
+      (plot, line) => {
+        const py = readFileSync(
+          resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+          'utf8',
+        );
+
+        expect(tagText(plotBlock(plot), 'source_code')).toContain(line);
+        expect(py).toContain(line);
+      },
+    );
+
+    it('the excerpts no longer describe the labels from before the day counts', () => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'Each point annotated with "{val:.1f}" above',
+      );
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(
+        'Inside bars: "+/-10: {w10:.0%}"',
+      );
+    });
 
     // generate_plots takes each day's 2:30 PM CT snapshot and falls back to
     // 2:00 PM CT only on a day without one (find_nearest_snapshot(day_data,
