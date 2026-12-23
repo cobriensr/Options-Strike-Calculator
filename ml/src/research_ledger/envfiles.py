@@ -129,8 +129,9 @@ def read_env_files() -> list[tuple[str, str]]:
     binding or a comment, for a quoted value that does not close on its line or
     has text after its closing quote (a multi-line value is not supported), and
     for a value that python-dotenv would interpolate, one that holds `${...}`.
-    A message names the file and the line number, never the variable or any
-    text of the line.
+    A refusal of a line names the file and the line number only; the worktree
+    refusal names git's failure class (`_unfindable`). Neither ever names a
+    variable, a value or any text of a line.
     """
     root = constants.REPO_ROOT
     folders = [root]
