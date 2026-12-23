@@ -2,8 +2,9 @@
  * The pre-push guard for the nightly Railway service. Railway redeploys
  * `nightly` whenever a push touches a file its image is built from, and a
  * deploy while the nightly run is going (07:15-12:30 UTC) can kill the run.
- * .githooks/pre-push runs scripts/nightly-push-window.mjs, which calls `main`
- * here: inside that window a push that changes one of those files is refused.
+ * .githooks/pre-push runs scripts/nightly-push-window.mjs, which reads git's
+ * pre-push lines from stdin and hands that text to `main` here: inside that
+ * window a push that changes one of those files is refused.
  *
  * "A file the image is built from" is read from nightly/Dockerfile of the
  * checkout this module lives in: every COPY or ADD source that is a local
@@ -33,7 +34,6 @@
  * Nothing in the messages comes from the environment.
  */
 import { readFileSync } from 'node:fs';
-import { text } from 'node:stream/consumers';
 import {
   pushedPaths,
   REBASE_ADVICE,
@@ -271,22 +271,23 @@ function unverifiedMessage(err) {
 /**
  * The hook's decision: 0 lets the push go, 1 refuses it (the reason is on
  * stderr). The bypass and the time are checked first, so a push outside the
- * window or with the override reads neither git's stdin nor the repository.
+ * window or with the override parses none of git's lines and reads neither the
+ * Dockerfile nor the repository.
  *
  * @param {object} input
- * @param {import('node:stream').Readable} input.stdin git's pre-push lines.
+ * @param {string} input.pushText git's pre-push lines, read once by the caller.
  * @param {NodeJS.ProcessEnv} input.env Read for the bypass, and handed to git.
  * @param {Date} input.now
- * @returns {Promise<0 | 1>}
+ * @returns {0 | 1}
  */
-export async function main({ stdin, env, now }) {
+export function main({ pushText, env, now }) {
   if (env[BYPASS_ENV] === '1' || !inBlockedWindow(now)) return 0;
 
   let pushed;
   let touched;
   try {
     const sources = imageSources(readFileSync(DOCKERFILE, 'utf8'));
-    pushed = pushedPaths(await text(stdin), env);
+    pushed = pushedPaths(pushText, env);
     touched = touchedImagePaths(pushed.paths, sources);
   } catch (err) {
     console.error(unverifiedMessage(err));

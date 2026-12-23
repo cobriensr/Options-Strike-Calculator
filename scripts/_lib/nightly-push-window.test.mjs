@@ -5,8 +5,9 @@
  * (scripts/_lib/nightly-push-window.mjs, run by .githooks/pre-push through
  * scripts/nightly-push-window.mjs).
  *
- * The parsers and the window test are checked as plain functions. `main` runs
- * against a scratch repo with real git: its diffs (a new branch, a deletion,
+ * The parsers and the window test are checked as plain functions. `main` takes
+ * the push text, which the entry reads from git's stdin, and runs against a
+ * scratch repo with real git: its diffs (a new branch, a deletion,
  * a range, a rename, a merge, an edit and its revert, a force push) are what
  * the guard exists for, so git is not faked. The
  * module reads the Dockerfile of the checkout it lives in, so these tests
@@ -18,7 +19,6 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import {
   afterEach,
   beforeAll,
@@ -403,17 +403,18 @@ describe('main', () => {
   });
 
   /**
-   * Run main on the given stdin lines the way the hook does, in the scratch
-   * repo (GIT_DIR is how git itself points a hook at its repository). Returns
-   * the exit code and everything main wrote to stderr.
+   * Run main on the given pre-push lines, joined into the text the entry reads
+   * from git's stdin, in the scratch repo (GIT_DIR is how git itself points a
+   * hook at its repository). Returns the exit code and everything main wrote
+   * to stderr.
    */
-  async function runMain(
+  function runMain(
     lines,
     { now = INSIDE_WINDOW, env = {}, gitDir = path.join(repo, '.git') } = {},
   ) {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const code = await main({
-      stdin: Readable.from([lines.map((line) => `${line}\n`).join('')]),
+    const code = main({
+      pushText: lines.map((line) => `${line}\n`).join(''),
       env: cleanEnv({ GIT_DIR: gitDir, ...env }, [BYPASS]),
       now,
     });
@@ -431,10 +432,10 @@ describe('main', () => {
       ['a non-ASCII name under nightly/src/', { 'nightly/src/café.py': 'x\n' }],
       ['an exact file the image copies', { 'scripts/_cli_paths.py': 'new\n' }],
       ['the deletion of an image file', { 'scripts/_cli_paths.py': null }],
-    ])('blocks a push to main that changes only %s', async (_file, changes) => {
+    ])('blocks a push to main that changes only %s', (_file, changes) => {
       const tip = commitOn(repo, base, changes);
 
-      const { code, output } = await runMain([pushLine(tip, base)]);
+      const { code, output } = runMain([pushLine(tip, base)]);
 
       expect(code).toBe(1);
       expect(output).toContain(Object.keys(changes)[0]);
@@ -445,89 +446,86 @@ describe('main', () => {
       ['nightly/tests/', { 'nightly/tests/test_new.py': 'x\n' }],
       ['api/', { 'api/other.ts': 'x\n' }],
       ['nothing at all', {}],
-    ])(
-      'allows a push to main that changes only %s',
-      async (_label, changes) => {
-        const tip = commitOn(repo, base, changes);
+    ])('allows a push to main that changes only %s', (_label, changes) => {
+      const tip = commitOn(repo, base, changes);
 
-        const { code, output } = await runMain([pushLine(tip, base)]);
-
-        expect(code).toBe(0);
-        expect(output).toBe('');
-      },
-    );
-
-    it('allows a push with no ref lines', async () => {
-      expect(await runMain([])).toEqual({ code: 0, output: '' });
-    });
-
-    it('diffs remote..local, the whole range and not only the last commit', async () => {
-      const first = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
-      const tip = commitOn(repo, first, { 'api/handler.ts': 'edit\n' });
-
-      const { code, output } = await runMain([pushLine(tip, base)]);
-
-      expect(code).toBe(1);
-      expect(output).toContain('nightly/src/main.py');
-    });
-
-    it('does not count what the remote already has', async () => {
-      const first = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
-      const tip = commitOn(repo, first, { 'api/handler.ts': 'edit\n' });
-
-      const { code, output } = await runMain([pushLine(tip, first)]);
+      const { code, output } = runMain([pushLine(tip, base)]);
 
       expect(code).toBe(0);
       expect(output).toBe('');
     });
 
-    it('blocks the move of an image file out of its path, as a rename shows only the new name', async () => {
+    it('allows a push with no ref lines', () => {
+      expect(runMain([])).toEqual({ code: 0, output: '' });
+    });
+
+    it('diffs remote..local, the whole range and not only the last commit', () => {
+      const first = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
+      const tip = commitOn(repo, first, { 'api/handler.ts': 'edit\n' });
+
+      const { code, output } = runMain([pushLine(tip, base)]);
+
+      expect(code).toBe(1);
+      expect(output).toContain('nightly/src/main.py');
+    });
+
+    it('does not count what the remote already has', () => {
+      const first = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
+      const tip = commitOn(repo, first, { 'api/handler.ts': 'edit\n' });
+
+      const { code, output } = runMain([pushLine(tip, first)]);
+
+      expect(code).toBe(0);
+      expect(output).toBe('');
+    });
+
+    it('blocks the move of an image file out of its path, as a rename shows only the new name', () => {
       const tip = commitOn(repo, base, {}, [
         ['scripts/_cli_paths.py', 'docs/moved_cli_paths.py'],
       ]);
 
-      const { code, output } = await runMain([pushLine(tip, base)]);
+      const { code, output } = runMain([pushLine(tip, base)]);
 
       expect(code).toBe(1);
       expect(output).toContain('scripts/_cli_paths.py');
     });
 
-    it('allows a branch deletion without looking at the remote sha', async () => {
+    it('allows a branch deletion without looking at the remote sha', () => {
       // The remote sha is not an object here: a diff would fail and block.
       const unknown = 'f'.repeat(40);
 
-      expect(await runMain([pushLine(ZERO, unknown)])).toEqual({
+      expect(runMain([pushLine(ZERO, unknown)])).toEqual({
         code: 0,
         output: '',
       });
     });
 
-    it('diffs a main the remote lacks against origin/main, not against its parent', async () => {
+    it('diffs a main the remote lacks against origin/main, not against its parent', () => {
       const first = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
       const tip = commitOn(repo, first, { 'api/handler.ts': 'edit\n' });
 
-      const { code, output } = await runMain([pushLine(tip, ZERO)]);
+      const { code, output } = runMain([pushLine(tip, ZERO)]);
 
       expect(code).toBe(1);
       expect(output).toContain('nightly/Dockerfile');
     });
 
-    it('allows a main the remote lacks when it changes no image file', async () => {
+    it('allows a main the remote lacks when it changes no image file', () => {
       const tip = commitOn(repo, base, { 'api/new-branch.ts': 'x\n' });
 
-      expect(await runMain([pushLine(tip, ZERO)])).toEqual({
+      expect(runMain([pushLine(tip, ZERO)])).toEqual({
         code: 0,
         output: '',
       });
     });
 
-    it('does not count what origin/main gained after the local history forked', async () => {
+    it('does not count what origin/main gained after the local history forked', () => {
       const gained = commitOn(repo, base, { 'nightly/src/gained.py': 'x\n' });
       const tip = commitOn(repo, base, { 'api/side.ts': 'x\n' });
       git(repo, 'update-ref', 'refs/remotes/origin/main', gained);
 
       try {
-        expect(await runMain([pushLine(tip, ZERO)])).toEqual({
+        expect(runMain([pushLine(tip, ZERO)])).toEqual({
           code: 0,
           output: '',
         });
@@ -542,33 +540,34 @@ describe('main', () => {
       ['a tag', 'refs/tags/v1', ZERO],
     ])(
       'allows an image change pushed to %s',
-      async (_label, remoteRef, remote = base) => {
+      (_label, remoteRef, remote = base) => {
         const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
 
         // Railway deploys main only, so the other ref is not even diffed.
-        expect(await runMain([pushLine(tip, remote, remoteRef)])).toEqual({
+        expect(runMain([pushLine(tip, remote, remoteRef)])).toEqual({
           code: 0,
           output: '',
         });
       },
     );
 
-    it('does not look at a ref other than main, whatever its remote sha', async () => {
+    it('does not look at a ref other than main, whatever its remote sha', () => {
       const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
       const unknown = 'f'.repeat(40);
 
-      expect(
-        await runMain([pushLine(tip, unknown, 'refs/heads/feature')]),
-      ).toEqual({ code: 0, output: '' });
+      expect(runMain([pushLine(tip, unknown, 'refs/heads/feature')])).toEqual({
+        code: 0,
+        output: '',
+      });
     });
 
-    it('refuses a push of several refs when main is the one with the image change', async () => {
+    it('refuses a push of several refs when main is the one with the image change', () => {
       const elsewhere = commitOn(repo, base, {
         'nightly/src/on_feature.py': 'x\n',
       });
       const toMain = commitOn(repo, base, { 'nightly/src/on_main.py': 'x\n' });
 
-      const { code, output } = await runMain([
+      const { code, output } = runMain([
         pushLine(ZERO, base, 'refs/heads/gone'),
         pushLine(elsewhere, base, 'refs/heads/feature'),
         pushLine(toMain, base),
@@ -579,24 +578,24 @@ describe('main', () => {
       expect(output).not.toContain('on_feature.py');
     });
 
-    it('allows a push of several refs when only a ref other than main has the image change', async () => {
+    it('allows a push of several refs when only a ref other than main has the image change', () => {
       const elsewhere = commitOn(repo, base, {
         'nightly/src/on_feature.py': 'x\n',
       });
       const toMain = commitOn(repo, base, { 'api/on_main.ts': 'x\n' });
 
       expect(
-        await runMain([
+        runMain([
           pushLine(elsewhere, base, 'refs/heads/feature'),
           pushLine(toMain, base),
         ]),
       ).toEqual({ code: 0, output: '' });
     });
 
-    it('names the window end and the bypass, and prints no environment value', async () => {
+    it('names the window end and the bypass, and prints no environment value', () => {
       const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
 
-      const { code, output } = await runMain([pushLine(tip, base)], {
+      const { code, output } = runMain([pushLine(tip, base)], {
         env: { SECRET_TOKEN: 'sekret-value-42' },
       });
 
@@ -606,13 +605,13 @@ describe('main', () => {
       expect(output).not.toContain('sekret-value-42');
     });
 
-    it('names at most five paths and counts the rest', async () => {
+    it('names at most five paths and counts the rest', () => {
       const changes = Object.fromEntries(
         [1, 2, 3, 4, 5, 6, 7].map((n) => [`nightly/src/f${n}.py`, `${n}\n`]),
       );
       const tip = commitOn(repo, base, changes);
 
-      const { code, output } = await runMain([pushLine(tip, base)]);
+      const { code, output } = runMain([pushLine(tip, base)]);
 
       expect(code).toBe(1);
       for (const n of [1, 2, 3, 4, 5]) {
@@ -643,16 +642,16 @@ describe('main', () => {
        * replace refs), so a guard that reads through the ref checks something
        * other than what is pushed.
        */
-      async function whileReplaced(real, decoy, body) {
+      function whileReplaced(real, decoy, body) {
         git(repo, 'replace', real, decoy);
         try {
-          await body();
+          body();
         } finally {
           git(repo, 'replace', '-d', real);
         }
       }
 
-      it('blocks a merge of main into a branch when main side touched an image file, and says to rebase', async () => {
+      it('blocks a merge of main into a branch when main side touched an image file, and says to rebase', () => {
         // The remote has mainSide; the merge's first parent is the branch, so
         // its diff against that parent holds everything main brought in, while
         // the tree diff remote..local (api/branch.ts only) shows none of it.
@@ -664,7 +663,7 @@ describe('main', () => {
           'api/branch.ts',
         );
 
-        const { code, output } = await runMain([pushLine(merged, mainSide)]);
+        const { code, output } = runMain([pushLine(merged, mainSide)]);
 
         expect(code).toBe(1);
         expect(output).toContain('nightly/src/main.py');
@@ -676,7 +675,7 @@ describe('main', () => {
         expect(output.trimEnd().split('\n').at(-1)).toContain(`${BYPASS}=1`);
       });
 
-      it('blocks that merge when the remote has no main, counting origin/main..local', async () => {
+      it('blocks that merge when the remote has no main, counting origin/main..local', () => {
         const { mainSide, branchTip } = mainAndBranch({
           'nightly/src/main.py': 'from main\n',
         });
@@ -686,7 +685,7 @@ describe('main', () => {
         git(repo, 'update-ref', 'refs/remotes/origin/main', mainSide);
 
         try {
-          const { code, output } = await runMain([pushLine(merged, ZERO)]);
+          const { code, output } = runMain([pushLine(merged, ZERO)]);
 
           expect(code).toBe(1);
           expect(output).toContain('nightly/src/main.py');
@@ -696,19 +695,19 @@ describe('main', () => {
         }
       });
 
-      it('allows a merge of main into a branch when main side touched no image file', async () => {
+      it('allows a merge of main into a branch when main side touched no image file', () => {
         const { mainSide, branchTip } = mainAndBranch({
           'api/main-side.ts': 'from main\n',
         });
         const merged = mergeOn(repo, branchTip, mainSide);
 
-        expect(await runMain([pushLine(merged, mainSide)])).toEqual({
+        expect(runMain([pushLine(merged, mainSide)])).toEqual({
           code: 0,
           output: '',
         });
       });
 
-      it('blocks an edit to an image file and its revert pushed together', async () => {
+      it('blocks an edit to an image file and its revert pushed together', () => {
         const edit = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
         const revert = commitOn(repo, edit, {
           'nightly/src/main.py': BASE_FILES['nightly/src/main.py'],
@@ -716,13 +715,13 @@ describe('main', () => {
         // Net nothing under nightly/: the tree diff is empty.
         expect(git(repo, 'diff', '--name-only', base, revert)).toBe('');
 
-        const { code, output } = await runMain([pushLine(revert, base)]);
+        const { code, output } = runMain([pushLine(revert, base)]);
 
         expect(code).toBe(1);
         expect(output).toContain('nightly/src/main.py');
       });
 
-      it('blocks a force push that drops a remote commit which touched an image file', async () => {
+      it('blocks a force push that drops a remote commit which touched an image file', () => {
         // The remote's main is `dropped`, which the pushed history does not
         // contain: remote..local lists only `tip`, so the tree diff is what
         // shows the image file changing back.
@@ -731,14 +730,14 @@ describe('main', () => {
         });
         const tip = commitOn(repo, base, { 'api/other.ts': 'x\n' });
 
-        const { code, output } = await runMain([pushLine(tip, dropped)]);
+        const { code, output } = runMain([pushLine(tip, dropped)]);
 
         expect(code).toBe(1);
         expect(output).toContain('scripts/_cli_paths.py');
         expect(output).not.toContain(REBASE_LINE);
       });
 
-      it('lists a file two pushed commits touch once, and counts it once', async () => {
+      it('lists a file two pushed commits touch once, and counts it once', () => {
         const first = commitOn(repo, base, {
           'nightly/src/main.py': 'one\n',
           'nightly/src/first.py': 'x\n',
@@ -748,7 +747,7 @@ describe('main', () => {
           'nightly/src/second.py': 'x\n',
         });
 
-        const { code, output } = await runMain([pushLine(tip, base)]);
+        const { code, output } = runMain([pushLine(tip, base)]);
 
         expect(code).toBe(1);
         expect(countOf(output, 'nightly/src/main.py')).toBe(1);
@@ -758,11 +757,11 @@ describe('main', () => {
         expect(output).not.toContain('more');
       });
 
-      it('lists a file once when two pushes to main touch it', async () => {
+      it('lists a file once when two pushes to main touch it', () => {
         const one = commitOn(repo, base, { 'nightly/src/main.py': 'one\n' });
         const two = commitOn(repo, base, { 'nightly/src/main.py': 'two\n' });
 
-        const { code, output } = await runMain([
+        const { code, output } = runMain([
           pushLine(one, base),
           pushLine(two, base),
         ]);
@@ -771,29 +770,29 @@ describe('main', () => {
         expect(countOf(output, 'nightly/src/main.py')).toBe(1);
       });
 
-      it('does not suggest a rebase when no pushed commit is a merge', async () => {
+      it('does not suggest a rebase when no pushed commit is a merge', () => {
         const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
 
-        const { code, output } = await runMain([pushLine(tip, base)]);
+        const { code, output } = runMain([pushLine(tip, base)]);
 
         expect(code).toBe(1);
         expect(output).not.toContain('rebase');
         expect(output).not.toContain('merge');
       });
 
-      it('reads a pushed commit as pushed when a replace ref swaps it for one that touches no image file', async () => {
+      it('reads a pushed commit as pushed when a replace ref swaps it for one that touches no image file', () => {
         const real = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
         const decoy = commitOn(repo, base, { 'api/decoy.ts': 'x\n' });
 
-        await whileReplaced(real, decoy, async () => {
-          const { code, output } = await runMain([pushLine(real, base)]);
+        whileReplaced(real, decoy, () => {
+          const { code, output } = runMain([pushLine(real, base)]);
 
           expect(code).toBe(1);
           expect(output).toContain('nightly/src/main.py');
         });
       });
 
-      it('reads the remote commit a force push drops as it is, not as a replace ref shows it', async () => {
+      it('reads the remote commit a force push drops as it is, not as a replace ref shows it', () => {
         // Only the tree diff reaches the dropped commit: it is not in
         // remote..local, so the commit list never lists its files.
         const dropped = commitOn(repo, base, {
@@ -802,15 +801,15 @@ describe('main', () => {
         const decoy = commitOn(repo, base, { 'api/decoy.ts': 'x\n' });
         const tip = commitOn(repo, base, { 'api/other.ts': 'x\n' });
 
-        await whileReplaced(dropped, decoy, async () => {
-          const { code, output } = await runMain([pushLine(tip, dropped)]);
+        whileReplaced(dropped, decoy, () => {
+          const { code, output } = runMain([pushLine(tip, dropped)]);
 
           expect(code).toBe(1);
           expect(output).toContain('scripts/_cli_paths.py');
         });
       });
 
-      it('reads a pushed merge as a merge when a replace ref swaps it for a commit with one parent', async () => {
+      it('reads a pushed merge as a merge when a replace ref swaps it for a commit with one parent', () => {
         const { mainSide, branchTip } = mainAndBranch({
           'nightly/src/main.py': 'from main\n',
         });
@@ -822,8 +821,8 @@ describe('main', () => {
           git(repo, 'rev-parse', `${merged}^{tree}`),
         );
 
-        await whileReplaced(merged, decoy, async () => {
-          const { code, output } = await runMain([pushLine(merged, mainSide)]);
+        whileReplaced(merged, decoy, () => {
+          const { code, output } = runMain([pushLine(merged, mainSide)]);
 
           expect(code).toBe(1);
           expect(output).toContain('nightly/src/main.py');
@@ -834,11 +833,11 @@ describe('main', () => {
   });
 
   describe('when it cannot tell what a push changes', () => {
-    it('tells a stale clone to fetch when the remote main is a commit it does not have', async () => {
+    it('tells a stale clone to fetch when the remote main is a commit it does not have', () => {
       const unknown = 'f'.repeat(40);
       const tip = commitOn(repo, base, { 'api/handler.ts': 'edit\n' });
 
-      const { code, output } = await runMain([pushLine(tip, unknown)]);
+      const { code, output } = runMain([pushLine(tip, unknown)]);
 
       expect(code).toBe(1);
       expect(output).toContain('has not fetched');
@@ -852,8 +851,8 @@ describe('main', () => {
       expect(output).not.toContain('could not check');
     });
 
-    it('blocks a main the remote lacks when there is no origin/main to diff against', async () => {
-      const { code, output } = await runMain([pushLine(lonelyHead, ZERO)], {
+    it('blocks a main the remote lacks when there is no origin/main to diff against', () => {
+      const { code, output } = runMain([pushLine(lonelyHead, ZERO)], {
         gitDir: path.join(lonelyRepo, '.git'),
       });
 
@@ -869,18 +868,18 @@ describe('main', () => {
         'a sha that is not hex',
         'refs/heads/x --output=/x refs/heads/x ' + 'a'.repeat(40),
       ],
-    ])('blocks %s', async (_label, line) => {
-      const { code, output } = await runMain([line]);
+    ])('blocks %s', (_label, line) => {
+      const { code, output } = runMain([line]);
 
       expect(code).toBe(1);
       expect(output).toContain('unexpected pre-push line');
     });
 
-    it('lets the bypass through', async () => {
+    it('lets the bypass through', () => {
       const tip = commitOn(repo, base, { 'api/handler.ts': 'edit\n' });
 
       expect(
-        await runMain([pushLine(tip, 'f'.repeat(40)), 'not a push line'], {
+        runMain([pushLine(tip, 'f'.repeat(40)), 'not a push line'], {
           env: { [BYPASS]: '1' },
         }),
       ).toEqual({ code: 0, output: '' });
@@ -890,12 +889,12 @@ describe('main', () => {
   describe('outside the window, or with the bypass', () => {
     it.each(['2026-11-24T12:30:00Z', '2026-11-24T07:14:59Z'])(
       'allows an image push at %s without running git or reading the lines',
-      async (at) => {
+      (at) => {
         const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
 
         // Lines that would each block inside the window, one of them junk.
         expect(
-          await runMain(
+          runMain(
             [pushLine(tip, base), pushLine(tip, 'f'.repeat(40)), 'junk'],
             { now: new Date(at) },
           ),
@@ -903,20 +902,20 @@ describe('main', () => {
       },
     );
 
-    it(`allows a blocked push when ${BYPASS}=1`, async () => {
+    it(`allows a blocked push when ${BYPASS}=1`, () => {
       const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
 
       expect(
-        await runMain([pushLine(tip, base)], { env: { [BYPASS]: '1' } }),
+        runMain([pushLine(tip, base)], { env: { [BYPASS]: '1' } }),
       ).toEqual({ code: 0, output: '' });
     });
 
     it.each(['0', 'true', 'yes', ''])(
       `still blocks when ${BYPASS} is %j: only 1 is the bypass`,
-      async (value) => {
+      (value) => {
         const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
 
-        const { code } = await runMain([pushLine(tip, base)], {
+        const { code } = runMain([pushLine(tip, base)], {
           env: { [BYPASS]: value },
         });
 
