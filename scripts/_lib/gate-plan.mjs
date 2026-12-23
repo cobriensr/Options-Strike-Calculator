@@ -141,6 +141,7 @@ export const AREA_PATTERNS = Object.freeze({
     'ml/src/options_features/calendar.py',
     'ml/src/setups_backtest/econ_calendar.csv',
     'ml/src/utils/__init__.py',
+    'ml/src/pin_analysis.py',
     'uw-stream/src/futures_front_month.py',
     'ml/tests/fixtures/takeit_parity_fixture.json',
     'ml/data/takeit/*',
@@ -211,6 +212,11 @@ export const RULES = Object.freeze(
       pattern: 'ml/src/utils/__init__.py',
       tests: ['api/__tests__/ml-findings-merge-pglite.test.ts'],
       why: 'ml-findings-merge-pglite.test.ts runs the ml_findings merge SQL it holds',
+    },
+    {
+      pattern: 'ml/src/pin_analysis.py',
+      tests: ['api/__tests__/plot-analysis-prompts.test.ts'],
+      why: "plot-analysis-prompts.test.ts compares SRC_PIN_TIME_DECAY's CHECKPOINTS with it",
     },
     {
       pattern: 'uw-stream/src/futures_front_month.py',

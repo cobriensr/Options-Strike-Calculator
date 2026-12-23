@@ -125,8 +125,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // DRIFT RISK: these blocks are hand-abridged copies of functions in
 // ml/src/visualize.py and ml/src/clustering.py (mostly; also flow_eda.py,
 // nope_eda.py and pin_analysis.py), and nothing checks them
-// against those files. When a plot changes there, change its block here too, or
-// the analysis reads code that no longer produced the picture.
+// against those files, except one copy: SRC_PIN_TIME_DECAY's CHECKPOINTS, which
+// api/__tests__/plot-analysis-prompts.test.ts compares with CHECKPOINTS in
+// ml/src/pin_analysis.py. When a plot changes there, change its block here too,
+// or the analysis reads code that no longer produced the picture.
 // Last synced for the pin checkpoints on the Central clock (2026-12-22,
 // Phase 2 of docs/superpowers/specs/
 // 2026-12-22-pin-checkpoints-central-clock.md), the pin_settlement and

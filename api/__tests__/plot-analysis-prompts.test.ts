@@ -2604,11 +2604,12 @@ describe('plot-analysis-prompts.ts', () => {
     });
 
     // Phase 2 of docs/superpowers/specs/2026-12-22-pin-checkpoints-central-
-    // clock.md (D2, D5): pin_analysis.py reads every checkpoint at a Central
-    // clock time, so the excerpt's CHECKPOINTS is the D2 table and the three
-    // pin write-ups carry no UTC or ET time and no standard-time or
-    // daylight-time explanation.
-    const D2_CHECKPOINTS = [
+    // clock.md (this spec's D2 and D5, not the D2_ROWS of the 12-20 spec):
+    // pin_analysis.py reads every checkpoint at a Central clock time, so the
+    // excerpt's CHECKPOINTS is this spec's D2 table and the three pin
+    // write-ups carry no UTC or ET time and no standard-time or daylight-time
+    // explanation.
+    const CENTRAL_CHECKPOINTS = [
       ['T-4hr (11:00 AM CT)', '11:00'],
       ['T-2hr (1:00 PM CT)', '13:00'],
       ['T-1hr (2:00 PM CT)', '14:00'],
@@ -2622,25 +2623,28 @@ describe('plot-analysis-prompts.ts', () => {
         m.slice(1, 3),
       );
 
-    it('the pin_time_decay excerpt copies CHECKPOINTS as D2 has it, five entries in order', () => {
+    it("the pin_time_decay excerpt copies CHECKPOINTS as this spec's D2 has it, five entries in order", () => {
       expect(
         checkpointEntries(tagText(plotBlock('pin_time_decay'), 'source_code')),
-      ).toEqual(D2_CHECKPOINTS);
+      ).toEqual(CENTRAL_CHECKPOINTS);
     });
 
-    it('the pin_time_decay excerpt matches CHECKPOINTS in ml/src/pin_analysis.py', () => {
+    // The excerpt equals the table above, so a CHECKPOINTS in pin_analysis.py
+    // that equals it too is the excerpt's source. gate-plan.mjs lists the file
+    // under its guarded RULES, so a change to it alone runs this file.
+    it('CHECKPOINTS in ml/src/pin_analysis.py is the table the pin_time_decay excerpt copies', () => {
       const py = readFileSync(
         resolve(process.cwd(), 'ml/src/pin_analysis.py'),
         'utf8',
       );
       const start = py.indexOf('\nCHECKPOINTS = {');
       expect(start).toBeGreaterThan(-1);
-      const dict = py.slice(start, py.indexOf('\n}', start));
+      const end = py.indexOf('\n}', start);
+      expect(end).toBeGreaterThan(start);
 
-      expect(checkpointEntries(dict)).toEqual(D2_CHECKPOINTS);
-      expect(
-        checkpointEntries(tagText(plotBlock('pin_time_decay'), 'source_code')),
-      ).toEqual(checkpointEntries(dict));
+      expect(checkpointEntries(py.slice(start, end))).toEqual(
+        CENTRAL_CHECKPOINTS,
+      );
     });
 
     it.each(['pin_settlement', 'pin_time_decay', 'pin_composite'])(

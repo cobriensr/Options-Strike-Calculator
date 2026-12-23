@@ -56,6 +56,8 @@ const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
 const FOMC_TEST = 'api/__tests__/fomc-schedule.test.ts';
 const CALENDAR_PY = 'ml/src/options_features/calendar.py';
 const TAKEIT_SYNC_TEST = 'api/__tests__/takeit-model-sync.test.ts';
+const PLOT_PROMPTS_TEST = 'api/__tests__/plot-analysis-prompts.test.ts';
+const PIN_ANALYSIS_PY = 'ml/src/pin_analysis.py';
 const TAKEIT_FIXTURES = 'sidecar/tests/fixtures/takeit';
 const XGB_CLASSIFIER = `${TAKEIT_FIXTURES}/xgb-*_classifier.json`;
 
@@ -203,6 +205,7 @@ describe('classifyPath', () => {
     ['ml/src/options_features/calendar.py', 'guarded'],
     ['ml/src/setups_backtest/econ_calendar.csv', 'guarded'],
     ['ml/src/utils/__init__.py', 'guarded'],
+    [PIN_ANALYSIS_PY, 'guarded'],
     ['uw-stream/src/futures_front_month.py', 'guarded'],
     ['ml/tests/fixtures/takeit_parity_fixture.json', 'guarded'],
     ['ml/data/takeit/model.json', 'guarded'],
@@ -531,6 +534,7 @@ describe('rulesFor', () => {
       ['ml/src/utils/__init__.py'],
       ['api/__tests__/ml-findings-merge-pglite.test.ts'],
     ],
+    [[PIN_ANALYSIS_PY], [PLOT_PROMPTS_TEST]],
     [
       ['uw-stream/src/futures_front_month.py'],
       ['api/__tests__/futures-front-month-python-sql-pglite.test.ts'],
@@ -624,6 +628,24 @@ describe('buildPlan', () => {
       full: false,
       areas: ['guarded'],
       extraTests: [NIGHTLY_TEST],
+    });
+  });
+
+  it('plans a change to only ml/src/pin_analysis.py as guarded, not full, with the plot-prompts test', () => {
+    expect(planFor([PIN_ANALYSIS_PY])).toMatchObject({
+      full: false,
+      areas: ['guarded'],
+      extraTests: [PLOT_PROMPTS_TEST],
+      vitest: ['vitest'],
+    });
+  });
+
+  it('keeps the rest of ml/src seal-only, so only pin_analysis.py runs the plot-prompts test', () => {
+    expect(planFor(['ml/src/pin_analysis_extra.py'])).toMatchObject({
+      full: false,
+      areas: ['python'],
+      extraTests: [],
+      vitest: [],
     });
   });
 
