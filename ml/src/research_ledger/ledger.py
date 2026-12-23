@@ -92,6 +92,28 @@ def _is_null(value: Any) -> bool:
     )
 
 
+_UNITS_FINER_THAN_A_MICROSECOND = frozenset({"ns", "ps", "fs", "as"})
+
+
+def _numpy_datetime(value: Any) -> date | datetime | None:
+    """A `numpy.datetime64` as a `date` (a unit of a day or coarser), a `datetime`
+    (a finer one), or None for NaT.
+
+    A unit finer than a microsecond is cast to `datetime64[us]` first, because
+    `.item()` gives a bare int for one; that cast cannot overflow. Any other unit
+    goes straight to `.item()`: a cast of a coarse unit to microseconds wraps
+    past the int64 range without an error. An int from `.item()` means the date
+    is outside the years 1 to 9999, and raises `ValueError`.
+    """
+    numpy = sys.modules["numpy"]
+    if numpy.datetime_data(value.dtype)[0] in _UNITS_FINER_THAN_A_MICROSECOND:
+        value = value.astype("datetime64[us]")
+    item = value.item()
+    if isinstance(item, int):
+        raise ValueError("a numpy date outside the years 1 to 9999")
+    return item
+
+
 def _session_date(value: Any) -> date | None:
     """The session date of one value: its America/New_York date when it carries a
     time zone, its own date when it does not, and None for a null.
@@ -104,9 +126,7 @@ def _session_date(value: Any) -> date | None:
         return None
     numpy = sys.modules.get("numpy")
     if numpy is not None and isinstance(value, numpy.datetime64):
-        value = value.astype("datetime64[us]").item()
-        if not isinstance(value, datetime):
-            raise ValueError("a numpy date outside the years 1 to 9999")
+        value = _numpy_datetime(value)
     if isinstance(value, datetime):
         if value.tzinfo is not None:
             value = value.astimezone(_new_york())
@@ -228,14 +248,15 @@ def _normalise(value: Any, where: str) -> JsonValue:
     if numpy is not None and isinstance(value, numpy.generic):
         if value.dtype.kind == "m":
             raise TypeError(f"{where} is a numpy timedelta, which a record cannot hold")
-        item = value.item()
-        if value.dtype.kind == "M" and isinstance(item, int):  # nanosecond precision
-            item = value.astype("datetime64[us]").item()
-            if isinstance(item, int):  # a datetime cannot hold it: past year 9999
+        if value.dtype.kind == "M":
+            try:
+                moment = _numpy_datetime(value)
+            except ValueError as error:
                 raise TypeError(
-                    f"{where} is a numpy date past year 9999, which a record "
-                    "cannot hold"
-                )
+                    f"{where} is {error}, which a record cannot hold"
+                ) from None
+            return _normalise(moment, where)
+        item = value.item()
         if isinstance(item, numpy.generic):  # a longdouble's `.item()` is itself
             if item.dtype.kind != "f":
                 raise TypeError(

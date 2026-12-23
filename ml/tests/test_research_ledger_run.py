@@ -1139,6 +1139,139 @@ def test_a_refused_call_observes_none_of_its_dates(fake):
     assert window_of(fake) == {"start": "2026-03-02", "end": "2026-03-02"}
 
 
+# ── numpy datetime64 outside the years 1 to 9999, and in range in every unit ─
+# A cast of a coarse unit to microseconds wraps instead of failing, so the helper
+# casts only a unit finer than a microsecond and reads the rest with `.item()`.
+
+OUT_OF_RANGE_NUMPY_DATES = [
+    pytest.param(np.datetime64("20000-01-01", "D"), id="year 20000 in days"),
+    pytest.param(np.datetime64("586580-01-01", "D"), id="year 586580 in days"),
+    pytest.param(np.datetime64("-0005-01-01", "D"), id="year 6 BC in days"),
+    pytest.param(np.datetime64("10000-01-01", "D"), id="the day after 9999-12-31"),
+    pytest.param(np.datetime64("0000-12-31", "D"), id="the day before 0001-01-01"),
+    pytest.param(np.datetime64("20000", "Y"), id="year 20000 in years"),
+    pytest.param(np.datetime64("20000-01", "M"), id="year 20000 in months"),
+    pytest.param(np.datetime64("20000-01-01", "s"), id="year 20000 in seconds"),
+    pytest.param(np.datetime64("20000-01-01", "us"), id="year 20000 in microseconds"),
+    pytest.param(np.datetime64("-0005-01-01", "us"), id="year 6 BC in microseconds"),
+]
+
+# (value, the session date, the text a metric keeps)
+IN_RANGE_NUMPY_DATES = [
+    pytest.param(np.datetime64("2026", "Y"), D(2026, 1, 1), "2026-01-01", id="years"),
+    pytest.param(
+        np.datetime64("2026-03", "M"), D(2026, 3, 1), "2026-03-01", id="months"
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05", "W"), D(2026, 3, 5), "2026-03-05", id="weeks"
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05", "D"), D(2026, 3, 5), "2026-03-05", id="days"
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05T10", "h"),
+        D(2026, 3, 5),
+        "2026-03-05T10:00:00",
+        id="hours",
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05T10:30", "m"),
+        D(2026, 3, 5),
+        "2026-03-05T10:30:00",
+        id="minutes",
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05T10:30:15", "s"),
+        D(2026, 3, 5),
+        "2026-03-05T10:30:15",
+        id="seconds",
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05T10:30:15.123", "ms"),
+        D(2026, 3, 5),
+        "2026-03-05T10:30:15.123000",
+        id="milliseconds",
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05T10:30:15.123456", "us"),
+        D(2026, 3, 5),
+        "2026-03-05T10:30:15.123456",
+        id="microseconds",
+    ),
+    pytest.param(
+        np.datetime64("2026-03-05T10:30:15.123456789", "ns"),
+        D(2026, 3, 5),
+        "2026-03-05T10:30:15.123456",
+        id="nanoseconds, cast down to microseconds",
+    ),
+    pytest.param(
+        np.datetime64("1970-01-02T00:00:00.000000123456", "ps"),
+        D(1970, 1, 2),
+        "1970-01-02T00:00:00",
+        id="picoseconds, cast down",
+    ),
+    pytest.param(
+        np.datetime64("1970-01-01T00:00:00.000000000000123", "fs"),
+        D(1970, 1, 1),
+        "1970-01-01T00:00:00",
+        id="femtoseconds, cast down",
+    ),
+    pytest.param(
+        np.datetime64("1970-01-01T00:00:01.000000000000000123", "as"),
+        D(1970, 1, 1),
+        "1970-01-01T00:00:01",
+        id="attoseconds, cast down",
+    ),
+    pytest.param(
+        np.datetime64("0001-01-01", "D"), D(1, 1, 1), "0001-01-01", id="the first day"
+    ),
+    pytest.param(
+        np.datetime64("9999-12-31", "D"),
+        D(9999, 12, 31),
+        "9999-12-31",
+        id="the last day",
+    ),
+    pytest.param(
+        np.datetime64("9999-12-31T23:59:59.999999", "us"),
+        D(9999, 12, 31),
+        "9999-12-31T23:59:59.999999",
+        id="the last microsecond",
+    ),
+]
+
+
+@pytest.mark.parametrize("value", OUT_OF_RANGE_NUMPY_DATES)
+@pytest.mark.parametrize("wrap", [list, np.array], ids=["in a list", "in an array"])
+def test_observe_dates_refuses_a_numpy_date_outside_the_years_1_to_9999(
+    fake, value, wrap
+):
+    with run_block() as run:
+        with pytest.raises(ValueError, match="outside the years 1 to 9999"):
+            run.observe_dates(wrap([value]))
+
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["observed_window"] is None  # a wrapped date was never recorded
+
+
+@pytest.mark.parametrize(("value", "day", "text"), IN_RANGE_NUMPY_DATES)
+@pytest.mark.parametrize("wrap", [list, np.array], ids=["in a list", "in an array"])
+def test_observe_dates_reads_a_numpy_date_of_any_unit(fake, value, day, text, wrap):
+    with run_block() as run:
+        run.observe_dates(wrap([value]))
+
+    assert window_of(fake) == {"start": day.isoformat(), "end": day.isoformat()}
+
+
+def test_a_numpy_date_past_the_window_end_in_days_is_not_wrapped_into_it(fake):
+    """Year 586580 wraps to 2025-12-13 under a microsecond cast: inside this window."""
+    with run_block(declared_window=("2025-01-01", "2025-12-31")) as run:
+        with pytest.raises(ValueError, match="outside the years 1 to 9999"):
+            run.observe_dates([np.datetime64("586580-01-01", "D")])
+
+    assert finish_of(fake)["status"] == "error"
+
+
 # ── the declared window ─────────────────────────────────────────────────────
 
 
@@ -1422,6 +1555,32 @@ def test_a_numpy_longdouble_is_a_float_that_goes_through_the_finite_check(fake):
         "inf": None,
         "nested": [-2.25],
     }
+
+
+@pytest.mark.parametrize("value", OUT_OF_RANGE_NUMPY_DATES)
+def test_metrics_refuse_a_numpy_date_outside_the_years_1_to_9999(fake, value):
+    with run_block() as run:
+        run.metrics({"kept": 1})
+        with pytest.raises(
+            TypeError,
+            match=r"metrics\['x'\] is a numpy date outside the years 1 to 9999",
+        ):
+            run.metrics({"x": value})
+
+    finish = finish_of(fake)
+    assert finish["metrics"] == {"kept": 1}  # nothing wrapped into a date was kept
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "TypeError"
+
+
+@pytest.mark.parametrize(("value", "day", "text"), IN_RANGE_NUMPY_DATES)
+def test_metrics_keep_a_numpy_date_of_any_unit_as_text(fake, value, day, text):
+    assert day.isoformat() == text[:10]  # the table agrees with itself
+
+    with run_block() as run:
+        run.metrics({"x": value})
+
+    assert finish_of(fake)["metrics"] == {"x": text}
 
 
 @pytest.mark.parametrize("values", REJECTED_METRICS)
