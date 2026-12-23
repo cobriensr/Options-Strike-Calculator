@@ -18,25 +18,36 @@
  *
  * Phase 2 of docs/superpowers/specs/lottery-flow-inversion-automation-2026-05-05.md.
  *
- * Net-flow repair, report only. After the history part, the run also checks
- * the `spy_flow`, `qqq_flow` and `spx_flow` labels (uw-stream's running
- * net-premium totals) for today and for the previous trading day against UW's
- * REST answer, and reports what a repair would write: the `netFlowRepair`
- * metadata, and a `net_flow_repair_would_write` Sentry message for a day that
- * trips. NOTHING IS WRITTEN; the writes come in a later phase, behind the
- * owner's read. `spx_flow` is the sum of websocket SPX and SPXW, read against
- * REST's SPX (both chains), and its writes wait for 5 clean shadow sessions
- * and a replay on SPX's sessions, and then for the owner's yes. A source is
- * checked against its stored rows from its `checkFrom` session on
- * (`NET_FLOW_SOURCES`); a day before it is a SHADOW check: the same check
- * against the websocket-only rebuild, since the stored rows are still the REST
- * cron's (for `spx_flow`, until Task 11's commit B2 deletes the cron). Its
- * report carries `shadow: true`, its alerts say so, and it reads no
- * `flow_data`. Today's check uses the same REST answers the history part
- * fetched (before the session filter); the previous day costs one more fetch
- * per source and no history rows. The history part and the repair are
- * independent: a rejected history insert is recorded per ticker and the
- * repair still runs, except after a transient Neon failure, which skips it.
+ * Net-flow repair. After the history part, the run also checks the
+ * `spy_flow`, `qqq_flow` and `spx_flow` labels (uw-stream's running
+ * net-premium totals) for today and for the previous trading day (two days per
+ * run) against UW's REST answer, and records the result in the `netFlowRepair`
+ * metadata. When the websocket dropped ticks, a stored label stays low for the
+ * rest of the day and REST's answer does not. A day whose labels are off by at
+ * least 1% of its largest value trips, and the run then WRITES the repair: one
+ * upsert per source and day (`writeNetFlowRepair`). A missing label is
+ * inserted with the `created_at` the rollup would have stamped; a differing
+ * label has its `ncp`, `npp` and `net_volume` updated and its `created_at`
+ * left alone. The same statement appends to `flow_data_revisions` the value it
+ * replaced (seeded once, as the rollup's) and the value it wrote, so the
+ * original is never lost. The write has no retry, and a rejected one is
+ * `failed`: the next run's re-check tries the day again. A
+ * `net_flow_repaired` Sentry message goes out for each source and day whose
+ * statement inserted or updated a row, counted from the rows it returned, so a
+ * run that finds everything already written sends nothing. `spx_flow` is the
+ * sum of websocket SPX and SPXW, read against REST's SPX (both chains). A
+ * source is checked against its stored rows, and written, from its `checkFrom`
+ * session on (`NET_FLOW_SOURCES`); a day before it is a SHADOW check: the same
+ * check against the websocket-only rebuild, since the stored rows are still the
+ * REST cron's (for `spx_flow`, until Task 11's commit B2 deletes the cron). A
+ * shadow check NEVER writes: a trip is only a `net_flow_repair_would_write`
+ * message and the report's `wouldInsert` and `wouldUpdate`. Its report carries
+ * `shadow: true`, its alerts say so, and it reads no `flow_data`. Today's
+ * check uses the same REST answers the history part fetched (before the
+ * session filter); the previous day costs one more fetch per source and no
+ * history rows. The history part and the repair are independent: a rejected
+ * history insert is recorded per ticker and the repair still runs, except
+ * after a transient Neon failure, which skips it.
  * The previous day's checks run first, then today's. A transient Neon failure
  * on one of the repair's own reads stops the repair: that check and every
  * later one are `neon_unavailable`, with no read. Today's `neon_unavailable` is
@@ -96,7 +107,9 @@ import type {
 import {
   readStoredLabels,
   readWsNetFlow,
+  writeNetFlowRepair,
 } from '../_lib/net-flow-repair-store.js';
+import type { WriteOutcome } from '../_lib/net-flow-repair-store.js';
 import { TransientDbError } from '../_lib/transient-db-error.js';
 
 const SOURCE = 'rest';
@@ -360,7 +373,7 @@ async function fetchAndStore(
   };
 }
 
-// ── The net-flow repair, report only ───────────────────────
+// ── The net-flow repair ────────────────────────────────────
 
 type RepairOutcome =
   | 'before_close'
@@ -379,8 +392,9 @@ type RepairOutcome =
  * reading the answer threw). `restOtherDay` is the first tick `date` that is
  * not the requested day, or null. The fields from `shortMinutes` through
  * `changedWithoutShort` (`shortMinutesWithoutRest` among them) are present
- * only on `evaluated`; `error` only on `failed`; `shadow` only on a shadow
- * check, whatever its outcome.
+ * only on `evaluated`; `inserted` and `updated` only on an `evaluated` check
+ * that is not a shadow check; `error` only on `failed`; `shadow` only on a
+ * shadow check, whatever its outcome.
  */
 interface RepairReport {
   date: string;
@@ -388,8 +402,9 @@ interface RepairReport {
   /**
    * The day is before the source's `checkFrom`, so the stored rows are not the
    * rollup's yet and the check ran against the websocket-only rebuild instead
-   * (`valuesAsStored`). On a shadow check `changedWithoutShort` is false by
-   * construction (stored = plain), so late-arriving ticks are not exercised.
+   * (`valuesAsStored`). A shadow check never writes. On it
+   * `changedWithoutShort` is false by construction (stored = plain), so
+   * late-arriving ticks are not exercised.
    */
   shadow?: true;
   restTicks: number;
@@ -405,8 +420,21 @@ interface RepairReport {
   preOpenShortMinutes?: number;
   closeMinuteShort?: boolean;
   tripped?: boolean;
+  /**
+   * What the decision calls for: the labels it would insert and update. On a
+   * shadow check this is all that is reported (nothing is written); on a real
+   * check the write is asked for exactly these, and `inserted` and `updated`
+   * say what the statement did. The keys keep their Phase 2 names so the
+   * Axiom reads of them keep working.
+   */
   wouldInsert?: number;
   wouldUpdate?: number;
+  /**
+   * What the write's statement did, counted from its `RETURNING` rows: 0 and 0
+   * on a day that did not trip, or whose values were already written.
+   */
+  inserted?: number;
+  updated?: number;
   largestNcp?: { label: string; cents: number } | null;
   largestNpp?: { label: string; cents: number } | null;
   changedWithoutShort?: boolean;
@@ -462,24 +490,32 @@ function problemAlert(
 /**
  * One source's check on one day, in the spec's order: Neon down, holiday,
  * too early, REST fetch failed, no REST ticks, a tick dated another day, then
- * the reads and the decision. It reads and reports; it writes nothing.
+ * the reads and the decision. A real check that trips then WRITES the
+ * decision's inserts and updates (`writeNetFlowRepair`, one statement) and
+ * alerts `net_flow_repaired` only when the statement's `RETURNING` rows hold
+ * one. A day that does not trip calls no write.
  *
  * A day before the source's `checkFrom` is a SHADOW check: the same checks and
  * the same decision, but the stored side is not `flow_data` (those rows are
  * still the REST cron's) but the websocket-only rebuild, the rows the rollup
  * would have stored (`valuesAsStored` of `plain`). So it shows what REST's
  * replacement of short minutes would change in what the rollup writes. It reads
- * no `flow_data`; its report carries `shadow: true` and its alerts say so
- * (the text, and the `shadow` tag). It alerts and counts as a problem exactly
- * as a real check does.
+ * no `flow_data` and NEVER calls the write: a trip is the `would_write` alert
+ * ("report only; nothing written") and the report's `wouldInsert` and
+ * `wouldUpdate`. Its report carries `shadow: true` and its alerts say so (the
+ * text, and the `shadow` tag). It alerts and counts as a problem exactly as a
+ * real check does.
  *
- * A throw anywhere in it (a rejected read, a malformed row, an out-of-range
- * amount) is the `failed` outcome with an error alert, never a throw out of the
- * run. The one exception is a read rejected with a `TransientDbError`, a Neon
- * blip that outlasted the read's retries: that is `neon_unavailable` with no
- * alert and no problem here, and `neonBlip` tells the run to skip its later
- * checks. (Whether a previous day's `neon_unavailable` is then a problem, and
- * alerts, is the run's call, in `runRepair`.)
+ * A throw anywhere in it (a rejected read or write, a malformed row, an
+ * out-of-range amount) is the `failed` outcome with an error alert, never a
+ * throw out of the run. A rejected write is `failed` too: the write has no
+ * retry (see `net-flow-repair-store.ts`), so it never throws a
+ * `TransientDbError`, and the next run's re-check tries the day again. The one
+ * exception is a read rejected with a `TransientDbError`, a Neon blip that
+ * outlasted the read's retries: that is `neon_unavailable` with no alert and no
+ * problem here, and `neonBlip` tells the run to skip its later checks.
+ * (Whether a previous day's `neon_unavailable` is then a problem, and alerts,
+ * is the run's call, in `runRepair`.)
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the three silent checks (Neon down, holiday, too early) come first, so
@@ -609,31 +645,69 @@ async function evaluateRepair(a: {
       : await readStoredLabels(date, source);
     const decision = decideRepair({ grid, repaired, plain, stored });
     const counts = shortMinuteCounts(short, date, window.closeCutoffMs);
+    const found = {
+      shortMinutes: counts.total,
+      shortMinutesWithoutRest: short.filter((m) => !summary.minutes.has(m))
+        .length,
+      preOpenShortMinutes: counts.preOpen,
+      closeMinuteShort: counts.closeMinute,
+      tripped: decision.tripped,
+      // What the decision calls for. A shadow check stops here; a real one
+      // writes it and adds what the statement did (`inserted`, `updated`).
+      wouldInsert: decision.inserts.length,
+      wouldUpdate: decision.updates.length,
+      largestNcp: decision.largestNcp,
+      largestNpp: decision.largestNpp,
+      changedWithoutShort: decision.changedWithoutShort,
+    };
+    if (shadow) {
+      // A shadow check never writes: its "stored" side is the rebuild, not
+      // `flow_data`, and a write would replace the REST cron's rows with it.
+      return done(
+        'evaluated',
+        found,
+        decision.tripped
+          ? {
+              kind: 'net_flow_repair_would_write',
+              text: repairAlertText({
+                kind: 'net_flow_repair_would_write',
+                source,
+                date,
+                day,
+                inserted: decision.inserts.length,
+                updated: decision.updates.length,
+                short,
+                decision,
+                shadow,
+              }),
+            }
+          : null,
+      );
+    }
+    // A day that does not trip writes nothing and has no write to call.
+    const written: WriteOutcome = decision.tripped
+      ? await writeNetFlowRepair(date, source, [
+          ...decision.inserts,
+          ...decision.updates,
+        ])
+      : { inserted: [], updated: [] };
+    const inserted = written.inserted.length;
+    const updated = written.updated.length;
     return done(
       'evaluated',
-      {
-        shortMinutes: counts.total,
-        shortMinutesWithoutRest: short.filter((m) => !summary.minutes.has(m))
-          .length,
-        preOpenShortMinutes: counts.preOpen,
-        closeMinuteShort: counts.closeMinute,
-        tripped: decision.tripped,
-        wouldInsert: decision.inserts.length,
-        wouldUpdate: decision.updates.length,
-        largestNcp: decision.largestNcp,
-        largestNpp: decision.largestNpp,
-        changedWithoutShort: decision.changedWithoutShort,
-      },
-      decision.tripped
+      { ...found, inserted, updated },
+      // The alert reports what the statement did, not what the decision asked
+      // for: a run that finds every value already written sends nothing.
+      inserted + updated > 0
         ? {
-            kind: 'net_flow_repair_would_write',
+            kind: 'net_flow_repaired',
             text: repairAlertText({
-              kind: 'net_flow_repair_would_write',
+              kind: 'net_flow_repaired',
               source,
               date,
               day,
-              inserted: decision.inserts.length,
-              updated: decision.updates.length,
+              inserted,
+              updated,
               short,
               decision,
               shadow,

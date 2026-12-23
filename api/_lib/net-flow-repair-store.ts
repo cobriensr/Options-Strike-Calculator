@@ -1,7 +1,7 @@
 /**
- * The two Postgres reads the net-flow repair needs after the close. The pure
- * repair logic in `net-flow-repair.ts` does no I/O; the cron
- * (`fetch-net-flow-history`) calls these two and hands their output to it.
+ * The Postgres access the net-flow repair needs after the close: two reads and
+ * one write. The pure repair logic in `net-flow-repair.ts` does no I/O; the cron
+ * (`fetch-net-flow-history`) calls these and hands their output to it.
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
  *  - `readWsNetFlow(tickers, startIso, endIso)`: what the websocket stored for
@@ -15,6 +15,9 @@
  *  - `readStoredLabels(date, source)`: the `flow_data` rows of one date and
  *    source (`spy_flow`, `qqq_flow` or `spx_flow`) as `StoredLabel`s: the label
  *    instant in epoch ms, premiums in cents, and null where the column is null.
+ *  - `writeNetFlowRepair(date, source, rows)`: the repair itself, one statement
+ *    for one source and day (see `WRITE_SQL`). It returns the labels the
+ *    statement inserted and updated, which is what the cron alerts on.
  *
  * The websocket read filters on `ticker = ANY(list) AND ts >= start AND ts <
  * end`, one source-day at a time. The covering unique index
@@ -42,16 +45,39 @@
  * integer) throws an Error that names the column; no row is skipped. A read
  * that is skipped would show as a clean day.
  *
- * The two writes (insert and update of the repaired labels) come in Phase 3.
+ * The write runs WITHOUT `withDbRetry`, unlike the reads. `withDbRetry` gives up
+ * on an attempt at its timeout without cancelling the request, so a first
+ * attempt that commits after 10 s would leave the retry to find every value
+ * already equal and return no rows: the rows and their revisions would be
+ * written, but the cron would send no `net_flow_repaired` email. A rejected
+ * write throws to the cron, which reports it as `failed`; the next run's
+ * re-check retries it. `upsertClosedBuckets` (`flow-bucket-store.ts`), whose
+ * pattern the write follows, does not retry either.
  */
 import { getDb, withDbRetry } from './db.js';
-import { SHORT_GAP_S, toCents } from './net-flow-repair.js';
+import { SHORT_GAP_S, centsToText, toCents } from './net-flow-repair.js';
 import type {
+  RepairRow,
   StoredLabel,
   WsBucket,
   WsDayRead,
   WsGap,
 } from './net-flow-repair.js';
+
+/** The `writer` of the log rows the repair appends. The cron's job name. */
+export const REPAIR_WRITER = 'fetch-net-flow-history';
+/**
+ * The `writer` of the seed row: the value an update replaced, written by
+ * uw-stream's rollup. `spy_flow` and `qqq_flow` were first-write-wins and never
+ * logged (migration #206's note), so the repair seeds the original itself.
+ */
+export const SEED_WRITER = 'uw-stream-rollup';
+
+/** What one write did: the labels it inserted and the labels it updated, as ISO strings. */
+export interface WriteOutcome {
+  inserted: string[];
+  updated: string[];
+}
 
 /**
  * One row per 30-second bucket (`kind` 'bucket') and one per no-tick stretch
@@ -91,6 +117,75 @@ WHERE date = $1::date AND source = $2::text
 ORDER BY timestamp
 `;
 
+/**
+ * The repair's write: one statement for one source and day. $1 date, $2 source,
+ * $3 the labels, $4 `ncp` and $5 `npp` as dollars-and-cents text, $6
+ * `net_volume`, $7 each label's `created_at` (label + cutoff), $8 the writer of
+ * the log rows, $9 the writer of the seed rows. The arrays run side by side:
+ * one batched statement, not a write per label (R5; about 110 labels at most).
+ *
+ * The statement is a chain of data-modifying CTEs, and every one of them runs
+ * exactly once, to completion, whether or not the final SELECT reads it. All of
+ * them see the one snapshot taken when the statement began, so:
+ *
+ *  - `before` holds the rows as they were, whatever `up` changes;
+ *  - `seed` does not see the rows `logged` inserts, so its NOT EXISTS asks only
+ *    about the revisions that were there before this statement.
+ *
+ * `up` is the upsert on the table's unique key (`UNIQUE(date, timestamp,
+ * source)`, R6): an insert sets `created_at` to label + cutoff, as the rollup's
+ * `NET_FLOW_INSERT_SQL` does, because the prior-day reader takes the newest
+ * `created_at` as the day's close and a label stamped NOW() would become it. A
+ * conflict updates `ncp`, `npp` and `net_volume` only, only where one of them
+ * differs (row-wise IS DISTINCT FROM, which reads two NULLs as equal), and never
+ * touches `created_at`. A row that already holds the values returns nothing, so
+ * a second run writes and logs nothing. `xmax = 0` marks a tuple this statement
+ * inserted (an updated one carries the updater's transaction id), and is
+ * `is_first`.
+ *
+ * `seed` appends the value an UPDATE replaced, read from `before`, once: the
+ * original as the rollup wrote it (`seen_at` is its old `created_at`,
+ * `is_first` true), unless the label already has a revision. It joins `up`, so
+ * a label the statement did not change is never seeded. (The `NOT
+ * up.is_first` test is a second guard: `before` holds no row for an insert, so
+ * the join is already empty for one.) `logged` appends the row as written,
+ * with `is_first` true for an insert.
+ *
+ * Because the log inserts are in the same statement as the upsert, a rejected
+ * one rejects the whole statement and `flow_data` does not change (R4). The
+ * final SELECT returns one row per inserted or updated label.
+ */
+const WRITE_SQL = `
+WITH input AS (
+  SELECT * FROM unnest($3::timestamptz[], $4::numeric[], $5::numeric[], $6::int[], $7::timestamptz[])
+    AS t(label, ncp, npp, net_volume, created_at)
+), before AS (
+  SELECT f.timestamp, f.ncp, f.npp, f.net_volume, f.otm_ncp, f.otm_npp, f.created_at
+  FROM flow_data f
+  WHERE f.date = $1::date AND f.source = $2::text AND f.timestamp IN (SELECT label FROM input)
+), up AS (
+  INSERT INTO flow_data (date, timestamp, source, ncp, npp, net_volume, created_at)
+  SELECT $1::date, label, $2::text, ncp, npp, net_volume, created_at FROM input
+  ON CONFLICT (date, timestamp, source) DO UPDATE
+    SET ncp = EXCLUDED.ncp, npp = EXCLUDED.npp, net_volume = EXCLUDED.net_volume
+    WHERE (flow_data.ncp, flow_data.npp, flow_data.net_volume)
+      IS DISTINCT FROM (EXCLUDED.ncp, EXCLUDED.npp, EXCLUDED.net_volume)
+  RETURNING timestamp, ncp, npp, net_volume, otm_ncp, otm_npp, (xmax = 0) AS is_first
+), seed AS (
+  INSERT INTO flow_data_revisions (date, timestamp, source, ncp, npp, net_volume, otm_ncp, otm_npp, seen_at, writer, is_first)
+  SELECT $1::date, b.timestamp, $2::text, b.ncp, b.npp, b.net_volume, b.otm_ncp, b.otm_npp,
+         b.created_at, $9::text, true
+  FROM up JOIN before b ON b.timestamp = up.timestamp
+  WHERE NOT up.is_first
+    AND NOT EXISTS (SELECT 1 FROM flow_data_revisions r
+                    WHERE r.date = $1::date AND r.timestamp = up.timestamp AND r.source = $2::text)
+), logged AS (
+  INSERT INTO flow_data_revisions (date, timestamp, source, ncp, npp, net_volume, otm_ncp, otm_npp, writer, is_first)
+  SELECT $1::date, timestamp, $2::text, ncp, npp, net_volume, otm_ncp, otm_npp, $8::text, is_first FROM up
+)
+SELECT (extract(epoch FROM timestamp) * 1000)::float8 AS label_ms, is_first FROM up
+`;
+
 type Row = Record<string, unknown>;
 
 /** A value for an error message: its text and its type. */
@@ -114,6 +209,16 @@ function integer(row: Row, column: string, where: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value)) {
     throw new Error(
       `net-flow-repair-store: ${where}: ${column} is not an integer: ${shown(value)}`,
+    );
+  }
+  return value;
+}
+
+function boolean(row: Row, column: string, where: string): boolean {
+  const value = row[column];
+  if (typeof value !== 'boolean') {
+    throw new Error(
+      `net-flow-repair-store: ${where}: ${column} is not a boolean: ${shown(value)}`,
     );
   }
   return value;
@@ -219,4 +324,49 @@ export async function readStoredLabels(
       netVolume: nullableInteger(row, 'net_volume', where),
     };
   });
+}
+
+/**
+ * Write `rows`, the repair's inserts and updates for one source and day, in one
+ * statement (`WRITE_SQL`), and say which labels it inserted and which it
+ * updated. `rows` is the decision's inserts and updates together; the statement
+ * itself tells an insert from an update by what is stored. Premiums are integer
+ * cents and go to the statement as dollars-and-cents text, so no float is in
+ * between. Every label in `rows` must be distinct (the grid's are), or the
+ * upsert would touch one row twice and Postgres would reject it.
+ *
+ * An empty `rows` runs no query. The labels come back as ISO strings. Throws,
+ * with nothing written, on a rejected statement (including a rejected revision
+ * insert) and on a returned row of an unexpected shape; there is no retry (see
+ * the top of the file).
+ */
+export async function writeNetFlowRepair(
+  date: string,
+  source: string,
+  rows: readonly RepairRow[],
+): Promise<WriteOutcome> {
+  if (rows.length === 0) return { inserted: [], updated: [] };
+  const sql = getDb();
+  const result = (await sql.query(WRITE_SQL, [
+    date,
+    source,
+    rows.map((r) => r.label),
+    rows.map((r) => centsToText(r.ncp)),
+    rows.map((r) => centsToText(r.npp)),
+    rows.map((r) => r.netVolume),
+    rows.map((r) =>
+      new Date(Date.parse(r.label) + r.cutoffS * 1000).toISOString(),
+    ),
+    REPAIR_WRITER,
+    SEED_WRITER,
+  ])) as Row[];
+  const outcome: WriteOutcome = { inserted: [], updated: [] };
+  result.forEach((row, index) => {
+    const where = `${source} ${date} written row ${index}`;
+    const label = new Date(finiteNumber(row, 'label_ms', where)).toISOString();
+    (boolean(row, 'is_first', where) ? outcome.inserted : outcome.updated).push(
+      label,
+    );
+  });
+  return outcome;
 }

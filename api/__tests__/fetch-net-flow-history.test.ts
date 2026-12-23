@@ -27,6 +27,7 @@ const {
   mockCronGuard,
   mockReadWs,
   mockReadStored,
+  mockWrite,
   sourceMap,
 } = vi.hoisted(() => ({
   mockSql: vi.fn().mockResolvedValue([]),
@@ -35,6 +36,7 @@ const {
   mockCronGuard: vi.fn(),
   mockReadWs: vi.fn(),
   mockReadStored: vi.fn(),
+  mockWrite: vi.fn(),
   // A test that wants a source with a start date sets `override`; null keeps
   // the real map.
   sourceMap: { override: null as Record<string, unknown> | null },
@@ -59,6 +61,7 @@ vi.mock('../_lib/db.js', () => ({
 vi.mock('../_lib/net-flow-repair-store.js', () => ({
   readWsNetFlow: mockReadWs,
   readStoredLabels: mockReadStored,
+  writeNetFlowRepair: mockWrite,
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
@@ -160,6 +163,7 @@ const DAYS: readonly Day[] = ['today', 'previous'];
 interface RepairReport {
   date: string;
   outcome: string;
+  shadow?: true;
   restTicks: number;
   restDuplicates: number;
   restMisaligned: number;
@@ -174,6 +178,8 @@ interface RepairReport {
   tripped?: boolean;
   wouldInsert?: number;
   wouldUpdate?: number;
+  inserted?: number;
+  updated?: number;
   largestNcp?: { label: string; cents: number } | null;
   largestNpp?: { label: string; cents: number } | null;
   changedWithoutShort?: boolean;
@@ -404,6 +410,9 @@ describe('fetch-net-flow-history', () => {
     mockUwPrevious.mockReset();
     mockReadWs.mockReset();
     mockReadStored.mockReset();
+    // The statement wrote nothing, unless a test says otherwise.
+    mockWrite.mockReset();
+    mockWrite.mockResolvedValue({ inserted: [], updated: [] });
     mockSql.mockReset();
     mockSql.mockResolvedValue([]);
     sourceMap.override = null;
@@ -834,9 +843,9 @@ describe('fetch-net-flow-history', () => {
     }
   });
 
-  // ── The report-only net-flow repair ────────────────────────
+  // ── The net-flow repair ────────────────────────────────────
 
-  describe('net-flow repair, report only', () => {
+  describe('net-flow repair', () => {
     it('evaluates both sources on both days and records it in the metadata', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
 
@@ -868,6 +877,9 @@ describe('fetch-net-flow-history', () => {
             tripped: false,
             wouldInsert: 0,
             wouldUpdate: 0,
+            // A real check records what its write did; here it had none to do.
+            inserted: 0,
+            updated: 0,
             largestNcp: null,
             largestNpp: null,
             changedWithoutShort: false,
@@ -878,6 +890,7 @@ describe('fetch-net-flow-history', () => {
           );
         }
       }
+      expect(mockWrite).not.toHaveBeenCalled();
       expect(mockReadStored).toHaveBeenCalledTimes(
         SOURCES.length * DAYS.length,
       );
@@ -980,10 +993,18 @@ describe('fetch-net-flow-history', () => {
               'shadow',
             );
           }
+          // A shadow check never writes, so its report has no write counts.
+          expect(json.netFlowRepair.spx_flow[day]).not.toHaveProperty(
+            'inserted',
+          );
+          expect(json.netFlowRepair.spx_flow[day]).not.toHaveProperty(
+            'updated',
+          );
         }
         expect(json.status).toBe('success');
         expect(json).not.toHaveProperty('message');
         expect(repairAlerts()).toHaveLength(0);
+        expect(mockWrite).not.toHaveBeenCalled();
         // Both days fetch and read like SPY and QQQ, on SPX and SPXW together.
         expect(mockUwPrevious).toHaveBeenCalledTimes(3);
         expect(mockUwPrevious).toHaveBeenCalledWith(
@@ -1003,7 +1024,7 @@ describe('fetch-net-flow-history', () => {
         expect(flowDataWrites()).toHaveLength(0);
       });
 
-      it('a shadow day with a short minute reports what REST would change in the rebuild, and alerts with the shadow tag and text', async () => {
+      it('a shadow day with a short minute reports what REST would change in the rebuild, alerts would-write with the shadow tag and text, and never calls the write', async () => {
         setUpDay(TODAY, AFTER_CLOSE);
         // As SPY's short minute before the open: REST has 500.00 at 07:00 CT
         // (13:00Z) that the websocket missed, with a silent stretch over it.
@@ -1066,7 +1087,13 @@ describe('fetch-net-flow-history', () => {
         expect(repairAlerts()[0]?.[0]).toContain(
           'report only; nothing written',
         );
-        // A report-only trip is no problem; the stored rows were never read or written.
+        // A shadow trip is report only, so no problem; the stored rows were
+        // never read or written, and the repair's write is never called.
+        expect(json.netFlowRepair.spx_flow.today).not.toHaveProperty(
+          'inserted',
+        );
+        expect(json.netFlowRepair.spx_flow.today).not.toHaveProperty('updated');
+        expect(mockWrite).not.toHaveBeenCalled();
         expect(json.status).toBe('success');
         expect(spxStoredReads()).toHaveLength(0);
         expect(flowDataWrites()).toHaveLength(0);
@@ -1309,7 +1336,7 @@ describe('fetch-net-flow-history', () => {
         ]);
       });
 
-      it('past its start, a day that trips sends the plain would-write alert for spx_flow and writes nothing', async () => {
+      it('past its start, a day that trips is written and alerted like SPY and QQQ: net_flow_repaired, no shadow mark', async () => {
         setSpxCheckFrom(TODAY);
         setUpDay(TODAY, AFTER_CLOSE);
         // One stored spx_flow label is 1,000.00 short of the websocket sums.
@@ -1326,6 +1353,8 @@ describe('fetch-net-flow-history', () => {
               ? stored
               : primedStoredRead(date),
         );
+        const label = new Date(first.labelMs).toISOString();
+        mockWrite.mockResolvedValue({ inserted: [], updated: [label] });
 
         const res = await runCron();
         const json = res._json as RunJson;
@@ -1334,16 +1363,25 @@ describe('fetch-net-flow-history', () => {
           outcome: 'evaluated',
           tripped: true,
           wouldUpdate: 1,
+          inserted: 0,
+          updated: 1,
         });
+        expect(json.netFlowRepair.spx_flow.today).not.toHaveProperty('shadow');
         expect(json.netFlowRepair.spy_flow.today.tripped).toBe(false);
+        // Only the real spx_flow check writes: the previous day is a shadow check.
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        expect(mockWrite).toHaveBeenCalledWith(TODAY, 'spx_flow', [
+          expect.objectContaining({ label, ncp: HEALTHY_NCP }),
+        ]);
         expect(repairAlerts()).toEqual([
           [
             expect.stringContaining(`spx_flow ${TODAY}`),
-            alertContext('net_flow_repair_would_write', 'spx_flow', 'today'),
+            alertContext('net_flow_repaired', 'spx_flow', 'today'),
           ],
         ]);
+        expect(repairAlerts()[0]?.[0]).toContain('0 inserted, 1 updated');
         expect(repairAlerts()[0]?.[0]).not.toContain('shadow');
-        // Report only: a trip is no problem, and the repair writes no flow_data row.
+        // A written trip is no problem.
         expect(json.status).toBe('success');
         expect(flowDataWrites()).toHaveLength(0);
       });
@@ -2209,8 +2247,16 @@ describe('fetch-net-flow-history', () => {
       }
     });
 
-    it('counts a short minute before the open apart, and reports what the repair would write', async () => {
+    it('counts a short minute before the open apart, writes the repair and reports what the statement did', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
+      // The statement answers with the rows it was given: the decision's
+      // inserts first (25), then its updates (72).
+      mockWrite.mockImplementation(
+        async (_date: string, _source: string, rows: { label: string }[]) => ({
+          inserted: rows.slice(0, 25).map((r) => r.label),
+          updated: rows.slice(25).map((r) => r.label),
+        }),
+      );
       // SPY's REST answer has a tick at 07:00 CT (13:00Z, before the 08:30 CT
       // open) that the websocket missed, with a silent stretch over it.
       answerByTicker(
@@ -2258,20 +2304,45 @@ describe('fetch-net-flow-history', () => {
         preOpenShortMinutes: 1,
         closeMinuteShort: false,
         tripped: true,
+        // What the decision asked for, and what the statement did.
         wouldInsert: 25,
         wouldUpdate: 72,
+        inserted: 25,
+        updated: 72,
         largestNcp: { cents: 50_000 },
         // The short minute explains every change: none came without one.
         changedWithoutShort: false,
       });
       expect(json.netFlowRepair.qqq_flow.today.tripped).toBe(false);
+      // One write, for the one tripped check: the inserts, then the updates,
+      // each as the decision's row (label, cutoff, cents, volume).
+      expect(mockWrite).toHaveBeenCalledTimes(1);
+      const [date, source, rows] = mockWrite.mock.calls[0] as [
+        string,
+        string,
+        { label: string; cutoffS: number; ncp: number }[],
+      ];
+      expect([date, source, rows.length]).toEqual([TODAY, 'spy_flow', 97]);
+      // The first insert is the 08:00 ET label (13:00Z), a whole-window label
+      // with a 300 s cutoff, holding REST's 07:00 CT minute (makeTick's values
+      // in cents); the first update is the 10:05 ET label.
+      expect(rows[0]).toEqual({
+        label: '2026-12-15T13:00:00.000Z',
+        cutoffS: 300,
+        ncp: HEALTHY_NCP,
+        npp: HEALTHY_NPP,
+        netVolume: HEALTHY_CALL_VOL + HEALTHY_PUT_VOL,
+      });
+      expect(rows[25]?.label).toBe('2026-12-15T15:05:00.000Z');
       expect(repairAlerts()).toEqual([
         [
           expect.stringContaining(`spy_flow ${TODAY}`),
-          alertContext('net_flow_repair_would_write', 'spy_flow', 'today'),
+          alertContext('net_flow_repaired', 'spy_flow', 'today'),
         ],
       ]);
       expect(repairAlerts()[0]?.[0]).toContain('25 inserted, 72 updated');
+      expect(repairAlerts()[0]?.[0]).toContain('wrote spy_flow');
+      expect(repairAlerts()[0]?.[0]).not.toContain('report only');
       expect(json.status).toBe('success');
     });
 
@@ -2404,12 +2475,15 @@ describe('fetch-net-flow-history', () => {
       }
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
       expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(mockWrite).not.toHaveBeenCalled();
     });
 
-    it('a day that trips emails net_flow_repair_would_write naming the date and the re-check', async () => {
-      setUpDay(TODAY, AFTER_CLOSE);
-      // QQQ's previous day: a 32,000,000.00 net call premium, one label
-      // stored 410,000.00 short of it.
+    /**
+     * QQQ's previous day trips: a 26,700,000.00 net call premium, and its first
+     * stored label 476,000.00 short of it, so the decision is no inserts and
+     * one update. Returns that stored label, the row the write must be given.
+     */
+    function primeQqqPreviousTrip(): StoredLabel {
       const big = { ...restTick(PREVIOUS, healthyIso(PREVIOUS)) };
       big.net_call_premium = '32000000.00';
       answerByTicker(PREVIOUS, { QQQ: [big] }, [
@@ -2434,33 +2508,134 @@ describe('fetch-net-flow-history', () => {
           ? stored
           : primedStoredRead(date),
       );
+      return first;
+    }
+
+    it('a tripped day writes the inserts and updates and emails net_flow_repaired from the returned rows', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      const first = primeQqqPreviousTrip();
+      // The statement answers 1 inserted and 2 updated, though the decision
+      // was 0 and 1: the alert and the counts are the statement's.
+      mockWrite.mockResolvedValue({
+        inserted: ['2026-12-14T15:00:00.000Z'],
+        updated: ['2026-12-14T15:05:00.000Z', '2026-12-14T15:10:00.000Z'],
+      });
 
       const res = await runCron();
       const json = res._json as RunJson;
 
+      expect(mockWrite).toHaveBeenCalledTimes(1);
+      expect(mockWrite).toHaveBeenCalledWith(PREVIOUS, 'qqq_flow', [
+        {
+          label: new Date(first.labelMs).toISOString(),
+          cutoffS: expect.any(Number),
+          ncp: 2_670_000_000,
+          npp: HEALTHY_NPP,
+          netVolume: HEALTHY_CALL_VOL + HEALTHY_PUT_VOL,
+        },
+      ]);
       expect(json.netFlowRepair.qqq_flow.previous).toMatchObject({
         outcome: 'evaluated',
         tripped: true,
         wouldInsert: 0,
         wouldUpdate: 1,
-        largestNcp: { label: expect.any(String), cents: 41_000_000 },
+        inserted: 1,
+        updated: 2,
+        largestNcp: { label: expect.any(String), cents: 47_600_000 },
         shortMinutes: 0,
       });
-      expect(json.netFlowRepair.spy_flow.previous.tripped).toBe(false);
+      expect(json.netFlowRepair.spy_flow.previous).toMatchObject({
+        tripped: false,
+        inserted: 0,
+        updated: 0,
+      });
       expect(repairAlerts()).toEqual([
         [
           expect.any(String),
-          alertContext('net_flow_repair_would_write', 'qqq_flow', 'previous'),
+          alertContext('net_flow_repaired', 'qqq_flow', 'previous'),
         ],
       ]);
       const text = repairAlerts()[0]?.[0] ?? '';
-      expect(text).toContain(PREVIOUS);
+      expect(text).toContain(`wrote qqq_flow ${PREVIOUS}`);
       expect(text).toContain('next-day re-check');
-      expect(text).toContain('report only; nothing written');
-      expect(text).toContain('+410000.00');
-      // A report-only trip is not a problem: the run stays a success.
+      expect(text).toContain('1 inserted, 2 updated');
+      expect(text).toContain('+476000.00');
+      expect(text).not.toContain('report only');
+      expect(text).not.toContain('shadow');
+      // A written trip is not a problem: the run stays a success.
       expect(json.status).toBe('success');
       expect(json).not.toHaveProperty('message');
+    });
+
+    it('a tripped day whose statement writes nothing sends no alert', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      primeQqqPreviousTrip();
+      // The beforeEach default: the statement found every value already equal
+      // (another run wrote them first), so it inserted and updated nothing.
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(mockWrite).toHaveBeenCalledTimes(1);
+      expect(json.netFlowRepair.qqq_flow.previous).toMatchObject({
+        outcome: 'evaluated',
+        tripped: true,
+        wouldUpdate: 1,
+        inserted: 0,
+        updated: 0,
+      });
+      expect(repairAlerts()).toHaveLength(0);
+      expect(json.status).toBe('success');
+      expect(json).not.toHaveProperty('message');
+    });
+
+    it('a rejected write gives partial with net_flow_repair_failed, and the later checks still run (R4)', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+      primeQqqPreviousTrip();
+      mockWrite.mockRejectedValue(new Error('write rejected'));
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(mockWrite).toHaveBeenCalledTimes(1);
+      expect(json.netFlowRepair.qqq_flow.previous).toMatchObject({
+        date: PREVIOUS,
+        outcome: 'failed',
+        error: 'write rejected',
+      });
+      // The failed check has no write counts: nothing it reports was written.
+      expect(json.netFlowRepair.qqq_flow.previous).not.toHaveProperty(
+        'inserted',
+      );
+      // The checks after it are unaffected: a rejected write is not a Neon outage.
+      expect(json.netFlowRepair.spx_flow.previous.outcome).toBe('evaluated');
+      for (const source of [...SOURCES, 'spx_flow'] as const) {
+        expect(json.netFlowRepair[source].today.outcome).toBe('evaluated');
+      }
+      expect(mockReadWs).toHaveBeenCalledTimes(6);
+      expect(repairAlerts()).toEqual([
+        [
+          expect.stringContaining('write rejected'),
+          alertContext('net_flow_repair_failed', 'qqq_flow', 'previous'),
+        ],
+      ]);
+      expect(repairAlerts()[0]?.[0]).toContain(`qqq_flow ${PREVIOUS}`);
+      expect(json.status).toBe('partial');
+      expect(json.message).toBe(
+        `net-flow repair: qqq_flow ${PREVIOUS} previous: repair failed`,
+      );
+    });
+
+    it('a day that does not trip never calls the write', async () => {
+      setUpDay(TODAY, AFTER_CLOSE);
+
+      const res = await runCron();
+      const json = res._json as RunJson;
+
+      expect(json.netFlowRepair.spy_flow.today.tripped).toBe(false);
+      expect(json.netFlowRepair.qqq_flow.previous.tripped).toBe(false);
+      expect(mockWrite).not.toHaveBeenCalled();
+      expect(repairAlerts()).toHaveLength(0);
     });
 
     it("the run's status is the worse of the two parts", async () => {

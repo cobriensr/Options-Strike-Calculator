@@ -1,12 +1,15 @@
 // @vitest-environment node
 
 /**
- * REAL-SQL test for the two reads the net-flow repair makes after the close:
- * the websocket's 30-second buckets and no-tick stretches for one ticker and
- * window (`readWsNetFlow`), and the stored `flow_data` labels for one date and
- * source (`readStoredLabels`). The statements run against pglite (real
- * Postgres in WASM) on tables built by the real migrations: #121
- * (`ws_net_flow_per_ticker`), #4 and #48 (`flow_data`).
+ * REAL-SQL test for the net-flow repair's database access after the close: the
+ * two reads, the websocket's 30-second buckets and no-tick stretches for one
+ * ticker and window (`readWsNetFlow`) and the stored `flow_data` labels for one
+ * date and source (`readStoredLabels`), and the write
+ * (`writeNetFlowRepair`: one upsert into `flow_data` with its revisions in
+ * `flow_data_revisions`). The statements run against pglite (real Postgres in
+ * WASM) on tables built by the real migrations: #121
+ * (`ws_net_flow_per_ticker`), #4 and #48 (`flow_data`), #206
+ * (`flow_data_revisions`).
  *
  * The session zone is America/Chicago on purpose, so a read that depended on
  * the session zone (UTC on Neon) would show up here as a wrong bucket.
@@ -14,7 +17,8 @@
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
  * Only the DB handle is replaced: `getDb` returns the pglite-backed client and
- * `withDbRetry` runs its function once (a spy, so the retry wrapper is pinned).
+ * `withDbRetry` runs its function once (a spy, so the retry wrapper is pinned:
+ * the reads use it and the write must not).
  */
 
 import {
@@ -41,9 +45,13 @@ vi.mock('../_lib/db.js', () => ({
 }));
 
 import { BUCKET_S } from '../_lib/net-flow-repair.js';
+import type { RepairRow } from '../_lib/net-flow-repair.js';
 import {
+  REPAIR_WRITER,
+  SEED_WRITER,
   readStoredLabels,
   readWsNetFlow,
+  writeNetFlowRepair,
 } from '../_lib/net-flow-repair-store.js';
 
 const DATE = '2026-12-15'; // EST: ET is UTC-5
@@ -61,6 +69,7 @@ beforeAll(async () => {
   await applyMigration(pg, 4);
   // #48 adds otm_ncp and otm_npp to flow_data, so the table is the production one.
   await applyMigration(pg, 48);
+  await applyMigration(pg, 206);
   await pg.query(`SET TimeZone = 'America/Chicago'`);
   realSql = neonOverPglite(pg);
 }, 60_000);
@@ -72,7 +81,9 @@ afterAll(async () => {
 beforeEach(async () => {
   mocks.sql = realSql;
   mocks.withDbRetry.mockClear();
-  await pg.query('TRUNCATE ws_net_flow_per_ticker, flow_data RESTART IDENTITY');
+  await pg.query(
+    'TRUNCATE ws_net_flow_per_ticker, flow_data, flow_data_revisions RESTART IDENTITY',
+  );
 });
 
 /** Answer the next read with these rows instead of asking the database. */
@@ -639,6 +650,398 @@ describe('readStoredLabels', () => {
       answerWith([LABEL, bad]);
 
       await expect(readStoredLabels(DATE, 'spy_flow')).rejects.toThrow(message);
+    });
+  });
+});
+
+// ── writeNetFlowRepair ───────────────────────────────────────
+
+// Three labels of DATE: 10:00, 10:05 and 10:10 ET.
+const L1 = '2026-12-15T15:00:00.000Z';
+const L2 = '2026-12-15T15:05:00.000Z';
+const L3 = '2026-12-15T15:10:00.000Z';
+
+/** The ISO instant `seconds` after `iso`. */
+const plus = (iso: string, seconds: number) =>
+  new Date(Date.parse(iso) + seconds * 1000).toISOString();
+
+/** One repair row: premiums in cents, the cutoff in seconds past the label. */
+const repairRow = (
+  label: string,
+  ncp: number,
+  npp: number,
+  netVolume: number,
+  cutoffS = 90,
+): RepairRow => ({ label, cutoffS, ncp, npp, netVolume });
+
+/** A stored `flow_data` row, with the `created_at` the rollup would have stamped. */
+async function storeLabel(
+  date: string,
+  label: string,
+  source: string,
+  ncp: string,
+  npp: string,
+  netVolume: number,
+  createdAt: string,
+) {
+  await pg.query(
+    `INSERT INTO flow_data (date, timestamp, source, ncp, npp, net_volume, created_at)
+     VALUES ($1::date, $2::timestamptz, $3, $4, $5, $6, $7::timestamptz)`,
+    [date, label, source, ncp, npp, netVolume, createdAt],
+  );
+}
+
+interface FlowRow {
+  id: number;
+  label: string;
+  ncp: string | null;
+  npp: string | null;
+  net_volume: number | null;
+  created_ms: number;
+}
+
+/** Every `flow_data` row of one source, by label, with `created_at` as epoch ms. */
+async function flowRows(source: string, date = DATE): Promise<FlowRow[]> {
+  const result = await pg.query<FlowRow>(
+    `SELECT id, to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS".000Z"') AS label,
+            ncp::text AS ncp, npp::text AS npp, net_volume,
+            (extract(epoch FROM created_at) * 1000)::float8 AS created_ms
+     FROM flow_data WHERE date = $1::date AND source = $2 ORDER BY timestamp`,
+    [date, source],
+  );
+  return result.rows;
+}
+
+interface Revision {
+  writer: string;
+  is_first: boolean;
+  seen_ms: number;
+  ncp: string | null;
+  npp: string | null;
+  net_volume: number | null;
+}
+
+/** The revision log of one label of `spy_flow`, in the order readers take it: (seen_at, id). */
+async function revisionsOf(label: string): Promise<Revision[]> {
+  const result = await pg.query<Revision>(
+    `SELECT writer, is_first, (extract(epoch FROM seen_at) * 1000)::float8 AS seen_ms,
+            ncp::text AS ncp, npp::text AS npp, net_volume
+     FROM flow_data_revisions
+     WHERE source = 'spy_flow' AND timestamp = $1::timestamptz
+     ORDER BY seen_at, id`,
+    [label],
+  );
+  return result.rows;
+}
+
+async function revisionCount(): Promise<number> {
+  const result = await pg.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM flow_data_revisions',
+  );
+  return result.rows[0]?.n ?? -1;
+}
+
+describe('writeNetFlowRepair', () => {
+  it('the two writer names are the ones the spec fixes', () => {
+    expect(REPAIR_WRITER).toBe('fetch-net-flow-history');
+    expect(SEED_WRITER).toBe('uw-stream-rollup');
+  });
+
+  it('an insert stamps created_at = label + cutoff', async () => {
+    // A 90-s label and a 300-s one (a label whose window closed by 09:26 ET):
+    // the prior-day reader takes the newest created_at as the day's close.
+    const outcome = await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 123_456_789_012, -5, 9, 90),
+      repairRow(L2, 100, 200, 3, 300),
+    ]);
+
+    const rows = await flowRows('spy_flow');
+    expect(rows.map((r) => [r.label, r.created_ms])).toEqual([
+      [L1, Date.parse(plus(L1, 90))],
+      [L2, Date.parse(plus(L2, 300))],
+    ]);
+    // Integer cents become exact dollars-and-cents text: no float in between.
+    expect(rows.map((r) => [r.ncp, r.npp, r.net_volume])).toEqual([
+      ['1234567890.12', '-0.05', 9],
+      ['1.00', '2.00', 3],
+    ]);
+    expect(outcome).toEqual({
+      inserted: expect.arrayContaining([L1, L2]),
+      updated: [],
+    });
+    expect(outcome.inserted).toHaveLength(2);
+  });
+
+  it('an update changes ncp, npp and net_volume and leaves created_at and id alone', async () => {
+    // Not label + the row's cutoff (90 s): a write that set created_at would
+    // change it, which a stored value equal to the proposed one would hide.
+    const oldCreated = plus(L1, 120);
+    await storeLabel(DATE, L1, 'spy_flow', '10.00', '20.00', 4, oldCreated);
+    // The same label under another source and under another date: neither is touched.
+    await storeLabel(DATE, L1, 'qqq_flow', '10.00', '20.00', 4, oldCreated);
+    await storeLabel(
+      '2026-12-14',
+      L1,
+      'spy_flow',
+      '10.00',
+      '20.00',
+      4,
+      oldCreated,
+    );
+    const [before] = await flowRows('spy_flow');
+
+    const outcome = await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 5000, -300, 12, 90),
+    ]);
+
+    const [after] = await flowRows('spy_flow');
+    expect(after).toEqual({
+      id: before?.id,
+      label: L1,
+      ncp: '50.00',
+      npp: '-3.00',
+      net_volume: 12,
+      created_ms: Date.parse(oldCreated),
+    });
+    expect(outcome).toEqual({ inserted: [], updated: [L1] });
+    expect((await flowRows('qqq_flow'))[0]).toMatchObject({
+      ncp: '10.00',
+      npp: '20.00',
+      net_volume: 4,
+    });
+    expect((await flowRows('spy_flow', '2026-12-14'))[0]).toMatchObject({
+      ncp: '10.00',
+      npp: '20.00',
+      net_volume: 4,
+    });
+  });
+
+  it('an update seeds the original once, as uw-stream-rollup at its old created_at, then logs the new row', async () => {
+    const oldCreated = plus(L1, 90);
+    await storeLabel(DATE, L1, 'spy_flow', '10.00', '20.00', 4, oldCreated);
+    // The same label under another source and another date has other values:
+    // the seed is read from the row being updated, never from these.
+    await storeLabel(DATE, L1, 'qqq_flow', '77.00', '88.00', 9, oldCreated);
+    await storeLabel(
+      '2026-12-14',
+      L1,
+      'spy_flow',
+      '55.00',
+      '66.00',
+      8,
+      oldCreated,
+    );
+
+    await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 5000, -300, 12, 90),
+    ]);
+
+    // Ordered by (seen_at, id), the order the as-of readers use. The ids are
+    // not asserted: Postgres runs the two log inserts in no set order.
+    expect(await revisionsOf(L1)).toEqual([
+      {
+        writer: 'uw-stream-rollup',
+        is_first: true,
+        seen_ms: Date.parse(oldCreated),
+        ncp: '10.00',
+        npp: '20.00',
+        net_volume: 4,
+      },
+      {
+        writer: 'fetch-net-flow-history',
+        is_first: false,
+        seen_ms: expect.any(Number),
+        ncp: '50.00',
+        npp: '-3.00',
+        net_volume: 12,
+      },
+    ]);
+  });
+
+  it('an insert is logged with is_first true and seeds nothing', async () => {
+    await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 12_345, -678, 9, 90),
+    ]);
+
+    expect(await revisionsOf(L1)).toEqual([
+      {
+        writer: 'fetch-net-flow-history',
+        is_first: true,
+        seen_ms: expect.any(Number),
+        ncp: '123.45',
+        npp: '-6.78',
+        net_volume: 9,
+      },
+    ]);
+  });
+
+  it('a row that already has a revision is not seeded again', async () => {
+    const oldCreated = plus(L1, 90);
+    await storeLabel(DATE, L1, 'spy_flow', '10.00', '20.00', 4, oldCreated);
+    // An earlier writer already logged this label: its original is in the log.
+    await pg.query(
+      `INSERT INTO flow_data_revisions (date, timestamp, source, ncp, npp, net_volume, seen_at, writer, is_first)
+       VALUES ($1::date, $2::timestamptz, 'spy_flow', 10, 20, 4, $3::timestamptz, 'earlier-writer', true)`,
+      [DATE, L1, oldCreated],
+    );
+
+    await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 5000, -300, 12, 90),
+    ]);
+
+    const log = await revisionsOf(L1);
+    expect(log.map((r) => [r.writer, r.is_first])).toEqual([
+      ['earlier-writer', true],
+      ['fetch-net-flow-history', false],
+    ]);
+  });
+
+  it('a second run with the same rows writes and logs nothing', async () => {
+    await storeLabel(DATE, L2, 'spy_flow', '10.00', '20.00', 4, plus(L2, 90));
+    const rows = [
+      repairRow(L1, 12_345, -678, 9, 90), // an insert
+      repairRow(L2, 5000, -300, 12, 90), // an update
+    ];
+
+    const first = await writeNetFlowRepair(DATE, 'spy_flow', rows);
+    const logAfterFirst = await revisionCount();
+    const flowAfterFirst = await flowRows('spy_flow');
+    const second = await writeNetFlowRepair(DATE, 'spy_flow', rows);
+
+    expect(first).toEqual({ inserted: [L1], updated: [L2] });
+    // The insert logs one row, the update a seed and a row.
+    expect(logAfterFirst).toBe(3);
+    expect(second).toEqual({ inserted: [], updated: [] });
+    expect(await revisionCount()).toBe(logAfterFirst);
+    expect(await flowRows('spy_flow')).toEqual(flowAfterFirst);
+  });
+
+  it('an unchanged row in the batch writes no revision', async () => {
+    await storeLabel(DATE, L1, 'spy_flow', '10.00', '20.00', 4, plus(L1, 90));
+    await storeLabel(DATE, L2, 'spy_flow', '10.00', '20.00', 4, plus(L2, 90));
+
+    const outcome = await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 1000, 2000, 4, 90), // equal to what is stored
+      repairRow(L2, 5000, -300, 12, 90),
+    ]);
+
+    expect(outcome).toEqual({ inserted: [], updated: [L2] });
+    expect(await revisionsOf(L1)).toEqual([]);
+    expect(await revisionsOf(L2)).toHaveLength(2);
+  });
+
+  describe('a rejected log insert rejects the write and flow_data does not change (R4)', () => {
+    it('when the log table is gone', async () => {
+      await storeLabel(DATE, L1, 'spy_flow', '10.00', '20.00', 4, plus(L1, 90));
+      const unchanged = await flowRows('spy_flow');
+      await pg.query('DROP TABLE flow_data_revisions');
+      try {
+        await expect(
+          writeNetFlowRepair(DATE, 'spy_flow', [
+            repairRow(L1, 5000, -300, 12, 90), // an update
+            repairRow(L2, 100, 200, 3, 90), // an insert
+          ]),
+        ).rejects.toThrow(/flow_data_revisions/);
+
+        expect(await flowRows('spy_flow')).toEqual(unchanged);
+      } finally {
+        await applyMigration(pg, 206);
+      }
+    });
+
+    it('when the log insert fails while the statement runs, the upsert is rolled back with it', async () => {
+      // The table exists, so the statement plans; the trigger fails the log
+      // insert mid-statement, after the upsert has changed flow_data. One
+      // statement is all or nothing, so the upsert must not survive.
+      await storeLabel(DATE, L1, 'spy_flow', '10.00', '20.00', 4, plus(L1, 90));
+      const unchanged = await flowRows('spy_flow');
+      await pg.exec(`
+        CREATE FUNCTION reject_revision() RETURNS trigger AS $$
+        BEGIN RAISE EXCEPTION 'revision rejected'; END
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER reject_revision BEFORE INSERT ON flow_data_revisions
+          FOR EACH ROW EXECUTE FUNCTION reject_revision();
+      `);
+      try {
+        await expect(
+          writeNetFlowRepair(DATE, 'spy_flow', [
+            repairRow(L1, 5000, -300, 12, 90), // an update
+            repairRow(L2, 100, 200, 3, 90), // an insert
+          ]),
+        ).rejects.toThrow(/revision rejected/);
+
+        expect(await flowRows('spy_flow')).toEqual(unchanged);
+        expect(await revisionCount()).toBe(0);
+      } finally {
+        await pg.exec(`
+          DROP TRIGGER reject_revision ON flow_data_revisions;
+          DROP FUNCTION reject_revision();
+        `);
+      }
+    });
+  });
+
+  it('returns the labels the statement inserted and updated, as ISO strings', async () => {
+    await storeLabel(DATE, L2, 'spy_flow', '10.00', '20.00', 4, plus(L2, 90));
+
+    const outcome = await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L3, 300, 400, 5, 90),
+      repairRow(L1, 100, 200, 3, 90),
+      repairRow(L2, 5000, -300, 12, 90),
+    ]);
+
+    // RETURNING comes back in no set order.
+    expect([...outcome.inserted].sort()).toEqual([L1, L3]);
+    expect(outcome.updated).toEqual([L2]);
+  });
+
+  it('an empty batch runs no query', async () => {
+    const query = vi.fn();
+    mocks.sql = { query };
+
+    const outcome = await writeNetFlowRepair(DATE, 'spy_flow', []);
+
+    expect(outcome).toEqual({ inserted: [], updated: [] });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('does not run inside withDbRetry: a retried attempt could find every value equal and send no alert', async () => {
+    await writeNetFlowRepair(DATE, 'spy_flow', [
+      repairRow(L1, 100, 200, 3, 90),
+    ]);
+
+    expect(mocks.withDbRetry).not.toHaveBeenCalled();
+  });
+
+  describe('a returned row of a shape the write does not expect throws and names what was wrong (R4)', () => {
+    it.each<[string, Record<string, unknown>, RegExp]>([
+      [
+        'a label_ms of text',
+        { label_ms: 'noon', is_first: true },
+        /label_ms is not a finite number/,
+      ],
+      [
+        'a label_ms of NaN',
+        { label_ms: Number.NaN, is_first: true },
+        /label_ms is not a finite number/,
+      ],
+      [
+        'an is_first of text',
+        { label_ms: 1_000, is_first: 'yes' },
+        /is_first is not a boolean/,
+      ],
+      [
+        'an is_first that is null',
+        { label_ms: 1_000, is_first: null },
+        /is_first is not a boolean/,
+      ],
+    ])('%s', async (_name, bad, message) => {
+      // The bad row comes last, so a check of the first row alone would pass it.
+      answerWith([{ label_ms: 1_000, is_first: false }, bad]);
+
+      await expect(
+        writeNetFlowRepair(DATE, 'spy_flow', [repairRow(L1, 100, 200, 3, 90)]),
+      ).rejects.toThrow(message);
     });
   });
 });

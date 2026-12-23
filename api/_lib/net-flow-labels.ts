@@ -47,6 +47,11 @@ export interface NetFlowSource {
    * short minutes would change. The owner chose this (2026-12-22) so that live
    * SPX check sessions exist before they decide whether the repair may write the
    * source.
+   *
+   * A date is also the switch for the source's writes: the repair writes every
+   * check that is not a shadow check and trips (`evaluateRepair`), so setting a
+   * date for a source is the moment the repair starts rewriting its `flow_data`
+   * rows. Set one only with the owner's yes to that source.
    */
   checkFrom: NetFlowCheckFrom;
 }
