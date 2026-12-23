@@ -2,9 +2,10 @@
  * The pre-push guard for the nightly Railway service. Railway redeploys
  * `nightly` whenever a push touches a file its image is built from, and a
  * deploy while the nightly run is going (07:15-12:30 UTC) can kill the run.
- * .githooks/pre-push runs scripts/pre-push.mjs, which reads git's pre-push
- * lines from stdin and hands that text to `main` here, as it does to the
- * uw-stream guard (scripts/_lib/pre-push.mjs): inside that window a push that
+ * The hook, .githooks/pre-push, runs scripts/pre-push.mjs, whose `main`
+ * (scripts/_lib/pre-push.mjs) reads git's pre-push lines from stdin and hands
+ * that text to `main` here and to the uw-stream guard
+ * (scripts/_lib/uw-stream-push-window.mjs). Inside that window a push that
  * changes one of those files is refused.
  *
  * "A file the image is built from" is read from nightly/Dockerfile of the

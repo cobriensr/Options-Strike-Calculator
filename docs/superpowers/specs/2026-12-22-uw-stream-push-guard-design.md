@@ -129,7 +129,7 @@ Owner decision, 2026-12-22: a Claude session sets either override only with the 
 
 - **Clock.** A test that pushes through the real `.githooks/pre-push` must fix the clock with `FIXED_NOW_MS` (`clock-preload.fixtures.mjs`), as the nightly tests do. Otherwise its result depends on the time of day once both guards run.
   - Today the only push through that hook outside the nightly test is in `scripts/_lib/private-content.hook.test.mjs`: "still gives the ref lines to the hooks folder pre-push…". It already fixes the clock, at Tue 03:00 CT, and changes no `uw-stream/` path.
-  - That file's other pushes go through the push-scan config hook only, because `makePushRepo` sets no `core.hooksPath`.
+  - That file's other pushes go through the push-scan config hook only. `makePushRepo` does set `core.hooksPath`, to the scratch main folder's own `.githooks`, which holds the push-scan wrapper and no `pre-push` file, so a push through it runs no hooks-folder hook.
 - **Bypass variables.** Every test that pushes through the hook drops both bypass variables from the child's environment: `cleanEnv(…, ['NIGHTLY_PUSH_WINDOW_OK', 'UW_STREAM_PUSH_WINDOW_OK'])`. A shell that happens to export either one must not turn a "refused" case green.
   - Two files drop only `NIGHTLY_PUSH_WINDOW_OK` today, and Phase 4b adds the other variable to both:
     - the nightly test's real-hook block;
@@ -271,8 +271,9 @@ Commits by phase:
 - Phase 3: `8536fb315`, `da1e19fff`.
 - Phase 4a: `dc354d12b`.
 - Phase 4b: `de47aee37` (the feature) and `be5111435` (its review fixes).
-- Phase 5: two commits, the rename of `pushedPaths`' parameter to `pushText` ("Name pushedPaths' parameter pushText, as the guards do") and the docs commit that adds this section.
+- Phase 5: three commits: `7c125bc0b`, the rename of `pushedPaths`' parameter to `pushText`; `90a323c4b`, the docs commit that adds this section; and `dcc25ad65`, which marks this spec shipped and untangles the gate-plan rule's wording.
 - Phase 6: local-only. The hook and its test are in the local-only `.claude` history and the soft-deny entry is in `~/.claude/settings.json`, so it has no public SHA.
+- Final review fixes, 2026-12-23, three commits, named by subject: "Count a pushed root commit whatever log.showRoot says" (`commitPaths` gains `--root`, so `log.showRoot=false` cannot drop an orphan history's root commit from the list); "Print the uw-stream push window in ASCII" (the refusal says "16:00 to 16:45 CT", not an en dash, which a Windows PowerShell 5.1 console on an OEM code page garbles); and the docs commit after them, "Say which module reads the hook's stdin and record the final review fixes" (the nightly guard's header, and the two corrections above: Phase 5's commits and `makePushRepo`).
 
 Where the build differs from the text above:
 
