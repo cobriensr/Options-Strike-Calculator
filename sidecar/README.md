@@ -92,6 +92,7 @@ Sidecar is the canonical owner of these in **Railway**, not Vercel. `.env.exampl
 - To change a range, edit `requirements.in`, then run the command in the first lines of `requirements.txt` (`uv pip compile --universal --python-version 3.12 requirements.in -o requirements.txt`, from `sidecar/`). Every other pin stays. To move one package within its range, add `-P <package>` to that command.
 - Run the tests (`make test-cov`). The Dockerfile installs the file with `--no-deps`, and a `pip check` step fails the build when the file is missing a dependency or holds a pair that does not fit, in which case Railway keeps the current deployment.
 - `requirements-dev.txt` keeps plain ranges: it affects only CI and local tests.
+- Apply a Dependabot PR for this folder only after its CI on GitHub is green: a local gate on a venv that was not reinstalled tests the old versions.
 - A push redeploys the service and briefly takes Take-It scoring down, so land a change on main after 15:00 CT. That holds for an applied Dependabot PR too: this repo applies those on main rather than merging them on GitHub, and the pre-push hook guards only local pushes.
 
 ## Deployment

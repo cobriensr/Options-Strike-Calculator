@@ -33,9 +33,8 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # scikit-learn==1.8.0: the Take-It calibrators exported here are loaded by
-      # the sidecar, so the two pins move together, by hand (/sidecar ignores it
-      # too).
+      # scikit-learn==1.8.0: for ml's own local joblibs, which are written and
+      # read on this version, so it moves by hand.
       - dependency-name: 'scikit-learn'
         update-types:
           [
@@ -43,9 +42,10 @@ updates:
             'version-update:semver-minor',
             'version-update:semver-major',
           ]
-      # xgboost==3.4.1: the Take-It models exported here are pickles the sidecar
-      # loads, and XGBoost does not promise a pickle loads across versions, so
-      # the two pins move together, by hand (/sidecar ignores it too).
+      # xgboost==3.4.1: the version rule. This pin writes every Take-It classifier
+      # JSON, so it moves by hand, only after the sidecar's floor in
+      # sidecar/requirements.in is raised and a fixture is added, in the same
+      # commit (api/__tests__/takeit-model-sync.test.ts fails otherwise).
       - dependency-name: 'xgboost'
         update-types:
           [
@@ -84,24 +84,6 @@ updates:
         update-types: ['version-update:semver-major']
       # duckdb==1.5.6 (2.0 binds the archive's ns timestamps as TIMESTAMPTZ_NS).
       - dependency-name: 'duckdb'
-        update-types:
-          [
-            'version-update:semver-patch',
-            'version-update:semver-minor',
-            'version-update:semver-major',
-          ]
-      # scikit-learn==1.8.0 (the Take-It calibrators are pickled on 1.8.0; moves
-      # with /ml, which ignores it too).
-      - dependency-name: 'scikit-learn'
-        update-types:
-          [
-            'version-update:semver-patch',
-            'version-update:semver-minor',
-            'version-update:semver-major',
-          ]
-      # xgboost==3.4.1 (the Take-It models are pickles, which XGBoost does not
-      # promise to load across versions; moves with /ml, which ignores it too).
-      - dependency-name: 'xgboost'
         update-types:
           [
             'version-update:semver-patch',
