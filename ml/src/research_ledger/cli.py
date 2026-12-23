@@ -22,7 +22,8 @@ listing holds an object that belongs to no run (a run folder with no start.json,
 or a key the helper never writes: tampering or a bug). It prints every run line
 first. A field it could not read shows as `unreadable`, and one bad record hides
 no other run. The message about stray objects gives their count and never a key,
-since a forged key could hold anything.
+since a forged key could hold anything. Only the three lock canaries are left out
+of the listing, so a forged key, even one that looks like a canary, is counted.
 
 Every argument is checked before the store is opened, so a usage error (exit 2)
 reads and writes nothing. `list` reads the clock only through `_now`, so a test
@@ -234,8 +235,9 @@ def _run_parts(key: str) -> tuple[str, str, str] | None:
     """(study, run id, name under the run) of `runs/{study}/{run_id}/{name}`.
 
     None for any other key: a loose object, or a folder whose parts are not a
-    study slug and a run id. (The canary beside the runs never gets here: the
-    store does not list a key with an underscore segment.)
+    study slug and a run id, so a key with a `_` segment (`runs/_x/finish.json`)
+    is one of these. (The canary beside the runs never gets here: the store does
+    not list the three canary keys, and lists everything else.)
     """
     parts = key.removeprefix(constants.RUNS_PREFIX).split("/", 2)
     if len(parts) != 3:

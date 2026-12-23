@@ -961,12 +961,40 @@ def test_list_exits_1_for_a_loose_key(fake, monkeypatch, capsys):
 
 
 def test_list_does_not_count_the_canaries(fake, monkeypatch, capsys):
-    # `runs/_lockcheck.json` sits beside the runs; the store never lists a key with
-    # an underscore segment, so it is not an object that belongs to no run.
+    # `runs/_lockcheck.json` sits beside the runs; the store lists no canary key,
+    # so it is not an object that belongs to no run.
     assert RUNS in fake.objects
     set_clock(monkeypatch, STRAY_AT)
 
     assert run(capsys, "list") == (0, [], "")
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        f"{constants.RUNS_PREFIX}_x/finish.json",
+        f"{constants.RUNS_PREFIX}_x/{run_id_at(STRAY_AT)}/start.json",
+        f"{constants.RUNS_PREFIX}{STUDY}/_x/finish.json",
+        f"{constants.RUNS_PREFIX}_lockcheck.json.bak",
+    ],
+    ids=["study-folder", "start-under-study", "run-folder", "canary-lookalike"],
+)
+def test_list_counts_a_key_with_an_underscore_segment_that_is_not_a_canary(
+    fake, monkeypatch, capsys, key
+):
+    # Only the three canaries are hidden from the listing, so a forged key that
+    # merely looks like one is an object that belongs to no run.
+    seed_objects(fake, key)
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert (code, lines) == (1, [])
+    assert err.splitlines() == [
+        f"research-ledger: 1 object(s) under {constants.RUNS_PREFIX} belong to no "
+        "run: a run folder with no start.json, or a key the helper never writes. "
+        "That is tampering or a bug; look in the bucket (the keys are not shown)"
+    ]
 
 
 def test_list_counts_only_the_objects_under_the_study_it_was_given(

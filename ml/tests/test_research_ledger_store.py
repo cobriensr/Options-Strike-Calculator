@@ -370,7 +370,7 @@ def test_a_get_that_fails_on_the_network_raises_unavailable():
 # ── list ────────────────────────────────────────────────────────────────────
 
 
-def test_list_pages_and_skips_underscore_segments():
+def test_list_pages_and_skips_the_three_canaries():
     ledger, fake = make_store()
     run_keys = {
         f"research-ledger/runs/demo-study/{RUN_ID[:-8]}{index:08x}/start.json"
@@ -378,19 +378,14 @@ def test_list_pages_and_skips_underscore_segments():
     }
     for key in run_keys:
         fake.seed(key, b"{}")
-    fake.seed("research-ledger/_scratch/x.json", b"{}")
-    fake.seed("research-ledger/runs/demo-study/_tmp/x.json", b"{}")
-    assert len(fake.objects) == 1005 + 3 + 2
+    assert len(fake.objects) == 1005 + 3
+    assert set(constants.CANARY_KEYS) <= set(fake.objects)
 
     listed = list(ledger.list(constants.LEDGER_PREFIX))
 
     assert {info.key for info in listed} == run_keys
     assert len(listed) == 1005
-    assert not any(
-        part.startswith("_")
-        for info in listed
-        for part in info.key.removeprefix(constants.LEDGER_PREFIX).split("/")
-    )
+    assert not set(constants.CANARY_KEYS) & {info.key for info in listed}
     pages = [
         kwargs for operation, _, kwargs in fake.calls if operation == "list_objects_v2"
     ]
@@ -399,6 +394,42 @@ def test_list_pages_and_skips_underscore_segments():
     assert pages[1]["ContinuationToken"]
     assert all(info.sha256 is None and info.size == 2 for info in listed)
     assert all(info.last_modified.tzinfo is not None for info in listed)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "research-ledger/runs/_x/finish.json",
+        "research-ledger/runs/demo-study/_tmp/x.json",
+        "research-ledger/_scratch/x.json",
+        "research-ledger/runs/_lockcheck.json.bak",
+        "research-ledger/runs/demo-study/_lockcheck.json",
+    ],
+)
+def test_list_yields_a_key_with_an_underscore_segment_that_is_not_a_canary(key):
+    # Only the three canary keys are hidden. Any other object is the caller's to
+    # see, so that a key the helper never writes cannot hide from `list`.
+    ledger, fake = make_store()
+    fake.seed(key, b"{}")
+
+    listed = [info.key for info in ledger.list(constants.LEDGER_PREFIX)]
+
+    assert listed == [key]
+
+
+def test_list_reads_the_canary_keys_at_call_time(monkeypatch):
+    ledger, fake = make_store()
+    renamed = "research-ledger/runs/_renamed.json"
+    fake.seed(renamed, b"{}")
+    monkeypatch.setattr(
+        constants, "CANARY_KEYS", (*constants.CANARY_KEYS[:-1], renamed)
+    )
+
+    listed = [info.key for info in ledger.list(constants.LEDGER_PREFIX)]
+
+    # The first two stay hidden, the renamed one now is, and the old third shows.
+    assert renamed not in listed
+    assert listed == ["research-ledger/runs/_lockcheck.json"]
 
 
 def test_list_is_scoped_to_the_prefix_it_is_given():

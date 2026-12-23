@@ -220,8 +220,10 @@ class LedgerStore:
     def list(self, prefix: str) -> Iterator[ObjectInfo]:
         """Every object under `prefix`, a page at a time.
 
-        A key with a segment that starts with `_` (the lock canaries) is
-        skipped. The prefix is checked now, not on the first `next`.
+        The three lock canaries (`constants.CANARY_KEYS`, read at each call) are
+        skipped, and nothing else is: a key the helper never writes, even one that
+        looks like a canary, comes back so the caller can see it. The prefix is
+        checked now, not on the first `next`.
         """
         _check_key(prefix, prefix=True)
         return self._pages(prefix)
@@ -238,8 +240,7 @@ class LedgerStore:
                 raise _unavailable("listing", prefix, error) from None
             for item in response.get("Contents", ()):
                 key = item["Key"]
-                rest = key[len(constants.LEDGER_PREFIX) :]
-                if any(part.startswith("_") for part in rest.split("/")):
+                if key in constants.CANARY_KEYS:
                     continue
                 yield ObjectInfo(
                     key=key,
