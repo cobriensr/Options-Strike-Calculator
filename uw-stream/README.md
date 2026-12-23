@@ -888,9 +888,19 @@ for Periscope: read the abandoned-jobs line beside it.
   Sentry gets an error tagged `stage=archive_start`.
 
 Set all four variables in one change, so the service never runs with a
-partial set. Land the code first (after 15:00 CT, as for any push to
-`uw-stream/`), then set the variables with deploys skipped, then redeploy
-once.
+partial set. Land the code first (in the push window, 16:00–16:45 CT on a weekday,
+or from Friday 16:00 to Sunday 16:45 CT, as for any push to `uw-stream/`), then set
+the variables with deploys skipped, then redeploy once.
+
+**Push guard.** `.githooks/pre-push` refuses a push to main that changes anything
+under `uw-stream/`, a README or a test included, outside that window: 16:00–16:45 CT
+on a weekday, or from Friday 16:00 to Sunday 16:45 CT. It is the CME futures break
+less its last 15 minutes before the 17:00 reopen, which leave room for the build and
+the old process's drain; a redeploy drops every socket, and outside the break it
+leaves a short futures bar. `UW_STREAM_PUSH_WINDOW_OK=1` passes one push, and only
+with the owner's go for that push: a fix for a broken live feed, or a holiday when
+the market is already closed. The hook needs `git config core.hooksPath .githooks`
+once per clone.
 
 **Key.** `periscope/raw/{YYYY-MM-DD}/SPX/{snapshot_ms}-{writer_id}-{n}.jsonl.gz`
 
@@ -1150,14 +1160,18 @@ without one, `build_passes` leaves it out and the service logs
   releases the WS lease (step 1b) before it drains the handlers (step 2), so the
   new generation can store a tick past a label's cutoff while the old one's drain
   still holds earlier ticks of that label. A label read in that moment freezes
-  short, because the insert keeps its first value. A push after 15:00 CT makes the
-  overlap rare: the labels are normally all resolved by about 15:05 CT, and the pass
+  short, because the insert keeps its first value. A push in the push window,
+  16:00–16:45 CT on a weekday or from Friday 16:00 to Sunday 16:45 CT, the window
+  for any push to `uw-stream/`, makes the overlap rare:
+  the labels are normally all resolved by about 15:05 CT, and the pass
   then makes no more database calls for the day. The residual risk is a label
   written during an overlap, which stays short. Nothing repairs it by itself: the
   `fetch-net-flow` cron fetches SPX only, the REST backfill skips `spy_flow` and
   `qqq_flow` from `WS_ROLLUP_CUTOVER` on, and the insert is `DO NOTHING`. By hand:
-  delete the short row from `flow_data`, then restart uw-stream after the close
-  (15:00 CT, a restart drops the live feed) and before the pass ends at 17:30 CT.
+  delete the short row from `flow_data`, then restart uw-stream in the 16:00–17:00
+  CT futures break (a restart takes effect at once, unlike a push, so it may use
+  the whole break; it drops every socket, and outside the break it leaves a short
+  futures bar), before the pass ends at 17:30 CT.
   The new process reads what is
   present and writes every missing label from the stored ticks, which by then hold
   all of them.
@@ -1413,10 +1427,14 @@ names and only a commit changes a version. Do not edit it by hand.
   step fails the build when the file is missing a dependency or holds a pair that does
   not fit, in which case Railway keeps the current deployment.
 - `requirements-dev.txt` keeps plain ranges: it affects only CI and local tests.
-- A push redeploys the service, so land a change on main after 15:00 CT, when the
-  market is closed. That holds for an applied Dependabot PR too: this repo applies
-  those on main rather than merging them on GitHub, and the pre-push hook guards only
-  local pushes.
+- A push redeploys the service, so land a change on main early in the CME futures
+  break: 16:00–16:45 CT on a weekday, or from Friday 16:00 to Sunday 16:45 CT. A
+  redeploy drops every socket, and outside the break it leaves a short futures bar.
+  That holds for a README-only change and for an applied Dependabot PR too: this repo
+  applies those on main rather than merging them on GitHub, because the pre-push hook
+  sees only local pushes. It refuses a push to main that changes anything under
+  `uw-stream/` outside that window (see "Push guard" above), and a merge on GitHub
+  would skip it.
 
 ## Deploy
 
@@ -2426,7 +2444,8 @@ alone (`err` is `null`).
   `queue_depth` and `drop_count`, and `receive_queue_drops` should look like
   the day before; if they climb, set `WS_REDUNDANT_OPTION_TRADES=false`.
   Like any push to `uw-stream/`, a deploy drops every socket for a few
-  seconds, so do not push during market hours (08:30–15:00 CT).
+  seconds, so push only early in the futures break: 16:00–16:45 CT on a weekday,
+  or from Friday 16:00 to Sunday 16:45 CT.
 - **WS connection lease (deploy-overlap guard).** UW caps the token at 10
   websocket connections (per `src/ws_lease.py`). Production runs 9 sharded
   sockets with the mirror sockets on (7 with them off); the lease module
