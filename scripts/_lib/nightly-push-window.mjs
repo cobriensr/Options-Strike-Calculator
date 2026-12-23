@@ -18,7 +18,10 @@
  * Which paths a push changes, and which pushes are checked (only a push to
  * main: the Railway `nightly` service deploys from its source branch, main),
  * come from scripts/_lib/pushed-paths.mjs, shared with the other push guard.
- * When that cannot tell what a push changes, the push is refused inside the
+ * It counts every pushed commit, a merge's changes against its first parent
+ * included, so a merge of main into a branch cannot carry an image file past
+ * the guard; a refusal over a push with a merge says to rebase instead. When
+ * that module cannot tell what a push changes, the push is refused inside the
  * window: a guard that waved those through would fail open on the pushes that
  * matter. The common cause, a remote commit this clone has not fetched, is
  * told apart and its message leads with `git fetch origin`; every refusal ends
@@ -53,6 +56,13 @@ const MS_PER_DAY = 86_400_000;
 
 /** Paths in the block message before it says "and N more". */
 const MAX_PATHS_SHOWN = 5;
+
+/**
+ * Added to a refusal when a pushed commit is a merge: rebasing leaves only the
+ * branch's own commits, which drops what a merge of main brought in.
+ */
+const REBASE_ADVICE =
+  'If these paths came in through a merge of main, rebase onto origin/main instead of merging, and push again.';
 
 /**
  * Not named by a COPY but part of the image's build: the Dockerfile itself, and
@@ -225,8 +235,11 @@ function overrideAdvice() {
   return `Push after ${clock(WINDOW_END)}, or set ${BYPASS_ENV}=1 for this one push.`;
 }
 
-/** @param {string[]} paths */
-function blockedMessage(paths) {
+/**
+ * @param {string[]} paths
+ * @param {boolean} hasMerge A pushed commit is a merge.
+ */
+function blockedMessage(paths, hasMerge) {
   const shown = paths.slice(0, MAX_PATHS_SHOWN).map((file) => `  ${file}`);
   if (paths.length > MAX_PATHS_SHOWN) {
     shown.push(`  and ${paths.length - MAX_PATHS_SHOWN} more`);
@@ -235,6 +248,7 @@ function blockedMessage(paths) {
     'nightly-push-window: push refused. It changes files the nightly image is built from:',
     ...shown,
     `Railway would redeploy nightly while its run is going (${clock(WINDOW_START)} to ${clock(WINDOW_END)}) and could kill it.`,
+    ...(hasMerge ? [REBASE_ADVICE] : []),
     overrideAdvice(),
   ].join('\n');
 }
@@ -270,17 +284,18 @@ function unverifiedMessage(err) {
 export async function main({ stdin, env, now }) {
   if (env[BYPASS_ENV] === '1' || !inBlockedWindow(now)) return 0;
 
+  let pushed;
   let touched;
   try {
     const sources = imageSources(readFileSync(DOCKERFILE, 'utf8'));
-    const changed = pushedPaths(await text(stdin), env);
-    touched = touchedImagePaths(changed, sources);
+    pushed = pushedPaths(await text(stdin), env);
+    touched = touchedImagePaths(pushed.paths, sources);
   } catch (err) {
     console.error(unverifiedMessage(err));
     return 1;
   }
 
   if (touched.length === 0) return 0;
-  console.error(blockedMessage(touched));
+  console.error(blockedMessage(touched, pushed.hasMerge));
   return 1;
 }

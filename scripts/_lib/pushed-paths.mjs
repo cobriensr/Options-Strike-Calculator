@@ -61,6 +61,11 @@ export class UnfetchedRemoteError extends Error {
   }
 }
 
+/** The paths in git's `-z` output, in order; the empty entries are dropped. */
+function splitPaths(out) {
+  return out.split('\0').filter((file) => file !== '');
+}
+
 /**
  * Paths that differ across `range`. `--no-renames` lists both names of a
  * rename: git's default shows only the new one, which would hide the
@@ -71,39 +76,100 @@ export class UnfetchedRemoteError extends Error {
  * @param {NodeJS.ProcessEnv} env
  */
 function changedPaths(range, env) {
-  const out = git(['diff', '--name-only', '--no-renames', '-z', range], env);
-  return out.split('\0').filter((file) => file !== '');
+  return splitPaths(
+    git(['diff', '--name-only', '--no-renames', '-z', range], env),
+  );
 }
 
 /**
- * Every path the push would change in the remote's main. Only the lines whose
- * remote ref is DEPLOY_REF count (a line is still read and checked for form,
- * whatever its ref):
+ * Paths each commit of `range` changes, against its first parent, with one
+ * entry per commit and path (a path two commits touch comes twice). For a
+ * merge that is everything the merged-in side brought: the tree diff of the
+ * range shows none of it when the remote already has that side. The flags
+ * are `changedPaths`'s, and no `--first-parent` walk: every commit in the
+ * range is read, only a merge's diff is taken against its first parent.
  *
- * - main exists on the remote: `<remote>..<local>`, the commits that would be
- *   added, which is what Railway sees in a push to main. Throws
- *   UnfetchedRemoteError when the remote commit is not in this clone.
- * - the remote has no main: `origin/main...<local>`, the changes since the
+ * @param {string} range
+ * @param {NodeJS.ProcessEnv} env
+ */
+function commitPaths(range, env) {
+  return splitPaths(
+    git(
+      [
+        'log',
+        '--format=',
+        '--name-only',
+        '--no-renames',
+        '-z',
+        '--diff-merges=first-parent',
+        range,
+      ],
+      env,
+    ),
+  );
+}
+
+/**
+ * Whether some commit of `range` has more than one parent.
+ *
+ * @param {string} range
+ * @param {NodeJS.ProcessEnv} env
+ */
+function hasMergeCommit(range, env) {
+  const merge = git(
+    ['rev-list', '--min-parents=2', '--max-count=1', range],
+    env,
+  );
+  return merge.trim() !== '';
+}
+
+/**
+ * Every path the push would change in the remote's main, and whether it
+ * carries a merge. Only the lines whose remote ref is DEPLOY_REF count (a line
+ * is still read and checked for form, whatever its ref). Per line, the paths
+ * are the union, each once and in first-seen order, of two lists:
+ *
+ * - the tree diff. Main exists on the remote: `<remote>..<local>`, which a
+ *   force push that drops a remote commit shows (the dropped commit is not in
+ *   the commit list below) and so does a merge that takes the branch's side.
+ *   The remote has no main: `origin/main...<local>`, the changes since the
  *   local history left origin/main. Three dots, not two: with two, whatever
  *   main gained since the fork would count as this push's.
- * - a deletion: nothing.
+ * - what each pushed commit changes against its first parent, over the commits
+ *   `<remote>..<local>`, or `origin/main..<local>` when the remote has no
+ *   main. It adds what the tree diff hides: a merge of main into a branch,
+ *   whose diff against its first parent (the branch) holds everything main
+ *   brought in (the 2026-11-22 push of 7dd131e4d redeployed nightly through
+ *   one), and an edit and its revert in one push.
+ *
+ * `hasMerge` is true when a pushed commit has more than one parent, so a
+ * guard can say how to drop the paths a merge brought in (rebase onto
+ * origin/main instead).
+ *
+ * Throws UnfetchedRemoteError when the remote's main is a commit this clone
+ * does not have. A deletion adds nothing.
  *
  * @param {string} stdinText
  * @param {NodeJS.ProcessEnv} env
- * @returns {string[]}
+ * @returns {{ paths: string[], hasMerge: boolean }}
  */
 export function pushedPaths(stdinText, env) {
-  const changed = [];
+  const paths = new Set();
+  let hasMerge = false;
   for (const line of stdinText.split(/\r?\n/)) {
     if (line.trim() === '') continue;
     const { localOid, remoteRef, remoteOid } = parsePushLine(line);
     if (remoteRef !== DEPLOY_REF || isZeroOid(localOid)) continue;
-    if (isZeroOid(remoteOid)) {
-      changed.push(...changedPaths(`${NEW_BRANCH_BASE}...${localOid}`, env));
-      continue;
+    const newMain = isZeroOid(remoteOid);
+    if (!newMain && !hasCommit(remoteOid, env)) {
+      throw new UnfetchedRemoteError(remoteOid);
     }
-    if (!hasCommit(remoteOid, env)) throw new UnfetchedRemoteError(remoteOid);
-    changed.push(...changedPaths(`${remoteOid}..${localOid}`, env));
+    const base = newMain ? NEW_BRANCH_BASE : remoteOid;
+    const commits = `${base}..${localOid}`;
+    const treeRange = newMain ? `${base}...${localOid}` : commits;
+    for (const file of changedPaths(treeRange, env)) paths.add(file);
+    for (const file of commitPaths(commits, env)) paths.add(file);
+    hasMerge = hasMerge || hasMergeCommit(commits, env);
   }
-  return changed;
+  return { paths: [...paths], hasMerge };
 }

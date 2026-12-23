@@ -7,7 +7,8 @@
  *
  * The parsers and the window test are checked as plain functions. `main` runs
  * against a scratch repo with real git: its diffs (a new branch, a deletion,
- * a range, a rename) are what the guard exists for, so git is not faked. The
+ * a range, a rename, a merge, an edit and its revert, a force push) are what
+ * the guard exists for, so git is not faked. The
  * module reads the Dockerfile of the checkout it lives in, so these tests
  * read this repo's real nightly/Dockerfile; the scratch repo only carries the
  * paths a push would change. The last group pushes to a bare scratch remote
@@ -425,6 +426,18 @@ function commitOn(repo, parent, changes, moves = []) {
 }
 
 /**
+ * A merge commit of `second` into `first` (detached, `first` as its first
+ * parent, as `git merge` on a branch makes it); returns its SHA. The sides
+ * must not conflict.
+ */
+function mergeOn(repo, first, second) {
+  git(repo, 'checkout', '-q', '--detach', first);
+  commitSeq += 1;
+  git(repo, 'merge', '-q', '--no-ff', '-m', `merge ${commitSeq}`, second);
+  return git(repo, 'rev-parse', 'HEAD');
+}
+
+/**
  * One stdin line of git's pre-push hook, `<local ref> <local oid> <remote ref>
  * <remote oid>`. Pushes `local` to the remote's main unless told otherwise:
  * main is the one ref the guard checks.
@@ -672,6 +685,150 @@ describe('main', () => {
       expect(output).not.toContain('nightly/src/f6.py');
       expect(output).not.toContain('nightly/src/f7.py');
       expect(output).toContain('2 more');
+    });
+
+    describe('counts every pushed commit, a merge and a revert included', () => {
+      const REBASE_LINE =
+        'If these paths came in through a merge of main, rebase onto origin/main instead of merging, and push again.';
+
+      /** How many times `text` holds `needle`. */
+      const countOf = (text, needle) => text.split(needle).length - 1;
+
+      /** main at a commit that edits an image file; a branch that forked before it. */
+      function mainAndBranch(mainChanges) {
+        const mainSide = commitOn(repo, base, mainChanges);
+        const branchTip = commitOn(repo, base, { 'api/branch.ts': 'mine\n' });
+        return { mainSide, branchTip };
+      }
+
+      it('blocks a merge of main into a branch when main side touched an image file, and says to rebase', async () => {
+        // The remote has mainSide; the merge's first parent is the branch, so
+        // its diff against that parent holds everything main brought in, while
+        // the tree diff remote..local (api/branch.ts only) shows none of it.
+        const { mainSide, branchTip } = mainAndBranch({
+          'nightly/src/main.py': 'from main\n',
+        });
+        const merged = mergeOn(repo, branchTip, mainSide);
+        expect(git(repo, 'diff', '--name-only', mainSide, merged)).toBe(
+          'api/branch.ts',
+        );
+
+        const { code, output } = await runMain([pushLine(merged, mainSide)]);
+
+        expect(code).toBe(1);
+        expect(output).toContain('nightly/src/main.py');
+        expect(output).toContain(REBASE_LINE);
+        // The line comes before the override, which stays the last one.
+        expect(output.indexOf(REBASE_LINE)).toBeLessThan(
+          output.indexOf(`${BYPASS}=1`),
+        );
+        expect(output.trimEnd().split('\n').at(-1)).toContain(`${BYPASS}=1`);
+      });
+
+      it('blocks that merge when the remote has no main, counting origin/main..local', async () => {
+        const { mainSide, branchTip } = mainAndBranch({
+          'nightly/src/main.py': 'from main\n',
+        });
+        const merged = mergeOn(repo, branchTip, mainSide);
+        // origin/main already holds main's side, so `origin/main...local`
+        // (api/branch.ts) has nothing under nightly/ either.
+        git(repo, 'update-ref', 'refs/remotes/origin/main', mainSide);
+
+        try {
+          const { code, output } = await runMain([pushLine(merged, ZERO)]);
+
+          expect(code).toBe(1);
+          expect(output).toContain('nightly/src/main.py');
+          expect(output).toContain(REBASE_LINE);
+        } finally {
+          git(repo, 'update-ref', 'refs/remotes/origin/main', base);
+        }
+      });
+
+      it('allows a merge of main into a branch when main side touched no image file', async () => {
+        const { mainSide, branchTip } = mainAndBranch({
+          'api/main-side.ts': 'from main\n',
+        });
+        const merged = mergeOn(repo, branchTip, mainSide);
+
+        expect(await runMain([pushLine(merged, mainSide)])).toEqual({
+          code: 0,
+          output: '',
+        });
+      });
+
+      it('blocks an edit to an image file and its revert pushed together', async () => {
+        const edit = commitOn(repo, base, { 'nightly/src/main.py': 'edit\n' });
+        const revert = commitOn(repo, edit, {
+          'nightly/src/main.py': BASE_FILES['nightly/src/main.py'],
+        });
+        // Net nothing under nightly/: the tree diff is empty.
+        expect(git(repo, 'diff', '--name-only', base, revert)).toBe('');
+
+        const { code, output } = await runMain([pushLine(revert, base)]);
+
+        expect(code).toBe(1);
+        expect(output).toContain('nightly/src/main.py');
+      });
+
+      it('blocks a force push that drops a remote commit which touched an image file', async () => {
+        // The remote's main is `dropped`, which the pushed history does not
+        // contain: remote..local lists only `tip`, so the tree diff is what
+        // shows the image file changing back.
+        const dropped = commitOn(repo, base, {
+          'scripts/_cli_paths.py': 'remote edit\n',
+        });
+        const tip = commitOn(repo, base, { 'api/other.ts': 'x\n' });
+
+        const { code, output } = await runMain([pushLine(tip, dropped)]);
+
+        expect(code).toBe(1);
+        expect(output).toContain('scripts/_cli_paths.py');
+        expect(output).not.toContain(REBASE_LINE);
+      });
+
+      it('lists a file two pushed commits touch once, and counts it once', async () => {
+        const first = commitOn(repo, base, {
+          'nightly/src/main.py': 'one\n',
+          'nightly/src/first.py': 'x\n',
+        });
+        const tip = commitOn(repo, first, {
+          'nightly/src/main.py': 'two\n',
+          'nightly/src/second.py': 'x\n',
+        });
+
+        const { code, output } = await runMain([pushLine(tip, base)]);
+
+        expect(code).toBe(1);
+        expect(countOf(output, 'nightly/src/main.py')).toBe(1);
+        expect(countOf(output, 'nightly/src/first.py')).toBe(1);
+        expect(countOf(output, 'nightly/src/second.py')).toBe(1);
+        // Three paths, not five: no "and N more" from a double count.
+        expect(output).not.toContain('more');
+      });
+
+      it('lists a file once when two pushes to main touch it', async () => {
+        const one = commitOn(repo, base, { 'nightly/src/main.py': 'one\n' });
+        const two = commitOn(repo, base, { 'nightly/src/main.py': 'two\n' });
+
+        const { code, output } = await runMain([
+          pushLine(one, base),
+          pushLine(two, base),
+        ]);
+
+        expect(code).toBe(1);
+        expect(countOf(output, 'nightly/src/main.py')).toBe(1);
+      });
+
+      it('does not suggest a rebase when no pushed commit is a merge', async () => {
+        const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
+
+        const { code, output } = await runMain([pushLine(tip, base)]);
+
+        expect(code).toBe(1);
+        expect(output).not.toContain('rebase');
+        expect(output).not.toContain('merge');
+      });
     });
   });
 
@@ -935,6 +1092,32 @@ describe('git push through the real hook', () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('scripts/_cli_paths.py');
     expect(remoteRef('refs/heads/main')).toContain(pushed);
+  });
+
+  it('stops a merge of main into a branch that brings in an image change, and main never moves', () => {
+    // An image change reaches main outside the window, then a branch that
+    // forked before it merges it in: the push (branch as first parent) shows
+    // that change against its first parent but not in the tree diff.
+    const mainSide = newBranch({ 'nightly/src/from_main.py': 'x\n' });
+    expect(
+      hookedPush(`${mainSide}:main`, { at: new Date('2026-11-24T13:00:00Z') })
+        .status,
+    ).toBe(0);
+    const branchTip = commitOn(work, base, { 'api/branch.ts': 'mine\n' });
+    git(
+      work,
+      'branch',
+      '-f',
+      'merge-case',
+      mergeOn(work, branchTip, sha(mainSide)),
+    );
+
+    const result = hookedPush('merge-case:main');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('nightly/src/from_main.py');
+    expect(result.stderr).toContain('rebase onto origin/main');
+    expect(remoteRef('refs/heads/main')).toContain(sha(mainSide));
   });
 
   it('tells a clone that has not fetched to fetch, when someone else pushed to main', () => {
