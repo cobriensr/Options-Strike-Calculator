@@ -231,6 +231,17 @@ def _normalise(value: Any, where: str) -> JsonValue:
         item = value.item()
         if value.dtype.kind == "M" and isinstance(item, int):  # nanosecond precision
             item = value.astype("datetime64[us]").item()
+            if isinstance(item, int):  # a datetime cannot hold it: past year 9999
+                raise TypeError(
+                    f"{where} is a numpy date past year 9999, which a record "
+                    "cannot hold"
+                )
+        if isinstance(item, numpy.generic):  # a longdouble's `.item()` is itself
+            if item.dtype.kind != "f":
+                raise TypeError(
+                    f"{where} is a numpy {item.dtype.name}, which a record cannot hold"
+                )
+            item = float(item)
         return _normalise(item, where)
     if pandas is not None and (value is pandas.NaT or value is pandas.NA):
         return None
@@ -486,13 +497,17 @@ class Run:
         window: tuple[date | None, date | None],
         ledger_store: store.LedgerStore,
         known_secrets: Mapping[str, str],
+        environ: Mapping[str, str],
     ) -> None:
         self.run_id = run_id
         self.study = study
         self.mode = mode
         self._window = window
         self._store = ledger_store
-        self._secrets = known_secrets
+        # What the run knows to be secret: `_learn_secrets` replaces it with a
+        # larger mapping and never changes one in place, so the caller's is safe.
+        self._secrets: Mapping[str, str] = known_secrets
+        self._environ: Mapping[str, str] = environ  # as of the last scan
         self._first: date | None = None
         self._last: date | None = None
         self._all_history = False
@@ -503,6 +518,20 @@ class Run:
     @property
     def _key_prefix(self) -> str:
         return f"{constants.RUNS_PREFIX}{self.study}/{self.run_id}/"
+
+    def _learn_secrets(self, *, force: bool) -> None:
+        """Add the secrets the environment holds now to the ones the run knows.
+
+        A secret that left the environment since the run began stays known: the
+        run may still hold it in a message. A scan costs about 25 ms, so without
+        `force` it is skipped while `os.environ` is what it was at the last scan.
+        A scan that fails raises, and leaves the run's state as it was.
+        """
+        environ = dict(os.environ)
+        if force or environ != self._environ:
+            fresh = redact.secret_values()
+            self._environ = environ
+            self._secrets = {**self._secrets, **fresh}
 
     @_fails_the_run
     def observe_dates(self, values: Any) -> None:
@@ -551,6 +580,7 @@ class Run:
             raise LedgerError(
                 f"a variant name must be text, not a {type(name).__name__}"
             )
+        self._learn_secrets(force=False)
         found = redact.find_secret(name, self._secrets)
         if found is not None:
             raise LedgerError(f"a variant name holds the value of {found}")
@@ -608,11 +638,16 @@ class Run:
         """Write finish.json for a body that ended with `error` (None: it returned).
 
         A write that fails leaves the run `running`, then `abandoned`. If the body
-        raised, its exception stays the one that propagates, with a note; if not,
-        the failure is raised.
+        raised, its exception stays the one that propagates, with a note (and a
+        second note with the reason, when the helper itself refused); if not, the
+        failure is raised.
+
+        The finish scans the environment again, whatever it did at the last
+        variant: a secret that arrived or left during the run is redacted too.
         """
         try:
-            known = redact.secret_values()
+            self._learn_secrets(force=True)
+            known = self._secrets
             status, cause = self._outcome(error)
             record: dict[str, JsonValue] = {
                 "schema": constants.SCHEMA_VERSION,
@@ -644,6 +679,8 @@ class Run:
                 "research-ledger: finish.json was not written "
                 f"({type(failure).__name__}); the run will show as abandoned"
             )
+            if isinstance(failure, LedgerError):  # its text names no secret value
+                error.add_note(str(failure))
             return
         _say(f"run {self.run_id} finished ({status})")
 
@@ -684,7 +721,8 @@ def research_run(
        failure raises here, before anything is read or written.
     2. Read the secret values, open the store, check the bucket's lock.
     3. Mint the run id and put `start.json`.
-    4. Print the started line and run the body.
+    4. Run the body, after the started line. A failure of the print is the run's
+       error: `finish.json` records it and the body never starts.
 
     Any failure before the put raises before the body runs. A lock check that
     answers "can be overwritten" does not stop the run: `start.json` records
@@ -701,6 +739,7 @@ def research_run(
     recorded_params = _normalise_mapping(params, "params")
     seeds = _seeds(seed)
 
+    environ = dict(os.environ)  # what `known` was read from, for `_learn_secrets`
     known = redact.secret_values()
     ledger_store = store.open_store()
     lock_verified = store.check_lock(ledger_store)
@@ -718,6 +757,7 @@ def research_run(
         window=window,
         ledger_store=ledger_store,
         known_secrets=known,
+        environ=environ,
     )
     start: dict[str, JsonValue] = {
         "schema": constants.SCHEMA_VERSION,
@@ -740,11 +780,11 @@ def research_run(
         "client_time_utc": _utc_text(moment),
     }
     put_record(ledger_store, f"{run._key_prefix}start.json", start, known)
-    _say(f"run {run.run_id} started ({slug}, {run.mode})")
 
     _active = run
     try:
         try:
+            _say(f"run {run.run_id} started ({slug}, {run.mode})")
             yield run
         except BaseException as error:
             run._finish(error)

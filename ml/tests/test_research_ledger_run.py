@@ -748,8 +748,147 @@ def test_a_secret_found_at_finish_keeps_the_study_exception(fake, monkeypatch):
         run.metrics({"count": 12345678})
         raise ValueError("boom")
 
-    assert raised.value.__notes__ == [FINISH_NOTE.format(name="LedgerError")]
+    # The second note is the refusal's own message: it names the variable.
+    assert raised.value.__notes__ == [
+        FINISH_NOTE.format(name="LedgerError"),
+        "finish.json holds the value of DEMO_PIN; refusing to write it",
+    ]
     assert set(sole_run(fake)[1]) == {"start"}
+
+
+# ── secrets that change during a run ────────────────────────────────────────
+
+LATE = "late-token-4455-xyz"
+ROTATED = "rotated-token-9876-abc"
+
+
+def test_a_secret_that_enters_the_environment_after_start_is_redacted_at_finish(
+    fake, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+
+    with pytest.raises(RuntimeError), run_block() as run:
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+        run.metrics({"note": f"key {LATE}"})
+        raise RuntimeError(f"401 for key {LATE}")
+
+    finish = finish_of(fake)
+    assert finish["error"] == {
+        "type": "RuntimeError",
+        "message": "401 for key [redacted:DEMO_LATE_TOKEN]",
+    }
+    assert finish["metrics"] == {"note": "key [redacted:DEMO_LATE_TOKEN]"}
+    assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_a_secret_removed_from_the_environment_after_start_is_still_redacted(
+    fake, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    monkeypatch.setenv("DEMO_ROTATED_TOKEN", ROTATED)
+
+    with pytest.raises(RuntimeError), run_block() as run:
+        monkeypatch.delenv("DEMO_ROTATED_TOKEN")
+        run.metrics({"note": f"key {ROTATED}"})
+        raise RuntimeError(f"401 for key {ROTATED}")
+
+    finish = finish_of(fake)
+    assert finish["error"]["message"] == "401 for key [redacted:DEMO_ROTATED_TOKEN]"
+    assert finish["metrics"] == {"note": "key [redacted:DEMO_ROTATED_TOKEN]"}
+    assert all(ROTATED.encode() not in s.body for s in fake.objects.values())
+
+
+def test_a_secret_set_that_shrinks_mid_run_still_redacts_at_finish(fake, monkeypatch):
+    """The secret scan itself answers with less at finish than it did at start."""
+    answers = [dict(SECRETS), {}]
+    monkeypatch.setattr(
+        "research_ledger.redact.secret_values", lambda: answers.pop(0) or {}
+    )
+
+    with pytest.raises(RuntimeError), run_block():
+        raise RuntimeError(f"401 for key {SECRET}")
+
+    assert finish_of(fake)["error"]["message"] == "401 for key [redacted:DEMO_API_KEY]"
+    assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_variant_sees_a_secret_added_to_the_environment_mid_run(fake, monkeypatch):
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+
+    with run_block() as run:
+        run.variant("rule-before")
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+        with pytest.raises(LedgerError, match="DEMO_LATE_TOKEN") as raised:
+            run.variant(f"rule-{LATE}")
+
+    assert LATE not in str(raised.value)
+    finish = finish_of(fake)
+    assert finish["variants"] == [{"name": "rule-before", "params": {}}]
+    assert LATE not in finish["error"]["message"]
+
+
+def test_a_secret_that_appears_only_in_an_env_file_mid_run_is_redacted_at_finish(
+    fake, monkeypatch
+):
+    """`os.environ` is unchanged, so only the finish's own scan can see the file."""
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+
+    with pytest.raises(RuntimeError), run_block():
+        monkeypatch.setattr(
+            "research_ledger.envfiles.read_env_files",
+            lambda: [("DEMO_FILE_TOKEN", LATE)],
+        )
+        raise RuntimeError(f"401 for key {LATE}")
+
+    finish = finish_of(fake)
+    assert finish["error"]["message"] == "401 for key [redacted:DEMO_FILE_TOKEN]"
+    assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_a_variant_scan_that_fails_leaves_what_the_run_knew_and_is_tried_again(
+    fake, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    failures = [LedgerUnavailable("the env file cannot be read")]
+    real = REAL_SECRET_VALUES
+
+    def flaky():
+        if failures:
+            raise failures.pop()
+        return real()
+
+    with run_block() as run:
+        monkeypatch.setattr("research_ledger.redact.secret_values", flaky)
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+        with pytest.raises(LedgerUnavailable, match="cannot be read"):
+            run.variant("rule-one")
+        # The refused call did not mark the environment as scanned.
+        with pytest.raises(LedgerError, match="DEMO_LATE_TOKEN"):
+            run.variant(f"rule-{LATE}")
+
+
+def test_variants_scan_the_environment_again_only_when_it_has_changed(
+    fake, monkeypatch
+):
+    scans = []
+
+    def counting():
+        scans.append(True)
+        return REAL_SECRET_VALUES()
+
+    monkeypatch.setattr("research_ledger.redact.secret_values", counting)
+
+    with run_block() as run:
+        for index in range(30):
+            run.variant(f"rule-{index}")
+        assert len(scans) == 1  # the start's
+        monkeypatch.setenv("DEMO_ANOTHER_VALUE", "another-value-1122")
+        for index in range(30, 60):
+            run.variant(f"rule-{index}")
+        assert len(scans) == 2  # one more, for the change
+
+    assert len(scans) == 3  # the finish always scans
+    assert len(finish_of(fake)["variants"]) == 60
 
 
 # ── observe_dates ───────────────────────────────────────────────────────────
@@ -1252,6 +1391,8 @@ REJECTED_METRICS = [
     pytest.param({"x": 1 + 2j}, id="a complex"),
     pytest.param({"x": np.array([1, 2])}, id="an array"),
     pytest.param({"x": np.timedelta64(5, "ns")}, id="a numpy timedelta"),
+    pytest.param({"x": np.datetime64("20000-01-01")}, id="a numpy date past year 9999"),
+    pytest.param({"x": np.clongdouble(1 + 2j)}, id="a numpy complex longdouble"),
     pytest.param({"x": np.bytes_(b"b")}, id="numpy bytes"),
     pytest.param({"x": pd.Series([1])}, id="a Series"),
     pytest.param({"x": [1, {"y": b"deep"}]}, id="bytes deep inside"),
@@ -1261,6 +1402,26 @@ REJECTED_METRICS = [
     pytest.param({1: "a", "1": "b"}, id="two keys that become one"),
     pytest.param([1, 2], id="a list for the whole"),
 ]
+
+
+def test_a_numpy_longdouble_is_a_float_that_goes_through_the_finite_check(fake):
+    """`.item()` of a longdouble is a longdouble again, so the walk cannot recurse."""
+    with run_block() as run:
+        run.metrics(
+            {
+                "half": np.longdouble(1.5),
+                "nan": np.longdouble("nan"),
+                "inf": np.longdouble("inf"),
+                "nested": [np.longdouble(-2.25)],
+            }
+        )
+
+    assert finish_of(fake)["metrics"] == {
+        "half": 1.5,
+        "nan": None,
+        "inf": None,
+        "nested": [-2.25],
+    }
 
 
 @pytest.mark.parametrize("values", REJECTED_METRICS)
@@ -1416,7 +1577,13 @@ def test_a_finish_write_failure_keeps_the_study_exception(fake, capsys, error):
         raise error
 
     assert raised.value is error
-    assert error.__notes__ == [FINISH_NOTE.format(name="LedgerUnavailable")]
+    first, cause = error.__notes__
+    assert first == FINISH_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(
+        r"R2 write of research-ledger/runs/demo-study/\S+/finish\.json failed: "
+        r"InternalError, HTTP 500",
+        cause,
+    )
     assert set(sole_run(fake)[1]) == {"start"}
     assert "finished" not in capsys.readouterr().err
     assert current_mode() is None
@@ -1450,7 +1617,10 @@ def test_a_secret_scan_that_fails_at_finish_is_a_finish_failure(fake, monkeypatc
     with pytest.raises(ValueError) as raised, run_block():
         raise ValueError("boom")
 
-    assert raised.value.__notes__ == [FINISH_NOTE.format(name="LedgerUnavailable")]
+    assert raised.value.__notes__ == [
+        FINISH_NOTE.format(name="LedgerUnavailable"),
+        "the env file cannot be read",
+    ]
     assert set(sole_run(fake)[1]) == {"start"}
 
 
@@ -1462,6 +1632,8 @@ def test_a_finish_that_fails_for_another_reason_still_keeps_the_study_exception(
     with pytest.raises(ValueError) as raised, run_block():
         raise ValueError("boom")
 
+    # Only a ledger error's message is added: another exception's text could hold
+    # anything, so its note names the class and nothing more.
     assert raised.value.__notes__ == [FINISH_NOTE.format(name="RuntimeError")]
 
 
@@ -1737,6 +1909,37 @@ def test_the_started_and_finished_lines_go_to_stderr_only(fake, capsys):
         f"research-ledger: run {ids[1]} started (demo-study, exploratory)",
         f"research-ledger: run {ids[1]} finished (error)",
     ]
+
+
+class _BrokenStderr:
+    """A stream whose first write fails, as a closed pipe does."""
+
+    def __init__(self):
+        self.writes = 0
+
+    def write(self, text):
+        self.writes += 1
+        if self.writes == 1:
+            raise OSError("stderr is closed")
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def test_a_failing_started_line_is_recorded_as_the_runs_error(fake, monkeypatch):
+    broken = _BrokenStderr()
+    monkeypatch.setattr(sys, "stderr", broken)
+    ran = []
+
+    with pytest.raises(OSError, match="stderr is closed"), run_block():
+        ran.append(True)
+
+    assert ran == []  # the body never started
+    assert current_mode() is None
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "OSError", "message": "stderr is closed"}
 
 
 def test_the_package_re_exports_the_entry_points():
