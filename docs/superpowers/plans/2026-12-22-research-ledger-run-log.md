@@ -318,7 +318,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
 - [ ] **Step 3: Implement.**
   - `LedgerStore` reads the status from `error.response["ResponseMetadata"]["HTTPStatusCode"]` and the code from `error.response["Error"]["Code"]`.
   - `botocore.exceptions.BotoCoreError` becomes `LedgerUnavailable`.
-  - `put_new` handles a 409 or 412 with a `head`: an equal sha256 means `"already"`, anything else `LedgerConflict`.
+  - `put_new` handles a 409 or 412 with a `head`: an equal sha256 means `"already"`; a present object with a different or missing sha256 is `LedgerConflict`; an absent one is `LedgerUnavailable` (a transient race a retry resolves; ruling in Task 1's review).
   - `probe_delete` returns `locked` when the delete raises 409 `ObjectLockedByBucketPolicy` and `unlocked` when it succeeds; any other error is handled as `probe_overwrite` handles one. A wrong status from real R2 therefore reads as not locked, so `verify-lock` fails closed.
   - `check_lock` probes `CANARY_KEYS` in order with `canary_body(key)`, the canonical JSON of `{"canary": "research-ledger lock check", "key": key}`.
   - `open_store` reads `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_FULLTAPE`, with `os.environ` taking precedence over `dict(envfiles.read_env_files())`.
