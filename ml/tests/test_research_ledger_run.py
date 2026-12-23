@@ -1272,6 +1272,48 @@ def test_a_numpy_date_past_the_window_end_in_days_is_not_wrapped_into_it(fake):
     assert finish_of(fake)["status"] == "error"
 
 
+# A unit with a multiplier (`10D`, `1000000ns`) is refused: the cast to microseconds
+# and numpy's own `.item()` both wrap past the int64 range for one.
+
+MULTIPLIER_NUMPY_DATES = [
+    pytest.param(
+        np.datetime64("400000-01-01T00:00:00", "1000000ns"),
+        id="year 400000 in 1000000ns, which wraps to 1918",
+    ),
+    pytest.param(
+        np.array([2**63 - 1], dtype="int64").view("datetime64[10D]")[0],
+        id="the largest 10D count, which numpy reads as 1969",
+    ),
+    pytest.param(np.datetime64("2026-03-05", "10D"), id="an in-range 10D"),
+    pytest.param(np.datetime64("2026-03-05T10:30:15", "5s"), id="an in-range 5s"),
+    pytest.param(
+        np.datetime64("2026-03-05T10:30:15.123456789", "1000ns"),
+        id="an in-range 1000ns",
+    ),
+]
+
+
+@pytest.mark.parametrize("value", MULTIPLIER_NUMPY_DATES)
+@pytest.mark.parametrize("wrap", [list, np.array], ids=["in a list", "in an array"])
+def test_observe_dates_refuses_a_numpy_date_with_a_unit_multiplier(fake, value, wrap):
+    with run_block() as run:
+        with pytest.raises(ValueError, match="a numpy date with a unit multiplier"):
+            run.observe_dates(wrap([value]))
+
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["observed_window"] is None  # a wrapped date was never recorded
+
+
+def test_a_wrapped_multiplier_date_is_not_read_into_the_declared_window(fake):
+    """Year 400000 in 1000000ns wraps to 1918-09-11: inside this window."""
+    with run_block(declared_window=("1918-01-01", "1918-12-31")) as run:
+        with pytest.raises(ValueError, match="unit multiplier"):
+            run.observe_dates([np.datetime64("400000-01-01T00:00:00", "1000000ns")])
+
+    assert finish_of(fake)["status"] == "error"
+
+
 # ── the declared window ─────────────────────────────────────────────────────
 
 
@@ -1569,6 +1611,22 @@ def test_metrics_refuse_a_numpy_date_outside_the_years_1_to_9999(fake, value):
 
     finish = finish_of(fake)
     assert finish["metrics"] == {"kept": 1}  # nothing wrapped into a date was kept
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "TypeError"
+
+
+@pytest.mark.parametrize("value", MULTIPLIER_NUMPY_DATES)
+def test_metrics_refuse_a_numpy_date_with_a_unit_multiplier(fake, value):
+    with run_block() as run:
+        run.metrics({"kept": 1})
+        with pytest.raises(
+            TypeError,
+            match=r"metrics\['x'\] is a numpy date with a unit multiplier",
+        ):
+            run.metrics({"x": value})
+
+    finish = finish_of(fake)
+    assert finish["metrics"] == {"kept": 1}
     assert finish["status"] == "error"
     assert finish["error"]["type"] == "TypeError"
 

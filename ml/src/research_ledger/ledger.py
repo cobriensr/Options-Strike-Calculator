@@ -99,14 +99,23 @@ def _numpy_datetime(value: Any) -> date | datetime | None:
     """A `numpy.datetime64` as a `date` (a unit of a day or coarser), a `datetime`
     (a finer one), or None for NaT.
 
+    A unit with a multiplier (`10D`, `1000000ns`) raises `ValueError`: the cast to
+    microseconds and numpy's own `.item()` both wrap past the int64 range for one,
+    with no error, so such a value cannot be read as a date.
+
     A unit finer than a microsecond is cast to `datetime64[us]` first, because
-    `.item()` gives a bare int for one; that cast cannot overflow. Any other unit
-    goes straight to `.item()`: a cast of a coarse unit to microseconds wraps
-    past the int64 range without an error. An int from `.item()` means the date
-    is outside the years 1 to 9999, and raises `ValueError`.
+    `.item()` gives a bare int for one. That cast cannot overflow: with a count of
+    1, the whole range of such a unit lies inside the years 1 to 9999. Any other
+    unit goes straight to `.item()`, because a cast of a coarse unit to
+    microseconds wraps past the int64 range without an error. An int from
+    `.item()` means the date is outside the years 1 to 9999, and raises
+    `ValueError`.
     """
     numpy = sys.modules["numpy"]
-    if numpy.datetime_data(value.dtype)[0] in _UNITS_FINER_THAN_A_MICROSECOND:
+    unit, count = numpy.datetime_data(value.dtype)
+    if count != 1:
+        raise ValueError("a numpy date with a unit multiplier")
+    if unit in _UNITS_FINER_THAN_A_MICROSECOND:
         value = value.astype("datetime64[us]")
     item = value.item()
     if isinstance(item, int):
@@ -119,8 +128,9 @@ def _session_date(value: Any) -> date | None:
     time zone, its own date when it does not, and None for a null.
 
     A string is read as ISO 8601. Anything that is not a date raises `TypeError`
-    (`ValueError` for a string that is not ISO): a number is never taken for an
-    epoch time.
+    (`ValueError` for a string that is not ISO, and for a `numpy.datetime64`
+    outside the years 1 to 9999 or with a unit multiplier): a number is never
+    taken for an epoch time.
     """
     if _is_null(value):
         return None
