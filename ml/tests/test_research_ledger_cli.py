@@ -31,7 +31,7 @@ from ledger_fakes import (
     make_store,
 )
 
-from research_ledger import cli, constants, ledger, store
+from research_ledger import cli, constants, ledger, registry, store
 
 ML_ROOT = Path(__file__).resolve().parents[1]
 CANARY, PLANS, RUNS = constants.CANARY_KEYS
@@ -46,6 +46,13 @@ def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     slept: list[float] = []
     monkeypatch.setattr("research_ledger.store.time.sleep", slept.append)
     return slept
+
+
+@pytest.fixture(autouse=True)
+def demo_study_is_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`research_run` refuses a study the registry does not name."""
+    study = registry.Study(slug=STUDY, entry_files=(), modules=(), make_targets=())
+    monkeypatch.setitem(registry.STUDIES, STUDY, study)
 
 
 @pytest.fixture(autouse=True)

@@ -35,10 +35,15 @@ attaches from one root. The child process sets `PARENT_RUN_ENV`, and
 exit, writes a small summary (window, variants, metrics and its own error, if
 any) that the parent reads back with `adopt_child_summary`.
 
+A run's study must be in `registry.STUDIES`: `research_run` and `scheduled_run`
+call `registry.require_registered` right after the slug check, before any secret is
+read or the store is opened, in child mode too.
+
 Records use the checkout this package sits in (`constants.REPO_ROOT`), never the
 current folder. The package looks `REPO_ROOT`, `ATTACHMENT_ROOTS`, the size caps,
-`store.open_store`, `store.check_lock` and `redact.secret_values` up through their
-modules at call time, so a test can replace each one by module path.
+`store.open_store`, `store.check_lock`, `redact.secret_values` and
+`registry.require_registered` up through their modules at call time, so a test can
+replace each one by module path.
 
 pandas, polars and numpy are never imported here. A value of one of their types can
 only reach this module if the caller already imported it, so the code asks
@@ -68,7 +73,7 @@ from pathlib import Path, PurePath
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from . import constants, redact, store
+from . import constants, redact, registry, store
 from .redact import JsonValue
 from .store import LedgerError
 
@@ -1613,8 +1618,10 @@ def research_run(
 ) -> Iterator[Run]:
     """Record a study run: `start.json` before the body, `finish.json` after it.
 
-    1. Validate the slug, the window and the params, and read the seed; any
-       failure raises here, before anything is read or written.
+    1. Validate the slug and check it is in `registry.STUDIES`, then validate the
+       window and the params and read the seed; any failure raises here, before
+       anything is read or written. An unregistered study is refused before the
+       environment is read, so child mode answers it too.
     2. Read the secret values, open the store, check the bucket's lock.
     3. Mint the run id and put `start.json`.
     4. Run the body, after the started line. A failure of the print is the run's
@@ -1634,6 +1641,7 @@ def research_run(
     """
     _refuse_nested()
     slug = _checked_slug(study)
+    registry.require_registered(slug)  # before any env read: child mode included
     window = _parse_window(declared_window)
     recorded_params = _normalise_mapping(params, "params")
     seeds = _seeds(seed)
@@ -1674,6 +1682,7 @@ def scheduled_run(
     """
     _refuse_nested()
     slug = _checked_slug(study)
+    registry.require_registered(slug)
     recorded_params = _normalise_mapping(params, "params")
     arguments = _argv_texts(argv)
     root = Path(attach_root).resolve()

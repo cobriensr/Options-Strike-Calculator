@@ -39,7 +39,7 @@ from ledger_fakes import (
     make_store,
 )
 
-from research_ledger import constants, ledger, redact, store
+from research_ledger import constants, ledger, redact, registry, store
 from research_ledger.ledger import (
     AttachmentTooLarge,
     LedgerWindowError,
@@ -63,6 +63,17 @@ FINISH_NOTE = (
 )
 REAL_SECRET_VALUES = redact.secret_values
 REAL_OPEN_STORE = store.open_store
+
+
+def register(monkeypatch: pytest.MonkeyPatch, slug: str) -> None:
+    """Put a made-up study in the registry for this test, which refuses any other."""
+    study = registry.Study(slug=slug, entry_files=(), modules=(), make_targets=())
+    monkeypatch.setitem(registry.STUDIES, slug, study)
+
+
+@pytest.fixture(autouse=True)
+def demo_study_is_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    register(monkeypatch, STUDY)
 
 
 @pytest.fixture(autouse=True)
@@ -466,6 +477,54 @@ def test_start_steps_run_in_the_documented_order(fake, monkeypatch):
         assert steps.order == ["secrets", "open", "lock"]
 
 
+UNREGISTERED = "not-in-the-registry"
+REGISTRY_MESSAGE = (
+    f"study {UNREGISTERED} is not in research_ledger.registry.STUDIES; "
+    "register it in the commit that wires it"
+)
+
+
+def unregistered_run(entry: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The three ways a run starts, each for the slug no registry entry names.
+
+    The child's parent id is malformed on purpose: the registry answers before the
+    child reads it.
+    """
+    if entry == "research_run":
+        return run_block(UNREGISTERED)
+    if entry == "scheduled_run":
+        return scheduled_run(
+            UNREGISTERED, argv=["nightly.py"], params={}, attach_root=tmp_path
+        )
+    monkeypatch.setenv(constants.PARENT_RUN_ENV, "not a run id")
+    monkeypatch.setenv(constants.CHILD_SUMMARY_ENV, str(tmp_path / "child.json"))
+    return run_block(UNREGISTERED)
+
+
+@pytest.mark.parametrize("entry", ["research_run", "scheduled_run", "child mode"])
+def test_an_unregistered_study_is_refused_before_any_write(
+    fake, monkeypatch, tmp_path, entry
+):
+    steps = Steps(monkeypatch)
+    ran = []
+
+    with (
+        pytest.raises(LedgerError) as raised,
+        unregistered_run(entry, monkeypatch, tmp_path),
+    ):
+        ran.append(True)
+
+    assert str(raised.value) == REGISTRY_MESSAGE
+    assert ran == []
+    # Before the secret scan, the store and the lock check, which puts a canary
+    # under runs/: nothing was called, so no put reached runs/.
+    assert steps.order == []
+    assert [c for c in fake.calls if c[0] == "put_object" and "/runs/" in c[1]] == []
+    assert fake.calls == []
+    assert not (tmp_path / "child.json").exists()
+    assert current_mode() is None
+
+
 BAD_INPUT = [
     pytest.param({"study": ""}, LedgerError, id="empty slug"),
     pytest.param({"study": "Bad"}, LedgerError, id="upper-case slug"),
@@ -689,6 +748,8 @@ def test_a_numeric_dict_key_equal_to_a_secret_is_redacted_as_text(fake, monkeypa
 
 
 def test_a_study_slug_that_holds_a_secret_is_refused_by_name(fake, monkeypatch):
+    # Registered, so the run reaches the secret scan that refuses it.
+    register(monkeypatch, "demosecretvalue1")
     use_secrets(monkeypatch, {"demosecretvalue1": "DEMO_SLUG_TOKEN"})
     ran = []
 

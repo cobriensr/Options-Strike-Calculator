@@ -1,0 +1,84 @@
+"""The studies that may write to the research ledger.
+
+A study wired to `research_run` has one entry in `STUDIES`: its slug, the repo
+files a person starts it from, the module names a `python -m` call could use, and
+the `ml/Makefile` targets whose recipe runs one of those files. `research_run` and
+`scheduled_run` call `require_registered` before they do anything else, so a slug
+with no entry raises before a secret is read, a store is opened or a lock canary
+is written. The commit that wires a study adds its entry, with the study file and
+its tests. `STUDIES` starts empty.
+
+The registry's own tests check every entry: the slug matches `STUDY_SLUG_RE` and
+its key, each entry file exists and belongs to one study, each module name maps to
+one of its study's entry files, and each make target exists and runs an entry
+file. A test that needs a study registers a made-up one with
+`monkeypatch.setitem(registry.STUDIES, slug, Study(...))`.
+
+Importing this module reads no file and opens nothing. `constants.REPO_ROOT` is
+looked up through its module when a path is resolved, so a test can replace it.
+"""
+
+from __future__ import annotations
+
+import posixpath
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePath, PurePosixPath
+
+from . import constants
+from .store import LedgerError
+
+
+@dataclass(frozen=True)
+class Study:
+    """One study the ledger accepts runs of."""
+
+    slug: str
+    entry_files: tuple[str, ...]  # repo-relative posix paths
+    modules: tuple[str, ...]  # dotted names a `python -m` call could use
+    make_targets: tuple[str, ...]  # ml/Makefile targets whose recipe runs an entry file
+
+
+# Each wiring task adds its entries here. A plain dict, so a test can add one.
+STUDIES: Mapping[str, Study] = {}
+
+
+def require_registered(slug: str) -> Study:
+    """The study registered under `slug`, or `LedgerError`."""
+    study = STUDIES.get(slug)
+    if study is None:
+        raise LedgerError(
+            f"study {slug} is not in research_ledger.registry.STUDIES; "
+            "register it in the commit that wires it"
+        )
+    return study
+
+
+def _repo_relative(path: str | PurePath) -> str | None:
+    """`path` as a repo-relative posix path, or None when it lies outside the repo.
+
+    A relative path is taken as already relative to the repo root, with `\\` read
+    as `/` and `.` and `..` folded away (one that climbs out of the repo names no
+    entry file, so it matches nothing). An absolute path must lie under
+    `constants.REPO_ROOT`. A Windows path compares without regard to case, so a
+    drive letter in either case matches; the result keeps the path's own case.
+    """
+    text = str(path)
+    if not Path(text).is_absolute():
+        return posixpath.normpath(text.replace("\\", "/"))
+    here = Path(text).resolve()
+    root = Path(constants.REPO_ROOT)
+    if not here.is_relative_to(root):
+        return None
+    return PurePosixPath(*here.parts[len(root.parts) :]).as_posix()
+
+
+def study_for_entry(path: str | PurePath) -> Study | None:
+    """The study whose `entry_files` holds `path`, or None."""
+    relative = _repo_relative(path)
+    if relative is None:
+        return None
+    for study in STUDIES.values():
+        if relative in study.entry_files:
+            return study
+    return None
