@@ -2,14 +2,18 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of f6c540eb3, which scores sections 6 to 8
-and Plot 3 on one set of days, those with a 0 DTE and a 1 DTE snapshot at 2:30
-or 2:00 PM CT, and names the days it leaves out; prints each checkpoint's day
-count in section 1; compares T-4hr with T-30min over the days with both in
-section 2's takeaway; and labels Plots 2 and 3 with their day counts. Against
-the goldens before it, only those lines, sections 6 to 8 and Plot 3's bars
-moved: sections 3 to 5, the key findings, the findings and the data of Plots 1
-and 2 are the same. Before that commit the goldens came from 52eefedae, which
+captured from pin_analysis.py as of 36640f2fa, which names section 6's read
+times (2:30 PM CT, else 2:00 PM CT) in its subtitle and prints a regime-table
+median below 0.0001 to 4 places. Against the goldens before it only section
+6's subtitle and section 7's Gamma asymmetry cell (1.388e-17, now 0.0000)
+moved. Before that commit the goldens came from f6c540eb3, which scores
+sections 6 to 8 and Plot 3 on one set of days, those with a 0 DTE and a 1 DTE
+snapshot at 2:30 or 2:00 PM CT, and names the days it leaves out; prints each
+checkpoint's day count in section 1; compares T-4hr with T-30min over the days
+with both in section 2's takeaway; and labels Plots 2 and 3 with their day
+counts. Against the goldens before it, only those lines, sections 6 to 8 and
+Plot 3's bars moved: sections 3 to 5, the key findings, the findings and the
+data of Plots 1 and 2 are the same. Before that from 52eefedae, which
 reads every checkpoint on the Central clock and labels them in Central time,
 and against the goldens before it moved only the four checkpoint labels and the
 KEY FINDINGS clock line; before that from 78558a63c, which ranks section 4's
@@ -31,11 +35,14 @@ included (pin_fixtures.synthetic_oi_day), so no database is reached, no file
 of ml/data/pin_0dte is read and nothing is written outside tmp_path.
 
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
-the module as of a named commit, never the working tree. From ml/:
+pin_analysis.py as of a named commit, taken with git show, never the working
+tree's copy. Everything else it imports comes from the working tree:
+pin_fixtures (the scenarios, the synthetic days and the patched reads) and the
+utils package. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py f6c540eb3
+    .venv/Scripts/python tests/capture_pin_goldens.py 36640f2fa
 
-Re-capture from the module at f6c540eb3 whenever golden_days or
+Re-capture from the module at 36640f2fa whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
