@@ -300,7 +300,12 @@ class TestCentralClock:
             "T-30min (2:30 PM CT)": "14:30",
             "Final snapshot": "15:00",
         }
-        assert SNAP_CASCADE == ("14:30", "14:00", "15:00", "15:15")
+        assert SNAP_CASCADE == ("14:30", "14:00")
+
+    def test_no_lookup_time_is_after_the_close(self):
+        """The cascade stops at 2:00 PM CT, so the latest time read is the Final
+        snapshot's 3:00 PM CT, the close."""
+        assert SNAPSHOT_TIMES == ("11:00", "13:00", "14:00", "14:30", "15:00")
 
     def test_a_standard_time_day_reads_each_checkpoint_at_its_central_time(self):
         frame = _day_frame(STANDARD_DAY, _instants(STANDARD_DAY, "14:30", "21:05"))
@@ -318,18 +323,19 @@ class TestCentralClock:
             "Final snapshot": "2026-01-14 21:00",
         }
 
-    def test_a_standard_time_day_is_cut_to_the_five_checkpoints_and_the_15_15_step(
-        self,
-    ):
-        """15:15 CT is 21:15Z, which the day's last snapshot, 21:05Z, is nearest."""
+    def test_a_standard_time_day_is_cut_to_the_five_checkpoints(self):
+        """The day's last snapshot, 21:05Z (3:05 PM CT), is after the close and
+        nearest no time the module reads, so the cut lets it go."""
         frame = _day_frame(STANDARD_DAY, _instants(STANDARD_DAY, "14:30", "21:05"))
 
         assert _cut(frame) == [
             f"2026-01-14 {hhmm}"
-            for hhmm in ("17:00", "19:00", "20:00", "20:30", "21:00", "21:05")
+            for hhmm in ("17:00", "19:00", "20:00", "20:30", "21:00")
         ]
 
     def test_a_daylight_time_day_reads_the_utc_snapshots_it_always_has(self):
+        """The day's last snapshot, 20:05Z (3:05 PM CT), is after the close and is
+        not kept."""
         frame = _day_frame(DAYLIGHT_DAY, _instants(DAYLIGHT_DAY, "13:30", "20:05"))
 
         got = [_stamp(find_nearest_snapshot(frame, t)) for t in CHECKPOINTS.values()]
@@ -338,10 +344,7 @@ class TestCentralClock:
             f"2026-06-10 {hhmm}"
             for hhmm in ("16:00", "18:00", "19:00", "19:30", "20:00")
         ]
-        assert _cut(frame) == [
-            f"2026-06-10 {hhmm}"
-            for hhmm in ("16:00", "18:00", "19:00", "19:30", "20:00", "20:05")
-        ]
+        assert _cut(frame) == got
 
     def test_a_stray_at_20_00_the_day_before_is_not_the_final_snapshot(self):
         """The stray comes first in the day's rows, as the query orders them, and
@@ -356,46 +359,51 @@ class TestCentralClock:
         assert "2026-06-10 20:00" in kept
         assert stray not in kept
 
-    def test_a_stray_at_21_10_the_day_before_is_not_the_15_15_step(self):
-        """In winter 21:10Z is 3:10 PM CT, five minutes from the 15:15 target,
-        and the day's own 21:00Z snapshot is exactly 15 minutes from it."""
+    def test_a_stray_at_21_10_the_day_before_is_not_the_final_snapshot(self):
+        """In winter 21:10Z is 3:10 PM CT, a backfilled day's snapshot, ten
+        minutes from the 3:00 PM CT Final snapshot by the clock. The day's own
+        21:00Z snapshot is the Final one."""
         stray = "2026-01-13 21:10"
         frame = _day_frame(
             STANDARD_DAY, [stray, *_instants(STANDARD_DAY, "14:30", "21:00")]
         )
 
-        assert _stamp(find_nearest_snapshot(frame, "15:15")) == "2026-01-14 21:00"
+        assert _stamp(find_nearest_snapshot(frame, "15:00")) == "2026-01-14 21:00"
         assert stray not in _cut(frame)
         for target in SNAPSHOT_TIMES:
             assert _stamp(find_nearest_snapshot(frame, target)) != stray, target
 
-    def test_a_stray_at_21_10_ahead_of_a_day_running_to_21_05_is_returned_by_no_lookup(
+    def test_a_stray_at_21_10_ahead_of_a_day_ending_at_20_40_is_returned_by_no_lookup(
         self,
     ):
-        """The day's own snapshots run every 5 minutes from 14:30Z to 21:05Z. The
-        15:15 target is 21:15Z, so the stray (5 minutes off) is nearer it than
-        the day's last snapshot (10 minutes off): only its date keeps it out."""
+        """The day's own snapshots run every 5 minutes from 14:30Z to 20:40Z. By
+        the clock the stray (3:10 PM CT) is 10 minutes from the Final snapshot's
+        3:00 PM CT and the day's last snapshot (2:40 PM CT) 20 minutes: only its
+        date keeps it out, and the day has no Final snapshot."""
         stray = "2026-01-13 21:10"
         frame = _day_frame(
-            STANDARD_DAY, [stray, *_instants(STANDARD_DAY, "14:30", "21:05")]
+            STANDARD_DAY, [stray, *_instants(STANDARD_DAY, "14:30", "20:40")]
         )
 
-        for target in [*CHECKPOINTS.values(), *SNAP_CASCADE]:
+        for target in SNAPSHOT_TIMES:
             assert _stamp(find_nearest_snapshot(frame, target)) != stray, target
-        assert _stamp(find_nearest_snapshot(frame, "15:15")) == "2026-01-14 21:05"
+        assert find_nearest_snapshot(frame, "15:00") is None
         assert stray not in _cut(frame)
 
-    def test_a_stray_at_20_10_the_day_before_is_not_the_15_15_step(self):
+    def test_a_stray_at_20_10_the_day_before_is_not_the_final_snapshot(self):
+        """In summer 20:10Z is 3:10 PM CT. A day ending at 2:30 PM CT (19:30Z)
+        has no Final snapshot, though the stray is 10 minutes from 3:00 PM CT
+        by the clock."""
         stray = "2026-06-09 20:10"
         near = _day_frame(
             DAYLIGHT_DAY, [stray, *_instants(DAYLIGHT_DAY, "13:30", "20:05")]
         )
         far = _day_frame(
-            DAYLIGHT_DAY, [stray, *_instants(DAYLIGHT_DAY, "13:30", "19:00")]
+            DAYLIGHT_DAY, [stray, *_instants(DAYLIGHT_DAY, "13:30", "19:30")]
         )
 
-        assert _stamp(find_nearest_snapshot(near, "15:15")) == "2026-06-10 20:05"
-        assert find_nearest_snapshot(far, "15:15") is None
+        assert _stamp(find_nearest_snapshot(near, "15:00")) == "2026-06-10 20:00"
+        assert find_nearest_snapshot(far, "15:00") is None
 
     def test_a_day_no_lookup_reaches_keeps_its_own_first_snapshot_not_a_stray(self):
         morning = ["2026-01-14 14:30", "2026-01-14 15:00", "2026-01-14 15:20"]

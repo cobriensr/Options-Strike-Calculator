@@ -73,9 +73,12 @@ CHECKPOINTS = {
     "Final snapshot": "15:00",
 }
 
-# The snapshots the 0 DTE vs 1 DTE sections fall back through, in order. The
-# backfilled days have only a 3:10 PM CT snapshot, hence the late entries.
-SNAP_CASCADE = ("14:30", "14:00", "15:00", "15:15")
+# The times, in order, at which the 0 DTE vs 1 DTE sections (6 to 8) and the
+# plots read a day's 0 DTE and 1 DTE gamma: 2:30 PM CT, else 2:00 PM CT. Both
+# are before the 3:00 PM CT close. A backfilled day has only a 3:10 PM CT
+# snapshot, priced at the close, so those sections leave it out rather than
+# score it on a picture taken after the close (shared_dte_days).
+SNAP_CASCADE = ("14:30", "14:00")
 
 # Every time of day an analysis looks a snapshot up at. load_strike_data keeps
 # only the snapshots nearest these times, so a lookup at any other time would
@@ -441,6 +444,67 @@ def _nearest_timestamp(timestamps, day, target_time: str):
     return timestamps[best]
 
 
+def _snapshot_before_close(day_data: pd.DataFrame) -> pd.DataFrame | None:
+    """The day's snapshot at the first time in SNAP_CASCADE that has one."""
+    for clock in SNAP_CASCADE:
+        snapshot = find_nearest_snapshot(day_data, clock)
+        if snapshot is not None:
+            return snapshot
+    return None
+
+
+@dataclass(frozen=True)
+class SharedDay:
+    """A day of the set sections 6 to 8 and Plot 3 score, with the snapshot
+    of each mode read before the close (SNAP_CASCADE)."""
+
+    date: pd.Timestamp
+    settlement: float
+    snap_0dte: pd.DataFrame
+    snap_1dte: pd.DataFrame
+
+
+def shared_dte_days(
+    df_0dte: pd.DataFrame, df_1dte: pd.DataFrame
+) -> tuple[list[SharedDay], list]:
+    """The days sections 6 to 8 and Plot 3 read, and the days they leave out.
+
+    Of the days both modes have, a day is read when each mode has a snapshot
+    within reach of 2:30 or 2:00 PM CT, and left out otherwise, so every one
+    of those outputs covers the same days. Both lists run in date order. Each
+    section still skips a day of the set whose gamma profile is empty.
+    """
+    dates = sorted(set(df_0dte["date"].unique()) & set(df_1dte["date"].unique()))
+    days: list[SharedDay] = []
+    left_out = []
+    for date in dates:
+        day_0 = df_0dte[df_0dte["date"] == date]
+        snap_0 = _snapshot_before_close(day_0)
+        snap_1 = _snapshot_before_close(df_1dte[df_1dte["date"] == date])
+        if snap_0 is None or snap_1 is None:
+            left_out.append(date)
+        else:
+            days.append(
+                SharedDay(date, float(day_0["settlement"].iloc[0]), snap_0, snap_1)
+            )
+    return days, left_out
+
+
+def left_out_line(left_out: list) -> str:
+    """The line sections 6, 7 and 8 print for the days shared_dte_days leaves
+    out: their count, then up to 10 of their dates and a count of the rest."""
+    line = (
+        f"{len(left_out)} days left out: "
+        "no 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE"
+    )
+    if not left_out:
+        return line
+    shown = [f"{pd.Timestamp(date):%Y-%m-%d}" for date in left_out[:10]]
+    if len(left_out) > 10:
+        shown.append(f"+{len(left_out) - 10} more")
+    return f"{line} ({', '.join(shown)})"
+
+
 def _central_instant(day, clock: str) -> pd.Timestamp:
     """The instant `clock` (HH:MM) on `day` (a date or Timestamp) in MARKET_TZ."""
     hour, minute = (int(x) for x in clock.split(":"))
@@ -599,6 +663,7 @@ def analyze_settlement_gravity(df: pd.DataFrame) -> None:
             continue
 
         dists = pd.DataFrame(rows)
+        print(f"  n = {len(dists)} days\n")
 
         predictors = [
             ("Pos γ peak (pin)", "pos_peak_dist"),
@@ -645,8 +710,9 @@ def analyze_time_improvement(df: pd.DataFrame) -> None:
     dates = sorted(df["date"].unique())
 
     results = {}
+    by_day: dict[str, dict] = {}  # checkpoint -> {date: distance}
     for cp_name, cp_time in CHECKPOINTS.items():
-        dists = []
+        by_day[cp_name] = {}
         for date in dates:
             day_data = df[df["date"] == date]
             settlement = day_data["settlement"].iloc[0]
@@ -656,8 +722,9 @@ def analyze_time_improvement(df: pd.DataFrame) -> None:
             profile = compute_gamma_profile(snapshot)
             if not profile:
                 continue
-            dists.append(abs(settlement - profile["peak_gamma_strike"]))
+            by_day[cp_name][date] = abs(settlement - profile["peak_gamma_strike"])
 
+        dists = list(by_day[cp_name].values())
         if dists:
             results[cp_name] = {
                 "avg": np.mean(dists),
@@ -683,25 +750,30 @@ def analyze_time_improvement(df: pd.DataFrame) -> None:
             f"{r['within_10']:>7.0%} {r['within_20']:>7.0%} {r['n']:>4d}"
         )
 
-    # Check if accuracy improves over time
-    checkpoints = list(results.keys())
-    if len(checkpoints) >= 2:
-        first = results[checkpoints[0]]
-        last = results[checkpoints[-1]]
-        if last["avg"] < first["avg"]:
-            improvement = first["avg"] - last["avg"]
-            takeaway(
-                f"Gamma magnet improves by {improvement:.1f} pts from "
-                f"{checkpoints[0]} to {checkpoints[-1]}.\n"
-                "            The closer to expiration, the more predictive "
-                "peak gamma is for settlement."
-            )
-        else:
-            takeaway(
-                "Gamma magnet does NOT improve closer to expiration.\n"
-                "            Peak gamma may not be a reliable settlement "
-                "predictor in this dataset."
-            )
+    # Does accuracy improve from T-4hr to T-30min, the last checkpoint before
+    # the close? Both averages are taken over the days that have both
+    # readings, so they cover the same days.
+    first, last = "T-4hr (11:00 AM CT)", "T-30min (2:30 PM CT)"
+    shared = sorted(by_day[first].keys() & by_day[last].keys())
+    if not shared:
+        takeaway("No day has both a T-4hr and a T-30min reading")
+        return
+    first_avg = np.mean([by_day[first][date] for date in shared])
+    last_avg = np.mean([by_day[last][date] for date in shared])
+    over = f"\n            over the days with both readings (n={len(shared)}).\n"
+    if last_avg < first_avg:
+        takeaway(
+            f"Gamma magnet improves by {first_avg - last_avg:.1f} pts from "
+            f"{first} to {last},{over}"
+            "            The closer to expiration, the more predictive "
+            "peak gamma is for settlement."
+        )
+    else:
+        takeaway(
+            f"Gamma magnet does NOT improve from {first} to {last},{over}"
+            "            Peak gamma may not be a reliable settlement "
+            "predictor in this dataset."
+        )
 
 
 def analyze_directional_bias(df: pd.DataFrame) -> None:
@@ -1137,16 +1209,32 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
         print("  Accumulate more data, then re-run.")
         return
 
-    # Find common dates across all three datasets
-    date_sets = {mode: set(d["date"].unique()) for mode, d in datasets.items()}
-    common_dates = sorted(date_sets["0dte"] & date_sets["1dte"] & date_sets["combined"])
+    # The three modes are ranked on one set of days (shared_dte_days), and a
+    # day any mode cannot score is left out of all three.
+    days, left_out = shared_dte_days(datasets["0dte"], datasets["1dte"])
+    print(f"\n  {left_out_line(left_out)}")
 
-    if len(common_dates) < 3:
-        print(f"\n  Only {len(common_dates)} common dates across all 3 modes")
+    header_modes = ["0 DTE", "1 DTE", "Combined"]
+    mode_keys = ["0dte", "1dte", "combined"]
+    combined = datasets["combined"]
+    scored: list[tuple[float, dict[str, dict]]] = []  # (settlement, profiles)
+    for day in days:
+        # The combined rows hold the day's 0 DTE snapshot, so this finds one.
+        snap_combined = _snapshot_before_close(combined[combined["date"] == day.date])
+        profiles = {
+            "0dte": compute_gamma_profile(day.snap_0dte),
+            "1dte": compute_gamma_profile(day.snap_1dte),
+            "combined": compute_gamma_profile(snap_combined),
+        }
+        if all(profiles.values()):
+            scored.append((day.settlement, profiles))
+
+    if len(scored) < 3:
+        print(f"  Only {len(scored)} common dates across all 3 modes")
         print("  — need at least 3. Accumulate more data, then re-run.")
         return
 
-    print(f"\n  {len(common_dates)} common dates for comparison\n")
+    print(f"  {len(scored)} common dates for comparison\n")
 
     predictor_defs = [
         ("Prox-wt centroid", "prox_centroid"),
@@ -1156,58 +1244,23 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
 
     # Collect distances: {mode: {predictor_name: [dists]}}
     mode_results: dict[str, dict[str, list[float]]] = {
-        mode: {name: [] for name, _ in predictor_defs}
-        for mode in ("0dte", "1dte", "combined")
+        mode: {name: [] for name, _ in predictor_defs} for mode in mode_keys
     }
-    # Per-day winner tracking
-    day_winners: list[dict] = []
+    # Each day's winner by prox-centroid; the earlier mode wins a tie
+    day_winners: list[str] = []
 
-    for date in common_dates:
-        # Get settlement from 0dte data (same outcome for all modes)
-        day_0dte = datasets["0dte"][datasets["0dte"]["date"] == date]
-        settlement = float(day_0dte["settlement"].iloc[0])
-
-        day_best_mode = None
-        day_best_dist = float("inf")
-
-        for mode in ("0dte", "1dte", "combined"):
-            day_data = datasets[mode][datasets[mode]["date"] == date]
-            snapshot = None
-            for cp in SNAP_CASCADE:
-                snapshot = find_nearest_snapshot(day_data, cp)
-                if snapshot is not None:
-                    break
-            if snapshot is None:
-                continue
-
-            profile = compute_gamma_profile(snapshot)
-            if not profile:
-                continue
-
+    for settlement, profiles in scored:
+        for mode in mode_keys:
             for name, key in predictor_defs:
-                dist = abs(settlement - profile[key])
-                mode_results[mode][name].append(dist)
-
-            # Track per-day winner using prox-centroid
-            prox_dist = abs(settlement - profile["prox_centroid"])
-            if prox_dist < day_best_dist:
-                day_best_dist = prox_dist
-                day_best_mode = mode
-
-        if day_best_mode:
-            day_winners.append(
-                {
-                    "date": date,
-                    "winner": day_best_mode,
-                    "dist": day_best_dist,
-                }
-            )
+                mode_results[mode][name].append(abs(settlement - profiles[mode][key]))
+        prox_dists = {
+            mode: abs(settlement - profiles[mode]["prox_centroid"])
+            for mode in mode_keys
+        }
+        day_winners.append(min(prox_dists, key=prox_dists.get))
 
     # ── Comparison table ──
     subsection("Comparison: Avg distance to settlement (T-30min)")
-
-    header_modes = ["0 DTE", "1 DTE", "Combined"]
-    mode_keys = ["0dte", "1dte", "combined"]
 
     for pred_name, _ in predictor_defs:
         print(f"\n  {pred_name}:")
@@ -1224,11 +1277,7 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
         best_avg = float("inf")
 
         for mode_key, mode_label in zip(mode_keys, header_modes):
-            dists = mode_results[mode_key][pred_name]
-            if not dists:
-                print(f"  {mode_label:<12s}   (no data)")
-                continue
-            vals = np.array(dists)
+            vals = np.array(mode_results[mode_key][pred_name])
             avg = vals.mean()
             med = float(np.median(vals))
             w10 = (vals <= 10).mean()
@@ -1242,48 +1291,33 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
                 f"{w10:>4.0%} {w20:>4.0%} {n:>4d}"
             )
 
-        if best_mode_name:
-            print(f"  Best: {best_mode_name} ({best_avg:.1f} pts avg)")
+        print(f"  Best: {best_mode_name} ({best_avg:.1f} pts avg)")
 
     # ── Per-day winner breakdown ──
     subsection("Per-day winner (prox-weighted centroid)")
 
-    winner_counts = {"0dte": 0, "1dte": 0, "combined": 0}
-    for w in day_winners:
-        winner_counts[w["winner"]] += 1
-
     total = len(day_winners)
     for mode_key, mode_label in zip(mode_keys, header_modes):
-        count = winner_counts[mode_key]
-        pct = count / total if total > 0 else 0
-        print(f"  {mode_label:<12s}  won {count}/{total} days ({pct:.0%})")
+        count = day_winners.count(mode_key)
+        print(f"  {mode_label:<12s}  won {count}/{total} days ({count / total:.0%})")
 
     # ── Takeaway ──
-    # Determine overall best mode by prox-centroid avg
-    mode_avgs = {}
-    for mode_key, mode_label in zip(mode_keys, header_modes):
-        dists = mode_results[mode_key]["Prox-wt centroid"]
-        if dists:
-            mode_avgs[mode_label] = np.mean(dists)
-
-    if mode_avgs:
-        best_label = min(mode_avgs, key=mode_avgs.get)
-        best_val = mode_avgs[best_label]
-        runner_up = sorted(mode_avgs.items(), key=lambda x: x[1])
-        if len(runner_up) >= 2:
-            gap = runner_up[1][1] - runner_up[0][1]
-            takeaway(
-                f"{best_label} gamma is the best settlement predictor "
-                f"by prox-centroid ({best_val:.1f} pts avg, "
-                f"{gap:.1f} pts better than {runner_up[1][0]}).\n"
-                "            If 1 DTE wins, consider using tomorrow's "
-                "gamma profile for BWB placement."
-            )
-        else:
-            takeaway(
-                f"{best_label} gamma is the best settlement predictor "
-                f"({best_val:.1f} pts avg)."
-            )
+    # Rank the modes by prox-centroid avg; sorted keeps the earlier of a tie
+    ranked = sorted(
+        (
+            (mode_label, np.mean(mode_results[mode_key]["Prox-wt centroid"]))
+            for mode_key, mode_label in zip(mode_keys, header_modes)
+        ),
+        key=lambda x: x[1],
+    )
+    (best_label, best_val), (second_label, second_val) = ranked[:2]
+    takeaway(
+        f"{best_label} gamma is the best settlement predictor "
+        f"by prox-centroid ({best_val:.1f} pts avg, "
+        f"{second_val - best_val:.1f} pts better than {second_label}).\n"
+        "            If 1 DTE wins, consider using tomorrow's "
+        "gamma profile for BWB placement."
+    )
 
 
 def load_regime_context() -> pd.DataFrame:
@@ -1342,8 +1376,6 @@ def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
     section("7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?")
     print("  Identifying features that predict which gamma profile to trust\n")
 
-    # Both datasets (snapshot cascade: backfill has a 3:10 PM CT snapshot, cron
-    # has 2:30 PM CT)
     df_0dte = strike_data.get("0dte").rows
     df_1dte = strike_data.get("1dte").rows
 
@@ -1355,31 +1387,19 @@ def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
     tf = load_regime_context()
     tf_dates = set(tf["date"].values)
 
-    # Find common dates
-    dates_0 = set(df_0dte["date"].unique())
-    dates_1 = set(df_1dte["date"].unique())
-    common_dates = sorted(dates_0 & dates_1)
+    # The days sections 6 to 8 share, each read before the close
+    days, left_out = shared_dte_days(df_0dte, df_1dte)
+    print(f"  {left_out_line(left_out)}")
 
-    if len(common_dates) < 5:
-        print(f"  Only {len(common_dates)} common dates — need at least 5.")
+    if len(days) < 5:
+        print(f"  Only {len(days)} common dates — need at least 5.")
         return
 
     # Label each day and compute features
     rows = []
-    for date in common_dates:
-        day_0 = df_0dte[df_0dte["date"] == date]
-        day_1 = df_1dte[df_1dte["date"] == date]
-        settlement = float(day_0["settlement"].iloc[0])
-
-        # Find best available snapshot for each
-        snap_0, snap_1 = None, None
-        for cp in SNAP_CASCADE:
-            if snap_0 is None:
-                snap_0 = find_nearest_snapshot(day_0, cp)
-            if snap_1 is None:
-                snap_1 = find_nearest_snapshot(day_1, cp)
-        if snap_0 is None or snap_1 is None:
-            continue
+    for day in days:
+        date, settlement = day.date, day.settlement
+        snap_0, snap_1 = day.snap_0dte, day.snap_1dte
 
         prof_0 = compute_gamma_profile(snap_0)
         prof_1 = compute_gamma_profile(snap_1)
@@ -1862,30 +1882,20 @@ def backtest_composite_strategy(strike_data: StrikeDataByMode) -> None:
         print("  Insufficient 1 DTE data — skipping backtest.")
         return
 
-    dates_0 = set(df_0dte["date"].unique())
-    dates_1 = set(df_1dte["date"].unique())
-    common_dates = sorted(dates_0 & dates_1)
+    # The days sections 6 to 8 share, each read before the close
+    days, left_out = shared_dte_days(df_0dte, df_1dte)
+    print(f"  {left_out_line(left_out)}")
 
-    if len(common_dates) < 5:
-        print(f"  Only {len(common_dates)} common dates — need 5+.")
+    if len(days) < 5:
+        print(f"  Only {len(days)} common dates — need 5+.")
         return
 
     # ── Collect per-day profiles ──
     day_profiles: list[dict] = []
 
-    for date in common_dates:
-        day_0 = df_0dte[df_0dte["date"] == date]
-        day_1 = df_1dte[df_1dte["date"] == date]
-        settlement = float(day_0["settlement"].iloc[0])
-
-        snap_0, snap_1 = None, None
-        for cp in SNAP_CASCADE:
-            if snap_0 is None:
-                snap_0 = find_nearest_snapshot(day_0, cp)
-            if snap_1 is None:
-                snap_1 = find_nearest_snapshot(day_1, cp)
-        if snap_0 is None or snap_1 is None:
-            continue
+    for day in days:
+        date, settlement = day.date, day.settlement
+        snap_0, snap_1 = day.snap_0dte, day.snap_1dte
 
         prof_0 = compute_gamma_profile(snap_0)
         prof_1 = compute_gamma_profile(snap_1)
@@ -2218,14 +2228,9 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             error = prox_pred - settlement
 
             # Determine confidence tier from centroid disagreement
-            conf = "MEDIUM"  # default when no 1DTE data
+            conf = "MEDIUM"  # default when no 1DTE snapshot before the close
             if date in dates_1 and len(df_1dte) > 0:
-                day_1 = df_1dte[df_1dte["date"] == date]
-                snap_1 = None
-                for cp in SNAP_CASCADE:
-                    snap_1 = find_nearest_snapshot(day_1, cp)
-                    if snap_1 is not None:
-                        break
+                snap_1 = _snapshot_before_close(df_1dte[df_1dte["date"] == date])
                 if snap_1 is not None:
                     prof_1 = compute_gamma_profile(snap_1)
                     if prof_1:
@@ -2300,6 +2305,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
 
     cp_labels = []
     cp_avg_dists = []
+    cp_days = []  # each checkpoint has its own days
 
     for cp_name, cp_time in CHECKPOINTS.items():
         dists = []
@@ -2320,6 +2326,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             short = cp_name.split("(")[0].strip()
             cp_labels.append(short)
             cp_avg_dists.append(np.mean(dists))
+            cp_days.append(len(dists))
 
     if len(cp_labels) >= 2:
         fig, ax = plt.subplots(figsize=(9, 6))
@@ -2343,10 +2350,10 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             color=COLORS["cyan"],
         )
 
-        # Annotate each point
-        for _i, (label, val) in enumerate(zip(cp_labels, cp_avg_dists)):
+        # Annotate each point with its average distance and day count
+        for label, val, n_days in zip(cp_labels, cp_avg_dists, cp_days):
             ax.annotate(
-                f"{val:.1f}",
+                f"{val:.1f} (n={n_days})",
                 (label, val),
                 textcoords="offset points",
                 xytext=(0, 12),
@@ -2355,6 +2362,8 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                 color=COLORS["cyan"],
                 fontweight="bold",
             )
+        # Room above the highest point for its label, clear of the title
+        ax.set_ylim(top=max(cp_avg_dists) * 1.15)
 
         ax.set_xlabel("Time Checkpoint")
         ax.set_ylabel("Avg Distance to Settlement (pts)")
@@ -2387,29 +2396,18 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
         df_1dte_comp = pd.DataFrame()
 
     if len(df_1dte_comp) > 0 and df_1dte_comp["date"].nunique() >= 3:
-        dates_0 = set(df["date"].unique())
-        dates_1 = set(df_1dte_comp["date"].unique())
-        common_dates = sorted(dates_0 & dates_1)
+        # The days sections 6 to 8 share, each read before the close
+        common_days, _ = shared_dte_days(df, df_1dte_comp)
 
-        if len(common_dates) >= 5:
+        if len(common_days) >= 5:
             dists_always_0 = []
             dists_always_1 = []
             dists_composite = []
             composite_w10_list = []
 
-            for date in common_dates:
-                day_0 = df[df["date"] == date]
-                day_1 = df_1dte_comp[df_1dte_comp["date"] == date]
-                settlement = float(day_0["settlement"].iloc[0])
-
-                snap_0, snap_1 = None, None
-                for cp in SNAP_CASCADE:
-                    if snap_0 is None:
-                        snap_0 = find_nearest_snapshot(day_0, cp)
-                    if snap_1 is None:
-                        snap_1 = find_nearest_snapshot(day_1, cp)
-                if snap_0 is None or snap_1 is None:
-                    continue
+            for day in common_days:
+                settlement = day.settlement
+                snap_0, snap_1 = day.snap_0dte, day.snap_1dte
 
                 prof_0 = compute_gamma_profile(snap_0)
                 prof_1 = compute_gamma_profile(snap_1)
@@ -2464,7 +2462,8 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                     width=0.55,
                 )
 
-                # Value labels on bars
+                # Value labels on bars; every bar covers the same days
+                n_days = len(dists_always_0)
                 for bar, avg, w10 in zip(bars, avgs, w10_rates):
                     ax.text(
                         bar.get_x() + bar.get_width() / 2,
@@ -2479,7 +2478,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                     ax.text(
                         bar.get_x() + bar.get_width() / 2,
                         bar.get_height() / 2,
-                        f"+/-10: {w10:.0%}",
+                        f"+/-10: {w10:.0%}\nn={n_days}",
                         ha="center",
                         va="center",
                         fontsize=10,

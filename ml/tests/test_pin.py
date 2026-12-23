@@ -2964,3 +2964,481 @@ class TestRegimeContextKeepsCompleteDays:
 
         with pytest.raises(RuntimeError, match="the context read"):
             pin_analysis.analyze_dte_regime(pin_analysis.StrikeDataByMode())
+
+
+# ── Sections 1, 2 and 6 to 8 and the plots: the days each figure covers ──
+
+from matplotlib.axes import Axes
+
+from pin_analysis import (
+    StrikeData,
+    StrikeDataByMode,
+    analyze_dte_comparison,
+    analyze_dte_regime,
+    backtest_composite_strategy,
+    generate_plots,
+)
+
+#: The strikes of every made-up snapshot below.
+_SET_STRIKES = tuple(5770.0 + 10 * i for i in range(7))
+_SET_COLUMNS = [
+    "date",
+    "timestamp",
+    "strike",
+    "price",
+    "call_gamma_oi",
+    "put_gamma_oi",
+    "call_charm_oi",
+    "put_charm_oi",
+    "settlement",
+    "day_open",
+]
+#: The left-out line of sections 6, 7 and 8 after its day count.
+_LEFT_OUT = "days left out: no 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE"
+#: A row of section 6's tables: the mode, then the day count last.
+_MODE_ROW = re.compile(
+    r"^  (0 DTE|1 DTE|Combined) +[\d.]+ +[\d.]+ +\d+% +\d+% +(\d+)$", re.M
+)
+#: A row of a per-day table: its date first.
+_DAY_ROW = re.compile(r"^  (\d{4}-\d\d-\d\d) ", re.M)
+
+
+def _peak_snapshot(
+    day: str, clock: str, peak: float, settlement: float, gamma: float = 50.0
+) -> list[dict]:
+    """One snapshot at `clock` (Central) on `day`, its gamma all on `peak`.
+
+    Every peak and centroid of its gamma profile is then `peak`, its top-3
+    concentration is 100%, and with `gamma` 0 it has no profile at all.
+    """
+    return [
+        {
+            "date": pd.Timestamp(day),
+            "timestamp": _ct(day, clock),
+            "strike": strike,
+            "price": 5800.0,
+            "call_gamma_oi": gamma if strike == peak else 0.0,
+            "put_gamma_oi": 0.0,
+            "call_charm_oi": 0.0,
+            "put_charm_oi": 0.0,
+            "settlement": settlement,
+            "day_open": settlement,
+        }
+        for strike in _SET_STRIKES
+    ]
+
+
+def _serve_modes(monkeypatch, days: dict) -> StrikeDataByMode:
+    """Serve made-up 0 DTE, 1 DTE and combined rows through load_strike_data.
+
+    `days` maps a date to (settlement, 0 DTE snapshots, 1 DTE snapshots), a
+    snapshot being (Central clock, peak strike) or (clock, peak, gamma). The
+    combined rows are both modes' rows in the read's order. The regime
+    context has no day.
+    """
+    rows: dict[str, list[dict]] = {"0dte": [], "1dte": []}
+    for day, (settlement, *by_mode) in days.items():
+        for mode, snapshots in zip(("0dte", "1dte"), by_mode, strict=True):
+            for clock, peak, *gamma in snapshots:
+                rows[mode] += _peak_snapshot(day, clock, peak, settlement, *gamma)
+    frames = {mode: pd.DataFrame(r, columns=_SET_COLUMNS) for mode, r in rows.items()}
+    frames["combined"] = pd.concat([frames["0dte"], frames["1dte"]]).sort_values(
+        ["date", "timestamp", "strike"], kind="stable", ignore_index=True
+    )
+    monkeypatch.setattr(
+        pin_analysis,
+        "load_strike_data",
+        lambda mode: StrikeData(frames[mode], len(frames[mode])),
+    )
+    monkeypatch.setattr(
+        pin_analysis,
+        "load_regime_context",
+        lambda: pd.DataFrame({"date": pd.to_datetime([])}),
+    )
+    return StrikeDataByMode()
+
+
+@pytest.fixture
+def drawn(monkeypatch, tmp_path) -> dict[str, list[tuple]]:
+    """What the plots draw, saved under tmp_path.
+
+    For each scatter, bar, annotate and text call, its positional arguments
+    and its label (None without one), by method. Each call still draws.
+    """
+    calls: dict[str, list[tuple]] = {}
+    for name in ("scatter", "bar", "annotate", "text"):
+        calls[name] = []
+        original = getattr(Axes, name)
+
+        def record(self, *args, _name=name, _original=original, **kw):
+            calls[_name].append((args, kw.get("label")))
+            return _original(self, *args, **kw)
+
+        monkeypatch.setattr(Axes, name, record)
+    monkeypatch.setattr(pin_analysis, "PLOT_DIR", tmp_path)
+    return calls
+
+
+#: A day with only a 3:10 PM CT snapshot in both modes, as a backfilled day
+#: has, and a day read at 2:30 PM CT in 0 DTE whose 1 DTE rows are all after
+#: the close. The second's 1 DTE gamma sits on its 0 DTE peak: read, it would
+#: make the day's Plot 1 tier HIGH.
+_AFTER_CLOSE = "2026-03-04"
+_LATE_1DTE = "2026-03-06"
+#: The six other days are read at 2:30 PM CT in both modes and settle at 5800.
+#: 0 DTE gamma sits 10 pts away on each; 1 DTE gamma on the settlement (1 DTE
+#: wins the day) or 30 pts away (0 DTE wins).
+_BEFORE_CLOSE_DAYS = {
+    "2026-03-02": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+    "2026-03-03": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+    _AFTER_CLOSE: (5800.0, [("15:10", 5770.0)], [("15:10", 5770.0)]),
+    "2026-03-05": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+    _LATE_1DTE: (5790.0, [("14:30", 5810.0)], [("15:10", 5810.0)]),
+    "2026-03-09": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+    "2026-03-10": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+    "2026-03-11": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+}
+_SCORED_DAYS = [
+    "2026-03-02",
+    "2026-03-03",
+    "2026-03-05",
+    "2026-03-09",
+    "2026-03-10",
+    "2026-03-11",
+]
+
+
+class TestTheDaySetIsReadBeforeTheClose:
+    """Sections 6, 7 and 8 and Plot 3 score one set of days: those with a 0 DTE
+    and a 1 DTE snapshot within reach of 2:30 or 2:00 PM CT. Each section names
+    the days the set leaves out on one line, and on no other."""
+
+    LINE = f"  2 {_LEFT_OUT} ({_AFTER_CLOSE}, {_LATE_1DTE})"
+
+    @pytest.fixture
+    def strike_data(self, monkeypatch) -> StrikeDataByMode:
+        return _serve_modes(monkeypatch, _BEFORE_CLOSE_DAYS)
+
+    def _left_out_on_its_line_only(self, out: str) -> None:
+        assert self.LINE in out.splitlines()
+        for day in (_AFTER_CLOSE, _LATE_1DTE):
+            assert out.count(day) == 1, day
+
+    def test_section_6_ranks_all_three_modes_on_the_set(self, strike_data, capsys):
+        analyze_dte_comparison(strike_data)
+        out = capsys.readouterr().out
+
+        self._left_out_on_its_line_only(out)
+        assert "  6 common dates for comparison" in out.splitlines()
+        rows = _MODE_ROW.findall(out)
+        assert len(rows) == 9  # three predictors, three modes each
+        assert {(mode, int(n)) for mode, n in rows} == {
+            ("0 DTE", 6),
+            ("1 DTE", 6),
+            ("Combined", 6),
+        }
+        assert re.findall(r"won \d+/(\d+) days", out) == ["6", "6", "6"]
+
+    def test_section_7_scores_the_set(self, strike_data, capsys):
+        analyze_dte_regime(strike_data)
+        out = capsys.readouterr().out
+
+        self._left_out_on_its_line_only(out)
+        assert "  3 days 0 DTE won, 3 days 1 DTE won (out of 6)" in out.splitlines()
+        assert _DAY_ROW.findall(out) == _SCORED_DAYS
+
+    def test_section_8_scores_the_set(self, strike_data, capsys):
+        backtest_composite_strategy(strike_data)
+        out = capsys.readouterr().out
+
+        self._left_out_on_its_line_only(out)
+        lines = out.splitlines()
+        assert "  Always 0 DTE prox-centroid:  avg 10.0 pts, 100% within ±10" in lines
+        assert "  Always 1 DTE prox-centroid:  avg 15.0 pts, 50% within ±10" in lines
+        assert "  Beat baseline on 0/6 days (0%)" in lines
+        assert _DAY_ROW.findall(out) == _SCORED_DAYS
+
+    def test_plot_3_draws_the_set_and_labels_each_bar_with_its_day_count(
+        self, strike_data, drawn
+    ):
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        [(bars, _)] = drawn["bar"]
+        assert list(bars[1]) == pytest.approx([10.0, 15.0, 10.0])
+        hit_rates = [a[2] for a, _ in drawn["text"] if a[2].startswith("+/-10")]
+        assert hit_rates == [
+            "+/-10: 100%\nn=6",
+            "+/-10: 50%\nn=6",
+            "+/-10: 100%\nn=6",
+        ]
+
+    def test_plot_1_gives_a_day_with_no_1dte_snapshot_before_the_close_medium(
+        self, strike_data, drawn
+    ):
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        errors = {label.split()[0]: list(args[0]) for args, label in drawn["scatter"]}
+        # The late day misses settlement by 20 pts, every other day by 10.
+        assert errors["HIGH"] == pytest.approx([10.0, 10.0, 10.0])
+        assert sorted(errors["MEDIUM"]) == pytest.approx([10.0, 10.0, 10.0, 20.0])
+        assert "LOW" not in errors
+
+    def test_plot_2_labels_each_checkpoint_with_its_day_count(self, strike_data, drawn):
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        labels = [a[0] for a, _ in drawn["annotate"] if a[0] != "lower is better"]
+        # 2:30 PM CT: the six days and the late day (10 and 20 pts off).
+        # 3:00 PM CT: the backfilled-shape day's 3:10 PM CT snapshot, 30 off.
+        assert labels == ["11.4 (n=7)", "30.0 (n=1)"]
+
+
+class TestASetTooSmallAfterTheLeftOutDays:
+    """Each section's minimum number of days applies to the days it scores."""
+
+    #: Two days read at 2:30 PM CT, three with only a 3:10 PM CT snapshot.
+    DAYS = {
+        "2026-03-02": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+        "2026-03-03": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+        "2026-03-04": (5800.0, [("15:10", 5810.0)], [("15:10", 5800.0)]),
+        "2026-03-05": (5800.0, [("15:10", 5810.0)], [("15:10", 5800.0)]),
+        "2026-03-06": (5800.0, [("15:10", 5810.0)], [("15:10", 5800.0)]),
+    }
+    LINE = f"  3 {_LEFT_OUT} (2026-03-04, 2026-03-05, 2026-03-06)"
+
+    def test_section_6(self, monkeypatch, capsys):
+        analyze_dte_comparison(_serve_modes(monkeypatch, self.DAYS))
+        lines = capsys.readouterr().out.splitlines()
+
+        assert self.LINE in lines
+        assert "  Only 2 common dates across all 3 modes" in lines
+
+    def test_section_7(self, monkeypatch, capsys):
+        analyze_dte_regime(_serve_modes(monkeypatch, self.DAYS))
+        lines = capsys.readouterr().out.splitlines()
+
+        assert self.LINE in lines
+        assert "  Only 2 common dates — need at least 5." in lines
+
+    def test_section_8(self, monkeypatch, capsys):
+        backtest_composite_strategy(_serve_modes(monkeypatch, self.DAYS))
+        lines = capsys.readouterr().out.splitlines()
+
+        assert self.LINE in lines
+        assert "  Only 2 common dates — need 5+." in lines
+
+    def test_plot_3(self, monkeypatch, capsys, drawn):
+        strike_data = _serve_modes(monkeypatch, self.DAYS)
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        assert "Skipped pin_composite.png (< 5 common dates)" in capsys.readouterr().out
+        assert drawn["bar"] == []
+
+
+class TestADayReadAt2PmIsScored:
+    """A day with a 2:00 PM CT snapshot and none at 2:30 PM is scored at 2:00
+    PM, not at its 3:10 PM CT snapshot, in both modes."""
+
+    TWO_PM = "2026-03-09"
+    DAYS = {
+        "2026-03-02": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+        "2026-03-03": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+        "2026-03-04": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+        "2026-03-05": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+        "2026-03-06": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+        TWO_PM: (
+            5800.0,
+            [("14:00", 5820.0), ("15:10", 5770.0)],
+            [("14:00", 5790.0), ("15:10", 5770.0)],
+        ),
+    }
+
+    def _row(self, out: str) -> list[str]:
+        [row] = [
+            line for line in out.splitlines() if line.startswith(f"  {self.TWO_PM}")
+        ]
+        return row.split()
+
+    def test_section_6_scores_it_and_leaves_no_day_out(self, monkeypatch, capsys):
+        analyze_dte_comparison(_serve_modes(monkeypatch, self.DAYS))
+        out = capsys.readouterr().out
+
+        # With no day left out, the line has no list of dates.
+        assert f"  0 {_LEFT_OUT}" in out.splitlines()
+        assert {(m, int(n)) for m, n in _MODE_ROW.findall(out)} == {
+            ("0 DTE", 6),
+            ("1 DTE", 6),
+            ("Combined", 6),
+        }
+
+    def test_section_7_scores_it_at_2_pm(self, monkeypatch, capsys):
+        analyze_dte_regime(_serve_modes(monkeypatch, self.DAYS))
+
+        # winner, 0 DTE distance, 1 DTE distance: 5820 and 5790 against 5800
+        assert self._row(capsys.readouterr().out)[1:4] == ["1dte", "20.0", "10.0"]
+
+    def test_section_8_scores_it_at_2_pm(self, monkeypatch, capsys):
+        backtest_composite_strategy(_serve_modes(monkeypatch, self.DAYS))
+
+        # anchor, its distance, the 0 DTE and the 1 DTE distances
+        row = self._row(capsys.readouterr().out)
+        assert row[4:8] == ["5820", "20.0", "20.0", "10.0"]
+
+
+class TestSection6RanksTheModesOnTheSameDays:
+    def test_a_day_one_mode_cannot_score_leaves_all_three_modes(
+        self, monkeypatch, capsys
+    ):
+        """A day of the set whose 0 DTE snapshot has no gamma has no 0 DTE
+        profile. It has its snapshots, so it is not on the left-out line, but
+        no mode of section 6 scores it: all three rank on the same days."""
+        days = {
+            "2026-03-02": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+            "2026-03-03": (5800.0, [("14:30", 5810.0)], [("14:30", 5830.0)]),
+            "2026-03-04": (5800.0, [("14:30", 5810.0, 0.0)], [("14:30", 5800.0)]),
+            "2026-03-05": (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)]),
+        }
+
+        analyze_dte_comparison(_serve_modes(monkeypatch, days))
+        out = capsys.readouterr().out
+
+        assert f"  0 {_LEFT_OUT}" in out.splitlines()
+        assert "  3 common dates for comparison" in out.splitlines()
+        assert {(m, int(n)) for m, n in _MODE_ROW.findall(out)} == {
+            ("0 DTE", 3),
+            ("1 DTE", 3),
+            ("Combined", 3),
+        }
+
+
+class TestTheLeftOutLine:
+    def test_twelve_left_out_days_print_ten_dates_then_the_rest_as_a_count(
+        self, monkeypatch, capsys
+    ):
+        dates = [f"{d:%Y-%m-%d}" for d in pd.bdate_range("2026-03-02", periods=15)]
+        read = (5800.0, [("14:30", 5810.0)], [("14:30", 5800.0)])
+        late = (5800.0, [("15:10", 5810.0)], [("15:10", 5800.0)])
+        days = {day: read for day in dates[:3]} | {day: late for day in dates[3:]}
+
+        analyze_dte_comparison(_serve_modes(monkeypatch, days))
+        out = capsys.readouterr().out
+
+        shown = ", ".join(dates[3:13])
+        assert f"  12 {_LEFT_OUT} ({shown}, +2 more)" in out.splitlines()
+        for day in dates[13:]:
+            assert day not in out
+
+    @pytest.mark.parametrize(
+        ("n", "line"),
+        [
+            (0, f"0 {_LEFT_OUT}"),
+            (1, f"1 {_LEFT_OUT} (2026-03-02)"),
+            (
+                10,
+                f"10 {_LEFT_OUT} (2026-03-02, 2026-03-03, 2026-03-04, 2026-03-05, "
+                "2026-03-06, 2026-03-09, 2026-03-10, 2026-03-11, 2026-03-12, "
+                "2026-03-13)",
+            ),
+            (
+                11,
+                f"11 {_LEFT_OUT} (2026-03-02, 2026-03-03, 2026-03-04, 2026-03-05, "
+                "2026-03-06, 2026-03-09, 2026-03-10, 2026-03-11, 2026-03-12, "
+                "2026-03-13, +1 more)",
+            ),
+        ],
+    )
+    def test_the_line_lists_at_most_ten_dates_in_order(self, n, line):
+        dates = list(pd.bdate_range("2026-03-02", periods=n))
+
+        assert pin_analysis.left_out_line(dates) == line
+
+
+#: Section 1's and 2's days (settlement 5800), each a list of snapshots
+#: (Central clock, peak strike). Two days have a T-4hr and a T-30min reading,
+#: one has a T-4hr reading only and one a T-30min reading only; the first also
+#: has a Final snapshot on the settlement.
+_HORIZON_DAYS = {
+    "2026-03-02": [("11:00", 5830.0), ("14:30", 5810.0), ("15:00", 5800.0)],
+    "2026-03-03": [("11:00", 5780.0), ("14:30", 5790.0)],
+    "2026-03-04": [("11:00", 5800.0)],
+    "2026-03-05": [("14:30", 5830.0)],
+}
+
+
+def _horizon_frame(days: dict) -> pd.DataFrame:
+    rows = [
+        row
+        for day, snapshots in days.items()
+        for clock, peak in snapshots
+        for row in _peak_snapshot(day, clock, peak, 5800.0)
+    ]
+    return pd.DataFrame(rows, columns=_SET_COLUMNS)
+
+
+class TestSection1CountsTheDaysOfEachCheckpoint:
+    def test_each_checkpoint_prints_its_day_count(self, capsys):
+        analyze_settlement_gravity(_horizon_frame(_HORIZON_DAYS))
+        out = capsys.readouterr().out
+
+        blocks = re.split(r"^  --- (.+) ---$", out, flags=re.M)
+        counts = {
+            name: re.findall(r"^  n = (\d+) days$", body, re.M)
+            for name, body in zip(blocks[1::2], blocks[2::2], strict=True)
+        }
+        assert counts == {
+            "T-4hr (11:00 AM CT)": ["3"],
+            "T-2hr (1:00 PM CT)": [],
+            "T-1hr (2:00 PM CT)": [],
+            "T-30min (2:30 PM CT)": ["3"],
+            "Final snapshot": ["1"],
+        }
+
+
+class TestSection2ComparesT4hrWithT30minOnSharedDays:
+    """The takeaway's endpoints are T-4hr and T-30min, the last checkpoint
+    before the close, whatever other checkpoints have data, and both averages
+    cover the days that have both readings."""
+
+    def test_the_improvement_is_over_the_days_with_both(self, capsys):
+        analyze_time_improvement(_horizon_frame(_HORIZON_DAYS))
+        lines = capsys.readouterr().out.splitlines()
+
+        # Shared days: 30 and 20 pts at T-4hr, 10 and 10 at T-30min.
+        assert (
+            "  TAKEAWAY: Gamma magnet improves by 15.0 pts from T-4hr (11:00 AM CT) "
+            "to T-30min (2:30 PM CT)," in lines
+        )
+        assert "            over the days with both readings (n=2)." in lines
+
+    def test_no_improvement_is_over_the_days_with_both_too(self, capsys):
+        days = {
+            # 10 pts at T-4hr, 30 at T-30min
+            "2026-03-02": [("11:00", 5810.0), ("14:30", 5830.0)],
+            # each alone would make T-30min look better than T-4hr
+            "2026-03-03": [("11:00", 5770.0)],
+            "2026-03-04": [("14:30", 5800.0)],
+        }
+
+        analyze_time_improvement(_horizon_frame(days))
+        lines = capsys.readouterr().out.splitlines()
+
+        assert (
+            "  TAKEAWAY: Gamma magnet does NOT improve from T-4hr (11:00 AM CT) "
+            "to T-30min (2:30 PM CT)," in lines
+        )
+        assert "            over the days with both readings (n=1)." in lines
+
+    def test_with_no_day_having_both_it_says_so_and_gives_no_figure(self, capsys):
+        days = {
+            "2026-03-04": [("11:00", 5800.0)],
+            "2026-03-05": [("14:30", 5830.0), ("15:00", 5800.0)],
+        }
+
+        analyze_time_improvement(_horizon_frame(days))
+        out = capsys.readouterr().out
+
+        assert (
+            "  TAKEAWAY: No day has both a T-4hr and a T-30min reading"
+            in out.splitlines()
+        )
+        assert "Gamma magnet" not in out
