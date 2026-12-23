@@ -1146,6 +1146,8 @@ class TestSaveSectionFindings:
     def test_findings_are_written_in_an_exploratory_run(
         self, root, db, monkeypatch, capsys
     ):
+        # The real environment holds secrets; none may collide with the run's record.
+        monkeypatch.setattr("research_ledger.redact.secret_values", lambda: {})
         monkeypatch.setitem(
             registry.STUDIES,
             "findings-demo",

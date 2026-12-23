@@ -42,6 +42,20 @@ def demo_study_is_registered(monkeypatch: pytest.MonkeyPatch) -> None:
     register(monkeypatch, SLUG)
 
 
+def no_secrets(patches: pytest.MonkeyPatch) -> None:
+    """The real environment holds secrets; none may collide with a run's record.
+
+    A value of `REDACTION_MIN_LENGTH` characters or more that appears in the
+    study slug, the argv, the host name or a git head would refuse the run.
+    """
+    patches.setattr("research_ledger.redact.secret_values", lambda: {})
+
+
+@pytest.fixture(autouse=True)
+def no_secrets_in_a_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    no_secrets(monkeypatch)
+
+
 # ── what a test starts with ─────────────────────────────────────────────────
 
 
@@ -117,6 +131,7 @@ def module_run_id() -> str:
     so it registers its own slug, and undoes that when it is done.
     """
     with pytest.MonkeyPatch.context() as patches:
+        no_secrets(patches)
         study = registry.Study(
             slug=MODULE_SLUG, entry_files=(), modules=(), make_targets=()
         )
