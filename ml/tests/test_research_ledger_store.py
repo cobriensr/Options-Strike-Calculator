@@ -860,8 +860,7 @@ def test_read_env_files_parses_quotes_export_and_comments(
         "  SPACED  =  five  \n"
         "EMPTY=\n"
         "EQUALS=a=b=c\n"
-        "not a variable line\n"
-        "1BAD=nope\n"
+        "1LEADING=digit\n"
         "OVERRIDDEN=from-env\n",
         encoding="utf-8",
     )
@@ -878,6 +877,7 @@ def test_read_env_files_parses_quotes_export_and_comments(
         "SPACED": "five",
         "EMPTY": "",
         "EQUALS": "a=b=c",
+        "1LEADING": "digit",
         "OVERRIDDEN": "from-local",
     }
     assert pairs[-1] == ("OVERRIDDEN", "from-local")  # .env.local comes after .env
@@ -1221,6 +1221,107 @@ def test_read_env_files_splits_lines_only_where_python_dotenv_does(read_env):
     assert read_env(f"K={value}\nNEXT=after\n") == [("K", value), ("NEXT", "after")]
 
 
+# Each case: one line of a file, then the pairs it gives. A key is read by
+# python-dotenv 1.2.4's grammar: `'quoted key'`, or any run of characters that
+# are not `=`, `#` or whitespace, after an optional `export` and horizontal
+# whitespace (a tab counts).
+_KEY_LINES = [
+    pytest.param("FOO.BAR=dot-value", [("FOO.BAR", "dot-value")], id="a dot"),
+    pytest.param("FOO-BAR=dash-value", [("FOO-BAR", "dash-value")], id="a dash"),
+    pytest.param("1LEADING=digit-value", [("1LEADING", "digit-value")], id="a digit"),
+    pytest.param(
+        "'QUOTED KEY'=quoted-value",
+        [("QUOTED KEY", "quoted-value")],
+        id="a single-quoted key",
+    ),
+    pytest.param(
+        "'EQ=KEY'=equals-value",
+        [("EQ=KEY", "equals-value")],
+        id="a quoted key holds an equals sign",
+    ),
+    pytest.param(
+        "'HASH#KEY'  =  hash-value",
+        [("HASH#KEY", "hash-value")],
+        id="a quoted key holds a hash and spaces surround the equals sign",
+    ),
+    pytest.param(
+        '"DQ"=double-value',
+        [('"DQ"', "double-value")],
+        id="a double quote is part of an unquoted key",
+    ),
+    pytest.param(
+        "export\tTAB=tab-value", [("TAB", "tab-value")], id="a tab after export"
+    ),
+    pytest.param(
+        "export   SPACES=spaces-value",
+        [("SPACES", "spaces-value")],
+        id="several spaces after export",
+    ),
+    pytest.param(
+        "export 'QUOTED EXPORT'=quoted-export-value",
+        [("QUOTED EXPORT", "quoted-export-value")],
+        id="export before a quoted key",
+    ),
+    pytest.param(
+        "export=plain-value",
+        [("export", "plain-value")],
+        id="export with no whitespace after it is the key",
+    ),
+    pytest.param(
+        "exportFOO=joined-value",
+        [("exportFOO", "joined-value")],
+        id="export joined to the key is part of the key",
+    ),
+    pytest.param("FOO", [], id="a key with no equals sign has no value"),
+    pytest.param("FOO \t ", [], id="a bare key then trailing whitespace"),
+    pytest.param("FOO   # a note", [], id="a bare key then a comment"),
+    pytest.param("FOO#BAR=baz-value", [], id="a hash ends an unquoted key"),
+    pytest.param("export FOO", [], id="a bare exported key"),
+    pytest.param("export", [], id="export alone is a bare key"),
+    pytest.param("export # a note", [], id="export then a comment"),
+]
+
+
+@pytest.mark.parametrize("line, pairs", _KEY_LINES)
+def test_read_env_files_reads_keys_as_python_dotenv_does(read_env, line, pairs):
+    assert read_env(f"BEFORE=first-value\n{line}\nAFTER=last-value\n") == [
+        ("BEFORE", "first-value"),
+        *pairs,
+        ("AFTER", "last-value"),
+    ]
+
+
+# Lines python-dotenv 1.2.4 cannot read as a binding or a comment. Each holds
+# `zqxj`, and the message must not hold it, nor any other word of the line.
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param("zqxj some words", id="words with no equals sign"),
+        pytest.param("zqxj zqxj=quartz", id="text after a bare key"),
+        pytest.param("'zqxj=quartz", id="a quoted key that never closes"),
+        pytest.param("''=zqxj", id="an empty quoted key"),
+        pytest.param("'zqxj'b=quartz", id="text after a quoted key"),
+        pytest.param("export =zqxj", id="export, whitespace, then an equals sign"),
+        pytest.param("=zqxj", id="an equals sign with no key"),
+        pytest.param("export \t", id="export, whitespace, then nothing"),
+    ],
+)
+def test_read_env_files_raises_for_a_line_python_dotenv_cannot_read(read_env, line):
+    with pytest.raises(LedgerUnavailable) as raised:
+        read_env(f"BEFORE=fine-value\n{line}\n", ".env.local")
+
+    message = str(raised.value)
+    assert ".env.local" in message
+    assert "line 2" in message
+    for word in ("zqxj", "quartz", "words", "export", "fine-value"):
+        assert word not in message
+
+
+def test_read_env_files_reads_an_odd_looking_value_that_still_parses(read_env):
+    # One key and a value that holds spaces and an equals sign: dotenv reads it.
+    assert read_env("zqxj=1 zqxj BAR=quartz\n") == [("zqxj", "1 zqxj BAR=quartz")]
+
+
 def test_open_store_reads_credentials_that_carry_inline_comments(
     monkeypatch, tmp_path, no_git_above, real_open_store
 ):
@@ -1230,6 +1331,25 @@ def test_open_store_reads_credentials_that_carry_inline_comments(
         'R2_ACCESS_KEY_ID="file-id" # the key id\n'
         "R2_SECRET_ACCESS_KEY='file-secret' # the secret\n"
         "R2_BUCKET_FULLTAPE=file-bucket # the private bucket\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    ledger = rl_store.open_store()
+
+    assert real_open_store == [("https://file.example", "file-id", "file-secret")]
+    assert ledger.bucket == "file-bucket"
+
+
+def test_open_store_reads_credentials_under_the_keys_dotenv_reads(
+    monkeypatch, tmp_path, no_git_above, real_open_store
+):
+    leave_the_test_run(monkeypatch)
+    (tmp_path / ".env.local").write_text(
+        "export\tR2_ENDPOINT_URL=https://file.example\n"
+        "'R2_ACCESS_KEY_ID' = 'file-id'\n"
+        "export   R2_SECRET_ACCESS_KEY=file-secret\n"
+        "'R2_BUCKET_FULLTAPE'=file-bucket\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)

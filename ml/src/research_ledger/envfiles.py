@@ -15,8 +15,19 @@ A linked worktree whose main checkout cannot be found is an error
 that matter most live in the main checkout's files, and a redaction that missed
 them would say nothing.
 
-A value is read, one line at a time, as `python-dotenv` 1.2.4 reads it
-(`dotenv/parser.py`):
+A file is read one line at a time, as `python-dotenv` 1.2.4 reads it
+(`dotenv/parser.py`). A key is what that parser takes: after an optional
+`export` and horizontal whitespace (a tab counts), either `'quoted'` (any text
+but a quote, so spaces and `=` are allowed) or a run with no `=`, `#` or
+whitespace, so `FOO.BAR`, `FOO-BAR` and `1ST` are keys. No narrower test of a
+name is made anywhere in this package: a variable this module skipped would be a
+secret that redaction never knew. A key with no `=` has no value (`FOO`,
+`FOO # note`) and gives no pair. A line that is blank, a comment, or `export` and
+a comment, is skipped. Any other line that python-dotenv cannot read as a binding
+(`just some words`, `'a'b=1`, `=x`, `export =x`) raises `LedgerUnavailable`
+naming the file and the line number, never any of its text.
+
+A value is read as follows:
 
 - Unquoted: cut at the first whitespace followed by `#`. A `#` with no
   whitespace before it stays (`a#b`, `#abc`); after `=` and whitespace, a `#`
@@ -50,7 +61,13 @@ from pathlib import Path
 
 from . import constants
 
-_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Mirrors python-dotenv 1.2.4, `dotenv/parser.py`: `_export`, `_single_quoted_key`
+# and `_unquoted_key`. A key is `'quoted'` (any text but a quote, so spaces and
+# `=` are allowed) or a run with no `=`, `#` or whitespace (so `FOO.BAR`, `FOO-BAR`
+# and `1ST` are keys), after an optional `export` and horizontal whitespace.
+_EXPORT_RE = re.compile(r"(?:export[^\S\r\n]+)?")
+_QUOTED_KEY_RE = re.compile(r"'([^']+)'")
+_UNQUOTED_KEY_RE = re.compile(r"([^=\#\s]+)")
 _NEWLINE_RE = re.compile(r"\r\n|\n|\r")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*")
 # What may follow a closing quote: nothing, or a comment.
@@ -74,17 +91,19 @@ def read_env_files() -> list[tuple[str, str]]:
     """Every `NAME=value` pair of up to four files, in precedence order.
 
     The main checkout's `.env` and `.env.local` come first, then this
-    checkout's (`constants.REPO_ROOT`). A missing file adds nothing. Parsing
-    is `KEY=VALUE` with an optional `export `; blank lines and whole-line `#`
-    comments are skipped; a value is read as python-dotenv 1.2.4 reads it (the
-    module docstring has the rules): an inline comment is cut, and a quoted
+    checkout's (`constants.REPO_ROOT`). A missing file adds nothing. A line
+    is read as python-dotenv 1.2.4 reads it (the module docstring has the
+    rules): its key may be quoted or hold any character but `=`, `#` and
+    whitespace, after an optional `export`; blank lines and whole-line `#`
+    comments are skipped; an inline comment is cut from a value; and a quoted
     value that decoding changes gives two pairs, as written and then decoded,
     which is why `redact.secret_values()` knows both.
 
     Raises `LedgerUnavailable` in a linked worktree whose main checkout cannot
-    be found (`_main_checkout`), and for a quoted value that does not close on
-    its line or has text after its closing quote (`_value_forms`; a multi-line
-    value is not supported).
+    be found (`_main_checkout`), for a line python-dotenv cannot read as a
+    binding or a comment (`_unreadable`), and for a quoted value that does not
+    close on its line or has text after its closing quote (`_value_forms`; a
+    multi-line value is not supported).
     """
     root = constants.REPO_ROOT
     folders = [root]
@@ -151,6 +170,14 @@ def _unavailable(message: str) -> Exception:
     return LedgerUnavailable(message)
 
 
+def _unreadable(number: int, file_name: str) -> Exception:
+    """The refusal for a line python-dotenv cannot read: its place, never its text."""
+    return _unavailable(
+        f"line {number} of {file_name} is not blank, a comment or a binding that "
+        "python-dotenv can read, so it cannot be read"
+    )
+
+
 def _same_folder(first: Path, second: Path) -> bool:
     """Compare two folders by real path and case, as Windows drive letters differ."""
     return os.path.normcase(os.path.realpath(first)) == os.path.normcase(
@@ -159,18 +186,27 @@ def _same_folder(first: Path, second: Path) -> bool:
 
 
 def _parse(text: str, file_name: str) -> Iterator[tuple[str, str]]:
-    """The pairs of one file's text; `file_name` only names an unreadable line."""
+    """The pairs of one file's text; `file_name` only names a line it refuses."""
     for number, raw in enumerate(_NEWLINE_RE.split(text), start=1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        # Only the left end is stripped: `export` and whitespace with nothing
+        # after it is an unreadable line to python-dotenv, but `export` alone is a key.
+        line = raw.lstrip()
+        if not line:
             continue
-        if line.startswith("export "):
-            line = line.removeprefix("export ").lstrip()
-        name, separator, value = line.partition("=")
-        name = name.strip()
-        if not separator or not _NAME_RE.fullmatch(name):
-            continue
-        forms = _value_forms(value)
+        start = _EXPORT_RE.match(line).end()  # the group is optional: it always matches
+        if line[start : start + 1] == "#":
+            continue  # a comment, or `export` then a comment
+        key_re = _QUOTED_KEY_RE if line[start : start + 1] == "'" else _UNQUOTED_KEY_RE
+        key = key_re.match(line, start)
+        if key is None:
+            raise _unreadable(number, file_name)
+        name = key.group(1)
+        rest = line[key.end() :].lstrip()
+        if rest[:1] != "=":
+            if rest[:1] not in ("", "#"):
+                raise _unreadable(number, file_name)
+            continue  # a key with no value (`FOO`, `FOO # note`), as dotenv reads it
+        forms = _value_forms(rest[1:])
         if forms is None:
             raise _unavailable(
                 f"the quoted value of {name} in {file_name}, line {number}, does "
@@ -195,7 +231,7 @@ def _value_forms(raw: str) -> list[str] | None:
     of python-dotenv 1.2.4 that this follows: an unquoted value is cut at
     whitespace plus `#` and is not decoded; `K= # note` is empty.
     """
-    value = raw.lstrip()  # `_parse` has already stripped the line's right end
+    value = raw.strip()
     if raw[:1].isspace() and value[:1] == "#":
         return [""]
     quoted = _QUOTED_RES.get(value[:1])

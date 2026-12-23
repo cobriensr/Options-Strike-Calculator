@@ -532,6 +532,47 @@ def test_secret_values_holds_both_forms_of_an_escaped_file_value(monkeypatch, tm
     )
 
 
+def test_secret_values_holds_a_value_under_any_key_dotenv_reads(monkeypatch, tmp_path):
+    # A key like these is read by python-dotenv, so a study that loads its
+    # secrets with it holds the value; a reader that skipped the line would
+    # leave the value out of redaction.
+    (tmp_path / ".env.local").write_text(
+        "DB.PASSWORD=dotted-secret-aaaa\n"
+        "'SERVICE TOKEN'=quoted-key-secret-bbbb\n"
+        "export\tTAB_SECRET=after-a-tab-secret-cccc\n"
+        "9LEADING_KEY=digit-key-secret-dddd\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", {})
+
+    secrets = redact.secret_values()
+
+    assert secrets == {
+        "dotted-secret-aaaa": "DB.PASSWORD",
+        "quoted-key-secret-bbbb": "SERVICE TOKEN",
+        "after-a-tab-secret-cccc": "TAB_SECRET",
+        "digit-key-secret-dddd": "9LEADING_KEY",
+    }
+    assert redact.redact("a dotted-secret-aaaa b quoted-key-secret-bbbb", secrets) == (
+        "a [redacted:DB.PASSWORD] b [redacted:SERVICE TOKEN]"
+    )
+
+
+def test_secret_values_raises_for_a_line_no_reader_can_parse(monkeypatch, tmp_path):
+    (tmp_path / ".env.local").write_text(
+        "FINE=fine-value\nzqxj some words\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", {})
+
+    with pytest.raises(LedgerUnavailable, match=r"\.env\.local") as raised:
+        redact.secret_values()
+
+    assert "line 2" in str(raised.value)
+    assert "zqxj" not in str(raised.value)
+
+
 def test_secret_values_raises_for_an_env_file_value_that_does_not_close(
     monkeypatch, tmp_path
 ):
