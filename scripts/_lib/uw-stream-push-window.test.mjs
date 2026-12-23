@@ -70,7 +70,7 @@ const ZERO = '0'.repeat(40);
 
 /** The two windows, as a refusal words them. */
 const WINDOWS =
-  '16:00–16:45 CT on a weekday, or from Friday 16:00 to Sunday 16:45 CT';
+  '16:00 to 16:45 CT on a weekday, or from Friday 16:00 to Sunday 16:45 CT';
 
 /** What a refusal's last line says about the override. */
 const OVERRIDE_RULE =
@@ -459,6 +459,9 @@ describe('main', () => {
       expect(output).toContain(WINDOWS);
       expect(output).not.toContain('rebase');
       expectEndsWithOverride(output);
+      // A Windows PowerShell 5.1 console on an OEM code page garbles a non-ASCII
+      // character: the refusal is ASCII, as the nightly one and the hook's are.
+      expect(output).toMatch(/^[\n -~]*$/);
     });
 
     it.each([

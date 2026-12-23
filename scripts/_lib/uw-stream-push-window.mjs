@@ -138,9 +138,13 @@ function clock(msIntoDay) {
   return `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
 }
 
-/** Both windows, in one phrase. */
+/**
+ * Both windows, in one phrase. ASCII only ("to", not an en dash): a Windows
+ * PowerShell 5.1 console on an OEM code page prints a non-ASCII character
+ * garbled, and the nightly refusal and the hook's header are ASCII too.
+ */
 function windows() {
-  return `${clock(BREAK_OPENS)}–${clock(BREAK_CLOSES)} CT on a weekday, or from Friday ${clock(BREAK_OPENS)} to Sunday ${clock(BREAK_CLOSES)} CT`;
+  return `${clock(BREAK_OPENS)} to ${clock(BREAK_CLOSES)} CT on a weekday, or from Friday ${clock(BREAK_OPENS)} to Sunday ${clock(BREAK_CLOSES)} CT`;
 }
 
 /** The last line of every refusal. */
