@@ -944,8 +944,10 @@ describe('git push through the real hook', () => {
   // The hook's node process gets a fixed clock (NODE_OPTIONS and FIXED_NOW_MS
   // in hookedPush below): the only way to run the unchanged entry inside or
   // outside the window whatever the time of day. The hook runs the uw-stream
-  // guard as well; every change here is outside uw-stream/, so it lets each
-  // push through, and pre-push.test.mjs covers the two guards together.
+  // guard as well. No change here is under uw-stream/, so that guard lets each
+  // push through, except where git cannot tell what the push changes (the
+  // unfetched remote below): outside its push window it refuses that one too.
+  // pre-push.test.mjs covers the two guards together.
   let work;
   let base;
   let remote;
@@ -1097,6 +1099,11 @@ describe('git push through the real hook', () => {
     const result = hookedPush(`${branch}:main`);
 
     expect(result.status).not.toBe(0);
+    // The uw-stream guard refuses this push as well, with the same advice, so
+    // the nightly guard's own refusal is pinned by its prefix.
+    expect(result.stderr).toContain(
+      'nightly-push-window: origin has commits this clone has not fetched',
+    );
     expect(result.stderr).toContain('git fetch origin');
     expect(result.stderr).toContain(theirs);
     expect(remoteRef('refs/heads/main')).toContain(theirs);

@@ -20,7 +20,7 @@
  * Which paths a push changes, and which pushes are checked (only a push to
  * main: the Railway `nightly` service deploys from its source branch, main),
  * come from scripts/_lib/pushed-paths.mjs, shared with the uw-stream push
- * guard that joins it. It counts every pushed commit, a merge's changes
+ * guard that runs beside it. It counts every pushed commit, a merge's changes
  * against its first parent included, so a merge of main into a branch cannot
  * carry an image file past the guard; a refusal over a push with a merge says
  * to rebase instead. When that module cannot tell what a push changes, the
