@@ -14,7 +14,9 @@ tests/fixtures/pin_analysis_golden.json (`--out PATH` writes elsewhere).
 A script, not a test: pytest collects only test_*.py. It reads no database
 and no .env. Every read and write main() reaches is patched by run_main, and
 before the module is imported, psycopg2's connect, utils.load_env and
-utils.save_section_findings are swapped for stubs that stop the script.
+utils.save_section_findings are swapped for stubs that stop the script. The
+scenarios run inside ledger_fakes.offline_ledger, so a study that opens a research
+run writes to an in-memory ledger and reads no .env file.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ def main() -> None:
 
         utils.load_env = utils.save_section_findings = _refuse
 
+        import ledger_fakes
         import pin_fixtures
 
         import pin_analysis
@@ -77,16 +80,19 @@ def main() -> None:
             raise SystemExit(f"imported the wrong module: {pin_analysis.__file__}")
 
         goldens = {}
-        for name in pin_fixtures.GOLDEN_SCENARIOS:
-            with tempfile.TemporaryDirectory() as plot_dir:
-                result = pin_fixtures.run_golden_scenario(
-                    pin_analysis, name, Path(plot_dir)
+        # A study that opens a research run reaches an in-memory ledger, not R2 or
+        # the .env files, and may attach a plot from the temporary folder.
+        with ledger_fakes.offline_ledger((Path(tempfile.gettempdir()),)):
+            for name in pin_fixtures.GOLDEN_SCENARIOS:
+                with tempfile.TemporaryDirectory() as plot_dir:
+                    result = pin_fixtures.run_golden_scenario(
+                        pin_analysis, name, Path(plot_dir)
+                    )
+                goldens[name] = result
+                print(
+                    f"{name}: {len(result['stdout']):,} chars of stdout, "
+                    f"{len(result['findings'])} findings, {len(result['plots'])} plots"
                 )
-            goldens[name] = result
-            print(
-                f"{name}: {len(result['stdout']):,} chars of stdout, "
-                f"{len(result['findings'])} findings, {len(result['plots'])} plots"
-            )
 
     args.out.write_text(
         json.dumps(goldens, indent=1, ensure_ascii=False) + "\n",
