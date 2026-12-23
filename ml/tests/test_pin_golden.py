@@ -2,12 +2,17 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of 52eefedae, which reads every checkpoint on
-the Central clock and labels them in Central time. Against the goldens before
-it, only the four checkpoint labels and the KEY FINDINGS clock line (2:30 PM
-CT) moved: every figure, finding and plot value is the same, because the
-fixture stores each standard-time day's snapshots at their market-clock time.
-Before that commit the goldens came from 78558a63c, which ranks section 4's
+captured from pin_analysis.py as of f6c540eb3, which scores sections 6 to 8
+and Plot 3 on one set of days, those with a 0 DTE and a 1 DTE snapshot at 2:30
+or 2:00 PM CT, and names the days it leaves out; prints each checkpoint's day
+count in section 1; compares T-4hr with T-30min over the days with both in
+section 2's takeaway; and labels Plots 2 and 3 with their day counts. Against
+the goldens before it, only those lines, sections 6 to 8 and Plot 3's bars
+moved: sections 3 to 5, the key findings, the findings and the data of Plots 1
+and 2 are the same. Before that commit the goldens came from 52eefedae, which
+reads every checkpoint on the Central clock and labels them in Central time,
+and against the goldens before it moved only the four checkpoint labels and the
+KEY FINDINGS clock line; before that from 78558a63c, which ranks section 4's
 "Best" and takeaway over the days every row shares and prints the Best line
 after the shared-days table; before that from e36cab697, which
 widened the name column of section 4's tables to the longest label and renamed
@@ -28,16 +33,16 @@ of ml/data/pin_0dte is read and nothing is written outside tmp_path.
 The goldens come from capture_pin_goldens.py, which runs the same scenarios on
 the module as of a named commit, never the working tree. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 52eefedae
+    .venv/Scripts/python tests/capture_pin_goldens.py f6c540eb3
 
-Re-capture from the module at 52eefedae whenever golden_days or
+Re-capture from the module at f6c540eb3 whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
 --plot; 1DTE rows on two days only. Sixteen dates, with days whose snapshots
 are late only, morning only (nothing near any lookup time), after the close
-(reached only by the last 0 vs 1 DTE fallback, 3:15 PM CT), tied at a lookup
-time, or zero gamma, and a date with only 1DTE rows. The fake serves the
+(left out of sections 6 to 8 and Plot 3, as the late-only day is), tied at a
+lookup time, or zero gamma, and a date with only 1DTE rows. The fake serves the
 streamed read in chunks of at most 37 rows, so days and snapshots straddle
 chunk boundaries.
 
@@ -60,7 +65,7 @@ GOLDEN = json.loads(
     )
 )
 
-#: The golden day whose snapshots only the 3:15 PM CT fallback reaches.
+#: The golden day with snapshots at 11:00 AM and 3:20 PM CT only, after the close.
 AFTER_CLOSE_DATE = "2026-03-23"
 
 
@@ -101,7 +106,7 @@ def test_the_full_scenario_reaches_the_dte_sections():
     """The goldens are only a check if sections 6 to 8 and the plots ran."""
     stdout = GOLDEN["all_1dte_with_plots"]["stdout"]
 
-    assert "14 common dates for comparison" in stdout
+    assert "11 common dates for comparison" in stdout
     assert "Per-day winner (prox-weighted centroid)" in stdout
     assert "CV accuracy:" in stdout
     assert "Strategy summary" in stdout
@@ -153,12 +158,15 @@ def test_the_time_decay_chart_is_titled_by_its_y_axis(tmp_path):
     assert (tmp_path / "pin_time_decay.png").exists()
 
 
-def test_the_after_close_day_reaches_sections_7_and_8():
-    """Its snapshots are found only at 15:15, the last step of SNAP_CASCADE."""
+def test_the_after_close_day_is_only_on_the_left_out_line_of_sections_7_and_8():
+    """It has no snapshot at 2:30 or 2:00 PM CT, so neither section scores it:
+    each names it on its left-out line and on no other."""
     sections = split_sections(GOLDEN["all_1dte_with_plots"]["stdout"])
 
     for title in (
         "7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?",
         "8. COMPOSITE STRATEGY BACKTEST",
     ):
-        assert AFTER_CLOSE_DATE in sections[title], title
+        naming = [ln for ln in sections[title].splitlines() if AFTER_CLOSE_DATE in ln]
+        assert len(naming) == 1, title
+        assert naming[0].startswith("  3 days left out: no 2:30 or 2:00 PM CT"), title
