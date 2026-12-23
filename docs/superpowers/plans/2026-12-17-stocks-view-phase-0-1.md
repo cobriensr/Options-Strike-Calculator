@@ -3394,16 +3394,18 @@ export function HistoryPanel(props: {
 **Behaviour:**
 
 - **`RecentList`** sits under `LookupBox` (spec "The Recent list").
-  - It is a list labelled "Recent lookups" of buttons for the newest `RECENT_ROW_MAX` entries. Each shows the ticker and `formatLookupAge`. Its accessible name adds the company name ("KO, The Coca-Cola Company, 2 h ago").
+  - It is a list labelled "Recent lookups" of buttons for the newest `RECENT_ROW_MAX` entries. Each shows the ticker and `formatLookupAge`. Its accessible name adds the company name ("KO, The Coca-Cola Company, 2 h ago"), except when the name is the ticker itself (after the FMP purge, decision 29), which isn't repeated: "EXBK, 25 min ago". The panel's entries follow the same rule.
   - Ages are measured against `useNowMinute()`, so they move on once a minute while the view is open.
   - The open symbol's button has `aria-current="true"`. A click calls `onPick`.
   - After them, once there is any entry, a "History · N" button (N the count of entries) with `aria-haspopup="dialog"` and `aria-expanded` opens `HistoryPanel`.
   - `'error'` shows the entries it has (this visit's lookups), then "Recent lookups unavailable" in muted text. No entries and no error renders nothing.
 - **`HistoryPanel`** is a `role="dialog"` with `aria-modal="true"`, labelled "Lookup history", with `useFocusTrap` while it is open. `useFocusTrap` cycles Tab only, so the panel owns its start focus, Escape and the return of focus.
-  - Focus starts in its search box, labelled "Search history". The list below shows the entries `matchesHistory` keeps, newest first, `HISTORY_PAGE` at a time, then a "Show 20 more" button while more match. Changing the query goes back to the first page.
-  - Each entry: a button with the ticker, the name and `formatLookupAge` that calls `onPick` and then `onClose(true)`; and a ✕ button labelled "Remove {ticker} from history" that calls `onRemove`. After a remove, focus moves to the next entry's pick button, or the search box when none is left.
+  - Focus starts in its search box, labelled "Search history". The list below shows the entries `matchesHistory` keeps, newest first, `HISTORY_PAGE` at a time, then a "Show 20 more" button while more match. Changing the query goes back to the first page. Each opening starts with an empty query on the first page (owner, 2026-12-23).
+  - After "Show 20 more", focus moves to the first new entry's pick button, since the button itself goes away on the last page (owner, 2026-12-23).
+  - Each entry: a button with the ticker, the name and `formatLookupAge` that calls `onPick` and then `onClose(true)`; and a ✕ button labelled "Remove {ticker} from history" that calls `onRemove`. After a remove, focus moves to the pick button of the entry that takes its place, which may come up from the next page; when the removed entry was the last match, to the entry before it; and when none is left, to the search box (owner, 2026-12-23).
   - No match reads "No past lookups match '{query}'". `removeError` shows "Couldn't remove {symbol}" in the panel, and in the row when the panel is closed.
-  - Escape or a Close button calls `onClose(true)`, and `RecentList` returns focus to the History button. A click outside calls `onClose(false)` and leaves focus where the click put it, so a click in the lookup box lands there. Below 640 px wide it takes the screen's width.
+  - Escape or a Close button calls `onClose(true)`, and `RecentList` returns focus to the History button. A click outside calls `onClose(false)` and leaves focus where the click put it, so a click in the lookup box lands there.
+  - Below 640 px wide it is a full-width sheet fixed to the bottom of the screen, at most 88% of the screen's height, with its list scrolling inside. So it opens in view however tall the row above it has wrapped: with five saved calls (Phase 5) the row reaches about 280 px on a 390 × 844 phone, and a panel opened under it would start below the fold (owner, 2026-12-23).
   - `'error'` shows the entries it has, then "Recent lookups unavailable".
 
 - [ ] **Step 1: Write the failing tests:**
@@ -3415,11 +3417,14 @@ export function HistoryPanel(props: {
   - `row: no entries and no error renders nothing, and no History button`.
   - `panel: opens from the History button as an aria-modal dialog with focus in the search box; Escape closes it and focus returns to the button`.
   - `panel: a click in the lookup box closes it and leaves focus in the box`.
-  - `panel: 45 entries show 20, "Show 20 more" shows 40, then 45 with no button`.
+  - `panel: 45 entries show 20, "Show 20 more" shows 40 with focus on the 21st, then 45 with focus on the 41st and no button`.
+  - `panel: closed after searching "coca" and paging on, it reopens with an empty query on the first page`.
+  - `row and panel: an entry whose name is its ticker reads "EXBK, 25 min ago", not "EXBK, EXBK, 25 min ago"`.
   - `panel: "coca" finds KO by name and "pe" finds PEP by ticker; a new query goes back to the first page`.
   - `panel: "zzz" reads "No past lookups match 'zzz'"`.
   - `panel: picking KO calls onPick('KO') and closes the panel`.
-  - `panel: the ✕ "Remove KO from history" calls onRemove('KO'), and focus moves to the next entry`.
+  - `panel: the ✕ "Remove KO from history" calls onRemove('KO'), and focus moves to the entry that takes KO's place`.
+  - `panel: removing the 20th of 45 moves focus to the entry that came up from the next page; removing the last match moves it to the one before; removing the only match moves it to the search box`.
   - `panel: removeError 'KO' shows "Couldn't remove KO", and the row shows it when the panel is closed`.
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-list.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
@@ -3574,6 +3579,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `a metric opens with Enter and closes with Escape, focus restored`.
   - `axe scan of each of the 11 tabs has no violations`, scoped as in `options-alerts.spec.ts`.
   - `axe scan with the History panel open has no violations`.
+  - `on a 390 × 844 viewport the open History panel sits fully in view, fixed to the bottom` (its bounding box inside the viewport).
 - [ ] **Step 2: Run them.** `npm run test:e2e -- e2e/stocks.spec.ts`. Expected: PASS.
 - [ ] **Step 3: Gate and commit:** `test(stocks): Add the owner-path E2E for the Stocks view`.
 
