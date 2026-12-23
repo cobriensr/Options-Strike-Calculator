@@ -36,6 +36,8 @@ const {
   mockFetchSchedule,
   mockFetchStored,
   mockRefresh,
+  shortBarRoots,
+  mockRepairShortBars,
 } = vi.hoisted(() => ({
   mockUwFetch: vi.fn(),
   mockCronGuard: vi.fn(),
@@ -43,6 +45,8 @@ const {
   mockFetchSchedule: vi.fn(),
   mockFetchStored: vi.fn(),
   mockRefresh: vi.fn(),
+  shortBarRoots: [] as string[],
+  mockRepairShortBars: vi.fn(),
 }));
 
 vi.mock('../_lib/api-helpers.js', () => ({
@@ -63,10 +67,19 @@ vi.mock('../_lib/futures-volume-refresh.js', () => ({
   refreshFrontMonthVolumes: mockRefresh,
 }));
 
+// The short-bar pass has its own test file; here, only how the cron feeds
+// it and reports what it returns. No root by default, so the other tests
+// see no pass: no schedule read and no UW call for it.
+vi.mock('../_lib/futures-short-bars.js', () => ({
+  SHORT_BAR_ROOTS: shortBarRoots,
+  repairShortBars: mockRepairShortBars,
+}));
+
 import handler from '../cron/backfill-futures-gaps.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import { AXIOM_TOP_LEVEL_KEYS } from '../_lib/axiom-fields.js';
 import { formatMicrosIso, parseUwTimeMicros } from '../_lib/uw-time.js';
 
 // ── Fixtures ──────────────────────────────────────────────
@@ -209,6 +222,12 @@ beforeEach(() => {
     inserted: 1,
   }));
   mockFetchSchedule.mockImplementation(defaultSchedule);
+  shortBarRoots.length = 0;
+  mockRepairShortBars.mockResolvedValue({
+    roots: [],
+    pages: 0,
+    stop: 'complete',
+  });
 });
 
 afterEach(() => {
@@ -2355,5 +2374,614 @@ describe('backfill-futures-gaps order-flow pass', () => {
       'Cron backfill-futures-gaps returned status error',
       cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
     );
+  });
+});
+
+// ── Short-bar pass (uw-stream tier 2, F1) ─────────────────
+
+const NOW_MS = Date.parse(NOW);
+/**
+ * The CME trade dates of the window's open minutes: the window opens Sat
+ * 19:00 CDT (closed), the session opens Sun 17:00 CDT (09-28's date), and
+ * it ends Tue 19:00 CDT, inside 09-30's session.
+ */
+const WINDOW_DATES = ['2026-09-28', '2026-09-29', '2026-09-30'];
+const SHORT_READ_WARNING = 'backfill-futures-gaps: short-bar UW read failed';
+const SHORT_BACKUP_WARNING =
+  'backfill-futures-gaps: short-bar R2 backup failed';
+const KEY_ES = `futures-short-bars/2026-09-30/${NOW_MS}/ES.jsonl`;
+const KEY_NQ = `futures-short-bars/2026-09-30/${NOW_MS}/NQ.jsonl`;
+
+const ES_CANDLE = {
+  [candlesPath('ESZ6')]: [candle('2026-09-29T14:05:00Z', 7745, 100)],
+};
+const NQ_CANDLE = {
+  [candlesPath('NQZ6')]: [candle('2026-09-29T14:10:00Z', 26_000, 50)],
+};
+
+/** One root's result as `repairShortBars` returns it. */
+function shortResult(root: string, over: Record<string, unknown> = {}) {
+  return {
+    root,
+    flagged: 0,
+    setAside: 0,
+    rewritten: 0,
+    unchanged: 0,
+    unreached: 0,
+    guardSkipped: 0,
+    backupKey: null,
+    uwError: null,
+    failure: null,
+    ...over,
+  };
+}
+
+/** The Sentry warnings raised with `message`, as their options. */
+function warningsOf(message: string): unknown[] {
+  return vi
+    .mocked(Sentry.captureMessage)
+    .mock.calls.filter((c) => c[0] === message)
+    .map((c) => c[1]);
+}
+
+/** 5,000 candles (UW's row cap) from `start`: they reach back no further. */
+function cappedCandles(start: string) {
+  const ms = Date.parse(start);
+  return Array.from({ length: 5000 }, (_, i) =>
+    candle(new Date(ms + i * 60_000).toISOString(), 7700, 10),
+  );
+}
+
+describe('backfill-futures-gaps short-bar pass', () => {
+  it('runs after the OHLC pass and before the flow pass, with each root’s picked minutes, the window, a 300-page budget and the run start', async () => {
+    shortBarRoots.push('ES');
+    mockSql
+      .mockResolvedValueOnce([ES_GAP])
+      .mockResolvedValueOnce([{}]) // OHLC insert
+      .mockResolvedValueOnce([]); // NULL-flow scan
+    routeUw({
+      [candlesPath('ESZ6')]: [
+        candle('2026-09-29T14:05:00Z', 7745, 100),
+        candle('2026-09-29T14:40:00Z', 7750, 40),
+      ],
+    });
+
+    await run();
+
+    expect(mockRepairShortBars).toHaveBeenCalledTimes(1);
+    expect(mockRepairShortBars).toHaveBeenCalledWith(
+      'test-uw-key',
+      [
+        {
+          root: 'ES',
+          picked: [
+            {
+              contract: 'ESZ6',
+              row: expect.objectContaining({
+                ts: '2026-09-29T14:05:00.000Z',
+                volume: 100,
+              }),
+            },
+            {
+              contract: 'ESZ6',
+              row: expect.objectContaining({
+                ts: '2026-09-29T14:40:00.000Z',
+                volume: 40,
+              }),
+            },
+          ],
+        },
+      ],
+      { startMs: Date.parse(WINDOW_START), endMs: Date.parse(WINDOW_END) },
+      { pagesLeft: 300, deadlineMs: NOW_MS + 540_000 },
+      NOW_MS,
+    );
+    const order = (i: number) => mockSql.mock.invocationCallOrder[i]!;
+    const flowScan = mockSql.mock.calls.findIndex((_, i) =>
+      sqlText(i).includes('buy_volume IS NULL'),
+    );
+    const pass = mockRepairShortBars.mock.invocationCallOrder[0]!;
+    expect(order(insertCalls()[0]!)).toBeLessThan(pass);
+    expect(pass).toBeLessThan(order(flowScan));
+    // Its schedule is for the window's trade dates; the candles the OHLC
+    // pass loaded are not loaded again.
+    expect(mockFetchSchedule).toHaveBeenLastCalledWith(
+      'ES',
+      WINDOW_DATES,
+      'cron',
+    );
+    expect(
+      mockUwFetch.mock.calls.filter((c) => c[1] === candlesPath('ESZ6')),
+    ).toHaveLength(1);
+  });
+
+  it('leaves the flow pass the pages it did not use: after 300, the flow pass stops at 300', async () => {
+    shortBarRoots.push('ES');
+    mockRepairShortBars.mockResolvedValue({
+      roots: [shortResult('ES', { flagged: 900, unreached: 900 })],
+      pages: 300,
+      stop: 'budget',
+    });
+    mockSql
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        nullFlowRow('NQ', '2026-09-29T13:00:00Z', 10, true),
+      ]);
+    let id = 1;
+    mockUwFetch.mockImplementation(async (_key: string, path: string) => {
+      if (path === candlesPath('ESZ6')) return ES_CANDLE[path];
+      if (path === candlesPath('NQZ6')) {
+        return [candle('2026-09-29T13:00:00Z', 26_000, 50)];
+      }
+      if (path.startsWith(tradesPrefix('NQZ6'))) {
+        const us = parseUwTimeMicros(olderThan(path))! - 2n;
+        return [print(id++, formatMicrosIso(us), 1, 'buy')];
+      }
+      throw new Error(`unexpected UW path ${path}`);
+    });
+
+    const res = await run();
+
+    expect(tradesCalls('NQZ6')).toHaveLength(300);
+    expect(res._json).toMatchObject({
+      flow_pages: 300,
+      short_pages: 300,
+      short_stop: 'budget',
+    });
+  });
+
+  it.each([
+    [540_000, ['ES']],
+    [539_999, ['ES', 'NQ']],
+  ])(
+    'asks for no new root’s minutes once %d ms have passed since the run began, roots in FUTURES_ROOTS order',
+    async (elapsedMs, asked) => {
+      // Listed out of order: the pass still takes ES first.
+      shortBarRoots.push('NQ', 'ES');
+      mockSql.mockResolvedValueOnce([]);
+      routeUw({ ...ES_CANDLE, ...NQ_CANDLE });
+      mockFetchSchedule.mockImplementation(
+        async (product: string, dates: readonly string[]) => {
+          if (product === 'ES') vi.setSystemTime(NOW_MS + elapsedMs);
+          return defaultSchedule(product, dates);
+        },
+      );
+
+      await run();
+
+      expect(scheduledProducts()).toEqual(asked);
+      expect(mockFetchStored.mock.calls.map((c) => c[0])).toEqual(asked);
+      expect(
+        (mockRepairShortBars.mock.calls[0]![1] as Array<{ root: string }>).map(
+          (i) => i.root,
+        ),
+      ).toEqual(asked);
+    },
+  );
+
+  it.each([
+    [
+      'a candle load',
+      () =>
+        routeUw({
+          [candlesPath('ESZ6')]: new Error('UW API 502: down'),
+          ...NQ_CANDLE,
+        }),
+      1,
+    ],
+    [
+      'its volume refresh',
+      () => {
+        mockRefresh.mockImplementation(
+          async (_key: string, product: string) => {
+            if (product === 'ES') throw new Error('UW API 502: down');
+            return { contracts: [FRONT[product]!], offered: 1, inserted: 1 };
+          },
+        );
+        routeUw(NQ_CANDLE);
+      },
+      0,
+    ],
+  ])(
+    'skips a root that failed %s in the OHLC pass: no second read, no second report',
+    async (_what, arrange, esCandleLoads) => {
+      shortBarRoots.push('ES', 'NQ');
+      arrange();
+      mockSql.mockResolvedValueOnce([ES_GAP]);
+
+      const res = await run();
+
+      expect(mockRefresh.mock.calls.map((c) => c[1])).toEqual(['ES', 'NQ']);
+      expect(
+        mockUwFetch.mock.calls.filter((c) => c[1] === candlesPath('ESZ6')),
+      ).toHaveLength(esCandleLoads);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(warningsOf(SHORT_READ_WARNING)).toEqual([]);
+      expect(
+        (mockRepairShortBars.mock.calls[0]![1] as Array<{ root: string }>).map(
+          (i) => i.root,
+        ),
+      ).toEqual(['NQ']);
+      // ES's gap failed; NQ's short-bar reads came back: one of two.
+      expect(res._json).toMatchObject({ status: 'partial' });
+    },
+  );
+
+  describe.each([
+    [
+      'a candle load',
+      () => routeUw({ [candlesPath('ESZ6')]: new Error('UW API 502: down') }),
+      /^UW API 502: down$/,
+      /^ES flow: UW API 502: down$/,
+      () => {
+        // Loaded again by the flow pass, not served from a memo.
+        expect(
+          mockUwFetch.mock.calls.filter((c) => c[1] === candlesPath('ESZ6')),
+        ).toHaveLength(2);
+      },
+    ],
+    [
+      'the volume refresh',
+      () => {
+        mockRefresh.mockRejectedValue(new Error('UW API 502: down'));
+        routeUw({});
+      },
+      /^UW API 502: down$/,
+      /^ES volume refresh: UW API 502: down$/,
+      () => {
+        // Refreshed again by the flow pass, not served from a memo.
+        expect(mockRefresh).toHaveBeenCalledTimes(2);
+      },
+    ],
+    [
+      'the depth check',
+      () =>
+        routeUw({
+          [candlesPath('ESZ6')]: cappedCandles('2026-09-29T15:00:00Z'),
+        }),
+      /depth truncated/,
+      /^ES flow: UW candles for ESZ6: depth truncated/,
+      () => {
+        // The load itself succeeded and is kept; the check runs again.
+        expect(
+          mockUwFetch.mock.calls.filter((c) => c[1] === candlesPath('ESZ6')),
+        ).toHaveLength(1);
+      },
+    ],
+  ])(
+    'a short-bar read that fails on %s',
+    (_what, arrange, cause, flowFailure, readAgain) => {
+      it('is one Sentry warning naming the root and short_read_failures 1; the root is not failed and the run stays success', async () => {
+        shortBarRoots.push('ES');
+        mockSql.mockResolvedValueOnce([]);
+        arrange();
+
+        const res = await run();
+
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+        expect(warningsOf(SHORT_READ_WARNING)).toEqual([
+          expect.objectContaining({
+            level: 'warning',
+            tags: {
+              cron: 'backfill-futures-gaps',
+              symbol: 'ES',
+              pass: 'short',
+            },
+            extra: { root: 'ES', error: expect.stringMatching(cause) },
+          }),
+        ]);
+        expect(mockRepairShortBars).not.toHaveBeenCalled();
+        expect(res._json).toMatchObject({
+          status: 'success',
+          message: 'no gaps',
+          short_read_failures: 1,
+        });
+        expect(res._json).not.toHaveProperty('failures');
+      });
+
+      it('leaves the root to the flow pass, which reads it again and fails it as today', async () => {
+        shortBarRoots.push('ES');
+        mockSql
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([
+            nullFlowRow('ES', '2026-09-29T14:01:00Z', 10, true),
+          ]);
+        arrange();
+
+        const res = await run();
+
+        expect(warningsOf(SHORT_READ_WARNING)).toHaveLength(1);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        readAgain();
+        expect(res._json).toMatchObject({
+          status: 'error',
+          failures: [expect.stringMatching(flowFailure)],
+          short_read_failures: 1,
+        });
+      });
+    },
+  );
+
+  it.each([
+    [
+      'the stored-decision read',
+      () =>
+        mockFetchStored.mockRejectedValue(new Error('connection terminated')),
+    ],
+    [
+      'the schedule read (a decision write)',
+      () =>
+        mockFetchSchedule.mockRejectedValue(new Error('connection terminated')),
+    ],
+  ])(
+    'a database error in %s fails the root by name, and with no gaps and no NULL flow the run reports error',
+    async (_what, arrange) => {
+      shortBarRoots.push('ES');
+      mockSql.mockResolvedValueOnce([]);
+      arrange();
+
+      const res = await run();
+
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'connection terminated' }),
+        expect.objectContaining({
+          tags: { cron: 'backfill-futures-gaps', symbol: 'ES', pass: 'short' },
+        }),
+      );
+      expect(warningsOf(SHORT_READ_WARNING)).toEqual([]);
+      expect(mockUwFetch).not.toHaveBeenCalledWith(
+        expect.anything(),
+        candlesPath('ESZ6'),
+      );
+      expect(mockRepairShortBars).not.toHaveBeenCalled();
+      expect(res._json).toMatchObject({
+        status: 'error',
+        failures: ['ES short: connection terminated'],
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron backfill-futures-gaps returned status error',
+        cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+      );
+    },
+  );
+
+  it('a Saturday 06:00 UTC run asks the schedule for no trade date after Friday’s session', async () => {
+    // Window: Wed 09-30 00:00 UTC (Tue 19:00 CDT, 09-30's session) to Sat
+    // 10-03 00:00 UTC (Fri 19:00 CDT, after Friday's close).
+    vi.setSystemTime(new Date('2026-10-03T06:00:00Z'));
+    shortBarRoots.push('ES');
+    mockSql.mockResolvedValueOnce([]);
+    routeUw({
+      [candlesPath('ESZ6')]: [candle('2026-10-02T14:05:00Z', 7745, 100)],
+    });
+
+    await run();
+
+    expect(mockFetchStored).toHaveBeenCalledWith(
+      'ES',
+      '2026-09-30',
+      '2026-10-02',
+    );
+    expect(mockFetchSchedule).toHaveBeenCalledWith(
+      'ES',
+      ['2026-09-30', '2026-10-01', '2026-10-02'],
+      'cron',
+    );
+  });
+
+  it('a Saturday 12:00 UTC run, with no open minute in its window, reads no schedule, calls no UW and reports as today', async () => {
+    vi.setSystemTime(new Date('2026-10-03T12:00:00Z'));
+    shortBarRoots.push('ES', 'NQ');
+    mockSql.mockResolvedValueOnce([]);
+
+    const res = await run();
+
+    expect(mockFetchStored).not.toHaveBeenCalled();
+    expect(mockFetchSchedule).not.toHaveBeenCalled();
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(mockUwFetch).not.toHaveBeenCalled();
+    expect(mockRepairShortBars).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'success',
+      window: 'morning',
+      message: 'no gaps',
+      short_pages: 0,
+      short_stop: null,
+    });
+  });
+
+  it('a full UW outage still reports error: the short-bar reads fail quietly and add no unit of work', async () => {
+    shortBarRoots.push('ES', 'NQ', 'RTY');
+    mockRefresh.mockRejectedValue(new Error('UW API 503: unavailable'));
+    routeUw({});
+    mockSql
+      .mockResolvedValueOnce([ES_GAP])
+      .mockResolvedValueOnce([
+        nullFlowRow('NQ', '2026-09-29T14:01:00Z', 10, true),
+      ]);
+
+    const res = await run();
+
+    // ES failed in the OHLC pass and is skipped; NQ and RTY fail quietly.
+    expect(
+      warningsOf(SHORT_READ_WARNING).map(
+        (o) => (o as { tags: { symbol: string } }).tags.symbol,
+      ),
+    ).toEqual(['NQ', 'RTY']);
+    expect(mockRepairShortBars).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'error',
+      failures: [
+        'ES volume refresh: UW API 503: unavailable',
+        'NQ volume refresh: UW API 503: unavailable',
+      ],
+      short_read_failures: 2,
+    });
+  });
+
+  it('a uw and a backup failure from the pass are Sentry warnings naming the root and meta counts, and a UW error kept behind a backup failure still warns', async () => {
+    shortBarRoots.push('ES', 'NQ');
+    mockSql.mockResolvedValueOnce([]);
+    routeUw({ ...ES_CANDLE, ...NQ_CANDLE });
+    const uwEs = new Error('UW API 503: unavailable');
+    const uwNq = new Error('UW API 504: timeout');
+    const putError = new Error('R2 PutObject: SlowDown');
+    mockRepairShortBars.mockResolvedValue({
+      roots: [
+        shortResult('ES', {
+          flagged: 3,
+          rewritten: 1,
+          unreached: 2,
+          backupKey: KEY_ES,
+          uwError: uwEs,
+          failure: { kind: 'uw', error: uwEs },
+        }),
+        // A failed root's counts need not add up to `flagged`.
+        shortResult('NQ', {
+          flagged: 4,
+          unreached: 1,
+          uwError: uwNq,
+          failure: { kind: 'backup', error: putError },
+        }),
+      ],
+      pages: 2,
+      stop: 'complete',
+    });
+
+    const res = await run();
+
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+    expect(warningsOf(SHORT_READ_WARNING)).toEqual([
+      expect.objectContaining({
+        level: 'warning',
+        tags: { cron: 'backfill-futures-gaps', symbol: 'ES', pass: 'short' },
+        extra: { root: 'ES', error: 'UW API 503: unavailable' },
+      }),
+      expect.objectContaining({
+        tags: { cron: 'backfill-futures-gaps', symbol: 'NQ', pass: 'short' },
+        extra: { root: 'NQ', error: 'UW API 504: timeout' },
+      }),
+    ]);
+    expect(warningsOf(SHORT_BACKUP_WARNING)).toEqual([
+      expect.objectContaining({
+        level: 'warning',
+        tags: { cron: 'backfill-futures-gaps', symbol: 'NQ', pass: 'short' },
+        extra: { root: 'NQ', error: 'R2 PutObject: SlowDown' },
+      }),
+    ]);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      // Each count as returned, summed over the roots: 7 flagged is not
+      // 1 rewritten + 3 unreached.
+      message:
+        'no gaps; short bars: 7 flagged, 1 rewritten, 0 unchanged, 3 unreached, 0 guard-skipped',
+      short_read_failures: 2,
+      short_backup_failures: 1,
+    });
+    expect(res._json).not.toHaveProperty('failures');
+  });
+
+  it.each([
+    ['rewrite', new Error('connection lost')],
+    ['db', new Error('Neon timeout')],
+  ])(
+    'a %s failure fails the root by name, a UW error behind it still warns, and with no gaps and no NULL flow the run is not success',
+    async (kind, error) => {
+      shortBarRoots.push('ES');
+      mockSql.mockResolvedValueOnce([]);
+      routeUw(ES_CANDLE);
+      const uwError = new Error('UW API 503: unavailable');
+      mockRepairShortBars.mockResolvedValue({
+        roots: [
+          shortResult('ES', {
+            flagged: 2,
+            unreached: 1,
+            backupKey: kind === 'rewrite' ? KEY_ES : null,
+            uwError,
+            failure: { kind, error },
+          }),
+        ],
+        pages: 1,
+        stop: 'complete',
+      });
+
+      const res = await run();
+
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        error,
+        expect.objectContaining({
+          tags: { cron: 'backfill-futures-gaps', symbol: 'ES', pass: 'short' },
+        }),
+      );
+      expect(warningsOf(SHORT_READ_WARNING)).toHaveLength(1);
+      expect(res._json).toMatchObject({
+        status: 'error',
+        failures: [`ES short: ${error.message}`],
+        short_read_failures: 1,
+        short_backup_failures: 0,
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'Cron backfill-futures-gaps returned status error',
+        cronHealthEvent('backfill-futures-gaps', 'cron-status-error'),
+      );
+    },
+  );
+
+  it('reports each root’s counts in meta, keyed by root, with the run’s pages and stop, and adds no top-level Axiom column', async () => {
+    shortBarRoots.push('ES', 'NQ');
+    mockSql.mockResolvedValueOnce([]);
+    routeUw({ ...ES_CANDLE, ...NQ_CANDLE });
+    mockRepairShortBars.mockResolvedValue({
+      roots: [
+        shortResult('ES', {
+          flagged: 4,
+          setAside: 1,
+          rewritten: 2,
+          unchanged: 1,
+          unreached: 1,
+          backupKey: KEY_ES,
+        }),
+        shortResult('NQ', { flagged: 1, guardSkipped: 1, backupKey: KEY_NQ }),
+      ],
+      pages: 7,
+      stop: 'exhausted',
+    });
+
+    const res = await run();
+
+    const meta = {
+      short_flagged: { ES: 4, NQ: 1 },
+      short_rewritten: { ES: 2, NQ: 0 },
+      short_unchanged: { ES: 1, NQ: 0 },
+      short_unreached: { ES: 1, NQ: 0 },
+      short_guard_skipped: { ES: 0, NQ: 1 },
+      short_set_aside: { ES: 1, NQ: 0 },
+      short_backup_key: { ES: KEY_ES, NQ: KEY_NQ },
+      short_pages: 7,
+      short_stop: 'exhausted',
+      short_read_failures: 0,
+      short_backup_failures: 0,
+    };
+    expect(res._json).toMatchObject({
+      status: 'success',
+      message:
+        'no gaps; short bars: 5 flagged, 2 rewritten, 1 unchanged, 1 unreached, 1 guard-skipped',
+      ...meta,
+    });
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'backfill-futures-gaps',
+      expect.objectContaining(meta),
+    );
+    const payload = vi.mocked(reportCronRun).mock.calls[0]![1] as Record<
+      string,
+      unknown
+    >;
+    const shortKeys = Object.keys(payload).filter((k) =>
+      k.startsWith('short_'),
+    );
+    expect(shortKeys.sort()).toEqual(Object.keys(meta).sort());
+    expect(shortKeys.filter((k) => AXIOM_TOP_LEVEL_KEYS.has(k))).toEqual([]);
   });
 });

@@ -4,8 +4,9 @@
  * Gap repair for `futures_bars`. Live bars come from the uw-stream
  * `futures_trades` handler (`uw-stream/src/handlers/futures_trades.py`);
  * this cron finds holes it left — deploys, lease handoffs, websocket drops —
- * and refills them from Unusual Whales REST 1-minute candles. Two runs a
- * day, Mon–Sat:
+ * and refills them from Unusual Whales REST 1-minute candles, rebuilds the
+ * bars it stored short (step 5) and fills their missing order flow (step
+ * 6). Two runs a day, Mon–Sat:
  *
  *   - Daily, 06:00 UTC: the three prior UTC days.
  *   - Morning, 12:00 UTC (UTC hour >= 12): today from 00:00 UTC to 05:00 CT
@@ -21,7 +22,7 @@
  *      weekends don't count. A genuinely untraded minute also reads as a
  *      gap (ZN/RTY go quiet for up to ~4 minutes overnight), which only
  *      costs the UW calls: UW has no candle for it, so nothing is
- *      inserted. A run with no gaps makes no UW calls.
+ *      inserted. A run with no gaps makes no UW calls in this step.
  *   2. Volume refresh, once per root, before a decision is made for it. The
  *      front month is one contract per root per CME trade date, decided
  *      once from the previous session's volume and kept in
@@ -37,7 +38,9 @@
  *      (Sentry exception tagged with the root and the range), before any
  *      decision row is written for it. A root whose dates are all decided
  *      repairs from the stored schedule and makes no refresh call, so a UW
- *      daily-candle outage does not block it. A root with no gaps and no
+ *      daily-candle outage does not block it. Every root in SHORT_BAR_ROOTS
+ *      (`api/_lib/futures-short-bars.ts`) reads its schedule every run, in
+ *      the short-bar pass (step 5); a root outside it with no gaps and no
  *      NULL-flow bars reads no schedule and is not refreshed.
  *   3. Schedule and candles: the CME trade dates of the root's gap minutes
  *      go to `fetchFrontMonthSchedule(root, dates, 'cron')`, which returns
@@ -56,19 +59,39 @@
  *      live handler wrote. A scheduled name that is no outright of the root
  *      is stored as NULL with a warning, because the column's CHECK would
  *      fail the whole chunk.
- *   5. Order-flow pass (spec Phase 6), after the OHLC pass so the bars it
+ *   5. Short-bar pass (spec F1), after the OHLC pass so the bars it just
+ *      inserted are read as stored, and before the order-flow pass, which
+ *      gets the pages it leaves. Each root in SHORT_BAR_ROOTS, in
+ *      FUTURES_ROOTS order, reads its schedule for every trade date of the
+ *      window's Globex-open minutes and loads those contracts' candles, every
+ *      run, so this pass may decide a front month that nothing else in the
+ *      run needed. `repairShortBars` (`api/_lib/futures-short-bars.ts`)
+ *      then flags the stored bars their candle shows short, pages their
+ *      prints (at most SHORT_BAR_PAGE_BUDGET pages), backs the rows it is
+ *      about to overwrite up to R2 and rewrites them, guarded on the open
+ *      and close it read. The live insert stays DO NOTHING; a short bar is
+ *      rebuilt here, after the fact. Its reads are quiet: a UW failure (a
+ *      volume refresh, a candle load, the depth check) is a Sentry warning,
+ *      not a failed root, and is not memoized, so the order-flow pass reads
+ *      the root again and fails it as before when it needs it. Counts go to
+ *      Axiom `meta`, keyed by root: short_flagged, short_rewritten,
+ *      short_unchanged, short_unreached, short_guard_skipped,
+ *      short_set_aside and short_backup_key; plus short_pages, short_stop,
+ *      short_read_failures and short_backup_failures.
+ *   6. Order-flow pass (spec Phase 6), after the OHLC pass so the bars it
  *      just inserted are included: bars in the same window and Globex-open
  *      minutes whose `buy_volume` is NULL (unknown), in runs of
  *      consecutive bars, oldest run first (ties ES, NQ, … per spec D7).
  *      The root's schedule is read again, from the dates of these bars
- *      (a root refreshed in the OHLC pass is not refreshed again), and
+ *      (a root refreshed in an earlier pass is not refreshed again), and
  *      each run is split by each minute's scheduled contract (candles are
- *      loaded once per contract for both passes) into pieces of at most an
+ *      loaded once per contract for every pass) into pieces of at most an
  *      hour, oldest first. Each piece pages that contract's REST prints
  *      (`api/_lib/futures-flow-repair.ts`). A minute is
  *      written only when its REST volume is within 2% of the bar's, by one
  *      batched `UPDATE … WHERE buy_volume IS NULL`, so websocket flow is
- *      never overwritten. At most FLOW_PAGE_BUDGET pages per run; the rest
+ *      never overwritten. At most FLOW_PAGE_BUDGET pages per run, less the
+ *      short-bar pass's; the rest
  *      stays NULL and is found again next run, unless it is on the daily
  *      window's oldest day, which ages out (flow_minutes_aged_out, run
  *      'partial'; the morning window ages nothing out, so its count is 0).
@@ -84,25 +107,31 @@
  *
  * Failures surface: a UW error, an empty or malformed payload, or a DB
  * reject (the schedule read included) fails that symbol in that pass
- * (Sentry exception, tagged `pass: flow` for the order-flow pass, and
- * `pass: volume` for the volume refresh, which is reported once for the
- * run); the run reports 'partial' / 'error' via deriveCronStatus over
- * every symbol either pass worked on, and 'error' turns the Sentry cron
- * monitor red. The Databento version swallowed non-OK responses and
+ * (Sentry exception, tagged `pass: short` for the short-bar pass, `pass:
+ * flow` for the order-flow pass, and `pass: volume` for the volume refresh,
+ * which is reported once for the run); the run reports 'partial' / 'error'
+ * via deriveCronStatus over every symbol any pass worked on, and 'error'
+ * turns the Sentry cron monitor red. Two kinds in the short-bar pass are
+ * Sentry warnings instead, tagged `pass: short` and counted in `meta`: a
+ * UW read or print fetch that fails (short_read_failures) and an R2 backup
+ * that fails (short_backup_failures); its stored-bar read and its rewrite
+ * fail the root. The Databento version swallowed non-OK responses and
  * reported success.
  *
  * Depth: UW caps 1m candles at 5,000 rows and keeps the NEWEST (probed
  * 2026-09-30: `range=1w` → first 09-24 15:16Z, last = the in-progress
  * minute), ≈3.5 trading days. That still reaches the window start of a
  * 06:00 UTC run on every weekday; a capped payload that doesn't reach
- * the oldest minute to repair fails the symbol rather than reporting a
- * clean run. The in-progress minute is never written: the daily window ends
- * at 00:00 UTC and the morning window at 05:00 CT, hours before its run.
+ * the oldest minute to repair (for the short-bar pass, the window start)
+ * fails the symbol rather than reporting a clean run. The in-progress
+ * minute is never written: the daily window ends at 00:00 UTC and the
+ * morning window at 05:00 CT, hours before its run.
  *
  * Schedule: 0 6,12 * * 1-6 (06:00 UTC, after the previous UTC day closes;
  * 12:00 UTC, the morning run).
  *
- * Environment: CRON_SECRET, UW_API_KEY
+ * Environment: CRON_SECRET, UW_API_KEY, and the R2_* variables `api/_lib/r2.ts`
+ * reads (the short-bar backups)
  */
 
 import { getDb, withDbRetry } from '../_lib/db.js';
@@ -143,18 +172,36 @@ import {
   type FlowRange,
   type PageBudget,
 } from '../_lib/futures-flow-repair.js';
+import {
+  SHORT_BAR_ROOTS,
+  repairShortBars,
+  type ShortBarInput,
+  type ShortBarRootResult,
+  type ShortBarRun,
+} from '../_lib/futures-short-bars.js';
 
 // OHLC worst case per root is one volume-refresh wave (3 daily-candle calls
 // at once) plus one 1m candle call per scheduled contract (two at a roll),
 // each up to 3 attempts × 15s timeout plus backoff under withRetry ≈ 48s.
 // A root whose refresh fails makes no more calls, so a UW that hangs on
-// every call costs ~5 min (6 × 48s). The order-flow pass starts no new
-// range or page after FLOW_DEADLINE_MS, but one started just before it can
-// still refresh a root (~48 s), load its candles (two contracts at a roll,
-// ~96 s) and fetch a page (~48 s) and write: ~540 + 192 s of UW calls, which
-// leaves ~68 s of the 800 s for the database work. The Sentry monitor's
-// 14 min max runtime (cron-schedules.ts) covers the full 800 s. Typical
-// runs finish in a minute or two.
+// every call costs ~5 min (6 × 48s). The short-bar and order-flow passes
+// start no new root, range, page or upload after FLOW_DEADLINE_MS, but work
+// started just before it can run on, in one pass only (the flow pass starts
+// no range after the deadline, so a short-bar pass that overruns leaves it
+// nothing to start):
+//   - the order-flow pass can still refresh a root (~48 s), load its candles
+//     (two contracts at a roll, ~96 s) and fetch a page (~48 s) and write:
+//     192 s;
+//   - the short-bar pass can finish one root's loads (~144 s, as above) or
+//     one root's R2 upload and UPDATE (R2_TIMEOUT_MS 120 s, plus 33 s per
+//     500-row statement under withDbRetry), not both, since its uploads
+//     follow every root's loads and none starts after the deadline. That
+//     is 153 s only because repairShortBars keeps at most 500 flags a root
+//     a run (one statement); 540 + 192 s bounds it because of that cap.
+// So ~540 + 192 s of UW and R2 calls, which leaves ~68 s of the 800 s for
+// the database work. The Sentry monitor's 14 min max runtime
+// (cron-schedules.ts) covers the full 800 s. Typical runs finish in a
+// minute or two.
 export const config = {
   maxDuration: 800,
 };
@@ -178,12 +225,19 @@ const VOLUME_RANGE = '1m';
 // UW /trades pages per run for the order-flow pass, oldest range first
 // (spec Phase 6). About 84 ms a page, so roughly a minute of paging.
 const FLOW_PAGE_BUDGET = 600;
-// No order-flow range or page starts this long after the run began, so a
-// slow UW can't carry the run past maxDuration (800 s). Work started just
-// before it can add one root's volume refresh (~48 s worst case under
-// withRetry), its candle loads (~96 s for two contracts, if the OHLC pass
-// didn't load them) and one page (~48 s): 540 + 192 s, which leaves ~68 s
-// for the schedule read, the freshness read and the write. It only binds
+// Pages the short-bar pass may take out of FLOW_PAGE_BUDGET. It runs first,
+// so half keeps at least 300 for the order-flow pass (spec F1); Task 3
+// measured about 99 pages a run for all six roots.
+const SHORT_BAR_PAGE_BUDGET = FLOW_PAGE_BUDGET / 2;
+// No short-bar root, page or upload, and no order-flow range or page,
+// starts this long after the run began, so a slow UW or R2 can't carry the
+// run past maxDuration (800 s). Work started just before it can add, in one
+// pass only (see `config`): one root's volume refresh (~48 s worst case
+// under withRetry), its candle loads (~96 s for two contracts, if no
+// earlier pass loaded them) and, in the flow pass, one page (~48 s): 192 s;
+// or, in the short-bar pass, one root's R2 upload and UPDATE (120 + 33 s,
+// 153 s under its 500-flag cap). 540 + 192 s leaves ~68 s for the schedule
+// reads, the stored-bar and freshness reads and the writes. It only binds
 // when UW is slow; a normal run is about a minute of paging. What's left
 // resumes on the next run.
 const FLOW_DEADLINE_MS = 540_000;
@@ -400,27 +454,39 @@ interface RootCandles {
   malformed: number;
 }
 
-/** What both passes share for the run, per root. */
+/**
+ * `quiet`: a UW read that fails (the volume refresh, a candle load, the
+ * depth check) throws a QuietReadError for the caller to warn about,
+ * instead of failing the root, and leaves no memo, so a later pass that
+ * needs the root reads it again and reports as it always has.
+ */
+interface ReadOptions {
+  quiet?: boolean;
+}
+
+/** What every pass shares for the run, per root. */
 interface RootLoaders {
   /**
-   * Roots the flow pass leaves out: their volume refresh or a candle load
-   * failed, and was reported.
+   * Roots the later passes leave out: their volume refresh or a candle load
+   * failed, and was reported. A quiet read's failure adds none.
    */
   readonly failedRoots: ReadonlySet<FuturesRoot>;
   /**
    * The root's schedule for `dates` (ascending, at least one). When a date
    * has no decision yet, its volumes are refreshed first, once per run, and
    * the schedule is read (and the decision made) after. Null: the refresh
-   * failed, and was reported.
+   * failed, and was reported (never for a quiet call, which throws).
    */
   scheduleFor(
     symbol: FuturesRoot,
     dates: readonly string[],
+    opts?: ReadOptions,
   ): Promise<FrontMonthSchedule | null>;
   /** The root's 1m candles for `contracts`; each contract loads once per run. */
   candlesFor(
     symbol: FuturesRoot,
     contracts: readonly string[],
+    opts?: ReadOptions,
   ): Promise<RootCandles>;
 }
 
@@ -499,6 +565,21 @@ function assertCandleDepth(candles: RootCandles, firstMinuteMs: number): void {
 
 // ── Failures and per-root loads ─────────────────────────────
 
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * A UW read that failed in a quiet call (`ReadOptions`); `cause` holds the
+ * read's own error.
+ */
+class QuietReadError extends Error {
+  constructor(cause: unknown) {
+    super(messageOf(cause), { cause });
+    this.name = 'QuietReadError';
+  }
+}
+
 /** How one kind of per-root failure is reported. */
 interface FailureReport {
   /** Between the root and the message in the failure line: "ES flow: …". */
@@ -532,6 +613,13 @@ const REFRESH_FAILURE: FailureReport = {
   range: VOLUME_RANGE,
 };
 
+const SHORT_FAILURE: FailureReport = {
+  label: ' short',
+  log: `${JOB}: short-bar repair failed`,
+  metric: 'backfill_futures_gaps.short_symbol_error',
+  tags: { pass: 'short' },
+};
+
 /**
  * Records one root's failure: the failure line (so the run cannot report
  * success), a log line, a metric and a Sentry exception.
@@ -543,8 +631,7 @@ function reportRootFailure(
   err: unknown,
   how: FailureReport,
 ): void {
-  const message = err instanceof Error ? err.message : String(err);
-  failures.push(`${symbol}${how.label}: ${message}`);
+  failures.push(`${symbol}${how.label}: ${messageOf(err)}`);
   ctx.logger.error(
     { err, symbol, ...(how.range === undefined ? {} : { range: how.range }) },
     how.log,
@@ -559,10 +646,12 @@ function reportRootFailure(
 }
 
 /**
- * What both passes share for the run. Each root's volumes refresh at most
+ * What every pass shares for the run. Each root's volumes refresh at most
  * once, each contract's candles load once, whichever pass asks first. A
  * refresh failure is reported here, once, and fails the root: no schedule
- * is read for it, so no decision is made from stale volume.
+ * is read for it, so no decision is made from stale volume. A quiet call's
+ * failed refresh or load is dropped from the memo instead, so the next
+ * call makes it again.
  */
 function createRootLoaders(
   ctx: CronContext,
@@ -573,7 +662,10 @@ function createRootLoaders(
   const refreshes = new Map<FuturesRoot, Promise<boolean>>();
   const candleLoads = new Map<string, Promise<ContractCandles>>();
 
-  const volumesRefreshed = (symbol: FuturesRoot): Promise<boolean> => {
+  const volumesRefreshed = (
+    symbol: FuturesRoot,
+    quiet: boolean,
+  ): Promise<boolean> => {
     let refresh = refreshes.get(symbol);
     if (!refresh) {
       refresh = refreshFrontMonthVolumes(ctx.apiKey, symbol, VOLUME_RANGE).then(
@@ -586,6 +678,10 @@ function createRootLoaders(
           return true;
         },
         (err: unknown) => {
+          if (quiet) {
+            refreshes.delete(symbol);
+            throw new QuietReadError(err);
+          }
           failedRoots.add(symbol);
           reportRootFailure(ctx, failures, symbol, err, REFRESH_FAILURE);
           return false;
@@ -598,7 +694,7 @@ function createRootLoaders(
 
   return {
     failedRoots,
-    async scheduleFor(symbol, dates) {
+    async scheduleFor(symbol, dates, { quiet = false } = {}) {
       // Volume only matters to a decision still to be made: with every date
       // decided, the stored schedule is read as it is.
       const decided = await fetchStoredFrontMonths(
@@ -608,13 +704,13 @@ function createRootLoaders(
       );
       if (
         dates.some((d) => !decided.has(d)) &&
-        !(await volumesRefreshed(symbol))
+        !(await volumesRefreshed(symbol, quiet))
       ) {
         return null;
       }
       return fetchFrontMonthSchedule(symbol, dates, 'cron');
     },
-    async candlesFor(symbol, contracts) {
+    async candlesFor(symbol, contracts, { quiet = false } = {}) {
       const byContract = new Map<string, Bar[]>();
       const capped = new Map<string, { rows: number; bars: Bar[] }>();
       let malformed = 0;
@@ -625,6 +721,10 @@ function createRootLoaders(
           candleLoads.set(contract, load);
         }
         const loaded = await load.catch((err: unknown) => {
+          if (quiet) {
+            candleLoads.delete(contract);
+            throw new QuietReadError(err);
+          }
           failedRoots.add(symbol);
           throw err;
         });
@@ -645,18 +745,25 @@ function createRootLoaders(
  * depth check against `firstMinuteMs` (the oldest minute to repair), and
  * `pickScheduledFront`. Null when the root's volume refresh failed. Throws
  * on a schedule, candle or depth fault, which fails the root in the pass
- * that asked.
+ * that asked; with `quiet`, a refresh, candle or depth fault throws a
+ * QuietReadError instead (`ReadOptions`), and a schedule fault (the
+ * database) still fails the root.
  */
 async function pickScheduledMinutes(
   loaders: RootLoaders,
   symbol: FuturesRoot,
   dates: readonly string[],
   firstMinuteMs: number,
+  opts: ReadOptions = {},
 ): Promise<ScheduledMinutes | null> {
-  const schedule = await loaders.scheduleFor(symbol, dates);
+  const schedule = await loaders.scheduleFor(symbol, dates, opts);
   if (schedule === null) return null;
-  const candles = await loaders.candlesFor(symbol, schedule.contracts);
-  assertCandleDepth(candles, firstMinuteMs);
+  const candles = await loaders.candlesFor(symbol, schedule.contracts, opts);
+  try {
+    assertCandleDepth(candles, firstMinuteMs);
+  } catch (err) {
+    throw opts.quiet ? new QuietReadError(err) : err;
+  }
   return {
     candles,
     picked: pickScheduledFront(candles.byContract, schedule.contractFor),
@@ -702,6 +809,192 @@ async function repairSymbol(
     gapMinutes: gaps.reduce((sum, g) => sum + g.openMinutes, 0),
     inserted,
     malformed: candles.malformed,
+  };
+}
+
+// ── Short-bar pass (F1) ─────────────────────────────────────
+
+/** How one kind of short-bar warning is reported. */
+interface WarningReport {
+  message: string;
+  metric: string;
+}
+
+const SHORT_READ_WARNING: WarningReport = {
+  message: `${JOB}: short-bar UW read failed`,
+  metric: 'backfill_futures_gaps.short_read_failure',
+};
+
+const SHORT_BACKUP_WARNING: WarningReport = {
+  message: `${JOB}: short-bar R2 backup failed`,
+  metric: 'backfill_futures_gaps.short_backup_failure',
+};
+
+interface ShortPassResult {
+  /** What `repairShortBars` returned; null when it was not called. */
+  run: ShortBarRun | null;
+  /**
+   * Roots for `deriveCronStatus`: each whose reads came back, plus each
+   * that failed by name before `repairShortBars`. A quiet read failure
+   * adds none: it adds no failure line either, and counting it would
+   * dilute the run's failures, so a full UW outage would read 'partial'
+   * instead of 'error'.
+   */
+  units: number;
+  /** Quiet read failures plus roots whose print fetch failed. */
+  readFailures: number;
+  backupFailures: number;
+}
+
+/** A Sentry warning naming the root, a log line and a metric. */
+function warnShortFailure(
+  ctx: CronContext,
+  root: FuturesRoot,
+  err: unknown,
+  how: WarningReport,
+): void {
+  ctx.logger.warn({ err, root }, how.message);
+  metrics.increment(how.metric);
+  Sentry.captureMessage(how.message, {
+    level: 'warning',
+    tags: { cron: JOB, symbol: root, pass: 'short' },
+    extra: { root, error: messageOf(err) },
+  });
+}
+
+/**
+ * Surfaces each root's result. A UW error (`uwError`, kept even when a
+ * later failure replaced the `uw` one) and a `backup` failure are warnings;
+ * a `db` or `rewrite` failure fails the root.
+ */
+function reportShortRun(
+  ctx: CronContext,
+  failures: string[],
+  run: ShortBarRun,
+  short: ShortPassResult,
+): void {
+  for (const { root, uwError, failure } of run.roots) {
+    if (uwError !== null) {
+      short.readFailures += 1;
+      warnShortFailure(ctx, root, uwError, SHORT_READ_WARNING);
+    }
+    // `uw`: warned about above, through `uwError`.
+    if (failure === null || failure.kind === 'uw') continue;
+    if (failure.kind === 'backup') {
+      short.backupFailures += 1;
+      warnShortFailure(ctx, root, failure.error, SHORT_BACKUP_WARNING);
+    } else {
+      reportRootFailure(ctx, failures, root, failure.error, SHORT_FAILURE);
+    }
+  }
+}
+
+/**
+ * Rebuilds the window's short bars (spec F1): each root in SHORT_BAR_ROOTS,
+ * in FUTURES_ROOTS order, gets its scheduled minutes over every trade date
+ * of the window's Globex-open minutes, read quietly (`ReadOptions`), then
+ * one `repairShortBars` call takes them all, within SHORT_BAR_PAGE_BUDGET
+ * pages. A root that failed in the OHLC pass was reported there and is left
+ * out, and no root starts at or after FLOW_DEADLINE_MS.
+ */
+async function repairShortBarsPass(
+  ctx: CronContext,
+  loaders: RootLoaders,
+  failures: string[],
+  windowStart: Date,
+  windowEnd: Date,
+): Promise<ShortPassResult> {
+  const short: ShortPassResult = {
+    run: null,
+    units: 0,
+    readFailures: 0,
+    backupFailures: 0,
+  };
+  const startMs = windowStart.getTime();
+  const endMs = windowEnd.getTime();
+  // From the window's first minute: scanOpenMinutes excludes both bounds.
+  const dates = scanOpenMinutes(startMs - MINUTE_MS, endMs).tradeDates;
+  if (dates.length === 0) return short;
+  const deadlineMs = ctx.startTimeMs + FLOW_DEADLINE_MS;
+
+  const inputs: ShortBarInput[] = [];
+  for (const root of FUTURES_ROOTS.filter((r) => SHORT_BAR_ROOTS.includes(r))) {
+    if (Date.now() >= deadlineMs) break;
+    try {
+      // Null: the root failed in the OHLC pass, and was reported there.
+      const scheduled = loaders.failedRoots.has(root)
+        ? null
+        : await pickScheduledMinutes(loaders, root, dates, startMs, {
+            quiet: true,
+          });
+      if (scheduled !== null) inputs.push({ root, picked: scheduled.picked });
+    } catch (err) {
+      if (err instanceof QuietReadError) {
+        short.readFailures += 1;
+        warnShortFailure(ctx, root, err.cause, SHORT_READ_WARNING);
+      } else {
+        short.units += 1;
+        reportRootFailure(ctx, failures, root, err, SHORT_FAILURE);
+      }
+    }
+  }
+  short.units += inputs.length;
+  if (inputs.length === 0) return short;
+
+  short.run = await repairShortBars(
+    ctx.apiKey,
+    inputs,
+    { startMs, endMs },
+    { pagesLeft: SHORT_BAR_PAGE_BUDGET, deadlineMs },
+    ctx.startTimeMs,
+  );
+  reportShortRun(ctx, failures, short.run, short);
+  return short;
+}
+
+type ShortCount =
+  | 'flagged'
+  | 'setAside'
+  | 'rewritten'
+  | 'unchanged'
+  | 'unreached'
+  | 'guardSkipped';
+
+/**
+ * The run's message when it found no gaps and no NULL flow: each short-bar
+ * count summed over the roots as returned. A failed root's counts need not
+ * add up to its flags, so no count is derived from the others.
+ */
+function noGapsMessage(run: ShortBarRun | null): string {
+  if (run === null) return 'no gaps';
+  const sum = (key: ShortCount) => run.roots.reduce((n, r) => n + r[key], 0);
+  return (
+    `no gaps; short bars: ${sum('flagged')} flagged, ` +
+    `${sum('rewritten')} rewritten, ${sum('unchanged')} unchanged, ` +
+    `${sum('unreached')} unreached, ${sum('guardSkipped')} guard-skipped`
+  );
+}
+
+/**
+ * The short-bar pass's Axiom fields. None is an Axiom column, so
+ * reportCronRun routes them all into `meta`.
+ */
+function shortBarMeta(short: ShortPassResult): Record<string, unknown> {
+  const roots: readonly ShortBarRootResult[] = short.run?.roots ?? [];
+  const byRoot = (key: ShortCount | 'backupKey') =>
+    Object.fromEntries(roots.map((r) => [r.root, r[key]]));
+  return {
+    short_flagged: byRoot('flagged'),
+    short_rewritten: byRoot('rewritten'),
+    short_unchanged: byRoot('unchanged'),
+    short_unreached: byRoot('unreached'),
+    short_guard_skipped: byRoot('guardSkipped'),
+    short_set_aside: byRoot('setAside'),
+    short_backup_key: byRoot('backupKey'),
+    short_pages: short.run?.pages ?? 0,
+    short_stop: short.run?.stop ?? null,
+    short_read_failures: short.readFailures,
+    short_backup_failures: short.backupFailures,
   };
 }
 
@@ -804,12 +1097,12 @@ async function repairFlowRange(
 /**
  * Fills NULL order flow on the window's Globex-open bars, oldest run
  * first (ties in FUTURES_ROOTS order: ES and NQ first, spec D7), within
- * FLOW_PAGE_BUDGET pages. A symbol whose schedule, candles, prints or write
- * fail is a failure (Sentry exception); its remaining runs are skipped. A
- * symbol that failed its volume refresh or a candle load in the OHLC pass
- * was reported there and is left out. One that fails its volume refresh
- * here is reported by `loaders`, once. Throws only when the NULL-flow scan
- * itself fails.
+ * `pagesLeft` pages (FLOW_PAGE_BUDGET less the short-bar pass's). A symbol
+ * whose schedule, candles, prints or write fail is a failure (Sentry
+ * exception); its remaining runs are skipped. A symbol that failed its
+ * volume refresh or a candle load in the OHLC pass was reported there and
+ * is left out. One that fails its volume refresh here is reported by
+ * `loaders`, once. Throws only when the NULL-flow scan itself fails.
  *
  * `agesOutBeforeMs`: the start of the next run's window that scans these
  * bars again. A deferred bar before it is not seen again, so it counts as
@@ -822,8 +1115,10 @@ async function repairFlow(
   windowEnd: Date,
   loaders: RootLoaders,
   agesOutBeforeMs: number | null,
+  pagesLeft: number,
 ): Promise<FlowPassResult> {
-  // As the OHLC pass left it: roots that fail here are reported here.
+  // As the OHLC pass left it (the short-bar pass's reads are quiet and fail
+  // no root): roots that fail here are reported here.
   const skip = new Set(loaders.failedRoots);
   const result: FlowPassResult = {
     symbols: {},
@@ -890,7 +1185,7 @@ async function repairFlow(
       rootOrder(a.symbol) - rootOrder(b.symbol),
   );
   const budget: PageBudget = {
-    pagesLeft: FLOW_PAGE_BUDGET,
+    pagesLeft,
     deadlineMs: ctx.startTimeMs + FLOW_DEADLINE_MS,
   };
   const failed = new Set<FuturesRoot>();
@@ -1031,6 +1326,17 @@ export default withCronInstrumentation(
     }
     const rows = Object.values(symbols).reduce((n, r) => n + r.inserted, 0);
 
+    // After the OHLC pass, so the bars it just inserted are read as stored;
+    // before the flow pass, which gets the pages it leaves.
+    const short = await repairShortBarsPass(
+      ctx,
+      loaders,
+      failures,
+      windowStart,
+      windowEnd,
+    );
+    const shortMeta = shortBarMeta(short);
+
     // After the OHLC pass, so the bars it just inserted get flow too.
     const flow = await repairFlow(
       ctx,
@@ -1038,14 +1344,19 @@ export default withCronInstrumentation(
       windowEnd,
       loaders,
       agesOutBeforeMs,
+      FLOW_PAGE_BUDGET - (short.run?.pages ?? 0),
     );
     failures.push(...flow.failures);
     const flowSymbols = Object.keys(flow.symbols).length;
 
-    // Legs: each symbol with gaps, plus each symbol the flow pass worked
-    // on. Minutes that age out of the window still NULL are a shortfall
-    // too: no later run will repair them.
-    let status = deriveCronStatus(failures.length, gaps.size + flowSymbols);
+    // Legs: each symbol with gaps, each root the short-bar pass read or
+    // failed by name, plus each symbol the flow pass worked on. Minutes
+    // that age out of the window still NULL are a shortfall too: no later
+    // run will repair them.
+    let status = deriveCronStatus(
+      failures.length,
+      gaps.size + short.units + flowSymbols,
+    );
     if (status === 'success' && flow.agedOut > 0) status = 'partial';
     ctx.logger.info(
       {
@@ -1055,6 +1366,7 @@ export default withCronInstrumentation(
         rows,
         symbols,
         volumeRefresh,
+        shortBars: shortMeta,
         flow,
         failures,
       },
@@ -1064,7 +1376,9 @@ export default withCronInstrumentation(
     return {
       status,
       rows,
-      ...(gaps.size === 0 && flowSymbols === 0 ? { message: 'no gaps' } : {}),
+      ...(gaps.size === 0 && flowSymbols === 0
+        ? { message: noGapsMessage(short.run) }
+        : {}),
       metadata: {
         window: windowLabel,
         range,
@@ -1079,6 +1393,7 @@ export default withCronInstrumentation(
         flow_minutes_aged_out: flow.agedOut,
         flow_pages: flow.pages,
         flowSymbols: flow.symbols,
+        ...shortMeta,
         ...(flow.skippedSymbols.length > 0
           ? { flowSkippedSymbols: flow.skippedSymbols }
           : {}),
