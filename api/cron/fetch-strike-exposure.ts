@@ -14,10 +14,8 @@
  *
  * Per-ticker ATM window (the stored range AND the requested
  * `min_strike`/`max_strike`, so nothing is fetched that is then dropped):
- *   - SPX  ±200 pts (~80 strikes at $5). Same range as fetch-gex-0dte.
- *   - SPY  ±20 pts (~3% of ~600)
- *   - QQQ  ±20 pts (~3% of ~500)
- * A window never holds 500 strikes (SPX at $1 spacing is 401), so one
+ * `ATM_RANGE_BY_TICKER` in api/_lib/strike-exposure-request.ts holds the
+ * ranges. A window never holds 500 strikes (SPX at $1 spacing is 401), so one
  * `limit=500` page is the whole ladder. UW's `/expiry-strike` doc says a page
  * with fewer than `limit` rows is the last; a page of 500 or more would mean
  * the window was not honoured, so that task fails instead of storing a ladder

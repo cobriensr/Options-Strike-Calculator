@@ -7,8 +7,9 @@
  * `ws_flow_alerts` / `lottery_finder_fires` against the dealer Greek
  * landscape at the time of the fire.
  *
- * Twin script: `backfill-strike-exposure.mjs` covers SPX/NDX/SPY/QQQ
- * on a recurring 5-min cron. This script covers everything else
+ * Twin script: `backfill-strike-exposure.ts` fills SPX/SPY/QQQ for a
+ * date range (the live fetch-strike-exposure cron writes them going
+ * forward). This script covers everything else
  * one-shot — the live universe is fed via the websocket
  * (`gex_strike_expiry_lottery` shorthand in uw-stream/src/config.py),
  * NOT a recurring REST cron.
@@ -48,9 +49,9 @@ const UW_BASE = 'https://api.unusualwhales.com/api';
 
 // Lottery Finder universe — mirrors LOTTERY_V3_TICKERS +
 // LOTTERY_EXTENDED_TICKERS in api/_lib/lottery-finder.ts (deduped) and
-// _LOTTERY_TICKERS in uw-stream/src/config.py. SPX/NDX/SPY/QQQ are
-// already handled by the recurring cron (backfill-strike-exposure.mjs)
-// — those four are excluded here to avoid double writes on overlap.
+// _LOTTERY_TICKERS in uw-stream/src/config.py. SPX/SPY/QQQ are
+// already handled by the live cron and backfill-strike-exposure.ts
+// — they are excluded here to avoid double writes on overlap.
 //
 // SPX is not in the lottery universe (SPXW is); NDX is not (NDXP is).
 // SPY and QQQ ARE in the lottery universe but excluded here because
