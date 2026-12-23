@@ -15,6 +15,7 @@
 9. **Only runs under a locked plan must attach the `daily` file** (decided during Plan 1's review). Those are the only runs verdicts are computed from. Exploratory and `scheduled` runs record their variants, metrics and reports, and may attach `daily`. Each study's per-day return definition is settled when the study goes under a plan, not before.
 10. **Redaction keeps three narrow exceptions** (decided during Plan 1's second review): tool-family names without a secret word, a value a non-secret name also holds, and existing paths. Without them, 557 of 8,974 existing text files would be refused. With them, 160 of 10,193 are, none a study report.
 11. **Adding a study to the registry, or setting `LEDGER_EPOCH`, is not an owner read** (decided during Plan 1's second review). Every other change to `ml/src/research_ledger/` is.
+12. **Listing hides only the three lock canaries** (decided 2026-12-23, during Plan 1's execution). Any other key under `research-ledger/` is listed, `_` segments included, so `list` reports an object the helper never wrote instead of skipping it.
 
 ## Goal
 
@@ -139,7 +140,7 @@ Source: Cloudflare docs, `developers.cloudflare.com/r2/buckets/bucket-locks/` an
 
 ### Ledger layout (R2)
 
-The bucket is the existing private one, `R2_BUCKET_FULLTAPE`. One lock rule covers the prefix `research-ledger/` with **Indefinite** retention. Listing code skips any key segment that starts with `_`.
+The bucket is the existing private one, `R2_BUCKET_FULLTAPE`. One lock rule covers the prefix `research-ledger/` with **Indefinite** retention. Listing code hides exactly the three lock canaries below (owner decision 12); every other key is listed. A later phase that adds a key listings should hide, such as `_signer/allowed_signers`, adds it to that set.
 
 | Key                                                                                                                       | Written by                               | Holds                                                                                                                                                                                                                                                                                                               |
 | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
