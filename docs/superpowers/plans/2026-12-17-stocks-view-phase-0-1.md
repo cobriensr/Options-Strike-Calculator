@@ -2049,7 +2049,7 @@ export function computeAll(
 
 **`catalog.json`:**
 
-- One entry per id in the metrics doc: 468 numbered rows plus B1–B17.
+- One entry per id in the metrics doc: 469 numbered rows plus B1–B17.
 - `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series") keeps the row's phase.
 - `tab` comes from "Groups by tab".
 - `formula` is the Formula cell as plain text.
@@ -2078,7 +2078,7 @@ export function computeAll(
       - Take only lines under `## Shared building blocks` and under the group headings `## 1.` to `## 24.`.
       - Read only tables whose header row's first cell is `Id`. That leaves out Damodaran's rating-band tables in 4g, whose first cells include `4.25` (checked: reading every table there counts 4.25 twice), and the shapes under the score and pack tables.
       - Keep a row when its first cell is `B<n>` (in the building-blocks section) or `<g>.<n>`, where `<g>` is that section's group number.
-      - Expect 468 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, and the owner added 7.49 on 2026-12-22, so the same reading gives 468.)
+      - Expect 469 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, the owner added 7.49 on 2026-12-22 and 7.50 on 2026-12-23, so the same reading gives 469.)
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
     - `every row has a tab from Groups by tab`.
