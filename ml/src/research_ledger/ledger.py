@@ -52,7 +52,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePath
@@ -72,7 +72,7 @@ _UNKNOWN = "unknown"
 _EXCLUDED_MODULE_FOLDERS = frozenset({".venv", "site-packages"})
 _DAILY_COLUMNS = ("date", "n_trades", "sum_return_pct", "n_wins")
 _SUMMARY_FIELDS = frozenset(
-    {"schema", "observed_window", "all_history", "variants", "metrics"}
+    {"schema", "observed_window", "all_history", "variants", "metrics", "error"}
 )
 _TEXT_TYPE = "text/plain; charset=utf-8"
 _BINARY_TYPE = "application/octet-stream"
@@ -568,10 +568,17 @@ def _daily_dates(column: Any) -> Any:
         or pa.types.is_large_string(kind)
         or pa.types.is_string_view(kind)  # what polars hands over
     ):
-        return pa.array(
-            [_iso_day(text) for text in column.to_pylist()], type=pa.date32()
-        )
+        days = [_iso_day(text) for text in column.to_pylist()]
+        return pa.chunked_array([pa.array(days, type=pa.date32())])
     raise LedgerError("date must hold dates, naive datetimes or ISO date strings")
+
+
+def _owned(column: Any) -> Any:
+    """`column` in buffers of its own. pyarrow reads a numpy array or a pandas
+    column without copying, and a cast to the same type hands the buffer back, so
+    a later edit in place by the caller would change what finish writes."""
+    pa, _ = _arrow()
+    return pa.concat_arrays(column.chunks)
 
 
 def _daily_counts(column: Any, name: str) -> Any:
@@ -643,11 +650,11 @@ def _daily_table(
         raise LedgerError(f"a date is repeated for variant {variant!r}")
     rows = pa.table(
         {
-            "date": dates,
+            "date": _owned(dates),
             "variant": pa.repeat(variant, table.num_rows),
-            "n_trades": trades,
-            "sum_return_pct": returns,
-            "n_wins": wins,
+            "n_trades": _owned(trades),
+            "sum_return_pct": _owned(returns),
+            "n_wins": _owned(wins),
         }
     )
     return rows, days
@@ -709,6 +716,20 @@ class _ChildSummary:
     all_history: bool
     variants: list[tuple[str, dict[str, JsonValue]]]
     metrics: dict[str, JsonValue]
+    error: tuple[str, str] | None  # the child's own cause: (type, message)
+
+
+def _summary_error(value: Any) -> tuple[str, str] | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"type", "message"}
+        or not isinstance(value["type"], str)
+        or not isinstance(value["message"], str)
+    ):
+        raise ValueError("has an error that is not null or {type, message} text")
+    return value["type"], value["message"]
 
 
 def _summary_window(value: Any) -> tuple[date, date] | None:
@@ -781,8 +802,9 @@ def _parse_child_summary(raw: bytes) -> _ChildSummary:
     metrics = data["metrics"]
     if not isinstance(metrics, dict):
         raise ValueError("has metrics that are not an object")
+    kept = _summary_mapping(metrics, "metrics")
     return _ChildSummary(
-        window, all_history, variants, _summary_mapping(metrics, "metrics")
+        window, all_history, variants, kept, _summary_error(data["error"])
     )
 
 
@@ -1022,6 +1044,13 @@ class Run:
         self._daily_days[variant] = known | set(days)
         self._daily.append(rows)
 
+    def _attach_roots(self) -> tuple[Path, ...]:
+        """The folders this run may attach from: a scheduled run's one root, else
+        `constants.ATTACHMENT_ROOTS` as it is now (a test replaces it)."""
+        if self._attach_root is None:
+            return constants.ATTACHMENT_ROOTS
+        return (self._attach_root,)
+
     @_fails_the_run
     def attach(self, path: str | Path) -> None:
         """Keep a report or plot with the run, as it is at this call.
@@ -1041,12 +1070,7 @@ class Run:
         target = _resolve_file(path)
         if self._store is None:
             return
-        roots = (
-            constants.ATTACHMENT_ROOTS
-            if self._attach_root is None
-            else (self._attach_root,)
-        )
-        if not _inside_a_root(target, roots):
+        if not _inside_a_root(target, self._attach_roots()):
             raise LedgerError(
                 f"cannot attach {_shown(path)}: it resolves outside the folders "
                 "this run may attach from"
@@ -1108,12 +1132,7 @@ class Run:
         """
         if self._store is None:
             return
-        roots = (
-            constants.ATTACHMENT_ROOTS
-            if self._attach_root is None
-            else (self._attach_root,)
-        )
-        if not _inside_a_root(Path(path).resolve(), roots):
+        if not _inside_a_root(Path(path).resolve(), self._attach_roots()):
             raise LedgerError(
                 f"{path} is outside docs/tmp/, ml/experiments/ and ml/plots/: "
                 "the ledger could not keep this run's reports"
@@ -1126,7 +1145,9 @@ class Run:
         The child's observed window widens this run's (earliest start, latest
         end), `all_history` is true if either side said so, its variants join
         this run's by name (one name with two sets of params is invalid), and its
-        metrics update this run's. A file that is not there changes nothing. One
+        metrics update this run's. If the child ended in an error (it marked one,
+        or its body raised), this run is marked with that error too, the first
+        cause still winning. A file that is not there changes nothing. One
         that cannot be read or checked marks the run `ChildSummaryInvalid` with
         the first problem and merges nothing: the run carries on, so its
         attachments are still recorded.
@@ -1161,6 +1182,8 @@ class Run:
         self._all_history = self._all_history or adopted.all_history
         self._variants = variants
         self._metrics.update(adopted.metrics)
+        if adopted.error is not None:
+            self.mark_error(*adopted.error)
 
     def mark_error(self, error_type: str, message: str) -> None:
         """End the run as `error` with this type and message, without an exception.
@@ -1203,26 +1226,59 @@ class Run:
                 self.mark_error(*cause)
         self.mark_error(error_type, message)
 
+    def _daily_file(
+        self, known: Mapping[str, str], error: BaseException | None
+    ) -> tuple[str, bytes, str] | None:
+        """`daily.parquet` as `(name, body, content type)`, or None when the run has
+        no daily rows or the file must not go (the run is marked): over
+        `DAILY_MAX_BYTES`, or a variant name with rows that holds a secret value
+        known by now. Such a name sits inside the binary file, which the scan of a
+        record never reads."""
+        if not self._daily:
+            return None
+        leaked = next(
+            filter(None, (redact.find_secret(v, known) for v in self._daily_days)),
+            None,
+        )
+        if leaked is not None:
+            self._mark_late(
+                error,
+                "SecretInAttachment",
+                f"{constants.DAILY_NAME} was left out of the ledger: a variant name "
+                f"holds the value of {leaked}",
+            )
+            return None
+        body = _daily_parquet(self._daily)
+        cap = constants.DAILY_MAX_BYTES
+        if len(body) > cap:
+            self._mark_late(
+                error, "LedgerError", f"daily file over {cap / 2**20:g} MiB"
+            )
+            return None
+        return constants.DAILY_NAME, body, _BINARY_TYPE
+
     def _files_to_store(
         self, known: Mapping[str, str], error: BaseException | None
     ) -> list[tuple[str, bytes, str]]:
         """The files finish uploads, in order: `daily.parquet`, then the attachments.
 
-        A file that must not go is left out and the run marked: a daily file over
-        `DAILY_MAX_BYTES`, or a text attachment that holds a secret value known by
-        now (one that entered the environment after the file was attached).
+        A file that must not go is left out and the run marked (see `_daily_file`),
+        or an attachment whose name, or text, holds a secret value known by now
+        (one that entered the environment after the file was attached). A name
+        becomes part of the R2 key, so every name is checked, text or not.
         """
-        files: list[tuple[str, bytes, str]] = []
-        if self._daily:
-            body = _daily_parquet(self._daily)
-            cap = constants.DAILY_MAX_BYTES
-            if len(body) > cap:
-                self._mark_late(
-                    error, "LedgerError", f"daily file over {cap / 2**20:g} MiB"
-                )
-            else:
-                files.append((constants.DAILY_NAME, body, _BINARY_TYPE))
+        daily = self._daily_file(known, error)
+        files = [] if daily is None else [daily]
         for name, item in self._attachments.items():
+            found = redact.find_secret(name, known)
+            if found is not None:
+                self._mark_late(
+                    error,
+                    "SecretInAttachment",
+                    "an attachment was left out of the ledger: its name holds the "
+                    f"value of {found}",
+                )
+                continue
             found = (
                 redact.find_secret(item.body.decode("utf-8", errors="replace"), known)
                 if item.text
@@ -1350,7 +1406,7 @@ class Run:
         if summary_path is None:
             return
         try:
-            self._write_summary(Path(summary_path))
+            self._write_summary(Path(summary_path), error)
         except Exception as failure:
             _report(
                 error,
@@ -1364,10 +1420,13 @@ class Run:
                 ],
             )
 
-    def _write_summary(self, path: Path) -> None:
-        """Write `{schema, observed_window, all_history, variants, metrics}` as
-        canonical JSON, through a temp file in the target's folder and a rename, so
-        the parent never reads half a file."""
+    def _write_summary(self, path: Path, error: BaseException | None) -> None:
+        """Write `{schema, observed_window, all_history, variants, metrics, error}`
+        as canonical JSON, through a temp file in the target's folder and a rename,
+        so the parent never reads half a file. `error` is the run's own cause as
+        `_outcome` gives it for the body's `error`: a marked failure first, else the
+        body's exception, else null. A write that fails removes its temp file."""
+        cause = self._outcome(error)[1]
         summary: dict[str, JsonValue] = {
             "schema": constants.SCHEMA_VERSION,
             "observed_window": self._bounds(),
@@ -1377,10 +1436,16 @@ class Run:
                 for name, params in self._variants.items()
             ],
             "metrics": self._metrics,
+            "error": None if cause is None else {"type": cause[0], "message": cause[1]},
         }
         temp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
-        temp.write_bytes(_canonical_json(summary))
-        os.replace(temp, path)
+        try:
+            temp.write_bytes(_canonical_json(summary))
+            os.replace(temp, path)
+        except BaseException:
+            with suppress(OSError):  # the failure that matters is the one raised
+                temp.unlink(missing_ok=True)
+            raise
 
     def _bounds(self) -> dict[str, JsonValue] | None:
         """The earliest and latest date observed, whatever `observe_all_history` said."""

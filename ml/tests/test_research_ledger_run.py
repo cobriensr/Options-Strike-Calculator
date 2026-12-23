@@ -2556,6 +2556,76 @@ def test_add_daily_takes_narrow_integers_and_an_integer_return(fake):
     assert table.column("sum_return_pct").to_pylist() == [3.0, 0.0]
 
 
+def stored_rows(fake: FakeS3) -> list[tuple[Any, ...]]:
+    """(variant, date, n_trades, sum_return_pct, n_wins) of every stored row."""
+    return [
+        (r["variant"], r["date"], r["n_trades"], r["sum_return_pct"], r["n_wins"])
+        for r in read_daily(fake).to_pylist()
+    ]
+
+
+def test_a_frame_edited_in_place_after_add_daily_does_not_change_the_stored_rows(fake):
+    """A template frame, validated and added for one variant, then edited and
+    added for the next: the first variant's rows stay as they were checked."""
+    frame = pd.DataFrame(
+        {
+            "date": [DAY_ONE, DAY_TWO],
+            "n_trades": [2, 3],
+            "sum_return_pct": [1.5, 2.5],
+            "n_wins": [1, 2],
+        }
+    )
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.variant("rule-b")
+        run.add_daily("rule-a", frame)
+        frame.loc[:, "n_trades"] = [0, 0]
+        frame.loc[:, "n_wins"] = [0, 0]
+        frame.loc[:, "sum_return_pct"] = [0.0, 0.0]
+        run.add_daily("rule-b", frame)  # the same object, edited in place
+
+    assert stored_rows(fake) == [
+        ("rule-a", DAY_ONE, 2, 1.5, 1),
+        ("rule-a", DAY_TWO, 3, 2.5, 2),
+        ("rule-b", DAY_ONE, 0, 0.0, 0),
+        ("rule-b", DAY_TWO, 0, 0.0, 0),
+    ]
+
+
+@pytest.mark.parametrize("column", ["date", "n_trades", "sum_return_pct", "n_wins"])
+def test_a_buffer_edited_in_place_after_add_daily_does_not_change_the_stored_rows(
+    fake, column
+):
+    """pyarrow reads a numpy array, and a date32 over a numpy buffer, without
+    copying. Each column on its own: an edit after the call must not be written."""
+    epoch = date(1970, 1, 1)
+    buffers = {
+        "date": np.array([(DAY_ONE - epoch).days, (DAY_TWO - epoch).days], np.int32),
+        "n_trades": np.array([2, 3], dtype=np.int64),
+        "sum_return_pct": np.array([1.5, 2.5], dtype=np.float64),
+        "n_wins": np.array([1, 2], dtype=np.int64),
+    }
+    frame = {
+        name: (
+            pa.Array.from_buffers(pa.date32(), 2, [None, pa.py_buffer(values)])
+            if name == "date"
+            else values
+        )
+        for name, values in buffers.items()
+    }
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", frame)
+        buffers[column][:] = 0  # the caller reuses its arrays
+
+    assert stored_rows(fake) == [
+        ("rule-a", DAY_ONE, 2, 1.5, 1),
+        ("rule-a", DAY_TWO, 3, 2.5, 2),
+    ]
+
+
 GOOD_ROW = (date(2026, 3, 2), 2, 1.5, 1)
 WINDOW = ("2026-03-01", "2026-03-31")
 
@@ -3554,6 +3624,111 @@ def test_a_cause_found_at_finish_never_replaces_an_earlier_one(
 # ── require_attachable_dir ──────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("suffix", [".md", ".png"])
+def test_a_file_name_that_holds_a_secret_by_finish_is_left_out(
+    fake, roots, monkeypatch, suffix
+):
+    """The name is part of the R2 key, so it is checked again, text or not."""
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    named = put(roots.docs_tmp / f"report-{LATE}{suffix}", b"clean body\n")
+    clean = put(roots.docs_tmp / "clean.md", b"nothing to hide\n")
+
+    with run_block() as run:
+        run.attach(named)  # no secret is known yet
+        run.attach(clean)
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+
+    assert list(files_of(fake)) == ["clean.md"]
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "SecretInAttachment",
+        "message": "an attachment was left out of the ledger: its name holds the "
+        "value of DEMO_LATE_TOKEN",
+    }
+    assert [item["name"] for item in finish["attachments"]] == ["clean.md"]
+    assert all(LATE not in key for key in fake.objects)
+    assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_a_variant_name_that_holds_a_secret_by_finish_keeps_the_daily_file_out(
+    fake, monkeypatch
+):
+    """The name sits inside the binary Parquet file, which no record scan reads."""
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.variant(f"rule-{LATE}")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+        run.add_daily(f"rule-{LATE}", rows(GOOD_ROW))
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+
+    assert files_of(fake) == {}
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "SecretInAttachment",
+        "message": "daily.parquet was left out of the ledger: a variant name holds "
+        "the value of DEMO_LATE_TOKEN",
+    }
+    assert finish["attachments"] == []
+    assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_a_variant_name_with_no_daily_rows_does_not_keep_the_daily_file_out(
+    fake, monkeypatch
+):
+    """Only a name that is inside the file counts; the record redacts the rest."""
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+
+    with run_block() as run:
+        run.variant("rule-a")
+        run.variant(f"rule-{LATE}")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+        monkeypatch.setenv("DEMO_LATE_TOKEN", LATE)
+
+    assert list(files_of(fake)) == ["daily.parquet"]
+    assert finish_of(fake)["status"] == "ok"
+    assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
+
+
+def test_sequential_runs_share_no_daily_rows_or_attachments_even_after_an_error(
+    fake, roots
+):
+    report = put(roots.docs_tmp / "report.md", b"from the first run\n")
+    with pytest.raises(RuntimeError), run_block() as run:
+        run.variant("rule-a")
+        run.add_daily("rule-a", rows(GOOD_ROW))
+        run.attach(report)
+        raise RuntimeError("the first run failed")
+
+    with run_block() as run:
+        run.variant("rule-a")  # a new run: no daily rows and no files carried over
+
+    first, second = list(stored_runs(fake))
+    first_files = [key for key in fake.objects if f"/{first}/files/" in key]
+    assert sorted(key.rsplit("/", 1)[1] for key in first_files) == [
+        "daily.parquet",
+        "report.md",
+    ]
+    assert [key for key in fake.objects if f"/{second}/files/" in key] == []
+    assert stored_runs(fake)[second]["finish"]["attachments"] == []
+    assert stored_runs(fake)[second]["finish"]["status"] == "ok"
+
+
+def test_a_later_run_may_add_the_same_variant_and_date_as_an_earlier_one(fake):
+    for trades in (2, 3):
+        with run_block() as run:
+            run.variant("rule-a")
+            run.add_daily("rule-a", rows((GOOD_ROW[0], trades, 1.5, 1)))
+
+    for run_id, trades in zip(stored_runs(fake), (2, 3), strict=True):
+        key = f"research-ledger/runs/{STUDY}/{run_id}/files/daily.parquet"
+        table = pq.read_table(io.BytesIO(fake.objects[key].body))
+        assert table.column("n_trades").to_pylist() == [trades]  # only its own row
+
+
 def test_require_attachable_dir_refuses_a_folder_outside_the_roots_and_accepts_one_inside(
     fake, roots
 ):
@@ -3844,6 +4019,7 @@ STUDY_SUMMARY = {
     "all_history": False,
     "variants": [{"name": "rule-1", "params": {"k": 5}}],
     "metrics": {"n": 3, "when": "2026-03-01", "ratio": None},
+    "error": None,
 }
 
 
@@ -3964,19 +4140,40 @@ def test_child_mode_rejects_a_malformed_parent_run_id(
     assert current_mode() is None
 
 
+MARKED = {"type": "ExitCode", "message": "2"}
 CHILD_ENDINGS = [
-    pytest.param("returns", None, id="the body returns"),
-    pytest.param("raises", ValueError("boom"), id="the body raises"),
-    pytest.param("interrupted", KeyboardInterrupt(), id="the body is interrupted"),
-    pytest.param("exits", SystemExit(2), id="the body exits"),
-    pytest.param("marks", None, id="the body marks an error"),
+    pytest.param("returns", None, None, id="the body returns"),
+    pytest.param(
+        "raises",
+        ValueError("boom"),
+        {"type": "ValueError", "message": "boom"},
+        id="the body raises",
+    ),
+    pytest.param(
+        "interrupted",
+        KeyboardInterrupt(),
+        {"type": "KeyboardInterrupt", "message": ""},
+        id="the body is interrupted",
+    ),
+    pytest.param(
+        "exits",
+        SystemExit(2),
+        {"type": "SystemExit", "message": "2"},
+        id="the body exits",
+    ),
+    pytest.param("exits", SystemExit(0), None, id="the body exits with 0"),
+    pytest.param("marks", None, MARKED, id="the body marks an error"),
+    pytest.param(
+        "marks", ValueError("later"), MARKED, id="a marked cause beats the exception"
+    ),
 ]
 
 
-@pytest.mark.parametrize(("how", "error"), CHILD_ENDINGS)
+@pytest.mark.parametrize(("how", "error", "reported"), CHILD_ENDINGS)
 def test_a_child_writes_its_summary_where_the_parent_said_even_on_error(
-    fake, monkeypatch, tmp_path, how, error
+    fake, monkeypatch, tmp_path, how, error, reported
 ):
+    """The summary's `error` is the cause `_outcome` gives, as `finish.json` has it."""
     summary = tmp_path / "work" / "ledger-child.json"
     summary.parent.mkdir()
     child_env(monkeypatch, summary)
@@ -3997,9 +4194,34 @@ def test_a_child_writes_its_summary_where_the_parent_said_even_on_error(
         assert raised.value is error
         assert getattr(error, "__notes__", []) == []
 
-    assert read_summary(summary) == STUDY_SUMMARY
+    assert read_summary(summary) == {**STUDY_SUMMARY, "error": reported}
     assert [p.name for p in summary.parent.iterdir()] == ["ledger-child.json"]
     assert fake.calls == []
+
+
+def test_a_child_that_catches_its_own_window_error_still_tells_the_parent(
+    fake, monkeypatch, tmp_path
+):
+    """The same run recorded directly ends `error`: `observe_dates` marks it."""
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+    with run_block(declared_window=("2026-03-01", "2026-03-05")) as run:
+        study_body(run)
+        with pytest.raises(LedgerWindowError):
+            run.observe_dates(["2026-04-01"])  # the study catches it and goes on
+
+    reported = read_summary(summary)["error"]
+    assert reported["type"] == "LedgerWindowError"
+    assert "2026-04-01" in reported["message"]
+    parent_env(monkeypatch)
+
+    with scheduled_block(tmp_path) as parent:
+        parent.adopt_child_summary(summary)
+
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == reported
+    assert finish["variants"] == STUDY_SUMMARY["variants"]  # the rest is adopted too
 
 
 def test_a_childs_summary_says_so_when_nothing_was_observed_and_when_all_history_was(
@@ -4021,6 +4243,7 @@ def test_a_childs_summary_says_so_when_nothing_was_observed_and_when_all_history
         "all_history": False,
         "variants": [],
         "metrics": {},
+        "error": None,
     }
     assert read_summary(second) == {
         "schema": 1,
@@ -4028,6 +4251,7 @@ def test_a_childs_summary_says_so_when_nothing_was_observed_and_when_all_history
         "all_history": True,
         "variants": [],
         "metrics": {},
+        "error": None,
     }
 
 
@@ -4115,6 +4339,74 @@ def test_a_summary_that_cannot_be_written_is_noted_on_the_study_exception(
     assert current_mode() is None
 
 
+REPLACE_FAILURES = [
+    pytest.param(PermissionError("replace refused"), id="an OSError"),
+    pytest.param(RuntimeError("replace refused"), id="not an OSError"),
+    pytest.param(KeyboardInterrupt(), id="an interrupt"),
+]
+
+
+@pytest.mark.parametrize("failure", REPLACE_FAILURES)
+def test_a_summary_whose_swap_fails_leaves_no_temp_file_and_the_old_summary(
+    monkeypatch, tmp_path, failure
+):
+    summary = put(tmp_path / "ledger-child.json", b'{"stale": true}')
+    child_env(monkeypatch, summary)
+
+    def refuse(source, target):
+        raise failure
+
+    monkeypatch.setattr("research_ledger.ledger.os.replace", refuse)
+
+    with pytest.raises(type(failure)) as raised:
+        with run_block() as run:
+            study_body(run)
+
+    assert raised.value is failure
+    assert [p.name for p in tmp_path.iterdir()] == ["ledger-child.json"]
+    assert summary.read_bytes() == b'{"stale": true}'
+    assert current_mode() is None
+
+
+def test_a_summary_that_fails_part_way_through_the_write_leaves_no_temp_file(
+    monkeypatch, tmp_path
+):
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+    real_write = Path.write_bytes
+
+    def half_write(self, data):
+        real_write(self, data[: len(data) // 2])
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(Path, "write_bytes", half_write)
+
+    with pytest.raises(OSError, match="the disk is full"), run_block() as run:
+        study_body(run)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_temp_file_that_cannot_be_removed_does_not_hide_the_swap_failure(
+    monkeypatch, tmp_path
+):
+    child_env(monkeypatch, tmp_path / "ledger-child.json")
+
+    def refuse(source, target):
+        raise RuntimeError("replace refused")
+
+    def stuck(self, missing_ok=False):
+        raise PermissionError("unlink refused")
+
+    monkeypatch.setattr("research_ledger.ledger.os.replace", refuse)
+    monkeypatch.setattr(Path, "unlink", stuck)
+
+    with pytest.raises(RuntimeError, match="replace refused"), run_block() as run:
+        study_body(run)
+
+    assert [p.suffix for p in tmp_path.iterdir()] == [".tmp"]  # kept: unlink failed
+
+
 def test_sequential_child_runs_share_no_state(monkeypatch, tmp_path):
     first, second = tmp_path / "first.json", tmp_path / "second.json"
     child_env(monkeypatch, first)
@@ -4125,8 +4417,13 @@ def test_sequential_child_runs_share_no_state(monkeypatch, tmp_path):
     with run_block() as run:
         run.variant("rule-1", params={"k": 6})  # no conflict: a new run
 
-    assert read_summary(first) == STUDY_SUMMARY
-    assert read_summary(second)["variants"] == [{"name": "rule-1", "params": {"k": 6}}]
+    assert read_summary(first) == {
+        **STUDY_SUMMARY,
+        "error": {"type": "RuntimeError", "message": "first run failed"},
+    }
+    second_summary = read_summary(second)
+    assert second_summary["variants"] == [{"name": "rule-1", "params": {"k": 6}}]
+    assert second_summary["error"] is None  # the first run's error is not carried
     assert read_summary(second)["observed_window"] is None
 
 
@@ -4179,6 +4476,7 @@ def valid_summary(**changes: Any) -> dict[str, Any]:
         "all_history": False,
         "variants": [{"name": "rule-1", "params": {"k": 1}}],
         "metrics": {"n": 3},
+        "error": None,
     }
     summary.update(changes)
     return summary
@@ -4469,6 +4767,48 @@ INVALID_SUMMARIES = [
         id="metrics null",
     ),
     pytest.param(
+        raw(dropped(valid_summary(), "error")),
+        "must hold exactly",
+        id="no error field",
+    ),
+    pytest.param(
+        raw(valid_summary(error="boom")), "has an error that is not", id="error text"
+    ),
+    pytest.param(
+        raw(valid_summary(error=[1])), "has an error that is not", id="error list"
+    ),
+    pytest.param(
+        raw(valid_summary(error=5)), "has an error that is not", id="error number"
+    ),
+    pytest.param(
+        raw(valid_summary(error={})), "has an error that is not", id="error empty"
+    ),
+    pytest.param(
+        raw(valid_summary(error={"type": "E"})),
+        "has an error that is not",
+        id="error without a message",
+    ),
+    pytest.param(
+        raw(valid_summary(error={"message": "m"})),
+        "has an error that is not",
+        id="error without a type",
+    ),
+    pytest.param(
+        raw(valid_summary(error={"type": "E", "message": "m", "extra": 1})),
+        "has an error that is not",
+        id="error with an extra key",
+    ),
+    pytest.param(
+        raw(valid_summary(error={"type": 5, "message": "m"})),
+        "has an error that is not",
+        id="error type number",
+    ),
+    pytest.param(
+        raw(valid_summary(error={"type": "E", "message": None})),
+        "has an error that is not",
+        id="error message null",
+    ),
+    pytest.param(
         nested(1500, metrics={"x": "NEST"}), TOO_DEEP, id="metrics nested too deeply"
     ),
     pytest.param(
@@ -4567,6 +4907,55 @@ def test_an_invalid_child_summary_never_replaces_an_earlier_cause(fake, tmp_path
         run.adopt_child_summary(summary)
 
     assert finish_of(fake)["error"] == {"type": "ExitCode", "message": "2"}
+
+
+def test_a_child_error_ends_the_parent_in_error_and_the_rest_is_still_adopted(
+    fake, tmp_path
+):
+    failure = {"type": "LedgerWindowError", "message": "observed date 2026-04-01"}
+    summary = write_summary(
+        tmp_path / "ledger-child.json", valid_summary(error=failure)
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(summary)
+
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == failure
+    assert finish["observed_window"] == {"start": "2026-02-01", "end": "2026-02-20"}
+    assert finish["variants"] == [{"name": "rule-1", "params": {"k": 1}}]
+    assert finish["metrics"] == {"n": 3}
+
+
+def test_a_child_error_never_replaces_an_earlier_cause(fake, tmp_path):
+    summary = write_summary(
+        tmp_path / "ledger-child.json",
+        valid_summary(error={"type": "ChildError", "message": "from the child"}),
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.mark_error("ExitCode", "2")
+        run.adopt_child_summary(summary)
+
+    assert finish_of(fake)["error"] == {"type": "ExitCode", "message": "2"}
+
+
+def test_a_child_error_is_redacted_like_any_other_cause(fake, tmp_path, monkeypatch):
+    use_secrets(monkeypatch, SECRETS)
+    summary = write_summary(
+        tmp_path / "ledger-child.json",
+        valid_summary(error={"type": "E", "message": f"the key {SECRET} failed"}),
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(summary)
+
+    finish = finish_of(fake)
+    assert finish["error"]["type"] == "E"
+    assert SECRET not in finish["error"]["message"]
+    assert "DEMO_API_KEY" in finish["error"]["message"]
+    assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
 
 
 def test_adopt_child_summary_outside_a_scheduled_run_raises(
