@@ -554,10 +554,10 @@ def test_secret_values_holds_a_value_under_any_key_dotenv_reads(monkeypatch, tmp
         "after-a-tab-secret-cccc": "TAB_SECRET",
         "digit-key-secret-dddd": "9LEADING_KEY",
     }
-    # A name is shown only when it looks like one: `FOO.BAR` is, a quoted key with
-    # a space in it is not.
+    # `FOO.BAR` and a quoted key with single spaces are shown as they are: the
+    # owner needs the name to decide whether to allow it.
     assert redact.redact("a dotted-secret-aaaa b quoted-key-secret-bbbb", secrets) == (
-        "a [redacted:DB.PASSWORD] b [redacted:UNNAMED]"
+        "a [redacted:DB.PASSWORD] b [redacted:SERVICE TOKEN]"
     )
 
 
@@ -605,14 +605,36 @@ def test_a_name_that_is_not_plain_text_is_shown_as_unnamed(monkeypatch, tmp_path
         ("FOO.BAR", "FOO.BAR"),
         ("foo-bar_9", "foo-bar_9"),
         ("_PRIVATE", "_PRIVATE"),
-        ("SERVICE TOKEN", "UNNAMED"),
+        # Word runs separated by single spaces are shown: the owner needs the name.
+        ("JETBRAINS RIDER", "JETBRAINS RIDER"),
+        ("SERVICE TOKEN", "SERVICE TOKEN"),
+        ("A B C", "A B C"),
+        ("A 1", "A 1"),
+        ("A -b.c_9", "A -b.c_9"),
+        # Anything else is not: a leading digit, other characters, odd spacing.
         ("https://user:pw@host/?token", "UNNAMED"),
         ("9LEADING", "UNNAMED"),
+        ("9 LEADING", "UNNAMED"),
         ("", "UNNAMED"),
         ("A]B", "UNNAMED"),
         ("A\nB", "UNNAMED"),
         ("PROGRAMFILES(X86)", "UNNAMED"),
         ('"DQ"', "UNNAMED"),
+        ("A  B", "UNNAMED"),
+        (" A", "UNNAMED"),
+        ("A ", "UNNAMED"),
+        ("A B ", "UNNAMED"),
+        ("A\tB", "UNNAMED"),
+        (" ", "UNNAMED"),
+        ("A:B", "UNNAMED"),
+        ("A B:C", "UNNAMED"),
+        ("A@B", "UNNAMED"),
+        ("A B@C", "UNNAMED"),
+        ("A/B", "UNNAMED"),
+        ("A B/C", "UNNAMED"),
+        ("A?B", "UNNAMED"),
+        ("A B?C", "UNNAMED"),
+        ("user:pw@host", "UNNAMED"),
     ],
 )
 def test_a_name_is_shown_only_when_it_looks_like_a_variable_name(name, shown):

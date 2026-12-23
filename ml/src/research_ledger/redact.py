@@ -25,10 +25,12 @@ written: `SecretInAttachment` names the variable, so the owner can add its name
 to `ALLOWED_NAMES`. Adding one is an owner read.
 
 Nothing here prints, logs or raises with a value: a function returns or raises a
-variable's name. A name is shown (`_shown_name`) only when it looks like one:
-the key of an env file may be pasted text (`https://user:pw@host/?token`), and
-a placeholder goes into a permanent record, so any other name is shown as
-`UNNAMED`.
+variable's name. A name is shown (`_shown_name`) only when it looks like one: a
+letter or underscore, then letters, digits, `_`, `.` and `-`, optionally followed
+by more such runs separated by single spaces (`FOO.BAR`, `JETBRAINS RIDER`). The
+key of an env file may be pasted text (`https://user:pw@host/?token`), and a
+placeholder goes into a permanent record, so any other name (one with `:`, `@`,
+`/` or `?`, a double, leading or trailing space) is shown as `UNNAMED`.
 """
 
 from __future__ import annotations
@@ -83,8 +85,11 @@ SECRET_NAME_WORDS: tuple[str, ...] = (
 )
 
 
-# A name that is safe to write into a record. Anything else shows as UNNAMED.
-_SHOWN_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+# A name that is safe to write into a record: word runs, separated by single
+# spaces (`JETBRAINS RIDER` is a real one, and the owner needs it to decide whether
+# to allow it). Anything else shows as UNNAMED. The risk lies in characters such as
+# `:`, `@`, `/` and `?` (a pasted URL), not in a space.
+_SHOWN_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*(?: [A-Za-z0-9_.-]+)*")
 
 
 class SecretInAttachment(LedgerError):
@@ -93,6 +98,9 @@ class SecretInAttachment(LedgerError):
 
 def _shown_name(name: str) -> str:
     """`name` when it looks like a variable name, else `UNNAMED`.
+
+    "Looks like" is `_SHOWN_NAME_RE`: word runs of letters, digits, `_`, `.` and
+    `-`, separated by single spaces, the first run not starting with a digit.
 
     The one place a name becomes text of a record or a message: a placeholder,
     `find_secret`'s answer and the key-collision error all go through it.
