@@ -8,7 +8,7 @@
 
 - The engine lives in `src/utils/stocks/`. It is pure, and the browser and the server share it.
 - The I/O lives in `api/_lib/stocks/`. It covers FMP, EDGAR, FRED and Schwab, plus an R2 raw cache and Redis.
-- Two owner-only GET endpoints return inputs only. The browser runs `computeAll`, and runs it again when the quote ticks or a setting changes.
+- Two owner-only GET endpoints, the lookup and the quote, return inputs only, a third returns the Recent list, and a fourth reads and saves the settings. The browser runs `computeAll`, and runs it again when the quote ticks or a setting changes.
 
 **Tech Stack:** TypeScript, React 19, Vite, Tailwind 4, Vercel Functions on Node 24, Zod v4, `@upstash/redis`, `@aws-sdk/client-s3` (for R2), vitest and Playwright.
 
@@ -22,11 +22,12 @@ Every task's requirements include these.
 
 **Auth and endpoints**
 
-- Every stocks endpoint is owner-only. Each one uses `withDbReader('/api/stocks/<name>', 'stocks_<name>', 'owner', handler, { rateLimit: 0 })`, and the handler calls `rejectIfRateLimited` itself:
-  - The limits are `'stocks-lookup', 10` and `'stocks-quote', 30`.
+- Every stocks endpoint is owner-only. Each GET-only one uses `withDbReader('/api/stocks/<name>', 'stocks_<name>', 'owner', handler, { rateLimit: 0 })`, and the handler calls `rejectIfRateLimited` itself:
+  - The limits are `'stocks-lookup', 10`, `'stocks-quote', 30`, `'stocks-recent', 30` and `'stocks-settings', 30`.
   - On a reject the handler calls `done({ status: 429 })` and returns.
   - Why `rateLimit: 0`: the wrapper never limits the owner (spec Constraints, "Rate limits for the owner").
-- Each endpoint path goes into the `protect` array in `src/main.tsx` as `{ path: '/api/stocks/<name>', method: 'GET' }`: single quotes, `path` before `method`. `api/__tests__/botid-protect-sync.test.ts` fails otherwise.
+  - The exception is `/api/stocks/settings`, which also takes PUT. `withDbReader` serves GET only, so it follows `api/panel-prefs.ts`'s shape with `guardOwnerEndpoint` (Task 24c).
+- Each endpoint path goes into the `protect` array in `src/main.tsx` as `{ path: '/api/stocks/<name>', method: 'GET' }`: single quotes, `path` before `method`. `api/__tests__/botid-protect-sync.test.ts` fails otherwise. The settings endpoint adds a second entry with `method: 'PUT'`.
 - Every response sets `Cache-Control: no-store`. The handler calls `done({ status })` before it writes the JSON.
 
 **Data sources and the lookup path**
@@ -82,7 +83,7 @@ Every task's requirements include these.
 | Price refresh                   | 60 s while `marketOpen`                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Lookup-path timeouts            | FMP 10 s per call, one retry after 500 ms on a 429, a 5xx or a network error (none after a timeout); EDGAR 10 s per request; R2 get 5 s                                                                                                                                                                                                                                                                                        |
 | `today`                         | The New York calendar date (America/New_York) when the request arrives                                                                                                                                                                                                                                                                                                                                                         |
-| Settings defaults               | hurdle 10%, margin of safety 25%                                                                                                                                                                                                                                                                                                                                                                                               |
+| Settings defaults               | hurdle 10%, margin of safety 25%; bounds 1–30% and 0–75%; kept in Redis `prefs:stocks:v1` (Task 24c)                                                                                                                                                                                                                                                                                                                           |
 | Lookup body target              | under 2 MB uncompressed, which a Task 24 test checks on a full-size synthetic response; past 3 MB the long price history moves to its own request                                                                                                                                                                                                                                                                              |
 | Statements in the response      | all 30 fiscal years and the latest 48 quarters (12 years). The raw cache keeps 120 quarters                                                                                                                                                                                                                                                                                                                                    |
 | Peers in the response           | each peer's `PEER_FIGURES` values, computed on the server with the same engine; never a peer's statements                                                                                                                                                                                                                                                                                                                      |
@@ -116,9 +117,10 @@ Every task's requirements include these.
   - buys FMP Ultimate, month to month;
   - replaces `FMP_API_KEY` in `.env.local` with the Ultimate key;
   - sets `FMP_API_KEY` on Vercel for Production and Preview.
-- **G2, Task 25.** Two writes to the shared R2 bucket wait for the owner's yes, because the `r2-storage` skill says to ask before deleting or overwriting anything in the bucket, and `gexbot-eod/` objects can't be fetched again:
+- **G2, Task 25.** Two writes to the shared R2 bucket, and one to production Redis, wait for the owner's yes, because the `r2-storage` skill says to ask before deleting or overwriting anything in the bucket, and `gexbot-eod/` objects can't be fetched again:
   - **The lifecycle rule.** The script's dry run prints the bucket's whole lifecycle configuration before and after the merge. The owner reads it, and only then does the script run with `--apply`. If the token can't write lifecycle rules, the owner adds the `stocks/raw/` 2-day rule in the Cloudflare dashboard instead.
   - **One `--apply` run of the purge,** on a seeded test object and Redis key, so its delete path has run once before it's needed.
+  - **One run of the Recent self-test** (Task 25 Step 8), which writes two throwaway keys, `stocks:selftest:recent` and `stocks:selftest:names`, to production Redis and deletes them.
   - Task 25 doesn't pass until the rule is in place and `--check` passes.
 - **Stop rule.** Stop and ask the owner before going on if any of these happens:
   - A Phase 0 or 1a probe contradicts something the spec relies on. Examples: FMP's cash-flow signs are mixed within a field; FMP's `capitalLeaseObligations*` include operating leases (Task 0.5); forced `tool_choice` doesn't return 400; EDGAR blocks Vercel's IPs.
@@ -140,32 +142,36 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 ## File map
 
-| File                                                                                                                   | Responsibility                                                                                                              | Task            |
-| ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| `scripts/_probe-stocks-*.ts`                                                                                           | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6a, 6b |
-| `src/utils/stocks/symbols.ts`                                                                                          | Canonical symbol and per-vendor forms (browser and server)                                                                  | 1               |
-| `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                      | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas                                          | 2               |
-| `api/_lib/stocks/edgar-rate.ts`                                                                                        | Shared 8/s EDGAR limiter                                                                                                    | 3               |
-| `api/_lib/stocks/edgar-client.ts`                                                                                      | `submissions` projection, Redis 1 h; finance-lease facts, point-in-time share counts and the cover count (`companyconcept`) | 4, 4b           |
-| `src/utils/stocks/types.ts`, `result.ts`                                                                               | Shared types and state constructors                                                                                         | 7               |
-| `scripts/_lib/json-import-attributes.mjs`                                                                              | JSON-import scope check                                                                                                     | 7               |
-| `src/utils/stocks/company-type.ts`, `company-types.json`, `applicability.ts`                                           | 10.0 and the §18 matrix                                                                                                     | 8               |
-| `src/utils/stocks/universe/{rule,cases}.json`, `evaluate.ts`                                                           | The universe rule, pure                                                                                                     | 9               |
-| `api/_lib/r2.ts` (+`r2GetObject`), `api/_lib/stocks/raw-cache.ts`                                                      | R2 raw cache                                                                                                                | 10              |
-| `api/_lib/stocks/security.ts`                                                                                          | Gathers the rule's facts and applies it                                                                                     | 11              |
-| `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`             | Normalization                                                                                                               | 12, 13          |
-| `api/_lib/stocks/finance-leases.ts`                                                                                    | EDGAR's finance-lease liability for each statement period                                                                   | 13b             |
-| `api/_lib/stocks/point-in-time-shares.ts`                                                                              | EDGAR's share count at each statement period's end                                                                          | 13c             |
-| `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                  | Row registry, the computer registry and `computeAll`                                                                        | 15              |
-| `src/utils/stocks/metrics/*.ts`                                                                                        | Building blocks and the Phase 1 rows                                                                                        | 14, 16–20       |
-| `src/utils/stocks/peer-figures.ts`                                                                                     | A peer's ranked figures through `computeAll` (server side)                                                                  | 19              |
-| `api/_lib/stocks/rates.ts`, `market.ts`, `peers.ts`, `lookup.ts`                                                       | I/O and orchestration                                                                                                       | 21–24           |
-| `api/stocks/lookup.ts`, `api/stocks/quote.ts`                                                                          | Endpoints                                                                                                                   | 24              |
-| `api/_lib/stocks/r2-maintenance.ts`, `scripts/stocks-purge-fmp.ts`, `scripts/stocks-r2-lifecycle.ts`                   | Licence purge, lifecycle rule; the tested merge and key selection                                                           | 25              |
-| `src/hooks/useViewMode.ts`, `ViewToggle.tsx`, `App.tsx`, `AppHeader/index.tsx`                                         | Third view                                                                                                                  | 26              |
-| `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts` | Fetching and route state                                                                                                    | 27              |
-| `src/components/Stocks/*`                                                                                              | The view                                                                                                                    | 28–31           |
-| `e2e/stocks.spec.ts`                                                                                                   | Owner-path E2E                                                                                                              | 32              |
+| File                                                                                                                                    | Responsibility                                                                                                              | Task            |
+| --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| `scripts/_probe-stocks-*.ts`                                                                                                            | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6a, 6b |
+| `src/utils/stocks/symbols.ts`                                                                                                           | Canonical symbol and per-vendor forms (browser and server)                                                                  | 1               |
+| `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                                       | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas                                          | 2               |
+| `api/_lib/stocks/edgar-rate.ts`                                                                                                         | Shared 8/s EDGAR limiter                                                                                                    | 3               |
+| `api/_lib/stocks/edgar-client.ts`                                                                                                       | `submissions` projection, Redis 1 h; finance-lease facts, point-in-time share counts and the cover count (`companyconcept`) | 4, 4b           |
+| `src/utils/stocks/types.ts`, `result.ts`                                                                                                | Shared types and state constructors                                                                                         | 7               |
+| `scripts/_lib/json-import-attributes.mjs`                                                                                               | JSON-import scope check                                                                                                     | 7               |
+| `src/utils/stocks/company-type.ts`, `company-types.json`, `applicability.ts`                                                            | 10.0 and the §18 matrix                                                                                                     | 8               |
+| `src/utils/stocks/universe/{rule,cases}.json`, `evaluate.ts`                                                                            | The universe rule, pure                                                                                                     | 9               |
+| `api/_lib/r2.ts` (+`r2GetObject`), `api/_lib/stocks/raw-cache.ts`                                                                       | R2 raw cache                                                                                                                | 10              |
+| `api/_lib/stocks/security.ts`                                                                                                           | Gathers the rule's facts and applies it                                                                                     | 11              |
+| `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`                              | Normalization                                                                                                               | 12, 13          |
+| `api/_lib/stocks/finance-leases.ts`                                                                                                     | EDGAR's finance-lease liability for each statement period                                                                   | 13b             |
+| `api/_lib/stocks/point-in-time-shares.ts`                                                                                               | EDGAR's share count at each statement period's end                                                                          | 13c             |
+| `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                                   | Row registry, the computer registry and `computeAll`                                                                        | 15              |
+| `src/utils/stocks/metrics/*.ts`                                                                                                         | Building blocks and the Phase 1 rows                                                                                        | 14, 16–20       |
+| `src/utils/stocks/peer-figures.ts`                                                                                                      | A peer's ranked figures through `computeAll` (server side)                                                                  | 19              |
+| `api/_lib/stocks/rates.ts`, `market.ts`, `peers.ts`, `lookup.ts`                                                                        | I/O and orchestration                                                                                                       | 21–24           |
+| `api/stocks/lookup.ts`, `api/stocks/quote.ts`                                                                                           | Endpoints                                                                                                                   | 24              |
+| `api/_lib/stocks/recent.ts`, `api/stocks/recent.ts`, `scripts/stocks-recent-selftest.ts`                                                | The Recent list's store and endpoint                                                                                        | 24b             |
+| `src/utils/stocks/settings.ts`, `api/_lib/validation/stocks-settings.ts`, `api/_lib/stocks/settings-store.ts`, `api/stocks/settings.ts` | The settings' bounds, request schema, store and endpoint                                                                    | 24c             |
+| `api/_lib/stocks/r2-maintenance.ts`, `scripts/stocks-purge-fmp.ts`, `scripts/stocks-r2-lifecycle.ts`                                    | Licence purge, lifecycle rule; the tested merge and key selection                                                           | 25              |
+| `src/hooks/useViewMode.ts`, `ViewToggle.tsx`, `App.tsx`, `AppHeader/index.tsx`                                                          | Third view                                                                                                                  | 26              |
+| `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts`                  | Fetching and route state                                                                                                    | 27              |
+| `src/hooks/useStockSettings.ts`                                                                                                         | The settings hook                                                                                                           | 27b             |
+| `src/hooks/useRecentLookups.ts`, `src/components/Stocks/RecentList.tsx`                                                                 | The Recent row                                                                                                              | 28b             |
+| `src/components/Stocks/*`                                                                                                               | The view                                                                                                                    | 28–31           |
+| `e2e/stocks.spec.ts`                                                                                                                    | Owner-path E2E                                                                                                              | 32              |
 
 ---
 
@@ -2666,13 +2672,193 @@ export async function buildLookup(
 - [ ] **Step 4: Run them again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the lookup and quote endpoints`.
 
+### Task 24b: The Recent list's store and endpoint
+
+Spec: "The Recent list" (decision 16).
+
+**Files:**
+
+- Create `api/_lib/stocks/recent.ts`, `api/stocks/recent.ts` and `scripts/stocks-recent-selftest.ts` (run in Task 25 Step 8)
+- Modify `src/utils/stocks/types.ts` (`RecentEntry`), `api/stocks/lookup.ts` (the write), `src/main.tsx` (one `protect` entry) and `tsconfig.scripts.json` (list the self-test, as it lists `scripts/_probe-stocks-uw-schwab.ts`: `scripts/_lib/unchecked-writers.test.mjs` counts a script that imports `api/` as a production writer)
+- Test: `api/__tests__/stocks-recent.test.ts` and `api/__tests__/endpoint-stocks.test.ts`
+
+**Interfaces:**
+
+```ts
+// src/utils/stocks/types.ts, which the browser and the server both import
+export interface RecentEntry {
+  symbol: string;
+  name: string;
+  lookedUpAt: string; // ISO time
+}
+export const RECENT_MAX = 10;
+// api/_lib/stocks/recent.ts
+export const RECENT_KEY = 'stocks:recent:v1'; // sorted set: member = symbol, score = lookedUpAt in epoch ms
+export const RECENT_NAMES_KEY = 'stocks:recent:names:v1'; // hash: symbol → company name
+export async function recordLookup(entry: RecentEntry): Promise<void>; // throws on a Redis error
+export async function readRecent(): Promise<RecentEntry[]>; // newest first, at most RECENT_MAX; throws on a Redis error
+export const RECORD_RECENT_LUA: string; // the two scripts below, exported for scripts/stocks-recent-selftest.ts
+export const READ_RECENT_LUA: string;
+export function parseRecentReply(reply: unknown): RecentEntry[]; // readRecent's check of the read reply, which the self-test also runs
+```
+
+**Behaviour:**
+
+- Each makes exactly one `limiterRedis.eval` call, as `acquireConcurrencySlot` in `api/_lib/uw-concurrency.ts` does: a hung Redis gives up within 1.5 s, and Redis runs each script as one step, so no other lookup's write lands halfway through.
+- **`recordLookup`** runs this script with `KEYS = [RECENT_KEY, RECENT_NAMES_KEY]` and `ARGV = [symbol, String(epochMs), name, String(RECENT_MAX)]`:
+
+  ```lua
+  local cur = redis.call('ZSCORE', KEYS[1], ARGV[1])
+  if (not cur) or tonumber(cur) < tonumber(ARGV[2]) then
+    redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+  end
+  redis.call('HSET', KEYS[2], ARGV[1], ARGV[3])
+  local gone = redis.call('ZRANGE', KEYS[1], 0, -(tonumber(ARGV[4]) + 1))
+  if #gone > 0 then
+    redis.call('ZREM', KEYS[1], unpack(gone))
+    redis.call('HDEL', KEYS[2], unpack(gone))
+  end
+  return #gone
+  ```
+
+  An older time never replaces a newer one. Equal scores rank by member, so the trim always picks the same symbol.
+
+- **`readRecent`** runs this read-only script over the same keys, with `ARGV = [String(RECENT_MAX)]`:
+
+  ```lua
+  local rows = redis.call('ZREVRANGE', KEYS[1], 0, tonumber(ARGV[1]) - 1, 'WITHSCORES')
+  if #rows == 0 then
+    return {{}, {}}
+  end
+  local members = {}
+  for i = 1, #rows, 2 do
+    members[#members + 1] = rows[i]
+  end
+  return {rows, redis.call('HMGET', KEYS[2], unpack(members))}
+  ```
+
+  `HMGET` needs at least one field, so an empty set returns before it: with no keys yet, the read answers two empty arrays, not an error.
+
+  - `parseRecentReply` checks the reply with one Zod schema: the first array alternates member and score, and the second holds one name per member. Upstash's client parses a numeric-looking string into a number by default (`automaticDeserialization`), so a score is coerced to a number, and a name that came back as a number becomes its string.
+  - A missing name comes back as `null` (Redis's nil, which the client leaves as `null`): that entry takes its symbol as the name and is logged. The schema must not run `z.coerce.string()` on a name, which would turn `null` into the text "null".
+  - A reply of any other shape, or a names array of another length, throws. The entries come back newest first, with `lookedUpAt` as an ISO string.
+
+- **The lookup endpoint,** on a `status: 'ok'` result only, hands `recordLookup({ symbol, name: security.name, lookedUpAt })` to `waitUntil`, with `lookedUpAt` the time the lookup answered, as an ISO string. The promise is caught, so a throw is logged with `logger.warn`, counted with `metrics.increment('redis.error')`, and never rejects. A refusal, a 400, a 429 and a 502 record nothing.
+- **`GET /api/stocks/recent`:** 200 `{ entries: RecentEntry[] }`; `readRecent` throwing → 503 `{ error: 'recent_unavailable' }`. It follows Global Constraints: `withDbReader('/api/stocks/recent', 'stocks_recent', 'owner', handler, { rateLimit: 0 })`, `rejectIfRateLimited(…, 'stocks-recent', 30)` and `Cache-Control: no-store`.
+- `protect` gains `{ path: '/api/stocks/recent', method: 'GET' }`.
+- **`scripts/stocks-recent-selftest.ts`** runs the two scripts through `limiterRedis.eval` on throwaway keys, `stocks:selftest:recent` and `stocks:selftest:names`, and passes each read reply through `parseRecentReply`, so the check covers the client's decoding as well as the scripts. It exits 1 at the first check that fails:
+  - It loads `api/_lib/redis.js` and `api/_lib/stocks/recent.js` with `await import()` after `config({ path: '.env.local' })`. The clients are built when `redis.ts` loads, so a static import would get unconfigured ones (as `scripts/_probe-stocks-uw-schwab.ts` notes).
+  - the empty read answers two empty arrays, and parses to `[]`;
+  - 11 symbols recorded with rising times leave the newest 10 in both keys, and parse newest first with their names;
+  - recording an older time for the newest symbol leaves the order as it was.
+  - It deletes both keys at the start, so a killed run never fails the next one, and again at the end, failure or not, and checks they're gone. They sit under `stocks:`, so a purge would also clear any it left behind.
+
+- [ ] **Step 1: Write the failing tests.**
+  - **Store tests,** with `../_lib/redis.js` mocked:
+    - `recordLookup: one eval with both keys and [symbol, epoch ms, name, '10'], and no other Redis call`;
+    - `recordLookup: a Redis error throws`;
+    - `readRecent: a reply of members, scores and names reads newest first, at most 10, with ISO times`;
+    - `readRecent: one eval with both keys and ['10']; the empty-set reply [[], []] reads as []`;
+    - `readRecent: a numeric score or name parsed by the client still reads`;
+    - `readRecent: a name of null takes its symbol and is logged`;
+    - `readRecent: a malformed reply throws`;
+    - `readRecent: a Redis error throws`.
+  - The scripts themselves run only on Redis, which no test reaches (as with `ACQUIRE_LUA`). The task review reads them against the rules under Behaviour, including that the read script answers two empty arrays for an empty set. Task 25 Step 8 runs both once on live Redis.
+  - **Endpoint tests,** in `endpoint-stocks.test.ts`:
+    - `lookup ok → recordLookup handed to waitUntil with KO and the security name`;
+    - `lookup refused, 400, 429 or 502 → recordLookup not called`;
+    - `recordLookup rejects → the lookup still answers 200; the error is logged and counted`;
+    - `recent: guest → 401 and readRecent not called`;
+    - `recent: public → 401`;
+    - `recent: rate limited → 429 and done({status:429})`;
+    - `recent: ok → 200 with the entries newest first and no-store`;
+    - `recent: readRecent throws → 503 recent_unavailable`;
+    - `rejectIfRateLimited called with 'stocks-recent', 30`.
+- [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-recent.test.ts api/__tests__/endpoint-stocks.test.ts api/__tests__/botid-protect-sync.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent lookups list`.
+
+### Task 24c: The settings' store and endpoint
+
+Spec: "Settings and constants" (decision 17).
+
+**Files:**
+
+- Create `src/utils/stocks/settings.ts`, `api/_lib/validation/stocks-settings.ts`, `api/_lib/stocks/settings-store.ts` and `api/stocks/settings.ts`
+- Modify `api/_lib/validation.ts` (re-export the schema, as it does `panelPrefsBodySchema`) and `src/main.tsx` (two `protect` entries)
+- Test: `api/__tests__/stocks-settings.test.ts` and `api/__tests__/endpoint-stocks.test.ts`
+
+**Interfaces:**
+
+```ts
+// src/utils/stocks/settings.ts, which the browser and the server both import
+export const SETTINGS_BOUNDS = {
+  hurdleRate: { min: 0.01, max: 0.3 },
+  marginOfSafety: { min: 0, max: 0.75 },
+} as const;
+export type SettingsPatch =
+  | { field: 'hurdleRate'; value: number }
+  | { field: 'marginOfSafety'; value: number }; // Phase 3 adds { field: 'dcf'; symbol; value }
+export interface SettingsResponse {
+  settings: StockSettings;
+  stored: boolean; // false until some setting has been saved
+}
+// api/_lib/validation/stocks-settings.ts
+export const settingsPatchSchema: z.ZodType<SettingsPatch>; // discriminated on field, strict, bounds from SETTINGS_BOUNDS
+// api/_lib/stocks/settings-store.ts
+export const SETTINGS_KEY = 'prefs:stocks:v1'; // hash, one field per setting; outside stocks:*, so the purge never reaches it
+export async function readSettings(): Promise<SettingsResponse>; // throws on a Redis error
+export async function writeSetting(
+  patch: SettingsPatch,
+): Promise<SettingsResponse>; // throws on a Redis error
+```
+
+**Behaviour:**
+
+- Both use `limiterRedis` from `api/_lib/redis.ts`, never `redis`. The page computes nothing until the first settings read answers, so a hung Redis must give up within 1.5 s, not after the default client's retries (about 64 s in the 2026-09-29 outage, per the `limiterRedis` docblock).
+- **`readSettings`** makes one `limiterRedis.hgetall(SETTINGS_KEY)` call.
+  - `null`, Upstash's answer for a missing key (not `{}`), gives `{ settings: DEFAULT_SETTINGS, stored: false }`.
+  - Each known field is checked on its own: a number, or a string of one, within `SETTINGS_BOUNDS`. The client JSON-parses only safe integers (`deserialize4` in `@upstash/redis` 1.41.1), so `"0"` arrives as 0 and `"0.12"` as the string `"0.12"`. A field that fails takes its default and is logged with `logger.warn`. A field the code doesn't know is ignored. `stored` is true when the hash exists.
+- **`writeSetting`** makes one request, `limiterRedis.multi().hset(SETTINGS_KEY, { [field]: String(value) }).hgetall(SETTINGS_KEY).exec()`, and reads the `hgetall` result with the same field checks as `readSettings` (one shared function). A save that landed is never answered 503 by a failed read-back. It writes only that field.
+- **`/api/stocks/settings`** follows `api/panel-prefs.ts`'s shape: `metrics.request('/api/stocks/settings')`; a method other than GET or PUT answers 405; `guardOwnerEndpoint` for both; `rejectIfRateLimited(req, res, 'stocks-settings', 30)`; `Cache-Control: no-store`.
+  - GET → 200 with `readSettings()`.
+  - PUT → `settingsPatchSchema.safeParse(req.body)` with `respondIfInvalid` (400, nothing written), then 200 with `writeSetting(…)`.
+  - The store throwing → 503 `{ error: 'settings_unavailable' }`, logged with `logger.error` and counted with `metrics.increment('redis.error')`.
+- `protect` gains `{ path: '/api/stocks/settings', method: 'GET' }` and `{ path: '/api/stocks/settings', method: 'PUT' }`, since `guardOwnerEndpoint` runs `checkBot`.
+
+- [ ] **Step 1: Write the failing tests.**
+  - **Store tests,** with `../_lib/redis.js` mocked:
+    - `readSettings: hgetall null → the defaults, stored false`;
+    - `readSettings: a hurdle of '0.12' (a fraction stays a string) and a margin of 0 (a whole number arrives as one) both read`;
+    - `readSettings: a stored hurdle of 0.9 takes the default and is logged`;
+    - `readSettings: an unknown field is ignored`;
+    - `readSettings: a Redis error throws`;
+    - `writeSetting: one multi with an hset of that field only and an hgetall, and one exec; answers the whole set, stored true`;
+    - `writeSetting: exec rejecting throws`;
+    - `readSettings and writeSetting call limiterRedis, never redis`.
+  - **Endpoint tests,** in `endpoint-stocks.test.ts`:
+    - `settings: guest → 401 and the store not called`;
+    - `settings: public → 401`;
+    - `settings: DELETE → 405`;
+    - `settings: rate limited → 429 and done({status:429})`;
+    - `settings: GET → 200 with the set and no-store`;
+    - `settings: PUT { field: 'hurdleRate', value: 0.12 } → writeSetting with it, 200 with the set`;
+    - `settings: PUT with a hurdle of 0.5, a margin of -0.1, an unknown field or no value → 400, nothing written`;
+    - `settings: the store throws on GET or PUT → 503 settings_unavailable, logged and counted`;
+    - `rejectIfRateLimited called with 'stocks-settings', 30`.
+- [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-settings.test.ts api/__tests__/endpoint-stocks.test.ts api/__tests__/botid-protect-sync.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Keep the stocks settings on the server`.
+
 ### Task 25: The licence purge and the R2 lifecycle rule
 
 **Files:**
 
 - Modify `api/_lib/r2.ts` and `api/__tests__/r2.test.ts`
 - Create `api/_lib/stocks/r2-maintenance.ts`, with its test `api/__tests__/stocks-r2-maintenance.test.ts`
-- Create `scripts/stocks-purge-fmp.ts` and `scripts/stocks-r2-lifecycle.ts`, thin wrappers over `r2-maintenance.ts`
+- Create `scripts/stocks-purge-fmp.ts` and `scripts/stocks-r2-lifecycle.ts`, thin wrappers over `r2-maintenance.ts`, and list both in `tsconfig.scripts.json`: they write production, so `scripts/_lib/unchecked-writers.test.mjs` fails without them
 - Edit the key layout in `.claude/skills/r2-storage/SKILL.md` in the main checkout. It is gitignored (`.gitignore`'s `.claude/skills/*`), so it isn't committed and doesn't exist in the worktree.
 
 **Interfaces:**
@@ -2701,7 +2887,7 @@ export function selectPurgeKeys(keys: string[]): string[]; // only keys under PU
 
 - **It deletes** every key under `stocks/raw/` and every Redis key matching `stocks:*`, via `SCAN` and `UNLINK` in batches.
 - **It prints** counts only.
-- **It leaves alone** `stocks/filings/`, `stocks/panel/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/`, `stocks/edgar/` and `iv-daily/`. A comment lists them, so each later phase adds its own prefix in its own commit.
+- **It leaves alone** the settings key `prefs:stocks:v1` (outside `stocks:*`, so the scan never matches it) and `stocks/filings/`, `stocks/panel/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/`, `stocks/edgar/` and `iv-daily/`. A comment lists them, so each later phase adds its own prefix in its own commit.
 
 **The lifecycle script.**
 
@@ -2733,7 +2919,8 @@ export function selectPurgeKeys(keys: string[]): string[]; // only keys under PU
   - put a test object `stocks/raw/_purge-test/x.json.gz` and a Redis key `stocks:purge-test`;
   - run with `--apply`;
   - confirm both are gone, and that a `fulltape/` key listed before the run is still there.
-  - At this point `stocks/raw/` and `stocks:*` hold only caches, which rebuild on the next lookup.
+  - At this point `stocks/raw/` and `stocks:*` hold caches, which rebuild on the next lookup, and the Recent list's two keys (Task 24b), which don't. The purge empties the owner's lookup history too, as it must: its company names come from FMP's profile.
+- [ ] **Step 8: Check the Recent scripts once on live Redis,** in the main checkout, with the same yes: `npx tsx scripts/stocks-recent-selftest.ts`. Expected: every check passes, and both `stocks:selftest:*` keys are gone. If a check fails, fix what it points at (a script or `parseRecentReply` in `api/_lib/stocks/recent.ts`, or the self-test's own setup) and run it again before Phase 1e starts.
 
 ---
 
@@ -2824,7 +3011,7 @@ export function useStockQuote(
 export function useStockMetrics(
   lookup: LookupResponse | null,
   quote: Quote | null,
-  settings: StockSettings,
+  settings: StockSettings | null,
 ): MetricMap | null;
 // useMemo(computeAll); uses the polled quote when its symbol equals lookup.symbol, else lookup.quote
 ```
@@ -2837,7 +3024,7 @@ export function useStockMetrics(
   - On a schema failure it calls `captureUnlessAuth`, once per symbol through `claimReport`, then throws `INVALID_SHAPE_ERROR`.
 - **`useStockQuote`.** It fetches once when the symbol is set, then `usePolling(fn, POLL_INTERVALS.STOCK_QUOTE, [symbol != null, marketOpen])`. It aborts on unmount.
   - On a symbol change it clears `quote` to `null` at once and drops any response for the old symbol. Without that, viewing KO and then PEP while the quote endpoint fails would price PEP's P/E with KO's last price.
-- **Settings** live in `usePersistedState('stocks:settings:v1', DEFAULT_SETTINGS)`.
+- **`useStockMetrics`** returns `null` while `settings` is `null`, so no figure is computed before the settings have answered (Task 27b).
 
 - [ ] **Step 1: Write the failing tests:**
   - `route: reads symbol and tab from #stocks?symbol=KO&tab=dividend; setSymbol replaces the hash`.
@@ -2852,10 +3039,77 @@ export function useStockMetrics(
   - `a symbol change aborts the first fetch and drops its late response`.
   - `quote: polls every 60 s only while marketOpen; no poll when closed; cleans up on unmount`.
   - `metrics recompute when the quote changes and when settings change`.
+  - `metrics: null settings → null`.
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/stock-hooks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
 - [ ] **Step 4: Run them again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the stocks route, lookup and quote hooks`. Then land 1e on `main` and push.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the stocks route, lookup and quote hooks`.
+
+### Task 27b: The settings hook
+
+Spec: "Settings and constants" (decision 17).
+
+**Files:**
+
+- Create `src/hooks/useStockSettings.ts`
+- Modify `src/hooks/stock-lookup-schema.ts` (`settingsResponseSchema`)
+- Test: `src/__tests__/stocks/stock-settings.test.ts`
+
+**Interfaces:**
+
+```ts
+export function useStockSettings(): {
+  status: 'loading' | 'ok' | 'error'; // 'loading' only until the first read answers, fails or runs 5 s
+  settings: StockSettings | null; // null only while loading; the same object until a value changes
+  stored: boolean; // the server's flag from its last answer; false while loading
+  fromBrowser: boolean; // on error: true when settings is the browser's last copy, false when it is the defaults
+  saveError: string | null;
+  save(patch: SettingsPatch): void; // ignored unless status is 'ok'
+  retry(): void;
+};
+```
+
+**Behaviour:**
+
+- It reads `/api/stocks/settings` on mount and on each `visibilitychange` to `visible`, unless a save is in flight or waiting. A new read aborts the one in flight; unmount aborts it and removes the listener, and never touches a save (below). A read with no answer after 5 s is aborted and counts as failed.
+- **Only the first read sets `'loading'`.** A later read keeps `status`, `settings` and `stored` as they are until it answers. A good answer sets `'ok'`; a failure sets `'error'`.
+- A 200 must pass `settingsResponseSchema`; a failure calls `captureUnlessAuth` once, through `claimReport`. A schema failure, an HTTP error, a body that isn't JSON, a network failure or the 5 s timeout counts as a failure. A later good read clears it.
+- **The browser copy.** Every 200 that carries the whole set, from a read or a save, is written to `localStorage` under `stocks:settings-cache:v1`, by a small writer in `useStockSettings.ts` that the save queue also calls. The copy is read back through the settings part of `settingsResponseSchema`: a copy that fails (corrupt, or an older shape) counts as no copy. On `'error'`, `settings` is that copy (`fromBrowser: true`), or `DEFAULT_SETTINGS` when there is none.
+- An answer whose values equal the settings in use, field by field, keeps the same `settings` object, so `useStockMetrics` doesn't recompute.
+- **`save(patch)`** sets the field at once and queues the PUT. A save aborts any read in flight.
+  - The queue lives at module level in `useStockSettings.ts`, outside the component, so leaving the view never drops a save. It holds one PUT in flight and at most one waiting per field, and the hook reads it through `useSyncExternalStore`.
+  - One PUT is in flight at a time, in the order the saves were made, and a save for a field that already has one waiting replaces it. Each PUT is sent with `keepalive: true`, so closing the tab doesn't cut it off. A PUT with no answer after 5 s is aborted and counts as failed.
+  - Each PUT's 200 becomes the confirmed set and the browser copy, whether or not the view is still open. `settings` is the confirmed set with the pending values (in flight or waiting) on top.
+  - A failed PUT puts its field back to the confirmed value, unless a newer save for that field is waiting. `saveError` reads "Not saved: " and the reason, and the queue goes on. A new save clears `saveError`.
+  - Once the queue is empty after a failure, the hook reads once, since a timed-out PUT may still have landed. A read that shows the failed save's value clears `saveError`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `loading → ok with the server's settings; settings is null while loading`.
+  - `a 503 with a cached copy → error, the cached settings, fromBrowser true`.
+  - `a failed read with no cache → error, the defaults, fromBrowser false`.
+  - `a schema failure → error and one Sentry capture`.
+  - `a 200 whose body isn't JSON → error`.
+  - `a read with no answer after 5 s → error with the browser's copy` (fake timers).
+  - `every 200, from a read or a save, writes the cache; a later good read clears the error`.
+  - `a save's 200 writes the cache, so a failed re-read afterwards still shows the saved value`.
+  - `coming back into view keeps status ok and the same settings object until the read answers; an answer with the same values keeps the object`.
+  - `save shows the value at once, PUTs { field, value }, and the answer becomes the confirmed set`.
+  - `a failed save puts the field back and sets saveError`.
+  - `a read that started before a save and answers after it is dropped`.
+  - `coming back into view while a save is in flight or waiting starts no read`.
+  - `saves go one at a time: a second save waits for the first, and a third save to the same field replaces the waiting one`.
+  - `a hurdle save fails and a margin save then succeeds → the hurdle shows the server's value with saveError; the margin keeps its new value`.
+  - `hurdle 12 succeeds, then hurdle 15 fails → the field shows 12`.
+  - `while a PUT is in flight, settings shows its value`.
+  - `unmount with a save in flight and one waiting → both PUTs are still sent, and the last 200 writes the cache`.
+  - `a PUT with no answer after 5 s → a failed save, then one read once the queue is empty; a read showing the saved value clears saveError` (fake timers).
+  - `a cached copy that fails the schema counts as no copy → the defaults, fromBrowser false`.
+  - `save is ignored while status is error`.
+  - `the page coming back into view reads again; unmount removes the listener and aborts the read`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/stock-settings.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the stocks settings hook`. Then land 1e on `main` and push.
 
 ---
 
@@ -2903,6 +3157,66 @@ Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for thes
 - [ ] **Step 4: Run it again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the lookup box, header and tabs`.
 
+### Task 28b: The Recent row
+
+Spec: "The Recent list" (decision 16).
+
+**Files:**
+
+- Create `src/hooks/useRecentLookups.ts` and `src/components/Stocks/RecentList.tsx`
+- Modify `src/hooks/stock-lookup-schema.ts` (`recentResponseSchema`)
+- Test: `src/__tests__/stocks/recent-lookups.test.tsx`
+
+**Interfaces:**
+
+```ts
+// Consumes RecentEntry and RECENT_MAX (Task 24b), LookupResponse (Task 27) and useNowMinute (src/hooks/useNowMinute.ts)
+export const recentResponseSchema = z.object({
+  entries: z.array(/* RecentEntry */),
+});
+// in stock-lookup-schema.ts, with the same toExtend type test against { entries: RecentEntry[] }
+export function useRecentLookups(current: LookupResponse | null): {
+  entries: RecentEntry[]; // newest first, at most RECENT_MAX
+  status: 'loading' | 'ok' | 'error';
+};
+export function RecentList(props: {
+  entries: RecentEntry[];
+  status: 'loading' | 'ok' | 'error';
+  current: string | null; // the open symbol
+  onPick: (symbol: string) => void;
+}): JSX.Element | null;
+```
+
+**Behaviour:**
+
+- **`useRecentLookups`** fetches `/api/stocks/recent` on mount and on each `visibilitychange` to `visible`. A new read aborts the one in flight; unmount aborts it and removes the listener.
+  - Each time `current` changes to a new lookup, it moves that symbol to the front of its own copy (`name` from `current.security.name`, `lookedUpAt` now), one entry per symbol and at most `RECENT_MAX`, whatever the fetch's status.
+  - A list that arrives is merged under the symbols moved since its read started: those stay in front, then the list.
+  - A 503 or any other HTTP error sets `'error'` and keeps the entries the hook has. A later good read clears it. A schema failure sets `'error'` and calls `captureUnlessAuth` once, through `claimReport`.
+- **`RecentList`** sits under `LookupBox` (spec "The Recent list").
+  - It is a list labelled "Recent lookups" of buttons, newest first. Each shows the ticker and the age since `lookedUpAt`: "now" under a minute, then "12 min", "2 h", "3 d". A `lookedUpAt` ahead of the browser's clock reads "now". Its accessible name adds the company name ("KO, The Coca-Cola Company, 2 h ago").
+  - Ages are measured against `useNowMinute()`, so they move on once a minute while the view is open.
+  - The open symbol's button has `aria-current="true"`. A click calls `onPick`.
+  - `'error'` shows the entries it has (this visit's lookups), then "Recent lookups unavailable" in muted text. No entries and no error renders nothing.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `hook: reads on mount, newest first, and again when the page comes back into view; unmount removes the listener`.
+  - `hook: a re-read that fails keeps the entries and sets error; a later good read clears it`.
+  - `hook: an ok lookup moves its symbol to the front with no refetch; a repeat leaves one entry; an 11th symbol drops the oldest`.
+  - `hook: a lookup that lands before the list arrives stays in front after the merge`.
+  - `hook: 503 → status error, and a later lookup still appears`.
+  - `hook: schema failure → error and one Sentry capture`.
+  - `hook: a 200 whose body isn't JSON → error`.
+  - `row: clicking PEP calls onPick('PEP')`.
+  - `row: the open symbol's button is aria-current`.
+  - `row: ages read now, 12 min, 2 h and 3 d; a future time reads now; the label moves on after a minute` (fake timers).
+  - `row: an error with this visit's KO shows KO, then "Recent lookups unavailable"`.
+  - `row: no entries and no error renders nothing`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-lookups.test.tsx`. Expected: FAIL.
+- [ ] **Step 3: Implement them.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent row`.
+
 ### Task 29: The metric row, the drawer and the settings menu
 
 **Files:**
@@ -2920,7 +3234,11 @@ Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for thes
   - the state and its reason;
   - `figures`.
     Escape closes it, and focus returns to the row.
-- **`SettingsMenu`** (⚙) holds the hurdle rate and the margin of safety as percentages. The DCF edits read "arrive in P3".
+- **`SettingsMenu`** (⚙) takes the `useStockSettings` result and holds the hurdle rate and the margin of safety as percentages, with `min` and `max` from `SETTINGS_BOUNDS`. The DCF edits read "arrive in P3".
+  - A field saves on Enter or when it loses focus, not on each keystroke, by calling `save({ field, value })` with the percentage as a fraction. A value outside the bounds, an empty field or anything that isn't a number isn't sent: the field shows the allowed range. A field left unchanged sends nothing.
+  - With status `'ok'`, `stored: false` shows "Using the defaults". `saveError` shows under the fields.
+  - While status is `'loading'`, the fields are disabled and the menu says "Loading settings".
+  - On `'error'` the fields are disabled, and the menu says "Settings from this browser; the server's copy is unavailable" (or "Using the defaults; the server's copy is unavailable" with no browser copy), with Retry. The ⚙ button's accessible name then adds "not synced".
 
 - [ ] **Step 1: Write the failing tests:**
   - `ok value formats by unit`.
@@ -2930,7 +3248,12 @@ Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for thes
   - `drawer lists inputs with sources and dates`.
   - `percentile bar text says "vs 12 peers"`.
   - `the drawer lists the 12 peers' values for the figure, sorted, with the subject's place marked`.
-  - `changing the hurdle updates settings`.
+  - `typing 12 in the hurdle and pressing Enter calls save({ field: 'hurdleRate', value: 0.12 }) once`.
+  - `a hurdle of 45 isn't sent, and the field shows 1–30%`.
+  - `an empty hurdle field and a blur with no change send nothing`.
+  - `ok with stored false shows "Using the defaults"; saveError shows under the fields`.
+  - `status error disables the fields, names the copy in use, and Retry calls retry; with stored false it doesn't say "Using the defaults"`.
+  - `status loading disables the fields and says "Loading settings"`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/metric-drawer.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
@@ -3002,10 +3325,16 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `useStocksRoute`;
   - `useStockLookup`;
   - `useStockQuote(symbol, marketOpen)`;
-  - `useStockMetrics` with the persisted settings;
+  - `useStockSettings`, whose `settings` feed `useStockMetrics` and whose result feeds the `SettingsMenu`;
+  - `useRecentLookups(lookup.data)` and the `RecentList` under the box, whose `onPick` sets the symbol;
   - the header, the tabs and the active tab.
 
-  The test renders the view with a mocked fetch serving a synthetic lookup. It asserts that a quote tick changes the Value tab's 1.1 row without a second lookup fetch. (1.1 is on the Summary only for banks and insurers.)
+  With no symbol, the view renders only the box and the Recent row: no header and no tabs. When the lookup is `ok` but `useStockSettings` is still `'loading'`, the view shows the lookup's progress state until the settings answer.
+
+  The tests render the view with a fetch mock that routes by URL: `/api/stocks/lookup` serves a synthetic lookup, `/api/stocks/recent` an empty list (KO and PEP in the no-symbol test), `/api/stocks/settings` the defaults with `stored: false`, and `/api/stocks/quote` the ticks.
+  - `a quote tick changes the Value tab's 1.1 row without a second lookup fetch` (it counts lookup calls only; 1.1 is on the Summary only for banks and insurers).
+  - `with no symbol, only the box and the Recent row render`: the row's KO and PEP buttons are there, and there is no header and no tab bar.
+  - `a lookup that answers while the settings are loading shows the progress state, then the header and tabs once the settings answer`.
 
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/stocks-view.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
@@ -3016,13 +3345,13 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
 
 **Files:**
 
-- Create `e2e/stocks.spec.ts` and `e2e/fixtures/stocks-lookup-ko.json` (synthetic numbers)
+- Create `e2e/stocks.spec.ts`, `e2e/fixtures/stocks-lookup-ko.json` and `e2e/fixtures/stocks-lookup-pep.json` (synthetic numbers; each fixture's `symbol` matches the symbol it is served for, since `useStockLookup` drops a mismatched response)
 
 **Setup:** the `tracker.spec.ts` pattern:
 
 - an owner `sc-hint` cookie, as in `e2e/tracker.spec.ts`;
 - a catch-all `route.abort()` on `**/api/**`, registered first;
-- `route.fulfill` for `**/api/stocks/lookup**` (KO is ok, SPY is the ETF refusal) and for `**/api/stocks/quote**`;
+- `route.fulfill` for `**/api/stocks/lookup**` (KO and PEP are ok, SPY is the ETF refusal), for `**/api/stocks/quote**`, for `**/api/stocks/recent**` (PEP, then KO) and for `**/api/stocks/settings**` (the defaults, `stored: false`);
 - `emulateMedia({ reducedMotion: 'reduce' })`.
 
 - [ ] **Step 1: Write the specs:**
@@ -3030,6 +3359,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `#stocks?symbol=KO deep-links to KO's Summary`.
   - `typing KO renders the header and Summary`.
   - `SPY shows "SPY is an ETF; this page covers stocks only."`.
+  - `a Recent entry reopens its symbol` (PEP's button looks up PEP).
   - `a metric opens with Enter and closes with Escape, focus restored`.
   - `axe scan of each of the 11 tabs has no violations`, scoped as in `options-alerts.spec.ts`.
 - [ ] **Step 2: Run them.** `npm run test:e2e -- e2e/stocks.spec.ts`. Expected: PASS.
@@ -3039,7 +3369,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
 
 **Files:**
 
-- Create `scripts/_probe-stocks-lookup-size.ts`
+- Create `scripts/_probe-stocks-lookup-size.ts`, and list it in `tsconfig.scripts.json`: `buildLookup` writes the raw cache, so `scripts/_lib/unchecked-writers.test.mjs` counts the probe as a production writer
 - Modify the design spec's As found section
 
 - [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, the count of FMP calls, and the count and total time of EDGAR requests (Tasks 4, 4b and 23).
@@ -3098,3 +3428,5 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **Formulas the catalog doesn't vouch for** (1.27, 1.28, 3.23, 3.29, and any other P1 row it marks so) are checked against their source before they're coded. One that can't be confirmed reads "waits until its source is checked".
 - **Own-history percentiles use a daily series** (each day's close against the figures in force that day). The owner chose this on 2026-12-17.
 - **Fixtures are synthetic**, and `cases.json` holds classification flags only.
+- **Phase 1 waits for the settings** though no Phase 1 row reads them. The wait is bounded (about 3 s in a Redis outage, 5 s at most), Phase 3's rows need it, and building it now means its shape never changes.
+- **Task 24b touches 9 files and Task 24c 8** (code, config and tests), past CLAUDE.md's 5-file guide for a phase. Each lands whole: its store, endpoint, schema and `protect` entries are tested together, and the owner treats the guide as soft for a change that only works whole.
