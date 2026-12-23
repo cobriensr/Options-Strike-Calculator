@@ -29,7 +29,6 @@ from ledger_fakes import (
     LOCK_CODE,
     FakeS3,
     client_error,
-    ledger_store,  # noqa: F401
     make_store,
 )
 

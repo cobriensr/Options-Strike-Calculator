@@ -19,9 +19,8 @@ scripts/conftest.py) loads this module by path, runs the session inside
 `ledger_store` fixture. `HOLDER` is what `research_ledger.store.open_store` hands
 out. `runs` reads a fake's records back for a study's test. A test that needs the
 real `open_store` or `read_env_files` carries `@pytest.mark.real_ledger_store`.
-Until the Task 1 fixture at the foot of this file is deleted, a test module that
-imports it with `from ledger_fakes import ledger_store  # noqa: F401` still gets
-the conftest's store through it.
+A test module takes the fixture as a parameter and never imports it: an imported
+one would override the conftest's autouse fixture in that module.
 """
 
 from __future__ import annotations
@@ -315,14 +314,3 @@ def offline_ledger(extra_roots: Sequence[Path] = ()) -> Iterator[Holder]:
             yield HOLDER
         finally:
             HOLDER.current, HOLDER.fallback, HOLDER.originals = saved
-
-
-@pytest.fixture
-def ledger_store(ledger_store: store.LedgerStore | None) -> store.LedgerStore | None:
-    """Task 1's fixture, kept until the test modules stop importing it.
-
-    A test module that imports it overrides the conftest's autouse fixture of the
-    same name, and would then run every test with a patch of its own. It hands on
-    the conftest's fixture instead, marker and all.
-    """
-    return ledger_store

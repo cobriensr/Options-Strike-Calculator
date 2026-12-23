@@ -1,7 +1,8 @@
 """The research ledger's `init`, `verify-lock`, `note` and `list` commands.
 
 Every test runs the real CLI and the real `LedgerStore` against the in-memory
-`ledger_fakes.FakeS3`; the `ledger_store` fixture makes `open_store` return it.
+`ledger_fakes.FakeS3`; the conftest's autouse `ledger_store` fixture makes
+`open_store` return it.
 A test that makes a probe's put fail patches `research_ledger.store.time.sleep`,
 so none sleeps. `list` reads the clock only through `research_ledger.cli._now`,
 which the tests that care patch. This session may run inside Claude Code, so
@@ -27,7 +28,6 @@ from botocore.exceptions import EndpointConnectionError
 from ledger_fakes import (
     FakeS3,
     client_error,
-    ledger_store,  # noqa: F401
     make_store,
 )
 
@@ -68,9 +68,7 @@ def no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def fake(
-    ledger_store,  # noqa: F811 (an imported fixture, used as a parameter)
-) -> FakeS3:
+def fake(ledger_store) -> FakeS3:
     return ledger_store.client
 
 
@@ -97,7 +95,7 @@ def passing_lines() -> list[str]:
 
 
 def test_init_writes_the_three_canaries_then_reports_already(
-    ledger_store,  # noqa: F811 (an imported fixture, used as a parameter)
+    ledger_store,
     capsys,
 ):
     fake = ledger_store.client
@@ -119,7 +117,7 @@ def test_init_writes_the_three_canaries_then_reports_already(
 
 
 def test_init_exits_1_naming_the_key_that_holds_another_body(
-    ledger_store,  # noqa: F811
+    ledger_store,
     capsys,
 ):
     fake = ledger_store.client
@@ -136,7 +134,7 @@ def test_init_exits_1_naming_the_key_that_holds_another_body(
 
 
 def test_init_exits_2_when_a_write_cannot_complete(
-    ledger_store,  # noqa: F811
+    ledger_store,
     capsys,
 ):
     fake = ledger_store.client
@@ -155,7 +153,7 @@ def test_init_exits_2_when_a_write_cannot_complete(
 
 
 def test_verify_lock_passes_when_every_overwrite_and_delete_is_refused(
-    ledger_store,  # noqa: F811
+    ledger_store,
     capsys,
 ):
     fake = ledger_store.client
@@ -213,7 +211,7 @@ def test_verify_lock_fails_naming_each_unlocked_canary(monkeypatch, capsys):
 @pytest.mark.parametrize("unlocked", ["overwrite", "delete"])
 def test_verify_lock_fails_when_only_one_probe_is_unlocked(
     unlocked,
-    ledger_store,  # noqa: F811
+    ledger_store,
     sleeps,
     capsys,
 ):
@@ -268,7 +266,7 @@ def test_verify_lock_without_the_lock_rule_rewrites_and_deletes_so_init_repairs_
 
 
 def test_a_missing_canary_alone_does_not_say_the_probes_wrote_anything(
-    ledger_store,  # noqa: F811
+    ledger_store,
     capsys,
 ):
     del ledger_store.client.objects[PLANS]
@@ -279,7 +277,7 @@ def test_a_missing_canary_alone_does_not_say_the_probes_wrote_anything(
 
 
 def test_verify_lock_reports_a_missing_canary(
-    ledger_store,  # noqa: F811
+    ledger_store,
     capsys,
 ):
     fake = ledger_store.client
@@ -305,7 +303,7 @@ def test_verify_lock_reports_a_missing_canary(
 
 
 def test_verify_lock_on_an_empty_ledger_probes_nothing(
-    ledger_store,  # noqa: F811
+    ledger_store,
     capsys,
 ):
     fake = ledger_store.client
@@ -320,7 +318,7 @@ def test_verify_lock_on_an_empty_ledger_probes_nothing(
 
 
 def test_verify_lock_exits_2_when_r2_is_unreachable(
-    ledger_store,  # noqa: F811
+    ledger_store,
     sleeps,
     capsys,
 ):
@@ -359,7 +357,7 @@ def test_verify_lock_exits_2_when_r2_is_unreachable(
 def test_verify_lock_exits_2_when_any_check_cannot_complete(
     operation,
     expected_lines,
-    ledger_store,  # noqa: F811
+    ledger_store,
     sleeps,
     capsys,
 ):
@@ -635,7 +633,7 @@ def test_note_that_would_write_a_secret_is_refused_by_name(fake, monkeypatch, ca
 @pytest.mark.parametrize("kind", ["owner", "other"])
 def test_note_from_a_claude_session_must_say_claude(
     kind,
-    ledger_store,  # noqa: F811
+    ledger_store,
     monkeypatch,
     capsys,
 ):
@@ -728,7 +726,7 @@ WIDE_RUN_ID = _DIGITS.translate(str.maketrans("0123456789", "０１２３４５�
 )
 def test_a_bad_argument_exits_2_before_the_store_is_opened(
     argv,
-    ledger_store,  # noqa: F811
+    ledger_store,
     monkeypatch,
     capsys,
 ):
@@ -1524,7 +1522,7 @@ def test_a_command_prints_its_own_help(command, capsys):
 
 
 def test_main_reads_sys_argv_when_given_no_arguments(
-    ledger_store,  # noqa: F811
+    ledger_store,
     monkeypatch,
     capsys,
 ):

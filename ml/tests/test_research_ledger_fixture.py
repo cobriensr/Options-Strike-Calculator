@@ -10,6 +10,7 @@ up; nothing reaches R2.
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import subprocess
@@ -78,6 +79,20 @@ def test_each_test_starts_with_only_the_canaries(ledger_store):
 def test_the_real_functions_are_kept_aside_for_the_marker():
     assert HOLDER.originals["open_store"].__module__ == "research_ledger.store"
     assert HOLDER.originals["read_env_files"].__module__ == "research_ledger.envfiles"
+
+
+def test_no_test_module_imports_a_fixture_that_shadows_the_conftests():
+    """An imported `ledger_store` overrides the autouse one in its whole module."""
+    assert not hasattr(ledger_fakes, "ledger_store")
+    importers = [
+        path.name
+        for path in sorted(Path(__file__).parent.glob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "ledger_fakes"
+        and any(alias.name == "ledger_store" for alias in node.names)
+    ]
+    assert importers == []
 
 
 def test_a_report_under_pytests_temp_folder_can_be_attached(ledger_store, tmp_path):

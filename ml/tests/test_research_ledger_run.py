@@ -1,7 +1,8 @@
 """`research_run`: a start record before the body and a finish record after it.
 
 Every test runs the real helper and the real `LedgerStore` against the in-memory
-`ledger_fakes.FakeS3`; the `fake` fixture below hands out that double. A test that
+`ledger_fakes.FakeS3`; the conftest's autouse `ledger_store` fixture makes
+`open_store` return it, and the `fake` fixture below hands it out. A test that
 makes a lock probe fail patches `research_ledger.store.time.sleep`, so none sleeps.
 `research_ledger.redact.secret_values` is patched to return nothing in every test,
 so the real environment never reaches a record; a test that needs a secret sets
@@ -35,7 +36,6 @@ import pytest
 from ledger_fakes import (
     FakeS3,
     client_error,
-    ledger_store,  # noqa: F401
     make_store,
 )
 
@@ -83,9 +83,8 @@ def no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def fake(
-    ledger_store,  # noqa: F811 (an imported fixture, used as a parameter)
-) -> FakeS3:
+def fake(ledger_store) -> FakeS3:
+    """The conftest's in-memory ledger for this test."""
     return ledger_store.client
 
 
