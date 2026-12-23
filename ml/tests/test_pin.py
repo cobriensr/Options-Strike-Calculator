@@ -3495,6 +3495,7 @@ class TestPlot2KeepsItsLabelsInsideTheFrame:
         }
         strike_data = _serve_modes(monkeypatch, days)
         overhangs: list[tuple[str, float, float, float]] = []
+        fonts: list[str] = []  # the font each label is drawn in
         save = Figure.savefig
 
         def measure_then_save(fig, path, *args, **kwargs):
@@ -3505,6 +3506,8 @@ class TestPlot2KeepsItsLabelsInsideTheFrame:
                 frame = ax.get_window_extent(renderer)
                 for text in ax.texts:
                     box = text.get_window_extent(renderer)
+                    # The family resolved through font.sans-serif as drawn
+                    fonts.append(text.get_fontname())
                     overhangs.append(
                         (
                             text.get_text(),
@@ -3521,6 +3524,8 @@ class TestPlot2KeepsItsLabelsInsideTheFrame:
         with plt.rc_context():  # the font stays with this test
             generate_plots(strike_data.get("0dte").rows, strike_data)
 
+        # Else the measure is the machine's font, and means something else here
+        assert fonts == ["DejaVu Sans"] * 5
         assert [label for label, *_ in overhangs] == ["10.0 (n=120)"] * 5
         for label, left, right, top in overhangs:
             assert max(left, right, top) <= 0, (label, left, right, top)
