@@ -640,7 +640,9 @@ class Run:
         A write that fails leaves the run `running`, then `abandoned`. If the body
         raised, its exception stays the one that propagates, with a note (and a
         second note with the reason, when the helper itself refused); if not, the
-        failure is raised.
+        failure is raised. The same holds for an `OSError` from the finished line,
+        printed after the record is complete: it becomes a note on the body's
+        exception, and a clean body raises it.
 
         The finish scans the environment again, whatever it did at the last
         variant: a secret that arrived or left during the run is redacted too.
@@ -682,7 +684,16 @@ class Run:
             if isinstance(failure, LedgerError):  # its text names no secret value
                 error.add_note(str(failure))
             return
-        _say(f"run {self.run_id} finished ({status})")
+        try:
+            _say(f"run {self.run_id} finished ({status})")
+        except OSError as failure:
+            # The record is complete; the study's own error is the one that matters.
+            if error is None:
+                raise
+            error.add_note(
+                "research-ledger: the finished line could not be printed "
+                f"({type(failure).__name__})"
+            )
 
     def _observed_window(self) -> dict[str, JsonValue] | None:
         if self._all_history or self._first is None or self._last is None:

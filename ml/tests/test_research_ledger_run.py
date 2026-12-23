@@ -1911,16 +1911,16 @@ def test_the_started_and_finished_lines_go_to_stderr_only(fake, capsys):
     ]
 
 
-class _BrokenStderr:
-    """A stream whose first write fails, as a closed pipe does."""
+class _StderrFailingOn:
+    """A stream that raises `error` on a write holding `word`, as a closed pipe does."""
 
-    def __init__(self):
-        self.writes = 0
+    def __init__(self, word, error):
+        self.word = word
+        self.error = error
 
     def write(self, text):
-        self.writes += 1
-        if self.writes == 1:
-            raise OSError("stderr is closed")
+        if self.word in text:
+            raise self.error
         return len(text)
 
     def flush(self):
@@ -1928,8 +1928,9 @@ class _BrokenStderr:
 
 
 def test_a_failing_started_line_is_recorded_as_the_runs_error(fake, monkeypatch):
-    broken = _BrokenStderr()
-    monkeypatch.setattr(sys, "stderr", broken)
+    monkeypatch.setattr(
+        sys, "stderr", _StderrFailingOn("started", OSError("stderr is closed"))
+    )
     ran = []
 
     with pytest.raises(OSError, match="stderr is closed"), run_block():
@@ -1940,6 +1941,76 @@ def test_a_failing_started_line_is_recorded_as_the_runs_error(fake, monkeypatch)
     finish = finish_of(fake)
     assert finish["status"] == "error"
     assert finish["error"] == {"type": "OSError", "message": "stderr is closed"}
+
+
+FINISHED_LINE_NOTE = "research-ledger: the finished line could not be printed (OSError)"
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (ValueError("study failed"), "error"),
+        (KeyboardInterrupt(), "interrupted"),
+        (SystemExit(3), "error"),
+    ],
+    ids=["ValueError", "KeyboardInterrupt", "SystemExit"],
+)
+def test_a_failing_finished_line_keeps_the_study_exception_with_a_note(
+    fake, monkeypatch, error, status
+):
+    monkeypatch.setattr(
+        sys, "stderr", _StderrFailingOn("finished", OSError("stderr is closed"))
+    )
+
+    with pytest.raises(type(error)) as raised, run_block() as run:
+        run.variant("a")
+        run.metrics({"n": 1})
+        raise error
+
+    assert raised.value is error
+    assert error.__notes__ == [FINISHED_LINE_NOTE]
+    finish = finish_of(fake)  # the record was complete before the print
+    assert finish["status"] == status
+    assert finish["metrics"] == {"n": 1}
+    assert finish["variants"] == [{"name": "a", "params": {}}]
+    assert current_mode() is None
+
+
+def test_a_failing_finished_line_after_a_clean_body_raises_the_oserror(
+    fake, monkeypatch
+):
+    monkeypatch.setattr(
+        sys, "stderr", _StderrFailingOn("finished", OSError("stderr is closed"))
+    )
+
+    with pytest.raises(OSError, match="stderr is closed") as raised:
+        with run_block() as run:
+            run.metrics({"n": 1})
+
+    assert getattr(raised.value, "__notes__", []) == []
+    finish = finish_of(fake)
+    assert finish["status"] == "ok"
+    assert finish["metrics"] == {"n": 1}
+    assert current_mode() is None
+
+
+def test_only_an_oserror_from_the_finished_line_is_kept_off_the_study_exception(
+    fake, monkeypatch
+):
+    """A closed file object raises ValueError: not the ruled case, so it propagates."""
+    monkeypatch.setattr(
+        sys,
+        "stderr",
+        _StderrFailingOn("finished", ValueError("I/O operation on closed file")),
+    )
+    study_error = RuntimeError("study failed")
+
+    with pytest.raises(ValueError, match="closed file") as raised, run_block():
+        raise study_error
+
+    assert raised.value.__context__ is study_error
+    assert getattr(study_error, "__notes__", []) == []
+    assert finish_of(fake)["status"] == "error"
 
 
 def test_the_package_re_exports_the_entry_points():
