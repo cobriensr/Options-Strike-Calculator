@@ -554,9 +554,91 @@ def test_secret_values_holds_a_value_under_any_key_dotenv_reads(monkeypatch, tmp
         "after-a-tab-secret-cccc": "TAB_SECRET",
         "digit-key-secret-dddd": "9LEADING_KEY",
     }
+    # A name is shown only when it looks like one: `FOO.BAR` is, a quoted key with
+    # a space in it is not.
     assert redact.redact("a dotted-secret-aaaa b quoted-key-secret-bbbb", secrets) == (
-        "a [redacted:DB.PASSWORD] b [redacted:SERVICE TOKEN]"
+        "a [redacted:DB.PASSWORD] b [redacted:UNNAMED]"
     )
+
+
+def test_secret_values_raises_for_a_value_python_dotenv_would_interpolate(
+    monkeypatch, tmp_path
+):
+    # `${NOPE_UNSET:-...}` and `${zz}` are filled in by python-dotenv, so the value
+    # a study holds is not the text in the file, and redaction could not know it.
+    (tmp_path / ".env.local").write_text(
+        'FINE_ONE="fine-secret-aaaa"\nD="${NOPE_UNSET:-fallback-secret-bbbb}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", {})
+
+    with pytest.raises(LedgerUnavailable, match=r"line 2 of \.env\.local") as raised:
+        redact.secret_values()
+
+    assert "fallback-secret-bbbb" not in str(raised.value)
+    assert "NOPE_UNSET" not in str(raised.value)
+
+
+def test_a_name_that_is_not_plain_text_is_shown_as_unnamed(monkeypatch, tmp_path):
+    # A pasted `https://user:pw@host/?token=...` line has the key
+    # `https://user:pw@host/?token`; a placeholder is written to permanent records.
+    (tmp_path / ".env.local").write_text(
+        "https://user:pw@host.example/?token=abcdefgh1234\nFOO.BAR=dotted-value-9999\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", {})
+
+    secrets = redact.secret_values()
+    text = "a abcdefgh1234 b dotted-value-9999"
+
+    assert redact.redact(text, secrets) == "a [redacted:UNNAMED] b [redacted:FOO.BAR]"
+    assert redact.find_secret("x abcdefgh1234", secrets) == "UNNAMED"
+    assert redact.find_secret("x dotted-value-9999", secrets) == "FOO.BAR"
+
+
+@pytest.mark.parametrize(
+    "name, shown",
+    [
+        ("REDIS_URL", "REDIS_URL"),
+        ("FOO.BAR", "FOO.BAR"),
+        ("foo-bar_9", "foo-bar_9"),
+        ("_PRIVATE", "_PRIVATE"),
+        ("SERVICE TOKEN", "UNNAMED"),
+        ("https://user:pw@host/?token", "UNNAMED"),
+        ("9LEADING", "UNNAMED"),
+        ("", "UNNAMED"),
+        ("A]B", "UNNAMED"),
+        ("A\nB", "UNNAMED"),
+        ("PROGRAMFILES(X86)", "UNNAMED"),
+        ('"DQ"', "UNNAMED"),
+    ],
+)
+def test_a_name_is_shown_only_when_it_looks_like_a_variable_name(name, shown):
+    secrets = {"abcdefgh12345678": name}
+
+    assert redact.redact("x abcdefgh12345678 y", secrets) == f"x [redacted:{shown}] y"
+    assert redact.find_secret("x abcdefgh12345678 y", secrets) == shown
+
+
+def test_the_collision_error_shows_a_name_only_when_it_looks_like_one():
+    secrets = {
+        "abcdefgh12345678": "https://user:pw@host/?token",
+        "zyxwvuts87654321": "B",
+    }
+
+    with pytest.raises(LedgerError) as raised:
+        redact.redact(
+            {
+                "abcdefgh12345678zyxwvuts87654321": 1,
+                "[redacted:UNNAMED][redacted:B]": 2,
+            },
+            secrets,
+        )
+
+    assert str(raised.value).endswith("involved: B, UNNAMED")
+    assert "user:pw" not in str(raised.value)
 
 
 def test_secret_values_raises_for_a_line_no_reader_can_parse(monkeypatch, tmp_path):
@@ -582,9 +664,11 @@ def test_secret_values_raises_for_an_env_file_value_that_does_not_close(
     monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(os, "environ", {})
 
-    with pytest.raises(LedgerUnavailable, match="SIGNING_PEM") as raised:
+    with pytest.raises(LedgerUnavailable, match=r"line 1 of \.env\.local") as raised:
         redact.secret_values()
 
+    # The key is pasted text in the general case: place only, no variable name.
+    assert "SIGNING_PEM" not in str(raised.value)
     assert "line-one-aaaa" not in str(raised.value)
 
 

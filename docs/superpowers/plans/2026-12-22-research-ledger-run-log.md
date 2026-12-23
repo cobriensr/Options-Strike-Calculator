@@ -325,13 +325,12 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
   - **`open_store` refuses inside a test run.** When `PYTEST_CURRENT_TEST` is in `os.environ`, it raises `LedgerUnavailable("a test may not open the real ledger store")` before reading any variable or file. pytest sets that variable itself, and subprocesses inherit it. So a test that starts a study in a child process, where the in-process fake doesn't reach, still can't write to the real ledger. This extends the suites' no-database guard to the new client (CLAUDE.md, Testing). Review 3 found two such tests (Task 14). The tests of `open_store` itself delete the variable with `monkeypatch.delenv`.
   - **`read_env_files` reads up to four files, in this order:** the main checkout's `.env` and `.env.local`, then this checkout's (`constants.REPO_ROOT`) `.env` and `.env.local`.
     - The main checkout is the parent of `git rev-parse --path-format=absolute --git-common-dir`, run in `REPO_ROOT`, as `anchor_backfill_extract.resolve_env_file` finds it.
-    - It is skipped when it is `REPO_ROOT` itself, or when git cannot answer, as in the image.
+    - It is skipped when `REPO_ROOT/.git` is a directory (`REPO_ROOT` is the main checkout) or absent (the image). When `.git` is a file (a linked worktree) and git fails or answers nothing, `read_env_files` raises `LedgerUnavailable` (ruling, Task 3 fix round 1).
     - Why: worktrees have no `.env` files (`.gitignore`: `.env*`). Without the main folder's, a run from a worktree, the owner's `init` included, finds no R2 credentials, and redaction knows none of the secret values the study itself loads.
   - `envfiles` is stdlib only, because `python-dotenv` is not in `ml/requirements.txt`:
-    - lines are `KEY=VALUE`, with an optional `export `;
-    - blanks and `#` comments are skipped;
-    - one matching pair of surrounding quotes is stripped;
-    - multiline values are not supported.
+    - every line is read as python-dotenv 1.2.4 reads it: its key grammar, `export`, comments, quote scans and escape decoding;
+    - where the text as written differs from dotenv's value, both are yielded, as written first, so `dict(...)` ends on dotenv's value and redaction holds both;
+    - a line dotenv can't read, a quoted value that does not close on its line, and a value dotenv would interpolate each raise `LedgerUnavailable`, naming the file and line only (rulings, Task 3 fix rounds 1–3).
   - The store uses its client only from the thread that opened it (r2-storage skill: one client per thread).
 - [ ] **Step 4: Run** the same command. Expected: PASS. Then `cd ml && make review`.
 - [ ] **Step 5: Commit** `feat(research-ledger): Add the write-once R2 store for the run log`, with the footer `Spec: docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md (Phase 1a)`.

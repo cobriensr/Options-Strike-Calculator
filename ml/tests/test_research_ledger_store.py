@@ -1198,19 +1198,88 @@ def test_read_env_files_raises_for_a_quoted_value_that_does_not_close(read_env, 
         read_env(f"BEFORE=fine-value\n{line}\n", ".env.local")
 
     message = str(raised.value)
-    assert "SECRET_PIN" in message
     assert ".env.local" in message
     assert "line 2" in message
+    assert "does not close" in message
+    # A key may be pasted text, so the message names the place, not the variable.
+    assert "SECRET_PIN" not in message
     assert "abcd" not in message
     assert "wxyz" not in message
 
 
 def test_read_env_files_raises_for_a_multi_line_quoted_value(read_env):
-    with pytest.raises(LedgerUnavailable, match="MULTI_LINE") as raised:
+    with pytest.raises(LedgerUnavailable, match=r"line 1 of \.env\b") as raised:
         read_env('MULTI_LINE="first-line-text\nsecond-line-text"\n')
 
+    assert "MULTI_LINE" not in str(raised.value)
     assert "first-line-text" not in str(raised.value)
     assert "second-line-text" not in str(raised.value)
+
+
+def test_read_env_files_names_no_key_even_when_the_key_is_a_pasted_url(read_env):
+    line = "https://user:pw@host.example/?token=abcdefgh1234\n"
+
+    # Read as a key and a value, as python-dotenv reads it...
+    assert read_env(line) == [("https://user:pw@host.example/?token", "abcdefgh1234")]
+    # ...and when the value does not close, the key is not in the message.
+    with pytest.raises(LedgerUnavailable) as raised:
+        read_env('https://user:pw@host.example/?token="abcdefgh1234\n')
+
+    assert "user:pw" not in str(raised.value)
+    assert "host.example" not in str(raised.value)
+
+
+# python-dotenv 1.2.4 interpolates `${NAME}` and `${NAME:-default}` in every value
+# it reads (`dotenv/main.py` `resolve_variables`, `dotenv/variables.py`
+# `_posix_variable`): double-quoted, single-quoted and unquoted alike, with no
+# exemption for single quotes. A value holding one is not the text in the file.
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param('D="${NOPE_UNSET:-fallback-secret-bbbb}"', id="a default"),
+        pytest.param('P="ab${zz}cd-pw"', id="a name in double quotes"),
+        pytest.param("S='ab${zz}cd-pw'", id="single quotes are interpolated too"),
+        pytest.param("U=ab${zz}cd-pw", id="unquoted"),
+        pytest.param('E="ab\\${zz}cd-pw"', id="a backslash does not protect it"),
+        pytest.param("N=${}", id="an empty name"),
+        pytest.param("M=${zz:-}", id="an empty default"),
+        pytest.param('W="line\\n${zz}"', id="after an escape that decodes"),
+        pytest.param("X=aaa${zz}bbb # note", id="before an inline comment"),
+    ],
+)
+def test_read_env_files_raises_for_a_value_python_dotenv_would_interpolate(
+    read_env, line
+):
+    with pytest.raises(LedgerUnavailable) as raised:
+        read_env(f"BEFORE=fine-value\n{line}\n", ".env.local")
+
+    message = str(raised.value)
+    assert ".env.local" in message
+    assert "line 2" in message
+    assert "interpolate" in message
+    for text in ("fallback-secret-bbbb", "NOPE_UNSET", "zz", "cd-pw", "fine-value"):
+        assert text not in message
+
+
+@pytest.mark.parametrize(
+    "line, pairs",
+    [
+        pytest.param("T=ab$zz-cd", [("T", "ab$zz-cd")], id="a dollar and a name"),
+        pytest.param("B=ab${zz", [("B", "ab${zz")], id="a brace that never closes"),
+        pytest.param("A=${", [("A", "${")], id="a dollar and a brace"),
+        pytest.param("S=a$ {zz}", [("S", "a$ {zz}")], id="a space after the dollar"),
+        pytest.param("F=a{zz}", [("F", "a{zz}")], id="braces with no dollar"),
+        pytest.param("C=abc # ${zz}", [("C", "abc")], id="in an inline comment"),
+        pytest.param(
+            'Q="abc" # ${zz}', [("Q", "abc")], id="in a comment after a quote"
+        ),
+        pytest.param("# G=${zz}", [], id="in a whole-line comment"),
+    ],
+)
+def test_read_env_files_reads_a_value_with_no_interpolation_in_it(
+    read_env, line, pairs
+):
+    assert read_env(line + "\n") == pairs
 
 
 def test_read_env_files_splits_lines_only_where_python_dotenv_does(read_env):
@@ -1313,6 +1382,7 @@ def test_read_env_files_raises_for_a_line_python_dotenv_cannot_read(read_env, li
     message = str(raised.value)
     assert ".env.local" in message
     assert "line 2" in message
+    assert "not blank, a comment or a binding" in message
     for word in ("zqxj", "quartz", "words", "export", "fine-value"):
         assert word not in message
 

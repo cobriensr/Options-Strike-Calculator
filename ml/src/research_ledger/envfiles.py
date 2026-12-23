@@ -45,11 +45,26 @@ the decoded text, which is what `open_store` and python-dotenv hold, and
 record. When the two are the same text there is one pair.
 
 A quoted value that does not close on its line, or has other text after its
-closing quote, raises `LedgerUnavailable` naming the variable, the file and the
-line, never the value. A multi-line value would otherwise read as its first
+closing quote, raises `LedgerUnavailable` naming the file and the line, never
+the value or the variable. A multi-line value would otherwise read as its first
 line only, and python-dotenv skips a line it cannot parse; neither can be
 trusted to leave nothing out. Lines split at `\r\n`, `\n` and `\r` only, as
 python-dotenv splits them.
+
+Interpolation: by default (`dotenv_values`, `load_dotenv`) python-dotenv 1.2.4
+replaces `${NAME}` and `${NAME:-default}` in every value it reads, from the
+environment and from the lines before it (`dotenv/main.py` `resolve_variables`,
+`dotenv/variables.py` `_posix_variable`). It makes no exception for a quote:
+a single-quoted or double-quoted value is replaced as an unquoted one is (a
+backslash before the `$` does not stop it, and a bare `$NAME` is not touched).
+The text in the file is then not the value a study holds, and redaction could not
+know the value. So a value, in either form, that holds a match of that pattern
+raises `LedgerUnavailable` naming the file and the line, never any of its text.
+The text of an inline comment is cut first and is not checked.
+
+No message of this module holds a variable's name or any text of a line: a key
+may be pasted text (`https://user:pw@host/?token`), and a message is shown and
+logged.
 """
 
 import codecs
@@ -68,6 +83,16 @@ from . import constants
 _EXPORT_RE = re.compile(r"(?:export[^\S\r\n]+)?")
 _QUOTED_KEY_RE = re.compile(r"'([^']+)'")
 _UNQUOTED_KEY_RE = re.compile(r"([^=\#\s]+)")
+# Mirrors python-dotenv 1.2.4, `dotenv/variables.py`: `_posix_variable` (`${name}`
+# or `${name:-default}`, which it replaces in every value it reads).
+_INTERPOLATION_RE = re.compile(r"\$\{[^\}:]*(?::-[^\}]*)?\}")
+# Why a line is refused: each completes "line N of FILE ..., so it cannot be read".
+_NOT_A_BINDING = "is not blank, a comment or a binding that python-dotenv can read"
+_UNCLOSED = (
+    "has a quoted value that does not close on its line or has text after its "
+    "closing quote"
+)
+_INTERPOLATED = "has a value that python-dotenv would interpolate (it holds `${...}`)"
 _NEWLINE_RE = re.compile(r"\r\n|\n|\r")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*")
 # What may follow a closing quote: nothing, or a comment.
@@ -101,9 +126,11 @@ def read_env_files() -> list[tuple[str, str]]:
 
     Raises `LedgerUnavailable` in a linked worktree whose main checkout cannot
     be found (`_main_checkout`), for a line python-dotenv cannot read as a
-    binding or a comment (`_unreadable`), and for a quoted value that does not
-    close on its line or has text after its closing quote (`_value_forms`; a
-    multi-line value is not supported).
+    binding or a comment, for a quoted value that does not close on its line or
+    has text after its closing quote (a multi-line value is not supported), and
+    for a value that python-dotenv would interpolate, one that holds `${...}`.
+    A message names the file and the line number, never the variable or any
+    text of the line.
     """
     root = constants.REPO_ROOT
     folders = [root]
@@ -170,12 +197,12 @@ def _unavailable(message: str) -> Exception:
     return LedgerUnavailable(message)
 
 
-def _unreadable(number: int, file_name: str) -> Exception:
-    """The refusal for a line python-dotenv cannot read: its place, never its text."""
-    return _unavailable(
-        f"line {number} of {file_name} is not blank, a comment or a binding that "
-        "python-dotenv can read, so it cannot be read"
-    )
+def _refused(number: int, file_name: str, reason: str) -> Exception:
+    """The refusal for a line it cannot trust: its place and why, never its text.
+
+    Not the variable either: a key may be pasted text, and a message is shown.
+    """
+    return _unavailable(f"line {number} of {file_name} {reason}, so it cannot be read")
 
 
 def _same_folder(first: Path, second: Path) -> bool:
@@ -199,22 +226,19 @@ def _parse(text: str, file_name: str) -> Iterator[tuple[str, str]]:
         key_re = _QUOTED_KEY_RE if line[start : start + 1] == "'" else _UNQUOTED_KEY_RE
         key = key_re.match(line, start)
         if key is None:
-            raise _unreadable(number, file_name)
-        name = key.group(1)
+            raise _refused(number, file_name, _NOT_A_BINDING)
         rest = line[key.end() :].lstrip()
         if rest[:1] != "=":
             if rest[:1] not in ("", "#"):
-                raise _unreadable(number, file_name)
+                raise _refused(number, file_name, _NOT_A_BINDING)
             continue  # a key with no value (`FOO`, `FOO # note`), as dotenv reads it
         forms = _value_forms(rest[1:])
         if forms is None:
-            raise _unavailable(
-                f"the quoted value of {name} in {file_name}, line {number}, does "
-                "not close on its line or has text after its closing quote, so "
-                "it cannot be read"
-            )
+            raise _refused(number, file_name, _UNCLOSED)
+        if any(_INTERPOLATION_RE.search(form) for form in forms):
+            raise _refused(number, file_name, _INTERPOLATED)
         for form in forms:
-            yield name, form
+            yield key.group(1), form
 
 
 def _decode(match: re.Match[str]) -> str:
@@ -230,6 +254,11 @@ def _value_forms(raw: str) -> list[str] | None:
     optional comment (the caller refuses it). The module docstring has the rules
     of python-dotenv 1.2.4 that this follows: an unquoted value is cut at
     whitespace plus `#` and is not decoded; `K= # note` is empty.
+
+    It does not look for `${...}`. python-dotenv replaces that in every value it
+    reads, single-quoted and unquoted ones too (`dotenv/main.py`
+    `resolve_variables`), so the caller refuses any form that holds a match of
+    `_INTERPOLATION_RE`: the form is then not the value python-dotenv holds.
     """
     value = raw.strip()
     if raw[:1].isspace() and value[:1] == "#":

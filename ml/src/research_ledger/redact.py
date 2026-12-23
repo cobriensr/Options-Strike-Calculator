@@ -25,7 +25,10 @@ written: `SecretInAttachment` names the variable, so the owner can add its name
 to `ALLOWED_NAMES`. Adding one is an owner read.
 
 Nothing here prints, logs or raises with a value: a function returns or raises a
-variable's name.
+variable's name. A name is shown (`_shown_name`) only when it looks like one:
+the key of an env file may be pasted text (`https://user:pw@host/?token`), and
+a placeholder goes into a permanent record, so any other name is shown as
+`UNNAMED`.
 """
 
 from __future__ import annotations
@@ -80,8 +83,21 @@ SECRET_NAME_WORDS: tuple[str, ...] = (
 )
 
 
+# A name that is safe to write into a record. Anything else shows as UNNAMED.
+_SHOWN_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+
+
 class SecretInAttachment(LedgerError):
     """An attachment holds a secret value; the message names the variable."""
+
+
+def _shown_name(name: str) -> str:
+    """`name` when it looks like a variable name, else `UNNAMED`.
+
+    The one place a name becomes text of a record or a message: a placeholder,
+    `find_secret`'s answer and the key-collision error all go through it.
+    """
+    return name if _SHOWN_NAME_RE.fullmatch(name) else "UNNAMED"
 
 
 def _is_non_secret(name: str) -> bool:
@@ -159,7 +175,7 @@ def _replace_in_text(
         end = start + len(secret)
         if end <= covered:
             continue
-        name = secrets[secret]
+        name = _shown_name(secrets[secret])
         pieces.append(text[covered:start])
         pieces.append(f"[redacted:{name}]")
         names.append(name)
@@ -227,10 +243,10 @@ def redact(value: JsonValue, secrets: Mapping[str, str]) -> JsonValue:
 def find_secret(text: str, secrets: Mapping[str, str]) -> str | None:
     """The name of the first variable whose value occurs in `text`, else None.
 
-    Values are checked longest first. It returns the variable's name, never its
-    value.
+    Values are checked longest first. It returns the variable's name (`UNNAMED`
+    when the name is not plain text, see `_shown_name`), never its value.
     """
     for secret in _longest_first(secrets):
         if secret in text:
-            return secrets[secret]
+            return _shown_name(secrets[secret])
     return None
