@@ -112,7 +112,7 @@ CANARY_KEYS = (
     "research-ledger/runs/_lockcheck.json",
 )
 STUDY_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-RUN_ID_RE = re.compile(r"^\d{8}T\d{9}Z-[0-9a-f]{8}$")     # 20261222T231500123Z-1a2b3c4d
+RUN_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{9}Z-[0-9a-f]{8}$")  # 20261222T231500123Z-1a2b3c4d; [0-9], not \d (full-width digits)
 VARIANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:=+-]{0,127}$")
 ATTACHMENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=+-]{0,127}$")
 DAILY_NAME = "daily.parquet"
