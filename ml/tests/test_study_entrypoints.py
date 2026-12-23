@@ -5,9 +5,14 @@ test that imports a study never shows that the study, started the way a person
 starts it, can find `research_ledger`. Each case here starts one entry file or one
 `python -m` name in a fresh interpreter, in an empty folder with `PYTHONPATH`
 removed, the way a person would: a file with its own folder first on `sys.path`, a
-module from `ml/` (a name without the `src.` prefix, from `ml/src`). It imports the
-entry's top level, under a name other than `__main__` so `main()` never runs, and
-then asks whether `research_ledger` was imported.
+`src.` module from `ml/`, a module name without the `src.` prefix from `ml/src`
+(from `ml/` it could never be found). It imports the entry's top level, under a
+name other than `__main__` so `main()` never runs, and then asks whether
+`research_ledger` was imported.
+
+A file case is dropped only when the same study lists the file's `src.` name (its
+path under `ml/`, `/` to `.`, `.py` dropped): the module case covers it. Listing
+the bare name, or the package a `__main__.py` sits in, leaves the file case.
 
 `registry.STUDIES` is empty until Task 8 wires the first study, so the parametrized
 test below collects no cases until then. The self-tests prove the probe and the
@@ -28,10 +33,11 @@ import os
 import subprocess
 import sys
 import textwrap
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from study_paths import src_dotted_form
 
 from research_ledger import constants, registry
 
@@ -71,42 +77,40 @@ class Case(NamedTuple):
     target: str
 
 
+def file_path(target: str) -> Path:
+    """An entry file on disk: the registry holds it relative to the repo.
+
+    A made-up script given as an absolute path keeps it: `Path / absolute` is the
+    absolute path.
+    """
+    return constants.REPO_ROOT / target
+
+
 def start_folder(kind: str, target: str) -> Path:
     """What `sys.path[0]` is when a person starts the target the usual way.
 
     A file puts its own folder first. `python -m src.a.b` runs from `ml/`; a name
-    without the `src.` prefix runs from `ml/src`. A made-up script given as an
-    absolute path keeps its own folder: `Path / absolute` is the absolute path.
+    without the `src.` prefix runs from `ml/src`.
     """
     if kind == "file":
-        return (constants.REPO_ROOT / target).parent
+        return file_path(target).parent
     return ML_ROOT if target.startswith("src.") else ML_ROOT / "src"
-
-
-def module_names(entry: str) -> set[str]:
-    """Every `python -m` name that runs a repo-relative entry file under `ml/src`."""
-    path = PurePosixPath(entry)
-    if path.parts[:2] != ("ml", "src") or path.suffix != ".py":
-        return set()
-    parts = list(path.with_suffix("").parts[2:])
-    names = {".".join(parts)}
-    if parts[-1] in {"__init__", "__main__"}:
-        names.add(".".join(parts[:-1]))
-    names.discard("")
-    return names | {f"src.{name}" for name in names}
 
 
 def cases() -> list[Case]:
     """Each entry file and each module of every study in the registry.
 
-    A file whose `python -m` name the same study lists is only ever run with `-m`
-    (it may import its sibling as `src.a.b`, which a file start cannot find), so
-    the module case covers it and the file case is dropped.
+    A file whose `src.` name (its path under `ml/`, `/` to `.`, `.py` dropped) the
+    same study lists as a module is only ever run with `-m`: it may import its
+    sibling as `src.a.b`, which a file start cannot find. The module case covers
+    it and the file case is dropped. A bare `a.b`, or the name of the package a
+    `__main__.py` or `__init__.py` sits in, does not drop the file.
     """
     found: list[Case] = []
     for study in registry.STUDIES.values():
         for entry in study.entry_files:
-            if not module_names(entry) & set(study.modules):
+            dotted = src_dotted_form(entry)
+            if dotted is None or dotted not in study.modules:
                 found.append(Case(study.slug, "file", entry))
         found.extend(Case(study.slug, "module", name) for name in study.modules)
     return found
@@ -115,10 +119,15 @@ def cases() -> list[Case]:
 def run_probe(
     kind: str, target: str, tmp_path: Path
 ) -> subprocess.CompletedProcess[str]:
-    """Start the target in a fresh interpreter, in `tmp_path`, with no PYTHONPATH."""
+    """Start the target in a fresh interpreter, in `tmp_path`, with no PYTHONPATH.
+
+    The child runs from `tmp_path`, so a file is passed by its full path: a path
+    relative to the repo would be looked up under that folder.
+    """
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    argument = str(file_path(target)) if kind == "file" else target
     return subprocess.run(
-        [sys.executable, "-c", PROBE, kind, target, str(start_folder(kind, target))],
+        [sys.executable, "-c", PROBE, kind, argument, str(start_folder(kind, target))],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -128,11 +137,16 @@ def run_probe(
     )
 
 
-@pytest.mark.parametrize("case", cases(), ids=lambda case: ":".join(case))
-def test_a_wired_study_imports_the_ledger_when_a_person_starts_it(case, tmp_path):
-    done = run_probe(case.kind, case.target, tmp_path)
+def check_case(case: Case, cwd: Path) -> None:
+    """Start the case from `cwd`; fail unless it imported the ledger."""
+    done = run_probe(case.kind, case.target, cwd)
 
     assert done.returncode == 0, f"{case.slug}: {case.target}\n{done.stderr}"
+
+
+@pytest.mark.parametrize("case", cases(), ids=lambda case: ":".join(case))
+def test_a_wired_study_imports_the_ledger_when_a_person_starts_it(case, tmp_path):
+    check_case(case, tmp_path)
 
 
 # ── the probe, on stand-in scripts ──────────────────────────────────────────
@@ -246,6 +260,46 @@ def empty_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry, "STUDIES", {})
 
 
+@pytest.fixture
+def made_up_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repo of its own, away from the folder the probe starts in."""
+    repo = tmp_path / "repo"
+    (repo / "ml" / "src" / "demo").mkdir(parents=True)
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setattr(constants, "REPO_ROOT", repo)
+    return repo
+
+
+def test_a_repo_relative_entry_file_starts_from_a_folder_that_is_not_the_repo(
+    empty_registry, made_up_repo, monkeypatch, tmp_path
+):
+    # What the registry holds: a path relative to the repo, never an absolute one.
+    entry = "ml/src/demo/entry.py"
+    (made_up_repo / entry).write_text(
+        APPEND_ML_SRC + "import research_ledger\n", encoding="utf-8"
+    )
+    register(monkeypatch, "demo-a", (entry,), ())
+
+    found = cases()
+
+    assert found == [Case("demo-a", "file", entry)]
+    for case in found:
+        check_case(case, tmp_path / "empty")
+
+
+def test_an_entry_file_that_never_imports_the_ledger_fails_its_case(
+    empty_registry, made_up_repo, monkeypatch, tmp_path
+):
+    entry = "ml/src/demo/entry.py"
+    (made_up_repo / entry).write_text(APPEND_ML_SRC + "x = 1\n", encoding="utf-8")
+    register(monkeypatch, "demo-a", (entry,), ())
+
+    [case] = cases()
+
+    with pytest.raises(AssertionError, match="research_ledger was not imported"):
+        check_case(case, tmp_path / "empty")
+
+
 def test_no_study_means_no_cases(empty_registry):
     assert cases() == []
 
@@ -266,18 +320,37 @@ def test_every_entry_file_and_module_is_a_case(empty_registry, monkeypatch):
     ("entry", "module"),
     [
         ("ml/src/demo/a.py", "src.demo.a"),
-        ("ml/src/demo/a.py", "demo.a"),
-        ("ml/src/demo/pkg/__main__.py", "src.demo.pkg"),
-        ("ml/src/demo/pkg/__init__.py", "demo.pkg"),
-        ("ml/src/demo/pkg/__main__.py", "demo.pkg.__main__"),
+        ("ml/src/demo/pkg/__main__.py", "src.demo.pkg.__main__"),
+        ("ml/src/demo/pkg/__init__.py", "src.demo.pkg.__init__"),
     ],
 )
-def test_a_file_the_study_lists_as_a_module_is_checked_only_as_the_module(
+def test_a_file_whose_src_name_the_study_lists_is_checked_only_as_the_module(
     empty_registry, monkeypatch, entry, module
 ):
     register(monkeypatch, "demo-a", (entry,), (module,))
 
     assert cases() == [Case("demo-a", "module", module)]
+
+
+@pytest.mark.parametrize(
+    ("entry", "module"),
+    [
+        ("ml/src/demo/a.py", "demo.a"),
+        ("ml/src/demo/pkg/__main__.py", "src.demo.pkg"),
+        ("ml/src/demo/pkg/__main__.py", "demo.pkg"),
+        ("ml/src/demo/pkg/__init__.py", "src.demo.pkg"),
+        ("ml/src/demo/pkg/__main__.py", "demo.pkg.__main__"),
+    ],
+)
+def test_a_file_the_study_lists_only_by_another_name_keeps_its_file_case(
+    empty_registry, monkeypatch, entry, module
+):
+    register(monkeypatch, "demo-a", (entry,), (module,))
+
+    assert cases() == [
+        Case("demo-a", "file", entry),
+        Case("demo-a", "module", module),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -376,8 +449,10 @@ from pathlib import Path
 
 sys.path[:0] = [{str(ML_ROOT / "src")!r}, {str(ML_ROOT / "tests")!r}]
 import ledger_fakes
-from research_ledger import registry, research_run
+from research_ledger import redact, registry, research_run
 
+# The real environment holds secrets; none may collide with this run's record.
+redact.secret_values = lambda: {{}}
 registry.STUDIES["demo-capture"] = registry.Study(
     slug="demo-capture", entry_files=(), modules=(), make_targets=()
 )

@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from pathlib import Path, PureWindowsPath
 
 import pytest
+from study_paths import module_files, src_dotted_form
 
 from research_ledger import constants, registry
 from research_ledger.registry import Study
@@ -76,21 +77,6 @@ def shared_entry_file_problems(studies: Mapping[str, Study]) -> list[str]:
         for file, keys in owners.items()
         if len(keys) > 1
     ]
-
-
-def module_files(name: str) -> list[str]:
-    """The repo files a `python -m <name>` call from `ml/` could run.
-
-    `src.a.b` and `a.b` both name `ml/src/a/b.py`, `ml/src/a/b/__init__.py` or
-    `ml/src/a/b/__main__.py`.
-    """
-    parts = name.split(".")
-    if parts[0] == "src":
-        parts = parts[1:]
-    if not parts:
-        return []
-    base = "ml/src/" + "/".join(parts)
-    return [f"{base}.py", f"{base}/__init__.py", f"{base}/__main__.py"]
 
 
 def module_problems(study: Study) -> list[str]:
@@ -446,6 +432,42 @@ def test_a_bare_src_maps_to_no_file():
     assert module_problems(another(modules=("src",))) == [
         "demo-study: module src maps to none of its entry files"
     ]
+
+
+# ── the table both the registry and the entry-point tests read ─────────────
+
+
+def test_a_name_with_and_without_src_runs_the_same_files():
+    assert (
+        module_files("src.demo.report")
+        == module_files("demo.report")
+        == [
+            "ml/src/demo/report.py",
+            "ml/src/demo/report/__init__.py",
+            "ml/src/demo/report/__main__.py",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "name"),
+    [
+        ("ml/src/demo/report.py", "src.demo.report"),
+        ("ml/src/demo/pkg/__main__.py", "src.demo.pkg.__main__"),
+        ("ml/src/demo/pkg/__init__.py", "src.demo.pkg.__init__"),
+    ],
+)
+def test_a_file_is_one_of_the_files_its_own_src_name_runs(entry, name):
+    assert src_dotted_form(entry) == name
+    assert entry in module_files(name)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["ml/tests/demo.py", "scripts/demo.py", "ml/src/demo/run.sh", "ml/src.py", "x.py"],
+)
+def test_a_file_that_python_m_cannot_run_has_no_src_name(entry):
+    assert src_dotted_form(entry) is None
 
 
 # ── check: each make target exists and runs an entry file ───────────────────
