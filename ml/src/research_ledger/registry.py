@@ -3,7 +3,7 @@
 A study wired to `research_run` has one entry in `STUDIES`: its slug, the repo
 files a person starts it from, the module names a `python -m` call could use, and
 the `ml/Makefile` targets whose recipe runs one of those files. `research_run` and
-`scheduled_run` call `require_registered` before they do anything else, so a slug
+`scheduled_run` call `require_registered` right after the slug check, so a slug
 with no entry raises before a secret is read, a store is opened or a lock canary
 is written. The commit that wires a study adds its entry, with the study file and
 its tests. `STUDIES` starts empty.

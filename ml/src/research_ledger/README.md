@@ -76,7 +76,21 @@ The entry file must import `research_ledger` when a person runs it, without pyte
 
 ### The registry entry and the test
 
-Each wired study has one entry in `registry.py`'s `STUDIES`, a `Study(slug, entry_files, modules, make_targets)`: its slug, its entry files (repo-relative posix paths), the module names a `python -m` call could use (`src.a.b` and `a.b` both name `ml/src/a/b.py`, `ml/src/a/b/__init__.py` or `ml/src/a/b/__main__.py`) and the `ml/Makefile` targets whose recipe runs an entry file. `research_run` and `scheduled_run` call `registry.require_registered(slug)` right after the slug's own check, so a slug that is not in the registry raises `LedgerError` before the environment is read, a secret is scanned, the store is opened or a canary is written; a nightly child process is refused the same way. `registry.study_for_entry(path)` gives the study whose `entry_files` holds a path (repo-relative, or absolute under the checkout), or `None`. Add the entry in the commit that wires the study, with the study file and its tests. The registry's own tests check every entry: the slug matches `STUDY_SLUG_RE` and its key, each entry file exists and belongs to one study, each module name maps to one of its entry files, and each make target exists and its recipe names an entry file. A test that needs a study of its own registers a made-up one with `monkeypatch.setitem(registry.STUDIES, slug, Study(...))`.
+Each wired study has one entry in `registry.py`'s `STUDIES`, a `Study(slug, entry_files, modules, make_targets)`:
+
+- **`slug`** is the study's name.
+- **`entry_files`** are the files a person starts it from, as repo-relative posix paths.
+- **`modules`** are the names a `python -m` call could use. `src.a.b` and `a.b` both name `ml/src/a/b.py`, `ml/src/a/b/__init__.py` or `ml/src/a/b/__main__.py`.
+- **`make_targets`** are the `ml/Makefile` targets whose recipe runs an entry file.
+
+Where the entry is checked and used:
+
+- **`registry.require_registered(slug)`** is called by `research_run` and `scheduled_run` right after the slug's own check. A slug that is not in the registry raises `LedgerError` before the environment is read, a secret is scanned, the store is opened or a canary is written. A nightly child process is refused the same way.
+- **`registry.study_for_entry(path)`** gives the study whose `entry_files` holds a path (repo-relative, or absolute under the checkout), or `None`.
+- **Add the entry** in the commit that wires the study, with the study file and its tests.
+- **The registry's own tests** check every entry: the slug matches `STUDY_SLUG_RE` and its key, each entry file exists and belongs to one study, each module name maps to one of its entry files, and each make target exists and its recipe names an entry file.
+- **The entry-point tests** (`ml/tests/test_study_entrypoints.py`) start each entry file, and each module name, in a fresh interpreter with no pytest conftest. A file whose `src.` name the study also lists in `modules` (`src.a.b` for `ml/src/a/b.py`) is covered by its module case alone.
+- **A test that needs a study of its own** registers a made-up one with `monkeypatch.setitem(registry.STUDIES, slug, Study(...))`.
 
 Every test runs against an in-memory ledger: the conftest patches `store.open_store` and `envfiles.read_env_files` for the whole session, and its autouse `ledger_store` fixture gives each test a fresh store (`ledger_store.client` is the `FakeS3`, holding only the three lock canaries at the start). A test that needs the real `open_store` or `read_env_files` carries `@pytest.mark.real_ledger_store`. A test that asserts on ledger records calls `main()` itself, not through a module-scoped fixture, because each test starts with a fresh store: a module-scoped fixture's run lands in `ledger_fakes.HOLDER.fallback` instead. `ledger_fakes.runs(fake, slug)` returns each run's parsed start and finish (or `None`), oldest first.
 
