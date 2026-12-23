@@ -279,7 +279,7 @@ export const RULES = Object.freeze(
         'scripts/_lib/nightly-push-window.test.mjs',
         'scripts/_lib/pre-push.test.mjs',
       ],
-      why: 'pre-push.test.mjs checks the hook file and its mode, and it and nightly-push-window.test.mjs push through it',
+      why: 'pre-push.test.mjs checks the hook file and its mode; it and nightly-push-window.test.mjs push through the hook',
     },
     {
       pattern: 'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',

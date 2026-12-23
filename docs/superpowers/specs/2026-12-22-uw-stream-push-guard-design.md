@@ -2,7 +2,7 @@
 
 **Goal:** refuse a local push to `main` that changes a file under `uw-stream/` outside the CME futures break, the way `.githooks/pre-push` already refuses a nightly image change during the nightly run.
 
-**Status:** APPROVED by the owner, 2026-12-22, after two adversarial reviews; building. Owner request, 2026-12-22: "add the pre-push hook for the uw-stream window". Owner decisions, 2026-12-22, after review 1:
+**Status:** APPROVED by the owner, 2026-12-22, after two adversarial reviews; built and shipped, 2026-12-23 (see "As built" at the end). Owner request, 2026-12-22: "add the pre-push hook for the uw-stream window". Owner decisions, 2026-12-22, after review 1:
 
 - The allowed time ends at 16:45 CT, not 17:00.
 - A Claude push that sets either override needs the owner's go each time.
