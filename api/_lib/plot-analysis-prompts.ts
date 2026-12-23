@@ -884,7 +884,7 @@ const PIN_OI_PREDICTORS_NOTE =
  * before PIN_OI_PREDICTORS_NOTE, which closes their guidance.
  */
 const PIN_DAY_COUNTS_NOTE =
-  "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at one time counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
+  "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at a given time, or at one of two times, counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts can differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
 
 // ── Assembled System Prompt ─────────────────────────────────
 

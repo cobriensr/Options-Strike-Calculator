@@ -2509,14 +2509,15 @@ describe('plot-analysis-prompts.ts', () => {
       },
     );
 
-    // 2026-12-23 (docs/superpowers/specs/2026-12-22-pin-fallback-before-close.md,
-    // follow-up): the first re-run's pin_composite and pin_time_decay write-ups
-    // made four mistakes the guidance did not rule out. The composite one
-    // advised raising the 0.65 threshold "to let 0DTE dominate", which switches
-    // MORE days to 1DTE; it said two bars "match on all" days because they print
-    // the same value; the time-decay one said the stored rates fall back to
-    // 2:00 PM CT, and that four points with the same n cover the same days. The
-    // sentences below are static: no day count of any run.
+    // 2026-12-23, the write-up guidance fix the owner decided on after the
+    // Phase 2 re-run of the pin fallback: that re-run's pin_composite and
+    // pin_time_decay write-ups made four mistakes the guidance did not rule
+    // out. The composite one advised raising the 0.65 threshold "to let 0DTE
+    // dominate", which switches MORE days to 1DTE; it said two bars "match on
+    // all" days because they print the same value; the time-decay one said the
+    // stored rates fall back to 2:00 PM CT, and that four points with the same
+    // n cover the same days. The sentences below are static: no day count of
+    // any run.
     const guidance = (plot: string): string =>
       tagText(plotBlock(plot), 'analysis_guidance');
 
@@ -2591,7 +2592,7 @@ describe('plot-analysis-prompts.ts', () => {
     // pin write-ups. Where the open-interest sentence closes the guidance (the
     // test above), this one sits directly before it.
     const DAY_COUNTS_NOTE =
-      "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at one time counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
+      "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at a given time, or at one of two times, counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts can differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
 
     it.each(['pin_settlement', 'pin_composite'])(
       '%s guidance says the pin day counts and dataset.total_days come from different sources, directly before the open-interest sentence',
