@@ -8,7 +8,7 @@
 
 - The engine lives in `src/utils/stocks/`. It is pure, and the browser and the server share it.
 - The I/O lives in `api/_lib/stocks/`. It covers FMP, EDGAR, FRED and Schwab, plus an R2 raw cache and Redis.
-- Two owner-only GET endpoints, the lookup and the quote, return inputs only, a third returns the Recent list, and a fourth reads and saves the settings. The browser runs `computeAll`, and runs it again when the quote ticks or a setting changes.
+- Two owner-only GET endpoints, the lookup and the quote, return inputs only, a third returns the Recent list and removes an entry from it, and a fourth reads and saves the settings. The browser runs `computeAll`, and runs it again when the quote ticks or a setting changes.
 
 **Tech Stack:** TypeScript, React 19, Vite, Tailwind 4, Vercel Functions on Node 24, Zod v4, `@upstash/redis`, `@aws-sdk/client-s3` (for R2), vitest and Playwright.
 
@@ -23,11 +23,11 @@ Every task's requirements include these.
 **Auth and endpoints**
 
 - Every stocks endpoint is owner-only. Each GET-only one uses `withDbReader('/api/stocks/<name>', 'stocks_<name>', 'owner', handler, { rateLimit: 0 })`, and the handler calls `rejectIfRateLimited` itself:
-  - The limits are `'stocks-lookup', 10`, `'stocks-quote', 30`, `'stocks-recent', 30` and `'stocks-settings', 30`.
+  - The limits are `'stocks-lookup', 10`, `'stocks-quote', 30`, `'stocks-recent', 30` (GET), `'stocks-recent-remove', 120` (DELETE, so clearing many entries fast doesn't stall) and `'stocks-settings', 30`.
   - On a reject the handler calls `done({ status: 429 })` and returns.
   - Why `rateLimit: 0`: the wrapper never limits the owner (spec Constraints, "Rate limits for the owner").
-  - The exception is `/api/stocks/settings`, which also takes PUT. `withDbReader` serves GET only, so it follows `api/panel-prefs.ts`'s shape with `guardOwnerEndpoint` (Task 24c).
-- Each endpoint path goes into the `protect` array in `src/main.tsx` as `{ path: '/api/stocks/<name>', method: 'GET' }`: single quotes, `path` before `method`. `api/__tests__/botid-protect-sync.test.ts` fails otherwise. The settings endpoint adds a second entry with `method: 'PUT'`.
+  - The exceptions are `/api/stocks/settings`, which also takes PUT, and `/api/stocks/recent`, which also takes DELETE (decision 28). `withDbReader` serves GET only, so both follow `api/panel-prefs.ts`'s shape with `guardOwnerEndpoint` (Tasks 24c and 24b).
+- Each endpoint path goes into the `protect` array in `src/main.tsx` as `{ path: '/api/stocks/<name>', method: 'GET' }`: single quotes, `path` before `method`. `api/__tests__/botid-protect-sync.test.ts` fails otherwise. The settings endpoint adds a second entry with `method: 'PUT'`, and the Recent endpoint one with `method: 'DELETE'`.
 - Every response sets `Cache-Control: no-store`. The handler calls `done({ status })` before it writes the JSON.
 
 **Data sources and the lookup path**
@@ -119,7 +119,7 @@ Every task's requirements include these.
   - sets `FMP_API_KEY` on Vercel for Production and Preview.
 - **G2, Task 25.** Two writes to the shared R2 bucket, and one to production Redis, wait for the owner's yes, because the `r2-storage` skill says to ask before deleting or overwriting anything in the bucket, and `gexbot-eod/` objects can't be fetched again:
   - **The lifecycle rule.** The script's dry run prints the bucket's whole lifecycle configuration before and after the merge. The owner reads it, and only then does the script run with `--apply`. If the token can't write lifecycle rules, the owner adds the `stocks/raw/` 2-day rule in the Cloudflare dashboard instead.
-  - **One `--apply` run of the purge,** on a seeded test object and Redis key, so its delete path has run once before it's needed.
+  - **One `--apply` run of the purge,** with a seeded test object and Redis key, so its delete path has run once before it's needed. The run deletes everything the purge selects, not only the seeded keys: every `stocks/raw/` object and `stocks:*` cache key, and the lookup history's names, so each entry looked up so far reads with its ticker until it is looked up again (decision 29). Any later `--apply` does the same.
   - **One run of the Recent self-test** (Task 25 Step 8), which writes two throwaway keys, `stocks:selftest:recent` and `stocks:selftest:names`, to production Redis and deletes them.
   - Task 25 doesn't pass until the rule is in place and `--check` passes.
 - **Stop rule.** Stop and ask the owner before going on if any of these happens:
@@ -169,7 +169,8 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 | `src/hooks/useViewMode.ts`, `ViewToggle.tsx`, `App.tsx`, `AppHeader/index.tsx`                                                          | Third view                                                                                                                  | 26              |
 | `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts`                  | Fetching and route state                                                                                                    | 27              |
 | `src/hooks/useStockSettings.ts`                                                                                                         | The settings hook                                                                                                           | 27b             |
-| `src/hooks/useRecentLookups.ts`, `src/components/Stocks/RecentList.tsx`                                                                 | The Recent row                                                                                                              | 28b             |
+| `src/hooks/useRecentLookups.ts`, `src/utils/stocks/recent-history.ts`                                                                   | The lookup history's hook and helpers                                                                                       | 28b             |
+| `src/components/Stocks/RecentList.tsx`, `src/components/Stocks/HistoryPanel.tsx`                                                        | The Recent row and the History panel                                                                                        | 28c             |
 | `src/components/Stocks/*`                                                                                                               | The view                                                                                                                    | 28–31           |
 | `e2e/stocks.spec.ts`                                                                                                                    | Owner-path E2E                                                                                                              | 32              |
 
@@ -2769,12 +2770,12 @@ export async function buildLookup(
 
 ### Task 24b: The Recent list's store and endpoint
 
-Spec: "The Recent list" (decision 16).
+Spec: "The Recent list" (decisions 16 and 28: the last 500, and an owner-only remove).
 
 **Files:**
 
 - Create `api/_lib/stocks/recent.ts`, `api/stocks/recent.ts` and `scripts/stocks-recent-selftest.ts` (run in Task 25 Step 8)
-- Modify `src/utils/stocks/types.ts` (`RecentEntry`), `api/stocks/lookup.ts` (the write), `src/main.tsx` (one `protect` entry) and `tsconfig.scripts.json` (list the self-test, as it lists `scripts/_probe-stocks-uw-schwab.ts`: `scripts/_lib/unchecked-writers.test.mjs` counts a script that imports `api/` as a production writer)
+- Modify `src/utils/stocks/types.ts` (`RecentEntry`), `api/stocks/lookup.ts` (the write), `src/main.tsx` (two `protect` entries) and `tsconfig.scripts.json` (list the self-test, as it lists `scripts/_probe-stocks-uw-schwab.ts`: `scripts/_lib/unchecked-writers.test.mjs` counts a script that imports `api/` as a production writer)
 - Test: `api/__tests__/stocks-recent.test.ts` and `api/__tests__/endpoint-stocks.test.ts`
 
 **Interfaces:**
@@ -2786,14 +2787,16 @@ export interface RecentEntry {
   name: string;
   lookedUpAt: string; // ISO time
 }
-export const RECENT_MAX = 10;
+export const RECENT_MAX = 500; // decision 28
 // api/_lib/stocks/recent.ts
-export const RECENT_KEY = 'stocks:recent:v1'; // sorted set: member = symbol, score = lookedUpAt in epoch ms
-export const RECENT_NAMES_KEY = 'stocks:recent:names:v1'; // hash: symbol → company name
+export const RECENT_KEY = 'stocks:recent:v1'; // sorted set: member = symbol, score = lookedUpAt in epoch ms. The owner's own record: the FMP purge keeps it (decision 29)
+export const RECENT_NAMES_KEY = 'stocks:recent:names:v1'; // hash: symbol → company name, from FMP's profile: the FMP purge deletes it
 export async function recordLookup(entry: RecentEntry): Promise<void>; // throws on a Redis error
 export async function readRecent(): Promise<RecentEntry[]>; // newest first, at most RECENT_MAX; throws on a Redis error
-export const RECORD_RECENT_LUA: string; // the two scripts below, exported for scripts/stocks-recent-selftest.ts
+export async function removeRecent(symbol: string): Promise<boolean>; // true when the symbol was there; throws on a Redis error
+export const RECORD_RECENT_LUA: string; // the three scripts below, exported for scripts/stocks-recent-selftest.ts
 export const READ_RECENT_LUA: string;
+export const REMOVE_RECENT_LUA: string;
 export function parseRecentReply(reply: unknown): RecentEntry[]; // readRecent's check of the read reply, which the self-test also runs
 ```
 
@@ -2835,44 +2838,64 @@ export function parseRecentReply(reply: unknown): RecentEntry[]; // readRecent's
   `HMGET` needs at least one field, so an empty set returns before it: with no keys yet, the read answers two empty arrays, not an error.
 
   - `parseRecentReply` checks the reply with one Zod schema: the first array alternates member and score, and the second holds one name per member. Upstash's client parses a numeric-looking string into a number by default (`automaticDeserialization`), so a score is coerced to a number, and a name that came back as a number becomes its string.
-  - A missing name comes back as `null` (Redis's nil, which the client leaves as `null`): that entry takes its symbol as the name and is logged. The schema must not run `z.coerce.string()` on a name, which would turn `null` into the text "null".
+  - A missing name comes back as `null` (Redis's nil, which the client leaves as `null`): that entry takes its symbol as the name. One read logs once, with `logger.info` and the count, not once per entry and not as a warning: after the FMP purge every name is missing on every read, which is expected (decision 29). The schema must not run `z.coerce.string()` on a name, which would turn `null` into the text "null".
   - A reply of any other shape, or a names array of another length, throws. The entries come back newest first, with `lookedUpAt` as an ISO string.
 
+- **`removeRecent`** runs this script over the same keys, with `ARGV = [symbol]`:
+
+  ```lua
+  local n = redis.call('ZREM', KEYS[1], ARGV[1])
+  redis.call('HDEL', KEYS[2], ARGV[1])
+  return n
+  ```
+
+  It answers `n === 1`. Run twice, the second run removes nothing and answers false (R6).
+
 - **The lookup endpoint,** on a `status: 'ok'` result only, hands `recordLookup({ symbol, name: security.name, lookedUpAt })` to `waitUntil`, with `lookedUpAt` the time the lookup answered, as an ISO string. The promise is caught, so a throw is logged with `logger.warn`, counted with `metrics.increment('redis.error')`, and never rejects. A refusal, a 400, a 429 and a 502 record nothing.
-- **`GET /api/stocks/recent`:** 200 `{ entries: RecentEntry[] }`; `readRecent` throwing → 503 `{ error: 'recent_unavailable' }`. It follows Global Constraints: `withDbReader('/api/stocks/recent', 'stocks_recent', 'owner', handler, { rateLimit: 0 })`, `rejectIfRateLimited(…, 'stocks-recent', 30)` and `Cache-Control: no-store`.
-- `protect` gains `{ path: '/api/stocks/recent', method: 'GET' }`.
-- **`scripts/stocks-recent-selftest.ts`** runs the two scripts through `limiterRedis.eval` on throwaway keys, `stocks:selftest:recent` and `stocks:selftest:names`, and passes each read reply through `parseRecentReply`, so the check covers the client's decoding as well as the scripts. It exits 1 at the first check that fails:
+- **`/api/stocks/recent`** takes GET and DELETE, so, like the settings endpoint (Task 24c), it follows `api/panel-prefs.ts`'s shape: `metrics.request('/api/stocks/recent')`; a method other than GET or DELETE answers 405; `guardOwnerEndpoint` for both; `rejectIfRateLimited(req, res, 'stocks-recent', 30)` on GET and `rejectIfRateLimited(req, res, 'stocks-recent-remove', 120)` on DELETE; `Cache-Control: no-store`.
+  - GET → 200 `{ entries: RecentEntry[] }`.
+  - DELETE `?symbol=` → `canonicalSymbol` (Task 1) fails → 400 `{ error: 'invalid_symbol' }`, nothing removed; else 200 `{ removed: boolean }` from `removeRecent`.
+  - The store throwing → 503 `{ error: 'recent_unavailable' }`, logged with `logger.error` and counted with `metrics.increment('redis.error')`.
+- `protect` gains `{ path: '/api/stocks/recent', method: 'GET' }` and `{ path: '/api/stocks/recent', method: 'DELETE' }`, since `guardOwnerEndpoint` runs `checkBot`.
+- **`scripts/stocks-recent-selftest.ts`** runs the three scripts through `limiterRedis.eval` on throwaway keys, `stocks:selftest:recent` and `stocks:selftest:names`, and passes each read reply through `parseRecentReply`, so the check covers the client's decoding as well as the scripts. It exits 1 at the first check that fails:
   - It loads `api/_lib/redis.js` and `api/_lib/stocks/recent.js` with `await import()` after `config({ path: '.env.local' })`. The clients are built when `redis.ts` loads, so a static import would get unconfigured ones (as `scripts/_probe-stocks-uw-schwab.ts` notes).
   - the empty read answers two empty arrays, and parses to `[]`;
-  - 11 symbols recorded with rising times leave the newest 10 in both keys, and parse newest first with their names;
-  - recording an older time for the newest symbol leaves the order as it was.
+  - 11 symbols recorded with rising times and a cap of `'10'` in `ARGV` leave the newest 10 in both keys, and parse newest first with their names (the scripts take the cap as an argument, so the trim is checked without 501 live writes);
+  - recording an older time for the newest symbol leaves the order as it was;
+  - removing one of the 10 leaves 9 in both keys and answers 1; removing it again answers 0;
+  - deleting the names key alone, as the FMP purge does, leaves a read that parses with each ticker as its name.
   - It deletes both keys at the start, so a killed run never fails the next one, and again at the end, failure or not, and checks they're gone. They sit under `stocks:`, so a purge would also clear any it left behind.
 
 - [ ] **Step 1: Write the failing tests.**
   - **Store tests,** with `../_lib/redis.js` mocked:
-    - `recordLookup: one eval with both keys and [symbol, epoch ms, name, '10'], and no other Redis call`;
+    - `recordLookup: one eval with both keys and [symbol, epoch ms, name, '500'], and no other Redis call`;
     - `recordLookup: a Redis error throws`;
-    - `readRecent: a reply of members, scores and names reads newest first, at most 10, with ISO times`;
-    - `readRecent: one eval with both keys and ['10']; the empty-set reply [[], []] reads as []`;
+    - `readRecent: a reply of members, scores and names reads newest first, with ISO times`;
+    - `readRecent: one eval with both keys and ['500']; the empty-set reply [[], []] reads as []`;
     - `readRecent: a numeric score or name parsed by the client still reads`;
-    - `readRecent: a name of null takes its symbol and is logged`;
+    - `readRecent: a name of null takes its symbol; three null names log once, with the count`;
     - `readRecent: a malformed reply throws`;
-    - `readRecent: a Redis error throws`.
+    - `readRecent: a Redis error throws`;
+    - `removeRecent: one eval with both keys and [symbol]; a reply of 1 answers true, 0 answers false`;
+    - `removeRecent: a Redis error throws`.
   - The scripts themselves run only on Redis, which no test reaches (as with `ACQUIRE_LUA`). The task review reads them against the rules under Behaviour, including that the read script answers two empty arrays for an empty set. Task 25 Step 8 runs both once on live Redis.
   - **Endpoint tests,** in `endpoint-stocks.test.ts`:
     - `lookup ok → recordLookup handed to waitUntil with KO and the security name`;
     - `lookup refused, 400, 429 or 502 → recordLookup not called`;
     - `recordLookup rejects → the lookup still answers 200; the error is logged and counted`;
-    - `recent: guest → 401 and readRecent not called`;
+    - `recent: guest → 401 and the store not called, on GET and DELETE`;
     - `recent: public → 401`;
+    - `recent: PUT → 405`;
     - `recent: rate limited → 429 and done({status:429})`;
-    - `recent: ok → 200 with the entries newest first and no-store`;
-    - `recent: readRecent throws → 503 recent_unavailable`;
-    - `rejectIfRateLimited called with 'stocks-recent', 30`.
+    - `recent: GET → 200 with the entries newest first and no-store`;
+    - `recent: DELETE ?symbol=ko → removeRecent('KO'), 200 { removed: true }`;
+    - `recent: DELETE with no symbol or ?symbol=$$ → 400 invalid_symbol, removeRecent not called`;
+    - `recent: the store throws on GET or DELETE → 503 recent_unavailable, logged and counted`;
+    - `rejectIfRateLimited called with 'stocks-recent', 30 on GET and 'stocks-recent-remove', 120 on DELETE`.
 - [ ] **Step 2: Run them.** `npx vitest run api/__tests__/stocks-recent.test.ts api/__tests__/endpoint-stocks.test.ts api/__tests__/botid-protect-sync.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run them again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent lookups list`.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent lookups list and its history store`.
 
 ### Task 24c: The settings' store and endpoint
 
@@ -2979,13 +3002,15 @@ export function mergeLifecycleRules(
 // calls assertScopedRule(rule) first; null = NoSuchLifecycleConfiguration; replaces a rule with the same ID;
 // every other rule comes back deep-equal to what it was, in order
 export function selectPurgeKeys(keys: string[]): string[]; // only keys under PURGE_R2_PREFIXES
+export const PURGE_REDIS_KEEP = ['stocks:recent:v1'] as const; // the lookup history's tickers and times: the owner's own (decision 29)
+export function selectPurgeRedisKeys(keys: string[]): string[]; // keys matching stocks:*, less PURGE_REDIS_KEEP
 ```
 
 **The purge script.** It is a dry run by default, and `--apply` deletes.
 
-- **It deletes** every key under `stocks/raw/` and every Redis key matching `stocks:*`, via `SCAN` and `UNLINK` in batches.
-- **It prints** counts only.
-- **It leaves alone** the settings key `prefs:stocks:v1` (outside `stocks:*`, so the scan never matches it) and `stocks/filings/`, `stocks/panel/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/`, `stocks/edgar/` and `iv-daily/`. A comment lists them, so each later phase adds its own prefix in its own commit.
+- **It deletes** every key under `stocks/raw/` and every Redis key matching `stocks:*` that `selectPurgeRedisKeys` selects, via `SCAN` and `UNLINK` in batches. That includes the Recent list's names hash, `stocks:recent:names:v1`, whose company names come from FMP's profile.
+- **It prints** counts only, and for each key in `PURGE_REDIS_KEEP` whether it is there (`EXISTS`), in a dry run and after `--apply`.
+- **It leaves alone** the Recent list's sorted set `stocks:recent:v1` (tickers and lookup times, the owner's own record; decision 29), the settings key `prefs:stocks:v1` (outside `stocks:*`, so the scan never matches it) and `stocks/filings/`, `stocks/panel/`, `stocks/macro/`, `stocks/french/`, `stocks/erp/`, `stocks/edgar/` and `iv-daily/`. A comment lists them, so each later phase adds its own prefix in its own commit.
 
 **The lifecycle script.**
 
@@ -3007,7 +3032,9 @@ export function selectPurgeKeys(keys: string[]): string[]; // only keys under PU
     - `an existing stocks-raw-2d is replaced, not duplicated`;
     - `--check passes on a dashboard-made rule named "raw cleanup" with prefix stocks/raw/ and 2 days, and fails on one with 7 days`;
     - `other rules come back deep-equal, in order`;
-    - `selectPurgeKeys keeps stocks/raw/ keys and leaves stocks/macro/, stocks/edgar/ and fulltape/ keys alone`.
+    - `selectPurgeKeys keeps stocks/raw/ keys and leaves stocks/macro/, stocks/edgar/ and fulltape/ keys alone`;
+    - `selectPurgeRedisKeys selects stocks:recent:names:v1 and stocks:edgar:sub:v1:320193, and leaves stocks:recent:v1 and prefs:stocks:v1 alone`;
+    - `PURGE_REDIS_KEEP holds RECENT_KEY` (imported from `api/_lib/stocks/recent.ts`), so a bump of the history's key to `v2` fails this test instead of letting the purge delete the history (decision 29).
 - [ ] **Step 2: Run them.** `npx vitest run api/__tests__/r2.test.ts api/__tests__/stocks-r2-maintenance.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it,** with the two scripts. Then, in the main checkout, add the skill's key-layout rows for `stocks/raw/`, `stocks/macro/` and `stocks/edgar/`, each with its lifetime.
 - [ ] **Step 4: Run them again.** Expected: PASS.
@@ -3016,8 +3043,8 @@ export function selectPurgeKeys(keys: string[]): string[]; // only keys under PU
 - [ ] **Step 7: Run the purge in the main checkout.** First `npx tsx scripts/stocks-purge-fmp.ts` (dry run). Expected: counts are printed and nothing is deleted. Then, with the owner's yes from G2, test the delete path once:
   - put a test object `stocks/raw/_purge-test/x.json.gz` and a Redis key `stocks:purge-test`;
   - run with `--apply`;
-  - confirm both are gone, and that a `fulltape/` key listed before the run is still there.
-  - At this point `stocks/raw/` and `stocks:*` hold caches, which rebuild on the next lookup, and the Recent list's two keys (Task 24b), which don't. The purge empties the owner's lookup history too, as it must: its company names come from FMP's profile.
+  - confirm both are gone, that a `fulltape/` key listed before the run is still there, and that `stocks:recent:v1`, if the dry run printed it as there, is printed as there after the run.
+  - At this point `stocks/raw/` and `stocks:*` hold caches, which rebuild on the next lookup, and the Recent list's two keys (Task 24b), which don't. The purge deletes the names hash, whose company names come from FMP's profile, and keeps the sorted set: the history survives with each entry named by its ticker until it is looked up again (decision 29).
 - [ ] **Step 8: Check the Recent scripts once on live Redis,** in the main checkout, with the same yes: `npx tsx scripts/stocks-recent-selftest.ts`. Expected: every check passes, and both `stocks:selftest:*` keys are gone. If a check fails, fix what it points at (a script or `parseRecentReply` in `api/_lib/stocks/recent.ts`, or the self-test's own setup) and run it again before Phase 1e starts.
 
 ---
@@ -3257,65 +3284,147 @@ Load the `react-expert`, `ui-styling` and `fixing-accessibility` skills for thes
 - [ ] **Step 4: Run it again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the lookup box, header and tabs`.
 
-### Task 28b: The Recent row
+### Task 28b: The lookup history's hook and helpers
 
-Spec: "The Recent list" (decision 16).
+Spec: "The Recent list" (decisions 16 and 28).
 
 **Files:**
 
-- Create `src/hooks/useRecentLookups.ts` and `src/components/Stocks/RecentList.tsx`
-- Modify `src/hooks/stock-lookup-schema.ts` (`recentResponseSchema`)
-- Test: `src/__tests__/stocks/recent-lookups.test.tsx`
+- Create `src/hooks/useRecentLookups.ts` and `src/utils/stocks/recent-history.ts`
+- Modify `src/hooks/stock-lookup-schema.ts` (`recentResponseSchema`, `recentRemoveResponseSchema`)
+- Test: `src/__tests__/stocks/recent-lookups.test.tsx` and `src/__tests__/stocks/recent-history.test.ts`
 
 **Interfaces:**
 
 ```ts
-// Consumes RecentEntry and RECENT_MAX (Task 24b), LookupResponse (Task 27) and useNowMinute (src/hooks/useNowMinute.ts)
+// Consumes RecentEntry and RECENT_MAX (Task 24b) and LookupResponse (Task 27)
+// src/utils/stocks/recent-history.ts (pure)
+export const RECENT_ROW_MAX = 5; // decision 28
+export const HISTORY_PAGE = 20;
+export function formatLookupAge(lookedUpAt: string, nowMs: number): string;
+// 'now' under a minute or ahead of nowMs, then '12 min', '2 h', '3 d' to 7 days, then 'Dec 14', or 'Dec 14, 2025' in another year (local time)
+export function matchesHistory(entry: RecentEntry, query: string): boolean;
+// trimmed query, case-insensitive, a substring of the ticker or the name; an empty query matches all
+// src/hooks/stock-lookup-schema.ts
 export const recentResponseSchema = z.object({
   entries: z.array(/* RecentEntry */),
 });
-// in stock-lookup-schema.ts, with the same toExtend type test against { entries: RecentEntry[] }
+export const recentRemoveResponseSchema = z.object({ removed: z.boolean() });
+// with the same toExtend type tests against { entries: RecentEntry[] } and { removed: boolean }
 export function useRecentLookups(current: LookupResponse | null): {
   entries: RecentEntry[]; // newest first, at most RECENT_MAX
   status: 'loading' | 'ok' | 'error';
+  remove: (symbol: string) => void;
+  removeError: string | null; // the symbol whose last remove the server refused
 };
+```
+
+**Behaviour of `useRecentLookups`:**
+
+- It fetches `/api/stocks/recent` on mount and on each `visibilitychange` to `visible`. A new read aborts the one in flight; unmount aborts it and removes the listener.
+- Each time `current` changes to a new lookup, it moves that symbol to the front of its own copy (`name` from `current.security.name`, `lookedUpAt` now), one entry per symbol and at most `RECENT_MAX`, whatever the fetch's status.
+- **Pending actions.** It keeps at most one pending action per symbol, a later one replacing an earlier: `moved` (a lookup reached `ok`) or `removed` (a `remove` call). A list that arrives is merged by applying them: the moved symbols first, newest move first, with the hook's own entries for them; then the list in its order, less every symbol with a pending action; at most `RECENT_MAX`.
+  - A `moved` action clears when a read that started after it arrives.
+  - A `removed` action clears when its DELETE has succeeded and a read that started after that success arrives. While its DELETE is in flight it holds for every read, including one that started after the remove, since the server may answer that read first.
+  - A failed remove clears its own action (below), so a list that arrives later keeps the entry.
+- A 503 or any other HTTP error sets `'error'` and keeps the entries the hook has. A later good read clears it. A schema failure sets `'error'` and calls `captureUnlessAuth` once, through `claimReport`.
+- **`remove(symbol)`** takes the entry out of its copy at once, records a `removed` action and sends `DELETE /api/stocks/recent?symbol=`.
+  - A 2xx is done, `removed: false` included (it was already gone). A body that fails `recentRemoveResponseSchema` also counts as done, so the entry stays out, and calls `captureUnlessAuth` once, through `claimReport`.
+  - Any other answer, or a network error: if the symbol's latest action is still this remove, the hook clears the action, puts the entry back in its place by `lookedUpAt` and sets `removeError` to the symbol. If a lookup has moved the symbol since, the lookup wins and nothing is put back.
+  - `removeError` clears on the next `remove`, when the next list arrives, or 10 seconds after it was set. The timer is cleared when the error clears and on unmount.
+  - Unmount aborts a remove in flight without putting anything back.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `hook: reads on mount, newest first, and again when the page comes back into view; unmount removes the listener`.
+  - `hook: a re-read that fails keeps the entries and sets error; a later good read clears it`.
+  - `hook: an ok lookup moves its symbol to the front with no refetch; a repeat leaves one entry; a 501st symbol drops the oldest`.
+  - `hook: a lookup that lands before the list arrives stays in front after the merge`.
+  - `hook: a symbol removed while a read is in flight stays out when that read arrives`.
+  - `hook: KO looked up and then removed while a read is in flight stays out when that read arrives`.
+  - `hook: a remove that fails while a read is in flight puts KO back, and that read keeps KO when it arrives`.
+  - `hook: a read that starts before the DELETE answers and arrives with KO still leaves KO out`.
+  - `hook: remove sends DELETE ?symbol=KO and takes KO out at once; 200 { removed: false } keeps it out`.
+  - `hook: a remove answered 503, or a network error, puts KO back in its place and sets removeError 'KO'; the next remove clears it`.
+  - `hook: removeError clears 10 s after it was set, and when the next list arrives` (fake timers).
+  - `hook: a remove whose 200 body fails the schema keeps KO out and captures once`.
+  - `hook: 503 → status error, and a later lookup still appears`.
+  - `hook: schema failure → error and one Sentry capture`.
+  - `hook: a 200 whose body isn't JSON → error`.
+  - In `recent-history.test.ts`, input/output tables. `nowMs` and every fixture that reads as a date (8 d, last year) sit at 12:00Z, so the date is the same in any time zone from UTC−11 to UTC+11 (the vitest config sets no `TZ`):
+    - `formatLookupAge`: 30 s → "now"; a future time → "now"; 12 min → "12 min"; 2 h → "2 h"; 3 d → "3 d"; 6 d 23 h → "6 d"; 8 d in the same year → "Dec 14"; a date last year → "Dec 14, 2025".
+    - `matchesHistory`: "ko" matches KO; " Coca " matches The Coca-Cola Company; "" matches everything; "xyz" matches nothing; a name equal to its ticker (after the FMP purge) matches by ticker.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-lookups.test.tsx src/__tests__/stocks/recent-history.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement them.**
+- [ ] **Step 4: Run them again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the lookup history's hook and helpers`.
+
+### Task 28c: The Recent row and the History panel
+
+Spec: "The Recent list" (decisions 16 and 28).
+
+**Files:**
+
+- Create `src/components/Stocks/RecentList.tsx` and `src/components/Stocks/HistoryPanel.tsx`
+- Test: `src/__tests__/stocks/recent-list.test.tsx`
+
+**Interfaces:**
+
+```ts
+// Consumes RecentEntry (Task 24b); RECENT_ROW_MAX, HISTORY_PAGE, formatLookupAge and matchesHistory (Task 28b);
+// useNowMinute (src/hooks/useNowMinute.ts) and useFocusTrap (src/hooks/useFocusTrap.ts)
 export function RecentList(props: {
   entries: RecentEntry[];
   status: 'loading' | 'ok' | 'error';
   current: string | null; // the open symbol
   onPick: (symbol: string) => void;
-}): JSX.Element | null;
+  onRemove: (symbol: string) => void;
+  removeError: string | null;
+}): JSX.Element | null; // the row, the History button, and the panel while it is open
+export function HistoryPanel(props: {
+  entries: RecentEntry[];
+  status: 'loading' | 'ok' | 'error';
+  current: string | null;
+  onPick: (symbol: string) => void;
+  onRemove: (symbol: string) => void;
+  removeError: string | null;
+  onClose: (returnFocus: boolean) => void; // true for Escape and Close, false for a click outside
+}): JSX.Element;
 ```
 
 **Behaviour:**
 
-- **`useRecentLookups`** fetches `/api/stocks/recent` on mount and on each `visibilitychange` to `visible`. A new read aborts the one in flight; unmount aborts it and removes the listener.
-  - Each time `current` changes to a new lookup, it moves that symbol to the front of its own copy (`name` from `current.security.name`, `lookedUpAt` now), one entry per symbol and at most `RECENT_MAX`, whatever the fetch's status.
-  - A list that arrives is merged under the symbols moved since its read started: those stay in front, then the list.
-  - A 503 or any other HTTP error sets `'error'` and keeps the entries the hook has. A later good read clears it. A schema failure sets `'error'` and calls `captureUnlessAuth` once, through `claimReport`.
 - **`RecentList`** sits under `LookupBox` (spec "The Recent list").
-  - It is a list labelled "Recent lookups" of buttons, newest first. Each shows the ticker and the age since `lookedUpAt`: "now" under a minute, then "12 min", "2 h", "3 d". A `lookedUpAt` ahead of the browser's clock reads "now". Its accessible name adds the company name ("KO, The Coca-Cola Company, 2 h ago").
+  - It is a list labelled "Recent lookups" of buttons for the newest `RECENT_ROW_MAX` entries. Each shows the ticker and `formatLookupAge`. Its accessible name adds the company name ("KO, The Coca-Cola Company, 2 h ago").
   - Ages are measured against `useNowMinute()`, so they move on once a minute while the view is open.
   - The open symbol's button has `aria-current="true"`. A click calls `onPick`.
+  - After them, once there is any entry, a "History · N" button (N the count of entries) with `aria-haspopup="dialog"` and `aria-expanded` opens `HistoryPanel`.
   - `'error'` shows the entries it has (this visit's lookups), then "Recent lookups unavailable" in muted text. No entries and no error renders nothing.
+- **`HistoryPanel`** is a `role="dialog"` with `aria-modal="true"`, labelled "Lookup history", with `useFocusTrap` while it is open. `useFocusTrap` cycles Tab only, so the panel owns its start focus, Escape and the return of focus.
+  - Focus starts in its search box, labelled "Search history". The list below shows the entries `matchesHistory` keeps, newest first, `HISTORY_PAGE` at a time, then a "Show 20 more" button while more match. Changing the query goes back to the first page.
+  - Each entry: a button with the ticker, the name and `formatLookupAge` that calls `onPick` and then `onClose(true)`; and a ✕ button labelled "Remove {ticker} from history" that calls `onRemove`. After a remove, focus moves to the next entry's pick button, or the search box when none is left.
+  - No match reads "No past lookups match '{query}'". `removeError` shows "Couldn't remove {symbol}" in the panel, and in the row when the panel is closed.
+  - Escape or a Close button calls `onClose(true)`, and `RecentList` returns focus to the History button. A click outside calls `onClose(false)` and leaves focus where the click put it, so a click in the lookup box lands there. Below 640 px wide it takes the screen's width.
+  - `'error'` shows the entries it has, then "Recent lookups unavailable".
 
 - [ ] **Step 1: Write the failing tests:**
-  - `hook: reads on mount, newest first, and again when the page comes back into view; unmount removes the listener`.
-  - `hook: a re-read that fails keeps the entries and sets error; a later good read clears it`.
-  - `hook: an ok lookup moves its symbol to the front with no refetch; a repeat leaves one entry; an 11th symbol drops the oldest`.
-  - `hook: a lookup that lands before the list arrives stays in front after the merge`.
-  - `hook: 503 → status error, and a later lookup still appears`.
-  - `hook: schema failure → error and one Sentry capture`.
-  - `hook: a 200 whose body isn't JSON → error`.
+  - `row: shows the newest 5 of 7 entries, then "History · 7"`.
   - `row: clicking PEP calls onPick('PEP')`.
   - `row: the open symbol's button is aria-current`.
-  - `row: ages read now, 12 min, 2 h and 3 d; a future time reads now; the label moves on after a minute` (fake timers).
+  - `row: the ages move on after a minute` (fake timers).
   - `row: an error with this visit's KO shows KO, then "Recent lookups unavailable"`.
-  - `row: no entries and no error renders nothing`.
-- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-lookups.test.tsx`. Expected: FAIL.
+  - `row: no entries and no error renders nothing, and no History button`.
+  - `panel: opens from the History button as an aria-modal dialog with focus in the search box; Escape closes it and focus returns to the button`.
+  - `panel: a click in the lookup box closes it and leaves focus in the box`.
+  - `panel: 45 entries show 20, "Show 20 more" shows 40, then 45 with no button`.
+  - `panel: "coca" finds KO by name and "pe" finds PEP by ticker; a new query goes back to the first page`.
+  - `panel: "zzz" reads "No past lookups match 'zzz'"`.
+  - `panel: picking KO calls onPick('KO') and closes the panel`.
+  - `panel: the ✕ "Remove KO from history" calls onRemove('KO'), and focus moves to the next entry`.
+  - `panel: removeError 'KO' shows "Couldn't remove KO", and the row shows it when the panel is closed`.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-list.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
 - [ ] **Step 4: Run them again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent row`.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent row and the History panel`.
 
 ### Task 29: The metric row, the drawer and the settings menu
 
@@ -3427,7 +3536,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `useStockLookup`;
   - `useStockQuote(symbol, marketOpen)`;
   - `useStockSettings`, whose `settings` feed `useStockMetrics` and whose result feeds the `SettingsMenu`;
-  - `useRecentLookups(lookup.data)` and the `RecentList` under the box, whose `onPick` sets the symbol;
+  - `useRecentLookups(lookup.data)` and the `RecentList` under the box, whose `onPick` sets the symbol and whose `onRemove` and `removeError` are the hook's `remove` and `removeError`;
   - the header, the tabs and the active tab.
 
   With no symbol, the view renders only the box and the Recent row: no header and no tabs. When the lookup is `ok` but `useStockSettings` is still `'loading'`, the view shows the lookup's progress state until the settings answer.
@@ -3461,8 +3570,10 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `typing KO renders the header and Summary`.
   - `SPY shows "SPY is an ETF; this page covers stocks only."`.
   - `a Recent entry reopens its symbol` (PEP's button looks up PEP).
+  - `the History panel finds PEP by name and reopens it` (open "History · 2", type "pepsi", pick PEP).
   - `a metric opens with Enter and closes with Escape, focus restored`.
   - `axe scan of each of the 11 tabs has no violations`, scoped as in `options-alerts.spec.ts`.
+  - `axe scan with the History panel open has no violations`.
 - [ ] **Step 2: Run them.** `npm run test:e2e -- e2e/stocks.spec.ts`. Expected: PASS.
 - [ ] **Step 3: Gate and commit:** `test(stocks): Add the owner-path E2E for the Stocks view`.
 
