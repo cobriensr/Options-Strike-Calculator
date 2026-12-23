@@ -905,9 +905,24 @@ def save_section_findings(section_name: str, data: dict) -> None:
     warning. Errors are not swallowed: a database error propagates after the
     local file has been written, so a save that missed the table fails the
     script instead of printing a warning that scrolls past.
+
+    A confirmatory or forward research run writes nothing here, to the file or
+    the table: its outputs are kept in the research ledger, and a frozen run's
+    numbers must not overwrite the exploratory ones. The ledger is looked up in
+    `sys.modules`, never imported, so this module loads without `ml/src` on the
+    path and a script that never opened a run behaves as it always has.
     """
     if section_name in _RESERVED_SECTIONS:
         raise ValueError(f"{section_name!r} is a metadata key, not a section")
+
+    ledger = sys.modules.get("research_ledger")
+    mode = None if ledger is None else ledger.current_mode()
+    if mode in {"confirmatory", "forward"}:
+        print(
+            f"  Skipped: ml/findings.json (section: {section_name}): "
+            f"{mode} runs keep their outputs in the ledger"
+        )
+        return
 
     findings_path = ML_ROOT / "findings.json"
 

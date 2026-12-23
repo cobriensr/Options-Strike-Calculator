@@ -10,7 +10,11 @@ already covered in test_ml.py — those are NOT duplicated here.
 """
 
 import json
+import os
 import re
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -21,7 +25,9 @@ import psycopg2
 import pytest
 from statsmodels.stats.proportion import proportion_confint
 
+import research_ledger
 from conftest import DatabaseAccessBlocked
+from research_ledger import registry, research_run
 from utils import (
     _MERGE_SECTION_SQL,
     GEX_FEATURES_T1T2,
@@ -1103,6 +1109,111 @@ class TestSaveSectionFindings:
         # Rejected before any write: no file, no connection.
         assert not (root / "findings.json").exists()
         db.connect.assert_not_called()
+
+    # ── the frozen modes keep their outputs in the ledger ──
+
+    @pytest.mark.parametrize("mode", ["confirmatory", "forward"])
+    @pytest.mark.parametrize("file_exists", [True, False])
+    def test_findings_are_not_written_in_a_frozen_mode(
+        self, root, db, monkeypatch, capsys, mode, file_exists
+    ):
+        path = root / "findings.json"
+        before = json.dumps({"phase2": {"x": 1}, "pipeline_sections": ["phase2"]})
+        if file_exists:
+            path.write_text(before)
+        upsert = MagicMock()
+        monkeypatch.setattr("utils._upsert_findings_db", upsert)
+        monkeypatch.setattr("research_ledger.current_mode", lambda: mode)
+        save_section_findings("health", {"status": "PASS"})
+        # Not the file, and not the table: neither the write nor the upsert ran.
+        assert path.exists() is file_exists
+        if file_exists:
+            assert path.read_text() == before
+        upsert.assert_not_called()
+        db.connect.assert_not_called()
+        assert capsys.readouterr().out == (
+            "  Skipped: ml/findings.json (section: health): "
+            f"{mode} runs keep their outputs in the ledger\n"
+        )
+
+    def test_a_reserved_name_is_refused_even_in_a_frozen_mode(
+        self, root, db, monkeypatch
+    ):
+        monkeypatch.setattr("research_ledger.current_mode", lambda: "confirmatory")
+        with pytest.raises(ValueError, match="generated_at"):
+            save_section_findings("generated_at", {"x": 1})
+
+    def test_findings_are_written_in_an_exploratory_run(
+        self, root, db, monkeypatch, capsys
+    ):
+        monkeypatch.setitem(
+            registry.STUDIES,
+            "findings-demo",
+            registry.Study(
+                slug="findings-demo", entry_files=(), modules=(), make_targets=()
+            ),
+        )
+        with research_run(
+            "findings-demo", params={}, declared_window=(None, None), seed=None
+        ):
+            assert research_ledger.current_mode() == "exploratory"
+            save_section_findings("health", {"status": "PASS"})
+        assert _load_strict(root / "findings.json")["health"] == {"status": "PASS"}
+        db.cur.execute.assert_called_once()
+        out = capsys.readouterr().out
+        assert "  Saved: ml/findings.json (section: health)" in out
+        assert "Skipped" not in out
+
+    @pytest.mark.parametrize("mode", [None, "exploratory", "scheduled"])
+    def test_findings_are_written_outside_a_frozen_mode(
+        self, root, db, monkeypatch, mode
+    ):
+        monkeypatch.setattr("research_ledger.current_mode", lambda: mode)
+        save_section_findings("health", {"status": "PASS"})
+        assert _load_strict(root / "findings.json")["health"] == {"status": "PASS"}
+        db.cur.execute.assert_called_once()
+
+    def test_findings_are_written_when_research_ledger_was_never_imported(
+        self, root, db, monkeypatch
+    ):
+        monkeypatch.delitem(sys.modules, "research_ledger")
+        save_section_findings("health", {"status": "PASS"})
+        assert _load_strict(root / "findings.json")["health"] == {"status": "PASS"}
+        db.cur.execute.assert_called_once()
+        # utils asked sys.modules and left it alone: it imported nothing.
+        assert "research_ledger" not in sys.modules
+
+    def test_utils_loaded_as_src_utils_does_not_import_the_ledger(self, tmp_path):
+        """`import src.utils` from `ml/` needs no `ml/src` on the path."""
+        probe = tmp_path / "probe.py"
+        probe.write_text(
+            textwrap.dedent(
+                """
+                import sys
+                sys.path[:0] = [sys.argv[1]]
+                import src.utils as u
+                assert "research_ledger" not in sys.modules, "utils imported the ledger"
+                u.ML_ROOT = __import__("pathlib").Path(sys.argv[2])
+                u.load_env = lambda: {}
+                u.save_section_findings("health", {"status": "PASS"})
+                assert "research_ledger" not in sys.modules
+                """
+            )
+        )
+        ml_root = Path(__file__).resolve().parents[1]
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        done = subprocess.run(
+            [sys.executable, str(probe), str(ml_root), str(tmp_path)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        assert "Saved: ml/findings.json (section: health)" in done.stdout
+        assert _load_strict(tmp_path / "findings.json")["health"] == {"status": "PASS"}
 
     # ── a database error is not swallowed ──
 
