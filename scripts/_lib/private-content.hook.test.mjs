@@ -13,12 +13,12 @@
  *
  * The push scan, through real git pushes: a scratch main folder, on main, holds
  * copies of the wrapper, the scanner and git-run.mjs, committed and pushed to a
- * bare remote, so that origin/main holds them as the wrapper's check needs. The
- * entry is registered with the setup lines of scripts/README.md, read from the
- * file, and core.hooksPath names the folder's `.githooks`, as the wrapper
- * requires. The pushes come from a linked worktree of that folder, as they do in
- * real use (the main folder has to stay on main), and from the main folder
- * itself where a case needs main. No case reaches an outside host.
+ * bare remote, so that origin/main holds them: the registered command and the
+ * wrapper read them from there. The entry is registered with the setup lines of
+ * scripts/README.md, read from the file, and core.hooksPath names the folder's
+ * `.githooks`, as the wrapper requires. The pushes come from a linked worktree
+ * of that folder, as they do in real use, and from the main folder itself where
+ * a case needs it. No case reaches an outside host.
  *
  * The child's home folder is a made-up one: both USERPROFILE (what
  * os.homedir() reads on Windows) and HOME (everywhere else) point at
@@ -26,14 +26,14 @@
  * transcript. The child's os.userInfo() still reports the real user, which no
  * fixture here mentions. The pure parts are in private-content.test.mjs.
  */
+import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
-  unlinkSync,
-  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -89,41 +89,40 @@ const NOT_ENABLED = `pre-commit: hook.private-content-push.enabled is not true i
 const REFUSED_NODE =
   'pre-push: node not found, private-content push scan cannot run, push refused';
 /**
- * The line the registered command prints when the main folder holds no
- * wrapper (it is on a branch from before the push scan): the push is refused.
+ * The line the registered command prints when it cannot read the wrapper from
+ * origin/main (no such ref, no wrapper in that commit, mktemp or git failing):
+ * the push is refused.
  */
-const MISSING_WRAPPER =
-  'pre-push: the push scan (.githooks/private-content-push.sh) is missing from the main folder, push refused; put the main folder back on main';
+const UNREADABLE =
+  'pre-push: the push scan could not be read from origin/main, push refused; run git fetch origin, then push again';
 /**
- * The registered command, as scripts/README.md gives it. Git appends "$@" (the
- * remote's name and URL) to the end, so it ends in a function call that takes
- * them.
+ * The registered command, as scripts/README.md gives it: it resolves
+ * refs/remotes/origin/main once, runs that commit's wrapper from a temp folder
+ * and hands it the commit. Git appends "$@" (the remote's name and URL) to the
+ * end, so it ends in a function call that takes them.
  */
-const SETUP_COMMAND = `f() { p="$(git rev-parse --path-format=absolute --git-common-dir)/../.githooks/private-content-push.sh"; if [ -f "$p" ]; then sh "$p" "$@"; else echo "${MISSING_WRAPPER}" >&2; exit 1; fi; }; f`;
+const SETUP_COMMAND = `f() { m="${UNREADABLE}"; c="$(git --no-replace-objects rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" </dev/null)" && d="$(mktemp -d)" || { echo "$m" >&2; exit 1; }; if git --no-replace-objects cat-file blob "$c:.githooks/private-content-push.sh" </dev/null >"$d/private-content-push.sh"; then sh "$d/private-content-push.sh" --scan-commit "$c" "$@"; s=$?; else echo "$m" >&2; s=1; fi; rm "$d/private-content-push.sh"; rmdir "$d"; exit "$s"; }; f`;
 /**
- * The lines the wrapper prints when the main folder is not what every push
- * trusts it to be (see "The main folder's copy must match origin/main" in the
- * spec): one line each, starting `pre-push:`, then exit 1.
+ * The command registered from 2026-12-21 until this one replaced it: it runs
+ * the main folder's wrapper from disk. A clone that has not re-run the setup
+ * line still runs it (see "Transition" in the spec).
  */
-const offMain = (state) =>
-  `pre-push: push refused: the main folder is on ${state}, not on main, and every push runs its copy of the push scan; put the main folder back on main (change the push scan only in a worktree)`;
-const differs = (files) =>
-  `pre-push: push refused: the push scan in the main folder differs from origin/main (${files.join(' ')}); put those files back as origin/main has them (change the push scan only in a worktree)`;
+const OLD_SETUP_COMMAND =
+  'f() { p="$(git rev-parse --path-format=absolute --git-common-dir)/../.githooks/private-content-push.sh"; if [ -f "$p" ]; then sh "$p" "$@"; else echo "pre-push: the push scan (.githooks/private-content-push.sh) is missing from the main folder, push refused; put the main folder back on main" >&2; exit 1; fi; }; f';
 /**
- * The line for a main folder that holds no edit of its own, only an older copy
- * of the scan files: origin/main moved on after a push that changed them.
+ * The line the wrapper prints when it cannot read a scan file from the commit
+ * (a missing or bad --scan-commit value, a file not in the commit, git or
+ * mktemp failing): one line, starting `pre-push:`, then exit 1.
  */
-const behind = (files) =>
-  `pre-push: push refused: the main folder is behind origin/main on the push scan (${files.join(' ')}); fast-forward it (git merge --ff-only origin/main in the main folder; the after-push hook does this after a Claude push), then push again`;
-const GIT_FAILED =
-  'pre-push: push refused: git failed while the push scan compared the main folder with origin/main (its message is above); fix that in the main folder, then push again';
+const READ_FAILED =
+  'pre-push: push refused: the push scan could not be read from origin/main (any message from git is above); run git fetch origin, then push again';
 /**
  * The lines the wrapper prints when core.hooksPath is not the hooks folder of
  * the pushing worktree or of the main folder (see "Setup drift" in the spec):
  * git then runs none of the hooks in .githooks, and nothing else would say so.
  */
 const HOOKS_OFF =
-  'git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly push window)';
+  'git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly and uw-stream push windows)';
 const HOOKS_FIX =
   'run git config core.hooksPath .githooks in the main folder; commits made while it was off skipped those hooks, so check them before pushing again';
 const HOOKS_UNSET = `pre-push: push refused: core.hooksPath is not set, so ${HOOKS_OFF}; ${HOOKS_FIX}`;
@@ -979,21 +978,39 @@ describe('the lost-setup warning of the pre-commit step', () => {
 describe('.githooks/private-content-push.sh in this repo', () => {
   const FILE = path.join(ROOT, '.githooks', WRAPPER);
 
-  it('is a sh script with LF line ends that refuses without node, then execs the scanner with git stdin passed through', () => {
+  it('is a sh script with LF line ends that refuses without node, then runs the scanner from its temp folder as a child, under a trap that removes the folder', () => {
+    // Not exec: the shell must outlive node for its trap to remove the folder.
+    // The spawn cases see the folder go after a pass, a block and a refusal;
+    // an interrupt cannot be sent to a hook from here, so the INT and TERM
+    // lines are pinned.
     const text = readFileSync(FILE, 'utf8');
     const lines = text.split('\n');
     const guard = lines.findIndex((line) =>
       line.includes(`echo '${REFUSED_NODE}' >&2; exit 1; }`),
     );
-    const exec = lines.indexOf(
-      'exec node "$(dirname "$0")/../scripts/_lib/private-content.mjs" --push "$1"',
+    const made = lines.indexOf(
+      'if ! scan_dir="$(mktemp -d)" || [ -z "$scan_dir" ]; then',
+    );
+    const traps = [
+      `trap 'rm -rf -- "$scan_dir"' EXIT`,
+      `trap 'exit 130' INT`,
+      `trap 'exit 143' TERM`,
+    ].map((trap) => lines.indexOf(trap));
+    const node = lines.indexOf(
+      'node "$scan_dir/scripts/_lib/private-content.mjs" --push "$1"',
     );
 
     expect(lines[0]).toBe('#!/bin/sh');
     expect(text).not.toContain('\r');
     expect(guard).toBeGreaterThan(0);
     expect(lines[guard]).toMatch(/^command -v node >\/dev\/null 2>&1 \|\| /);
-    expect(exec).toBeGreaterThan(guard);
+    expect(made).toBeGreaterThan(guard);
+    for (const trap of traps) {
+      expect(trap).toBeGreaterThan(made);
+      expect(trap).toBeLessThan(node);
+    }
+    expect(lines[node + 1]).toBe('exit "$?"');
+    expect(lines.some((line) => /^\s*exec node/.test(line))).toBe(false);
   });
 
   it('lists the scan files once, and every local module the scanner imports, directly or through another, is on the list', () => {
@@ -1013,44 +1030,49 @@ describe('.githooks/private-content-push.sh in this repo', () => {
     expect(SCAN_FILE_PATHS).toEqual(needed);
   });
 
-  it('compares the scan files with origin/main in the working tree, with no diff driver, and exits non-zero on a difference', () => {
-    // With --name-only no driver is consulted on this git, so a spawn case
-    // cannot tell the flags from their absence: the lines are pinned here.
-    const text = readWrapper();
+  it('runs its git calls for the scan without fsmonitor, in the main folder found from the common dir, with standard input closed, and reads the objects as they are', () => {
+    // The reads are cat-file and rev-parse, which consult neither fsmonitor nor
+    // the index, so no spawn case can tell these flags from their absence
+    // (the replace-ref cases cover --no-replace-objects): the lines are pinned.
+    const lines = readWrapper().split('\n');
+    const commonDir = lines.indexOf(
+      'common_dir="$(git rev-parse --path-format=absolute --git-common-dir </dev/null)" ||',
+    );
+    // The common dir's parent: the path up to its last slash.
+    const mainDir = lines.indexOf('main_dir="${common_dir%/*}"');
+    const code = lines
+      .map((line) => line.trim())
+      .filter((line) => !line.startsWith('#'));
 
-    expect(text).toContain(
-      'main_git diff --no-ext-diff --no-textconv --exit-code --name-only refs/remotes/origin/main -- $SCAN_FILES)',
+    expect(commonDir).toBeGreaterThan(-1);
+    expect(mainDir).toBeGreaterThan(commonDir);
+    expect(lines).toContain(
+      '  exec git -c core.fsmonitor=false -C "$main_dir" "$@" </dev/null',
     );
-    expect(text).toContain(
-      'main_git diff --no-ext-diff --no-textconv --quiet HEAD -- $SCAN_FILES',
-    );
+    expect(code.filter((line) => line.includes('main_git '))).toEqual([
+      'scan_commit="$(main_git --no-replace-objects rev-parse --verify --quiet "$scan_rev")" ||',
+      'main_git --no-replace-objects cat-file blob "$scan_commit:$file" >"$scan_dir/$file" ||',
+    ]);
+    expect(lines.some((line) => line.includes('dirname "$0"'))).toBe(false);
   });
 
-  it('runs every git call of the check without fsmonitor, from the main folder, with standard input closed', () => {
-    // fsmonitor off is covered by a spawn case; /dev/null has no known vector
-    // left once that is off, so its line is pinned here.
-    expect(readWrapper()).toContain(
-      'exec git -c core.fsmonitor=false -C "$(dirname "$0")/.." "$@" </dev/null',
-    );
-  });
-
-  it('reads core.hooksPath with plain git, in the pushing repository and with standard input closed, after the main-folder checks and before node starts', () => {
+  it('reads core.hooksPath with plain git, in the pushing repository and with standard input closed, after the scan-file reads and before node starts', () => {
     // Plain git sees a one-command override and the pushing worktree; main_git
     // would not. /dev/null has no known vector left, so its line is pinned here.
     const lines = readWrapper().split('\n');
-    const mainChecks = lines.findIndex((line) =>
-      line.includes('main_git diff --no-ext-diff'),
+    const reads = lines.findIndex((line) =>
+      line.includes('main_git --no-replace-objects cat-file blob'),
     );
     // --type=path: git expands a leading ~/ in this value, so the check must
     // too, or it refuses a folder git finds hooks in.
     const read = lines.indexOf(
       'hooks_path="$(git config --type=path --get core.hooksPath </dev/null)"',
     );
-    const exec = lines.findIndex((line) => line.startsWith('exec node '));
+    const node = lines.findIndex((line) => line.startsWith('node '));
 
-    expect(mainChecks).toBeGreaterThan(-1);
-    expect(read).toBeGreaterThan(mainChecks);
-    expect(read).toBeLessThan(exec);
+    expect(reads).toBeGreaterThan(-1);
+    expect(read).toBeGreaterThan(reads);
+    expect(read).toBeLessThan(node);
     expect(lines.some((line) => /main_git .*core\.hooksPath/.test(line))).toBe(
       false,
     );
@@ -1210,7 +1232,7 @@ describe('git push through the push scan', () => {
    * The scratch main folder, `main`: a, b.txt, a leak that is already public (a
    * commit from before the guard) and, as the last commit, the wrapper, the
    * scanner and git-run.mjs, pushed to a bare remote and fetched, so that
-   * origin/main holds the scan files the wrapper compares with. `base` has no
+   * origin/main holds the scan files every push runs. `base` has no
    * scan files, as a branch cut before the scan landed. The scan is registered,
    * and core.hooksPath is the absolute path of the main folder's `.githooks`,
    * which the wrapper accepts from the main folder and from every linked
@@ -1219,8 +1241,8 @@ describe('git push through the push scan', () => {
    * relative `.githooks` resolves per worktree, and the hooks-folder cases set
    * it themselves.
    * `repo` is the folder the cases push from: a linked worktree of `main`,
-   * detached at `published` (the remote's main), as in real use, where the
-   * main folder stays on main. A case that needs the main branch uses `main`.
+   * detached at `published` (the remote's main), as in real use. A case that
+   * pushes from the main folder itself uses `main`.
    * `mainName` is the main folder's name, for the case that needs a letter
    * whose case is known: the temp folder's random suffix may have none.
    */
@@ -1679,38 +1701,6 @@ describe('git push through the push scan', () => {
     expect(remoteHas(repo, 'refs/heads/old')).toBe(false);
   });
 
-  it('refuses the push with one line naming the push scan and the fix when the main folder holds no wrapper to run', () => {
-    const { repo, main, published } = makePushRepo();
-    branch(repo, 'topic', published);
-    commitFile(repo, 'src/ok.txt', 'clean\n');
-    unlinkSync(path.join(main, '.githooks', WRAPPER));
-
-    const result = push(repo, ['origin', 'topic']);
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain(MISSING_WRAPPER);
-    expect(result.stderr).not.toContain('No such file');
-    expect(
-      result.stderr
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('pre-push:')),
-    ).toEqual([MISSING_WRAPPER]);
-    expect(remoteHas(repo, 'refs/heads/topic')).toBe(false);
-  });
-
-  it('refuses it the same way from the main folder itself when it holds no wrapper', () => {
-    const { main, published } = makePushRepo();
-    branch(main, 'topic', published);
-    commitFile(main, 'src/ok.txt', 'clean\n');
-    unlinkSync(path.join(main, '.githooks', WRAPPER));
-
-    const result = push(main, ['origin', 'topic']);
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain(MISSING_WRAPPER);
-    expect(remoteHas(main, 'refs/heads/topic')).toBe(false);
-  });
-
   it('still gives the ref lines to the hooks folder pre-push, which refuses a nightly path inside the window', () => {
     const { repo, main, published } = makePushRepo();
     branch(repo, 'topic', published);
@@ -1776,8 +1766,9 @@ describe('git push through the push scan', () => {
     remoteMain: remoteMain(repo),
   });
   /**
-   * The outcome of a refusal by the wrapper's checks: exit 1, the one line, the
-   * scan never started, nothing sent, the remote's main still at `published`.
+   * The outcome of a refusal before the scan starts, by the registered command
+   * or the wrapper: exit 1, the one line, the scan never started, nothing
+   * sent, the remote's main still at `published`.
    */
   const refused = (line, published) => ({
     status: 1,
@@ -1787,319 +1778,513 @@ describe('git push through the push scan', () => {
     remoteMain: expect.stringContaining(published),
   });
 
-  // Every push runs the main folder's wrapper and scanner as they sit on disk,
-  // so the wrapper refuses while the folder is off main or those files differ
-  // from origin/main. Each case pushes a clean commit: only the check can
-  // refuse it. A refusal is one `pre-push:` line and no push.
-  describe("the main folder's copy of the push scan", () => {
+  /** The wrapper as the scratch main folder holds it on disk. */
+  const wrapperOnDisk = ({ main }) => `${slashed(main)}/.githooks/${WRAPPER}`;
+  /** Registers `command` as the push scan's command in the scratch clone. */
+  const register = (main, command) =>
+    git(
+      main,
+      'config',
+      '--local',
+      'hook.private-content-push.command',
+      command,
+    );
+  /**
+   * A new folder with a `git` in it, for the front of a PATH, and the marker
+   * file that `git` writes each time it fails: it prints a line and exits 128
+   * when one of its arguments is `flag`, and is the real git otherwise.
+   */
+  const gitFailingOn = (flag) => {
+    const dir = makeTempDir('private-content-git-shim-');
+    const marker = path.join(dir, 'failed');
+    writeFileSync(
+      path.join(dir, 'git'),
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        `  if [ "$arg" = '${flag}' ]; then echo "$arg" >> "${slashed(marker)}"; echo "fatal: the test's git fails on $arg" >&2; exit 128; fi`,
+        'done',
+        `exec "${slashed(findOnPath('git'))}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    return { dir, marker };
+  };
+  /**
+   * A command to register that runs the main folder's wrapper with `args`
+   * (sh words, "$@" for git's), with the folder `shim` first on its PATH. Git
+   * puts its own exec-path, which holds a git, first on the PATH of every hook
+   * it starts, so a git shim on the PATH of `git push` never reaches the hook:
+   * the command puts it back in front, for the wrapper alone. `cd` and `pwd`
+   * give the folder in the shell's own form, which a colon-separated PATH
+   * needs on Windows (a drive letter holds a colon).
+   */
+  const shimmedCommand = (setup, shim, args) =>
+    `f() { PATH="$(cd '${slashed(shim)}' && pwd):$PATH" sh '${wrapperOnDisk(setup)}' ${args}; }; f`;
+  /**
+   * A commit with `changes` (path -> body, or null to delete the file) on top
+   * of the tree of `published`, with `parentId` as its parent (`published`
+   * unless given), on no branch; returns its id. Made in a worktree of its
+   * own, so the main folder and the pushing worktree stay as they are.
+   */
+  const sideCommit = ({ main, published }, changes, parentId = published) => {
+    const side = path.join(makeTempDir('private-content-side-'), 'wt');
+    git(main, 'worktree', 'add', '-q', '--detach', side, published);
+    for (const [file, body] of Object.entries(changes)) {
+      if (body === null) git(side, 'rm', '-q', '--', file);
+      else write(side, file, body);
+    }
+    git(side, 'add', '-A');
+    const tree = git(side, 'write-tree');
+    return git(
+      side,
+      'commit-tree',
+      tree,
+      '-p',
+      parentId,
+      '-m',
+      'a side commit',
+    );
+  };
+  /**
+   * Points refs/remotes/origin/main at a side commit with `changes`, as a
+   * fetch would; the remote itself stays at `published`.
+   */
+  const moveOriginMain = (setup, changes) =>
+    git(
+      setup.main,
+      'update-ref',
+      'refs/remotes/origin/main',
+      sideCommit(setup, changes),
+    );
+
+  // Every push runs the scan files as refs/remotes/origin/main holds them,
+  // read from git's objects: the registered command resolves the ref once,
+  // runs that commit's wrapper from a temp folder and hands it the commit
+  // (--scan-commit), and the wrapper reads the scanner and git-run.mjs from
+  // the same commit into a temp folder of its own. The main folder's branch,
+  // its edits and its local commits change nothing.
+  describe('the push scan as origin/main holds it', () => {
     const SCANNER = 'scripts/_lib/private-content.mjs';
     const IMPORTED = 'scripts/_lib/git-run.mjs';
     const WRAPPER_PATH = `.githooks/${WRAPPER}`;
-    /** Adds one comment line, as a hand edit would; the file stays valid. */
-    const edit = (main, file) =>
-      appendFileSync(
-        path.join(main, file),
-        `\n${file.endsWith('.sh') ? '#' : '//'} edited in the main folder\n`,
-      );
+    /** A wrapper and a scanner that let every push through. */
+    const PASS_ALL = {
+      [WRAPPER_PATH]: '#!/bin/sh\nexit 0\n',
+      [SCANNER]: 'process.exit(0);\n',
+    };
+    /** What the scanner prints once the change that landScanChange makes is in. */
+    const NEW_SCAN = 'scan marker: the new scan ran';
 
-    it('refuses a push from a linked worktree while the main folder is on another branch', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      git(setup.main, 'checkout', '-q', '-b', 'elsewhere');
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(offMain('elsewhere'), setup.published),
-      );
+    /** A commit with a leak on a new branch `leaky`, from `published`, checked out. */
+    const leakyBranch = ({ repo, published }) => {
+      branch(repo, 'leaky', published);
+      return commitFile(repo, 'src/leak.txt', `first\n${LEAK}`);
+    };
+    /**
+     * What a push of the branch `ref` shows: the exit status, whether stderr
+     * is empty, whether the scan blocked it, the `pre-push:` lines, and
+     * whether the remote got the branch.
+     */
+    const pushed = (result, repo, ref) => ({
+      status: result.status,
+      quiet: result.stderr === '',
+      blocked: result.stderr.includes('private-content: push blocked'),
+      prePush: prePushLines(result),
+      sent: remoteHas(repo, `refs/heads/${ref}`),
     });
+    const PASSED = {
+      status: 0,
+      quiet: true,
+      blocked: false,
+      prePush: [],
+      sent: true,
+    };
+    const BLOCKED = {
+      status: 1,
+      quiet: false,
+      blocked: true,
+      prePush: [],
+      sent: false,
+    };
+    /** True when `ancestor` is an ancestor of `of`. */
+    const isAncestor = (repo, ancestor, of) =>
+      run(repo, 'git', ['merge-base', '--is-ancestor', ancestor, of]).status ===
+      0;
+    /** The sha-256 of each scan file in `folder`, by path. */
+    const scanFileHashes = (folder) =>
+      Object.fromEntries(
+        SCAN_FILE_PATHS.map((file) => [
+          file,
+          createHash('sha256')
+            .update(readFileSync(path.join(folder, file)))
+            .digest('hex'),
+        ]),
+      );
 
-    it('refuses a push from the main folder itself while it is on a topic branch', () => {
+    it.each([
+      ['on another branch', (main) => git(main, 'checkout', '-q', '-b', 'x')],
+      ['on a detached HEAD', (main) => git(main, 'checkout', '-q', '--detach')],
+    ])(
+      'lets a clean push from a linked worktree through, and blocks a leak, while the main folder is %s',
+      (_label, move) => {
+        const setup = makePushRepo();
+        cleanTopic(setup);
+        leakyBranch(setup);
+        move(setup.main);
+
+        const clean = push(setup.repo, ['origin', 'topic']);
+        const leak = push(setup.repo, ['origin', 'leaky']);
+
+        expect(pushed(clean, setup.repo, 'topic')).toEqual(PASSED);
+        expect(pushed(leak, setup.repo, 'leaky')).toEqual(BLOCKED);
+      },
+    );
+
+    it('does the same from the main folder itself while it is on a topic branch', () => {
       const { main, published } = makePushRepo();
-      branch(main, 'topic', published);
-      commitFile(main, 'src/ok.txt', 'clean\n');
+      cleanTopic({ repo: main, published });
+      leakyBranch({ repo: main, published });
 
-      const result = push(main, ['origin', 'topic']);
+      const clean = push(main, ['origin', 'topic']);
+      const leak = push(main, ['origin', 'leaky']);
 
-      expect(outcome(result, main)).toEqual(
-        refused(offMain('topic'), published),
-      );
-    });
-
-    it('refuses while the main folder has a detached HEAD', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      git(setup.main, 'checkout', '-q', '--detach');
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(offMain('a detached HEAD'), setup.published),
-      );
+      expect(pushed(clean, main, 'topic')).toEqual(PASSED);
+      expect(pushed(leak, main, 'leaky')).toEqual(BLOCKED);
     });
 
     it.each([
-      ['the scanner', SCANNER],
-      ['a module the scanner imports', IMPORTED],
-      ['the wrapper itself', WRAPPER_PATH],
+      ['scanner', SCANNER],
+      ['wrapper', WRAPPER_PATH],
     ])(
-      'refuses an uncommitted edit to %s in the main folder, naming the file',
+      "blocks a leak while the main folder's %s is edited on disk to let everything through: the edit does not run",
       (_label, file) => {
         const setup = makePushRepo();
-        cleanTopic(setup);
-        edit(setup.main, file);
+        leakyBranch(setup);
+        write(setup.main, file, PASS_ALL[file]);
 
-        const result = push(setup.repo, ['origin', 'topic']);
+        const result = push(setup.repo, ['origin', 'leaky']);
 
-        expect(outcome(result, setup.repo)).toEqual(
-          refused(differs([file]), setup.published),
+        expect(pushed(result, setup.repo, 'leaky')).toEqual(BLOCKED);
+      },
+    );
+
+    /**
+     * Lands a change to the scanner on origin/main from the pushing worktree,
+     * as a developer does: from then on the scanner prints NEW_SCAN. Returns
+     * the landing push and the landed commit.
+     */
+    const landScanChange = ({ repo, published }) => {
+      git(repo, 'checkout', '-q', '--detach', published);
+      appendFileSync(
+        path.join(repo, SCANNER),
+        `\nprocess.stderr.write('${NEW_SCAN}\\n');\n`,
+      );
+      git(repo, 'add', '--', SCANNER);
+      git(repo, 'commit', '-q', '-m', 'a change to the scanner');
+      const landing = push(repo, ['origin', 'HEAD:main']);
+      return { landing, tip: git(repo, 'rev-parse', 'HEAD') };
+    };
+
+    it('runs the old scan for the push that changes it, and the new one from the next push on', () => {
+      const setup = makePushRepo();
+      const { landing, tip } = landScanChange(setup);
+      cleanTopic({ repo: setup.repo, published: tip });
+
+      const next = push(setup.repo, ['origin', 'topic']);
+
+      expect(landing.status).toBe(0);
+      expect(landing.stderr).toBe('');
+      expect(remoteMain(setup.repo)).toContain(tip);
+      expect(next.status).toBe(0);
+      expect(next.stderr).toBe(`${NEW_SCAN}\n`);
+      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it('runs the new scan with no fast-forward when the main folder has diverged: a local commit on its main, then a scan change landed from a worktree', () => {
+      const setup = makePushRepo();
+      const local = commitFile(setup.main, 'docs/notes.md', 'notes\n', 'local');
+      const { landing, tip } = landScanChange(setup);
+      cleanTopic({ repo: setup.repo, published: tip });
+
+      const next = push(setup.repo, ['origin', 'topic']);
+
+      expect(landing.status).toBe(0);
+      expect(landing.stderr).toBe('');
+      // Diverged: neither holds the other, and the scanner on the main
+      // folder's disk is still the old one.
+      expect(git(setup.main, 'rev-parse', 'main')).toBe(local);
+      expect(isAncestor(setup.main, local, tip)).toBe(false);
+      expect(isAncestor(setup.main, tip, local)).toBe(false);
+      expect(
+        readFileSync(path.join(setup.main, SCANNER), 'utf8'),
+      ).not.toContain(NEW_SCAN);
+      expect(next.status).toBe(0);
+      expect(next.stderr).toBe(`${NEW_SCAN}\n`);
+      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it('reads the commit --scan-commit names, not refs/remotes/origin/main, so a ref that moves mid-push cannot pair two versions', () => {
+      const setup = makePushRepo();
+      cleanTopic(setup);
+      // origin/main's scanner lets this clean push through; the given one
+      // blocks every push.
+      const given = sideCommit(setup, {
+        [SCANNER]:
+          "process.stderr.write('scan marker: the given commit\\n');\nprocess.exit(1);\n",
+      });
+      register(
+        setup.main,
+        `f() { sh '${wrapperOnDisk(setup)}' --scan-commit ${given} "$@"; }; f`,
+      );
+
+      const result = push(setup.repo, ['origin', 'topic']);
+
+      expect(git(setup.main, 'rev-parse', 'refs/remotes/origin/main')).toBe(
+        setup.published,
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('scan marker: the given commit');
+      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(false);
+    });
+
+    it("still scans with origin/main's scanner under the command registered before this one (the 12-21 line), which runs the main folder's wrapper from disk", () => {
+      const setup = makePushRepo();
+      register(setup.main, OLD_SETUP_COMMAND);
+      cleanTopic(setup);
+      leakyBranch(setup);
+      write(setup.main, SCANNER, PASS_ALL[SCANNER]);
+
+      const clean = push(setup.repo, ['origin', 'topic']);
+      const leak = push(setup.repo, ['origin', 'leaky']);
+
+      expect(pushed(clean, setup.repo, 'topic')).toEqual(PASSED);
+      expect(pushed(leak, setup.repo, 'leaky')).toEqual(BLOCKED);
+    });
+
+    it("leaves the main folder's scan files as they were under that command: the wrapper never writes beside itself", () => {
+      const setup = makePushRepo();
+      register(setup.main, OLD_SETUP_COMMAND);
+      cleanTopic(setup);
+      leakyBranch(setup);
+      // Each one edited, so a copy of origin/main's written over it would show.
+      // The wrapper still runs: the edit is a comment at its end.
+      appendFileSync(path.join(setup.main, WRAPPER_PATH), '# edited\n');
+      write(setup.main, SCANNER, PASS_ALL[SCANNER]);
+      appendFileSync(path.join(setup.main, IMPORTED), '// edited\n');
+      const before = scanFileHashes(setup.main);
+      const statusBefore = git(setup.main, 'status', '--porcelain', '-uall');
+
+      const clean = push(setup.repo, ['origin', 'topic']);
+      const leak = push(setup.repo, ['origin', 'leaky']);
+
+      expect(pushed(clean, setup.repo, 'topic')).toEqual(PASSED);
+      expect(pushed(leak, setup.repo, 'leaky')).toEqual(BLOCKED);
+      expect(scanFileHashes(setup.main)).toEqual(before);
+      expect(git(setup.main, 'status', '--porcelain', '-uall')).toBe(
+        statusBefore,
+      );
+    });
+
+    /** Deletes refs/remotes/origin/main, as a clone that never fetched lacks it. */
+    const dropOriginMain = ({ main }) =>
+      git(main, 'update-ref', '-d', 'refs/remotes/origin/main');
+    /** Points origin/main at a commit with no wrapper. */
+    const noWrapper = (setup) =>
+      moveOriginMain(setup, { [WRAPPER_PATH]: null });
+
+    it.each([
+      [
+        'there is no refs/remotes/origin/main',
+        'a linked worktree',
+        dropOriginMain,
+        'repo',
+      ],
+      [
+        'there is no refs/remotes/origin/main',
+        'the main folder itself',
+        dropOriginMain,
+        'main',
+      ],
+      ['origin/main holds no wrapper', 'a linked worktree', noWrapper, 'repo'],
+      [
+        'origin/main holds no wrapper',
+        'the main folder itself',
+        noWrapper,
+        'main',
+      ],
+    ])(
+      "refuses with the command's one line when %s, pushing from %s",
+      (_why, _from, arrange, folder) => {
+        const setup = makePushRepo();
+        const from = setup[folder];
+        cleanTopic({ repo: from, published: setup.published });
+        arrange(setup);
+
+        const result = push(from, ['origin', 'topic']);
+
+        expect(outcome(result, from)).toEqual(
+          refused(UNREADABLE, setup.published),
         );
       },
     );
 
-    it('refuses the same edit once it is staged', () => {
+    it("refuses with the wrapper's line when a scan file is missing from origin/main's commit", () => {
       const setup = makePushRepo();
       cleanTopic(setup);
-      edit(setup.main, SCANNER);
-      git(setup.main, 'add', '--', SCANNER);
+      moveOriginMain(setup, { [IMPORTED]: null });
 
       const result = push(setup.repo, ['origin', 'topic']);
 
       expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([SCANNER]), setup.published),
+        refused(READ_FAILED, setup.published),
       );
+      // git's own message, above the line, names the file.
+      expect(result.stderr).toContain(IMPORTED);
     });
 
-    it("refuses a local commit on the main folder's main that changes a scan file and is not pushed", () => {
+    it("refuses with the wrapper's line when a git read of a scan file fails", () => {
       const setup = makePushRepo();
       cleanTopic(setup);
-      edit(setup.main, IMPORTED);
-      git(setup.main, 'commit', '-q', '-a', '-m', 'a local change');
+      const { dir, marker } = gitFailingOn('cat-file');
+      register(
+        setup.main,
+        shimmedCommand(setup, dir, `--scan-commit ${setup.published} "$@"`),
+      );
 
       const result = push(setup.repo, ['origin', 'topic']);
 
+      expect(existsSync(marker)).toBe(true);
       expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([IMPORTED]), setup.published),
+        refused(READ_FAILED, setup.published),
       );
     });
 
-    it('refuses a scan file that is deleted from the main folder', () => {
+    it.each([
+      ['an empty value', () => "''"],
+      ['a name that is no commit', () => 'no-such-commit'],
+      [
+        'a blob, not a commit',
+        ({ main, published }) => git(main, 'rev-parse', `${published}:a.txt`),
+      ],
+    ])(
+      "refuses with the wrapper's line when --scan-commit is given %s",
+      (_label, value) => {
+        const setup = makePushRepo();
+        cleanTopic(setup);
+        register(
+          setup.main,
+          `f() { sh '${wrapperOnDisk(setup)}' --scan-commit ${value(setup)} "$@"; }; f`,
+        );
+
+        const result = push(setup.repo, ['origin', 'topic']);
+
+        expect(outcome(result, setup.repo)).toEqual(
+          refused(READ_FAILED, setup.published),
+        );
+      },
+    );
+
+    it("refuses with the wrapper's line when --scan-commit is its last argument, with no value", () => {
       const setup = makePushRepo();
       cleanTopic(setup);
-      unlinkSync(path.join(setup.main, IMPORTED));
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([IMPORTED]), setup.published),
-      );
-    });
-
-    it('names every file that differs, in order, on the one line', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      edit(setup.main, SCANNER);
-      edit(setup.main, IMPORTED);
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([IMPORTED, SCANNER]), setup.published),
-      );
-    });
-
-    it('refuses a push from the main folder itself while its scanner is edited', () => {
-      const { main, published } = makePushRepo();
-      commitFile(main, 'src/ok.txt', 'clean\n');
-      edit(main, SCANNER);
-
-      const result = push(main, ['origin', 'main']);
-
-      expect(result.status).toBe(1);
-      expect(prePushLines(result)).toEqual([differs([SCANNER])]);
-      expect(remoteMain(main)).toContain(published);
-    });
-
-    it('refuses, saying git failed, when the main folder has no origin/main to compare with', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      git(setup.main, 'update-ref', '-d', 'refs/remotes/origin/main');
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(GIT_FAILED, setup.published),
-      );
-      expect(result.stderr).toContain('refs/remotes/origin/main');
-    });
-
-    it("refuses, saying git failed, when the main folder's HEAD cannot be read", () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      // The linked worktree has a HEAD of its own, so it still pushes.
-      writeFileSync(
-        path.join(setup.main, '.git', 'HEAD'),
-        'ref: refs/heads/a..b\n',
+      // git's arguments are dropped, so nothing follows the flag.
+      register(
+        setup.main,
+        `f() { sh '${wrapperOnDisk(setup)}' --scan-commit; }; f`,
       );
 
       const result = push(setup.repo, ['origin', 'topic']);
 
       expect(outcome(result, setup.repo)).toEqual(
-        refused(GIT_FAILED, setup.published),
+        refused(READ_FAILED, setup.published),
       );
-      expect(result.stderr).toContain('fatal:');
+      // The refusal comes before anything else runs: no shell error (a shift
+      // past the last argument) and no git message above it. Only git push's
+      // own closing line follows.
+      expect(
+        result.stderr
+          .split(/\r?\n/)
+          .filter(
+            (line) =>
+              line !== '' &&
+              !line.startsWith('error: failed to push some refs'),
+          ),
+      ).toEqual([READ_FAILED]);
     });
 
-    /**
-     * Lands a change to a scan file on origin/main from the pushing worktree,
-     * as a developer does. The main folder holds the old copy, which equals
-     * origin/main at pre-push time, so the push passes; afterwards origin/main
-     * is ahead of the main folder, until the main folder is fast-forwarded.
-     * Returns the push and the landed commit.
-     */
-    const landScanChange = ({ repo }) => {
-      edit(repo, IMPORTED);
-      git(repo, 'add', '--', IMPORTED);
-      git(repo, 'commit', '-q', '-m', 'a change to a scan file');
-      const landing = push(repo, ['origin', 'HEAD:main']);
-      return { landing, tip: git(repo, 'rev-parse', 'HEAD') };
-    };
-    /** A clean commit on a new topic branch, from where the worktree is. */
-    const topicHere = (repo) => {
-      git(repo, 'checkout', '-q', '-b', 'topic');
-      return commitFile(repo, 'src/ok.txt', 'clean\n');
-    };
+    it.each([
+      ['wrapper', 'the command', WRAPPER_PATH],
+      ['scanner', 'the wrapper', SCANNER],
+    ])(
+      "blocks a leak though a replace ref on origin/main's commit swaps in a %s that lets everything through: %s reads the objects as they are",
+      (_label, _reader, file) => {
+        const setup = makePushRepo();
+        leakyBranch(setup);
+        // The swap's parent is the commit before published, so the history
+        // seen through the replace ref has no loop.
+        const swapped = sideCommit(
+          setup,
+          { [file]: PASS_ALL[file] },
+          `${setup.published}^`,
+        );
+        git(setup.main, 'replace', setup.published, swapped);
 
-    it('lets a change to a scan file land, then refuses a push as behind, and passes once the main folder is fast-forwarded', () => {
-      const setup = makePushRepo();
-      const { landing, tip } = landScanChange(setup);
-      topicHere(setup.repo);
+        const result = push(setup.repo, ['origin', 'leaky']);
 
-      const behindOutcome = outcome(
-        push(setup.repo, ['origin', 'topic']),
-        setup.repo,
-      );
-      git(setup.main, 'merge', '-q', '--ff-only', 'origin/main');
-      const afterFastForward = push(setup.repo, ['origin', 'topic']);
+        // The replace ref is in force for any git call that does not opt out.
+        expect(
+          git(setup.main, 'show', `refs/remotes/origin/main:${file}`),
+        ).toBe(PASS_ALL[file].trimEnd());
+        expect(pushed(result, setup.repo, 'leaky')).toEqual(BLOCKED);
+      },
+    );
 
-      expect(landing.status).toBe(0);
-      expect(landing.stderr).toBe('');
-      expect(behindOutcome).toEqual(refused(behind([IMPORTED]), tip));
-      expect(afterFastForward.status).toBe(0);
-      expect(afterFastForward.stderr).toBe('');
-      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
-    });
+    // TMPDIR is a fresh folder per case: mktemp makes both temp folders in it.
+    it.each([
+      ['a pass', () => {}, 'topic', 0, []],
+      ['a block by the scanner', () => {}, 'leaky', 1, []],
+      [
+        "a refusal by the wrapper's core.hooksPath check",
+        ({ main }) =>
+          git(main, 'config', '--local', '--unset', 'core.hooksPath'),
+        'topic',
+        1,
+        [HOOKS_UNSET],
+      ],
+      [
+        "a refusal by the wrapper's read",
+        (setup) => moveOriginMain(setup, { [IMPORTED]: null }),
+        'topic',
+        1,
+        [READ_FAILED],
+      ],
+      [
+        "a refusal by the command's read",
+        (setup) => moveOriginMain(setup, { [WRAPPER_PATH]: null }),
+        'topic',
+        1,
+        [UNREADABLE],
+      ],
+    ])(
+      'leaves no temp folder behind after %s',
+      (_label, arrange, ref, status, lines) => {
+        const setup = makePushRepo();
+        cleanTopic(setup);
+        leakyBranch(setup);
+        arrange(setup);
+        const tmp = makeTempDir('private-content-tmpdir-');
 
-    it('calls it a difference, not "behind", when the main folder is behind and also has an edit', () => {
-      const setup = makePushRepo();
-      const { tip } = landScanChange(setup);
-      topicHere(setup.repo);
-      edit(setup.main, SCANNER);
+        const result = push(setup.repo, ['origin', ref], {
+          TMPDIR: slashed(tmp),
+        });
 
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([IMPORTED, SCANNER]), tip),
-      );
-    });
-
-    it('calls it a difference, not "behind", when the main folder is behind and also has a local commit', () => {
-      const setup = makePushRepo();
-      const { tip } = landScanChange(setup);
-      topicHere(setup.repo);
-      edit(setup.main, SCANNER);
-      git(setup.main, 'commit', '-q', '-a', '-m', 'a local change');
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([IMPORTED, SCANNER]), tip),
-      );
-    });
-
-    it('lets the push through while a scan file in the main folder only has a new modification time', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      const later = new Date(Date.now() + 60_000);
-      utimesSync(path.join(setup.main, SCANNER), later, later);
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(result.status).toBe(0);
-      expect(result.stderr).toBe('');
-      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
-    });
-
-    it('lets the push through while files outside the scan are edited or untracked in the main folder', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      appendFileSync(path.join(setup.main, 'a.txt'), 'edited\n');
-      write(setup.main, 'notes-untracked.txt', 'untracked\n');
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(result.status).toBe(0);
-      expect(result.stderr).toBe('');
-      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
-    });
-
-    it('is not fooled by a diff driver in the main folder: an edit is still found, a clean copy still passes', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-      git(setup.main, 'config', 'diff.external', 'true');
-      git(setup.main, 'config', 'diff.hide.textconv', 'echo clean');
-      writeFileSync(
-        path.join(setup.main, '.git', 'info', 'attributes'),
-        '*.mjs diff=hide\n*.sh diff=hide\n',
-      );
-      const clean = push(setup.repo, ['origin', 'topic:clean']);
-      edit(setup.main, IMPORTED);
-
-      const result = push(setup.repo, ['origin', 'topic']);
-
-      expect(clean.status).toBe(0);
-      expect(clean.stderr).toBe('');
-      expect(outcome(result, setup.repo)).toEqual(
-        refused(differs([IMPORTED]), setup.published),
-      );
-    });
-
-    it('does not run a core.fsmonitor command of the main folder, which could hang, vouch for an edit or take the ref lines from the scan', () => {
-      const { parent, repo, main, published } = makePushRepo();
-      branch(repo, 'topic', published);
-      commitFile(repo, 'src/leak.txt', LEAK);
-      // Run for a git call in the main folder, this would note that it ran,
-      // and read the hook's standard input, which leaves the scan with no refs
-      // to read, and a pass.
-      const forward = (file) => path.join(parent, file).replaceAll('\\', '/');
-      const eater = forward('eat-stdin.sh');
-      const marker = forward('fsmonitor-ran');
-      writeFileSync(
-        eater,
-        `#!/bin/sh\nprintf x > "${marker}"\ncat >/dev/null\nexit 0\n`,
-      );
-      git(main, 'config', 'core.fsmonitor', `sh ${eater}`);
-
-      const result = push(repo, ['origin', 'topic']);
-
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain('private-content: push blocked');
-      expect(remoteHas(repo, 'refs/heads/topic')).toBe(false);
-      expect(existsSync(marker)).toBe(false);
-    });
-
-    it('is not aimed at the pushing worktree by an index file the hook inherits', () => {
-      const setup = makePushRepo();
-      cleanTopic(setup);
-
-      const result = push(setup.repo, ['origin', 'topic'], {
-        GIT_INDEX_FILE: path.join(setup.parent, 'no-such-index'),
-      });
-
-      expect(result.status).toBe(0);
-      expect(result.stderr).toBe('');
-      expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
-    });
+        expect(result.status).toBe(status);
+        expect(prePushLines(result)).toEqual(lines);
+        expect(readdirSync(tmp)).toEqual([]);
+      },
+    );
   });
 
   // With core.hooksPath unset or pointing elsewhere, git runs nothing in
@@ -2274,7 +2459,7 @@ describe('git push through the push scan', () => {
       'lets a push from the main folder itself through with %s',
       (_label, value) => {
         const setup = makePushRepo();
-        // The main folder stays on main, as the wrapper's other checks need.
+        // Pushed from the main folder itself, on main.
         const tip = commitFile(setup.main, 'src/ok.txt', 'clean\n');
         setHooksPath(setup.main, value(setup));
 
@@ -2406,7 +2591,7 @@ describe('git push through the push scan', () => {
       expect(remoteHas(setup.repo, 'refs/heads/topic')).toBe(true);
     });
 
-    it("refuses for the main folder's state first when it is off main as well", () => {
+    it('refuses for core.hooksPath while the main folder is off main and core.hooksPath is unset', () => {
       const setup = makePushRepo();
       cleanTopic(setup);
       git(setup.main, 'checkout', '-q', '-b', 'elsewhere');
@@ -2415,31 +2600,28 @@ describe('git push through the push scan', () => {
       const result = push(setup.repo, ['origin', 'topic']);
 
       expect(outcome(result, setup.repo)).toEqual(
-        refused(offMain('elsewhere'), setup.published),
+        refused(HOOKS_UNSET, setup.published),
       );
     });
 
     it('refuses, saying git failed, when git cannot read core.hooksPath for this push', () => {
       const setup = makePushRepo();
       cleanTopic(setup);
-      // The wrapper's own git calls in the main folder clear this variable, so
-      // only the read for this push meets the unreadable setting. The command
-      // is the registered one with that variable set for the wrapper alone.
-      const wrapper = `${slashed(setup.main)}/.githooks/${WRAPPER}`;
-      git(
+      const { dir, marker } = gitFailingOn('core.hooksPath');
+      register(
         setup.main,
-        'config',
-        '--local',
-        'hook.private-content-push.command',
-        `f() { GIT_CONFIG_PARAMETERS=bogus sh '${wrapper}' "$@"; }; f`,
+        shimmedCommand(setup, dir, `--scan-commit ${setup.published} "$@"`),
       );
 
       const result = push(setup.repo, ['origin', 'topic']);
 
+      expect(existsSync(marker)).toBe(true);
       expect(outcome(result, setup.repo)).toEqual(
         refused(HOOKS_GIT_FAILED, setup.published),
       );
-      expect(result.stderr).toContain('fatal:');
+      expect(result.stderr).toContain(
+        "fatal: the test's git fails on core.hooksPath",
+      );
     });
   });
 });
@@ -2449,7 +2631,7 @@ const readWrapper = () =>
   readFileSync(path.join(ROOT, '.githooks', WRAPPER), 'utf8');
 
 /**
- * The scan files the wrapper compares with origin/main: its one
+ * The scan files the push scan reads from origin/main: the wrapper's one
  * `SCAN_FILES='<space-separated paths>'` line, sorted.
  */
 function wrapperScanFiles() {

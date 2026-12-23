@@ -189,6 +189,8 @@ git hook list pre-push   # must list private-content-push
 - When it doesn't, step 0b prints one line pointing at the setup steps in `scripts/README.md`, and the commit goes ahead.
 - On a git with no `git hook list`, the command fails, and that counts as missing too.
 
+*Status, 2026-12-23: replaced by `2026-12-22-push-scan-from-origin-main-design.md` (Phase 1) on landing. Every push now runs the push scan as `refs/remotes/origin/main` holds it, read from git's objects, so the main folder's copy is no longer read and the checks below (on `main`, differs, behind) are gone.*
+
 **The main folder's copy must match `origin/main` (owner decision, 2026-12-21, after 1b landed).** Every push runs the main folder's wrapper and scanner as they sit on disk. An edit there, by hand, by a session or left behind by a branch switch, would govern every session's pushes. A broken edit fails loudly. An edit that quietly lets everything through would go unnoticed. The rule: change the push scan only in a worktree, and land it on main from there. The wrapper enforces it before it starts node:
 
 - It finds the main folder from its own path (`$(dirname "$0")/..`), and refuses unless:
