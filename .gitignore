@@ -51,10 +51,23 @@ __snapshots__/
 .DS_Store
 *.pem
 
-# Claude — ignore everything by default. Only the owner-authored periscope
-# skill is tracked, as a record of the Periscope read rules. No code reads
-# it (or anything else under .claude/).
+# Claude — ignore everything by default. Tracked: the agent definitions
+# (.claude/agents/); the hooks (.claude/hooks/) and settings.json, which
+# enforce them; the scripts (.claude/scripts/), which the hooks and settings
+# run; .claude/README.md, which says how to run and test them; and one skill,
+# the owner-authored periscope skill, as a record of the Periscope read rules.
+# Every other skill stays out: they come from third-party sources under mixed
+# licenses. Also ignored: the retired hooks (.claude/hooks/retired/), the
+# owner's local notes and local-only tests (.claude/hooks/**/*.local.*), and the
+# local state, logs and settings.local.json.
 .claude/*
+!.claude/README.md
+!.claude/agents
+!.claude/hooks
+.claude/hooks/retired/
+.claude/hooks/**/*.local.*
+!.claude/scripts
+!.claude/settings.json
 !.claude/skills
 .claude/skills/*
 !.claude/skills/periscope

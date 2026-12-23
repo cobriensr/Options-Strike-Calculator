@@ -161,7 +161,7 @@ source:
   October branch, one a `code-reviewer.md` with no tools line, so a lookup from a worktree `cwd`
   would read the wrong definition. An `isolation: worktree` agent's `cwd` is its worktree.
 - `/tmp` in Git Bash, Node's `os.tmpdir()` and Python's temp folder are all
-  `C:\Users\Charlie\AppData\Local\Temp`, which holds every Claude scratchpad.
+  `C:\Users\someone\AppData\Local\Temp`, which holds every Claude scratchpad.
 
 ## Decisions
 

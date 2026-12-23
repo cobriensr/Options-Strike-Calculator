@@ -6,7 +6,7 @@ Get the "E2E Tests" CI job to finish and give a real verdict. It has never once 
 
 ## Background
 
-A diagnosis on 2026-10-26 traced the failure. Logs, a standalone Playwright probe and the run history are in `C:\Users\Charlie\AppData\Local\Temp\claude\f--dev-strike-calculator\3fec101d-6b2e-47dc-9b51-4b0c9d785baa\scratchpad\e2e-diag\`.
+A diagnosis on 2026-10-26 traced the failure. Logs, a standalone Playwright probe and the run history are in `C:\Users\someone\AppData\Local\Temp\claude\f--dev-strike-calculator\99999999-9999-9999-9999-999999999999\scratchpad\e2e-diag\`.
 
 - **The app never mounts in 30 of the 39 specs.**
   - Since f513094d (2026-06-07), `src/components/FlowRegimeBadge/classify.ts:15` statically imports `api/_lib/flow-regime-baseline.json`. Vite dev serves that to the browser as the module `/api/_lib/flow-regime-baseline.json?import`.
@@ -54,7 +54,7 @@ A diagnosis on 2026-10-26 traced the failure. Logs, a standalone Playwright prob
 - Let CI run the suite, now visible and failing fast. Triage the remaining failures, including the pre-06-07 break, into real app bugs and stale specs.
 - Fix them spec by spec, at most 5 files per commit.
 
-**Triage (2026-10-28, read-only investigation).** Logs are in that session's scratchpad (`C:\Users\Charlie\AppData\Local\Temp\claude\f--dev-strike-calculator\e48cf716-4d40-43b9-8a64-ec912ca7ab36\scratchpad\`).
+**Triage (2026-10-28, read-only investigation).** Logs are in that session's scratchpad (`C:\Users\someone\AppData\Local\Temp\claude\f--dev-strike-calculator\aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\scratchpad\`).
 
 - **No regression since Phase 1.** E2E has never passed on main: 600 runs back to 2026-05-17 show 0 success, 211 cancelled, 14 failure, 371 skipped. The first run able to finish was `d15e0e2f` (2026-10-26). The same 10 tests fail and the same 5 pass in every run since (`d15e0e2f`, `163c42c8`, `a0d179c2`, `b93d784a`). `maxFailures: 10` stops the run, so 175 tests have never executed. Expect more failures once these are fixed.
 - **Five causes**, all stale specs or test harness, none from the CI environment:

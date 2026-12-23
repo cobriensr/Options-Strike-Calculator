@@ -24,10 +24,10 @@ A claim is something about current code or data that the task would go wrong wit
 Before its first edit, the implementer writes the list to a file whose name ends in `claims.md`: beside the report when the brief names one (`task-3-claims.md`), else in the scratchpad. One bullet a claim:
 
 ```text
-- true: `detectChainFires` defaults `priorLastFireMs` to null | api/_lib/lottery-finder.ts
-- false: both detectors cool down for 5 minutes; Silent Boom's is 60 | api/_lib/silent-boom.ts
-- true: nothing else calls `detectSilentBoomFires` | ran: detectSilentBoomFires, over api/ scripts/ src/
-- unverified: 220 snapshots are misdated | needs a production query
+- true: `parseWindow` defaults `startMs` to null | api/_lib/windows.ts
+- false: both fetchers retry 3 times; the second one retries 5 | api/_lib/fetchers.ts
+- true: nothing else calls `parseWindow` | ran: parseWindow, over api/ scripts/ src/
+- unverified: 12 rows are mislabeled | needs a production query
 ```
 
 | Verdict         | After the last `\|`                                                                                                                                                      |

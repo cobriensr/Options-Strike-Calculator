@@ -1,0 +1,97 @@
+# `.claude/`
+
+This repo's Claude Code setup. Agents are instructions, hooks enforce them, and scripts watch what happens.
+
+Run every command below from the repo root.
+
+## What each folder holds
+
+| Path                | What it holds                                                                                                                                                                                                                                                                                                                                      |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agents/`           | The instructions. Twelve subagent definitions, one Markdown file each (`implementer`, `verifier`, `code-reviewer`, `spec-reviewer`, `security-reviewer` and others). `CLAUDE.md` at the repo root points at `implementer`, `verifier`, `code-reviewer` and `spec-reviewer`.                                                                        |
+| `hooks/`            | The enforcement. Bash and Node scripts that Claude Code runs around tool calls, prompts and the end of a turn. Some deny or ask about a command, some block the end of a turn, some inject context or print a reminder. Each script's header says what it does, and most name the spec that has its design.                                        |
+| `hooks/tests/`      | The hooks' tests. `fixtures/` holds made-up hook payloads and a stub script.                                                                                                                                                                                                                                                                       |
+| `scripts/`          | What watches. `watch-agent.mjs` follows a background subagent's transcript and reports stalls. `weekly-review/` reads session transcripts and writes a weekly report and proposals (it applies nothing; see its own README). `ct-to-utc.mjs` converts a Central time to UTC. `scripts/tests/` and `scripts/weekly-review/tests/` hold their tests. |
+| `settings.json`     | Wires the hooks to Claude Code's events. Its one permission rule denies Edit under `.claude/state/`. It has no allow list, `env` block or plugin settings.                                                                                                                                                                                         |
+| `skills/periscope/` | The one skill that is tracked.                                                                                                                                                                                                                                                                                                                     |
+
+## What it needs
+
+- Windows with Git Bash. The hooks are bash and Node scripts, and the tests assume Windows paths and Git Bash. CI doesn't run them, and they haven't been made portable to macOS or Linux.
+- bash 4.3 or later. The review-log library uses `local -n` and `${var,,}`.
+- Node 24 (`engines` in `package.json` says `24.x`).
+- `python3` on the PATH. Several hooks run it: `market-hours.sh` on every prompt, `env-shell-guard.sh` (with `env-shell-guard.py`), `botid-check.sh`, `cron-registration-check.sh`, the helpers in `_hook-lib.sh` and `readonly-agent-guard.mjs`. On Windows `market-hours.sh` also needs Python's `tzdata` package, since it keeps site-packages.
+- `ml/.venv` for one weekly-review test, `scripts/weekly-review/tests/backup.test.mjs`. `ml/README.md` says how to make it. A git worktree has no `ml/.venv`, so that file's venv case can't pass there.
+
+## On a fresh clone
+
+Run `mkdir .claude/state` first, from your own terminal: the spec-review guard denies a Claude shell command that names that folder. Git ignores it. The spec-review hooks keep their review log in it, and until it exists they write nothing and say `spec-review gate: no state folder at <dir>` on stderr. A git worktree doesn't get one from the checkout either; the spec `docs/superpowers/specs/2026-11-21-spec-review-gate-design.md`, "Known limits", says what that means for a session started in one. The tests below ran in a worktree that has no `.claude/state/`, and none failed for want of it.
+
+## Running the tests
+
+Nothing in `package.json` or CI runs these. Run one command at a time. Several spawn many shells, and two have timing budgets.
+
+Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).
+
+37 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 6 in `hooks/tests/` and 1 in `scripts/tests/`. Five more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
+
+Node 24 rejects a bare folder path (`node --test .claude/scripts/tests` fails with `Cannot find module`). Give it file paths, or a quoted glob so Node expands it on every shell.
+
+```bash
+node --test ".claude/scripts/tests/*.test.mjs"
+node --test ".claude/scripts/weekly-review/tests/*.test.mjs"
+node --test .claude/hooks/tests/agent-watch.test.mjs .claude/hooks/tests/claim-gate.test.mjs .claude/hooks/tests/market-hours.test.mjs .claude/hooks/tests/pipe-exit-guard.test.mjs .claude/hooks/tests/readonly-agent-guard.test.mjs
+node --test .claude/hooks/tests/main-ff-after-push.test.mjs
+node .claude/hooks/tests/env-guard.test.mjs
+node .claude/hooks/tests/env-shell-guard.test.mjs
+node .claude/hooks/tests/spec-review-gate.test.mjs
+node .claude/hooks/tests/spec-review-reminder.test.mjs
+node .claude/hooks/tests/no-verify-guard.test.mjs
+```
+
+When everything passes, a `node --test` command prints a summary with `fail 0` and exits 0. A plain script prints `all <N> passed` and exits 0; on a failure it prints a `FAIL` line per case, then `<n> of <N> failed`, and exits 1. On a quiet machine the combined hook command takes a couple of minutes, and `spec-review-gate.test.mjs` and `no-verify-guard.test.mjs` about half a minute each.
+
+In a worktree the weekly-review run has one failure and a set of skips, and both are expected:
+
+- The failing test is "the real venv interpreter, given the default arguments, imports `_cli_paths` and writes U+2026" in `backup.test.mjs`. It needs `ml/.venv` in the checkout you run from. Run that file from one that has it.
+- `skill.test.mjs` skips its tests and prints why: the weekly-review skill isn't published.
+
+Run these two alone, on a quiet machine, because both missed a timing budget under load and passed when run alone:
+
+- `hooks/tests/no-verify-guard.test.mjs`: its 1 MB heredoc case has a 5 s budget.
+- `hooks/tests/main-ff-after-push.test.mjs`: it has 8 s budgets. That is why the `node:test` hook files above leave it out of the combined command.
+
+## What isn't published, and why
+
+- `skills/`, except `periscope`. The other skills come from third-party sources under mixed licenses.
+- `hooks/retired/`. It is dead code.
+- Local state and logs: `state/`, `main-ff.log` and `worktree-prune.log`.
+- `settings.local.json`, the per-clone settings file. `settings.json` carries no allow list, `env` block or plugin settings; those stay local.
+- The `*.local.*` files under `hooks/`: the owner's local notes on the limits of the spec-review gate and of `no-verify-guard.sh`, and a local-only test of the second. The owner decided on 2026-11-21 and 2026-12-23 to keep them private.
+
+`.gitignore` has the exact rules (the block under `# Claude`).
+
+## What opening this repo in Claude Code does
+
+Once you accept Claude Code's folder trust prompt for a clone, `settings.json` runs these hooks in your sessions, as you, on your machine. Read `settings.json` and `hooks/` before you accept.
+
+- Before a shell command (Bash or PowerShell), five guards run:
+  - `env-shell-guard.sh` asks first when the command writes a `.env` file.
+  - `no-verify-guard.sh` denies `--no-verify` and a one-command override of git's hook configuration, and asks first when a command sets a push-window override variable.
+  - `pipe-exit-guard.sh` denies a piped git or gate step that is chained on with `&&`.
+  - `spec-review-guard.sh` denies a command that names the spec-review log. It also runs before CronCreate, ScheduleWakeup, RemoteTrigger and SendMessage, and denies any of their inputs that holds the owner's review-waiver phrase, so a prompt that Claude wrote can't start with it.
+  - `readonly-agent-guard.sh` denies shell writes from a read-only subagent. It also runs before Monitor and Agent calls: a read-only subagent's Monitor call is denied (as is its PowerShell, which the guard can't read), and so is dispatching a read-only agent with a `name`.
+- The env guards are set to block when they fail to start, crash or time out. For `env-shell-guard.sh`, a failure to start blocks every shell call: on a machine with no bash, none runs until `settings.json` is fixed.
+- Before an Edit or Write, `env-guard.sh` asks first for a `.env` file, and `claim-gate.mjs` stops an `implementer` subagent from editing before it has written a claims list. To judge that list it reads the subagent's own transcript and its `.meta.json` file, which Claude Code keeps under `~/.claude/projects/`.
+- After a Write or Edit, reminders and checks print a warning (tests, bot protection, cron registration, migrations, spec review). Only the spec-review one also writes a line to the review log.
+- On every prompt, hooks inject a live git snapshot, the market status and a one-line reminder. `spec-review-waive.sh` and `agent-watch.sh` also read and append to logs in `.claude/state/`: the first to the review log, where it records the owner's review waiver, the second to its own agent-watch log. Both warn about a gate that let a turn end.
+- After an Agent call, when a subagent stops and when a teammate goes idle, `spec-review-record.sh` logs `spec-reviewer` runs in the review log. After an Agent or SendMessage call, `agent-watch-remind.mjs` prints the Monitor command to arm for a background agent. Both it and `agent-watch.sh` put instructions in Claude's context: arm that Monitor, and on a pending approval prompt send a push notification and lead the reply with an approval banner.
+- At the end of a turn, `spec-review-stop.sh` and `agent-watch.sh` can block it: a spec or plan was written without a review, or a background subagent runs with no watcher.
+- At session start, two things run:
+  - `node scripts/prune-merged-worktrees.mjs`, in the background. It removes finished worktrees under `.worktrees/` (not locked, every commit already in local `main`, clean, idle for 24 hours or more; the rules are in `scripts/_lib/prune-worktrees.mjs`). For each one it removes, it also deletes the local branch (`git branch -D`, only if the branch still points at the commit it checked). Removing a worktree deletes that worktree's ignored files with it (for example a `.env.local`, or a `node_modules` folder; a `node_modules` junction is unlinked, never followed). Only the gitignored `.superpowers/` ledger is copied out first, if the worktree has one, into `docs/tmp/worktree-ledgers/`; a worktree with ignored files under `docs/tmp/` is kept instead. At the end of a run it also runs `git worktree prune`, which clears the admin entry of any unlocked worktree whose folder is already gone. It appends its output to `.claude/worktree-prune.log`.
+  - The weekly-review reminder, which prints one line when no report under `docs/tmp/weekly-review/` is newer than 7 days, but only in a checkout that has the weekly-review skill (`.claude/skills/weekly-review/SKILL.md`). That skill isn't published, so a fresh clone or a worktree gets nothing from it.
+- After a shell command that ran `git push`, `main-ff-after-push.sh` fast-forwards the folder the session started in to `origin/main`. It does so only when that folder is on `main`, its tracked files are clean and the update is a pure fast-forward. After a fast-forward it starts `scripts/sync-deps.mjs`, which runs `npm ci` when `node_modules` is out of step with `package-lock.json`. It logs to `.claude/main-ff.log`.
+
+## Credit
+
+Four agent names (and the starting idea for them) come from public packs: affaan-m/ECC (MIT) and Anthropic's pr-review-toolkit (Apache-2.0); the text here is this repo's own.

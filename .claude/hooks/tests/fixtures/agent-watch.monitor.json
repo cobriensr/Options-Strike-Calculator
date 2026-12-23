@@ -1,0 +1,1 @@
+{"_synthetic":"Made-up payload shaped like a PostToolUse call of the Monitor tool. Every value is invented; the reminder hook reads only tool_name and stays silent for this tool.","hook_event_name":"PostToolUse","tool_name":"Monitor","tool_input":{"description":"watch the example agent"},"tool_response":{"taskId":"b5555555"}}

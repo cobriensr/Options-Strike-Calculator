@@ -198,7 +198,7 @@ Do NOT guess table names or column names. Each compute helper queries
 a table written by an existing cron; confirm actual shape:
 
 ```
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 .venv/bin/python -c "
 import os, psycopg2
 from dotenv import load_dotenv

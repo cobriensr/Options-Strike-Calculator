@@ -138,7 +138,7 @@ Not decided by the owner (my calls, open to change): the waiver phrase, the two-
 - **Where:** `.claude/state/spec-reviews.tsv` in the main folder, `F:/dev/strike-calculator`. Sessions started there run their hooks from `$CLAUDE_PROJECT_DIR/.claude/hooks/`, including sessions that move into a worktree with a Bash `cd`, so one log covers all worktrees.
   - The hooks find it from their own location: `<hooks dir>/../state/spec-reviews.tsv`.
   - The pre-commit check finds it from `git rev-parse --git-common-dir`, resolved against the current directory: it prints a relative `.git` in the main folder and an absolute path in a worktree. Its parent is the main folder.
-  - `.claude/` is gitignored, so the log is in no public history. The local `.claude` history's exclude file starts with `/*` and un-ignores only a few folders; `state/` stays untracked as long as nobody adds `!/state/`.
+  - `.claude/state/` is gitignored (the `.gitignore` block for `.claude/` un-ignores only the tracked folders and files, and not this one), so the log is in no public history. The local `.claude` history's exclude file starts with `/*` and un-ignores only a few folders; `state/` stays untracked as long as nobody adds `!/state/`.
 - **Format:** one event per line, six tab-separated fields: `epoch  event  session  agent  key  path`. Unused fields are `-`.
   - `epoch`: Unix seconds, from bash's `printf '%(%s)T' -1`.
   - `key`: `specs/<file>.md` or `plans/<file>.md`. The same doc keeps its key across worktrees and after it lands on main. Both folders are flat, and file names use `[A-Za-z0-9._-]`.
@@ -318,13 +318,16 @@ Each new hook is a `command` hook on `"$CLAUDE_PROJECT_DIR"/.claude/hooks/<scrip
 
 - **Hooks constrain actions, not thinking.** The gate proves a reviewer ran; it can't prove its findings were settled.
 - **A deliberate workaround still works.** Each one leaves a trace in the transcript or the local `.claude` history, and every waiver shows the owner a `systemMessage`. The aim is that a skip is never silent.
-  - The known workarounds are listed in `spec-review-guard.sh`'s header comment, local-only in `.claude/`.
+  - The owner keeps the list of known workarounds in local notes that aren't published; `spec-review-guard.sh`'s header points at them.
   - They aren't listed here, by owner decision on 2026-11-21: this doc is public, and every session reads it.
 
 - **A reviewer stopped mid-run** may still fire SubagentStop and count as done. That isn't known; the probe saw only normal ends.
 - **A hook that times out** doesn't block: Claude stops, or the tool runs, as normal. The bash-only scripts and 30 s timeouts make this rare, and the pre-commit check backs up the Stop gate.
 - **A doc created with Edit, or by a shell command,** gets no `write` line and no Stop block. Only the pre-commit check sees it.
-- **A session started inside a worktree folder** has no project hooks: that worktree's `.claude/` holds only `skills/`. A session moved there with `/cd` may be the same; the docs say so, but it is untested. EnterWorktree and a Bash `cd` keep the hooks (Facts). Such a session gets no Stop gate, no guard and no deny rule. The env guards are missing too, since they live in the same settings file. This has happened twice, both on 2026-10-29. Its writes aren't recorded, it can't record a waiver, and its spec commits are blocked by the pre-commit check. The owner can waive from a main-folder session, or commit from their own terminal.
+- **A session started inside a worktree folder** runs that worktree's own `.claude/`, which depends on the commit the worktree was cut from:
+  - **A commit that tracks `.claude/`** (`2026-12-20-publish-claude-tooling-design.md` published it) gives the worktree the hooks and `settings.json`, with the deny rule and the env guards. It has no `state/`, which is gitignored. The hooks find the log from their own location, `<hooks dir>/../state/spec-reviews.tsv`, so they look for it in the worktree, where the folder doesn't exist. `srl_append` then writes nothing and says `spec-review gate: no state folder at <dir>` on stderr, the Stop gate returns without checking, and the waiver hook tells the owner the waiver was NOT recorded. The session's writes aren't recorded and it can't record a waiver.
+  - **An older commit** leaves that worktree's `.claude/` with only `skills/`: no hooks at all, so no Stop gate, no guard, no deny rule and no env guards. This happened twice, both on 2026-10-29, before `.claude/` was published.
+  - **Either way,** the pre-commit check still reads the main folder's log, so the session's spec commits are blocked until the doc has a review or a waiver there. A session moved into a worktree with `/cd` may be the same; the docs say so, but it is untested. EnterWorktree and a Bash `cd` keep the hooks (Facts). The owner can waive from a main-folder session, or commit from their own terminal.
 - **Renaming a reviewed doc** makes the new name an added doc with no log lines, so its commit needs a waiver.
 - **A Write that only records status** on a doc from an earlier session counts as a new write and asks for a review. Status edits should use Edit; otherwise the owner waives it.
 - **Appends from concurrent sessions** are assumed not to interleave, since each is one short line. That isn't tested on Cygwin bash.

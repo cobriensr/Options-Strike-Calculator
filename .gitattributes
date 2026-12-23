@@ -13,8 +13,9 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 
-# Git hooks run under sh: a CRLF checkout breaks the shebang
+# Git hooks and Claude Code hooks run under sh or bash: a CRLF checkout breaks the shebang
 .githooks/* text eol=lf
+.claude/**/*.sh text eol=lf
 
 # Mark generated files
 package-lock.json linguist-generated=true

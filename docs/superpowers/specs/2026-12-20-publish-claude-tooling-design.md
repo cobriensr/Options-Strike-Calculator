@@ -17,6 +17,8 @@ Owner decision, 2026-12-20: the repo is part of a job search, and the agent harn
 - Local state and logs: `state/`, `main-ff.log`, `worktree-prune.log`, `settings.local.json` and its backups, `settings.json.bak-*`, `projects/`, `docs/`, `scheduled_tasks.lock`, `RISK_REPORT.txt`.
 - The spec-review gate's list of known workarounds. Owner decision 2026-11-21 (`2026-11-21-spec-review-gate-design.md`, "Known limits") keeps it out of public files, so it moves to a local-only file (Task 2.0).
 
+**As built (2026-12-23):** by owner decision the same day, no-verify-guard.sh's accepted-gap lists and the test cases that pin them also stay out: they live in the main folder's `.claude/hooks/KNOWN-WORKAROUNDS.local.md` and a local-only test, and the ignore pattern under hooks became `.claude/hooks/**/*.local.*`. Lines below that call the header's gap list local-only, or name `hooks/*.local.md`, describe the plan as first written.
+
 ## Facts this rests on (read 2026-12-20 and 2026-12-21)
 
 - **`.gitignore`** ignores `.claude/*` and un-ignores only `skills/periscope` (the block under the "# Claude" comment).

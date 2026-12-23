@@ -155,7 +155,7 @@ The user is fully aware of these caveats and chose to ship this as a discretiona
 
 ### Goal
 
-After every trading day, the user drops a new `2026-MM-DD-trades.parquet` into `/Users/charlesobrien/Desktop/Bot-Eod-parquet/`. Another agent (or future Claude session) needs to be able to:
+After every trading day, the user drops a new `2026-MM-DD-trades.parquet` into `/Users/someone/Desktop/Bot-Eod-parquet/`. Another agent (or future Claude session) needs to be able to:
 
 1. Re-run the trigger detection on the full extended dataset
 2. Re-validate the cheap-call-PM RE-LOAD selection rule still holds
@@ -171,9 +171,9 @@ Write step-by-step instructions for a fresh agent to pick up the analysis. Must 
 
 ## Prerequisites
 
-- Repo at /Users/charlesobrien/Documents/Workspace/strike-calculator
+- Repo at /Users/someone/Documents/Workspace/strike-calculator
 - Python venv at ml/.venv (use ml/.venv/bin/python explicitly)
-- New parquet file dropped into /Users/charlesobrien/Desktop/Bot-Eod-parquet/2026-MM-DD-trades.parquet
+- New parquet file dropped into /Users/someone/Desktop/Bot-Eod-parquet/2026-MM-DD-trades.parquet
 
 ## Pipeline (sequential — each step depends on prior)
 

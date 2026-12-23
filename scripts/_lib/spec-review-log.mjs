@@ -5,11 +5,11 @@
  * is. Pure: nothing here reads a file or runs git.
  *
  * The log is <.claude>/state/spec-reviews.tsv, one event per line, written by
- * the bash hooks in .claude/hooks/ (local-only: that folder is not in the
- * repo). Six tab-separated fields: epoch event session agent key path, with
- * "-" for a field an event doesn't use. The check reads only `start`, `done`
- * and `waive`; the hooks also write `write`, `block`, `release`, `ask` and
- * `announced`, which parseLog keeps and `unreviewed` ignores.
+ * the bash hooks in .claude/hooks/. Six tab-separated fields: epoch event
+ * session agent key path, with "-" for a field an event doesn't use. The check
+ * reads only `start`, `done` and `waive`; the hooks also write `write`,
+ * `block`, `release`, `ask` and `announced`, which parseLog keeps and
+ * `unreviewed` ignores.
  * Design: docs/superpowers/specs/2026-11-21-spec-review-gate-design.md, "The
  * pre-commit backstop".
  *

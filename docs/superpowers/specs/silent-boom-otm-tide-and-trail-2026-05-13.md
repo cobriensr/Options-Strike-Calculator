@@ -38,7 +38,7 @@ Lottery already has the column but is only populated 2026-05-04+ for the all-in 
 - `api/__tests__/db.test.ts` — add migration id + expected mock sequence
 - `api/cron/detect-silent-boom.ts` — fetch `source='market_tide_otm'` flow rows alongside the existing `market_tide` fetch, mirror the binary-search `lookupAt()` pattern, store on insert
 - `api/cron/detect-lottery-fires.ts` — confirm the INSERT path actually writes `mkt_tide_otm_diff` (it queries it at line 492; verify it ends up on the inserted row). Patch if missing.
-- `scripts/backfill_otm_tide_on_alerts.py` — new script. For each existing `silent_boom_alerts` and `lottery_finder_fires` row missing one or both fields, look up the latest `flow_data` row of each source at or before `bucket_ct`, compute `ncp - npp`, write. Idempotent (skip if already populated). Per [feedback_batched_inserts.md](../../.claude/projects/-Users-charlesobrien-Documents-Workspace-strike-calculator/memory/feedback_batched_inserts.md) → batch UPDATEs at 500/query.
+- `scripts/backfill_otm_tide_on_alerts.py` — new script. For each existing `silent_boom_alerts` and `lottery_finder_fires` row missing one or both fields, look up the latest `flow_data` row of each source at or before `bucket_ct`, compute `ncp - npp`, write. Idempotent (skip if already populated). Per [feedback_batched_inserts.md](../../.claude/projects/-Users-someone-Documents-Workspace-strike-calculator/memory/feedback_batched_inserts.md) → batch UPDATEs at 500/query.
 
 **Verification**:
 
@@ -47,7 +47,7 @@ Lottery already has the column but is only populated 2026-05-04+ for the all-in 
 - Sample-check 3 fires manually: confirm the backfilled value matches a hand-computed point-in-time lookup against `flow_data`
 - Re-run the direction gate analysis from this session against the OTM variant. Compare optimal T and lift vs all-in. Pick the better signal per detector → feeds Phase 4.
 
-**Prod deploy ordering** (OWNER_SECRET is empty in prod per [feedback_owner_secret_empty_in_prod](../../.claude/projects/-Users-charlesobrien-Documents-Workspace-strike-calculator/memory/feedback_owner_secret_empty_in_prod.md) — migrations require direct psql):
+**Prod deploy ordering** (OWNER_SECRET is empty in prod per [feedback_owner_secret_empty_in_prod](../../.claude/projects/-Users-someone-Documents-Workspace-strike-calculator/memory/feedback_owner_secret_empty_in_prod.md) — migrations require direct psql):
 
 1. Apply migration #149 in prod via psql FIRST (`ALTER TABLE silent_boom_alerts ADD COLUMN IF NOT EXISTS mkt_tide_otm_diff NUMERIC;` + `INSERT INTO schema_migrations (id, description, applied_at) VALUES (149, '...', NOW()) ON CONFLICT (id) DO NOTHING;`)
 2. THEN merge / deploy the detector patch. If the order is reversed, the next `detect-silent-boom` cron run will fail on `column "mkt_tide_otm_diff" does not exist`.

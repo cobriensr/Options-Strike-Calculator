@@ -20,7 +20,7 @@ request, split-by-day) into year-partitioned Parquet at
 
 ## Input
 
-- **Source:** `/Users/charlesobrien/Downloads/GLBX-20260419-FKLLGNVWNP/`
+- **Source:** `/Users/someone/Downloads/GLBX-20260419-FKLLGNVWNP/`
   - 315 daily files: `glbx-mdp3-YYYYMMDD.tbbo.dbn.zst` (300KB-27MB each, ~5GB total)
   - One `condition.json` for degraded-day tracking
 - **Schema:** `tbbo` (CME Globex, `GLBX.MDP3` dataset)
@@ -176,7 +176,7 @@ Required cases:
 
 - `.venv/bin/python -m src.tbbo_convert --dbn-dir ... --out ... --condition ...`
   runs successfully against the real input at
-  `/Users/charlesobrien/Downloads/GLBX-20260419-FKLLGNVWNP/`.
+  `/Users/someone/Downloads/GLBX-20260419-FKLLGNVWNP/`.
 - `ml/data/archive/tbbo/year=2025/part.parquet` and `year=2026/part.parquet`
   exist and contain non-zero rows.
 - `ml/data/archive/symbology.parquet` now contains entries for ES*

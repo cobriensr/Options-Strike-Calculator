@@ -49,7 +49,7 @@ Each phase is independently shippable. Per-phase loop per `feedback_per_phase_lo
 
 **Goal:** lock the "large block" definition and the universe filter against the 93-day full-tape parquet archive BEFORE any TypeScript is written.
 
-**Method:** `scripts/late_day_bto_audit.py` (new) — walks every parquet file in `/Users/charlesobrien/Desktop/Eod-Full-Tape-parquet/`, filters to 13:00–15:00 CT trades on 1–3 DTE contracts in the candidate universe, sweeps thresholds on `(size, premium, ask_pct, vol_oi)`, and reports daily fire-density + how many fires correspond to the manual anchor cases the user remembers (SPXW 7300P 2026-05-15 must be in the set; ideally a handful of comparable historical cases the user identifies during scoping).
+**Method:** `scripts/late_day_bto_audit.py` (new) — walks every parquet file in `/Users/someone/Desktop/Eod-Full-Tape-parquet/`, filters to 13:00–15:00 CT trades on 1–3 DTE contracts in the candidate universe, sweeps thresholds on `(size, premium, ask_pct, vol_oi)`, and reports daily fire-density + how many fires correspond to the manual anchor cases the user remembers (SPXW 7300P 2026-05-15 must be in the set; ideally a handful of comparable historical cases the user identifies during scoping).
 
 **Outputs to produce before implementation:**
 
@@ -251,7 +251,7 @@ Surfaces alerts in the dashboard. Single feed, status pills.
 
 ## Thresholds / constants to tune in Phase 0
 
-All locked into `LATE_DAY_BTO_SPEC_V1` before Phase 1 implementation per `feedback_tune_before_ship`. Tuning script: `scripts/late_day_bto_audit.py` (new), data: `/Users/charlesobrien/Desktop/Eod-Full-Tape-parquet/` (93 days, 2026-01-02 → 2026-05-15 inclusive).
+All locked into `LATE_DAY_BTO_SPEC_V1` before Phase 1 implementation per `feedback_tune_before_ship`. Tuning script: `scripts/late_day_bto_audit.py` (new), data: `/Users/someone/Desktop/Eod-Full-Tape-parquet/` (93 days, 2026-01-02 → 2026-05-15 inclusive).
 
 | Constant                | Initial guess                               | What Phase 0 outputs                                                |
 | ----------------------- | ------------------------------------------- | ------------------------------------------------------------------- |

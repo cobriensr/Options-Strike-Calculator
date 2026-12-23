@@ -228,9 +228,10 @@ export default [
       // JS checks, so CI's ESLint must skip them as the local gate does.
       'ml',
       'pine',
-      // Gitignored local Claude Code config (only periscope skill markdown is
-      // tracked). Local-only scripts there, such as hook tests, would
-      // otherwise fail the gate in the main checkout but never in CI.
+      // Claude Code tooling: agents, hooks, scripts, settings and the periscope
+      // skill are tracked, but they sit outside every tsconfig and run on
+      // their own (the README there says how to run their tests), so ESLint
+      // skips them. Other .claude/ files are gitignored.
       '.claude',
       // Gitignored superpowers working files (subagent handoffs, review
       // scratch). Sessions leave .mjs scripts there that fail lint.

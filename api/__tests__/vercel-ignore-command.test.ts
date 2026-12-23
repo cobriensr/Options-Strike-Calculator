@@ -115,8 +115,8 @@ beforeAll(() => {
   commit('base', { 'api/handler.ts': 'v1\n', 'docs/notes.md': 'v1\n' });
   commit('api-change', { 'api/handler.ts': 'v2\n' });
   commit('docs-change', { 'docs/notes.md': 'v2\n' });
-  // HEAD: touches only ignored paths (docs/ is covered by docs-change above)
-  // and nothing deployable.
+  // Touches only ignored paths (docs/ is covered by docs-change above) and
+  // nothing deployable.
   commit('ignored-only', {
     'sidecar/app.py': 'x\n',
     'ml/model.py': 'x\n',
@@ -125,6 +125,13 @@ beforeAll(() => {
     'scripts/backfill.mjs': 'x\n',
     'pine/study.pine': 'x\n',
     'README.md': 'x\n',
+  });
+  // HEAD: touches only .claude/ (agents, hooks, scripts, settings), which
+  // Vercel's build never reads. Non-.md files, so `':!*.md'` can't skip it.
+  commit('claude-only', {
+    '.claude/hooks/guard.sh': 'x\n',
+    '.claude/scripts/tool.mjs': 'x\n',
+    '.claude/settings.json': '{}\n',
   });
 }, LOAD_TIMEOUT);
 
@@ -150,7 +157,11 @@ describe('vercel.json ignoreCommand', { timeout: LOAD_TIMEOUT }, () => {
     expect(runIgnoreCommand(sha['api-change'])).toBe(0);
   });
 
-  it('skips a same-commit redeploy (previous SHA equals HEAD)', () => {
+  it('skips a push that touches only .claude/', () => {
     expect(runIgnoreCommand(sha['ignored-only'])).toBe(0);
+  });
+
+  it('skips a same-commit redeploy (previous SHA equals HEAD)', () => {
+    expect(runIgnoreCommand(sha['claude-only'])).toBe(0);
   });
 });

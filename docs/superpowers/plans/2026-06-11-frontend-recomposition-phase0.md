@@ -70,7 +70,7 @@ Then DELETE the old `:root` copies (lines 85-91):
 - [ ] **Step 2: Global named-size cascade rename.** Order is load-bearing — run exactly in this sequence (later renames must not re-match earlier outputs):
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 # 1. text-xl (20px) -> text-display (22px)
 grep -rl --include='*.tsx' --include='*.ts' -E '(^|[^-\w])text-xl([^-\w]|$)' src e2e | xargs -I{} perl -pi -e 's/(?<![-\w])text-xl(?![-\w])/text-display/g' {}
 # 2. text-lg (18px) -> text-xl (16px)
@@ -138,7 +138,7 @@ Zero rendering change: each `text-[Npx]` whose `N` is on the scale becomes the n
 - [ ] **Step 1: Run the renames** (order irrelevant — names and arbitrary values are disjoint):
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 for pair in '8:2xs' '10:xs' '11:sm' '13:md' '15:lg' '16:xl' '22:display'; do
   px="${pair%%:*}"; name="${pair##*:}"
   grep -rl --include='*.tsx' --include='*.ts' "text-\[${px}px\]" src e2e | xargs -I{} perl -pi -e "s/text-\[${px}px\]/text-${name}/g" {}
@@ -177,7 +177,7 @@ Off-scale strays (7/9/12/14/17/18/20px) snap to the nearest scale step. Scope pe
 - [ ] **Step 1: Run the snaps over the scoped paths**
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 SCOPE="src/components/ui src/utils/ui-utils.ts src/components/DateTimeSection.tsx src/components/SpotPriceSection.tsx src/components/AdvancedSection.tsx src/components/PreMarketInput.tsx src/components/MarketRegimeSection.tsx src/components/ResultsSection.tsx src/components/DeltaStrikesTable.tsx src/components/ThetaDecayChart.tsx src/components/VIXRegimeCard.tsx src/components/RvIvCard.tsx src/components/DollarField.tsx src/components/ParameterSummary.tsx src/components/DateLookupSection.tsx src/components/VixUploadSection.tsx src/components/PinRiskAnalysis.tsx src/components/IVInputSection src/components/IronCondorSection src/components/BWBSection src/components/HedgeSection src/components/RiskCalculator src/components/BWBCalculator src/components/FuturesCalculator src/components/VIXRangeAnalysis src/components/VIXTermStructure src/components/VixRegimeBanner src/components/DeltaRegimeGuide src/components/OpeningRangeCheck src/components/SettlementCheck src/components/PreTradeSignals"
 for pair in '7:2xs' '9:xs' '12:sm' '14:md' '17:xl' '18:lg' '20:display'; do
   px="${pair%%:*}"; name="${pair##*:}"
@@ -522,7 +522,7 @@ A vitest file that scans `src/components` and fails when (a) a non-allowlisted f
 - [ ] **Step 1: Generate the initial allowlists** (run, capture output):
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 grep -rl --include='*.tsx' --include='*.ts' -E '(^|[^-\w])(bg|text|border|ring|fill|stroke|from|to|accent|shadow)-(neutral|slate|zinc|gray|stone|sky|rose|amber|emerald|green|red|blue|fuchsia|orange|purple|violet|cyan|teal|yellow|lime|indigo|pink)-\d' src/components | sort
 grep -rl --include='*.tsx' --include='*.ts' -E 'text-\[(7|9|12|14|17|18|20|24|28)px\]' src/components | sort
 ```

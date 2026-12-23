@@ -111,7 +111,7 @@ Dense for SPX/SPY/QQQ/NDX/NDXP (every minute populated). Forward-fill within the
 ```python
 # Total disk usage
 import subprocess
-subprocess.run(["du", "-sh", "/Users/charlesobrien/.flow-archive-cache"])
+subprocess.run(["du", "-sh", "/Users/someone/.flow-archive-cache"])
 
 # Drop everything
 clear_cache()

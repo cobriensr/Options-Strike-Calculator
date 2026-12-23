@@ -1,6 +1,6 @@
 # Weekly improvement loop (2026-11-04)
 
-Phase 8 of `skill-cleanup-2026-10-28.md`. **Scope approved by the owner on 2026-11-04 (about 14:15 CT), with the default pick on all four decisions below.** All 5 phases were built by 2026-11-06. The tool, the `/weekly-review` skill and the SessionStart reminder are local-only under `.claude/`, recorded in its history repo. How to run it and its limits are in `.claude/scripts/weekly-review/README.md`.
+Phase 8 of `skill-cleanup-2026-10-28.md`. **Scope approved by the owner on 2026-11-04 (about 14:15 CT), with the default pick on all four decisions below.** All 5 phases were built by 2026-11-06. The tool and the SessionStart reminder were local-only under `.claude/` when built; they are now published with the rest of `.claude/scripts/` (`2026-12-20-publish-claude-tooling-design.md`). The `/weekly-review` skill stays local-only, recorded in the `.claude` history repo. How to run it and its limits are in `.claude/scripts/weekly-review/README.md`.
 
 ## Goal
 
@@ -41,7 +41,7 @@ The rule-efficacy check is the one the audit lacked. It would have flagged all f
 
 ## Phases
 
-1. **Re-home the miners.** The audit's transcript-mining scripts lived in a session temp folder. Move them into `.claude/scripts/weekly-review/` (local-only, recorded in the `.claude` local history repo, never in the public repo). Make the parser tolerant of Claude Code transcript format changes: skip unknown record types and log a count of them. About half a day.
+1. **Re-home the miners.** The audit's transcript-mining scripts lived in a session temp folder. Move them into `.claude/scripts/weekly-review/` (local-only as scoped on 2026-11-04, recorded in the `.claude` local history repo, never in the public repo; the scripts were published later, with the rest of `.claude/`). Make the parser tolerant of Claude Code transcript format changes: skip unknown record types and log a count of them. About half a day.
 2. **Signals 1–5 as a report.** Stalls, corrections, repeats, flaky tests and model use, with tests on fixture transcripts. About a day.
 3. **Rule efficacy.** Read each memory file's `modified` date and each CLAUDE.md rule's date from `git log -L`, pair it with a matcher for its target behaviour, and compare before and after. Start with the 10 newest rules. About a day.
 4. **Proposals and the approval flow.** Generate diffs, write the proposals file, and add a `/weekly-review` skill that runs the miners and walks the owner through the proposals one at a time. About half a day.
@@ -86,7 +86,7 @@ At the first run the transcripts covered 2026-09-30 to 10-05 and from the evenin
 
 ## Decisions (owner, 2026-11-04 about 14:15 CT: all defaults)
 
-1. **Where the miners live: `.claude/scripts/weekly-review/` (local only).** Not `scripts/` in the public repo, though the code itself quotes nothing private.
+1. **Where the miners live: `.claude/scripts/weekly-review/`.** Not `scripts/` in the public repo. They were local only when this was decided; `2026-12-20-publish-claude-tooling-design.md` publishes them with the rest of `.claude/scripts/`. The code itself quotes nothing private.
 2. **Cadence: manual `/weekly-review`, plus a SessionStart reminder when the last report is over 7 days old.** No scheduled job: the alternative, a weekly Windows Task Scheduler job running `claude -p` headless, was not chosen.
 3. **Report format: Markdown in `docs/tmp/weekly-review/<date>/`.** Not a private Artifact page with charts.
 4. **The flaky-test signal includes `gh run list` CI history, when it takes under 1 minute.**

@@ -172,7 +172,7 @@ def test_constants_match_spec():
 - [ ] **Step 3: Run the test to verify imports work**
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 ml/.venv/bin/python -m pytest ml/tests/test_periscope_gamma_wall_lib.py -v
 ```
 
@@ -913,7 +913,7 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run the scaffold (read-only sanity check)**
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 ml/.venv/bin/python ml/src/periscope_eda/05_gamma_wall_reversal.py
 ```
 
@@ -1824,7 +1824,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 - [ ] **Step 1: Clean re-run of everything**
 
 ```bash
-cd /Users/charlesobrien/Documents/Workspace/strike-calculator
+cd /Users/someone/Documents/Workspace/strike-calculator
 rm -f ml/exports/gamma_wall_events.csv ml/plots/periscope-eda/gamma_wall_*.png ml/plots/periscope-eda/magnet_*.png ml/plots/periscope-eda/charm_*.png
 ml/.venv/bin/python -m pytest ml/tests/test_periscope_gamma_wall_lib.py -v
 ml/.venv/bin/python ml/src/periscope_eda/05_gamma_wall_reversal.py

@@ -34,7 +34,7 @@
 - **Verification:** `npm run review`, run in the FOREGROUND with a long timeout (≥ 600000 ms), never backgrounded. It must be fully green before you commit.
 - **Commits:**
   - One commit per task, conventional style (`fix(scope): Sentence case summary`).
-  - Write the message to your own scratch subdir: `C:\Users\Charlie\AppData\Local\Temp\claude\f--dev-strike-calculator\5fdfa02f-666f-452a-8c03-98198eab16bc\scratchpad\<task-id>\commit.txt`. Print it, then `git add <explicit files> && git commit -F <file>` in one call.
+  - Write the message to your own scratch subdir: `C:\Users\someone\AppData\Local\Temp\claude\f--dev-strike-calculator\77777777-7777-7777-7777-777777777777\scratchpad\<task-id>\commit.txt`. Print it, then `git add <explicit files> && git commit -F <file>` in one call.
   - End messages with `Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>`.
   - Never `--amend`, `checkout --`, `restore`, `reset`, `stash` or `rm`. Do not push; the controller integrates.
 - Do not dispatch subagents.

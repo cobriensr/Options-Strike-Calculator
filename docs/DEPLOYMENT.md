@@ -17,10 +17,10 @@ Pushing to `main` deploys. Vercel builds the push unless the ignore command (bel
 **Ignore command** (`vercel.json` `ignoreCommand`):
 
 ```sh
-BASE="$VERCEL_GIT_PREVIOUS_SHA"; [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null || exit 1; git diff --quiet "$BASE" HEAD -- ':!sidecar' ':!ml' ':!uw-stream' ':!nightly' ':!docs' ':!scripts' ':!pine' ':!*.md' || exit 1
+BASE="$VERCEL_GIT_PREVIOUS_SHA"; [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null || exit 1; git diff --quiet "$BASE" HEAD -- ':!sidecar' ':!ml' ':!uw-stream' ':!nightly' ':!docs' ':!scripts' ':!pine' ':!.claude' ':!*.md' || exit 1
 ```
 
-It diffs `HEAD` against the last deployed commit. If the only changes are under `sidecar/`, `ml/`, `uw-stream/`, `nightly/`, `docs/`, `scripts/` or `pine/`, or are `*.md` files, the build is skipped. If that commit is unset or not in the clone, it builds.
+It diffs `HEAD` against the last deployed commit. If the only changes are under `sidecar/`, `ml/`, `uw-stream/`, `nightly/`, `docs/`, `scripts/`, `pine/` or `.claude/` (which the build never reads), or are `*.md` files, the build is skipped. If that commit is unset or not in the clone, it builds.
 
 **Long-running functions** (`vercel.json` `functions` sets `maxDuration` for 25 functions; the rest use the platform default):
 

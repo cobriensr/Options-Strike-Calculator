@@ -76,7 +76,7 @@ Execute implementation plans with `superpowers:subagent-driven-development`. Thi
 - **Skill templates' reviewers run as `code-reviewer`.** When a skill's template dispatches a reviewer as `general-purpose`, dispatch it with `subagent_type: code-reviewer`, the template's prompt and the template's model. Why: `general-purpose` can edit the code it reviews; `code-reviewer` can't.
 - **Dispatch a read-only agent without a `name`.** A hook refuses a named one.
 
-Implementer and reviewer briefs carry scope only (goal, files, constraints, acceptance); standing rules live in the `implementer`, `verifier` and `code-reviewer` agent definitions in `.claude/agents/` (local-only), so dispatch to the matching agent and don't repeat them in the brief.
+Implementer and reviewer briefs carry scope only (goal, files, constraints, acceptance); standing rules live in the `implementer`, `verifier` and `code-reviewer` agent definitions in `.claude/agents/`, so dispatch to the matching agent and don't repeat them in the brief.
 
 - **Cite what you read.** A claim about current code that the work rests on names the file and symbol you read this session, or says `unverified`. For "nothing else does X", give the search and its folders. Why: two briefs stated what a function writes without opening it.
 - **Settle every claim an implementer calls `unverified` before you push its work.** A hook blocks an `implementer`'s edits until it has listed the claims its task rests on, each with what it opened to check it. `unverified` is for one it can't check, such as a claim about production data.
@@ -192,7 +192,7 @@ Prettier and ESLint run in the gate. These are the rules to know while writing:
 
 ### Anti-patterns the reviewer rejects (R1–R7)
 
-Checkable text lives in `.claude/agents/code-reviewer.md` (local-only); rationale and the audit in `docs/superpowers/specs/llm-antipattern-audit-2026-09-08.md`. Short form:
+Checkable text lives in `.claude/agents/code-reviewer.md`; rationale and the audit in `docs/superpowers/specs/llm-antipattern-audit-2026-09-08.md`. Short form:
 
 - **R1** Module-level state in `api/` persists across requests (Fluid Compute). Cap it or evict on write (a read-time TTL is not a bound), drop in-flight markers on rejection. No derived or prop-mirrored `useState`; every subscribing or polling effect returns a cleanup.
 - **R2** Secrets compare via `secretEquals` / `bearerMatches`; crypto only from `node:crypto`. No hand-rolled hashing, signing, tokens, or copied compare blocks. A service split carries its auth gate.
@@ -210,7 +210,7 @@ Never edit `.env*` files with Claude. Never commit secrets.
 
 ## Deployment
 
-- **Pushing to `main` deploys.** Vercel (Fluid Compute, Node 24) skips a push that only changes `sidecar/`, `uw-stream/`, `nightly/`, `ml/`, `scripts/`, `pine/`, `docs/` or `*.md` files. A Railway service redeploys when a file under its watch paths changes.
+- **Pushing to `main` deploys.** Vercel (Fluid Compute, Node 24) skips a push that only changes `sidecar/`, `uw-stream/`, `nightly/`, `ml/`, `scripts/`, `pine/`, `docs/`, `.claude/` or `*.md` files. A Railway service redeploys when a file under its watch paths changes.
 - **Push `uw-stream/` changes early in the CME futures break: 16:00–16:45 CT on a weekday, or from Friday 16:00 to Sunday 16:45 CT** (owner rule, 2026-12-22). A redeploy drops every socket, and outside the break it leaves a short futures bar. The deploy lands a few minutes after the push, so the window ends 15 minutes before the 17:00 reopen. Any file under `uw-stream/` redeploys it, a README included. A fix for a broken live feed goes out at once. A pre-push hook enforces it.
 - **Push `sidecar/` changes after 15:00 CT**, because a redeploy briefly takes Take-It scoring down.
 - **Push a change to a `nightly` watch path after 15:00 CT and outside 07:15–12:30 UTC**, because a redeploy can kill a run. Easy to miss: the watch paths (listed in `nightly/README.md`) include ordinary-looking files under `scripts/` and `ml/src/`. A pre-push hook enforces only the UTC window.

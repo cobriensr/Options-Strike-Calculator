@@ -47,7 +47,7 @@ walk-forward against the live `ws_gamma_setup_fires` table and update
 `EXPECTED_EDGE_PTS` in `api/_lib/gamma-stats.ts` if expectations drift.
 
 **Author:** Charlie + Claude (overnight 2026-05-20 → 21 research session, shipped 2026-05-23)
-**Reference:** [project_gamma_node_rejection_signal.md](../../../../.claude/projects/-Users-charlesobrien-Documents-Workspace-strike-calculator/memory/project_gamma_node_rejection_signal.md) for full analytical history (30+ hypotheses, 20+ scripts, full validation chain)
+**Reference:** [project_gamma_node_rejection_signal.md](../../../../.claude/projects/-Users-someone-Documents-Workspace-strike-calculator/memory/project_gamma_node_rejection_signal.md) for full analytical history (30+ hypotheses, 20+ scripts, full validation chain)
 
 ## Goal
 
@@ -361,4 +361,4 @@ Color mapping for warnings:
 
 ## Validation done
 
-See [project_gamma_node_rejection_signal.md](../../../../.claude/projects/-Users-charlesobrien-Documents-Workspace-strike-calculator/memory/project_gamma_node_rejection_signal.md) for the full 30+ hypothesis validation chain. The composite framework survived walk-forward; the per-DOW labels are derived from the actual statistical edge in our 82-day sample (2026-02-27 → 2026-05-19).
+See [project_gamma_node_rejection_signal.md](../../../../.claude/projects/-Users-someone-Documents-Workspace-strike-calculator/memory/project_gamma_node_rejection_signal.md) for the full 30+ hypothesis validation chain. The composite framework survived walk-forward; the per-DOW labels are derived from the actual statistical edge in our 82-day sample (2026-02-27 → 2026-05-19).

@@ -38,7 +38,7 @@ hypothesis confirmation into the analysis.
 
 ## Source data on hand
 
-- **Options trades parquet** — `/Users/charlesobrien/Desktop/Bot-Eod-parquet/`
+- **Options trades parquet** — `/Users/someone/Desktop/Bot-Eod-parquet/`
   - 15 files, ~10.3M rows/day, 30 cols
   - Cols include: `executed_at` (UTC µs), `underlying_symbol`, `side`
     (bid/ask = tape-side aggression), `strike`, `option_type`,

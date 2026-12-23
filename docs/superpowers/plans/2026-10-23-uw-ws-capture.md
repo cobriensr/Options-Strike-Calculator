@@ -25,7 +25,7 @@
   - One handler instance serves every channel mapped to its class.
   - For a stateful aggregator, follow the pattern in `uw-stream/src/handlers/futures_trades.py`. DB helpers are `uw-stream/src/db.py`: `bulk_insert_ignore_conflict` and `bulk_upsert_replace`. Dedupe and sort a batch by conflict key before an upsert (see `gex_strike_expiry.py:211-247`).
 - **Registry:** `uw-stream/src/channel_registry.py` holds `EXACT_CHANNEL_NAMES`, `PREFIX_CHANNEL_NAMES`, `SHORTHAND_CHANNELS`, and the lazy `handler_class_for_channel` maps. `is_known_channel_token` must accept every new token.
-- **NEVER open a UW websocket from this machine.** A token connected from more than one machine drops production sockets. Validate payload shapes from the saved docs (`C:\Users\Charlie\AppData\Local\Temp\claude\f--dev-strike-calculator\5fdfa02f-666f-452a-8c03-98198eab16bc\scratchpad\uw-docs\ws\channels\*.md`) and by re-fetching `https://api.unusualwhales.com/docs/websocket/<slug>.md` with `curl -sL`.
+- **NEVER open a UW websocket from this machine.** A token connected from more than one machine drops production sockets. Validate payload shapes from the saved docs (`C:\Users\someone\AppData\Local\Temp\claude\f--dev-strike-calculator\77777777-7777-7777-7777-777777777777\scratchpad\uw-docs\ws\channels\*.md`) and by re-fetching `https://api.unusualwhales.com/docs/websocket/<slug>.md` with `curl -sL`.
 - **Prod DB:** `F:\dev\strike-calculator\.env.local` `DATABASE_URL` is PRODUCTION. SELECTs are fine. Writes only where a task says so.
 - **Migrations:**
   - Add them to `api/_lib/db-migrations.ts` (code and DB are both at id 190).

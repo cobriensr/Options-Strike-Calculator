@@ -31,11 +31,11 @@ Test whether **OTM-only net call/put premium** produces a stronger inversion-exi
 
 ## Data dependencies
 
-| Source                                                          | What we need                                | Notes                                                                      |
-| --------------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------- |
-| `/Users/charlesobrien/Desktop/Bot-Eod-parquet/*-trades.parquet` | Per-trade tape, 15 days × ~10M rows/day     | Already has `strike`, `underlying_price`, `option_type`, `side`, `premium` |
-| `lottery_finder_fires`                                          | Fire IDs + outcomes (already populated)     | No change                                                                  |
-| `net_flow_per_ticker_history`                                   | NOT used here — REST flow has no OTM filter | Existing all-strikes data stays as the baseline comparison                 |
+| Source                                                    | What we need                                | Notes                                                                      |
+| --------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------- |
+| `/Users/someone/Desktop/Bot-Eod-parquet/*-trades.parquet` | Per-trade tape, 15 days × ~10M rows/day     | Already has `strike`, `underlying_price`, `option_type`, `side`, `premium` |
+| `lottery_finder_fires`                                    | Fire IDs + outcomes (already populated)     | No change                                                                  |
+| `net_flow_per_ticker_history`                             | NOT used here — REST flow has no OTM filter | Existing all-strikes data stays as the baseline comparison                 |
 
 ---
 

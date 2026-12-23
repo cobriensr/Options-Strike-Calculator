@@ -40,9 +40,9 @@ Probed live on 2026-12-02 (Claude Code 2.1.335) with a temporary hook,
 `.claude/hooks/probe-payload.mjs`, or read from the binary, transcripts and repo as named:
 
 - **Stop** carries `background_tasks`. A running Monitor:
-  `{"id":"bzx8vgipc","type":"monitor","status":"running","description":"…","command":"…"}`, the
+  `{"id":"b77777777","type":"monitor","status":"running","description":"…","command":"…"}`, the
   `command` capped at 1000 characters with a `… [+N chars]` marker. A running subagent:
-  `{"id":"a7fe5596d04247be0","type":"subagent","status":"running",…,"agent_type":"spec-reviewer"}`
+  `{"id":"abbbbbbbbbbbbbbbb","type":"subagent","status":"running",…,"agent_type":"spec-reviewer"}`
   (22:32 probe). Task statuses in the binary: `pending | running | completed | failed | killed |
   paused`. Not yet captured: the status of a subagent sitting on a permission prompt (the live check
   does). The payload also has `session_id`, `transcript_path`, `stop_hook_active` and

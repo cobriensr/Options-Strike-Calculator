@@ -61,8 +61,8 @@ Owner decisions from 2026-10-28 are marked ★.
 
 The gate catches forgetting, not deliberate circumvention.
 
-- `git commit -n` (the short form of `--no-verify`), and abbreviated long forms git also accepts (`--no-verif`, `--no-veri`).
-- Status, 2026-12-22: `git -c core.hooksPath=… commit` was a gap here until the owner chose to close it. `no-verify-guard.sh` now also denies a one-command override of `core.hooksPath` or a `hook.*` key (`-c`, `--config-env`, the `GIT_CONFIG_*` variables). A persistent `git config` change still gets through; the hook's header lists the gaps.
+- `no-verify-guard.sh` knowingly lets some commands through. The owner keeps that list in the main folder's `.claude/hooks/KNOWN-WORKAROUNDS.local.md`, which is not published (owner decision 2026-12-23).
+- Status, 2026-12-22: `git -c core.hooksPath=… commit` was a gap here until the owner chose to close it. `no-verify-guard.sh` now also denies a one-command override of `core.hooksPath` or a `hook.*` key (`-c`, `--config-env`, the `GIT_CONFIG_*` variables).
 - Any shell command whose text contains `--no-verify` is denied, including a commit message or a search that quotes it. Leave the literal flag out of commit messages, and build it from pieces in a search.
 - Hand-editing `.githooks/pre-commit` or the marker, or setting `npm_lifecycle_event` by hand.
 - A per-file commit of a subset that doesn't build on its own. CI after push is the backstop.
@@ -120,4 +120,4 @@ None.
 
 1. Gate the owner's own commits too? **No: Claude only** (owner, 2026-10-28).
 2. Exempt docs-only commits? **No**, to match the `commit` skill. Revisit if docs commits become the main friction.
-3. Catch `git commit -n`? **No, accepted gap.** A short-flag match has false positives inside commit messages.
+3. Catch more than the literal flag? **No, accepted gap.** A looser match has false positives inside commit messages. The known gaps are in the owner's local notes (see "Accepted gaps").

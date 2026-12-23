@@ -40,7 +40,7 @@
 
 ## Facts measured for this plan (read-only, 2026-11-05)
 
-Source: prod Neon, read-only session, aggregates only. The probe scripts are in `C:/Users/Charlie/AppData/Local/Temp/claude/F--dev-strike-calculator/6426a92a-55a0-45f2-a8f7-d6176b05cfde/scratchpad/phase4-plan/` (`p1`–`p10`, `scorer.py`). That is a temp folder and may be gone; Task 1 defines the procedure in full.
+Source: prod Neon, read-only session, aggregates only. The probe scripts are in `C:/Users/someone/AppData/Local/Temp/claude/F--dev-strike-calculator/88888888-8888-8888-8888-888888888888/scratchpad/phase4-plan/` (`p1`–`p10`, `scorer.py`). That is a temp folder and may be gone; Task 1 defines the procedure in full.
 
 - **`lottery_finder_fires`:** 1,064,396 fires on 181 sessions.
   - Dates run 01-02 → 11-05. There are no fires 07-23 → 09-07 (a spec non-goal).

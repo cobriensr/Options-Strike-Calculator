@@ -19,7 +19,7 @@ manual run of `ml/experiments/lottery-net-flow-eda/exit_simulation.py`
 with `WRITE_DB=1`. That script:
 
 - Reads NBBO bid/ask from local parquet files at
-  `/Users/charlesobrien/Desktop/Bot-Eod-parquet/`.
+  `/Users/someone/Desktop/Bot-Eod-parquet/`.
 - Reads per-minute net flow from `net_flow_per_ticker_history`.
 - Writes back via `UPDATE … FROM unnest(...)`.
 

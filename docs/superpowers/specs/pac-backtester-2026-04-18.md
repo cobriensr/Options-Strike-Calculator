@@ -17,7 +17,7 @@ date: 2026-04-18
 - 2026-04-18 (v3): **Restructured into two epics.** Epic 1 delivers the research + a manual-trade journal UI in strike-calculator, ending in a human-in-the-loop manual-live trading period. Epic 2 (aws-trade-automation) is deferred and conditional on Epic 1's manual-live confirming edge. Retracted the "credential rotation" item after git-history verification showed `.env` was never committed; standard secrets-hygiene upgrade moves to Epic 2 as a non-urgent code-quality task.
 - 2026-04-18 (v4): **Minimized manual input in E1.6 journal UI.** Redesigned to a 2-tap flow per trade (direction at entry, confirm at exit). Everything else auto-derived from Databento live bars, PAC engine streaming mode, winning-config strategy rules, and L1 tick data. Added `_source` columns to `manual_trades` schema to track auto-derived vs user-override values. Added streaming-mode requirement to E1.1 so the PAC engine can produce current-bar state in <50ms for live auto-tagging.
 - 2026-04-19 (v5): **Broadened entry-trigger set from "CHoCH+ reversal only" to "CHoCH / CHoCH+ / BOS with both reversal and continuation variants."** The sweep now tests reversal entries (CHoCH family) AND continuation entries (BOS family) through the same CPCV framework. Stop-placement and exit-trigger param spaces expanded to cover continuation semantics. The strategy is no longer pre-committed to being a reversal system — the sweep decides which structure-event family has edge. Options features and cross-market gate unchanged. Single-strategy scope preserved (not multi-strategy; the "opening balance breakout / microstructure OFI / session-boundary fade" candidates explored in scoping are deferred).
-- 2026-04-19 (v6): **Data infrastructure already in place — E1.1 scope reduces accordingly.** Databento pull is _done_: `ml/data/archive/` has 16 years of OHLCV-1m (456 MB, year-partitioned parquet) + ~1 year of TBBO/L1 tick (3.9 GB) + symbology (19 MB) + condition dictionaries. Same data mirrored in Vercel Blob for production and on a Railway mounted volume via sidecar DuckDB. DuckDB read pattern exists in [sidecar/src/archive_query.py](sidecar/src/archive_query.py) with year-partitioned globs, thread-safe singleton connection, parameterized queries, front-month-by-volume contract selection. PAC engine will reuse this pattern, not rebuild it. `joshyattridge/smart-money-concepts` is already cloned at `/Users/charlesobrien/Documents/Workspace/smart-money-concepts/` — pip-installable as editable local dep. Net effect: E1.1 scope shrinks from "pull data + build PAC engine" to "build PAC engine against existing archive"; 1–2 days instead of 2–3.
+- 2026-04-19 (v6): **Data infrastructure already in place — E1.1 scope reduces accordingly.** Databento pull is _done_: `ml/data/archive/` has 16 years of OHLCV-1m (456 MB, year-partitioned parquet) + ~1 year of TBBO/L1 tick (3.9 GB) + symbology (19 MB) + condition dictionaries. Same data mirrored in Vercel Blob for production and on a Railway mounted volume via sidecar DuckDB. DuckDB read pattern exists in [sidecar/src/archive_query.py](sidecar/src/archive_query.py) with year-partitioned globs, thread-safe singleton connection, parameterized queries, front-month-by-volume contract selection. PAC engine will reuse this pattern, not rebuild it. `joshyattridge/smart-money-concepts` is already cloned at `/Users/someone/Documents/Workspace/smart-money-concepts/` — pip-installable as editable local dep. Net effect: E1.1 scope shrinks from "pull data + build PAC engine" to "build PAC engine against existing archive"; 1–2 days instead of 2–3.
 
 ---
 
@@ -111,7 +111,7 @@ Everything in `strike-calculator` only. Zero touches to `aws-trade-automation`.
 
 **Scope:**
 
-- Install `joshyattridge/smart-money-concepts` (already cloned at `/Users/charlesobrien/Documents/Workspace/smart-money-concepts/`) as editable local dep via `pip install -e`. Fork minimally — we _extend_ upstream by importing and adding new functions, not by copying the whole package. Keeps us pulling upstream bug fixes.
+- Install `joshyattridge/smart-money-concepts` (already cloned at `/Users/someone/Documents/Workspace/smart-money-concepts/`) as editable local dep via `pip install -e`. Fork minimally — we _extend_ upstream by importing and adding new functions, not by copying the whole package. Keeps us pulling upstream bug fixes.
 - Create `ml/src/pac/` as the extension wrapper with:
   - **CHoCH+** detection: CHoCH is promoted to CHoCH+ when a prior failed HH (uptrend) or failed LL (downtrend) occurred within N bars
   - **Volumetric Order Blocks**: per-OB volume, `OB_volume`, `OB_pct_share`, `OB_z_top`/`OB_z_bot`/`OB_z_mid` (z-score vs session VWAP ± 1σ)
@@ -126,7 +126,7 @@ Everything in `strike-calculator` only. Zero touches to `aws-trade-automation`.
 - `ml/src/pac/__init__.py`, `swings.py`, `structure.py` (BOS / CHoCH / CHoCH+ state machine), `order_blocks.py` (Volumetric OB extension), `engine.py` (orchestrator)
 - `ml/src/pac/archive_loader.py` — thin wrapper around DuckDB archive queries, returns pandas DataFrame of bars for a given `(symbol, start, end)` window
 - `ml/tests/test_pac_*.py`
-- `ml/requirements.txt` or `ml/pyproject.toml` — add `-e /Users/charlesobrien/Documents/Workspace/smart-money-concepts` and `duckdb` as deps
+- `ml/requirements.txt` or `ml/pyproject.toml` — add `-e /Users/someone/Documents/Workspace/smart-money-concepts` and `duckdb` as deps
 - _(Not needed: data-pull script — archive is in place)_
 
 **Verification:**
@@ -523,19 +523,19 @@ Triggered only if Epic 1's E1.7 gate is green. All work in `aws-trade-automation
 
 ## Data Dependencies
 
-| Dependency                                         | Source                                                                    | Cost        | Status                                          |
-| -------------------------------------------------- | ------------------------------------------------------------------------- | ----------- | ----------------------------------------------- |
-| CME Globex MDP 3.0 OHLCV-1m, 16 years (~2010–2026) | Databento → `ml/data/archive/ohlcv_1m/` + Vercel Blob + sidecar DuckDB    | $0 (plan)   | **In place** (456 MB, year-partitioned parquet) |
-| TBBO / L1 tick data, ~1 year                       | Databento → `ml/data/archive/tbbo/` + Vercel Blob + sidecar DuckDB        | $0 (plan)   | **In place** (3.9 GB, year-partitioned parquet) |
-| Symbology + condition dictionaries                 | Databento → `ml/data/archive/symbology.parquet` + condition JSON          | $0 (plan)   | **In place** (19 MB)                            |
-| ES options chain snapshots                         | Databento                                                                 | $0 (plan)   | Pending pull (Phase E1.2)                       |
-| `joshyattridge/smart-money-concepts` baseline      | GitHub → `/Users/charlesobrien/Documents/Workspace/smart-money-concepts/` | $0          | **In place** (install via `pip install -e`)     |
-| Small Tradovate live account (for E1.7)            | Tradovate                                                                 | User-funded | Exists                                          |
-| Tradovate demo account (for E2.4)                  | Tradovate                                                                 | Free        | Exists                                          |
-| AWS infra (Lambda, Aurora, DynamoDB, S3)           | AWS                                                                       | Existing    | Exists (for Epic 2)                             |
-| Neon Postgres                                      | Neon                                                                      | Existing    | Exists                                          |
-| Vercel Blob (alternate parquet storage)            | Vercel                                                                    | Existing    | Exists                                          |
-| TradingView account with Pine                      | TradingView                                                               | Existing    | Exists                                          |
+| Dependency                                         | Source                                                                 | Cost        | Status                                          |
+| -------------------------------------------------- | ---------------------------------------------------------------------- | ----------- | ----------------------------------------------- |
+| CME Globex MDP 3.0 OHLCV-1m, 16 years (~2010–2026) | Databento → `ml/data/archive/ohlcv_1m/` + Vercel Blob + sidecar DuckDB | $0 (plan)   | **In place** (456 MB, year-partitioned parquet) |
+| TBBO / L1 tick data, ~1 year                       | Databento → `ml/data/archive/tbbo/` + Vercel Blob + sidecar DuckDB     | $0 (plan)   | **In place** (3.9 GB, year-partitioned parquet) |
+| Symbology + condition dictionaries                 | Databento → `ml/data/archive/symbology.parquet` + condition JSON       | $0 (plan)   | **In place** (19 MB)                            |
+| ES options chain snapshots                         | Databento                                                              | $0 (plan)   | Pending pull (Phase E1.2)                       |
+| `joshyattridge/smart-money-concepts` baseline      | GitHub → `/Users/someone/Documents/Workspace/smart-money-concepts/`    | $0          | **In place** (install via `pip install -e`)     |
+| Small Tradovate live account (for E1.7)            | Tradovate                                                              | User-funded | Exists                                          |
+| Tradovate demo account (for E2.4)                  | Tradovate                                                              | Free        | Exists                                          |
+| AWS infra (Lambda, Aurora, DynamoDB, S3)           | AWS                                                                    | Existing    | Exists (for Epic 2)                             |
+| Neon Postgres                                      | Neon                                                                   | Existing    | Exists                                          |
+| Vercel Blob (alternate parquet storage)            | Vercel                                                                 | Existing    | Exists                                          |
+| TradingView account with Pine                      | TradingView                                                            | Existing    | Exists                                          |
 
 ## New Tables / Migrations
 
