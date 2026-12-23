@@ -1,14 +1,21 @@
 #!/bin/sh
-# Pre-push guard: refuses a push to main that would redeploy the nightly
-# Railway service while its run is going (07:15-12:30 UTC). Git feeds this
-# hook the refs being pushed on stdin; exec passes it through to the node
-# script.
-# Override for one push: NIGHTLY_PUSH_WINDOW_OK=1 git push
+# Pre-push guards: refuse a push to main that would redeploy a Railway service
+# at a bad time. Git feeds this hook the refs being pushed on stdin; exec
+# passes it through to the node script, scripts/pre-push.mjs, which runs both
+# guards on it.
+#   nightly: a change to a file the nightly image is built from, while the
+#     nightly run is going (07:15-12:30 UTC); a redeploy can kill the run.
+#   uw-stream: a change under uw-stream/, outside 16:00-16:45 CT on a weekday
+#     and from Friday 16:00 to Sunday 16:45 CT; a redeploy drops every
+#     websocket and stores the futures bar being built short.
+# Overrides for one push, each only with the owner's go for that push:
+#   NIGHTLY_PUSH_WINDOW_OK=1 git push
+#   UW_STREAM_PUSH_WINDOW_OK=1 git push
 # Enable once per clone: git config core.hooksPath .githooks
 #
 # Trade-off: when node is not on the hook's PATH (a GUI git client that does
-# not load the shell profile, say) the guard is skipped, with a line on
-# stderr, rather than failing every push at every hour. A push in the window
-# is then not checked.
-command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, nightly push guard skipped' >&2; exit 0; }
-exec node "$(dirname "$0")/../scripts/nightly-push-window.mjs"
+# not load the shell profile, say) the guards are skipped, with a line on
+# stderr, rather than failing every push at every hour. A push a guard would
+# refuse is then not checked.
+command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, push window guards skipped' >&2; exit 0; }
+exec node "$(dirname "$0")/../scripts/pre-push.mjs"

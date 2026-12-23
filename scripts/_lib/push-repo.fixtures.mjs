@@ -1,18 +1,22 @@
 /**
  * Scratch-repo helpers for the tests of the pre-push guards that run real git
- * against the pushes a guard reads: nightly-push-window.test.mjs and
- * uw-stream-push-window.test.mjs. A repo seeded with a test's base files, and
- * commits and merges on top of it, detached, so a test builds the range a push
- * would send and hands the guard a pre-push line for it. They sit on the
- * generic temp-repo fixtures (scratch-git.fixtures.mjs and initRepo from
- * prune-worktrees.fixtures.mjs), so a test file that uses them still calls
- * setupScratchGit once. Not itself a test file; vitest only collects
- * *.test.mjs.
+ * against the pushes a guard reads: nightly-push-window.test.mjs,
+ * uw-stream-push-window.test.mjs and pre-push.test.mjs. A repo seeded with a
+ * test's base files, and commits and merges on top of it, detached, so a test
+ * builds the range a push would send and hands the guard a pre-push line for
+ * it. The last two helpers, addBareRemote and hookedPush, are for the tests
+ * that push through the real .githooks/pre-push (nightly-push-window.test.mjs
+ * and pre-push.test.mjs). They sit on the generic temp-repo fixtures
+ * (scratch-git.fixtures.mjs and initRepo from prune-worktrees.fixtures.mjs), so
+ * a test file that uses them still calls setupScratchGit once. Not itself a
+ * test file; vitest only collects *.test.mjs.
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { NODE_OPTIONS } from './clock-preload.fixtures.mjs';
 import { initRepo } from './prune-worktrees.fixtures.mjs';
-import { git, makeTempDir } from './scratch-git.fixtures.mjs';
+import { cleanEnv, git, makeTempDir } from './scratch-git.fixtures.mjs';
+import { SLOW_CHILD_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
 
 /**
  * Makes each commit's message its own, per test file (each file loads this
@@ -84,4 +88,74 @@ export function mergeOn(repo, first, second) {
  */
 export function pushLine(local, remote, remoteRef = 'refs/heads/main') {
   return `refs/heads/work ${local} ${remoteRef} ${remote}`;
+}
+
+/**
+ * This repo's .githooks folder. vitest runs from the repo root (same
+ * convention as review-gate.fixtures.mjs). Forward slashes: the hook finds its
+ * entry with `dirname "$0"`, and sh's dirname splits on `/` only.
+ */
+const HOOKS_DIR = path.join(process.cwd(), '.githooks').replaceAll('\\', '/');
+
+/**
+ * The override of each push guard. A test that pushes through the hook drops
+ * both from the child's environment, so a shell that exports one cannot turn a
+ * "refused" case green.
+ */
+const BYPASS_VARIABLES = ['NIGHTLY_PUSH_WINDOW_OK', 'UW_STREAM_PUSH_WINDOW_OK'];
+
+/**
+ * A fresh bare remote with main at `base`, made the `origin` of `work`; returns
+ * its path. A test that calls this in beforeEach never sees an earlier test's
+ * push make its own a non-fast-forward. No hooks run for this push (they are
+ * passed per push, in hookedPush), and it leaves refs/remotes/origin/main at
+ * `base`.
+ *
+ * @param {string} work A repo that holds `base`.
+ * @param {string} base
+ */
+export function addBareRemote(work, base) {
+  const remoteParent = makeTempDir('push-remote-');
+  git(remoteParent, 'init', '--bare', '-q', '-b', 'main', 'remote.git');
+  const remote = path.join(remoteParent, 'remote.git');
+  if (git(work, 'remote') === 'origin') git(work, 'remote', 'remove', 'origin');
+  git(work, 'remote', 'add', 'origin', remote);
+  git(work, 'push', '-q', 'origin', `${base}:refs/heads/main`);
+  return remote;
+}
+
+/**
+ * `git push origin <refspec>` from `work` through this repo's .githooks, at the
+ * clock's time `at`: the hook's node process gets a fixed clock (NODE_OPTIONS
+ * and FIXED_NOW_MS), the only way to run the unchanged entry inside or outside
+ * a guard's window whatever the time of day. Both guards' overrides are
+ * dropped from the child's environment; `env` (cleanEnv's `extra`) can set one.
+ * `executable` is the git to run, by its full path when `env` changes the PATH.
+ *
+ * @param {string} work
+ * @param {string} refspec
+ * @param {object} options
+ * @param {Date} options.at
+ * @param {Record<string, string | undefined>} [options.env]
+ * @param {string} [options.executable]
+ */
+export function hookedPush(
+  work,
+  refspec,
+  { at, env = {}, executable = 'git' },
+) {
+  return spawnChild(
+    executable,
+    ['-c', `core.hooksPath=${HOOKS_DIR}`, 'push', 'origin', refspec],
+    {
+      cwd: work,
+      env: cleanEnv(
+        { NODE_OPTIONS, FIXED_NOW_MS: String(at.getTime()), ...env },
+        BYPASS_VARIABLES,
+      ),
+      encoding: 'utf8',
+      timeout: SLOW_CHILD_TIMEOUT,
+      windowsHide: true,
+    },
+  );
 }

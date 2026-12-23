@@ -2,9 +2,9 @@
 
 /**
  * The pre-push guard for the uw-stream Railway service
- * (scripts/_lib/uw-stream-push-window.mjs). Not wired into
- * .githooks/pre-push yet, so nothing here pushes through the hook: `main` is
- * called with the push text and a `now`.
+ * (scripts/_lib/uw-stream-push-window.mjs), which .githooks/pre-push runs
+ * through scripts/pre-push.mjs. Nothing here pushes through the hook (that is
+ * pre-push.test.mjs): `main` is called with the push text and a `now`.
  *
  * The window and the prefix are checked as plain functions. `main` runs
  * against a scratch repo with real git, because the diffs it relies on (a new

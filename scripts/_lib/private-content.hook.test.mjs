@@ -1717,7 +1717,7 @@ describe('git push through the push scan', () => {
     commitFile(repo, 'nightly/src/new_step.py', 'x\n');
     // The fixture's core.hooksPath is the main folder's `.githooks`, which the
     // wrapper accepts. Its pre-push runs this repo's real one (which finds the
-    // nightly script next to its own folder), with the ref lines on stdin.
+    // pre-push entry next to its own folder), with the ref lines on stdin.
     writeFileSync(
       path.join(main, '.githooks', 'pre-push'),
       `#!/bin/sh\nexec sh "${HOOKS_DIR}/pre-push" "$@"\n`,
@@ -1728,6 +1728,7 @@ describe('git push through the push scan', () => {
       NODE_OPTIONS,
       FIXED_NOW_MS: String(INSIDE_WINDOW.getTime()),
       NIGHTLY_PUSH_WINDOW_OK: undefined,
+      UW_STREAM_PUSH_WINDOW_OK: undefined,
     });
 
     expect(result.status).not.toBe(0);

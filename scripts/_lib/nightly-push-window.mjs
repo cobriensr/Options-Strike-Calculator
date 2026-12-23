@@ -2,9 +2,10 @@
  * The pre-push guard for the nightly Railway service. Railway redeploys
  * `nightly` whenever a push touches a file its image is built from, and a
  * deploy while the nightly run is going (07:15-12:30 UTC) can kill the run.
- * .githooks/pre-push runs scripts/nightly-push-window.mjs, which reads git's
- * pre-push lines from stdin and hands that text to `main` here: inside that
- * window a push that changes one of those files is refused.
+ * .githooks/pre-push runs scripts/pre-push.mjs, which reads git's pre-push
+ * lines from stdin and hands that text to `main` here, as it does to the
+ * uw-stream guard (scripts/_lib/pre-push.mjs): inside that window a push that
+ * changes one of those files is refused.
  *
  * "A file the image is built from" is read from nightly/Dockerfile of the
  * checkout this module lives in: every COPY or ADD source that is a local
@@ -27,8 +28,8 @@
  * fail open on the pushes that matter. The common cause, a remote commit this
  * clone has not fetched, is told apart and its message leads with
  * `git fetch origin`; every refusal ends by naming the override,
- * NIGHTLY_PUSH_WINDOW_OK=1, the owner's last resort for a deploy that has to
- * go out now.
+ * NIGHTLY_PUSH_WINDOW_OK=1, for a deploy that has to go out now, and says it
+ * needs the owner's go for that push.
  *
  * Git runs with the env it is given, in the repository the hook is run for.
  * Nothing in the messages comes from the environment.
@@ -230,7 +231,7 @@ export function touchedImagePaths(changed, sources) {
 }
 
 function overrideAdvice() {
-  return `Push after ${clock(WINDOW_END)}, or set ${BYPASS_ENV}=1 for this one push.`;
+  return `Push after ${clock(WINDOW_END)}. To push anyway, set ${BYPASS_ENV}=1, only with the owner's go for this push: a deploy that cannot wait for the run to end.`;
 }
 
 /**
@@ -257,7 +258,7 @@ function unverifiedMessage(err) {
     return [
       'nightly-push-window: origin has commits this clone has not fetched; run `git fetch origin`, rebase, and push again.',
       `(${err.message}, so the push cannot be checked, and it is inside the nightly run window, ${clock(WINDOW_START)} to ${clock(WINDOW_END)}.)`,
-      `Last resort, to push as it is: set ${BYPASS_ENV}=1 for this one push.`,
+      `Last resort, to push as it is: set ${BYPASS_ENV}=1, only with the owner's go for this push.`,
     ].join('\n');
   }
   const why = err instanceof Error ? err.message : String(err);

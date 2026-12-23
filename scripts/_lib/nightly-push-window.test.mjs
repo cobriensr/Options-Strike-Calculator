@@ -3,7 +3,8 @@
 /**
  * The pre-push guard for the nightly Railway service
  * (scripts/_lib/nightly-push-window.mjs, run by .githooks/pre-push through
- * scripts/nightly-push-window.mjs).
+ * scripts/pre-push.mjs and scripts/_lib/pre-push.mjs, with the uw-stream
+ * guard).
  *
  * The parsers and the window test are checked as plain functions. `main` takes
  * the push text, which the entry reads from git's stdin, and runs against a
@@ -15,7 +16,8 @@
  * paths a push would change. The last group pushes to a bare scratch remote
  * through the real hook, with a fixed clock in the hook's node process, to
  * prove the hook finds the entry, the entry reads git's stdin and git stops
- * the push on its exit code.
+ * the push on its exit code. The hook file's own checks (its shebang, exec
+ * line and mode) and the two guards running together are in pre-push.test.mjs.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -28,7 +30,6 @@ import {
   it,
   vi,
 } from 'vitest';
-import { NODE_OPTIONS } from './clock-preload.fixtures.mjs';
 import {
   imageSources,
   inBlockedWindow,
@@ -43,21 +44,19 @@ import {
   setupScratchGit,
 } from './prune-worktrees.fixtures.mjs';
 import {
+  addBareRemote,
   commitOn,
+  hookedPush as pushThroughHook,
   mergeOn,
   pushLine,
   seededRepo,
   writeFiles,
 } from './push-repo.fixtures.mjs';
-import { SLOW_CHILD_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
 
 setupScratchGit();
 
 // vitest runs from the repo root (same convention as review-gate.fixtures.mjs).
 const ROOT = process.cwd();
-// Forward slashes: the hook finds its entry with `dirname "$0"`, and sh's
-// dirname splits on `/` only.
-const HOOKS_DIR = path.join(ROOT, '.githooks').replaceAll('\\', '/');
 const REAL_DOCKERFILE = readFileSync(
   path.join(ROOT, 'nightly', 'Dockerfile'),
   'utf8',
@@ -605,6 +604,17 @@ describe('main', () => {
       expect(output).not.toContain('sekret-value-42');
     });
 
+    it("ends with the override and says it needs the owner's go for this push", () => {
+      const tip = commitOn(repo, base, { 'nightly/Dockerfile': 'edit\n' });
+
+      const { code, output } = runMain([pushLine(tip, base)]);
+
+      expect(code).toBe(1);
+      expect(output.trimEnd().split('\n').at(-1)).toBe(
+        `Push after 12:30 UTC. To push anyway, set ${BYPASS}=1, only with the owner's go for this push: a deploy that cannot wait for the run to end.`,
+      );
+    });
+
     it('names at most five paths and counts the rest', () => {
       const changes = Object.fromEntries(
         [1, 2, 3, 4, 5, 6, 7].map((n) => [`nightly/src/f${n}.py`, `${n}\n`]),
@@ -847,7 +857,9 @@ describe('main', () => {
       expect(output.indexOf('git fetch origin')).toBeLessThan(
         output.indexOf(`${BYPASS}=1`),
       );
-      expect(output.trimEnd().split('\n').at(-1)).toContain(`${BYPASS}=1`);
+      expect(output.trimEnd().split('\n').at(-1)).toBe(
+        `Last resort, to push as it is: set ${BYPASS}=1, only with the owner's go for this push.`,
+      );
       expect(output).not.toContain('could not check');
     });
 
@@ -859,6 +871,9 @@ describe('main', () => {
       expect(code).toBe(1);
       expect(output).toContain('could not check');
       expect(output).toContain('origin/main');
+      expect(output.trimEnd().split('\n').at(-1)).toBe(
+        `Push after 12:30 UTC. To push anyway, set ${BYPASS}=1, only with the owner's go for this push: a deploy that cannot wait for the run to end.`,
+      );
     });
 
     it.each([
@@ -925,42 +940,12 @@ describe('main', () => {
   });
 });
 
-describe('.githooks/pre-push in this repo', () => {
-  const HOOK = path.join(ROOT, '.githooks', 'pre-push');
-
-  it('is a sh script that execs the entry with git stdin passed through', () => {
-    const lines = readFileSync(HOOK, 'utf8').split('\n');
-
-    expect(lines[0]).toBe('#!/bin/sh');
-    expect(lines).toContain(
-      'exec node "$(dirname "$0")/../scripts/nightly-push-window.mjs"',
-    );
-  });
-
-  it('skips itself, saying so on stderr, when node is not on the PATH, before it execs', () => {
-    const lines = readFileSync(HOOK, 'utf8').split('\n');
-    const guard = lines.indexOf(
-      "command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, nightly push guard skipped' >&2; exit 0; }",
-    );
-    const exec = lines.findIndex((line) => line.startsWith('exec node '));
-
-    expect(guard).toBeGreaterThan(0);
-    expect(guard).toBeLessThan(exec);
-  });
-
-  it('is executable in the index, so git runs it on Linux and macOS', () => {
-    // Windows ignores the mode (core.fileMode=false); CI's ubuntu checkout
-    // skips a 100644 hook with only a hint, and the guard would never run.
-    const entry = git(ROOT, 'ls-files', '--stage', '--', '.githooks/pre-push');
-
-    expect(entry).toMatch(/^100755 [0-9a-f]+ 0\t\.githooks\/pre-push$/);
-  });
-});
-
 describe('git push through the real hook', () => {
   // The hook's node process gets a fixed clock (NODE_OPTIONS and FIXED_NOW_MS
   // in hookedPush below): the only way to run the unchanged entry inside or
-  // outside the window whatever the time of day.
+  // outside the window whatever the time of day. The hook runs the uw-stream
+  // guard as well; every change here is outside uw-stream/, so it lets each
+  // push through, and pre-push.test.mjs covers the two guards together.
   let work;
   let base;
   let remote;
@@ -973,15 +958,7 @@ describe('git push through the real hook', () => {
   // A fresh bare remote with main at base for every test, so that one test's
   // push never makes the next one's non-fast-forward.
   beforeEach(() => {
-    const remoteParent = makeTempDir('npw-remote-');
-    git(remoteParent, 'init', '--bare', '-q', '-b', 'main', 'remote.git');
-    remote = path.join(remoteParent, 'remote.git');
-    if (git(work, 'remote') === 'origin')
-      git(work, 'remote', 'remove', 'origin');
-    git(work, 'remote', 'add', 'origin', remote);
-    // No hooks yet (they are passed per push below), so this goes through,
-    // and it leaves refs/remotes/origin/main at base.
-    git(work, 'push', '-q', 'origin', `${base}:refs/heads/main`);
+    remote = addBareRemote(work, base);
   });
 
   /** A local branch at a commit on base that writes `changes`; its name. */
@@ -993,27 +970,13 @@ describe('git push through the real hook', () => {
   }
 
   /**
-   * `git push origin <refspec>` through .githooks, at the clock's time. `git`
-   * is the executable to run and `env` any extra environment (cleanEnv).
+   * `git push origin <refspec>` through .githooks, at the clock's time (inside
+   * the window unless `at` says otherwise). `executable` is the git to run and
+   * `env` any extra environment (cleanEnv); both overrides are dropped from
+   * the child's environment.
    */
-  function hookedPush(
-    refspec,
-    { at = INSIDE_WINDOW, env = {}, executable = 'git' } = {},
-  ) {
-    return spawnChild(
-      executable,
-      ['-c', `core.hooksPath=${HOOKS_DIR}`, 'push', 'origin', refspec],
-      {
-        cwd: work,
-        env: cleanEnv(
-          { NODE_OPTIONS, FIXED_NOW_MS: String(at.getTime()), ...env },
-          [BYPASS],
-        ),
-        encoding: 'utf8',
-        timeout: SLOW_CHILD_TIMEOUT,
-        windowsHide: true,
-      },
-    );
+  function hookedPush(refspec, { at = INSIDE_WINDOW, ...options } = {}) {
+    return pushThroughHook(work, refspec, { at, ...options });
   }
 
   /** What the remote's `ref` points at: "<sha>\t<ref>", or '' when absent. */
@@ -1152,7 +1115,7 @@ describe('git push through the real hook', () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).toContain(
-      'pre-push: node not found, nightly push guard skipped',
+      'pre-push: node not found, push window guards skipped',
     );
     expect(remoteRef('refs/heads/main')).toContain(sha(branch));
   });
