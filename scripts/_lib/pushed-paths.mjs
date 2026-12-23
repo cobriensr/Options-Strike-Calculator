@@ -172,14 +172,14 @@ function hasMergeCommit(range, env) {
  * Throws UnfetchedRemoteError when the remote's main is a commit this clone
  * does not have. A deletion adds nothing.
  *
- * @param {string} stdinText
+ * @param {string} pushText
  * @param {NodeJS.ProcessEnv} env
  * @returns {{ paths: string[], hasMerge: boolean }}
  */
-export function pushedPaths(stdinText, env) {
+export function pushedPaths(pushText, env) {
   const paths = new Set();
   let hasMerge = false;
-  for (const line of stdinText.split(/\r?\n/)) {
+  for (const line of pushText.split(/\r?\n/)) {
     if (line.trim() === '') continue;
     const { localOid, remoteRef, remoteOid } = parsePushLine(line);
     if (remoteRef !== DEPLOY_REF || isZeroOid(localOid)) continue;
