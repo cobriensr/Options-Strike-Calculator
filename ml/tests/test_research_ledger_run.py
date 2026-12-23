@@ -19,7 +19,7 @@ import socket
 import subprocess
 import sys
 import types
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -1141,7 +1141,8 @@ def test_a_refused_call_observes_none_of_its_dates(fake):
 
 # ── numpy datetime64 outside the years 1 to 9999, and in range in every unit ─
 # A cast of a coarse unit to microseconds wraps instead of failing, so the helper
-# casts only a unit finer than a microsecond and reads the rest with `.item()`.
+# converts only a unit finer than a microsecond (floored in Python ints, below) and
+# reads the rest with `.item()`.
 
 OUT_OF_RANGE_NUMPY_DATES = [
     pytest.param(np.datetime64("20000-01-01", "D"), id="year 20000 in days"),
@@ -1310,6 +1311,85 @@ def test_a_wrapped_multiplier_date_is_not_read_into_the_declared_window(fake):
     with run_block(declared_window=("1918-01-01", "1918-12-31")) as run:
         with pytest.raises(ValueError, match="unit multiplier"):
             run.observe_dates([np.datetime64("400000-01-01T00:00:00", "1000000ns")])
+
+    assert finish_of(fake)["status"] == "error"
+
+
+# A unit finer than a microsecond is floored to whole microseconds in Python ints.
+# numpy's own cast to `datetime64[us]` overflows for a raw count just above int64's
+# minimum and wraps with no error: `pd.Timestamp.min` (1677-09-21) read as
+# 2262-04-11. The right instant is computed here without numpy.
+
+_INT64_MIN = -(2**63)  # NaT; every other int64 count is a date
+_TEST_PER_MICROSECOND = {"ns": 10**3, "ps": 10**6, "fs": 10**9, "as": 10**12}
+
+
+def _raw_numpy_date(raw: int, unit: str) -> np.datetime64:
+    return np.array([raw], dtype="int64").view(f"datetime64[{unit}]")[0]
+
+
+def _floored_instant(raw: int, unit: str) -> datetime:
+    """`raw` counts of `unit` after the epoch, floored to a whole microsecond."""
+    microseconds = raw // _TEST_PER_MICROSECOND[unit]
+    return datetime(1970, 1, 1) + timedelta(microseconds=microseconds)
+
+
+# (raw count, unit)
+SUB_MICROSECOND_NUMPY_DATES = [
+    pytest.param(_INT64_MIN + 1, "ns", id="ns at -2^63+1, pd.Timestamp.min"),
+    pytest.param(_INT64_MIN + 998, "ns", id="ns at -2^63+998, the last that wrapped"),
+    pytest.param(_INT64_MIN + 999, "ns", id="ns at -2^63+999"),
+    pytest.param(2**63 - 1, "ns", id="ns at 2^63-1"),
+    *(
+        pytest.param(_INT64_MIN + 1, unit, id=f"{unit} at -2^63+1")
+        for unit in ("ps", "fs", "as")
+    ),
+    *(
+        pytest.param(raw, unit, id=f"{unit} at {raw}")
+        for unit in ("ns", "ps", "fs", "as")
+        for raw in (0, -1)
+    ),
+]
+
+
+@pytest.mark.parametrize(("raw", "unit"), SUB_MICROSECOND_NUMPY_DATES)
+@pytest.mark.parametrize("wrap", [list, np.array], ids=["in a list", "in an array"])
+def test_observe_dates_floors_a_sub_microsecond_numpy_date_without_wrapping(
+    fake, raw, unit, wrap
+):
+    # A naive value's session date is its own date, as `_session_date` reads it.
+    day = _floored_instant(raw, unit).date().isoformat()
+
+    with run_block() as run:
+        run.observe_dates(wrap([_raw_numpy_date(raw, unit)]))
+
+    assert window_of(fake) == {"start": day, "end": day}
+
+
+@pytest.mark.parametrize(
+    "to_values",
+    [lambda s: s, lambda s: s.to_numpy()],
+    ids=["the Series", "its numpy array"],
+)
+def test_timestamp_min_reads_the_same_from_a_series_and_from_its_numpy_array(
+    fake, to_values
+):
+    series = pd.Series([pd.Timestamp.min, pd.Timestamp("2026-01-05")])
+    assert series.to_numpy().dtype == np.dtype("datetime64[ns]")
+
+    with run_block() as run:
+        run.observe_dates(to_values(series))
+
+    assert window_of(fake) == {"start": "1677-09-21", "end": "2026-01-05"}
+
+
+def test_timestamp_min_is_not_wrapped_into_a_declared_window_in_2262(fake):
+    """numpy's own cast read `pd.Timestamp.min` as 2262-04-11: inside this window."""
+    with (
+        pytest.raises(LedgerWindowError, match="1677-09-21"),
+        run_block(declared_window=("2262-01-01", "2262-12-31")) as run,
+    ):
+        run.observe_dates([pd.Timestamp.min.to_datetime64()])
 
     assert finish_of(fake)["status"] == "error"
 
@@ -1639,6 +1719,29 @@ def test_metrics_keep_a_numpy_date_of_any_unit_as_text(fake, value, day, text):
         run.metrics({"x": value})
 
     assert finish_of(fake)["metrics"] == {"x": text}
+
+
+@pytest.mark.parametrize(("raw", "unit"), SUB_MICROSECOND_NUMPY_DATES)
+def test_metrics_floor_a_sub_microsecond_numpy_date_without_wrapping(fake, raw, unit):
+    with run_block() as run:
+        run.metrics({"x": _raw_numpy_date(raw, unit)})
+
+    assert finish_of(fake)["metrics"] == {"x": _floored_instant(raw, unit).isoformat()}
+
+
+@pytest.mark.parametrize("unit", ["ns", "ps", "fs", "as", "us", "D", "10D", "1000ns"])
+def test_metrics_keep_a_numpy_nat_of_any_unit_as_null(fake, unit):
+    """NaT is checked first: its int64 is -2^63, which read as a count is 1677-09-21
+    in nanoseconds. A NaT with a unit multiplier is a null too, not a refusal."""
+    nat = np.datetime64("NaT", unit)
+    assert np.isnat(nat)
+
+    with run_block() as run:
+        run.metrics({"x": nat})
+
+    finish = finish_of(fake)
+    assert finish["metrics"] == {"x": None}
+    assert finish["status"] == "ok"
 
 
 @pytest.mark.parametrize("values", REJECTED_METRICS)

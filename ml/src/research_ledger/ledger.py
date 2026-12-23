@@ -92,31 +92,43 @@ def _is_null(value: Any) -> bool:
     )
 
 
-_UNITS_FINER_THAN_A_MICROSECOND = frozenset({"ns", "ps", "fs", "as"})
+# Each unit finer than a microsecond, and how many of it make one microsecond.
+_PER_MICROSECOND = {"ns": 10**3, "ps": 10**6, "fs": 10**9, "as": 10**12}
 
 
 def _numpy_datetime(value: Any) -> date | datetime | None:
     """A `numpy.datetime64` as a `date` (a unit of a day or coarser), a `datetime`
     (a finer one), or None for NaT.
 
-    A unit with a multiplier (`10D`, `1000000ns`) raises `ValueError`: the cast to
-    microseconds and numpy's own `.item()` both wrap past the int64 range for one,
-    with no error, so such a value cannot be read as a date.
+    NaT is checked first, in any unit: its int64 is -2^63, which read as a count
+    would be a real date (1677-09-21 in nanoseconds).
 
-    A unit finer than a microsecond is cast to `datetime64[us]` first, because
-    `.item()` gives a bare int for one. That cast cannot overflow: with a count of
-    1, the whole range of such a unit lies inside the years 1 to 9999. Any other
-    unit goes straight to `.item()`, because a cast of a coarse unit to
+    A unit with a multiplier (`10D`, `1000000ns`) then raises `ValueError`, before
+    any conversion: numpy's own cast to microseconds and its `.item()` both wrap
+    such a value past the int64 range with no error.
+
+    A unit finer than a microsecond (`.item()` gives a bare int for one) is
+    floored to whole microseconds by dividing its int64 count in Python ints,
+    which cannot overflow, and read as `datetime64[us]`. numpy's own cast is not
+    used: it overflows for a count just above int64's minimum and wraps with no
+    error, so `pd.Timestamp.min` read as 2262-04-11. A count of such a unit spans
+    at most 1677 to 2262, inside the years 1 to 9999, so it reads as a `datetime`.
+
+    Any other unit goes straight to `.item()`, because a cast of a coarse unit to
     microseconds wraps past the int64 range without an error. An int from
     `.item()` means the date is outside the years 1 to 9999, and raises
     `ValueError`.
     """
     numpy = sys.modules["numpy"]
+    if numpy.isnat(value):
+        return None
     unit, count = numpy.datetime_data(value.dtype)
     if count != 1:
         raise ValueError("a numpy date with a unit multiplier")
-    if unit in _UNITS_FINER_THAN_A_MICROSECOND:
-        value = value.astype("datetime64[us]")
+    per_microsecond = _PER_MICROSECOND.get(unit)
+    if per_microsecond is not None:
+        microseconds = int(value.astype("int64")) // per_microsecond
+        value = numpy.datetime64(microseconds, "us")
     item = value.item()
     if isinstance(item, int):
         raise ValueError("a numpy date outside the years 1 to 9999")
