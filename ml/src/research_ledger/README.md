@@ -1,0 +1,158 @@
+# research_ledger
+
+A write-once run log for the research studies, kept in the private R2 bucket under `research-ledger/`.
+
+Every run of a wired study puts a **start record** in R2 before the study reads anything, and a **finish record** after it. The finish names every variant the run tried, the dates it actually read, its headline metrics, the repo files it loaded and the reports it kept. Nothing can edit or delete a record afterwards: the bucket's lock rule refuses it. So a result cannot be reported without the record of what was tried to get it.
+
+The design, the owner's decisions and the later phases (plans, confirmatory runs, the gate) are in [`docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`](../../../docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md). This README is how to use what exists.
+
+## Rules that hold everywhere
+
+- **Fail closed.** If `start.json` cannot be written, `research_run` raises before the study body runs. There is no offline mode and no flag that skips recording.
+- **Import it as `research_ledger`, nowhere else.** `src.research_ledger` raises `ImportError`: two copies of the package would each hold their own active run.
+- **Records are write-once.** A mistake in a record is corrected by a [`note`](#the-command-line), never by an edit. A note is a record of its own.
+- **No secret reaches a record.** Every string passes through `redact.redact` first, then the bytes are scanned again and a record that still holds a secret value is refused, naming the variable. Errors name keys, variable names and error codes, never a value.
+- **The helper's own lines go to stderr**, so a study's stdout stays its own: `research-ledger: run <run_id> started (<study>, <mode>)` and `research-ledger: run <run_id> finished (<status>)`.
+- **Importing the package does no I/O.** It reads no environment variable or file and opens no client. pandas, polars and pyarrow load only inside the functions that need them.
+
+## Wiring a study
+
+### The run block
+
+Open the run after the arguments are parsed and before the first data read, so `--help` and usage errors write nothing. The block wraps the rest of `main`:
+
+```python
+from research_ledger import research_run
+
+with research_run(
+    "my-study",  # the slug, in the registry
+    params={"k": args.k, "out": str(args.out)},  # the parsed arguments, as plain values
+    declared_window=("2025-01-02", "2026-06-30"),  # or (None, None)
+    seed=42,  # an int, a list of ints, or None
+) as run:
+    run.require_attachable_dir(args.out)  # only when the folder comes from an argument
+    frame = load_days()
+    run.observe_dates(frame["date"])
+    for name, rule in rules.items():
+        run.variant(name, params=rule)
+    ...
+    run.metrics({"n_days": len(frame), "hit_rate": hit_rate})
+    run.attach(report_path)
+    if code:
+        run.mark_error("ExitCode", str(code))
+```
+
+`params` and every other value a record holds are turned into plain JSON values first: numpy scalars by `.item()`, a non-finite float to `null`, a date to its ISO text, a `Path` to its posix text. A value the helper cannot read as one of those raises `TypeError` naming the place and the type.
+
+The entry file must import `research_ledger` when a person runs it, without pytest's conftest. A study run as `python src/<file>.py` from `ml/` already has `ml/src` on the path. One run as a module (`python -m src.a.b`) or from `scripts/` appends the repo's `ml/src` to `sys.path` first. Append, never insert.
+
+### The window
+
+- **`declared_window=(start, end)`** is the date bound the study's own query or arguments enforce, or `(None, None)` when it has none. It takes dates, datetimes and ISO strings. A time zone converts to the America/New_York date. A start after the end raises `LedgerError`.
+- **Every load ends with exactly one of two calls.** What decides it is whether each returned row carries its own session date.
+  - `run.observe_dates(values)` when every row carries a session date or a timestamp. Pass the dates as the read returned them, before any filtering, so the window covers every row read. It takes a pandas or polars column, a numpy array or any iterable. Nulls are skipped, and a number is never read as an epoch time.
+  - `run.observe_all_history()` when the rows carry no date (an aggregate or a snapshot over history), or a helper filters rows before the study sees them. The finish records `observed_window: null`, which means "all history up to the run's start". It is sticky: one call makes the window null whatever else was observed. It is never wrong, only less precise.
+- A date outside a bounded side of the declared window raises `LedgerWindowError`. The window records the date first, because the study did read it.
+
+### Variants and metrics
+
+- **`run.variant(name, params=...)`** for each candidate the study compares: a rule, a policy, a model configuration, a `k`. A descriptive study records none.
+  - A name must match `constants.VARIANT_RE`: letters, digits and `_ . : = + -`, at most 128 characters, starting with a letter or digit. When a candidate's own label does not, name it `<kind>-<ordinal>` in the study's scan order and put the label in `params`.
+  - A repeat with the same params is a no-op. The same name with other params raises `LedgerError`. A name that holds a secret value is refused.
+- **`run.metrics({...})`** takes the headline numbers the study already computes. They are for display only: no verdict reads them. The study's test asserts the metric _keys_, not their values.
+- **A method that raises on bad input also marks the run failed**, so catching the exception does not hide it from the record.
+- **A returned failure.** When `main` reports failure by returning a nonzero code rather than raising, call `run.mark_error("ExitCode", str(code))` before the block ends. `mark_error(error_type, message)` ends the run `error`; the first cause wins, so a later mark, or an exception raised after a mark, leaves the record naming the root cause.
+
+### Attachments and the daily file
+
+- **`run.attach(path)`** keeps a report or plot with the run, as it is at that call: the bytes are read then, and the finish uploads what was read.
+  - The path must resolve to a file inside `docs/tmp/`, `ml/experiments/` or `ml/plots/` of the checkout running the code. A path that escapes through `..` is refused. A Windows drive letter in either case matches.
+  - The name must match `constants.ATTACHMENT_NAME_RE`, not be `daily.parquet`, and not repeat one already attached.
+  - At most 5 MiB a file and 25 MiB a run, else `AttachmentTooLarge`.
+  - A `.md .txt .json .csv .tsv .html .yaml .yml .log` file is scanned for secret values. **`attach` refuses a secret in a file's name as well as in a text file's bytes**, with `SecretInAttachment` naming the variable.
+  - **The finish scans again against the final secret set** (a secret that entered the environment mid-run counts): every attachment name, every text attachment's bytes and every variant name that has daily rows. A hit drops that file, or the whole `daily.parquet`, and ends the run `SecretInAttachment`.
+- **`run.require_attachable_dir(folder)`** first thing in the block, for a study whose report folder is an argument, so it never writes reports somewhere the ledger would then refuse to keep. The folder need not exist yet.
+- **`run.add_daily(variant, frame)`** collects one declared variant's per-day results for a run under a locked plan. The frame has exactly the columns `date`, `n_trades`, `sum_return_pct` and `n_wins`, and finish writes every row as one `daily.parquet` (at most 20 MiB) sorted by variant, then date. **`add_daily` keeps its own copy of the rows at the call**: a later edit of the caller's frame in place changes nothing. Only a run under a locked plan carries a daily file, so no study calls it yet.
+
+### The registry entry and the test
+
+Each wired study has one entry in `registry.py`'s `STUDIES`: its slug, its entry files (repo-relative posix paths), the module names a `python -m` call could use and the `ml/Makefile` targets whose recipe runs an entry file. `research_run` refuses a slug that is not in the registry, before it reads a secret or opens the store. Add the entry in the commit that wires the study, with the study file and its tests. The registry's own tests check every entry: the slug matches `STUDY_SLUG_RE` and its key, each entry file exists and belongs to one study, each module name maps to one of its entry files, and each make target exists and names an entry file.
+
+The study's test calls `main()` and asserts, through `ledger_fakes.runs(ledger_store.client, "<slug>")`:
+
+- exactly one run;
+- finish status `ok`;
+- `observed_window` equal to the fixture data's first and last date, or `None` for an all-history study;
+- the expected variants, metric keys and attachment names.
+
+A test that asserts `main(...) == <nonzero>` also asserts the finish status is `error`.
+
+## The command line
+
+Run it from `ml/src`, with the ml venv (`../.venv/Scripts/python` on Windows, `../.venv/bin/python` elsewhere):
+
+```text
+python -m research_ledger init
+python -m research_ledger verify-lock
+python -m research_ledger note <study> <run_id> --text "..." --author-kind {owner,claude,other}
+python -m research_ledger list [--study SLUG] [--since YYYY-MM-DD]
+```
+
+Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the usage was wrong. A usage error reads and writes nothing: every argument is checked before the store is opened. R2 credentials come from the environment, then from the repo's `.env` and `.env.local` files (a worktree reads the main checkout's files first).
+
+- **`init`** writes the three lock canaries once, after the bucket's lock rule on `research-ledger/` exists. A repeat prints `already`.
+- **`verify-lock`** checks, for each canary, that it is present and that a plain overwrite and a plain delete are both refused. Its probes are real writes: without the lock rule the overwrite probe may rewrite a canary with its own body, and the delete probe deletes it, so the run may then need `init` again. **A missing canary shows as one line** (`<key>: head: missing: run init`), not three: a probe over a key that is not there would create it, and the lock rule would then keep that object, so a missing canary is not probed.
+- **`note`** adds a note under a run that exists, and exits 1 when its `start.json` is not there. A note explains a run, such as an abandoned or errored one. The text is redacted like any record. The author kind is self-declared, and with `CLAUDECODE=1` in the environment only `claude` is accepted (exit 2). The record carries `CLAUDECODE` too, for whoever reads the note.
+- **`list`** prints one line per run, newest first, by the start object's time in R2:
+
+  ```text
+  <run_id>  <study>  <mode>  <status>  lock=yes|no  <YYYY-MM-DD HH:MM> CT  notes=<N>  <argv[0] basename>
+  ```
+
+  - The time is America/Chicago, and `--since` compares the Chicago date of that time.
+  - The status is the finish record's. A run with no finish is `running` until 24 hours after its start (`constants.ABANDONED_AFTER`), then `abandoned`. That is what a run shows when its process died or its finish write failed.
+  - `lock=` is the start record's `lock_verified`.
+  - A record that fails its integrity check, or is not the JSON the helper writes, shows as `unreadable` in the fields it feeds. `list` still prints every other run, then exits 1.
+
+## Child mode (the nightly parent)
+
+The nightly report step runs each report script as a **child process**, and records the run itself, from the parent, as mode `scheduled` (`scheduled_run`). The child must not record a second run, so it runs in child mode. Two variables control it. They are internal and are not configuration: no operator sets them and no deploy configures them.
+
+- **`RESEARCH_LEDGER_PARENT_RUN`** holds the parent's run id. While it is set, `research_run` records **nothing** in R2: it validates what the study tells it as a recorded run does, says on stderr that the parent records it, and uses the parent's run id.
+- **`RESEARCH_LEDGER_CHILD_SUMMARY`** names a file. At exit the child writes its summary there, through a temporary file and a rename, for the parent to read back with `Run.adopt_child_summary`. The summary has six fields, `{schema, observed_window, all_history, variants, metrics, error}`. **`error` reaches the parent's `mark_error`**, so a child that catches its own `LedgerError` still shows `error` in the parent's finish record. The child's variants, window and metrics merge into the parent's run.
+
+**A Claude session must never set either one.** With the first set, a local run records nothing: the study runs and reports with no start and no finish, and the ledger exists so that no run can quietly hide what it tried. Tests set them with `monkeypatch` or in a subprocess env, never in a shell.
+
+## The records
+
+Every record is canonical JSON (`sort_keys`, no spaces, `ensure_ascii=False`, `allow_nan=False`) in UTF-8, written once with `If-None-Match: *` and a `sha256` metadata value. Times are UTC ISO-8601 ending in `Z`. Keys sit under `research-ledger/runs/`:
+
+```text
+runs/{study}/{run_id}/start.json
+runs/{study}/{run_id}/finish.json
+runs/{study}/{run_id}/files/{name}                   (attachments, and daily.parquet)
+runs/{study}/{run_id}/notes/{utc_ms}-{token_hex(4)}.json
+runs/_lockcheck.json                                 (a canary, beside the runs)
+```
+
+A run id is `20261222T231500123Z-1a2b3c4d`: UTC to the millisecond, then four random bytes.
+
+```text
+start.json   {schema, run_id, study, mode, argv, params, declared_window: {start, end},
+              seeds, git: {head, modified, untracked}, python, hostname, claudecode,
+              railway_deployment_id, lock_verified, client_time_utc}
+finish.json  {schema, run_id, study, status, error: {type, message} | null, metrics,
+              variants: [{name, params}], observed_window: {start, end} | null,
+              modules: {repo-relative path: git blob sha1}, attachments: [{name, size, sha256}],
+              client_time_utc}
+note         {schema, study, run_id, text, author_kind, claudecode, hostname, client_time_utc}
+```
+
+- `mode` is `exploratory` for a study run and `scheduled` for a nightly parent.
+- `seeds` is a list, or `null`. `railway_deployment_id` is `RAILWAY_DEPLOYMENT_ID` or `null`.
+- Each `git` field is read from the checkout the package sits in, never the current folder, and is the string `"unknown"` when git cannot answer (as in the nightly image).
+- `lock_verified: false` means the lock check found a key that could be overwritten. The run still goes ahead, with a warning on stderr; run `verify-lock`.
+- `status` is `ok`, `error` or `interrupted`. **An `interrupted` run (a `KeyboardInterrupt`) carries an error object** too, `{type: "KeyboardInterrupt", message}`, as an `error` run does. The message is redacted, then cut to 2000 characters.
+- **`modules` hashes the bytes on disk.** It lists every repo file loaded as a module (outside `.venv` and `site-packages`) with the sha1 git would give a blob holding exactly those bytes (`git hash-object --no-filters`). On a CRLF checkout the bytes on disk are not the bytes git stored, so the hash can differ from git's blob. It is for review, and no rule compares it with git.
+- `attachments` lists only the files that landed in R2. A file that fails to upload ends the run `error`, and the finish is still written.
+- A finish that cannot be written leaves the run with a start and no finish: `list` shows it `running`, then `abandoned`. The study's own exception, if it raised one, still propagates, with a note that the finish is missing. A clean body raises the failure instead (`LedgerUnavailable` when R2 was the cause).

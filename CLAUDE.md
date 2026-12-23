@@ -118,11 +118,12 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
    - **Strict:** any change the owner reads (see "Owner reads" below), even one that also fits a tier above, such as a scoring script in `ml/`. Run it on Sonnet, and review every fix again until it returns `pass`.
 4. **Act.** `pass`: commit. `continue`: fix every issue and re-verify; don't start over. Outside the Strict tier, review the fixes again only if an issue was `important`; otherwise commit. `refactor`: a subagent reverts the work without reimplementing it, then restart at step 1 with the feedback. After 3 iterations, commit what you have and say what's unresolved.
 
-**Owner reads (owner rule).** The owner reads three kinds of change before they ship. This is a stop, even inside an approved plan:
+**Owner reads (owner rule).** The owner reads four kinds of change before they ship. This is a stop, even inside an approved plan:
 
 - **Login and tokens:** `api/auth/`, plus `schwab.ts`, `auth-helpers.ts`, `guest-auth.ts` and `secret-*.ts` in `api/_lib/`.
 - **Database migrations:** `api/_lib/db-migrations.ts`.
 - **Trade math:** code that computes a number the owner trades on, such as a strike, premium, Greek, position size, expected move, alert score or exit. Most of it is in `src/utils/`; in `cone-*`, `es-spx-basis`, `gexbot-expected-move`, `lottery-*`, `silent-boom*`, `takeit-*` and `zero-gamma*` under `api/_lib/`; and in `lottery_*.py` and `takeit/` under `ml/src/`.
+- **Research ledger:** `ml/src/research_ledger/`, except a new entry in `registry.py`'s `STUDIES` and the value of `LEDGER_EPOCH` (owner decision 11, 2026-12-22). Any other change to `registry.py` or `constants.py`, such as the `Study` fields or the registry functions, stays an owner read.
 
 A refactor counts. A change only to comments, formatting or tests doesn't. Once the review is done:
 
