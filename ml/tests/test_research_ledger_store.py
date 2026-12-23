@@ -454,6 +454,42 @@ def test_probe_overwrite_is_unlocked_on_412():
     assert len(fake.calls) == 1
 
 
+def test_probe_overwrite_carries_the_checksum_and_content_type_but_no_if_none_match():
+    ledger, fake = make_store()
+    canary = constants.CANARY_KEYS[0]
+    body = rl_store.canary_body(canary)
+
+    ledger.probe_overwrite(canary, body)
+
+    [(_, _, kwargs)] = fake.calls
+    assert kwargs["Metadata"] == {"sha256": hashlib.sha256(body).hexdigest()}
+    assert kwargs["ContentType"] == "application/json"
+    assert "IfNoneMatch" not in kwargs  # still a plain PUT, by design
+
+
+@pytest.mark.parametrize("key", constants.CANARY_KEYS)
+@pytest.mark.parametrize(
+    "locked_prefixes, present",
+    [(("research-ledger/",), False), ((), True)],
+    ids=["a canary init never wrote", "an unlocked bucket rewrote it"],
+)
+def test_a_probe_that_writes_a_canary_leaves_what_init_would_write(
+    key, locked_prefixes, present
+):
+    # Without the lock rule a probe really writes the key: it creates a canary
+    # that was never written, or rewrites one in place. Either way the object
+    # carries init's checksum, so `init` answers "already" and never "conflict".
+    ledger, fake = make_store(locked_prefixes=locked_prefixes)
+    if not present:
+        del fake.objects[key]
+    body = rl_store.canary_body(key)
+
+    assert ledger.probe_overwrite(key, body) == "unlocked"
+
+    assert fake.objects[key].metadata == {"sha256": hashlib.sha256(body).hexdigest()}
+    assert ledger.put_new(key, body, content_type="application/json") == "already"
+
+
 def test_probe_counts_409_with_another_code_as_a_failed_try(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr(SLEEP, sleeps.append)

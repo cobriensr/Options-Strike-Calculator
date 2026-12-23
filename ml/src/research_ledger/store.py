@@ -259,11 +259,24 @@ class LedgerStore:
         other answer, and any network error, is a failed try. After the last
         try `LedgerUnavailable` is raised, so a transient error never records
         "unlocked".
+
+        Without the lock rule the PUT is a real write: it creates the key if it
+        is not there, or rewrites it. It therefore carries the same
+        `sha256` metadata and content type `put_new` sends, so that when `body`
+        is the canary's body the object it leaves equals what `init` writes,
+        and a later `put_new` answers "already", never `LedgerConflict`.
         """
         _check_key(key)
+        digest = hashlib.sha256(body).hexdigest()
         return self._probe(
             key,
-            lambda: self.client.put_object(Bucket=self.bucket, Key=key, Body=body),
+            lambda: self.client.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=body,
+                ContentType="application/json",
+                Metadata={"sha256": digest},
+            ),
         )
 
     def probe_delete(self, key: str) -> Literal["locked", "unlocked"]:
@@ -323,6 +336,9 @@ def check_lock(store: LedgerStore) -> bool:
 
     All three are tried, in order, so each run sees the whole prefix. A probe
     that cannot complete raises `LedgerUnavailable` rather than answering False.
+    Each probe is `probe_overwrite` with the canary's own body, so a bucket
+    without the lock rule has the canary rewritten with the same bytes and
+    checksum that `init` wrote.
     """
     results = [
         store.probe_overwrite(key, canary_body(key)) for key in constants.CANARY_KEYS
