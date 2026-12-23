@@ -8,8 +8,9 @@ names), and a study would record into one while its test patched the other.
 The guard below refuses the second name.
 
 Importing any module of the package reads no environment variable or file and
-opens no client. pandas, polars and pyarrow are imported inside the functions
-that need them.
+opens no client. pandas, polars and numpy are never imported by the package: it
+only looks them up in `sys.modules`, so it knows their values when the caller has
+imported them. pyarrow is imported inside the functions that build the daily file.
 """
 
 if __name__ != "research_ledger":

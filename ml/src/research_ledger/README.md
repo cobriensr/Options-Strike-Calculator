@@ -13,7 +13,7 @@ The design, the owner's decisions and the later phases (plans, confirmatory runs
 - **Records are write-once.** A mistake in a record is corrected by a [`note`](#the-command-line), never by an edit. A note is a record of its own.
 - **No secret reaches a record.** Every string passes through `redact.redact` first, then the bytes are scanned again and a record that still holds a secret value is refused, naming the variable. Errors name keys, variable names and error codes, never a value.
 - **The helper's own lines go to stderr**, so a study's stdout stays its own: `research-ledger: run <run_id> started (<study>, <mode>)` and `research-ledger: run <run_id> finished (<status>)`.
-- **Importing the package does no I/O.** It reads no environment variable or file and opens no client. pandas, polars and pyarrow load only inside the functions that need them.
+- **Importing the package does no I/O.** It reads no environment variable or file and opens no client. The package never imports pandas, polars or numpy: it only looks them up in `sys.modules`, so it recognises their values when the study has imported them. pyarrow is imported on first use, inside the functions that build the daily file.
 
 ## Wiring a study
 
@@ -70,9 +70,9 @@ The entry file must import `research_ledger` when a person runs it, without pyte
   - The name must match `constants.ATTACHMENT_NAME_RE`, not be `daily.parquet`, and not repeat one already attached.
   - At most 5 MiB a file and 25 MiB a run, else `AttachmentTooLarge`.
   - A `.md .txt .json .csv .tsv .html .yaml .yml .log` file is scanned for secret values. **`attach` refuses a secret in a file's name as well as in a text file's bytes**, with `SecretInAttachment` naming the variable.
-  - **The finish scans again against the final secret set** (a secret that entered the environment mid-run counts): every attachment name, every text attachment's bytes and every variant name that has daily rows. A hit drops that file, or the whole `daily.parquet`, and ends the run `SecretInAttachment`.
+  - **The finish scans again against the final secret set** (a secret that entered the environment mid-run counts): every attachment name, every text attachment's bytes and every variant name that has daily rows. A hit drops that file, or the whole `daily.parquet`, and ends the run `error`. The error's type is `SecretInAttachment` unless an earlier cause was already marked: the first cause wins, so a body that raised, or a `mark_error`, keeps its own type.
 - **`run.require_attachable_dir(folder)`** first thing in the block, for a study whose report folder is an argument, so it never writes reports somewhere the ledger would then refuse to keep. The folder need not exist yet.
-- **`run.add_daily(variant, frame)`** collects one declared variant's per-day results for a run under a locked plan. The frame has exactly the columns `date`, `n_trades`, `sum_return_pct` and `n_wins`, and finish writes every row as one `daily.parquet` (at most 20 MiB) sorted by variant, then date. **`add_daily` keeps its own copy of the rows at the call**: a later edit of the caller's frame in place changes nothing. Only a run under a locked plan carries a daily file, so no study calls it yet.
+- **`run.add_daily(variant, frame)`** collects one declared variant's per-day results. The frame has exactly the columns `date`, `n_trades`, `sum_return_pct` and `n_wins`, and finish writes every row as one `daily.parquet` (at most 20 MiB) sorted by variant, then date. **`add_daily` keeps its own copy of the rows at the call**: a later edit of the caller's frame in place changes nothing. The daily file is meant for runs under a locked plan. Plans are a later phase, so no study calls `add_daily` yet; nothing in `add_daily` itself limits it to such a run.
 
 ### The registry entry and the test
 
@@ -112,14 +112,17 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
   - The time is America/Chicago, and `--since` compares the Chicago date of that time.
   - The status is the finish record's. A run with no finish is `running` until 24 hours after its start (`constants.ABANDONED_AFTER`), then `abandoned`. That is what a run shows when its process died or its finish write failed.
   - `lock=` is the start record's `lock_verified`.
-  - A record that fails its integrity check, or is not the JSON the helper writes, shows as `unreadable` in the fields it feeds. `list` still prints every other run, then exits 1.
+  - A record that fails its integrity check, or is not the JSON the helper writes, shows as `unreadable` in the fields it feeds. `list` still prints every other run, then exits 1. The word is decided where the value is read, so a script that is itself named `unreadable` is an ordinary run.
+  - **An object that belongs to no run is counted, and the exit is 1.** That is a run folder with no `start.json`, or a key under the prefix that is not `runs/<study>/<run_id>/...` with a real study slug and run id. After every run line, `list` prints one stderr line with the count and no key text: these are objects the helper never writes, so it is tampering or a bug, and the owner looks in the bucket. `--study` counts only the objects under that study's prefix. `--since` cannot place an object that has no start time, so it never narrows this count. The store never lists a key with a `_`-prefixed segment, which hides the lock canary (`runs/_lockcheck.json`) from `list`, and a forged key with such a segment too.
+  - **An unfiltered `list` reads up to two records per run** (`start.json`, and `finish.json` when the run has one). `--study` and `--since` bound the reads, so use them once the log is long.
+  - The command name is the one value that is not fixed by a pattern, so it is printed as ASCII with a backslash escape (`caf\xe9.py`). A redirected Windows console then cannot fail on it. Every other printed field is an ASCII slug, a word, a yes or no, a time or a number.
 
 ## Child mode (the nightly parent)
 
 The nightly report step runs each report script as a **child process**, and records the run itself, from the parent, as mode `scheduled` (`scheduled_run`). The child must not record a second run, so it runs in child mode. Two variables control it. They are internal and are not configuration: no operator sets them and no deploy configures them.
 
 - **`RESEARCH_LEDGER_PARENT_RUN`** holds the parent's run id. While it is set, `research_run` records **nothing** in R2: it validates what the study tells it as a recorded run does, says on stderr that the parent records it, and uses the parent's run id.
-- **`RESEARCH_LEDGER_CHILD_SUMMARY`** names a file. At exit the child writes its summary there, through a temporary file and a rename, for the parent to read back with `Run.adopt_child_summary`. The summary has six fields, `{schema, observed_window, all_history, variants, metrics, error}`. **`error` reaches the parent's `mark_error`**, so a child that catches its own `LedgerError` still shows `error` in the parent's finish record. The child's variants, window and metrics merge into the parent's run.
+- **`RESEARCH_LEDGER_CHILD_SUMMARY`** names a file. At exit the child writes its summary there, through a temporary file and a rename, for the parent to read back with `Run.adopt_child_summary`. The rename replaces whatever file the path names, so a Claude session that set this variable, together with the first, would make the child overwrite a file of its choosing. The summary has six fields, `{schema, observed_window, all_history, variants, metrics, error}`. **`error` reaches the parent's `mark_error`**, so a child that catches its own `LedgerError` still shows `error` in the parent's finish record. The child's variants, window and metrics merge into the parent's run.
 
 **A Claude session must never set either one.** With the first set, a local run records nothing: the study runs and reports with no start and no finish, and the ledger exists so that no run can quietly hide what it tried. Tests set them with `monkeypatch` or in a subprocess env, never in a shell.
 
@@ -135,7 +138,7 @@ runs/{study}/{run_id}/notes/{utc_ms}-{token_hex(4)}.json
 runs/_lockcheck.json                                 (a canary, beside the runs)
 ```
 
-A run id is `20261222T231500123Z-1a2b3c4d`: UTC to the millisecond, then four random bytes.
+A run id is `20261222T231500123Z-1a2b3c4d`: UTC to the millisecond, then four random bytes. `constants.RUN_ID_RE` takes ASCII digits only (`[0-9]`, not `\d`), as the store's key pattern does.
 
 ```text
 start.json   {schema, run_id, study, mode, argv, params, declared_window: {start, end},
