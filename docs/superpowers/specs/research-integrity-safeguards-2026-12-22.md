@@ -13,6 +13,8 @@
 7. **Plan locks are signed** with a dedicated SSH key, protected by a passphrase only the owner knows.
 8. **The lottery weight refit stays exempt** from this gate. It keeps its own code-enforced 10-session shadow test and the owner's `PROMOTION_ENABLED` switch.
 9. **Only runs under a locked plan must attach the `daily` file** (decided during Plan 1's review). Those are the only runs verdicts are computed from. Exploratory and `scheduled` runs record their variants, metrics and reports, and may attach `daily`. Each study's per-day return definition is settled when the study goes under a plan, not before.
+10. **Redaction keeps three narrow exceptions** (decided during Plan 1's second review): tool-family names without a secret word, a value a non-secret name also holds, and existing paths. Without them, 557 of 8,974 existing text files would be refused. With them, 160 of 10,193 are, none a study report.
+11. **Adding a study to the registry, or setting `LEDGER_EPOCH`, is not an owner read** (decided during Plan 1's second review). Every other change to `ml/src/research_ledger/` is.
 
 ## Goal
 
@@ -67,7 +69,7 @@ The reader can only judge the result knowing both the 14 and the base rate. The 
 - **Unlogged looks.** Ad-hoc data looks outside study code: `python -c`, heredocs, scratch scripts, Neon MCP SQL. These cannot be tied to dates reliably. Mitigation: the audit counts and lists them, and the gate prints the list, so the owner sees how much unlogged looking happened. They do not fail the gate.
 - **Unrecorded variants.** Variants evaluated inside one run without being recorded. Mitigation: confirmatory runs execute the code frozen at the locked commit, which a reviewer can read.
 - **Lies inside study code.** A study's per-trade outcome code could be wrong or dishonest. Mitigation: that code is in git, frozen at lock, and reviewed when wired (Phase 2). The verdict code computes everything after per-trade outcomes itself.
-- **Weakening the safeguards.** Someone edits the helper itself. Mitigation: `ml/src/research_ledger/` becomes an owner read (Phase 1a), and every change to it is in git. **Not in git:** the lock-guard hook and its registration, the `.claude/agents/*.md` definitions and the statistical-analysis skill. `.gitignore` excludes `.claude/*`, so changes there leave no git trail. They are a second layer only; nothing in the gate depends on them.
+- **Weakening the safeguards.** Someone edits the helper itself. Mitigation: `ml/src/research_ledger/` becomes an owner read (Phase 1a; new registry entries and `LEDGER_EPOCH` excepted, owner decision 11), and every change to it is in git. **Not in git:** the lock-guard hook and its registration, the `.claude/agents/*.md` definitions and the statistical-analysis skill. `.gitignore` excludes `.claude/*`, so changes there leave no git trail. They are a second layer only; nothing in the gate depends on them.
 
 ## What exists today
 
@@ -162,7 +164,8 @@ The bucket is the existing private one, `R2_BUCKET_FULLTAPE`. One lock rule cove
 - replaces every substring, in every string value of every JSON object it writes (recursively), equal to any value of at least 8 characters found in `os.environ`, the repo-root `.env` or `.env.local`, **whatever the variable's name**;
   - the helper reads both files itself and never prints them, because `load_env()` (`ml/src/utils/__init__.py`) returns a dict and does not set `os.environ`;
   - a short allowlist of non-secret names in `redact.py` (such as `PATH`, `PYTHONPATH`, `TZ`) is skipped;
-  - name filters are not used, because they missed real secrets: `REDIS_URL`, `KV_URL`, `RECOVERY_TWILIO_CODE` and the Sentry drain URLs;
+  - name filters are not used to decide what is secret, because they missed real secrets: `REDIS_URL`, `KV_URL`, `RECOVERY_TWILIO_CODE` and the Sentry drain URLs;
+  - three narrow exceptions apply (owner decision 10): tool-family names (`VSCODE_`, `CLAUDE_CODE_`, `GITHUB_`, `RUNNER_`, `RAILWAY_`) unless the name holds a secret word such as `TOKEN` or `KEY`; a value also held by a non-secret name; and a value that is the path of an existing file or folder. The exact lists are in Plan 1, Task 3;
 - scans text attachments the same way and refuses one that contains such a value;
 - never records environment variables.
 
