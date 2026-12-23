@@ -302,7 +302,8 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
   - `test_keys_outside_the_prefix_or_with_bad_segments_are_refused` — parametrize `"other/x"`, `"research-ledger/../x"`, `"research-ledger//x"`, `"research-ledger/./x"`, `"research-ledger/a b"`, `"research-ledger/a\\b"`; each raises `LedgerKeyError`, and `fake.calls == []` afterwards.
   - `test_get_verifies_the_sha256_metadata` — a body seeded with the wrong sha raises `LedgerIntegrityError`.
   - `test_head_returns_none_for_a_missing_key_and_the_info_otherwise` — size, UTC-aware `last_modified`, sha256 from metadata.
-  - `test_list_pages_and_skips_underscore_segments` — 1,005 run keys plus the three canaries: all 1,005 come back, and no key has a segment after the prefix that starts with `_`.
+  - `test_list_pages_and_skips_the_three_canaries` — 1,005 run keys plus the three canaries: all 1,005 come back over two pages, and none of the three keys in `CANARY_KEYS` is among them. `list` skips exactly those three keys, read from `constants.CANARY_KEYS` at call time, and no other key (ruling, Task 6 fix round 1; the first draft skipped every key with a `_`-prefixed segment).
+  - `test_list_yields_a_key_with_an_underscore_segment_that_is_not_a_canary` — parametrized over `runs/_x/finish.json`, `runs/demo-study/_tmp/x.json`, `_scratch/x.json`, `runs/_lockcheck.json.bak` and `runs/demo-study/_lockcheck.json`: each comes back from `list`, so `cli list` counts it as an object that belongs to no run. `test_list_reads_the_canary_keys_at_call_time` patches `CANARY_KEYS`.
   - `test_probe_overwrite_is_locked_on_409_with_the_lock_code`, `..._unlocked_when_the_overwrite_succeeds`, `..._unlocked_on_412`.
   - `test_probe_counts_409_with_another_code_as_a_failed_try`.
   - `test_probe_tries_three_times_then_raises_unavailable` — `store.time.sleep` patched; sleeps `[1.0, 2.0]`, three put calls.
