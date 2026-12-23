@@ -2392,7 +2392,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_composite',
         tag: 'analysis_guidance',
         old: 'this comparison requires days with both 0DTE and 1DTE strike data',
-        next: 'this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data',
+        next: 'this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset; the n= on each bar is that count, the same on all three',
       },
     ];
 

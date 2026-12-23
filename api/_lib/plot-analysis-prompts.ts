@@ -125,10 +125,13 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // DRIFT RISK: these blocks are hand-abridged copies of functions in
 // ml/src/visualize.py and ml/src/clustering.py (mostly; also flow_eda.py,
 // nope_eda.py and pin_analysis.py), and nothing checks them
-// against those files, except one copy: SRC_PIN_TIME_DECAY's CHECKPOINTS, which
-// api/__tests__/plot-analysis-prompts.test.ts compares with CHECKPOINTS in
-// ml/src/pin_analysis.py. When a plot changes there, change its block here too,
-// or the analysis reads code that no longer produced the picture.
+// against those files, except two things in the pin blocks, which
+// api/__tests__/plot-analysis-prompts.test.ts compares with
+// ml/src/pin_analysis.py: SRC_PIN_TIME_DECAY's copy of CHECKPOINTS, and the
+// label and layout lines that SRC_PIN_TIME_DECAY and SRC_PIN_COMPOSITE quote
+// (the test finds each one in that file). Nothing else is checked. When a plot
+// changes there, change its block here too, or the analysis reads code that no
+// longer produced the picture.
 // Last synced for the pin snapshot fallback that stops before the close
 // (2026-12-23, Phase 1c of docs/superpowers/specs/
 // 2026-12-22-pin-fallback-before-close.md), the pin checkpoints on the
@@ -1036,7 +1039,7 @@ ${plotRefBlock(
   'pin_composite',
   SRC_PIN_COMPOSITE,
   'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 65%, otherwise switches to 1DTE gamma. Each bar prints its average distance above it ("<average> pts") and, inside it, its +/-10 pt hit rate and its day count ("+/-10: <rate>", then "n=<days>"); all three bars cover the same days, so the n is the same on each. Lower bars = better prediction accuracy.',
-  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings), (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset. ${PIN_OI_PREDICTORS_NOTE}`,
+  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings), (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset; the n= on each bar is that count, the same on all three. ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(
