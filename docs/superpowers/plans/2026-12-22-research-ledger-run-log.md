@@ -390,7 +390,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
 
   When two secret names share a value, the alphabetically first one names it.
 
-- **`ALLOWED_NAMES`** holds OS and shell names only. Adding one is an owner read.
+- **`ALLOWED_NAMES`** holds OS and shell names, plus `APP_URL` and `SENTRY_ORG`, whose values the owner ruled public (owner read of Tasks 1–7, 2026-12-23; `PGUSER` and `SIDECAR_URL` stay secret). Adding one is an owner read.
 
   ```text
   _ PATH PATHEXT PYTHONPATH VIRTUAL_ENV TZ LANG LANGUAGE LC_ALL HOME USERPROFILE USERNAME USER
@@ -400,7 +400,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
   PROGRAMDATA ALLUSERSPROFILE PUBLIC PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432
   COMMONPROGRAMFILES PSMODULEPATH PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER PROCESSOR_LEVEL
   PROCESSOR_REVISION NUMBER_OF_PROCESSORS CLAUDECODE NODE_ENV VERCEL_ENV PGAPPNAME PGOPTIONS
-  MPLBACKEND POLARS_MAX_THREADS
+  MPLBACKEND POLARS_MAX_THREADS APP_URL SENTRY_ORG
   ```
 
 - **`ALLOWED_PREFIXES`** = `VSCODE_`, `CLAUDE_CODE_`, `GITHUB_`, `RUNNER_`, `RAILWAY_`.

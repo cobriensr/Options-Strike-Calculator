@@ -17,8 +17,9 @@ import pytest
 from research_ledger import constants, redact
 from research_ledger.store import LedgerError, LedgerUnavailable
 
-# The owner-approved names (plan, Task 3). A test pins the module's sets to these,
-# so adding a name is a change to two files, in front of the reviewer.
+# The owner-approved names (plan, Task 3), plus `APP_URL` and `SENTRY_ORG`, which
+# the owner ruled public in the owner read of 2026-12-23. A test pins the module's
+# sets to these, so adding a name is a change to two files, in front of the reviewer.
 APPROVED_ALLOWED_NAMES = frozenset(
     """
     _ PATH PATHEXT PYTHONPATH VIRTUAL_ENV TZ LANG LANGUAGE LC_ALL HOME USERPROFILE
@@ -29,7 +30,7 @@ APPROVED_ALLOWED_NAMES = frozenset(
     PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 COMMONPROGRAMFILES PSMODULEPATH
     PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER PROCESSOR_LEVEL PROCESSOR_REVISION
     NUMBER_OF_PROCESSORS CLAUDECODE NODE_ENV VERCEL_ENV PGAPPNAME PGOPTIONS
-    MPLBACKEND POLARS_MAX_THREADS
+    MPLBACKEND POLARS_MAX_THREADS APP_URL SENTRY_ORG
     """.split()
 )
 APPROVED_PREFIXES = ("VSCODE_", "CLAUDE_CODE_", "GITHUB_", "RUNNER_", "RAILWAY_")
@@ -141,6 +142,63 @@ def test_the_allowlist_is_exactly_the_owner_approved_set():
     assert redact.ALLOWED_NAMES == APPROVED_ALLOWED_NAMES
     assert redact.ALLOWED_PREFIXES == APPROVED_PREFIXES
     assert redact.SECRET_NAME_WORDS == APPROVED_SECRET_WORDS
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("APP_URL", "https://app.demo-host.example.test"),
+        ("SENTRY_ORG", "demo-research-org"),
+    ],
+)
+def test_a_name_the_owner_ruled_public_is_left_wherever_it_is_set(
+    monkeypatch, name, value
+):
+    # Owner read, 2026-12-23: APP_URL holds the app's public URL and SENTRY_ORG the
+    # Sentry organisation slug, so a value held only by either is no secret.
+    use_environment(monkeypatch, {name: value})
+    assert redact.secret_values() == {}
+
+    use_environment(monkeypatch, files=[(name, value)])
+    assert redact.secret_values() == {}
+
+    # An env-file name in lower case counts as its upper-case self.
+    use_environment(monkeypatch, files=[(name.lower(), value)])
+    assert redact.secret_values() == {}
+
+    # The control: the same value under a name that is not allowed is secret. Without
+    # it, the checks above would pass for any name, however the rule read.
+    use_environment(monkeypatch, {f"DEMO_{name}": value})
+    assert redact.secret_values() == {value: f"DEMO_{name}"}
+
+
+def test_a_public_app_value_stays_in_a_record_beside_a_redacted_secret(monkeypatch):
+    app_url = "https://app.demo-host.example.test"
+    org = "demo-research-org"
+    token = "demo-token-9f3b2c71"
+    use_environment(
+        monkeypatch, {"APP_URL": app_url, "SENTRY_ORG": org, "DEMO_API_TOKEN": token}
+    )
+
+    secrets = redact.secret_values()
+
+    assert secrets == {token: "DEMO_API_TOKEN"}
+    record = {"links": [f"{app_url}/report", org], "note": f"auth {token}"}
+    assert redact.redact(record, secrets) == {
+        "links": [f"{app_url}/report", org],
+        "note": "auth [redacted:DEMO_API_TOKEN]",
+    }
+    assert redact.find_secret(f"{app_url} {org}", secrets) is None
+
+
+def test_the_other_names_the_owner_weighed_stay_secret(monkeypatch):
+    # The owner read of 2026-12-23 left these two secret: a database user name and
+    # the sidecar's address.
+    pguser = "demo-db-user-ab12"
+    sidecar = "https://sidecar.demo-host.example.test"
+    use_environment(monkeypatch, {"PGUSER": pguser, "SIDECAR_URL": sidecar})
+
+    assert redact.secret_values() == {pguser: "PGUSER", sidecar: "SIDECAR_URL"}
 
 
 def test_a_value_held_by_a_non_secret_name_is_left(monkeypatch):

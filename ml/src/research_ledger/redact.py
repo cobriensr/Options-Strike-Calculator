@@ -8,7 +8,8 @@ unexpected name is still caught. Three exceptions keep the rule from damaging
 real records (owner decision 10, 2026-12-22; the spec,
 `docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`):
 
-1. The name is non-secret: an OS or shell name in `ALLOWED_NAMES`, or a tool
+1. The name is non-secret: an OS or shell name in `ALLOWED_NAMES` (or an app name
+   there whose value the owner ruled public: `APP_URL` and `SENTRY_ORG`), or a tool
    family (`ALLOWED_PREFIXES`) name with none of `SECRET_NAME_WORDS` in it. Without
    this, `GITHUB_SHA` would blank `git.head` in CI.
 2. A non-secret name holds the same value. The hostname sits in `COMPUTERNAME`
@@ -45,7 +46,9 @@ from .store import LedgerError
 
 JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
-# OS and shell names only. Names are compared upper-cased.
+# OS and shell names, plus the app names whose values the owner ruled public
+# (`APP_URL` and `SENTRY_ORG`, owner read, 2026-12-23). Names are compared
+# upper-cased.
 ALLOWED_NAMES: frozenset[str] = frozenset(
     (
         "_ PATH PATHEXT PYTHONPATH VIRTUAL_ENV TZ LANG LANGUAGE LC_ALL HOME "
@@ -57,7 +60,7 @@ ALLOWED_NAMES: frozenset[str] = frozenset(
         "PROGRAMFILES(X86) PROGRAMW6432 COMMONPROGRAMFILES PSMODULEPATH "
         "PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER PROCESSOR_LEVEL "
         "PROCESSOR_REVISION NUMBER_OF_PROCESSORS CLAUDECODE NODE_ENV VERCEL_ENV "
-        "PGAPPNAME PGOPTIONS MPLBACKEND POLARS_MAX_THREADS"
+        "PGAPPNAME PGOPTIONS MPLBACKEND POLARS_MAX_THREADS APP_URL SENTRY_ORG"
     ).split()
 )
 # Tool families: their variables hold ids, paths and settings.
