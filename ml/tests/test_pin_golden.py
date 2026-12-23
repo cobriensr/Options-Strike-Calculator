@@ -2,11 +2,11 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of 36640f2fa, which names section 6's read
+captured from pin_analysis.py as of 3bf37ecc1, which names section 6's read
 times (2:30 PM CT, else 2:00 PM CT) in its subtitle and prints a regime-table
 median below 0.0001 to 4 places. Against the goldens before it only section
 6's subtitle and section 7's Gamma asymmetry cell (1.388e-17, now 0.0000)
-moved. Before that commit the goldens came from f6c540eb3, which scores
+moved. Before that commit the goldens came from 1a192cc53, which scores
 sections 6 to 8 and Plot 3 on one set of days, those with a 0 DTE and a 1 DTE
 snapshot at 2:30 or 2:00 PM CT, and names the days it leaves out; prints each
 checkpoint's day count in section 1; compares T-4hr with T-30min over the days
@@ -40,9 +40,9 @@ tree's copy. Everything else it imports comes from the working tree:
 pin_fixtures (the scenarios, the synthetic days and the patched reads) and the
 utils package. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 36640f2fa
+    .venv/Scripts/python tests/capture_pin_goldens.py 3bf37ecc1
 
-Re-capture from the module at 36640f2fa whenever golden_days or
+Re-capture from the module at 3bf37ecc1 whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
