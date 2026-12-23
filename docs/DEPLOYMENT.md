@@ -24,7 +24,7 @@ It diffs `HEAD` against the last deployed commit. If the only changes are under 
 
 **Long-running functions** (`vercel.json` `functions` sets `maxDuration` for 25 functions; the rest use the platform default):
 
-- `api/cron/backfill-futures-gaps.ts`: 800 s (repairs `futures_bars` holes from UW REST candles)
+- `api/cron/backfill-futures-gaps.ts`: 800 s (repairs `futures_bars` holes from UW REST candles and rebuilds short bars from UW REST prints)
 - `api/analyze.ts`: 780 s (Claude Opus 4.7 with adaptive thinking, Sonnet 4.6 fallback)
 - `api/cron/curate-lessons.ts`: 780 s (lesson curation pipeline)
 - `api/cron/curate-periscope-lessons.ts`: 780 s (Periscope debrief lesson curation)

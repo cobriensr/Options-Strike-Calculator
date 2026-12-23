@@ -727,4 +727,4 @@ The TBBO microstructure routes (`/archive/tbbo-day-microstructure`, `/archive/tb
 
 Multi-leg detection is not a sidecar concern either: the `detect-lottery-fires` and `detect-silent-boom` crons read the exchange's multi-leg trade code on the anchor print in `api/_lib/anchor-legs.ts` and store five spread-leg columns (migration 197), which the Lottery Finder and Silent Boom panels show as a "spread leg" badge. The former Railway classifier is retired ([design](superpowers/specs/2026-10-28-classifier-replacement-design.md)).
 
-Futures bars are not a sidecar concern any more: `uw-stream` writes `futures_bars` live, and `api/cron/backfill-futures-gaps.ts` repairs holes daily from UW REST 1-minute candles.
+Futures bars are not a sidecar concern any more: `uw-stream` writes `futures_bars` live, and `api/cron/backfill-futures-gaps.ts` repairs them twice a day. It fills holes from UW REST 1-minute candles, and rebuilds bars the websocket stored short from UW REST prints, after backing the old rows up to R2 (`api/_lib/futures-short-bars.ts`).
