@@ -1,4 +1,4 @@
-"""Read the repo's `.env` and `.env.local` files into (name, value) pairs.
+r"""Read the repo's `.env` and `.env.local` files into (name, value) pairs.
 
 Stdlib only: `python-dotenv` is not in `ml/requirements.txt`. This is the one
 place the ledger reads those files. It never prints, logs or raises with a
@@ -15,12 +15,33 @@ A linked worktree whose main checkout cannot be found is an error
 that matter most live in the main checkout's files, and a redaction that missed
 them would say nothing.
 
-A value is read as `python-dotenv` reads it: an unquoted value ends at the first
-whitespace followed by `#` (a `#` with no whitespace before it stays), and a
-quoted value is the text between its quotes, with an optional comment after the
-closing quote.
+A value is read, one line at a time, as `python-dotenv` 1.2.4 reads it
+(`dotenv/parser.py`):
+
+- Unquoted: cut at the first whitespace followed by `#`. A `#` with no
+  whitespace before it stays (`a#b`, `#abc`); after `=` and whitespace, a `#`
+  starts a comment and the value is empty. No decoding.
+- Double-quoted: the text up to the closing quote, where a backslash always
+  escapes the character after it (so `\"` does not close the value). The
+  escapes `\\ \' \" \a \b \f \n \r \t \v` decode to the character they name.
+- Single-quoted: the same scan; only `\\` and `\'` decode.
+- After the closing quote only whitespace and a `#` comment may follow.
+
+A quoted value that decoding changes gives two pairs under its name: the text as
+written between the quotes, then the decoded text. `dict()` of the pairs ends on
+the decoded text, which is what `open_store` and python-dotenv hold, and
+`redact.secret_values()` gets both, so neither copy of the value can reach a
+record. When the two are the same text there is one pair.
+
+A quoted value that does not close on its line, or has other text after its
+closing quote, raises `LedgerUnavailable` naming the variable, the file and the
+line, never the value. A multi-line value would otherwise read as its first
+line only, and python-dotenv skips a line it cannot parse; neither can be
+trusted to leave nothing out. Lines split at `\r\n`, `\n` and `\r` only, as
+python-dotenv splits them.
 """
 
+import codecs
 import os
 import re
 import subprocess
@@ -30,9 +51,20 @@ from pathlib import Path
 from . import constants
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NEWLINE_RE = re.compile(r"\r\n|\n|\r")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*")
 # What may follow a closing quote: nothing, or a comment.
 _AFTER_QUOTE_RE = re.compile(r"\s*(?:#.*)?")
+# Mirrors python-dotenv 1.2.4, `dotenv/parser.py`: `_single_quoted_value` and
+# `_single_quote_escapes`, `_double_quoted_value` and `_double_quote_escapes`.
+# A backslash always escapes the character after it, so `\\` is not mistaken for
+# the start of an escaped quote. Each value is the pair (the scan, the escapes).
+# python-dotenv scans the whole text with DOTALL to allow a multi-line value;
+# this reader scans one line, which holds no newline, so it needs no DOTALL.
+_QUOTED_RES = {
+    "'": (re.compile(r"'((?:\\.|[^'\\])*)'"), re.compile(r"\\[\\']")),
+    '"': (re.compile(r'"((?:\\.|[^"\\])*)"'), re.compile(r"\\[\\'\"abfnrtv]")),
+}
 # In this order, so that `.env.local` overrides `.env` within a folder.
 _FILE_NAMES = (".env", ".env.local")
 _GIT_TIMEOUT_SECONDS = 10
@@ -43,12 +75,16 @@ def read_env_files() -> list[tuple[str, str]]:
 
     The main checkout's `.env` and `.env.local` come first, then this
     checkout's (`constants.REPO_ROOT`). A missing file adds nothing. Parsing
-    is `KEY=VALUE` with an optional `export `; blank lines and `#` comments are
-    skipped; one matching pair of surrounding quotes is stripped; an inline
-    comment is cut (see `_value`); a multiline value is not supported.
+    is `KEY=VALUE` with an optional `export `; blank lines and whole-line `#`
+    comments are skipped; a value is read as python-dotenv 1.2.4 reads it (the
+    module docstring has the rules): an inline comment is cut, and a quoted
+    value that decoding changes gives two pairs, as written and then decoded,
+    which is why `redact.secret_values()` knows both.
 
     Raises `LedgerUnavailable` in a linked worktree whose main checkout cannot
-    be found (`_main_checkout`).
+    be found (`_main_checkout`), and for a quoted value that does not close on
+    its line or has text after its closing quote (`_value_forms`; a multi-line
+    value is not supported).
     """
     root = constants.REPO_ROOT
     folders = [root]
@@ -61,7 +97,7 @@ def read_env_files() -> list[tuple[str, str]]:
             path = folder / file_name
             if path.is_file():
                 text = path.read_text(encoding="utf-8-sig", errors="replace")
-                pairs.extend(_parse(text))
+                pairs.extend(_parse(text, file_name))
     return pairs
 
 
@@ -83,9 +119,6 @@ def _main_checkout(root: Path) -> Path | None:
     """
     if not (root / ".git").is_file():
         return None
-    # Imported here: `store` imports this module at load time.
-    from .store import LedgerUnavailable
-
     try:
         common = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -97,9 +130,9 @@ def _main_checkout(root: Path) -> Path | None:
             timeout=_GIT_TIMEOUT_SECONDS,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise LedgerUnavailable(_unfindable(type(error).__name__)) from None
+        raise _unavailable(_unfindable(type(error).__name__)) from None
     if not common:
-        raise LedgerUnavailable(_unfindable("an empty answer"))
+        raise _unavailable(_unfindable("an empty answer"))
     main = Path(common).parent
     return None if _same_folder(main, root) else main
 
@@ -111,6 +144,13 @@ def _unfindable(reason: str) -> str:
     )
 
 
+def _unavailable(message: str) -> Exception:
+    """A `LedgerUnavailable`, looked up now: `store` imports this module at load."""
+    from .store import LedgerUnavailable
+
+    return LedgerUnavailable(message)
+
+
 def _same_folder(first: Path, second: Path) -> bool:
     """Compare two folders by real path and case, as Windows drive letters differ."""
     return os.path.normcase(os.path.realpath(first)) == os.path.normcase(
@@ -118,8 +158,9 @@ def _same_folder(first: Path, second: Path) -> bool:
     )
 
 
-def _parse(text: str) -> Iterator[tuple[str, str]]:
-    for raw in text.splitlines():
+def _parse(text: str, file_name: str) -> Iterator[tuple[str, str]]:
+    """The pairs of one file's text; `file_name` only names an unreadable line."""
+    for number, raw in enumerate(_NEWLINE_RE.split(text), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -129,24 +170,41 @@ def _parse(text: str) -> Iterator[tuple[str, str]]:
         name = name.strip()
         if not separator or not _NAME_RE.fullmatch(name):
             continue
-        yield name, _value(value)
+        forms = _value_forms(value)
+        if forms is None:
+            raise _unavailable(
+                f"the quoted value of {name} in {file_name}, line {number}, does "
+                "not close on its line or has text after its closing quote, so "
+                "it cannot be read"
+            )
+        for form in forms:
+            yield name, form
 
 
-def _value(raw: str) -> str:
-    """The text of one value, read as `python-dotenv` reads it.
+def _decode(match: re.Match[str]) -> str:
+    return codecs.decode(match.group(0), "unicode-escape")
 
-    A value that opens with `"` or `'` and has its closing quote, followed only
-    by optional whitespace and a `#` comment, is the text between the quotes
-    (`"abc # def"` keeps its `#`). Short of that, one matching pair of
-    surrounding quotes is still stripped. An unquoted value is cut at the first
-    whitespace followed by `#`; `abc#def` and `#abc` stay whole.
+
+def _value_forms(raw: str) -> list[str] | None:
+    """The forms of one value, `raw` being the text after the `=`.
+
+    One form, or two for a quoted value that decoding changes: the text as
+    written between the quotes, then the decoded text. None when the value opens
+    with a quote and is not a closed quote followed only by whitespace and an
+    optional comment (the caller refuses it). The module docstring has the rules
+    of python-dotenv 1.2.4 that this follows: an unquoted value is cut at
+    whitespace plus `#` and is not decoded; `K= # note` is empty.
     """
-    value = raw.strip()
-    if value[:1] in ("'", '"'):
-        quote = value[0]
-        close = value.find(quote, 1)
-        if close != -1 and _AFTER_QUOTE_RE.fullmatch(value[close + 1 :]):
-            return value[1:close]
-        if len(value) >= 2 and value[-1] == quote:
-            return value[1:-1]
-    return _INLINE_COMMENT_RE.sub("", value)
+    value = raw.lstrip()  # `_parse` has already stripped the line's right end
+    if raw[:1].isspace() and value[:1] == "#":
+        return [""]
+    quoted = _QUOTED_RES.get(value[:1])
+    if quoted is None:
+        return [_INLINE_COMMENT_RE.sub("", value)]
+    scan, escapes = quoted
+    closed = scan.match(value)
+    if closed is None or not _AFTER_QUOTE_RE.fullmatch(value[closed.end() :]):
+        return None
+    written = closed.group(1)
+    decoded = escapes.sub(_decode, written)
+    return [written] if decoded == written else [written, decoded]

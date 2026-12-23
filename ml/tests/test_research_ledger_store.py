@@ -858,8 +858,6 @@ def test_read_env_files_parses_quotes_export_and_comments(
         "SINGLE='three'\n"
         "export EXPORTED=four\n"
         "  SPACED  =  five  \n"
-        "MISMATCH=\"six'\n"
-        'LONE_QUOTE="\n'
         "EMPTY=\n"
         "EQUALS=a=b=c\n"
         "not a variable line\n"
@@ -878,8 +876,6 @@ def test_read_env_files_parses_quotes_export_and_comments(
         "SINGLE": "three",
         "EXPORTED": "four",
         "SPACED": "five",
-        "MISMATCH": "\"six'",
-        "LONE_QUOTE": '"',
         "EMPTY": "",
         "EQUALS": "a=b=c",
         "OVERRIDDEN": "from-local",
@@ -1084,9 +1080,7 @@ def test_read_env_files_cuts_an_inline_comment_as_python_dotenv_does(
         "HASH_FIRST=#abc\n"
         "EMPTY_THEN_NOTE= # just a note\n"
         'NO_SPACE_QUOTED="mmmm7777nnnn"#note\n'
-        "TRAILING_SPACE=oooo8888pppp   \n"
-        'NOT_A_COMMENT="qqqq9999"rrrr"\n'
-        "MISMATCHED=\"ssss0000' # note\n",
+        "TRAILING_SPACE=oooo8888pppp   \n",
         encoding="utf-8",
     )
     monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
@@ -1099,12 +1093,132 @@ def test_read_env_files_cuts_an_inline_comment_as_python_dotenv_does(
         "NOSPACE": "eeee3333#ffff",
         "INSIDE": "gggg # hhhh",
         "HASH_FIRST": "#abc",
-        "EMPTY_THEN_NOTE": "# just a note",
+        # Whitespace after `=` and then `#`: the value is empty, as in 1.2.4.
+        "EMPTY_THEN_NOTE": "",
         "NO_SPACE_QUOTED": "mmmm7777nnnn",
         "TRAILING_SPACE": "oooo8888pppp",
-        "NOT_A_COMMENT": 'qqqq9999"rrrr',
-        "MISMATCHED": "\"ssss0000'",
     }
+
+
+@pytest.fixture
+def read_env(monkeypatch, tmp_path, no_git_above):
+    """Write one env file's text and return the pairs `read_env_files` gives."""
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
+    def read(text: str, file_name: str = ".env") -> list[tuple[str, str]]:
+        (tmp_path / file_name).write_text(text, encoding="utf-8")
+        return envfiles.read_env_files()
+
+    return read
+
+
+# Each case: one line of a file, then the pairs it gives. A quoted value that
+# python-dotenv (1.2.4) decodes gives the text as written first, then the decoded
+# text, under the same name, so the last pair is what the study's loader holds
+# and redaction knows both. Raw strings: every backslash is in the file.
+_ESCAPED_LINES = [
+    pytest.param(
+        r'K="ab\"cd"', [("K", r"ab\"cd"), ("K", 'ab"cd')], id="escaped double quote"
+    ),
+    pytest.param(
+        r'K="line1\nline2"',
+        [("K", r"line1\nline2"), ("K", "line1\nline2")],
+        id="backslash-n becomes a newline",
+    ),
+    pytest.param(
+        r"K='ab\'cd'", [("K", r"ab\'cd"), ("K", "ab'cd")], id="escaped single quote"
+    ),
+    pytest.param(
+        r'K="ab\\cd"', [("K", r"ab\\cd"), ("K", r"ab\cd")], id="escaped backslash"
+    ),
+    pytest.param(
+        r"K='ab\\cd'", [("K", r"ab\\cd"), ("K", r"ab\cd")], id="single-quoted backslash"
+    ),
+    pytest.param(
+        r'K="ab\'cd"', [("K", r"ab\'cd"), ("K", "ab'cd")], id="double-quoted escaped '"
+    ),
+    pytest.param(
+        r'K="a\tb\ac\bd\fe\rf\vg"',
+        [("K", r"a\tb\ac\bd\fe\rf\vg"), ("K", "a\tb\ac\bd\fe\rf\vg")],
+        id="the other double-quote escapes",
+    ),
+    pytest.param(r'K="a\$b"', [("K", r"a\$b")], id="an escape dotenv leaves alone"),
+    pytest.param(r"K='ab\ncd'", [("K", r"ab\ncd")], id="single quotes: no \\n"),
+    pytest.param(r"K='ab\"cd'", [("K", r"ab\"cd")], id='single quotes: no \\"'),
+    pytest.param(r"K=ab\ncd", [("K", r"ab\ncd")], id="unquoted: no decoding"),
+    pytest.param(
+        r'K="ab\" # xyz"',
+        [("K", r"ab\" # xyz"), ("K", 'ab" # xyz')],
+        id="an escaped quote does not end the value",
+    ),
+    pytest.param(
+        r"K='ab\' # xyz'",
+        [("K", r"ab\' # xyz"), ("K", "ab' # xyz")],
+        id="an escaped single quote does not end it either",
+    ),
+    pytest.param(
+        r'K="ab\"cd" # note',
+        [("K", r"ab\"cd"), ("K", 'ab"cd')],
+        id="a comment after the closing quote",
+    ),
+]
+
+
+@pytest.mark.parametrize("line, pairs", _ESCAPED_LINES)
+def test_read_env_files_reads_a_quoted_value_as_written_and_as_decoded(
+    read_env, line, pairs
+):
+    assert read_env(line + "\n") == pairs
+
+
+def test_read_env_files_ends_on_the_decoded_form_so_a_dict_holds_it(read_env):
+    pairs = read_env('R2_BUCKET_FULLTAPE="ab\\"cd"\nOTHER=plain-value\n')
+
+    assert dict(pairs)["R2_BUCKET_FULLTAPE"] == 'ab"cd'
+    assert pairs[-1] == ("OTHER", "plain-value")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param('SECRET_PIN="abcdwxyz', id="a double quote never closes"),
+        pytest.param("SECRET_PIN='abcdwxyz", id="a single quote never closes"),
+        pytest.param('SECRET_PIN="abcdwxyz\\"', id="the only closing quote is escaped"),
+        pytest.param("SECRET_PIN='abcdwxyz\\'", id="the same in single quotes"),
+        pytest.param("SECRET_PIN=\"abcdwxyz'", id="mismatched quotes"),
+        pytest.param('SECRET_PIN="', id="a lone quote"),
+        pytest.param('SECRET_PIN="abcdwxyz" extra', id="text after the closing quote"),
+        pytest.param('SECRET_PIN="abcd"wxyz"', id="a quote inside, unescaped"),
+    ],
+)
+def test_read_env_files_raises_for_a_quoted_value_that_does_not_close(read_env, line):
+    # A multi-line value reads as its first line only, and a value that a reader
+    # cannot parse is one redaction might miss: refuse, naming no value.
+    with pytest.raises(LedgerUnavailable) as raised:
+        read_env(f"BEFORE=fine-value\n{line}\n", ".env.local")
+
+    message = str(raised.value)
+    assert "SECRET_PIN" in message
+    assert ".env.local" in message
+    assert "line 2" in message
+    assert "abcd" not in message
+    assert "wxyz" not in message
+
+
+def test_read_env_files_raises_for_a_multi_line_quoted_value(read_env):
+    with pytest.raises(LedgerUnavailable, match="MULTI_LINE") as raised:
+        read_env('MULTI_LINE="first-line-text\nsecond-line-text"\n')
+
+    assert "first-line-text" not in str(raised.value)
+    assert "second-line-text" not in str(raised.value)
+
+
+def test_read_env_files_splits_lines_only_where_python_dotenv_does(read_env):
+    # Unicode line separators inside a value are part of it (dotenv splits on
+    # \r\n, \n and \r only); `str.splitlines()` would cut the value short.
+    value = "abcd efgh\x85ijkl\x0bmnop"
+
+    assert read_env(f"K={value}\nNEXT=after\n") == [("K", value), ("NEXT", "after")]
 
 
 def test_open_store_reads_credentials_that_carry_inline_comments(

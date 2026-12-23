@@ -502,6 +502,51 @@ def test_secret_values_raises_when_a_worktrees_main_checkout_cannot_be_found(
         redact.secret_values()
 
 
+def test_secret_values_holds_both_forms_of_an_escaped_file_value(monkeypatch, tmp_path):
+    # `vercel env pull` writes a real newline as a backslash and `n` inside double
+    # quotes; a loader that decodes it holds the other form. Both must be known.
+    (tmp_path / ".env.local").write_text(
+        'SIGNING_PEM="line-one-aaaa\\nline-two-bbbb"\n'
+        'QUOTED_NOTE="quote\\"inside-cccc"\n'
+        "PLAIN_VALUE=no-escapes-dddd\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", {})
+
+    secrets = redact.secret_values()
+
+    assert secrets == {
+        "line-one-aaaa\\nline-two-bbbb": "SIGNING_PEM",
+        "line-one-aaaa\nline-two-bbbb": "SIGNING_PEM",
+        'quote\\"inside-cccc': "QUOTED_NOTE",
+        'quote"inside-cccc': "QUOTED_NOTE",
+        "no-escapes-dddd": "PLAIN_VALUE",
+    }
+    # Text with either form is redacted, so a decoded copy does not leak.
+    text = (
+        "as written line-one-aaaa\\nline-two-bbbb, decoded line-one-aaaa\nline-two-bbbb"
+    )
+    assert redact.redact(text, secrets) == (
+        "as written [redacted:SIGNING_PEM], decoded [redacted:SIGNING_PEM]"
+    )
+
+
+def test_secret_values_raises_for_an_env_file_value_that_does_not_close(
+    monkeypatch, tmp_path
+):
+    (tmp_path / ".env.local").write_text(
+        'SIGNING_PEM="line-one-aaaa\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(os, "environ", {})
+
+    with pytest.raises(LedgerUnavailable, match="SIGNING_PEM") as raised:
+        redact.secret_values()
+
+    assert "line-one-aaaa" not in str(raised.value)
+
+
 def test_redaction_prints_nothing(monkeypatch, capsys):
     use_environment(monkeypatch, {"REDIS_URL": "redis://environment.example.test"})
 
