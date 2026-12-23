@@ -819,6 +819,37 @@ describe('main', () => {
         });
       });
 
+      it('reads a pushed root commit as pushed when the repo sets log.showRoot=false', () => {
+        // An orphan history force-pushed over main. Its root commit holds the
+        // image files the remote's main already has, so the tree diff
+        // remote..local is empty and only the commit's own change shows them.
+        // `git log` leaves a root commit's paths out under log.showRoot=false
+        // unless it is given --root, while `git push` sends the commit all the
+        // same.
+        const orphan = git(
+          repo,
+          'commit-tree',
+          `${base}^{tree}`,
+          '-m',
+          'orphan root',
+        );
+        expect(git(repo, 'diff', '--name-only', base, orphan)).toBe('');
+        expect(git(repo, 'rev-list', '--max-parents=0', orphan)).toBe(orphan);
+
+        // Control: with git's own default the root commit is listed.
+        expect(runMain([pushLine(orphan, base)]).code).toBe(1);
+
+        git(repo, 'config', 'log.showRoot', 'false');
+        try {
+          const { code, output } = runMain([pushLine(orphan, base)]);
+
+          expect(code).toBe(1);
+          expect(output).toContain('nightly/src/main.py');
+        } finally {
+          git(repo, 'config', '--unset', 'log.showRoot');
+        }
+      });
+
       it('reads a pushed merge as a merge when a replace ref swaps it for a commit with one parent', () => {
         const { mainSide, branchTip } = mainAndBranch({
           'nightly/src/main.py': 'from main\n',

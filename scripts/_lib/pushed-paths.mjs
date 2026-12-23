@@ -107,7 +107,9 @@ function changedPaths(range, env) {
  * are `changedPaths`'s, and no `--first-parent` walk: every commit in the
  * range is read, only a merge's diff is taken against its first parent.
  * `--no-show-signature` keeps a `log.showSignature` setting from writing a
- * signature check into the output, ahead of the commit's first path.
+ * signature check into the output, ahead of the commit's first path. `--root`
+ * keeps `log.showRoot=false` from dropping a root commit's paths: an orphan
+ * history pushed over main has one, and `git push` sends it all the same.
  *
  * @param {string} range
  * @param {NodeJS.ProcessEnv} env
@@ -119,6 +121,7 @@ function commitPaths(range, env) {
         AS_PUSHED,
         'log',
         '--no-show-signature',
+        '--root',
         '--format=',
         '--name-only',
         '--no-renames',
