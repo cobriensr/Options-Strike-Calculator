@@ -377,9 +377,11 @@ def _tests_never_reach_a_database():
 # store and none reads .env.local through `redact.secret_values()`. The fake is
 # ml/tests/ledger_fakes.py: this block loads it by path and registers it as
 # `sys.modules["ledger_fakes"]`, so a test module that imports it gets this same
-# object. ml/src goes on the END of sys.path, never the front, so it cannot shadow
-# a scripts/ module; it is what makes `research_ledger` importable. The guard above
-# has already run, so botocore is blocked before the package loads.
+# object. The block appends ml/src to sys.path only where it is not there yet. The
+# ml/ conftest has already put it first, so the append changes nothing there; in
+# scripts/ it goes on the END, never the front, so it cannot shadow a scripts/
+# module. It is what makes `research_ledger` importable. The guard above has already
+# run, so botocore is blocked before the package loads.
 #
 # The block is inert when the package or the fake is not beside this file. The
 # guard's self-tests copy only a conftest into an empty folder, and two of their
