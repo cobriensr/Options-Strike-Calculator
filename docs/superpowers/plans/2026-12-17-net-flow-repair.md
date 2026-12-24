@@ -579,7 +579,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
 - Test: `api/__tests__/net-flow-repair-store-pglite.test.ts`
 - Modify: `api/cron/fetch-net-flow-history.ts`
 - Test: `api/__tests__/fetch-net-flow-history.test.ts`
-- Modify: `api/_lib/net-flow-repair.ts` and `api/__tests__/net-flow-repair.test.ts`, only to remove the report-only variant: `'net_flow_repair_would_write'` leaves `RepairAlertKind` and `repairAlertText`'s `kind`, with the `'report only; nothing written'` suffix and its assertion. (Six files; the five-file rule is soft for this owner, and these two are a removal.)
+- ~~Modify: `api/_lib/net-flow-repair.ts` and `api/__tests__/net-flow-repair.test.ts`, only to remove the report-only variant: `'net_flow_repair_would_write'` leaves `RepairAlertKind` and `repairAlertText`'s `kind`, with the `'report only; nothing written'` suffix and its assertion.~~ Not done: rulings P3-1/P3-2 (see "As built" below) keep the kind for shadow checks, so neither file changes.
 
 **Interfaces:**
 
@@ -600,7 +600,7 @@ FROM stretch WHERE a IS NOT NULL AND b - a >= $shortGapS::int * interval '1 seco
   ): Promise<WriteOutcome>; // [] → no query
   ```
 
-  `RepairReport` loses `wouldInsert`/`wouldUpdate` and gains `inserted`/`updated` (counts from `WriteOutcome`).
+  `RepairReport` gains `inserted`/`updated` (counts from `WriteOutcome`, on an evaluated real check only). ~~It loses `wouldInsert`/`wouldUpdate`.~~ It keeps both on every evaluated report (what the decision calls for; on a shadow check, all that is reported), so the Axiom reads of them keep working (rulings P3-1/P3-2).
 
   **No `withDbRetry` on the write**, unlike the reads. `withDbRetry` abandons an attempt at its timeout without cancelling it, so a first attempt that commits after 10 s would leave the retry to find every value equal and return no rows: the rows and revisions would be written but no `net_flow_repaired` email sent. `upsertClosedBuckets`, the pattern this follows, doesn't retry either. A rejected write is `failed` and alerts `net_flow_repair_failed`; the next run's re-check retries it.
 
@@ -639,7 +639,7 @@ SELECT (extract(epoch FROM timestamp) * 1000)::float8 AS label_ms, is_first FROM
 
 Insert sets `created_at = label + cutoff`, as `NET_FLOW_INSERT_SQL` stamps it, because `formatPriorDayFlowForClaude`'s reader (`DISTINCT ON (source) … ORDER BY created_at DESC` in `api/_lib/analyze-context-formatters.ts`) takes the newest `created_at` as the terminal value. The update never sets `created_at`. Pattern: `upsertClosedBuckets` in `api/_lib/flow-bucket-store.ts` (there one statement per bucket inside `sql.transaction`; here one batched statement).
 
-- [ ] **Step 1: Write the failing pglite tests** (add `applyMigration(pg, 206)`):
+- [x] **Step 1: Write the failing pglite tests** (add `applyMigration(pg, 206)`):
   - `'an insert stamps created_at = label + cutoff'` (a 90-s and a 300-s row).
   - `'an update changes ncp, npp and net_volume and leaves created_at and id alone'`.
   - `'an update seeds the original once, as uw-stream-rollup at its old created_at, then logs the new row'`: the log for that label, ordered by `(seen_at, id)`, is `[{ writer: 'uw-stream-rollup', is_first: true, seen_at: <old created_at>, ncp: <old> }, { writer: 'fetch-net-flow-history', is_first: false, ncp: <new> }]`. Do not assert id order: Postgres runs data-modifying CTEs the final SELECT doesn't read in an unspecified order, and a pglite probe showed the logged row taking a lower id than the seed. The as-of index is `(source, timestamp, seen_at)`, so `seen_at` is the order readers use.
@@ -650,17 +650,19 @@ Insert sets `created_at = label + cutoff`, as `NET_FLOW_INSERT_SQL` stamps it, b
   - `'a rejected log insert rejects the write and flow_data does not change (R4)'`: `DROP TABLE flow_data_revisions` → rejects `/flow_data_revisions/`; re-apply #206 in `finally`.
   - `'returns the labels the statement inserted and updated'` (ISO strings).
   - `'an empty batch runs no query'`.
-- [ ] **Step 2: Write the failing cron tests**, and convert Task 5's would-write test to the written path (`net_flow_repair_would_write` no longer appears anywhere in the cron or its test):
+- [x] **Step 2: Write the failing cron tests**, and convert Task 5's would-write test to the written path (as built: the SPY/QQQ test is converted; `net_flow_repair_would_write` stays in the cron and its tests for SHADOW checks, which never write, rulings P3-1/P3-2):
   - `'a tripped day writes the inserts and updates and emails net_flow_repaired from the returned rows'`: `mockWrite` resolves `{ inserted: [a], updated: [b, c] }` → called with `(PREVIOUS, 'qqq_flow', rows)`, tag `alert: 'net_flow_repaired'`, text contains `'1 inserted, 2 updated'` and no `'report only'`; metadata `inserted 1`, `updated 2`.
   - `'a tripped day whose statement writes nothing sends no alert'`: `mockWrite` resolves `{ inserted: [], updated: [] }` → no `captureMessage`.
   - `'a rejected write gives partial with net_flow_repair_failed'`.
   - `'a day that does not trip never calls the write'`.
-- [ ] **Step 3: Run both files.** Expected: FAIL.
-- [ ] **Step 4: Implement** `writeNetFlowRepair`, and in the cron replace the would-write alert with: on trip, `writeNetFlowRepair(date, source, [...inserts, ...updates])`; alert `net_flow_repaired` only when the outcome holds a row. Rewrite the cron's header paragraph: the repair now writes, how (one upsert per source and day, revisions with the seeded original), and the two days per run.
-- [ ] **Step 5: Run both files** (PASS), then `npm run review` (PASS).
-- [ ] **Step 6: Commit** on the branch: `feat(net-flow): Write the net-flow repair with its revision log`. **Do not push.**
+- [x] **Step 3: Run both files.** Expected: FAIL.
+- [x] **Step 4: Implement** `writeNetFlowRepair`, and in the cron replace the would-write alert (a real check's; a shadow check keeps it) with: on trip, `writeNetFlowRepair(date, source, [...inserts, ...updates])`; alert `net_flow_repaired` only when the outcome holds a row. Rewrite the cron's header paragraph: the repair now writes, how (one upsert per source and day, revisions with the seeded original), and the two days per run.
+- [x] **Step 5: Run both files** (PASS), then `npm run review` (PASS).
+- [x] **Step 6: Commit** on the branch: `feat(net-flow): Write the net-flow repair with its revision log`. **Do not push.**
 
 **Review tier:** Strict (re-review until `pass`). **Owner read: HOLD on `net-flow-repair` until the owner says yes** (with Tasks 7 and 8, below).
+
+- **As built (Task 6, 2026-12-23).** Commits `625e26fbb` (the write, its cron wiring and tests), `8a06ccab6` (fix round 1: the "next run retries" comments hold only for a failed TODAY write; the `docs/ARCHITECTURE.md` row) and `8ba30a378` (fix round 2: the rerun sentence on a real previous-day failed alert). Strict review `pass`. Rulings P3-1/P3-2 (progress ledger, 2026-12-23): `net_flow_repair_would_write` stays for SHADOW checks (`spx_flow` before its start date), which never call the write; a real check that trips writes and sends `net_flow_repaired`. So `net-flow-repair.ts` and its test did not change, and `RepairReport` keeps `wouldInsert` and `wouldUpdate` on every evaluated report (on a shadow check they are all that is reported) and adds `inserted` and `updated` on an evaluated real check. Fix wave after the whole-branch review (this fix wave, commits after `80b3a9b59`): the rerun sentence became `rerunNote(date)` and names the build-features `?date=` run (the alert's rerun leaves the day's features built from the short labels otherwise); an empty error message reads "unknown error"; the write has a 60 s request abort (`fetchOptions.signal`, checked against @neondatabase/serverless 1.2.2).
 
 ### Task 7: Rebuild the previous day's features after a next-day repair (Phase 3, owner read)
 
@@ -686,24 +688,26 @@ Insert sets `created_at = label + cutoff`, as `NET_FLOW_INSERT_SQL` stamps it, b
 
 **What changes in `build-features.ts`:** only the `mode = 'daily'` branch. After `dates = [getETDateStr(new Date())]`, compute `previous = priorTradingDay(dates[0])` and `await previousDayRepairedAfterIt(previous)`; `true` → `dates = [previous, dates[0]]` (previous first, so `completeness` is today's), metadata `previousDayRebuilt: previous`. Under daylight time both daily runs (20:45 and 21:45 UTC) can rebuild it; the upserts are idempotent. A rejection: a `log.warn`, metadata `previousDayCheck: 'failed'`, and the status is lowered from `success` to `partial` the way `readFailed` lowers it; today still builds. `Sentry.captureException(err)` only when it is not a `TransientDbError`, matching the wrapper's own rule for those (`reportThrownError` in `cron-instrumentation.ts`). Known limit, accepted: a repair made by a manual run after build-features' last daily run of the same day (21:45 UTC) is seen before the midnight that ends that day, so it is not rebuilt; rerun build-features with `?date=` for that day. The date runs through the existing loop (`buildFeaturesForDate`, `upsertFeatures`, `extractLabelsForDate`), the path a `?date=` run takes.
 
-- [ ] **Step 1: Write the failing pglite tests** for `previousDayRepairedAfterIt`, in the same file and under its existing `SET TimeZone = 'America/Chicago'` (the SQL names its zone, so the session zone must not matter):
+- [x] **Step 1: Write the failing pglite tests** for `previousDayRepairedAfterIt`, in the same file and under its existing `SET TimeZone = 'America/Chicago'` (the SQL names its zone, so the session zone must not matter):
   - `'true for a repair revision of the previous day seen at the ET midnight that ends it'` (previous `2026-11-02`, `seen_at '2026-11-03T05:00:00Z'`, EST).
   - `'false for its own same-day repair, seen a second before that midnight'` (`seen_at '2026-11-03T04:59:59Z'`).
   - `'true for a repair made on a holiday's run'` (previous `2026-11-25`, `seen_at '2026-11-26T21:30:00Z'`, Thanksgiving).
   - `'false for another writer (the seed) or another date'`.
   - `'uses the EDT midnight in summer'` (previous `2026-10-29`, `seen_at '2026-10-30T04:00:00Z'` true, `'2026-10-30T03:59:59Z'` false).
-- [ ] **Step 2: Write the failing build-features tests.** Mock the store at its module (`vi.mock('../_lib/net-flow-repair-store.js', () => ({ previousDayRepairedAfterIt: mockPrevRepaired }))`, default `mockResolvedValue(false)`), so no existing `mockSql` queue shifts.
+- [x] **Step 2: Write the failing build-features tests.** Mock the store at its module (`vi.mock('../_lib/net-flow-repair-store.js', () => ({ previousDayRepairedAfterIt: mockPrevRepaired }))`, default `mockResolvedValue(false)`), so no existing `mockSql` queue shifts.
   - `'a daily run adds the previous trading day when a net-flow repair of it landed after it'`: `POST_CLOSE_TIME`, `mockPrevRepaired` true → called with `('2026-03-23')`, the two dates built in order `2026-03-23` then `2026-03-24` (feature upserts' `date` values), metadata `dates: 2`, `previousDayRebuilt: '2026-03-23'`.
   - `'a daily run with no repair of the previous day builds today only'`: false → `dates: 1`, no `previousDayRebuilt`.
   - `'a rejected repair check still builds today and reports it by name (R4)'`: rejects with a plain `Error` → today built, `status 'partial'`, `previousDayCheck: 'failed'`, `captureException` called with the error.
   - `'a transient rejection of the repair check is reported but not captured'`: rejects with a `TransientDbError` → today built, `status 'partial'`, `previousDayCheck: 'failed'`, `captureException` not called.
   - `'a ?date= or backfill run never asks'`: `mockPrevRepaired` not called.
-- [ ] **Step 3: Run** `npx vitest run api/__tests__/net-flow-repair-store-pglite.test.ts api/__tests__/build-features.test.ts`. Expected: FAIL.
-- [ ] **Step 4: Implement** the read and the daily-branch change.
-- [ ] **Step 5: Run** both (PASS), then `npm run review` (PASS).
-- [ ] **Step 6: Commit** on the branch: `feat(build-features): Rebuild the previous day after a next-day net-flow repair`. **Do not push.**
+- [x] **Step 3: Run** `npx vitest run api/__tests__/net-flow-repair-store-pglite.test.ts api/__tests__/build-features.test.ts`. Expected: FAIL.
+- [x] **Step 4: Implement** the read and the daily-branch change.
+- [x] **Step 5: Run** both (PASS), then `npm run review` (PASS).
+- [x] **Step 6: Commit** on the branch: `feat(build-features): Rebuild the previous day after a next-day net-flow repair`. **Do not push.**
 
 **Review tier:** Strict. **Owner read: HOLD** with Task 6.
+
+- **As built (Task 7, 2026-12-23).** Commits `246b80336` (the read and the daily-branch change) and `cf206d639` (fix round 1: a rebuilt previous day reports apart, as a `?date=` rebuild does, so its no-pick warning has its own fingerprint and the daily error-level event stays for a new day; the lookup of the previous day sits inside the `try`; the failed-check warning names the `?date=<previous day>` recovery). Strict review `pass`. Fix wave after the whole-branch review (this fix wave): a `TransientDbError` on the check sends one Sentry warning (fingerprint `['build-features', 'previous-day-check']`) naming the day and the `?date=` rerun, since the run's `partial` files nothing; a failed build of today is `error` even when the rebuilt previous day succeeded (`deriveCronStatus(1, 2)` alone said `partial`), while a failed previous-day rebuild alone stays `partial`. The known limit (a repair after build-features' last daily run is not seen) is now what the rerun a failed or unchecked alert asks for: those alerts end by naming the `?date=` run, and build-features' lookback is not widened.
 
 ### Task 8: Phase 3 docs (owner read group)
 
@@ -712,12 +716,14 @@ Insert sets `created_at = label + cutoff`, as `NET_FLOW_INSERT_SQL` stamps it, b
 - Modify: `uw-stream/README.md` (section "Rollups", the "Net flow into `flow_data`" bullets)
 - Modify: `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md` (open question 2, "Gap repair")
 
-- [ ] **Step 1: README.** Add a bullet "**After an outage.**": the pass never rewrites a label (`DO NOTHING`); `fetch-net-flow-history` re-derives today's and the previous trading day's labels after the close from these ticks plus UW REST minutes, corrects a day that trips the per-column floor, logs the original to `flow_data_revisions`, and emails; spec path.
-- [ ] **Step 2: Parent spec.** Mark open question 2 answered by `docs/superpowers/specs/2026-12-16-net-flow-repair-design.md` (owner reversed the default on 2026-12-16). Use Edit (a status edit, no re-review).
-- [ ] **Step 3: Verify** `npm run review`, then **commit**: `docs(net-flow): Describe the after-close net-flow repair`.
+- [x] **Step 1: README.** Add a bullet "**After an outage.**": the pass never rewrites a label (`DO NOTHING`); `fetch-net-flow-history` re-derives today's and the previous trading day's labels after the close from these ticks plus UW REST minutes, corrects a day that trips the per-column floor, logs the original to `flow_data_revisions`, and emails; spec path.
+- [x] **Step 2: Parent spec.** Mark open question 2 answered by `docs/superpowers/specs/2026-12-16-net-flow-repair-design.md` (owner reversed the default on 2026-12-16). Use Edit (a status edit, no re-review).
+- [x] **Step 3: Verify** `npm run review`, then **commit**: `docs(net-flow): Describe the after-close net-flow repair`.
 - [ ] **Step 4 (main session): Memory.** Update `project_cron_ws_audit_2026_12_13`, section "If uw-stream loses part of a session".
 
 **Review tier:** None (`.md` only). **Ships with:** Tasks 6 and 7.
+
+- **As built (Task 8, 2026-12-23).** Commit `80b3a9b59`: the README "After an outage." bullet, the README "Deploy handoff" bullet (it no longer says nothing repairs a short label), the retire spec's open question 2 marked answered, the repair spec's "Alerting" as-built line on the rerun sentence, and the `docs/ARCHITECTURE.md` rows for `fetch-net-flow-history` and `build-features`. Step 4 (memory) is the main session's. Fix wave after the whole-branch review (this fix wave): the README bullet and the cron header say a day also trips when a label is missing, and the rerun note now ends with the build-features `?date=` run; the repair spec's known-limit bullet, its `would_write` bullet ("Phase 2 only" no longer true: rulings P3-1/P3-2) and the alert texts were updated to match.
 
 **Owner read (main session), after Tasks 6 to 8 pass review:** one message: what changes (on an outage day, `spy_flow` and `qqq_flow` labels from the gap on are corrected at 15:25 CT, 16:25 CT under daylight time, or the next afternoon if that run could not; the first live run also corrects the session before it if it trips; originals stay in `flow_data_revisions`; every correction emails; build-features rebuilds a day repaired the next afternoon), one example (QQQ 2026-12-07's 33 s gap: 410k of `ncp` restored from that minute on), what goes wrong if mistaken (a wrong R rewrites the analyze prompt's and the charts' net flow for a whole session, and build-features retrains on it), the rule that decides the written values in plain words (short minutes, the neighbors rule, R, the per-column floor) walked through on that example, the whole text of `api/_lib/net-flow-repair.ts`, and the diff of Tasks 6 and 7. **Push after the yes, after 15:06 CT** (the README redeploys uw-stream).
 
