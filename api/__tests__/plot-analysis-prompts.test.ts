@@ -2302,7 +2302,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_settlement',
         tag: 'analysis_guidance',
         old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
-        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
+        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
       },
       {
         clause:
@@ -2449,6 +2449,29 @@ describe('plot-analysis-prompts.ts', () => {
     ])('%s no longer says "%s" (the 12-23 wording)', (_where, wording) => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(wording);
     });
+
+    // Item (3) of pin_time_decay said "an intermediate checkpoint". With the
+    // close gone, T-30min is the last point and the one item (2) reads, so a
+    // rise from T-1hr to T-30min is no intermediate one: the wording covers
+    // every step.
+    const PIN_DROP_CLOSE_ROWS: VerdictRow[] = [
+      {
+        clause: 'a worsening at any step, T-30min included',
+        plot: 'pin_time_decay',
+        tag: 'analysis_guidance',
+        old: '(accuracy getting worse at an intermediate checkpoint)',
+        next: '(accuracy getting worse from one checkpoint to the next, T-30min included)',
+      },
+    ];
+
+    it.each(
+      PIN_DROP_CLOSE_ROWS.map((row) => [row.plot, row.clause, row] as const),
+    )(
+      '%s rewords "%s": the new text is in its block and the old text is gone',
+      (_plot, _clause, row) => {
+        expectReworded(row);
+      },
+    );
 
     // A sweep for what dropping the close left behind: no pin block names a
     // final snapshot, five checkpoints or a 15:00 checkpoint. The description
@@ -2655,7 +2678,10 @@ describe('plot-analysis-prompts.ts', () => {
     // the guidance. (a) and (b) are D5's two; the third is D7c's.
     const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average.`;
     const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
-    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95, hl_estimate, wilcoxon_p, tied_days, within_10_days, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and wilcoxon_p. Unless the verdict is beats, say the centroid did no better than the 2:30 PM CT price on these days, or say what mixed or worse found: worse means it missed by more than the price; for mixed, an hl_estimate below 0 reads "typically closer than the price", above 0 "typically farther", and at 0 level on the typical day, while mean_diff and ci95 do not back that up, so never write "most days" or any count of days for it; for untested, say the days are too few, or do not differ, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
+    const DIFFERENCE_SIGN = `each the centroid's miss minus the price's, in pts: below 0 means the centroid was closer`;
+    const COUNTS_NOT_RATES = '(day counts, not rates)';
+    const OTHER_ANCHORS_SENTENCE = `prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates, says no stored test compares the two, and never takes the prox centroid's verdict for it.`;
+    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (${DIFFERENCE_SIGN}), wilcoxon_p, tied_days, within_10_days ${COUNTS_NOT_RATES}, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and wilcoxon_p. ${OTHER_ANCHORS_SENTENCE} Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
     const READING_NOTE = `${READING_NOTE_SHARE} ${READING_NOTE_TIERS} ${READING_NOTE_PRICE}`;
     const PIN_PLOTS = ['pin_settlement', 'pin_time_decay', 'pin_composite'];
 
@@ -2721,6 +2747,68 @@ describe('plot-analysis-prompts.ts', () => {
       },
     );
 
+    // Each verdict has its own statement, and no verdict is told another's:
+    // untested must not be told "did no better", and a mixed verdict with a
+    // "typically closer" lean must not be written as "no better".
+    const VERDICT_STATEMENTS: [verdict: string, statement: string][] = [
+      ['beats', 'for beats, that the centroid beat the 2:30 PM CT price'],
+      [
+        'no_better',
+        'for no_better, that it did no better than that price on these days',
+      ],
+      ['worse', 'for worse, that it missed by more than that price'],
+      [
+        'mixed',
+        'for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it',
+      ],
+      [
+        'untested',
+        'for untested, that the days are too few, or none differs, to compare',
+      ],
+    ];
+
+    it.each(VERDICT_STATEMENTS)(
+      'every pin guidance gives the verdict %s its own statement (D7c)',
+      (_verdict, statement) => {
+        for (const plot of PIN_PLOTS) {
+          expect(guidance(plot), plot).toContain(statement);
+        }
+      },
+    );
+
+    // The comparison covers the prox centroid alone, so a best-anchor claim
+    // for another pin_accuracy_by_method entry (charm_centroid, say) is set
+    // beside the price as rates and never takes the prox verdict. The
+    // sentence follows the one that quotes the verdict and p. The two
+    // parentheses say which way a difference reads and that the within-10
+    // figures are counts.
+    it.each(PIN_PLOTS)(
+      '%s guidance keeps another anchor from borrowing the prox-centroid verdict, right after the sentence quoting the verdict and wilcoxon_p',
+      (plot) => {
+        expect(guidance(plot)).toContain(
+          `and quote its verdict and wilcoxon_p. ${OTHER_ANCHORS_SENTENCE} Report only`,
+        );
+      },
+    );
+
+    it.each([
+      ['the sign of the differences', DIFFERENCE_SIGN],
+      ['within_10_days being counts', COUNTS_NOT_RATES],
+    ])('every pin guidance says %s', (_what, text) => {
+      for (const plot of PIN_PLOTS) {
+        expect(guidance(plot), plot).toContain(text);
+      }
+    });
+
+    it('every pin guidance says "did no better" once, for no_better only, and has no blanket "unless the verdict is beats"', () => {
+      for (const plot of PIN_PLOTS) {
+        const g = guidance(plot);
+
+        expect(g.split('did no better'), plot).toHaveLength(2);
+        expect(g, plot).not.toContain('Unless the verdict is beats');
+      }
+    });
+
     // The two keys, their fields and the verdict values the note names are
     // the ones pin_analysis.py stores, so the note cannot name a key the code
     // no longer writes.
@@ -2780,7 +2868,17 @@ describe('plot-analysis-prompts.ts', () => {
         py.indexOf('def compute_pin_findings'),
         py.indexOf('# ── Main Analysis'),
       );
+      /** What each loop skips a day on: the condition of every `if` whose body is `continue`. */
+      const skips = (loop: string): string[] =>
+        [...loop.matchAll(/^\s*if ([^\n]+):\n\s*continue\b/gm)].map(
+          (m) => m[1] ?? '',
+        );
 
+      // Both loops skip a day with no snapshot, then a day with an empty
+      // profile, and nothing else: a skip added to or dropped from one of them
+      // alone changes its list and fails here.
+      expect(skips(plot2)).toEqual(['snapshot is None', 'not profile']);
+      expect(skips(stored)).toEqual(['snapshot is None', 'not profile']);
       expect(plot2).toContain('for cp_name, cp_time in CHECKPOINTS.items():');
       expect(plot2).toContain(
         'snapshot = find_nearest_snapshot(day_data, cp_time)',
@@ -2794,7 +2892,6 @@ describe('plot-analysis-prompts.ts', () => {
         'snapshot = find_nearest_snapshot(day_data, "14:30")',
       );
       expect(stored).toContain('"prox_centroid": "prox_centroid"');
-      expect(stored).toContain('if not profile:');
       expect(py).toContain('"avg_distance": round(float(arr.mean()), 1),');
     });
 
