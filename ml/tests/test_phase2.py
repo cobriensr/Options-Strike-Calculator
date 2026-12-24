@@ -6,8 +6,10 @@ Uses sklearn's SimpleImputer + DecisionTreeClassifier in a Pipeline
 as the model_factory to avoid XGBoost dependency issues in CI.
 """
 
+import hashlib
 import json
 
+import ledger_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -29,6 +31,7 @@ from phase2_early import (
     prepare_features,
     walk_forward,
 )
+from research_ledger.ledger import Run
 
 # ── Fixtures ────────────────────────────────────────────────────
 
@@ -1577,12 +1580,8 @@ class TestMain:
         # tmp_path. Dropping DATABASE_URL from os.environ would not do it, as
         # the .env file overrides it; ml/conftest.py also blocks the connect.
         monkeypatch.setattr("utils.ML_ROOT", tmp_path)
-        # Suppress save_experiment file I/O
-        monkeypatch.setattr(
-            phase2_early,
-            "save_experiment",
-            lambda *a, **kw: None,
-        )
+        # save_experiment writes under the patched ML_ROOT, and the run keeps that
+        # file, so it is not replaced.
         # No --shap flag
         monkeypatch.setattr("sys.argv", ["phase2_early.py"])
 
@@ -1604,7 +1603,7 @@ class TestMain:
         assert saved["phase2"]["n_labeled_days"] > 0
 
     def test_main_early_exit_with_insufficient_labels(
-        self, monkeypatch, capsys, tmp_path
+        self, monkeypatch, capsys, tmp_path, ledger_store
     ):
         """main() must sys.exit(0) when fewer than 25 labeled days."""
         # Only 10 labeled rows — below the 25 threshold
@@ -1630,6 +1629,12 @@ class TestMain:
         assert exc_info.value.code == 0
         captured = capsys.readouterr()
         assert "need at least 25" in captured.out
+        # A clean exit is a finished run: it read the table and tried no model.
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "phase2-early")
+        assert finish["status"] == "ok"
+        assert finish["variants"] == []
+        assert finish["attachments"] == []
+        assert finish["observed_window"] is None
 
     def test_main_verdict_not_yet_branch(self, monkeypatch, capsys, tmp_path):
         """
@@ -1772,3 +1777,130 @@ class TestMain:
 
         captured = capsys.readouterr()
         assert "feature_completeness >= 0.80" in captured.out
+
+    # ── the research ledger ──────────────────────────────────────
+
+    def test_main_records_one_run_with_every_model_config(
+        self, monkeypatch, tmp_path, ledger_store
+    ):
+        """One `ok` run: a variant per model config, the saved findings as metrics
+        and the experiment file kept."""
+        import phase2_early
+
+        self._setup_mocks(monkeypatch, _build_mock_df(40), tmp_path)
+
+        def configs(n_classes, xgb_params, numeric_cols, categorical_cols):
+            # The real labels hold spaces and brackets, which a variant name can't.
+            factory = _make_tree_factory(numeric_cols, categorical_cols)
+            return {
+                "Logistic Reg (L2)": factory,
+                "Decision Tree (d=2)": factory,
+                "XGBoost": factory,
+            }
+
+        monkeypatch.setattr(phase2_early, "build_model_configs", configs)
+        findings = {}
+        monkeypatch.setattr(
+            phase2_early,
+            "save_section_findings",
+            lambda name, data: findings.update({name: data}),
+        )
+        # Nothing observes a date, so the window is null with or without the call:
+        # only a spy shows the load was declared undated.
+        declared = []
+        real = Run.observe_all_history
+
+        def spy(self):
+            declared.append(self.run_id)
+            real(self)
+
+        monkeypatch.setattr(Run, "observe_all_history", spy)
+
+        main()
+
+        assert len(declared) == 1
+        [(start, finish)] = ledger_fakes.runs(ledger_store.client, "phase2-early")
+        assert start["mode"] == "exploratory"
+        assert start["params"] == {"shap": False}
+        assert start["seeds"] == [42]
+        assert start["declared_window"] == {"start": None, "end": None}
+        assert finish["status"] == "ok"
+        assert finish["error"] is None
+        assert finish["observed_window"] is None
+        assert finish["variants"] == [
+            {"name": "model-1", "params": {"label": "Logistic Reg (L2)"}},
+            {"name": "model-2", "params": {"label": "Decision Tree (d=2)"}},
+            {"name": "model-3", "params": {"label": "XGBoost"}},
+        ]
+        # The metrics are the findings the run saves, key for key.
+        assert set(finish["metrics"]) == set(findings["phase2"])
+        assert set(finish["metrics"]["per_model"]) == {
+            "Logistic Reg (L2)",
+            "Decision Tree (d=2)",
+            "XGBoost",
+        }
+        [experiment] = (tmp_path / "experiments").glob("phase2_early_*_v2.json")
+        assert [kept["name"] for kept in finish["attachments"]] == [experiment.name]
+        [kept] = finish["attachments"]
+        assert kept["size"] == experiment.stat().st_size
+        assert kept["sha256"] == hashlib.sha256(experiment.read_bytes()).hexdigest()
+
+    @pytest.mark.parametrize("wrote", [True, False])
+    def test_main_keeps_the_shap_plot_only_when_one_was_written(
+        self, monkeypatch, tmp_path, ledger_store, wrote
+    ):
+        import phase2_early
+
+        self._setup_mocks(monkeypatch, _build_mock_df(40), tmp_path)
+        monkeypatch.setattr("sys.argv", ["phase2_early.py", "--shap"])
+
+        def shap_plot(model, X, plot_dir):
+            if not wrote:
+                return None  # shap or matplotlib missing, or the plot failed
+            plot_dir.mkdir(exist_ok=True)
+            path = plot_dir / "phase2_shap.png"
+            path.write_bytes(b"not a real png")
+            return path
+
+        monkeypatch.setattr(phase2_early, "generate_shap_plot", shap_plot)
+
+        main()
+
+        [(start, finish)] = ledger_fakes.runs(ledger_store.client, "phase2-early")
+        assert start["params"] == {"shap": True}
+        assert finish["status"] == "ok"
+        [experiment] = (tmp_path / "experiments").glob("phase2_early_*_v2.json")
+        expected = {experiment.name} | ({"phase2_shap.png"} if wrote else set())
+        assert {kept["name"] for kept in finish["attachments"]} == expected
+
+    def test_main_records_the_error_when_the_load_fails(
+        self, monkeypatch, tmp_path, ledger_store
+    ):
+        import phase2_early
+
+        def database_down():
+            raise ConnectionError("the database is unreachable")
+
+        monkeypatch.setattr(phase2_early, "load_phase2_data", database_down)
+        monkeypatch.setattr("sys.argv", ["phase2_early.py"])
+
+        with pytest.raises(ConnectionError, match="unreachable"):
+            main()
+
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "phase2-early")
+        assert finish["status"] == "error"
+        assert finish["error"] == {
+            "type": "ConnectionError",
+            "message": "the database is unreachable",
+        }
+        assert finish["variants"] == []
+        assert finish["attachments"] == []
+
+    def test_a_usage_error_records_nothing(self, monkeypatch, ledger_store):
+        monkeypatch.setattr("sys.argv", ["phase2_early.py", "--no-such-flag"])
+
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+        assert exit_info.value.code == 2
+        assert ledger_fakes.runs(ledger_store.client, "phase2-early") == []

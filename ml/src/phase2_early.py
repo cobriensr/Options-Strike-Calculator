@@ -46,6 +46,8 @@ except ImportError:
     print("  ml/.venv/Scripts/pip install xgboost")
     sys.exit(1)
 
+from research_ledger import research_run
+from research_ledger.ledger import Run
 from utils import (
     DARK_POOL_10CT_FEATURES,
     GEX_FEATURES_T1T2,
@@ -599,14 +601,18 @@ def generate_shap_plot(
     model,
     X: pd.DataFrame,
     plot_dir: Path,
-) -> bool:
-    """Generate SHAP beeswarm plot if shap is available."""
+) -> Path | None:
+    """Generate SHAP beeswarm plot if shap is available.
+
+    Returns the plot's path, or None when shap or matplotlib is missing or the
+    plot failed.
+    """
     try:
         import shap
     except ImportError:
         print("  shap not installed, skipping SHAP plot")
         print("  Install with: ml/.venv/Scripts/pip install shap")
-        return False
+        return None
 
     try:
         import matplotlib
@@ -615,7 +621,7 @@ def generate_shap_plot(
         import matplotlib.pyplot as plt
     except ImportError:
         print("  matplotlib not available, skipping SHAP plot")
-        return False
+        return None
 
     try:
         explainer = shap.TreeExplainer(model)
@@ -649,10 +655,10 @@ def generate_shap_plot(
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
         plt.close("all")
         print("  Saved: ml/plots/phase2_shap.png")
-        return True
+        return out_path
     except Exception as e:
         print(f"  SHAP plot failed: {e}")
-        return False
+        return None
 
 
 # ── Experiment Saving ────────────────────────────────────────
@@ -667,8 +673,8 @@ def save_experiment(
     feature_names: list[str],
     *,
     all_model_metrics: dict[str, dict] | None = None,
-) -> None:
-    """Save experiment results to ml/experiments/."""
+) -> Path:
+    """Save experiment results to ml/experiments/. Returns the file's path."""
     class_dist = y.value_counts().to_dict()
     class_dist_named = {
         STRUCTURE_NAMES.get(k, str(k)): int(v) for k, v in class_dist.items()
@@ -731,6 +737,7 @@ def save_experiment(
     out_path = exp_dir / filename
     out_path.write_text(json.dumps(experiment, indent=2))
     print(f"  Saved experiment: {out_path.name}")
+    return out_path
 
 
 # ── Main ─────────────────────────────────────────────────────
@@ -746,11 +753,24 @@ def main() -> None:
         help="Generate SHAP beeswarm plot (requires shap package)",
     )
     args = parser.parse_args()
+    # Every run is recorded in the research ledger; see research_ledger/README.md.
+    with research_run(
+        "phase2-early",
+        params=vars(args),
+        declared_window=(None, None),
+        seed=42,  # the random_state of every model (xgb_params, build_model_configs)
+    ) as run:
+        run_experiment(args.shap, run)
 
+
+def run_experiment(with_shap: bool, run: Run) -> None:
+    """The experiment `main` records as one ledger run: `with_shap` is --shap."""
     # ── Load data ────────────────────────────────────────────
     section("DATA LOADING")
     print("\n  Loading training features + outcomes + labels ...")
     df = load_phase2_data()
+    # The query has no date bound and the rows are not filtered by date.
+    run.observe_all_history()
     print(
         f"  {len(df)} days loaded "
         f"({df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d})"
@@ -854,6 +874,10 @@ def main() -> None:
         numeric_cols,
         categorical_cols,
     )
+    # A model's label holds spaces and brackets, which a variant name cannot, so
+    # each is named model-<n> in the order build_model_configs lists them.
+    for ordinal, label in enumerate(models, start=1):
+        run.variant(f"model-{ordinal}", params={"label": label})
 
     print(f"\n  Min training window: {min_train} days")
     print(f"  Predictions to make: {n_predictions}")
@@ -889,7 +913,7 @@ def main() -> None:
     print_feature_importance(importances, top_n=15)
 
     # SHAP plot (requires a single fitted model on all data)
-    if args.shap:
+    if with_shap:
         subsection("SHAP Analysis")
         print("  Training single XGBoost on all data for SHAP ...")
         shap_pipe, _ = train_final_model(
@@ -906,11 +930,13 @@ def main() -> None:
             ct.transform(X),
             columns=list(ct.get_feature_names_out()),
         )
-        generate_shap_plot(shap_pipe[-1], X_transformed, plot_dir)
+        shap_plot = generate_shap_plot(shap_pipe[-1], X_transformed, plot_dir)
+        if shap_plot is not None:
+            run.attach(shap_plot)
 
     # ── Save experiment ──────────────────────────────────────
     section("EXPERIMENT TRACKING")
-    save_experiment(
+    experiment_file = save_experiment(
         all_metrics["XGBoost"],
         xgb_params,
         importances,
@@ -919,6 +945,7 @@ def main() -> None:
         feature_names,
         all_model_metrics=all_metrics,
     )
+    run.attach(experiment_file)
 
     # ── Verdict ──────────────────────────────────────────────
     section("VERDICT")
@@ -985,19 +1012,18 @@ def main() -> None:
         {"feature": str(feat), "importance": round(float(imp), 4)}
         for feat, imp in importances.head(15).items()
     ]
-    save_section_findings(
-        "phase2",
-        {
-            "per_model": per_model,
-            "best_model": best_model,
-            "best_accuracy": best_metrics["accuracy"],
-            "majority_baseline": best_metrics["majority_baseline"],
-            "walk_forward_folds": best_metrics["walk_forward_folds"],
-            "top_features": top_features,
-            "n_labeled_days": len(df_labeled),
-            "n_features": n_features,
-        },
-    )
+    findings = {
+        "per_model": per_model,
+        "best_model": best_model,
+        "best_accuracy": best_metrics["accuracy"],
+        "majority_baseline": best_metrics["majority_baseline"],
+        "walk_forward_folds": best_metrics["walk_forward_folds"],
+        "top_features": top_features,
+        "n_labeled_days": len(df_labeled),
+        "n_features": n_features,
+    }
+    save_section_findings("phase2", findings)
+    run.metrics(findings)
 
     print()
 
