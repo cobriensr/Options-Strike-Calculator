@@ -53,6 +53,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=("early", "early-shap"),
     ),
+    "eda": Study(
+        slug="eda",
+        entry_files=("ml/src/eda.py",),
+        modules=(),
+        make_targets=("eda",),
+    ),
 }
 
 

@@ -26,6 +26,7 @@ except ImportError:
     print("  ml/.venv/Scripts/pip install psycopg2-binary pandas scipy statsmodels")
     sys.exit(1)
 
+from research_ledger import research_run
 from utils import (
     DARK_POOL_FEATURES,
     EOD_TIMING,
@@ -880,8 +881,11 @@ def _saved_flow_rate(correct: int, total: int) -> dict:
     }
 
 
-def save_findings(df: pd.DataFrame) -> None:
-    """Compute key metrics and save via shared helper."""
+def save_findings(df: pd.DataFrame) -> dict[str, dict]:
+    """Compute key metrics and save via shared helper.
+
+    Returns the sections it saved, by name ("dataset" and "eda").
+    """
 
     n_days = len(df)
     has_range = df[df["range_category"].notna()].copy()
@@ -981,42 +985,50 @@ def save_findings(df: pd.DataFrame) -> None:
 
     # ── Save EDA section ───────────────────────────────────
     save_section_findings("eda", eda_data)
+    return {"dataset": dataset_data, "eda": eda_data}
 
 
 # ── Main ─────────────────────────────────────────────────────
 
 
 def main() -> None:
-    print("Loading data ...")
-    df = load_data_eda()
-    # No day at all has no date range to print: validate_dataframe below exits
-    # with its message, and formatting a NaT would raise first.
-    span = (
-        f"{df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d}"
-        if len(df)
-        else "no day complete enough"
-    )
-    print(f"  {len(df)} days loaded ({span})")
-    print(f"  {df['range_category'].notna().sum()} days with outcome labels")
-    print(f"  {df['day_range_pts'].notna().sum()} days with outcomes")
+    # Every run is recorded in the research ledger; see research_ledger/README.md.
+    with research_run("eda", params={}, declared_window=(None, None), seed=None) as run:
+        print("Loading data ...")
+        df = load_data_eda()
+        # The rows do carry their dates (f.date), so observe_dates would be exact. The
+        # plan records the ml loaders, which return whole tables, as all history.
+        run.observe_all_history()
+        # No day at all has no date range to print: validate_dataframe below exits
+        # with its message, and formatting a NaT would raise first.
+        span = (
+            f"{df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d}"
+            if len(df)
+            else "no day complete enough"
+        )
+        print(f"  {len(df)} days loaded ({span})")
+        print(f"  {df['range_category'].notna().sum()} days with outcome labels")
+        print(f"  {df['day_range_pts'].notna().sum()} days with outcomes")
 
-    validate_dataframe(
-        df,
-        min_rows=5,
-        required_columns=["day_range_pts"],
-        range_checks={"vix": (9, 90)},
-    )
+        validate_dataframe(
+            df,
+            min_rows=5,
+            required_columns=["day_range_pts"],
+            range_checks={"vix": (9, 90)},
+        )
 
-    rule_validation(df)
-    feature_importance(df)
-    charm_analysis(df)
-    flow_analysis(df)
-    dark_pool_analysis(df)
-    options_volume_analysis(df)
-    iv_pcr_analysis(df)
-    key_findings(df)
+        rule_validation(df)
+        feature_importance(df)
+        charm_analysis(df)
+        flow_analysis(df)
+        dark_pool_analysis(df)
+        options_volume_analysis(df)
+        iv_pcr_analysis(df)
+        key_findings(df)
 
-    save_findings(df)
+        # The metrics are the findings the run saved, so a run that stopped before
+        # this point records none.
+        run.metrics(save_findings(df))
 
 
 if __name__ == "__main__":

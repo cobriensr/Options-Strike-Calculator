@@ -12,6 +12,7 @@ import copy
 import json
 import re
 
+import ledger_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -1835,7 +1836,7 @@ class TestSavedFindingsDoNotCarryTheGrade:
         monkeypatch.setattr(eda, "load_data", lambda query: frame)
         for name in _MAIN_ANALYSES:
             monkeypatch.setattr(eda, name, lambda df: None)
-        monkeypatch.setattr(eda, "save_findings", lambda df: None)
+        monkeypatch.setattr(eda, "save_findings", lambda df: {})
 
         eda.main()
 
@@ -1908,7 +1909,7 @@ class TestLoadDataEdaKeepsCompleteDays:
 
 
 class TestMainRunsOnCompleteDaysOnly:
-    def test_every_analysis_gets_the_filtered_frame(self, monkeypatch):
+    def test_every_analysis_gets_the_filtered_frame(self, monkeypatch, ledger_store):
         frame = _with_completeness([0.08, 0.23])
         monkeypatch.setattr(eda, "load_data", lambda query: frame)
         seen: dict[str, pd.DataFrame] = {}
@@ -1916,9 +1917,12 @@ class TestMainRunsOnCompleteDaysOnly:
             monkeypatch.setattr(
                 eda, name, lambda df, _name=name: seen.__setitem__(_name, df)
             )
-        monkeypatch.setattr(
-            eda, "save_findings", lambda df: seen.__setitem__("save", df)
-        )
+
+        def save(df):
+            seen["save"] = df
+            return {"dataset": {"total_days": len(df)}}
+
+        monkeypatch.setattr(eda, "save_findings", save)
 
         eda.main()
 
@@ -1926,8 +1930,23 @@ class TestMainRunsOnCompleteDaysOnly:
         for name, df in seen.items():
             assert len(df) == len(frame) - 2, name
             assert not df.index.isin(frame.index[:2]).any(), name
+        # The run is recorded: it read the table whole, tried no variant and kept no
+        # file (it writes findings only), and its metrics are what `save` returned.
+        [(start, finish)] = ledger_fakes.runs(ledger_store.client, "eda")
+        assert start["mode"] == "exploratory"
+        assert start["params"] == {}
+        assert start["seeds"] is None
+        assert start["declared_window"] == {"start": None, "end": None}
+        assert finish["status"] == "ok"
+        assert finish["error"] is None
+        assert finish["observed_window"] is None
+        assert finish["variants"] == []
+        assert finish["attachments"] == []
+        assert finish["metrics"] == {"dataset": {"total_days": len(frame) - 2}}
 
-    def test_exits_cleanly_when_no_day_is_complete(self, monkeypatch, capsys):
+    def test_exits_cleanly_when_no_day_is_complete(
+        self, monkeypatch, capsys, ledger_store
+    ):
         frame = _with_completeness([0.08] * 30)
         monkeypatch.setattr(eda, "load_data", lambda query: frame)
         monkeypatch.setattr(
@@ -1942,3 +1961,77 @@ class TestMainRunsOnCompleteDaysOnly:
         out = capsys.readouterr().out
         assert "Dropped 30 day(s) below 80% completeness" in out
         assert "Only 0 rows loaded" in out
+        # The exit is a failed run, and it saved nothing to record.
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "eda")
+        assert finish["status"] == "error"
+        assert finish["error"] == {"type": "SystemExit", "message": "1"}
+        assert finish["metrics"] == {}
+
+
+class TestMainRecordsTheRun:
+    """`main` opens one ledger run of the eda around the whole analysis."""
+
+    @staticmethod
+    def _stub_analyses(monkeypatch, frame: pd.DataFrame) -> None:
+        """Load `frame` with every day complete, and make the analyses no-ops."""
+        complete = frame.assign(feature_completeness=0.95)
+        monkeypatch.setattr(eda, "load_data", lambda query: complete)
+        for name in _MAIN_ANALYSES:
+            monkeypatch.setattr(eda, name, lambda df: None)
+
+    def test_the_metrics_are_the_sections_it_saves(
+        self, monkeypatch, saved_sections, ledger_store
+    ):
+        from research_ledger.ledger import Run
+
+        self._stub_analyses(monkeypatch, _make_report_df(40))
+        # Nothing observes a date, so the window is null with or without the call:
+        # only a spy shows the load was declared undated.
+        declared = []
+        real = Run.observe_all_history
+
+        def spy(self):
+            declared.append(self.run_id)
+            real(self)
+
+        monkeypatch.setattr(Run, "observe_all_history", spy)
+
+        eda.main()
+
+        assert len(declared) == 1
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "eda")
+        assert finish["status"] == "ok"
+        # The metrics are the findings it saves, section for section.
+        assert set(finish["metrics"]) == set(saved_sections) == {"dataset", "eda"}
+        assert set(finish["metrics"]["eda"]) == set(saved_sections["eda"])
+        assert finish["metrics"]["dataset"]["total_days"] == 40
+
+    def test_a_failed_analysis_records_the_error_and_no_metrics(
+        self, monkeypatch, saved_sections, ledger_store
+    ):
+        self._stub_analyses(monkeypatch, _make_report_df(40))
+
+        def fail(df):
+            raise ValueError("no column to rank")
+
+        monkeypatch.setattr(eda, "charm_analysis", fail)
+
+        with pytest.raises(ValueError, match="no column to rank"):
+            eda.main()
+
+        assert saved_sections == {}
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "eda")
+        assert finish["status"] == "error"
+        assert finish["error"] == {
+            "type": "ValueError",
+            "message": "no column to rank",
+        }
+        assert finish["metrics"] == {}
+
+
+class TestSaveFindingsReturnsWhatItSaved:
+    def test_the_sections_come_back_as_saved(self, saved_sections):
+        returned = eda.save_findings(_make_report_df(40))
+
+        assert returned == saved_sections
+        assert set(returned) == {"dataset", "eda"}
