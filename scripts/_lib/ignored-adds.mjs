@@ -45,16 +45,25 @@
  *  - A `.gitignore` is read through git-run.mjs's `git()`, which decodes git's
  *    output as UTF-8, and written back as UTF-8. A byte that is not valid UTF-8
  *    in a rule file or in a path (a Latin-1 file name, say) is replaced by
- *    U+FFFD on the way. CRLF survives, and git strips the CR itself.
- *  - Letter case in folder names. Two `.gitignore` files whose paths differ only
- *    in letter case (`Docs/.gitignore` and `docs/.gitignore`) are one file on a
- *    case-insensitive file system, where whichever is written last replaces the
- *    other's rules and a push would pass that the rules refuse: the call throws
- *    instead, on every system. A folder name that differs from another's only
- *    in case is one folder there too (on NTFS, `Docs/.gitignore` also applies
- *    to a path under `docs/`), so a push can be refused on Windows that a
- *    case-sensitive file system passes. The patterns themselves stay
- *    case-sensitive.
+ *    U+FFFD on the way, so two different invalid names read the same: a caller
+ *    that compares names from two calls (`basePaths` against a pushed name) must
+ *    not clear a name that holds U+FFFD. CRLF survives, and git strips the CR
+ *    itself.
+ *  - Letter case in folder names. A case-insensitive file system holds names
+ *    that differ only in letter case as one, which gives a path the rules of
+ *    another folder: on NTFS, with a root rule `*.md` and `Docs/.gitignore`
+ *    holding `!x.md`, git finds `Docs/.gitignore` for `docs/x.md` and passes a
+ *    file that a case-sensitive file system refuses (probed on NTFS,
+ *    2026-12-24). So the call throws, on every system, when two
+ *    `.gitignore` files' paths are twins (the later write would replace the
+ *    earlier one's rules), or when a folder asked about and a folder that holds
+ *    a `.gitignore` are twins but not the same text, in either direction.
+ *    Twins are names equal under `toLowerCase()` or under `toUpperCase()`: a
+ *    file system folds by its own table, so this refuses what either fold would
+ *    join, and can refuse a pair that a given file system keeps apart (the NTFS
+ *    probed keeps `ı`/`i`, `ſ`/`s`, a Kelvin sign and `k`, and `ß`/`ss`
+ *    apart). A fold that is not case (Unicode normalization, say) is not
+ *    compared. The patterns themselves stay case-sensitive.
  *  - A path is matched as a file: a submodule's path (a folder in a checkout)
  *    is not matched by a rule that ends in `/`.
  *  - A folder name that the file system cannot hold (`:` or `"` on Windows, a
@@ -175,6 +184,32 @@ function* foldersAbove(file) {
 }
 
 /**
+ * An index of names that a case-insensitive file system may hold as one. A file
+ * system folds names by its own table, so two names count as one here when
+ * `toLowerCase()` makes them equal or `toUpperCase()` does: what either fold
+ * would join is refused, and a pair that a given file system keeps apart can
+ * be refused too (on the NTFS probed, `ı` and `i` are two folders). Cost: two
+ * map lookups for a name, no git call.
+ */
+function createCaseTwins() {
+  const byLower = new Map();
+  const byUpper = new Map();
+  return {
+    add(name) {
+      byLower.set(name.toLowerCase(), name);
+      byUpper.set(name.toUpperCase(), name);
+    },
+    /** A name added earlier that folds with `name` but is not `name`. */
+    twinOf(name) {
+      return [
+        byLower.get(name.toLowerCase()),
+        byUpper.get(name.toUpperCase()),
+      ].find((twin) => twin !== undefined && twin !== name);
+    },
+  };
+}
+
+/**
  * Every `.gitignore` of the commit, by path, with its text. A line of the
  * listing that has no mode, type, id and path is an error: skipping it would
  * drop rules, and a push would pass that the rules refuse.
@@ -187,7 +222,7 @@ function readRuleFiles(rev, env) {
     env,
   );
   const files = [];
-  const byLowerCase = new Map();
+  const ruleFiles = createCaseTwins();
   for (const record of listing.split('\0')) {
     if (record === '') continue;
     const parts = TREE_RECORD.exec(record);
@@ -201,13 +236,13 @@ function readRuleFiles(rev, env) {
     if (file !== RULE_FILE && !file.endsWith(`/${RULE_FILE}`)) continue;
     // One file on a case-insensitive file system: the second write would
     // replace the first's rules, and a push would pass that they refuse.
-    const twin = byLowerCase.get(file.toLowerCase());
+    const twin = ruleFiles.twinOf(file);
     if (twin !== undefined) {
       throw new Error(
         `ignored-adds: the rule files ${JSON.stringify(twin)} and ${JSON.stringify(file)} differ only in letter case, so a case-insensitive file system holds one of them and their rules cannot be rebuilt`,
       );
     }
-    byLowerCase.set(file.toLowerCase(), file);
+    ruleFiles.add(file);
     files.push({
       file,
       text: git(['--no-replace-objects', 'cat-file', 'blob', oid], env),
@@ -257,9 +292,33 @@ function parseVerdicts(stdout, asked) {
 /** Whether a verdict is a rule that excludes (no rule, and a `!` rule, do not). */
 const excludes = ({ pattern }) => pattern !== '' && !pattern.startsWith('!');
 
+/**
+ * Refuse a folder that is a case twin of a rule file's folder: on a
+ * case-insensitive file system the temporary repository would read the rules of
+ * `Docs/` for a path under `docs/`, and a `!` rule there can override a root
+ * rule that refuses the file where case matters (a false pass).
+ */
+function refuseCaseTwinFolders(files, folders) {
+  const ruleFolders = createCaseTwins();
+  for (const { file } of files) {
+    const slash = file.lastIndexOf('/');
+    if (slash !== -1) ruleFolders.add(file.slice(0, slash));
+  }
+  for (const folder of folders) {
+    const twin = ruleFolders.twinOf(folder);
+    if (twin !== undefined) {
+      throw new Error(
+        `ignored-adds: the folder ${JSON.stringify(folder)} differs from the rule folder ${JSON.stringify(twin)} only in letter case, so a case-insensitive file system would give it that folder's rules`,
+      );
+    }
+  }
+}
+
 /** The body of `ignoredPaths`, inside the temporary folder `dir`. */
 function matchInFolder(dir, rev, paths, env) {
   const files = readRuleFiles(rev, env);
+  const folders = new Set(paths.flatMap((file) => [...foldersAbove(file)]));
+  refuseCaseTwinFolders(files, folders);
   const tempEnv = temporaryRepoEnv(env);
   const gitInFolder = (args, options) =>
     git(['-C', dir, ...args], tempEnv, options);
@@ -285,7 +344,6 @@ function matchInFolder(dir, rev, paths, env) {
   // in `/` matches nothing else. They are asked about too: git answers a path
   // under an excluded folder with the folder's rule, so the path's own verdict
   // cannot say whether a `!` rule could have re-included it.
-  const folders = new Set(paths.flatMap((file) => [...foldersAbove(file)]));
   for (const folder of folders) {
     mkdirSync(locate(dir, folder), { recursive: true });
   }

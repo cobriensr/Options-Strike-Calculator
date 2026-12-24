@@ -1072,8 +1072,10 @@ const maskedWith = (text, scanner) => maskedText(text, scanner.scanLine(text));
  * already, and the push deleted it and added it back. It is dropped before the
  * rules are asked (`basePaths`, read only when a commit adds a name). A file
  * that the base lacks stays, though a later commit deletes it again; so does a
- * rename into an ignored path whose new name the base lacks. The net list needs
- * no such filter: the base lacks every file on it.
+ * rename into an ignored path whose new name the base lacks. A name that holds
+ * U+FFFD stays, whatever the base holds: two different invalid names decode to
+ * the same text. The net list needs no such filter: the base lacks every file
+ * on it.
  *
  * One `ignoredPaths` call, over every candidate once, and none when there are
  * none. Throws what `netAddedPaths`, `basePaths` and `ignoredPaths` throw: the
@@ -1090,8 +1092,14 @@ export function ruleCFindings({ names, tip, base, env, scanner }) {
   const netAdded = netAddedPaths(base, tip, env);
   const added = [...new Set([...names.values()].flat())];
   const held = added.length === 0 ? new Set() : basePaths(base, env);
+  // A name with U+FFFD is never cleared: git() decodes names as UTF-8, so two
+  // different invalid names read the same text, and the base holding one proves
+  // nothing about the other.
   const candidates = [
-    ...new Set([...added.filter((file) => !held.has(file)), ...netAdded]),
+    ...new Set([
+      ...added.filter((file) => file.includes('�') || !held.has(file)),
+      ...netAdded,
+    ]),
   ];
   if (candidates.length === 0) return [];
   const hits = new Map(

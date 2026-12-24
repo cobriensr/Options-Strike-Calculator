@@ -484,15 +484,97 @@ describe('ignoredPaths', () => {
 
     // One folder on a case-insensitive file system: whichever file is written
     // last would replace the other's rules, and the push would pass.
-    it('refuses two .gitignore files whose paths differ only in letter case', () => {
-      const { repo, sha } = makeRepoFromObjects({
-        'Docs/.gitignore': '*.md\n',
-        'docs/.gitignore': '# no rules here\n',
+    // The pairs differ in what folds them: `toLowerCase` makes the first and
+    // third equal, `toUpperCase` the first and second (a file system folds by its
+    // own table, so the module counts a pair as one when either does).
+    const FOLDS = [
+      ['letter case', 'Docs', 'docs'],
+      ['a dotless i, which only toUpperCase folds', 'ix', 'ıx'],
+      ['a Kelvin sign, which only toLowerCase folds', 'kx', 'Kx'],
+    ];
+
+    it.each(FOLDS)(
+      'refuses two .gitignore files whose folders differ only in %s',
+      (_label, one, other) => {
+        const { repo, sha } = makeRepoFromObjects({
+          [`${one}/.gitignore`]: '*.md\n',
+          [`${other}/.gitignore`]: '# no rules here\n',
+        });
+
+        expect(() => ask(repo, sha, [`${one}/x.md`])).toThrow(
+          /only in letter case/,
+        );
+      },
+    );
+
+    // A false pass on a case-insensitive file system: the temporary repository
+    // reads `docs/.gitignore` and the file system opens `Docs/.gitignore`, whose
+    // `!x.md` overrides the root rule that refuses `docs/x.md` on a
+    // case-sensitive one.
+    describe('a folder that is a case twin of a rule folder', () => {
+      const RULES = { '.gitignore': '*.md\n', 'Docs/.gitignore': '!x.md\n' };
+
+      it.each(FOLDS)(
+        'refuses a path under the twin of a rule folder: %s',
+        (_label, rule, asked) => {
+          const { repo, sha } = makeRepo({
+            '.gitignore': '*.md\n',
+            [`${rule}/.gitignore`]: '!x.md\n',
+          });
+
+          expect(() => ask(repo, sha, [`${asked}/x.md`])).toThrow(
+            /only in letter case/,
+          );
+        },
+      );
+
+      it('refuses it the other way round, and in a nested folder', () => {
+        const { repo, sha } = makeRepo({
+          '.gitignore': '*.md\n',
+          'docs/.gitignore': '!x.md\n',
+          'a/Lib/.gitignore': '!y.md\n',
+        });
+
+        expect(() => ask(repo, sha, ['Docs/x.md'])).toThrow(
+          /only in letter case/,
+        );
+        expect(() => ask(repo, sha, ['a/lib/y.md'])).toThrow(
+          /only in letter case/,
+        );
       });
 
-      expect(() => ask(repo, sha, ['Docs/x.md'])).toThrow(
-        /differ only in letter case/,
-      );
+      it('refuses the whole call when only one of the asked paths is under the twin', () => {
+        const { repo, sha } = makeRepo(RULES);
+
+        expect(() => ask(repo, sha, ['src/a.ts', 'docs/x.md'])).toThrow(
+          /only in letter case/,
+        );
+      });
+
+      it('still answers a path in the rule folder as written', () => {
+        const { repo, sha } = makeRepo(RULES);
+
+        expect(ask(repo, sha, ['Docs/x.md', 'Docs/y.md'])).toEqual([
+          hit('Docs/y.md', '*.md', false),
+        ]);
+      });
+
+      it('still answers a folder whose name only starts like the rule folder', () => {
+        const { repo, sha } = makeRepo(RULES);
+
+        expect(ask(repo, sha, ['docs2/x.md'])).toEqual([
+          hit('docs2/x.md', '*.md', false),
+        ]);
+      });
+
+      it('still answers case twins when no rule file is in either', () => {
+        const { repo, sha } = makeRepo({ '.gitignore': '*.md\n' });
+
+        expect(ask(repo, sha, ['Docs/x.md', 'docs/y.md'])).toEqual([
+          hit('Docs/x.md', '*.md', false),
+          hit('docs/y.md', '*.md', false),
+        ]);
+      });
     });
 
     it('reads .gitignore files whose folders differ in more than letter case', () => {

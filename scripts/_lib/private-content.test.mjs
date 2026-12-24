@@ -2245,6 +2245,26 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         ]);
       });
 
+      // git() decodes names as UTF-8, so two different invalid names (secret/\xff
+      // and secret/\xfe) both read `secret/�.txt`: that the base holds one
+      // proves nothing about the other.
+      it('keeps a name that holds U+FFFD, which the base holding the same text does not clear', () => {
+        const lossy = 'secret/�.txt';
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(PARENT_A, lossy, NAMED),
+        });
+        basePaths.mockReturnValue(new Set([lossy, NAMED]));
+        ignoredPaths.mockReturnValue([ignoredHit(lossy)]);
+
+        const block = blockOf();
+
+        expect(ignoredPaths).toHaveBeenCalledWith(TIP, [lossy], process.env);
+        expect(block.findings.map(({ sha: id, file }) => [id, file])).toEqual([
+          [PARENT_A, lossy],
+        ]);
+      });
+
       it('is read only when a commit adds a file', () => {
         answerGit({ names: '' });
         netAddedPaths.mockReturnValue([NAMED]);
