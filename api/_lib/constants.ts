@@ -72,7 +72,9 @@ export const UW_BASE = 'https://api.unusualwhales.com/api';
 
 /**
  * Per-strike IV snapshot filters for the fetch-strike-iv cron.
- * OTM range: ±3% of spot covers 1% (today's 7100→7034 example) through tail hedges.
+ * OTM range: per ticker tier, set by the STRIKE_IV_OTM_RANGE_PCT_* constants
+ * below. The original flat ±3% of spot covered 1% (today's 7100→7034
+ * example) through tail hedges.
  * Min OI gates out illiquid strikes whose mid prices are stale — per-ticker
  * because index (SPXW/NDXP) strikes are $5-wide (OI concentrates) vs
  * SPY/QQQ $1-wide (OI disperses across a wider band), and IWM has a
@@ -107,34 +109,40 @@ export const UW_BASE = 'https://api.unusualwhales.com/api';
  * and let downstream ML separate signal from noise per-ticker rather than
  * pre-narrow the watchlist by trader preference.
  *
- * SPXW / NDXP are not directly queryable on Schwab — the cron fetches
- * `$SPX` / `$NDX` chains and filters contract symbols to the desired
+ * SPXW / NDXP / RUTW are not directly queryable on Schwab — the cron fetches
+ * `$SPX` / `$NDX` / `$RUT` chains and filters contract symbols to the desired
  * weekly root. See `fetch-strike-iv.ts` schwabSymbol / root-filter.
- * Equity / ETF tickers (SPY, QQQ, IWM, SMH, NVDA, TSLA, META, MSFT, SNDK,
- * MSTR, MU) are root-unique — Schwab accepts the bare symbol.
+ * Equity / ETF tickers (SPY, QQQ, IWM, SMH, NVDA, TSLA, META, MSFT, GOOGL,
+ * NFLX, TSM, SNDK, MSTR, MU) are root-unique — Schwab accepts the bare symbol.
  */
 /**
- * OTM range — three-tier 2026-04-25 after the rescope + whale-print
- * studies:
+ * OTM range — four tiers: three on 2026-04-25 after the rescope +
+ * whale-print studies, then the high-liquidity single names split out
+ * on 2026-04-28 (`STRIKE_IV_OTM_RANGE_PCT_HIGH_LIQ_NAME`, below).
+ * `otmRangePctFor` in api/cron/fetch-strike-iv.ts maps each ticker to its
+ * tier:
  *
- *   - Cash-index weeklies (SPXW, NDXP): ±12%. These are the only roots
- *     where institutional traders concentrate "lottery-ticket" 0DTE flow
- *     at 8-12% OTM strikes. Empirical: NDXP 27300C at 11.4% OTM on
+ *   - Cash-index weeklies (SPXW, NDXP, RUTW): ±12%. These are the only
+ *     roots where institutional traders concentrate "lottery-ticket" 0DTE
+ *     flow at 8-12% OTM strikes. Empirical: NDXP 27300C at 11.4% OTM on
  *     2026-04-24 ran $1.90 → $42.85 (+2,155%) on 51× vol/OI. Same
  *     pattern visible on SPXW deep-OTM puts during flush days. The
  *     ±3% gate filtered all of these out.
  *   - Broad ETFs (SPY, QQQ, IWM): ±3%. Reaction surface — informed
  *     flow stays close to ATM since dealer hedging response is what
  *     moves SPY/QQQ.
- *   - Sector ETFs + single names: ±5%. Single-name lottery tickets
- *     sit at 4-5% OTM (verified in 10-day backfill funnel — 75-90%
- *     of META/MSTR rollup chains were outside ±3%).
+ *   - High-liquidity single names: ±12%, see
+ *     `STRIKE_IV_OTM_RANGE_PCT_HIGH_LIQ_NAME` below.
+ *   - Sector ETF + mid-liquidity single names (SMH, SNDK, MSTR, MU): ±5%.
+ *     Single-name lottery tickets sit at 4-5% OTM (verified in 10-day
+ *     backfill funnel on 2026-04-25 — 75-90% of META/MSTR rollup chains
+ *     were outside ±3%; META has since moved to the high-liquidity tier).
  */
 export const STRIKE_IV_OTM_RANGE_PCT_CASH_INDEX = 0.12;
 export const STRIKE_IV_OTM_RANGE_PCT_BROAD_ETF = 0.03;
 export const STRIKE_IV_OTM_RANGE_PCT_SINGLE_NAME = 0.05;
 /**
- * High-liquidity single-name tech (NVDA, TSLA, META, MSFT, GOOGL) —
+ * High-liquidity single names (NVDA, TSLA, META, MSFT, GOOGL, NFLX, TSM) —
  * widened to ±12% on 2026-04-28 to match the cash-index band. Deep-OTM
  * lottery-ticket whales on these names sit 8-12% OTM (e.g., TSLA 400C
  * 2026-05-01 @ 11.4% OTM was profitable on 2026-04-27 but invisible to
@@ -152,7 +160,7 @@ export const STRIKE_IV_OTM_RANGE_PCT_HIGH_LIQ_NAME = 0.12;
  * floor). New floors keep the signal-to-noise ratio acceptable while
  * widening the detector's operating envelope.
  *
- * Cash-index weekly roots (SPXW, NDXP) — lowered to 50 to capture the
+ * Cash-index weekly roots (SPXW, NDXP, RUTW) — lowered to 50 to capture the
  * deep-OTM lottery-ticket whale strikes that cluster at low OI but
  * carry massive vol/OI ratios (51-256× on the 2026-04-24 NDXP whales).
  */
@@ -163,9 +171,9 @@ export const STRIKE_IV_MIN_OI_IWM = 75;
 /** Sector ETFs (SMH and similar) — narrower 0DTE chain than SPY/QQQ. */
 export const STRIKE_IV_MIN_OI_SECTOR_ETF = 100;
 /**
- * High-liquidity single-name tech (NVDA, TSLA, META, MSFT) — deep OI on
- * most strikes near ATM, but lower than the original 1000 to capture
- * institutional flow on $1-strike-spaced near-ATM contracts that
+ * High-liquidity single names (NVDA, TSLA, META, MSFT, GOOGL, NFLX, TSM) —
+ * deep OI on most strikes near ATM, but lower than the original 1000 to
+ * capture institutional flow on $1-strike-spaced near-ATM contracts that
  * concentrate ~500 OI rather than 1000+.
  */
 export const STRIKE_IV_MIN_OI_HIGH_LIQ = 500;
