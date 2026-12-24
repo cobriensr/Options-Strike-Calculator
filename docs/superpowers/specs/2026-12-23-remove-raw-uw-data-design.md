@@ -97,6 +97,7 @@ Code: `scripts/_lib/private-content.mjs` (push mode) and its tests; `.githooks/p
   - per commit: a file added in a pushed commit (status A, and the target of a rename or copy) that the tip's ignore rules match is refused;
   - net change: a file in the pushed tip that the remote's old tip lacks (for a new branch, its merge base with `origin/main`) and that the tip's rules match is refused. This catches a merge that keeps a file the other side deleted, which the per-commit check cannot see: the branch's own commit shows the file as modified, and the merge shows no change.
   - A file added and then deleted inside one push is still refused, because the commit that adds it is published.
+  - Plan ruling, 2026-12-23: the net check's base is the merge base of the pushed tip and the remote's old tip, not the old tip itself. On a fast-forward the two are the same. When the remote has moved on, the old tip would count files the remote deleted after the branch was cut as "added", and a reset to it would undo the remote's newer work.
 - **Which rules count:** the `.gitignore` files in the pushed tip commit. Not the pusher's working tree, `.git/info/exclude`, a global excludes file or `core.ignorecase`. Matching is case-sensitive, as on Linux, so the result is the same on every machine.
 - **Method, implementer's choice, within these limits:**
   - only Node built-ins, git and modules listed in `SCAN_FILES`, because the scan runs without `node_modules`;
@@ -149,7 +150,7 @@ Code: `scripts/_lib/private-content.mjs` (push mode) and its tests; `.githooks/p
    - any row-8 candidate that the classification kept.
 
 4. `scripts/test_eod_flow.py`: `test_chains_columns_match_a_tracked_legacy_by_day_file` is the only test that ties `CHAINS_SCHEMA` to the schema of the real seeded days; the nightly rollup's strict `pl.concat` over the seeded R2 days depends on it. Keep that tie without the data: before the removal, write a zero-row parquet that carries only the 2026-04-13 file's schema (column names and types, no rows), commit it under a test-fixtures path (default `scripts/fixtures/legacy-chains-schema.parquet`) with its `!` rule, and point `TRACKED_BY_DAY` (renamed to say what it is) at it. Fix the module docstring that mentions the tracked by-day file.
-5. `.github/workflows/ci.yml`: remove the path-filter entry for `2026-04-13-chains.parquet` and fix the comment that explains it.
+5. `.github/workflows/ci.yml`: remove the path-filter entry for `2026-04-13-chains.parquet` and fix the comment that explains it. Plan ruling, 2026-12-23: replace the entry with the schema fixture's path, so that a change to the fixture alone still runs the jobs whose test reads it.
 6. **Text that becomes wrong:**
    - **CLAUDE.md:** "plots/ is tracked in git: do NOT gitignore it" now says the folder stays tracked apart from the raw per-row outputs that `.gitignore` names. Same change in `ml/README.md` and `.claude/agents/ml-pipeline-analyst.md`. `.codex/agents/ml-pipeline-analyst.toml` is ignored and lives only in the main folder: edit it there by hand, outside the commit.
    - **`Makefile`:** the header calls the tracked by-day parquets frozen history, and the `clean` target's echo mentions tracked by-day files.
