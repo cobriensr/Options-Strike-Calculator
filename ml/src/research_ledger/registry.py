@@ -59,6 +59,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=("eda",),
     ),
+    "clustering": Study(
+        slug="clustering",
+        entry_files=("ml/src/clustering.py",),
+        modules=(),
+        make_targets=("cluster",),
+    ),
 }
 
 

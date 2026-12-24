@@ -5,6 +5,7 @@ Run:
     cd ml && .venv/Scripts/python -m pytest test_ml.py -v
 """
 
+import ledger_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -612,7 +613,9 @@ def _make_main_frame() -> pd.DataFrame:
     return pd.DataFrame(data, index=dates)
 
 
-def _run_main(monkeypatch, capsys, frame: pd.DataFrame) -> tuple[dict, str]:
+def _run_main(
+    monkeypatch, capsys, frame: pd.DataFrame, flags: tuple[str, ...] = ()
+) -> tuple[dict, str]:
     """clustering.main() on frame: the findings it saved and what it printed."""
     import sys
 
@@ -627,7 +630,7 @@ def _run_main(monkeypatch, capsys, frame: pd.DataFrame) -> tuple[dict, str]:
     )
     monkeypatch.setattr(clustering, "stability_check", lambda X, k: 0.9)
     monkeypatch.setattr(clustering, "permutation_test", lambda X, k: 0.01)
-    monkeypatch.setattr(sys, "argv", ["clustering.py"])
+    monkeypatch.setattr(sys, "argv", ["clustering.py", *flags])
     capsys.readouterr()
 
     clustering.main()
@@ -635,7 +638,20 @@ def _run_main(monkeypatch, capsys, frame: pd.DataFrame) -> tuple[dict, str]:
     return saved, capsys.readouterr().out
 
 
-def test_main_saves_a_chi_squared_with_no_grade(monkeypatch, capsys):
+def test_main_saves_a_chi_squared_with_no_grade(monkeypatch, capsys, ledger_store):
+    from research_ledger.ledger import Run
+
+    # Nothing observes a date, so the window is null with or without the call:
+    # only a spy shows the load was declared undated.
+    declared = []
+    real = Run.observe_all_history
+
+    def spy(self):
+        declared.append(self.run_id)
+        real(self)
+
+    monkeypatch.setattr(Run, "observe_all_history", spy)
+
     saved, out = _run_main(monkeypatch, capsys, _make_main_frame())
 
     findings = saved["clustering"]
@@ -644,6 +660,21 @@ def test_main_saves_a_chi_squared_with_no_grade(monkeypatch, capsys):
     assert "recommended_structure" not in out
     assert "Structure: " not in out
     assert "Correct: " not in out
+    # The run: every k that was fitted is a variant, the metrics are the findings
+    # it saved, and with no --plot it keeps no file.
+    assert len(declared) == 1
+    [(start, finish)] = ledger_fakes.runs(ledger_store.client, "clustering")
+    assert start["mode"] == "exploratory"
+    assert start["params"] == {"k": None, "plot": False}
+    assert start["seeds"] == [42]
+    assert start["declared_window"] == {"start": None, "end": None}
+    assert finish["status"] == "ok"
+    assert finish["error"] is None
+    assert finish["observed_window"] is None
+    assert [v["name"] for v in finish["variants"]] == [f"k={k}" for k in range(2, 7)]
+    assert finish["variants"][0]["params"] == {"k": 2}
+    assert set(finish["metrics"]) == set(findings)
+    assert finish["attachments"] == []
 
 
 def test_main_saves_and_prints_the_same_without_the_grade_columns(monkeypatch, capsys):
@@ -654,6 +685,213 @@ def test_main_saves_and_prints_the_same_without_the_grade_columns(monkeypatch, c
 
     assert bare == graded
     assert bare_out == graded_out
+
+
+# ── the research ledger ───────────────────────────────────────
+
+_PLOT_NAMES = {"clusters_pca.png", "clusters_heatmap.png", "cluster_transitions.png"}
+
+
+def test_main_keeps_the_three_plots_it_wrote_with_plot(
+    monkeypatch, capsys, tmp_path, ledger_store
+):
+    import clustering
+
+    monkeypatch.setattr(clustering, "ML_ROOT", tmp_path)  # save_plots writes here
+
+    _, out = _run_main(monkeypatch, capsys, _make_main_frame(), ("--plot",))
+
+    assert "Generating plots" in out
+    [(start, finish)] = ledger_fakes.runs(ledger_store.client, "clustering")
+    assert start["params"] == {"k": None, "plot": True}
+    assert finish["status"] == "ok"
+    assert {kept["name"] for kept in finish["attachments"]} == _PLOT_NAMES
+    for kept in finish["attachments"]:
+        assert kept["size"] == (tmp_path / "plots" / kept["name"]).stat().st_size
+
+
+def test_main_records_the_forced_k_and_still_every_k_it_fitted(
+    monkeypatch, capsys, ledger_store
+):
+    _run_main(monkeypatch, capsys, _make_main_frame(), ("--k", "3"))
+
+    [(start, finish)] = ledger_fakes.runs(ledger_store.client, "clustering")
+    assert start["params"] == {"k": 3, "plot": False}
+    assert [v["name"] for v in finish["variants"]] == [f"k={k}" for k in range(2, 7)]
+
+
+def test_main_with_no_valid_k_keeps_its_variants_and_no_plot(
+    monkeypatch, capsys, tmp_path, ledger_store
+):
+    import clustering
+
+    monkeypatch.setattr(clustering, "ML_ROOT", tmp_path)
+    monkeypatch.setattr(
+        clustering,
+        "select_best_k",
+        lambda results: (1, "k=2 rejected (min size 1 < 5)"),
+    )
+
+    saved, out = _run_main(monkeypatch, capsys, _make_main_frame(), ("--plot",))
+
+    assert "NO VALID CLUSTERING" in out
+    # The fallback returns before it plots, so --plot wrote and kept nothing.
+    assert not (tmp_path / "plots").exists()
+    [(_, finish)] = ledger_fakes.runs(ledger_store.client, "clustering")
+    assert finish["status"] == "ok"
+    assert [v["name"] for v in finish["variants"]] == [f"k={k}" for k in range(2, 7)]
+    assert finish["attachments"] == []
+    assert set(finish["metrics"]) == set(saved["clustering"])
+    assert finish["metrics"]["best_k"] == 1
+    assert finish["metrics"]["fallback_reason"] == "k=2 rejected (min size 1 < 5)"
+
+
+def test_main_records_the_error_when_too_few_days_load(
+    monkeypatch, capsys, ledger_store
+):
+    with pytest.raises(SystemExit):
+        _run_main(monkeypatch, capsys, _make_main_frame().head(8))
+
+    [(_, finish)] = ledger_fakes.runs(ledger_store.client, "clustering")
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "SystemExit", "message": "1"}
+    assert finish["variants"] == []
+    assert finish["metrics"] == {}
+    assert finish["attachments"] == []
+
+
+def test_a_usage_error_records_nothing(monkeypatch, capsys, ledger_store):
+    with pytest.raises(SystemExit) as exit_info:
+        _run_main(monkeypatch, capsys, _make_main_frame(), ("--no-such-flag",))
+
+    assert exit_info.value.code == 2
+    assert ledger_fakes.runs(ledger_store.client, "clustering") == []
+
+
+# ── save_plots and plot_cluster_transitions return what they wrote ──────
+
+
+def _plot_inputs(n: int = 40) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+    """PCA scores, two cluster labels and the day frame, for `n` days."""
+    rng = np.random.default_rng(3)
+    return rng.normal(size=(n, 3)), np.arange(n) % 2, _make_main_frame().iloc[:n]
+
+
+@pytest.fixture
+def plot_root(tmp_path, monkeypatch):
+    """`ML_ROOT` moved to a tmp folder, so `save_plots` writes under tmp/plots."""
+    import clustering
+
+    monkeypatch.setattr(clustering, "ML_ROOT", tmp_path)
+    return tmp_path / "plots"
+
+
+def _is_png(path) -> bool:
+    return path.read_bytes().startswith(b"\x89PNG")
+
+
+def test_save_plots_returns_the_three_files_it_wrote(plot_root):
+    import clustering
+
+    X_pca, labels, df = _plot_inputs()
+
+    written = clustering.save_plots(X_pca, labels, 2, df)
+
+    assert written == [
+        plot_root / "clusters_pca.png",
+        plot_root / "clusters_heatmap.png",
+        plot_root / "cluster_transitions.png",
+    ]
+    assert all(_is_png(path) for path in written)
+
+
+def test_save_plots_leaves_out_a_heatmap_with_no_summary_column(plot_root):
+    import clustering
+
+    X_pca, labels, df = _plot_inputs()
+    bare = pd.DataFrame({"unrelated": np.arange(len(df))}, index=df.index)
+
+    written = clustering.save_plots(X_pca, labels, 2, bare)
+
+    assert written == [
+        plot_root / "clusters_pca.png",
+        plot_root / "cluster_transitions.png",
+    ]
+    assert not (plot_root / "clusters_heatmap.png").exists()
+
+
+def test_save_plots_leaves_out_the_transitions_of_fewer_than_five_days(plot_root):
+    import clustering
+
+    X_pca, labels, df = _plot_inputs(4)
+
+    written = clustering.save_plots(X_pca, labels, 2, df)
+
+    assert written == [
+        plot_root / "clusters_pca.png",
+        plot_root / "clusters_heatmap.png",
+    ]
+    assert not (plot_root / "cluster_transitions.png").exists()
+
+
+def test_save_plots_returns_nothing_when_matplotlib_is_missing(
+    plot_root, monkeypatch, capsys
+):
+    import sys
+
+    import clustering
+
+    X_pca, labels, df = _plot_inputs()
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+
+    assert clustering.save_plots(X_pca, labels, 2, df) == []
+
+    assert "matplotlib not available, skipping plots" in capsys.readouterr().out
+    assert not plot_root.exists()
+
+
+def test_plot_cluster_transitions_returns_the_path_it_saved(tmp_path):
+    import clustering
+
+    path = clustering.plot_cluster_transitions(tmp_path, np.arange(12) % 3, 3)
+
+    assert path == tmp_path / "cluster_transitions.png"
+    assert _is_png(path)
+
+
+@pytest.mark.parametrize(
+    ("labels", "k", "said"),
+    [
+        (np.zeros(12, dtype=int), 1, "k < 2"),
+        (np.array([0, 1, 0, 1]), 2, "fewer than 5 samples"),
+        (np.arange(12) % 3, 2, "label values out of [0, k-1] range"),
+    ],
+    ids=["one-cluster", "four-days", "label-out-of-range"],
+)
+def test_plot_cluster_transitions_returns_none_when_it_skips(
+    tmp_path, capsys, labels, k, said
+):
+    import clustering
+
+    assert clustering.plot_cluster_transitions(tmp_path, labels, k) is None
+
+    assert f"Skipping cluster transitions: {said}" in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_plot_cluster_transitions_returns_none_when_matplotlib_is_missing(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+
+    import clustering
+
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+
+    assert clustering.plot_cluster_transitions(tmp_path, np.arange(12) % 3, 3) is None
+
+    assert "matplotlib not available" in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []
 
 
 # ── select_best_k / min-cluster-size guard tests ──────────────

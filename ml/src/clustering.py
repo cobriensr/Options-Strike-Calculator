@@ -38,6 +38,8 @@ except ImportError:
     )
     sys.exit(1)
 
+from research_ledger import research_run
+from research_ledger.ledger import Run
 from utils import (
     DARK_POOL_10CT_FEATURES,
     GEX_FEATURES_T1T2,
@@ -717,8 +719,13 @@ def _draw_confidence_ellipse(ax, x, y, color, alpha=0.15):
     ax.add_patch(ellipse)
 
 
-def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> None:
-    """Save a Markov transition probability heatmap for day-type clusters."""
+def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> Path | None:
+    """Save a Markov transition probability heatmap for day-type clusters.
+
+    Returns the file's path, or None when nothing was drawn (matplotlib is
+    missing, k is below 2, there are fewer than 5 days or a label is outside
+    [0, k-1]).
+    """
     try:
         import matplotlib
 
@@ -726,21 +733,21 @@ def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> None
         import matplotlib.pyplot as plt
     except ImportError:
         print("  matplotlib not available, skipping cluster transitions")
-        return
+        return None
 
     if k < 2:
         print("  Skipping cluster transitions: k < 2")
-        return
+        return None
 
     if len(labels) < 5:
         print("  Skipping cluster transitions: fewer than 5 samples")
-        return
+        return None
 
     # Guard: label values must be in [0, k-1] (KMeans always produces this,
     # but guard here in case labels from another algorithm are passed)
     if np.any((labels < 0) | (labels >= k)):
         print("  Skipping cluster transitions: label values out of [0, k-1] range")
-        return
+        return None
 
     # Build transition count matrix
     transition_counts = np.zeros((k, k), dtype=int)
@@ -792,13 +799,23 @@ def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> None
         spine.set_edgecolor("#cccccc")
 
     fig.tight_layout()
-    fig.savefig(plot_dir / "cluster_transitions.png", dpi=150)
+    out_path = plot_dir / "cluster_transitions.png"
+    fig.savefig(out_path, dpi=150)
     print("  Saved: ml/plots/cluster_transitions.png")
     plt.close(fig)
+    return out_path
 
 
-def save_plots(X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame) -> None:
-    """Save PCA scatter plot and cluster summary."""
+def save_plots(
+    X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame
+) -> list[Path]:
+    """Save PCA scatter plot and cluster summary.
+
+    Returns the paths of the PNGs it wrote this call, in the order it drew them
+    (the folder may hold older ones it did not touch): the scatter always, the
+    heatmap when `df` has a summary column, the transitions when
+    `plot_cluster_transitions` draws them. Empty when matplotlib is missing.
+    """
     try:
         import matplotlib
 
@@ -806,7 +823,7 @@ def save_plots(X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame) 
         import matplotlib.pyplot as plt
     except ImportError:
         print("  matplotlib not available, skipping plots")
-        return
+        return []
 
     plot_dir = ML_ROOT / "plots"
     plot_dir.mkdir(exist_ok=True)
@@ -850,7 +867,9 @@ def save_plots(X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame) 
     ax.legend()
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
-    fig.savefig(plot_dir / "clusters_pca.png", dpi=150)
+    pca_path = plot_dir / "clusters_pca.png"
+    fig.savefig(pca_path, dpi=150)
+    written = [pca_path]
     print("\n  Saved: ml/plots/clusters_pca.png")
 
     # Cluster feature heatmap
@@ -883,13 +902,18 @@ def save_plots(X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame) 
         ax2.set_title("Cluster Feature Profiles (z-scored)")
         fig2.colorbar(im, ax=ax2, shrink=0.8)
         fig2.tight_layout()
-        fig2.savefig(plot_dir / "clusters_heatmap.png", dpi=150)
+        heatmap_path = plot_dir / "clusters_heatmap.png"
+        fig2.savefig(heatmap_path, dpi=150)
+        written.append(heatmap_path)
         print("  Saved: ml/plots/clusters_heatmap.png")
 
     # Cluster transition matrix
-    plot_cluster_transitions(plot_dir, labels, k)
+    transitions = plot_cluster_transitions(plot_dir, labels, k)
+    if transitions is not None:
+        written.append(transitions)
 
     plt.close("all")
+    return written
 
 
 # ── Main ─────────────────────────────────────────────────────
@@ -902,9 +926,23 @@ def main() -> None:
     )
     parser.add_argument("--plot", action="store_true", help="Save plots to ml/plots/")
     args = parser.parse_args()
+    # Every run is recorded in the research ledger; see research_ledger/README.md.
+    with research_run(
+        "clustering",
+        params=vars(args),
+        declared_window=(None, None),
+        seed=42,  # every random_state and rng: KMeans, GMM, split, permutation
+    ) as run:
+        run_study(args, run)
 
+
+def run_study(args: argparse.Namespace, run: Run) -> None:
+    """The clustering `main` records as one ledger run: `args` holds --k and --plot."""
     print("Loading data ...")
     df = load_data_clustering()
+    # The rows do carry their dates (f.date), so observe_dates would be exact. The
+    # plan records the ml loaders, which return whole tables, as all history.
+    run.observe_all_history()
     print(
         f"  {len(df)} days loaded ({df.index.min():%Y-%m-%d} to {df.index.max():%Y-%m-%d})"
     )
@@ -927,6 +965,10 @@ def main() -> None:
 
     print(f"\nRunning clustering (k={k_range.start}..{k_range.stop - 1}) ...")
     results = run_clustering(X_pca, k_range)
+    # Every k in the range was fitted (three algorithms each), whichever one the
+    # run goes on to pick, so each is a variant.
+    for k in results:
+        run.variant(f"k={k}", params={"k": k})
 
     # Always print the comparison table.
     print_results(results)
@@ -977,26 +1019,25 @@ def main() -> None:
         print("  Best k: 1 (fallback — no valid clustering)")
         print()
 
-        save_section_findings(
-            "clustering",
-            {
-                "best_k": 1,
-                "algorithm": "KMeans",
-                "fallback_reason": rejection_reason,
-                "silhouette": None,
-                "calinski_harabasz": None,
-                "davies_bouldin": None,
-                "cluster_sizes": None,
-                "stability": None,
-                "split_half_holdout_sil": None,
-                "gmm_bic": None,
-                "permutation_p": None,
-                "chi_squared": {},
-                "n_samples": n_samples,
-                "n_pca_components": int(X_pca.shape[1]),
-                "n_features": len(df_feat.columns),
-            },
-        )
+        fallback_findings = {
+            "best_k": 1,
+            "algorithm": "KMeans",
+            "fallback_reason": rejection_reason,
+            "silhouette": None,
+            "calinski_harabasz": None,
+            "davies_bouldin": None,
+            "cluster_sizes": None,
+            "stability": None,
+            "split_half_holdout_sil": None,
+            "gmm_bic": None,
+            "permutation_p": None,
+            "chi_squared": {},
+            "n_samples": n_samples,
+            "n_pca_components": int(X_pca.shape[1]),
+            "n_features": len(df_feat.columns),
+        }
+        save_section_findings("clustering", fallback_findings)
+        run.metrics(fallback_findings)
         return
 
     # Use K-Means labels for profiling (most interpretable)
@@ -1044,7 +1085,10 @@ def main() -> None:
     # Plots
     if args.plot:
         print("\nGenerating plots ...")
-        save_plots(X_pca, best_labels, best_k, df)
+        # Attach what this call wrote, not the folder's PNGs: an older run may
+        # have left one the call did not redraw.
+        for plot in save_plots(X_pca, best_labels, best_k, df):
+            run.attach(plot)
 
     # Summary
     print(f"\n{'=' * 70}")
@@ -1085,30 +1129,31 @@ def main() -> None:
         except Exception:
             continue
 
-    save_section_findings(
-        "clustering",
-        {
-            "best_k": best_k,
-            "algorithm": "KMeans",
-            "fallback_reason": None,
-            "silhouette": round(float(best_r["kmeans_sil"]), 3),
-            "calinski_harabasz": round(float(best_r["kmeans_ch"]), 1),
-            "davies_bouldin": round(float(best_r["kmeans_db"]), 3),
-            "cluster_sizes": best_r["kmeans_sizes"],
-            "stability": round(float(stability), 3),
-            "split_half_holdout_sil": (
-                None
-                if np.isnan(sh["holdout_silhouette"])
-                else round(sh["holdout_silhouette"], 3)
-            ),
-            "gmm_bic": round(float(best_r["gmm_bic"]), 1),
-            "permutation_p": round(float(p_value), 3),
-            "chi_squared": chi2_results,
-            "n_samples": n_samples,
-            "n_pca_components": int(X_pca.shape[1]),
-            "n_features": len(df_feat.columns),
-        },
-    )
+    findings = {
+        "best_k": best_k,
+        "algorithm": "KMeans",
+        "fallback_reason": None,
+        "silhouette": round(float(best_r["kmeans_sil"]), 3),
+        "calinski_harabasz": round(float(best_r["kmeans_ch"]), 1),
+        "davies_bouldin": round(float(best_r["kmeans_db"]), 3),
+        "cluster_sizes": best_r["kmeans_sizes"],
+        "stability": round(float(stability), 3),
+        "split_half_holdout_sil": (
+            None
+            if np.isnan(sh["holdout_silhouette"])
+            else round(sh["holdout_silhouette"], 3)
+        ),
+        "gmm_bic": round(float(best_r["gmm_bic"]), 1),
+        "permutation_p": round(float(p_value), 3),
+        "chi_squared": chi2_results,
+        "n_samples": n_samples,
+        "n_pca_components": int(X_pca.shape[1]),
+        "n_features": len(df_feat.columns),
+    }
+    save_section_findings("clustering", findings)
+    # The metrics are the findings the run saved, so a run that stopped before
+    # this point records none.
+    run.metrics(findings)
 
 
 if __name__ == "__main__":
