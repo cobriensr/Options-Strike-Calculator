@@ -481,3 +481,16 @@ Task 2.6 timed three local gates on `origin/main` = HEAD `168255af5`, one probe 
 - **Guarded probe.** Vitest ran `nightly-push-window.test.mjs` (1 file, 92 tests) in 30 s; the other six stages `skipped`.
 - **Docs probe.** The plan names `docs`, not `nothing` (that label is for zero changed files). Seven stages `skipped`, seal `pass`, no `gate lock` line.
 - **Box.** Not quiet. Total CPU read 73, 92 and 94 % just before the scripts run (46–66 % before the guarded run), from the owner's game client (about 2 cores), the VS Code TypeScript servers (about 1 core each, five or six of them) and other Claude sessions. No other gate was running. The 16 s miss is inside that noise, and no tuning was done; a rerun on a quiet box is the way to tell.
+
+### Phase 3: graph walks measured (Task 3.0, 2026-12-23)
+
+The worktree was at HEAD `3d82daeb9` (origin/main `e497ebf82` plus the revised plan). The probe was one comment line at the top of `api/_lib/max-pain.ts`, edited back afterward, leaving the tree clean. Each walk ran from PowerShell at `F:\…`, timed with `Measure-Command`.
+
+| Walk | Command | Wall | Files listed | Stop line |
+| --- | --- | --- | --- | --- |
+| App config (23:43:46 CT) | `npx vitest list --filesOnly --changed=HEAD` | 14.9 s | 11 (`api/__tests__`, all `main` project; `max-pain.test.ts` among them) | 60 s: **met** |
+| Scripts config (23:44:08 CT) | `npx vitest list --filesOnly --changed=HEAD --config vitest.scripts.config.ts` | 6.5 s | 15 (`scripts-main`: the `late-snapshot-picks*`, `morning-features-repair*`, `options-volume-repair*`, `snapshot-price-context*` and `stale-opening-range*` tests in plain, `-pglite` and `-cli` forms, plus `econ-label-backfill-pglite`) | 60 s: **met** |
+
+- **Box: not quiet, by the owner's choice** (2026-12-23, "Measure under load now"). CPU read 76% before the app walk and 94% before the scripts walk. Other sessions' gates and `ml` pytest runs were going (5, then 7, such processes), along with the owner's game client and the VS Code TypeScript servers. Load can only slow a walk, so both are under 60 s on an idle box too.
+- The scripts walk's 15 files match the static import scan from pre-flight, which found 15 scripts tests reaching `max-pain.ts`.
+- The two walks together came to about 21 s, the cost an `app` gate pays for selection before any test runs.
