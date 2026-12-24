@@ -100,7 +100,15 @@ ml/.coverage
 
 # Parquet data outputs (binary, often >20MB). Regenerable from the
 # experiment scripts; the committed JSON summaries are the durable
-# artifacts. Specific dirs that need a parquet tracked can git add -f.
+# artifacts. `git add -f` no longer gets a new parquet file onto main: the push
+# scan (rule C, scripts/_lib/private-content.mjs; spec
+# docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md) refuses a
+# pushed commit that adds a file this rule matches. To keep the file private,
+# take it out of the unpushed commits: `git rm --cached <file>`, then amend
+# the last commit, or `git reset --soft` to the commit the push starts from
+# and commit again. To put it in the repo, add a `!` rule for it BELOW this
+# rule, in the same push (for example `!/path/to/file.parquet`). A file that
+# is already tracked stays tracked and can change: stage it with `git add -f`.
 **/*.parquet
 
 # Python bytecode caches — single pattern covers all current + future subdirs
@@ -186,16 +194,33 @@ docs/tmp/periscope-probe/
 # Scratch / one-off analyses default to untracked. Per
 # CLAUDE.md, scratch files go in docs/tmp/ rather than /tmp or
 # ~/Downloads. A blanket ignore keeps `git status` clean across
-# active analysis sessions; the 147 already-tracked files in
-# docs/tmp/ stay tracked (gitignore doesn't affect those).
-# Add new files explicitly with `git add -f docs/tmp/<path>`
-# when an analysis becomes worth keeping under version control.
+# active analysis sessions. `git add -f` no longer gets a new file here onto
+# main: the push scan (rule C, scripts/_lib/private-content.mjs; spec
+# docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md) refuses a
+# pushed commit that adds a file under this folder. To keep the file private,
+# take it out of the unpushed commits: `git rm --cached <file>`, then amend
+# the last commit, or `git reset --soft` to the commit the push starts from
+# and commit again. A `!` rule cannot put a file back, because git does not
+# look inside an excluded folder: to keep an analysis in the repo, move it out
+# of docs/tmp/, or rewrite this rule as `docs/tmp/*` plus `!docs/tmp/<file>`
+# (each level below needs its own `!docs/tmp/sub/` and `docs/tmp/sub/*`). A
+# file that is already tracked stays tracked and can change: stage it with
+# `git add -f <path>`.
 docs/tmp/
 
 # Local-only market data (Databento exports, ad-hoc CSVs). Keep
 # raw bars out of git; large CSVs balloon the repo. The existing
 # vix_family_daily.parquet stays tracked because gitignore does
-# not affect already-committed files. Use `git add -f` to opt in.
+# not affect already-committed files; stage a change to it with `git add -f`.
+# `git add -f` no longer gets a new file onto main: the push scan (rule C,
+# scripts/_lib/private-content.mjs; spec
+# docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md) refuses a
+# pushed commit that adds a file these rules match. To keep the file private,
+# take it out of the unpushed commits: `git rm --cached <file>`, then amend
+# the last commit, or `git reset --soft` to the commit the push starts from
+# and commit again. To put it in the repo, add a `!` rule for it BELOW these
+# rules, in the same push (for example `!/data/<file>.csv`): data/ itself is
+# not excluded, so a `!` rule reaches a file in it.
 data/*.csv
 data/*.parquet
 
