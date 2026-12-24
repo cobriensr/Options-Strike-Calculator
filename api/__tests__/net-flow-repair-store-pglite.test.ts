@@ -1017,6 +1017,47 @@ describe('writeNetFlowRepair', () => {
     expect(mocks.withDbRetry).not.toHaveBeenCalled();
   });
 
+  describe('a hung request is cut off after 60 s (R4)', () => {
+    it('the statement is sent with a 60-second abort signal in the fetchOptions of the driver', async () => {
+      const timeout = vi.spyOn(AbortSignal, 'timeout');
+      const query = vi.fn().mockResolvedValue([]);
+      mocks.sql = { query };
+      try {
+        await writeNetFlowRepair(DATE, 'spy_flow', [
+          repairRow(L1, 100, 200, 3, 90),
+        ]);
+
+        expect(query).toHaveBeenCalledTimes(1);
+        // The third argument of `query(text, params, queryOpts)`: the driver
+        // merges `fetchOptions` into the options it passes to `fetch`.
+        const opts = query.mock.calls[0]?.[2] as {
+          fetchOptions: { signal: AbortSignal };
+        };
+        expect(timeout).toHaveBeenCalledTimes(1);
+        expect(timeout).toHaveBeenCalledWith(60_000);
+        expect(opts).toEqual({
+          fetchOptions: { signal: expect.any(AbortSignal) },
+        });
+        expect(opts.fetchOptions.signal).toBe(timeout.mock.results[0]?.value);
+      } finally {
+        timeout.mockRestore();
+      }
+    });
+
+    it('an aborted request rejects the write as it comes, and is not retried', async () => {
+      // What the driver throws when `fetch` rejects on the signal.
+      const aborted = new Error(
+        'Error connecting to database: TimeoutError: The operation was aborted due to timeout',
+      );
+      mocks.sql = { query: vi.fn().mockRejectedValue(aborted) };
+
+      await expect(
+        writeNetFlowRepair(DATE, 'spy_flow', [repairRow(L1, 100, 200, 3, 90)]),
+      ).rejects.toBe(aborted);
+      expect(mocks.withDbRetry).not.toHaveBeenCalled();
+    });
+  });
+
   describe('a returned row of a shape the write does not expect throws and names what was wrong (R4)', () => {
     it.each<[string, Record<string, unknown>, RegExp]>([
       [

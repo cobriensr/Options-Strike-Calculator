@@ -60,9 +60,14 @@
  * again by tomorrow's run, as that run's previous day; a failed write of the
  * previous day's labels was that day's last look, so the cron has to be run
  * again before ET midnight (23:00 CT); the `net_flow_repair_failed` alert says
- * so, as the `net_flow_repair_unchecked` one does for a day Neon cost.
+ * so, as the `net_flow_repair_unchecked` one does for a day Neon cost; both
+ * also name the build-features run for that day that the rerun needs (see
+ * `previousDayRepairedAfterIt`).
  * `upsertClosedBuckets` (`flow-bucket-store.ts`), whose pattern the write
  * follows, does not retry either.
+ *
+ * The write has a request timeout instead of a retry: 60 s (see
+ * `writeNetFlowRepair`).
  */
 import { getDb, withDbRetry } from './db.js';
 import { NET_FLOW_SOURCES } from './net-flow-labels.js';
@@ -365,6 +370,17 @@ export async function readStoredLabels(
  * with nothing written, on a rejected statement (including a rejected revision
  * insert) and on a returned row of an unexpected shape; there is no retry (see
  * the top of the file).
+ *
+ * The request is aborted after 60 s: `fetchOptions.signal`, which the driver
+ * merges into its `fetch` call (checked against @neondatabase/serverless 1.2.2;
+ * db-real-driver.test.ts is the canary). A hung Neon HTTP request would
+ * otherwise hold the function to its 300 s limit, and the checks after this one
+ * and the unchecked email would be lost with it. The abort rejects like any
+ * other failed statement (the driver wraps it in an error that is not a
+ * `TransientDbError`), so the day is `failed`. It cancels the request, not
+ * necessarily the statement: the write may have committed anyway, and the rerun
+ * the alert asks for then finds every value equal, writes nothing and sends no
+ * `net_flow_repaired` email (the rows and their revisions are there).
  */
 export async function writeNetFlowRepair(
   date: string,
@@ -373,19 +389,23 @@ export async function writeNetFlowRepair(
 ): Promise<WriteOutcome> {
   if (rows.length === 0) return { inserted: [], updated: [] };
   const sql = getDb();
-  const result = (await sql.query(WRITE_SQL, [
-    date,
-    source,
-    rows.map((r) => r.label),
-    rows.map((r) => centsToText(r.ncp)),
-    rows.map((r) => centsToText(r.npp)),
-    rows.map((r) => r.netVolume),
-    rows.map((r) =>
-      new Date(Date.parse(r.label) + r.cutoffS * 1000).toISOString(),
-    ),
-    REPAIR_WRITER,
-    SEED_WRITER,
-  ])) as Row[];
+  const result = (await sql.query(
+    WRITE_SQL,
+    [
+      date,
+      source,
+      rows.map((r) => r.label),
+      rows.map((r) => centsToText(r.ncp)),
+      rows.map((r) => centsToText(r.npp)),
+      rows.map((r) => r.netVolume),
+      rows.map((r) =>
+        new Date(Date.parse(r.label) + r.cutoffS * 1000).toISOString(),
+      ),
+      REPAIR_WRITER,
+      SEED_WRITER,
+    ],
+    { fetchOptions: { signal: AbortSignal.timeout(60_000) } },
+  )) as Row[];
   const outcome: WriteOutcome = { inserted: [], updated: [] };
   result.forEach((row, index) => {
     const where = `${source} ${date} written row ${index}`;
@@ -413,9 +433,13 @@ export async function writeNetFlowRepair(
  * picks its start date, so the repair writes no revisions for it yet and it
  * needs no case of its own.
  *
- * Known limit: a repair made by a manual run after build-features' last daily
- * run of the same day (21:45 UTC) is also before that midnight, so it is not
- * seen. Rerun build-features with `?date=` for that day.
+ * Known limit: a repair made by a run after build-features' last daily run of
+ * the same day (21:45 UTC) is also before that midnight, so it is not seen.
+ * That is the normal case for the rerun a `net_flow_repair_failed` or
+ * `net_flow_repair_unchecked` alert asks for (the cron runs at 21:25 UTC, the
+ * owner reads the alert later), and tomorrow's daily run asks about tomorrow's
+ * previous day, never this one. Rerun build-features with `?date=` for that day:
+ * both alerts end with that step.
  *
  * Runs inside `withDbRetry` like the other reads. Throws on a rejected query
  * and on a result that is not one boolean; the caller treats a throw as "could

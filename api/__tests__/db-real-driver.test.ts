@@ -185,3 +185,57 @@ describe('getDb with the real driver', () => {
     },
   );
 });
+
+// `writeNetFlowRepair` (api/_lib/net-flow-repair-store.ts) bounds its one
+// statement with `sql.query(text, params, { fetchOptions: { signal } })`: an
+// `AbortSignal.timeout(60_000)`. Its own test sees only the call. This one runs
+// the real driver, so it is the canary if an upgrade stops merging
+// `fetchOptions` into the request: the write would then have no timeout, and
+// nothing else would say so. Nothing is sent: `fetchFunction` stands in for
+// `fetch` and rejects when the signal aborts, as `fetch` does.
+describe('a signal in the fetchOptions of a query, with the real driver', () => {
+  afterEach(() => {
+    neonConfig.fetchFunction = undefined;
+  });
+
+  it('reaches the request, and aborting it rejects the query', async () => {
+    const seen: (AbortSignal | undefined)[] = [];
+    let reached: () => void = () => undefined;
+    const fetchCalled = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    neonConfig.fetchFunction = (
+      _endpoint: string,
+      init: { signal?: AbortSignal },
+    ) =>
+      new Promise((_resolve, reject) => {
+        seen.push(init.signal);
+        init.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason),
+          { once: true },
+        );
+        reached();
+      });
+    const controller = new AbortController();
+
+    const pending = failureOf(() =>
+      neon(VALID).query('SELECT 1', [], {
+        fetchOptions: { signal: controller.signal },
+      }),
+    );
+    await fetchCalled;
+    // Checked before the abort: a driver that dropped the signal would leave
+    // the query pending for good.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(controller.signal);
+    controller.abort(new Error('timed out by the test'));
+    const failure = await pending;
+
+    // The driver rethrows a rejected fetch as its own error, not a
+    // TransientDbError, so no retry wrapper would treat it as a Neon blip.
+    expect(failure.message).toMatch(
+      /^Error connecting to database: .*timed out by the test/,
+    );
+  });
+});
