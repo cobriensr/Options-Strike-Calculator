@@ -98,6 +98,39 @@ ml/.ruff_cache/
 ml/htmlcov/
 ml/.coverage
 
+# Raw per-row outputs taken out of the tree: docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md
+/ml/plots/eod-flow-bursts/
+/ml/plots/eod-flow-forward-returns/**/candidates_with_returns.csv
+/ml/plots/outlier-discovery/outliers_with_outcomes.csv
+/ml/exports/
+/scripts/eod-flow-analysis/output/
+/ml/experiments/lottery-otm-flow-eda/high_peak_filtered.csv
+/ml/experiments/multileg-assembler-validation/sample_50.tsv
+/ml/experiments/lottery-otm-flow-eda/tiered_exit_results.csv
+/ml/plots/whale-detection/
+
+# Charts of individual fires and prints removed by the chart sweep: docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md
+/ml/plots/flow_q5_premium_vs_return.png
+/ml/plots/vega-spike-magnitude-scatter.png
+/ml/plots/vega-spike-time-to-peak.png
+/ml/plots/vega-spike-confluence-vs-solo.png
+/ml/plots/outlier-discovery/04-time-to-itm-vs-mfe.png
+/ml/plots/periscope-eda/magnet_predictor_quality.png
+/ml/plots/lottery-net-flow-eda/exit_simulation_distribution.png
+/ml/plots/payoff_eda_takeit_vs_peak.png
+
+# Databento row-level charts (owner decision 2026-12-24): docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md
+/ml/plots/imbalance/01_scatter_spy_arcx_close_vs_ret_1550_1600.png
+/ml/plots/imbalance/02_scatter_spy_arcx_close_vs_daily_ret.png
+/ml/plots/imbalance/03_scatter_xnas_qqq_close_vs_daily_ret.png
+/ml/plots/microstructure_q4_returns.png
+/ml/plots/moc/2_size_predicts_chaos.png
+/ml/plots/moc/3_direction_scatter.png
+/ml/plots/moc/4_delta_predicts_direction.png
+/ml/plots/moc/10_scatter_by_vix_bucket.png
+/ml/plots/moc/18_moo_directional.png
+/ml/plots/moc/20_moo_moc_persistence.png
+
 # Parquet data outputs (binary, often >20MB). Regenerable from the
 # experiment scripts; the committed JSON summaries are the durable
 # artifacts. `git add -f` no longer gets a new parquet file onto main: the push
