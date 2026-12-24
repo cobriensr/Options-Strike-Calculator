@@ -2302,21 +2302,23 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_settlement',
         tag: 'analysis_guidance',
         old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
-        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance",
+        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
       },
       {
-        clause: 'the checkpoints are Central clock times',
+        clause:
+          'four checkpoints ending at T-30min, and no reading at the close',
         plot: 'pin_time_decay',
         tag: 'feature_context',
         old: 'at 5 time checkpoints: T-4hr (12:00 ET), T-2hr (2:00 PM ET), T-1hr (3:00 PM ET), T-30min (3:30 PM ET), and Final snapshot (4:00 PM ET).',
-        next: 'at 5 checkpoints: T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT).',
+        next: 'at 4 checkpoints, ending at T-30min (2:30 PM CT): T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT) and T-30min (2:30 PM CT). The chart has no reading at the 3:00 PM CT close.',
       },
       {
-        clause: 'the centroid is not a reliable predictor above 15 pts',
+        clause:
+          'the centroid is not a reliable predictor above 15 pts, read at the T-30min point',
         plot: 'pin_time_decay',
         tag: 'analysis_guidance',
         old: 'the final checkpoint distance — if it is still > 15 pts at the final snapshot, the gamma centroid is not a reliable settlement predictor for this dataset',
-        next: 'the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; the final snapshot is taken at the 3:00 PM CT close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that',
+        next: "the average distance at the T-30min point (2:30 PM CT), the last before the close, quoted as a number; that point is the stored pin_accuracy_by_method prox_centroid avg_distance (both read the 2:30 PM CT snapshot on the same days, to one decimal), and its n is that rate's n_days; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff",
       },
       {
         clause: 'the earliest reliable BWB entry time',
@@ -2419,6 +2421,48 @@ describe('plot-analysis-prompts.ts', () => {
     ])('%s no longer says "%s"', (_where, wording) => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(wording);
     });
+
+    // The pin drop-close spec (docs/superpowers/specs/2026-12-23-pin-drop-
+    // close-readings.md, D5 and D7c, Phase 1 Task 3). pin_analysis.py no longer
+    // reads the 3:00 PM CT close, and stores the price baseline and the test of
+    // the centroid against it. Three T5 rows above carry the changed wording of
+    // the pin_time_decay description, its item (2) and pin_settlement item (1);
+    // each `old` there is the T5 wording, so this is the 12-23 wording they
+    // replaced.
+    it.each([
+      [
+        'pin_time_decay description',
+        'at 5 checkpoints: T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT).',
+      ],
+      [
+        'pin_time_decay item (2)',
+        'the average distance at the final snapshot, quoted as a number',
+      ],
+      [
+        'pin_time_decay item (2)',
+        'the final snapshot is taken at the 3:00 PM CT close, when the price is the settlement',
+      ],
+      [
+        'pin_settlement item (1)',
+        '(nothing stored says how often the price at the snapshot alone lands that close)',
+      ],
+    ])('%s no longer says "%s" (the 12-23 wording)', (_where, wording) => {
+      expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain(wording);
+    });
+
+    // A sweep for what dropping the close left behind: no pin block names a
+    // final snapshot, five checkpoints or a 15:00 checkpoint. The description
+    // may still say that the chart has no reading at the 3:00 PM CT close.
+    it.each(['pin_settlement', 'pin_time_decay', 'pin_composite'])(
+      '%s block names no final snapshot, no 5 checkpoints and no 15:00 checkpoint',
+      (plot) => {
+        expect(
+          plotBlock(plot).match(
+            /final snapshot|\b5 (?:time )?checkpoints\b|"15:00"/gi,
+          ) ?? [],
+        ).toEqual([]);
+      },
+    );
 
     // The labels' own lines are quoted in the two excerpts, and each is in
     // pin_analysis.py as quoted, so the excerpt cannot name a label the code no
@@ -2599,34 +2643,182 @@ describe('plot-analysis-prompts.ts', () => {
     });
 
     // The pin_analysis.n_days against dataset.total_days mistake, in all three
-    // pin write-ups. Where the open-interest sentence closes the guidance (the
-    // test above), this one sits directly before it.
+    // pin write-ups. The reading note below follows it directly, and the
+    // open-interest sentence (the test above) then closes pin_settlement and
+    // pin_composite.
     const DAY_COUNTS_NOTE =
       "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at a given time, or at one of two times, counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts can differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
 
+    // The pin drop-close spec (D5 and D7c): three more sentences follow the
+    // day-count one in all three pin guidances, so each ending test below
+    // reads the reading note between the day-count sentence and what closes
+    // the guidance. (a) and (b) are D5's two; the third is D7c's.
+    const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average.`;
+    const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
+    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95, hl_estimate, wilcoxon_p, tied_days, within_10_days, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and wilcoxon_p. Unless the verdict is beats, say the centroid did no better than the 2:30 PM CT price on these days, or say what mixed or worse found: worse means it missed by more than the price; for mixed, an hl_estimate below 0 reads "typically closer than the price", above 0 "typically farther", and at 0 level on the typical day, while mean_diff and ci95 do not back that up, so never write "most days" or any count of days for it; for untested, say the days are too few, or do not differ, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
+    const READING_NOTE = `${READING_NOTE_SHARE} ${READING_NOTE_TIERS} ${READING_NOTE_PRICE}`;
+    const PIN_PLOTS = ['pin_settlement', 'pin_time_decay', 'pin_composite'];
+
     it.each(['pin_settlement', 'pin_composite'])(
-      '%s guidance says the pin day counts and dataset.total_days come from different sources, directly before the open-interest sentence',
+      '%s guidance ends with the pin day counts and dataset.total_days, then the reading note, then the open-interest sentence',
       (plot) => {
         expect(
-          guidance(plot).endsWith(` ${DAY_COUNTS_NOTE} ${OI_PREDICTORS_NOTE}`),
+          guidance(plot).endsWith(
+            ` ${DAY_COUNTS_NOTE} ${READING_NOTE} ${OI_PREDICTORS_NOTE}`,
+          ),
         ).toBe(true);
       },
     );
 
-    it('pin_time_decay guidance ends with the sentence on the pin day counts and dataset.total_days', () => {
-      expect(guidance('pin_time_decay').endsWith(` ${DAY_COUNTS_NOTE}`)).toBe(
-        true,
-      );
+    it('pin_time_decay guidance ends with the sentence on the pin day counts and dataset.total_days, then the reading note', () => {
+      expect(
+        guidance('pin_time_decay').endsWith(
+          ` ${DAY_COUNTS_NOTE} ${READING_NOTE}`,
+        ),
+      ).toBe(true);
     });
 
     it('the three pin guidances carry the day-count sentence once each', () => {
-      for (const plot of [
-        'pin_settlement',
-        'pin_time_decay',
-        'pin_composite',
-      ]) {
+      for (const plot of PIN_PLOTS) {
         expect(guidance(plot).split(DAY_COUNTS_NOTE), plot).toHaveLength(2);
       }
+    });
+
+    it('the three pin guidances carry the reading note once each', () => {
+      for (const plot of PIN_PLOTS) {
+        expect(guidance(plot).split(READING_NOTE), plot).toHaveLength(2);
+      }
+    });
+
+    it.each(PIN_PLOTS)(
+      '%s guidance gives a share of days only from a drawn, counted or stored rate, never from an average (D5 (a))',
+      (plot) => {
+        expect(guidance(plot)).toContain(READING_NOTE_SHARE);
+      },
+    );
+
+    it.each(PIN_PLOTS)(
+      '%s guidance says the pin tiers are not the sizing tiers and carry no stored accuracy (D5 (b))',
+      (plot) => {
+        expect(guidance(plot)).toContain(READING_NOTE_TIERS);
+      },
+    );
+
+    it.each(PIN_PLOTS)(
+      '%s guidance sets a best-anchor claim against prox_centroid_vs_snapshot_price, with its verdict and p (D7c)',
+      (plot) => {
+        const g = guidance(plot);
+
+        expect(g).toContain(READING_NOTE_PRICE);
+        for (const key of [
+          'snapshot_price_baseline',
+          'prox_centroid_vs_snapshot_price',
+          'verdict',
+          'wilcoxon_p',
+        ]) {
+          expect(names(g, key), key).toBe(true);
+        }
+      },
+    );
+
+    // The two keys, their fields and the verdict values the note names are
+    // the ones pin_analysis.py stores, so the note cannot name a key the code
+    // no longer writes.
+    it('the reading note names the keys, fields and verdicts pin_analysis.py stores', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+
+      expect(py).toContain('"snapshot_price_baseline": price_baseline,');
+      expect(py).toContain(
+        '"prox_centroid_vs_snapshot_price": price_comparison.as_findings(),',
+      );
+      for (const field of [
+        'avg_distance',
+        'median_distance',
+        'within_10',
+        'within_20',
+        'n_days',
+        'mean_diff',
+        'ci95',
+        'hl_estimate',
+        'wilcoxon_p',
+        'tied_days',
+        'within_10_days',
+        'mcnemar_p',
+        'verdict',
+      ]) {
+        expect(py, field).toContain(`"${field}":`);
+        expect(names(READING_NOTE_PRICE, field), field).toBe(true);
+      }
+      for (const verdict of [
+        'beats',
+        'worse',
+        'mixed',
+        'no_better',
+        'untested',
+      ]) {
+        expect(py, verdict).toMatch(new RegExp(`verdict\\s*=\\s*"${verdict}"`));
+        expect(names(READING_NOTE_PRICE, verdict), verdict).toBe(true);
+      }
+    });
+
+    // pin_time_decay item (2) says the T-30min point is the stored
+    // prox_centroid avg_distance: the Plot 2 loop and the stored-rate builder
+    // read the same snapshot, skip the same days and print one decimal.
+    it('the Plot 2 loop and compute_pin_findings read the 2:30 PM CT prox-centroid the same way, as pin_time_decay item (2) says', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const plot2 = py.slice(
+        py.indexOf('# ── Plot 2: Time-Decay Curve'),
+        py.indexOf('if len(cp_labels) >= 2:'),
+      );
+      const stored = py.slice(
+        py.indexOf('def compute_pin_findings'),
+        py.indexOf('# ── Main Analysis'),
+      );
+
+      expect(plot2).toContain('for cp_name, cp_time in CHECKPOINTS.items():');
+      expect(plot2).toContain(
+        'snapshot = find_nearest_snapshot(day_data, cp_time)',
+      );
+      expect(plot2).toContain(
+        'dists.append(abs(settlement - profile["prox_centroid"]))',
+      );
+      expect(plot2).toContain('cp_avg_dists.append(np.mean(dists))');
+      expect(py).toContain('f"{val:.1f} (n={n_days})"');
+      expect(stored).toContain(
+        'snapshot = find_nearest_snapshot(day_data, "14:30")',
+      );
+      expect(stored).toContain('"prox_centroid": "prox_centroid"');
+      expect(stored).toContain('if not profile:');
+      expect(py).toContain('"avg_distance": round(float(arr.mean()), 1),');
+    });
+
+    // (c) of D5: one sentence in the opening paragraph of analysis_framework,
+    // which every plot reads, so all three sections of every write-up inherit it.
+    const NO_QUOTING_THE_RULES_NOTE =
+      'A write-up never mentions or quotes the analysis guidance or these rules (no "the guidance says", no "per the rules"): it states the fact the guidance gives. Citing the <source_code>, the <feature_context> and the underlying data stays allowed.';
+
+    it('the opening paragraph of analysis_framework tells every write-up never to mention or quote the guidance or the rules', () => {
+      const start = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf('<analysis_framework>');
+      const end = PLOT_ANALYSIS_SYSTEM_PROMPT.indexOf(
+        '1. WHAT DOES THE DATA MEAN?',
+        start,
+      );
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const opening = PLOT_ANALYSIS_SYSTEM_PROMPT.slice(start, end);
+
+      expect(opening).toContain('For each plot, provide exactly 3 sections.');
+      expect(opening).toContain(NO_QUOTING_THE_RULES_NOTE);
+      // Once: no plot block repeats it.
+      expect(
+        PLOT_ANALYSIS_SYSTEM_PROMPT.split(NO_QUOTING_THE_RULES_NOTE),
+      ).toHaveLength(2);
     });
 
     // Only pin_composite draws the threshold rule and its bars, and only
@@ -2821,7 +3013,7 @@ describe('plot-analysis-prompts.ts', () => {
       // the code takes them.
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).toContain('T-4hr (11:00 AM CT)');
       expect(tagText(block, 'feature_context')).toContain(
-        'T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT)',
+        'T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT) and T-30min (2:30 PM CT)',
       );
       // The excerpt copies CHECKPOINTS from pin_analysis.py as it is, so its
       // labels are the code's own.

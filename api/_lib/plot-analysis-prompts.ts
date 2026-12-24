@@ -132,7 +132,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (the test finds each one in that file). Nothing else is checked. When a plot
 // changes there, change its block here too, or the analysis reads code that no
 // longer produced the picture.
-// Last synced for the pin snapshot fallback that stops before the close
+// Last synced for the pin drop-close readings and the test of the pin against
+// the price (2026-12-23, Phase 1 Tasks 1 to 3 of docs/superpowers/specs/
+// 2026-12-23-pin-drop-close-readings.md), the pin snapshot fallback that stops
+// before the close
 // (2026-12-23, Phase 1c of docs/superpowers/specs/
 // 2026-12-22-pin-fallback-before-close.md), the pin checkpoints on the
 // Central clock (2026-12-22,
@@ -166,6 +169,19 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - pin_analysis.py reads no 3:00 PM CT close since 2026-12-23: CHECKPOINTS
+//     ends at T-30min (14:30), so SRC_PIN_TIME_DECAY copies four checkpoints, the
+//     pin_time_decay description says 4 checkpoints, ending at T-30min, with no
+//     reading at the close, and its item (2) reads the T-30min point, which is
+//     the stored prox_centroid avg_distance over the same days. It also stores
+//     snapshot_price_baseline and prox_centroid_vs_snapshot_price (D7b), so
+//     pin_settlement item (1) points to them (they cover the stored rates' days,
+//     not the chart's), and all three pin guidances carry PIN_READING_NOTE: the
+//     share-of-days rule, the tier note and the best-anchor rule that sets a
+//     claim against the verdict and p of that test. The opening paragraph of
+//     <analysis_framework> tells every write-up never to mention or quote the
+//     guidance or the rules. A test reads the stored keys, the verdict values
+//     and the shared Plot 2 and stored-rate reads in pin_analysis.py;
 //   - the pin guidance now rules out four mistakes the first re-run made
 //     (2026-12-23): pin_composite says a higher concentration threshold
 //     switches MORE days to 1DTE (the code sends a day to 1DTE when its
@@ -176,9 +192,8 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //     not show two points cover the same days; all three carry
 //     PIN_DAY_COUNTS_NOTE (pin_analysis.n_days and the chart counts come from
 //     the strike data and outcomes, dataset.total_days from the feature dataset,
-//     so a gap is no fault), which closes pin_time_decay and sits directly
-//     before PIN_OI_PREDICTORS_NOTE in the other two. A test reads the 0.65
-//     rule's direction in pin_analysis.py;
+//     so a gap is no fault), which PIN_READING_NOTE follows directly. A test
+//     reads the 0.65 rule's direction in pin_analysis.py;
 //   - pin_analysis.py reads sections 6 to 8 and the pin_composite plot at 2:30
 //     PM CT, else 2:00 PM CT (SNAP_CASCADE, no 3:00 or 3:15 PM fallback), on the
 //     days that have one in both 0DTE and 1DTE (shared_dte_days), and its
@@ -188,11 +203,13 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //     sets ax.margins(x=0.12) and ax.set_ylim(top=max(cp_avg_dists) * 1.15), and
 //     Plot 3 labels each bar "n={n_days}" inside it, so SRC_PIN_TIME_DECAY and
 //     SRC_PIN_COMPOSITE quote those lines and the two descriptions and the
-//     pin_time_decay item (4) name the day counts (2026-12-23). The final
-//     snapshot (3:00 PM CT) stays a closing-time reading on Plot 2 (Q2);
+//     pin_time_decay item (4) name the day counts (2026-12-23). Plot 2 kept the
+//     final snapshot (3:00 PM CT) as a closing-time reading then (Q2); the first
+//     entry in this list drops it;
 //   - pin_analysis.py reads every pin checkpoint at a Central clock time
-//     (CHECKPOINTS: 11:00, 13:00, 14:00, 14:30 and 15:00 CT; the pin_settlement
-//     scatter takes 14:30, then 14:00 on a day without it), so SRC_PIN_TIME_DECAY
+//     (CHECKPOINTS: 11:00, 13:00, 14:00 and 14:30 CT, with the 15:00 one dropped
+//     on 2026-12-23; the pin_settlement scatter takes 14:30, then 14:00 on a day
+//     without it), so SRC_PIN_TIME_DECAY
 //     copies that CHECKPOINTS (the one copy a test compares with
 //     pin_analysis.py) and the pin_settlement and pin_time_decay text
 //     name each checkpoint by its Central time. The fixed-UTC explanation is
@@ -895,11 +912,31 @@ const PIN_OI_PREDICTORS_NOTE =
  * chart's counts after it drops a day with no snapshot at the time it reads),
  * while eda.save_findings counts the feature frame's days (dataset.total_days).
  * The first re-run's write-ups called the gap between the two a pipeline
- * investigation item. In pin_settlement and pin_composite it sits directly
- * before PIN_OI_PREDICTORS_NOTE, which closes their guidance.
+ * investigation item. PIN_READING_NOTE follows it directly in all three:
+ * PIN_OI_PREDICTORS_NOTE then closes pin_settlement and pin_composite, and
+ * PIN_READING_NOTE closes pin_time_decay.
  */
 const PIN_DAY_COUNTS_NOTE =
   "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at a given time, or at one of two times, counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts can differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
+
+/**
+ * Three sentences in all three pin guidances (2026-12-23, D5 and D7c of
+ * docs/superpowers/specs/2026-12-23-pin-drop-close-readings.md), directly after
+ * PIN_DAY_COUNTS_NOTE: before PIN_OI_PREDICTORS_NOTE in pin_settlement and
+ * pin_composite, and last in pin_time_decay.
+ * - A share of days comes only from a drawn or stored rate or a count of the
+ *   chart's points, never from an average.
+ * - The pin charts' HIGH / MEDIUM / LOW tiers come from 0DTE-1DTE disagreement,
+ *   and MEDIUM also holds the days with no 1DTE snapshot, so they are not the
+ *   shared rules' sizing tiers, and nothing drawn or stored gives an accuracy
+ *   per tier.
+ * - pin_analysis.py stores snapshot_price_baseline and
+ *   prox_centroid_vs_snapshot_price (D7b), so a best-anchor claim, or advice to
+ *   center on the centroid, is set against that test's verdict and p. The
+ *   wording for `mixed` says "typically", as the printed finding does, never a
+ *   count of days.
+ */
+const PIN_READING_NOTE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average. The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them. pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95, hl_estimate, wilcoxon_p, tied_days, within_10_days, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and wilcoxon_p. Unless the verdict is beats, say the centroid did no better than the 2:30 PM CT price on these days, or say what mixed or worse found: worse means it missed by more than the price; for mixed, an hl_estimate below 0 reads "typically closer than the price", above 0 "typically farther", and at 0 level on the typical day, while mean_diff and ci95 do not back that up, so never write "most days" or any count of days for it; for untested, say the days are too few, or do not differ, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
 
 // ── Assembled System Prompt ─────────────────────────────────
 
@@ -935,7 +972,7 @@ Key facts:
 </trading_system_context>
 
 <analysis_framework>
-For each plot, provide exactly 3 sections. Follow the structural rules precisely — they ensure consistency across nightly runs.
+For each plot, provide exactly 3 sections. Follow the structural rules precisely — they ensure consistency across nightly runs. A write-up never mentions or quotes the analysis guidance or these rules (no "the guidance says", no "per the rules"): it states the fact the guidance gives. Citing the <source_code>, the <feature_context> and the underlying data stays allowed.
 
 1. WHAT DOES THE DATA MEAN?
 Structure: Lead with the single most important finding in one sentence. Then provide 2-3 paragraphs of supporting analysis. Every paragraph must contain at least one specific number from the underlying data (a percentage, a count, a correlation coefficient, a dollar amount). End with any anomalies or data quality issues found.
@@ -1065,21 +1102,21 @@ ${plotRefBlock(
   'pin_settlement',
   SRC_PIN_SETTLEMENT,
   'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis, signed pts from settlement) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
-  `Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with it (nothing stored says how often the price at the snapshot alone lands that close), so give it as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_DAY_COUNTS_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
+  `Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(
   'pin_time_decay',
   SRC_PIN_TIME_DECAY,
-  'Line chart showing average distance from prox-weighted centroid to settlement at 5 checkpoints: T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT), T-30min (2:30 PM CT) and Final snapshot (3:00 PM CT). Line color is cyan with area fill below. Each point is annotated with its average distance and its day count, as "<average distance> (n=<days>)"; the days behind a checkpoint can differ from one checkpoint to the next. A declining line suggests that gamma profiles become more predictive as expiration approaches; say whether a test in the data checks it, and if none does, call it a hypothesis.',
-  `Focus on: (1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? (2) the average distance at the final snapshot, quoted as a number; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff; the final snapshot is taken at the 3:00 PM CT close, when the price is the settlement, so its distance says little about a time you could act on; read the earlier checkpoints for that, (3) any non-monotonic behavior (accuracy getting worse at an intermediate checkpoint) — this would indicate a regime shift or data quality issue, (4) the practical implication for BWB timing, without naming an entry time: each point prints its own day count (n=), and the checkpoints need not cover the same days, so quote each n off its label and say when two points rest on different days; say what the slope suggests and call it a hypothesis. An equal n on two points does not show that they cover the same days, and nothing on the chart or stored says which days each covers, so do not call two points comparable over the same days. The stored pin_accuracy_by_method rates read the 2:30 PM CT snapshot alone, with no 2:00 PM CT fallback, and leave out a day without one. ${PIN_DAY_COUNTS_NOTE}`,
+  'Line chart showing average distance from prox-weighted centroid to settlement at 4 checkpoints, ending at T-30min (2:30 PM CT): T-4hr (11:00 AM CT), T-2hr (1:00 PM CT), T-1hr (2:00 PM CT) and T-30min (2:30 PM CT). The chart has no reading at the 3:00 PM CT close. Line color is cyan with area fill below. Each point is annotated with its average distance and its day count, as "<average distance> (n=<days>)"; the days behind a checkpoint can differ from one checkpoint to the next. A declining line suggests that gamma profiles become more predictive as expiration approaches; say whether a test in the data checks it, and if none does, call it a hypothesis.',
+  `Focus on: (1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? (2) the average distance at the T-30min point (2:30 PM CT), the last before the close, quoted as a number; that point is the stored pin_accuracy_by_method prox_centroid avg_distance (both read the 2:30 PM CT snapshot on the same days, to one decimal), and its n is that rate's n_days; no test in the data sets a distance below which the centroid is usable, so do not call it reliable or unreliable on a cutoff, (3) any non-monotonic behavior (accuracy getting worse at an intermediate checkpoint) — this would indicate a regime shift or data quality issue, (4) the practical implication for BWB timing, without naming an entry time: each point prints its own day count (n=), and the checkpoints need not cover the same days, so quote each n off its label and say when two points rest on different days; say what the slope suggests and call it a hypothesis. An equal n on two points does not show that they cover the same days, and nothing on the chart or stored says which days each covers, so do not call two points comparable over the same days. The stored pin_accuracy_by_method rates read the 2:30 PM CT snapshot alone, with no 2:00 PM CT fallback, and leave out a day without one. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE}`,
 )}
 
 ${plotRefBlock(
   'pin_composite',
   SRC_PIN_COMPOSITE,
   'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 65%, otherwise switches to 1DTE gamma. Each bar prints its average distance above it ("<average> pts") and, inside it, its +/-10 pt hit rate and its day count ("+/-10: <rate>", then "n=<days>"); all three bars cover the same days, so the n is the same on each. Lower bars = better prediction accuracy.',
-  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis; the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.65 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis; neither the chart nor anything stored says on how many days the rule switched to 1DTE, so give no count or share of days for it, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings); each bar prints its average distance to one decimal and its +/-10 pt hit rate as a whole percent, so two bars that print the same value are equal at that precision only, and the chart does not show them equal day by day: do not write that they match, or are identical, on every day, (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset; the n= on each bar is that count, the same on all three. ${PIN_DAY_COUNTS_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
+  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis; the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.65 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis; neither the chart nor anything stored says on how many days the rule switched to 1DTE, so give no count or share of days for it, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings); each bar prints its average distance to one decimal and its +/-10 pt hit rate as a whole percent, so two bars that print the same value are equal at that precision only, and the chart does not show them equal day by day: do not write that they match, or are identical, on every day, (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset; the n= on each bar is that count, the same on all three. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(
