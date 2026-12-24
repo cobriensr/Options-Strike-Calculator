@@ -71,6 +71,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=("nope",),
     ),
+    "visualize": Study(
+        slug="visualize",
+        entry_files=("ml/src/visualize.py",),
+        modules=(),
+        make_targets=("visualize",),
+    ),
 }
 
 

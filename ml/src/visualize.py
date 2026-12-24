@@ -11,6 +11,7 @@ Requires: pip install psycopg2-binary pandas matplotlib seaborn
 """
 
 import sys
+from pathlib import Path
 
 try:
     import matplotlib
@@ -28,6 +29,7 @@ except ImportError:
 
 from statsmodels.stats.proportion import proportion_confint
 
+from research_ledger import research_run
 from utils import (
     FLOW_BY_VIX_MIN_DAYS,
     FLOW_BY_VIX_SOURCES,
@@ -122,17 +124,19 @@ def load_data_viz() -> pd.DataFrame:
     )
 
 
-def save(fig: plt.Figure, name: str) -> None:
+def save(fig: plt.Figure, name: str) -> Path:
+    """Write the figure to PLOT_DIR and return the path it was written to."""
     path = PLOT_DIR / name
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"  Saved: ml/plots/{name}")
+    return path
 
 
 # ── Plot 1: Feature Correlation Heatmap ──────────────────────
 
 
-def plot_correlation_heatmap(df: pd.DataFrame) -> None:
+def plot_correlation_heatmap(df: pd.DataFrame) -> Path | None:
     features = [
         "vix",
         "vix1d",
@@ -163,7 +167,7 @@ def plot_correlation_heatmap(df: pd.DataFrame) -> None:
     subset = df[available].dropna(axis=0, how="all").astype(float)
 
     if len(subset) < 5:
-        return
+        return None
 
     # Shorter labels for readability
     labels = {
@@ -222,13 +226,13 @@ def plot_correlation_heatmap(df: pd.DataFrame) -> None:
         fontsize=14,
         pad=15,
     )
-    save(fig, "correlations.png")
+    return save(fig, "correlations.png")
 
 
 # ── Plot 2: Range by Regime ──────────────────────────────────
 
 
-def plot_range_by_regime(df: pd.DataFrame) -> None:
+def plot_range_by_regime(df: pd.DataFrame) -> Path | None:
     has_range = df[df["day_range_pts"].notna()].copy()
     has_range["day_range_pts"] = has_range["day_range_pts"].astype(float)
 
@@ -370,13 +374,13 @@ def plot_range_by_regime(df: pd.DataFrame) -> None:
 
     fig.suptitle("What Drives Day Range?", fontsize=14, y=1.02)
     fig.tight_layout()
-    save(fig, "range_by_regime.png")
+    return save(fig, "range_by_regime.png")
 
 
 # ── Plot 3: Flow Source Reliability ──────────────────────────
 
 
-def plot_flow_reliability(df: pd.DataFrame) -> None:
+def plot_flow_reliability(df: pd.DataFrame) -> Path | None:
     """How often each flow source's T1 call matched the settlement direction.
 
     A source's call is the sign of NCP - NPP (`flow_hits`), the same count
@@ -409,7 +413,7 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
         results.append((label, correct / total, total))
 
     if not results:
-        return
+        return None
 
     results.sort(key=lambda x: x[1])
     labels = [r[0] for r in results]
@@ -507,13 +511,13 @@ def plot_flow_reliability(df: pd.DataFrame) -> None:
     )
 
     fig.tight_layout()
-    save(fig, "flow_reliability.png")
+    return save(fig, "flow_reliability.png")
 
 
 # ── Plot: Flow Signal Reliability by VIX Regime ─────────────
 
 
-def plot_flow_by_vix(df: pd.DataFrame) -> None:
+def plot_flow_by_vix(df: pd.DataFrame) -> Path | None:
     """Flow signal reliability broken down by VIX regime bucket.
 
     A source's call is the sign of NCP - NPP at T1 (`flow_leans_up`). A day with
@@ -523,7 +527,7 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
     stores as `flow_by_vix`, so a bar's height is its stored `rate`.
     """
     if df["vix"].isna().all():
-        return
+        return None
 
     VIX_COLORS = {
         "<15": "#2ecc71",
@@ -616,16 +620,16 @@ def plot_flow_by_vix(df: pd.DataFrame) -> None:
     )
 
     fig.tight_layout()
-    save(fig, "flow_by_vix.png")
+    return save(fig, "flow_by_vix.png")
 
 
 # ── Plot 4: GEX vs Range Scatter ─────────────────────────────
 
 
-def plot_gex_vs_range(df: pd.DataFrame) -> None:
+def plot_gex_vs_range(df: pd.DataFrame) -> Path | None:
     subset = df[["gex_oi_t1", "day_range_pts", "charm_pattern"]].dropna()
     if len(subset) < 5:
-        return
+        return None
 
     subset = subset.copy()
     subset["gex_b"] = subset["gex_oi_t1"].astype(float) / 1e9
@@ -655,13 +659,13 @@ def plot_gex_vs_range(df: pd.DataFrame) -> None:
 
     fig.suptitle("GEX Regime and Day Outcomes", fontsize=14, y=1.02)
     fig.tight_layout()
-    save(fig, "gex_vs_range.png")
+    return save(fig, "gex_vs_range.png")
 
 
 # ── Plot 5: Daily Timeline ──────────────────────────────────
 
 
-def plot_timeline(df: pd.DataFrame) -> None:
+def plot_timeline(df: pd.DataFrame) -> Path | None:
     has_data = df[df["day_range_pts"].notna()].copy()
     has_data["range"] = has_data["day_range_pts"].astype(float)
 
@@ -769,13 +773,13 @@ def plot_timeline(df: pd.DataFrame) -> None:
     fig.text(0.5, -0.02, footer, ha="center", fontsize=9, color="#888")
 
     fig.tight_layout()
-    save(fig, "timeline.png")
+    return save(fig, "timeline.png")
 
 
 # ── Plot 7: Day of Week ─────────────────────────────────────
 
 
-def plot_day_of_week(df: pd.DataFrame) -> None:
+def plot_day_of_week(df: pd.DataFrame) -> Path | None:
     has_range = df[df["day_range_pts"].notna() & df["day_of_week"].notna()].copy()
     has_range["range"] = has_range["day_range_pts"].astype(float)
     has_range["dow"] = has_range["day_of_week"].astype(int)
@@ -785,7 +789,7 @@ def plot_day_of_week(df: pd.DataFrame) -> None:
     has_range = has_range[has_range["day_name"].notna()]
 
     if len(has_range) < 5:
-        return
+        return None
 
     fig, ax = plt.subplots(figsize=(8, 5))
 
@@ -842,13 +846,13 @@ def plot_day_of_week(df: pd.DataFrame) -> None:
     ax.set_ylabel("Day Range (pts)")
     ax.set_title("Range by Day of Week", fontsize=13)
     fig.tight_layout()
-    save(fig, "day_of_week.png")
+    return save(fig, "day_of_week.png")
 
 
 # ── Plot 8: Feature Stationarity ───────────────────────────
 
 
-def plot_stationarity(df: pd.DataFrame) -> None:
+def plot_stationarity(df: pd.DataFrame) -> Path | None:
     """Plot rolling means of key features to assess stationarity."""
     features = {
         "vix": ("VIX", COLORS["red"]),
@@ -862,7 +866,7 @@ def plot_stationarity(df: pd.DataFrame) -> None:
 
     available = {k: v for k, v in features.items() if k in df.columns}
     if len(available) < 2:
-        return
+        return None
 
     n_panels = len(available)
     fig, axes = plt.subplots(n_panels, 1, figsize=(14, 3 * n_panels), sharex=True)
@@ -871,7 +875,7 @@ def plot_stationarity(df: pd.DataFrame) -> None:
 
     window = min(10, len(df) // 3)
     if window < 3:
-        return
+        return None
 
     for ax, (col, (label, color)) in zip(axes, available.items()):
         vals = df[col].dropna().astype(float)
@@ -941,13 +945,13 @@ def plot_stationarity(df: pd.DataFrame) -> None:
 
     fig.suptitle("Feature Stationarity Check (Rolling Means)", fontsize=14, y=1.02)
     fig.tight_layout()
-    save(fig, "stationarity.png")
+    return save(fig, "stationarity.png")
 
 
 # ── Plot 10: Dark Pool Premium vs Range ─────────────────────
 
 
-def plot_dark_pool_vs_range(df: pd.DataFrame) -> None:
+def plot_dark_pool_vs_range(df: pd.DataFrame) -> Path | None:
     """Dark pool premium vs range, colored by S/R ratio."""
     cols = [
         "dp_total_premium",
@@ -958,7 +962,7 @@ def plot_dark_pool_vs_range(df: pd.DataFrame) -> None:
         subset=["dp_total_premium", "day_range_pts"],
     )
     if len(has_data) < 5:
-        return
+        return None
 
     has_data = has_data.copy()
     has_data["dp_m"] = has_data["dp_total_premium"].astype(float) / 1e9
@@ -1014,21 +1018,21 @@ def plot_dark_pool_vs_range(df: pd.DataFrame) -> None:
         y=1.02,
     )
     fig.tight_layout()
-    save(fig, "dark_pool_vs_range.png")
+    return save(fig, "dark_pool_vs_range.png")
 
 
 # ── Plot 11: Cone Consumption Distribution ──────────────────
 
 
-def plot_cone_consumption(df: pd.DataFrame) -> None:
+def plot_cone_consumption(df: pd.DataFrame) -> Path | None:
     """Distribution of the opening-range cone consumed at entry, over every day
     that has the figure."""
     if "opening_range_pct_consumed" not in df.columns:
-        return
+        return None
 
     has_data = df[df["opening_range_pct_consumed"].notna()].copy()
     if len(has_data) < 5:
-        return
+        return None
 
     has_data["cone_pct"] = has_data["opening_range_pct_consumed"].astype(float)
 
@@ -1057,18 +1061,18 @@ def plot_cone_consumption(df: pd.DataFrame) -> None:
 
     fig.suptitle("How Much of the Opening Cone Is Used at Entry", fontsize=14, y=1.02)
     fig.tight_layout()
-    save(fig, "cone_consumption.png")
+    return save(fig, "cone_consumption.png")
 
 
 # ── Plot 12: Previous Day → Current Day ─────────────────────
 
 
-def plot_prev_day_transition(df: pd.DataFrame) -> None:
+def plot_prev_day_transition(df: pd.DataFrame) -> Path | None:
     """Previous day range/VIX change vs current day outcomes."""
     cols_needed = ["prev_day_range_pts", "day_range_pts", "prev_day_vix_change"]
     available = [c for c in cols_needed if c in df.columns]
     if len(available) < 2 or "day_range_pts" not in available:
-        return
+        return None
 
     has_data = df[df["day_range_pts"].notna()].copy()
     has_data["range"] = has_data["day_range_pts"].astype(float)
@@ -1122,52 +1126,69 @@ def plot_prev_day_transition(df: pd.DataFrame) -> None:
 
     fig.suptitle("Does Yesterday Predict Today?", fontsize=14, y=1.02)
     fig.tight_layout()
-    save(fig, "prev_day_transition.png")
+    return save(fig, "prev_day_transition.png")
 
 
 # ── Main ─────────────────────────────────────────────────────
 
 
 def main() -> None:
-    print("Loading data ...")
-    df = load_data_viz()
-    validate_dataframe(
-        df,
-        min_rows=5,
-        required_columns=["day_range_pts"],
-        range_checks={"vix": (9, 90)},
-    )
-    print(f"  {len(df)} days loaded\n")
-
-    print("Generating plots ...")
-    plot_correlation_heatmap(df)
-    plot_range_by_regime(df)
-    plot_flow_reliability(df)
-    plot_flow_by_vix(df)
-    plot_gex_vs_range(df)
-    plot_timeline(df)
-    plot_day_of_week(df)
-    plot_stationarity(df)
-    plot_dark_pool_vs_range(df)
-    plot_cone_consumption(df)
-    plot_prev_day_transition(df)
-
-    print("\nAll plots saved to ml/plots/")
-
-    # Save plot manifest as findings
-    import os
-
-    manifest = []
-    for png in sorted(PLOT_DIR.glob("*.png")):
-        size_kb = os.path.getsize(png) / 1024
-        manifest.append(
-            {
-                "name": png.stem,
-                "generated": True,
-                "file_size_kb": round(size_kb, 1),
-            }
+    # No arguments to parse. The run's metrics stay empty: the manifest saved below
+    # lists every PNG in the folder, including those an older run drew, so it says
+    # nothing about this run.
+    with research_run(
+        "visualize", params={}, declared_window=(None, None), seed=None
+    ) as run:
+        print("Loading data ...")
+        df = load_data_viz()
+        # The loader returns the whole table, so the plots' window is all history.
+        run.observe_all_history()
+        validate_dataframe(
+            df,
+            min_rows=5,
+            required_columns=["day_range_pts"],
+            range_checks={"vix": (9, 90)},
         )
-    save_section_findings("plots", {"files": manifest, "count": len(manifest)})
+        print(f"  {len(df)} days loaded\n")
+
+        print("Generating plots ...")
+        plots = (
+            plot_correlation_heatmap,
+            plot_range_by_regime,
+            plot_flow_reliability,
+            plot_flow_by_vix,
+            plot_gex_vs_range,
+            plot_timeline,
+            plot_day_of_week,
+            plot_stationarity,
+            plot_dark_pool_vs_range,
+            plot_cone_consumption,
+            plot_prev_day_transition,
+        )
+        for plot in plots:
+            # Keep each file as it is drawn, so a plot that fails keeps the ones
+            # before it. A plot that skips for too few rows returns None and
+            # leaves any older file of its name alone, so it keeps nothing.
+            path = plot(df)
+            if path is not None:
+                run.attach(path)
+
+        print("\nAll plots saved to ml/plots/")
+
+        # Save plot manifest as findings
+        import os
+
+        manifest = []
+        for png in sorted(PLOT_DIR.glob("*.png")):
+            size_kb = os.path.getsize(png) / 1024
+            manifest.append(
+                {
+                    "name": png.stem,
+                    "generated": True,
+                    "file_size_kb": round(size_kb, 1),
+                }
+            )
+        save_section_findings("plots", {"files": manifest, "count": len(manifest)})
 
 
 if __name__ == "__main__":

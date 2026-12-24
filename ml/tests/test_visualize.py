@@ -15,6 +15,7 @@ from typing import Any
 import matplotlib
 
 matplotlib.use("Agg")
+import ledger_fakes
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -325,7 +326,7 @@ def saved(monkeypatch):
                 for ax in fig.axes
             ],
         }
-        original(fig, name)
+        return original(fig, name)
 
     monkeypatch.setattr(visualize, "save", spy)
     return seen
@@ -1118,7 +1119,7 @@ def drawn(monkeypatch):
     def spy(fig, name):
         fig.canvas.draw()
         figures[name] = (fig, fig.canvas.get_renderer())
-        original(fig, name)
+        return original(fig, name)
 
     monkeypatch.setattr(visualize, "save", spy)
     return figures
@@ -1387,8 +1388,9 @@ class TestLoadDataVizKeepsCompleteDays:
 
 
 class TestMainDrawsCompleteDaysOnly:
-    def test_every_plot_gets_the_filtered_frame(self, monkeypatch):
+    def test_every_plot_gets_the_filtered_frame(self, monkeypatch, ledger_store):
         import visualize
+        from research_ledger.ledger import Run
 
         frame = _viz_with_completeness([0.08, 0.23])
         monkeypatch.setattr(visualize, "load_data", lambda query: frame)
@@ -1398,6 +1400,16 @@ class TestMainDrawsCompleteDaysOnly:
             monkeypatch.setattr(
                 visualize, name, lambda df, _name=name: seen.__setitem__(_name, df)
             )
+        # Nothing observes a date, so the window is null with or without the call:
+        # only a spy shows the load was declared undated.
+        declared = []
+        real = Run.observe_all_history
+
+        def spy(self):
+            declared.append(self.run_id)
+            real(self)
+
+        monkeypatch.setattr(Run, "observe_all_history", spy)
 
         visualize.main()
 
@@ -1405,8 +1417,25 @@ class TestMainDrawsCompleteDaysOnly:
         for name, df in seen.items():
             assert len(df) == len(frame) - 2, name
             assert not df.index.isin(frame.index[:2]).any(), name
+        # The run: a plot that wrote nothing (here every stub returns None) keeps
+        # no file, there are no variants, and no metric: the saved manifest lists
+        # the folder's PNGs, not what this run drew.
+        assert len(declared) == 1
+        [(start, finish)] = ledger_fakes.runs(ledger_store.client, "visualize")
+        assert start["mode"] == "exploratory"
+        assert start["params"] == {}
+        assert start["seeds"] is None
+        assert start["declared_window"] == {"start": None, "end": None}
+        assert finish["status"] == "ok"
+        assert finish["error"] is None
+        assert finish["observed_window"] is None
+        assert finish["variants"] == []
+        assert finish["metrics"] == {}
+        assert finish["attachments"] == []
 
-    def test_exits_cleanly_when_no_day_is_complete(self, monkeypatch, capsys):
+    def test_exits_cleanly_when_no_day_is_complete(
+        self, monkeypatch, capsys, ledger_store
+    ):
         import visualize
 
         frame = _viz_with_completeness([0.08] * 20)
@@ -1423,3 +1452,172 @@ class TestMainDrawsCompleteDaysOnly:
         out = capsys.readouterr().out
         assert "Dropped 20 day(s) below 80% completeness" in out
         assert "Only 0 rows loaded" in out
+        # The exit is a failed run, and it drew nothing to keep.
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "visualize")
+        assert finish["status"] == "error"
+        assert finish["error"] == {"type": "SystemExit", "message": "1"}
+        assert finish["attachments"] == []
+
+
+def _complete_stripped_df(n: int = 30) -> pd.DataFrame:
+    """A frame every plot draws from, with every day complete."""
+    df = _make_stripped_df(n)
+    df["feature_completeness"] = 0.95
+    return df
+
+
+#: The PNG each plot function writes.
+_PLOT_FILES = {
+    "plot_correlation_heatmap": "correlations.png",
+    "plot_range_by_regime": "range_by_regime.png",
+    "plot_flow_reliability": "flow_reliability.png",
+    "plot_flow_by_vix": "flow_by_vix.png",
+    "plot_gex_vs_range": "gex_vs_range.png",
+    "plot_timeline": "timeline.png",
+    "plot_day_of_week": "day_of_week.png",
+    "plot_stationarity": "stationarity.png",
+    "plot_dark_pool_vs_range": "dark_pool_vs_range.png",
+    "plot_cone_consumption": "cone_consumption.png",
+    "plot_prev_day_transition": "prev_day_transition.png",
+}
+
+
+class TestMainKeepsThePlotsItDrew:
+    def test_every_png_it_wrote_and_not_an_older_one_in_the_folder(
+        self, monkeypatch, tmp_path, ledger_store
+    ):
+        import visualize
+
+        (tmp_path / "an_older_plot.png").write_bytes(b"an older run's plot")
+        monkeypatch.setattr(
+            visualize, "load_data", lambda query: _complete_stripped_df()
+        )
+        monkeypatch.setattr(visualize, "save_section_findings", lambda *a, **k: None)
+
+        visualize.main()
+
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "visualize")
+        assert finish["status"] == "ok"
+        kept = {item["name"] for item in finish["attachments"]}
+        assert kept == set(_PLOT_FILES.values())
+        for item in finish["attachments"]:
+            assert item["size"] == (tmp_path / item["name"]).stat().st_size
+
+    def test_a_plot_that_skips_keeps_no_file_even_if_an_older_one_is_there(
+        self, monkeypatch, tmp_path, ledger_store
+    ):
+        import visualize
+
+        # No cone figure on any day: plot_cone_consumption returns before it draws.
+        frame = _complete_stripped_df().drop(columns=["opening_range_pct_consumed"])
+        (tmp_path / "cone_consumption.png").write_bytes(b"an older run's plot")
+        monkeypatch.setattr(visualize, "load_data", lambda query: frame)
+        monkeypatch.setattr(visualize, "save_section_findings", lambda *a, **k: None)
+
+        visualize.main()
+
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "visualize")
+        kept = {item["name"] for item in finish["attachments"]}
+        assert kept == set(_PLOT_FILES.values()) - {"cone_consumption.png"}
+
+    def test_a_failed_plot_records_the_error_and_keeps_the_ones_drawn_before_it(
+        self, monkeypatch, tmp_path, ledger_store
+    ):
+        import visualize
+
+        monkeypatch.setattr(
+            visualize, "load_data", lambda query: _complete_stripped_df()
+        )
+        monkeypatch.setattr(visualize, "save_section_findings", lambda *a, **k: None)
+
+        def fail(df):
+            raise ValueError("no panel to draw")
+
+        monkeypatch.setattr(visualize, "plot_gex_vs_range", fail)
+
+        with pytest.raises(ValueError, match="no panel to draw"):
+            visualize.main()
+
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "visualize")
+        assert finish["status"] == "error"
+        assert finish["error"] == {
+            "type": "ValueError",
+            "message": "no panel to draw",
+        }
+        # The four plots before plot_gex_vs_range were drawn and are kept.
+        assert {item["name"] for item in finish["attachments"]} == {
+            "correlations.png",
+            "range_by_regime.png",
+            "flow_reliability.png",
+            "flow_by_vix.png",
+        }
+        assert finish["metrics"] == {}
+
+
+class TestPlotsReturnWhatTheyWrote:
+    """`save` and every plot function return the PNG's path, or None when the plot
+    drew nothing: `main` keeps what they return, never the folder's glob."""
+
+    def test_save_returns_the_path_it_wrote(self, tmp_path):
+        import visualize
+
+        fig, ax = plt.subplots()
+        ax.plot([1, 2, 3])
+
+        path = visualize.save(fig, "one.png")
+
+        assert path == tmp_path / "one.png"
+        assert path.read_bytes().startswith(b"\x89PNG")
+
+    def test_the_table_names_every_plot_main_draws(self):
+        assert list(_PLOT_FILES) == _MAIN_PLOTS
+
+    @pytest.mark.parametrize(("name", "png"), _PLOT_FILES.items())
+    def test_a_plot_returns_the_path_it_saved(self, name, png, tmp_path):
+        import visualize
+
+        path = getattr(visualize, name)(_make_stripped_df(30))
+
+        assert path == tmp_path / png
+        assert path.read_bytes().startswith(b"\x89PNG")
+
+    @pytest.mark.parametrize(
+        ("name", "frame"),
+        [
+            ("plot_correlation_heatmap", lambda: _make_viz_df(3)),
+            (
+                "plot_flow_reliability",
+                lambda: _make_viz_df(20).assign(settlement_direction=np.nan),
+            ),
+            ("plot_flow_by_vix", lambda: _make_viz_df(40).assign(vix=np.nan)),
+            ("plot_gex_vs_range", lambda: _make_viz_df(3)),
+            ("plot_day_of_week", lambda: _make_viz_df(3)),
+            ("plot_stationarity", lambda: _make_viz_df(20)[["vix"]]),
+            ("plot_stationarity", lambda: _make_viz_df(5)),
+            ("plot_dark_pool_vs_range", lambda: _make_stripped_df(3)),
+            ("plot_cone_consumption", lambda: _make_viz_df(20)),
+            ("plot_cone_consumption", lambda: _make_stripped_df(4)),
+            ("plot_prev_day_transition", lambda: _make_viz_df(20)),
+        ],
+        ids=[
+            "heatmap-too-few-days",
+            "flow-reliability-no-direction",
+            "flow-by-vix-no-vix",
+            "gex-too-few-days",
+            "day-of-week-too-few-days",
+            "stationarity-one-feature",
+            "stationarity-short-window",
+            "dark-pool-too-few-days",
+            "cone-no-column",
+            "cone-too-few-days",
+            "prev-day-no-columns",
+        ],
+    )
+    def test_a_plot_that_skips_returns_none_and_writes_nothing(
+        self, name, frame, tmp_path
+    ):
+        import visualize
+
+        assert getattr(visualize, name)(frame()) is None
+
+        assert list(tmp_path.iterdir()) == []
