@@ -301,7 +301,7 @@ Six files breaks the 5-file phase rule by one. The rule is soft (owner note), an
   - `"unknown"`: no bars, or an incomplete control.
   - As built, the order is: no bars is unknown; then more bars than the window has days (plus 2), or an earliest bar over 3 days early, is milliseconds-or-ignored whether or not the control is complete; only then is an incomplete control unknown, and only a complete one can say seconds. A dump of all history ends in SNIP or outlasts the window, and the evidence only grows as bars arrive, so the many-bars test holds on partial data too.
 - **`atRequestedStart(depth, requestedFromS, periodS)`**: true when the earliest bar is within one period, or within 4 calendar days for daily bars, of the requested start. The report then says "at least N days".
-  - As built: the tolerance is 4 calendar days for every period, and the function takes no period. A request that starts on a weekend or outside a session gets its first 1-minute bar days later, and a one-period margin would read that as "the server set the limit".
+  - As built: the tolerance is 4 calendar days for every period, and the function takes no period. A request that starts on a weekend or outside a session gets its first 1-minute bar days later, and a one-period margin would read that as "the server set the limit". The wide tolerance can in turn hide a cap near the request, so each candle result also carries `startGapDays` (the first bar's distance from the requested start, one decimal, from `startGapDays(depth, requestedFromS)`) and the printed line shows it: a weekend is a day or two, a server cap is not.
 - **`redactSecrets(text, secretValues)`**
   - Masks each secret value of 8 or more characters.
   - Masks `Bearer …` and the JSON values of `token`, `access_token`, `refresh_token`, `client_secret` and `userId`.
@@ -339,8 +339,10 @@ Flags: `--seconds` (chain window, default 120) and `--candle-seconds` (candle wi
      - Printed text, `run.log` and `report.json` go through `redact` and then `maskOptionSymbols`, which turns any OCC or streamer-style option name into `[option]`. Server error text may echo a symbol we sent.
 4. **Pass A, chain and indexes: DXLink channel 3, with Node 24's global `WebSocket`.**
    - Run the handshake, then `FEED_SETUP` for Quote, Trade, Greeks and Summary.
+     - As built: the session keeps the last `AUTH_STATE` it saw. If UNAUTHORIZED arrived before the first wait existed, the handshake sends SETUP without waiting for it and goes on to AUTH.
    - Subscribe all four types for every contract of the picked expiration, and Quote, Trade and Summary for every index candidate: the streamer symbols discovery returned, plus every candidate name.
      - As built: discovery takes `streamer-symbol` and `underlying-streamer-symbol` only from results whose `symbol` equals the queried name exactly, so a look-alike such as SPXL is never filed under SPX.
+     - As built: `is-index` is stricter. Each form reads it only from results whose `symbol` is exactly that form (case ignored, `$` significant), so the bare TRIN is read from the equities endpoint's stock and not from the `$TRIN` index that the index search also lists. A form's reading is `index`, `not-index` or `conflict` (two exact sources disagree). The report marks every name read `not-index` or `conflict` ("equities endpoint: not an index", or "discovery sources conflict"), and a streamer symbol takes its own form's reading when that form has one.
    - Send the frames from `subscriptionFrames` (8,192 bytes at most, `reset: true` on the first frame only).
      - Before each frame, wait as long as `changeBudgetWaitMs` says.
      - Record each contract's subscribe time.
@@ -357,7 +359,8 @@ Flags: `--seconds` (chain window, default 120) and `--candle-seconds` (candle wi
 6. **Deadlines.**
    - The process deadline starts when the socket opens: both windows plus 60 s.
      - As built: it starts just before Pass A opens its socket (REST calls before it are not counted), and the slack is 480 s, not 60 s. One pass can spend 55 s opening the socket, 30 s on setup, 55 s on a reopen and 30 s on the retry setup (170 s), two passes 340 s, and the two 60 s change-budget waits bring it to 460 s. A 60 s slack would cut a run that was only slow to set up.
-     - As built: a partial exit keeps what each pass had by then. A pass registers its own result function before it subscribes, and the exit path runs it (marked `partial`) before the report is written, so a deadline during Pass B no longer loses Pass A's coverage. `report.dxlink.frameCounts` is filled the same way.
+     - As built: a partial exit keeps what each pass had by then. A pass registers its own result function before it subscribes, and the exit path runs it (marked `partial`) before the report is written. The fix saves each pass's own data: Pass A's on a socket close during its window, Pass B's on the deadline or Ctrl-C. (Once a pass has its results it deletes the function, so Pass A's data was never at risk from a later deadline.) `report.dxlink.frameCounts` is filled the same way.
+     - As built: a pass that has taken its results stops the session counting as "streaming" before it sends its clear frame (`endChannel`). A close during that frame, or between the passes, no longer ends the run as partial: Pass B finds the closed session and reopens it.
    - On that deadline, an unexpected socket close or any uncaught error, the runner writes a partial `report.json` and `run.log` (marked `"partial": true`, with the reason) before it exits nonzero.
    - Nothing outlives the run.
 7. **Report.** Print and save:
