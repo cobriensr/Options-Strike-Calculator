@@ -498,6 +498,48 @@ Proposed bar: build Step 3 only if some handler's 95th-percentile flush is over 
 over 10% of a minute flushing. Otherwise P4 closes after Step 2. Repeat the measurement after Step 2 ships, at
 the same time of day, and use that one for the bar.
 
+### P4: as measured (P4 baseline, 2026-12-23 session)
+
+Source: all 390 `uw-stream pipeline minute` lines from 08:30 to 14:59 CT on 2026-12-23 (deployment `32dd267a`,
+pulled with `railway logs --json`). The session had no hold or split line, so no minute was left out.
+
+Single flushes are not logged, so these are proxies:
+
+- "Mean" is each minute's `flush_s / flushes`, so it understates the tail.
+- "Max" is the minute's `flush_max_s`, the slowest single flush, so it overstates it.
+- "Share" is `flush_s / 60`.
+
+Percentiles run over the minutes.
+
+| Handler            | Flushes/min | Rows/flush | Mean p50 | Mean p95 | Max p95 | Share p50 | Share p95 |
+| ------------------ | ----------: | ---------: | -------: | -------: | ------: | --------: | --------: |
+| option_trades      |        31.0 |        285 |   238 ms |   303 ms |  777 ms |     12.0% |     17.3% |
+| gex_strike_expiry  |        27.5 |        140 |   174 ms |   206 ms |  715 ms |      8.1% |      9.5% |
+| option_trades:SPY  |        28.0 |        156 |   154 ms |   210 ms |  742 ms |      7.2% |     10.0% |
+| option_trades:SPXW |        28.0 |        150 |   151 ms |   216 ms |  653 ms |      7.0% |     10.0% |
+| option_trades:QQQ  |        28.0 |         99 |   138 ms |   189 ms |  731 ms |      6.4% |      9.0% |
+| net_flow           |        28.4 |         70 |   106 ms |   131 ms |  602 ms |      5.0% |      6.1% |
+| flow-alerts        |        20.3 |          5 |   101 ms |   131 ms |  487 ms |      3.4% |      5.1% |
+| futures_blocks     |         2.4 |        1.1 |    93 ms |   129 ms |  155 ms |      0.3% |      0.9% |
+| off_lit_trades     |        17.8 |        2.7 |    89 ms |   118 ms |  463 ms |      2.7% |      4.6% |
+| periscope          |         1.0 |         17 |    87 ms |   117 ms |  118 ms |      0.1% |      0.2% |
+| futures_trades     |        29.8 |         52 |    12 ms |    23 ms |  318 ms |      0.6% |      1.1% |
+
+- **Round trip: about 20 ms.** `futures_blocks` writes about one row a flush, a cached statement that costs 4
+  round trips. Its per-minute mean is 73 ms at its lowest and 93 ms at the median, so one round trip is 18 to
+  23 ms. `off_lit_trades` (2.7 rows a flush) gives the same: 77 ms lowest, 89 ms median.
+- **Against the bar, before Step 2:** `option_trades` is over on both counts, at 303 ms (95th-percentile mean)
+  and 17.3% of a minute. `option_trades:SPY` and `option_trades:SPXW` sit right at 10.0%. Every other handler is
+  under both.
+- **The max proxy goes the other way.** Every handler's `flush_max_s` 95th percentile is over 250 ms, except
+  `futures_blocks` and `periscope`. By Task 9 Step 2, that split goes to the owner if it survives Step 2.
+- **Not a decision, a projection.** Step 2 removes 3 round trips, about 60 ms a flush, which would put
+  `option_trades` near 240 ms and about 14% of a minute. The bar is applied to the measurement after Step 2,
+  not to this projection.
+- **One stall minute:** 08:44 CT had event-loop lag of 2.9 s and 9 of the pool's 10 connections in use.
+  `option_trades` logged one 5.2 s flush that minute, and its share reached 116%: its flushes overlap, so a
+  share can pass 100%. No hold or split line was logged. Every other minute was ordinary.
+
 ### P4: step 2, the cheap part (ships whatever the measurement says)
 
 - **No reset round trip.** Pass `reset=` a no-op coroutine to `asyncpg.create_pool` in `init_pool`. asyncpg

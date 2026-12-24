@@ -126,7 +126,7 @@ None` (None until the first `_observe`). At the first `_observe` it is set from
       is not judged; `handler.name not in state.channels` afterwards.
     - `test_skipped_tick_still_returns_its_row`: the late tick's `_transform` result is the built row.
 - [ ] **Step 2: Run them and see them fail:** `-m pytest tests/test_interval_ba.py tests/test_router.py -q
-  -o addopts="" -p no:cacheprovider -k "TestLateTicks or subscribed_at"`.
+-o addopts="" -p no:cacheprovider -k "TestLateTicks or subscribed_at"`.
 - [ ] **Step 3: Implement.**
   - Router: set `subscribed_at` beside `subscribed = True`. State: the field, documented in `ChannelMetrics`'s
     docstring.
@@ -369,7 +369,7 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
        roots skip R2: each is a `backup` failure with nothing rewritten. An upload can take `R2_TIMEOUT_MS`
        (120 s), so this keeps at most one root's upload and UPDATE running past the deadline. As built
        (f5b00f383, re-review 12-23): that root's UPDATE adds up to 33 s per 500 rewrites (`withDbRetry(…, 2,
-       10_000)`), so 120 + 33 × ⌈n / 500⌉ s; Task 6 caps n at 500 a root a run (153 s).
+10_000)`), so 120 + 33 × ⌈n / 500⌉ s; Task 6 caps n at 500 a root a run (153 s).
   - Read the `r2-storage` skill before the R2 call, and add the new prefix to its key list.
 
 - [ ] **Step 1: Write the failing tests** (`vi.mock` the UW fetch module, `../_lib/db.js` and `../_lib/r2.js`):
@@ -482,11 +482,11 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
 
 ### Task 7 (controller): Baseline flush times
 
-- [ ] **Step 1:** From the Railway logs (railql, uw-stream service) of one full session, 08:30 to 15:00 CT, read
+- [x] **Step 1:** From the Railway logs (railql, uw-stream service) of one full session, 08:30 to 15:00 CT, read
       every `uw-stream pipeline minute` line; leave out minutes that also carry a hold or split line. Per handler:
       median and 95th-percentile of each minute's mean flush (`flush_s / flushes`), the 95th percentile of
       `flush_max_s`, and each minute's share of `flush_s`. Estimate the round trip from the smallest flushes.
-- [ ] **Step 2:** Record it in the spec ("As measured (P4 baseline)"), with Edit, naming the proxy: single flushes
+- [x] **Step 2:** Record it in the spec ("As measured (P4 baseline)"), with Edit, naming the proxy: single flushes
       are not logged, so the per-minute mean understates the tail and `flush_max_s` overstates it.
 
 ### Task 8: No pool reset; no transaction around one statement
