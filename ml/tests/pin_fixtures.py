@@ -310,8 +310,8 @@ LATE_ONLY = ("20:08:00", "20:12:30")
 #: Nothing within 15 minutes of any time an analysis looks up.
 MORNING_ONLY = ("14:30:00", "15:00:00", "15:20:00")
 #: Ties at 1:00 PM CT (17:58 and 18:02) and inside the 2:29 PM CT minute (19:29),
-#: a 2:44 PM CT snapshot (19:44) that is 14 minutes from 2:30 PM and 16 from
-#: 3:00 PM, and nothing near 2:00 PM.
+#: a 2:44 PM CT snapshot (19:44) that is 14 minutes from 2:30 PM, and nothing
+#: near 2:00 PM.
 GAPPY = ("16:05:00", "17:58:00", "18:02:00", "19:29:10", "19:29:50", "19:44:00")
 #: An 11:00 AM CT snapshot (16:00) and one at 3:20 PM CT (20:20), after the
 #: close: nothing within 15 minutes of 2:30 PM or 2:00 PM CT (19:30 or 19:00).
