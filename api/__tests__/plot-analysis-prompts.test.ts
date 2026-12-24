@@ -2672,16 +2672,19 @@ describe('plot-analysis-prompts.ts', () => {
     const DAY_COUNTS_NOTE =
       "pin_analysis.n_days and each chart's day counts come from the strike data and the outcomes (a chart or rate that needs a snapshot at a given time, or at one of two times, counts only the days with one), and dataset.total_days counts the days of the feature dataset, a different source, so the two counts can differ and neither checks the other: do not call a gap between them, in either direction, a pipeline fault or a pipeline investigation item.";
 
-    // The pin drop-close spec (D5 and D7c): three more sentences follow the
-    // day-count one in all three pin guidances, so each ending test below
-    // reads the reading note between the day-count sentence and what closes
-    // the guidance. (a) and (b) are D5's two; the third is D7c's.
+    // The pin drop-close spec (D5 and D7c): three more points (D5's (a) and
+    // (b), then D7c's, in several sentences) follow the day-count sentence in
+    // all three pin guidances, so each ending test below reads the reading
+    // note between the day-count sentence and what closes the guidance.
     const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average.`;
     const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
     const DIFFERENCE_SIGN = `each the centroid's miss minus the price's, in pts: below 0 means the centroid was closer`;
     const COUNTS_NOT_RATES = '(day counts, not rates)';
-    const OTHER_ANCHORS_SENTENCE = `prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates, says no stored test compares the two, and never takes the prox centroid's verdict for it.`;
-    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (${DIFFERENCE_SIGN}), wilcoxon_p, tied_days, within_10_days ${COUNTS_NOT_RATES}, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and wilcoxon_p. ${OTHER_ANCHORS_SENTENCE} Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
+    // The p is quoted only when the test ran: an untested comparison stores
+    // wilcoxon_p as null.
+    const QUOTE_VERDICT_AND_P = `and quote its verdict and, when the test ran, its wilcoxon_p.`;
+    const OTHER_ANCHORS_SENTENCE = `prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates (each with its own n_days, which can differ), says no stored test compares the two, and never takes the prox centroid's verdict for it.`;
+    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (${DIFFERENCE_SIGN}), wilcoxon_p, tied_days, within_10_days ${COUNTS_NOT_RATES}, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, ${QUOTE_VERDICT_AND_P} ${OTHER_ANCHORS_SENTENCE} Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
     const READING_NOTE = `${READING_NOTE_SHARE} ${READING_NOTE_TIERS} ${READING_NOTE_PRICE}`;
     const PIN_PLOTS = ['pin_settlement', 'pin_time_decay', 'pin_composite'];
 
@@ -2786,8 +2789,21 @@ describe('plot-analysis-prompts.ts', () => {
       '%s guidance keeps another anchor from borrowing the prox-centroid verdict, right after the sentence quoting the verdict and wilcoxon_p',
       (plot) => {
         expect(guidance(plot)).toContain(
-          `and quote its verdict and wilcoxon_p. ${OTHER_ANCHORS_SENTENCE} Report only`,
+          `${QUOTE_VERDICT_AND_P} ${OTHER_ANCHORS_SENTENCE} Report only`,
         );
+      },
+    );
+
+    // An untested comparison stores wilcoxon_p as null (pinned against
+    // pin_analysis.py in the drift test below), so the write-up quotes the
+    // p only when the test ran and is never told to quote it unconditionally.
+    it.each(PIN_PLOTS)(
+      '%s guidance quotes wilcoxon_p only when the test ran, not for every verdict',
+      (plot) => {
+        const g = guidance(plot);
+
+        expect(g).toContain(QUOTE_VERDICT_AND_P);
+        expect(g).not.toContain('quote its verdict and wilcoxon_p');
       },
     );
 
@@ -2850,6 +2866,19 @@ describe('plot-analysis-prompts.ts', () => {
         expect(py, verdict).toMatch(new RegExp(`verdict\\s*=\\s*"${verdict}"`));
         expect(names(READING_NOTE_PRICE, verdict), verdict).toBe(true);
       }
+
+      // The sign: the difference is the anchor's miss minus the price's, so
+      // below 0 means the centroid was closer (DIFFERENCE_SIGN).
+      expect(py).toContain('diff = anchor - price');
+      // The "level" reading: a mixed finding takes its lean from the
+      // Hodges-Lehmann estimate rounded to 2 places as printed, so a typical
+      // difference that prints +0.00 is level.
+      expect(py).toContain('hl = round(c.hl_estimate, 2)');
+      // An untested comparison stores no p: the note quotes wilcoxon_p only
+      // when the test ran (QUOTE_VERDICT_AND_P).
+      expect(py).toContain(
+        '**figures, wilcoxon_p=None, mcnemar_p=None, verdict="untested"',
+      );
     });
 
     // pin_time_decay item (2) says the T-30min point is the stored
