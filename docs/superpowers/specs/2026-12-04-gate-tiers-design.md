@@ -448,7 +448,7 @@ Every open question is settled. The owner approved the spec with these answers.
   - Deploy Gate 14:43:57–14:44:09 (12 s), `deploy-gate: pass (app success, e2e success)`.
   - Vercel, before the Deployment Check was set, built 14:17:31 and finished at 14:27:36.
   - So from push to gate pass took about 27 min, against about 10 min from push to Vercel ready. While E2E stays in the gate, the hold adds about 17 min to each deploy.
-- **Vercel Deployment Check:** set by the owner on (pending). The first push Vercel builds after that is timed below.
+- **Vercel Deployment Check:** on, confirmed by the owner on 2026-12-23 (the date it was set wasn't recorded). The first push Vercel builds after that is timed below (pending).
 
 ### Phase 1 (pushed 2026-12-04 16:07 CT, `708065aee..35beec5d2`)
 

@@ -361,7 +361,7 @@ None: no tables, migrations, env vars or services. `VITEST_MAX_WORKERS` is set b
 3. **First-come order in the main lane gets a follow-up spec of its own.** Rejected: folding it in here as Phase 4, and leaving the race as it is.
 4. **No tsc, ESLint or Prettier in the lane** until the `app` tier exists. Rejected: allowing them when the caches are warm.
 
-**How much it helps.** The lane covers only `guarded` plans. In the 630 logs, that is about 20–25 gates, under 5%. On 12-23 it would have spared 2 gates their 47-minute waits. The rest of that evening's queue was full gates waiting on each other. What shortens those is first-come order (decision 3) and the `app` tier (gate-tiers Phase 3), not this lane.
+**How much it helps.** The lane covers only `guarded` plans. In the 630 logs, that is about 20–25 gates, under 5%. On 12-23 it would have spared 2 gates their 47-minute waits. The rest of that evening's queue was full gates waiting on each other. What shortens those is the `app` tier (gate-tiers Phase 3), not this lane. First-come order (decision 3) cuts only their worst waits, not the average (corrected 12-23; see `2026-12-23-gate-first-come-design.md`).
 
 ## Found along the way
 
