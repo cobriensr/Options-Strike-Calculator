@@ -89,6 +89,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "interval-ba-cuts": Study(
+        slug="interval-ba-cuts",
+        entry_files=("scripts/analyze_interval_ba_cuts.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

@@ -14,6 +14,11 @@ The day files go through a `DayWorld` (scripts/_ba_test_support.py), which patch
 the day files' URLs and the tool's `write_replay_days`. The fake S3 of _ba_test_support serves the
 over-s3:// test.
 
+Every run of main after its arguments parse is one run of the research ledger (study
+`interval-ba-cuts`), read back through ledger_fakes.runs: the tests of each source check what the
+run observed, the cuts it compared and the report it kept. The ledger is the conftest's in-memory
+fake.
+
 Run from the repo root with the ml venv:
 
     ml/.venv/Scripts/python -m pytest scripts/test_analyze_interval_ba_cuts.py -q
@@ -39,21 +44,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _interval_ba_days as days
 import analyze_interval_ba_cuts as cuts  # noqa: E402
 import enrich_interval_ba_outcomes as eio  # noqa: E402
+import ledger_fakes  # noqa: E402
 from _ba_test_support import (  # noqa: E402
     DAY,
     DAY_ISO,
     EXPORT_SCHEMA,
     DayWorld,
     at,
+    assert_report_kept,
     export_row,
     fake_s3,  # noqa: F401  (a fixture: pytest finds it by name)
     local_connection,
     s3_connection,
+    spy_on_observe_dates,
+    the_run,
     write_export,
 )
 
 N_ALERTS = 200
+DAY2 = DAY + timedelta(days=1)
 EXPORT_KEY = f'research/interval-ba/replay-{DAY_ISO}.parquet'
+SLUG = 'interval-ba-cuts'  # the slug in research_ledger.registry.STUDIES
+CUT_NAMES = [
+    'hit_rate_with_baseline',
+    'magnitude_conditional',
+    'hour_of_day',
+    'ratio_percentile',
+    'sweep_vs_nonsweep',
+]
+METRIC_KEYS = {'n_alerts', 'n_paths', 'n_joined'}
 
 
 # --- the alerts -------------------------------------------------------------------------------
@@ -104,12 +123,21 @@ def table_rows(alerts: list[dict]) -> list[tuple]:
     ]
 
 
+def next_day(alerts: list[dict]) -> list[dict]:
+    """The same alerts a day later: each one's id and fired_at move with it."""
+    return [
+        {**a, 'id': a['id'] + N_ALERTS, 'fired_at': a['fired_at'] + timedelta(days=1)}
+        for a in alerts
+    ]
+
+
 def export_rows(alerts: list[dict]) -> list[dict]:
     return [
         export_row(
             a['chain'],
             a['fired_at'].strftime('%H:%M:%S'),
             None,
+            expiry=a['fired_at'].date(),  # the session the alert fired in
             total=str(a['total_premium']),
             ratio_pct=a['ratio_pct'],
             top_trade_is_sweep=a['is_sweep'],
@@ -202,6 +230,7 @@ def tables_of(md_text: str) -> str:
 
 def stamp_free(md_text: str) -> str:
     return re.sub(r'\(\d{8}-\d{6}\)', '(STAMP)', md_text)
+
 
 
 @pytest.fixture
@@ -304,12 +333,37 @@ _Splits by `top_trade_is_sweep`. A sweep means the dominant ASK print was a sing
 # --- the sources ------------------------------------------------------------------------------
 
 
-def test_cuts_table_source_output_is_unchanged(run, monkeypatch, both_sources):
+def test_cuts_table_source_output_is_unchanged(run, monkeypatch, both_sources, ledger_store):
     use_table(monkeypatch, table_rows(both_sources))
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    observed = spy_on_observe_dates(monkeypatch)
 
     assert cuts.main(['--source', 'table', '--csv', str(run / 'out' / TABLE_CSV)]) == 0
 
     assert stamp_free(analysis_md(run / 'out').read_text('utf-8')) == TABLE_GOLDEN
+    start, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'ok'
+    assert finish['error'] is None
+    # What was typed, as the run resolved it; no bound, and no seed.
+    assert start['params'] == {
+        'source': 'table',
+        'export_end': None,
+        'dry_run': False,
+        'ticker': 'SPXW',
+        'csv': str(run / 'out' / TABLE_CSV),
+    }
+    assert start['declared_window'] == {'start': None, 'end': None}
+    assert start['seeds'] is None
+    # The table's CSV rows carry no date and its integer ids no epoch, so the run declares its
+    # load undated, once, and records no window. The alerts' own fired_at are still observed.
+    assert declared == [start['run_id']]
+    assert finish['observed_window'] is None
+    [seen] = observed
+    assert sorted(seen) == sorted(a['fired_at'] for a in both_sources)
+    # The five cuts the report compares, and the figures its header prints.
+    assert [v['name'] for v in finish['variants']] == CUT_NAMES
+    assert set(finish['metrics']) == METRIC_KEYS
+    assert_report_kept(finish, analysis_md(run / 'out'))
 
 
 def test_cuts_export_source_reads_the_replay_and_never_the_database(run, both_sources):
@@ -323,6 +377,63 @@ def test_cuts_export_source_reads_the_replay_and_never_the_database(run, both_so
         f'_Joined 200 SPXW alerts against 189 forward-return paths from `{EXPORT_CSV}`'
         f' (189 of 200 alerts joined a path). Alerts from the replay export `{EXPORT_KEY}`._'
     ) in text
+
+
+def test_an_export_run_observes_the_epochs_of_its_csv_ids_and_the_alerts_it_read(
+    run, both_sources, ledger_store, monkeypatch
+):
+    """The CSV holds the first day's paths and five ids of no alert, from 2026-09-21 (epoch
+    1790000000); the export holds the first day's alerts and the next day's. Each load widens
+    the window: the ids' epochs to September, the alerts' fired_at to the next day."""
+    second = next_day(both_sources)
+    write_export(run, export_rows(both_sources + second))
+    with (run / 'out' / EXPORT_CSV).open('a', encoding='utf-8') as f:
+        for n in range(5):
+            f.write(f'SPXW260921C0600000{n}@1790000000,x,C,warning,x,30,x,6700.00,0.1000\n')
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    observed = spy_on_observe_dates(monkeypatch)
+
+    assert cuts.main(['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV)]) == 0
+
+    start, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'ok'
+    assert start['params']['source'] == 'export'
+    assert start['params']['export_end'] == DAY_ISO
+    assert declared == []  # its ids carry an epoch each, so its CSV is dated
+    assert finish['observed_window'] == {'start': '2026-09-21', 'end': DAY2.isoformat()}
+    # The first call is the CSV's ids, a bucket start for each (an aware UTC instant, which the
+    # run reads as its New York date); the second is every alert's fired_at.
+    csv_epochs, fired = observed
+    expected_epochs = [
+        datetime.fromtimestamp(int(export_id(a).rpartition('@')[2]), UTC)
+        for a in both_sources
+        if a['has_path']
+    ] + [datetime.fromtimestamp(1790000000, UTC)] * 5
+    assert sorted(csv_epochs) == sorted(expected_epochs)
+    assert sorted(fired) == sorted(a['fired_at'] for a in both_sources + second)
+    assert [v['name'] for v in finish['variants']] == CUT_NAMES
+    assert set(finish['metrics']) == METRIC_KEYS
+    assert_report_kept(finish, analysis_md(run / 'out', export=True))
+
+
+def test_an_export_dry_run_records_its_cuts_and_keeps_no_report(
+    run, both_sources, ledger_store, capsys
+):
+    """--dry-run with the snapshot runs every cut and skips the file: the run records what it
+    read, compared and printed, and no attachment."""
+    argv = ['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV), '--dry-run']
+
+    assert cuts.main(argv) == 0
+
+    assert not list((run / 'out').glob('interval-ba-analysis*'))
+    assert '## 1. Hit rate' in capsys.readouterr().out
+    start, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'ok'
+    assert start['params']['dry_run'] is True
+    assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
+    assert [v['name'] for v in finish['variants']] == CUT_NAMES
+    assert set(finish['metrics']) == METRIC_KEYS
+    assert finish['attachments'] == []
 
 
 def test_the_snapshot_source_takes_the_newest_replay_object_and_its_newest_csv(
@@ -395,7 +506,7 @@ def test_an_export_csv_with_the_table_source_names_the_mistake(run, monkeypatch,
     assert not list((run / 'out').glob('interval-ba-analysis*'))
 
 
-def test_an_export_csv_of_other_alerts_joins_nothing_and_exits(run, both_sources):
+def test_an_export_csv_of_other_alerts_joins_nothing_and_exits(run, both_sources, ledger_store):
     """Export-looking ids that match no alert in this export (another replay, another ticker)."""
     other = [{**a, 'chain': a['chain'].replace('261117', '261001')} for a in both_sources]
     write_outcomes(run / 'out' / EXPORT_CSV, other, export=True)
@@ -410,6 +521,37 @@ def test_an_export_csv_of_other_alerts_joins_nothing_and_exits(run, both_sources
     assert '--source' in message
     assert not list((run / 'out').glob('interval-ba-analysis*'))
     psycopg2.connect.assert_not_called()
+    # The run ends in error with the exit message, and records what it read before: the days
+    # of the ids and of the alerts. No cut ran, so no variant, figure or report is recorded.
+    _, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'SystemExit', 'message': message}
+    assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
+    assert finish['attachments'] == []
+
+
+def test_a_failed_report_write_ends_the_run_in_error_and_keeps_no_report(
+    run, both_sources, ledger_store, monkeypatch
+):
+    def half_a_file(self, text, *args, **kwargs):
+        self.write_bytes(b'# half')
+        raise OSError('disk full')
+
+    monkeypatch.setattr(Path, 'write_text', half_a_file)
+
+    with pytest.raises(OSError, match='disk full'):
+        cuts.main(['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV)])
+
+    _, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
+    # The cuts ran, so their variants stand; the report never landed whole, so none is kept and
+    # no figure is recorded for it.
+    assert [v['name'] for v in finish['variants']] == CUT_NAMES
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
 
 
 def test_a_table_csv_of_other_alerts_joins_nothing_and_exits(run, monkeypatch, both_sources):
@@ -519,12 +661,47 @@ def test_no_outcomes_csv_exits_with_a_message_naming_the_source_and_the_ticker(
         cuts.main(['--source', source])
 
 
-def test_export_end_with_table_source_exits_2(run):
+def test_export_end_with_table_source_exits_2(run, ledger_store):
     with pytest.raises(SystemExit) as stopped:
         cuts.main(['--source', 'table', '--export-end', DAY_ISO])
 
     assert stopped.value.code == 2
     psycopg2.connect.assert_not_called()
+    # A usage error exits before the run opens: nothing is recorded.
+    assert ledger_fakes.runs(ledger_store.client, SLUG) == []
+
+
+def test_help_and_a_bad_argument_record_no_run(run, ledger_store, capsys):
+    with pytest.raises(SystemExit) as helped:
+        cuts.main(['--help'])
+    with pytest.raises(SystemExit) as refused:
+        cuts.main(['--source', 'nowhere'])
+
+    assert helped.value.code == 0
+    assert refused.value.code == 2
+    assert ledger_fakes.runs(ledger_store.client, SLUG) == []
+
+
+def test_the_run_opens_before_the_env_file_is_read(run, monkeypatch, ledger_store):
+    """`load_env` is inside the run: a missing env file ends the run in error, and the secrets it
+    reads are in the environment when the ledger scans what the run keeps."""
+    started: list[int] = []
+
+    def load_env():
+        started.append(len(ledger_fakes.runs(ledger_store.client, SLUG)))
+        raise SystemExit('Missing env: made-up')
+
+    monkeypatch.setattr(cuts, 'load_env', load_env)
+
+    with pytest.raises(SystemExit, match='Missing env'):
+        cuts.main(['--source', 'table'])
+
+    assert started == [1]
+    _, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'SystemExit', 'message': 'Missing env: made-up'}
+    assert finish['observed_window'] is None
+    assert finish['attachments'] == []
 
 
 def test_an_export_without_top_trade_is_floor_names_it(run, both_sources):
@@ -586,6 +763,43 @@ def day_files(run, day_world):
     day_world.file(DAY, export_rows(alerts))
     write_outcomes(run / 'out' / DAYS_CSV, alerts, export=True)
     return alerts
+
+
+@pytest.fixture
+def two_days(run, day_world):
+    """DAY's alerts and the same alerts a day later: both day files, both tapes landed, and the
+    day files' outcomes CSV for the two days."""
+    first = make_alerts()
+    second = next_day(first)
+    day_world.tape(DAY, DAY2)
+    day_world.file(DAY, export_rows(first))
+    day_world.file(DAY2, export_rows(second))
+    write_outcomes(run / 'out' / DAYS_CSV, first + second, export=True)
+    return first, second
+
+
+def test_a_days_run_observes_the_first_and_last_day_of_its_csv_and_the_alerts_it_read(
+    run, two_days, ledger_store, monkeypatch
+):
+    """`load_forward_paths` keeps no date, so the run takes the CSV's days from `csv_days`: the
+    first and last session date of its fired_at column. Then every alert's fired_at."""
+    first, second = two_days
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    observed = spy_on_observe_dates(monkeypatch)
+
+    assert cuts.main([]) == 0
+
+    start, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'ok'
+    assert start['params']['source'] == 'days'
+    assert declared == []
+    assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY2.isoformat()}
+    csv_days, fired = observed
+    assert csv_days == [DAY, DAY2]
+    assert sorted(fired) == sorted(a['fired_at'] for a in first + second)
+    assert [v['name'] for v in finish['variants']] == CUT_NAMES
+    assert set(finish['metrics']) == METRIC_KEYS
+    assert_report_kept(finish, analysis_md(run / 'out', days=True))
 
 
 def test_readers_default_to_the_day_files(run, day_files, day_world, capsys):
@@ -661,7 +875,9 @@ def test_a_missing_day_is_repaired_and_then_read_and_the_header_says_so(
     )
 
 
-def test_dry_run_lists_the_days_to_repair_and_writes_no_analysis(run, day_files, day_world):
+def test_dry_run_lists_the_days_to_repair_and_writes_no_analysis(
+    run, day_files, day_world, ledger_store
+):
     (day_world.dir / f'{DAY_ISO}.parquet').unlink()
     del day_world.client.objects[f'research/interval-ba/replay/{DAY_ISO}.parquet']
 
@@ -672,14 +888,22 @@ def test_dry_run_lists_the_days_to_repair_and_writes_no_analysis(run, day_files,
     assert '2026-11-17  missing' in str(stopped.value)
     assert day_world.write.call_count == 0
     assert not list((run / 'out').glob('interval-ba-analysis*'))
+    # The exit is non-zero, so the run ends in error; it read the CSV and kept nothing.
+    _, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['error']['type'] == 'SystemExit'
+    assert finish['error']['message'].startswith('--dry-run: nothing was written.')
+    assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
+    assert finish['attachments'] == []
 
 
 def test_dry_run_with_nothing_to_repair_is_a_check_that_reads_no_alert(
-    run, day_files, monkeypatch, capsys
+    run, day_files, monkeypatch, capsys, ledger_store
 ):
     """It stops after the day-file check: no alert is read and no report is built."""
     read = MagicMock(side_effect=AssertionError('an alert was read'))
     monkeypatch.setattr(days, 'read_day_alerts', read)
+    observed = spy_on_observe_dates(monkeypatch)
 
     assert cuts.main(['--dry-run']) == 0
 
@@ -688,6 +912,16 @@ def test_dry_run_with_nothing_to_repair_is_a_check_that_reads_no_alert(
     out = capsys.readouterr().out
     assert '--dry-run: the 1 day file, 2026-11-17 to 2026-11-17, is present and current' in out
     assert '## 1. Hit rate' not in out
+    # The check read the CSV and no alert: it observed the CSV's days and nothing else, and it
+    # compared no cut, printed no figure and kept no file.
+    start, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'ok'
+    assert start['params']['dry_run'] is True
+    assert observed == [[DAY, DAY]]
+    assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
+    assert finish['attachments'] == []
 
 
 def test_an_analysis_that_repaired_a_day_says_its_outcomes_csv_was_priced_before(

@@ -16,10 +16,14 @@ test_*.py).
   check makes), a clock, and a stand-in for the tool's `write_replay_days` that writes the day
   files the real one would. The three boundaries are patched, so no test reaches R2. Each test
   file wraps it in a `day_world` fixture of its own.
+- `the_run`, `spy_on_observe_dates` and `assert_report_kept` read back what a wired study's run
+  left in the in-memory research ledger (ml/tests/ledger_fakes.py), for the cuts and the
+  confluence tests.
 """
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import re
@@ -36,9 +40,11 @@ import _interval_ba_days as days
 import duckdb
 import interval_ba_tape as tool
 import interval_ba_tape_runs as runs
+import ledger_fakes
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from research_ledger.ledger import Run
 
 DAY = date(2026, 11, 17)  # a Tuesday: CST, so the 15:00 CT close is 21:00 UTC
 DAY_ISO = DAY.isoformat()
@@ -440,3 +446,38 @@ class DayWorld:
     def written(self) -> list[date]:
         """Every day the stand-in was asked to write, in order."""
         return [day for call in self.write.call_args_list for day in call.args[0]]
+
+
+# --- the research ledger ----------------------------------------------------------------------
+
+
+def the_run(ledger_store: Any, slug: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The start and finish records of the one run of `slug` this test's ledger holds."""
+    [(start, finish)] = ledger_fakes.runs(ledger_store.client, slug)
+    assert finish is not None
+    return start, finish
+
+
+def spy_on_observe_dates(monkeypatch: pytest.MonkeyPatch) -> list[list[Any]]:
+    """The values each `Run.observe_dates` call is given, in call order. The real method still
+    runs. A run that also declares all history records a null window, and the record cannot say
+    which days the study observed: only the calls can."""
+    seen: list[list[Any]] = []
+    real = Run.observe_dates
+
+    def spy(self: Run, values: Any) -> None:
+        values = list(values)
+        seen.append(values)
+        real(self, values)
+
+    monkeypatch.setattr(Run, 'observe_dates', spy)
+    return seen
+
+
+def assert_report_kept(finish: dict[str, Any], report: Path) -> None:
+    """The run kept the report, as it was written to disk, and nothing else."""
+    [kept] = finish['attachments']
+    body = report.read_bytes()
+    assert kept['name'] == report.name
+    assert kept['size'] == len(body)
+    assert kept['sha256'] == hashlib.sha256(body).hexdigest()

@@ -54,6 +54,11 @@ Five cuts run sequentially against the alert × forward-return join:
      one buyer reached for size with a sweep. Compare hit rate + magnitude
      vs non-sweep alerts.
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study `interval-ba-cuts`), a
+write-once run log in R2 that fails closed: the arguments, the days the run read, the five cuts as
+the variants it compared, the figures of the report's header and the report it wrote. --dry-run
+keeps no report, and a run that fails is recorded too. --help and a usage error record nothing.
+
 Usage:
     ml/.venv/Scripts/python scripts/analyze_interval_ba_cuts.py \\
         [--source days|export|table] [--export-end 2026-11-25] [--ticker SPXW] [--csv PATH] \\
@@ -71,7 +76,7 @@ import statistics as st
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import psycopg2
@@ -86,6 +91,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT / '.env.local'
 OUT_DIR = ROOT / 'docs' / 'tmp'
 _CT = ZoneInfo('America/Chicago')
+
+# The run log (ml/src/research_ledger) records every run of this script. Appended, never put
+# first, so a module of ml/src cannot shadow one of this folder's.
+ML_SRC = ROOT / 'ml' / 'src'
+if str(ML_SRC) not in sys.path:
+    sys.path.append(str(ML_SRC))
+
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'interval-ba-cuts'  # the slug in research_ledger.registry.STUDIES
 
 
 def load_env() -> None:
@@ -199,6 +215,16 @@ def load_forward_paths(
             pct = float(row['pct_change'])
             paths[alert_id][t] = pct
     return paths
+
+
+def export_bucket_times(paths: dict[int | str, dict[int, float]]) -> list[datetime]:
+    """The bucket start of each export alert id, `<chain>@<epoch seconds>`, as an aware UTC
+    datetime. The rows `load_forward_paths` keeps carry no date; the epoch in an id is when the
+    alert's bucket began."""
+    return [
+        datetime.fromtimestamp(int(str(alert_id).rpartition('@')[2]), UTC)
+        for alert_id in paths
+    ]
 
 
 def horizon_pct(path: dict[int, float], horizon_min: int) -> float | None:
@@ -527,6 +553,17 @@ def cut_sweep_vs_nonsweep(
     md.append('')
 
 
+# The five cuts, in the order the report runs them. The run records each as a variant it compared,
+# named by its function without the `cut_` prefix.
+CUTS = (
+    cut_hit_rate_with_baseline,
+    cut_magnitude_conditional,
+    cut_hour_of_day,
+    cut_ratio_percentile,
+    cut_sweep_vs_nonsweep,
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     days.add_source_arguments(parser)
@@ -544,6 +581,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     days.check_source_arguments(parser, args)
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before load_env, so a missing env file ends the run in error and the secrets load_env reads
+    # are in the environment when the ledger scans what the run keeps. The params are the
+    # arguments, `source` as check_source_arguments settled it. No window is declared: neither
+    # the alerts nor the outcomes CSV is read under a date bound this script enforces.
+    with research_run(
+        STUDY, params=vars(args), declared_window=(None, None), seed=None
+    ) as run:
+        return analyse(args, run)
+
+
+def analyse(args: argparse.Namespace, run: Run) -> int:
+    """What `main` does inside the open run: load the paths and the alerts, run the five cuts, and
+    write the report (nothing with --dry-run)."""
     ticker = args.ticker.upper()
     source = args.source
     load_env()
@@ -575,6 +626,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if source == days.DAYS:
         # Only the days the CSV covers: the check, the repair and the read stop there.
         first, last = days.csv_days(csv_path)
+        # load_forward_paths keeps no date: the CSV's own days are the first and last session
+        # date of its fired_at column.
+        run.observe_dates([first, last])
         con = eio.open_connection()
         try:
             files = days.ensure_day_files(con, first, last, dry_run=args.dry_run)
@@ -594,6 +648,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f'  NOTE: {note}')
             source_note += f' {note}'
     elif source == days.EXPORT:
+        # load_forward_paths keeps no date; an export id is `<chain>@<epoch of the alert's
+        # bucket>`, so the CSV's days are the days of those epochs.
+        run.observe_dates(export_bucket_times(paths))
         con = eio.open_connection()
         try:
             end = eio.resolve_export_end(con, args.export_end)
@@ -604,6 +661,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f'  {len(alerts)} alerts total')
         source_note = f' Alerts from the replay export `{eio.export_key(end)}`.'
     else:
+        # A table id is a plain integer, which carries no date, and load_forward_paths keeps none
+        # from the row: this load is undated.
+        run.observe_all_history()
         conn = psycopg2.connect(os.environ['DATABASE_URL'])
         try:
             print(f'Loading {ticker} alert metadata from DB…')
@@ -611,6 +671,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f'  {len(alerts)} alerts total')
         finally:
             conn.close()
+    # The alerts as the source returned them, before any join. Each carries its fired_at as an
+    # aware instant (UTC from the day files and the snapshot, TIMESTAMPTZ from the table), which
+    # the run reads as its New York date. A --dry-run of the day files has returned by now: it
+    # read no alert.
+    run.observe_dates([a['fired_at'] for a in alerts.values()])
 
     # A CSV of the other source (or another run) shares no alert_id with these alerts: the
     # tables would be empty with exit 0.
@@ -628,18 +693,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         f'({joined} of {len(alerts)} alerts joined a path).{source_note}_\n',
     )
 
-    cut_hit_rate_with_baseline(alerts, paths, md)
-    cut_magnitude_conditional(alerts, paths, md)
-    cut_hour_of_day(alerts, paths, md)
-    cut_ratio_percentile(alerts, paths, md)
-    cut_sweep_vs_nonsweep(alerts, paths, md)
+    for cut in CUTS:
+        cut(alerts, paths, md)
+        run.variant(cut.__name__.removeprefix('cut_'))
 
     output = '\n'.join(md)
     if not args.dry_run:
         out_path = OUT_DIR / f'interval-ba-analysis{kind}{slug}-{stamp}.md'
         out_path.write_text(output, encoding='utf-8')
+        run.attach(out_path)
         print(f'\nwrote {out_path}')
     print('\n' + output)
+    # The figures the report's header prints, recorded once the report is out: a --dry-run
+    # printed it and kept no file.
+    run.metrics({'n_alerts': len(alerts), 'n_paths': len(paths), 'n_joined': joined})
     return 0
 
 
