@@ -32,11 +32,14 @@
  * The four new ones were built from pass.txt.
  *
  * pass-app-plan, pass-app-plan-floor-skipped, fail-app-plan-unreached,
- * fail-app-plan-rule-unmatched and fail-app-plan-scripts-test are logs of an
- * `app [vitest+scripts-vitest]` plan, whose chain runs `gate-select` for each
- * Vitest config. They were made by hand, in the shape of the real logs and of a
- * `gate-select` run measured over the repo, since no app chain had run when they
- * were written (Task 3.4 checks them against the first real one).
+ * fail-app-plan-unreached-stderr-first, fail-app-plan-rule-unmatched and
+ * fail-app-plan-scripts-test are logs of an `app [vitest+scripts-vitest]` plan,
+ * whose chain runs `gate-select` for each Vitest config. They were made by
+ * hand, in the shape of the real logs and of a `gate-select` run measured over
+ * the repo, since no app chain had run when they were written (Task 3.4 checks
+ * them against the first real one). The stderr-first one is
+ * fail-app-plan-unreached with its last two lines swapped, as a log that
+ * merges the two streams may print them.
  *
  * The vitest sections of those logs are full of pino JSON lines
  * (`{"level":"error",...}`) from tests that exercise error paths on purpose.
@@ -1543,6 +1546,7 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
   const pass = fixture('pass-app-plan.txt');
   const skipped = fixture('pass-app-plan-floor-skipped.txt');
   const unreached = fixture('fail-app-plan-unreached.txt');
+  const unreachedFirst = fixture('fail-app-plan-unreached-stderr-first.txt');
   const ruleUnmatched = fixture('fail-app-plan-rule-unmatched.txt');
   const scriptsFails = fixture('fail-app-plan-scripts-test.txt');
 
@@ -1809,6 +1813,44 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
       expect(statusesOf(log)).toEqual(statusesOf(unreached));
       expect(detailOf(log, 'vitest')).toEqual([UNREACHED]);
       expect(summarizeReviewLog(log).lines.join('\n')).not.toContain('npm :');
+    });
+
+    // gate-select prints the count line to stdout and the unreached line to
+    // stderr, and a log that merges the two streams can put the stderr line
+    // first (fail-app-plan-unreached-stderr-first.txt is the same log with the
+    // two lines swapped). The unreached line then opens the vitest zone itself.
+    describe('with the unreached line ahead of the count line', () => {
+      it('is the same log as fail-app-plan-unreached.txt with the two lines swapped', () => {
+        const lines = unreached.split('\n');
+        const swapped = [...lines];
+        const count = lines.findIndex((l) => l.startsWith('gate-select: 0 of'));
+        swapped[count] = lines[count + 1];
+        swapped[count + 1] = lines[count];
+        expect(unreachedFirst).toBe(swapped.join('\n'));
+        expect(unreachedFirst.indexOf(UNREACHED)).toBeLessThan(
+          unreachedFirst.indexOf('gate-select: 0 of'),
+        );
+      });
+
+      it('fails vitest with the unreached line as its detail, not "no result"', () => {
+        expect(statusesOf(unreachedFirst)).toEqual(expectedStatuses(5, true));
+        expect(detailOf(unreachedFirst, 'vitest')).toEqual([UNREACHED]);
+        expect(summarizeReviewLog(unreachedFirst).ok).toBe(false);
+      });
+
+      it('summarizes to the same lines as the log with the count line first', () => {
+        expect(summarizeReviewLog(unreachedFirst).lines).toEqual(
+          summarizeReviewLog(unreached).lines,
+        );
+      });
+
+      it('reads the line behind the PowerShell npm : prefix the same', () => {
+        const log = prefixed(unreachedFirst, 'no test reaches');
+
+        expect(log).toContain(`npm : ${UNREACHED}`);
+        expect(statusesOf(log)).toEqual(statusesOf(unreachedFirst));
+        expect(detailOf(log, 'vitest')).toEqual([UNREACHED]);
+      });
     });
 
     it('reads a file no test loaded after a run that did pass as a failure of the floor, not of vitest', () => {

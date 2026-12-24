@@ -78,11 +78,13 @@
  * stage it does not know, no plan on record, the message of an error it
  * threw): it ends the run before or without a count line, so it opens the zone
  * too, and is the failure of the Vitest stage whose zone it is in, as is `no
- * test reaches ...`. A `no test reaches` line printed after the stage's totals
- * is the coverage floor's failure instead: the tests passed and the floor
- * check found a file none loaded. `coverage floor: skipped (...)` means no
- * changed file needed coverage: the stage reads `skipped (no changed coverage
- * files)`, which `reviewOk` counts as ok.
+ * test reaches ...`, which opens the zone as well: it is on stderr, and a log
+ * that merges the two streams can print it ahead of the count line. A `no test
+ * reaches` line printed after the stage's totals is the coverage floor's
+ * failure instead: the tests passed and the floor check found a file none
+ * loaded. `coverage floor: skipped (...)` means no changed file needed
+ * coverage: the stage reads `skipped (no changed coverage files)`, which
+ * `reviewOk` counts as ok.
  *
  * The vitest section is mostly pino JSON lines (`{"level":"error",...}`)
  * that tests print on purpose while they exercise error paths. They are test
@@ -168,7 +170,9 @@ const VITEST_COVERAGE_ERROR = /^ERROR: (?:Coverage|Uncovered) /;
 // no test file (before any count line), a stage it does not know, no plan on
 // record, and the message of anything it threw. `no test reaches` is printed by
 // two checks, one before the run (nothing selected for a file that needs
-// coverage) and one after it (a selected file no test loaded).
+// coverage) and one after it (a selected file no test loaded). The first goes
+// to stderr like the failures above, so it opens the stage's zone too: a log
+// that merges the streams can put it ahead of the count line.
 const GATE_SELECT_COUNT = /^gate-select: \d+ of \d+ test files selected\b/;
 const GATE_SELECT_FAILURE =
   /^(?:\S+ : )?gate-select:(?! (?:\d+ of \d+ test files selected|more than half the test files are selected)\b)/;
@@ -231,7 +235,8 @@ const ZONE_STARTS = [
       VITEST_RUN.test(line) ||
       VITEST_FILES.test(line) ||
       GATE_SELECT_COUNT.test(line) ||
-      GATE_SELECT_FAILURE.test(line),
+      GATE_SELECT_FAILURE.test(line) ||
+      GATE_SELECT_UNREACHED.test(line),
   ],
   [ZONE['coverage-floor'], (line) => FLOOR_RESULT.test(line)],
   [ZONE['scripts-vitest'], (line) => STAGE_MARKER.test(line)],

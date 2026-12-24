@@ -1,0 +1,45 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+
+> 0dte-strike-calculator@1.0.0 review
+> node scripts/review-gate.mjs run
+
+review-gate: plan app [vitest+scripts-vitest], 1 changed files since origin/main (merge-base 2fee9bc82); --full runs everything
+
+> 0dte-strike-calculator@1.0.0 type-check
+> tsc --noEmit --incremental --tsBuildInfoFile .cache/tsc/src.tsbuildinfo && tsc --noEmit -p tsconfig.api.json --incremental --tsBuildInfoFile .cache/tsc/api.tsbuildinfo && npm run type-check:scripts
+
+
+> 0dte-strike-calculator@1.0.0 type-check:scripts
+> tsc --noEmit -p tsconfig.scripts.json --incremental --tsBuildInfoFile .cache/tsc/scripts.tsbuildinfo
+
+api/__tests__/alert-thresholds.test.ts 60ms (unchanged) (cached)
+api/__tests__/db-positions.test.ts 5ms (unchanged) (cached)
+api/_lib/max-pain.ts 3ms (unchanged) (cached)
+api/cron/monitor-flow-ratio.ts 8ms (unchanged) (cached)
+e2e/helpers/calculator.ts 3ms (unchanged) (cached)
+scripts/_lib/watch-deploy.mjs 9ms (unchanged) (cached)
+src/components/AppHeader/ControlsRow.tsx 5ms (unchanged) (cached)
+src/hooks/useUpdateAvailable.ts 1ms (unchanged) (cached)
+vite.config.ts 5ms (unchanged) (cached)
+
+vite v7.3.7 building client environment for production...
+transforming...
+✓ 1193 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                  1.35 kB │ gzip:   0.62 kB
+dist/assets/index-BhqKNTso.js                  526.75 kB │ gzip: 147.09 kB │ map: 2,280.95 kB
+✓ built in 4.93s
+
+PWA v1.3.0
+mode      injectManifest
+format:   es
+precache  45 entries (2476.86 KiB)
+files generated
+  dist/sw.js
+build output: OK, first paint loads 4 chunks (index-BhqKNTso.js, vendor-DbZqnTz9.js, sentry-BF9QQEvD.js, vix-data-ByaSlxff.js); no inline scripts; kept out of first paint: react-markdown, lightweight-charts
+no test reaches src/utils/new-helper.ts; the full gate would fail it at 0%
+gate-select: 0 of 914 test files selected (0 by import graph, 0 by rule); coverage on 1 changed files
