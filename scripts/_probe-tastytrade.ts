@@ -41,7 +41,6 @@ import {
   etDateTime,
   fieldListDifferences,
   filledFieldNames,
-  findSymbolMatches,
   FirstEventTracker,
   FirstQualifying,
   fromTimeVerdict,
@@ -58,7 +57,9 @@ import {
   pickSpot,
   redactSecrets,
   RestStopRules,
+  startGapDays,
   subscriptionFrames,
+  summarizeDiscovery,
   valueStats,
   type CandleDepth,
   type CandleRequest,
@@ -67,6 +68,7 @@ import {
   type FeedEvent,
   type FieldListDifference,
   type FieldsByType,
+  type IndexKind,
   type PickedExpiration,
   type SubscriptionEntry,
   type SubscriptionFrame,
@@ -317,7 +319,8 @@ interface DiscoverySummary {
   symbolSearch: { status: number | null; matched: number };
   equity: { status: number | null; matched: number };
   streamerSymbols: string[];
-  isIndex: boolean | null;
+  /** The form's own exact matches; a `conflict` is two sources disagreeing. */
+  indexKind: IndexKind | null;
 }
 
 interface CoverageRow {
@@ -334,10 +337,11 @@ interface IndexDelivery {
   names: Array<{
     name: string;
     /**
-     * Discovery's `is-index` for this name form. False means the equities
-     * endpoint lists it, so its prices are an equity's (TRIN is a Nasdaq stock).
+     * What discovery says this name is. `not-index` means the equities endpoint
+     * lists it, so its prices are a stock's (TRIN is a Nasdaq stock); `conflict`
+     * means two sources disagree.
      */
-    isIndex: boolean | null;
+    indexKind: IndexKind | null;
     delivered: boolean;
     eventCounts: Record<string, number>;
     liveTradeStats: ValueStats | null;
@@ -392,8 +396,8 @@ interface PassAReport {
 interface CandleResult {
   symbol: string;
   logical: string;
-  /** Discovery's `is-index` for the name form; false means an equity's bars. */
-  isIndex: boolean | null;
+  /** What discovery says the name form is; `not-index` means a stock's bars. */
+  indexKind: IndexKind | null;
   period: string;
   row: number;
   /** Approximate once `capped`: an upper bound. */
@@ -406,6 +410,11 @@ interface CandleResult {
   capped: boolean;
   atRequestedStart: boolean;
   requestedBackDays: number;
+  /**
+   * Days from the requested start to the first bar, one decimal, positive when
+   * the first bar is later: a weekend gap is a day or two, a server cap is not.
+   */
+  startGapDays: number | null;
   /** Whole days between the first and last bar, when the depth is a floor. */
   atLeastDays: number | null;
   control: boolean;
@@ -904,6 +913,11 @@ class DxSession {
   streaming = false;
   closed = false;
   closeReason: string | null = null;
+  /**
+   * The last AUTH_STATE the server sent, kept so a state that arrives before
+   * anyone is waiting for it is not lost.
+   */
+  authState: string | null = null;
   private expectedClose = false;
 
   private constructor(private readonly ws: WebSocket) {
@@ -1012,6 +1026,9 @@ class DxSession {
       return;
     }
     recordFrame(frame, receivedMs);
+    if (frame.type === 'AUTH_STATE' && typeof frame.state === 'string') {
+      this.authState = frame.state;
+    }
     for (const waiter of [...this.waiters]) {
       if (waiter.test(frame)) {
         clearTimeout(waiter.timer);
@@ -1047,18 +1064,25 @@ async function openSession(
 ): Promise<DxSession> {
   const next = await DxSession.open(url);
   try {
-    await next.request(
-      {
-        type: 'SETUP',
-        channel: 0,
-        version: '0.1-DXF-JS/0.3.0',
-        keepaliveTimeout: 60,
-        acceptKeepaliveTimeout: 60,
-      },
-      (f) => f.type === 'AUTH_STATE' && f.state === 'UNAUTHORIZED',
-      HANDSHAKE_TIMEOUT_MS,
-      'AUTH_STATE UNAUTHORIZED',
-    );
+    const setup: Frame = {
+      type: 'SETUP',
+      channel: 0,
+      version: '0.1-DXF-JS/0.3.0',
+      keepaliveTimeout: 60,
+      acceptKeepaliveTimeout: 60,
+    };
+    if (next.authState === 'UNAUTHORIZED') {
+      // UNAUTHORIZED already arrived, before any wait could be registered for
+      // it: there is nothing left to wait for, so send SETUP and go on to AUTH.
+      next.send(setup);
+    } else {
+      await next.request(
+        setup,
+        (f) => f.type === 'AUTH_STATE' && f.state === 'UNAUTHORIZED',
+        HANDSHAKE_TIMEOUT_MS,
+        'AUTH_STATE UNAUTHORIZED',
+      );
+    }
     await next.request(
       { type: 'AUTH', channel: 0, token: quoteToken },
       (f) => f.type === 'AUTH_STATE' && f.state === 'AUTHORIZED',
@@ -1240,6 +1264,29 @@ async function sendFrames(
     afterSend?.(frame, lastSentAt);
   }
   return lastSentAt;
+}
+
+/**
+ * A pass that has taken its results ends its channel. The session stops being
+ * "streaming" first, so a close during the clear frame (which can wait up to a
+ * minute for the change budget) or between the passes no longer ends the run
+ * as partial: the next pass finds the closed session and reopens it. A closed
+ * socket gets no clear frame, and a failed one is logged, not thrown, because
+ * the pass is already done.
+ */
+async function endChannel(
+  live: DxSession,
+  channel: number,
+  entryCount: number,
+): Promise<void> {
+  live.streaming = false;
+  if (live.closed) return;
+  const clear = subscriptionFrames(channel, [], MAX_FRAME_BYTES, true);
+  try {
+    await sendFrames(live, clear.frames, () => entryCount);
+  } catch (err) {
+    log(`   could not clear the channel: ${errorText(err)}`);
+  }
 }
 
 function newAnomalyTracker(): {
@@ -1491,23 +1538,22 @@ async function discoverSymbols(plan: Plan): Promise<void> {
         `/instruments/equities/${enc(form)}`,
         { auth: true },
       );
-      const found = [query, symbols, equity].map((r) =>
-        findSymbolMatches(r.body, form),
-      );
-      const isIndexFlags = found
-        .map((f) => f.isIndex)
-        .filter((flag): flag is boolean => flag !== null);
+      const found = summarizeDiscovery(form, [
+        query.body,
+        symbols.body,
+        equity.body,
+      ]);
       const summary: DiscoverySummary = {
         name: logical,
         form,
-        search: { status: query.status, matched: found[0]?.matched ?? 0 },
+        search: { status: query.status, matched: found.matched[0] ?? 0 },
         symbolSearch: {
           status: symbols.status,
-          matched: found[1]?.matched ?? 0,
+          matched: found.matched[1] ?? 0,
         },
-        equity: { status: equity.status, matched: found[2]?.matched ?? 0 },
-        streamerSymbols: [...new Set(found.flatMap((f) => f.streamerSymbols))],
-        isIndex: isIndexFlags.length === 0 ? null : isIndexFlags.some(Boolean),
+        equity: { status: equity.status, matched: found.matched[2] ?? 0 },
+        streamerSymbols: found.streamerSymbols,
+        indexKind: found.indexKind,
       };
       report.discovery.push(summary);
       streamers.push(...summary.streamerSymbols);
@@ -1525,7 +1571,7 @@ async function discoverSymbols(plan: Plan): Promise<void> {
   );
   for (const d of report.discovery) {
     log(
-      `   ${d.form}: search ${d.search.status ?? '-'}/${d.search.matched}, symbols ${d.symbolSearch.status ?? '-'}/${d.symbolSearch.matched}, equities ${d.equity.status ?? '-'}/${d.equity.matched}, is-index ${d.isIndex === null ? 'unknown' : String(d.isIndex)}, streamer symbols: ${d.streamerSymbols.join(', ') || 'none'}`,
+      `   ${d.form}: search ${d.search.status ?? '-'}/${d.search.matched}, symbols ${d.symbolSearch.status ?? '-'}/${d.symbolSearch.matched}, equities ${d.equity.status ?? '-'}/${d.equity.matched}, is-index ${d.indexKind ?? 'unknown'}, streamer symbols: ${d.streamerSymbols.join(', ') || 'none'}`,
     );
   }
 }
@@ -2065,7 +2111,7 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
       logical,
       names: (plan.namesTried[logical] ?? []).map((name) => ({
         name,
-        isIndex: indexFlags.get(name) ?? null,
+        indexKind: indexFlags.get(name) ?? null,
         delivered: delivered.has(name),
         eventCounts: eventCounts.get(name) ?? {},
         liveTradeStats: internalsNames.has(name)
@@ -2128,9 +2174,7 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
   takeResults(false);
   pendingResults.delete('Pass A');
 
-  // End Pass A's subscriptions (through the change budget too).
-  const clear = subscriptionFrames(channel, [], MAX_FRAME_BYTES, true);
-  await sendFrames(live, clear.frames, () => entries.length);
+  await endChannel(live, channel, entries.length);
   passA.budgetWaitMs = budgetWaitMs;
   log('   Pass A done');
   return delivered;
@@ -2299,7 +2343,7 @@ async function runPassB(
       passB.results.push({
         symbol: request.symbol,
         logical: request.logical,
-        isIndex: indexFlags.get(request.name) ?? null,
+        indexKind: indexFlags.get(request.name) ?? null,
         period: request.period,
         row: request.row,
         bars: depth.bars,
@@ -2311,6 +2355,7 @@ async function runPassB(
         capped: depth.capped,
         atRequestedStart: atStart,
         requestedBackDays: Math.round((nowS - request.fromS) / 86_400),
+        startGapDays: startGapDays(depth, request.fromS),
         atLeastDays:
           atStart && depth.earliestMs !== null && depth.latestMs !== null
             ? Math.floor((depth.latestMs - depth.earliestMs) / 86_400_000)
@@ -2354,8 +2399,7 @@ async function runPassB(
   // The data is all in: take the results before the clear frame goes out.
   takeResults(false);
   pendingResults.delete('Pass B');
-  const clear = subscriptionFrames(channel, [], MAX_FRAME_BYTES, true);
-  await sendFrames(live, clear.frames, () => subscriptions.length);
+  await endChannel(live, channel, subscriptions.length);
   log('   Pass B done');
 }
 
@@ -2365,12 +2409,31 @@ const pct = (share: number | null): string =>
   share === null ? 'n/a' : `${(share * 100).toFixed(0)}%`;
 
 /**
- * Marks a name the equities endpoint lists (discovery's is-index is false): a
- * bare internals name such as TRIN is also a Nasdaq stock, and its prices are
- * the equity's, not the index's.
+ * Marks a name discovery does not plainly call an index: a bare internals name
+ * such as TRIN is also a Nasdaq stock, and its prices are the stock's, not the
+ * index's. Printed whenever any exact source says not an index, even when
+ * another says index.
  */
-const equityMarker = (isIndex: boolean | null): string =>
-  isIndex === false ? ' (equities endpoint: not an index)' : '';
+function equityMarker(kind: IndexKind | null): string {
+  if (kind === 'not-index') return ' (equities endpoint: not an index)';
+  if (kind === 'conflict') {
+    return " (discovery sources conflict on whether this is an index: its prices may be a stock's)";
+  }
+  return '';
+}
+
+/** The first bar's distance from the requested start, as printed. */
+function gapText(days: number | null): string {
+  if (days === null) return '';
+  const side = days < 0 ? 'before' : 'after';
+  return (
+    '; first bar ' +
+    Math.abs(days).toFixed(1) +
+    ' days ' +
+    side +
+    ' the requested start'
+  );
+}
 
 function describeStats(stats: ValueStats | null): string {
   return stats
@@ -2500,13 +2563,13 @@ function printReport(): void {
       const names = group.names
         .map(
           (n) =>
-            `${n.name}${equityMarker(n.isIndex)}: ${n.delivered ? 'delivered' : 'nothing'} ${JSON.stringify(n.eventCounts)}`,
+            `${n.name}${equityMarker(n.indexKind)}: ${n.delivered ? 'delivered' : 'nothing'} ${JSON.stringify(n.eventCounts)}`,
         )
         .join('; ');
       log(`   ${group.logical}: ${names}`);
       for (const n of group.names) {
         if (n.liveTradeStats || n.liveQuoteMidStats) {
-          const label = `${n.name}${equityMarker(n.isIndex)}`;
+          const label = `${n.name}${equityMarker(n.indexKind)}`;
           log(
             `      ${label} live trade price: ${describeStats(n.liveTradeStats)}`,
           );
@@ -2555,7 +2618,7 @@ function printReport(): void {
         ? 'complete'
         : `INCOMPLETE (${r.snapshotSnip ? 'snip' : 'no SNAPSHOT_END'})`;
       log(
-        `   ${r.symbol}${equityMarker(r.isIndex)}${r.control ? ' [control]' : ''}: ${depthText}; ${completeness}; ${limit}`,
+        `   ${r.symbol}${equityMarker(r.indexKind)}${r.control ? ' [control]' : ''}: ${depthText}; ${completeness}; ${limit}${gapText(r.startGapDays)}`,
       );
       if (r.sameSymbolAs) {
         log(
@@ -2563,7 +2626,12 @@ function printReport(): void {
         );
       }
       if (r.valueStats) {
-        const kind = r.isIndex === false ? 'equity prices' : 'bar close values';
+        const kind =
+          r.indexKind === 'not-index'
+            ? 'equity prices'
+            : r.indexKind === 'conflict'
+              ? 'bar close values (index or stock: sources conflict)'
+              : 'bar close values';
         log(`      ${kind}: ${describeStats(r.valueStats)}`);
       }
     }
