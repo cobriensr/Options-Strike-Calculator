@@ -390,7 +390,7 @@ Test modules for Tasks 1–6 use the fixture with `from ledger_fakes import ledg
 
   When two secret names share a value, the alphabetically first one names it.
 
-- **`ALLOWED_NAMES`** holds OS and shell names, plus `APP_URL` and `SENTRY_ORG`, whose values the owner ruled public (owner read of Tasks 1–7, 2026-12-23; `PGUSER` and `SIDECAR_URL` stay secret). Adding one is an owner read.
+- **`ALLOWED_NAMES`** holds OS, shell and tool-setting names, plus the app names the owner ruled public, `APP_URL` and `SENTRY_ORG` (owner read of Tasks 1–7, 2026-12-23; `PGUSER` and `SIDECAR_URL` stay secret). Adding one is an owner read.
 
   ```text
   _ PATH PATHEXT PYTHONPATH VIRTUAL_ENV TZ LANG LANGUAGE LC_ALL HOME USERPROFILE USERNAME USER
@@ -424,6 +424,9 @@ Exceptions 1–3 keep "whatever the name" for every other value. Exception 3 exi
   - `test_a_value_is_redacted_from_every_string_and_key_whatever_its_name` (`REDIS_URL`, `KV_URL`, `RECOVERY_TWILIO_CODE`, from both `os.environ` and the env files)
   - `test_values_shorter_than_eight_characters_are_left`
   - `test_allowlisted_names_are_left`
+  - `test_a_name_the_owner_ruled_public_is_left_wherever_it_is_set` — `APP_URL` and `SENTRY_ORG` are left in the environment, in an env file and in lower case; the same value under `DEMO_<name>` is replaced (the control).
+  - `test_a_public_app_value_stays_in_a_record_beside_a_redacted_secret` — the URL and the slug stay in a record next to a redacted `DEMO_API_TOKEN`.
+  - `test_the_other_names_the_owner_weighed_stay_secret` — `PGUSER` and `SIDECAR_URL` are still redacted.
   - `test_a_value_held_by_a_non_secret_name_is_left` — `DEMO_API_TOKEN` (a secret name) and `COMPUTERNAME` hold the same 12-character value: the value is left. Control in the same test: `DEMO_API_TOKEN` alone, with a value no other name holds, is replaced. Without the control the test would pass with rule 2 missing.
   - `test_family_names_are_left_unless_they_carry_a_secret_word` — `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` and `GITHUB_SHA` are left; `CLAUDE_CODE_OAUTH_TOKEN`, `GITHUB_TOKEN` and `RAILWAY_PRIVATE_DOMAIN` are redacted.
   - `test_a_value_that_is_an_existing_path_is_left`
