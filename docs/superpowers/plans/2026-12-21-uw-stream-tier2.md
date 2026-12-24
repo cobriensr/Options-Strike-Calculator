@@ -522,7 +522,8 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
       pooler its Bind can reach another server connection outside a transaction (owner decision 2026-12-23,
       "Bare only when small"; spec, P4 step 2).
 - [ ] **Step 4: Run the uw-stream checks; commit:** `perf(uw-stream): Skip the pool reset and the transaction
-around a one-statement flush`. Full-tier review, then push 16:00–16:45 CT, in the futures break, on the owner's go.
+around a one-statement flush`. Strict-tier review and an owner read (`db.py` writes `ws_option_trades`, which
+      feeds Take-It; ruled 2026-12-23), then push 16:00–16:45 CT, in the futures break, on the owner's go.
 
 ### Task 9 (controller): Measure again and decide Step 3
 

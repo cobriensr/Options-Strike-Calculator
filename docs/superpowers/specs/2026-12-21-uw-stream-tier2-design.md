@@ -612,7 +612,9 @@ ON CONFLICT …`: the same text for every batch size, so asyncpg caches it, and 
 
 ### P4: owner read
 
-No.
+Yes. Ruled 2026-12-23: `db.py` writes `ws_option_trades`, which feeds Take-It, so a change to how it
+writes is an owner read at the Strict tier. Step 2 (Task 8) went through it, and the owner approved
+it on 2026-12-23. Step 3, if it is built, is one too.
 
 ### P4: files
 
@@ -629,7 +631,7 @@ No.
 | 1. S4     | uw-stream               | yes           | Strict             | after 15:00 CT, after the owner's yes                                  |
 | 2. S1     | uw-stream               | no            | Full               | after 15:00 CT                                                         |
 | 3. F1 (b) | Vercel (api/, scripts/) | 3b yes, 3a no | 3a Full, 3b Strict | after the owner's yes; not near 06:00 or 12:00 UTC, when the cron runs |
-| 4. P4     | uw-stream               | no            | Full               | 16:00–16:45 CT (the futures break; owner, 2026-12-22)                  |
+| 4. P4     | uw-stream               | yes           | Strict             | 16:00–16:45 CT (the futures break; owner, 2026-12-22)                  |
 
 - No migration, no new env var, no new table in any phase.
 - The owner gates each phase's push.
