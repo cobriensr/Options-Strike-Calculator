@@ -962,6 +962,22 @@ export function atRequestedStart(
 }
 
 /**
+ * Days from the requested start to the first bar, to one decimal: positive when
+ * the first bar is later. The 4-day tolerance of `atRequestedStart` can hide a
+ * server cap that sits near the request, so the report shows the gap, and a
+ * weekend (a day or two) reads differently from a cap. Null with no bars.
+ */
+export function startGapDays(
+  depth: CandleDepth,
+  requestedFromS: number,
+): number | null {
+  if (depth.earliestMs === null) return null;
+  const days = (depth.earliestMs / 1000 - requestedFromS) / DAY_S;
+  // `+ 0` turns the -0 of a first bar a few minutes early into a plain 0.
+  return Math.round(days * 10) / 10 + 0;
+}
+
+/**
  * The period of a candle symbol in a form both `{=d}` and `{=1d}` share, so an
  * echoed event symbol can be matched to the request that made it: the count 1
  * is dropped and the unit lowercased.
@@ -1143,6 +1159,23 @@ export function etDateTime(ms: number): {
 
 const MAX_FIELD_DEPTH = 6;
 
+/**
+ * What discovery says a name is: an `index`, a `not-index` (the equities
+ * endpoint lists it, so its prices are a stock's), or a `conflict` where two
+ * exact matches disagree.
+ */
+export type IndexKind = 'index' | 'not-index' | 'conflict';
+
+/** Combines two readings of one name; unknown (null) yields to anything. */
+export function mergeIndexKinds(
+  a: IndexKind | null,
+  b: IndexKind | null,
+): IndexKind | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return a === b ? a : 'conflict';
+}
+
 export interface SymbolMatches {
   /** Objects in the body whose `symbol` is the name. */
   matched: number;
@@ -1152,8 +1185,12 @@ export interface SymbolMatches {
    * never become the name's.
    */
   streamerSymbols: string[];
-  /** True if any match says `is-index`, false if only falses, else null. */
-  isIndex: boolean | null;
+  /**
+   * What the `is-index` flags say, read from the objects whose `symbol` is
+   * exactly the form (the case does not matter, a `$` does): `$TRIN` the index
+   * and TRIN the stock are different instruments. Null when none has a flag.
+   */
+  indexKind: IndexKind | null;
 }
 
 /** The discovery fields that name a DXLink symbol (the instruments search lists both). */
@@ -1169,13 +1206,15 @@ const bareSymbol = (symbol: string): string =>
  * What a symbol-discovery response says about one name: how many objects in it
  * have that `symbol` (with or without a `$` prefix, any case), the streamer
  * symbols they list, and whether they flag it an index. Search responses list
- * look-alikes (SPXL for SPX), so only an exact symbol match counts.
+ * look-alikes (SPXL for SPX), so only an exact symbol match counts. The
+ * `is-index` flag is stricter still: see `SymbolMatches.indexKind`.
  */
 export function findSymbolMatches(body: unknown, name: string): SymbolMatches {
   const wanted = bareSymbol(name);
+  const wantedForm = name.toUpperCase();
   const streamers = new Set<string>();
   let matched = 0;
-  let isIndex: boolean | null = null;
+  let indexKind: IndexKind | null = null;
   const walk = (node: unknown, depth: number): void => {
     if (depth > MAX_FIELD_DEPTH) return;
     if (Array.isArray(node)) {
@@ -1193,41 +1232,82 @@ export function findSymbolMatches(body: unknown, name: string): SymbolMatches {
         }
       }
       const flag = node['is-index'];
-      if (typeof flag === 'boolean') isIndex = (isIndex ?? false) || flag;
+      if (typeof flag === 'boolean' && symbol.toUpperCase() === wantedForm) {
+        indexKind = mergeIndexKinds(indexKind, flag ? 'index' : 'not-index');
+      }
     }
     for (const child of Object.values(node)) walk(child, depth + 1);
   };
   walk(body, 0);
-  return { matched, streamerSymbols: [...streamers], isIndex };
+  return { matched, streamerSymbols: [...streamers], indexKind };
+}
+
+/** What the discovery endpoints together said about one name form. */
+export interface FormDiscovery {
+  /** Per body, in the order given: how many objects named the form. */
+  matched: number[];
+  /** Every distinct streamer symbol the matches listed. */
+  streamerSymbols: string[];
+  /**
+   * The `is-index` readings of all the bodies, merged: an exact match on the
+   * equities endpoint that says false, next to another that says true, is a
+   * `conflict`, not an index.
+   */
+  indexKind: IndexKind | null;
+}
+
+/** Reads the bodies the discovery endpoints returned for one name form. */
+export function summarizeDiscovery(
+  form: string,
+  bodies: readonly unknown[],
+): FormDiscovery {
+  const found = bodies.map((body) => findSymbolMatches(body, form));
+  return {
+    matched: found.map((f) => f.matched),
+    streamerSymbols: [...new Set(found.flatMap((f) => f.streamerSymbols))],
+    indexKind: found.reduce<IndexKind | null>(
+      (kind, f) => mergeIndexKinds(kind, f.indexKind),
+      null,
+    ),
+  };
 }
 
 /** What symbol discovery said about one name form. */
 export interface NameFlagRow {
   /** The form searched for: bare or `$`-prefixed. */
   form: string;
-  /** The streamer symbols its exact matches listed. */
+  /** The streamer symbols its matches listed. */
   streamerSymbols: readonly string[];
-  /** The discovery `is-index` flag: null when no match carried one. */
-  isIndex: boolean | null;
+  /** What the form's own exact matches said: null when none had a flag. */
+  indexKind: IndexKind | null;
 }
 
 /**
- * The `is-index` flag per name the probe subscribes to: each searched form and
- * each streamer symbol discovery listed for it. Where rows disagree, a row
- * that says index wins, and a flag beats unknown. A bare internals name such
- * as TRIN can be a listed equity, and the report marks those so their prices
- * are not read as the index's.
+ * What discovery says about each name the probe subscribes to. A searched form
+ * is read from its own row alone, so the stock TRIN is not made an index by
+ * the `$TRIN` index that its search also listed. A streamer symbol that is not
+ * a form with a flag takes the merged reading of the rows that listed it
+ * (disagreeing rows give a `conflict`, a flag beats unknown). The report marks
+ * a name that is not, or may not be, an index, so a stock's prices are not read
+ * as the index's.
  */
 export function nameIndexFlags(
   rows: readonly NameFlagRow[],
-): Map<string, boolean | null> {
-  const flags = new Map<string, boolean | null>();
+): Map<string, IndexKind | null> {
+  const flags = new Map<string, IndexKind | null>();
   for (const row of rows) {
-    for (const name of [row.form, ...row.streamerSymbols]) {
-      const before = flags.get(name);
-      if (before === undefined || before === null || row.isIndex === true) {
-        flags.set(name, row.isIndex);
-      }
+    flags.set(
+      row.form,
+      mergeIndexKinds(flags.get(row.form) ?? null, row.indexKind),
+    );
+  }
+  const flaggedForms = new Set(
+    [...flags].filter(([, kind]) => kind !== null).map(([name]) => name),
+  );
+  for (const row of rows) {
+    for (const name of row.streamerSymbols) {
+      if (flaggedForms.has(name)) continue;
+      flags.set(name, mergeIndexKinds(flags.get(name) ?? null, row.indexKind));
     }
   }
   return flags;

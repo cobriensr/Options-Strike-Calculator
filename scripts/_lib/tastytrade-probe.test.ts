@@ -28,6 +28,7 @@ import {
   maskOptionSymbols,
   medianUpdatesPerMinute,
   mergeFeedConfig,
+  mergeIndexKinds,
   nameIndexFlags,
   normalizeCandleSymbol,
   occRoot,
@@ -37,7 +38,9 @@ import {
   pickSpot,
   redactSecrets,
   RestStopRules,
+  startGapDays,
   subscriptionFrames,
+  summarizeDiscovery,
   valueStats,
   type CandleDepth,
   type CandleLike,
@@ -1418,6 +1421,31 @@ describe('atRequestedStart', () => {
   });
 });
 
+describe('startGapDays', () => {
+  const FROM_S = 1_700_000_000;
+  const DAY_S = 86_400;
+  const gap = (earliestMs: number) =>
+    startGapDays(depthOf({ bars: 5, earliestMs }), FROM_S);
+
+  it.each([
+    ['at the start', 0, 0],
+    ['two days after', 2 * DAY_S, 2],
+    ['a weekend and a bit after', 2 * DAY_S + 0.5 * DAY_S, 2.5],
+    ['a day and a quarter after', 1.26 * DAY_S, 1.3],
+    ['three days before', -3 * DAY_S, -3],
+  ])('is the first bar %s, in days to one decimal', (_label, offsetS, days) => {
+    expect(gap((FROM_S + offsetS) * 1000)).toBe(days);
+  });
+
+  it('is a plain zero, not a negative zero, for a first bar a few minutes early', () => {
+    expect(gap((FROM_S - 240) * 1000)).toBe(0);
+  });
+
+  it('is null when there are no bars', () => {
+    expect(startGapDays(depthOf({}), FROM_S)).toBeNull();
+  });
+});
+
 describe('redactSecrets', () => {
   const SECRET = 'sk-live-0123456789';
 
@@ -1677,7 +1705,7 @@ describe('findSymbolMatches', () => {
     expect(findSymbolMatches(body, 'SPX')).toEqual({
       matched: 2,
       streamerSymbols: ['SPX', 'SPX.X'],
-      isIndex: true,
+      indexKind: 'index',
     });
   });
 
@@ -1710,7 +1738,7 @@ describe('findSymbolMatches', () => {
     expect(findSymbolMatches(body, 'SPX')).toEqual({
       matched: 3,
       streamerSymbols: ['SPX', 'SPX.X'],
-      isIndex: null,
+      indexKind: null,
     });
   });
 
@@ -1728,38 +1756,164 @@ describe('findSymbolMatches', () => {
     expect(findSymbolMatches(body, 'vix').matched).toBe(1);
   });
 
-  it('reads is-index false when no match says true', () => {
+  it('reads is-index false as not an index', () => {
     const body = { data: [{ symbol: 'ABC', 'is-index': false }] };
     expect(findSymbolMatches(body, 'ABC')).toEqual({
       matched: 1,
       streamerSymbols: [],
-      isIndex: false,
+      indexKind: 'not-index',
     });
   });
 
+  it('takes is-index only from an item whose symbol is exactly the form: the $ counts, the case does not', () => {
+    const body = {
+      data: [
+        { symbol: '$TRIN', 'is-index': true, 'streamer-symbol': '$TRIN' },
+        { symbol: 'TRIN', 'is-index': false, 'streamer-symbol': 'TRIN' },
+      ],
+    };
+    // Both items match by name, so both streamer symbols are listed, but each
+    // form reads the flag of its own item alone.
+    expect(findSymbolMatches(body, 'TRIN')).toEqual({
+      matched: 2,
+      streamerSymbols: ['$TRIN', 'TRIN'],
+      indexKind: 'not-index',
+    });
+    expect(findSymbolMatches(body, '$TRIN').indexKind).toBe('index');
+    expect(findSymbolMatches(body, 'trin').indexKind).toBe('not-index');
+  });
+
+  it('leaves is-index unknown when only a $-prefixed look-alike of the form carries it', () => {
+    const body = { data: { symbol: '$TRIN', 'is-index': true } };
+    const read = findSymbolMatches(body, 'TRIN');
+    expect(read.matched).toBe(1);
+    expect(read.indexKind).toBeNull();
+  });
+
+  it('reads exact items that disagree on is-index as a conflict', () => {
+    const body = {
+      data: [
+        { symbol: 'XYZ', 'is-index': true },
+        { symbol: 'XYZ', 'is-index': false },
+      ],
+    };
+    expect(findSymbolMatches(body, 'XYZ').indexKind).toBe('conflict');
+  });
+
   it('returns nothing for no match or a body that is not an object', () => {
-    const none = { matched: 0, streamerSymbols: [], isIndex: null };
+    const none = { matched: 0, streamerSymbols: [], indexKind: null };
     expect(findSymbolMatches({ data: { items: [] } }, 'SPX')).toEqual(none);
     expect(findSymbolMatches(null, 'SPX')).toEqual(none);
     expect(findSymbolMatches('SPX', 'SPX')).toEqual(none);
   });
 });
 
+describe('mergeIndexKinds', () => {
+  it.each([
+    [null, null, null],
+    [null, 'index', 'index'],
+    ['not-index', null, 'not-index'],
+    ['index', 'index', 'index'],
+    ['not-index', 'not-index', 'not-index'],
+    ['index', 'not-index', 'conflict'],
+    ['not-index', 'index', 'conflict'],
+    ['conflict', 'index', 'conflict'],
+    ['conflict', null, 'conflict'],
+    [null, 'conflict', 'conflict'],
+  ] as const)('%s with %s gives %s', (a, b, expected) => {
+    expect(mergeIndexKinds(a, b)).toBe(expected);
+  });
+});
+
+describe('summarizeDiscovery', () => {
+  // What the three discovery endpoints say about the form TRIN: the index
+  // search lists the $TRIN index, the symbol search names TRIN, and the equities
+  // endpoint returns the Nasdaq stock TRIN. The index and the stock are two
+  // different instruments with prices on different scales.
+  const indexSearch = {
+    data: {
+      items: [
+        { symbol: '$TRIN', 'is-index': true, 'streamer-symbol': '$TRIN' },
+      ],
+    },
+  };
+  const symbolSearch = { data: [{ symbol: 'TRIN' }] };
+  const equities = {
+    data: { symbol: 'TRIN', 'is-index': false, 'streamer-symbol': 'TRIN' },
+  };
+
+  it('reads the bare form from its own exact match, the stock, though the index search lists $TRIN as an index', () => {
+    const bare = summarizeDiscovery('TRIN', [
+      indexSearch,
+      symbolSearch,
+      equities,
+    ]);
+    expect(bare).toEqual({
+      matched: [1, 1, 1],
+      streamerSymbols: ['$TRIN', 'TRIN'],
+      indexKind: 'not-index',
+    });
+  });
+
+  it('reads the $ form as the index', () => {
+    const dollar = summarizeDiscovery('$TRIN', [
+      indexSearch,
+      { data: [{ symbol: '$TRIN' }] },
+      { error: { code: 'not_found' } },
+    ]);
+    expect(dollar.indexKind).toBe('index');
+    expect(dollar.matched).toEqual([1, 1, 0]);
+  });
+
+  it('marks the stock and not the index when the name flags are built from both rows', () => {
+    const bare = summarizeDiscovery('TRIN', [
+      indexSearch,
+      symbolSearch,
+      equities,
+    ]);
+    const dollar = summarizeDiscovery('$TRIN', [
+      indexSearch,
+      { data: [{ symbol: '$TRIN' }] },
+      null,
+    ]);
+    const flags = nameIndexFlags([
+      { form: 'TRIN', ...bare },
+      { form: '$TRIN', ...dollar },
+    ]);
+    expect(flags.get('TRIN')).toBe('not-index');
+    expect(flags.get('$TRIN')).toBe('index');
+  });
+
+  it('reports a conflict when two exact sources disagree about the same form', () => {
+    const search = { data: { items: [{ symbol: 'TRIN', 'is-index': true }] } };
+    const read = summarizeDiscovery('TRIN', [search, null, equities]);
+    expect(read.indexKind).toBe('conflict');
+  });
+
+  it('is unknown, with nothing matched, when no endpoint knows the form', () => {
+    expect(summarizeDiscovery('NOPE', [null, { data: [] }, {}])).toEqual({
+      matched: [0, 0, 0],
+      streamerSymbols: [],
+      indexKind: null,
+    });
+  });
+});
+
 describe('nameIndexFlags', () => {
   const row = (
     form: string,
-    isIndex: boolean | null,
+    indexKind: 'index' | 'not-index' | 'conflict' | null,
     streamerSymbols: string[] = [],
-  ) => ({ form, streamerSymbols, isIndex });
+  ) => ({ form, streamerSymbols, indexKind });
 
-  it('files a name form, and each streamer symbol it listed, under the row isIndex', () => {
+  it('files a name form, and each streamer symbol it listed, under the row kind', () => {
     const flags = nameIndexFlags([
-      row('SPX', true, ['SPX', 'SPX.X']),
-      row('TRIN', false, ['TRIN']),
+      row('SPX', 'index', ['SPX', 'SPX.X']),
+      row('TRIN', 'not-index', ['TRIN']),
     ]);
-    expect(flags.get('SPX')).toBe(true);
-    expect(flags.get('SPX.X')).toBe(true);
-    expect(flags.get('TRIN')).toBe(false);
+    expect(flags.get('SPX')).toBe('index');
+    expect(flags.get('SPX.X')).toBe('index');
+    expect(flags.get('TRIN')).toBe('not-index');
   });
 
   it('leaves a form with no is-index flag unknown, and a name nobody listed absent', () => {
@@ -1768,15 +1922,38 @@ describe('nameIndexFlags', () => {
     expect(flags.has('TRIN')).toBe(false);
   });
 
-  it('lets any row that says index win, and any row that says a flag beat unknown', () => {
+  it("lets a form's own row speak for the form, whatever another row says about it as a streamer symbol", () => {
     const flags = nameIndexFlags([
-      row('VIX', false, ['VIX.X']),
-      row('$VIX', true, ['VIX.X']),
-      row('NDX', null, ['NDX.X']),
-      row('$NDX', false, ['NDX.X']),
+      row('TRIN', 'not-index', ['$TRIN', 'TRIN']),
+      row('$TRIN', 'index', ['$TRIN']),
     ]);
-    expect(flags.get('VIX.X')).toBe(true);
-    expect(flags.get('NDX.X')).toBe(false);
+    expect(flags.get('TRIN')).toBe('not-index');
+    expect(flags.get('$TRIN')).toBe('index');
+  });
+
+  it('lets a flag beat unknown for a streamer symbol, and rows that disagree conflict', () => {
+    const flags = nameIndexFlags([
+      row('VIX', 'index', ['VIX.X']),
+      row('$VIX', 'index', ['VIX.X']),
+      row('NDX', null, ['NDX.X']),
+      row('$NDX', 'not-index', ['NDX.X']),
+      row('RUT', 'index', ['RUT.X']),
+      row('$RUT', 'not-index', ['RUT.X']),
+    ]);
+    expect(flags.get('VIX.X')).toBe('index');
+    expect(flags.get('NDX.X')).toBe('not-index');
+    expect(flags.get('RUT.X')).toBe('conflict');
+  });
+
+  it("uses a streamer symbol's own form row when it has a flag, and falls back to the listing rows when it has none", () => {
+    const flags = nameIndexFlags([
+      row('SPX', 'index', ['SPX']),
+      row('XSP', null, ['SPX']),
+      row('ZZZ', null, []),
+      row('YYY', 'not-index', ['ZZZ']),
+    ]);
+    expect(flags.get('SPX')).toBe('index');
+    expect(flags.get('ZZZ')).toBe('not-index');
   });
 });
 
