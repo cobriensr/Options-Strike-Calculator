@@ -2684,7 +2684,7 @@ export async function buildLookup(
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
 4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments` on the dividend block's good records, with today's date.
 5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
-6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 4 adds the chain's as-of time.
+6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 5 replaces it with a hash of the `StockInputs` the lookup returns, without the option chain, and writes that object to R2 (design spec, "Claude pipeline", 2026-12-23); the chain stays in Redis, and its as-of time travels beside it.
 
 **The failure split** (spec "When a source fails"):
 
