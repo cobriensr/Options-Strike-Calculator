@@ -639,18 +639,7 @@ def _run_main(
 
 
 def test_main_saves_a_chi_squared_with_no_grade(monkeypatch, capsys, ledger_store):
-    from research_ledger.ledger import Run
-
-    # Nothing observes a date, so the window is null with or without the call:
-    # only a spy shows the load was declared undated.
-    declared = []
-    real = Run.observe_all_history
-
-    def spy(self):
-        declared.append(self.run_id)
-        real(self)
-
-    monkeypatch.setattr(Run, "observe_all_history", spy)
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
     saved, out = _run_main(monkeypatch, capsys, _make_main_frame())
 
@@ -708,6 +697,49 @@ def test_main_keeps_the_three_plots_it_wrote_with_plot(
     assert {kept["name"] for kept in finish["attachments"]} == _PLOT_NAMES
     for kept in finish["attachments"]:
         assert kept["size"] == (tmp_path / "plots" / kept["name"]).stat().st_size
+
+
+@pytest.mark.parametrize(
+    ("fails_on", "kept"),
+    [
+        (2, {"clusters_pca.png"}),
+        (3, {"clusters_pca.png", "clusters_heatmap.png"}),
+    ],
+    ids=["heatmap-fails", "transitions-fail"],
+)
+def test_main_keeps_the_plots_it_drew_before_one_failed(
+    monkeypatch, capsys, tmp_path, ledger_store, fails_on, kept
+):
+    from matplotlib.figure import Figure
+
+    import clustering
+
+    monkeypatch.setattr(clustering, "ML_ROOT", tmp_path)
+    real_savefig = Figure.savefig
+    saves = []
+
+    def savefig(self, *args, **kwargs):
+        saves.append(args[0])
+        if len(saves) == fails_on:
+            raise OSError("no space left on device")
+        return real_savefig(self, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", savefig)
+
+    with pytest.raises(OSError, match="no space left on device"):
+        _run_main(monkeypatch, capsys, _make_main_frame(), ("--plot",))
+
+    [(_, finish)] = ledger_fakes.runs(ledger_store.client, "clustering")
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "OSError",
+        "message": "no space left on device",
+    }
+    # The plots drawn before the failing one are kept, and no metric is recorded
+    # for a run that did not finish.
+    assert {item["name"] for item in finish["attachments"]} == kept
+    assert finish["metrics"] == {}
+    assert len(finish["variants"]) == 5
 
 
 def test_main_records_the_forced_k_and_still_every_k_it_fitted(
@@ -790,12 +822,13 @@ def _is_png(path) -> bool:
     return path.read_bytes().startswith(b"\x89PNG")
 
 
-def test_save_plots_returns_the_three_files_it_wrote(plot_root):
+def test_save_plots_tells_of_the_three_files_it_wrote(plot_root, capsys):
     import clustering
 
     X_pca, labels, df = _plot_inputs()
+    written: list = []
 
-    written = clustering.save_plots(X_pca, labels, 2, df)
+    clustering.save_plots(X_pca, labels, 2, df, written.append)
 
     assert written == [
         plot_root / "clusters_pca.png",
@@ -803,6 +836,21 @@ def test_save_plots_returns_the_three_files_it_wrote(plot_root):
         plot_root / "cluster_transitions.png",
     ]
     assert all(_is_png(path) for path in written)
+    # Each "Saved:" line names the file where it really went, not ml/plots.
+    out = capsys.readouterr().out
+    for path in written:
+        assert f"Saved: {path}" in out
+    assert "ml/plots" not in out
+
+
+def test_save_plots_draws_without_a_callback(plot_root):
+    import clustering
+
+    X_pca, labels, df = _plot_inputs()
+
+    assert clustering.save_plots(X_pca, labels, 2, df) is None
+
+    assert sorted(path.name for path in plot_root.iterdir()) == sorted(_PLOT_NAMES)
 
 
 def test_save_plots_leaves_out_a_heatmap_with_no_summary_column(plot_root):
@@ -810,8 +858,9 @@ def test_save_plots_leaves_out_a_heatmap_with_no_summary_column(plot_root):
 
     X_pca, labels, df = _plot_inputs()
     bare = pd.DataFrame({"unrelated": np.arange(len(df))}, index=df.index)
+    written: list = []
 
-    written = clustering.save_plots(X_pca, labels, 2, bare)
+    clustering.save_plots(X_pca, labels, 2, bare, written.append)
 
     assert written == [
         plot_root / "clusters_pca.png",
@@ -824,8 +873,9 @@ def test_save_plots_leaves_out_the_transitions_of_fewer_than_five_days(plot_root
     import clustering
 
     X_pca, labels, df = _plot_inputs(4)
+    written: list = []
 
-    written = clustering.save_plots(X_pca, labels, 2, df)
+    clustering.save_plots(X_pca, labels, 2, df, written.append)
 
     assert written == [
         plot_root / "clusters_pca.png",
@@ -834,7 +884,7 @@ def test_save_plots_leaves_out_the_transitions_of_fewer_than_five_days(plot_root
     assert not (plot_root / "cluster_transitions.png").exists()
 
 
-def test_save_plots_returns_nothing_when_matplotlib_is_missing(
+def test_save_plots_tells_of_nothing_when_matplotlib_is_missing(
     plot_root, monkeypatch, capsys
 ):
     import sys
@@ -843,20 +893,24 @@ def test_save_plots_returns_nothing_when_matplotlib_is_missing(
 
     X_pca, labels, df = _plot_inputs()
     monkeypatch.setitem(sys.modules, "matplotlib", None)
+    written: list = []
 
-    assert clustering.save_plots(X_pca, labels, 2, df) == []
+    clustering.save_plots(X_pca, labels, 2, df, written.append)
 
+    assert written == []
     assert "matplotlib not available, skipping plots" in capsys.readouterr().out
     assert not plot_root.exists()
 
 
-def test_plot_cluster_transitions_returns_the_path_it_saved(tmp_path):
+def test_plot_cluster_transitions_returns_the_path_it_saved(tmp_path, capsys):
     import clustering
 
     path = clustering.plot_cluster_transitions(tmp_path, np.arange(12) % 3, 3)
 
     assert path == tmp_path / "cluster_transitions.png"
     assert _is_png(path)
+    # The line names the file where it went, not ml/plots.
+    assert f"Saved: {path}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

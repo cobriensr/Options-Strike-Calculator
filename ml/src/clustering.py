@@ -14,6 +14,7 @@ Requires: pip install psycopg2-binary pandas scikit-learn matplotlib
 
 import argparse
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 try:
@@ -801,20 +802,30 @@ def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> Path
     fig.tight_layout()
     out_path = plot_dir / "cluster_transitions.png"
     fig.savefig(out_path, dpi=150)
-    print("  Saved: ml/plots/cluster_transitions.png")
+    print(f"  Saved: {out_path}")
     plt.close(fig)
     return out_path
 
 
+def _discard(path: Path) -> None:
+    """The default `on_saved` of `save_plots`: the caller wants no word of each file."""
+
+
 def save_plots(
-    X_pca: np.ndarray, labels: np.ndarray, k: int, df: pd.DataFrame
-) -> list[Path]:
+    X_pca: np.ndarray,
+    labels: np.ndarray,
+    k: int,
+    df: pd.DataFrame,
+    on_saved: Callable[[Path], None] = _discard,
+) -> None:
     """Save PCA scatter plot and cluster summary.
 
-    Returns the paths of the PNGs it wrote this call, in the order it drew them
-    (the folder may hold older ones it did not touch): the scatter always, the
-    heatmap when `df` has a summary column, the transitions when
-    `plot_cluster_transitions` draws them. Empty when matplotlib is missing.
+    Calls `on_saved(path)` for each PNG right after writing it, in the order it
+    draws them (the folder may hold older ones it does not touch): the scatter
+    always, the heatmap when `df` has a summary column, the transitions when
+    `plot_cluster_transitions` draws them. Nothing is called when matplotlib is
+    missing. A caller that keeps each file as it is told of it keeps the earlier
+    plots when a later one raises.
     """
     try:
         import matplotlib
@@ -823,7 +834,7 @@ def save_plots(
         import matplotlib.pyplot as plt
     except ImportError:
         print("  matplotlib not available, skipping plots")
-        return []
+        return
 
     plot_dir = ML_ROOT / "plots"
     plot_dir.mkdir(exist_ok=True)
@@ -869,8 +880,8 @@ def save_plots(
     fig.tight_layout()
     pca_path = plot_dir / "clusters_pca.png"
     fig.savefig(pca_path, dpi=150)
-    written = [pca_path]
-    print("\n  Saved: ml/plots/clusters_pca.png")
+    print(f"\n  Saved: {pca_path}")
+    on_saved(pca_path)
 
     # Cluster feature heatmap
     df_c = df.copy()
@@ -904,16 +915,15 @@ def save_plots(
         fig2.tight_layout()
         heatmap_path = plot_dir / "clusters_heatmap.png"
         fig2.savefig(heatmap_path, dpi=150)
-        written.append(heatmap_path)
-        print("  Saved: ml/plots/clusters_heatmap.png")
+        print(f"  Saved: {heatmap_path}")
+        on_saved(heatmap_path)
 
     # Cluster transition matrix
     transitions = plot_cluster_transitions(plot_dir, labels, k)
     if transitions is not None:
-        written.append(transitions)
+        on_saved(transitions)
 
     plt.close("all")
-    return written
 
 
 # ── Main ─────────────────────────────────────────────────────
@@ -1085,10 +1095,10 @@ def run_study(args: argparse.Namespace, run: Run) -> None:
     # Plots
     if args.plot:
         print("\nGenerating plots ...")
-        # Attach what this call wrote, not the folder's PNGs: an older run may
-        # have left one the call did not redraw.
-        for plot in save_plots(X_pca, best_labels, best_k, df):
-            run.attach(plot)
+        # Keep each file as it is written, so a plot that fails keeps the ones
+        # before it, and never the folder's PNGs: an older run may have left one
+        # that this call did not redraw.
+        save_plots(X_pca, best_labels, best_k, df, run.attach)
 
     # Summary
     print(f"\n{'=' * 70}")
