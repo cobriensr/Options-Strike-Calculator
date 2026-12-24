@@ -219,6 +219,9 @@
     "scripts/_lib/ct-clock.ts",
     "scripts/_lib/ct-clock.test.ts",
     "scripts/_probe-stocks-uw-schwab.ts",
-    "scripts/_probe-stocks-sec-1a.ts"
+    "scripts/_probe-stocks-sec-1a.ts",
+    "scripts/_lib/tastytrade-probe.ts",
+    "scripts/_lib/tastytrade-probe.test.ts",
+    "scripts/_probe-tastytrade.ts"
   ]
 }
