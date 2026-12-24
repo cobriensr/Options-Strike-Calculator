@@ -57,7 +57,7 @@ import os
 import re
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -255,6 +255,25 @@ def csv_days(csv_path: Path) -> tuple[date, date]:
     if first is None or last is None:
         sys.exit(f"{csv_path.name} has no rows, so there are no days to read.")
     return first, last
+
+
+def export_bucket_times(alert_ids: Iterable[int | str], csv_name: str) -> list[datetime]:
+    """The bucket start of each export alert id, `<chain>@<epoch seconds>`, as an aware UTC
+    datetime. The outcomes rows the analyze scripts keep carry no date; the epoch in an id is when
+    the alert's bucket began, so these are the days the CSV's paths cover.
+
+    `alert_id_reader` takes any digits after the `@`, so an epoch can be no date at all: that is a
+    named exit (the CSV and the id, never the error's own text, which can carry other values)."""
+    times = []
+    for alert_id in alert_ids:
+        try:
+            times.append(datetime.fromtimestamp(int(str(alert_id).rpartition("@")[2]), UTC))
+        except (OverflowError, OSError, ValueError):
+            sys.exit(
+                f"{csv_name} has an alert_id whose epoch is not a date: {alert_id!r} "
+                "(<chain>@<epoch seconds>)."
+            )
+    return times
 
 
 # --- The method banner of the generated reports -----------------------------------------------

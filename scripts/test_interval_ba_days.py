@@ -266,6 +266,42 @@ def test_a_csv_with_no_rows_has_no_days_to_read(tmp_path: Path):
         days.csv_days(path)
 
 
+def test_an_export_id_gives_the_bucket_start_in_its_epoch_as_an_aware_utc_instant():
+    # The paths dict the analyze scripts hold: the ids are its keys.
+    paths = {
+        "SPXW261117C06700000@1790000000": {15: 0.1},
+        "SPY261117P00600000@1763388300": {15: 0.2},
+    }
+
+    assert days.export_bucket_times(paths, "o.csv") == [
+        datetime(2026, 9, 21, 14, 13, 20, tzinfo=UTC),
+        datetime(2025, 11, 17, 14, 5, tzinfo=UTC),
+    ]
+
+
+def test_no_ids_give_no_times():
+    assert days.export_bucket_times({}, "o.csv") == []
+
+
+@pytest.mark.parametrize(
+    "epoch",
+    [
+        pytest.param("9" * 30, id="past_what_a_time_t_holds"),
+        pytest.param("99999999999999", id="past_the_year_9999"),
+        pytest.param("253402300800", id="the_second_after_the_year_9999"),
+    ],
+)
+def test_an_epoch_that_is_no_date_exits_naming_the_csv_and_the_id_not_the_error(epoch: str):
+    bad = f"SPXW261117C06700000@{epoch}"
+
+    with pytest.raises(SystemExit) as stopped:
+        days.export_bucket_times({"SPXW261117C06700000@1790000000": {}, bad: {}}, "o.csv")
+
+    assert stopped.value.code == (
+        f"o.csv has an alert_id whose epoch is not a date: {bad!r} (<chain>@<epoch seconds>)."
+    )
+
+
 # --- the banner -------------------------------------------------------------------------------
 
 
