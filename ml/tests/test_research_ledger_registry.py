@@ -1,10 +1,9 @@
 """The study registry: the slugs `research_run` accepts, and the checks each entry passes.
 
-`registry.STUDIES` is empty until the first study is wired, so a check run only on
-the real registry would pass with nothing to check. Each check below is a plain
-function over one `Study` (or over the mapping), proven on a good entry and on a
-bad one built here, and then run on every real entry, so each later entry is held
-to it from the commit that adds it.
+Each check below is a plain function over one `Study` (or over the mapping), proven
+on a good entry and on a bad one built here, and then run on every real entry in
+`registry.STUDIES`, so each later entry is held to every check from the commit that
+adds it.
 
 Every slug, path and Makefile line here is made up. The one real file read is
 `ml/Makefile`, for the real entries.

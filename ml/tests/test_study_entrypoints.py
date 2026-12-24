@@ -14,9 +14,9 @@ A file case is dropped only when the same study lists the file's `src.` name (it
 path under `ml/`, `/` to `.`, `.py` dropped): the module case covers it. Listing
 the bare name, or the package a `__main__.py` sits in, leaves the file case.
 
-`registry.STUDIES` is empty until Task 8 wires the first study, so the parametrized
-test below collects no cases until then. The self-tests prove the probe and the
-case list on made-up input.
+The parametrized test below collects one case per entry file or module name of every
+study in `registry.STUDIES`, so each study wired later is probed from the commit that
+adds it. The self-tests prove the probe and the case list on made-up input.
 
 The last tests check `capture_pin_goldens.py`, which runs `pin_analysis.main()` on
 an old commit outside pytest and so gets no conftest ledger fake. It is never run

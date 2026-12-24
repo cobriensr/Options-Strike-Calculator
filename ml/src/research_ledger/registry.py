@@ -6,7 +6,7 @@ the `ml/Makefile` targets whose recipe runs one of those files. `research_run` a
 `scheduled_run` call `require_registered` right after the slug check, so a slug
 with no entry raises before a secret is read, a store is opened or a lock canary
 is written. The commit that wires a study adds its entry, with the study file and
-its tests. `STUDIES` starts empty.
+its tests. `STUDIES` holds one entry per wired study.
 
 The registry's own tests check every entry: the slug matches `STUDY_SLUG_RE` and
 its key, each entry file exists and belongs to one study, each module name maps to
