@@ -41,7 +41,7 @@ precache  45 entries (2476.86 KiB)
 files generated
   dist/sw.js
 build output: OK, first paint loads 4 chunks (index-BhqKNTso.js, vendor-DbZqnTz9.js, sentry-BF9QQEvD.js, vix-data-ByaSlxff.js); no inline scripts; kept out of first paint: react-markdown, lightweight-charts
-gate-select: 11 of 914 test files selected (9 by import graph, 2 by rule); coverage on 1 changed files
+gate-select: 13 of 914 test files selected (11 by import graph, 2 by rule); coverage on 1 changed files
 
  RUN  v4.1.12 /repo
       Coverage enabled with v8
@@ -49,8 +49,8 @@ gate-select: 11 of 914 test files selected (9 by import graph, 2 by rule); cover
 {"level":"info","time":1793779485653,"model":"claude-opus-4-7","mode":"entry","input":100,"output":200,"cache_write":0,"cache_read":0,"msg":"analyze usage"}
 {"level":"warn","time":1793779594342,"msg":"Redis not configured — operations will fail at runtime"}
 
- Test Files  11 passed (11)
-      Tests  1270 passed (1270)
+ Test Files  13 passed (13)
+      Tests  1356 passed (1356)
    Start at  02:04:25
    Duration  7.17s (transform 2.19s, setup 379ms, import 11.47s, tests 12.65s, environment 1ms)
 

@@ -31,15 +31,21 @@
  * Vitest's own banner and totals (no marker, so the scripts zone stays shut).
  * The four new ones were built from pass.txt.
  *
- * pass-app-plan, pass-app-plan-floor-skipped, fail-app-plan-unreached,
+ * pass-app-plan, pass-app-plan-floor-skipped,
+ * pass-app-plan-floor-skipped-tests-ran, fail-app-plan-unreached,
  * fail-app-plan-unreached-stderr-first, fail-app-plan-rule-unmatched and
  * fail-app-plan-scripts-test are logs of an `app [vitest+scripts-vitest]` plan,
  * whose chain runs `gate-select` for each Vitest config. They were made by
  * hand, in the shape of the real logs and of a `gate-select` run measured over
- * the repo, since no app chain had run when they were written (Task 3.4 checks
- * them against the first real one). The stderr-first one is
- * fail-app-plan-unreached with its last two lines swapped, as a log that
- * merges the two streams may print them.
+ * the repo, and then checked against two timed app gates of 2026-12-24.
+ * pass-app-plan takes the plan line, both count lines and both totals of the
+ * first (one `api/_lib` module and its test changed), and so does the app run
+ * of fail-app-plan-scripts-test. pass-app-plan-floor-skipped-tests-ran takes
+ * those of the second (only `src/App.tsx` changed): tests were selected and ran,
+ * the coverage set was empty, so no coverage report was printed and the floor
+ * was skipped. pass-app-plan-floor-skipped is the case where nothing was
+ * selected. The stderr-first one is fail-app-plan-unreached with its last two
+ * lines swapped, as a log that merges the two streams may print them.
  *
  * The vitest sections of those logs are full of pino JSON lines
  * (`{"level":"error",...}`) from tests that exercise error paths on purpose.
@@ -1528,11 +1534,11 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
   // of its run opens the `vitest` zone, and the second one, after the scripts
   // marker, stays in the scripts zone. Each is the note of its zone's stage.
   const COUNT_APP =
-    'gate-select: 11 of 914 test files selected (9 by import graph, 2 by rule); coverage on 1 changed files';
+    'gate-select: 13 of 914 test files selected (11 by import graph, 2 by rule); coverage on 1 changed files';
   const COUNT_SCRIPTS =
-    'gate-select: 2 of 164 test files selected (1 by import graph, 1 by rule); no coverage';
-  const APP_TOTALS = 'Test Files 11 passed (11); Tests 1270 passed (1270)';
-  const SCRIPTS_TOTALS = 'Test Files 2 passed (2); Tests 31 passed (31)';
+    'gate-select: 24 of 168 test files selected (15 by import graph, 9 by rule); no coverage';
+  const APP_TOTALS = 'Test Files 13 passed (13); Tests 1356 passed (1356)';
+  const SCRIPTS_TOTALS = 'Test Files 24 passed (24); Tests 2462 passed (2462)';
   const UNREACHED =
     'no test reaches src/utils/new-helper.ts; the full gate would fail it at 0%';
   const RULE_UNMATCHED =
@@ -1545,6 +1551,9 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
 
   const pass = fixture('pass-app-plan.txt');
   const skipped = fixture('pass-app-plan-floor-skipped.txt');
+  const skippedAfterTests = fixture(
+    'pass-app-plan-floor-skipped-tests-ran.txt',
+  );
   const unreached = fixture('fail-app-plan-unreached.txt');
   const unreachedFirst = fixture('fail-app-plan-unreached-stderr-first.txt');
   const ruleUnmatched = fixture('fail-app-plan-rule-unmatched.txt');
@@ -1574,7 +1583,7 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
   describe('pass-app-plan.txt', () => {
     it('is an app plan with a count line for each Vitest config', () => {
       expect(pass).toMatch(
-        /^review-gate: plan app \[vitest\+scripts-vitest\], /m,
+        /^review-gate: plan app \[vitest\+scripts-vitest\], 2 changed files since origin\/main /m,
       );
       expect(pass).toContain(`\n${COUNT_APP}\n`);
       expect(pass).toContain(`\n${MARKER}\n${COUNT_SCRIPTS}\n`);
@@ -1613,9 +1622,12 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
       const vitest = lines.find((l) => l.startsWith('vitest'));
       const scripts = lines.find((l) => l.startsWith('scripts tests'));
 
-      expect(vitest).toMatch(/^vitest\s+pass {2}gate-select: 11 of 914 test/);
-      expect(vitest).toMatch(/Tests 1270 passed \(1270\)$/);
-      expect(scripts).toMatch(/^scripts tests\s+pass {2}gate-select: 2 of 164/);
+      expect(vitest).toMatch(/^vitest\s+pass {2}gate-select: 13 of 914 test/);
+      expect(vitest).toMatch(/Tests 1356 passed \(1356\)$/);
+      expect(scripts).toMatch(
+        /^scripts tests\s+pass {2}gate-select: 24 of 168/,
+      );
+      expect(scripts).toMatch(/Tests 2462 passed \(2462\)$/);
       expect(lines).toHaveLength(10);
       expect(lines.at(-1)).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
     });
@@ -1767,6 +1779,87 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
       });
       expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
       expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+  });
+
+  describe('pass-app-plan-floor-skipped-tests-ran.txt: tests were selected and ran, and the coverage set was empty', () => {
+    // The real gate of a change to src/App.tsx, which no coverage run counts:
+    // nine test files ran, no coverage table was printed, and the floor was
+    // skipped with the line it prints for an empty set.
+    const COUNT_EMPTY_SET =
+      'gate-select: 9 of 914 test files selected (1 by import graph, 8 by rule); coverage on 0 changed files';
+    const COUNT_SCRIPTS_RUN =
+      'gate-select: 5 of 168 test files selected (0 by import graph, 5 by rule); no coverage';
+    const FLOOR_LINE =
+      'coverage floor: skipped (no changed coverage-included files)';
+
+    it('is a log with a Vitest banner and totals for each config, and no coverage report', () => {
+      expect(skippedAfterTests).toMatch(
+        /^review-gate: plan app \[vitest\+scripts-vitest\], 1 changed files since origin\/main /m,
+      );
+      expect(skippedAfterTests).toContain(`\n${COUNT_EMPTY_SET}\n`);
+      expect(skippedAfterTests).toContain(' RUN  v');
+      expect(skippedAfterTests).toContain(
+        ' Test Files  9 passed (9)\n      Tests  374 passed (374)\n',
+      );
+      expect(skippedAfterTests).toContain(
+        ' Test Files  5 passed (5)\n      Tests  265 passed (265)\n',
+      );
+      expect(skippedAfterTests).not.toContain('% Coverage report');
+      expect(skippedAfterTests).not.toContain('Coverage summary');
+    });
+
+    it('prints the floor line of an empty coverage set between the app run and the scripts marker', () => {
+      expect(skippedAfterTests).toContain(
+        `\n${FLOOR_LINE}\n${MARKER}\n${COUNT_SCRIPTS_RUN}\n`,
+      );
+    });
+
+    it('is recognised, passes both Vitest stages, skips the floor, and is ok', () => {
+      const summary = summarizeReviewLog(skippedAfterTests);
+
+      expect(summary.recognised).toBe(true);
+      expect(summary.ok).toBe(true);
+      expect(statusesOf(skippedAfterTests)).toEqual({
+        ...ALL_PASS,
+        'coverage-floor': SKIPPED_FLOOR,
+      });
+    });
+
+    it("gives each Vitest stage its count line, then the totals of the run that happened (unlike the nothing-selected log's count line alone)", () => {
+      expect(noteOfStage(skippedAfterTests, 'vitest')).toBe(
+        `${COUNT_EMPTY_SET}; Test Files 9 passed (9); Tests 374 passed (374)`,
+      );
+      expect(noteOfStage(skippedAfterTests, 'scripts-vitest')).toBe(
+        `${COUNT_SCRIPTS_RUN}; Test Files 5 passed (5); Tests 265 passed (265)`,
+      );
+    });
+
+    it('prints the vitest line with its totals, the floor as skipped, and the scripts tests with theirs', () => {
+      const { lines } = summarizeReviewLog(skippedAfterTests);
+      const vitest = lines.find((l) => l.startsWith('vitest'));
+      const scripts = lines.find((l) => l.startsWith('scripts tests'));
+
+      expect(vitest).toMatch(/^vitest\s+pass {2}gate-select: 9 of 914 test/);
+      expect(vitest).toMatch(/Tests 374 passed \(374\)$/);
+      expectStage(lines.join('\n'), 'coverage floor', SKIPPED_FLOOR);
+      expect(scripts).toMatch(/^scripts tests\s+pass {2}gate-select: 5 of 168/);
+      expect(scripts).toMatch(/Tests 265 passed \(265\)$/);
+      expect(lines).toHaveLength(10);
+    });
+
+    it('still fails vitest for a failed test of the app run, though the floor is skipped after it', () => {
+      const failed = insertBefore(
+        skippedAfterTests,
+        ' Test Files',
+        ' FAIL  src/__tests__/App.test.tsx > a failing test',
+      );
+
+      expect(statusesOf(failed).vitest).toBe('fail');
+      expect(detailOf(failed, 'vitest')[0]).toBe(
+        'FAIL src/__tests__/App.test.tsx > a failing test',
+      );
+      expect(summarizeReviewLog(failed).ok).toBe(false);
     });
   });
 
@@ -1975,8 +2068,8 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
 
     it('takes the run-all notice and the count line of either stage for output, not a failure', () => {
       const log = replaceLine(
-        replaceLine(pass, 'gate-select: 11 of', COUNT_APP, RUN_ALL),
-        'gate-select: 2 of',
+        replaceLine(pass, 'gate-select: 13 of', COUNT_APP, RUN_ALL),
+        'gate-select: 24 of',
         COUNT_SCRIPTS,
         RUN_ALL,
       );
