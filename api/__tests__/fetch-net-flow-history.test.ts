@@ -2626,6 +2626,235 @@ describe('fetch-net-flow-history', () => {
       );
     });
 
+    // A failed check of the previous day was that day's last look: the next
+    // run moves on to its own previous day. So the alert says how to try again,
+    // in the words of `net_flow_repair_unchecked`. Written out here so a change
+    // to the sentence cannot pass by changing the cron and this file together.
+    describe('the rerun sentence on a failed previous-day check', () => {
+      const RERUN =
+        'To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.';
+
+      it('a rejected previous-day write on a real source ends the alert with it', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        primeQqqPreviousTrip();
+        mockWrite.mockRejectedValue(new Error('write rejected'));
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(json.netFlowRepair.qqq_flow.previous.outcome).toBe('failed');
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed qqq_flow ${PREVIOUS} (previous): write rejected. ${RERUN}`,
+            alertContext('net_flow_repair_failed', 'qqq_flow', 'previous'),
+          ],
+        ]);
+        // The run message is the problem's reason, not the alert's text.
+        expect(json.message).toBe(
+          `net-flow repair: qqq_flow ${PREVIOUS} previous: repair failed`,
+        );
+      });
+
+      it('a rejected previous-day read on a real source ends the alert with it', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        mockReadStored.mockImplementation(
+          async (date: string, source: string) => {
+            if (date === PREVIOUS && source === 'spy_flow') {
+              throw new Error('stored read rejected');
+            }
+            return primedStoredRead(date);
+          },
+        );
+
+        await runCron();
+
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed spy_flow ${PREVIOUS} (previous): stored read rejected. ${RERUN}`,
+            alertContext('net_flow_repair_failed', 'spy_flow', 'previous'),
+          ],
+        ]);
+      });
+
+      it('a previous-day REST fetch failure on a real source ends the alert with it', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        answerByTicker(
+          PREVIOUS,
+          { SPY: new Error('UW API 502: bad gateway') },
+          [restTick(PREVIOUS, healthyIso(PREVIOUS))],
+        );
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(json.netFlowRepair.spy_flow.previous.outcome).toBe(
+          'fetch_failed',
+        );
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed spy_flow ${PREVIOUS} (previous): REST fetch failed. ${RERUN}`,
+            alertContext('net_flow_repair_failed', 'spy_flow', 'previous'),
+          ],
+        ]);
+      });
+
+      it('a detail that already ends in a full stop gets no second one', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        primeQqqPreviousTrip();
+        mockWrite.mockRejectedValue(new Error('write rejected.'));
+
+        await runCron();
+
+        expect(repairAlerts()[0]?.[0]).toBe(
+          `net-flow repair failed qqq_flow ${PREVIOUS} (previous): write rejected. ${RERUN}`,
+        );
+      });
+
+      it("a failed check of today's labels has no rerun sentence: tomorrow's run checks it again", async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        mockReadWs.mockImplementation(
+          async (tickers: readonly string[], startIso: string) => {
+            if (
+              tickers.join() === 'QQQ' &&
+              startIso === netFlowSessionStartIso(TODAY)
+            ) {
+              throw new Error('ws read rejected');
+            }
+            return primedWsRead(tickers, startIso);
+          },
+        );
+
+        await runCron();
+
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed qqq_flow ${TODAY} (today): ws read rejected`,
+            alertContext('net_flow_repair_failed', 'qqq_flow', 'today'),
+          ],
+        ]);
+      });
+
+      it("a rejected write of today's labels has no rerun sentence either", async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        // Today's QQQ trips (a 26,700,000.00 net call premium, its first stored
+        // label 476,000.00 short of it) and the write is rejected.
+        const big = { ...restTick(TODAY, healthyIso(TODAY)) };
+        big.net_call_premium = '26700000.00';
+        answerByTicker(TODAY, { QQQ: [big] }, [
+          restTick(TODAY, healthyIso(TODAY)),
+        ]);
+        mockReadWs.mockImplementation(
+          async (tickers: readonly string[], startIso: string) =>
+            tickers.join() === 'QQQ' &&
+            startIso === netFlowSessionStartIso(TODAY)
+              ? healthyWs(TODAY, 2_670_000_000)
+              : primedWsRead(tickers, startIso),
+        );
+        const stored = healthyStored(TODAY, 2_670_000_000);
+        const first = stored[0];
+        if (first == null) throw new Error('test: no stored labels');
+        stored[0] = {
+          ...first,
+          ncp: first.ncp == null ? 0 : first.ncp - 47_600_000,
+        };
+        mockReadStored.mockImplementation(
+          async (date: string, source: string) =>
+            date === TODAY && source === 'qqq_flow'
+              ? stored
+              : primedStoredRead(date),
+        );
+        mockWrite.mockRejectedValue(new Error('write rejected'));
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        expect(json.netFlowRepair.qqq_flow.today.outcome).toBe('failed');
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed qqq_flow ${TODAY} (today): write rejected`,
+            alertContext('net_flow_repair_failed', 'qqq_flow', 'today'),
+          ],
+        ]);
+      });
+
+      it('a failed shadow check of the previous day has no rerun sentence: a shadow check writes nothing, so a rerun changes nothing', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        mockReadWs.mockImplementation(
+          async (tickers: readonly string[], startIso: string) => {
+            if (
+              tickers.join() === 'SPX,SPXW' &&
+              startIso === netFlowSessionStartIso(PREVIOUS)
+            ) {
+              throw new Error('ws read rejected');
+            }
+            return primedWsRead(tickers, startIso);
+          },
+        );
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(json.netFlowRepair.spx_flow.previous).toMatchObject({
+          outcome: 'failed',
+          shadow: true,
+        });
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed spx_flow ${PREVIOUS} (previous) ${SHADOW_NOTE}: ws read rejected`,
+            alertContext('net_flow_repair_failed', 'spx_flow', 'previous', {
+              shadow: true,
+            }),
+          ],
+        ]);
+      });
+
+      it('a previous-day REST fetch failure on a shadow source has no rerun sentence', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        answerByTicker(
+          PREVIOUS,
+          { SPX: new Error('UW API 502: bad gateway') },
+          [restTick(PREVIOUS, healthyIso(PREVIOUS))],
+        );
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(json.netFlowRepair.spx_flow.previous).toMatchObject({
+          outcome: 'fetch_failed',
+          shadow: true,
+        });
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed spx_flow ${PREVIOUS} (previous) ${SHADOW_NOTE}: REST fetch failed`,
+            alertContext('net_flow_repair_failed', 'spx_flow', 'previous', {
+              shadow: true,
+            }),
+          ],
+        ]);
+      });
+
+      it('a skipped previous-day check has no rerun sentence', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        answerByTicker(PREVIOUS, { SPY: [] }, [
+          restTick(PREVIOUS, healthyIso(PREVIOUS)),
+        ]);
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(json.netFlowRepair.spy_flow.previous.outcome).toBe(
+          'no_rest_ticks',
+        );
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair skipped spy_flow ${PREVIOUS} (previous): no REST ticks`,
+            alertContext('net_flow_repair_skipped', 'spy_flow', 'previous'),
+          ],
+        ]);
+      });
+    });
+
     it('a day that does not trip never calls the write', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
 

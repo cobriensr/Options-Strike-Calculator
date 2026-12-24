@@ -34,9 +34,10 @@
  * `failed`. A failed write of today's labels is checked again by tomorrow's
  * run, as that run's previous day; a failed write of the previous day's labels
  * was that day's last look, so the cron has to be run again before 23:00 CT
- * (ET midnight). A `net_flow_repaired` Sentry message goes out for each source
- * and day whose statement inserted or updated a row, counted from the rows it
- * returned, so a run that finds everything already written sends nothing.
+ * (ET midnight), and that day's `net_flow_repair_failed` alert says so. A
+ * `net_flow_repaired` Sentry message goes out for each source and day whose
+ * statement inserted or updated a row, counted from the rows it returned, so a
+ * run that finds everything already written sends nothing.
  * `spx_flow` is the sum of websocket SPX and SPXW, read against REST's SPX
  * (both chains). A source is checked against its stored rows, and written,
  * from its `checkFrom` session on (`NET_FLOW_SOURCES`); a day before it is a
@@ -476,6 +477,21 @@ function restFields(summary: RestSummary | null) {
   };
 }
 
+/**
+ * The owner's next step for a previous-day check that did not run, in
+ * `net_flow_repair_failed` and `net_flow_repair_unchecked` alike: the previous
+ * day's check is that day's last look, and ET midnight is 23:00 CT.
+ */
+const RERUN_NOTE =
+  'To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.';
+
+/**
+ * A failed or skipped check's alert. A real check that FAILED on the previous
+ * day ends with `RERUN_NOTE`, since nothing else will look at that day again.
+ * Today's failure has no note (tomorrow's run checks today again), nor does a
+ * skipped check, nor a shadow one (it writes nothing, so a rerun changes
+ * nothing).
+ */
 function problemAlert(
   kind: 'net_flow_repair_failed' | 'net_flow_repair_skipped',
   a: { source: string; date: string; day: RepairDay },
@@ -484,9 +500,13 @@ function problemAlert(
 ): RepairAlert {
   const verb = kind === 'net_flow_repair_failed' ? 'failed' : 'skipped';
   const note = shadow ? ` ${SHADOW_NOTE}` : '';
+  const rerun =
+    kind === 'net_flow_repair_failed' && a.day === 'previous' && !shadow
+      ? `${/[.!?]$/.test(detail) ? '' : '.'} ${RERUN_NOTE}`
+      : '';
   return {
     kind,
-    text: `net-flow repair ${verb} ${a.source} ${a.date} (${a.day})${note}: ${detail}`,
+    text: `net-flow repair ${verb} ${a.source} ${a.date} (${a.day})${note}: ${detail}${rerun}`,
   };
 }
 
@@ -517,7 +537,9 @@ function problemAlert(
  * failed write of today's labels is checked again by tomorrow's run, as that
  * run's previous day; a failed write of the previous day's labels was that
  * day's last look, so the cron has to be run again before 23:00 CT (ET
- * midnight).
+ * midnight). The `failed` alert of a real previous-day check ends with that
+ * instruction (`RERUN_NOTE`); today's, a skipped check's and a shadow check's
+ * do not.
  *
  * The one exception to `failed` is a read rejected with a `TransientDbError`,
  * a Neon blip that outlasted the read's retries: that is `neon_unavailable`
@@ -812,7 +834,7 @@ function sendUncheckedAlert(
       ? ''
       : ` A shadow check reads and writes no flow_data, so for ${shadowed.join(', ')} only the report is missing.`;
   Sentry.captureMessage(
-    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} ${RERUN_NOTE}`,
     {
       level: 'warning',
       tags: {

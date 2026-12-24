@@ -54,10 +54,10 @@
  * tried again depends on the day: a failed write of today's labels is checked
  * again by tomorrow's run, as that run's previous day; a failed write of the
  * previous day's labels was that day's last look, so the cron has to be run
- * again before ET midnight (23:00 CT), as the `net_flow_repair_unchecked`
- * message tells the owner for a day Neon cost. `upsertClosedBuckets`
- * (`flow-bucket-store.ts`), whose pattern the write follows, does not retry
- * either.
+ * again before ET midnight (23:00 CT); the `net_flow_repair_failed` alert says
+ * so, as the `net_flow_repair_unchecked` one does for a day Neon cost.
+ * `upsertClosedBuckets` (`flow-bucket-store.ts`), whose pattern the write
+ * follows, does not retry either.
  */
 import { getDb, withDbRetry } from './db.js';
 import { SHORT_GAP_S, centsToText, toCents } from './net-flow-repair.js';
