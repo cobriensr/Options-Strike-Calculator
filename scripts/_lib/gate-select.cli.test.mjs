@@ -64,9 +64,9 @@ function nestedEnv() {
 }
 
 /**
- * Run node with `args`, from `cwd`; the status and the output (stdout, then
- * stderr). A child that is killed at its limit (`limit`, in ms) throws an error
- * that names it.
+ * Run node with `args`, from `cwd`; the status, the output (stdout, then
+ * stderr) and the stderr alone. A child that is killed at its limit (`limit`,
+ * in ms) throws an error that names it.
  */
 function node(args, cwd, limit = NESTED_RUN_LIMIT) {
   const result = spawnChild(process.execPath, args, {
@@ -79,6 +79,7 @@ function node(args, cwd, limit = NESTED_RUN_LIMIT) {
   return {
     status: result.status,
     output: `${result.stdout}${result.stderr}`,
+    stderr: result.stderr,
   };
 }
 
@@ -717,6 +718,21 @@ describe('gate-select, through the CLI', () => {
     expect(result.status).toBe(1);
     expect(result.output).toContain('gate-select: corrupt plan record');
     expect(result.output).not.toContain('Test Files');
+  });
+
+  it('prints the stack of an error it catches after the message line, which stays the first line of stderr', () => {
+    const copy = gitCopy();
+    const where = git(copy, 'rev-parse', '--absolute-git-dir');
+    writeFileSync(path.join(where, 'review-gate-plan.json'), '{not json');
+    const result = cli(copy, 'vitest');
+
+    expect(result.status).toBe(1);
+    // review-summary keys on this line, as the failure reason of the stage
+    const lines = result.stderr.split(/\r?\n/);
+    expect(lines[0]).toMatch(/^gate-select: corrupt plan record /);
+    // the stack follows it: its header, then at least one frame
+    expect(lines[1]).toMatch(/^Error: corrupt plan record /);
+    expect(lines.slice(2).some((line) => /^\s+at \S/.test(line))).toBe(true);
   });
 
   it.runIf(process.platform === 'win32')(

@@ -71,7 +71,10 @@ let code;
 try {
   code = await main(process.argv[2]);
 } catch (err) {
+  // The first line is the reason review-summary shows; the stack, when there
+  // is one, follows it for whoever reads the log.
   console.error(`gate-select: ${err instanceof Error ? err.message : err}`);
+  if (err instanceof Error && err.stack) console.error(err.stack);
   code = 1;
 }
 process.exitCode = Math.max(code, Number(process.exitCode ?? 0));
