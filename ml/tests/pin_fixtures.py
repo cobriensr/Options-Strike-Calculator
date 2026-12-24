@@ -304,8 +304,8 @@ def _every_15_min(shift_min: int, shift_sec: int) -> tuple[str, ...]:
 
 
 #: Only after 3:05 PM CT (20:05 in daylight-time UTC), as the backfilled days are.
-#: The Final snapshot (3:00 PM CT) reads 3:08 PM CT; nothing is near 2:30 or
-#: 2:00 PM CT, so sections 6 to 8 and Plot 3 leave the day out.
+#: Nothing is near 2:30 or 2:00 PM CT, so no checkpoint or section reads the
+#: day, and sections 6 to 8 and Plot 3 leave it out.
 LATE_ONLY = ("20:08:00", "20:12:30")
 #: Nothing within 15 minutes of any time an analysis looks up.
 MORNING_ONLY = ("14:30:00", "15:00:00", "15:20:00")
@@ -314,9 +314,9 @@ MORNING_ONLY = ("14:30:00", "15:00:00", "15:20:00")
 #: 3:00 PM, and nothing near 2:00 PM.
 GAPPY = ("16:05:00", "17:58:00", "18:02:00", "19:29:10", "19:29:50", "19:44:00")
 #: An 11:00 AM CT snapshot (16:00) and one at 3:20 PM CT (20:20), after the
-#: close: nothing within 15 minutes of 2:30 PM, 2:00 PM or 3:00 PM CT (19:30,
-#: 19:00 or 20:00). Only T-4hr reads the day, and sections 6 to 8 and Plot 3
-#: leave it out. No time the module reads is near 20:20, so the cut drops it.
+#: close: nothing within 15 minutes of 2:30 PM or 2:00 PM CT (19:30 or 19:00).
+#: Only T-4hr reads the day, and sections 6 to 8 and Plot 3 leave it out. No
+#: time the module reads is near 20:20, so the cut drops it.
 #: Before SNAP_CASCADE stopped at 2:00 PM CT, its last step, 3:15 PM CT, read it.
 AFTER_CLOSE = ("16:00:00", "20:20:00")
 

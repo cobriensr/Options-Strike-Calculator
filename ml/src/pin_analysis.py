@@ -62,6 +62,8 @@ PLOT_DIR = ML_ROOT / "plots"
 # in MARKET_TZ on the day being read, so a checkpoint is the same market time
 # in standard time and in daylight time (11:00 AM CT is 17:00Z in winter and
 # 16:00Z in summer). We analyze gamma profiles at several horizons before close.
+# The last is T-30min: no analysis reads the 3:00 PM CT close, where UW prices a
+# snapshot at the closing price.
 
 MARKET_TZ = "America/Chicago"
 
@@ -70,7 +72,6 @@ CHECKPOINTS = {
     "T-2hr (1:00 PM CT)": "13:00",
     "T-1hr (2:00 PM CT)": "14:00",
     "T-30min (2:30 PM CT)": "14:30",
-    "Final snapshot": "15:00",
 }
 
 # The times, in order, at which the 0 DTE vs 1 DTE sections (6 to 8) and the
@@ -1064,11 +1065,10 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
 
 
 def analyze_per_day_detail(df: pd.DataFrame) -> None:
-    """Show per-day detail for the most recent 10 days."""
+    """Show per-day detail for the most recent 10 days with a reading."""
     section("5. RECENT DAY DETAIL")
-    print("  Per-day settlement attractors for the last 10 trading days\n")
-
-    dates = sorted(df["date"].unique())[-10:]
+    print("  Per-day settlement attractors for the last 10 trading days with a reading")
+    print("  (read at 2:30 PM CT, else 2:00 PM CT)\n")
 
     print(
         f"  {'Date':<12s} {'Settle':>8s} {'+γ Peak':>8s} {'Dist':>6s} "
@@ -1076,14 +1076,17 @@ def analyze_per_day_detail(df: pd.DataFrame) -> None:
     )
     print(f"  {'─' * 12} {'─' * 8} {'─' * 8} {'─' * 6} {'─' * 8} {'─' * 6}")
 
-    for date in dates:
+    # Newest date first. A date with no snapshot before the close, or with no
+    # gamma profile, is passed over, so the table holds 10 rows whenever 10 dates
+    # have a reading.
+    rows = []
+    for date in sorted(df["date"].unique(), reverse=True):
+        if len(rows) == 10:
+            break
         day_data = df[df["date"] == date]
         settlement = float(day_data["settlement"].iloc[0])
 
-        # Use final snapshot
-        snapshot = find_nearest_snapshot(day_data, "15:00")
-        if snapshot is None:
-            snapshot = find_nearest_snapshot(day_data, "14:30")
+        snapshot = _snapshot_before_close(day_data)
         if snapshot is None:
             continue
 
@@ -1097,10 +1100,13 @@ def analyze_per_day_detail(df: pd.DataFrame) -> None:
         np_dist = abs(settlement - neg_peak)
 
         date_str = pd.Timestamp(date).strftime("%Y-%m-%d")
-        print(
+        rows.append(
             f"  {date_str:<12s} {settlement:>8.1f} {pos_peak:>8.0f} "
             f"{pp_dist:>5.1f} {neg_peak:>8.0f} {np_dist:>5.1f}"
         )
+
+    for row in reversed(rows):  # oldest first
+        print(row)
 
 
 def key_findings(df: pd.DataFrame) -> None:
@@ -2146,6 +2152,59 @@ def backtest_composite_strategy(strike_data: StrikeDataByMode) -> None:
 
 # ── Plotting ──────────────────────────────────────────────────
 
+# Where Plot 2 may put a point's label, in the order tried: above the point,
+# then above it to its right and to its left, then the same below it. Each is
+# (x offset, y offset, horizontal alignment, vertical alignment), the offsets in
+# points from the point.
+_LABEL_SPOTS = (
+    (0, 12, "center", "baseline"),
+    (6, 6, "left", "bottom"),
+    (-6, 6, "right", "bottom"),
+    (0, -12, "center", "top"),
+    (6, -6, "left", "top"),
+    (-6, -6, "right", "top"),
+)
+
+
+def _move_labels_off_the_line(fig, ax, line, notes) -> None:
+    """Put each label of a line plot where its line does not cross it.
+
+    `notes` holds one annotation, with offset-point text coordinates, for each
+    point of `line`, in order. Each takes the first of _LABEL_SPOTS where its box,
+    padded by 3 pixels (a line's half width and a little more), lies inside the
+    axes and crosses neither of the segments that meet at its point, the ones to
+    the point before it and the point after it. With no such spot it stays above
+    its point. The boxes are measured as drawn, in whatever font the figure has.
+    """
+    from matplotlib.path import Path
+
+    def put(note, spot) -> None:
+        x, y, ha, va = spot
+        note.xyann = (x, y)
+        note.set_horizontalalignment(ha)
+        note.set_verticalalignment(va)
+
+    renderer = fig.canvas.get_renderer()
+    frame = ax.get_window_extent(renderer)
+    points = ax.transData.transform(line.get_xydata())
+    for i, note in enumerate(notes):
+        segments = [
+            Path([points[i], points[j]]) for j in (i - 1, i + 1) if 0 <= j < len(points)
+        ]
+        for spot in _LABEL_SPOTS:
+            put(note, spot)
+            box = note.get_window_extent(renderer).padded(3)
+            if (
+                frame.x0 <= box.x0
+                and box.x1 <= frame.x1
+                and frame.y0 <= box.y0
+                and box.y1 <= frame.y1
+                and not any(s.intersects_bbox(box, filled=False) for s in segments)
+            ):
+                break
+        else:  # no spot is clear: back above the point
+            put(note, _LABEL_SPOTS[0])
+
 
 def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
     """Generate visualization plots from the 0DTE strike data.
@@ -2345,7 +2404,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
     if len(cp_labels) >= 2:
         fig, ax = plt.subplots(figsize=(9, 6))
 
-        ax.plot(
+        (line,) = ax.plot(
             cp_labels,
             cp_avg_dists,
             color=COLORS["cyan"],
@@ -2364,22 +2423,27 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             color=COLORS["cyan"],
         )
 
-        # Annotate each point with its average distance and day count
+        # Annotate each point with its average distance and day count, first
+        # above the point (_move_labels_off_the_line may move it)
+        notes = []
         for label, val, n_days in zip(cp_labels, cp_avg_dists, cp_days):
-            ax.annotate(
-                f"{val:.1f} (n={n_days})",
-                (label, val),
-                textcoords="offset points",
-                xytext=(0, 12),
-                ha="center",
-                fontsize=10,
-                color=COLORS["cyan"],
-                fontweight="bold",
+            notes.append(
+                ax.annotate(
+                    f"{val:.1f} (n={n_days})",
+                    (label, val),
+                    textcoords="offset points",
+                    xytext=(0, 12),
+                    fontsize=10,
+                    color=COLORS["cyan"],
+                    fontweight="bold",
+                )
             )
         # Room beside the end points and above the highest for their labels,
         # inside the frame and clear of the title
         ax.margins(x=0.12)
         ax.set_ylim(top=max(cp_avg_dists) * 1.15)
+        # Each label then takes the first of _LABEL_SPOTS clear of the line
+        _move_labels_off_the_line(fig, ax, line, notes)
 
         ax.set_xlabel("Time Checkpoint")
         ax.set_ylabel("Avg Distance to Settlement (pts)")

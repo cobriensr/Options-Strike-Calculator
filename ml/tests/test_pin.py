@@ -551,7 +551,8 @@ class TestFindNearestSnapshot:
         assert len(unique_ts) == 1
 
     def test_late_day_target(self, day):
-        """Target at the close (15:00 CT) picks the final snapshot correctly."""
+        """The lookup takes any time: one at the close (15:00 CT) picks its exact
+        match, though no analysis looks the close up."""
         df = self._make_day_data(day, ["14:55", "15:00"])
         result = find_nearest_snapshot(df, "15:00")
         assert result is not None
@@ -585,8 +586,9 @@ from pin_analysis import (
 def _make_strike_df(n_days=3, n_strikes=5):
     """Build a DataFrame matching load_strike_data output format.
 
-    Each day has a snapshot at every checkpoint's Central time, so the days
-    from 2026-03-08 are an hour earlier in UTC than the days before it.
+    Each day has a snapshot at every checkpoint's Central time and one at
+    3:00 PM CT, which no analysis reads, so the days from 2026-03-08 are an
+    hour earlier in UTC than the days before it.
     """
     rng = np.random.default_rng(42)
     rows = []
@@ -629,7 +631,8 @@ class TestAnalyzeSettlementGravity:
         assert "SETTLEMENT vs GAMMA" in captured.out
 
     def test_prints_all_checkpoint_headers(self, capsys):
-        """Output should contain each checkpoint's subsection header."""
+        """Output should contain each checkpoint's subsection header, and none
+        for the 3:00 PM CT close, though every day has a snapshot there."""
         df = _make_strike_df(n_days=5, n_strikes=5)
         analyze_settlement_gravity(df)
         captured = capsys.readouterr()
@@ -638,9 +641,9 @@ class TestAnalyzeSettlementGravity:
             "T-2hr",
             "T-1hr",
             "T-30min",
-            "Final snapshot",
         ]:
             assert cp_name in captured.out
+        assert "Final snapshot" not in captured.out
 
     def test_prints_predictor_names(self, capsys):
         """All seven gamma predictors should appear in output."""
@@ -994,6 +997,18 @@ class TestAnalyzeAllPredictors:
 
 from pin_analysis import analyze_per_day_detail
 
+#: A row of section 5's table: date, settlement, +γ peak, its distance, -γ peak
+#: and its distance.
+_SECTION_5_ROW = re.compile(
+    r"^  (\d{4}-\d\d-\d\d) +(\d+\.\d) +(\d+) +(\d+\.\d) +(\d+) +(\d+\.\d)$", re.M
+)
+
+
+def _section_5_rows(out: str) -> list[tuple]:
+    """Section 5's rows as printed, in order: (date, settlement, +γ peak, its
+    distance, -γ peak, its distance), the date a string and the rest floats."""
+    return [(date, *map(float, rest)) for date, *rest in _SECTION_5_ROW.findall(out)]
+
 
 class TestAnalyzePerDayDetail:
     """Tests for analyze_per_day_detail(df)."""
@@ -1006,16 +1021,13 @@ class TestAnalyzePerDayDetail:
         assert "RECENT DAY DETAIL" in captured.out
 
     def test_limits_to_10_days(self, capsys):
-        """With >10 days, should only show last 10."""
+        """With >10 days, should show the last 10, oldest first."""
         df = _make_strike_df(n_days=15, n_strikes=5)
         analyze_per_day_detail(df)
         captured = capsys.readouterr()
-        # Count date lines in output (YYYY-MM-DD pattern)
-        import re
 
-        date_lines = re.findall(r"\d{4}-\d{2}-\d{2}", captured.out)
-        # There should be at most 10 unique dates printed
-        assert len(set(date_lines)) <= 10
+        printed = [row[0] for row in _section_5_rows(captured.out)]
+        assert printed == [f"2026-03-{day:02d}" for day in range(6, 16)]
 
     def test_prints_column_headers(self, capsys):
         """Output should contain column headers."""
@@ -2615,7 +2627,7 @@ class TestAnalyzeSettlementGravityEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            for hour_min in ["11:00", "13:00", "14:00", "14:30", "15:00"]:
+            for hour_min in ["11:00", "13:00", "14:00", "14:30"]:
                 ts = _ct(date, hour_min)
                 for strike in [5790, 5800, 5810]:
                     rows.append(
@@ -2645,7 +2657,7 @@ class TestAnalyzeTimeImprovementEmptyProfile:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            for hour_min in ["11:00", "13:00", "14:00", "14:30", "15:00"]:
+            for hour_min in ["11:00", "13:00", "14:00", "14:30"]:
                 ts = _ct(date, hour_min)
                 for strike in [5790, 5800, 5810]:
                     rows.append(
@@ -2726,13 +2738,13 @@ class TestAnalyzeAllPredictorsEmptyProfile:
 class TestAnalyzePerDayDetailFallback:
     """Test the snapshot fallback paths in analyze_per_day_detail."""
 
-    def test_fallback_to_t30min_when_no_20(self, capsys):
-        """When no 3:00 PM CT snapshot, should fall back to 2:30 PM CT."""
+    def test_fallback_to_2_pm_when_no_2_30_pm(self, capsys):
+        """When no 2:30 PM CT snapshot, should fall back to 2:00 PM CT."""
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            # Only provide a 2:30 PM CT timestamp, not 3:00 PM
-            ts = _ct(date, "14:30")
+            # Only provide a 2:00 PM CT timestamp, not 2:30 PM
+            ts = _ct(date, "14:00")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
@@ -2750,11 +2762,15 @@ class TestAnalyzePerDayDetailFallback:
         analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "RECENT DAY DETAIL" in captured.out
-        # Should still produce date lines
-        assert "2026-03" in captured.out
+        # Should still produce a line for each day
+        assert [row[0] for row in _section_5_rows(captured.out)] == [
+            "2026-03-01",
+            "2026-03-02",
+            "2026-03-03",
+        ]
 
     def test_no_snapshot_at_all_skips_day(self, capsys):
-        """When no snapshot near 3:00 PM or 2:30 PM CT, skip the day."""
+        """When no snapshot near 2:30 or 2:00 PM CT, skip the day."""
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
@@ -2787,7 +2803,7 @@ class TestAnalyzePerDayDetailFallback:
         rows = []
         for day_offset in range(3):
             date = (pd.Timestamp("2026-03-01") + pd.Timedelta(days=day_offset)).date()
-            ts = _ct(date, "15:00")
+            ts = _ct(date, "14:30")
             for strike in [5790, 5800, 5810]:
                 rows.append(
                     {
@@ -2805,6 +2821,7 @@ class TestAnalyzePerDayDetailFallback:
         analyze_per_day_detail(df)
         captured = capsys.readouterr()
         assert "RECENT DAY DETAIL" in captured.out
+        assert _section_5_rows(captured.out) == []
 
 
 class TestKeyFindingsEmptyProfile:
@@ -3012,8 +3029,10 @@ def _peak_snapshot(
     """One snapshot at `clock` (Central) on `day`, its gamma all on `peak`.
 
     Every peak and centroid of its gamma profile is then `peak`, its top-3
-    concentration is 100%, and with `gamma` 0 it has no profile at all.
+    concentration is 100%, and with `gamma` 0 it has no profile at all. A
+    `peak` that is not one of _SET_STRIKES is added to them as a strike.
     """
+    strikes = _SET_STRIKES if peak in _SET_STRIKES else (*_SET_STRIKES, peak)
     return [
         {
             "date": pd.Timestamp(day),
@@ -3027,7 +3046,7 @@ def _peak_snapshot(
             "settlement": settlement,
             "day_open": settlement,
         }
-        for strike in _SET_STRIKES
+        for strike in strikes
     ]
 
 
@@ -3186,13 +3205,22 @@ class TestTheDaySetIsReadBeforeTheClose:
         assert sorted(errors["MEDIUM"]) == pytest.approx([10.0, 10.0, 10.0, 20.0])
         assert "LOW" not in errors
 
-    def test_plot_2_labels_each_checkpoint_with_its_day_count(self, strike_data, drawn):
+    def test_plot_2_labels_each_checkpoint_with_its_day_count(self, monkeypatch, drawn):
+        """Each checkpoint has its own days, and a day with only a 3:10 PM CT
+        snapshot (backfilled, priced at the close) is in none of them."""
+        days = {
+            "2026-03-02": (5800.0, [("11:00", 5830.0), ("14:30", 5810.0)], []),
+            "2026-03-03": (5800.0, [("11:00", 5820.0), ("14:30", 5810.0)], []),
+            "2026-03-04": (5800.0, [("15:10", 5770.0)], []),
+            "2026-03-05": (5800.0, [("14:30", 5790.0)], []),
+        }
+        strike_data = _serve_modes(monkeypatch, days)
+
         generate_plots(strike_data.get("0dte").rows, strike_data)
 
         labels = [a[0] for a, _ in drawn["annotate"] if a[0] != "lower is better"]
-        # 2:30 PM CT: the six days and the late day (10 and 20 pts off).
-        # 3:00 PM CT: the backfilled-shape day's 3:10 PM CT snapshot, 30 off.
-        assert labels == ["11.4 (n=7)", "30.0 (n=1)"]
+        # 11:00 AM CT: two days, 30 and 20 pts off. 2:30 PM CT: three, 10 each.
+        assert labels == ["25.0 (n=2)", "10.0 (n=3)"]
 
 
 class TestASetTooSmallAfterTheLeftOutDays:
@@ -3381,7 +3409,7 @@ class TestTheLeftOutLine:
 #: Section 1's and 2's days (settlement 5800), each a list of snapshots
 #: (Central clock, peak strike). Two days have a T-4hr and a T-30min reading,
 #: one has a T-4hr reading only and one a T-30min reading only; the first also
-#: has a Final snapshot on the settlement.
+#: has a 3:00 PM CT snapshot on the settlement, which no checkpoint reads.
 _HORIZON_DAYS = {
     "2026-03-02": [("11:00", 5830.0), ("14:30", 5810.0), ("15:00", 5800.0)],
     "2026-03-03": [("11:00", 5780.0), ("14:30", 5790.0)],
@@ -3391,11 +3419,12 @@ _HORIZON_DAYS = {
 
 
 def _horizon_frame(days: dict) -> pd.DataFrame:
+    """The days' rows; a snapshot is (clock, peak) or (clock, peak, gamma)."""
     rows = [
         row
         for day, snapshots in days.items()
-        for clock, peak in snapshots
-        for row in _peak_snapshot(day, clock, peak, 5800.0)
+        for clock, peak, *gamma in snapshots
+        for row in _peak_snapshot(day, clock, peak, 5800.0, *gamma)
     ]
     return pd.DataFrame(rows, columns=_SET_COLUMNS)
 
@@ -3410,12 +3439,12 @@ class TestSection1CountsTheDaysOfEachCheckpoint:
             name: re.findall(r"^  n = (\d+) days$", body, re.M)
             for name, body in zip(blocks[1::2], blocks[2::2], strict=True)
         }
+        # No block for the 3:00 PM CT snapshot the first day has
         assert counts == {
             "T-4hr (11:00 AM CT)": ["3"],
             "T-2hr (1:00 PM CT)": [],
             "T-1hr (2:00 PM CT)": [],
             "T-30min (2:30 PM CT)": ["3"],
-            "Final snapshot": ["1"],
         }
 
 
@@ -3423,6 +3452,16 @@ class TestSection2ComparesT4hrWithT30minOnSharedDays:
     """The takeaway's endpoints are T-4hr and T-30min, the last checkpoint
     before the close, whatever other checkpoints have data, and both averages
     cover the days that have both readings."""
+
+    def test_the_table_has_a_row_per_checkpoint_with_data_and_none_for_the_close(
+        self, capsys
+    ):
+        """The first day also has a 3:00 PM CT snapshot, on the settlement."""
+        analyze_time_improvement(_horizon_frame(_HORIZON_DAYS))
+        out = capsys.readouterr().out
+
+        rows = re.findall(r"^  (T-\S+ \(.+?\)|Final snapshot) +\d", out, re.M)
+        assert rows == ["T-4hr (11:00 AM CT)", "T-30min (2:30 PM CT)"]
 
     def test_the_improvement_is_over_the_days_with_both(self, capsys):
         analyze_time_improvement(_horizon_frame(_HORIZON_DAYS))
@@ -3456,7 +3495,7 @@ class TestSection2ComparesT4hrWithT30minOnSharedDays:
     def test_with_no_day_having_both_it_says_so_and_gives_no_figure(self, capsys):
         days = {
             "2026-03-04": [("11:00", 5800.0)],
-            "2026-03-05": [("14:30", 5830.0), ("15:00", 5800.0)],
+            "2026-03-05": [("14:30", 5830.0)],
         }
 
         analyze_time_improvement(_horizon_frame(days))
@@ -3469,66 +3508,248 @@ class TestSection2ComparesT4hrWithT30minOnSharedDays:
         assert "Gamma magnet" not in out
 
 
+def _section_5_dates(count: int, start: str = "2026-03-02") -> list[str]:
+    return [f"{d:%Y-%m-%d}" for d in pd.bdate_range(start, periods=count)]
+
+
+class TestSection5ReadsBeforeTheClose:
+    """Section 5 reads each day at 2:30 PM CT, else 2:00 PM CT (the read of
+    sections 6 to 8), never at the 3:00 PM CT close, and its table holds the
+    last 10 dates that have such a reading."""
+
+    @pytest.mark.parametrize(
+        ("snapshots", "read_peak"),
+        [
+            pytest.param(
+                [("14:30", 5810.0), ("15:00", 5830.0)], 5810.0, id="2:30 and 3:00 PM"
+            ),
+            pytest.param(
+                [("14:00", 5790.0), ("15:00", 5830.0)], 5790.0, id="2:00 and 3:00 PM"
+            ),
+            pytest.param(
+                [("14:00", 5790.0), ("14:30", 5810.0), ("15:00", 5830.0)],
+                5810.0,
+                id="2:00, 2:30 and 3:00 PM",
+            ),
+        ],
+    )
+    def test_the_printed_peak_is_the_one_read_before_the_close(
+        self, snapshots, read_peak, capsys
+    ):
+        """The 3:00 PM CT snapshot's gamma peak is 5830, 30 from the settlement
+        (5800), so a row at 5830 would be that snapshot's."""
+        analyze_per_day_detail(_horizon_frame({"2026-03-02": snapshots}))
+
+        # A snapshot with no negative gamma has its -γ peak on its +γ peak
+        miss = abs(5800.0 - read_peak)
+        assert _section_5_rows(capsys.readouterr().out) == [
+            ("2026-03-02", 5800.0, read_peak, miss, read_peak, miss)
+        ]
+
+    def test_the_header_names_the_read_time_and_says_the_dates_have_a_reading(
+        self, capsys
+    ):
+        analyze_per_day_detail(_horizon_frame(_HORIZON_DAYS))
+        lines = capsys.readouterr().out.splitlines()
+
+        assert (
+            "  Per-day settlement attractors for the last 10 trading days "
+            "with a reading"
+        ) in lines
+        assert "  (read at 2:30 PM CT, else 2:00 PM CT)" in lines
+
+    @pytest.mark.parametrize(
+        "newest",
+        [
+            pytest.param([("15:10", 5830.0)], id="only a 3:10 PM snapshot"),
+            pytest.param([("15:00", 5830.0)], id="only a 3:00 PM snapshot"),
+            pytest.param([("14:30", 5830.0, 0.0)], id="zero gamma at 2:30 PM"),
+        ],
+    )
+    def test_a_newest_date_with_no_reading_is_passed_over_and_the_table_keeps_10(
+        self, newest, capsys
+    ):
+        """11 dates, the newest with no usable reading: a table that took the
+        last 10 dates and then skipped would hold 9 rows."""
+        dates = _section_5_dates(11)
+        days = {day: [("14:30", 5810.0)] for day in dates[:10]} | {dates[10]: newest}
+
+        analyze_per_day_detail(_horizon_frame(days))
+
+        printed = [row[0] for row in _section_5_rows(capsys.readouterr().out)]
+        assert printed == dates[:10]
+
+    def test_a_date_in_the_middle_with_no_reading_is_passed_over_too(self, capsys):
+        """12 dates, one with only a 3:10 PM snapshot: the 10 newest dates that
+        have a reading print, oldest first, so the oldest of the 11 drops."""
+        dates = _section_5_dates(12)
+        days = {day: [("14:30", 5810.0)] for day in dates}
+        days[dates[8]] = [("15:10", 5830.0)]
+
+        analyze_per_day_detail(_horizon_frame(days))
+
+        printed = [row[0] for row in _section_5_rows(capsys.readouterr().out)]
+        assert printed == [*dates[1:8], *dates[9:]]
+
+    def test_with_fewer_than_10_dates_with_a_reading_it_prints_them_all(self, capsys):
+        dates = _section_5_dates(5)
+        days = {day: [("14:00", 5790.0)] for day in dates[:3]} | {
+            dates[3]: [("15:10", 5830.0)],
+            dates[4]: [("15:00", 5830.0)],
+        }
+
+        analyze_per_day_detail(_horizon_frame(days))
+
+        printed = [row[0] for row in _section_5_rows(capsys.readouterr().out)]
+        assert printed == dates[:3]
+
+
+def _days_averaging(averages: list[float]) -> dict:
+    """120 days (settlement 5800) for _serve_modes whose prox-centroid misses by
+    `averages` at the four checkpoints, in order, so Plot 2 draws those
+    averages, each labelled "(n=120)"."""
+    snapshots = [
+        (clock, 5800.0 + miss)
+        for clock, miss in zip(pin_analysis.CHECKPOINTS.values(), averages, strict=True)
+    ]
+    return {
+        f"{d:%Y-%m-%d}": (5800.0, snapshots, [])
+        for d in pd.bdate_range("2026-01-05", periods=120)
+    }
+
+
+def _measure_plot_2(monkeypatch, tmp_path, days: dict) -> dict:
+    """Draw the plots for `days` and measure Plot 2 as it is saved.
+
+    Measured in DejaVu Sans, which matplotlib bundles, so the measures mean
+    the same on every machine. sns.set_theme puts Arial first, and a box
+    without Arial (the Linux CI runner) falls back to DejaVu Sans, which sets
+    "10.0 (n=120)" about a quarter wider.
+
+    Returns, in window (pixel) coordinates, the axes' `frame`, the `points` of
+    the line and each label's `boxes`; the plotted `averages`; and each label's
+    `texts` and `fonts` (the family resolved through font.sans-serif, as drawn).
+    """
+    set_theme = seaborn.set_theme
+
+    def set_theme_in_dejavu(*args, **kwargs):
+        set_theme(*args, **kwargs)
+        plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+
+    monkeypatch.setattr(seaborn, "set_theme", set_theme_in_dejavu)
+    strike_data = _serve_modes(monkeypatch, days)
+    measured: dict = {}
+    save = Figure.savefig
+
+    def measure_then_save(fig, path, *args, **kwargs):
+        if path.name == "pin_time_decay.png":
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            [ax] = fig.axes
+            [line] = ax.lines
+            measured.update(
+                frame=ax.get_window_extent(renderer),
+                points=ax.transData.transform(line.get_xydata()),
+                boxes=[text.get_window_extent(renderer) for text in ax.texts],
+                averages=list(line.get_ydata()),
+                texts=[text.get_text() for text in ax.texts],
+                fonts=[text.get_fontname() for text in ax.texts],
+            )
+        return save(fig, path, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", measure_then_save)
+    monkeypatch.setattr(pin_analysis, "PLOT_DIR", tmp_path)
+
+    with plt.rc_context():  # the font stays with this call
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+    return measured
+
+
 class TestPlot2KeepsItsLabelsInsideTheFrame:
     def test_labels_with_three_digit_day_counts_stay_inside(
         self, monkeypatch, tmp_path
     ):
         """120 days make each checkpoint's label as wide as "10.0 (n=120)";
         the end labels must not run past the frame's left or right edge, nor
-        the highest past its top.
-
-        Measured in DejaVu Sans, which matplotlib bundles, so the test means
-        the same on every machine. sns.set_theme puts Arial first, and a box
-        without Arial (the Linux CI runner) falls back to DejaVu Sans, which
-        sets "10.0 (n=120)" about a quarter wider."""
-        set_theme = seaborn.set_theme
-
-        def set_theme_in_dejavu(*args, **kwargs):
-            set_theme(*args, **kwargs)
-            plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
-
-        monkeypatch.setattr(seaborn, "set_theme", set_theme_in_dejavu)
-        clocks = [(clock, 5810.0) for clock in pin_analysis.CHECKPOINTS.values()]
-        days = {
-            f"{d:%Y-%m-%d}": (5800.0, clocks, [])
-            for d in pd.bdate_range("2026-01-05", periods=120)
-        }
-        strike_data = _serve_modes(monkeypatch, days)
-        overhangs: list[tuple[str, float, float, float]] = []
-        fonts: list[str] = []  # the font each label is drawn in
-        save = Figure.savefig
-
-        def measure_then_save(fig, path, *args, **kwargs):
-            if path.name == "pin_time_decay.png":
-                fig.canvas.draw()
-                renderer = fig.canvas.get_renderer()
-                [ax] = fig.axes
-                frame = ax.get_window_extent(renderer)
-                for text in ax.texts:
-                    box = text.get_window_extent(renderer)
-                    # The family resolved through font.sans-serif as drawn
-                    fonts.append(text.get_fontname())
-                    overhangs.append(
-                        (
-                            text.get_text(),
-                            frame.x0 - box.x0,
-                            box.x1 - frame.x1,
-                            box.y1 - frame.y1,
-                        )
-                    )
-            return save(fig, path, *args, **kwargs)
-
-        monkeypatch.setattr(Figure, "savefig", measure_then_save)
-        monkeypatch.setattr(pin_analysis, "PLOT_DIR", tmp_path)
-
-        with plt.rc_context():  # the font stays with this test
-            generate_plots(strike_data.get("0dte").rows, strike_data)
+        the highest past its top."""
+        measured = _measure_plot_2(
+            monkeypatch, tmp_path, _days_averaging([10.0, 10.0, 10.0, 10.0])
+        )
 
         # Else the measure is the machine's font, and means something else here
-        assert fonts == ["DejaVu Sans"] * 5
-        assert [label for label, *_ in overhangs] == ["10.0 (n=120)"] * 5
-        for label, left, right, top in overhangs:
-            assert max(left, right, top) <= 0, (label, left, right, top)
+        assert measured["fonts"] == ["DejaVu Sans"] * 4
+        assert measured["texts"] == ["10.0 (n=120)"] * 4
+        frame = measured["frame"]
+        for text, box in zip(measured["texts"], measured["boxes"]):
+            left, right, top = frame.x0 - box.x0, box.x1 - frame.x1, box.y1 - frame.y1
+            assert max(left, right, top) <= 0, (text, left, right, top)
+
+
+def _segment_meets_box(p, q, box) -> bool:
+    """Whether the segment p-q has a point inside the rectangle `box`, by
+    clipping it to the rectangle's two slabs (Liang-Barsky)."""
+    entering, leaving = 0.0, 1.0
+    for start, delta, low, high in (
+        (p[0], q[0] - p[0], box.x0, box.x1),
+        (p[1], q[1] - p[1], box.y0, box.y1),
+    ):
+        if delta == 0:  # parallel to the slab: wholly in it or wholly out
+            if not low <= start <= high:
+                return False
+            continue
+        near, far = sorted(((low - start) / delta, (high - start) / delta))
+        entering, leaving = max(entering, near), min(leaving, far)
+    return entering <= leaving
+
+
+class TestPlot2LabelsClearTheLine:
+    """Each label sits where neither segment of the line meeting at its point
+    crosses it, and inside the axes on all four sides. A label above its point
+    is crossed where the line rises to the side of the point, so a falling line
+    and a V (a line that rises at one checkpoint) each need labels moved."""
+
+    @pytest.mark.parametrize(
+        "averages",
+        [
+            pytest.param([25.8, 15.6, 11.9, 10.1], id="a falling line"),
+            pytest.param([20.0, 12.0, 18.0, 10.0], id="a V"),
+        ],
+    )
+    def test_no_segment_meeting_a_label_s_point_crosses_it(
+        self, averages, monkeypatch, tmp_path
+    ):
+        measured = _measure_plot_2(monkeypatch, tmp_path, _days_averaging(averages))
+
+        # Else the geometry below is of some other line
+        assert measured["averages"] == pytest.approx(averages, abs=1e-6)
+        assert measured["texts"] == [f"{a:.1f} (n=120)" for a in averages]
+        assert measured["fonts"] == ["DejaVu Sans"] * 4
+        frame, points = measured["frame"], measured["points"]
+        for i, (text, box) in enumerate(zip(measured["texts"], measured["boxes"])):
+            assert frame.x0 <= box.x0 <= box.x1 <= frame.x1, (text, box, frame)
+            assert frame.y0 <= box.y0 <= box.y1 <= frame.y1, (text, box, frame)
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(points):
+                    assert not _segment_meets_box(points[i], points[j], box), (
+                        text,
+                        f"crossed by the segment to the point at {j}",
+                    )
+
+    def test_a_label_with_no_clear_spot_stays_above_its_point(
+        self, monkeypatch, tmp_path
+    ):
+        """A point 0.2 pts off the floor of a deep V: both steep segments cross
+        every spot above it and the frame ends too close below it for the
+        spots there."""
+        averages = [20.0, 0.2, 18.0, 10.0]
+
+        measured = _measure_plot_2(monkeypatch, tmp_path, _days_averaging(averages))
+
+        assert measured["averages"] == pytest.approx(averages, abs=1e-6)
+        point, box = measured["points"][1], measured["boxes"][1]
+        assert box.y0 > point[1]  # above it
+        assert (box.x0 + box.x1) / 2 == pytest.approx(point[0], abs=1)  # centred
 
 
 class TestTheRegimeTablePrintsFixedPoint:

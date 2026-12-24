@@ -602,24 +602,39 @@ const SRC_PIN_TIME_DECAY = `# Pin time decay plot generation:
         "T-2hr (1:00 PM CT)": "13:00",
         "T-1hr (2:00 PM CT)": "14:00",
         "T-30min (2:30 PM CT)": "14:30",
-        "Final snapshot": "15:00",
     }
 
     fig, ax = plt.subplots(figsize=(9, 6))
-    ax.plot(cp_labels, cp_avg_dists, color=cyan,
-            marker="o", markersize=8, linewidth=2.5)
+    (line,) = ax.plot(cp_labels, cp_avg_dists, color=cyan,
+                      marker="o", markersize=8, linewidth=2.5)
     ax.fill_between(cp_labels, cp_avg_dists, alpha=0.15, color=cyan)
 
     # Each checkpoint has its own days: cp_days holds each one's day count.
-    # Each point is annotated with its average distance and its day count
+    # Each point is annotated with its average distance and its day count,
+    # first above the point
+    notes = []
     for label, val, n_days in zip(cp_labels, cp_avg_dists, cp_days):
-        ax.annotate(f"{val:.1f} (n={n_days})", (label, val),
-                    textcoords="offset points", xytext=(0, 12),
-                    ha="center", color=cyan)
+        notes.append(ax.annotate(f"{val:.1f} (n={n_days})", (label, val),
+                                 textcoords="offset points", xytext=(0, 12),
+                                 color=cyan))
     # Room beside the end points and above the highest for their labels,
     # inside the frame and clear of the title
     ax.margins(x=0.12)
     ax.set_ylim(top=max(cp_avg_dists) * 1.15)
+
+    # Each label then takes the first of these spots, (x offset, y offset in
+    # points, horizontal alignment, vertical alignment), where it is inside the
+    # axes and neither segment of the line that meets its point crosses it:
+    # above its point if the line leaves that clear, else beside or below it
+    _LABEL_SPOTS = (
+        (0, 12, "center", "baseline"),
+        (6, 6, "left", "bottom"),
+        (-6, 6, "right", "bottom"),
+        (0, -12, "center", "top"),
+        (6, -6, "left", "top"),
+        (-6, -6, "right", "top"),
+    )
+    _move_labels_off_the_line(fig, ax, line, notes)
 
     # Uses prox-weighted centroid as the predictor
 

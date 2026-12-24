@@ -2431,6 +2431,16 @@ describe('plot-analysis-prompts.ts', () => {
       ['pin_time_decay', 'f"{val:.1f} (n={n_days})"'],
       ['pin_time_decay', 'ax.margins(x=0.12)'],
       ['pin_time_decay', 'ax.set_ylim(top=max(cp_avg_dists) * 1.15)'],
+      // Where a label goes: the first of these spots that no segment of the
+      // line crosses and that lies inside the axes
+      ['pin_time_decay', '(line,) = ax.plot('],
+      ['pin_time_decay', '(0, 12, "center", "baseline"),'],
+      ['pin_time_decay', '(6, 6, "left", "bottom"),'],
+      ['pin_time_decay', '(-6, 6, "right", "bottom"),'],
+      ['pin_time_decay', '(0, -12, "center", "top"),'],
+      ['pin_time_decay', '(6, -6, "left", "top"),'],
+      ['pin_time_decay', '(-6, -6, "right", "top"),'],
+      ['pin_time_decay', '_move_labels_off_the_line(fig, ax, line, notes)'],
       ['pin_composite', 'n_days = len(dists_always_0)'],
       ['pin_composite', 'f"{avg:.1f} pts"'],
       ['pin_composite', 'f"+/-10: {w10:.0%}\\nn={n_days}"'],
@@ -2838,7 +2848,6 @@ describe('plot-analysis-prompts.ts', () => {
       ['T-2hr (1:00 PM CT)', '13:00'],
       ['T-1hr (2:00 PM CT)', '14:00'],
       ['T-30min (2:30 PM CT)', '14:30'],
-      ['Final snapshot', '15:00'],
     ];
 
     /** The `"label": "HH:MM"` entries in `text`, in order. */
@@ -2847,7 +2856,7 @@ describe('plot-analysis-prompts.ts', () => {
         m.slice(1, 3),
       );
 
-    it("the pin_time_decay excerpt copies CHECKPOINTS as this spec's D2 has it, five entries in order", () => {
+    it("the pin_time_decay excerpt copies CHECKPOINTS as this spec's D2 has it, four entries in order, the last T-30min", () => {
       expect(
         checkpointEntries(tagText(plotBlock('pin_time_decay'), 'source_code')),
       ).toEqual(CENTRAL_CHECKPOINTS);
