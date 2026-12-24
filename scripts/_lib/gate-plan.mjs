@@ -136,7 +136,10 @@ export const AREA_PATTERNS = Object.freeze({
     '.githooks/pre-commit',
     ...GATE_LIB_PREFIXES.map((prefix) => `scripts/_lib/${prefix}*`),
   ]),
-  // Files outside the JS tree that a JS test reads. Each has a RULES row.
+  // Files outside the JS tree that a JS test reads. Each has a RULES row, and
+  // an edit to one runs that test. A docs or python file is `guarded` only
+  // because a test reads it: without the entry, a commit that changes only that
+  // file would run nothing.
   guarded: Object.freeze([
     'ml/src/options_features/calendar.py',
     'ml/src/setups_backtest/econ_calendar.csv',
@@ -155,6 +158,10 @@ export const AREA_PATTERNS = Object.freeze({
     'nightly/src/constants.py',
     'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',
     '.github/workflows/ci.yml',
+    // private-content.hook.test.mjs reads its "Push scan setup" lines. Markdown
+    // is `docs`, which runs nothing, so without this entry an edit to the
+    // README would run no test; `guarded` comes ahead of `docs` in AREAS.
+    'scripts/README.md',
   ]),
   app: Object.freeze([
     'src/**',
@@ -189,10 +196,28 @@ export const AREA_PATTERNS = Object.freeze({
   none: Object.freeze(['.github/**', 'audit-ci.jsonc']),
 });
 
+const GUARD_TEST = 'scripts/_lib/gate-plan.test.mjs';
+const SPAWN_GROUP_TEST = 'scripts/_lib/spawn-test-group.test.mjs';
+const COVERAGE_THRESHOLDS_TEST = 'scripts/_lib/coverage-thresholds.test.mjs';
+const BUILD_FILE_SET_TEST = 'scripts/_lib/vercel-build-file-set.test.mjs';
+const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
+const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
+const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
+
 /**
  * The tests that read a file the JS tree doesn't import, so no graph finds
- * them (spec Facts, "Tests whose inputs are not imports"). The `guarded` area
- * runs these for the files it covers; Phase 3 adds the `app` rows.
+ * them (spec Facts, "Tests whose inputs are not imports"): the `guarded` files
+ * outside the JS tree, and the `app` files that a test reads as text or lints.
+ * The `guarded` area runs the first kind for the files it covers.
+ *
+ * Every test file that reads repo files at run time is named here (in `tests`),
+ * or in READS_ONLY_TEMP or READS_ONLY_COVERED below. The guard in
+ * gate-plan.test.mjs walks both Vitest configs' test files and fails on a
+ * reader that is in none of them, so a new one can't be left out of a selected
+ * run. The `app` rows are the spec's table plus what the guard found beyond
+ * it. This file has no node_modules, so it can't import `TEST_INCLUDE` or
+ * `coverage.include` from vite.config.ts: the catch-all rows copy them, and
+ * the guard test fails when a copy drifts.
  *
  * @type {ReadonlyArray<{ pattern: string, tests: string[], why: string }>}
  */
@@ -294,10 +319,220 @@ export const RULES = Object.freeze(
       ],
       why: "deploy-gate.test.mjs pins the Deploy Gate job's name and if:; ci-split.test.mjs pins the split jobs against review:steps",
     },
+    {
+      pattern: 'scripts/README.md',
+      tests: ['scripts/_lib/private-content.hook.test.mjs'],
+      why: 'private-content.hook.test.mjs registers the push scan in its scratch repos from the setup lines of its "Push scan setup" section',
+    },
+    // The `app` rows.
+    {
+      pattern: 'vercel.json',
+      tests: [
+        'api/__tests__/archive-gexbot.test.ts',
+        'api/__tests__/cron-check-live-snapshots.test.ts',
+        'api/__tests__/cron-jobs.test.ts',
+        'api/__tests__/cron-schedules.test.ts',
+        'api/__tests__/crontab.test.ts',
+        'api/__tests__/fetch-gexbot-fast.test.ts',
+        'api/__tests__/fire-flow-repair.test.ts',
+        'api/__tests__/rollup-ws-gex-strike-expiry.test.ts',
+        'api/__tests__/vercel-ignore-command.test.ts',
+        'api/__tests__/vercel-security-headers.test.ts',
+      ],
+      why: 'each of these reads vercel.json at run time, for its crons, its security headers or its ignoreCommand (the spec names eight; cron-jobs and crontab read it too)',
+    },
+    {
+      pattern: 'src/App.tsx',
+      tests: [
+        'src/__tests__/App.cluster-mult-wiring.test.ts',
+        'src/__tests__/App.date-clock-wiring.test.ts',
+        'src/__tests__/App.gexbot-ladder-wiring.test.ts',
+        'src/__tests__/App.iv-mode-wiring.test.ts',
+        'src/__tests__/App.live-spx-wiring.test.ts',
+        'src/__tests__/App.nav-anchors.test.ts',
+      ],
+      why: 'each of these reads the text of App.tsx to check what it wires up',
+    },
+    {
+      pattern: 'src/main.tsx',
+      tests: [
+        'src/__tests__/live-session-signal.test.ts',
+        'src/__tests__/owner-session-renewal.test.ts',
+        BOTID_SYNC_TEST,
+      ],
+      why: 'live-session-signal and owner-session-renewal read main.tsx for the calls it wires up; botid-protect-sync reads its protect list',
+    },
+    {
+      pattern: 'api/**/*.ts',
+      tests: [
+        NO_SESSION_SET_TEST,
+        BOTID_SYNC_TEST,
+        'scripts/_lib/eslint-api-guard.test.mjs',
+        'scripts/_lib/eslint-api-src-scope.test.mjs',
+      ],
+      why: 'no-session-set scans every api/ source file; botid-protect-sync reads each handler; the two ESLint tests lint against the api/ files and the src/ files they import (a src/ file those reach is not covered: only a full run catches a new import there)',
+    },
+    {
+      pattern: 'api/cron/*.ts',
+      tests: ['api/__tests__/cron-schedules.test.ts'],
+      why: 'cron-schedules.test.ts reads api/cron/<job>.ts for each SCHEDULE_MAP job, to check the check-in wrapper and the time gate',
+    },
+    {
+      pattern: 'api/_lib/db-migrations.ts',
+      tests: ['scripts/_lib/flow-data-backfill.test.mjs', NO_SESSION_SET_TEST],
+      why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it)",
+    },
+    {
+      pattern: 'src/**/*.tsx',
+      tests: [
+        'src/__tests__/no-generic-aria-name.test.ts',
+        'src/__tests__/no-title-only-generic.test.ts',
+      ],
+      why: 'both parse every non-test .tsx file under src/ (helpers/app-source-files.ts lists them)',
+    },
+    {
+      pattern: 'src/utils/export/*.ts',
+      tests: ['scripts/_lib/eslint-xlsx-guard.test.mjs'],
+      why: 'eslint-xlsx-guard.test.mjs lints three real export files (exportPnLComparison, exportBWBComparison, helpers) to check the xlsx rule leaves them clean',
+    },
+    {
+      pattern: 'api/__tests__/fixtures/*.json',
+      tests: [
+        'api/__tests__/day-analog-builder.test.ts',
+        'api/__tests__/futures-contracts.test.ts',
+        'api/__tests__/lottery-score-weights-v2.test.ts',
+        'api/__tests__/net-flow-labels.test.ts',
+        'api/__tests__/takeit-backfill-mapper.test.ts',
+      ],
+      why: 'each of these reads a fixture from this folder with readFileSync (the spec names four; net-flow-labels reads net-flow-label-grid.json)',
+    },
+    // vercel-build-file-set reads the files the Vercel build compiles and the
+    // ones .vercelignore strips: src/, api/ and e2e/, index.html, .vercelignore.
+    ...['src/**', 'api/**', 'e2e/**', 'index.html', '.vercelignore'].map(
+      (pattern) => ({
+        pattern,
+        tests: [BUILD_FILE_SET_TEST],
+        why: 'vercel-build-file-set.test.mjs walks the build project (src/, api/, e2e/) and index.html, and reads .vercelignore, to check that none of them needs a file the build strips',
+      }),
+    ),
+    // import-cycles builds the runtime import graph of the non-test .ts and .tsx
+    // files under api/ and src/.
+    ...['api/**/*.{ts,tsx}', 'src/**/*.{ts,tsx}'].map((pattern) => ({
+      pattern,
+      tests: [IMPORT_CYCLES_TEST],
+      why: 'import-cycles.test.mjs reads every non-test .ts and .tsx file under api/ and src/ for its imports, to find a new cycle (an import added in one file can close a cycle through others)',
+    })),
+    // coverage-thresholds lists the files coverage.include matches. The Facts
+    // row says "adding, removing or renaming a covered file", which a path alone
+    // can't tell from an edit, so every covered path runs it (one fast file).
+    ...['src/**/*.ts', 'src/**/*.tsx', 'api/**/*.ts'].map((pattern) => ({
+      pattern,
+      tests: [COVERAGE_THRESHOLDS_TEST],
+      why: 'coverage-thresholds.test.mjs globs the files coverage.include matches, to check that every per-folder floor still matches some (each pattern here is one coverage.include entry)',
+    })),
+    // spawn-test-group globs every TEST_INCLUDE test file and follows its
+    // imports, so an added test or a changed module can change which files spawn.
+    ...['src/**/*.{ts,tsx,mjs}', 'api/**/*.{ts,tsx,mjs}'].map((pattern) => ({
+      pattern,
+      tests: [SPAWN_GROUP_TEST],
+      why: 'spawn-test-group.test.mjs globs every test file and follows the modules each imports, to check SPAWN_TEST_FILES holds exactly the files that start a child process',
+    })),
+    // The guard reads every TEST_INCLUDE test file: a new or changed one can be a
+    // reader with no rule, and without this row only CI would find it. A scripts
+    // test needs no row, since the scripts area runs every scripts test. A copy
+    // of TEST_INCLUDE in vite.config.ts.
+    {
+      pattern: 'src/**/*.{test,spec}.{ts,tsx}',
+      tests: [GUARD_TEST],
+      why: 'gate-plan.test.mjs, the guard, fails on a test file that reads repo files and is in no rule',
+    },
+    {
+      pattern: 'api/**/*.{test,spec}.{ts,tsx}',
+      tests: [GUARD_TEST, 'scripts/_lib/test-environment-lines.test.mjs'],
+      why: 'gate-plan.test.mjs, the guard, fails on a test file that reads repo files and is in no rule; test-environment-lines.test.mjs reads every api/ test file for its environment comment',
+    },
   ].map((rule) =>
     Object.freeze({ ...rule, tests: Object.freeze([...rule.tests]) }),
   ),
 );
+
+/**
+ * Test files that read repo-root paths at run time (the guard's heuristic
+ * flags them) but only temp dirs, so no change to a repo file can alter what
+ * they see. The guard skips them. Each entry says what it reads.
+ *
+ * @type {readonly string[]}
+ */
+export const READS_ONLY_TEMP = Object.freeze([
+  // The repair's work dir is a temp dir it chdirs into; process.cwd() only
+  // saves the start dir.
+  'scripts/_lib/futures-bar-repair.test.ts',
+  // Writes NDJSON files into temp dirs. The heuristic matched `{ROOT}` in a
+  // test name, the futures root symbol, not a repo root.
+  'scripts/_lib/futures-contract-repair.test.ts',
+  // Scratch git repos in temp dirs; process.cwd() is saved and restored around
+  // each chdir into one.
+  'scripts/_lib/gate-changes.git.test.mjs',
+  // A made-up home folder under a temp dir, with `fs` mocked over the real one.
+  'scripts/_lib/private-content.test.mjs',
+]);
+
+/**
+ * Test files that read repo-root paths, but only ones whose area already runs
+ * them: `scripts` paths for a scripts test (that area runs every scripts test),
+ * or `global` paths (a full plan). The test is by area, not by folder:
+ * scripts/README.md is `docs`, so a test that reads it needs a RULES row
+ * instead. The guard skips these. Each entry says what it reads.
+ *
+ * @type {readonly string[]}
+ */
+export const READS_ONLY_COVERED = Object.freeze([
+  // package.json (global) and the thrift and uuid packages in node_modules.
+  'api/__tests__/gexbot-parquet-deps.test.ts',
+  // A nested Vitest run over src/__tests__/setup.ts (global).
+  'api/__tests__/no-database-guard.test.ts',
+  // Runs scripts/check-build-output.mjs (global) in a temp dir.
+  'scripts/_lib/build-output.test.mjs',
+  // Runs scripts/check-coverage-floor.mjs (global) in a temp dir.
+  'scripts/_lib/coverage-floor.test.mjs',
+  // Copies scripts/check-deps-sync.mjs and the deps-sync and git-run modules
+  // (global) into temp dirs, and runs the global setup file.
+  'scripts/_lib/deps-sync-entry.test.mjs',
+  // Runs scripts/format-staged.mjs (scripts) over scratch repos, and reads
+  // package.json (global).
+  'scripts/_lib/format-staged.test.mjs',
+  // Child processes import scripts/_lib/gate-lock.mjs (global).
+  'scripts/_lib/gate-lock.test.mjs',
+  // Reads every file under scripts/ for the Windows tree-kill tool's name. The
+  // scripts and global ones are covered; the python-area ones (.py, .sh, ...)
+  // are not, so a change to one is checked only in a full run, which CI does.
+  'scripts/_lib/gate-runner.test.mjs',
+  // Runs scripts/prune-merged-worktrees.mjs (scripts) over scratch repos.
+  'scripts/_lib/prune-worktrees.test.mjs',
+  // Runs scripts/review-gate.mjs and the .githooks hooks (global) over scratch
+  // repos, and reads package.json (global).
+  'scripts/_lib/review-gate.test.mjs',
+  // Its own scripts/_lib/review-summary-fixtures folder (global).
+  'scripts/_lib/review-summary.test.mjs',
+  // Runs scripts/session-status.mjs and scripts/prune-merged-worktrees.mjs
+  // (scripts).
+  'scripts/_lib/session-status.cli.test.mjs',
+  // The scripts/_lib/watch-deploy-fixtures folder (scripts).
+  'scripts/_lib/session-status.test.mjs',
+  // The top-level .mjs, .mts, .ts and .js files in scripts/ (scripts).
+  'scripts/_lib/sidecar-headers-wiring.test.mjs',
+  // Runs scripts/spec-review-check.mjs (scripts) over scratch repos.
+  'scripts/_lib/spec-review-check.cli.test.mjs',
+  // Runs scripts/sync-deps.mjs and copies the modules it imports (global).
+  'scripts/_lib/sync-deps.test.mjs',
+  // The .ts, .mts and .mjs files under scripts/ and its waivers file in
+  // scripts/_lib (scripts), and tsconfig.scripts.json (global).
+  'scripts/_lib/unchecked-writers.test.mjs',
+  // Runs scripts/watch-deploy.mjs (scripts).
+  'scripts/_lib/watch-deploy.cli.test.mjs',
+  // Its own scripts/_lib/watch-deploy-fixtures folder (scripts).
+  'scripts/_lib/watch-deploy.test.mjs',
+]);
 
 /** What the `scripts` area adds to the vitest filters: every scripts/_lib test. */
 const SCRIPTS_TESTS = 'scripts/_lib/';

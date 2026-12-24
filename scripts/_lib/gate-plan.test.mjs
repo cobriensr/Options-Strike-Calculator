@@ -15,6 +15,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -22,11 +23,15 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import config, { TEST_INCLUDE } from '../../vite.config.ts';
+import { SCRIPTS_TEST_INCLUDE } from '../../vitest.scripts.config.ts';
 import {
   AREAS,
   AREA_PATTERNS,
   NOTHING_TO_CHECK,
+  READS_ONLY_COVERED,
+  READS_ONLY_TEMP,
   RULES,
   SEALED_AREAS,
   buildPlan,
@@ -61,6 +66,63 @@ const PLOT_PROMPTS_TEST = 'api/__tests__/plot-analysis-prompts.test.ts';
 const PIN_ANALYSIS_PY = 'ml/src/pin_analysis.py';
 const TAKEIT_FIXTURES = 'sidecar/tests/fixtures/takeit';
 const XGB_CLASSIFIER = `${TAKEIT_FIXTURES}/xgb-*_classifier.json`;
+
+// The tests the `app` rules name, and the `guarded` one for scripts/README.md.
+const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
+const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
+const CRON_SCHEDULES_TEST = 'api/__tests__/cron-schedules.test.ts';
+const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
+const API_GUARD_TEST = 'scripts/_lib/eslint-api-guard.test.mjs';
+const BUILD_FILE_SET_TEST = 'scripts/_lib/vercel-build-file-set.test.mjs';
+const SPAWN_GROUP_TEST = 'scripts/_lib/spawn-test-group.test.mjs';
+const COVERAGE_THRESHOLDS_TEST = 'scripts/_lib/coverage-thresholds.test.mjs';
+const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
+const ENVIRONMENT_LINES_TEST = 'scripts/_lib/test-environment-lines.test.mjs';
+const FLOW_BACKFILL_TEST = 'scripts/_lib/flow-data-backfill.test.mjs';
+const XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
+const PRIVATE_HOOK_TEST = 'scripts/_lib/private-content.hook.test.mjs';
+/** The guard: the describe block at the end of this file. */
+const GUARD_TEST = 'scripts/_lib/gate-plan.test.mjs';
+const MAIN_TSX_TESTS = [
+  'src/__tests__/live-session-signal.test.ts',
+  'src/__tests__/owner-session-renewal.test.ts',
+  BOTID_SYNC_TEST,
+];
+const APP_TSX_TESTS = [
+  'src/__tests__/App.cluster-mult-wiring.test.ts',
+  'src/__tests__/App.date-clock-wiring.test.ts',
+  'src/__tests__/App.gexbot-ladder-wiring.test.ts',
+  'src/__tests__/App.iv-mode-wiring.test.ts',
+  'src/__tests__/App.live-spx-wiring.test.ts',
+  'src/__tests__/App.nav-anchors.test.ts',
+];
+// The 8 the spec names, then the two the guard found that it doesn't.
+const VERCEL_JSON_TESTS = [
+  'api/__tests__/archive-gexbot.test.ts',
+  'api/__tests__/cron-check-live-snapshots.test.ts',
+  CRON_SCHEDULES_TEST,
+  'api/__tests__/fetch-gexbot-fast.test.ts',
+  'api/__tests__/fire-flow-repair.test.ts',
+  'api/__tests__/rollup-ws-gex-strike-expiry.test.ts',
+  'api/__tests__/vercel-ignore-command.test.ts',
+  'api/__tests__/vercel-security-headers.test.ts',
+  'api/__tests__/cron-jobs.test.ts',
+  'api/__tests__/crontab.test.ts',
+];
+// The four the spec names, then the one the guard found that it doesn't.
+const FIXTURE_TESTS = [
+  'api/__tests__/day-analog-builder.test.ts',
+  'api/__tests__/futures-contracts.test.ts',
+  'api/__tests__/lottery-score-weights-v2.test.ts',
+  'api/__tests__/takeit-backfill-mapper.test.ts',
+  'api/__tests__/net-flow-labels.test.ts',
+];
+const ARIA_TESTS = [
+  'src/__tests__/no-generic-aria-name.test.ts',
+  'src/__tests__/no-title-only-generic.test.ts',
+];
+/** A copy of a list, in the code-unit order `rulesFor` sorts by. */
+const sorted = (list) => [...list].sort();
 
 // The chain's two scripts-run segments: the marker that opens the scripts
 // tests' zone in the summary, and the scripts Vitest run itself (the app
@@ -217,6 +279,9 @@ describe('classifyPath', () => {
     [`${TAKEIT_FIXTURES}/xgb-3.4.1_classifier.json`, 'guarded'],
     ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md', 'guarded'],
     ['.github/workflows/ci.yml', 'guarded'],
+    // private-content.hook.test.mjs reads its "Push scan setup" lines, so an
+    // edit to the README needs a seal and that test
+    ['scripts/README.md', 'guarded'],
     // app: what the browser, Vercel and the app suite load
     ['src/utils/x.ts', 'app'],
     ['src/x.md', 'app'],
@@ -248,7 +313,7 @@ describe('classifyPath', () => {
     ['docs/tmp/report.csv', 'docs'],
     ['README.md', 'docs'],
     ['CLAUDE.md', 'docs'],
-    ['scripts/README.md', 'docs'],
+    ['scripts/NOTES.md', 'docs'],
     ['pine/x.pine', 'docs'],
     ['.claude/skills/periscope/SKILL.md', 'docs'],
     // python: ml/, the Railway services, .py anywhere, non-JS under scripts/
@@ -470,6 +535,34 @@ describe('the _lib modules the global gate scripts import', () => {
   });
 });
 
+/**
+ * A concrete path that a rule pattern matches: the first of each `{a,b}`
+ * choice, a file in a subfolder for `**\/*`, and a name for any other `*`.
+ *
+ * @param {string} pattern
+ * @returns {string}
+ */
+function sampleOf(pattern) {
+  return pattern
+    .replace(/\{(\w+)(?:,\w+)*\}/g, '$1')
+    .replace('**/*', 'sub/sample')
+    .replace('*', 'sample.json');
+}
+
+describe('sampleOf', () => {
+  it.each([
+    ['vercel.json', 'vercel.json'],
+    ['api/**', 'api/sample.json*'],
+    ['ml/data/takeit/*', 'ml/data/takeit/sample.json'],
+    ['api/**/*.ts', 'api/sub/sample.ts'],
+    ['src/**/*.{ts,tsx,mjs}', 'src/sub/sample.ts'],
+    ['src/**/*.{test,spec}.{ts,tsx}', 'src/sub/sample.test.ts'],
+    ['api/cron/*.ts', 'api/cron/sample.json.ts'],
+  ])('%s becomes %s', (pattern, sample) => {
+    expect(sampleOf(pattern)).toBe(sample);
+  });
+});
+
 describe('the guarded area and RULES', () => {
   it('gives every guarded pattern a RULES row, so no guarded file runs no test', () => {
     const rulePatterns = new Set(RULES.map(({ pattern }) => pattern));
@@ -498,8 +591,7 @@ describe('the guarded area and RULES', () => {
   it.each(RULES.map((rule) => [rule.pattern, rule]))(
     'sends %s to an area whose plan runs vitest, so its rule can run',
     (pattern, rule) => {
-      // a glob pattern gets a concrete file in the folder it names
-      const sample = pattern.replace('*', 'sample.json');
+      const sample = sampleOf(pattern);
       expect(matchesPath(sample, rule.pattern), sample).toBe(true);
       expect(SEALED_AREAS, `${sample} is ${classifyPath(sample)}`).toContain(
         classifyPath(sample),
@@ -522,7 +614,22 @@ describe('the guarded area and RULES', () => {
 describe('rulesFor', () => {
   it.each([
     [[], []],
-    [['api/x.ts', 'README.md'], []],
+    // a Markdown file at the root has no rule, so the api/x.ts list is all
+    [
+      ['api/x.ts', 'README.md'],
+      sorted([
+        NO_SESSION_SET_TEST,
+        BOTID_SYNC_TEST,
+        API_SRC_SCOPE_TEST,
+        API_GUARD_TEST,
+        BUILD_FILE_SET_TEST,
+        SPAWN_GROUP_TEST,
+        COVERAGE_THRESHOLDS_TEST,
+        IMPORT_CYCLES_TEST,
+      ]),
+    ],
+    [['vercel.json'], sorted(VERCEL_JSON_TESTS)],
+    [['scripts/README.md'], [PRIVATE_HOOK_TEST]],
     [
       ['ml/src/options_features/calendar.py'],
       ['api/__tests__/fomc-schedule.test.ts'],
@@ -596,6 +703,149 @@ describe('rulesFor', () => {
   });
 });
 
+describe('rulesFor: the app rules', () => {
+  // `toEqual(expect.arrayContaining(...))`: these paths match several rows, so
+  // each case names the tests its own row is for, and the next block pins the
+  // rows every src/ or api/ path shares.
+  it.each([
+    ['src/App.tsx', APP_TSX_TESTS],
+    ['src/main.tsx', MAIN_TSX_TESTS],
+    ['api/_lib/db-migrations.ts', [FLOW_BACKFILL_TEST, NO_SESSION_SET_TEST]],
+    ['api/x.ts', [NO_SESSION_SET_TEST, BOTID_SYNC_TEST]],
+    ['api/x.ts', [API_SRC_SCOPE_TEST, API_GUARD_TEST]],
+    ['api/cron/x.ts', [CRON_SCHEDULES_TEST]],
+    ['api/__tests__/fixtures/new.json', FIXTURE_TESTS],
+    ['src/components/X/Panel.tsx', ARIA_TESTS],
+    ['src/utils/export/helpers.ts', [XLSX_GUARD_TEST]],
+    // the tests a src/ or api/ test file adds: the guard, and for api/ the
+    // environment-line check
+    ['api/__tests__/new-reader.test.ts', [GUARD_TEST, SPAWN_GROUP_TEST]],
+    ['api/__tests__/new-reader.test.ts', [ENVIRONMENT_LINES_TEST]],
+    ['src/__tests__/new-reader.test.tsx', [GUARD_TEST, SPAWN_GROUP_TEST]],
+  ])('%s names %j', (filePath, tests) => {
+    expect(rulesFor([filePath])).toEqual(expect.arrayContaining(tests));
+  });
+
+  it.each([
+    ['index.html'],
+    ['.vercelignore'],
+    ['e2e/a.spec.ts'],
+    ['src/data/x.json'],
+    ['api/data/x.json'],
+  ])('%s names the build file set test', (filePath) => {
+    expect(rulesFor([filePath])).toContain(BUILD_FILE_SET_TEST);
+  });
+
+  it.each([
+    ['src/utils/x.ts'],
+    ['src/components/X/Panel.tsx'],
+    ['api/x.ts'],
+    ['api/cron/x.ts'],
+    ['api/__tests__/x.test.ts'],
+  ])('%s names the tests every src/ or api/ file shares', (filePath) => {
+    expect(rulesFor([filePath])).toEqual(
+      expect.arrayContaining([
+        BUILD_FILE_SET_TEST,
+        SPAWN_GROUP_TEST,
+        COVERAGE_THRESHOLDS_TEST,
+        IMPORT_CYCLES_TEST,
+      ]),
+    );
+  });
+
+  it('keeps the api/ rules off paths that are not api/ source or the other way round', () => {
+    // a non-test api/ file does not run the guard or the environment check
+    expect(rulesFor(['api/x.ts'])).not.toContain(GUARD_TEST);
+    expect(rulesFor(['api/x.ts'])).not.toContain(ENVIRONMENT_LINES_TEST);
+    // a src/ test file runs the guard, but the environment check reads api/ only
+    expect(rulesFor(['src/__tests__/a.test.ts'])).toContain(GUARD_TEST);
+    expect(rulesFor(['src/__tests__/a.test.ts'])).not.toContain(
+      ENVIRONMENT_LINES_TEST,
+    );
+    // a file under api/cron/ only: not one in a deeper folder
+    expect(rulesFor(['api/cron/sub/x.ts'])).not.toContain(CRON_SCHEDULES_TEST);
+    // the api/ source rules leave src/ alone
+    for (const test of [
+      NO_SESSION_SET_TEST,
+      BOTID_SYNC_TEST,
+      API_SRC_SCOPE_TEST,
+      API_GUARD_TEST,
+    ]) {
+      expect(rulesFor(['src/utils/x.ts']), test).not.toContain(test);
+    }
+    // the .tsx rule is for .tsx
+    expect(rulesFor(['src/utils/x.ts'])).not.toEqual(
+      expect.arrayContaining(ARIA_TESTS),
+    );
+  });
+
+  it('adds no spawn-test-group row for a scripts/_lib/ change, whose area runs every scripts test', () => {
+    expect(rulesFor(['scripts/_lib/x.mjs'])).toEqual([]);
+    expect(rulesFor(['scripts/_lib/x.test.mjs'])).toEqual([]);
+  });
+
+  it.each([
+    ['public/vix-data.json'],
+    ['src/x.css'],
+    ['api/x.py'],
+    ['e2e/README.md'],
+  ])('%s names the tests of no api/ or src/ source rule', (filePath) => {
+    const tests = rulesFor([filePath]);
+    for (const test of [
+      NO_SESSION_SET_TEST,
+      SPAWN_GROUP_TEST,
+      COVERAGE_THRESHOLDS_TEST,
+      IMPORT_CYCLES_TEST,
+    ]) {
+      expect(tests, test).not.toContain(test);
+    }
+  });
+
+  it('names the coverage test for the paths coverage.include matches, and not for api/ .tsx', () => {
+    expect(rulesFor(['api/newdir/x.ts'])).toContain(COVERAGE_THRESHOLDS_TEST);
+    expect(rulesFor(['src/newdir/x.tsx'])).toContain(COVERAGE_THRESHOLDS_TEST);
+    expect(rulesFor(['api/newdir/x.tsx'])).not.toContain(
+      COVERAGE_THRESHOLDS_TEST,
+    );
+    expect(rulesFor(['src/x.mjs'])).not.toContain(COVERAGE_THRESHOLDS_TEST);
+  });
+
+  it('names the spawn test for .ts, .tsx and .mjs under src/ and api/ only', () => {
+    for (const filePath of ['src/x.ts', 'src/x.tsx', 'api/x.mjs']) {
+      expect(rulesFor([filePath]), filePath).toContain(SPAWN_GROUP_TEST);
+    }
+    for (const filePath of ['src/x.json', 'api/x.py', 'e2e/x.ts']) {
+      expect(rulesFor([filePath]), filePath).not.toContain(SPAWN_GROUP_TEST);
+    }
+  });
+
+  it('copies coverage.include into the coverage rows, so a new include entry fails here', () => {
+    const rows = RULES.filter(({ tests }) =>
+      tests.includes(COVERAGE_THRESHOLDS_TEST),
+    ).map(({ pattern }) => pattern);
+    expect(rows.sort()).toEqual([...config.test.coverage.include].sort());
+  });
+
+  it('copies TEST_INCLUDE into the guard rows, so a new test glob fails here', () => {
+    const rows = RULES.filter(({ tests }) => tests.includes(GUARD_TEST)).map(
+      ({ pattern }) => pattern,
+    );
+    expect(rows.sort()).toEqual([...TEST_INCLUDE].sort());
+  });
+
+  it('sends every RULES test to the Vitest run whose config collects it', () => {
+    for (const test of RULES.flatMap((rule) => rule.tests)) {
+      const include = test.startsWith('scripts/')
+        ? SCRIPTS_TEST_INCLUDE
+        : TEST_INCLUDE;
+      expect(
+        include.some((glob) => path.posix.matchesGlob(test, glob)),
+        `${test} matches no include glob of the config its stage runs under`,
+      ).toBe(true);
+    }
+  });
+});
+
 describe('buildPlan', () => {
   it('plans nothing for no changes', () => {
     expect(planFor([])).toEqual({
@@ -629,6 +879,24 @@ describe('buildPlan', () => {
       full: false,
       areas: ['guarded'],
       extraTests: [NIGHTLY_TEST],
+    });
+  });
+
+  it('plans scripts/README.md as guarded, with the push-scan hook test, and not as seal-only docs', () => {
+    expect(planFor(['scripts/README.md'])).toMatchObject({
+      full: false,
+      areas: ['guarded'],
+      extraTests: [PRIVATE_HOOK_TEST],
+      vitest: ['scripts-vitest'],
+    });
+  });
+
+  it('keeps another Markdown file under scripts/ seal-only docs', () => {
+    expect(planFor(['scripts/NOTES.md'])).toMatchObject({
+      full: false,
+      areas: ['docs'],
+      extraTests: [],
+      vitest: [],
     });
   });
 
@@ -983,6 +1251,8 @@ describe('isNothingToCheck', () => {
     [['.github/dependabot.yml'], true],
     [['README.md', 'ml/a.py'], true],
     [['nightly/src/main.py'], false],
+    [['scripts/README.md'], false],
+    [['scripts/NOTES.md'], true],
     [['scripts/a.mjs'], false],
     [['api/x.ts'], false],
     [['package.json'], false],
@@ -1689,6 +1959,268 @@ describe('formatPlanLine and parsePlanLine', () => {
       );
       expect(plan.vitest.length, paths.join()).toBeGreaterThan(0);
       expect(stagesFor(parsed), paths.join()).toEqual(stagesFor(plan));
+    }
+  });
+});
+
+// ── The guard: tests whose inputs are not imports ───────────────────────────
+//
+// A selected run (Phase 3) starts from Vitest's import graph, which can't see a
+// file a test reads with `fs`, or a script it spawns. RULES names those, and this
+// guard fails when a test file reads repo files and no list names it, so a new
+// reader can't slip past the selection and surface only in CI.
+
+/** A repo-root anchor: the working directory, this file's URL or folder, or a ROOT constant. */
+const ROOT_ANCHOR =
+  /process\.cwd\(\)|import\.meta\.url|\b__dirname\b|\b(?:[A-Z][A-Z0-9]*_)*ROOT\b/;
+/** A quoted `fs`, `node:fs`, `fs/promises` or `node:fs/promises`: an import, a require or a mock. */
+const FS_IMPORT = /(['"`])(?:node:)?fs(?:\/promises)?\1/;
+/** A glob library or call: `tinyglobby`, `globSync` or `fs.glob(`. */
+const GLOB_USE = /\btinyglobby\b|\bglobSync\b|\b\w+\.glob\(/;
+const NEW_ESLINT = /\bnew ESLint\(/;
+const CWD_WORD = /\bcwd\b/;
+
+/**
+ * Whether a test file's source reads repo files at run time: a repo-root anchor
+ * together with an `fs` import, a glob, or an `ESLint` built with a `cwd` (how
+ * coverage-thresholds and eslint-api-guard read the repo, which a plain-`fs`
+ * check missed). It reads text, comments and strings included, so it flags more
+ * than it should (a root constant in a string, a mock of `fs`) and never fewer.
+ *
+ * @param {string} source
+ * @returns {boolean}
+ */
+function readsRepoFiles(source) {
+  if (!ROOT_ANCHOR.test(source)) return false;
+  return (
+    FS_IMPORT.test(source) ||
+    GLOB_USE.test(source) ||
+    (NEW_ESLINT.test(source) && CWD_WORD.test(source))
+  );
+}
+
+/**
+ * The files under a repo-relative folder, as repo-relative forward-slash
+ * paths, without `node_modules`.
+ *
+ * @param {string} root
+ * @param {string} dir
+ * @returns {string[]}
+ */
+function filesUnder(root, dir) {
+  const out = [];
+  for (const entry of readdirSync(path.join(root, dir), {
+    withFileTypes: true,
+  })) {
+    const rel = `${dir}/${entry.name}`;
+    if (!entry.isDirectory()) out.push(rel);
+    else if (entry.name !== 'node_modules') out.push(...filesUnder(root, rel));
+  }
+  return out;
+}
+
+/**
+ * The test files a Vitest config's include globs collect, walked with `fs`: the
+ * folder each glob names (the text before its first `/**`), filtered by the
+ * glob. No glob library, and the same files `globSync` finds in
+ * spawn-test-group.test.mjs.
+ *
+ * @param {string} root
+ * @param {readonly string[]} includes
+ * @returns {string[]}
+ */
+function testFilesOf(root, includes) {
+  const dirs = new Set(
+    includes.map((glob) => glob.slice(0, glob.indexOf('/**'))),
+  );
+  return [...dirs]
+    .flatMap((dir) => filesUnder(root, dir))
+    .filter((file) =>
+      includes.some((glob) => path.posix.matchesGlob(file, glob)),
+    )
+    .sort();
+}
+
+/**
+ * Every test file the spec's Facts table, "Tests whose inputs are not imports",
+ * names: the heuristic must flag each one. The six App files are the table's
+ * "6 `src/App.*-wiring` / `App.nav-anchors` files".
+ */
+const FACTS_TABLE_TESTS = [
+  ...VERCEL_JSON_TESTS.slice(0, 8),
+  ...APP_TSX_TESTS,
+  ...MAIN_TSX_TESTS,
+  NO_SESSION_SET_TEST,
+  API_SRC_SCOPE_TEST,
+  API_GUARD_TEST,
+  ...ARIA_TESTS,
+  BUILD_FILE_SET_TEST,
+  FLOW_BACKFILL_TEST,
+  COVERAGE_THRESHOLDS_TEST,
+  ...FIXTURE_TESTS.slice(0, 4),
+  'api/__tests__/fomc-schedule.test.ts',
+  'api/__tests__/ml-findings-merge-pglite.test.ts',
+  'api/__tests__/futures-front-month-python-sql-pglite.test.ts',
+  'api/__tests__/takeit-score.parity.test.ts',
+  NIGHTLY_TEST,
+  SPAWN_GROUP_TEST,
+  // the table's example of a script a spawn test runs
+  'scripts/_lib/watch-deploy.cli.test.mjs',
+];
+
+describe('readsRepoFiles', () => {
+  it.each([
+    [
+      'fs, then process.cwd()',
+      "import fs from 'node:fs';\nconst r = process.cwd();",
+    ],
+    [
+      'node:fs/promises and import.meta.url',
+      "import { readFile } from 'node:fs/promises';\nconst u = import.meta.url;",
+    ],
+    [
+      'a bare fs require and __dirname',
+      "const fs = require('fs');\nconst d = __dirname;",
+    ],
+    [
+      'fs and a ROOT constant',
+      "import { readFileSync } from 'node:fs';\nconst ROOT = here();",
+    ],
+    [
+      'fs and a prefixed root constant',
+      "import { readFileSync } from 'fs';\nconst REPO_ROOT = here();",
+    ],
+    [
+      'tinyglobby and process.cwd(), no fs import',
+      "const { globSync } = req('tinyglobby');\nglobSync(p, { cwd: process.cwd() });",
+    ],
+    [
+      'a globSync call and a ROOT constant',
+      'globSync(include, { cwd: ROOT });',
+    ],
+    [
+      'an fs.glob call and import.meta.url',
+      'for await (const f of fs.glob(p)) use(f, import.meta.url);',
+    ],
+    [
+      'an ESLint built with a cwd, no fs import',
+      'const e = new ESLint({ cwd: ROOT });',
+    ],
+    [
+      'an ESLint built with process.cwd()',
+      'const e = new ESLint({ cwd: process.cwd() });',
+    ],
+  ])('flags %s', (_what, source) => {
+    expect(readsRepoFiles(source)).toBe(true);
+  });
+
+  it.each([
+    [
+      'an fs import with no root anchor',
+      "import { mkdtempSync } from 'node:fs';\nconst d = mkdtempSync(tmp);",
+    ],
+    [
+      'a root anchor with no fs, glob or ESLint',
+      'const ROOT = process.cwd();\nrun(ROOT);',
+    ],
+    [
+      'an ESLint with no cwd and no anchor',
+      'const e = new ESLint({ fix: true });',
+    ],
+    ['a glob with no root anchor', "globSync('*.txt', { cwd: tmp });"],
+    [
+      'a word that only contains fs',
+      "import { a } from './fsm';\nconst d = process.cwd();",
+    ],
+    [
+      'a word that only contains ROOT',
+      'const GROOT = 1;\nconst x = fs.glob(p);',
+    ],
+    ['an empty file', ''],
+  ])('does not flag %s', (_what, source) => {
+    expect(readsRepoFiles(source)).toBe(false);
+  });
+});
+
+describe('the tests whose inputs are not imports', () => {
+  let appFiles = [];
+  let scriptsFiles = [];
+  let readers = [];
+
+  // Reads about 1,000 test files (a few hundred ms idle). A loaded gate has
+  // stretched a walk like this past the 15 s testTimeout, so it runs here, under
+  // the hook's own limit, and the tests assert its result.
+  beforeAll(() => {
+    appFiles = testFilesOf(REPO_ROOT, TEST_INCLUDE);
+    scriptsFiles = testFilesOf(REPO_ROOT, SCRIPTS_TEST_INCLUDE);
+    readers = [...appFiles, ...scriptsFiles].filter((file) =>
+      readsRepoFiles(readFileSync(path.join(REPO_ROOT, file), 'utf8')),
+    );
+  }, 120_000);
+
+  const ruleTests = () => new Set(RULES.flatMap(({ tests }) => tests));
+
+  it('walks the test files of both configs, not an empty or wrong folder', () => {
+    expect(appFiles.length).toBeGreaterThan(800);
+    expect(scriptsFiles.length).toBeGreaterThan(100);
+    expect(appFiles.every((f) => /^(?:src|api)\//.test(f))).toBe(true);
+    expect(scriptsFiles.every((f) => f.startsWith('scripts/_lib/'))).toBe(true);
+    expect(appFiles).toContain(CRON_SCHEDULES_TEST);
+    expect(scriptsFiles).toContain(GUARD_TEST);
+    // a test next to its source, and a .test.tsx
+    expect(appFiles).toContain(
+      'src/components/PeriscopeLottery/PeriscopeLotteryPanel.test.tsx',
+    );
+    // no helper, fixture or non-test file
+    expect(appFiles).not.toContain('api/__tests__/helpers.ts');
+    expect(scriptsFiles).not.toContain('scripts/_lib/review-gate.fixtures.mjs');
+  });
+
+  it('flags every test file the spec names as one whose inputs are not imports', () => {
+    expect(FACTS_TABLE_TESTS.filter((file) => !readers.includes(file))).toEqual(
+      [],
+    );
+  });
+
+  it('names every reader in RULES, READS_ONLY_TEMP or READS_ONLY_COVERED', () => {
+    const named = ruleTests();
+    const unnamed = readers.filter(
+      (file) =>
+        !named.has(file) &&
+        !READS_ONLY_TEMP.includes(file) &&
+        !READS_ONLY_COVERED.includes(file),
+    );
+    expect(
+      unnamed,
+      'these test files read repo files and no list names them. A change to a ' +
+        'file they read would not select them, and only CI would catch it. Add a ' +
+        'RULES row for the path they read, or list them in READS_ONLY_TEMP (they ' +
+        'read only temp dirs) or READS_ONLY_COVERED (they read only paths whose ' +
+        'area already runs them), with a comment saying what they read',
+    ).toEqual([]);
+  });
+
+  it('keeps the READS_ONLY lists to test files that are still readers, each in one place only', () => {
+    const named = ruleTests();
+    const stale = [...READS_ONLY_TEMP, ...READS_ONLY_COVERED].filter(
+      (file) => !readers.includes(file),
+    );
+    expect(
+      stale,
+      'these are no test file, or no longer read repo files: remove them',
+    ).toEqual([]);
+    const both = [...READS_ONLY_TEMP, ...READS_ONLY_COVERED].filter((file) =>
+      named.has(file),
+    );
+    expect(both, 'a RULES test needs no READS_ONLY entry').toEqual([]);
+    const all = [...READS_ONLY_TEMP, ...READS_ONLY_COVERED];
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('keeps the READS_ONLY lists read-only', () => {
+    for (const list of [READS_ONLY_TEMP, READS_ONLY_COVERED]) {
+      expect(Object.isFrozen(list)).toBe(true);
+      expect(() => list.push('scripts/_lib/x.test.mjs')).toThrow(TypeError);
     }
   });
 });
