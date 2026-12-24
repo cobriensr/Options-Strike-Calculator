@@ -1160,9 +1160,11 @@ without one, `build_passes` leaves it out and the service logs
   overlap rare:
   the labels are normally all resolved by about 15:05 CT, and the pass
   then makes no more database calls for the day. The residual risk is a label
-  written during an overlap, which stays short. Nothing repairs it by itself: the
-  `fetch-net-flow` cron fetches SPX only, the REST backfill skips `spy_flow` and
-  `qqq_flow` from `WS_ROLLUP_CUTOVER` on, and the insert is `DO NOTHING`. By hand:
+  written during an overlap, which stays short. The rollup never repairs it (the
+  insert is `DO NOTHING`), nor do the `fetch-net-flow` cron (SPX only) or the REST
+  backfill (it skips `spy_flow` and `qqq_flow` from `WS_ROLLUP_CUTOVER` on). The
+  after-close repair (After an outage, below) corrects the label only when its day
+  trips the per-column floor. Below that, by hand:
   delete the short row from `flow_data`, then restart uw-stream in the 16:00–17:00
   CT futures break (a restart takes effect at once, unlike a push, so it may use
   the whole break; it drops every socket, and outside the break it leaves a short
@@ -1170,6 +1172,22 @@ without one, `build_passes` leaves it out and the service logs
   The new process reads what is
   present and writes every missing label from the stored ticks, which by then hold
   all of them.
+- **After an outage.** The pass never rewrites a label (`DO NOTHING`), so a gap in
+  the ticks leaves every later label of the session low. After the close, the
+  `fetch-net-flow-history` cron (Vercel, 21:25 UTC: 15:25 CT in winter, 16:25 CT
+  under daylight time) re-derives today's and the previous trading day's
+  `spy_flow` and `qqq_flow` labels from these ticks plus UW's REST minutes. A day
+  that trips the per-column floor (a label off by at least 1% of the day's
+  largest `ncp` or `npp`) is corrected, in one upsert per source and day. The
+  value each correction replaces goes to `flow_data_revisions` (writer
+  `fetch-net-flow-history`; the original is seeded as `uw-stream-rollup`), and
+  every correction emails (Sentry, `component=rollups`). A previous-day repair
+  that fails ends its alert with the rerun note: run the cron again before 23:00
+  CT. `build-features` rebuilds a previous day that was repaired the next
+  afternoon. `spx_flow` is checked in shadow (against the websocket-only
+  rebuild, writing nothing) until its start date in `NET_FLOW_SOURCES`
+  (`api/_lib/net-flow-labels.ts`); setting that date also switches its writes on.
+  Spec: `docs/superpowers/specs/2026-12-16-net-flow-repair-design.md`.
 
 **Trade volume into `strike_trade_volume` (passes `trade_volume_evening` and
 `trade_volume_catchup`).** They write the rows the REST cron
