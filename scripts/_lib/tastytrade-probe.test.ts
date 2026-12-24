@@ -11,9 +11,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   atRequestedStart,
+  BarTimeBudget,
   buildCandleRequests,
   CANDIDATE_INDEX_SYMBOLS,
-  candleDepth,
   CandleAccumulator,
   changeBudgetWaitMs,
   coverageAt,
@@ -21,11 +21,14 @@ import {
   fieldListDifferences,
   filledFieldNames,
   findSymbolMatches,
+  FirstEventTracker,
   FirstQualifying,
   fromTimeVerdict,
-  medianLagMs,
+  lagStats,
+  maskOptionSymbols,
   medianUpdatesPerMinute,
   mergeFeedConfig,
+  nameIndexFlags,
   normalizeCandleSymbol,
   occRoot,
   parseCompactFeedData,
@@ -33,9 +36,11 @@ import {
   pickExpiration,
   pickSpot,
   redactSecrets,
+  RestStopRules,
   subscriptionFrames,
   valueStats,
   type CandleDepth,
+  type CandleLike,
   type FeedEvent,
 } from './tastytrade-probe.js';
 
@@ -491,6 +496,27 @@ describe('subscriptionFrames', () => {
     expect(out.frames.flatMap((f) => f.add)).toHaveLength(2400);
   });
 
+  it.each([
+    ['a small frame size', 1024, 120],
+    ['the production frame size', 8192, 2400],
+  ])(
+    'packs every frame full at %s: adding the next entry to any but the last would exceed maxBytes',
+    (_label, maxBytes, count) => {
+      const many = Array.from({ length: count }, (_, i) => ({
+        type: i % 2 === 0 ? 'Greeks' : 'Quote',
+        symbol: `.SPXW261224C${5000 + i}`,
+      }));
+      const out = subscriptionFrames(3, many, maxBytes, true);
+      expect(out.frames.length).toBeGreaterThan(1);
+      out.frames.slice(0, -1).forEach((frame, i) => {
+        const next = out.frames[i + 1]?.add[0];
+        expect(next).toBeDefined();
+        const grown = { ...frame, add: [...frame.add, next] };
+        expect(size(grown)).toBeGreaterThan(maxBytes);
+      });
+    },
+  );
+
   it('gives empty entries with withReset exactly one clear frame', () => {
     expect(subscriptionFrames(3, [], 8192, true)).toEqual({
       frames: [{ type: 'FEED_SUBSCRIPTION', channel: 3, reset: true, add: [] }],
@@ -894,7 +920,7 @@ describe('medianUpdatesPerMinute', () => {
   });
 });
 
-describe('medianLagMs', () => {
+describe('lagStats', () => {
   const lag = (receivedMs: number, eventTimeMs: number) => ({
     receivedMs,
     eventTimeMs,
@@ -903,28 +929,70 @@ describe('medianLagMs', () => {
   it.each([
     ['an odd count', [lag(1000, 400), lag(2000, 1500), lag(3000, 2000)], 600],
     ['an even count', [lag(1000, 400), lag(2000, 1500)], 550],
-  ])('%s', (_label, samples, expected) => {
-    expect(medianLagMs(samples)).toBe(expected);
+  ])('takes the median of %s', (_label, samples, expected) => {
+    expect(lagStats(samples).medianMs).toBe(expected);
   });
 
   it('keeps a negative lag (clock skew)', () => {
-    expect(medianLagMs([lag(1000, 1500)])).toBe(-500);
+    expect(lagStats([lag(1000, 1500)]).medianMs).toBe(-500);
   });
 
   it('drops a zero event time and non-finite lags', () => {
     expect(
-      medianLagMs([
+      lagStats([
         lag(1000, 0),
         lag(1000, Number.NaN),
         lag(Number.POSITIVE_INFINITY, 5),
         lag(2000, 1500),
       ]),
-    ).toBe(500);
+    ).toEqual({ samples: 1, medianMs: 500 });
   });
 
-  it('returns null for empty input or when everything is dropped', () => {
-    expect(medianLagMs([])).toBeNull();
-    expect(medianLagMs([lag(1000, 0), lag(1000, Number.NaN)])).toBeNull();
+  it('counts only the samples that reach the median', () => {
+    // Event time 0 (unknown) and a non-finite lag are dropped from both.
+    expect(
+      lagStats([
+        lag(1000, 0),
+        lag(1000, Number.NaN),
+        lag(2000, 1500),
+        lag(3000, 1000),
+      ]),
+    ).toEqual({ samples: 2, medianMs: 1250 });
+  });
+
+  it('keeps a negative lag in the count', () => {
+    expect(lagStats([lag(1000, 1500), lag(2000, 1500)])).toEqual({
+      samples: 2,
+      medianMs: 0,
+    });
+  });
+
+  it('gives zero samples and a null median for nothing usable', () => {
+    expect(lagStats([])).toEqual({ samples: 0, medianMs: null });
+    expect(lagStats([lag(1000, 0)])).toEqual({ samples: 0, medianMs: null });
+  });
+});
+
+describe('FirstEventTracker', () => {
+  it('is true the first time a type and symbol are seen, false after', () => {
+    const tracker = new FirstEventTracker();
+    expect(tracker.isFirst('Greeks', 'AAA')).toBe(true);
+    expect(tracker.isFirst('Greeks', 'AAA')).toBe(false);
+    expect(tracker.isFirst('Greeks', 'AAA')).toBe(false);
+  });
+
+  it('keeps one flag per type and per symbol', () => {
+    const tracker = new FirstEventTracker();
+    expect(tracker.isFirst('Greeks', 'AAA')).toBe(true);
+    expect(tracker.isFirst('Quote', 'AAA')).toBe(true);
+    expect(tracker.isFirst('Greeks', 'BBB')).toBe(true);
+    expect(tracker.isFirst('Quote', 'AAA')).toBe(false);
+  });
+
+  it('does not mix up a type and a symbol that join to the same text', () => {
+    const tracker = new FirstEventTracker();
+    expect(tracker.isFirst('A', 'B|C')).toBe(true);
+    expect(tracker.isFirst('A|B', 'C')).toBe(true);
   });
 });
 
@@ -979,7 +1047,14 @@ const bar = (time: number, eventFlags = 0, close: number | null = 1) => ({
   close,
 });
 
-describe('candleDepth', () => {
+/** The depth of a list of Candle events, with no cap. */
+const candleDepth = (events: readonly CandleLike[]): CandleDepth => {
+  const accumulator = new CandleAccumulator(Number.POSITIVE_INFINITY);
+  for (const event of events) accumulator.add(event);
+  return accumulator.depth();
+};
+
+describe('the depth of a list of Candle events', () => {
   it('de-duplicates bars by time', () => {
     const out = candleDepth([
       bar(1000, BEGIN),
@@ -1077,6 +1152,64 @@ describe('CandleAccumulator', () => {
     acc.add(bar(1000, BEGIN | END));
     expect(acc.depth().capped).toBe(false);
   });
+
+  it('counts a repeat of an unstored time again, so a capped bar count is an upper bound', () => {
+    const acc = new CandleAccumulator(2);
+    acc.add(bar(1000));
+    acc.add(bar(2000));
+    // Three real bars. Past the cap a time is not remembered, so 3000 twice
+    // counts twice and the count reads 4: never below the real one.
+    acc.add(bar(3000));
+    acc.add(bar(3000));
+    const out = acc.depth();
+    expect(out.capped).toBe(true);
+    expect(out.bars).toBeGreaterThanOrEqual(3);
+    expect(out.latestMs).toBe(3000);
+  });
+
+  it('does not count a repeat of a stored time as overflow', () => {
+    const acc = new CandleAccumulator(2);
+    acc.add(bar(1000));
+    acc.add(bar(2000));
+    acc.add(bar(2000));
+    acc.add(bar(1000));
+    expect(acc.depth()).toMatchObject({ bars: 2, capped: false });
+  });
+});
+
+describe('BarTimeBudget', () => {
+  it('hands out its slots and then refuses', () => {
+    const budget = new BarTimeBudget(2);
+    expect(budget.take()).toBe(true);
+    expect(budget.take()).toBe(true);
+    expect(budget.take()).toBe(false);
+    expect(budget.take()).toBe(false);
+  });
+
+  it('caps the stored times of several accumulators together', () => {
+    const budget = new BarTimeBudget(3);
+    const first = new CandleAccumulator(10, budget);
+    const second = new CandleAccumulator(10, budget);
+    for (const t of [1000, 2000]) first.add(bar(t, t === 1000 ? BEGIN : 0));
+    for (const t of [5000, 6000, 7000])
+      second.add(bar(t, t === 7000 ? END : 0));
+
+    expect(first.depth()).toMatchObject({ bars: 2, capped: false });
+    // One slot was left: the second accumulator stores 5000 and counts the rest.
+    const out = second.depth();
+    expect(out).toMatchObject({ bars: 3, capped: true });
+    // The earliest, the latest and the flags stay exact past the global cap.
+    expect(out.earliestMs).toBe(5000);
+    expect(out.latestMs).toBe(7000);
+    expect(out.complete).toBe(true);
+  });
+
+  it('does not spend a slot on a repeat of a stored time', () => {
+    const budget = new BarTimeBudget(2);
+    const acc = new CandleAccumulator(10, budget);
+    for (const t of [1000, 1000, 1000, 2000]) acc.add(bar(t));
+    expect(acc.depth()).toMatchObject({ bars: 2, capped: false });
+  });
 });
 
 const depthOf = (over: Partial<CandleDepth>): CandleDepth => ({
@@ -1153,6 +1286,66 @@ describe('fromTimeVerdict', () => {
     );
   });
 
+  it('reads 300 bars with a SNIP as milliseconds-or-ignored: a dump of all history is incomplete by nature', () => {
+    const control = depthOf({
+      bars: 300,
+      complete: false,
+      earliestMs: FROM_S * 1000 - 400 * DAY_MS,
+      latestMs: NOW_S * 1000,
+      flags: {
+        txPending: false,
+        removeEvent: false,
+        snapshotBegin: true,
+        snapshotEnd: true,
+        snapshotSnip: true,
+      },
+    });
+    expect(fromTimeVerdict(control, FROM_S, NOW_S)).toBe(
+      'milliseconds-or-ignored',
+    );
+  });
+
+  it('reads 300 bars with no SNAPSHOT_END before the window closed as milliseconds-or-ignored', () => {
+    const control = depthOf({
+      bars: 300,
+      complete: false,
+      earliestMs: FROM_S * 1000 - 400 * DAY_MS,
+      latestMs: NOW_S * 1000,
+      flags: {
+        txPending: false,
+        removeEvent: false,
+        snapshotBegin: true,
+        snapshotEnd: false,
+        snapshotSnip: false,
+      },
+    });
+    expect(fromTimeVerdict(control, FROM_S, NOW_S)).toBe(
+      'milliseconds-or-ignored',
+    );
+  });
+
+  it('reads an incomplete control with a far-too-early first bar as milliseconds-or-ignored, even with few bars', () => {
+    const control = depthOf({
+      bars: 5,
+      complete: false,
+      earliestMs: FROM_S * 1000 - 30 * DAY_MS,
+      latestMs: NOW_S * 1000,
+    });
+    expect(fromTimeVerdict(control, FROM_S, NOW_S)).toBe(
+      'milliseconds-or-ignored',
+    );
+  });
+
+  it('still needs a complete control to say seconds', () => {
+    const control = depthOf({
+      bars: 7,
+      complete: false,
+      earliestMs: FROM_S * 1000 + DAY_MS,
+      latestMs: NOW_S * 1000,
+    });
+    expect(fromTimeVerdict(control, FROM_S, NOW_S)).toBe('unknown');
+  });
+
   it('reads no bars, or an incomplete control, as unknown', () => {
     expect(fromTimeVerdict(depthOf({}), FROM_S, NOW_S)).toBe('unknown');
     expect(
@@ -1183,56 +1376,45 @@ describe('fromTimeVerdict', () => {
 describe('atRequestedStart', () => {
   const FROM_S = 1_700_000_000;
   const DAY_S = 86_400;
+  const at = (earliestMs: number, fromS = FROM_S) =>
+    atRequestedStart(depthOf({ bars: 5, earliestMs }), fromS);
 
   it('is true when the earliest bar sits at the requested start', () => {
-    const depth = depthOf({ bars: 5, earliestMs: FROM_S * 1000 });
-    expect(atRequestedStart(depth, FROM_S, 60)).toBe(true);
+    expect(at(FROM_S * 1000)).toBe(true);
   });
 
-  it('is true within one period of the start', () => {
-    const depth = depthOf({ bars: 5, earliestMs: (FROM_S + 240) * 1000 });
-    expect(atRequestedStart(depth, FROM_S, 300)).toBe(true);
-    expect(
-      atRequestedStart(
-        depthOf({ bars: 5, earliestMs: (FROM_S - 240) * 1000 }),
-        FROM_S,
-        300,
-      ),
-    ).toBe(true);
+  it('is true a few minutes either side of the start', () => {
+    expect(at((FROM_S + 240) * 1000)).toBe(true);
+    expect(at((FROM_S - 240) * 1000)).toBe(true);
   });
 
   it('is false for an earliest bar well after the start', () => {
-    const depth = depthOf({
-      bars: 5,
-      earliestMs: (FROM_S + 30 * DAY_S) * 1000,
-    });
-    expect(atRequestedStart(depth, FROM_S, 60)).toBe(false);
-    expect(atRequestedStart(depth, FROM_S, DAY_S)).toBe(false);
+    expect(at((FROM_S + 30 * DAY_S) * 1000)).toBe(false);
   });
 
   it('is false for an earliest bar well before the start', () => {
-    const depth = depthOf({
-      bars: 5,
-      earliestMs: (FROM_S - 30 * DAY_S) * 1000,
-    });
-    expect(atRequestedStart(depth, FROM_S, 60)).toBe(false);
+    expect(at((FROM_S - 30 * DAY_S) * 1000)).toBe(false);
   });
 
-  it('allows 4 calendar days for daily bars (a weekend plus a holiday)', () => {
-    const threeDays = depthOf({
-      bars: 5,
-      earliestMs: (FROM_S + 3 * DAY_S) * 1000,
-    });
-    expect(atRequestedStart(threeDays, FROM_S, DAY_S)).toBe(true);
-    const fiveDays = depthOf({
-      bars: 5,
-      earliestMs: (FROM_S + 5 * DAY_S) * 1000,
-    });
-    expect(atRequestedStart(fiveDays, FROM_S, DAY_S)).toBe(false);
+  it('allows 4 calendar days, for every period (a weekend plus a holiday)', () => {
+    expect(at((FROM_S + 3 * DAY_S) * 1000)).toBe(true);
+    expect(at((FROM_S + 5 * DAY_S) * 1000)).toBe(false);
+  });
+
+  it('is true for a 1-minute request that starts on a weekend, whose first bar is Monday morning', () => {
+    // Saturday 15:00 UTC; the first session bar is Monday 9:30 ET, 14:30 UTC:
+    // 1 day 23.5 hours later. No server limit is involved.
+    const saturdayS = Date.parse('2026-12-19T15:00:00Z') / 1000;
+    expect(at(Date.parse('2026-12-21T14:30:00Z'), saturdayS)).toBe(true);
+  });
+
+  it('is false for a 1-minute request whose first bar is a week after the start', () => {
+    const saturdayS = Date.parse('2026-12-19T15:00:00Z') / 1000;
+    expect(at(Date.parse('2026-12-26T15:00:00Z'), saturdayS)).toBe(false);
   });
 
   it('is false when there are no bars', () => {
-    expect(atRequestedStart(depthOf({}), FROM_S, 60)).toBe(false);
+    expect(atRequestedStart(depthOf({}), FROM_S)).toBe(false);
   });
 });
 
@@ -1422,16 +1604,33 @@ describe('buildCandleRequests', () => {
     expect(control[0]).toMatchObject({
       symbol: 'SPY{=d}',
       fromS: NOW_S - 10 * DAY,
-      periodS: DAY,
     });
     const spx1m = requests.find((r) => r.symbol === 'SPX{=1m}');
-    expect(spx1m).toMatchObject({ fromS: NOW_S - 400 * DAY, periodS: 60 });
+    expect(spx1m).toMatchObject({ fromS: NOW_S - 400 * DAY, period: '1m' });
     const aapl = requests.find((r) => r.symbol === 'AAPL{=1m}');
     expect(aapl?.fromS).toBe(NOW_S - 30 * DAY);
     const daily = requests.find((r) => r.symbol === 'SPX{=1d}');
-    expect(daily).toMatchObject({ periodS: DAY });
+    expect(daily).toMatchObject({ period: '1d' });
     expect(NOW_S - (daily?.fromS ?? 0)).toBeGreaterThanOrEqual(7300 * DAY);
     expect(requests.every((r) => Number.isInteger(r.fromS))).toBe(true);
+  });
+
+  it('carries the name form each request used, next to its logical symbol', () => {
+    const { requests } = buildCandleRequests({
+      nowS: NOW_S,
+      deliveredNames: new Set(),
+      namesTried: { TRIN: ['TRIN', '$TRIN', 'TRIN.X'] },
+    });
+    const forms = requests
+      .filter((r) => r.logical === 'TRIN')
+      .map((r) => [r.name, r.symbol]);
+    expect(forms).toEqual([
+      ['TRIN', 'TRIN{=1m}'],
+      ['$TRIN', '$TRIN{=1m}'],
+      ['TRIN.X', 'TRIN.X{=1m}'],
+    ]);
+    const spy = requests.find((r) => r.symbol === 'SPY{=d}');
+    expect(spy).toMatchObject({ name: 'SPY', logical: 'SPY' });
   });
 
   it('drops rows past the 100-subscription cap and says how many', () => {
@@ -1543,6 +1742,131 @@ describe('findSymbolMatches', () => {
     expect(findSymbolMatches({ data: { items: [] } }, 'SPX')).toEqual(none);
     expect(findSymbolMatches(null, 'SPX')).toEqual(none);
     expect(findSymbolMatches('SPX', 'SPX')).toEqual(none);
+  });
+});
+
+describe('nameIndexFlags', () => {
+  const row = (
+    form: string,
+    isIndex: boolean | null,
+    streamerSymbols: string[] = [],
+  ) => ({ form, streamerSymbols, isIndex });
+
+  it('files a name form, and each streamer symbol it listed, under the row isIndex', () => {
+    const flags = nameIndexFlags([
+      row('SPX', true, ['SPX', 'SPX.X']),
+      row('TRIN', false, ['TRIN']),
+    ]);
+    expect(flags.get('SPX')).toBe(true);
+    expect(flags.get('SPX.X')).toBe(true);
+    expect(flags.get('TRIN')).toBe(false);
+  });
+
+  it('leaves a form with no is-index flag unknown, and a name nobody listed absent', () => {
+    const flags = nameIndexFlags([row('$TRIN', null)]);
+    expect(flags.get('$TRIN')).toBeNull();
+    expect(flags.has('TRIN')).toBe(false);
+  });
+
+  it('lets any row that says index win, and any row that says a flag beat unknown', () => {
+    const flags = nameIndexFlags([
+      row('VIX', false, ['VIX.X']),
+      row('$VIX', true, ['VIX.X']),
+      row('NDX', null, ['NDX.X']),
+      row('$NDX', false, ['NDX.X']),
+    ]);
+    expect(flags.get('VIX.X')).toBe(true);
+    expect(flags.get('NDX.X')).toBe(false);
+  });
+});
+
+describe('RestStopRules', () => {
+  const call = (
+    over: Partial<{ auth: boolean; status: number | null; timedOut: boolean }>,
+  ) => ({ auth: true, status: 200, timedOut: false, ...over });
+
+  it('lets every call through at the start', () => {
+    const rules = new RestStopRules();
+    expect(rules.skipReason(true)).toBeNull();
+    expect(rules.skipReason(false)).toBeNull();
+  });
+
+  it('skips every later authenticated call after the first 401', () => {
+    const rules = new RestStopRules();
+    rules.record(call({ status: 401 }));
+    expect(rules.skipReason(true)).toMatch(/401/);
+    expect(rules.skipReason(false)).toBeNull();
+  });
+
+  it('does not stop for a 401 on a call that sent no token', () => {
+    const rules = new RestStopRules();
+    rules.record(call({ auth: false, status: 401 }));
+    expect(rules.skipReason(true)).toBeNull();
+  });
+
+  it('does not stop for a 403 or a 500', () => {
+    const rules = new RestStopRules();
+    rules.record(call({ status: 403 }));
+    rules.record(call({ status: 500 }));
+    expect(rules.skipReason(true)).toBeNull();
+  });
+
+  it('stops everything after 5 timeouts in a row', () => {
+    const rules = new RestStopRules();
+    for (let i = 0; i < 4; i += 1) {
+      rules.record(call({ status: null, timedOut: true }));
+    }
+    expect(rules.skipReason(true)).toBeNull();
+    rules.record(call({ status: null, timedOut: true }));
+    expect(rules.skipReason(true)).toMatch(/5 .*timed out/);
+    expect(rules.skipReason(false)).toMatch(/5 .*timed out/);
+  });
+
+  it('starts the timeout count over after any call that answered', () => {
+    const rules = new RestStopRules();
+    for (let i = 0; i < 4; i += 1) {
+      rules.record(call({ status: null, timedOut: true }));
+    }
+    rules.record(call({ status: 200 }));
+    for (let i = 0; i < 4; i += 1) {
+      rules.record(call({ status: null, timedOut: true }));
+    }
+    expect(rules.skipReason(true)).toBeNull();
+  });
+
+  it('does not count a network error that is not a timeout', () => {
+    const rules = new RestStopRules();
+    for (let i = 0; i < 8; i += 1) rules.record(call({ status: null }));
+    expect(rules.skipReason(true)).toBeNull();
+  });
+});
+
+describe('maskOptionSymbols', () => {
+  it.each([
+    ['an OCC symbol', 'bad symbol SPXW  261224C06000000 in frame'],
+    ['an OCC symbol with no padding', 'bad symbol SPX261224P06000000 in frame'],
+    ['a streamer symbol', 'unknown symbol .SPXW261224C6000 on channel 3'],
+    ['a streamer symbol with a decimal strike', 'x .SPXW261224P5987.5 y'],
+  ])('masks %s', (_label, text) => {
+    const out = maskOptionSymbols(text);
+    expect(out).toContain('[option]');
+    expect(out).not.toMatch(/\d{6}[CP]/);
+  });
+
+  it.each([
+    'candle SPX{=5m} and $VIX and VIX.X',
+    'index SPX, equity SPY, root SPXW, 2026-12-24',
+    'HTTP 429 after 15 s',
+  ])('leaves %s alone', (text) => {
+    expect(maskOptionSymbols(text)).toBe(text);
+  });
+
+  it('masks every symbol in a line, and its own output unchanged', () => {
+    const once = maskOptionSymbols(
+      'a SPXW  261224C06000000 b .SPXW261224C6000',
+    );
+    expect(once).toBe('a [option] b [option]');
+    expect(maskOptionSymbols(once)).toBe(once);
   });
 });
 

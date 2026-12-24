@@ -712,20 +712,48 @@ export function medianUpdatesPerMinute(
   return median(rates);
 }
 
-/**
- * The median of receipt time minus event time, in ms. Drops a sample whose
- * lag is not finite and one whose event time is 0 (unknown, by dxFeed
- * convention). A negative lag (clock skew) stays. Null when nothing is left.
- */
-export function medianLagMs(
-  samples: ReadonlyArray<{ receivedMs: number; eventTimeMs: number }>,
-): number | null {
-  const lags = samples
+type LagSample = { receivedMs: number; eventTimeMs: number };
+
+/** Receipt time minus event time, sorted; drops unknown and non-finite ones. */
+function usableLags(samples: ReadonlyArray<LagSample>): number[] {
+  return samples
     .filter((s) => s.eventTimeMs !== 0)
     .map((s) => s.receivedMs - s.eventTimeMs)
     .filter(isNum)
     .sort((a, b) => a - b);
-  return median(lags);
+}
+
+/**
+ * The median of receipt time minus event time, in ms, and how many samples it
+ * came from. Drops a sample whose lag is not finite and one whose event time
+ * is 0 (unknown, by dxFeed convention), from the count too, so a printed
+ * sample count never includes a sample the median dropped. A negative lag
+ * (clock skew) stays. The median is null when nothing is left.
+ */
+export function lagStats(samples: ReadonlyArray<LagSample>): {
+  samples: number;
+  medianMs: number | null;
+} {
+  const lags = usableLags(samples);
+  return { samples: lags.length, medianMs: median(lags) };
+}
+
+/**
+ * Tells the first event of each (type, symbol) from the rest. dxFeed sends a
+ * snapshot, the last known value, when a subscription starts, and its event
+ * time can be hours old on a quiet contract. Lags and update counts skip it;
+ * coverage keeps it, since the snapshot is what "has delivered" means.
+ */
+export class FirstEventTracker {
+  private readonly seen = new Set<string>();
+
+  /** True the first time a (type, symbol) pair is passed, false after. */
+  isFirst(type: string, symbol: string): boolean {
+    const key = `${type}\u0000${symbol}`;
+    if (this.seen.has(key)) return false;
+    this.seen.add(key);
+    return true;
+  }
 }
 
 export interface ValueStats {
@@ -781,14 +809,18 @@ export interface CandleFlagsSeen {
 }
 
 export interface CandleDepth {
-  /** De-duplicated bars; past a cap, the stored ones plus the overflow count. */
+  /**
+   * De-duplicated bars. Exact until a cap is hit; after that, the stored ones
+   * plus every later arrival whose time was not stored, so a repeat of such a
+   * time counts again. Then it is an upper bound, shown as `~N`.
+   */
   bars: number;
   earliestMs: number | null;
   latestMs: number | null;
   flags: CandleFlagsSeen;
   /** SNAPSHOT_END seen and no SNIP: the history arrived whole. */
   complete: boolean;
-  /** More bars arrived than the accumulator stores, so `bars` is a floor. */
+  /** A cap was hit, so `bars` is approximate. The earliest and latest stay exact. */
   capped: boolean;
 }
 
@@ -800,13 +832,35 @@ export interface CandleLike {
 }
 
 /**
+ * A count of stored bar times shared by several accumulators. A server that
+ * reads `fromTime` as milliseconds dumps all its history for every
+ * subscription, and one cap per subscription still lets a hundred of them
+ * exhaust the heap before a report is written.
+ */
+export class BarTimeBudget {
+  private used = 0;
+
+  constructor(readonly max: number) {}
+
+  /** Takes one slot; false once all `max` are taken. */
+  take(): boolean {
+    if (this.used >= this.max) return false;
+    this.used += 1;
+    return true;
+  }
+}
+
+/**
  * Folds Candle events into a depth. It reads `eventFlags` from every event
  * first, so a snapshot's begin, end and snip are recorded even from a removed
  * event (an empty snapshot is one event with BEGIN, END and REMOVE set). Then
  * it skips REMOVE_EVENT events and events without a numeric `close` or `time`.
  * Bars are de-duplicated by time. The first `maxBars` distinct times are
- * stored; later ones are only counted, but the earliest and latest stay exact
- * and the flags are still read, so a cap never hides SNAPSHOT_END.
+ * stored, as far as the shared `budget` (when given) has slots; later ones are
+ * only counted. A counted time is not remembered, so a repeat of one counts
+ * again: once a cap is hit `bars` is an upper bound, and `capped` says so. The
+ * earliest and latest stay exact and the flags are still read, so a cap never
+ * hides SNAPSHOT_END.
  */
 export class CandleAccumulator {
   private readonly times = new Set<number>();
@@ -815,7 +869,10 @@ export class CandleAccumulator {
   private earliest: number | null = null;
   private latest: number | null = null;
 
-  constructor(private readonly maxBars: number) {}
+  constructor(
+    private readonly maxBars: number,
+    private readonly budget?: BarTimeBudget,
+  ) {}
 
   add(event: CandleLike): void {
     const flags = isNum(event.eventFlags) ? Math.trunc(event.eventFlags) : 0;
@@ -827,8 +884,12 @@ export class CandleAccumulator {
     this.earliest =
       this.earliest === null ? time : Math.min(this.earliest, time);
     this.latest = this.latest === null ? time : Math.max(this.latest, time);
-    if (this.times.size < this.maxBars) this.times.add(time);
-    else if (!this.times.has(time)) this.overflow += 1;
+    if (this.times.has(time)) return;
+    if (this.times.size < this.maxBars && (this.budget?.take() ?? true)) {
+      this.times.add(time);
+    } else {
+      this.overflow += 1;
+    }
   }
 
   depth(): CandleDepth {
@@ -852,36 +913,28 @@ export class CandleAccumulator {
   }
 }
 
-/** The depth of a list of Candle events, with no cap. */
-export function candleDepth(events: readonly CandleLike[]): CandleDepth {
-  const accumulator = new CandleAccumulator(Number.POSITIVE_INFINITY);
-  for (const event of events) accumulator.add(event);
-  return accumulator.depth();
-}
-
 export type FromTimeVerdict = 'seconds' | 'milliseconds-or-ignored' | 'unknown';
 
 const DAY_S = 86_400;
 
 /**
  * Reads the control row (daily bars from `requestedFromS`) to say how the
- * server took `fromTime`. A control with about as many bars as the window has
- * days, none more than a day before the start, means seconds were honoured.
- * More bars than that, or a first bar over 3 days early, means the value was
- * read as milliseconds or ignored. No bars, an incomplete history, or a first
- * bar one to three days early with few bars, is unknown.
+ * server took `fromTime`. Checked in this order:
+ * 1. No bars: unknown.
+ * 2. More bars than the window has days, or a first bar over 3 days early:
+ *    the value was read as milliseconds or ignored, and the server sent all the
+ *    history it has. That evidence only grows as bars arrive, and a dump of all
+ *    history ends in SNIP or outlasts the window, so it needs no `complete`.
+ * 3. Seconds only for a complete history whose first bar is within a day of
+ *    the start. An incomplete one, or a first bar one to three days early with
+ *    few bars, is unknown.
  */
 export function fromTimeVerdict(
   control: CandleDepth | null,
   requestedFromS: number,
   nowS: number,
 ): FromTimeVerdict {
-  if (
-    control === null ||
-    control.bars === 0 ||
-    !control.complete ||
-    control.earliestMs === null
-  ) {
+  if (control === null || control.bars === 0 || control.earliestMs === null) {
     return 'unknown';
   }
   const windowDays = Math.max(0, Math.ceil((nowS - requestedFromS) / DAY_S));
@@ -889,22 +942,23 @@ export function fromTimeVerdict(
   if (control.bars > windowDays + 2 || earliestS < requestedFromS - 3 * DAY_S) {
     return 'milliseconds-or-ignored';
   }
+  if (!control.complete) return 'unknown';
   return earliestS >= requestedFromS - DAY_S ? 'seconds' : 'unknown';
 }
 
 /**
- * True when the earliest bar sits at the requested start, within one period
- * (4 calendar days for daily bars, which covers a weekend plus a holiday). The
- * request, not the server, then set the limit, and the depth reads "at least".
+ * True when the earliest bar sits within 4 calendar days of the requested
+ * start, for every period. A weekend, a holiday or a start outside a session
+ * pushes the first real bar days past the start of any series, 1-minute ones
+ * included, so a smaller margin would read "the server set the limit" for
+ * what the request set. The depth then reads "at least".
  */
 export function atRequestedStart(
   depth: CandleDepth,
   requestedFromS: number,
-  periodS: number,
 ): boolean {
   if (depth.earliestMs === null) return false;
-  const tolerance = periodS >= DAY_S ? 4 * DAY_S : periodS;
-  return Math.abs(depth.earliestMs / 1000 - requestedFromS) <= tolerance;
+  return Math.abs(depth.earliestMs / 1000 - requestedFromS) <= 4 * DAY_S;
 }
 
 /**
@@ -923,10 +977,12 @@ export function normalizeCandleSymbol(symbol: string): string {
 export interface CandleRequest {
   /** Which row of the spec's candle table asked for it. */
   row: number;
+  /** The symbol the row is about (`TRIN`), whichever form was subscribed. */
   logical: string;
+  /** The form subscribed, without the period (`$TRIN`, `TRIN.X`). */
+  name: string;
   symbol: string;
   period: string;
-  periodS: number;
   /** Start of the history, Unix epoch seconds, a whole number. */
   fromS: number;
   /** The `SPY{=d}` row that `fromTimeVerdict` reads. */
@@ -1000,11 +1056,6 @@ const CANDLE_ROWS: ReadonlyArray<{
   },
 ];
 
-function periodSeconds(period: string): number {
-  if (period === 'd' || period === '1d') return DAY_S;
-  return period === '5m' ? 300 : 60;
-}
-
 /**
  * The Pass B subscriptions. An index subject uses the names that delivered in
  * Pass A; when none did, every name tried (bare, `$`-prefixed, and the streamer
@@ -1049,9 +1100,9 @@ export function buildCandleRequests(input: {
           requests.push({
             row: rowIndex,
             logical: subject.name,
+            name,
             symbol,
             period,
-            periodS: periodSeconds(period),
             fromS,
             control: row.control === true,
           });
@@ -1150,6 +1201,38 @@ export function findSymbolMatches(body: unknown, name: string): SymbolMatches {
   return { matched, streamerSymbols: [...streamers], isIndex };
 }
 
+/** What symbol discovery said about one name form. */
+export interface NameFlagRow {
+  /** The form searched for: bare or `$`-prefixed. */
+  form: string;
+  /** The streamer symbols its exact matches listed. */
+  streamerSymbols: readonly string[];
+  /** The discovery `is-index` flag: null when no match carried one. */
+  isIndex: boolean | null;
+}
+
+/**
+ * The `is-index` flag per name the probe subscribes to: each searched form and
+ * each streamer symbol discovery listed for it. Where rows disagree, a row
+ * that says index wins, and a flag beats unknown. A bare internals name such
+ * as TRIN can be a listed equity, and the report marks those so their prices
+ * are not read as the index's.
+ */
+export function nameIndexFlags(
+  rows: readonly NameFlagRow[],
+): Map<string, boolean | null> {
+  const flags = new Map<string, boolean | null>();
+  for (const row of rows) {
+    for (const name of [row.form, ...row.streamerSymbols]) {
+      const before = flags.get(name);
+      if (before === undefined || before === null || row.isIndex === true) {
+        flags.set(name, row.isIndex);
+      }
+    }
+  }
+  return flags;
+}
+
 /**
  * The leaf field paths of a JSON value, split into those with a value in some
  * element and those that are only null or empty. Names only, never a value, so
@@ -1182,7 +1265,57 @@ export function filledFieldNames(value: unknown): {
   };
 }
 
+// ── REST stop rules ───────────────────────────────────────────────────────────
+
+const MAX_CONSECUTIVE_TIMEOUTS = 5;
+
+/**
+ * When the REST phase should stop making calls. The probe runs once, with no
+ * chance to fix it mid-run, so two things end calls that cannot help: a 401 on
+ * a call that sent the token (every later one would be refused the same way),
+ * and 5 timeouts in a row (the API is not answering).
+ */
+export class RestStopRules {
+  private authRejected = false;
+  private timeoutRun = 0;
+
+  /** Why the next call should be skipped, or null to make it. */
+  skipReason(auth: boolean): string | null {
+    if (this.timeoutRun >= MAX_CONSECUTIVE_TIMEOUTS) {
+      return `skipped: ${MAX_CONSECUTIVE_TIMEOUTS} calls in a row timed out`;
+    }
+    if (auth && this.authRejected) {
+      return 'skipped: an earlier authenticated call returned 401';
+    }
+    return null;
+  }
+
+  /** Records one finished call. A timeout is a call that never answered. */
+  record(call: {
+    auth: boolean;
+    status: number | null;
+    timedOut: boolean;
+  }): void {
+    this.timeoutRun = call.timedOut ? this.timeoutRun + 1 : 0;
+    if (call.auth && call.status === 401) this.authRejected = true;
+  }
+}
+
 // ── Redaction ─────────────────────────────────────────────────────────────────
+
+const OCC_NAME = /(?<![A-Za-z0-9])[A-Z][A-Z0-9]{0,5} {0,5}\d{6}[CP]\d{8}/g;
+const STREAMER_NAME =
+  /(?<![A-Za-z0-9])\.[A-Z][A-Z0-9]{0,5}\d{6}[CP]\d+(?:\.\d+)?/g;
+
+/**
+ * Masks option contract names, OCC (`SPXW  261224C06000000`) and streamer
+ * (`.SPXW261224C6000`), as `[option]`. A contract the probe picked must not
+ * reach a printed line or report.json (owner decision 3), and text from the
+ * server, an error message for one, could echo it.
+ */
+export function maskOptionSymbols(text: string): string {
+  return text.replace(STREAMER_NAME, '[option]').replace(OCC_NAME, '[option]');
+}
 
 const MASK = '[redacted]';
 const MIN_SECRET_LENGTH = 8;
