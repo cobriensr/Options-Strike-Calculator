@@ -17,9 +17,10 @@
  * compares the open and close the caller read as numbers, returns the
  * minutes it changed, and runs in 500-row statements. The delete touches a
  * row only while its open and close are what the caller read; the rewrite
- * and the tag also return a row that already holds what they write (a
- * retry after an attempt that applied), and still skip one changed to
- * anything else.
+ * also returns a row that already holds every column it writes, and the
+ * tag one that already holds its contract while its open and close still
+ * hold (a retry after an attempt that applied); both still skip one
+ * changed to anything else.
  */
 
 import {

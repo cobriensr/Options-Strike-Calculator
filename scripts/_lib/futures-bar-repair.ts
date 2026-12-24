@@ -30,11 +30,12 @@
  * Writes are guarded and batched (`updateFuturesBars`, `deleteFuturesBars`,
  * `tagFuturesBars`, `insertFuturesBars` in `api/_lib/futures-bars.ts`). The
  * delete touches a row only while its open and close are what this run
- * read; the rewrite and the tag also touch a row that already holds what
- * they write (a retry after an attempt that applied), and skip one changed
- * to anything else; the fill inserts with ON CONFLICT DO NOTHING. A
- * write run first appends every row it will rewrite, delete or tag, in full
- * and with the new values, plus every fill, to
+ * read; the rewrite also touches a row that already holds every column it
+ * writes, and the tag one that already holds its contract while its open
+ * and close still hold (a retry after an attempt that applied); both skip
+ * one changed to anything else; the fill inserts with ON CONFLICT DO
+ * NOTHING. A write run first appends every row it will rewrite, delete or
+ * tag, in full and with the new values, plus every fill, to
  * `<work dir>/front-month-repair-<run id>.jsonl`, and refuses to start when
  * that file cannot be created.
  *

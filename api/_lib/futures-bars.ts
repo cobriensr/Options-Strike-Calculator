@@ -112,8 +112,9 @@ export async function insertFuturesBars(
  * A stored bar's minute and the open and close the caller read for it. A
  * guarded write applies while the stored open and close still equal these,
  * compared as numbers (`6700.25` matches the stored `6700.2500`); the
- * delete only then, the rewrite and the tag also to a row that already
- * holds what they write (see each one's comment).
+ * delete only then, the rewrite also to a row that already holds every
+ * column it writes, and the tag to one that already holds its contract
+ * while its open and close still hold (see each one's comment).
  */
 export interface BarGuard {
   /** The minute, `toISOString()` form (UTC). */
