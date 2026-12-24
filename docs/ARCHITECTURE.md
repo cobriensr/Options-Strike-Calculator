@@ -656,6 +656,13 @@ Spec: `docs/superpowers/specs/2026-11-26-ml-morning-features-design.md`.
 
 **Workflow:** `.github/workflows/ml-pipeline.yml`, **disabled in GitHub since 2026-04-17** (re-enable from the Actions tab).
 
+**Before re-enabling**, settle each of these:
+
+1. **The research ledger.** `make all` runs wired studies, and a wired study fails closed without R2 (spec: `docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`, "Re-enabling `ml-pipeline.yml`"). Give the workflow the R2 secrets and record its runs as `scheduled`, or remove the wired studies from `make all`.
+2. **The Take-It Brier step.** Decide whether it should block. Today it prints a warning and the upload step runs regardless (same spec, "Out of scope, recorded").
+3. **The plot write-up check.** The workflow has no check on the carousel write-ups' "validated" and "confirmed" wording. `docs/superpowers/specs/2026-12-20-plot-writeup-validates-wording.md` ("Phase 2: deploy, re-run, check") describes the check that was run by hand.
+4. **`UW_API_KEY` and the pin cache.** `make all` now runs `pin-cache`, so the workflow's env needs `UW_API_KEY` and `ml/data/pin_0dte/` must persist between runs. The existing precondition is in `ml/README.md`, "Automation".
+
 - **Schedule:** 01:45 UTC Tue–Sat (9:45 PM EDT / 8:45 PM EST, after `build-features`)
 - **Trigger:** Cron + manual dispatch
 - **Job `pipeline`:**
