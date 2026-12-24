@@ -4457,6 +4457,11 @@ class TestFloatNoiseNeverShowsAsMinusZero:
             (-0.06, 1, "-0.1"),
             (2.5, 1, "+2.5"),
             (-2.5, 2, "-2.50"),
+            # A numpy float rounds by scale-and-rint, so near a decimal tie it
+            # would round 0.35 up to 0.4; Python's round, like the format it
+            # replaced, takes the stored value (just under 0.35) to 0.3.
+            (np.float64(0.35), 1, "+0.3"),
+            (np.float64(-0.35), 1, "-0.3"),
         ],
     )
     def test_signed_rounds_to_the_digits_it_is_given(self, value, digits, shown):

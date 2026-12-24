@@ -772,8 +772,10 @@ def _days(n: int) -> str:
 
 def _signed(value: float, digits: int = 2) -> str:
     """`value` to `digits` decimals with its sign, as the stored findings round it:
-    float noise too small to show prints +0.00 (or +0.0), never -0.00."""
-    return f"{round(value, digits) + 0.0:+.{digits}f}"
+    float noise too small to show prints +0.00 (or +0.0), never -0.00. `float()`
+    first: a numpy float rounds by scale-and-rint, which near a decimal tie
+    disagrees with the format this replaced (0.35 to 0.4, not 0.3)."""
+    return f"{round(float(value), digits) + 0.0:+.{digits}f}"
 
 
 def _verdict_sentence(comparison: PriceComparison, subject: str, price: str) -> str:
