@@ -4,6 +4,8 @@
 
 **Status:** APPROVED by the owner 2026-12-23 ~18:00 CT ("Approve (Recommended)"), with the Phase 2 re-run go, Q4 and Q6 answered below. Two adversarial reviews (spec-reviewer, opus) ran before approval. Follows up Q2 of `2026-12-22-pin-fallback-before-close.md`.
 
+**Phase 1 LIVE 2026-12-24** (pushed `77908f857..5246e39bd` at ~16:36 CT; CI and Vercel green). **Phase 2 RUN 2026-12-24 15:5x–17:02 CT** (see "As run"). The follow-up for the section 8 composite mismatch is a separate spec.
+
 ## Owner decisions
 
 - **2026-12-23 ~17:20 CT, on the fallback spec's Q2:** "Drop them (Recommended)".
@@ -12,6 +14,9 @@
   - It all ships with the next pin re-run.
 - **2026-12-23 ~16:35 CT, on the afternoon write-ups:** "Keep, queue notes". Three guidance notes (D5) ride with that re-run, as does the Plot 2 label fix (D4).
 - **2026-12-23 ~17:40 CT, on a side agent's note that gamma may not beat the price:** "Add to the close spec (Recommended)". Section 4's takeaway tests its best predictor against the 2:30 PM price, and the price row and a paired test are stored so write-ups can quote them (D7).
+- **2026-12-23 ~23:08 CT and 2026-12-24 ~13:27 CT:** the owner approved the Task 1 and Task 2 `pin_analysis.py` diffs (Q6).
+- **2026-12-24 ~16:00 CT, on Q2 after Phase 1 slipped past 15:30 CT:** "always run it sooner than later please if possible". Phase 2 ran the same day, inside the window.
+- **2026-12-24 ~17:45 CT, on the write-ups and the section 8 composite mismatch:** "Keep, spec the fix (Recommended)". Today's three write-ups stay live; a new spec gives both composites one rule and tightens the guidance, re-run at the next owner-approved run.
 
 ## Background
 
@@ -201,6 +206,33 @@ Steps follow the fallback spec's Phase 2 and its As-run note. The record goes in
 4. **Look at Plot 2.** No label is crossed. Commit and push the findings and PNGs, then upload the PNGs, checked as in the fallback run.
 5. **Re-run the three pin write-ups** (pin_settlement, pin_time_decay, pin_composite; 3 Anthropic calls). Run the check script with the earlier A–E flags plus (a), (b), (c) and D7c, and read every flagged sentence.
 6. **Record** the as-run note and the ledger entry.
+
+### As built (2026-12-24)
+
+Corrections to the text above, settled in the task and final reviews:
+
+- **D7a, `untested`:** "`wilcoxon` raises on one day" is false for scipy 1.17.1: it returns p = 1.0 on one day and on all zeros (with a RuntimeWarning on all zeros). `untested` is still decided before either test is called, so the verdict is unchanged. The exact two-sided minimum p is 2/2^n, so n ≤ 5 can never reach p < 0.05.
+- **D7a, `mixed`:** the takeaway reads its lean from the Hodges–Lehmann estimate rounded to 2 decimals: "typically closer than", "typically farther than" or "level with … on the typical day", with the estimate in brackets. It never says "most days", which a Hodges–Lehmann figure doesn't count.
+- **D7c, bullet 3:** `PIN_READING_NOTE` gives each verdict (`beats`, `no_better`, `worse`, `mixed`, `untested`) its own statement. That refines "unless the verdict is `beats`, the write-up says the centroid did no better" without reversing it: no verdict but `beats` lets a write-up call the centroid better.
+- **Beyond D7c (final review):** the note says `prox_centroid_vs_snapshot_price` tests the prox centroid alone. A claim that another `pin_accuracy_by_method` entry is the best anchor sets its rates beside `snapshot_price_baseline`'s, each with its own `n_days`, says no stored test compares the two, and never takes the prox verdict for it. The note also gives the sign convention (centroid miss minus price miss; below 0 means the centroid was closer), says `within_10_days` holds day counts, and quotes `wilcoxon_p` only when the test ran.
+
+### As run (2026-12-24)
+
+- **Step 1 (count query, ~15:50 CT):** 218 dates with an `outcomes` row and SPX 0DTE rows. Checkpoint days: T-4hr 145, T-2hr 144, T-1hr 144, T-30min 144. 71 dates have no checkpoint reading, including all 32 refilled summer dates (07-23 to 09-04, one 15:10 CT snapshot each). 12-24 has T-4hr only.
+- **Step 2 (cache fill, 15:57 CT):** 33 fetched (12-23 and the 32 summer dates), 184 cached; 218 files.
+- **Step 3 (`pin_analysis --plot`, 15:58–16:01 CT):** exit 0 in 176 s, peak 1.3 GB. Ran from the Phase 1 code before the push, which still waited on a gate: the run reads only `ml/`, which was final. Every check passed:
+  - section 2's n is 145/144/144/144, the step 1 counts exactly;
+  - section 5 names 2:30 PM CT;
+  - section 4 compares Charm-wt Centroid (best over 144 shared days) with the price: mean −0.09, interval −0.23 to +0.03, Hodges–Lehmann −0.04, Wilcoxon p = 0.3684, `no_better`;
+  - both D7b keys are stored with `n_days` 144 (no day lacked a price). `prox_centroid_vs_snapshot_price`: mean −0.09, interval [−0.18, −0.02], Hodges–Lehmann −0.04, p = 0.1311, within ±10 on 91 vs 89 days, McNemar p = 0.5, `no_better`;
+  - the RECOMMENDATION block and sections 7 and 8 say the prox centroid "did no better than the 2:30 PM CT price".
+  - The prox interval sits near zero (upper end −0.02) while the rank test says `no_better`. Q5 says to revisit block resampling in that case; that goes to the follow-up spec.
+- **Step 4 (16:02–16:37 CT):** Plot 2 has 4 points (25.7, 15.7, 11.9, 10.1) and no crossed label. Findings and PNGs went out in the Phase 1 push (`3b0eda440`). The upload matched on the first read-back at the origin and through `/api/ml/plot-image`.
+- **Step 5 (16:46–17:02 CT):** all three write-ups re-ran. `pin_settlement` failed once on malformed model JSON and passed on a single retry. All 64 flagged sentences were read:
+  - `pin_settlement` passes;
+  - `pin_time_decay` passes. It calls the last 1.8-pt step "real" with no test behind it, and it advises removing centroid-beats-price wording from the live analyze prompt;
+  - `pin_composite` has three minor slips: a share of days switched to 1DTE guessed from equal bar heights (rule (a)), the Hodges–Lehmann figure described as a difference of medians, and "keep anchoring on the centroid" where `pin_settlement` says anchor on the price.
+- **Found (verified, pre-existing):** section 8 prints a "Composite (conc-gated)" row that never switches: `best_thresh` stays 0.0 because no sweep row beats always-0DTE, so it reads 10.2 / 64%. Plot 3's "Composite (conc-gated)" bar hard-codes `conc < 0.65`, switches on about 92% of days and reads 10.4 / 62%. The owner chose a follow-up spec.
 
 ## Data dependencies
 
