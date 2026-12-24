@@ -34,9 +34,10 @@ at all it names the prefix and the backfill instead), inside the nightly window 
 replay module is not origin/main's), or when a file it wrote holds no alerts, which a rerun meets
 again for as long as the replay finds nothing.
 
-`--dry-run` is a check, not a run: it never writes, lists the days a repair would write and the
-problems that would refuse it and exits non-zero when there are any, and otherwise says the day
-files are present and current. The readers stop there: no alert or tape is read.
+`--dry-run` is a check, not a run: it writes no day file, CSV or report (the analyze scripts still
+record the run in the research ledger), lists the days a repair would write and the problems that
+would refuse it and exits non-zero when there are any, and otherwise says the day files are present
+and current. The readers stop there: no alert or tape is read.
 
 More than one rule across the files read is refused too, naming the days on each rule (an empty
 file's footer is still on a rule, so it counts). A footer that is missing, unreadable or names
@@ -143,7 +144,8 @@ def add_source_arguments(parser: argparse.ArgumentParser) -> None:
         "--dry-run",
         action="store_true",
         help=(
-            "Write nothing. With the day files it is a check, not a run: it lists the days a "
+            "Write no day file, CSV or report (the analyze scripts still record the run in the "
+            "research ledger). With the day files it is a check, not a run: it lists the days a "
             "repair would write, and what would refuse it, and exits non-zero when there are "
             "any; otherwise it says the day files are present and current and stops, reading no "
             "alert or tape. With the snapshot or the table it runs and skips the output files."
