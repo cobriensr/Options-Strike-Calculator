@@ -270,8 +270,10 @@ describe('review-gate run', () => {
 
     it('plans after it has the lock: a file created while it waits is in the count', async () => {
       writePackage(repo, 'node chain.cjs');
+      // Global files: the plan is full, whose chain this scratch repo can run
+      // (an `app` plan's would run `gate-select` here).
       const mergeBase = levelWithOrigin(repo);
-      write(repo, 'api/x.ts', 'export {};\n');
+      write(repo, 'vite.config.ts', 'export {};\n');
       const holder = await startHolder(repo, 'holder-wt');
 
       const waiter = spawnCollected([CLI, 'run'], repo, asReview());
@@ -279,7 +281,7 @@ describe('review-gate run', () => {
         waiter.reaches('stderr', /review-gate: waiting for the gate in/),
         'the waiting line',
       );
-      write(repo, 'api/y.ts', 'export {};\n');
+      write(repo, 'eslint.config.ts', 'export {};\n');
       holder.child.kill();
       const { code } = await soon(waiter.exited, 'the waiter to run and exit');
 

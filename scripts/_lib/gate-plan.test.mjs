@@ -1068,16 +1068,62 @@ describe('buildPlan', () => {
   });
 
   it.each([
-    ['an app path', ['api/x.ts'], {}],
     ['a global path', ['package.json'], {}],
     ['a global path among docs', ['README.md', 'package.json'], {}],
+    ['a global path among app paths', ['api/x.ts', 'package.json'], {}],
     ['an unknown path', ['LICENSE'], {}],
+    ['an unknown path among app paths', ['api/x.ts', 'LICENSE'], {}],
     ['git failing', null, {}],
     ['--full', [], { full: true }],
+    ['--full with an app path', ['api/x.ts'], { full: true }],
     ['CI', [], { ci: true }],
+    ['CI with an app path', ['api/x.ts'], { ci: true }],
     ['--full with docs only', ['README.md'], { full: true }],
   ])('plans full for %s', (_label, paths, options) => {
     expect(planFor(paths, options).full).toBe(true);
+  });
+
+  it.each([
+    ['src/utils/x.ts'],
+    ['api/x.ts'],
+    ['e2e/a.spec.ts'],
+    ['public/vix-data.json'],
+    ['vercel.json'],
+    ['index.html'],
+  ])('does not plan full for the app path %s', (file) => {
+    expect(planFor([file])).toMatchObject({
+      full: false,
+      areas: ['app'],
+      reason: '',
+    });
+  });
+
+  it('gives an app plan both Vitest stages, whatever its extra tests hold', () => {
+    // `index.html` has one rule (a scripts test), `api/x.ts` several of both
+    // kinds, and `public/x.json` none: what gate-select selects is known only
+    // when it runs, so each plan runs both stages.
+    for (const file of ['api/x.ts', 'index.html', 'public/x.json']) {
+      expect(planFor([file]).vitest, file).toEqual([
+        'vitest',
+        'scripts-vitest',
+      ]);
+    }
+    expect(planFor(['public/x.json']).extraTests).toEqual([]);
+  });
+
+  it('keeps the other areas an app change touches, and the scripts tests it adds', () => {
+    expect(planFor(['api/x.ts', 'README.md'])).toMatchObject({
+      full: false,
+      areas: ['app', 'docs'],
+      vitest: ['vitest', 'scripts-vitest'],
+    });
+    const plan = planFor(['api/x.ts', 'scripts/a.mjs']);
+    expect(plan).toMatchObject({
+      full: false,
+      areas: ['app', 'scripts'],
+      vitest: ['vitest', 'scripts-vitest'],
+    });
+    expect(plan.extraTests.at(-1)).toBe('scripts/_lib/');
   });
 
   it('names the areas present in a full plan, unknown left out', () => {
@@ -1123,6 +1169,21 @@ describe('buildPlan', () => {
       ['nightly/src/constants.py', CALENDAR_PY],
       ['vitest', 'scripts-vitest'],
     ],
+    [
+      'an app path, which has rules',
+      ['api/x.ts'],
+      ['vitest', 'scripts-vitest'],
+    ],
+    [
+      'an app path with no rule',
+      ['public/x.json'],
+      ['vitest', 'scripts-vitest'],
+    ],
+    [
+      'an app path next to a guarded path with an app rule',
+      ['api/x.ts', CALENDAR_PY],
+      ['vitest', 'scripts-vitest'],
+    ],
   ])('names the Vitest stages for %s', (_what, paths, vitest) => {
     expect(planFor(paths).vitest).toEqual(vitest);
   });
@@ -1155,6 +1216,7 @@ describe('buildPlan', () => {
     ['--full and CI together', [], { full: true, ci: true }, '--full'],
     ['a global path alone', ['package.json'], {}, ''],
     ['an app path alone', ['api/x.ts'], {}, ''],
+    ['an app path with --full', ['api/x.ts'], { full: true }, '--full'],
     ['a plain scripts change', ['scripts/a.mjs'], {}, ''],
   ])('gives the reason for %s', (_label, paths, options, reason) => {
     expect(planFor(paths, options).reason).toBe(reason);
@@ -1275,6 +1337,31 @@ describe('stagesFor', () => {
       ALL_STAGES,
     ],
     ['app', { full: false, areas: ['app'], vitest: [] }, ALL_STAGES],
+    // an app plan runs all nine, whatever its vitest field says: what each
+    // gate-select walk selects is known only when it runs
+    [
+      'app with both Vitest stages, as the builder names them',
+      { full: false, areas: ['app'], vitest: ['vitest', 'scripts-vitest'] },
+      ALL_STAGES,
+    ],
+    [
+      'app and docs',
+      {
+        full: false,
+        areas: ['app', 'docs'],
+        vitest: ['vitest', 'scripts-vitest'],
+      },
+      ALL_STAGES,
+    ],
+    [
+      'guarded and app',
+      {
+        full: false,
+        areas: ['guarded', 'app'],
+        vitest: ['vitest', 'scripts-vitest'],
+      },
+      ALL_STAGES,
+    ],
     [
       'app and scripts',
       { full: false, areas: ['scripts', 'app'], vitest: ['scripts-vitest'] },
@@ -1344,6 +1431,7 @@ describe('stagesFor', () => {
     [CALENDAR_PY, 'calendar.py', ['vitest', 'seal']],
     ['nightly/src/constants.py', 'constants.py', ['scripts-vitest', 'seal']],
     ['api/x.ts', 'an api path', ALL_STAGES],
+    ['public/x.json', 'an app path with no rule', ALL_STAGES],
   ])('%s (%s) gets the stages its built plan runs', (file, _what, stages) => {
     expect(stagesFor(planFor([file]))).toEqual(stages);
   });
@@ -1447,9 +1535,11 @@ describe('shouldClearCaches', () => {
     ],
     ['an unknown path', ['LICENSE'], {}, true],
     ['an unknown path among docs', ['README.md', 'LICENSE'], {}, true],
-    // full in Phase 2 only because of an app path: the cache keys cover it
+    // an app plan is not full, so it keeps the caches: their keys cover it
     ['an app path', ['api/x.ts'], {}, false],
     ['an app path with scripts', ['api/x.ts', 'scripts/a.mjs'], {}, false],
+    ['an app path with --full', ['api/x.ts'], { full: true }, true],
+    ['an app path with a global path', ['api/x.ts', 'package.json'], {}, true],
     ['a scripts path', ['scripts/a.mjs'], {}, false],
     ['a guarded path', ['nightly/src/main.py'], {}, false],
     ['a docs path', ['README.md'], {}, false],
@@ -1475,7 +1565,8 @@ describe('chainFor', () => {
       planFor(['package.json']),
       planFor([], { full: true }),
       planFor(null),
-      planFor(['api/x.ts']),
+      planFor(['api/x.ts'], { full: true }),
+      planFor(['api/x.ts', 'package.json']),
     ]) {
       expect(chainFor(plan, PACKAGE_JSON.scripts)).toBe(REVIEW_STEPS);
     }
@@ -1671,9 +1762,234 @@ describe('chainFor', () => {
     });
   });
 
+  describe('an app plan', () => {
+    const GATE_SELECT = 'node scripts/gate-select.mjs';
+    const SEAL = 'node scripts/review-gate.mjs seal';
+    const VITE_BUILD = 'vite build';
+    const BUILD_OUTPUT = 'node scripts/check-build-output.mjs';
+
+    /** The chain up to the app stage's step, and the steps after it. */
+    const appHead = () => [
+      'node scripts/review-gate.mjs clear',
+      'npm run type-check',
+      segmentOf('eslint'),
+      segmentOf('prettier'),
+      VITE_BUILD,
+      BUILD_OUTPUT,
+      `${GATE_SELECT} vitest`,
+      MARKER_STEP,
+    ];
+    const appChain = () =>
+      [...appHead(), `${GATE_SELECT} scripts-vitest`, SEAL].join(' && ');
+
+    it('copies vite build and the build-output check from a review:steps that has them as segments', () => {
+      // The expected chain above names both, so they must be whole segments.
+      expect(REVIEW_STEPS.split(' && ')).toContain(VITE_BUILD);
+      expect(REVIEW_STEPS.split(' && ')).toContain(BUILD_OUTPUT);
+    });
+
+    it('type-checks all three projects, lints, builds, then runs gate-select once per Vitest config', () => {
+      const chain = chainFor(planFor(['api/x.ts']), PACKAGE_JSON.scripts);
+
+      expect(chain).toBe(appChain());
+      const steps = chain.split(' && ');
+      // `npm run type-check` and not `type-check:scripts`, which is only the
+      // scripts project
+      expect(steps[1]).toBe('npm run type-check');
+      expect(steps.filter((s) => s.startsWith(GATE_SELECT))).toEqual([
+        `${GATE_SELECT} vitest`,
+        `${GATE_SELECT} scripts-vitest`,
+      ]);
+    });
+
+    it('gives an app+docs plan that chain, with no vitest run and no coverage floor step', () => {
+      const chain = chainFor(
+        planFor(['api/x.ts', 'README.md']),
+        PACKAGE_JSON.scripts,
+      );
+
+      expect(chain).toBe(appChain());
+      expect(chain).not.toContain('vitest run');
+      expect(chain).not.toContain('check-coverage-floor');
+      expect(chain).not.toContain('--coverage');
+      expect(chain).not.toContain('type-check:scripts');
+    });
+
+    it('opens the scripts zone with the marker between the two gate-select steps', () => {
+      const steps = chainFor(
+        planFor(['src/utils/x.ts']),
+        PACKAGE_JSON.scripts,
+      ).split(' && ');
+
+      expect(steps.slice(-3)).toEqual([
+        MARKER_STEP,
+        `${GATE_SELECT} scripts-vitest`,
+        SEAL,
+      ]);
+      expect(steps.indexOf(`${GATE_SELECT} vitest`)).toBe(
+        steps.indexOf(MARKER_STEP) - 1,
+      );
+    });
+
+    it('copies the cached ESLint and Prettier segments of review:steps, flags and all', () => {
+      expect(segmentOf('eslint')).toContain('--cache');
+      expect(segmentOf('prettier')).toContain('--cache');
+      const steps = chainFor(planFor(['api/x.ts']), PACKAGE_JSON.scripts).split(
+        ' && ',
+      );
+      expect(steps[2]).toBe(segmentOf('eslint'));
+      expect(steps[3]).toBe(segmentOf('prettier'));
+    });
+
+    it('gives an app+scripts plan the same chain up to the marker, then the scripts segment with scripts/_lib/', () => {
+      const chain = chainFor(
+        planFor(['api/x.ts', 'scripts/a.mjs']),
+        PACKAGE_JSON.scripts,
+      );
+
+      // The scripts tests the api/ rules name come first, as in a scripts
+      // plan; scripts/_lib/ runs every scripts test anyway.
+      const rulesOfApi = sorted([
+        API_GUARD_TEST,
+        API_SRC_SCOPE_TEST,
+        BUILD_FILE_SET_TEST,
+        COVERAGE_THRESHOLDS_TEST,
+        IMPORT_CYCLES_TEST,
+        SPAWN_GROUP_TEST,
+      ]);
+      expect(chain).toBe(
+        [
+          ...appHead(),
+          `${SCRIPTS_RUN} ${rulesOfApi.join(' ')} scripts/_lib/`,
+          SEAL,
+        ].join(' && '),
+      );
+      expect(chain).toContain(`${GATE_SELECT} vitest`);
+      expect(chain).not.toContain(`${GATE_SELECT} scripts-vitest`);
+    });
+
+    it('gives an app+scripts plan the scripts segment as review:steps has it, flags included', () => {
+      const steps = [
+        'node scripts/review-gate.mjs clear',
+        'npm run type-check',
+        'eslint . --max-warnings 0',
+        'prettier --check "x/**"',
+        VITE_BUILD,
+        BUILD_OUTPUT,
+        'vitest run --coverage',
+        MARKER_STEP,
+        `${SCRIPTS_RUN} --reporter=dot`,
+        SEAL,
+      ].join(' && ');
+
+      expect(
+        chainFor(planFor(['public/x.json', 'scripts/a.mjs']), {
+          'review:steps': steps,
+        }),
+      ).toBe(
+        [
+          'node scripts/review-gate.mjs clear',
+          'npm run type-check',
+          'eslint . --max-warnings 0',
+          'prettier --check "x/**"',
+          VITE_BUILD,
+          BUILD_OUTPUT,
+          `${GATE_SELECT} vitest`,
+          MARKER_STEP,
+          `${SCRIPTS_RUN} --reporter=dot scripts/_lib/`,
+          SEAL,
+        ].join(' && '),
+      );
+    });
+
+    it('gives an app+guarded plan the app+docs chain: each gate-select step takes its own tests from the plan record', () => {
+      // The guarded rules name one api/__tests__ test (fomc-schedule) and one
+      // scripts/_lib test (nightly-push-window); neither reaches the chain.
+      const plan = planFor([
+        'api/x.ts',
+        CALENDAR_PY,
+        'nightly/src/constants.py',
+      ]);
+
+      expect(plan.areas).toEqual(['guarded', 'app']);
+      expect(plan.extraTests).toContain(FOMC_TEST);
+      expect(plan.extraTests).toContain(NIGHTLY_TEST);
+      const chain = chainFor(plan, PACKAGE_JSON.scripts);
+      expect(chain).toBe(appChain());
+      expect(chain).not.toContain(FOMC_TEST);
+      expect(chain).not.toContain(NIGHTLY_TEST);
+    });
+
+    it('does not apply the empty-stage or stage-mismatch checks: its vitest field is fixed and gate-select may have no rule tests', () => {
+      for (const [extraTests, vitest] of [
+        [[], []],
+        [[], ['vitest', 'scripts-vitest']],
+        [[FOMC_TEST], ['scripts-vitest']],
+        [['scripts/_lib/x.test.mjs'], ['vitest']],
+      ]) {
+        const plan = {
+          full: false,
+          areas: ['app'],
+          paths: ['api/x.ts'],
+          extraTests,
+          vitest,
+          reason: '',
+        };
+        expect(chainFor(plan, PACKAGE_JSON.scripts), String(vitest)).toBe(
+          appChain(),
+        );
+      }
+    });
+
+    it('still refuses an app+scripts plan with no scripts tests: a bare vitest run is the whole suite', () => {
+      const plan = {
+        full: false,
+        areas: ['app', 'scripts'],
+        paths: ['api/x.ts', 'scripts/a.mjs'],
+        extraTests: [FOMC_TEST],
+        vitest: ['vitest', 'scripts-vitest'],
+        reason: '',
+      };
+      expect(() => chainFor(plan, PACKAGE_JSON.scripts)).toThrow(
+        'a vitest stage with no tests would run the whole suite',
+      );
+    });
+
+    it.each([
+      ['eslint', 'eslint'],
+      ['prettier', 'prettier'],
+      ['vite build', VITE_BUILD],
+      ['node scripts/check-build-output.mjs', BUILD_OUTPUT],
+    ])('throws when review:steps has no %s step', (missing, segment) => {
+      const steps = REVIEW_STEPS.split(' && ')
+        .filter((part) => part !== segment && !part.startsWith(`${segment} `))
+        .join(' && ');
+      expect(steps).not.toBe(REVIEW_STEPS);
+      expect(() =>
+        chainFor(planFor(['api/x.ts']), { 'review:steps': steps }),
+      ).toThrow(`review:steps has no ${missing} step`);
+    });
+
+    it('needs no scripts segment in review:steps when the plan runs no scripts of its own', () => {
+      const steps = REVIEW_STEPS.split(' && ')
+        .filter((part) => !part.includes('--config vitest.scripts.config.ts'))
+        .join(' && ');
+      expect(steps).not.toBe(REVIEW_STEPS);
+      expect(chainFor(planFor(['api/x.ts']), { 'review:steps': steps })).toBe(
+        appChain(),
+      );
+      expect(() =>
+        chainFor(planFor(['api/x.ts', 'scripts/a.mjs']), {
+          'review:steps': steps,
+        }),
+      ).toThrow('review:steps has no scripts Vitest segment');
+    });
+  });
+
   it.each([
     ['a full plan', planFor(['package.json'])],
     ['a scripts plan', scriptsPlan],
+    ['an app plan', planFor(['api/x.ts'])],
   ])('throws for %s when review:steps is missing', (_label, plan) => {
     expect(() => chainFor(plan, {})).toThrow(
       'review:steps is missing from the package.json scripts',
@@ -1796,6 +2112,26 @@ describe('formatPlanLine and parsePlanLine', () => {
       ['nightly/src/constants.py'],
       'guarded [scripts-vitest]',
     ],
+    [
+      'both stages for an app plan',
+      ['api/x.ts'],
+      'app [vitest+scripts-vitest]',
+    ],
+    [
+      'both stages for an app plan beside docs',
+      ['api/x.ts', 'README.md'],
+      'app+docs [vitest+scripts-vitest]',
+    ],
+    [
+      'both stages for an app plan beside a guarded path',
+      ['api/x.ts', CALENDAR_PY],
+      'guarded+app [vitest+scripts-vitest]',
+    ],
+    [
+      'both stages for an app plan beside scripts',
+      ['api/x.ts', 'scripts/a.mjs'],
+      'app+scripts [vitest+scripts-vitest]',
+    ],
   ])('prints %s in the brackets', (_what, paths, head) => {
     expect(formatPlanLine(planFor(paths), { mergeBase: MERGE_BASE })).toBe(
       `review-gate: plan ${head}, ${paths.length} changed files since origin/main (merge-base 66d0aaf68); --full runs everything`,
@@ -1916,6 +2252,26 @@ describe('formatPlanLine and parsePlanLine', () => {
       ['scripts'],
       ['scripts-vitest'],
     ],
+    [
+      'both stages on an app plan',
+      'app [vitest+scripts-vitest]',
+      ['app'],
+      ['vitest', 'scripts-vitest'],
+    ],
+    [
+      'both stages on an app plan beside docs',
+      'app+docs [vitest+scripts-vitest]',
+      ['app', 'docs'],
+      ['vitest', 'scripts-vitest'],
+    ],
+    [
+      'both stages on an app plan beside a guarded path',
+      'guarded+app [vitest+scripts-vitest]',
+      ['guarded', 'app'],
+      ['vitest', 'scripts-vitest'],
+    ],
+    // the builder gives an app plan both, but the line is read as it names them
+    ['one stage on an app plan', 'app [vitest]', ['app'], ['vitest']],
   ])('reads the brackets of a plan line: %s', (_what, head, areas, vitest) => {
     expect(
       parsePlanLine(
@@ -1927,7 +2283,6 @@ describe('formatPlanLine and parsePlanLine', () => {
   it.each([
     ['docs', ['docs']],
     ['python+none', ['python', 'none']],
-    ['app+docs', ['app', 'docs']],
   ])(
     'reads a %s line with no brackets as a plan with no Vitest stage',
     (head, areas) => {
@@ -1938,6 +2293,25 @@ describe('formatPlanLine and parsePlanLine', () => {
       ).toEqual({ full: false, areas, vitest: [] });
     },
   );
+
+  // No gate ever printed an `app` label without brackets: an `app` path made
+  // the plan full until this gate, and this gate's `app` plan always has them.
+  // So it is not the pre-split form `scripts` and `guarded` have, which reads
+  // as a plan with the app Vitest stage; it is no plan line.
+  it.each([
+    ['app'],
+    ['app+docs'],
+    ['guarded+app'],
+    ['app+scripts'],
+    ['guarded+app+scripts+docs'],
+    ['global+app'],
+  ])('reads the %s line with no brackets as no plan line', (head) => {
+    expect(
+      parsePlanLine(
+        `review-gate: plan ${head}, 2 changed files since origin/main`,
+      ),
+    ).toBeNull();
+  });
 
   // A `scripts` or `guarded` plan always has tests, so its line always has
   // brackets: one without them is from a gate that ran those tests in the app
@@ -2002,9 +2376,13 @@ describe('formatPlanLine and parsePlanLine', () => {
     // brackets on a label with neither are not from this gate.
     ['brackets on docs, which has no tests', 'docs [vitest]'],
     ['brackets on python, which has no tests', 'python [scripts-vitest]'],
-    ['brackets on app, which has no tests', 'app [vitest]'],
     ['brackets on none, which has no tests', 'none [vitest+scripts-vitest]'],
     ['brackets on several untested areas', 'docs+python [vitest]'],
+    [
+      'an app label with an id that is not a Vitest stage',
+      'app [vitest+eslint]',
+    ],
+    ['empty brackets on an app label', 'app []'],
   ])('reads %s as no plan line', (_what, head) => {
     expect(
       parsePlanLine(
@@ -2016,9 +2394,13 @@ describe('formatPlanLine and parsePlanLine', () => {
   it('accepts the npm : prefix PowerShell puts on a stderr line', () => {
     expect(
       parsePlanLine(
-        'npm : review-gate: plan app+docs, 4 changed files since origin/main (merge-base 66d0aaf68); --full runs everything',
+        'npm : review-gate: plan app+docs [vitest+scripts-vitest], 4 changed files since origin/main (merge-base 66d0aaf68); --full runs everything',
       ),
-    ).toEqual({ full: false, areas: ['app', 'docs'], vitest: [] });
+    ).toEqual({
+      full: false,
+      areas: ['app', 'docs'],
+      vitest: ['vitest', 'scripts-vitest'],
+    });
     expect(
       parsePlanLine(
         'npm : review-gate: plan full, --full; --full runs everything',
@@ -2060,6 +2442,11 @@ describe('formatPlanLine and parsePlanLine', () => {
       [['.github/workflows/ci.yml', CALENDAR_PY], {}],
       [['scripts/a.mjs', CALENDAR_PY, 'README.md'], {}],
       [['api/x.ts'], {}],
+      [['api/x.ts', 'README.md'], {}],
+      [['api/x.ts', CALENDAR_PY], {}],
+      [['api/x.ts', 'scripts/a.mjs', 'ml/a.py'], {}],
+      [['public/x.json'], {}],
+      [['api/x.ts'], { full: true }],
       [['package.json'], {}],
       [['package.json', CALENDAR_PY], {}],
       [['LICENSE'], {}],
@@ -2086,6 +2473,9 @@ describe('formatPlanLine and parsePlanLine', () => {
       [CALENDAR_PY],
       ['scripts/a.mjs', CALENDAR_PY],
       ['nightly/src/constants.py', CALENDAR_PY],
+      ['api/x.ts'],
+      ['api/x.ts', 'README.md'],
+      ['api/x.ts', 'scripts/a.mjs'],
     ]) {
       const plan = planFor(paths);
       const parsed = parsePlanLine(

@@ -31,6 +31,13 @@
  * Vitest's own banner and totals (no marker, so the scripts zone stays shut).
  * The four new ones were built from pass.txt.
  *
+ * pass-app-plan, pass-app-plan-floor-skipped, fail-app-plan-unreached,
+ * fail-app-plan-rule-unmatched and fail-app-plan-scripts-test are logs of an
+ * `app [vitest+scripts-vitest]` plan, whose chain runs `gate-select` for each
+ * Vitest config. They were made by hand, in the shape of the real logs and of a
+ * `gate-select` run measured over the repo, since no app chain had run when they
+ * were written (Task 3.4 checks them against the first real one).
+ *
  * The vitest sections of those logs are full of pino JSON lines
  * (`{"level":"error",...}`) from tests that exercise error paths on purpose.
  * They are test output, never gate output, and must not be reported.
@@ -1510,6 +1517,446 @@ describe('a plan that leaves stages out', () => {
         expect(summarizeReviewLog(log).lines).toContain(`  ${detail}`);
       },
     );
+  });
+});
+
+describe('an app plan (hand-made logs, one gate-select run per Vitest config)', () => {
+  // Zones only move forward, so the count line `gate-select` prints at the top
+  // of its run opens the `vitest` zone, and the second one, after the scripts
+  // marker, stays in the scripts zone. Each is the note of its zone's stage.
+  const COUNT_APP =
+    'gate-select: 11 of 914 test files selected (9 by import graph, 2 by rule); coverage on 1 changed files';
+  const COUNT_SCRIPTS =
+    'gate-select: 2 of 164 test files selected (1 by import graph, 1 by rule); no coverage';
+  const APP_TOTALS = 'Test Files 11 passed (11); Tests 1270 passed (1270)';
+  const SCRIPTS_TOTALS = 'Test Files 2 passed (2); Tests 31 passed (31)';
+  const UNREACHED =
+    'no test reaches src/utils/new-helper.ts; the full gate would fail it at 0%';
+  const RULE_UNMATCHED =
+    'gate-select: rule test api/__tests__/removed-by-mistake.test.ts matches no test file';
+  const MARKER = 'review-gate: stage scripts-vitest';
+  const RULE_OF_SCRIPTS =
+    'gate-select: rule test scripts/_lib/removed-by-mistake.test.mjs matches no test file';
+  const ALL_PASS = expectedStatuses(9, false);
+  const SKIPPED_FLOOR = 'skipped (no changed coverage files)';
+
+  const pass = fixture('pass-app-plan.txt');
+  const skipped = fixture('pass-app-plan-floor-skipped.txt');
+  const unreached = fixture('fail-app-plan-unreached.txt');
+  const ruleUnmatched = fixture('fail-app-plan-rule-unmatched.txt');
+  const scriptsFails = fixture('fail-app-plan-scripts-test.txt');
+
+  /** `log` with its first line that starts `start` replaced by `lines`. */
+  function replaceLine(log, start, ...lines) {
+    const all = log.split('\n');
+    const at = all.findIndex((l) => l.startsWith(start));
+    expect(at, `no line starts with ${start}`).toBeGreaterThanOrEqual(0);
+    all.splice(at, 1, ...lines);
+    return all.join('\n');
+  }
+
+  /** `log` with `npm : ` in front of its first line that starts `start`. */
+  function prefixed(log, start) {
+    const all = log.split('\n');
+    const at = all.findIndex((l) => l.startsWith(start));
+    expect(at, `no line starts with ${start}`).toBeGreaterThanOrEqual(0);
+    all[at] = `npm : ${all[at]}`;
+    return all.join('\n');
+  }
+
+  /** pass-app-plan.txt cut after the app run's coverage summary, as a run stopped there ends. */
+  const afterCoverageSummary = `${cutAfter(pass, 'Lines        :')}${'='.repeat(80)}\n`;
+
+  describe('pass-app-plan.txt', () => {
+    it('is an app plan with a count line for each Vitest config', () => {
+      expect(pass).toMatch(
+        /^review-gate: plan app \[vitest\+scripts-vitest\], /m,
+      );
+      expect(pass).toContain(`\n${COUNT_APP}\n`);
+      expect(pass).toContain(`\n${MARKER}\n${COUNT_SCRIPTS}\n`);
+    });
+
+    it('passes all nine stages, skips none, and is ok', () => {
+      expect(statusesOf(pass)).toEqual(ALL_PASS);
+      expect(summarizeReviewLog(pass).ok).toBe(true);
+    });
+
+    it("gives each Vitest stage its own count line as the start of its note, then that run's totals", () => {
+      expect(noteOfStage(pass, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+      expect(noteOfStage(pass, 'scripts-vitest')).toBe(
+        `${COUNT_SCRIPTS}; ${SCRIPTS_TOTALS}`,
+      );
+    });
+
+    it('keeps the second count line out of the app note: it stays in the scripts zone', () => {
+      expect(noteOfStage(pass, 'vitest')).not.toContain(COUNT_SCRIPTS);
+      expect(noteOfStage(pass, 'scripts-vitest')).not.toContain(COUNT_APP);
+    });
+
+    it('keeps the first count line as the stage note when a second one lands in the same zone', () => {
+      // No marker, so the scripts run's count line has no zone of its own: the
+      // stage keeps the line its zone opened on.
+      const log = pass.replace(`${MARKER}\n`, '');
+      expect(log).not.toBe(pass);
+
+      const note = noteOfStage(log, 'vitest');
+      expect(note.startsWith(`${COUNT_APP}; `)).toBe(true);
+      expect(note).not.toContain(COUNT_SCRIPTS);
+    });
+
+    it('prints the note on the line of its stage', () => {
+      const { lines } = summarizeReviewLog(pass);
+      const vitest = lines.find((l) => l.startsWith('vitest'));
+      const scripts = lines.find((l) => l.startsWith('scripts tests'));
+
+      expect(vitest).toMatch(/^vitest\s+pass {2}gate-select: 11 of 914 test/);
+      expect(vitest).toMatch(/Tests 1270 passed \(1270\)$/);
+      expect(scripts).toMatch(/^scripts tests\s+pass {2}gate-select: 2 of 164/);
+      expect(lines).toHaveLength(10);
+      expect(lines.at(-1)).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
+    });
+
+    it('leaves the stages that are not Vitest runs without a note', () => {
+      const notes = parseReviewLog(pass)
+        .stages.filter((s) => !VITEST_STAGES.includes(s.id))
+        .map((s) => s.note);
+      expect(notes.every((note) => note === '')).toBe(true);
+    });
+
+    it('reads the same plan line with other areas in the label', () => {
+      const log = pass.replace(
+        'review-gate: plan app [',
+        'review-gate: plan app+docs [',
+      );
+      expect(log).not.toBe(pass);
+      expect(statusesOf(log)).toEqual(ALL_PASS);
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('ends in the first stage for a log that stops right after the plan line, with nothing skipped', () => {
+      const cut = cutAfter(pass, 'review-gate: plan app');
+
+      expect(statusesOf(cut)).toEqual(expectedStatuses(0, true));
+      expect(Object.values(statusesOf(cut))).not.toContain(SKIPPED);
+    });
+
+    it('fails vitest, with the FAIL name first, for a failed test of the selected app run', () => {
+      const failed = insertBefore(
+        pass,
+        ' Test Files',
+        ' FAIL  api/__tests__/max-pain.test.ts > a failing test',
+      );
+
+      expect(statusesOf(failed).vitest).toBe('fail');
+      expect(detailOf(failed, 'vitest')[0]).toBe(
+        'FAIL api/__tests__/max-pain.test.ts > a failing test',
+      );
+      expect(noteOfStage(failed, 'scripts-vitest')).toBe(
+        `${COUNT_SCRIPTS}; ${SCRIPTS_TOTALS}`,
+      );
+    });
+
+    it('takes the run-all line and the floor line of the full run in stride', () => {
+      // `gate-select` runs every test when more than half are selected, and
+      // the floor line is then the whole report's, as check-coverage-floor
+      // prints it.
+      const log = replaceLine(
+        insertBefore(
+          pass,
+          ' RUN',
+          'gate-select: more than half the test files are selected, so all of them run',
+        ),
+        'coverage floor: OK (1 changed files)',
+        'coverage floor: OK, 826 files checked (floors: branches 50%, functions 50%, lines 60%); lowest: branches 50.0% api/_lib/db-flow-alerts.ts',
+      );
+
+      expect(statusesOf(log)).toEqual(ALL_PASS);
+      expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('gives an app+scripts plan, whose scripts run has no count line, the totals alone as the scripts note', () => {
+      const log = pass
+        .replace('review-gate: plan app [', 'review-gate: plan app+scripts [')
+        .replace(`${COUNT_SCRIPTS}\n`, '');
+      expect(log).not.toContain(COUNT_SCRIPTS);
+
+      expect(statusesOf(log)).toEqual(ALL_PASS);
+      expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+      expect(noteOfStage(log, 'scripts-vitest')).toBe(SCRIPTS_TOTALS);
+    });
+  });
+
+  describe('pass-app-plan-floor-skipped.txt: nothing selected, so no RUN banner and no totals', () => {
+    it('is a log with a count line of 0 for each config and no Vitest banner at all', () => {
+      expect(skipped).toContain('gate-select: 0 of 914 test files selected');
+      expect(skipped).toContain('gate-select: 0 of 164 test files selected');
+      expect(skipped).not.toContain(' RUN  v');
+      expect(skipped).not.toMatch(/Test Files/);
+    });
+
+    it('passes both Vitest stages, skips the floor, and is ok', () => {
+      expect(statusesOf(skipped)).toEqual({
+        ...ALL_PASS,
+        'coverage-floor': SKIPPED_FLOOR,
+      });
+      expect(summarizeReviewLog(skipped).ok).toBe(true);
+    });
+
+    it('gives each Vitest stage its count line as the note', () => {
+      expect(noteOfStage(skipped, 'vitest')).toBe(
+        'gate-select: 0 of 914 test files selected (0 by import graph, 0 by rule); coverage on 0 changed files',
+      );
+      expect(noteOfStage(skipped, 'scripts-vitest')).toBe(
+        'gate-select: 0 of 164 test files selected (0 by import graph, 0 by rule); no coverage',
+      );
+    });
+
+    it('prints the floor with the reason it was skipped', () => {
+      const printed = summarizeReviewLog(skipped).lines.join('\n');
+
+      expectStage(printed, 'coverage floor', SKIPPED_FLOOR);
+      expectStage(printed, 'seal', 'pass');
+    });
+
+    it('does not take the stage the log ends in, with no result line of its own, for a pass', () => {
+      // The count line is all a stage with nothing selected prints, so a log
+      // that ends right after it has no result: a killed run is not a pass.
+      const cut = cutAfter(skipped, 'gate-select: 0 of 164');
+
+      expect(statusesOf(cut)).toMatchObject({
+        vitest: 'pass',
+        'coverage-floor': SKIPPED_FLOOR,
+        'scripts-vitest': 'fail',
+        seal: 'not reached',
+      });
+      expect(detailOf(cut, 'scripts-vitest')).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+      expect(summarizeReviewLog(cut).ok).toBe(false);
+    });
+
+    it('does not take the app stage the log ends in, right after its count line, for a pass either', () => {
+      const cut = cutAfter(skipped, 'gate-select: 0 of 914');
+
+      expect(statusesOf(cut)).toMatchObject({
+        vitest: 'fail',
+        'coverage-floor': 'not reached',
+      });
+      expect(detailOf(cut, 'vitest')).toEqual([
+        'no result: the log ends in this stage',
+      ]);
+    });
+
+    it('reads a floor skipped after a real app run as a skipped floor beside a passing vitest', () => {
+      // A selected run whose changed files need no coverage (a test file, a
+      // types-only module) runs tests and then prints the skip line.
+      const log = replaceLine(
+        pass,
+        'coverage floor: OK (1 changed files)',
+        'coverage floor: skipped (no changed coverage-included files)',
+      );
+
+      expect(statusesOf(log)).toEqual({
+        ...ALL_PASS,
+        'coverage-floor': SKIPPED_FLOOR,
+      });
+      expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+  });
+
+  describe('fail-app-plan-unreached.txt: no test reaches a changed file, so no Vitest banner', () => {
+    it('fails vitest with the line as its detail, and reaches nothing after it', () => {
+      expect(statusesOf(unreached)).toEqual({
+        ...expectedStatuses(5, true),
+      });
+      expect(detailOf(unreached, 'vitest')).toEqual([UNREACHED]);
+      expect(summarizeReviewLog(unreached).ok).toBe(false);
+    });
+
+    it('prints the line under the vitest stage, and the floor, scripts tests and seal as not reached', () => {
+      const { lines } = summarizeReviewLog(unreached);
+      const at = lines.findIndex((l) => /^vitest\s+fail/.test(l));
+
+      expect(lines[at + 1]).toBe(`  ${UNREACHED}`);
+      expectStage(lines.join('\n'), 'coverage floor', 'not reached');
+      expectStage(lines.join('\n'), 'scripts tests', 'not reached');
+      expectStage(lines.join('\n'), 'seal', 'not reached');
+    });
+
+    it('lists every unreached file, capped like any other detail', () => {
+      const files = Array.from(
+        { length: 7 },
+        (_, i) => `src/utils/new-${i}.ts`,
+      );
+      const log = `${unreached.trimEnd()}\n${files
+        .slice(1)
+        .map((f) => `no test reaches ${f}; the full gate would fail it at 0%`)
+        .join('\n')}\n`;
+
+      const details = detailOf(log, 'vitest');
+      expect(details).toHaveLength(6);
+      expect(details[0]).toBe(UNREACHED);
+      expect(details[1]).toBe(
+        'no test reaches src/utils/new-1.ts; the full gate would fail it at 0%',
+      );
+      expect(details[5]).toBe('... and 2 more');
+    });
+
+    it('reads the line behind the PowerShell npm : prefix the same, and prints it without', () => {
+      const log = prefixed(unreached, 'no test reaches');
+
+      expect(log).toContain(`npm : ${UNREACHED}`);
+      expect(statusesOf(log)).toEqual(statusesOf(unreached));
+      expect(detailOf(log, 'vitest')).toEqual([UNREACHED]);
+      expect(summarizeReviewLog(log).lines.join('\n')).not.toContain('npm :');
+    });
+
+    it('reads a file no test loaded after a run that did pass as a failure of the floor, not of vitest', () => {
+      // checkChangedFiles prints this line once Vitest has: the tests passed.
+      const log = `${afterCoverageSummary}${UNREACHED}\n`;
+
+      expect(statusesOf(log)).toEqual({
+        ...expectedStatuses(6, false),
+        'coverage-floor': 'fail',
+      });
+      expect(detailOf(log, 'coverage-floor')).toEqual([UNREACHED]);
+      expect(detailOf(log, 'vitest')).toEqual([]);
+      expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+    });
+  });
+
+  describe('fail-app-plan-rule-unmatched.txt: a rule test names no test file, so no count line', () => {
+    it('opens the vitest zone with the rule line, fails vitest with it, and reaches nothing after it', () => {
+      expect(ruleUnmatched).not.toContain('gate-select: 0 of');
+      expect(statusesOf(ruleUnmatched)).toEqual(expectedStatuses(5, true));
+      expect(detailOf(ruleUnmatched, 'vitest')).toEqual([RULE_UNMATCHED]);
+      expect(summarizeReviewLog(ruleUnmatched).ok).toBe(false);
+    });
+
+    it('reads the line behind the PowerShell npm : prefix the same, and prints it without', () => {
+      const log = prefixed(ruleUnmatched, 'gate-select: rule test');
+
+      expect(log).toContain(`npm : ${RULE_UNMATCHED}`);
+      expect(statusesOf(log)).toEqual(statusesOf(ruleUnmatched));
+      expect(detailOf(log, 'vitest')).toEqual([RULE_UNMATCHED]);
+      expect(summarizeReviewLog(log).lines.join('\n')).not.toContain('npm :');
+    });
+
+    it('fails the scripts tests, not vitest, for the line of the scripts stage', () => {
+      const log = `${cutAfter(pass, MARKER)}${RULE_OF_SCRIPTS}\n`;
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(7, true));
+      expect(detailOf(log, 'scripts-vitest')).toEqual([RULE_OF_SCRIPTS]);
+      expect(detailOf(log, 'vitest')).toEqual([]);
+      expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+    });
+  });
+
+  describe('fail-app-plan-scripts-test.txt: a scripts test failed after the selected app run passed', () => {
+    it('passes vitest and the floor, fails the scripts tests with the FAIL line, and never seals', () => {
+      expect(statusesOf(scriptsFails)).toEqual(expectedStatuses(7, true));
+      expect(detailOf(scriptsFails, 'scripts-vitest')).toEqual([
+        'FAIL scripts/_lib/gate-plan.test.mjs > chainFor > runs only the guarded tests for a guarded plan',
+        'Test Files 1 failed | 1 passed (2)',
+        'Tests 1 failed | 99 passed (100)',
+      ]);
+      expect(noteOfStage(scriptsFails, 'vitest')).toBe(
+        `${COUNT_APP}; ${APP_TOTALS}`,
+      );
+      expect(summarizeReviewLog(scriptsFails).ok).toBe(false);
+    });
+
+    it('keeps the failure out of the app stage, though the count line of the scripts run came after the floor', () => {
+      expect(detailOf(scriptsFails, 'vitest')).toEqual([]);
+      expect(detailOf(scriptsFails, 'coverage-floor')).toEqual([]);
+    });
+  });
+
+  describe('the floor lines of a selected run', () => {
+    const VIOLATIONS = [
+      'api/_lib/max-pain.ts: branches 25.0% < 50%',
+      'api/_lib/max-pain.ts: lines 30.0% < 60%',
+    ];
+
+    it('fails the floor with FAILED and its violation lines, and reaches nothing after it', () => {
+      const log = `${afterCoverageSummary}${['coverage floor: FAILED', ...VIOLATIONS].join('\n')}\n`;
+
+      expect(statusesOf(log)).toEqual({
+        ...expectedStatuses(6, false),
+        'coverage-floor': 'fail',
+      });
+      expect(detailOf(log, 'coverage-floor')).toEqual([
+        'coverage floor: FAILED',
+        ...VIOLATIONS,
+      ]);
+      expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+      expect(summarizeReviewLog(log).ok).toBe(false);
+    });
+
+    it.each([
+      [
+        'a changed file with no coverage in the report',
+        'coverage floor: FAILED: src/utils/a.ts have no coverage in lcov.info. The known cause is a lowercase-drive cwd (f:\\); run the gate from F:\\',
+      ],
+      [
+        'a malformed report',
+        'coverage floor: FAILED, malformed lcov report: line 3: DA with no count',
+      ],
+      [
+        'a missing report',
+        'coverage floor: FAILED, lcov.info not found or unreadable. It is written by a Vitest run with coverage (lcov reporter).',
+      ],
+    ])('fails the floor with the line as its detail for %s', (_what, line) => {
+      const log = `${afterCoverageSummary}${line}\n`;
+
+      expect(statusesOf(log)['coverage-floor']).toBe('fail');
+      expect(detailOf(log, 'coverage-floor')).toEqual([line]);
+      expect(statusesOf(log).vitest).toBe('pass');
+      expect(statusesOf(log)['scripts-vitest']).toBe('not reached');
+    });
+
+    it('reads the FAILED line behind the PowerShell npm : prefix the same', () => {
+      const plain = `${afterCoverageSummary}coverage floor: FAILED\n${VIOLATIONS.join('\n')}\n`;
+      const log = prefixed(plain, 'coverage floor: FAILED');
+
+      expect(log).toContain('npm : coverage floor: FAILED');
+      expect(statusesOf(log)).toEqual(statusesOf(plain));
+      expect(detailOf(log, 'coverage-floor')).toEqual(
+        detailOf(plain, 'coverage-floor'),
+      );
+    });
+
+    it('reads the skipped line behind the PowerShell npm : prefix the same', () => {
+      const log = prefixed(skipped, 'coverage floor: skipped');
+
+      expect(log).toContain('npm : coverage floor: skipped');
+      expect(statusesOf(log)).toEqual(statusesOf(skipped));
+    });
+  });
+
+  describe('a log that is not an app plan', () => {
+    it('leaves every Vitest note as the totals alone', () => {
+      // No count line: pass.txt is a full plan's real log.
+      const full = fixture('pass.txt');
+
+      expect(noteOfStage(full, 'vitest')).toBe(
+        'Test Files 718 passed | 1 skipped (719); Tests 16179 passed | 4 skipped (16183)',
+      );
+    });
+
+    it('does not read a line a full run happens to print as a count line only because it starts the same', () => {
+      // `gate-select:` is a prefix, not a marker: the line must carry the
+      // count and the config's total.
+      const log = insertBefore(
+        fixture('pass.txt'),
+        ' Test Files',
+        'gate-select: nothing to say about it',
+      );
+
+      expect(noteOfStage(log, 'vitest')).not.toContain('gate-select');
+    });
   });
 });
 

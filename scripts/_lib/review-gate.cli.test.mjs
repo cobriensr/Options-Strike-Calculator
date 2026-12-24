@@ -859,12 +859,13 @@ describe('review-gate run', () => {
     });
 
     /**
-     * The repo is level with origin/main and one api file changed: a plan that
-     * is full for the app's sake (Phase 2), with no reason and nothing global.
+     * The repo is level with origin/main and one global file changed: a plan
+     * that is full for its path's sake, with no reason. (An `app` path no longer
+     * is: its plan runs `gate-select`, which this scratch repo has no chain for.)
      */
-    function onlyAnApiFileChanged() {
+    function onlyAGlobalFileChanged() {
       const mergeBase = levelWithOrigin(repo);
-      write(repo, 'api/x.ts', 'export {};\n');
+      write(repo, 'vite.config.ts', 'export {};\n');
       return mergeBase;
     }
 
@@ -879,17 +880,6 @@ describe('review-gate run', () => {
       );
       expect(result.stdout).toContain('cache:no');
       expect(existsSync(path.join(repo, '.cache'))).toBe(false);
-    });
-
-    it('an api/x.ts change is a full plan that keeps .cache for the chain', () => {
-      const mergeBase = onlyAnApiFileChanged();
-
-      const result = runCli(repo);
-
-      expect(result.status).toBe(0);
-      expect(result.stdout).toContain(planLine('full', 1, mergeBase));
-      expect(result.stdout).toContain('cache:yes');
-      expect(existsSync(cacheEntry())).toBe(true);
     });
 
     it('run --full deletes .cache, entries and all, before the chain runs, and nothing else', () => {
@@ -917,41 +907,50 @@ describe('review-gate run', () => {
     });
 
     it.each([
-      ['CI=true', { CI: 'true' }, 'cache:no', false, 'CI'],
-      ['CI=false', { CI: 'false' }, 'cache:yes', true, null],
-      ['CI=1', { CI: '1' }, 'cache:yes', true, null],
+      ['CI=true', { CI: 'true' }, 'CI'],
       // `npm run review --full`, without the `--`, reaches the script as this
       // variable and not as an argument (npm 11 reads --full as its own config).
       [
         'npm_config_full=true, as `npm run review --full` sets it',
         { npm_config_full: 'true' },
-        'cache:no',
-        false,
         '--full',
       ],
-      [
-        'npm_config_full empty, as `--full=false` sets it',
-        { npm_config_full: '' },
-        'cache:yes',
-        true,
-        null,
-      ],
     ])(
-      'with %s in the environment the chain sees %s',
-      (_label, env, seen, cacheKept, reason) => {
-        const mergeBase = onlyAnApiFileChanged();
+      'with %s in the environment the plan names it as the reason and the chain sees no .cache',
+      (_label, env, reason) => {
+        onlyAGlobalFileChanged();
 
         const result = runCli(repo, env);
 
         expect(result.status).toBe(0);
-        expect(result.stdout).toContain(seen);
-        expect(existsSync(cacheEntry())).toBe(cacheKept);
-        // The plan names the one cause, in place of the count when it has one.
+        // The plan names the one cause, in place of the count.
         expect(result.stdout).toContain(
-          reason === null
-            ? planLine('full', 1, mergeBase)
-            : `review-gate: plan full, ${reason}; --full runs everything`,
+          `review-gate: plan full, ${reason}; --full runs everything`,
         );
+        expect(result.stdout).toContain('cache:no');
+        expect(existsSync(cacheEntry())).toBe(false);
+      },
+    );
+
+    // Every cause of a full plan clears `.cache/` now (`shouldClearCaches` is
+    // `plan.full`), so these rows have no cache to check: they say the plan
+    // names no reason, and only the path made it full.
+    it.each([
+      ['CI=false', { CI: 'false' }],
+      ['CI=1', { CI: '1' }],
+      [
+        'npm_config_full empty, as `--full=false` sets it',
+        { npm_config_full: '' },
+      ],
+    ])(
+      'with %s in the environment the plan names no reason, only its changed file',
+      (_label, env) => {
+        const mergeBase = onlyAGlobalFileChanged();
+
+        const result = runCli(repo, env);
+
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain(planLine('full', 1, mergeBase));
       },
     );
 
