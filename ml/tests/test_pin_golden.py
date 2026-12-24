@@ -2,7 +2,7 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of f7bb59c21, which tests section 4's Best
+captured from pin_analysis.py as of 493ada394, which tests section 4's Best
 against the snapshot price over the days they share (a paired comparison with
 a verdict), stores the snapshot-price baseline and the prox centroid's
 comparison with the price in the findings, and has section 4's takeaway, the
@@ -13,7 +13,8 @@ takeaway), the RECOMMENDATION block, section 8's takeaway (the section 7
 takeaways these scenarios reach have no such line) and the two new findings
 keys, snapshot_price_baseline and prox_centroid_vs_snapshot_price, moved:
 every other line, the stored accuracy figures and every plot are the same.
-Before that commit the goldens came from e8df026b5, which stops reading the
+The three fixes after it, through 5de8d864c, leave the goldens unchanged.
+Before 493ada394 the goldens came from d34855b72, which stops reading the
 3:00 PM CT close: CHECKPOINTS loses its Final snapshot, and section 5 reads
 each day at 2:30 PM CT, else 2:00 PM CT, over the last 10 dates with a
 reading, and says so in its header. Against the goldens before it only section
@@ -59,9 +60,9 @@ tree's copy. Everything else it imports comes from the working tree:
 pin_fixtures (the scenarios, the synthetic days and the patched reads) and the
 utils package. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py f7bb59c21
+    .venv/Scripts/python tests/capture_pin_goldens.py 5de8d864c
 
-Re-capture from the module at f7bb59c21 whenever golden_days or
+Re-capture from the module at 5de8d864c whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
