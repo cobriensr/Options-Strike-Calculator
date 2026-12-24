@@ -9,8 +9,8 @@ Inputs, read-only local files in `<data-dir>`: `trades.parquet` (Phase 3),
 day_features' `vix1d_open` (Phase 2 read vix1d.csv), so the CSV is not read here.
 
 Outputs:
-  <out-dir>/credit-spread-regime-backtest-<run date>.md       aggregates only; it is
-      force-added to git, and the repo is public
+  <out-dir>/credit-spread-regime-backtest-<run date>.md       aggregates only; it stays
+      local under docs/tmp/ and is not committed
   <out-dir>/credit-spread-regime-backtest-<run date>-days.md  every per-day table;
       docs/tmp/ is gitignored and this file is never added
   <out-dir>/credit-spread-regime-backtest-<run date>-days-cumulative.png  the
@@ -35,7 +35,7 @@ Modules, imported one way (each only from those before it):
   report_plots      the three plots and the local day curve
   report            inputs, consistency checks, `run` and the command line
 
-Tracked files (the report and the three plots) carry no dated per-day value: no
+The aggregate files (the report and the three plots) carry no dated per-day value: no
 date but the sample bounds and the run date, and no per-day P&L or reading by
 date; the distribution plot and the cumulative plot both show undated per-day
 P&L. No cell rests on fewer than `MIN_TRACKED_DAYS` days (its values would be

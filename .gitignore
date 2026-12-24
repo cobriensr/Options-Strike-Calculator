@@ -244,9 +244,8 @@ docs/tmp/periscope-probe/
 # and commit again. A `!` rule cannot put a file back, because git does not
 # look inside an excluded folder: to keep an analysis in the repo, move it out
 # of docs/tmp/, or rewrite this rule as `docs/tmp/*` plus `!docs/tmp/<file>`
-# (each level below needs its own `!docs/tmp/sub/` and `docs/tmp/sub/*`). A
-# file that is already tracked stays tracked and can change: stage it with
-# `git add -f <path>`.
+# (each level below needs its own `!docs/tmp/sub/` and `docs/tmp/sub/*`).
+# No docs/tmp/ file is tracked since 2026-12-23-remove-raw-uw-data-design.md.
 docs/tmp/
 
 # Local-only market data (Databento exports, ad-hoc CSVs). Keep

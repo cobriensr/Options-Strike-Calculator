@@ -168,6 +168,8 @@ Code: `scripts/_lib/private-content.mjs` (push mode) and its tests; `.githooks/p
    - **`docs/INDEX.md`:** two links point to `tmp/README.md`, which this phase untracks. Keep the sentence and drop the link.
    - **The 2026-10-28 nightly automation spec, owner answer 4:** add a dated line saying it is superseded on 2026-12-23 by this spec for the paths in the removal set.
 
+- As built, 2026-12-24 (Phase 2): a second reader of the removal set turned up, `ml/tests/test_whale_plots.py`, which read row 9 (`ml/plots/whale-detection`) as well as `test_eod_flow.py` reading the by-day schema; Task 5 fixed it. 1,240 files are untracked. After the rebase, the removal commit's base `B` is `50cd67428`; the tar was built from `8b8159117`, and all 1,240 paths have the same mode and blob at both, so the tar is unchanged. 27 anchored ignore rules were added. The 7 tracked-but-ignored files that stay: the four `ml/experiments/phase2_early_*_v2.json`, `ml/experiments/sweeps/20260420T194521Z/acceptance_snapshot.yml`, `data/vix_family_daily.parquet` and `ml/experiments/nq-flow-leadership/correlations.parquet`.
+
 **Landing Phase 2 (the main folder's copies).**
 
 1. Before the push, in the main folder: `git status --porcelain -- <paths on the list>` must be empty. If not, another session has edits there: stop and ask the owner.

@@ -14,10 +14,10 @@ The path is the image's (`Dockerfile`; `;` between the folders on Windows): the 
 each other flat, and `research_derive` pulls in the shared scripts. Settings are
 `config.load_settings()` as the nightly job reads them, so the whole nightly environment is
 needed, not only `R2_*`. Run it against the main checkout, which holds the owner's untracked
-reports: a worktree holds only the tracked files, a subset of `docs/tmp/`, so it seeds a
-fraction of them and still exits 0. The nightly rewrites the tracking state every night and
-needs no seeded one, so the seed's tracking row is no longer needed; it is left in place, and it
-still never overwrites a state that exists.
+reports: git tracks nothing under `docs/tmp/` or the by-day folder, so a worktree holds none of
+them, only the tracked take-it drift plots, and it seeds those alone and still exits 0. The
+nightly rewrites the tracking state every night and needs no seeded one, so the seed's tracking
+row is no longer needed; it is left in place, and it still never overwrites a state that exists.
 
 What it does (`SEED_RULES` is the table of what goes where):
 
@@ -276,7 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # A typo'd root, or one with none of the files (an empty folder, say), would match nothing
     # and report a clean run of zeros: both stop here, before settings and the store. A worktree
-    # root is not caught: it holds the tracked subset, so it matches and seeds only that.
+    # root is not caught: it holds none of docs/tmp/ or the by-day files, but it still holds the
+    # tracked take-it drift plots, so it matches those and seeds only them.
     if not args.repo_root.is_dir():
         print("error: --repo-root is not a directory", file=sys.stderr)
         return 2

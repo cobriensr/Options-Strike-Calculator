@@ -5,9 +5,10 @@ scripts/_eod_flow.py (CHAINS_COLUMNS: the 22 columns and their types), built the
 way both kinds of day come: the 44 seeded days carry `equity_type` and `sector`,
 the days built from the Full Tape leave them NULL.
 
-Every file a test writes is under tmp_path. No test reads ml/plots/whale-detection
-from disk, so a checkout without that folder passes. The default out dir is pinned
-by path only, and a seeded folder under tmp_path stands in for it.
+Every file a test writes is under tmp_path. Only one test looks at
+ml/plots/whale-detection on disk, and only when it exists (it snapshots the folder
+before and after a run), so a checkout without that folder passes. The default out
+dir is pinned by path, and a seeded folder under tmp_path stands in for it.
 """
 
 import os
@@ -254,11 +255,10 @@ def test_fixture_whales_pass_the_checklist(by_day_dir):
 
 
 def test_whale_plots_writes_only_to_out_dir(by_day_dir, tmp_path, monkeypatch, capsys):
-    # The default out dir is ml/plots/whale-detection: pinned here by path, with
-    # no disk read (a checkout without that folder passes). A seeded folder under
-    # tmp_path then stands in for it. _parse_args reads OUTPUT_DIR when it is
-    # called, so a run with no --out-dir would write into that folder, and the
-    # snapshot of it shows whether this run did.
+    # The default out dir is ml/plots/whale-detection: pinned here by path. A
+    # seeded folder under tmp_path then stands in for it. _parse_args reads
+    # OUTPUT_DIR when it is called, so a run with no --out-dir would write into
+    # that folder, and the snapshot of it shows whether this run did.
     assert whale_plots.OUTPUT_DIR.resolve() == REAL_PLOT_DIR.resolve()
     default_out = tmp_path / "default-out"
     default_out.mkdir()
@@ -267,6 +267,12 @@ def test_whale_plots_writes_only_to_out_dir(by_day_dir, tmp_path, monkeypatch, c
     # The premise of the snapshot below: the patch reaches the parser's default.
     assert whale_plots._parse_args([]).out_dir == default_out
     before = snapshot(default_out)
+    # The stand-in cannot catch a write that skips OUTPUT_DIR and goes straight to
+    # the real folder, which git no longer tracks (the session guard in
+    # ml/conftest.py only checks tracked files). So the real folder is snapshotted
+    # too, but read only when it exists: a fresh clone has none and must pass.
+    real_existed = REAL_PLOT_DIR.exists()
+    real_before = snapshot(REAL_PLOT_DIR) if real_existed else None
     out = tmp_path / "out"
 
     code = whale_plots.main(["--by-day-dir", str(by_day_dir), "--out-dir", str(out)])
@@ -275,6 +281,9 @@ def test_whale_plots_writes_only_to_out_dir(by_day_dir, tmp_path, monkeypatch, c
     assert pngs(out) == EXPECTED_PNGS
     assert all((out / name).stat().st_size > 0 for name in EXPECTED_PNGS)
     assert snapshot(default_out) == before
+    assert REAL_PLOT_DIR.exists() == real_existed
+    if real_existed:
+        assert snapshot(REAL_PLOT_DIR) == real_before
     printed = capsys.readouterr().out
     assert str(out) in printed
     assert "2026-10-30" in printed
@@ -316,7 +325,7 @@ def test_main_runs_as_a_script_with_the_dirs_the_nightly_passes(by_day_dir, tmp_
     # The nightly step runs the file as a subprocess with these two flags. What
     # runs here is a copy under tmp_path: the script takes its default dirs from
     # its own location, so a script that ignored the flags would read and write
-    # under tmp_path (and fail) instead of regenerating the tracked plots.
+    # under tmp_path (and fail) instead of regenerating the plots.
     script_dir = tmp_path / "app" / "ml" / "src"
     script_dir.mkdir(parents=True)
     script = script_dir / "whale_plots.py"

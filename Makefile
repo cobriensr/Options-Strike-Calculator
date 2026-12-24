@@ -2,10 +2,9 @@
 #
 # The Railway `nightly` job builds the flow research outputs every night from
 # the Full Tape in R2 and writes them to R2 `research/`. The targets here are
-# the local counterpart. No new by-day parquet or report is committed: the
-# older by-day parquets are frozen history, kept local and untracked, and only
-# the plots stay tracked, apart from the raw per-row outputs .gitignore names
-# (`make plots` rewrites them).
+# the local counterpart. Nothing `make nightly` writes is committed: the by-day
+# parquets (`analyze`) and the whale-detection plots (`make plots`) are local
+# and ignored, and the older by-day parquets are frozen history, kept local.
 #
 # Default usage (after dropping new CSV(s) into ~/Downloads/EOD-OptionFlow/):
 #
@@ -526,7 +525,7 @@ dry-run: check-r2-env
 	@echo "✅ Dry run complete — no CSV deletion."
 
 clean:
-	@echo 'Nothing to clean: no new by-day parquet or report is committed; the older by-day files are local and untracked, and the plots stay tracked apart from the raw per-row outputs .gitignore names (`make plots` rewrites them).'
+	@echo 'Nothing to clean: nothing `make nightly` writes is committed; the by-day parquets and the whale-detection plots (`make plots`) are local and ignored.'
 
 # Build-cache canary: compare the deployed API's baked-in SHA to the
 # local git HEAD. A mismatch means Vercel served a stale Function

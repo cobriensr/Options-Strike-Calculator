@@ -128,7 +128,8 @@ VIX close      Short-gamma 0DTE rule
 - `ml/src/moc_eda.py` — 8 plots + correlation matrices.
 - `ml/src/moc_regime_vix.py` — VIX regime split + conditional correlations.
 - `ml/src/moc_vol_premium.py` — Tier 0 long-vol mirror analysis.
-- `ml/plots/moc/*.png` — 14 plots, tracked in git.
+- `ml/plots/moc/*.png` — the plots, tracked in git apart from the charts
+  `.gitignore` names.
 - `ml/data/*.parquet` — cached data, gitignored.
 
 ## Phase 4 (Tier 0): Long-vol mirror — also null-ish
