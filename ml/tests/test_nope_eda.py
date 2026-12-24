@@ -553,7 +553,11 @@ class TestSavedFeatureRows:
             "message": "no column to correlate",
         }
         assert finish["metrics"] == {}
-        assert finish["attachments"] == []
+        # Q1 and Q2 drew their plots before Q3 failed, and those are kept.
+        assert {item["name"] for item in finish["attachments"]} == {
+            "nope_direction_by_sign.png",
+            "nope_mt_agreement.png",
+        }
 
 
 class TestPlotFilesNameWhatEachQuestionWrites:

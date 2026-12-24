@@ -523,21 +523,26 @@ def main() -> None:
             "features": _feature_rows(),
             "results": {},
         }
-        findings["results"]["q1"] = q1_direction_by_sign(df)
-        findings["results"]["q2"] = q2_mt_agreement(df)
-        findings["results"]["q3"] = q3_flips_vs_range(df)
-        findings["results"]["q4"] = q4_cumdelta_vs_move(df)
-        findings["results"]["q5"] = q5_magnitude_vs_move(df)
+        questions = (
+            ("q1", q1_direction_by_sign),
+            ("q2", q2_mt_agreement),
+            ("q3", q3_flips_vs_range),
+            ("q4", q4_cumdelta_vs_move),
+            ("q5", q5_magnitude_vs_move),
+        )
+        for question, ask in questions:
+            result = ask(df)
+            findings["results"][question] = result
+            # Keep each plot as it is drawn, so a question that fails keeps the ones
+            # before it. A question with too few days draws none, and the file under
+            # PLOT_DIR is then an older run's, so it keeps nothing.
+            if result.get("status") != "insufficient_data":
+                run.attach(PLOT_DIR / PLOT_FILES[question])
 
         save_section_findings("nope_eda", findings)
         # The metrics are the findings the run saved, so a run that stopped before
-        # this point records none. Keep the plots this run drew: a question with
-        # too few days draws none, and the file under PLOT_DIR is then an older
-        # run's.
+        # this point records none.
         run.metrics(findings)
-        for question, result in findings["results"].items():
-            if result.get("status") != "insufficient_data":
-                run.attach(PLOT_DIR / PLOT_FILES[question])
         print(
             "\nDone. Plots saved to ml/plots/nope_*.png; findings in ml/findings.json."
         )
