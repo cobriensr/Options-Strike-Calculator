@@ -635,10 +635,15 @@ handoffs, socket drops) are repaired daily by the Vercel cron
 runs at 12:00 UTC, Monday to Saturday, to repair the hole a night crash
 leaves before `auto-prefill-premarket` reads it; see Night mode (futures),
 below). That
-cron also inserts `ON CONFLICT DO NOTHING`, so it never overwrites a
-bar this handler wrote, and it builds each minute from the same stored
-`futures_front_month` decision (deciding a date that has none by the same
-rule). `futures_trades` must therefore stay in production `WS_CHANNELS`.
+cron's hole fill inserts `ON CONFLICT DO NOTHING`, so it never
+overwrites a bar this handler wrote, and it builds each minute from the
+same stored `futures_front_month` decision (deciding a date that has none
+by the same rule). A later pass in the same run does rewrite a bar: it
+rebuilds bars this handler stored short (a deploy, a reconnect or a
+socket drop lost some of a minute's prints) from UW REST prints, after
+backing the old rows up to R2 (`api/_lib/futures-short-bars.ts`). The live
+insert stays `DO NOTHING`. Because this handler is the only live source,
+`futures_trades` must stay in production `WS_CHANNELS`.
 
 ### Futures blocks
 
