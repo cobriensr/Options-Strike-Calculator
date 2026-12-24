@@ -490,10 +490,10 @@ class TestMainReads:
             loaded[mode] = weakref.ref(data.rows)
             return data
 
-        def regime(strike_data):
+        def regime(strike_data, **kwargs):
             gc.collect()
             alive_at_section_7.append(loaded["combined"]() is not None)
-            return real_regime(strike_data)
+            return real_regime(strike_data, **kwargs)
 
         with (
             patch.object(pin_analysis, "load_strike_data", side_effect=load),

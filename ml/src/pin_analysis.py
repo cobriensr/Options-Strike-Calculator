@@ -29,6 +29,7 @@ from dataclasses import dataclass
 try:
     import numpy as np
     import pandas as pd
+    from scipy.stats import binomtest, wilcoxon
     from sklearn.impute import SimpleImputer
     from sklearn.model_selection import TimeSeriesSplit, cross_val_score
     from sklearn.pipeline import make_pipeline
@@ -616,6 +617,337 @@ def spxw_oi_predictions(oi: pd.DataFrame | None, snapshot: pd.DataFrame) -> dict
     }
 
 
+# ── An anchor against the snapshot price ─────────────────────
+#
+# Does an anchor land closer to settlement than the SPX price in the snapshot it
+# was read from? Both are read off the same snapshot each day, so their misses
+# are paired by day.
+
+
+@dataclass(frozen=True)
+class PriceComparison:
+    """An anchor's misses against the snapshot price's, day by day.
+
+    A miss is a distance from settlement in points. A day's difference d is the
+    anchor's miss minus the price's, so d < 0 means the anchor was closer. The
+    figures are unrounded; as_findings rounds them for storage. A figure the
+    set has no value for is None: every figure of a set with no day, and each p
+    value of a set its test cannot run on or is not called on.
+
+    verdict is "beats", "worse", "mixed", "no_better" or "untested";
+    compare_to_price says when.
+    """
+
+    n_days: int
+    mean_anchor: float | None = None
+    mean_price: float | None = None
+    mean_diff: float | None = None
+    ci95: tuple[float, float] | None = None
+    hl_estimate: float | None = None
+    wilcoxon_p: float | None = None
+    tied_days: int | None = None
+    within_10_anchor: int | None = None
+    within_10_price: int | None = None
+    mcnemar_p: float | None = None
+    verdict: str = "untested"
+
+    def as_findings(self) -> dict:
+        """The value stored as prox_centroid_vs_snapshot_price: differences and
+        the interval to 2 decimals, p values to 4 significant figures."""
+
+        def rounded(value: float | None) -> float | None:
+            return None if value is None else round(value, 2)
+
+        def four_figures(p: float | None) -> float | None:
+            return None if p is None else float(f"{p:.4g}")
+
+        return {
+            "n_days": self.n_days,
+            "mean_diff": rounded(self.mean_diff),
+            "ci95": None if self.ci95 is None else [rounded(x) for x in self.ci95],
+            "hl_estimate": rounded(self.hl_estimate),
+            "wilcoxon_p": four_figures(self.wilcoxon_p),
+            "tied_days": self.tied_days,
+            "within_10_days": (
+                None
+                if self.within_10_anchor is None
+                else {
+                    "prox_centroid": self.within_10_anchor,
+                    "snapshot_price": self.within_10_price,
+                }
+            ),
+            "mcnemar_p": four_figures(self.mcnemar_p),
+            "verdict": self.verdict,
+        }
+
+
+def compare_to_price(
+    anchor_miss, price_miss, *, resamples: int = 10_000, seed: int = 20261223
+) -> PriceComparison:
+    """Test an anchor against the snapshot price over the same days (D7a).
+
+    `anchor_miss` and `price_miss` are each day's distance in points from
+    settlement of the anchor and of the snapshot price, in the same order, with
+    no NaN. The figures, all on unrounded values:
+
+    - the mean of each miss, and of d = anchor miss - price miss, with a 95%
+      percentile bootstrap interval of that mean (`resamples` resamples of the
+      days, from `seed`; the days are taken as independent);
+    - the Hodges-Lehmann estimate of d: the median of its Walsh averages, the
+      mean of each pair of days (a day with itself too). It points the way the
+      signed-rank test leans;
+    - the two-sided Wilcoxon signed-rank p of d, which drops the days with
+      d = 0, and how many days those are;
+    - the days each is within 10 pts, and the exact McNemar p over the days
+      where only one of them is (a two-sided binomial test at 0.5). With no such
+      day the test is not called, since binomtest(0, 0) raises.
+
+    The verdict: no_better when the Wilcoxon p is 0.05 or more; otherwise beats
+    when the estimate and the interval's upper end are both below 0, worse when
+    both the estimate and the interval's lower end are above 0, and mixed when
+    the interval does not agree with the test. untested, with neither test
+    called, for fewer than 2 days or when every d is 0.
+    """
+    anchor = np.asarray(anchor_miss, dtype=float)
+    price = np.asarray(price_miss, dtype=float)
+    n = len(anchor)
+    if n == 0:
+        return PriceComparison(n_days=0)
+
+    diff = anchor - price
+    days = np.random.default_rng(seed).integers(0, n, size=(resamples, n))
+    low, high = (float(q) for q in np.percentile(diff[days].mean(axis=1), [2.5, 97.5]))
+    first, second = np.triu_indices(n)
+    near_anchor, near_price = anchor <= 10, price <= 10
+    tied = int((diff == 0).sum())
+    figures = {
+        "n_days": n,
+        "mean_anchor": float(anchor.mean()),
+        "mean_price": float(price.mean()),
+        "mean_diff": float(diff.mean()),
+        "ci95": (low, high),
+        "hl_estimate": float(np.median((diff[first] + diff[second]) / 2)),
+        "tied_days": tied,
+        "within_10_anchor": int(near_anchor.sum()),
+        "within_10_price": int(near_price.sum()),
+    }
+    if n < 2 or tied == n:
+        return PriceComparison(
+            **figures, wilcoxon_p=None, mcnemar_p=None, verdict="untested"
+        )
+
+    p = float(wilcoxon(diff).pvalue)
+    only_anchor = int((near_anchor & ~near_price).sum())
+    only_price = int((~near_anchor & near_price).sum())
+    discordant = only_anchor + only_price
+    mcnemar_p = (
+        float(binomtest(only_anchor, discordant, 0.5).pvalue) if discordant else None
+    )
+    hl = figures["hl_estimate"]
+    if p >= 0.05:
+        verdict = "no_better"
+    elif hl < 0 and high < 0:
+        verdict = "beats"
+    elif hl > 0 and low > 0:
+        verdict = "worse"
+    else:
+        verdict = "mixed"
+    return PriceComparison(
+        **figures, wilcoxon_p=p, mcnemar_p=mcnemar_p, verdict=verdict
+    )
+
+
+def _days(n: int) -> str:
+    return f"{n} day" if n == 1 else f"{n} days"
+
+
+def _verdict_sentence(comparison: PriceComparison, subject: str, price: str) -> str:
+    """What `comparison` found for `subject` against `price`: a sentence with no
+    full stop, giving both means, the days, the Wilcoxon p and the verdict."""
+    c = comparison
+    if c.verdict == "untested":
+        if c.n_days == 0:
+            reason = "there is no day with both readings"
+        elif c.n_days == 1:
+            reason = "1 day is too few"
+        else:
+            reason = (
+                f"the two miss by the same distance on every one of the {c.n_days} days"
+            )
+        return (
+            f"{subject} could not be compared with {price}: {reason} (verdict untested)"
+        )
+    figures = (
+        f"{c.mean_anchor:.1f} vs {c.mean_price:.1f} pts avg over {_days(c.n_days)}, "
+        f"Wilcoxon p = {c.wilcoxon_p:.4g}, verdict {c.verdict}"
+    )
+    if c.verdict == "beats":
+        return f"{subject} beats {price} ({figures})"
+    if c.verdict == "worse":
+        return f"{subject} misses by more than {price} ({figures})"
+    if c.verdict == "no_better":
+        return f"{subject} did no better than {price} ({figures})"
+    # mixed: the signed-rank test leans one way and the average gap does not follow
+    if c.hl_estimate < 0:
+        lean = "closer than"
+    elif c.hl_estimate > 0:
+        lean = "farther than"
+    else:
+        lean = "level with"
+    low, high = c.ci95
+    return (
+        f"{subject} was {lean} {price} on most days "
+        f"(Hodges-Lehmann {c.hl_estimate:+.2f} pts), but its average gap, "
+        f"{c.mean_diff:+.2f} pts (95% interval {low:+.2f} to {high:+.2f}), "
+        f"does not back that up ({figures})"
+    )
+
+
+def _prox_finding(price_comparison: PriceComparison) -> str:
+    """What the stored comparison found for the 0 DTE prox-centroid (D7d)."""
+    return (
+        _verdict_sentence(
+            price_comparison, "The 0 DTE prox-centroid", "the 2:30 PM CT price"
+        )
+        + "."
+    )
+
+
+def _prox_anchor_line(price_comparison: PriceComparison, if_beats: str) -> str:
+    """The line of a takeaway that names the 0 DTE prox-centroid as the BWB
+    anchor: `if_beats` when it beat the 2:30 PM CT price, else what the stored
+    comparison found."""
+    if price_comparison.verdict == "beats":
+        return if_beats
+    return _prox_finding(price_comparison)
+
+
+def _print_price_comparison(anchor: str, c: PriceComparison) -> None:
+    """Section 4's block under its Best line: `anchor`, the Best predictor,
+    against the snapshot price over the same days (D7a)."""
+    if c.n_days == 0:
+        return
+    low, high = c.ci95
+    print(
+        f"\n  Against the snapshot price over the same {_days(c.n_days)} "
+        f"(difference = {anchor} miss minus price miss, in pts):"
+    )
+    print(
+        f"    Avg miss: {anchor} {c.mean_anchor:.1f}, snapshot price {c.mean_price:.1f}"
+    )
+    print(
+        f"    Mean difference {c.mean_diff:+.2f}, "
+        f"95% bootstrap interval {low:+.2f} to {high:+.2f}"
+    )
+    print(f"    Hodges-Lehmann difference {c.hl_estimate:+.2f}")
+    if c.wilcoxon_p is None:
+        why = "fewer than 2 days" if c.n_days < 2 else "no day differs"
+        print(f"    Wilcoxon signed-rank: not run ({why})")
+    else:
+        print(
+            f"    Wilcoxon signed-rank p = {c.wilcoxon_p:.4g}; "
+            f"days with no difference (dropped by the test): {c.tied_days}"
+        )
+    print(
+        f"    Within ±10 pts: {anchor} on {_days(c.within_10_anchor)}, "
+        f"snapshot price on {_days(c.within_10_price)}"
+    )
+    if c.verdict == "untested":
+        print("    McNemar: not run")
+    elif c.mcnemar_p is None:
+        print(
+            "    McNemar: no discordant days "
+            "(the two were within ±10 pts on exactly the same days)"
+        )
+    else:
+        print(
+            f"    McNemar p = {c.mcnemar_p:.4g} "
+            "(exact, over the days where only one was within ±10 pts)"
+        )
+
+
+def _distance_summary(dists: list[float]) -> dict:
+    """A method's stored accuracy over its days' distances to settlement."""
+    arr = np.array(dists)
+    return {
+        "avg_distance": round(float(arr.mean()), 1),
+        "median_distance": round(float(np.median(arr)), 1),
+        "within_10": round(float((arr <= 10).mean()), 3),
+        "within_20": round(float((arr <= 20).mean()), 3),
+        "n_days": len(dists),
+    }
+
+
+def compute_pin_findings(
+    df: pd.DataFrame,
+) -> tuple[dict[str, dict], dict | None, PriceComparison]:
+    """What main stores in the pin_analysis findings, at the 2:30 PM CT snapshot.
+
+    Returns pin_accuracy_by_method, snapshot_price_baseline and the comparison
+    behind prox_centroid_vs_snapshot_price. main computes them before section 1
+    prints, so that the key findings and sections 7 and 8 can follow the
+    comparison's verdict (D7d).
+
+    A day counts when it has a 2:30 PM CT snapshot (no 2:00 PM CT fallback, as
+    section 4 has) and a non-empty gamma profile. The SPXW 0DTE open-interest
+    predictors join the gamma methods on those days, each on the days it has a
+    value for; one with no day is left out. The baseline, the distance from the
+    snapshot price to settlement, and the comparison of the prox centroid with
+    it leave out a day whose price is NaN: when there is one, the run prints how
+    many. With no day with a price the baseline is None.
+    """
+    predictor_methods = {
+        "peak_gamma": "peak_gamma_strike",
+        "pos_peak": "pos_peak_strike",
+        "pos_centroid": "pos_centroid",
+        "prox_centroid": "prox_centroid",
+        "charm_centroid": "charm_centroid",
+        "gamma_centroid": "gamma_centroid",
+    }
+    method_dists: dict[str, list[float]] = {k: [] for k in predictor_methods}
+    price_dists: list[float] = []
+    prox_on_price_days: list[float] = []
+    for date in sorted(df["date"].unique()):
+        day_data = df[df["date"] == date]
+        settlement = float(day_data["settlement"].iloc[0])
+        snapshot = find_nearest_snapshot(day_data, "14:30")
+        if snapshot is None:
+            continue
+        profile = compute_gamma_profile(snapshot)
+        if not profile:
+            continue
+        for method_name, key in predictor_methods.items():
+            method_dists[method_name].append(abs(settlement - profile[key]))
+        for method_name, strike in spxw_oi_predictions(
+            _cached_oi(date), snapshot
+        ).items():
+            if not np.isnan(strike):
+                method_dists.setdefault(method_name, []).append(
+                    abs(settlement - strike)
+                )
+        price_miss = abs(settlement - profile["price"])
+        if not np.isnan(price_miss):
+            price_dists.append(price_miss)
+            prox_on_price_days.append(abs(settlement - profile["prox_centroid"]))
+
+    n_profiles = len(method_dists["prox_centroid"])
+    if n_profiles > len(price_dists):
+        print(
+            f"  {n_profiles - len(price_dists)} of {n_profiles} days with a "
+            "2:30 PM CT gamma profile have no snapshot price: left out of "
+            "snapshot_price_baseline and prox_centroid_vs_snapshot_price"
+        )
+    return (
+        {
+            name: _distance_summary(dists)
+            for name, dists in method_dists.items()
+            if dists
+        },
+        _distance_summary(price_dists) if price_dists else None,
+        compare_to_price(prox_on_price_days, price_dists),
+    )
+
+
 # ── Main Analysis ────────────────────────────────────────────
 
 
@@ -916,15 +1248,17 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     """Compare the settlement predictors head to head at T-30min.
 
     The gamma methods, then the three SPXW 0DTE open-interest predictors, each
-    on its own days, then a snapshot-price baseline that is printed only: the
-    distance from settlement to the price the gamma methods read. The baseline
-    is no predictor, so it is never "Best", never in the winner counts and
-    never the takeaway. A second table repeats the rows over the days they
+    on its own days, then a snapshot-price baseline: the distance from
+    settlement to the price the gamma methods read. The baseline is no
+    predictor, so it is never "Best", never in the winner counts and never the
+    takeaway's predictor. A second table repeats the rows over the days they
     all share, the baseline's days included: while its row is printed, a day
     with no snapshot price is not shared. "Best" and the takeaway are taken
     over those shared days, so a predictor scored on fewer days is not ranked
     on days the others lack; with no shared day, the table gives way to one
-    line and none is named. The winner counts stay per day.
+    line and none is named. The winner counts stay per day. "Best" is then
+    tested against the baseline over the same days, and the takeaway follows
+    that verdict.
     """
     section("4. ALL PREDICTORS HEAD-TO-HEAD")
     print("  Pin predictors at T-30min\n")
@@ -1022,6 +1356,7 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
     # for. Strict <: a tie keeps the earlier row of _PREDICTORS. With no shared
     # day nothing is ranked.
     best_name = ""
+    best_col = ""
     best_avg = float("inf")
     if n_shared:
         for name, (col, _) in predictors.items():
@@ -1029,10 +1364,16 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
             if avg < best_avg:
                 best_avg = avg
                 best_name = name
+                best_col = col
         print(
             f"\n  Best over the {n_shared} shared days: "
             f"{best_name} ({best_avg:.1f} pts avg)"
         )
+        # Best against the snapshot price over those days. With no price on any
+        # of them the baseline row is not printed and nothing is compared.
+        pair = results.loc[shared, [best_col, baseline_col]].dropna()
+        comparison = compare_to_price(pair[best_col], pair[baseline_col])
+        _print_price_comparison(best_name, comparison)
     else:
         print("\n  Best: none (no day has a value for every row)")
 
@@ -1055,11 +1396,22 @@ def analyze_all_predictors(df: pd.DataFrame) -> None:
             print(f"  {name:<22s}  won {count}/{n} days ({count / n:.0%})")
 
     if n_shared:
-        takeaway(
+        lines = [
             f"{best_name} is the best predictor by avg distance over the "
-            f"{n_shared} days every row shares ({best_avg:.1f} pts).\n"
-            "            Use it as the primary BWB sweet-spot anchor."
-        )
+            f"{n_shared} days every row shares ({best_avg:.1f} pts).",
+            _verdict_sentence(comparison, best_name, "the snapshot price") + ".",
+        ]
+        if comparison.verdict == "beats":
+            lines += [
+                "Use it as the primary BWB sweet-spot anchor.",
+                f"{best_name} was picked as the lowest of {len(predictors)} "
+                "averages over these same days, so its p overstates the evidence.",
+            ]
+        elif comparison.verdict == "worse":
+            lines.append("Centering on the snapshot price alone does better here.")
+        elif comparison.verdict == "no_better":
+            lines.append("Centering on the snapshot price alone does as well here.")
+        takeaway("\n            ".join(lines))
     else:
         takeaway("No predictor can be ranked: no day has a value for every row.")
 
@@ -1109,8 +1461,13 @@ def analyze_per_day_detail(df: pd.DataFrame) -> None:
         print(row)
 
 
-def key_findings(df: pd.DataFrame) -> None:
-    """Print actionable summary."""
+def key_findings(df: pd.DataFrame, *, price_comparison: PriceComparison) -> None:
+    """Print actionable summary.
+
+    price_comparison is the stored prox-centroid-vs-price verdict. Only a
+    beats verdict tells the reader to compute the centroid; any other verdict
+    prints the finding instead.
+    """
     section("KEY FINDINGS — BWB PLACEMENT")
 
     dates = sorted(df["date"].unique())
@@ -1178,9 +1535,12 @@ def key_findings(df: pd.DataFrame) -> None:
 
         best_name, best_val = min(candidates, key=lambda x: x[1])
         print(f"  Best BWB anchor: {best_name} ({best_val:.1f} pts avg)")
-        print("  Compute the proximity-weighted gamma centroid at 2:30 PM CT:")
-        print("    weight = |gamma| / distance_from_price²")
-        print("    centroid = sum(strike * weight) / sum(weight)")
+        if price_comparison.verdict == "beats":
+            print("  Compute the proximity-weighted gamma centroid at 2:30 PM CT:")
+            print("    weight = |gamma| / distance_from_price²")
+            print("    centroid = sum(strike * weight) / sum(weight)")
+        else:
+            print(f"  {_prox_finding(price_comparison)}")
     else:
         print(
             "  Insufficient data. Accumulate more trading days with "
@@ -1393,8 +1753,14 @@ def _regime_median_text(median: float) -> str:
     return f"{median:.4g}"
 
 
-def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
-    """What distinguishes days when 1 DTE gamma wins from 0 DTE wins?"""
+def analyze_dte_regime(
+    strike_data: StrikeDataByMode, *, price_comparison: PriceComparison
+) -> None:
+    """What distinguishes days when 1 DTE gamma wins from 0 DTE wins?
+
+    price_comparison is the stored prox-centroid-vs-price verdict: it decides
+    whether the "Stick with 0 DTE prox-centroid" lines keep their wording.
+    """
     section("7. REGIME ANALYSIS: WHEN DOES 1 DTE WIN?")
     print("  Identifying features that predict which gamma profile to trust\n")
 
@@ -1755,22 +2121,30 @@ def analyze_dte_regime(strike_data: StrikeDataByMode) -> None:
         else:
             takeaway(
                 "No simple rule beats always using 0 DTE.\n"
-                "            Stick with 0 DTE prox-centroid as the "
-                "primary BWB anchor."
+                + "            "
+                + _prox_anchor_line(
+                    price_comparison,
+                    "Stick with 0 DTE prox-centroid as the primary BWB anchor.",
+                )
             )
     else:
         takeaway(
             "No decision rule found that beats baseline.\n"
-            "            Stick with 0 DTE prox-centroid for now."
+            + "            "
+            + _prox_anchor_line(
+                price_comparison, "Stick with 0 DTE prox-centroid for now."
+            )
         )
 
     # ── Cross-validated sklearn decision tree ──
-    _sklearn_regime_model(results, baseline_acc)
+    _sklearn_regime_model(results, baseline_acc, price_comparison=price_comparison)
 
 
 def _sklearn_regime_model(
     results: pd.DataFrame,
     baseline_acc: float,
+    *,
+    price_comparison: PriceComparison,
 ) -> None:
     """
     Train a DecisionTreeClassifier (depth=1) with TimeSeriesSplit
@@ -1863,7 +2237,8 @@ def _sklearn_regime_model(
     else:
         takeaway(
             "CV tree does not beat baseline out-of-sample.\n"
-            "            Stick with 0 DTE prox-centroid."
+            + "            "
+            + _prox_anchor_line(price_comparison, "Stick with 0 DTE prox-centroid.")
         )
 
 
@@ -1880,9 +2255,14 @@ def gamma_concentration(snapshot: pd.DataFrame) -> float:
     return float(top3 / total)
 
 
-def backtest_composite_strategy(strike_data: StrikeDataByMode) -> None:
+def backtest_composite_strategy(
+    strike_data: StrikeDataByMode, *, price_comparison: PriceComparison
+) -> None:
     """
     Backtest the concentration-gated composite strategy.
+
+    price_comparison is the stored prox-centroid-vs-price verdict: it decides
+    whether the closing "Stick with 0 DTE prox-centroid" line keeps its wording.
 
     Strategy:
       1. Compute 0 DTE gamma concentration (top-3 share)
@@ -2146,7 +2526,11 @@ def backtest_composite_strategy(strike_data: StrikeDataByMode) -> None:
     else:
         takeaway(
             "Composite strategy does not beat always-0-DTE.\n"
-            "            Stick with 0 DTE prox-centroid as primary anchor."
+            + "            "
+            + _prox_anchor_line(
+                price_comparison,
+                "Stick with 0 DTE prox-centroid as primary anchor.",
+            )
         )
 
 
@@ -2632,77 +3016,37 @@ def main() -> None:
         print("Error: Need at least 3 days with strike + settlement data.")
         sys.exit(1)
 
+    # The findings are computed first: the key findings and sections 7 and 8
+    # follow the verdict of the prox-centroid-vs-price comparison.
+    pin_accuracy, price_baseline, price_comparison = compute_pin_findings(df)
+
     analyze_settlement_gravity(df)
     analyze_time_improvement(df)
     analyze_directional_bias(df)
     analyze_all_predictors(df)
     analyze_per_day_detail(df)
-    key_findings(df)
+    key_findings(df, price_comparison=price_comparison)
     analyze_dte_comparison(strike_data)
     strike_data.release("combined")  # read by section 6 only
-    analyze_dte_regime(strike_data)
-    backtest_composite_strategy(strike_data)
+    analyze_dte_regime(strike_data, price_comparison=price_comparison)
+    backtest_composite_strategy(strike_data, price_comparison=price_comparison)
 
     if args.plot:
         section("GENERATING PLOTS")
         generate_plots(df, strike_data)
-    strike_data.release("1dte")  # the findings below read 0 DTE only
-
-    # Save findings — compute T-30min predictor accuracy summary
-    dates = sorted(df["date"].unique())
-    predictor_methods = {
-        "peak_gamma": "peak_gamma_strike",
-        "pos_peak": "pos_peak_strike",
-        "pos_centroid": "pos_centroid",
-        "prox_centroid": "prox_centroid",
-        "charm_centroid": "charm_centroid",
-        "gamma_centroid": "gamma_centroid",
-    }
-    method_dists: dict[str, list[float]] = {k: [] for k in predictor_methods}
-    # The SPXW 0DTE open-interest predictors join them on the same days and
-    # snapshot, each on the days it has a value for. One with no day is left
-    # out below. The snapshot-price baseline is printed in section 4 and not
-    # stored.
-    for date in dates:
-        day_data = df[df["date"] == date]
-        settlement = float(day_data["settlement"].iloc[0])
-        snapshot = find_nearest_snapshot(day_data, "14:30")
-        if snapshot is None:
-            continue
-        profile = compute_gamma_profile(snapshot)
-        if not profile:
-            continue
-        for method_name, key in predictor_methods.items():
-            method_dists[method_name].append(abs(settlement - profile[key]))
-        for method_name, strike in spxw_oi_predictions(
-            _cached_oi(date), snapshot
-        ).items():
-            if not np.isnan(strike):
-                method_dists.setdefault(method_name, []).append(
-                    abs(settlement - strike)
-                )
-
-    pin_accuracy: dict[str, dict] = {}
-    for method_name, dists_list in method_dists.items():
-        if dists_list:
-            arr = np.array(dists_list)
-            pin_accuracy[method_name] = {
-                "avg_distance": round(float(arr.mean()), 1),
-                "median_distance": round(float(np.median(arr)), 1),
-                "within_10": round(float((arr <= 10).mean()), 3),
-                "within_20": round(float((arr <= 20).mean()), 3),
-                "n_days": len(dists_list),
-            }
+    strike_data.release("1dte")  # the findings read 0 DTE only
 
     save_section_findings(
         "pin_analysis",
         {
             "pin_accuracy_by_method": pin_accuracy,
+            "snapshot_price_baseline": price_baseline,
+            "prox_centroid_vs_snapshot_price": price_comparison.as_findings(),
             # Never computed: the block that would have filled it ran only when
             # the strike rows had a settlement_direction column, which the
             # query never selects. The key stays for the section's readers.
             "asymmetry_correlation": None,
-            "n_days": len(dates),
+            "n_days": n_days,
         },
     )
 

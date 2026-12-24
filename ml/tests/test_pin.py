@@ -12,6 +12,10 @@ Covers:
     no row, column or block of the removed OI pin, OI centroid and max pain
     (the ones that summed every expiry, or took the nearest monthly's)
   - main's findings: the three SPXW predictors are stored, the baseline is not
+    among them (it has a key of its own)
+  - compare_to_price: the paired test of an anchor against the snapshot price,
+    on made-up day sets, one per verdict; how section 4, the key findings and
+    sections 7 and 8 print it, and what compute_pin_findings stores
 
 No test here reads ml/data/pin_0dte: an autouse fixture serves a cache with no
 file for any day, and a test that wants one serves its own.
@@ -32,7 +36,13 @@ from pin_fixtures import Day, FakeStrikeDb, run_main
 
 import pin_0dte_cache
 import pin_analysis
-from pin_analysis import compute_gamma_profile, find_nearest_snapshot
+from pin_analysis import (
+    PriceComparison,
+    compare_to_price,
+    compute_gamma_profile,
+    compute_pin_findings,
+    find_nearest_snapshot,
+)
 
 # ── Helpers ───────────────────────────────────────────────────
 
@@ -78,6 +88,77 @@ def _gamma_snapshot(
         "put_charm_oi": put_charm_oi if put_charm_oi is not None else [0.0] * n,
     }
     return pd.DataFrame(data)
+
+
+# ── Made-up miss sets for the price comparison ───────────────
+#
+# Each set is (anchor misses, snapshot-price misses): the distance in points
+# from settlement of an anchor and of the snapshot price, one pair per day. The
+# figures the tests pin for them were worked out apart from the code under test.
+
+_FAR = [12.0 + i % 3 for i in range(48)]  # price misses 12, 13, 14, in turn
+_NEAR = [6.0 + i % 3 for i in range(48)]  # price misses 6, 7, 8, in turn
+_PRICE_CYCLE = [8.0 + i % 5 for i in range(30)]
+_BALANCED = [2.0, -1.0, 1.0, -2.0, 0.5, -0.5]  # six differences that sum to 0
+_SWING = [10.0 + i % 5 for i in range(30)]
+
+DAY_SETS: dict[str, tuple[list[float], list[float]]] = {
+    # Closer by 1, 2, 3 and 4 pts in turn on all 48 days. The anchor is within
+    # 10 pts on 24 of them, the price on none.
+    "beats": ([p - (1 + i % 4) for i, p in enumerate(_FAR)], _FAR),
+    # Farther by 1 to 4 pts in turn on all 48. The price is within 10 pts on all
+    # 48, the anchor on 36.
+    "worse": ([p + (1 + i % 4) for i, p in enumerate(_NEAR)], _NEAR),
+    # Five turns of six differences that cancel: mean 0, Wilcoxon p 1.
+    "no_better": (
+        [p + _BALANCED[i % 6] for i, p in enumerate(_PRICE_CYCLE)],
+        _PRICE_CYCLE,
+    ),
+    # D7a's example: 1 pt closer on 90 days, 20 pts farther on 10. Mean +1.1.
+    "mixed": ([5.0] * 90 + [25.0] * 10, [6.0] * 90 + [5.0] * 10),
+    # Its mirror: 1 pt farther on 90 days, 20 pts closer on 10. Mean -1.1.
+    "mixed_mirror": ([6.0] * 90 + [5.0] * 10, [5.0] * 90 + [25.0] * 10),
+    # Wilcoxon p 0.038, but the interval across zero and a lean farther: mixed.
+    "p_under_05": (
+        [
+            p + (1.5 if i % 2 == 0 else -1.5) + 0.1 * (i % 3)
+            for i, p in enumerate(_SWING)
+        ],
+        _SWING,
+    ),
+    # 60 days with no difference and 8 days 1 pt closer: p 0.0047, mean -0.12,
+    # but a Hodges-Lehmann estimate of 0.
+    "ties_heavy": ([5.0] * 60 + [4.0] * 8, [5.0] * 68),
+    "ties_heavy_mirror": ([5.0] * 60 + [6.0] * 8, [5.0] * 68),
+    # Three of eight days with no difference.
+    "ties": (
+        [8.0, 9.0, 12.0, 30.0, 4.0, 7.0, 15.0, 22.0],
+        [8.0, 9.5, 12.0, 33.0, 4.0, 9.0, 11.0, 18.0],
+    ),
+    "one_day": ([8.0], [9.5]),
+    "all_zero": ([8.0, 9.0, 12.0, 30.0], [8.0, 9.0, 12.0, 30.0]),
+    # Both within 10 pts on the same 5 days and both outside it on the 6th.
+    "no_discordant": (
+        [1.0, 2.0, 3.0, 25.0, 4.0, 5.0],
+        [2.0, 2.5, 3.5, 30.0, 4.5, 5.5],
+    ),
+}
+
+#: The made-up set that gives each verdict.
+VERDICT_SETS = {
+    "beats": "beats",
+    "worse": "worse",
+    "no_better": "no_better",
+    "mixed": "mixed",
+    "untested": "all_zero",
+}
+
+
+def _comparison(verdict: str) -> PriceComparison:
+    """The comparison of the made-up set that gives `verdict`."""
+    comparison = compare_to_price(*DAY_SETS[VERDICT_SETS[verdict]])
+    assert comparison.verdict == verdict
+    return comparison
 
 
 # ── compute_gamma_profile ─────────────────────────────────────
@@ -942,14 +1023,15 @@ class TestAnalyzeAllPredictors:
         assert "predictor won each day" in captured.out
 
     def test_prints_takeaway(self, capsys):
-        """TAKEAWAY should be printed, and name the days every row shares."""
+        """TAKEAWAY should be printed, name the days every row shares, and
+        follow with what the comparison with the snapshot price found."""
         df = _make_strike_df(n_days=5, n_strikes=5)
         analyze_all_predictors(df)
         captured = capsys.readouterr()
         assert re.search(
             r"^  TAKEAWAY: \S.* is the best predictor by avg distance over the "
             r"\d+ days every row shares \(\d+\.\d pts\)\.\n"
-            r"            Use it as the primary BWB sweet-spot anchor\.$",
+            r"            \S.* verdict \w+\)",
             captured.out,
             flags=re.MULTILINE,
         )
@@ -1050,35 +1132,35 @@ class TestKeyFindings:
     def test_runs_without_error(self, capsys):
         """Runs without error with valid data."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "KEY FINDINGS" in captured.out
 
     def test_prints_prox_centroid_section(self, capsys):
         """Output should contain prox-weighted centroid section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "PROX-WEIGHTED CENTROID" in captured.out
 
     def test_prints_gamma_centroid_section(self, capsys):
         """Output should contain all-gamma centroid section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "ALL-GAMMA CENTROID" in captured.out
 
     def test_prints_recommendation(self, capsys):
         """Output should contain a recommendation section."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "RECOMMENDATION" in captured.out
 
     def test_prints_within_stats(self, capsys):
         """Output should show within +-10/+-20 stats."""
         df = _make_strike_df(n_days=5, n_strikes=5)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "Within" in captured.out
 
@@ -1101,7 +1183,7 @@ class TestKeyFindings:
                 }
             )
         df = pd.DataFrame(rows)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "No data at T-30min" in captured.out
 
@@ -1189,7 +1271,7 @@ class TestKeyFindingsAllGammaCentroid:
 
         analyze_all_predictors(df)
         section_4 = capsys.readouterr().out
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         findings = capsys.readouterr().out
 
         row = _section_4_row(section_4, "All-γ Centroid")
@@ -1214,7 +1296,7 @@ class TestKeyFindingsAllGammaCentroid:
     def test_the_recommendation_weighs_the_centroids_average(self, capsys):
         df = _centroid_vs_peak_df()
 
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
 
         out = capsys.readouterr().out
         assert "Best BWB anchor: All-gamma centroid (22.4 pts avg)" in out
@@ -1480,7 +1562,7 @@ class TestRemovedPredictorsAreNotPrinted:
     def test_the_key_findings_have_no_max_pain_block_or_candidate(self, capsys):
         df = _make_strike_df(n_days=self.N_DAYS, n_strikes=5)
 
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
 
         out = capsys.readouterr().out
         assert "MAX PAIN" not in out
@@ -2042,13 +2124,29 @@ class TestSection4TheBaselineAndTheBest:
         takeaway = (
             "\n  TAKEAWAY: All-γ Centroid is the best predictor by avg distance "
             "over the 3 days every row shares (3.3 pts).\n"
-            "            Use it as the primary BWB sweet-spot anchor.\n"
         )
         assert best in out
-        assert out.endswith(takeaway)
+        assert takeaway in out
         best_line = next(line for line in out.splitlines() if "  Best" in line)
         assert "OI pin" not in best_line
         assert "OI pin" not in out[out.index("TAKEAWAY") :]
+
+    def test_the_price_comparison_is_of_the_best_row_on_the_shared_days(
+        self, capsys, monkeypatch
+    ):
+        """Best is the centroid (5, 0, 5 off settlement), not the first row, and
+        the price misses 55, 50, 45 on those three days: the block compares
+        them, not the pin's own days or the first row's."""
+        analyze_all_predictors(self._oi_pin_wins_its_own_days_only(monkeypatch))
+
+        out = capsys.readouterr().out
+        assert "Against the snapshot price over the same 3 days" in out
+        assert "    Avg miss: All-γ Centroid 3.3, snapshot price 50.0\n" in out
+        assert (
+            "            All-γ Centroid did no better than the snapshot price "
+            "(3.3 vs 50.0 pts avg over 3 days, Wilcoxon p = 0.25, "
+            "verdict no_better).\n"
+        ) in out
 
     def test_the_best_line_follows_the_shared_days_table(self, capsys, monkeypatch):
         analyze_all_predictors(self._oi_pin_wins_its_own_days_only(monkeypatch))
@@ -2124,6 +2222,7 @@ class TestSection4TheBaselineAndTheBest:
         )
         assert "Best over" not in out
         assert "best predictor" not in out
+        assert "Against the snapshot price" not in out
         assert "OI pin (5.0" not in out
 
 
@@ -2264,7 +2363,7 @@ class TestMainStoresTheSpxwPredictors:
             "n_days": 3,
         }
 
-    def test_the_baseline_is_not_stored(self, tmp_path):
+    def test_the_baseline_is_not_one_of_the_stored_methods(self, tmp_path):
         days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
 
         result = self._run(tmp_path, days, lambda day: _split_chain())
@@ -2332,13 +2431,10 @@ class TestMainStoresTheSpxwPredictors:
         assert set(asked) == {_day(0), _day(1), _day(2)}
         assert all(type(day) is datetime.date for day in asked)
 
-    def test_an_unreadable_cache_file_stops_the_findings_loop_too(
-        self, tmp_path, monkeypatch
-    ):
-        """The findings loop reads the cache by its own call, after section 4.
-        Section 4 is stubbed out here, so the loop's read is the one that
-        raises; the error must reach the caller, on the first day."""
-        monkeypatch.setattr(pin_analysis, "analyze_all_predictors", lambda df: None)
+    def test_an_unreadable_cache_file_stops_the_findings_loop_too(self, tmp_path):
+        """The findings loop reads the cache by its own call, before section 1
+        prints anything, so its read is the one that raises; the error must
+        reach the caller, on the first day."""
         days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
         asked: list[datetime.date] = []
 
@@ -2847,7 +2943,7 @@ class TestKeyFindingsEmptyProfile:
                     }
                 )
         df = pd.DataFrame(rows)
-        key_findings(df)
+        key_findings(df, price_comparison=_comparison("beats"))
         captured = capsys.readouterr()
         assert "No data at T-30min" in captured.out
 
@@ -2980,7 +3076,9 @@ class TestRegimeContextKeepsCompleteDays:
         monkeypatch.setattr(pin_analysis, "load_regime_context", reads_context)
 
         with pytest.raises(RuntimeError, match="the context read"):
-            pin_analysis.analyze_dte_regime(pin_analysis.StrikeDataByMode())
+            pin_analysis.analyze_dte_regime(
+                pin_analysis.StrikeDataByMode(), price_comparison=_comparison("beats")
+            )
 
 
 # ── Sections 1, 2 and 6 to 8 and the plots: the days each figure covers ──
@@ -3162,7 +3260,7 @@ class TestTheDaySetIsReadBeforeTheClose:
         assert re.findall(r"won \d+/(\d+) days", out) == ["6", "6", "6"]
 
     def test_section_7_scores_the_set(self, strike_data, capsys):
-        analyze_dte_regime(strike_data)
+        analyze_dte_regime(strike_data, price_comparison=_comparison("beats"))
         out = capsys.readouterr().out
 
         self._left_out_on_its_line_only(out)
@@ -3170,7 +3268,7 @@ class TestTheDaySetIsReadBeforeTheClose:
         assert _DAY_ROW.findall(out) == _SCORED_DAYS
 
     def test_section_8_scores_the_set(self, strike_data, capsys):
-        backtest_composite_strategy(strike_data)
+        backtest_composite_strategy(strike_data, price_comparison=_comparison("beats"))
         out = capsys.readouterr().out
 
         self._left_out_on_its_line_only(out)
@@ -3244,14 +3342,18 @@ class TestASetTooSmallAfterTheLeftOutDays:
         assert "  Only 2 common dates across all 3 modes" in lines
 
     def test_section_7(self, monkeypatch, capsys):
-        analyze_dte_regime(_serve_modes(monkeypatch, self.DAYS))
+        analyze_dte_regime(
+            _serve_modes(monkeypatch, self.DAYS), price_comparison=_comparison("beats")
+        )
         lines = capsys.readouterr().out.splitlines()
 
         assert self.LINE in lines
         assert "  Only 2 common dates — need at least 5." in lines
 
     def test_section_8(self, monkeypatch, capsys):
-        backtest_composite_strategy(_serve_modes(monkeypatch, self.DAYS))
+        backtest_composite_strategy(
+            _serve_modes(monkeypatch, self.DAYS), price_comparison=_comparison("beats")
+        )
         lines = capsys.readouterr().out.splitlines()
 
         assert self.LINE in lines
@@ -3318,7 +3420,9 @@ class TestADayReadAt2PmIsScored:
         assert f"  --- {subtitle} ---" in lines
 
     def test_section_7_scores_it_at_2_pm(self, days, monkeypatch, capsys):
-        analyze_dte_regime(_serve_modes(monkeypatch, days))
+        analyze_dte_regime(
+            _serve_modes(monkeypatch, days), price_comparison=_comparison("beats")
+        )
         out = capsys.readouterr().out
 
         assert f"  0 {_LEFT_OUT}" in out.splitlines()
@@ -3326,7 +3430,9 @@ class TestADayReadAt2PmIsScored:
         assert self._row(out)[1:4] == ["1dte", "20.0", "10.0"]
 
     def test_section_8_scores_it_at_2_pm(self, days, monkeypatch, capsys):
-        backtest_composite_strategy(_serve_modes(monkeypatch, days))
+        backtest_composite_strategy(
+            _serve_modes(monkeypatch, days), price_comparison=_comparison("beats")
+        )
         out = capsys.readouterr().out
 
         assert f"  0 {_LEFT_OUT}" in out.splitlines()
@@ -3775,3 +3881,1135 @@ class TestTheRegimeTablePrintsFixedPoint:
     )
     def test_a_median_prints_as_the_column_does(self, median, text):
         assert pin_analysis._regime_median_text(median) == text
+
+
+# ── compare_to_price: the paired test of an anchor against the price ──
+
+#: What compare_to_price gives for each made-up set. The sums, counts, the
+#: Hodges-Lehmann estimate and the p values were worked out by hand or with
+#: scipy, apart from the code; the interval is the percentile bootstrap at the
+#: default seed.
+_EXPECTED: dict[str, dict] = {
+    "beats": {
+        "n_days": 48,
+        "mean_anchor": 10.5,
+        "mean_price": 13.0,
+        "mean_diff": -2.5,
+        "ci95": (-2.8125, -2.1875),
+        "hl_estimate": -2.5,
+        "wilcoxon_p": 1.226593759711155e-09,
+        "tied_days": 0,
+        "within_10_anchor": 24,
+        "within_10_price": 0,
+        "mcnemar_p": 1.1920928955078125e-07,  # binomtest(24, 24)
+        "verdict": "beats",
+    },
+    "worse": {
+        "n_days": 48,
+        "mean_anchor": 9.5,
+        "mean_price": 7.0,
+        "mean_diff": 2.5,
+        "ci95": (2.1875, 2.8125),
+        "hl_estimate": 2.5,
+        "wilcoxon_p": 1.226593759711155e-09,
+        "tied_days": 0,
+        "within_10_anchor": 36,
+        "within_10_price": 48,
+        "mcnemar_p": 0.00048828125,  # binomtest(0, 12)
+        "verdict": "worse",
+    },
+    "no_better": {
+        "n_days": 30,
+        "mean_anchor": 10.0,
+        "mean_price": 10.0,
+        "mean_diff": 0.0,
+        "ci95": (-0.4666666666666667, 0.48333333333333334),
+        "hl_estimate": 0.0,
+        "wilcoxon_p": 1.0,
+        "tied_days": 0,
+        "within_10_anchor": 17,
+        "within_10_price": 18,
+        "mcnemar_p": 1.0,  # binomtest(3, 7)
+        "verdict": "no_better",
+    },
+    "mixed": {
+        "n_days": 100,
+        "mean_anchor": 7.0,
+        "mean_price": 5.9,
+        "mean_diff": 1.1,
+        "ci95": (-0.16, 2.36),
+        "hl_estimate": -1.0,
+        "wilcoxon_p": 2.5155391444025427e-09,
+        "tied_days": 0,
+        "within_10_anchor": 90,
+        "within_10_price": 100,
+        "mcnemar_p": 0.001953125,  # binomtest(0, 10)
+        "verdict": "mixed",
+    },
+    "mixed_mirror": {
+        "n_days": 100,
+        "mean_anchor": 5.9,
+        "mean_price": 7.0,
+        "mean_diff": -1.1,
+        "ci95": (-2.36, 0.16),
+        "hl_estimate": 1.0,
+        "wilcoxon_p": 2.5155391444025427e-09,
+        "tied_days": 0,
+        "within_10_anchor": 100,
+        "within_10_price": 90,
+        "mcnemar_p": 0.001953125,  # binomtest(10, 10)
+        "verdict": "mixed",
+    },
+    "p_under_05": {
+        "n_days": 30,
+        "mean_anchor": 12.1,
+        "mean_price": 12.0,
+        "mean_diff": 0.1,
+        "ci95": (-0.41, 0.62),
+        "hl_estimate": 0.1,
+        "wilcoxon_p": 0.03842527935947644,
+        "tied_days": 0,
+        "within_10_anchor": 6,
+        "within_10_price": 6,
+        "mcnemar_p": 1.0,  # binomtest(3, 6)
+        "verdict": "mixed",
+    },
+    "ties_heavy": {
+        "n_days": 68,
+        "mean_anchor": 4.882352941176471,
+        "mean_price": 5.0,
+        "mean_diff": -0.11764705882352941,
+        "ci95": (-0.20588235294117646, -0.04411764705882353),
+        "hl_estimate": 0.0,
+        "wilcoxon_p": 0.0046777349810472576,
+        "tied_days": 60,
+        "within_10_anchor": 68,
+        "within_10_price": 68,
+        "mcnemar_p": None,
+        "verdict": "mixed",
+    },
+    "ties_heavy_mirror": {
+        "n_days": 68,
+        "mean_anchor": 5.117647058823529,
+        "mean_price": 5.0,
+        "mean_diff": 0.11764705882352941,
+        "ci95": (0.04411764705882353, 0.20588235294117646),
+        "hl_estimate": 0.0,
+        "wilcoxon_p": 0.0046777349810472576,
+        "tied_days": 60,
+        "within_10_anchor": 68,
+        "within_10_price": 68,
+        "mcnemar_p": None,
+        "verdict": "mixed",
+    },
+    "ties": {
+        "n_days": 8,
+        "mean_anchor": 13.375,
+        "mean_price": 13.0625,
+        "mean_diff": 0.3125,
+        "ci95": (-1.25, 2.0),
+        "hl_estimate": 0.0,
+        "wilcoxon_p": 0.75,
+        "tied_days": 3,
+        "within_10_anchor": 4,
+        "within_10_price": 4,
+        "mcnemar_p": None,
+        "verdict": "no_better",
+    },
+    "one_day": {
+        "n_days": 1,
+        "mean_anchor": 8.0,
+        "mean_price": 9.5,
+        "mean_diff": -1.5,
+        "ci95": (-1.5, -1.5),
+        "hl_estimate": -1.5,
+        "wilcoxon_p": None,
+        "tied_days": 0,
+        "within_10_anchor": 1,
+        "within_10_price": 1,
+        "mcnemar_p": None,
+        "verdict": "untested",
+    },
+    "all_zero": {
+        "n_days": 4,
+        "mean_anchor": 14.75,
+        "mean_price": 14.75,
+        "mean_diff": 0.0,
+        "ci95": (0.0, 0.0),
+        "hl_estimate": 0.0,
+        "wilcoxon_p": None,
+        "tied_days": 4,
+        "within_10_anchor": 2,
+        "within_10_price": 2,
+        "mcnemar_p": None,
+        "verdict": "untested",
+    },
+    "no_discordant": {
+        "n_days": 6,
+        "mean_anchor": 6.666666666666667,
+        "mean_price": 8.0,
+        "mean_diff": -1.3333333333333333,
+        "ci95": (-2.8333333333333335, -0.5),
+        "hl_estimate": -0.75,
+        "wilcoxon_p": 0.03125,
+        "tied_days": 0,
+        "within_10_anchor": 5,
+        "within_10_price": 5,
+        "mcnemar_p": None,
+        "verdict": "beats",
+    },
+}
+
+
+class TestComparePricesFigures:
+    """compare_to_price on the made-up sets: each field, the verdict, and the
+    two tests checked against scipy called on the same days."""
+
+    @pytest.mark.parametrize("name", list(_EXPECTED))
+    def test_the_figures_and_the_verdict_of_each_set(self, name):
+        got = compare_to_price(*DAY_SETS[name])
+
+        for field, want in _EXPECTED[name].items():
+            actual = getattr(got, field)
+            if want is None:
+                assert actual is None, field
+            elif isinstance(want, tuple):
+                assert actual == pytest.approx(want, abs=1e-9), field
+            elif isinstance(want, float):
+                assert actual == pytest.approx(want, rel=1e-9, abs=1e-12), field
+            else:
+                assert actual == want, field
+
+    @pytest.mark.parametrize(
+        "name",
+        [n for n, want in _EXPECTED.items() if want["wilcoxon_p"] is not None],
+    )
+    def test_the_wilcoxon_p_is_scipys_on_the_differences(self, name):
+        from scipy.stats import wilcoxon
+
+        anchor, price = (np.array(v) for v in DAY_SETS[name])
+
+        got = compare_to_price(anchor, price)
+
+        assert got.wilcoxon_p == pytest.approx(wilcoxon(anchor - price).pvalue)
+
+    @pytest.mark.parametrize(
+        "name",
+        [n for n, want in _EXPECTED.items() if want["mcnemar_p"] is not None],
+    )
+    def test_the_mcnemar_p_is_the_exact_test_on_the_discordant_counts(self, name):
+        from scipy.stats import binomtest
+
+        anchor, price = (np.array(v) for v in DAY_SETS[name])
+        only_anchor = int(((anchor <= 10) & (price > 10)).sum())
+        only_price = int(((anchor > 10) & (price <= 10)).sum())
+
+        got = compare_to_price(anchor, price)
+
+        want = binomtest(only_anchor, only_anchor + only_price, 0.5).pvalue
+        assert got.mcnemar_p == pytest.approx(want)
+
+    @pytest.mark.parametrize(
+        ("anchor", "price", "estimate"),
+        [
+            # d = 1, 2, 6. Walsh averages: 1, 1.5, 2, 3.5, 4, 6. Median 2.75.
+            ([11.0, 12.0, 16.0], [10.0, 10.0, 10.0], 2.75),
+            # d = -3, 0, 5. Walsh: -3, -1.5, 0, 1, 2.5, 5. Median 0.5.
+            ([2.0, 5.0, 10.0], [5.0, 5.0, 5.0], 0.5),
+            # d = 1, 5. Walsh: 1, 3, 5. An odd count: the middle one, 3.
+            ([6.0, 10.0], [5.0, 5.0], 3.0),
+        ],
+    )
+    def test_the_hodges_lehmann_estimate_is_the_median_of_the_walsh_averages(
+        self, anchor, price, estimate
+    ):
+        assert compare_to_price(anchor, price).hl_estimate == estimate
+
+    def test_the_hodges_lehmann_estimate_counts_the_days_with_no_difference(self):
+        """d = 0, 0, 4: Walsh averages 0, 0, 0, 2, 2, 4: the median is 1.0, and
+        the two days with no difference are in it."""
+        got = compare_to_price([5.0, 6.0, 9.0], [5.0, 6.0, 5.0])
+
+        assert got.hl_estimate == 1.0
+        assert got.tied_days == 2
+
+    def test_a_day_with_no_difference_is_counted_and_scipy_drops_it_from_the_test(self):
+        """3 of 8 days tie. The p is scipy's on all 8 differences at its default
+        zero_method, which drops those 3, and n_days stays 8."""
+        from scipy.stats import wilcoxon
+
+        anchor, price = (np.array(v) for v in DAY_SETS["ties"])
+
+        got = compare_to_price(anchor, price)
+
+        assert got.tied_days == 3
+        assert got.n_days == 8
+        assert got.wilcoxon_p == pytest.approx(wilcoxon(anchor - price).pvalue)
+        assert got.wilcoxon_p == pytest.approx(0.75)
+
+    def test_no_discordant_day_leaves_mcnemar_out_and_the_verdict_alone(self):
+        got = compare_to_price(*DAY_SETS["no_discordant"])
+
+        assert got.mcnemar_p is None
+        assert got.within_10_anchor == got.within_10_price == 5
+        assert got.wilcoxon_p == pytest.approx(0.03125)
+        assert got.verdict == "beats"
+
+    def test_the_interval_is_the_same_at_the_default_seed_and_moves_with_it(self):
+        mixed = DAY_SETS["mixed"]
+
+        first = compare_to_price(*mixed)
+        again = compare_to_price(*mixed)
+        other_seed = compare_to_price(*mixed, seed=1)
+        fewer = compare_to_price(*mixed, resamples=200)
+
+        assert first == again
+        assert other_seed.ci95 != first.ci95
+        assert fewer.ci95 != first.ci95
+        for other in (other_seed, fewer):
+            assert other.mean_diff == first.mean_diff
+            assert other.wilcoxon_p == first.wilcoxon_p
+            assert other.ci95[0] < other.mean_diff < other.ci95[1]
+
+    def test_the_interval_is_a_95_percent_percentile_bootstrap_of_the_mean(self):
+        """-1 on 90 days and +20 on 10: the mean's standard error is 0.63, so
+        the interval is near 1.1 ± 1.96 * 0.63."""
+        got = compare_to_price(*DAY_SETS["mixed"])
+
+        low, high = got.ci95
+        assert low == pytest.approx(1.1 - 1.96 * 0.63, abs=0.15)
+        assert high == pytest.approx(1.1 + 1.96 * 0.63, abs=0.15)
+
+    def test_the_comparison_is_frozen(self):
+        got = compare_to_price(*DAY_SETS["beats"])
+
+        with pytest.raises(AttributeError):
+            got.verdict = "worse"
+
+
+class TestComparePricesVerdicts:
+    """The verdict is decided on the unrounded figures, by its four tests."""
+
+    def test_mixed_is_a_p_under_05_with_an_interval_that_crosses_zero(self):
+        """D7a's example: -1 on 90 days, +20 on 10. p 2.5e-9, mean +1.1."""
+        got = compare_to_price(*DAY_SETS["mixed"])
+
+        assert got.wilcoxon_p < 1e-8
+        assert got.mean_diff == pytest.approx(1.1)
+        assert got.hl_estimate < 0
+        assert got.ci95[0] < 0 < got.ci95[1]
+        assert got.verdict == "mixed"
+
+    def test_the_mirror_of_mixed_is_mixed_too_not_worse(self):
+        """The interval's lower end is not above zero, so it is not `worse`."""
+        got = compare_to_price(*DAY_SETS["mixed_mirror"])
+
+        assert got.hl_estimate > 0
+        assert got.ci95[0] < 0
+        assert got.verdict == "mixed"
+
+    def test_a_p_just_under_05_with_a_lean_farther_is_mixed_not_no_better(self):
+        got = compare_to_price(*DAY_SETS["p_under_05"])
+
+        assert 0.01 < got.wilcoxon_p < 0.05
+        assert got.verdict == "mixed"
+
+    def test_beats_needs_a_hodges_lehmann_estimate_below_zero(self):
+        """60 days with no difference and 8 days 1 pt closer: p 0.0047 and an
+        interval below zero, but the estimate is 0, so the verdict is not
+        `beats`; its mirror is not `worse`."""
+        closer = compare_to_price(*DAY_SETS["ties_heavy"])
+        farther = compare_to_price(*DAY_SETS["ties_heavy_mirror"])
+
+        assert closer.wilcoxon_p < 0.05
+        assert closer.ci95[1] < 0
+        assert closer.hl_estimate == 0
+        assert closer.verdict == "mixed"
+        assert farther.ci95[0] > 0
+        assert farther.hl_estimate == 0
+        assert farther.verdict == "mixed"
+
+    @pytest.mark.parametrize(
+        ("anchor", "p"),
+        [
+            # d = 1, 2, 6: p 0.25, an estimate of 2.75 and an interval over zero.
+            ([11.0, 12.0, 16.0], 0.25),
+            # d = 1 to 5: all five signs agree, and the exact p is 2 / 32.
+            ([11.0, 12.0, 13.0, 14.0, 15.0], 0.0625),
+        ],
+    )
+    def test_p_at_or_over_05_is_no_better_whatever_the_sign_of_the_gap(self, anchor, p):
+        got = compare_to_price(anchor, [10.0] * len(anchor))
+
+        assert got.wilcoxon_p == p
+        assert got.hl_estimate > 0
+        assert got.ci95[0] > 0
+        assert got.verdict == "no_better"
+
+
+class TestComparePricesWhenItCannotTest:
+    """Fewer than 2 days, every difference 0, and no day at all."""
+
+    @pytest.mark.parametrize("name", ["one_day", "all_zero"])
+    def test_neither_test_is_called(self, name, monkeypatch):
+        def called(*args, **kwargs):
+            raise AssertionError("a test was called on a set it cannot test")
+
+        monkeypatch.setattr(pin_analysis, "wilcoxon", called)
+        monkeypatch.setattr(pin_analysis, "binomtest", called)
+
+        got = compare_to_price(*DAY_SETS[name])
+
+        assert got.verdict == "untested"
+        assert got.wilcoxon_p is None
+        assert got.mcnemar_p is None
+
+    def test_the_mean_the_interval_and_the_estimate_are_still_given(self):
+        got = compare_to_price(*DAY_SETS["one_day"])
+
+        assert got.mean_diff == -1.5
+        assert got.ci95 == (-1.5, -1.5)
+        assert got.hl_estimate == -1.5
+        assert got.within_10_anchor == got.within_10_price == 1
+
+    def test_one_nonzero_difference_among_zeros_is_tested(self):
+        """scipy 1.17.1 answers p = 1.0 for it without raising, so it is tested
+        and the verdict is `no_better`, not `untested`."""
+        got = compare_to_price([5.0, 5.0, 5.0, 5.0, 6.5], [5.0] * 5)
+
+        assert got.wilcoxon_p == 1.0
+        assert got.tied_days == 4
+        assert got.verdict == "no_better"
+
+    def test_no_day_at_all_has_no_figure(self):
+        got = compare_to_price([], [])
+
+        assert got.n_days == 0
+        assert got.verdict == "untested"
+        for field in (
+            "mean_anchor",
+            "mean_price",
+            "mean_diff",
+            "ci95",
+            "hl_estimate",
+            "wilcoxon_p",
+            "tied_days",
+            "within_10_anchor",
+            "within_10_price",
+            "mcnemar_p",
+        ):
+            assert getattr(got, field) is None, field
+
+
+# ── as_findings: the stored value ───────────────────────────
+
+
+def _plain_json(value) -> None:
+    """Assert `value` holds only the types json writes, with no numpy type."""
+    if isinstance(value, dict):
+        assert all(type(key) is str for key in value)
+        for item in value.values():
+            _plain_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            _plain_json(item)
+    else:
+        assert type(value) in (int, float, str, type(None)), type(value)
+
+
+class TestAsFindings:
+    def test_the_stored_value_of_the_beats_set(self):
+        got = compare_to_price(*DAY_SETS["beats"]).as_findings()
+
+        assert got == {
+            "n_days": 48,
+            "mean_diff": -2.5,
+            "ci95": [-2.81, -2.19],
+            "hl_estimate": -2.5,
+            "wilcoxon_p": 1.227e-09,
+            "tied_days": 0,
+            "within_10_days": {"prox_centroid": 24, "snapshot_price": 0},
+            "mcnemar_p": 1.192e-07,
+            "verdict": "beats",
+        }
+        assert list(got) == [
+            "n_days",
+            "mean_diff",
+            "ci95",
+            "hl_estimate",
+            "wilcoxon_p",
+            "tied_days",
+            "within_10_days",
+            "mcnemar_p",
+            "verdict",
+        ]
+
+    def test_differences_round_to_2_decimals_and_p_values_to_4_figures(self):
+        got = compare_to_price(*DAY_SETS["worse"]).as_findings()
+
+        assert got["mean_diff"] == 2.5
+        assert got["ci95"] == [2.19, 2.81]
+        assert got["wilcoxon_p"] == 1.227e-09
+        # 0.00048828125 to 4 significant figures, not to 4 decimals (0.0005)
+        assert got["mcnemar_p"] == 0.0004883
+
+    def test_an_untested_set_stores_null_for_each_test_it_did_not_call(self):
+        got = compare_to_price(*DAY_SETS["one_day"]).as_findings()
+
+        assert got == {
+            "n_days": 1,
+            "mean_diff": -1.5,
+            "ci95": [-1.5, -1.5],
+            "hl_estimate": -1.5,
+            "wilcoxon_p": None,
+            "tied_days": 0,
+            "within_10_days": {"prox_centroid": 1, "snapshot_price": 1},
+            "mcnemar_p": None,
+            "verdict": "untested",
+        }
+
+    def test_no_discordant_day_stores_mcnemar_p_as_null_with_the_verdict_kept(self):
+        got = compare_to_price(*DAY_SETS["no_discordant"]).as_findings()
+
+        assert got["mcnemar_p"] is None
+        assert got["wilcoxon_p"] == 0.03125
+        assert got["verdict"] == "beats"
+
+    def test_an_empty_set_stores_n_days_0_untested_and_a_null_for_every_stat(self):
+        got = compare_to_price([], []).as_findings()
+
+        assert got == {
+            "n_days": 0,
+            "mean_diff": None,
+            "ci95": None,
+            "hl_estimate": None,
+            "wilcoxon_p": None,
+            "tied_days": None,
+            "within_10_days": None,
+            "mcnemar_p": None,
+            "verdict": "untested",
+        }
+
+    @pytest.mark.parametrize("name", list(_EXPECTED))
+    def test_the_stored_value_is_plain_json(self, name):
+        got = compare_to_price(*DAY_SETS[name]).as_findings()
+
+        _plain_json(got)
+        json.dumps(got, allow_nan=False)
+
+
+# ── Section 4 compares its Best with the snapshot price ─────
+
+
+def _pin_vs_price_df(anchor_miss, price_miss) -> pd.DataFrame:
+    """One 2:30 PM CT snapshot a day, all its gamma on 5800.
+
+    Every gamma predictor then reads 5800, whatever the price, so day i, which
+    settles anchor_miss[i] above 5800, is missed by anchor_miss[i] by each of
+    them. Its snapshot price sits price_miss[i] above the settlement, so the
+    price misses by price_miss[i]. The first of section 4's predictors, "Pos γ
+    Peak (pin)", is "Best" on a tie.
+    """
+    settlements = [5800.0 + a for a in anchor_miss]
+    df = _snapshot_df(settlements, call_gamma=(0.0, 0.0, 10.0, 0.0, 0.0))
+    for i, miss in enumerate(price_miss):
+        df.loc[df["date"] == _day(i), "price"] = settlements[i] + miss
+    return df
+
+
+_BEST = "Pos γ Peak (pin)"
+
+
+def _after_best(out: str) -> str:
+    """The text from the Best line to the winner counts' heading."""
+    return _between(out, "  Best over the", "--- Which predictor").rstrip()
+
+
+class TestSection4ComparesBestWithThePrice:
+    def _section(self, name: str, capsys) -> str:
+        analyze_all_predictors(_pin_vs_price_df(*DAY_SETS[name]))
+        return capsys.readouterr().out
+
+    def test_the_beats_block_after_the_best_line(self, capsys):
+        out = self._section("beats", capsys)
+
+        assert _after_best(out) == (
+            f"  Best over the 48 shared days: {_BEST} (10.5 pts avg)\n"
+            "\n"
+            "  Against the snapshot price over the same 48 days "
+            f"(difference = {_BEST} miss minus price miss, in pts):\n"
+            f"    Avg miss: {_BEST} 10.5, snapshot price 13.0\n"
+            "    Mean difference -2.50, 95% bootstrap interval -2.81 to -2.19\n"
+            "    Hodges-Lehmann difference -2.50\n"
+            "    Wilcoxon signed-rank p = 1.227e-09; "
+            "days with no difference (dropped by the test): 0\n"
+            f"    Within ±10 pts: {_BEST} on 24 days, snapshot price on 0 days\n"
+            "    McNemar p = 1.192e-07 "
+            "(exact, over the days where only one was within ±10 pts)"
+        )
+
+    def test_the_beats_takeaway_keeps_its_wording_and_adds_the_selection_caveat(
+        self, capsys
+    ):
+        out = self._section("beats", capsys)
+
+        assert out.endswith(
+            f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
+            "the 48 days every row shares (10.5 pts).\n"
+            f"            {_BEST} beats the snapshot price (10.5 vs 13.0 pts avg "
+            "over 48 days, Wilcoxon p = 1.227e-09, verdict beats).\n"
+            "            Use it as the primary BWB sweet-spot anchor.\n"
+            f"            {_BEST} was picked as the lowest of 7 averages over "
+            "these same days, so its p overstates the evidence.\n"
+        )
+
+    def test_the_worse_block_and_takeaway(self, capsys):
+        out = self._section("worse", capsys)
+
+        block = _after_best(out)
+        assert f"    Avg miss: {_BEST} 9.5, snapshot price 7.0\n" in block
+        assert (
+            "    Mean difference +2.50, 95% bootstrap interval +2.19 to +2.81\n"
+            in block
+        )
+        within = f"    Within ±10 pts: {_BEST} on 36 days, snapshot price on 48 days\n"
+        assert within in block
+        assert block.endswith(
+            "    McNemar p = 0.0004883 "
+            "(exact, over the days where only one was within ±10 pts)"
+        )
+        assert out.endswith(
+            f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
+            "the 48 days every row shares (9.5 pts).\n"
+            f"            {_BEST} misses by more than the snapshot price (9.5 vs "
+            "7.0 pts avg over 48 days, Wilcoxon p = 1.227e-09, verdict worse).\n"
+            "            Centering on the snapshot price alone does better here.\n"
+        )
+
+    def test_the_no_better_takeaway(self, capsys):
+        out = self._section("no_better", capsys)
+
+        assert out.endswith(
+            f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
+            "the 30 days every row shares (10.0 pts).\n"
+            f"            {_BEST} did no better than the snapshot price (10.0 vs "
+            "10.0 pts avg over 30 days, Wilcoxon p = 1, verdict no_better).\n"
+            "            Centering on the snapshot price alone does as well here.\n"
+        )
+
+    def test_the_mixed_takeaway_says_closer_on_most_days_and_why_that_is_not_enough(
+        self, capsys
+    ):
+        out = self._section("mixed", capsys)
+
+        assert out.endswith(
+            f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
+            "the 100 days every row shares (7.0 pts).\n"
+            f"            {_BEST} was closer than the snapshot price on most days "
+            "(Hodges-Lehmann -1.00 pts), but its average gap, +1.10 pts "
+            "(95% interval -0.16 to +2.36), does not back that up "
+            "(7.0 vs 5.9 pts avg over 100 days, Wilcoxon p = 2.516e-09, "
+            "verdict mixed).\n"
+        )
+
+    def test_the_mirror_says_farther_on_most_days(self, capsys):
+        out = self._section("mixed_mirror", capsys)
+
+        assert f"{_BEST} was farther than the snapshot price on most days" in out
+
+    def test_an_estimate_of_zero_is_level_with_the_price(self, capsys):
+        out = self._section("ties_heavy", capsys)
+
+        assert f"{_BEST} was level with the snapshot price on most days" in out
+        assert "days with no difference (dropped by the test): 60" in out
+
+    def test_a_day_with_no_difference_is_counted_in_the_block(self, capsys):
+        out = self._section("ties", capsys)
+
+        assert "(dropped by the test): 3\n" in out
+
+    def test_one_shared_day_is_too_few_and_neither_test_runs(self, capsys):
+        out = self._section("one_day", capsys)
+
+        assert _after_best(out) == (
+            f"  Best over the 1 shared days: {_BEST} (8.0 pts avg)\n"
+            "\n"
+            "  Against the snapshot price over the same 1 day "
+            f"(difference = {_BEST} miss minus price miss, in pts):\n"
+            f"    Avg miss: {_BEST} 8.0, snapshot price 9.5\n"
+            "    Mean difference -1.50, 95% bootstrap interval -1.50 to -1.50\n"
+            "    Hodges-Lehmann difference -1.50\n"
+            "    Wilcoxon signed-rank: not run (fewer than 2 days)\n"
+            f"    Within ±10 pts: {_BEST} on 1 day, snapshot price on 1 day\n"
+            "    McNemar: not run"
+        )
+        assert out.endswith(
+            f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
+            "the 1 days every row shares (8.0 pts).\n"
+            f"            {_BEST} could not be compared with the snapshot price: "
+            "1 day is too few (verdict untested).\n"
+        )
+
+    def test_a_set_with_no_difference_on_any_day_does_not_differ(self, capsys):
+        out = self._section("all_zero", capsys)
+
+        block = _after_best(out)
+        assert "    Wilcoxon signed-rank: not run (no day differs)\n" in block
+        assert block.endswith("    McNemar: not run")
+        assert out.endswith(
+            f"            {_BEST} could not be compared with the snapshot price: "
+            "the two miss by the same distance on every one of the 4 days "
+            "(verdict untested).\n"
+        )
+
+    def test_no_discordant_day_is_printed_and_the_verdict_stands(self, capsys):
+        out = self._section("no_discordant", capsys)
+
+        assert _after_best(out).endswith(
+            "    McNemar: no discordant days "
+            "(the two were within ±10 pts on exactly the same days)"
+        )
+        assert "verdict beats)" in out
+
+    def test_with_no_shared_day_there_is_no_comparison(self, capsys, monkeypatch):
+        """The days with a cache file have no price, the days with a price no
+        file: the Best line and takeaway are as they were, and nothing compares."""
+        _serve_cache(monkeypatch, {0: _split_chain(), 1: _split_chain()})
+        df = _snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS)
+        df.loc[df["date"].isin([_day(0), _day(1)]), "price"] = float("nan")
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert "Against the snapshot price" not in out
+        assert "verdict" not in out
+
+    def test_with_no_price_at_any_snapshot_the_best_cannot_be_compared(self, capsys):
+        """The baseline row is left out like any row with no data, so no day has
+        a price to set the Best against."""
+        df = _snapshot_df([5801.0] * 4, price=float("nan"))
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert "Against the snapshot price" not in out
+        assert out.endswith(
+            "could not be compared with the snapshot price: "
+            "there is no day with both readings (verdict untested).\n"
+        )
+
+    def test_the_comparison_runs_over_the_shared_days_only(self, capsys, monkeypatch):
+        """Days 3 and 4 have no cache file: the OI rows' shared days are 0 to
+        2, so the comparison is on those three, not on the 5 days of the
+        baseline's own row."""
+        _serve_cache(monkeypatch, {i: _split_chain() for i in range(3)})
+        df = _snapshot_df(TestSection4SpxwPredictors.SETTLEMENTS)
+
+        analyze_all_predictors(df)
+
+        out = capsys.readouterr().out
+        assert "  Against the snapshot price over the same 3 days" in out
+        assert "over the same 5 days" not in out
+
+
+# ── compute_pin_findings: what main stores, before section 1 ──
+
+
+class TestComputePinFindings:
+    def test_the_baseline_and_the_comparison_of_the_beats_set(self, capsys):
+        df = _pin_vs_price_df(*DAY_SETS["beats"])
+
+        accuracy, baseline, comparison = compute_pin_findings(df)
+
+        assert baseline == {
+            "avg_distance": 13.0,
+            "median_distance": 13.0,
+            "within_10": 0.0,
+            "within_20": 1.0,
+            "n_days": 48,
+        }
+        assert accuracy["prox_centroid"]["n_days"] == 48
+        assert accuracy["prox_centroid"]["avg_distance"] == 10.5
+        assert comparison.as_findings() == {
+            "n_days": 48,
+            "mean_diff": -2.5,
+            "ci95": [-2.81, -2.19],
+            "hl_estimate": -2.5,
+            "wilcoxon_p": 1.227e-09,
+            "tied_days": 0,
+            "within_10_days": {"prox_centroid": 24, "snapshot_price": 0},
+            "mcnemar_p": 1.192e-07,
+            "verdict": "beats",
+        }
+        assert capsys.readouterr().out == ""  # no gap to report
+
+    def test_it_is_the_prox_centroid_that_is_set_against_the_price(self):
+        """In this table the price sits at 5900, far from the all-gamma centroid
+        and the peak, and the prox centroid lands beside it."""
+        df = _centroid_vs_peak_df()
+        strikes = np.array([5700.0, 5750.0, 5800.0, 5850.0, 5900.0])
+        weights = (
+            np.array([60.0, 10.0, 10.0, 10.0, 10.0])
+            / np.maximum(np.abs(strikes - 5900.0), 1.0) ** 2
+        )
+        prox = (strikes * weights).sum() / weights.sum()
+        settlements = np.array([5755.0, 5765.0, 5790.0, 5748.0, 5800.0])
+
+        _accuracy, _baseline, comparison = compute_pin_findings(df)
+
+        assert comparison.n_days == 5
+        assert comparison.mean_anchor == pytest.approx(
+            np.abs(settlements - prox).mean()
+        )
+        assert comparison.mean_price == pytest.approx(np.abs(settlements - 5900).mean())
+        assert comparison.mean_anchor != pytest.approx(22.4, abs=1)  # all-gamma
+
+    def test_a_day_with_no_snapshot_price_is_left_out_of_both_keys(self, capsys):
+        df = _pin_vs_price_df(*DAY_SETS["beats"])
+        df.loc[df["date"] == _day(2), "price"] = float("nan")
+
+        accuracy, baseline, comparison = compute_pin_findings(df)
+
+        assert accuracy["prox_centroid"]["n_days"] == 48
+        assert baseline["n_days"] == 47
+        assert comparison.n_days == 47
+        kept = [p for i, p in enumerate(DAY_SETS["beats"][1]) if i != 2]
+        assert comparison.mean_price == pytest.approx(sum(kept) / 47)
+
+    def test_the_gap_line_names_the_days_left_out(self, capsys):
+        df = _pin_vs_price_df(*DAY_SETS["beats"])
+        df.loc[df["date"].isin([_day(2), _day(5)]), "price"] = float("nan")
+
+        compute_pin_findings(df)
+
+        assert capsys.readouterr().out == (
+            "  2 of 48 days with a 2:30 PM CT gamma profile have no snapshot "
+            "price: left out of snapshot_price_baseline and "
+            "prox_centroid_vs_snapshot_price\n"
+        )
+
+    def test_no_gap_line_when_every_day_has_a_price(self, capsys):
+        compute_pin_findings(_pin_vs_price_df(*DAY_SETS["mixed"]))
+
+        assert "no snapshot price" not in capsys.readouterr().out
+
+    def test_a_day_with_no_gamma_profile_is_not_a_no_price_day(self, capsys):
+        df = _pin_vs_price_df(*DAY_SETS["beats"])
+        df.loc[df["date"] == _day(0), "call_gamma_oi"] = 0.0
+
+        accuracy, baseline, comparison = compute_pin_findings(df)
+
+        assert accuracy["prox_centroid"]["n_days"] == 47
+        assert baseline["n_days"] == comparison.n_days == 47
+        assert "no snapshot price" not in capsys.readouterr().out
+
+    def test_a_day_with_only_a_2_pm_snapshot_is_in_neither_key(self):
+        """The stored set is the 2:30 PM CT snapshot alone, as the stored
+        accuracy always was; section 4 falls back to 2:00 PM CT."""
+        anchor, price = DAY_SETS["beats"]
+        times = ["14:30"] * 47 + ["14:00"]
+        settlements = [5800.0 + a for a in anchor]
+        df = _snapshot_df(
+            settlements, call_gamma=(0.0, 0.0, 10.0, 0.0, 0.0), times=times
+        )
+        for i, miss in enumerate(price):
+            df.loc[df["date"] == _day(i), "price"] = settlements[i] + miss
+
+        accuracy, baseline, comparison = compute_pin_findings(df)
+
+        assert accuracy["prox_centroid"]["n_days"] == 47
+        assert baseline["n_days"] == comparison.n_days == 47
+
+    def test_with_no_day_there_is_no_baseline_and_an_untested_comparison(self, capsys):
+        df = _snapshot_df([5801.0] * 4, times=["14:00"] * 4)
+
+        accuracy, baseline, comparison = compute_pin_findings(df)
+
+        assert accuracy == {}
+        assert baseline is None
+        assert comparison.n_days == 0
+        assert comparison.verdict == "untested"
+        assert capsys.readouterr().out == ""
+
+    def test_with_no_price_on_any_day_the_baseline_is_none_and_the_gap_is_all(
+        self, capsys
+    ):
+        df = _snapshot_df([5801.0] * 4, price=float("nan"))
+
+        accuracy, baseline, comparison = compute_pin_findings(df)
+
+        assert accuracy["prox_centroid"]["n_days"] == 4
+        assert baseline is None
+        assert comparison.n_days == 0
+        assert comparison.verdict == "untested"
+        assert "4 of 4 days" in capsys.readouterr().out
+
+    def test_the_stored_accuracy_is_what_main_stored_before(self):
+        """pin_accuracy_by_method keeps its keys, rounding and days."""
+        df = _pin_vs_price_df(*DAY_SETS["mixed"])
+
+        accuracy, _baseline, _comparison = compute_pin_findings(df)
+
+        assert accuracy["prox_centroid"] == {
+            "avg_distance": 7.0,
+            "median_distance": 5.0,
+            "within_10": 0.9,
+            "within_20": 0.9,
+            "n_days": 100,
+        }
+
+
+class TestMainStoresAndOrdersTheComparison:
+    SETTLEMENTS = ["5800", "5812", "5790.5", "5801", "5795"]
+
+    def _run(self, tmp_path, days) -> dict:
+        db = FakeStrikeDb(days)
+        return run_main(
+            pin_analysis, db, plot=False, plot_dir=tmp_path, oi_cache=lambda day: None
+        )
+
+    def test_both_keys_follow_the_accuracy_in_the_saved_findings(self, tmp_path):
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+
+        result = self._run(tmp_path, days)
+
+        ((_name, data),) = result["findings"]
+        assert list(data) == [
+            "pin_accuracy_by_method",
+            "snapshot_price_baseline",
+            "prox_centroid_vs_snapshot_price",
+            "asymmetry_correlation",
+            "n_days",
+        ]
+        stored_days = data["pin_accuracy_by_method"]["prox_centroid"]["n_days"]
+        assert data["snapshot_price_baseline"]["n_days"] == stored_days
+        assert data["prox_centroid_vs_snapshot_price"]["n_days"] == stored_days
+        assert data["n_days"] == len(days)
+
+    def test_with_no_2_30_pm_snapshot_both_keys_are_there_and_empty(self, tmp_path):
+        days = [
+            _day_at(i, s, snapshot="19:00:00") for i, s in enumerate(self.SETTLEMENTS)
+        ]
+
+        result = self._run(tmp_path, days)
+
+        ((_name, data),) = result["findings"]
+        assert data["pin_accuracy_by_method"] == {}
+        assert data["snapshot_price_baseline"] is None
+        assert data["prox_centroid_vs_snapshot_price"] == {
+            "n_days": 0,
+            "mean_diff": None,
+            "ci95": None,
+            "hl_estimate": None,
+            "wilcoxon_p": None,
+            "tied_days": None,
+            "within_10_days": None,
+            "mcnemar_p": None,
+            "verdict": "untested",
+        }
+
+    def test_the_findings_are_computed_before_section_1_and_handed_on(
+        self, tmp_path, monkeypatch
+    ):
+        """D7d: the verdict comes first, and key_findings, section 7 and
+        section 8 each get the very comparison that is saved."""
+        order: list[str] = []
+        handed: dict[str, object] = {}
+
+        real_compute = pin_analysis.compute_pin_findings
+
+        def compute(df):
+            order.append("compute_pin_findings")
+            result = real_compute(df)
+            handed["stored"] = result[2]
+            return result
+
+        def spy_on(name: str) -> None:
+            real = getattr(pin_analysis, name)
+
+            def spy(*args, **kwargs):
+                order.append(name)
+                handed[name] = kwargs.get("price_comparison")
+                return real(*args, **kwargs)
+
+            monkeypatch.setattr(pin_analysis, name, spy)
+
+        monkeypatch.setattr(pin_analysis, "compute_pin_findings", compute)
+        for name in (
+            "analyze_settlement_gravity",
+            "key_findings",
+            "analyze_dte_regime",
+            "backtest_composite_strategy",
+        ):
+            spy_on(name)
+        days = [_day_at(i, s) for i, s in enumerate(self.SETTLEMENTS)]
+
+        result = self._run(tmp_path, days)
+
+        assert order[:2] == ["compute_pin_findings", "analyze_settlement_gravity"]
+        stored = handed["stored"]
+        for name in (
+            "key_findings",
+            "analyze_dte_regime",
+            "backtest_composite_strategy",
+        ):
+            assert handed[name] is stored, name
+        ((_name, data),) = result["findings"]
+        assert data["prox_centroid_vs_snapshot_price"] == stored.as_findings()
+
+
+# ── D7d: the other anchor lines follow the verdict ──────────
+
+#: What the key findings and sections 7 and 8 say of the 0 DTE prox-centroid
+#: under each verdict but `beats`, for the comparison of that verdict's set.
+_PROX_FINDING = {
+    "worse": (
+        "The 0 DTE prox-centroid misses by more than the 2:30 PM CT price "
+        "(9.5 vs 7.0 pts avg over 48 days, Wilcoxon p = 1.227e-09, "
+        "verdict worse)"
+    ),
+    "no_better": (
+        "The 0 DTE prox-centroid did no better than the 2:30 PM CT price "
+        "(10.0 vs 10.0 pts avg over 30 days, Wilcoxon p = 1, verdict no_better)"
+    ),
+    "mixed": (
+        "The 0 DTE prox-centroid was closer than the 2:30 PM CT price on most "
+        "days (Hodges-Lehmann -1.00 pts), but its average gap, +1.10 pts "
+        "(95% interval -0.16 to +2.36), does not back that up (7.0 vs 5.9 pts "
+        "avg over 100 days, Wilcoxon p = 2.516e-09, verdict mixed)"
+    ),
+    "untested": (
+        "The 0 DTE prox-centroid could not be compared with the 2:30 PM CT "
+        "price: the two miss by the same distance on every one of the 4 days "
+        "(verdict untested)"
+    ),
+}
+_NOT_BEATS = list(_PROX_FINDING)
+
+#: The days of section 7 on which 0 DTE wins 8 of 10: no rule beats always
+#: using it, though one ties it.
+_ZERO_DTE_WINS = {
+    f"2026-03-{day:02d}": (
+        5800.0,
+        [("14:30", 5800.0 if day > 3 else 5810.0)],
+        [("14:30", 5810.0 if day > 3 else 5800.0)],
+    )
+    for day in range(2, 12)
+}
+
+_CV_RESULTS = pd.DataFrame(
+    {
+        "winner": ["0dte", "1dte"] * 6,
+        "conc_0dte": np.linspace(0.3, 0.9, 12),
+        "mag_ratio": np.linspace(1.0, 2.0, 12),
+    }
+)
+
+
+class TestKeyFindingsFollowTheVerdict:
+    def _key_findings(self, verdict: str, capsys) -> str:
+        df = _make_strike_df(n_days=5, n_strikes=5)
+        key_findings(df, price_comparison=_comparison(verdict))
+        return capsys.readouterr().out
+
+    def test_under_beats_the_instruction_and_its_formula_print(self, capsys):
+        out = self._key_findings("beats", capsys)
+
+        assert out.endswith(
+            "  Compute the proximity-weighted gamma centroid at 2:30 PM CT:\n"
+            "    weight = |gamma| / distance_from_price²\n"
+            "    centroid = sum(strike * weight) / sum(weight)\n"
+        )
+        assert "verdict" not in out
+
+    @pytest.mark.parametrize("verdict", _NOT_BEATS)
+    def test_otherwise_a_sentence_replaces_the_instruction(self, verdict, capsys):
+        out = self._key_findings(verdict, capsys)
+
+        assert "Compute the proximity-weighted" not in out
+        assert "weight = |gamma|" not in out
+        assert "centroid = sum(strike" not in out
+        assert out.endswith(f"\n  {_PROX_FINDING[verdict]}.\n")
+
+    @pytest.mark.parametrize("verdict", ["beats", *_NOT_BEATS])
+    def test_the_best_anchor_line_stays_under_every_verdict(self, verdict, capsys):
+        out = self._key_findings(verdict, capsys)
+
+        assert re.search(r"^  Best BWB anchor: \S.* \(\d+\.\d pts avg\)$", out, re.M)
+        assert "  RECOMMENDATION:\n  Best BWB anchor:" in out
+
+    def test_with_no_data_there_is_no_recommendation_to_change(self, capsys):
+        key_findings(
+            _snapshot_df([5801.0] * 2, times=["09:00"] * 2),
+            price_comparison=_comparison("no_better"),
+        )
+
+        out = capsys.readouterr().out
+        assert "Insufficient data" in out
+        assert "verdict" not in out
+
+
+class TestSections7And8FollowTheVerdict:
+    """Each "Stick with 0 DTE prox-centroid" line keeps its wording under
+    `beats`, and otherwise states the finding after the line's own comparison."""
+
+    #: (what runs it, the line before, the line it ends with under `beats`)
+    CASES = {
+        "section 7, no rule found": (
+            "No decision rule found that beats baseline.",
+            "Stick with 0 DTE prox-centroid for now.",
+        ),
+        "section 7, no rule beats 0 DTE": (
+            "No simple rule beats always using 0 DTE.",
+            "Stick with 0 DTE prox-centroid as the primary BWB anchor.",
+        ),
+        "section 7, the CV tree": (
+            "CV tree does not beat baseline out-of-sample.",
+            "Stick with 0 DTE prox-centroid.",
+        ),
+        "section 8": (
+            "Composite strategy does not beat always-0-DTE.",
+            "Stick with 0 DTE prox-centroid as primary anchor.",
+        ),
+    }
+
+    def _run(self, case: str, comparison, monkeypatch, capsys) -> str:
+        if case == "section 7, no rule found":
+            analyze_dte_regime(
+                _serve_modes(monkeypatch, _BEFORE_CLOSE_DAYS),
+                price_comparison=comparison,
+            )
+        elif case == "section 7, no rule beats 0 DTE":
+            analyze_dte_regime(
+                _serve_modes(monkeypatch, _ZERO_DTE_WINS), price_comparison=comparison
+            )
+        elif case == "section 7, the CV tree":
+            pin_analysis._sklearn_regime_model(
+                _CV_RESULTS, 1.0, price_comparison=comparison
+            )
+        else:
+            backtest_composite_strategy(
+                _serve_modes(monkeypatch, _BEFORE_CLOSE_DAYS),
+                price_comparison=comparison,
+            )
+        return capsys.readouterr().out
+
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_beats_keeps_the_wording_it_always_had(self, case, monkeypatch, capsys):
+        first, stick = self.CASES[case]
+
+        out = self._run(case, _comparison("beats"), monkeypatch, capsys)
+
+        assert f"\n  TAKEAWAY: {first}\n            {stick}\n" in out
+
+    @pytest.mark.parametrize("verdict", _NOT_BEATS)
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_otherwise_the_finding_follows_the_lines_own_comparison(
+        self, case, verdict, monkeypatch, capsys
+    ):
+        first, stick = self.CASES[case]
+
+        out = self._run(case, _comparison(verdict), monkeypatch, capsys)
+
+        assert f"\n  TAKEAWAY: {first}\n            {_PROX_FINDING[verdict]}.\n" in out
+        assert "Stick with" not in out
