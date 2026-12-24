@@ -32,11 +32,13 @@ pytz>=2024.1
 # the wire format.
 numpy>=1.26.0
 pandas>=3.1.2
-# The floor is the version the 2026-12-21 parity was proven on.
+# The floor is the version the JSON-model parity probe and golden values were
+# proven on (docs/superpowers/specs/2026-12-21-takeit-sidecar-json-model-design.md).
 shap>=0.54.1
 # The sidecar loads the classifier JSON, which XGBoost promises loads in the
-# version that wrote it and later ones. The floor is at least the pin in
-# ml/requirements.txt, and api/__tests__/takeit-model-sync.test.ts enforces
-# that. tests/test_takeit_real_model.py fails a bump that changes a load or a
-# SHAP value.
+# version that wrote it and later ones. The locked version (requirements.txt)
+# is never older than the pin in ml/requirements.txt:
+# api/__tests__/takeit-model-sync.test.ts fails otherwise. Keep this floor at
+# least that pin. tests/test_takeit_real_model.py fails a bump that changes a
+# load or a SHAP value.
 xgboost>=3.4.1

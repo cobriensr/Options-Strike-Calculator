@@ -20,7 +20,7 @@ Prints the current `takeit/latest.json` contents (lottery + silentboom paths).
 the SHAP sidecar loads the same files. The `takeit/{feed}_joblib_*.joblib` files
 beside them stay in Blob only for a sidecar rolled back past the change that
 moved it to the JSON; they are not what you roll back to. The uploader no longer
-writes a joblib, so a version uploaded after that change has none. A sidecar
+writes a joblib, so a version uploaded since it stopped has none. A sidecar
 rolled back past the JSON loader reports `unknown_version` for those versions,
 and their SHAP flags stay empty.
 List prior blobs in the Vercel Blob console at the project's Blob store, or

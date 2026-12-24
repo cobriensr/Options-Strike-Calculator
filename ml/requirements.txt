@@ -28,7 +28,7 @@ pytest==9.0.3
 python-dateutil==2.9.0.post0
 requests==2.34.2
 s3transfer==0.19.3
-# Pinned for ml/'s own local joblibs; the sidecar no longer depends on scikit-learn.
+# Pinned for ml/'s own local joblibs. The sidecar no longer pins it or loads anything pickled with it (shap still pulls it in).
 scikit-learn==1.8.0
 # No upper bound: src/utils make_engine names the psycopg2 driver, so SQLAlchemy 2.1's psycopg 3 default for a bare postgresql:// URL is never used.
 sqlalchemy>=2.1.8
@@ -39,7 +39,7 @@ six==1.17.0
 statsmodels==0.15.0
 threadpoolctl==3.6.0
 urllib3>=2.8.0
-# Exact pin, by the version rule: this version writes every Take-It classifier JSON, and the sidecar's xgboost must never be older. To move it, raise the sidecar's floor in sidecar/requirements.in and add a fixture (sidecar/tests/fixtures/takeit) in the same commit; api/__tests__/takeit-model-sync.test.ts fails otherwise.
+# Exact pin, by the version rule: this version writes every Take-It classifier JSON, and the sidecar's xgboost must never be older. To move it, raise the sidecar's xgboost (the floor in sidecar/requirements.in, then recompile so the lock moves) and add a fixture (sidecar/tests/fixtures/takeit) in the same commit; api/__tests__/takeit-model-sync.test.ts fails otherwise.
 xgboost==3.4.1
 pytest-cov>=6.0
 # Exact pin: ruff's formatter output shifts between releases, and CI runs `ruff format --check`.

@@ -43,9 +43,10 @@ updates:
             'version-update:semver-major',
           ]
       # xgboost==3.4.1: the version rule. This pin writes every Take-It classifier
-      # JSON, so it moves by hand, only after the sidecar's floor in
-      # sidecar/requirements.in is raised and a fixture is added, in the same
-      # commit (api/__tests__/takeit-model-sync.test.ts fails otherwise).
+      # JSON, so it moves by hand, in the same commit that raises the sidecar's
+      # xgboost (the floor in sidecar/requirements.in, then a recompile so the
+      # lock moves) and adds a fixture; api/__tests__/takeit-model-sync.test.ts
+      # fails otherwise.
       - dependency-name: 'xgboost'
         update-types:
           [
