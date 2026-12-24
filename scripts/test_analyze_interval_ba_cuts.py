@@ -532,6 +532,30 @@ def test_an_export_csv_of_other_alerts_joins_nothing_and_exits(run, both_sources
     assert finish['attachments'] == []
 
 
+def test_an_export_id_with_an_epoch_that_is_no_date_ends_the_run_in_a_named_exit(
+    run, both_sources, ledger_store
+):
+    """The id reader takes any digits after the @; the run must not die in datetime on them."""
+    bad = 'SPXW261117C06700000@' + '9' * 30
+    with (run / 'out' / EXPORT_CSV).open('a', encoding='utf-8') as f:
+        f.write(f'{bad},x,C,warning,x,30,x,6700.00,0.1000\n')
+
+    with pytest.raises(SystemExit) as stopped:
+        cuts.main(['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV)])
+
+    message = (
+        f'{EXPORT_CSV} has an alert_id whose epoch is not a date: {bad!r} '
+        '(<chain>@<epoch seconds>).'
+    )
+    assert stopped.value.code == message
+    assert not list((run / 'out').glob('interval-ba-analysis*'))
+    _, finish = the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'SystemExit', 'message': message}
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
+
+
 def test_a_failed_report_write_ends_the_run_in_error_and_keeps_no_report(
     run, both_sources, ledger_store, monkeypatch
 ):

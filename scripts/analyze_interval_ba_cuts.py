@@ -76,7 +76,7 @@ import statistics as st
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import psycopg2
@@ -215,16 +215,6 @@ def load_forward_paths(
             pct = float(row['pct_change'])
             paths[alert_id][t] = pct
     return paths
-
-
-def export_bucket_times(paths: dict[int | str, dict[int, float]]) -> list[datetime]:
-    """The bucket start of each export alert id, `<chain>@<epoch seconds>`, as an aware UTC
-    datetime. The rows `load_forward_paths` keeps carry no date; the epoch in an id is when the
-    alert's bucket began."""
-    return [
-        datetime.fromtimestamp(int(str(alert_id).rpartition('@')[2]), UTC)
-        for alert_id in paths
-    ]
 
 
 def horizon_pct(path: dict[int, float], horizon_min: int) -> float | None:
@@ -650,7 +640,7 @@ def analyse(args: argparse.Namespace, run: Run) -> int:
     elif source == days.EXPORT:
         # load_forward_paths keeps no date; an export id is `<chain>@<epoch of the alert's
         # bucket>`, so the CSV's days are the days of those epochs.
-        run.observe_dates(export_bucket_times(paths))
+        run.observe_dates(days.export_bucket_times(paths, csv_path.name))
         con = eio.open_connection()
         try:
             end = eio.resolve_export_end(con, args.export_end)
