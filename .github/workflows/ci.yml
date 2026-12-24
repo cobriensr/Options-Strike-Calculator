@@ -189,7 +189,7 @@ jobs:
               # from this file, so an edit to it must run this job.
               - 'api/_lib/futures-night.ts'
               - '.github/workflows/ci.yml'
-            # The nightly image builds from the repo root and runs twenty-one shared
+            # The nightly image builds from the repo root and runs twenty-eight shared
             # files (IMAGE_FILES in nightly/tests/test_image_layout.py). The tests
             # that pin them and .dockerignore, which decides what the build sees,
             # count too. Two scripts that are not image files are loaded by those
@@ -225,6 +225,13 @@ jobs:
               - 'ml/src/whale_plots.py'
               - 'ml/src/takeit_drift_monitor.py'
               - 'ml/src/score_components.py'
+              - 'ml/src/research_ledger/__init__.py'
+              - 'ml/src/research_ledger/constants.py'
+              - 'ml/src/research_ledger/envfiles.py'
+              - 'ml/src/research_ledger/store.py'
+              - 'ml/src/research_ledger/redact.py'
+              - 'ml/src/research_ledger/ledger.py'
+              - 'ml/src/research_ledger/registry.py'
               - 'scripts/test_tape_reader.py'
               - 'scripts/test_cli_paths.py'
               - 'scripts/test_pipeline_retry.py'
@@ -247,6 +254,10 @@ jobs:
               - 'ml/tests/test_takeit_drift_monitor.py'
               - 'ml/tests/test_score_components.py'
               - 'ml/tests/test_lottery_ticker_quality.py'
+              # The research ledger's six test files and the in-memory fake they
+              # and ml/conftest.py load, which the "ml module tests" step runs.
+              - 'ml/tests/ledger_fakes.py'
+              - 'ml/tests/test_research_ledger_*.py'
               - 'ml/conftest.py'
               - 'ml/pyproject.toml'
               # The api files those tests read: the score-parity fixtures
@@ -821,6 +832,13 @@ jobs:
           ml/src/whale_plots.py
           ml/src/takeit_drift_monitor.py
           ml/src/score_components.py
+          ml/src/research_ledger/__init__.py
+          ml/src/research_ledger/constants.py
+          ml/src/research_ledger/envfiles.py
+          ml/src/research_ledger/store.py
+          ml/src/research_ledger/redact.py
+          ml/src/research_ledger/ledger.py
+          ml/src/research_ledger/registry.py
           scripts/test_eod_flow.py
           scripts/test_policy_timing_derive.py
           scripts/test_report_cli.py
@@ -852,7 +870,9 @@ jobs:
       # conftest ([tool.pytest.ini_options] in ml/pyproject.toml). Two tests run in
       # the ml job only, because this environment has no scipy and no scikit-learn:
       # ml/tests/test_lottery_refit_gates_scipy.py and
-      # ml/tests/test_takeit_drift_auc_sklearn.py.
+      # ml/tests/test_takeit_drift_auc_sklearn.py. The six research ledger test files run
+      # here too, on Python 3.12 and nightly's pins like the image: they import the whole
+      # package, cli.py included, which the image leaves out.
       - name: ml module tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: .
@@ -865,6 +885,12 @@ jobs:
           ml/tests/test_takeit_drift_monitor.py
           ml/tests/test_score_components.py
           ml/tests/test_lottery_ticker_quality.py
+          ml/tests/test_research_ledger_cli.py
+          ml/tests/test_research_ledger_fixture.py
+          ml/tests/test_research_ledger_redact.py
+          ml/tests/test_research_ledger_registry.py
+          ml/tests/test_research_ledger_run.py
+          ml/tests/test_research_ledger_store.py
 
       # The only check of the .dockerignore semantics: nightly/tests/test_image_layout.py
       # reads text and cannot see a later pattern re-exclude a file, but a COPY of an
@@ -879,8 +905,9 @@ jobs:
       # requirements (moto alone pulls in requests, werkzeug and cryptography), so a
       # shared script that gains an import the image lacks still passes them. This
       # imports the steps, including the refit step, the Interval B/A step and its
-      # replay module, the research store and the research files, inside the built
-      # image, which has only requirements.txt.
+      # replay module, the research store, the research files and the research ledger
+      # package (the seven files the image copies, without its cli.py), inside the
+      # built image, which has only requirements.txt.
       # weights_store and lottery_scoring come first: the enrich and report scripts
       # put ml/src on sys.path when they load, so after them a PYTHONPATH without
       # /app/ml/src would still pass. As in nightly/tests/test_image_layout.py, only
@@ -898,6 +925,7 @@ jobs:
           -c "import weights_store, lottery_scoring, pipeline, outcome_check,
           enrich_step, refit_step, interval_ba_step, interval_ba_replay,
           research_store, research_derive,
+          research_ledger, research_ledger.ledger, research_ledger.registry,
           research_reports, research_db_steps, backfill_lottery_scores,
           _eod_flow, _report_weights, exit_policy_search, flow_inversion_timing,
           feature_audit, daily_tracker, mine_outcome_patterns,

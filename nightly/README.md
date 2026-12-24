@@ -146,11 +146,13 @@ config-file path (config-as-code is deprecated).
 - Restart policy `NEVER`: a failed run alerts and waits for the next night
   instead of looping and re-downloading the tape.
 - Root directory `/` (the repo root) and Dockerfile path `/nightly/Dockerfile`.
-  The build context is the repo root because the image copies twenty-one files from
+  The build context is the repo root because the image copies twenty-eight files from
   outside `nightly/`: the enrich scripts, the refit modules, the research reports and
-  what they import (`IMAGE_FILES` in `tests/test_image_layout.py`; build it with
-  `docker build -f nightly/Dockerfile .`).
-- Watch paths, exactly these twenty-five: only the image inputs redeploy, so doc and test
+  what they import, and seven files of the research ledger package
+  (`ml/src/research_ledger/`, without its `cli.py`, `__main__.py` and `README.md`);
+  `IMAGE_FILES` in `tests/test_image_layout.py` lists them, and you build it with
+  `docker build -f nightly/Dockerfile .`.
+- Watch paths, exactly these thirty-two: only the image inputs redeploy, so doc and test
   edits don't.
   - `/nightly/Dockerfile`
   - `/nightly/requirements.txt`
@@ -177,6 +179,13 @@ config-file path (config-as-code is deprecated).
   - `/ml/src/whale_plots.py`
   - `/ml/src/takeit_drift_monitor.py`
   - `/ml/src/score_components.py`
+  - `/ml/src/research_ledger/__init__.py`
+  - `/ml/src/research_ledger/constants.py`
+  - `/ml/src/research_ledger/envfiles.py`
+  - `/ml/src/research_ledger/store.py`
+  - `/ml/src/research_ledger/redact.py`
+  - `/ml/src/research_ledger/ledger.py`
+  - `/ml/src/research_ledger/registry.py`
 
 A file added to or removed from the image changes six places together, listed at
 the top of the `Dockerfile`: its `COPY` lines, these watch paths, the root
@@ -193,8 +202,10 @@ the six report scripts (`scripts/exit_policy_search.py`,
 `scripts/daily_tracker.py`, `scripts/mine_outcome_patterns.py` and
 `scripts/score_lineage_audit.py`), their helpers `scripts/_eod_flow.py` and
 `scripts/_report_weights.py`, and `ml/src/whale_plots.py`,
-`ml/src/takeit_drift_monitor.py` and `ml/src/score_components.py`. Push any change to
-a watch path after 15:00 CT and outside 07:15 to 12:30 UTC. A killed run isn't
+`ml/src/takeit_drift_monitor.py` and `ml/src/score_components.py`. The research ledger
+helper added seven more, all under `ml/src/research_ledger/` (not its `cli.py`,
+`__main__.py` or `README.md`, which are outside the image and redeploy nothing). Push any
+change to a watch path after 15:00 CT and outside 07:15 to 12:30 UTC. A killed run isn't
 retried until the next night unless someone runs `railway cron run --service nightly`.
 A kill during `research-derive` loses at most the day in flight: the manifest is saved
 once per day, after that day's objects (see "The derive manifest"). A redeploy's SIGTERM

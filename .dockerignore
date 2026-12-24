@@ -38,7 +38,7 @@ scripts/
 # files. Same three steps as src/data above: re-admit the directory, ignore its
 # contents, then re-admit each file. Keep that order. A COPY of an ignored path
 # fails the build. IMAGE_FILES in nightly/tests/test_image_layout.py lists the files.
-# ml/src/ is not ignored, so the seven files it copies need no re-admit.
+# ml/src/ is not ignored, so the fourteen files it copies need no re-admit.
 !scripts/
 scripts/*
 !scripts/_tape_reader.py

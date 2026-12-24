@@ -1,7 +1,9 @@
 # Build context: the REPO ROOT, not nightly/ (`docker build -f nightly/Dockerfile .`).
 # The nightly pass runs the owner's enrich scripts, the refit modules and the research
-# reports in place, so the image carries twenty-one files from outside nightly/. A file
-# added to or removed from that set changes six places together (plan D1,
+# reports in place, and carries the research ledger helper (seven files of the
+# ml/src/research_ledger package, not its cli.py, __main__.py or README.md), so the image
+# carries twenty-eight files from outside nightly/. A file added to or removed from that
+# set changes six places together (plan D1,
 # docs/superpowers/plans/2026-10-29-nightly-pipeline-phase2.md):
 #   1. a COPY line below
 #   2. the Railway watch paths of the `nightly` service
@@ -59,6 +61,18 @@ COPY --chown=nightly:nightly \
     ml/src/takeit_drift_monitor.py \
     ml/src/score_components.py \
     ./ml/src/
+# The research ledger package, as `research_ledger` through the same /app/ml/src entry of
+# PYTHONPATH (its __init__ refuses any other name). Its library files only: cli.py,
+# __main__.py and README.md stay out, and nothing here imports them.
+COPY --chown=nightly:nightly \
+    ml/src/research_ledger/__init__.py \
+    ml/src/research_ledger/constants.py \
+    ml/src/research_ledger/envfiles.py \
+    ml/src/research_ledger/store.py \
+    ml/src/research_ledger/redact.py \
+    ml/src/research_ledger/ledger.py \
+    ml/src/research_ledger/registry.py \
+    ./ml/src/research_ledger/
 
 # MPLBACKEND=Agg: the plots go to files and the image has no display. MPLCONFIGDIR is a
 # writable cache directory for the in-process drift step, which imports matplotlib in the
