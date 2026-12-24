@@ -4,8 +4,8 @@ The conftest (ml/conftest.py, and its twin in scripts/) patches
 `research_ledger.store.open_store` and `research_ledger.envfiles.read_env_files`
 for the whole session and gives each test a fresh store. These tests prove that
 patching, the marker that undoes it, `ledger_fakes.offline_ledger` that does it,
-`ledger_fakes.runs` and the block's inert path. Every slug and path here is made
-up; nothing reaches R2.
+`ledger_fakes.runs`, `the_run`, `spy_on_observe_dates` and the block's inert path.
+Every slug and path here is made up; nothing reaches R2.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import ledger_fakes
@@ -280,6 +280,47 @@ def test_runs_reads_what_a_real_run_wrote(ledger_store):
 
     assert (start["run_id"], finish["run_id"]) == (run_id, run_id)
     assert (start["study"], finish["status"]) == (SLUG, "ok")
+
+
+def test_the_run_gives_the_start_and_finish_of_the_one_run(ledger_store):
+    with research_run(SLUG, params={}, declared_window=(None, None), seed=None) as run:
+        run_id = run.run_id
+
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
+
+    assert (start["run_id"], finish["run_id"]) == (run_id, run_id)
+    assert (start["study"], finish["status"]) == (SLUG, "ok")
+
+
+def test_the_run_refuses_no_run_two_runs_and_a_run_with_no_finish(ledger_store):
+    fake = ledger_store.client
+    with pytest.raises(ValueError):
+        ledger_fakes.the_run(ledger_store, SLUG)
+
+    put_run(fake, SLUG, "20261222T000000001Z-aaaaaaaa", finish=False)
+    with pytest.raises(AssertionError):
+        ledger_fakes.the_run(ledger_store, SLUG)
+
+    put_run(fake, SLUG, "20261222T000000002Z-bbbbbbbb")
+    with pytest.raises(ValueError):
+        ledger_fakes.the_run(ledger_store, SLUG)
+
+
+def test_spy_on_observe_dates_lists_what_each_call_was_given_and_the_real_method_still_runs(
+    ledger_store, monkeypatch
+):
+    seen = ledger_fakes.spy_on_observe_dates(monkeypatch)
+
+    with research_run(SLUG, params={}, declared_window=(None, None), seed=None) as run:
+        # A one-shot iterator: whatever reads it first leaves nothing for the next reader.
+        run.observe_dates(iter([date(2026, 1, 2), date(2026, 1, 5)]))
+        run.observe_dates(["2026-01-09"])
+
+    # The spy took the values out of the iterator, and the real method still got them: the
+    # window holds the days of both calls.
+    assert seen == [[date(2026, 1, 2), date(2026, 1, 5)], ["2026-01-09"]]
+    [(_, finish)] = runs(ledger_store.client, SLUG)
+    assert finish["observed_window"] == {"start": "2026-01-02", "end": "2026-01-09"}
 
 
 def test_make_store_gives_each_caller_its_own_fake():

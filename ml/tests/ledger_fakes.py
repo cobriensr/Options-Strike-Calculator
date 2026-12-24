@@ -17,11 +17,13 @@ in-memory ledger: the conftest's research ledger section (ml/conftest.py and
 scripts/conftest.py) loads this module by path, runs the session inside
 `offline_ledger` and gives each test a fresh store through its autouse
 `ledger_store` fixture. `HOLDER` is what `research_ledger.store.open_store` hands
-out. `runs` reads a fake's records back for a study's test. A test that needs the
-real `open_store` or `read_env_files` carries `@pytest.mark.real_ledger_store`.
-`spy_on_observe_all_history` counts the calls a study makes to declare its load
-undated. A test module takes the fixture as a parameter and never imports it: an
-imported one would override the conftest's autouse fixture in that module.
+out. `runs` reads a fake's records back for a study's test, and `the_run` reads the
+one run it expects. A test that needs the real `open_store` or `read_env_files`
+carries `@pytest.mark.real_ledger_store`. `spy_on_observe_all_history` counts the
+calls a study makes to declare its load undated, and `spy_on_observe_dates` lists
+the values it observed. A test module takes the fixture as a parameter and never
+imports it: an imported one would override the conftest's autouse fixture in that
+module.
 """
 
 from __future__ import annotations
@@ -274,6 +276,38 @@ def spy_on_observe_all_history(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr(Run, "observe_all_history", spy)
     return declared
+
+
+def the_run(
+    ledger_store: store.LedgerStore, study: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The start and finish records of the one run of `study` this test's ledger holds.
+
+    The test fails when the ledger holds no run of the study, more than one, or one with
+    no finish record.
+    """
+    [(start, finish)] = runs(ledger_store.client, study)
+    assert finish is not None
+    return start, finish
+
+
+def spy_on_observe_dates(monkeypatch: pytest.MonkeyPatch) -> list[list[Any]]:
+    """The values each `Run.observe_dates` call is given, in call order, running the real one.
+
+    Each call's values come back as a list, as the study passed them (dates, datetimes or
+    text). A run that also declares all history records a null window, and the record
+    cannot show which days the study observed: only the calls can.
+    """
+    seen: list[list[Any]] = []
+    real = Run.observe_dates
+
+    def spy(self: Run, values: Any) -> None:
+        values = list(values)
+        seen.append(values)
+        real(self, values)
+
+    monkeypatch.setattr(Run, "observe_dates", spy)
+    return seen
 
 
 @dataclass
