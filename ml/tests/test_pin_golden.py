@@ -2,7 +2,15 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of 3bf37ecc1, which names section 6's read
+captured from pin_analysis.py as of 22464c6f8, which stops reading the 3:00 PM
+CT close: CHECKPOINTS loses its Final snapshot, and section 5 reads each day at
+2:30 PM CT, else 2:00 PM CT, over the last 10 dates with a reading, and says
+so in its header. Against the goldens before it only section 1's Final table,
+section 2's Final row, section 5's header and rows and Plot 2's data (the
+Final point) moved: the findings, the other sections and the other plots are
+the same, and the goldens record no annotation, so where Plot 2 puts its
+labels is checked in test_pin.py. Before that commit the goldens came from
+3bf37ecc1, which names section 6's read
 times (2:30 PM CT, else 2:00 PM CT) in its subtitle and prints a regime-table
 median below 0.0001 to 4 places. Against the goldens before it only section
 6's subtitle and section 7's Gamma asymmetry cell (1.388e-17, now 0.0000)
@@ -40,9 +48,9 @@ tree's copy. Everything else it imports comes from the working tree:
 pin_fixtures (the scenarios, the synthetic days and the patched reads) and the
 utils package. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 3bf37ecc1
+    .venv/Scripts/python tests/capture_pin_goldens.py 22464c6f8
 
-Re-capture from the module at 3bf37ecc1 whenever golden_days or
+Re-capture from the module at 22464c6f8 whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
