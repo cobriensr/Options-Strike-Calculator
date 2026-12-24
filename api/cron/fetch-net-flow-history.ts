@@ -23,8 +23,9 @@
  * net-premium totals) for today and for the previous trading day (two days per
  * run) against UW's REST answer, and records the result in the `netFlowRepair`
  * metadata. When the websocket dropped ticks, a stored label stays low for the
- * rest of the day and REST's answer does not. A day whose labels are off by at
- * least 1% of its largest value trips, and the run then WRITES the repair: one
+ * rest of the day and REST's answer does not. A day on which a label is
+ * missing, or whose labels are off by at least 1% of its largest value, trips,
+ * and the run then WRITES the repair: one
  * upsert per source and day (`writeNetFlowRepair`). A missing label is
  * inserted with the `created_at` the rollup would have stamped; a differing
  * label has its `ncp`, `npp` and `net_volume` updated and its `created_at`
@@ -34,7 +35,10 @@
  * `failed`. A failed write of today's labels is checked again by tomorrow's
  * run, as that run's previous day; a failed write of the previous day's labels
  * was that day's last look, so the cron has to be run again before 23:00 CT
- * (ET midnight), and that day's `net_flow_repair_failed` alert says so. A
+ * (ET midnight), and that day's `net_flow_repair_failed` alert says so, and
+ * that build-features then has to be run for that day by hand (`?date=`),
+ * because its daily run has passed and nothing else rebuilds the day's
+ * features from the repaired labels. A
  * `net_flow_repaired` Sentry message goes out for each source and day whose
  * statement inserted or updated a row, counted from the rows it returned, so a
  * run that finds everything already written sends nothing.
@@ -479,18 +483,28 @@ function restFields(summary: RestSummary | null) {
 
 /**
  * The owner's next step for a previous-day check that did not run, in
- * `net_flow_repair_failed` and `net_flow_repair_unchecked` alike: the previous
- * day's check is that day's last look, and ET midnight is 23:00 CT.
+ * `net_flow_repair_failed` and `net_flow_repair_unchecked` alike. `date` is the
+ * previous trading day. Its check is that day's last look, and ET midnight is
+ * 23:00 CT, so the cron is run again before then. That run repairs the day's
+ * labels, but its features were built from the short ones, and nothing else
+ * rebuilds them: build-features' last daily run of today (21:45 UTC) has
+ * passed by the time the owner reads the alert (this cron runs at 21:25 UTC,
+ * 20 minutes before it), and tomorrow's daily run asks about today, never
+ * `date`. So the note ends with the one step that does: build-features with
+ * `?date=`, which builds that date at any hour and is idempotent. A rerun made
+ * in the 20 minutes before the daily run is rebuilt by it anyway; the extra run
+ * is then redundant and harmless.
  */
-const RERUN_NOTE =
-  'To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.';
+function rerunNote(date: string): string {
+  return `To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today, then run build-features with ?date=${date} (its daily run has already passed).`;
+}
 
 /**
  * A failed or skipped check's alert. A real check that FAILED on the previous
- * day ends with `RERUN_NOTE`, since nothing else will look at that day again.
- * Today's failure has no note (tomorrow's run checks today again), nor does a
- * skipped check, nor a shadow one (it writes nothing, so a rerun changes
- * nothing).
+ * day ends with `rerunNote` for that day, since nothing else will look at it
+ * again. Today's failure has no note (tomorrow's run checks today again), nor
+ * does a skipped check, nor a shadow one (it writes nothing, so a rerun
+ * changes nothing).
  */
 function problemAlert(
   kind: 'net_flow_repair_failed' | 'net_flow_repair_skipped',
@@ -502,7 +516,7 @@ function problemAlert(
   const note = shadow ? ` ${SHADOW_NOTE}` : '';
   const rerun =
     kind === 'net_flow_repair_failed' && a.day === 'previous' && !shadow
-      ? `${/[.!?]$/.test(detail) ? '' : '.'} ${RERUN_NOTE}`
+      ? `${/[.!?]$/.test(detail) ? '' : '.'} ${rerunNote(a.date)}`
       : '';
   return {
     kind,
@@ -538,8 +552,8 @@ function problemAlert(
  * run's previous day; a failed write of the previous day's labels was that
  * day's last look, so the cron has to be run again before 23:00 CT (ET
  * midnight). The `failed` alert of a real previous-day check ends with that
- * instruction (`RERUN_NOTE`); today's, a skipped check's and a shadow check's
- * do not.
+ * instruction (`rerunNote`, which also names the build-features run the rerun
+ * needs); today's, a skipped check's and a shadow check's do not.
  *
  * The one exception to `failed` is a read rejected with a `TransientDbError`,
  * a Neon blip that outlasted the read's retries: that is `neon_unavailable`
@@ -597,7 +611,9 @@ async function evaluateRepair(a: {
     neonBlip: false,
   });
   const failed = (err: unknown): RepairResult => {
-    const message = err instanceof Error ? err.message : String(err);
+    // An empty message would leave the alert reading "(previous): . To retry".
+    const message =
+      (err instanceof Error ? err.message : String(err)) || 'unknown error';
     logger.warn(
       { err, source, date, day },
       'fetch-net-flow-history: net-flow repair failed',
@@ -809,7 +825,8 @@ function sendRepairAlert(
  * the fingerprint carries no source, so the run's lost re-checks are one issue.
  * The previous day's check is that day's last look: the next run moves on to
  * its own previous day, so nothing re-checks it unless someone runs the cron
- * again (before ET midnight, which is 23:00 CT).
+ * again (before ET midnight, which is 23:00 CT), and nothing rebuilds that
+ * day's features unless someone then runs build-features for it (`rerunNote`).
  *
  * A lost shadow check is marked `(shadow)` in the text. "Stays as its own run
  * left it" is true of a real check's `flow_data` rows only: a shadow check
@@ -834,7 +851,7 @@ function sendUncheckedAlert(
       ? ''
       : ` A shadow check reads and writes no flow_data, so for ${shadowed.join(', ')} only the report is missing.`;
   Sentry.captureMessage(
-    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} ${RERUN_NOTE}`,
+    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} ${rerunNote(date)}`,
     {
       level: 'warning',
       tags: {

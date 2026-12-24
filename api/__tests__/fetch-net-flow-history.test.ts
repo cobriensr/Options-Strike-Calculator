@@ -353,6 +353,17 @@ function alertContext(
 }
 
 /**
+ * The owner's next step after a previous-day check that did not run, written
+ * out here so a change to the sentence cannot pass by changing the cron and
+ * this file together: run the cron again, then rebuild that day's features,
+ * because build-features' daily run of the day has passed by then and
+ * tomorrow's run looks at tomorrow's previous day, not at `date`.
+ */
+function rerunNote(date: string): string {
+  return `To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today, then run build-features with ?date=${date} (its daily run has already passed).`;
+}
+
+/**
  * The one message per run for previous-day checks that Neon cost, as
  * `captureMessage` receives it: the text, then the context. `lost` is in
  * `NET_FLOW_SOURCES` order; the `source` tag joins it with `,`, the text with
@@ -383,7 +394,7 @@ function uncheckedAlert(
       ? ''
       : ` A shadow check reads and writes no flow_data, so for ${shadowed.join(', ')} only the report is missing.`;
   return [
-    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+    `net-flow repair: the next-day re-check of ${date} did not run for ${names}: Neon unavailable.${stays}${note} ${rerunNote(date)}`,
     {
       level: 'warning',
       tags: {
@@ -1242,7 +1253,7 @@ describe('fetch-net-flow-history', () => {
         expect(repairAlerts()).toHaveLength(1);
         // Written out, so a change to the shadow mark cannot pass by changing the helper too.
         expect(text).toBe(
-          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spx_flow (shadow): Neon unavailable. A shadow check reads and writes no flow_data, so for spx_flow only the report is missing. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spx_flow (shadow): Neon unavailable. A shadow check reads and writes no flow_data, so for spx_flow only the report is missing. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today, then run build-features with ?date=${PREVIOUS} (its daily run has already passed).`,
         );
         expect(text).not.toContain('stays as its own run left it');
         expect(context).toMatchObject({ tags: { source: 'spx_flow' } });
@@ -1260,12 +1271,29 @@ describe('fetch-net-flow-history', () => {
         const [text, context] = repairAlerts()[0] ?? [];
         expect(repairAlerts()).toHaveLength(1);
         expect(text).toBe(
-          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spy_flow, qqq_flow, spx_flow (shadow): Neon unavailable. ${PREVIOUS} stays as its own run left it for spy_flow, qqq_flow. A shadow check reads and writes no flow_data, so for spx_flow only the report is missing. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spy_flow, qqq_flow, spx_flow (shadow): Neon unavailable. ${PREVIOUS} stays as its own run left it for spy_flow, qqq_flow. A shadow check reads and writes no flow_data, so for spx_flow only the report is missing. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today, then run build-features with ?date=${PREVIOUS} (its daily run has already passed).`,
         );
         // The tag names the sources only; the mark is in the text.
         expect(context).toMatchObject({
           tags: { source: 'spy_flow,qqq_flow,spx_flow' },
         });
+      });
+
+      it('on a Monday, the unchecked message names the previous trading day (Friday) to rebuild', async () => {
+        const FRIDAY = '2026-12-11';
+        setUpDay('2026-12-14', new Date('2026-12-14T22:00:00Z'));
+        mockReadWs.mockRejectedValueOnce(
+          new TransientDbError(new Error('fetch failed')),
+        );
+
+        await runCron();
+
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert(['spy_flow', 'qqq_flow', 'spx_flow'], FRIDAY),
+        ]);
+        expect(repairAlerts()[0]?.[0]).toContain(
+          `then run build-features with ?date=${FRIDAY} (its daily run has already passed).`,
+        );
       });
 
       it('past its start, a lost spx_flow re-check is a real one and carries no shadow mark', async () => {
@@ -1282,7 +1310,7 @@ describe('fetch-net-flow-history', () => {
           uncheckedAlert(['spy_flow', 'qqq_flow', 'spx_flow'], PREVIOUS, []),
         ]);
         expect(text).toBe(
-          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spy_flow, qqq_flow, spx_flow: Neon unavailable. ${PREVIOUS} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.`,
+          `net-flow repair: the next-day re-check of ${PREVIOUS} did not run for spy_flow, qqq_flow, spx_flow: Neon unavailable. ${PREVIOUS} stays as its own run left it. To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today, then run build-features with ?date=${PREVIOUS} (its daily run has already passed).`,
         );
         expect(text).not.toContain('shadow');
       });
@@ -2628,11 +2656,13 @@ describe('fetch-net-flow-history', () => {
 
     // A failed check of the previous day was that day's last look: the next
     // run moves on to its own previous day. So the alert says how to try again,
-    // in the words of `net_flow_repair_unchecked`. Written out here so a change
-    // to the sentence cannot pass by changing the cron and this file together.
+    // in the words of `net_flow_repair_unchecked`: run the cron again, then
+    // rebuild that day's features by hand, since build-features' daily run has
+    // passed by the time the owner reads the alert (`rerunNote`, written out
+    // above so a change to the sentence cannot pass by changing the cron and
+    // this file together).
     describe('the rerun sentence on a failed previous-day check', () => {
-      const RERUN =
-        'To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today.';
+      const RERUN = rerunNote(PREVIOUS);
 
       it('a rejected previous-day write on a real source ends the alert with it', async () => {
         setUpDay(TODAY, AFTER_CLOSE);
@@ -2708,6 +2738,44 @@ describe('fetch-net-flow-history', () => {
         expect(repairAlerts()[0]?.[0]).toBe(
           `net-flow repair failed qqq_flow ${PREVIOUS} (previous): write rejected. ${RERUN}`,
         );
+      });
+
+      it('a rejection with an empty message still says what failed', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        primeQqqPreviousTrip();
+        mockWrite.mockRejectedValue(new Error(''));
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(repairAlerts()[0]?.[0]).toBe(
+          `net-flow repair failed qqq_flow ${PREVIOUS} (previous): unknown error. ${RERUN}`,
+        );
+        // The report's own `error` field is no emptier than the alert.
+        expect(json.netFlowRepair.qqq_flow.previous).toMatchObject({
+          outcome: 'failed',
+          error: 'unknown error',
+        });
+      });
+
+      it('names the previous trading day, not the previous calendar day, to rebuild', async () => {
+        // Monday 2026-12-14: the previous trading day is Friday 2026-12-11.
+        const MONDAY = '2026-12-14';
+        const FRIDAY = '2026-12-11';
+        setUpDay(MONDAY, new Date('2026-12-14T22:00:00Z'));
+        answerByTicker(FRIDAY, { SPY: new Error('UW API 502: bad gateway') }, [
+          restTick(FRIDAY, healthyIso(FRIDAY)),
+        ]);
+
+        await runCron();
+
+        expect(repairAlerts()).toEqual([
+          [
+            `net-flow repair failed spy_flow ${FRIDAY} (previous): REST fetch failed. ${rerunNote(FRIDAY)}`,
+            alertContext('net_flow_repair_failed', 'spy_flow', 'previous'),
+          ],
+        ]);
+        expect(repairAlerts()[0]?.[0]).toContain(`?date=${FRIDAY}`);
       });
 
       it("a failed check of today's labels has no rerun sentence: tomorrow's run checks it again", async () => {
