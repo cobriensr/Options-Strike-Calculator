@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-23T11:08:49+00:00",
+  "generated_at": "2026-12-24T22:01:12+00:00",
   "dataset": {
     "total_days": 160,
     "labeled_days": 22,
@@ -709,69 +709,93 @@
       "peak_gamma": {
         "avg_distance": 13.6,
         "median_distance": 9.4,
-        "within_10": 0.517,
-        "within_20": 0.776,
-        "n_days": 143
+        "within_10": 0.514,
+        "within_20": 0.778,
+        "n_days": 144
       },
       "pos_peak": {
-        "avg_distance": 30.8,
+        "avg_distance": 30.7,
         "median_distance": 14.3,
-        "within_10": 0.371,
-        "within_20": 0.601,
-        "n_days": 143
+        "within_10": 0.368,
+        "within_20": 0.604,
+        "n_days": 144
       },
       "pos_centroid": {
-        "avg_distance": 32.3,
+        "avg_distance": 32.2,
         "median_distance": 16.5,
-        "within_10": 0.35,
-        "within_20": 0.566,
-        "n_days": 143
+        "within_10": 0.347,
+        "within_20": 0.569,
+        "n_days": 144
       },
       "prox_centroid": {
         "avg_distance": 10.1,
         "median_distance": 7.3,
-        "within_10": 0.636,
-        "within_20": 0.853,
-        "n_days": 143
+        "within_10": 0.632,
+        "within_20": 0.854,
+        "n_days": 144
       },
       "charm_centroid": {
         "avg_distance": 10.1,
-        "median_distance": 6.9,
-        "within_10": 0.643,
-        "within_20": 0.86,
-        "n_days": 143
+        "median_distance": 7.1,
+        "within_10": 0.639,
+        "within_20": 0.861,
+        "n_days": 144
       },
       "gamma_centroid": {
         "avg_distance": 11.7,
         "median_distance": 8.8,
-        "within_10": 0.545,
-        "within_20": 0.832,
-        "n_days": 143
+        "within_10": 0.542,
+        "within_20": 0.833,
+        "n_days": 144
       },
       "spxw_max_pain": {
-        "avg_distance": 77.3,
-        "median_distance": 60.4,
-        "within_10": 0.084,
-        "within_20": 0.182,
-        "n_days": 143
+        "avg_distance": 77.5,
+        "median_distance": 60.8,
+        "within_10": 0.083,
+        "within_20": 0.181,
+        "n_days": 144
       },
       "spxw_oi_pin": {
-        "avg_distance": 118.7,
-        "median_distance": 120.8,
+        "avg_distance": 119.1,
+        "median_distance": 121.3,
         "within_10": 0.028,
         "within_20": 0.056,
-        "n_days": 143
+        "n_days": 144
       },
       "spxw_oi_centroid": {
-        "avg_distance": 16.5,
-        "median_distance": 12.5,
-        "within_10": 0.399,
-        "within_20": 0.685,
-        "n_days": 143
+        "avg_distance": 16.6,
+        "median_distance": 12.6,
+        "within_10": 0.396,
+        "within_20": 0.681,
+        "n_days": 144
       }
     },
+    "snapshot_price_baseline": {
+      "avg_distance": 10.2,
+      "median_distance": 7.3,
+      "within_10": 0.618,
+      "within_20": 0.854,
+      "n_days": 144
+    },
+    "prox_centroid_vs_snapshot_price": {
+      "n_days": 144,
+      "mean_diff": -0.09,
+      "ci95": [
+        -0.18,
+        -0.02
+      ],
+      "hl_estimate": -0.04,
+      "wilcoxon_p": 0.1311,
+      "tied_days": 0,
+      "within_10_days": {
+        "prox_centroid": 91,
+        "snapshot_price": 89
+      },
+      "mcnemar_p": 0.5,
+      "verdict": "no_better"
+    },
     "asymmetry_correlation": null,
-    "n_days": 184
+    "n_days": 218
   },
   "flow_eda": {
     "n_rows_total": 622,
