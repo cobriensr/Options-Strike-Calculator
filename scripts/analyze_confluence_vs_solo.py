@@ -92,8 +92,7 @@ OUT_DIR = ROOT / 'docs' / 'tmp'
 
 # The run log (ml/src/research_ledger) records every run of this script. enrich_interval_ba_outcomes
 # (imported above) already puts ml/src first on sys.path; this append keeps research_ledger
-# importable if that ever changes, and never goes first, so a module of ml/src cannot shadow one of
-# this folder's.
+# importable if that ever changes.
 ML_SRC = ROOT / 'ml' / 'src'
 if str(ML_SRC) not in sys.path:
     sys.path.append(str(ML_SRC))
