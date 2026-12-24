@@ -360,9 +360,9 @@ export function netAddedPaths(base, tip, env) {
  * of the tip counts as added. Any other git failure, such as a remote with no
  * main here, is a GitError: unlike private-content.mjs's `resetBase`, which
  * returns '' because its answer is only advice, this one decides what is
- * checked, so it fails closed. It picks the same refs as `resetBase`; they are
- * not shared because that function is private to the module that imports this
- * one.
+ * checked, so it fails closed. It picks the same refs as `resetBase`; the
+ * choice is copied, not shared: `resetBase` is private to private-content.mjs,
+ * which imports this module, so importing it back would make a cycle.
  *
  * Why the merge base and not the remote's old tip itself, when the remote has
  * moved on: the tip would list the files the remote deleted since the branch

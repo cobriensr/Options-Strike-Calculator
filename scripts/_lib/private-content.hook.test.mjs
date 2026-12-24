@@ -3,16 +3,18 @@
 /**
  * The private-content step of .githooks/pre-commit, through real git: a scratch
  * repo wired to this repo's real hook by an absolute core.hooksPath, with
- * scripts/_lib/private-content.mjs and the git-run.mjs it imports copied in
- * (the step runs only where private-content.mjs exists, which is why no other
- * hook test is touched by it). The step also warns when the push scan is not
- * registered, or is registered with another command or with no local
- * `enabled = true`, so every repo here registers it as scripts/README.md says
- * and has an origin/main that holds that README, where the step reads the
- * expected command (the repo's HEAD, until a case moves origin/main).
+ * scripts/_lib/private-content.mjs and the git-run.mjs and ignored-adds.mjs it
+ * imports copied in (the step runs only where private-content.mjs exists,
+ * which is why no other hook test is touched by it). The step also warns when
+ * the push scan is not registered, or is registered with another command or
+ * with no local `enabled = true`, so every repo here registers it as
+ * scripts/README.md says and has an origin/main that holds that README, where
+ * the step reads the expected command (the repo's HEAD, until a case moves
+ * origin/main).
  *
  * The push scan, through real git pushes: a scratch main folder, on main, holds
- * copies of the wrapper, the scanner and git-run.mjs, committed and pushed to a
+ * copies of the wrapper, the scanner and the two modules it imports,
+ * committed and pushed to a
  * bare remote, so that origin/main holds them: the registered command and the
  * wrapper read them from there. The entry is registered with the setup lines of
  * scripts/README.md, read from the file, and core.hooksPath names the folder's
@@ -58,7 +60,7 @@ const ROOT = process.cwd();
 const HOOKS_DIR = path.join(ROOT, '.githooks').replaceAll('\\', '/');
 /** A native path with forward slashes, the form sh and git take on every platform. */
 const slashed = (folder) => folder.replaceAll('\\', '/');
-const SCRIPTS = ['private-content.mjs', 'git-run.mjs'];
+const SCRIPTS = ['private-content.mjs', 'git-run.mjs', 'ignored-adds.mjs'];
 const WRAPPER = 'private-content-push.sh';
 /** The scan files as the scratch repos hold them, relative to the repo root. */
 const SCAN_FILE_PATHS = [
@@ -1248,8 +1250,12 @@ describe('git push through the push scan', () => {
    * pushes from the main folder itself uses `main`.
    * `mainName` is the main folder's name, for the case that needs a letter
    * whose case is known: the temp folder's random suffix may have none.
+   * `seed(main)` makes more commits in the main folder after the scan files'
+   * commit, before the push that publishes them: they are origin's history,
+   * which no scan reads (rule C's cases seed a file that was force-added
+   * before its rule, and the rule).
    */
-  function makePushRepo({ mainName = 'work' } = {}) {
+  function makePushRepo({ mainName = 'work', seed } = {}) {
     const parent = makeTempDir('private-content-push-');
     const main = path.join(parent, mainName);
     const repo = path.join(parent, 'push');
@@ -1271,6 +1277,7 @@ describe('git push through the push scan', () => {
     }
     git(main, '--literal-pathspecs', 'add', '--', ...SCAN_FILE_PATHS);
     git(main, 'commit', '-q', '-m', 'the scan files');
+    seed?.(main);
     const published = git(main, 'rev-parse', 'HEAD');
     git(parent, 'init', '--bare', '-q', '-b', 'main', 'remote.git');
     git(main, 'remote', 'add', 'origin', remote);
@@ -2625,6 +2632,249 @@ describe('git push through the push scan', () => {
       expect(result.stderr).toContain(
         "fatal: the test's git fails on core.hooksPath",
       );
+    });
+  });
+
+  // Rule C refuses a pushed file that the pushed tip's own .gitignore rules
+  // match: only `git add -f` gets one into a commit. Origin's history is
+  // seeded before the push that publishes it, which no scan reads.
+  describe('rule C: ignored files', () => {
+    /**
+     * A commit of `files` (name to text) staged with `git add -f`: the way an
+     * ignored file gets in, and also the only way to stage a change to a
+     * tracked file under an ignored folder (a plain `git add` refuses it).
+     */
+    const commitForced = (repo, files, message = 'force-added') => {
+      for (const [file, body] of Object.entries(files)) write(repo, file, body);
+      git(
+        repo,
+        '--literal-pathspecs',
+        'add',
+        '-f',
+        '--',
+        ...Object.keys(files),
+      );
+      git(repo, 'commit', '-q', '-m', message);
+      return git(repo, 'rev-parse', 'HEAD');
+    };
+    /** The rule `secret/`, as origin's history holds it. */
+    const seedRule = (main) =>
+      commitFile(main, '.gitignore', 'secret/\n', 'the rule');
+    /** A file that was added before its rule existed, then the rule. */
+    const seedFileThenRule = (main) => {
+      commitFile(main, 'secret/a.txt', 'secret\n', 'the file');
+      seedRule(main);
+    };
+    const refusedC = (result, repo) => ({
+      status: result.status,
+      blocked: result.stderr.includes('private-content: push blocked'),
+      ruleC: result.stderr.includes('rule C: ignored by .gitignore'),
+      sent: remoteHas(repo, 'refs/heads/topic'),
+    });
+    const REFUSED = { status: 1, blocked: true, ruleC: true, sent: false };
+
+    it('refuses a force-added ignored file, names the file and the rule, and lets the push through once the file is taken out and the commit amended', () => {
+      const { repo, published } = makePushRepo({ seed: seedRule });
+      branch(repo, 'topic', published);
+      const tip = commitForced(repo, {
+        'secret/a.txt': 'secret\n',
+        'src/ok.txt': 'ok\n',
+      });
+
+      const refusal = push(repo, ['origin', 'topic']);
+
+      expect(refusedC(refusal, repo)).toEqual(REFUSED);
+      expect(refusal.stderr).toContain(
+        `${short(tip)} secret/a.txt  rule C: ignored by .gitignore (secret/)`,
+      );
+      expect(refusal.stderr).toContain('1 ignored file found');
+      expect(refusal.stderr).toContain(
+        'git rm --cached secret/a.txt, then git commit --amend --no-edit',
+      );
+      expect(refusal.stderr).not.toContain('private value');
+
+      // The advice, followed: the file leaves the commit, the rest stays.
+      git(repo, 'rm', '-q', '--cached', '--', 'secret/a.txt');
+      git(repo, 'commit', '-q', '--amend', '--no-edit');
+      const retry = push(repo, ['origin', 'topic']);
+
+      expect(retry.status).toBe(0);
+      expect(retry.stderr).toBe('');
+      expect(remoteHas(repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it('refuses a rename into an ignored folder', () => {
+      const body = Array.from({ length: 20 }, (_, i) => `line ${i}\n`).join('');
+      const { repo, published } = makePushRepo({
+        seed: (main) => {
+          seedRule(main);
+          commitFile(main, 'public/a.txt', body, 'a public file');
+        },
+      });
+      branch(repo, 'topic', published);
+      mkdirSync(path.join(repo, 'secret'));
+      git(repo, 'mv', 'public/a.txt', 'secret/a.txt');
+      git(repo, 'commit', '-q', '-m', 'rename it into the ignored folder');
+      const tip = git(repo, 'rev-parse', 'HEAD');
+
+      const result = push(repo, ['origin', 'topic']);
+
+      expect(refusedC(result, repo)).toEqual(REFUSED);
+      expect(result.stderr).toContain(`${short(tip)} secret/a.txt  rule C`);
+    });
+
+    it('refuses a file added and deleted in one push, naming the commit that adds it, and the advice of a reset gets the push through', () => {
+      const { repo, published } = makePushRepo({ seed: seedRule });
+      branch(repo, 'topic', published);
+      const added = commitForced(repo, { 'secret/a.txt': 'secret\n' });
+      git(repo, 'rm', '-q', '--', 'secret/a.txt');
+      write(repo, 'src/ok.txt', 'ok\n');
+      git(repo, '--literal-pathspecs', 'add', '--', 'src/ok.txt');
+      git(repo, 'commit', '-q', '-m', 'deletes it');
+
+      const refusal = push(repo, ['origin', 'topic']);
+
+      expect(refusedC(refusal, repo)).toEqual(REFUSED);
+      expect(refusal.stderr).toContain(`${short(added)} secret/a.txt  rule C`);
+      expect(refusal.stderr).toContain(`git reset --soft ${published}`);
+
+      // The advice, followed: the file is gone from the index already.
+      git(repo, 'reset', '-q', '--soft', published);
+      git(repo, 'commit', '-q', '-m', 'the change, without the file');
+      const retry = push(repo, ['origin', 'topic']);
+
+      expect(retry.status).toBe(0);
+      expect(retry.stderr).toBe('');
+    });
+
+    it('refuses a merge that keeps an ignored file the other side deleted: the net change shows it', () => {
+      const { repo, main, published } = makePushRepo({
+        seed: seedFileThenRule,
+      });
+      branch(repo, 'topic', published);
+      commitForced(repo, { 'secret/a.txt': 'changed\n' }, 'modify it');
+      // Origin's main untracks the file: its own push adds nothing.
+      git(main, 'rm', '-q', '--cached', '--', 'secret/a.txt');
+      git(main, 'commit', '-q', '-m', 'untrack it');
+      const untracked = push(main, ['origin', 'main']);
+      expect(untracked.status).toBe(0);
+      expect(untracked.stderr).toBe('');
+      // The merge conflicts (modified here, deleted there); keep the file.
+      expect(
+        run(repo, 'git', ['merge', '--no-edit', 'origin/main']).status,
+      ).toBe(1);
+      git(repo, '--literal-pathspecs', 'add', '-f', '--', 'secret/a.txt');
+      git(repo, 'commit', '-q', '--no-edit');
+      const merge = git(repo, 'rev-parse', 'HEAD');
+
+      const result = push(repo, ['origin', 'topic']);
+
+      expect(refusedC(result, repo)).toEqual(REFUSED);
+      expect(result.stderr).toContain(`${short(merge)} secret/a.txt  rule C`);
+    });
+
+    it('passes a ! rule under a file-pattern rule in the same push', () => {
+      const { repo, published } = makePushRepo({
+        seed: (main) => commitFile(main, '.gitignore', '*.parquet\n', 'rule'),
+      });
+      branch(repo, 'topic', published);
+      write(repo, '.gitignore', '*.parquet\n!keep.parquet\n');
+      write(repo, 'keep.parquet', 'x\n');
+      git(
+        repo,
+        '--literal-pathspecs',
+        'add',
+        '--',
+        '.gitignore',
+        'keep.parquet',
+      );
+      git(repo, 'commit', '-q', '-m', 'opt the file in');
+
+      const result = push(repo, ['origin', 'topic']);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it('refuses a file under a folder rule that a ! rule in the same push names, and gives the folder advice', () => {
+      const { repo, published } = makePushRepo({ seed: seedRule });
+      branch(repo, 'topic', published);
+      write(repo, '.gitignore', 'secret/\n!secret/keep.md\n');
+      git(repo, '--literal-pathspecs', 'add', '--', '.gitignore');
+      commitForced(repo, { 'secret/keep.md': 'keep\n' });
+
+      const result = push(repo, ['origin', 'topic']);
+
+      expect(refusedC(result, repo)).toEqual(REFUSED);
+      expect(result.stderr).toContain('secret/keep.md  rule C');
+      expect(result.stderr).toContain(
+        'move the file out of the folder, or rewrite the rules so that no folder above it is excluded',
+      );
+      expect(result.stderr).not.toContain('add a ! rule');
+    });
+
+    it('passes a branch cut before the remote untracked an ignored file, pushed to a new branch name', () => {
+      const { repo, main, published } = makePushRepo({
+        seed: seedFileThenRule,
+      });
+      branch(repo, 'old', published);
+      git(main, 'rm', '-q', '--cached', '--', 'secret/a.txt');
+      git(main, 'commit', '-q', '-m', 'untrack it');
+      expect(push(main, ['origin', 'main']).status).toBe(0);
+      commitFile(repo, 'src/ok.txt', 'ok\n');
+
+      const result = push(repo, ['origin', 'old:refs/heads/fresh']);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(repo, 'refs/heads/fresh')).toBe(true);
+    });
+
+    it('refuses an orphan branch that adds an ignored file, and passes one that does not', () => {
+      const { repo } = makePushRepo();
+      git(repo, 'switch', '-q', '--orphan', 'topic');
+      commitForced(repo, {
+        '.gitignore': 'secret/\n',
+        'a.txt': 'a\n',
+        'secret/a.txt': 'secret\n',
+      });
+
+      const refusal = push(repo, ['origin', 'topic']);
+
+      expect(refusedC(refusal, repo)).toEqual(REFUSED);
+      expect(refusal.stderr).toContain('secret/a.txt  rule C');
+      // Only that file: the root commit adds the rule and a.txt too.
+      expect(refusal.stderr).toContain('1 ignored file found');
+
+      git(repo, 'rm', '-q', '--cached', '--', 'secret/a.txt');
+      git(repo, 'commit', '-q', '--amend', '--no-edit');
+      const retry = push(repo, ['origin', 'topic']);
+
+      expect(retry.status).toBe(0);
+      expect(retry.stderr).toBe('');
+    });
+
+    it('passes a modified ignored file', () => {
+      const { repo, published } = makePushRepo({ seed: seedFileThenRule });
+      branch(repo, 'topic', published);
+      commitForced(repo, { 'secret/a.txt': 'changed\n' }, 'modify it');
+
+      const result = push(repo, ['origin', 'topic']);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(repo, 'refs/heads/topic')).toBe(true);
+    });
+
+    it('passes a new branch name for a commit that the remote already has, whatever its tree holds', () => {
+      const { repo, published } = makePushRepo({ seed: seedFileThenRule });
+
+      const result = push(repo, ['origin', `${published}:refs/heads/alias`]);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(repo, 'refs/heads/alias')).toBe(true);
     });
   });
 });

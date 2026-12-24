@@ -3,7 +3,9 @@
  * home-folder path (Rule A) or a Claude Code session or agent id that names a
  * transcript on this machine (Rule B). The repo is public and the `.claude/`
  * tooling is (or will be) tracked in it, so one pasted path or id would publish
- * it for good.
+ * it for good. A push is also refused for a file that the repo's own
+ * `.gitignore` rules match (Rule C, push mode only): only `git add -f` gets one
+ * into a commit, and what a push sends is public.
  *
  *   node scripts/_lib/private-content.mjs               scan the staged diff
  *   node scripts/_lib/private-content.mjs --files <p>…  scan whole files
@@ -91,6 +93,28 @@
  * another branch, a tag or a commit expression, the remedy first says what to
  * check out (the branch) or create (a branch on the commit).
  *
+ * Rule C, the ignored file (ignored-adds.mjs does the git work; its header says
+ * which rules count and what they depend on). It refuses a push whose commits
+ * add a file that the `.gitignore` files of the pushed tip match, in two
+ * checks that share one question to git:
+ *  - each commit's added, copied and renamed names (the name call above), so a
+ *    file added and deleted inside one push is still refused: the commit that
+ *    adds it is published;
+ *  - the net change, the files the tip has and the merge base of the tip and
+ *    the remote's old commit lacks, for the one case a commit's own names
+ *    cannot show: a merge that keeps a file the other side deleted. For a new
+ *    ref the base is the merge base with `<remote>/main`, and when the
+ *    histories share nothing, the empty tree.
+ * A file that is only modified is on neither list, so a tracked file that a
+ * rule matches can still change. A push with no new commits publishes no new
+ * content and gets no rule C finding. A failure of rule C's git calls, in a
+ * temporary folder or in an answer it cannot read, refuses the push and says
+ * so. The finding is printed as `<short sha> <file>  rule C: ignored by
+ * <.gitignore> (<pattern>)`; the remedy first keeps the file private (take it
+ * out of the commits), then, by kind of rule, says to opt it in with a `!`
+ * rule in the same push, or, where a folder above it is excluded and no `!`
+ * rule can reach it, to move it or rewrite the rules.
+ *
  * Limits. A clean pass is not more than this:
  *  - Prompt, task and tool-use ids are not checked: they name no file on disk.
  *  - An id whose transcript Claude Code has already cleaned up passes.
@@ -126,18 +150,31 @@
  *    `binary` in .gitattributes, which also means its content is not read.
  *  - Merges are read through git's remerge diff. A change in which file names
  *    a merge lists would only narrow what the push scan sees.
+ *  - Rule C matches a path as a file, with the rules of the pushed tip alone,
+ *    and case-sensitively (ignored-adds.mjs lists its other limits). A file
+ *    that is public already passes though a rule matches it: only the files a
+ *    push adds are checked. Its net check can refuse a file that `origin/main`
+ *    gained since the fork point when a rebased branch is force-pushed to its
+ *    own remote branch (the base is then the old fork point): that errs toward
+ *    refusing.
  *
- * Node builtins and git-run.mjs only: the hook runs this in worktrees with no
- * node_modules.
+ * Node builtins, git-run.mjs and ignored-adds.mjs only: the hook runs this in
+ * worktrees with no node_modules, and the push scan from a temporary copy of
+ * the files on SCAN_FILES in .githooks/private-content-push.sh.
  */
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git, GitError, hasCommit } from './git-run.mjs';
+import { ignoredPaths, netAddedPaths, netBase } from './ignored-adds.mjs';
 
 /** How many findings a block lists before it says how many more there were. */
 const MAX_SHOWN = 50;
+
+/** An error's message, or the text of a thrown value that is no Error. */
+const messageOf = (error) =>
+  error instanceof Error ? error.message : String(error);
 
 /** Files git keeps in its dir while it replays commits (step 1 of the hook). */
 const REPLAY_MARKERS = [
@@ -864,6 +901,85 @@ function checkoutStep(localRef, localSha) {
   return `These commits are ${localRef}, not a checked-out branch: put a branch on them first (git switch -c <new-branch> ${localSha}). `;
 }
 
+/** How many ignored files a remedy names one by one, before it says how many there are. */
+const MAX_NAMED = 5;
+
+/** `word` as one shell word: as it is when it needs no quoting. */
+const shellWord = (word) =>
+  /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+
+/**
+ * The command that takes the rule C files out of the index, by the names a
+ * report prints (`shown`: a file named after a real id is never spelled out), or
+ * how many there are when the list would be long.
+ */
+function removeFromIndex(ignored) {
+  const files = [...new Set(ignored.map(({ shown }) => shown))];
+  return files.length <= MAX_NAMED
+    ? `git rm --cached ${files.map(shellWord).join(' ')}`
+    : `git rm --cached for each of the ${files.length} ignored files`;
+}
+
+/**
+ * Rule C's last two remedies, after the one that keeps the file private: for a
+ * file that a file-pattern rule excludes, a `!` rule in the same push, and for
+ * one under an excluded folder, where no `!` rule can reach it, moving it or
+ * rewriting the rules. Each only when a finding needs it.
+ */
+const RE_INCLUDE_ADVICE =
+  'If a file really belongs in the repo and a file-pattern rule (such as **/*.parquet) matches it, add a ! rule for it below the rule that matches it, in the same push.';
+const FOLDER_ADVICE =
+  'A file in an excluded folder cannot be re-included by a ! rule, because git does not look inside an excluded folder: move the file out of the folder, or rewrite the rules so that no folder above it is excluded. `dir/*` plus `!dir/file` re-includes a file one level down; each level below that needs its own `!dir/sub/` and `dir/sub/*`.';
+
+/**
+ * The advice that follows the rewrite, one line each: rule C's `!` rule and
+ * folder advice; '' for no rule C finding.
+ */
+function ignoredAdvice(ignored) {
+  return [
+    ...(ignored.some(({ folderRule }) => !folderRule)
+      ? [RE_INCLUDE_ADVICE]
+      : []),
+    ...(ignored.some(({ folderRule }) => folderRule) ? [FOLDER_ADVICE] : []),
+  ]
+    .map((text) => `\n${text}`)
+    .join('');
+}
+
+/**
+ * How to rewrite the commits: amend when only the last one is affected, else
+ * reset to the commit the push starts from (`base`, by id; '' when git cannot
+ * say) and commit again. A private value (rule A or B) is changed ahead of the
+ * commit, a rule C file is taken out of the index first.
+ */
+function rewriteAdvice({ ignored, hasPrivate, tipOnly, base }) {
+  const removal = ignored.length === 0 ? '' : removeFromIndex(ignored);
+  const madeUp = hasPrivate ? ` ${MADE_UP}` : '';
+  if (tipOnly) {
+    if (!hasPrivate) {
+      return `Only the last commit is affected: ${removal}, then git commit --amend --no-edit, then push again.`;
+    }
+    const first = removal === '' ? '' : `${removal}, then `;
+    return `Only the last commit is affected: ${first}amend it (git commit --amend)${madeUp}, then push again.`;
+  }
+  const reset =
+    base === ''
+      ? 'git reset --soft to the last commit the remote already has'
+      : `git reset --soft ${base}`;
+  // The reset puts the tip's files in the index: one that a later commit of the
+  // push deleted is not there to remove.
+  const remove =
+    removal === ''
+      ? ''
+      : `${removal} (leave out a file that the last commit no longer has), then `;
+  const pushAgain = base === '' ? '.' : ', then push again.';
+  const notEnough =
+    removal === ''
+      ? ''
+      : ' A later commit that deletes the file is not enough: the commit that adds it is still published.';
+  return `Change those commits before pushing: ${reset}, then ${remove}commit again${madeUp}${pushAgain}${notEnough}`;
+}
+
 /** What to change, for the findings of one ref. */
 function pushRemedy({
   findings,
@@ -875,13 +991,17 @@ function pushRemedy({
   remoteHere,
 }) {
   const step = checkoutStep(localRef, localSha);
-  if (findings.every(({ sha }) => sha === tip)) {
-    return `${step}Only the last commit is affected: amend it (git commit --amend) ${MADE_UP}, then push again.`;
-  }
-  const base = resetBase(remote, localSha, remoteSha, remoteHere);
-  return base === ''
-    ? `${step}Change those commits before pushing: git reset --soft to the last commit the remote already has, then commit again ${MADE_UP}.`
-    : `${step}Change those commits before pushing: git reset --soft ${base}, then commit again ${MADE_UP}, then push again.`;
+  const ignored = findings.filter(({ rule }) => rule === 'C');
+  const tipOnly = findings.every(({ sha }) => sha === tip);
+  const base = tipOnly
+    ? ''
+    : resetBase(remote, localSha, remoteSha, remoteHere);
+  return `${step}${rewriteAdvice({
+    ignored,
+    hasPrivate: ignored.length < findings.length,
+    tipOnly,
+    base,
+  })}${ignoredAdvice(ignored)}`;
 }
 
 /**
@@ -907,6 +1027,109 @@ function pushedCommits(remote, { localSha, remoteSha }) {
     .filter((line) => line !== '')
     .map((line) => line.split(' '));
   return { listed, range, remoteHere };
+}
+
+/**
+ * The names a push's commits add, copy or rename to (PUSH_NAME_ARGS), by commit
+ * id: the name call of `scanPushedRef`, which rule C reads too.
+ *
+ * @param {string[]} range What follows PUSH_NAME_ARGS: the tip, `^<remote sha>`,
+ *   `--not --remotes=<remote>` and `--`, as `pushedCommits` builds it.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {Map<string, string[]>}
+ */
+export function pushedNames(range, env) {
+  return parsePushNames(git([...PUSH_NAME_ARGS, ...range], env));
+}
+
+/** `text` with what the scanner finds in it masked: a path or a rule can hold an id. */
+const maskedWith = (text, scanner) => maskedText(text, scanner.scanLine(text));
+
+/**
+ * The rule C findings of a push, as `{ sha, file, shown, line: null, rule: 'C',
+ * masked, source, folderRule }`: a file that the `.gitignore` files of the
+ * pushed tip match. `masked` is the matching pattern and `source` the
+ * `.gitignore` it is in, both as `shown` is: with a transcript id masked, so a
+ * report never prints one. `folderRule` is true when no `!` rule could
+ * re-include the file, because a folder above it is excluded. Two kinds:
+ *  - one for each commit that adds the file (an added, copied or renamed name
+ *    in `names`, so a file added and deleted in one push is still found: that
+ *    commit is published);
+ *  - one for each file the tip has and `base` lacks (`netAddedPaths`) that no
+ *    commit's finding names, at the tip: a merge that keeps a file the other
+ *    side deleted adds nothing per commit, and the tip still holds it.
+ * A modified file is on neither list, so a file that is public already can
+ * change.
+ *
+ * One `ignoredPaths` call, over every candidate once, and none when there are
+ * none. Throws what `netAddedPaths` and `ignoredPaths` throw: the caller must
+ * refuse the push on any throw.
+ *
+ * @param {object} push
+ * @param {Map<string, string[]>} push.names `pushedNames` of the commits sent.
+ * @param {string} push.tip The pushed tip, by id.
+ * @param {string} push.base What `netBase` gives for this push.
+ * @param {NodeJS.ProcessEnv} push.env
+ * @param {ReturnType<typeof createScanner>} push.scanner
+ */
+export function ruleCFindings({ names, tip, base, env, scanner }) {
+  const netAdded = netAddedPaths(base, tip, env);
+  const candidates = [...new Set([...[...names.values()].flat(), ...netAdded])];
+  if (candidates.length === 0) return [];
+  const hits = new Map(
+    ignoredPaths(tip, candidates, env).map((hit) => [hit.path, hit]),
+  );
+  const finding = (sha, { path: file, pattern, source, folderRule }) => ({
+    sha,
+    file,
+    shown: scanPath(file, scanner).shown,
+    line: null,
+    rule: 'C',
+    masked: maskedWith(pattern, scanner),
+    source: maskedWith(source, scanner),
+    folderRule,
+  });
+  const addedByCommit = [...names].flatMap(([sha, files]) =>
+    [...new Set(files)].flatMap((file) =>
+      hits.has(file) ? [finding(sha, hits.get(file))] : [],
+    ),
+  );
+  const named = new Set(addedByCommit.map(({ file }) => file));
+  const netOnly = netAdded.flatMap((file) =>
+    hits.has(file) && !named.has(file) ? [finding(tip, hits.get(file))] : [],
+  );
+  return [...addedByCommit, ...netOnly];
+}
+
+/**
+ * Rule C for one ref, with the base `netBase` gives. A failure of any kind
+ * (a git call, a temporary folder that cannot be made, an answer it cannot
+ * read) is rethrown naming rule C: the push is refused, and the reason says
+ * which check could not run.
+ */
+function pushRuleC({
+  remote,
+  localSha,
+  remoteSha,
+  remoteHere,
+  tip,
+  names,
+  scanner,
+}) {
+  try {
+    const base = netBase(
+      remote,
+      localSha,
+      remoteHere ? remoteSha : null,
+      process.env,
+    );
+    return ruleCFindings({ names, tip, base, env: process.env, scanner });
+  } catch (error) {
+    throw new Error(
+      `rule C (a pushed file that .gitignore matches) could not be checked: ${messageOf(error)}`,
+      { cause: error },
+    );
+  }
 }
 
 /** The findings in one ref of the push, as a list of blocks (none when it is clean). */
@@ -939,7 +1162,7 @@ function scanPushedRef(remote, ref, scanner) {
     ];
   }
   const commits = parsePushLog(git([...PUSH_LOG_ARGS, ...range], process.env));
-  const names = parsePushNames(git([...PUSH_NAME_ARGS, ...range], process.env));
+  const names = pushedNames(range, process.env);
   const expected = new Set(listed.map(([id]) => id));
   if (
     commits.length !== expected.size ||
@@ -951,15 +1174,26 @@ function scanPushedRef(remote, ref, scanner) {
       `git log listed commits that are not the commits git rev-list named. ${NUL_ADVICE}`,
     );
   }
-  const findings = commits.flatMap(({ sha, message, diff }) =>
-    [
-      ...scanDiff(diff, scanner),
-      ...scanPaths(names.get(sha) ?? [], scanner),
-      ...scanLines(message, MESSAGE, MESSAGE, scanner),
-    ].map((finding) => ({ sha, ...finding })),
-  );
-  if (findings.length === 0) return [];
   const [tip] = listed[0];
+  const findings = [
+    ...commits.flatMap(({ sha, message, diff }) =>
+      [
+        ...scanDiff(diff, scanner),
+        ...scanPaths(names.get(sha) ?? [], scanner),
+        ...scanLines(message, MESSAGE, MESSAGE, scanner),
+      ].map((finding) => ({ sha, ...finding })),
+    ),
+    ...pushRuleC({
+      remote,
+      localSha,
+      remoteSha,
+      remoteHere,
+      tip,
+      names,
+      scanner,
+    }),
+  ];
+  if (findings.length === 0) return [];
   const remedy = pushRemedy({
     findings,
     tip,
@@ -977,9 +1211,12 @@ function scanPushedRef(remote, ref, scanner) {
  * reason, remedy }` is a push it cannot scan (a URL, a remote with nothing
  * fetched, an octopus merge, a ref that points at a tree, a blob or a tag on
  * one). `{ kind: 'findings', ref, findings, remedy }` is
- * a ref whose commits hold a private value; each finding is `{ sha, file,
- * shown, line, rule, masked }`. None when the push is clean. Throws on a git
- * failure or a line or log it cannot read.
+ * a ref whose commits hold a private value (rule A or B) or add a file that
+ * the ignore rules match (rule C); each finding is `{ sha, file, shown, line,
+ * rule, masked }`, and a rule C one also has `source` and `folderRule` (see
+ * `ruleCFindings`). None when the push is clean. Throws on a git failure or a
+ * line or log it cannot read, and on a failure of rule C's git calls (naming
+ * rule C).
  *
  * @param {string} remote The remote's name, git's first argument to the hook.
  * @param {string} stdinText Git's pre-push lines.
@@ -997,13 +1234,37 @@ export function scanPush(remote, stdinText, scanner) {
 
 // --- The command ----------------------------------------------------------
 
-const WHAT = { A: 'home-folder path', B: 'Claude Code transcript id' };
+/** What each rule found: a value (A, B) or the rule that excludes a file (C). */
+const WHAT = {
+  A: 'home-folder path',
+  B: 'Claude Code transcript id',
+  C: 'ignored by',
+};
 
-/** A finding as one report line, without its indent. */
-const describeFinding = ({ line, rule, masked, shown }) =>
-  line === null
+/**
+ * A finding as one report line, without its indent. A rule C finding names the
+ * `.gitignore` and the pattern that exclude the file (`masked` is the pattern).
+ */
+const describeFinding = ({ line, rule, masked, shown, source }) => {
+  if (rule === 'C') return `${shown}  rule C: ${WHAT.C} ${source} (${masked})`;
+  return line === null
     ? `${shown}  rule ${rule}: ${WHAT[rule]} (${masked}), in the file name`
     : `${shown}:${line}  rule ${rule}: ${WHAT[rule]} (${masked})`;
+};
+
+/** `1 private value`, `2 ignored files` or both: what a push block counts. */
+function countFindings(findings) {
+  const ignored = findings.filter(({ rule }) => rule === 'C').length;
+  const values = findings.length - ignored;
+  return [
+    ...(values > 0
+      ? [`${values} private value${values === 1 ? '' : 's'}`]
+      : []),
+    ...(ignored > 0
+      ? [`${ignored} ignored file${ignored === 1 ? '' : 's'}`]
+      : []),
+  ].join(' and ');
+}
 
 /** `  ... and N more` when the list was cut at MAX_SHOWN, else nothing. */
 const moreLines = (count) =>
@@ -1029,7 +1290,7 @@ function pushBlockReport(block) {
   }
   const count = block.findings.length;
   return [
-    `private-content: push blocked, ${count} private value${count === 1 ? '' : 's'} found in what it sends to ${block.ref}:`,
+    `private-content: push blocked, ${countFindings(block.findings)} found in what it sends to ${block.ref}:`,
     ...block.findings
       .slice(0, MAX_SHOWN)
       .map(
@@ -1086,10 +1347,9 @@ export function main(argv) {
     process.stderr.write(`${report(findings)}\n`);
     return 1;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
     const what = mode.kind === 'push' ? 'push' : 'commit';
     process.stderr.write(
-      `private-content: ${what} blocked, the check failed: ${reason}\n`,
+      `private-content: ${what} blocked, the check failed: ${messageOf(error)}\n`,
     );
     return 1;
   }

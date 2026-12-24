@@ -7,14 +7,15 @@
  * machine).
  *
  * The pure parts run on diff text and file text the tests give them. The
- * three modules the guard reaches out to are mocked at their module boundary:
+ * modules the guard reaches out to are mocked at their module boundary:
  * `node:os` (the user name and the home folder), `node:child_process` (the git
- * calls) and, as a call counter that still reads the real files, `node:fs`
- * (`readdirSync`, to show when the transcript folder is read; `readFileSync`,
- * which answers file descriptor 0, git's stdin of `--push`, with the text a
- * test gives it). Nothing here starts git: the real hook, git config and
- * git's own diff output are in private-content.hook.test.mjs, which is why
- * this file stays in scripts-main.
+ * calls), `./ignored-adds.mjs` (what rule C asks git about the ignore rules:
+ * its own cases are in ignored-adds.test.mjs) and, as a call counter that
+ * still reads the real files, `node:fs` (`readdirSync`, to show when the
+ * transcript folder is read; `readFileSync`, which answers file descriptor 0,
+ * git's stdin of `--push`, with the text a test gives it). Nothing here starts
+ * git: the real hook, git config and git's own diff output are in
+ * private-content.hook.test.mjs, which is why this file stays in scripts-main.
  *
  * Every user name and id below is made up. A path-shaped fixture is built from
  * the mocked user name at run time, so no real name sits in this file.
@@ -40,6 +41,8 @@ import {
   it,
   vi,
 } from 'vitest';
+import { GitError } from './git-run.mjs';
+import { ignoredPaths, netAddedPaths, netBase } from './ignored-adds.mjs';
 import {
   createScanner,
   main,
@@ -47,6 +50,8 @@ import {
   parsePushLog,
   parsePushNames,
   parsePushRefs,
+  pushedNames,
+  ruleCFindings,
   scanDiff,
   scanFiles,
   scanPaths,
@@ -60,6 +65,7 @@ vi.mock('node:os', async (importOriginal) => ({
   userInfo: vi.fn(),
 }));
 vi.mock('node:child_process', () => ({ spawnSync: vi.fn() }));
+vi.mock('./ignored-adds.mjs');
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -111,6 +117,11 @@ beforeEach(() => {
   homedir.mockReturnValue(home);
   userInfo.mockReturnValue({ username: NAME });
   spawnSync.mockReset();
+  // Rule C's answers: no ignore rule matches, nothing is net-added, and the
+  // push starts from BASE_OF_PUSH. A case that needs another answer sets it.
+  ignoredPaths.mockReset().mockReturnValue([]);
+  netAddedPaths.mockReset().mockReturnValue([]);
+  netBase.mockReset().mockReturnValue(BASE_OF_PUSH);
   readdirSync.mockClear();
   readFileSync.mockReset();
   // The one fd 0 a test may read is the stdin it gave (setStdin below): a real
@@ -1037,6 +1048,8 @@ const BASE = sha('3');
 const PARENT_A = sha('4');
 const PARENT_B = sha('5');
 const PARENT_C = sha('6');
+/** What the mocked `netBase` answers: the commit the push's net change starts from. */
+const BASE_OF_PUSH = sha('e');
 
 const refLine = (localRef, localSha, remoteRef, remoteSha) =>
   `${localRef} ${localSha} ${remoteRef} ${remoteSha}`;
@@ -2025,6 +2038,605 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         answerGit();
         scanPush('origin', PUSH_TOPIC, createScanner());
         expect(callsTo('symbolic-ref')).toHaveLength(0);
+      });
+    });
+  });
+
+  describe('rule C: ignored files', () => {
+    const TWO_COMMITS = [
+      [TIP, PARENT_A],
+      [PARENT_A, BASE],
+    ];
+    const NAMED = 'docs/tmp/x.md';
+    /** What `ignoredPaths` answers for a path that a rule excludes. */
+    const ignoredHit = (file, folderRule = true) => ({
+      path: file,
+      pattern: folderRule ? 'docs/tmp/' : '**/*.parquet',
+      source: '.gitignore',
+      folderRule,
+    });
+    /** One commit, TIP, that adds `files`, and a rule that excludes each. */
+    const tipAdds = (...files) => {
+      answerGit({ names: nameRecord(TIP, ...files) });
+      ignoredPaths.mockReturnValue(files.map((file) => ignoredHit(file)));
+    };
+    /** The one block of a push of main that has a finding. */
+    const blockOf = () => {
+      const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
+      return block;
+    };
+    const blocks = () => scanPush('origin', UPDATE_MAIN, createScanner());
+    const MADE_UP_WORDS = 'with made-up names and ids';
+    const RE_INCLUDE = 'add a ! rule for it below the rule that matches it';
+    const FOLDER_ADVICE =
+      'move the file out of the folder, or rewrite the rules so that no folder above it is excluded. `dir/*` plus `!dir/file` re-includes a file one level down; each level below that needs its own `!dir/sub/` and `dir/sub/*`.';
+
+    it('gets no finding from a push with no new commits, and asks nothing about the rules', () => {
+      answerGit({ listed: [] });
+      netAddedPaths.mockReturnValue([NAMED]);
+      ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+      expect(blocks()).toEqual([]);
+      expect(ignoredPaths).not.toHaveBeenCalled();
+    });
+
+    it('refuses an added file that a rule excludes, naming the file and the pattern', () => {
+      tipAdds(NAMED);
+
+      const block = blockOf();
+
+      expect(block.kind).toBe('findings');
+      expect(block.findings).toEqual([
+        {
+          sha: TIP,
+          file: NAMED,
+          shown: NAMED,
+          line: null,
+          rule: 'C',
+          masked: 'docs/tmp/',
+          source: '.gitignore',
+          folderRule: true,
+        },
+      ]);
+    });
+
+    it('asks the rules of the pushed tip, from the base netBase gives, with the real environment', () => {
+      tipAdds(NAMED);
+
+      blockOf();
+
+      expect(netBase).toHaveBeenCalledWith(
+        'origin',
+        TIP,
+        REMOTE_OLD,
+        process.env,
+      );
+      expect(netAddedPaths).toHaveBeenCalledWith(
+        BASE_OF_PUSH,
+        TIP,
+        process.env,
+      );
+      expect(ignoredPaths).toHaveBeenCalledWith(TIP, [NAMED], process.env);
+    });
+
+    it.each([
+      ['a remote commit this clone lacks', UPDATE_MAIN, false, null],
+      ['a new ref', NEW_BRANCH, true, null],
+      ['a remote commit this clone has', UPDATE_MAIN, true, REMOTE_OLD],
+    ])(
+      'gives netBase the remote commit, or null, for %s',
+      (_label, stdin, remoteHere, expected) => {
+        answerGit({ remoteHere, names: nameRecord(TIP, NAMED) });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        scanPush('origin', stdin, createScanner());
+
+        expect(netBase).toHaveBeenCalledWith(
+          'origin',
+          TIP,
+          expected,
+          process.env,
+        );
+      },
+    );
+
+    it('passes an added file that no rule excludes', () => {
+      answerGit({ names: nameRecord(TIP, 'src/a.ts') });
+      ignoredPaths.mockReturnValue([]);
+
+      expect(blocks()).toEqual([]);
+      expect(ignoredPaths).toHaveBeenCalledWith(TIP, ['src/a.ts'], process.env);
+    });
+
+    it('passes a modified ignored file: the name list holds added, copied and renamed files only, so nothing is asked', () => {
+      answerGit({ names: '' });
+
+      expect(blocks()).toEqual([]);
+      expect(ignoredPaths).not.toHaveBeenCalled();
+    });
+
+    it('makes one ignoredPaths call per push, with every path of every commit once', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        names:
+          nameRecord(TIP, 'docs/tmp/a.md', 'src/same.ts') +
+          nameRecord(PARENT_A, 'docs/tmp/b.md', 'src/same.ts'),
+      });
+      netAddedPaths.mockReturnValue(['docs/tmp/a.md', 'docs/tmp/c.md']);
+      ignoredPaths.mockReturnValue([
+        ignoredHit('docs/tmp/a.md'),
+        ignoredHit('docs/tmp/b.md'),
+        ignoredHit('docs/tmp/c.md'),
+      ]);
+
+      const block = blockOf();
+
+      expect(ignoredPaths).toHaveBeenCalledTimes(1);
+      expect(ignoredPaths).toHaveBeenCalledWith(
+        TIP,
+        ['docs/tmp/a.md', 'src/same.ts', 'docs/tmp/b.md', 'docs/tmp/c.md'],
+        process.env,
+      );
+      expect(block.findings.map(({ sha: id, file }) => [id, file])).toEqual([
+        [TIP, 'docs/tmp/a.md'],
+        [PARENT_A, 'docs/tmp/b.md'],
+        [TIP, 'docs/tmp/c.md'],
+      ]);
+    });
+
+    it('reports a path once for each commit that adds it', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        names: nameRecord(TIP, NAMED) + nameRecord(PARENT_A, NAMED),
+      });
+      ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+      const block = blockOf();
+
+      expect(ignoredPaths).toHaveBeenCalledWith(TIP, [NAMED], process.env);
+      expect(block.findings.map(({ sha: id }) => id)).toEqual([TIP, PARENT_A]);
+    });
+
+    it('refuses a net-added ignored file that no commit adds, once, at the tip', () => {
+      answerGit({ names: '' });
+      netAddedPaths.mockReturnValue([NAMED]);
+      ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+      const block = blockOf();
+
+      expect(block.findings).toHaveLength(1);
+      expect(block.findings[0]).toMatchObject({
+        sha: TIP,
+        file: NAMED,
+        rule: 'C',
+      });
+    });
+
+    it('reports the same path from a commit and from the net change once', () => {
+      answerGit({
+        listed: TWO_COMMITS,
+        names: nameRecord(PARENT_A, NAMED),
+      });
+      netAddedPaths.mockReturnValue([NAMED]);
+      ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+      const block = blockOf();
+
+      expect(block.findings.map(({ sha: id, file }) => [id, file])).toEqual([
+        [PARENT_A, NAMED],
+      ]);
+    });
+
+    it('leaves a net-added file that no rule excludes alone, and asks about it', () => {
+      answerGit({ names: '' });
+      netAddedPaths.mockReturnValue(['src/new.ts']);
+
+      expect(blocks()).toEqual([]);
+      expect(ignoredPaths).toHaveBeenCalledWith(
+        TIP,
+        ['src/new.ts'],
+        process.env,
+      );
+    });
+
+    it('puts rule C findings after the findings of rule A and B', () => {
+      answerGit({
+        names: nameRecord(TIP, NAMED),
+        log: logRecord(TIP, `leak /home/${NAME}/x\n`),
+      });
+      ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+      expect(blockOf().findings.map(({ rule }) => rule)).toEqual(['A', 'C']);
+    });
+
+    describe('a failure refuses the push and names rule C', () => {
+      const failures = [
+        [
+          'a GitError from ignoredPaths',
+          () =>
+            ignoredPaths.mockImplementation(() => {
+              throw new GitError(['check-ignore'], 'fatal: bad object');
+            }),
+          'fatal: bad object',
+        ],
+        [
+          'a plain Error from ignoredPaths',
+          () =>
+            ignoredPaths.mockImplementation(() => {
+              throw new Error('cannot make a temporary folder: EACCES');
+            }),
+          'cannot make a temporary folder: EACCES',
+        ],
+        [
+          'a GitError from netBase',
+          () =>
+            netBase.mockImplementation(() => {
+              throw new GitError(['merge-base'], 'fatal: no main here');
+            }),
+          'fatal: no main here',
+        ],
+        [
+          'a GitError from netAddedPaths',
+          () =>
+            netAddedPaths.mockImplementation(() => {
+              throw new GitError(['diff'], 'fatal: bad revision');
+            }),
+          'fatal: bad revision',
+        ],
+      ];
+
+      it.each(failures)('for %s', (_label, arrange, message) => {
+        tipAdds(NAMED);
+        arrange();
+        setStdin(UPDATE_MAIN);
+
+        expect(main(['--push', 'origin'])).toBe(1);
+        expect(written()).toContain('push blocked, the check failed');
+        expect(written()).toContain('rule C');
+        expect(written()).toContain(message);
+        // A line that says why, not a stack trace.
+        expect(written()).not.toContain('\n    at ');
+      });
+    });
+
+    it('prints a path that rule B masks in its masked form, in the line and in the advice', () => {
+      addTranscripts();
+      const named = `docs/tmp/${SESSION_FILE_ID}.md`;
+      answerGit({ names: nameRecord(TIP, named) });
+      ignoredPaths.mockReturnValue([ignoredHit(named)]);
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain(
+        `  ${TIP.slice(0, 10)} docs/tmp/5b0e….md  rule C: ignored by .gitignore (docs/tmp/)`,
+      );
+      expect(written()).not.toContain(SESSION_FILE_ID);
+    });
+
+    it('masks a pattern that holds an id too', () => {
+      addTranscripts();
+      answerGit({ names: nameRecord(TIP, NAMED) });
+      ignoredPaths.mockReturnValue([
+        { ...ignoredHit(NAMED), pattern: `${SESSION_FILE_ID}.md` },
+      ]);
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain('(5b0e….md)');
+      expect(written()).not.toContain(SESSION_FILE_ID);
+    });
+
+    describe('the report', () => {
+      it('lists rule C in its own words, and says ignored file, not private value', () => {
+        tipAdds(NAMED);
+        setStdin(UPDATE_MAIN);
+
+        expect(main(['--push', 'origin'])).toBe(1);
+        expect(written()).toContain(
+          `push blocked, 1 ignored file found in what it sends to refs/heads/main:`,
+        );
+        expect(written()).toContain(
+          `  ${TIP.slice(0, 10)} docs/tmp/x.md  rule C: ignored by .gitignore (docs/tmp/)`,
+        );
+        expect(written()).not.toContain('private value');
+        expect(written()).not.toContain('in the file name');
+      });
+
+      it('names the .gitignore a nested rule comes from', () => {
+        answerGit({ names: nameRecord(TIP, 'ml/data/x.csv') });
+        ignoredPaths.mockReturnValue([
+          {
+            path: 'ml/data/x.csv',
+            pattern: '*.csv',
+            source: 'ml/.gitignore',
+            folderRule: false,
+          },
+        ]);
+        setStdin(UPDATE_MAIN);
+
+        expect(main(['--push', 'origin'])).toBe(1);
+        expect(written()).toContain(
+          'ml/data/x.csv  rule C: ignored by ml/.gitignore (*.csv)',
+        );
+      });
+
+      it('counts both kinds in the header of a block that has both', () => {
+        answerGit({
+          names: nameRecord(TIP, NAMED, 'docs/tmp/y.md'),
+          log: logRecord(TIP, `leak /home/${NAME}/x\n`),
+        });
+        ignoredPaths.mockReturnValue([
+          ignoredHit(NAMED),
+          ignoredHit('docs/tmp/y.md'),
+        ]);
+        setStdin(UPDATE_MAIN);
+
+        expect(main(['--push', 'origin'])).toBe(1);
+        expect(written()).toContain(
+          'push blocked, 1 private value and 2 ignored files found in what it sends to',
+        );
+      });
+    });
+
+    describe('the remedy', () => {
+      it('amends a tip-only block after removing the file from the index, without the made-up wording', () => {
+        tipAdds(NAMED);
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          `Only the last commit is affected: git rm --cached ${NAMED}, then git commit --amend --no-edit, then push again.`,
+        );
+        expect(remedy).not.toContain(MADE_UP_WORDS);
+        expect(remedy).not.toContain('reset');
+        expect(callsTo('merge-base')).toHaveLength(0);
+      });
+
+      it('says to reset to the merge base, remove the file from the index and commit again, when an older commit adds it', () => {
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(PARENT_A, NAMED),
+          mergeBase: BASE,
+        });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const { remedy } = blockOf();
+
+        const reset = remedy.indexOf(`git reset --soft ${BASE}`);
+        const remove = remedy.indexOf(`git rm --cached ${NAMED}`);
+        const again = remedy.indexOf('commit again');
+        expect(reset).toBeGreaterThan(-1);
+        expect(remove).toBeGreaterThan(reset);
+        expect(again).toBeGreaterThan(remove);
+        expect(remedy).not.toContain(MADE_UP_WORDS);
+        expect(remedy).not.toContain('git commit --amend');
+      });
+
+      it('resets to the merge base, never to the remote tip, when the remote has moved on', () => {
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(PARENT_A, NAMED),
+          mergeBase: BASE,
+        });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const { remedy } = blockOf();
+
+        expect(callsTo('merge-base')).toEqual([
+          ['merge-base', TIP, REMOTE_OLD],
+        ]);
+        expect(remedy).toContain(`git reset --soft ${BASE}`);
+        expect(remedy).not.toContain(REMOTE_OLD);
+        expect(remedy).not.toContain('origin/main');
+      });
+
+      it('tells a file that a later commit deletes again to be left out of the removal, and says a later deletion is not enough', () => {
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(PARENT_A, NAMED),
+        });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          'leave out a file that the last commit no longer has',
+        );
+        expect(remedy).toContain(
+          'A later commit that deletes the file is not enough: the commit that adds it is still published.',
+        );
+      });
+
+      it('still advises a reset, naming no id, when there is no merge base', () => {
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(PARENT_A, NAMED),
+          mergeBase: null,
+        });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          `git reset --soft to the last commit the remote already has, then git rm --cached ${NAMED}`,
+        );
+        expect(remedy).not.toMatch(/[0-9a-f]{40}/);
+      });
+
+      it.each([
+        ['a file-pattern rule', false, true, false],
+        ['a folder rule', true, false, true],
+      ])(
+        'gives the advice for %s only',
+        (_label, folderRule, bangAdvice, folderAdvice) => {
+          answerGit({ names: nameRecord(TIP, NAMED) });
+          ignoredPaths.mockReturnValue([ignoredHit(NAMED, folderRule)]);
+
+          const { remedy } = blockOf();
+
+          expect(remedy.includes(RE_INCLUDE)).toBe(bangAdvice);
+          expect(remedy.includes(FOLDER_ADVICE)).toBe(folderAdvice);
+          // Keeping the file private always comes first.
+          expect(remedy.indexOf(`git rm --cached ${NAMED}`)).toBeLessThan(
+            remedy.indexOf(bangAdvice ? RE_INCLUDE : FOLDER_ADVICE),
+          );
+        },
+      );
+
+      it('gives the ! rule advice, then the folder advice, when the findings are of both kinds', () => {
+        answerGit({ names: nameRecord(TIP, NAMED, 'data/x.parquet') });
+        ignoredPaths.mockReturnValue([
+          ignoredHit(NAMED, true),
+          ignoredHit('data/x.parquet', false),
+        ]);
+
+        const { remedy } = blockOf();
+
+        expect(remedy.indexOf(`git rm --cached ${NAMED} data/x.parquet`)).toBe(
+          remedy.indexOf('git rm --cached'),
+        );
+        expect(remedy.indexOf(RE_INCLUDE)).toBeGreaterThan(
+          remedy.indexOf('git rm --cached'),
+        );
+        expect(remedy.indexOf(FOLDER_ADVICE)).toBeGreaterThan(
+          remedy.indexOf(RE_INCLUDE),
+        );
+      });
+
+      it.each([
+        ['a space', 'docs/tmp/my notes.md', "'docs/tmp/my notes.md'"],
+        ['a single quote', "docs/tmp/it's.md", "'docs/tmp/it'\\''s.md'"],
+      ])(
+        'quotes a file name with %s for a shell, and names each file once',
+        (_label, file, quoted) => {
+          answerGit({
+            listed: TWO_COMMITS,
+            names: nameRecord(TIP, file) + nameRecord(PARENT_A, file),
+          });
+          ignoredPaths.mockReturnValue([ignoredHit(file)]);
+
+          const { remedy } = blockOf();
+
+          expect(remedy).toContain(`git rm --cached ${quoted} (leave out`);
+          expect(remedy.split('git rm --cached')).toHaveLength(2);
+        },
+      );
+
+      it('does not list a long run of files, and says how many there are', () => {
+        const files = Array.from({ length: 12 }, (_, i) => `docs/tmp/${i}.md`);
+        answerGit({ names: nameRecord(TIP, ...files) });
+        ignoredPaths.mockReturnValue(files.map((file) => ignoredHit(file)));
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          'git rm --cached for each of the 12 ignored files',
+        );
+        expect(remedy).not.toContain('docs/tmp/5.md');
+      });
+
+      it('gives both remedies when a block has rule A and rule C findings, and amends for the tip alone', () => {
+        answerGit({
+          names: nameRecord(TIP, NAMED),
+          log: logRecord(TIP, `leak /home/${NAME}/x\n`),
+        });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          `Only the last commit is affected: git rm --cached ${NAMED}, then amend it (git commit --amend) ${MADE_UP_WORDS}, then push again.`,
+        );
+        expect(remedy).toContain(FOLDER_ADVICE);
+      });
+
+      it('gives both remedies in one reset when an older commit has the leak and the tip has the ignored file', () => {
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(TIP, NAMED),
+          log:
+            logRecord(TIP, 'clean\n') +
+            logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
+          mergeBase: BASE,
+        });
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          `Change those commits before pushing: git reset --soft ${BASE}, then git rm --cached ${NAMED}`,
+        );
+        expect(remedy).toContain(
+          `commit again ${MADE_UP_WORDS}, then push again.`,
+        );
+        expect(remedy).not.toContain('git commit --amend');
+      });
+
+      it('puts the check-out step first for a pushed branch that is not checked out', () => {
+        tipAdds(NAMED);
+        const stdin = `${refLine('refs/heads/topic', TIP, 'refs/heads/topic', REMOTE_OLD)}\n`;
+
+        const [block] = scanPush('origin', stdin, createScanner());
+
+        expect(block.remedy).toMatch(
+          /^These commits are on topic, not on the checked-out branch: run git switch topic first\. Only the last commit is affected: git rm --cached /,
+        );
+      });
+
+      it('leaves the advice for rule A and B as it was when no rule C finding is there', () => {
+        answerGit({ log: logRecord(TIP, `leak /home/${NAME}/x\n`) });
+
+        expect(blockOf().remedy).toBe(
+          `Only the last commit is affected: amend it (git commit --amend) ${MADE_UP_WORDS}, then push again.`,
+        );
+      });
+    });
+
+    describe('pushedNames and ruleCFindings, which a dry run over old commits calls', () => {
+      it('pushedNames reads the names of the range it is given, by commit', () => {
+        answerGit({ names: nameRecord(TIP, 'a.ts', 'b.ts') });
+
+        const names = pushedNames([TIP, '--'], process.env);
+
+        expect([...names]).toEqual([[TIP, ['a.ts', 'b.ts']]]);
+        expect(logCalls()).toHaveLength(1);
+        expect(logCalls()[0].slice(-2)).toEqual([TIP, '--']);
+      });
+
+      it('ruleCFindings asks nothing when no commit adds a file and nothing is net-added', () => {
+        expect(
+          ruleCFindings({
+            names: new Map(),
+            tip: TIP,
+            base: BASE,
+            env: process.env,
+            scanner: createScanner(),
+          }),
+        ).toEqual([]);
+        expect(ignoredPaths).not.toHaveBeenCalled();
+      });
+
+      it('ruleCFindings masks the path with the scanner it is given', () => {
+        addTranscripts();
+        const named = `docs/tmp/${SESSION_FILE_ID}.md`;
+        ignoredPaths.mockReturnValue([ignoredHit(named)]);
+
+        const findings = ruleCFindings({
+          names: new Map([[PARENT_A, [named]]]),
+          tip: TIP,
+          base: BASE,
+          env: process.env,
+          scanner: createScanner(),
+        });
+
+        expect(findings).toHaveLength(1);
+        expect(findings[0]).toMatchObject({
+          sha: PARENT_A,
+          file: named,
+          shown: 'docs/tmp/5b0e….md',
+          rule: 'C',
+        });
+        expect(netAddedPaths).toHaveBeenCalledWith(BASE, TIP, process.env);
       });
     });
   });

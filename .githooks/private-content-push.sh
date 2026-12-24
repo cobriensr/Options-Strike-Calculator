@@ -39,7 +39,7 @@
 # After the reads it also refuses the push unless core.hooksPath names the
 # hooks folder (.githooks) of the pushing worktree or of the main folder: see
 # the comment above that check.
-SCAN_FILES='.githooks/private-content-push.sh scripts/_lib/private-content.mjs scripts/_lib/git-run.mjs'
+SCAN_FILES='.githooks/private-content-push.sh scripts/_lib/private-content.mjs scripts/_lib/git-run.mjs scripts/_lib/ignored-adds.mjs'
 
 command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, private-content push scan cannot run, push refused' >&2; exit 1; }
 
