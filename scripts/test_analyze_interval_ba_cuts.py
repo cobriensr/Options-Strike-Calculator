@@ -47,6 +47,7 @@ import enrich_interval_ba_outcomes as eio  # noqa: E402
 import ledger_fakes  # noqa: E402
 from _ba_test_support import (  # noqa: E402
     DAY,
+    DAY2,
     DAY_ISO,
     EXPORT_SCHEMA,
     DayWorld,
@@ -55,14 +56,12 @@ from _ba_test_support import (  # noqa: E402
     export_row,
     fake_s3,  # noqa: F401  (a fixture: pytest finds it by name)
     local_connection,
+    next_day,
     s3_connection,
-    spy_on_observe_dates,
-    the_run,
     write_export,
 )
 
 N_ALERTS = 200
-DAY2 = DAY + timedelta(days=1)
 EXPORT_KEY = f'research/interval-ba/replay-{DAY_ISO}.parquet'
 SLUG = 'interval-ba-cuts'  # the slug in research_ledger.registry.STUDIES
 CUT_NAMES = [
@@ -119,14 +118,6 @@ def table_rows(alerts: list[dict]) -> list[tuple]:
             a['is_sweep'],
             a['is_floor'],
         )
-        for a in alerts
-    ]
-
-
-def next_day(alerts: list[dict]) -> list[dict]:
-    """The same alerts a day later: each one's id and fired_at move with it."""
-    return [
-        {**a, 'id': a['id'] + N_ALERTS, 'fired_at': a['fired_at'] + timedelta(days=1)}
         for a in alerts
     ]
 
@@ -232,7 +223,6 @@ def stamp_free(md_text: str) -> str:
     return re.sub(r'\(\d{8}-\d{6}\)', '(STAMP)', md_text)
 
 
-
 @pytest.fixture
 def both_sources(run, monkeypatch):
     """The same alerts as an export, a table, and the two outcomes CSVs."""
@@ -336,12 +326,12 @@ _Splits by `top_trade_is_sweep`. A sweep means the dominant ASK print was a sing
 def test_cuts_table_source_output_is_unchanged(run, monkeypatch, both_sources, ledger_store):
     use_table(monkeypatch, table_rows(both_sources))
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
-    observed = spy_on_observe_dates(monkeypatch)
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
 
     assert cuts.main(['--source', 'table', '--csv', str(run / 'out' / TABLE_CSV)]) == 0
 
     assert stamp_free(analysis_md(run / 'out').read_text('utf-8')) == TABLE_GOLDEN
-    start, finish = the_run(ledger_store, SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert finish['error'] is None
     # What was typed, as the run resolved it; no bound, and no seed.
@@ -391,11 +381,11 @@ def test_an_export_run_observes_the_epochs_of_its_csv_ids_and_the_alerts_it_read
         for n in range(5):
             f.write(f'SPXW260921C0600000{n}@1790000000,x,C,warning,x,30,x,6700.00,0.1000\n')
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
-    observed = spy_on_observe_dates(monkeypatch)
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
 
     assert cuts.main(['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV)]) == 0
 
-    start, finish = the_run(ledger_store, SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert start['params']['source'] == 'export'
     assert start['params']['export_end'] == DAY_ISO
@@ -427,7 +417,7 @@ def test_an_export_dry_run_records_its_cuts_and_keeps_no_report(
 
     assert not list((run / 'out').glob('interval-ba-analysis*'))
     assert '## 1. Hit rate' in capsys.readouterr().out
-    start, finish = the_run(ledger_store, SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert start['params']['dry_run'] is True
     assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
@@ -523,7 +513,7 @@ def test_an_export_csv_of_other_alerts_joins_nothing_and_exits(run, both_sources
     psycopg2.connect.assert_not_called()
     # The run ends in error with the exit message, and records what it read before: the days
     # of the ids and of the alerts. No cut ran, so no variant, figure or report is recorded.
-    _, finish = the_run(ledger_store, SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'SystemExit', 'message': message}
     assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
@@ -549,7 +539,7 @@ def test_an_export_id_with_an_epoch_that_is_no_date_ends_the_run_in_a_named_exit
     )
     assert stopped.value.code == message
     assert not list((run / 'out').glob('interval-ba-analysis*'))
-    _, finish = the_run(ledger_store, SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'SystemExit', 'message': message}
     assert finish['attachments'] == []
@@ -568,7 +558,7 @@ def test_a_failed_report_write_ends_the_run_in_error_and_keeps_no_report(
     with pytest.raises(OSError, match='disk full'):
         cuts.main(['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV)])
 
-    _, finish = the_run(ledger_store, SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
     # The cuts ran, so their variants stand; the report never landed whole, so none is kept and
@@ -721,7 +711,7 @@ def test_the_run_opens_before_the_env_file_is_read(run, monkeypatch, ledger_stor
         cuts.main(['--source', 'table'])
 
     assert started == [1]
-    _, finish = the_run(ledger_store, SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'SystemExit', 'message': 'Missing env: made-up'}
     assert finish['observed_window'] is None
@@ -809,11 +799,11 @@ def test_a_days_run_observes_the_first_and_last_day_of_its_csv_and_the_alerts_it
     first and last session date of its fired_at column. Then every alert's fired_at."""
     first, second = two_days
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
-    observed = spy_on_observe_dates(monkeypatch)
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
 
     assert cuts.main([]) == 0
 
-    start, finish = the_run(ledger_store, SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert start['params']['source'] == 'days'
     assert declared == []
@@ -913,7 +903,7 @@ def test_dry_run_lists_the_days_to_repair_and_writes_no_analysis(
     assert day_world.write.call_count == 0
     assert not list((run / 'out').glob('interval-ba-analysis*'))
     # The exit is non-zero, so the run ends in error; it read the CSV and kept nothing.
-    _, finish = the_run(ledger_store, SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'SystemExit'
     assert finish['error']['message'].startswith('--dry-run: nothing was written.')
@@ -927,7 +917,7 @@ def test_dry_run_with_nothing_to_repair_is_a_check_that_reads_no_alert(
     """It stops after the day-file check: no alert is read and no report is built."""
     read = MagicMock(side_effect=AssertionError('an alert was read'))
     monkeypatch.setattr(days, 'read_day_alerts', read)
-    observed = spy_on_observe_dates(monkeypatch)
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
 
     assert cuts.main(['--dry-run']) == 0
 
@@ -938,7 +928,7 @@ def test_dry_run_with_nothing_to_repair_is_a_check_that_reads_no_alert(
     assert '## 1. Hit rate' not in out
     # The check read the CSV and no alert: it observed the CSV's days and nothing else, and it
     # compared no cut, printed no figure and kept no file.
-    start, finish = the_run(ledger_store, SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert start['params']['dry_run'] is True
     assert observed == [[DAY, DAY]]

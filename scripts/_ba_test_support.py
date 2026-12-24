@@ -16,9 +16,9 @@ test_*.py).
   check makes), a clock, and a stand-in for the tool's `write_replay_days` that writes the day
   files the real one would. The three boundaries are patched, so no test reaches R2. Each test
   file wraps it in a `day_world` fixture of its own.
-- `the_run`, `spy_on_observe_dates` and `assert_report_kept` read back what a wired study's run
-  left in the in-memory research ledger (ml/tests/ledger_fakes.py), for the cuts and the
-  confluence tests.
+- `assert_report_kept` checks a wired study's run kept its report as it was written, and `DAY2`
+  and `next_day` give the cuts and the confluence tests a second day of the same alerts. The run
+  itself is read back with `the_run` and `spy_on_observe_dates` in ml/tests/ledger_fakes.py.
 """
 
 from __future__ import annotations
@@ -40,20 +40,28 @@ import _interval_ba_days as days
 import duckdb
 import interval_ba_tape as tool
 import interval_ba_tape_runs as runs
-import ledger_fakes
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from research_ledger.ledger import Run
 
 DAY = date(2026, 11, 17)  # a Tuesday: CST, so the 15:00 CT close is 21:00 UTC
 DAY_ISO = DAY.isoformat()
+DAY2 = DAY + timedelta(days=1)
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def at(clock: str, day: date = DAY) -> datetime:
     """An aware UTC instant on `day` from 'HH:MM:SS[.ffffff]'."""
     return datetime.fromisoformat(f'{day.isoformat()}T{clock}+00:00')
+
+
+def next_day(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The same alerts a day later: each one's fired_at moves with it, and its id moves past the
+    highest id of `alerts`, so the two days' ids do not meet."""
+    top = max(a['id'] for a in alerts)
+    return [
+        {**a, 'id': a['id'] + top, 'fired_at': a['fired_at'] + timedelta(days=1)} for a in alerts
+    ]
 
 
 def local_connection() -> duckdb.DuckDBPyConnection:
@@ -449,29 +457,6 @@ class DayWorld:
 
 
 # --- the research ledger ----------------------------------------------------------------------
-
-
-def the_run(ledger_store: Any, slug: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The start and finish records of the one run of `slug` this test's ledger holds."""
-    [(start, finish)] = ledger_fakes.runs(ledger_store.client, slug)
-    assert finish is not None
-    return start, finish
-
-
-def spy_on_observe_dates(monkeypatch: pytest.MonkeyPatch) -> list[list[Any]]:
-    """The values each `Run.observe_dates` call is given, in call order. The real method still
-    runs. A run that also declares all history records a null window, and the record cannot say
-    which days the study observed: only the calls can."""
-    seen: list[list[Any]] = []
-    real = Run.observe_dates
-
-    def spy(self: Run, values: Any) -> None:
-        values = list(values)
-        seen.append(values)
-        real(self, values)
-
-    monkeypatch.setattr(Run, 'observe_dates', spy)
-    return seen
 
 
 def assert_report_kept(finish: dict[str, Any], report: Path) -> None:
