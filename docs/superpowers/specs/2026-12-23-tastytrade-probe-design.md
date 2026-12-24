@@ -288,16 +288,20 @@ Six files breaks the 5-file phase rule by one. The rule is soft (owner note), an
 - **`medianUpdatesPerMinute(counts, windowS)`** and **`medianLagMs(lags)`**.
   - `medianLagMs` drops non-finite lags, and lags from an event time of 0.
   - Both return `null` for empty input.
+  - As built: `medianLagMs` became `lagStats(samples)`, which returns the median and the number of usable samples (an event time of 0 or a non-finite lag leaves both). The runner leaves each symbol's first event of a type out of the lag samples and out of the Greeks update count: dxFeed sends the last known value first, and its event time can be hours old on a far-out-of-the-money contract. Coverage still counts it. Those first events get a median of their own, the snapshot age.
 - **`valueStats(values)`**: min, max, median, the count of negative values, the count of zero values, and the count of non-null values, or `null` for no values. The report uses it for the internals instead of a single sample value.
 - **`candleDepth(events)`**
   - Reads `eventFlags` from every event first, so snapshot begin, end and snip are recorded even from a removed event.
   - Then drops REMOVE_EVENT events and events without a numeric `close`, and de-duplicates by `time`, keeping the last.
   - Returns the earliest and latest time, the bar count, the flags seen, and `complete`: SNAPSHOT_END seen and no SNIP.
+  - As built: there is no `candleDepth` export. The runner folds events with `CandleAccumulator`, and the tests use a local helper over it. `CandleAccumulator` also takes a shared `BarTimeBudget` (5,000,000 stored bar times across all series, so 100 series that each dump all history cannot exhaust the heap before a report is written). Once any cap is hit, `bars` is an upper bound, because a repeat of an unstored time counts again, and the report prints it as `~N`.
 - **`fromTimeVerdict(controlDepth, requestedFromS, nowS)`** works from the control row (`SPY{=d}`, 10 days back):
   - `"seconds"`: at most 12 bars, all at or after the requested start less one day.
   - `"milliseconds-or-ignored"`: more than 12 bars, or the earliest bar more than 3 days before the requested start.
   - `"unknown"`: no bars, or an incomplete control.
+  - As built, the order is: no bars is unknown; then more bars than the window has days (plus 2), or an earliest bar over 3 days early, is milliseconds-or-ignored whether or not the control is complete; only then is an incomplete control unknown, and only a complete one can say seconds. A dump of all history ends in SNIP or outlasts the window, and the evidence only grows as bars arrive, so the many-bars test holds on partial data too.
 - **`atRequestedStart(depth, requestedFromS, periodS)`**: true when the earliest bar is within one period, or within 4 calendar days for daily bars, of the requested start. The report then says "at least N days".
+  - As built: the tolerance is 4 calendar days for every period, and the function takes no period. A request that starts on a weekend or outside a session gets its first 1-minute bar days later, and a one-period margin would read that as "the server set the limit".
 - **`redactSecrets(text, secretValues)`**
   - Masks each secret value of 8 or more characters.
   - Masks `Bearer …` and the JSON values of `token`, `access_token`, `refresh_token`, `client_secret` and `userId`.
@@ -328,9 +332,15 @@ Flags: `--seconds` (chain window, default 120) and `--candle-seconds` (candle wi
      - If a call fails, its symbols are retried one at a time, up to 40 single calls in total.
    - `/market-metrics?symbols=SPX,SPY`.
    - Save each response, redacted, under `raw/`. Only shapes go to the printed report and `run.log`: statuses, field names and counts (owner decision 3).
+   - As built, the stop rules:
+     - The first 401 from a call that carries the access token stops every later REST call. Each is recorded as skipped, with the reason, and the run moves on to the feed. A 401 from a call without that token (the refresh) does not count.
+     - Five calls in a row that time out stop the REST step the same way. Any other answer resets the count.
+     - A batch that returns 401 or 403 gets no single retries: a rejected symbol is not the cause. Single retries also run only for a batch of two or more symbols, and a retry label is built from fixed text and the symbol's position (`<label>-single-<n>`), so a picked option's name never reaches `report.json`.
+     - Printed text, `run.log` and `report.json` go through `redact` and then `maskOptionSymbols`, which turns any OCC or streamer-style option name into `[option]`. Server error text may echo a symbol we sent.
 4. **Pass A, chain and indexes: DXLink channel 3, with Node 24's global `WebSocket`.**
    - Run the handshake, then `FEED_SETUP` for Quote, Trade, Greeks and Summary.
    - Subscribe all four types for every contract of the picked expiration, and Quote, Trade and Summary for every index candidate: the streamer symbols discovery returned, plus every candidate name.
+     - As built: discovery takes `streamer-symbol` and `underlying-streamer-symbol` only from results whose `symbol` equals the queried name exactly, so a look-alike such as SPXL is never filed under SPX.
    - Send the frames from `subscriptionFrames` (8,192 bytes at most, `reset: true` on the first frame only).
      - Before each frame, wait as long as `changeBudgetWaitMs` says.
      - Record each contract's subscribe time.
@@ -346,12 +356,17 @@ Flags: `--seconds` (chain window, default 120) and `--candle-seconds` (candle wi
    - Keep at most 1,000,000 bars per subscription and count the rest without storing them. If the server reads `fromTime` as milliseconds it sends all the history it has, and that needs a bound.
 6. **Deadlines.**
    - The process deadline starts when the socket opens: both windows plus 60 s.
+     - As built: it starts just before Pass A opens its socket (REST calls before it are not counted), and the slack is 480 s, not 60 s. One pass can spend 55 s opening the socket, 30 s on setup, 55 s on a reopen and 30 s on the retry setup (170 s), two passes 340 s, and the two 60 s change-budget waits bring it to 460 s. A 60 s slack would cut a run that was only slow to set up.
+     - As built: a partial exit keeps what each pass had by then. A pass registers its own result function before it subscribes, and the exit path runs it (marked `partial`) before the report is written, so a deadline during Pass B no longer loses Pass A's coverage. `report.dxlink.frameCounts` is filled the same way.
    - On that deadline, an unexpected socket close or any uncaught error, the runner writes a partial `report.json` and `run.log` (marked `"partial": true`, with the reason) before it exits nonzero.
    - Nothing outlives the run.
 7. **Report.** Print and save:
    - chain coverage per metric and checkpoint, overall and near the money
    - spot and its source
+     - As built: the printed report and `report.json` carry only whether a spot was available and its source (`dxlink-trade`, `dxlink-quote-mid`, `rest-last`, `rest-mark`, `call-delta-nearest-half` or none), never the number (owner decision 3). The value is saved under `raw/` only.
    - the median Greeks update rate
+     - As built: the update count leaves out each symbol's first Greeks event (the snapshot), and the Quote lag line carries a note that bid and ask times may be whole seconds, which adds up to about 500 ms to its median.
+   - index names and candle rows that came from the equities endpoint carry "(equities endpoint: not an index)", so an equity price is never read as an index delivery.
    - live versus delayed (level, URL and lags)
    - per index name, whether it delivered, and for the internals their `valueStats`
    - candle depth per symbol and period, marked "at least" where the request set the limit
@@ -458,7 +473,7 @@ The runner gets no unit test, like every other `scripts/_probe-*.ts`. Its logic 
   2. Then create the personal grant.
      - Scopes are set on the OAuth _application_ (`read`, `trade`, `openid`); "Create Grant" offers no scope choice. The probe needs `read` only, so leave `trade` off the application if you can edit its scopes.
      - Either way, the refresh asks for `read` only.
-     - The OAuth docs require 2FA on the account.
+     - The OAuth docs require 2FA only when a third-party app asks a customer for access; they say nothing about 2FA for a personal grant.
   3. The client secret is shown once. Keep a copy in a password manager: a later `vercel env pull .env.local` likely rewrites `.env.local` and drops hand-added keys (unverified).
 - **A funded, fully onboarded account.** REST market data is "available to funded account holders only" (`openapi/market-data.yaml`). A customer who isn't fully onboarded gets `quote_streamer.customer_not_found_error` from the quote-token call (streaming guide). If the run shows a 403, that error, or a `demo` or `/delayed` level, the cause may be the account, not the API, and the report says so next to the result.
 - No tables, migrations or deployed configuration.
