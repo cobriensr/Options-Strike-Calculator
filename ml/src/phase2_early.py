@@ -758,7 +758,7 @@ def main() -> None:
         "phase2-early",
         params=vars(args),
         declared_window=(None, None),
-        seed=42,  # the random_state of every model (xgb_params, build_model_configs)
+        seed=42,  # random_state of every seeded model (xgb_params, build_model_configs)
     ) as run:
         run_experiment(args.shap, run)
 
@@ -769,7 +769,8 @@ def run_experiment(with_shap: bool, run: Run) -> None:
     section("DATA LOADING")
     print("\n  Loading training features + outcomes + labels ...")
     df = load_phase2_data()
-    # The query has no date bound and the rows are not filtered by date.
+    # The rows do carry their dates (f.date), so observe_dates would be exact. The
+    # plan records the ml loaders, which return whole tables, as all history.
     run.observe_all_history()
     print(
         f"  {len(df)} days loaded "

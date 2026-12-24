@@ -8,6 +8,8 @@ as the model_factory to avoid XGBoost dependency issues in CI.
 
 import hashlib
 import json
+import sys
+import types
 
 import ledger_fakes
 import numpy as np
@@ -28,6 +30,7 @@ from phase2_early import (
     build_model_configs,
     compute_metrics,
     encode_target,
+    generate_shap_plot,
     prepare_features,
     walk_forward,
 )
@@ -1466,6 +1469,127 @@ class TestPrintFeatureImportanceExtended:
 
         assert " 1." in captured.out
         assert " 2." in captured.out
+
+
+# ── generate_shap_plot ───────────────────────────────────────────
+
+
+class _FakeExplanation:
+    """What `shap.TreeExplainer(model)(X)` returns: `values`, and slicing."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def __getitem__(self, index):
+        return _FakeExplanation(self.values[index])
+
+
+def _fake_shap(values, *, explainer_error=None, beeswarm_error=None):
+    """A stand-in `shap` module whose beeswarm draws nothing.
+
+    Returns it and the explanations its beeswarm was asked to draw. The explainer
+    raises `explainer_error` when it is built, the beeswarm raises `beeswarm_error`
+    when it is called.
+    """
+    drawn = []
+
+    class TreeExplainer:
+        def __init__(self, model):
+            if explainer_error is not None:
+                raise explainer_error
+
+        def __call__(self, X):
+            return _FakeExplanation(values)
+
+    def beeswarm(explanation, **kwargs):
+        if beeswarm_error is not None:
+            raise beeswarm_error
+        drawn.append(explanation)
+
+    module = types.ModuleType("shap")
+    module.TreeExplainer = TreeExplainer
+    module.plots = types.SimpleNamespace(beeswarm=beeswarm)
+    return module, drawn
+
+
+class TestGenerateShapPlot:
+    """The real `generate_shap_plot`: it returns the saved path, or None."""
+
+    X = pd.DataFrame({"a": [0.0, 1.0], "b": [1.0, 0.0]})
+
+    def test_returns_none_when_shap_is_not_installed(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setitem(sys.modules, "shap", None)
+        plot_dir = tmp_path / "plots"
+
+        assert generate_shap_plot(object(), self.X, plot_dir) is None
+
+        assert "shap not installed, skipping SHAP plot" in capsys.readouterr().out
+        assert not plot_dir.exists()
+
+    def test_returns_none_when_matplotlib_is_not_available(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        module, drawn = _fake_shap(np.zeros((2, 2)))
+        monkeypatch.setitem(sys.modules, "shap", module)
+        monkeypatch.setitem(sys.modules, "matplotlib", None)
+        plot_dir = tmp_path / "plots"
+
+        assert generate_shap_plot(object(), self.X, plot_dir) is None
+
+        assert "matplotlib not available, skipping SHAP plot" in capsys.readouterr().out
+        assert drawn == []
+        assert not plot_dir.exists()
+
+    @pytest.mark.parametrize(
+        ("failure", "said"),
+        [
+            ({"explainer_error": RuntimeError("no trees")}, "no trees"),
+            ({"beeswarm_error": ValueError("cannot draw")}, "cannot draw"),
+        ],
+    )
+    def test_returns_none_when_the_plot_fails(
+        self, monkeypatch, tmp_path, capsys, failure, said
+    ):
+        module, _ = _fake_shap(np.zeros((2, 2)), **failure)
+        monkeypatch.setitem(sys.modules, "shap", module)
+        plot_dir = tmp_path / "plots"
+
+        assert generate_shap_plot(object(), self.X, plot_dir) is None
+
+        assert f"SHAP plot failed: {said}" in capsys.readouterr().out
+        assert not (plot_dir / "phase2_shap.png").exists()
+
+    @pytest.mark.parametrize("shape", [(2, 2), (2, 2, 3)])
+    def test_returns_the_path_it_saved(self, monkeypatch, tmp_path, capsys, shape):
+        module, drawn = _fake_shap(np.ones(shape))
+        monkeypatch.setitem(sys.modules, "shap", module)
+        plot_dir = tmp_path / "plots"
+
+        path = generate_shap_plot(object(), self.X, plot_dir)
+
+        assert path == plot_dir / "phase2_shap.png"
+        assert path.read_bytes().startswith(b"\x89PNG")
+        # A multi-class explanation is cut to the one class the plot draws.
+        [explanation] = drawn
+        assert explanation.values.ndim == 2
+        assert "Saved: ml/plots/phase2_shap.png" in capsys.readouterr().out
+
+    def test_draws_a_real_multi_class_explanation(self, tmp_path):
+        pytest.importorskip("shap")
+        from sklearn.ensemble import RandomForestClassifier
+
+        rng = np.random.default_rng(0)
+        X = pd.DataFrame(rng.standard_normal((30, 3)), columns=["a", "b", "c"])
+        model = RandomForestClassifier(n_estimators=3, max_depth=2, random_state=0)
+        model.fit(X, np.arange(30) % 3)
+        plot_dir = tmp_path / "plots"
+
+        path = generate_shap_plot(model, X, plot_dir)
+
+        assert path == plot_dir / "phase2_shap.png"
+        assert path.read_bytes().startswith(b"\x89PNG")
 
 
 # ── main() orchestration ─────────────────────────────────────────
