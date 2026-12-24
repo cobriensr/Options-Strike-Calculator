@@ -230,6 +230,8 @@ A new builtin-only module, `scripts/_lib/gate-plan.mjs`, turns the changed paths
 1. Every candidate whose Vitest transform graph reaches a changed `app` file (approach 1), plus changed test files themselves.
 2. The test files that the rules in "Tests whose inputs are not imports" name for the changed paths. That includes `scripts/_lib/spawn-test-group` for any changed test or module, and the `scripts/_lib` tests that read `app` files as text.
 
+**Since the scripts test split (2026-12-05)** the candidates sit in two configs: `vite.config.ts` (`src/`, `api/`, with coverage) and `vitest.scripts.config.ts` (`scripts/_lib/`, no coverage). `gate-select` walks each config's graph and runs each group under its own config. That is the default `2026-12-05-scripts-test-split-design.md` set for this phase; the plan's deviation 10 has the details. Coverage and the floor stay with the app config, as in the full gate.
+
 The rules live in one table in `gate-plan.mjs`, as (path pattern → test files). `guarded` (Design 1) reads the same table.
 - **Guard test.** `scripts/_lib/gate-plan.test.mjs` fails when a test file under `src/`, `api/` or `scripts/_lib/` reads a repo path at run time and appears in no rule and no "reads only temp dirs" allowlist.
   - "Reads a repo path" means the file imports `fs`, `node:fs` or `fs/promises` together with a repo-root anchor such as `process.cwd()`, `import.meta.url` or `__dirname` resolved upward, or `ROOT`.
@@ -319,6 +321,7 @@ The rules live in one table in `gate-plan.mjs`, as (path pattern → test files)
 - **Type-only changes.** A change to a module that only type-imports another selects no tests through the graph. tsc still checks it in the same run.
 - **A helper that reads repo files** on a test's behalf. Only `helpers/app-source-files.ts` is known today. The guard heuristic may miss a new one.
 - **Deleted modules.** Vitest's graph walk keeps only dependencies that exist on disk (`existsSync`, `cli-api.B0Pz1_R7.js` near `:11598`), so a deleted module selects nothing. tsc catches its `.ts` importers. It doesn't catch the 10 `scripts/_lib/*.test.mjs` files that import `api/` or `src/` code (`flow-data-backfill-pglite`, `rebuild-backup-pglite`, `vega-writer-parity-pglite` and others). Deleting an app file one of them imports goes unselected locally, and CI catches it before the deploy goes live.
+- **Deleting a module's only test, with the module unchanged.** The deleted test is excluded from coverage and gone from disk, so the coverage set is empty and nothing is selected. The `app` tier passes, while the full gate fails the module at 0%. CI catches it before the deploy goes live (found in the Phase 3 plan review, 2026-12-23).
 - **Python tests.** `ml/`, `sidecar/`, `uw-stream/` and `nightly/` keep their own pytest suites in CI. The local gate doesn't run them, as today.
 - **e2e (Playwright)** stays in CI, and the deploy waits for it (owner decision 2).
 
@@ -364,9 +367,9 @@ Each phase is shippable on its own. Each gets the full gate, since it changes th
   - the guard test;
   - the coverage set, the aggregate-threshold override, and the floor check over the coverage set;
   - the Windows drive-letter test, on both the selection and the coverage.
-- **Files:** `scripts/_lib/gate-select.mjs` (new) and its test, `scripts/_lib/gate-plan.mjs` and its test, `scripts/check-coverage-floor.mjs`, `scripts/_lib/coverage-floor.mjs` and its test, and `vite.config.ts`.
-  - `vite.config.ts` is certain: the lowercase-drive test runs a nested Vitest with coverage, so it goes in `SPAWN_TEST_FILES`.
-  - The file may also be needed for the threshold override (Design 3).
+- **Files:** `scripts/_lib/gate-select.mjs` (new) and its test, `scripts/_lib/gate-plan.mjs` and its test, `scripts/_lib/coverage-floor.mjs` and its test, and `vitest.scripts.config.ts`. `check-coverage-floor.mjs` stays as it is (the plan's deviation 6).
+  - Since the scripts test split, the lowercase-drive test goes in `SCRIPTS_SPAWN_TEST_FILES` in `vitest.scripts.config.ts`, not in `SPAWN_TEST_FILES` in `vite.config.ts` (revised 2026-12-23).
+  - `vite.config.ts` joins only if the threshold override needs it (Design 3).
 
 **Phase 4: the docs (small).**
 - CLAUDE.md "The Loop" and "Commit gate".

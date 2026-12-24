@@ -15,7 +15,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-04-gate-tiers-design.md`, owner-approved 2026-12-04 at 10:35 CT. Read it before any task. "Spec Design N" below means its section `### N.`.
 
-**Worktree:** `F:\dev\strike-calculator\.worktrees\gate-tiers`, branch `feat/gate-tiers`. Each phase is pushed to `main` once its tasks pass review.
+**Worktree:** `F:\dev\strike-calculator\.worktrees\gate-tiers`, branch `feat/gate-tiers`; Phase 3 runs in `F:\dev\strike-calculator\.worktrees\gate-tiers-p3`, branch `feat/gate-tiers-phase3`. Each phase is pushed to `main` once its tasks pass review.
 
 ## Global Constraints
 
@@ -76,6 +76,17 @@
    - Then every changed file shows up in `lcov.info`, at 0% when no selected test loads it. That is what lets a missing file and an unreached file be told apart.
    - `run-all` passes `true` with the config's own coverage, turned on with `enabled: true`, so its aggregates are the full gate's.
    - Deleted files, the old side of a rename and types-only files stay out of the coverage set, since none of them gets a record the floor would judge.
+10. **The app tier runs `gate-select` once per Vitest config** (Phase 3 revision, 2026-12-23). This is the default the scripts test split's spec set in its open question "Gate-tiers Phase 3".
+    - The chain runs `node scripts/gate-select.mjs vitest`: the app config, with coverage on the changed set and the floor.
+    - Then the existing `review-gate.mjs stage scripts-vitest` marker.
+    - Then `node scripts/gate-select.mjs scripts-vitest`: the scripts config, with no coverage and no floor.
+    - Two processes, one after the other. So the summary's zones stay vitest → coverage floor → scripts tests → seal, and the second Vite server starts after the first has closed.
+    - Each run takes only its own stage's rule tests (`testsForStage`), so a `scripts/_lib` rule test never reaches the app config, where it would match no file.
+    - An `app` plan's `vitest` field always names both stages, because what each walk selects is known only at run time.
+    - When `scripts` is also in the plan, the scripts part is today's scripts segment over every scripts test, with no walk.
+    - Why not one config for both: the scripts config stands alone (no plugins, no coverage; see its header), and Vitest walks one config's graph at a time.
+    - Coverage stays app-only, as in the full gate. A scripts test that loads a changed file doesn't count toward that file's floor, so `no test reaches` reads the app run alone.
+    - "More than half selected" is decided per config. When the app walk selects over half the app tests, every app test runs with the config's coverage, but the scripts run still makes its own choice. So spec Design 3's "run the full plan instead" now means each config's whole suite, not the whole plan. CI still runs everything on every push.
 
 ## Owner decisions after the plan review (2026-12-04, about 11:55 CT)
 
@@ -516,16 +527,30 @@ Phase 0 ships first. It must be live, with the Vercel setting on, before Phase 3
 
 ## Phase 3: The `app` tier
 
-Before starting, confirm that Phase 0 is live with the Vercel setting on (Task 0.2, Step 3 recorded). If it isn't, stop.
+**Revised 2026-12-23** for the scripts test split (`docs/superpowers/specs/2026-12-05-scripts-test-split-design.md`), which landed after this plan was written. Today there are:
 
-### Task 3.0: Measure the graph walk
+- two Vitest configs:
+  - `vite.config.ts`: `TEST_INCLUDE` holds `src/` and `api/`; projects `spawn` and `main`; coverage.
+  - `vitest.scripts.config.ts`: `SCRIPTS_TEST_INCLUDE` holds `scripts/_lib/`; projects `scripts-spawn` and `scripts-main`; no coverage block.
+- two Vitest stages, `vitest` and `scripts-vitest` (`VITEST_STAGES` in `gate-stages.mjs`);
+- nine `STAGES`.
 
-- [ ] On a quiet box:
+That spec's open question "Gate-tiers Phase 3" set the default this revision builds: Phase 3 takes candidates from both configs and runs each group under its own config. Deviation 10 says how. The revision had a hostile plan review on 2026-12-23: its verdict was revise, and all 14 findings were settled in place.
+
+**Precondition.** Phase 0 is live, and the owner confirmed on 2026-12-23 that the Vercel Deployment Check is on. The first held push's timing (Task 0.2, Step 3) was never recorded, so Task 3.4 checks that a Phase 3 push is held until CI passes.
+
+**Running one scripts test:** `npm run test:scripts -- <file>`. `npx vitest run scripts/_lib/<file>` finds no test file under the app config and exits 1 (`vite.config.ts`, the `TEST_INCLUDE` comment).
+
+### Task 3.0: Measure both graph walks
+
+- [ ] On a quiet box (no gate holds the lock and no test run is going):
   - Add one comment line to `api/_lib/max-pain.ts`.
-  - Run `Measure-Command { npx vitest list --filesOnly --changed=HEAD }` from PowerShell at `F:\…`. Note the time and the number of files listed.
+  - From PowerShell at `F:\…`, time each walk. Note its time and the number of files it lists.
+    - The app config: `Measure-Command { npx vitest list --filesOnly --changed=HEAD }`
+    - The scripts config: `Measure-Command { npx vitest list --filesOnly --changed=HEAD --config vitest.scripts.config.ts }`. A static import scan on 2026-12-23 found about 15 scripts tests that reach `max-pain.ts`. That is an upper bound and unverified.
   - Remove the line with Edit.
-- [ ] If it took more than 60 s, stop and bring the numbers to the owner (spec Design 3).
-- [ ] Otherwise, record it in the spec's "As built".
+- [ ] If either walk took more than 60 s, stop and bring the numbers to the owner (spec Design 3). An `app` gate pays for both walks, one after the other.
+- [ ] Otherwise record both times in the spec's "As built".
 
 ### Task 3.1: The `app` rules and the guard test
 
@@ -533,177 +558,256 @@ Before starting, confirm that Phase 0 is live with the Vercel setting on (Task 0
 - Modify: `scripts/_lib/gate-plan.mjs` (`RULES` gains every `app` row of the spec's "Tests whose inputs are not imports" table), `scripts/_lib/gate-plan.test.mjs`
 
 **Interfaces:**
-- Produces `READS_ONLY_TEMP: readonly string[]`: the test files that read only temp dirs, which the guard skips.
+- Produces `READS_ONLY_TEMP: readonly string[]`: the test files, in either config, that read only temp dirs. The guard skips them.
+- Produces `READS_ONLY_COVERED: readonly string[]`: the test files that read only paths whose **area** already runs them. That means `scripts` paths for a scripts test, since that area runs every scripts test, or `global` paths, which give the full plan. An example is a scripts test that reads its own fixtures. The guard skips them too, and each entry carries a comment naming what it reads. The test is by area, not by folder: `scripts/README.md` is `docs`, so a scripts test that reads it isn't covered.
+- **A test that reads a `docs` or `python` file** needs that file in `guarded` plus a `RULES` row. A row alone does nothing, because `isNothingToCheck` reads the areas, so a docs-only commit never runs it. `cron-monitor-coverage-2026-10-29.md` is the precedent.
+  - One such reader is known: `private-content.hook.test.mjs` reads the "Push scan setup" lines of `scripts/README.md`.
+  - So this task adds `scripts/README.md` to `guarded`, with a row to that test. An edit to that README then needs a seal, as for every file a JS test reads (owner decision 1, as spec Design 2 applies it to `guarded`).
 - Also produces three catch-all rows:
-  - Any `src/`, `api/` or `scripts/_lib/` `.ts`, `.tsx` or `.mjs` file → `scripts/_lib/spawn-test-group.test.mjs`.
+  - Any `src/` or `api/` `.ts`, `.tsx` or `.mjs` file → `scripts/_lib/spawn-test-group.test.mjs`. A `scripts/_lib/` change needs no row: its area already runs every scripts test, this one included.
   - Any path `coverage.include` matches (`src/**/*.ts`, `src/**/*.tsx`, `api/**/*.ts`) → `scripts/_lib/coverage-thresholds.test.mjs`.
     - The Facts row ("adding, removing or renaming a covered file") can't be told apart from an edit by path alone, so every covered change runs it.
     - It is one fast file.
-  - Any `TEST_INCLUDE` test file → `scripts/_lib/gate-plan.test.mjs`, the guard. Otherwise a commit that adds a test reading repo files, with no rule for it, never runs the guard locally; only CI would catch it.
+  - Any `TEST_INCLUDE` test file → `scripts/_lib/gate-plan.test.mjs`, the guard. Without this row, a commit that adds a test reading repo files, with no rule for it, never runs the guard locally; only CI would catch it. A new scripts test runs the guard through its own area.
+- A rule test runs in the Vitest stage its folder gives (`vitestStageOf`). The `scripts/_lib/` ones go to `scripts-vitest`:
+  - `spawn-test-group`, `coverage-thresholds`, `eslint-api-src-scope`, `eslint-api-guard`, `vercel-build-file-set`, `flow-data-backfill`, and the guard.
+  - Until Task 3.3, an `app` path still makes the plan full. So these rows change only `rulesFor` and the `extraTests` of a full plan, which its chain doesn't read.
 
 - [ ] **Step 1: Write the failing tests.**
   - **`rulesFor`:**
     - `vercel.json` → the 8 `api/__tests__` files the spec names.
     - `src/App.tsx` → the 6 App wiring and nav-anchor files.
     - `src/main.tsx` → `live-session-signal`, `owner-session-renewal` and `botid-protect-sync`.
-    - `api/_lib/db-migrations.ts` → `flow-data-backfill` and `no-session-set`.
+    - `api/_lib/db-migrations.ts` → `flow-data-backfill` and `no-session-set`. The guard settles which of `flow-data-backfill` and `flow-data-backfill-pglite` reads it; pre-flight didn't.
     - `api/x.ts` → `no-session-set`, `botid-protect-sync`, `eslint-api-src-scope`, `eslint-api-guard`, `vercel-build-file-set`, `spawn-test-group` and `coverage-thresholds`.
     - `api/newdir/x.ts` → includes `coverage-thresholds`.
     - `api/__tests__/new-reader.test.ts` → includes `gate-plan.test.mjs` and `spawn-test-group`; `api/x.ts` (not a test file) → no `gate-plan.test.mjs`.
+    - `scripts/_lib/x.mjs` → no `spawn-test-group` row.
+    - Today's row `rulesFor(['api/x.ts', 'README.md'])` → `[]` changes to the `api/x.ts` list.
   - **Every test path in `RULES` exists on disk.**
-  - **The guard:** walk every `TEST_INCLUDE` file with `fs` (no glob library).
+  - **The guard:** walk every `TEST_INCLUDE` file **and** every `SCRIPTS_TEST_INCLUDE` file with `fs` (no glob library). Read both lists from their configs, as `scripts/_lib/spawn-test-group.test.mjs` does. Pre-flight on 2026-12-23 counted about 1,076 files (914 app, 162 scripts), and the plan review's heuristic flagged about 71 of them. Both counts are unverified.
     - A file is a reader when it has a repo-root anchor (`process.cwd()`, `import.meta.url`, `__dirname`, or a `ROOT` constant) together with any of these:
       - an import of `fs`, `node:fs` or `fs/promises`;
       - an import of `tinyglobby`, or a `globSync`/`fs.glob` call;
       - a `new ESLint(` with a `cwd`.
 
-      The last two are how `coverage-thresholds` and `eslint-api-guard` read the repo. The plain-`fs` heuristic missed both (the plan review ran it over all 961 files: 53 flagged, these two missed).
-    - Every reader must be named in `RULES` or in `READS_ONLY_TEMP`. On a miss, the test lists the files.
+      The last two are how `coverage-thresholds` and `eslint-api-guard` read the repo. The plain-`fs` heuristic missed both (the plan review ran it over all 961 files then: 53 flagged, these two missed).
+    - Every reader must be named in `RULES`, `READS_ONLY_TEMP` or `READS_ONLY_COVERED`. On a miss, the test lists the files. A scripts test that reads a file whose area is neither `scripts` nor `global` needs a `RULES` row, as `vercel-build-file-set` does for `src/`.
     - The heuristic must flag **every** test file the spec's Facts table names. The test lists them all and asserts each one is flagged.
-- [ ] **Step 2:** Run `npx vitest run scripts/_lib/gate-plan.test.mjs`. Expected: FAIL.
-- [ ] **Step 3:** Fill in `RULES` and `READS_ONLY_TEMP` until the guard passes. Read each flagged file to decide which list it belongs in. Don't sharpen the heuristic just to drop a real reader.
+- [ ] **Step 2:** Run `npm run test:scripts -- scripts/_lib/gate-plan.test.mjs`. Expected: FAIL.
+- [ ] **Step 3:** Fill in `RULES`, `READS_ONLY_TEMP` and `READS_ONLY_COVERED` until the guard passes. Read each flagged file to decide which list it belongs in. Don't sharpen the heuristic just to drop a real reader.
 - [ ] **Step 4:** Run it again. Expected: PASS.
-- [ ] **Step 5:** Run `npm run review`, then commit, with the "As built" lines from Tasks 2.6 and 3.0: `feat(gate): Map the tests whose inputs are not imports, with a guard`.
+- [ ] **Step 5:** Run `npm run review`, then commit with the "As built" lines from Tasks 2.6 and 3.0: `feat(gate): Map the tests whose inputs are not imports, with a guard`.
 
 ### Task 3.2: `gate-select`
 
 **Files:**
 - Create:
   - `scripts/_lib/gate-select.mjs` and `scripts/gate-select.mjs` (the CLI)
-  - `scripts/_lib/gate-select.test.mjs` (pure; the main project)
-  - `scripts/_lib/gate-select.cli.test.mjs` (spawn: it runs a nested Vitest)
-  - A fixture project under `scripts/_lib/gate-select-fixtures/project/`:
-    - a `vitest.config.mjs` that imports nothing: a plain `export default { test: { … } }` with `globals: true`, `include: ['tests/**/*.fixture-test.mjs']`, and `coverage.include`, `exclude` and threshold keys shaped like the repo's;
-    - small modules `src/{a,b,d,e}.mjs`; `a`, `b` and `d` import `src/shared.mjs`;
-    - one test per module, `tests/{a,b,d,e}.fixture-test.mjs`, that uses the globals and imports only its module. The repo's `TEST_INCLUDE` never collects that name.
+  - `scripts/_lib/gate-select.test.mjs` (pure; the `scripts-main` project)
+  - `scripts/_lib/gate-select.cli.test.mjs` (spawn: it runs a nested Vitest; `scripts-spawn`)
+  - A fixture project under `scripts/_lib/gate-select-fixtures/project/`, laid out like the repo:
+    - `vitest.config.mjs`, the app-like config. It imports nothing: a plain `export default { test: { … } }`. It has:
+      - `globals: true` and `include: ['tests/**/*.fixture-test.mjs']`;
+      - `coverage.include`, `exclude` and threshold keys shaped like the repo's;
+      - `coverage.reporter: ['lcovonly']`. Vitest's default reporters write no `lcov.info`; the repo gets one only from `vite.config.ts`'s `reporter` list, and the `run` override sets no reporter.
+    - `vitest.scripts.config.ts`, the scripts-like config, under the file name the CLI uses for the scripts stage. It imports nothing either: `globals: true`, `include: ['scripts/**/*.fixture-test.mjs']`, and no coverage block.
+    - Small modules `src/{a,b,d,e}.mjs`; `a`, `b` and `d` import `src/shared.mjs`.
+    - One app-side test per module, `tests/{a,b,d,e}.fixture-test.mjs`, which uses the globals and imports only its module.
+    - Two scripts-side tests: `scripts/a.fixture-test.mjs` imports `src/a.mjs`; `scripts/f.fixture-test.mjs` imports nothing from `src/`.
+    - The repo's own includes never collect that name: `*.fixture-test.mjs` isn't `*.test.mjs`.
+    - Each fixture test starts with `/* global describe, it, expect */`. `eslint .` applies `no-undef` to `.mjs` files under `scripts/`, and an import from `vitest` wouldn't resolve from the temp copy.
     - Nothing in it is untested, so a `run-all` over it passes its floors. A case that needs an untested file writes `src/c.mjs` into its own copy.
-  - `scripts/_lib/gate-select-fixtures/drive.mjs`, a driver: it reads `{ root, changed, extraTests }` as JSON from `argv[2]`, calls `runGateSelect`, and exits with its result. It reads no plan record.
+  - `scripts/_lib/gate-select-fixtures/drive.mjs`, a driver. It reads `{ root, config, coverage, changed, extraTests }` as JSON from `argv[2]`, calls `runGateSelect`, and exits with its result. It reads no plan record.
 - Modify:
   - `scripts/_lib/coverage-floor.mjs` and its test (`diagnoseCoverage`)
-  - `vite.config.ts` (`SPAWN_TEST_FILES`; the threshold override only if no other way works, spec Design 3)
+  - `scripts/_lib/gate-plan.mjs`:
+    - Export `vitestStageOf`, which is private today.
+    - Add the two new test files to `READS_ONLY_COVERED` (Task 3.1), or the guard fails this task's own gate. Both read only `global` paths:
+      - `gate-select.test.mjs` reads `vite.config.ts` and writes a temp types-only file;
+      - `gate-select.cli.test.mjs` copies the fixture (`gate-select*`) from `import.meta.url`.
+  - `vitest.scripts.config.ts`: the CLI test joins `SCRIPTS_SPAWN_TEST_FILES`
+  - `vite.config.ts`, only if the threshold override works no other way (spec Design 3). It is `global`; `vitest.scripts.config.ts` is `scripts`.
 
   The spawn tests write nothing into the repo, so `.gitignore` doesn't change.
 
 **Interfaces:**
 - Consumes:
-  - `evaluateLcov`, `parseLcov`, `checkFloors` and `formatViolation` from `coverage-floor.mjs` (no imports of its own, so it stays pure).
-  - In the CLI only, `readPlanRecord` (Task 2.3). The `_lib` module doesn't import `review-gate.mjs`, which reaches `node:child_process` through `git-run.mjs`, so `gate-select.test.mjs` stays in `main`.
+  - `evaluateLcov`, `parseLcov`, `checkFloors` and `formatViolation` from `coverage-floor.mjs`. It imports nothing itself, so it stays pure.
+  - `vitestStageOf` from `gate-plan.mjs`, which is builtin-only.
+  - In the CLI only, `readPlanRecord` (Task 2.3). The `_lib` module doesn't import `review-gate.mjs`, which reaches `node:child_process` through `git-run.mjs`, so `gate-select.test.mjs` stays in `scripts-main`.
+  - `picomatch`, loaded through Vitest's own dependency tree: `createRequire` on `vitest/package.json`, as `coverage-thresholds.test.mjs` does. Then the match uses the copy Vitest's coverage uses. `picomatch` is not in `package.json`; it comes in only through Vitest's dependencies (4.0.7, hoisted).
 - Produces:
   - `coverageSet(changed: string[], coverage: { include: string[], exclude: string[] }, root: string): string[]`.
-    - Repo-relative POSIX paths, matched with `picomatch`. That is what Vitest's coverage uses (`coverage.DM_a_rWm.js:7`, `:691`).
+    - It matches as coverage-v8 does: `picomatch.isMatch(path, include, { contains: true, dot: true, ignore: exclude })` (`coverage.DM_a_rWm.js:674`). `coverage-thresholds.test.mjs`'s `coveredFiles` is the repo's precedent. It returns repo-relative POSIX paths.
     - Absolute paths, backslashes and a lowercase drive are normalized first.
     - A path that no longer exists on disk is dropped. `changedPaths` lists a deletion by its old path and both sides of a rename, but coverage-v8 globs `include` on disk, so a deleted file never gets a record. Kept, it would read as `missing`, with the wrong cause. Renames happened in 2 commits on `main` since 11-04.
-    - A file with no runtime code (`hasRuntimeCode` false) is dropped. A types-only module gets `LF:0`, which the full gate's `checkFloors` passes (`coverage-floor.mjs:212-215`).
-  - `hasRuntimeCode(text: string, fileName: string): boolean`. True when TypeScript's `transpileModule` output (comments removed, JSX preserved), minus `export {};` and whitespace, is non-empty. TypeScript drops type-only imports, exports, types and interfaces, so a types-only file comes out empty.
+    - A file with no runtime code (`hasRuntimeCode` false) is dropped. A types-only module gets `LF:0`, which the full gate's `checkFloors` passes (its `found > 0` test, `coverage-floor.mjs`).
+  - `hasRuntimeCode(text: string, fileName: string): boolean`. It is true when TypeScript's `transpileModule` output (comments removed, JSX preserved), minus `export {};` and whitespace, is non-empty. TypeScript drops type-only imports, exports, types and interfaces, so a types-only file comes out empty.
   - `decideSelection({ selected, total, coverageSet }: { selected: number, total: number, coverageSet: string[] }): 'none' | 'run' | 'run-all' | 'unreached'`.
     - `selected > total / 2` → `run-all`.
     - 0 selected with an empty coverage set → `none`.
     - 0 selected with a non-empty coverage set → `unreached`.
     - Anything else → `run`.
+    - `total` is the number of that config's test files. The scripts stage always passes an empty coverage set, so it never gets `unreached`.
   - `matchExtraTests(candidates: string[], extraTests: string[]): { matched: string[], unmatched: string[] }`.
     - `candidates` are the repo-relative POSIX paths of every globbed spec (`globTestSpecifications()`, `moduleId` made relative).
     - An entry ending in `/` matches by prefix; any other entry must equal a candidate.
-    - The match is never by `getModuleSpecifications(abs)` path string: on Windows that compares exact strings (`cli-api…js:10882-10883`), and a backslash path silently matches nothing.
+    - The match never uses the path string of `getModuleSpecifications(abs)`. On Windows that compares exact strings (`_isCachedTestFile`, `cli-api…js:10882-10883`), and a backslash path silently matches nothing.
+  - `testsForStage(extraTests: string[], stage: 'vitest' | 'scripts-vitest'): string[]`: the entries whose `vitestStageOf` is `stage`. A `scripts/_lib/` rule test never reaches the app config, where `matchExtraTests` would call it `unmatched` and every `app` gate with a `.ts` change would fail.
   - `diagnoseCoverage(lcovText: string, set: string[], { root }: { root: string }): { missing: string[], unreached: string[] }`, in `coverage-floor.mjs`.
     - `missing`: no `SF:` record at all.
     - `unreached`: a record with `LF` above 0 and `LH:0`, which is what `allTestsRun = true` adds for a file no selected test loaded. `LF:0` counts as reached, as `checkFloors` treats it.
-  - `runGateSelect({ root, changed, extraTests }: { root: string, changed: string[], extraTests: string[] }): Promise<0 | 1>`.
+  - `runGateSelect({ root, config, coverage, changed, extraTests }: { root: string, config: string | null, coverage: boolean, changed: string[], extraTests: string[] }): Promise<0 | 1>`.
+    - **`config`** is a config file relative to `root`, or `null` for Vitest's default lookup. That lookup finds `vite.config.ts` in the repo (`vitest.shard.config.ts` isn't a default name) and `vitest.config.mjs` in the fixture.
+    - **`coverage`** is true for the app stage. Then everything below about the coverage set, the threshold override, `run-all`'s second instance and the floor applies.
+    - When `coverage` is false (the scripts stage):
+      - the coverage set is empty and `coverage` is `{ enabled: false }`;
+      - no floor line is printed;
+      - `run-all` runs every globbed spec on instance 1.
     - **Config.** `resolveConfig` (exported by `vitest/node`) gives the resolved `coverage.include`, `exclude` and threshold keys. Then compute the coverage set.
-    - **Instance 1: walk, and the usual run.** `createVitest('test', { root, watch: false, related: <absolute changed paths>, passWithNoTests: true, coverage })`.
-      - `coverage` is `{ enabled: set.length > 0, include: set, thresholds: undefined, reportsDirectory: 'coverage' }`. `deepMerge` assigns an explicit `undefined`, while `{}` would leave every key in place. If spawn case (b) shows the keys survive, set each key read from `resolveConfig` to 0 instead.
-      - Then: `getRelevantTestSpecifications()` for the graph part; `globTestSpecifications()` plus `matchExtraTests` for the rule part. An `unmatched` entry returns 1 with `gate-select: rule test <path> matches no test file`. Then the union, then `decideSelection`.
+    - **Instance 1: the walk, and the usual run.** `createVitest('test', { root, config, watch: false, related: <absolute changed paths>, passWithNoTests: true, coverage })`.
+      - For the app stage, `coverage` is `{ enabled: set.length > 0, include: set, thresholds: undefined, reportsDirectory: 'coverage' }`.
+      - `createVitest`'s options are merged at `configResolved` with `deepMerge({}, configDefaults, viteConfigTest, options)` (`cli-api…js:14231`). `deepMerge` assigns an explicit `undefined` (`@vitest/utils/dist/helpers.js:317-337`), while `{}` would leave every key in place. That was checked by reading the code (pre-flight, 2026-12-23), not by running it. Spawn case (b) pins it. If the keys survive, set each key read from `resolveConfig` to 0 instead. A temp config that spreads `vite.config.ts`, as `vitest.shard.config.ts` does, is the fallback, with precedent.
+      - Then: `getRelevantTestSpecifications()` for the graph part, and `globTestSpecifications()` plus `matchExtraTests` for the rule part. An `unmatched` entry returns 1 with `gate-select: rule test <path> matches no test file`. Then the union, then `decideSelection`.
     - **Before either run, `await vitest.standalone()` on the instance that runs.** `createVitest` doesn't set up the coverage provider, and `runFiles` only calls `this.coverageProvider?.…` (`cli-api…js:13637-13671`). `standalone()` sets it up (`initCoverageProvider`, `:13380`), cleans the report dir, and fires the reporters' `onInit`, which prints the `RUN v…` banner the summary reads (`:13563-13567`).
     - **`run`:** `standalone()`, then `runTestSpecifications(specs, true)` on instance 1, then `close()`. With `include` narrowed to the set, "all tests run" adds only the set's untested files, at 0% (deviation 9).
-    - **`run-all`:** `close()` instance 1. Create instance 2 with `coverage: { enabled: true }` and no other coverage override. The config never sets `enabled` (`vite.config.ts:281-365`; today's chain turns it on with `--coverage`), so without it there is no report at all. Then `standalone()` and `runTestSpecifications(<every globbed spec>, true)`. Then the floor check over the whole report: `evaluateLcov`, as `check-coverage-floor.mjs` does.
+    - **`run-all` with coverage:**
+      - `close()` instance 1. Create instance 2 with `coverage: { enabled: true }` and no other coverage override. The config never sets `enabled` (`vite.config.ts`, the coverage block; today's chain turns it on with `--coverage`), so without it there is no report at all.
+      - Then `standalone()` and `runTestSpecifications(<every globbed spec>, true)`.
+      - Then the floor check over the whole report: `evaluateLcov`, as `check-coverage-floor.mjs` does.
     - **The exit code** is 1 when any of these holds; a later step never lowers it:
-      - any test module's state isn't `passed`;
+      - any test module's state is `failed`. A module whose tests are all skipped on this platform reads `skipped`, which Vitest passes too;
       - `unhandledErrors` is non-empty;
-      - `process.exitCode` is non-zero after the run (Vitest sets it for failed tests and threshold misses, `cli-api…js:12673`, `:13782`, and doesn't throw);
+      - `process.exitCode` is non-zero after the run. Vitest sets it, and doesn't throw, for failed tests (`TestRun.end`, `cli-api…js:12673`), unhandled errors (`:13981`) and threshold misses (`coverage.DM_a_rWm.js:879`, `:893`);
       - the floor fails.
     - **Prints:**
-      - `gate-select: <n> of <total> test files selected (<g> by import graph, <r> by rule); coverage on <k> changed files`
+      - `gate-select: <n> of <total> test files selected (<g> by import graph, <r> by rule); coverage on <k> changed files`. For the scripts stage the part after the semicolon reads `no coverage`.
       - When `run-all`: `gate-select: more than half the test files are selected, so all of them run`
       - When `unreached` (decided before running): `no test reaches <file>; the full gate would fail it at 0%`, one line per file, and returns 1 without running.
-      - After a run, from `diagnoseCoverage`:
+      - When the run failed, there is no `diagnoseCoverage` and no floor line, as in the full chain's `vitest run --coverage && check-coverage-floor`.
+        - Vitest writes no report after a failed test: `reportCoverage` returns early unless `reportOnFailure` is set (`cli-api…js:13983-13986`; off by default, and `vite.config.ts` doesn't set it).
+        - Without this rule, every changed file would read `missing`, with the lowercase-drive cause.
+      - After a run with coverage that passed, from `diagnoseCoverage`:
         - an `unreached` file gets the same `no test reaches` line;
         - `missing` files get `coverage floor: FAILED: <files> have no coverage in lcov.info. The known cause is a lowercase-drive cwd (f:\); run the gate from F:\`.
         - Either returns 1.
-      - Otherwise the floor line, one of:
+      - Otherwise, with coverage, the floor line is one of:
         - `coverage floor: OK (<k> changed files)`
         - `coverage floor: FAILED`, then one `formatViolation` line per file
         - `coverage floor: skipped (no changed coverage-included files)`
-  - `scripts/gate-select.mjs`:
-    - Reads the plan record.
-    - On win32, uppercases the cwd's drive letter.
-    - Calls `runGateSelect({ root, changed: plan.paths, extraTests: plan.extraTests })`.
-    - Sets `process.exitCode` to the larger of its return and whatever `process.exitCode` already holds.
+  - `scripts/gate-select.mjs <stage>`:
+    - `<stage>` is `vitest` or `scripts-vitest`. Anything else exits 1 with `gate-select: unknown stage <arg>; expected vitest or scripts-vitest`.
+    - It reads the plan record and, on win32, uppercases the cwd's drive letter.
+    - `vitest` calls `runGateSelect({ root, config: null, coverage: true, changed: plan.paths, extraTests: testsForStage(plan.extraTests, 'vitest') })`.
+    - `scripts-vitest` calls it with `config: 'vitest.scripts.config.ts'`, `coverage: false` and `testsForStage(plan.extraTests, 'scripts-vitest')`.
+    - It sets `process.exitCode` to the larger of its return and whatever `process.exitCode` already holds.
+    - It ends as Vitest's own CLI does (`ctx.exit()`, `cli-api…js:14032-14047`). After `close()`, it arms an unref'd timer of the config's `teardownTimeout` that calls `process.exit` with that code.
+      - A clean run ends on its own, with its output flushed.
+      - A handle a plugin or pool worker leaves open can't hold the chain until the 75-min hold cap.
+      - The fixture configs have no plugins, so no spawn case shows this. Whether the real config leaves a handle open is unchecked.
 
 - [ ] **Step 1: Write the failing pure tests.**
   - `coverageSet`:
-    - With the repo's real lists: `api/_lib/max-pain.ts` → in; `src/App.tsx` → out; `api/__tests__/x.test.ts` → out.
+    - With the repo's real lists, read from `vite.config.ts` as `coverage-thresholds.test.mjs` reads them: `api/_lib/max-pain.ts` → in; `src/App.tsx` → out; `api/__tests__/x.test.ts` → out.
     - `f:\\dev\\strike-calculator\\api\\_lib\\max-pain.ts` with `root` `F:\\dev\\strike-calculator` → `api/_lib/max-pain.ts`.
+    - A changed path that doesn't exist (`api/_lib/does-not-exist.ts`) → out; a real types-only file under a temp root → out.
   - `decideSelection`: an `it.each` table over the four results.
   - `matchExtraTests`:
     - A prefix entry matches every candidate under it.
     - A file entry matches exactly.
     - A backslash or absolute entry never silently matches nothing: normalize it first, or report it as `unmatched`.
     - A missing file lands in `unmatched`.
+  - `testsForStage`: `['api/__tests__/a.test.ts', 'scripts/_lib/b.test.mjs', 'scripts/_lib/']` gives the first entry for `vitest` and the other two for `scripts-vitest`.
   - `diagnoseCoverage`: an `SF:` record with `LF:5`, `LH:0` → `unreached`; `LF:0`, `LH:0` → neither; no record → `missing`; a covered record → neither.
-  - `coverageSet`, more rows: a changed path that doesn't exist (`api/_lib/does-not-exist.ts`) → out; a real types-only file under a temp root → out.
   - `hasRuntimeCode`, an `it.each` table (probed on TypeScript 5.9.3): `import type` plus `export type` and `interface` → false; a value-style `import { B }` used only as a type → false; `export type { Foo } from` → false; `export const x = 1` → true; `export enum E { A }` → true; a `.tsx` component → true.
 - [ ] **Step 2: Write the failing spawn tests.**
   - **Where they run.** Each case copies the fixture project into a fresh `mkdtemp` dir and works there, so its `coverage/` and any plan record stay out of the worktree. This matters: a full gate runs this test while the worktree's own plan record is live, and `seal` reads that record at the end.
-    - Cases (a)–(e), (g)–(m) spawn `drive.mjs` with `root` set to the copy. No plan record is involved.
-    - Cases (f) and (n) go through the real CLI, `scripts/gate-select.mjs`, run in the copy after `setupScratchGit` turns it into a repo. They write the copy's own `review-gate-plan.json` with `writePlanRecord`, run from that cwd.
-    - A copy outside the repo still works. Its config imports nothing, its tests use globals, and Vitest loads `@vitest/coverage-v8` with a bare `import()` from its own dist file (`coverage.CTzCuANN.js:5-12`). That resolves from the repo's `node_modules`, not from the root.
-  - (a) Changing `src/a.mjs` selects `a.fixture-test.mjs` and not `b.fixture-test.mjs`. `lcov.info` has `src/a.mjs` and exit is 0. The output has Vitest's `RUN v` banner and its `Test Files` totals line, which the summary reads.
+    - Cases (a)–(e), (g)–(m), (o) and (p) spawn `drive.mjs` with `root` set to the copy. No plan record is involved. (a)–(m) use the app-like config (`config: null, coverage: true`).
+    - Cases (f), (n), (q) and (r) go through the real CLI, `scripts/gate-select.mjs`, run in the copy after `setupScratchGit` turns it into a repo. They write the copy's own `review-gate-plan.json` with `writePlanRecord`, run from that cwd.
+    - A copy outside the repo still works. Its configs import nothing, its tests use globals, and Vitest loads `@vitest/coverage-v8` with a bare `import()` from its own dist file (`coverage.CTzCuANN.js:11-14`). That resolves from the repo's `node_modules`, not from the root.
+  - (a) Changing `src/a.mjs` selects `tests/a.fixture-test.mjs` and not `tests/b.fixture-test.mjs`. `lcov.info` has `src/a.mjs`, and the exit code is 0. The output has Vitest's `RUN v` banner and its `Test Files` totals line, which the summary reads.
   - (b) A changed file above `FLOORS` but below the fixture config's folder floor still exits 0. This pins the threshold override.
   - (c) The case writes an untested `src/c.mjs` into its copy and passes it as changed → exit 1 with `no test reaches src/c.mjs`, without running.
   - (d) A change to only `public/x.txt` prints `0 of`, prints the floor as skipped, and exits 0.
   - (e) A change to `src/shared.mjs` reaches 3 of 4 tests, so all 4 run. Exit 0, and `lcov.info` has an `SF:` record for each of `src/shared.mjs`, `a`, `b`, `d` and `e`.
-  - (f) Windows only (`it.runIf(process.platform === 'win32')`), through the CLI with a lowercase-drive cwd:
+  - (f) Windows only (`it.runIf(process.platform === 'win32')`), through the CLI's `vitest` stage with a lowercase-drive cwd:
     - (a)'s change gives (a)'s selection and `lcov.info`.
     - A change to only `tests/d.fixture-test.mjs` selects that file alone. The spec's Facts left "a changed test file selects itself" unverified with a lowercase cwd.
-  - (g) A selected test that fails → exit 1, even though the floor passes.
+  - (g) A selected test that fails → exit 1, with Vitest's `FAIL` line and no `coverage floor:` line at all. No report is written after a failed test, so there is no `missing` line either.
   - (h) In `run-all`, a coverage aggregate below the fixture config's threshold → exit 1, and the output has Vitest's threshold line (`does not meet`), so the case can't pass on a missing report. The case lowers its copy's aggregate first, for example with an untested function in `src/b.mjs` and the `lines` threshold at 100.
   - (i) Only a rule selects a test: changed `src/e.mjs`, and `extraTests` names `tests/d.fixture-test.mjs`, which that change's graph doesn't reach. 2 of 4 run, and the output names `d.fixture-test.mjs`. It runs on win32 as well, where a backslash path would have dropped it.
   - (j) A tested `src/a.mjs` and an untested `src/c.mjs` (written into the copy) changed together → exit 1 with `no test reaches src/c.mjs`, not the lowercase-drive message.
   - (k) `extraTests` names a file that doesn't exist → exit 1 with `rule test … matches no test file`.
   - (l) A deletion: remove `src/e.mjs` and its test from the copy, and pass both old paths as changed → `0 of`, the floor skipped, exit 0. No `no coverage in lcov.info` line.
   - (m) A rename: move `src/e.mjs` to `src/e2.mjs` and update its test's import; changed is both sides plus the test → the test runs, `lcov.info` has `src/e2.mjs`, exit 0. No `missing` line for `src/e.mjs`.
-  - (n) The CLI's plan record: with a record whose `plan.paths` is `['public/x.txt']`, it prints `0 of` and exits 0. With no record, it exits 1 with `gate-select: no plan on record for this run; run npm run review`.
-- [ ] **Step 3:** Run both test files. Expected: FAIL.
+  - (n) The CLI's plan record, `vitest` stage: with a record whose `plan.paths` is `['public/x.txt']`, it prints `0 of` and exits 0. With no record, it exits 1 with `gate-select: no plan on record for this run; run npm run review`.
+  - (o) The scripts-like config (`config: 'vitest.scripts.config.ts', coverage: false`): changing `src/a.mjs` selects `scripts/a.fixture-test.mjs` alone, `1 of 2`. Exit 0, no `coverage/` dir in the copy, no `coverage floor:` line, and the count line ends `no coverage`.
+  - (p) The scripts-like config with `src/c.mjs` written into the copy and changed (no scripts test reaches it) → `0 of 2`, exit 0, and no `no test reaches` line: the scripts stage never judges coverage.
+  - (q) Through the CLI's `scripts-vitest` stage, with a record whose `plan.paths` is `['src/a.mjs']` and whose `extraTests` is `['api/__tests__/nope.test.ts', 'scripts/f.fixture-test.mjs']`. It runs `scripts/a.fixture-test.mjs` (graph) and `scripts/f.fixture-test.mjs` (rule) and exits 0. No `matches no test file` line, which shows the app-stage entry was left out.
+  - (r) The CLI with stage `other` exits 1 with `gate-select: unknown stage other; expected vitest or scripts-vitest`.
+- [ ] **Step 3:** Run both test files with `npm run test:scripts -- scripts/_lib/gate-select.test.mjs scripts/_lib/gate-select.cli.test.mjs`. Expected: FAIL.
 - [ ] **Step 4:** Implement.
-  - Verify each Vitest call against `node_modules/vitest/dist/chunks/cli-api.B0Pz1_R7.js`: `getRelevantTestSpecifications` `:11497`, `filterTestsBySource` `:11551`, `globTestSpecifications` `:13377`, `runTestSpecifications` `:13608` (it passes `allTestsRun` through, `:13671`), `createVitest` `:14275`, the coverage merge in `_coverageOptions` `:13292-13298`, `standalone` `:13563` and `initCoverageProvider` `:13380`.
-  - Add the cli test to `SPAWN_TEST_FILES`.
-- [ ] **Step 5:** Run both test files and `spawn-test-group.test.mjs`. Expected: PASS, with `gate-select.test.mjs` in `main`.
+  - Verify each Vitest call against `node_modules/vitest/dist/chunks/cli-api.B0Pz1_R7.js` (pre-flight re-checked these lines on 2026-12-23):
+    - `getRelevantTestSpecifications` `:11497`, `filterTestsBySource` `:11551`, `globTestSpecifications` `:13377`;
+    - `runTestSpecifications` `:13608`, which passes `allTestsRun` through (`:13671`);
+    - `createVitest` `:14275`, and the options merge at `configResolved` `:14231`;
+    - `standalone` `:13563` and `initCoverageProvider` `:13380`.
+  - Add the CLI test to `SCRIPTS_SPAWN_TEST_FILES` in `vitest.scripts.config.ts`.
+- [ ] **Step 5:** Run `npm run test:scripts -- scripts/_lib/gate-select.test.mjs scripts/_lib/gate-select.cli.test.mjs scripts/_lib/spawn-test-group.test.mjs scripts/_lib/coverage-floor.test.mjs`. Expected: PASS, with `gate-select.test.mjs` in `scripts-main`.
 - [ ] **Step 6:** Run `npm run review`, then commit: `feat(gate): Select the tests an app change reaches through Vitest's Node API`.
 
 ### Task 3.3: Wire up the `app` tier
 
 **Files:**
-- Modify: `scripts/_lib/gate-plan.mjs`, `scripts/_lib/gate-plan.test.mjs`, `scripts/_lib/review-summary.mjs`, `scripts/_lib/review-summary.test.mjs`, `scripts/_lib/review-gate.cli.test.mjs` (delete Task 2.3's Phase 2-only "`api/x.ts` change keeps the caches" case; the `shouldClearCaches` table now covers that rule, with `['api/x.ts']` → false)
-- Create, under `scripts/_lib/review-summary-fixtures/`: `pass-app-plan.txt`, `pass-app-plan-floor-skipped.txt`, `fail-app-plan-unreached.txt`, `fail-app-plan-rule-unmatched.txt`
+- Modify:
+  - `scripts/_lib/gate-plan.mjs` and `scripts/_lib/gate-plan.test.mjs`
+  - `scripts/_lib/review-summary.mjs` and `scripts/_lib/review-summary.test.mjs`
+  - `scripts/_lib/review-gate.cli.test.mjs` and `scripts/_lib/review-gate.plan.cli.test.mjs` (the tests that flip, below)
+- Create, under `scripts/_lib/review-summary-fixtures/`: `pass-app-plan.txt`, `pass-app-plan-floor-skipped.txt`, `fail-app-plan-unreached.txt`, `fail-app-plan-rule-unmatched.txt`, `fail-app-plan-scripts-test.txt`
 
 **Interfaces:**
-- **`buildPlan`:** `app` no longer forces `full`.
+- **`buildPlan` and `runsEverything`:** `app` no longer forces the full plan or the whole chain. Both name it today.
+- **An `app` plan's `vitest` field** is every `VITEST_STAGES` id, whatever its `extraTests` hold. Both stages run on every `app` plan, because what each walk selects is known only at run time. Its plan line reads `app [vitest+scripts-vitest]`, or with other areas, `app+docs [vitest+scripts-vitest]`.
+- **`stagesFor`** an `app` plan gives all nine stages.
+- **`TESTED_AREAS`** gains `app`, so `parsePlanLine` reads the brackets on a label with `app`. Any label that contains `app` and has no brackets is null (`app`, `guarded+app`, `app+scripts` and so on), not the pre-split old-log form: no gate ever printed one, since an `app` path made the plan full until now.
 - **`chainFor` for a plan with `app`:**
-  - `clear`, `npm run type-check`, then the ESLint and Prettier segments.
-  - `vite build`, then `node scripts/check-build-output.mjs`.
-  - `node scripts/gate-select.mjs`, then `seal`.
+  - `clear`, then `npm run type-check` (all three projects, not `type-check:scripts`), then the ESLint and Prettier segments.
+  - `vite build`, then `node scripts/check-build-output.mjs`, copied from `review:steps`.
+  - `node scripts/gate-select.mjs vitest`.
+  - The scripts marker step (`SCRIPTS_MARKER_STEP`), then the scripts part, then `seal`.
+  - The scripts part is `node scripts/gate-select.mjs scripts-vitest`. When the plan's areas include `scripts`, it is instead today's scripts segment with the plan's `scripts-vitest` tests, `scripts/_lib/` among them. Every scripts test runs then anyway, so a walk would buy nothing (deviation 10).
+  - The per-stage `EMPTY_VITEST` check and the `STAGE_MISMATCH` check don't apply to an `app` plan: its `vitest` field is fixed, and `gate-select` may have no rule tests for a stage.
+- `isNothingToCheck` and `shouldClearCaches` don't change. An `app` plan isn't full, so it keeps the caches.
 - **`review-summary`:**
-  - A `gate-select:` line starts the Vitest zone, as `VITEST_RUN` does. The count line becomes the Vitest stage's note.
-  - `no test reaches …` and `gate-select: rule test … matches no test file` are Vitest failure details. Without this, an `unreached` run, which prints no Vitest banner, would show as "not reached" with no reason.
+  - A `gate-select: <n> of <total>` line opens the `vitest` zone, as `VITEST_RUN` does. Zones only move forward, so the second one, after the scripts marker, stays in the scripts zone. Each becomes the note of its zone's Vitest stage.
+  - `no test reaches …` and `gate-select: rule test … matches no test file` are failure details of the Vitest stage whose zone they are in. Without this, an `unreached` run, which prints no Vitest banner, would show as "not reached" with no reason.
   - `FLOOR_RESULT` also accepts `skipped`, which gives the floor stage `status: 'skipped (no changed coverage files)'`. A `coverage floor: FAILED: … have no coverage` line is a floor failure detail.
+  - A Vitest stage that selected nothing prints no `RUN` banner and no totals. Once the chain has moved past it, it reads `pass`, with its count line as the note.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `chainFor`: an `app+docs` plan gives exactly the chain above, with no `vitest run` and no `check-coverage-floor`.
-  - `buildPlan(['api/x.ts'])` → not full; `areas` is `['app']`.
-  - `pass-app-plan.txt` → all eight `pass`, and the Vitest note carries the `gate-select:` count.
-  - `pass-app-plan-floor-skipped.txt` → floor skipped and `ok` true.
-  - `fail-app-plan-unreached.txt` → Vitest `fail`, with the `no test reaches` line as its detail. The floor and seal read `not reached`.
-  - `fail-app-plan-rule-unmatched.txt` → Vitest `fail`, with the rule line as its detail.
-- [ ] **Step 2:** Run the tests. Expected: FAIL.
+  - `chainFor`:
+    - An `app+docs` plan gives exactly the chain above, with no `vitest run` and no `check-coverage-floor`.
+    - An `app+scripts` plan gives the same chain up to the marker, then the scripts segment with `scripts/_lib/`, then `seal`.
+    - An `app+guarded` plan whose guarded rules name one `api/__tests__/` test and one `scripts/_lib/` test gives the `app+docs` chain: each `gate-select` step takes its own from the plan record.
+  - `buildPlan(['api/x.ts'])` → not full; `areas` is `['app']`; `vitest` is `['vitest', 'scripts-vitest']`.
+  - `formatPlanLine` and `parsePlanLine` round-trip `app [vitest+scripts-vitest]` and `app+docs [vitest+scripts-vitest]`. `review-gate: plan app, …` and `review-gate: plan guarded+app, …` with no brackets → null.
+  - `stagesFor` an `app` plan → all nine.
+  - The summary fixtures. They are made by hand in the shape of today's real logs, since no app chain has run yet; Task 3.4 checks them against the first real one.
+    - `pass-app-plan.txt` → all nine `pass`, and each Vitest stage's note carries its `gate-select:` count line.
+    - `pass-app-plan-floor-skipped.txt` → both Vitest stages `pass` with `0 of`, the floor skipped, and `ok` true.
+    - `fail-app-plan-unreached.txt` → `vitest` `fail`, with the `no test reaches` line as its detail. The floor, the scripts tests and the seal read `not reached`.
+    - `fail-app-plan-rule-unmatched.txt` → `vitest` `fail`, with the rule line as its detail.
+    - `fail-app-plan-scripts-test.txt` → `vitest` and the floor `pass`; the scripts tests `fail`, with the `FAIL` line as the detail; the seal `not reached`.
+  - **The tests that flip** (found in pre-flight, 2026-12-23):
+    - `gate-plan.test.mjs`: the rows that expect an `app` path to give a full plan. Among them are the "sends %s to an area" brace-pattern rows that build a plan, `chainFor` verbatim for `api/x.ts`, and `stagesFor` for `app`.
+    - `review-gate.cli.test.mjs`:
+      - Delete Task 2.3's "an api/x.ts change is a full plan that keeps .cache for the chain" case. The `shouldClearCaches` table covers that rule, with `['api/x.ts']` → false.
+      - The other `onlyAnApiFileChanged` cases expect `planLine('full', …)`. Move them to a path that is still full, and have them assert only the plan line and its reason.
+      - After Phase 3, every cause of a full plan that is left (`--full`, CI, a git failure, `global`, `unknown`) clears `.cache/`, so `shouldClearCaches` equals `plan.full`. The `cache:yes` / `cacheKept: true` expectations of the moved rows go, the `CI=false`, `CI=1` and `npm_config_full=''` rows among them. From then on, only the unit table covers keeping the caches.
+    - `review-gate.plan.cli.test.mjs`: the case where `api/y.ts` joins during the wait expects `planLine('full', 2, …)`. Move it to a path that is still full.
+    - A CLI test in these files that needs a full chain uses a path that is still full (a `global` one) or `--full`. None may build a real `app` chain in a scratch repo: it would run `npm run type-check`, `vite build` and `gate-select` there. The one-line `review:steps` stubs from `writePackage` can't serve an `app` chain either: `segmentFor` throws `review:steps has no eslint step`.
+- [ ] **Step 2:** Run the tests with `npm run test:scripts -- <files>`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run the tests again. Expected: PASS.
 - [ ] **Step 5:** Run `npm run review`, then commit: `feat(gate): Run only the reachable tests for src and api changes`.
@@ -711,8 +815,12 @@ Before starting, confirm that Phase 0 is live with the Vercel setting on (Task 0
 ### Task 3.4: Push and measure Phase 3
 
 - [ ] Push Phase 3, then `git fetch`, for the same reason as Task 2.6. Watch the first CI run and its Deploy Gate.
-- [ ] On a quiet box, time a typical `app` change: one `api/_lib` module plus its test. Target: 5 min or less. Check that the plan line reads `plan app`.
+- [ ] Check that Vercel held the production deployment until the Deploy Gate passed: the record Task 0.2, Step 3 never made.
+  - Vercel builds a push when it changes a path outside `ignoreCommand`'s list. `vitest.scripts.config.ts` (Task 3.2) is one: `vercel.json`'s `ignoreCommand` excludes only `sidecar`, `ml`, `uw-stream`, `nightly`, `docs`, `scripts`, `pine`, `.claude` and `*.md` (checked 2026-12-23).
+  - If Vercel skipped this push, check the first push it builds, and record that here.
+- [ ] On a quiet box, time a typical `app` change: one `api/_lib` module plus its test. Target: 5 min or less, both walks included. Check that the plan line reads `plan app [vitest+scripts-vitest]`.
 - [ ] Also time a change to only `src/App.tsx`, which has an empty coverage set.
+- [ ] Check the first real `app` gate's summary against Task 3.3's hand-made fixtures. Where its log differs, cut the fixtures again from it.
 - [ ] Revert the probe edits with Edit. Record both times in "As built" (Edit; this rides in Task 4.1's commit).
 
 ---
