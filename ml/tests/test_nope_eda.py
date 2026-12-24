@@ -475,18 +475,7 @@ class TestSavedFeatureRows:
     def test_main_records_one_run_with_the_five_plots(
         self, monkeypatch, ledger_store
     ) -> None:
-        from research_ledger.ledger import Run
-
-        # Nothing observes a date, so the window is null with or without the call:
-        # only a spy shows the load was declared undated.
-        declared = []
-        real = Run.observe_all_history
-
-        def spy(self):
-            declared.append(self.run_id)
-            real(self)
-
-        monkeypatch.setattr(Run, "observe_all_history", spy)
+        declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
         findings = self._run_main(monkeypatch, _make_nope_df(40))
 

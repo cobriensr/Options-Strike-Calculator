@@ -34,7 +34,6 @@ from phase2_early import (
     prepare_features,
     walk_forward,
 )
-from research_ledger.ledger import Run
 
 # ── Fixtures ────────────────────────────────────────────────────
 
@@ -1930,16 +1929,7 @@ class TestMain:
             "save_section_findings",
             lambda name, data: findings.update({name: data}),
         )
-        # Nothing observes a date, so the window is null with or without the call:
-        # only a spy shows the load was declared undated.
-        declared = []
-        real = Run.observe_all_history
-
-        def spy(self):
-            declared.append(self.run_id)
-            real(self)
-
-        monkeypatch.setattr(Run, "observe_all_history", spy)
+        declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
         main()
 

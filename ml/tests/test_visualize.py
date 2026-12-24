@@ -1390,7 +1390,6 @@ class TestLoadDataVizKeepsCompleteDays:
 class TestMainDrawsCompleteDaysOnly:
     def test_every_plot_gets_the_filtered_frame(self, monkeypatch, ledger_store):
         import visualize
-        from research_ledger.ledger import Run
 
         frame = _viz_with_completeness([0.08, 0.23])
         monkeypatch.setattr(visualize, "load_data", lambda query: frame)
@@ -1400,16 +1399,7 @@ class TestMainDrawsCompleteDaysOnly:
             monkeypatch.setattr(
                 visualize, name, lambda df, _name=name: seen.__setitem__(_name, df)
             )
-        # Nothing observes a date, so the window is null with or without the call:
-        # only a spy shows the load was declared undated.
-        declared = []
-        real = Run.observe_all_history
-
-        def spy(self):
-            declared.append(self.run_id)
-            real(self)
-
-        monkeypatch.setattr(Run, "observe_all_history", spy)
+        declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
         visualize.main()
 
@@ -1569,7 +1559,9 @@ class TestPlotsReturnWhatTheyWrote:
         assert path == tmp_path / "one.png"
         assert path.read_bytes().startswith(b"\x89PNG")
 
-    def test_the_table_names_every_plot_main_draws(self):
+    def test_the_file_table_lists_the_plots_of_the_mains_test_list_in_its_order(self):
+        # Both are this file's own lists. That main calls exactly the plots of
+        # _MAIN_PLOTS is checked by test_every_plot_gets_the_filtered_frame.
         assert list(_PLOT_FILES) == _MAIN_PLOTS
 
     @pytest.mark.parametrize(("name", "png"), _PLOT_FILES.items())

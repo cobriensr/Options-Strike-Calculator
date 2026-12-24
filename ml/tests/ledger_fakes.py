@@ -19,8 +19,9 @@ scripts/conftest.py) loads this module by path, runs the session inside
 `ledger_store` fixture. `HOLDER` is what `research_ledger.store.open_store` hands
 out. `runs` reads a fake's records back for a study's test. A test that needs the
 real `open_store` or `read_env_files` carries `@pytest.mark.real_ledger_store`.
-A test module takes the fixture as a parameter and never imports it: an imported
-one would override the conftest's autouse fixture in that module.
+`spy_on_observe_all_history` counts the calls a study makes to declare its load
+undated. A test module takes the fixture as a parameter and never imports it: an
+imported one would override the conftest's autouse fixture in that module.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from research_ledger import constants, envfiles, store
+from research_ledger.ledger import Run
 
 BUCKET = "ledger-test-bucket"
 LOCK_CODE = "ObjectLockedByBucketPolicy"
@@ -254,6 +256,24 @@ def runs(
             )
         )
     return found
+
+
+def spy_on_observe_all_history(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Count the calls to `Run.observe_all_history`, running the real one each time.
+
+    Returns a list that gains the run id of each call. A study that observes no date
+    records a null window with or without the call, so the recorded window cannot
+    show that it declared its load undated: only this spy can.
+    """
+    declared: list[str] = []
+    real = Run.observe_all_history
+
+    def spy(self: Run) -> None:
+        declared.append(self.run_id)
+        real(self)
+
+    monkeypatch.setattr(Run, "observe_all_history", spy)
+    return declared
 
 
 @dataclass

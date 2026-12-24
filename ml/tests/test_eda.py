@@ -1982,19 +1982,8 @@ class TestMainRecordsTheRun:
     def test_the_metrics_are_the_sections_it_saves(
         self, monkeypatch, saved_sections, ledger_store
     ):
-        from research_ledger.ledger import Run
-
         self._stub_analyses(monkeypatch, _make_report_df(40))
-        # Nothing observes a date, so the window is null with or without the call:
-        # only a spy shows the load was declared undated.
-        declared = []
-        real = Run.observe_all_history
-
-        def spy(self):
-            declared.append(self.run_id)
-            real(self)
-
-        monkeypatch.setattr(Run, "observe_all_history", spy)
+        declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
         eda.main()
 
