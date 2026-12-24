@@ -101,6 +101,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "calendar-context": Study(
+        slug="calendar-context",
+        entry_files=("scripts/calendar_context_analysis.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

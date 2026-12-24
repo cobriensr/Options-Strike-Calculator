@@ -15,6 +15,13 @@ Inputs:
 
 Outputs:
   - docs/tmp/forensic-multi-day/calendar_context_findings.md
+  - docs/tmp/forensic-multi-day/aggregate_framework_trades_tagged.csv (the trades with their tags)
+
+Every run is recorded in the research ledger (ml/src/research_ledger, study `calendar-context`), a
+write-once run log in R2 that fails closed: the run's trade counts and the two files it wrote. The
+trades are an input file and the tags read FRED's whole release history, so no date window is
+declared and the run records all history. A run that finds no trades file, or fails, is recorded
+as an error.
 """
 
 from __future__ import annotations
@@ -49,6 +56,10 @@ if str(ML_SRC) not in sys.path:
     sys.path.append(str(ML_SRC))
 
 from options_features.calendar import FOMC_DATES  # noqa: E402
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'calendar-context'  # the slug in research_ledger.registry.STUDIES
 
 TMP_DIR = ROOT / 'docs' / 'tmp' / 'forensic-multi-day'
 MASTER_CSV = TMP_DIR / 'gamma_node_rejection_2026-05-20_v4-vol-crush.csv'
@@ -260,10 +271,26 @@ def cohort_stats(df: pd.DataFrame, flag_col: str, horizon: str, fn) -> dict[str,
 # ----- Main -----
 
 def main() -> None:
+    # The script takes no arguments and draws no random numbers: nothing to record as params or
+    # seed, and no date bound of its own to declare.
+    with research_run(STUDY, params={}, declared_window=(None, None), seed=None) as run:
+        analyse(run)
+
+
+def analyse(run: Run) -> None:
+    """What `main` does inside the open run: tag the trades, write the findings and the tagged
+    trades."""
     if not TRADES_CSV.exists():
         print(f'missing: {TRADES_CSV}')
+        # main returns normally here, so the exit is 0: the record must still say the run read
+        # and wrote nothing. The file name only, not the folder it lives in.
+        run.mark_error('MissingInput', f'{TRADES_CSV.name} is missing')
         return
     trades = pd.read_csv(TRADES_CSV)
+    # The trades are a finished file this study does not bound by date, and the tags below read
+    # FRED's whole release history and the Fed's schedule, which carry no window either: this
+    # load is undated, whatever dates the trades hold.
+    run.observe_all_history()
     trades['anchor_dt'] = pd.to_datetime(trades['anchor_ts'], utc=True)
     trades['date'] = trades['anchor_dt'].dt.date
 
@@ -310,6 +337,9 @@ def main() -> None:
     print('--- trade counts ---')
     print(trades['trade_type'].value_counts())
     print()
+    n_e1 = int((trades.trade_type == 'long_call_e1').sum())
+    n_e5 = int((trades.trade_type == 'long_put_e5').sum())
+    n_pcs = int((trades.trade_type == 'pcs_monday').sum())
 
     # Build findings
     lines: list[str] = []
@@ -317,7 +347,7 @@ def main() -> None:
     lines.append('')
     lines.append('**Generated:** 2026-05-21  ')
     lines.append(f'**Sample window:** {sample_start} → {sample_end}  ')
-    lines.append(f'**Total trades:** {len(trades)} (E1={int((trades.trade_type=="long_call_e1").sum())}, E5={int((trades.trade_type=="long_put_e5").sum())}, PCS={int((trades.trade_type=="pcs_monday").sum())})  ')
+    lines.append(f'**Total trades:** {len(trades)} (E1={n_e1}, E5={n_e5}, PCS={n_pcs})  ')
     lines.append('')
     lines.append('Edge metric: signed (event_ret − control_ret) at horizon, oriented in the direction the trade wants (E1=up, E5=down, PCS=up).  ')
     lines.append('Δ-of-Δ = edge_inside_flag − edge_outside_flag. Positive Δ-of-Δ means the flag *amplifies* the signal.  ')
@@ -479,12 +509,19 @@ def main() -> None:
     lines.append('')
 
     FINDINGS_MD.write_text('\n'.join(lines), encoding='utf-8')
+    run.attach(FINDINGS_MD)
     print(f'wrote: {FINDINGS_MD}')
 
     # Also dump the tagged frame for inspection
     out_csv = TMP_DIR / 'aggregate_framework_trades_tagged.csv'
     trades.to_csv(out_csv, index=False)
+    # Kept whole: one row a trade, 75 KB for the 254 trades in the input file against the
+    # ledger's 5 MiB a file, so the cap can only be reached by about 17,000 trades. An oversize
+    # file would fail the run, loudly, rather than go unrecorded.
+    run.attach(out_csv)
     print(f'wrote: {out_csv}')
+    # The counts the findings print, recorded once both files are out.
+    run.metrics({'n_trades': len(trades), 'n_e1': n_e1, 'n_e5': n_e5, 'n_pcs': n_pcs})
 
 
 if __name__ == '__main__':

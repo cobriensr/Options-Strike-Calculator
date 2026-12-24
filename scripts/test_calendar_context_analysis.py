@@ -11,6 +11,9 @@ NFP on 03-06, 08-07 and 09-04.
 FRED is mocked at the module boundary: the tests patch the script's `urlopen`
 with canned JSON per release_id. No test reaches FRED.
 
+A run of main() is one run of the research ledger (study `calendar-context`), read back
+through ledger_fakes.runs: the conftest's in-memory ledger, so no test reaches R2.
+
 Run from the repo root so scripts/conftest.py (the no-database guard) loads:
 
     ml/.venv/Scripts/python -m pytest scripts/test_calendar_context_analysis.py -q
@@ -18,6 +21,7 @@ Run from the repo root so scripts/conftest.py (the no-database guard) loads:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -25,9 +29,11 @@ import sys
 from datetime import date
 from email.message import Message
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
+import ledger_fakes
 import pandas as pd
 import pytest
 
@@ -388,23 +394,53 @@ def test_a_complete_count_is_not_a_truncation(fred: FredStub) -> None:
     assert cal['cpi'] == {date.fromisoformat(d) for d in CPI_DATES}
 
 
+SLUG = 'calendar-context'  # the slug in research_ledger.registry.STUDIES
+TAGGED_NAME = 'aggregate_framework_trades_tagged.csv'
+METRIC_KEYS = {'n_trades', 'n_e1', 'n_e5', 'n_pcs'}
+
+TRADES_TEXT = (
+    'anchor_ts,trade_type,ret_15m,control_ret_15m,ret_30m,control_ret_30m,'
+    'ret_60m,control_ret_60m\n'
+    '2026-10-02T14:00:00Z,long_call_e1,1.0,0.5,1.0,0.5,1.0,0.5\n'
+    '2026-10-14T14:00:00Z,long_call_e1,2.0,1.0,2.0,1.0,2.0,1.0\n'
+    '2026-10-20T14:00:00Z,long_put_e5,-1.0,0.5,-1.0,0.5,-1.0,0.5\n'
+    '2026-10-28T14:00:00Z,long_call_e1,1.5,0.5,1.5,0.5,1.5,0.5\n'
+)
+
+
+@pytest.fixture
+def outputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The trades CSV in tmp_path, and the findings and the tagged CSV written there too."""
+    trades_csv = tmp_path / 'trades.csv'
+    trades_csv.write_text(TRADES_TEXT)
+    monkeypatch.setattr(cca, 'TRADES_CSV', trades_csv)
+    monkeypatch.setattr(cca, 'FINDINGS_MD', tmp_path / 'findings.md')
+    monkeypatch.setattr(cca, 'TMP_DIR', tmp_path)
+    return tmp_path
+
+
+def the_run(ledger_store: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The start and finish records of the one run of the study this test's ledger holds."""
+    [(start, finish)] = ledger_fakes.runs(ledger_store.client, SLUG)
+    assert finish is not None
+    return start, finish
+
+
+def assert_kept(finish: dict[str, Any], *files: Path) -> None:
+    """The run kept exactly these files, in this order, as they are on disk."""
+    assert [a['name'] for a in finish['attachments']] == [f.name for f in files]
+    for kept, file in zip(finish['attachments'], files, strict=True):
+        body = file.read_bytes()
+        assert kept['size'] == len(body)
+        assert kept['sha256'] == hashlib.sha256(body).hexdigest()
+
+
 def test_main_lists_only_the_calendar_days_inside_the_sample_window(
-    fred: FredStub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fred: FredStub, outputs: Path, ledger_store: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # FRED answers the whole history, so the findings must not list all of it.
-    trades_csv = tmp_path / 'trades.csv'
-    trades_csv.write_text(
-        'anchor_ts,trade_type,ret_15m,control_ret_15m,ret_30m,control_ret_30m,'
-        'ret_60m,control_ret_60m\n'
-        '2026-10-02T14:00:00Z,long_call_e1,1.0,0.5,1.0,0.5,1.0,0.5\n'
-        '2026-10-14T14:00:00Z,long_call_e1,2.0,1.0,2.0,1.0,2.0,1.0\n'
-        '2026-10-20T14:00:00Z,long_put_e5,-1.0,0.5,-1.0,0.5,-1.0,0.5\n'
-        '2026-10-28T14:00:00Z,long_call_e1,1.5,0.5,1.5,0.5,1.5,0.5\n'
-    )
-    findings = tmp_path / 'findings.md'
-    monkeypatch.setattr(cca, 'TRADES_CSV', trades_csv)
-    monkeypatch.setattr(cca, 'FINDINGS_MD', findings)
-    monkeypatch.setattr(cca, 'TMP_DIR', tmp_path)
+    findings = outputs / 'findings.md'
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
     cca.main()
 
@@ -422,31 +458,111 @@ def test_main_lists_only_the_calendar_days_inside_the_sample_window(
         '2026-09-16',
     ):
         assert outside not in text
-    tagged = pd.read_csv(tmp_path / 'aggregate_framework_trades_tagged.csv')
+    tagged = pd.read_csv(outputs / TAGGED_NAME)
     flags = tagged.set_index('date')[['is_cpi_day', 'is_nfp_day', 'is_fomc_day']]
     assert flags.loc['2026-10-14'].tolist() == [True, False, False]
     assert flags.loc['2026-10-02'].tolist() == [False, True, False]
     assert flags.loc['2026-10-20'].tolist() == [False, False, False]
     assert flags.loc['2026-10-28'].tolist() == [False, False, True]
+    # One run, ok, with no arguments to record and no seed. The tags read FRED's whole release
+    # history and the Fed schedule, which no window bounds, so the run declares all history.
+    start, finish = the_run(ledger_store)
+    assert finish['status'] == 'ok'
+    assert finish['error'] is None
+    assert start['params'] == {}
+    assert start['declared_window'] == {'start': None, 'end': None}
+    assert start['seeds'] is None
+    assert declared == [start['run_id']]
+    assert finish['observed_window'] is None
+    # No candidates are compared. The figures are the trade counts the findings print, and both
+    # files the script wrote are kept as they are on disk.
+    assert finish['variants'] == []
+    assert set(finish['metrics']) == METRIC_KEYS
+    assert_kept(finish, findings, outputs / TAGGED_NAME)
 
 
 def test_main_writes_no_findings_when_fred_fails(
-    fred: FredStub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fred: FredStub, outputs: Path, ledger_store: Any
 ) -> None:
-    trades_csv = tmp_path / 'trades.csv'
-    trades_csv.write_text('anchor_ts,trade_type\n2026-10-14T14:00:00Z,long_call_e1\n')
-    findings = tmp_path / 'findings.md'
-    monkeypatch.setattr(cca, 'TRADES_CSV', trades_csv)
-    monkeypatch.setattr(cca, 'FINDINGS_MD', findings)
-    monkeypatch.setattr(cca, 'TMP_DIR', tmp_path)
     fred.responses[cca.FRED_CPI_RELEASE_ID] = URLError('connection refused')
 
     with pytest.raises(SystemExit) as stopped:
         cca.main()
 
     assert 'FRED release dates' in str(stopped.value.code)
-    assert not findings.exists()
-    assert list(tmp_path.glob('*_tagged.csv')) == []
+    assert not (outputs / 'findings.md').exists()
+    assert list(outputs.glob('*_tagged.csv')) == []
+    # The run ends in error with FRED's message; it kept nothing and recorded no figure.
+    _, finish = the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'SystemExit', 'message': str(stopped.value.code)}
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
+
+
+def test_a_missing_trades_csv_ends_the_run_in_error_and_reads_nothing(
+    fred: FredStub,
+    outputs: Path,
+    ledger_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """main() returns quietly with the file gone, so the exit is 0: the record must not say ok
+    for a run that read and wrote nothing. Its message names the file, not the folder."""
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    monkeypatch.setattr(cca, 'TRADES_CSV', outputs / 'not-there.csv')
+
+    cca.main()
+
+    assert capsys.readouterr().out.startswith('missing: ')
+    _, finish = the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'MissingInput', 'message': 'not-there.csv is missing'}
+    assert declared == []  # nothing was loaded
+    assert fred.requests == []
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
+    assert not (outputs / 'findings.md').exists()
+
+
+def test_a_failed_findings_write_ends_the_run_in_error_and_keeps_nothing(
+    fred: FredStub, outputs: Path, ledger_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def half_a_file(self: Path, text: str, *args: object, **kwargs: object) -> int:
+        self.write_bytes(b'# half')
+        raise OSError('disk full')
+
+    monkeypatch.setattr(Path, 'write_text', half_a_file)
+
+    with pytest.raises(OSError, match='disk full'):
+        cca.main()
+
+    # The findings never landed whole, so none is kept and no figure is recorded.
+    _, finish = the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
+
+
+def test_a_failed_csv_write_keeps_the_findings_already_written(
+    fred: FredStub, outputs: Path, ledger_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_room(self: pd.DataFrame, *args: object, **kwargs: object) -> None:
+        raise OSError('disk full')
+
+    monkeypatch.setattr(pd.DataFrame, 'to_csv', no_room)
+
+    with pytest.raises(OSError, match='disk full'):
+        cca.main()
+
+    # The findings were written and attached before the CSV failed: they stay, with the error;
+    # the figures wait for both files.
+    _, finish = the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
+    assert_kept(finish, outputs / 'findings.md')
+    assert finish['metrics'] == {}
 
 
 # ----- the release IDs match the app -----
