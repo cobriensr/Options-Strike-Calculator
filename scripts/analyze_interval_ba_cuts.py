@@ -573,10 +573,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     days.check_source_arguments(parser, args)
     # The run opens after the arguments parse, so --help and a usage error write nothing, and
-    # before load_env, so a missing env file ends the run in error and the secrets load_env reads
-    # are in the environment when the ledger scans what the run keeps. The params are the
-    # arguments, `source` as check_source_arguments settled it. No window is declared: neither
-    # the alerts nor the outcomes CSV is read under a date bound this script enforces.
+    # before load_env, so a missing env file ends the run in error instead of raising before any
+    # run exists. The params are the arguments, `source` as check_source_arguments settled it. No
+    # window is declared: neither the alerts nor the outcomes CSV is read under a date bound this
+    # script enforces.
     with research_run(
         STUDY, params=vars(args), declared_window=(None, None), seed=None
     ) as run:

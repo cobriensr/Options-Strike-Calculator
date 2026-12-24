@@ -989,8 +989,8 @@ def test_help_and_a_bad_argument_record_no_run(run, ledger_store):
 
 
 def test_the_run_opens_before_the_env_file_is_read(run, monkeypatch, ledger_store):
-    """`load_env` is inside the run: a missing env file ends the run in error, and the secrets it
-    reads are in the environment when the ledger scans what the run keeps."""
+    """`load_env` is inside the run: a missing env file ends the run in error instead of raising
+    before any run exists."""
     started: list[int] = []
 
     def load_env():
