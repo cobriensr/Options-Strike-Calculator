@@ -113,6 +113,8 @@ ml/.coverage
 # move it out of the folder first. A file that is already tracked stays
 # tracked and can change: stage it with `git add -f`.
 **/*.parquet
+# The zero-row schema fixture scripts/test_eod_flow.py reads: a schema, no data.
+!/scripts/fixtures/legacy-chains-schema.parquet
 
 # Python bytecode caches — single pattern covers all current + future subdirs
 **/__pycache__/

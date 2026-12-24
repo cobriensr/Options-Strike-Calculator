@@ -5,8 +5,9 @@ scripts/_eod_flow.py (CHAINS_COLUMNS: the 22 columns and their types), built the
 way both kinds of day come: the 44 seeded days carry `equity_type` and `sector`,
 the days built from the Full Tape leave them NULL.
 
-Every file a test writes is under tmp_path. The tracked ml/plots/whale-detection
-is only read, to prove nothing writes there.
+Every file a test writes is under tmp_path. No test reads ml/plots/whale-detection
+from disk, so a checkout without that folder passes. The default out dir is pinned
+by path only, and a seeded folder under tmp_path stands in for it.
 """
 
 import os
@@ -252,13 +253,20 @@ def test_fixture_whales_pass_the_checklist(by_day_dir):
 # ── main ──────────────────────────────────────────────────────────────────────
 
 
-def test_whale_plots_writes_only_to_out_dir(by_day_dir, tmp_path, capsys):
-    # The default out dir is the tracked ml/plots/whale-detection. It must be
-    # there to be watched (populated, whatever the count), and be the module's
-    # default, or this proves nothing.
+def test_whale_plots_writes_only_to_out_dir(by_day_dir, tmp_path, monkeypatch, capsys):
+    # The default out dir is ml/plots/whale-detection: pinned here by path, with
+    # no disk read (a checkout without that folder passes). A seeded folder under
+    # tmp_path then stands in for it. _parse_args reads OUTPUT_DIR when it is
+    # called, so a run with no --out-dir would write into that folder, and the
+    # snapshot of it shows whether this run did.
     assert whale_plots.OUTPUT_DIR.resolve() == REAL_PLOT_DIR.resolve()
-    assert len(pngs(REAL_PLOT_DIR)) > 0
-    before = snapshot(REAL_PLOT_DIR)
+    default_out = tmp_path / "default-out"
+    default_out.mkdir()
+    (default_out / "seeded.png").write_bytes(b"png")
+    monkeypatch.setattr(whale_plots, "OUTPUT_DIR", default_out)
+    # The premise of the snapshot below: the patch reaches the parser's default.
+    assert whale_plots._parse_args([]).out_dir == default_out
+    before = snapshot(default_out)
     out = tmp_path / "out"
 
     code = whale_plots.main(["--by-day-dir", str(by_day_dir), "--out-dir", str(out)])
@@ -266,7 +274,7 @@ def test_whale_plots_writes_only_to_out_dir(by_day_dir, tmp_path, capsys):
     assert code == 0
     assert pngs(out) == EXPECTED_PNGS
     assert all((out / name).stat().st_size > 0 for name in EXPECTED_PNGS)
-    assert snapshot(REAL_PLOT_DIR) == before
+    assert snapshot(default_out) == before
     printed = capsys.readouterr().out
     assert str(out) in printed
     assert "2026-10-30" in printed

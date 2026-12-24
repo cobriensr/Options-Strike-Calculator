@@ -13,9 +13,10 @@ and the analyze CLI over them (scripts/eod-flow-analysis/analyze.py).
   replacing `_tape_reader.TapeReader`, the module analyze imports it from
   inside build_from_r2.
 
-Every file a test writes is under tmp_path. The 23 tracked by-day parquets are
-frozen history: one test reads a schema from one of them and nothing writes
-them. Run, from the repo root:
+Every file a test writes is under tmp_path. The one repo file a test reads is
+scripts/fixtures/legacy-chains-schema.parquet: no rows, only the schema the
+frozen by-day files of the seeded days have. Nothing writes it. Run, from the
+repo root:
 
     ml/.venv/Scripts/python -m pytest -q scripts/test_eod_flow.py
 """
@@ -59,7 +60,7 @@ from _eod_flow import (  # noqa: E402
 )
 
 ANALYZE_PATH = SCRIPTS_DIR / 'eod-flow-analysis' / 'analyze.py'
-TRACKED_BY_DAY = SCRIPTS_DIR / 'eod-flow-analysis' / 'output' / 'by-day' / '2026-04-13-chains.parquet'
+LEGACY_CHAINS_SCHEMA_FIXTURE = SCRIPTS_DIR / 'fixtures' / 'legacy-chains-schema.parquet'
 
 DAY = date(2026, 6, 15)
 OPEN = datetime(2026, 6, 15, 13, 35, tzinfo=UTC)  # 09:35 EDT
@@ -328,9 +329,13 @@ def test_chains_columns_are_the_legacy_layout():
     assert [(name, str(ARROW_TYPES[sql])) for name, sql in CHAINS_COLUMNS] == CHAINS_SCHEMA
 
 
-def test_chains_columns_match_a_tracked_legacy_by_day_file(tmp_path):
-    """The seeded days and the tape-built days must have one schema (strict pl.concat)."""
-    legacy = [(f.name, str(f.type)) for f in pq.read_schema(TRACKED_BY_DAY)]
+def test_chains_columns_match_the_legacy_by_day_schema(tmp_path):
+    """The seeded days and the tape-built days must have one schema (strict pl.concat).
+
+    The fixture is a seeded day's schema with no rows: it pins the layout, not any data.
+    """
+    assert pq.read_metadata(LEGACY_CHAINS_SCHEMA_FIXTURE).num_rows == 0
+    legacy = [(f.name, str(f.type)) for f in pq.read_schema(LEGACY_CHAINS_SCHEMA_FIXTURE)]
     assert legacy == CHAINS_SCHEMA
     out = tmp_path / 'chains.parquet'
     build_chains(write_tape(tmp_path / 'tape.parquet', [trade()]), DAY, out)
