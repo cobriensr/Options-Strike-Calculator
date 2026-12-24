@@ -41,6 +41,16 @@ REPORT_PATH = (
     ROOT / "docs" / "tmp" / "v22-phase-d-context-feature-lift-study-2026-05-22.md"
 )
 
+# The run log (ml/src/research_ledger) records every run of this study. Appended,
+# never put first, so a module of ml/src cannot shadow one of this folder's.
+ML_SRC = ROOT / "ml" / "src"
+if str(ML_SRC) not in sys.path:
+    sys.path.append(str(ML_SRC))
+
+from research_ledger import research_run  # noqa: E402
+
+STUDY = "context-feature-lift"  # the slug in research_ledger.registry.STUDIES
+
 # ---------------------------------------------------------------------------
 # Features under study
 # ---------------------------------------------------------------------------
@@ -401,48 +411,70 @@ def build_report(results: list[FeatureResult], n_total: int) -> str:
 
 
 def main() -> None:
-    load_env()
-    db_url = os.environ.get("DATABASE_URL_UNPOOLED") or os.environ["DATABASE_URL"]
-    conn = psycopg2.connect(db_url)
+    # No window is declared: the query's 90 days run back from the database's own
+    # CURRENT_DATE, a bound this script cannot state. The run opens before
+    # load_env, so a missing env file ends it in error and the secrets load_env
+    # reads are in the environment when the ledger scans what the run keeps.
+    with research_run(
+        STUDY, params={}, declared_window=(None, None), seed=None
+    ) as run:
+        load_env()
+        db_url = os.environ.get("DATABASE_URL_UNPOOLED") or os.environ["DATABASE_URL"]
+        conn = psycopg2.connect(db_url)
 
-    cols = ", ".join(
-        ["f.realized_flow_inversion_pct", "f.realized_eod_pct"] + [f"f.{feat}" for feat in FEATURES]
-    )
-    query = FETCH_QUERY.format(cols=cols)
-
-    print("[context_feature_lift] Fetching data...")
-    df = pd.read_sql(query, conn)
-    conn.close()
-
-    n_total = len(df)
-    print(f"[context_feature_lift] {n_total:,} rows in 90-day aligned window")
-
-    df["outcome_pct"] = df["realized_flow_inversion_pct"].combine_first(
-        df["realized_eod_pct"]
-    )
-
-    results: list[FeatureResult] = []
-    for feat in FEATURES:
-        r = analyze_feature(df, feat)
-        verdict_display = r.verdict if len(r.verdict) <= 20 else r.verdict[:20]
-        print(
-            f"  {feat:<25s} n={r.n_non_null:>6,}  "
-            f"lift={r.lift_pct:>6.1f}%  mono={r.monotonicity:.2f}  "
-            f"=> {verdict_display}"
+        cols = ", ".join(
+            ["f.date", "f.realized_flow_inversion_pct", "f.realized_eod_pct"]
+            + [f"f.{feat}" for feat in FEATURES]
         )
-        results.append(r)
+        query = FETCH_QUERY.format(cols=cols)
 
-    report = build_report(results, n_total)
-    REPORT_PATH.write_text(report, encoding="utf-8")
-    print(f"\n[context_feature_lift] Report written to {REPORT_PATH}")
+        print("[context_feature_lift] Fetching data...")
+        df = pd.read_sql(query, conn)
+        conn.close()
+        # Every row carries its session date (`f.date`), so the run records the
+        # dates it read.
+        run.observe_dates(df["date"])
 
-    strong = [r for r in results if r.verdict == "STRONG"]
-    moderate = [r for r in results if r.verdict == "MODERATE"]
-    print(f"\nSUMMARY  STRONG={len(strong)}  MODERATE={len(moderate)}")
-    if strong:
-        print("  STRONG  :", ", ".join(r.feature for r in strong))
-    if moderate:
-        print("  MODERATE:", ", ".join(r.feature for r in moderate))
+        n_total = len(df)
+        print(f"[context_feature_lift] {n_total:,} rows in 90-day aligned window")
+
+        df["outcome_pct"] = df["realized_flow_inversion_pct"].combine_first(
+            df["realized_eod_pct"]
+        )
+
+        results: list[FeatureResult] = []
+        for feat in FEATURES:
+            r = analyze_feature(df, feat)
+            verdict_display = r.verdict if len(r.verdict) <= 20 else r.verdict[:20]
+            print(
+                f"  {feat:<25s} n={r.n_non_null:>6,}  "
+                f"lift={r.lift_pct:>6.1f}%  mono={r.monotonicity:.2f}  "
+                f"=> {verdict_display}"
+            )
+            results.append(r)
+
+        report = build_report(results, n_total)
+        REPORT_PATH.write_text(report, encoding="utf-8")
+        run.attach(REPORT_PATH)
+        print(f"\n[context_feature_lift] Report written to {REPORT_PATH}")
+
+        strong = [r for r in results if r.verdict == "STRONG"]
+        moderate = [r for r in results if r.verdict == "MODERATE"]
+        # The figures the lines above and below print, once the report is kept.
+        run.metrics(
+            {
+                "n_rows": n_total,
+                "n_strong": len(strong),
+                "n_moderate": len(moderate),
+                "lift_pct": {r.feature: r.lift_pct for r in results},
+                "monotonicity": {r.feature: r.monotonicity for r in results},
+            }
+        )
+        print(f"\nSUMMARY  STRONG={len(strong)}  MODERATE={len(moderate)}")
+        if strong:
+            print("  STRONG  :", ", ".join(r.feature for r in strong))
+        if moderate:
+            print("  MODERATE:", ", ".join(r.feature for r in moderate))
 
 
 if __name__ == "__main__":

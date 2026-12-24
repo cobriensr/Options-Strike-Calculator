@@ -83,6 +83,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "context-feature-lift": Study(
+        slug="context-feature-lift",
+        entry_files=("scripts/context_feature_lift_study.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 
