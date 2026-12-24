@@ -413,8 +413,8 @@ def build_report(results: list[FeatureResult], n_total: int) -> str:
 def main() -> None:
     # No window is declared: the query's 90 days run back from the database's own
     # CURRENT_DATE, a bound this script cannot state. The run opens before
-    # load_env, so a missing env file ends it in error and the secrets load_env
-    # reads are in the environment when the ledger scans what the run keeps.
+    # load_env, so a missing env file ends the run in error instead of raising
+    # before any run exists.
     with research_run(
         STUDY, params={}, declared_window=(None, None), seed=None
     ) as run:

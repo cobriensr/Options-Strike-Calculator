@@ -204,8 +204,8 @@ def test_a_missing_env_file_ends_the_run_in_error_before_anything_connects(
 
 
 def test_the_run_opens_before_the_env_file_is_read(plumbing, ledger_store, monkeypatch):
-    # `load_env` runs inside the run: the secrets it loads are in the environment
-    # when the ledger scans what the run keeps for them.
+    # `load_env` runs inside the run, so a missing env file ends the run in error
+    # (the test above) instead of raising before any run exists.
     started: list[int] = []
 
     def load_env():
