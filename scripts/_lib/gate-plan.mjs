@@ -224,7 +224,13 @@ const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
  * gate-plan.test.mjs walks both Vitest configs' test files and fails on a
  * reader that is in none of them, so a new one can't be left out of a selected
  * run. The `app` rows are the spec's table plus what the guard found beyond
- * it. This file has no node_modules, so it can't import `TEST_INCLUDE` or
+ * it.
+ *
+ * A second block of the guard follows the scripts each spawn test runs, and
+ * fails on an `app` file such a script imports that the test does not import
+ * itself: that file gets a row naming the test.
+ *
+ * This file has no node_modules, so it can't import `TEST_INCLUDE` or
  * `coverage.include` from vite.config.ts, or `API_COMPILED_SRC` from
  * eslint.config.ts: the catch-all rows copy them, and the guard test fails when
  * a copy drifts.
@@ -406,6 +412,15 @@ export const RULES = Object.freeze(
       pattern: 'api/_lib/db-migrations.ts',
       tests: ['scripts/_lib/flow-data-backfill.test.mjs', NO_SESSION_SET_TEST],
       why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it)",
+    },
+    // A spawn test whose spawned scripts import an `src/` or `api/` file that
+    // the test does not import itself: no graph links the file to the test. The
+    // guard in gate-plan.test.mjs ("the scripts a spawn test runs") fails on a
+    // file like that with no row here, so each such file gets one.
+    {
+      pattern: 'api/_lib/bulk-upsert.ts',
+      tests: ['scripts/_lib/greek-nope-backfill.cli.test.mjs'],
+      why: 'greek-nope-backfill.cli.test.mjs runs backfill-greek-flow-etf.mjs, backfill-greek-flow-etf-0dte.mjs and backfill-nope.mjs as child processes, and each imports bulk-upsert.ts through _lib/greek-nope-backfill.mjs; the test imports none of them, so no graph reaches it, and only a real node run catches an import that node cannot load or a change to the driver call',
     },
     {
       pattern: 'src/**/*.tsx',
@@ -885,8 +900,12 @@ const SEAL_STEP = 'node scripts/review-gate.mjs seal';
  * without reading it out of `review:steps`.
  */
 const SCRIPTS_MARKER_STEP = 'node scripts/review-gate.mjs stage scripts-vitest';
-/** The type-check of all three projects: `type-check:scripts` is only one. */
-const TYPE_CHECK_STEP = 'npm run type-check';
+/**
+ * The type-check of all three projects, as `review:steps` starts its segment:
+ * `type-check:scripts` is only one project, and `segmentFor` takes the segment
+ * that is this or starts with it and a space, so it never takes that one.
+ */
+const TYPE_CHECK_TOOL = 'npm run type-check';
 /** The `review:steps` segments an `app` chain copies after Prettier. */
 const VITE_BUILD_TOOL = 'vite build';
 const BUILD_OUTPUT_TOOL = 'node scripts/check-build-output.mjs';
@@ -960,10 +979,10 @@ function scriptsVitestSegment(steps) {
  * The chain of an `app` plan (one that is not full): `clear && npm run
  * type-check && eslint && prettier && vite build && check-build-output &&
  * gate-select vitest && stage marker && <scripts part> && seal`. Every step
- * before `gate-select` is copied from `review:steps`, or is a fixed one, as the
- * full chain has it. `gate-select` takes the Vitest stage's own tests and the
- * changed paths from the plan record, so the plan's `extraTests` never reach
- * the command line.
+ * before `gate-select` is copied from `review:steps`, except `clear`, which is
+ * a fixed one as the full chain has it. `gate-select` takes the Vitest stage's
+ * own tests and the changed paths from the plan record, so the plan's
+ * `extraTests` never reach the command line.
  *
  * The scripts part is `gate-select scripts-vitest`. When the plan's areas
  * include `scripts`, it is the scripts segment of `review:steps` with the
@@ -983,7 +1002,7 @@ function appChainFor(plan, scripts) {
   const steps = reviewSteps(scripts);
   const chain = [
     CLEAR_STEP,
-    TYPE_CHECK_STEP,
+    segmentFor(steps, TYPE_CHECK_TOOL),
     segmentFor(steps, 'eslint'),
     segmentFor(steps, 'prettier'),
     segmentFor(steps, VITE_BUILD_TOOL),
