@@ -1,7 +1,7 @@
 /**
  * gate-select: run only the tests a change reaches, through Vitest's Node API.
  * The CLI is scripts/gate-select.mjs, which `npm run review` runs for the
- * Vitest stages of an `app` plan (Task 3.3 of the gate-tiers plan wires it in).
+ * Vitest stages of an `app` plan.
  * Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3.
  *
  * The selection is the union of two parts: the tests whose Vitest transform
@@ -34,14 +34,16 @@ import {
   formatViolation,
   parseLcov,
 } from './coverage-floor.mjs';
-import { vitestStageOf } from './gate-plan.mjs';
+import { normalizePath, vitestStageOf } from './gate-plan.mjs';
 
-// picomatch loads through Vitest's own dependency tree, as
-// coverage-thresholds.test.mjs does: the copy its coverage provider matches
-// with. It is not in package.json.
-const picomatch = createRequire(
+// picomatch and tinyglobby load through Vitest's own dependency tree, as
+// coverage-thresholds.test.mjs does: the copies its coverage provider matches
+// and globs with. Neither is in package.json.
+const vitestRequire = createRequire(
   createRequire(import.meta.url).resolve('vitest/package.json'),
-)('picomatch');
+);
+const picomatch = vitestRequire('picomatch');
+const { escapePath } = vitestRequire('tinyglobby');
 
 /** What Vitest's CLI waits for a close before it exits anyway (`teardownTimeout`'s default). */
 const DEFAULT_TEARDOWN_MS = 10_000;
@@ -184,11 +186,6 @@ export function decideSelection({ selected, total, coverageSet: set }) {
   return 'run';
 }
 
-/** A rule entry as a repo-relative POSIX path: forward slashes, no `./`. */
-function normalizeEntry(entry) {
-  return slash(entry).replace(/^(?:\.\/)+/, '');
-}
-
 /**
  * The test files that a plan's rules name, among the test files of a config.
  * An entry ending in `/` names every candidate under that folder, and any
@@ -211,7 +208,7 @@ export function matchExtraTests(candidates, extraTests) {
   const matched = new Set();
   const unmatched = [];
   for (const entry of extraTests) {
-    const wanted = normalizeEntry(entry);
+    const wanted = normalizePath(entry);
     const hits = wanted.endsWith('/')
       ? candidates.filter((candidate) => candidate.startsWith(wanted))
       : candidates.filter((candidate) => candidate === wanted);
@@ -234,7 +231,7 @@ export function matchExtraTests(candidates, extraTests) {
  */
 export function testsForStage(extraTests, stage) {
   return extraTests.filter(
-    (entry) => vitestStageOf(normalizeEntry(entry)) === stage,
+    (entry) => vitestStageOf(normalizePath(entry)) === stage,
   );
 }
 
@@ -449,7 +446,11 @@ async function selectAndRun(
     coverage: coverage
       ? {
           enabled: set.length > 0,
-          include: set,
+          // The provider reads each entry as a glob, twice: it matches a
+          // loaded file's absolute path against it, and it globs the folder
+          // for the files no test loaded. A name with `(` or `{` in it
+          // matches neither way unless escaped.
+          include: set.map((file) => escapePath(file)),
           thresholds: undefined,
           reportsDirectory: 'coverage',
         }

@@ -40,6 +40,7 @@ import {
   formatPlanLine,
   isNothingToCheck,
   matchesPath,
+  normalizePath,
   parsePlanLine,
   rulesFor,
   shouldClearCaches,
@@ -1169,6 +1170,22 @@ describe('buildPlan', () => {
     const paths = ['src\\b.ts', 'README.md'];
     planFor(paths);
     expect(paths).toEqual(['src\\b.ts', 'README.md']);
+  });
+});
+
+describe('normalizePath', () => {
+  // Exported for gate-select.mjs, which reads a plan's extra tests the way the
+  // areas read a changed path.
+  it.each([
+    ['src/a.ts', 'src/a.ts'],
+    ['src\\a\\b.ts', 'src/a/b.ts'],
+    ['./src/a.ts', 'src/a.ts'],
+    ['.\\.\\src\\a.ts', 'src/a.ts'],
+    ['././src/a.ts', 'src/a.ts'],
+    ['src/./a.ts', 'src/./a.ts'],
+    ['scripts/_lib/', 'scripts/_lib/'],
+  ])('reads %s as %s', (given, expected) => {
+    expect(normalizePath(given)).toBe(expected);
   });
 });
 

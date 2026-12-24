@@ -584,7 +584,7 @@ const LAST_SEGMENT_FORM = /^\*\*\/([^/]+)$/;
  * @param {string} filePath
  * @returns {string}
  */
-function normalizePath(filePath) {
+export function normalizePath(filePath) {
   return filePath.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
 }
 

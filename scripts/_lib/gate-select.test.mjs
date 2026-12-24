@@ -114,6 +114,9 @@ describe('coverageSet, over a made-up project', () => {
     'src/types.ts': 'export type A = number;\nexport interface B { a: A }\n',
     'src/skipped/value.ts': 'export const skipped = 3;\n',
     'src/[id].ts': 'export const id = 4;\n',
+    'src/foo (copy).ts': 'export const copy = 5;\n',
+    'src/my file.ts': 'export const spaced = 6;\n',
+    'src/héllo.ts': 'export const hello = 7;\n',
   });
 
   it('keeps a file that exists, matches and has code', () => {
@@ -136,8 +139,13 @@ describe('coverageSet, over a made-up project', () => {
     expect(coverageSet(['src/skipped/value.ts'], lists, root)).toEqual([]);
   });
 
-  it('keeps a name that holds glob characters as it is', () => {
-    expect(coverageSet(['src/[id].ts'], lists, root)).toEqual(['src/[id].ts']);
+  it.each([
+    ['brackets', 'src/[id].ts'],
+    ['parentheses', 'src/foo (copy).ts'],
+    ['a space', 'src/my file.ts'],
+    ['a non-ASCII letter', 'src/héllo.ts'],
+  ])('keeps a name with %s as it is', (_what, name) => {
+    expect(coverageSet([name], lists, root)).toEqual([name]);
   });
 
   it('reads an absolute path under the root as a repo path', () => {

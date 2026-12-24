@@ -65,14 +65,15 @@ function nestedEnv() {
 
 /**
  * Run node with `args`, from `cwd`; the status and the output (stdout, then
- * stderr). A child that is killed at its limit throws an error that names it.
+ * stderr). A child that is killed at its limit (`limit`, in ms) throws an error
+ * that names it.
  */
-function node(args, cwd) {
+function node(args, cwd, limit = NESTED_RUN_LIMIT) {
   const result = spawnChild(process.execPath, args, {
     cwd,
     env: nestedEnv(),
     encoding: 'utf8',
-    timeout: NESTED_RUN_LIMIT,
+    timeout: limit,
     windowsHide: true,
   });
   return {
@@ -114,9 +115,10 @@ function edit(copy, name, from, to) {
 
 /**
  * runGateSelect over the copy, through drive.mjs. The defaults are the app
- * stage: the config Vitest finds on its own, with coverage.
+ * stage: the config Vitest finds on its own, with coverage. `limit` is the
+ * child's time limit in ms.
  */
-function drive(copy, options) {
+function drive(copy, options, limit = NESTED_RUN_LIMIT) {
   const given = {
     config: null,
     coverage: true,
@@ -125,7 +127,7 @@ function drive(copy, options) {
     ...options,
     root: copy,
   };
-  return node([DRIVE, JSON.stringify(given)], REPO_ROOT);
+  return node([DRIVE, JSON.stringify(given)], REPO_ROOT, limit);
 }
 
 /**
@@ -214,6 +216,78 @@ const THRESHOLDS_OFF = [
     "'src/**': { branches: 0, lines: 0 }",
   ],
 ];
+
+/**
+ * Names that read as globs: brackets (a dynamic route's file), parentheses, a
+ * brace group, a `!` and a space. Each is a legal file name on Windows and
+ * POSIX, and the coverage provider matches it against an absolute path.
+ */
+const GLOB_NAMES = [
+  '[g].mjs',
+  'foo (copy).mjs',
+  'a{b,c}.mjs',
+  '!bang.mjs',
+  'my file.mjs',
+];
+
+/** `src/<name>` in the copy, and a test of its own that calls it. */
+function addGlobNamed(copy, name) {
+  put(copy, `src/${name}`, 'export function g(n) {\n  return n + 7;\n}\n');
+  const specifier = JSON.stringify(`../src/${name}`);
+  put(
+    copy,
+    'tests/g.fixture-test.mjs',
+    `/* global describe, it, expect */\nimport { g } from ${specifier};\n\ndescribe('g', () => {\n  it('adds seven', () => {\n    expect(g(1)).toBe(8);\n  });\n});\n`,
+  );
+}
+
+/**
+ * A test reporter in the copy that starts an interval nothing clears, in the
+ * main process: a handle that keeps node alive after the run, as a plugin or a
+ * worker pool can. `teardownTimeout` is short, so the timer that ends the
+ * process after it is quick to see.
+ */
+const HELD_OPEN_MS = 1_500;
+/** What a run that holds a handle open gets: far above its own run and the hold. */
+const HELD_OPEN_LIMIT = 90_000;
+
+function holdProcessOpen(copy) {
+  put(
+    copy,
+    'hold-open.mjs',
+    'export default class HoldOpen {\n  onInit() {\n    setInterval(() => {}, 60_000);\n  }\n}\n',
+  );
+  edit(
+    copy,
+    'vitest.config.mjs',
+    "reporters: ['verbose']",
+    "reporters: ['verbose', './hold-open.mjs']",
+  );
+  edit(
+    copy,
+    'vitest.config.mjs',
+    '    globals: true,\n',
+    `    globals: true,\n    teardownTimeout: ${HELD_OPEN_MS},\n`,
+  );
+}
+
+/**
+ * A coverage reporter in the copy that runs after lcovonly and overwrites its
+ * report with text that is not a report: a record with no end_of_record.
+ */
+function writeMalformedLcov(copy) {
+  put(
+    copy,
+    'malformed-lcov.cjs',
+    "const fs = require('node:fs');\nconst path = require('node:path');\n\nmodule.exports = class MalformedLcov {\n  execute(context) {\n    fs.writeFileSync(path.join(context.dir, 'lcov.info'), 'SF:x\\nLF:4\\nLH:4\\n');\n  }\n};\n",
+  );
+  edit(
+    copy,
+    'vitest.config.mjs',
+    "['lcovonly']",
+    `['lcovonly', [${JSON.stringify(path.join(copy, 'malformed-lcov.cjs'))}]]`,
+  );
+}
 
 const BANNER = /RUN\s+v\d/;
 const NO_COVERAGE_SET =
@@ -421,6 +495,40 @@ describe('gate-select, through drive.mjs', () => {
     expect(result.output).not.toContain('coverage floor: OK');
   });
 
+  it('(z) fails a coverage report that is not a report, by name', () => {
+    const copy = copyProject();
+    writeMalformedLcov(copy);
+    const result = drive(copy, { changed: ['src/a.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'coverage floor: FAILED, malformed lcov report: ',
+    );
+    expect(result.output).toContain('unterminated record for x');
+    expect(result.output).not.toContain('coverage floor: OK');
+    expect(result.output).not.toContain('have no coverage');
+  });
+
+  it('(aa) ends a passing run that leaves a handle open, with exit code 0', () => {
+    const copy = copyProject();
+    holdProcessOpen(copy);
+    const result = drive(copy, { changed: ['src/a.mjs'] }, HELD_OPEN_LIMIT);
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('coverage floor: OK (1 changed files)');
+  });
+
+  it('(ab) ends a failing run that leaves a handle open, with exit code 1', () => {
+    const copy = copyProject();
+    holdProcessOpen(copy);
+    edit(copy, 'tests/a.fixture-test.mjs', 'toBe(5)', 'toBe(999)');
+    const result = drive(copy, { changed: ['src/a.mjs'] }, HELD_OPEN_LIMIT);
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain('FAIL');
+    expect(result.output).not.toContain('coverage floor:');
+  });
+
   it('(i) runs a test that only a rule names, besides the ones the import graph reaches', () => {
     const copy = copyProject();
     const result = drive(copy, {
@@ -499,22 +607,31 @@ describe('gate-select, through drive.mjs', () => {
     expect(result.output).not.toContain('no coverage in lcov.info');
   });
 
-  it('(s) finds a changed file whose name holds glob characters, and no other', () => {
+  it.each(GLOB_NAMES)('(s) finds a tested changed file named %s', (name) => {
     const copy = copyProject();
-    put(copy, 'src/[g].mjs', 'export function g(n) {\n  return n + 7;\n}\n');
-    // The name read as a glob also matches this file, which no test loads.
-    put(copy, 'src/g.mjs', 'export function plain(n) {\n  return n;\n}\n');
-    put(
-      copy,
-      'tests/g.fixture-test.mjs',
-      "/* global describe, it, expect */\nimport { g } from '../src/[g].mjs';\n\ndescribe('g', () => {\n  it('adds seven', () => {\n    expect(g(1)).toBe(8);\n  });\n});\n",
-    );
-    const result = drive(copy, { changed: ['src/[g].mjs'] });
+    addGlobNamed(copy, name);
+    const result = drive(copy, { changed: [`src/${name}`] });
 
     expect(result.status, result.output).toBe(0);
-    expect(sourceFiles(lcov(copy))).toEqual(['src/[g].mjs']);
+    expect(sourceFiles(lcov(copy))).toEqual([`src/${name}`]);
     expect(result.output).toContain('coverage floor: OK (1 changed files)');
   });
+
+  it.each(GLOB_NAMES)(
+    '(y) fails an untested changed file named %s as unreached, not as missing',
+    (name) => {
+      const copy = copyProject();
+      put(copy, `src/${name}`, UNTESTED);
+      const result = drive(copy, { changed: ['src/a.mjs', `src/${name}`] });
+
+      expect(result.status).toBe(1);
+      expect(result.output).toContain(
+        `no test reaches src/${name}; the full gate would fail it at 0%`,
+      );
+      expect(result.output).not.toContain('no test reaches src/a.mjs');
+      expect(result.output).not.toContain('lowercase-drive');
+    },
+  );
 
   it('(o) runs the scripts config with no coverage', () => {
     const copy = copyProject();
