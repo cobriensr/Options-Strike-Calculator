@@ -73,14 +73,16 @@
  * and no totals: it reads `pass` once the chain has moved past it, with the
  * count line as its note, and a stage that ran has the count line ahead of its
  * totals. The second count line, after the scripts marker, stays in the scripts
- * zone, as the second banner does. `gate-select: rule test ... matches no test
- * file` (printed before any count line, so it opens the zone too) and `no test
- * reaches ...` are the failure of the Vitest stage whose zone they are in, but
- * a `no test reaches` line printed after the stage's totals is the coverage
- * floor's failure: the tests passed and the floor check found a file none
- * loaded. `coverage floor: skipped (...)` means no changed file needed
- * coverage: the stage reads `skipped (no changed coverage files)`, which
- * `reviewOk` counts as ok.
+ * zone, as the second banner does. Any other `gate-select:` line but the
+ * run-all notice is its failure (a rule test that matches no test file, a
+ * stage it does not know, no plan on record, the message of an error it
+ * threw): it ends the run before or without a count line, so it opens the zone
+ * too, and is the failure of the Vitest stage whose zone it is in, as is `no
+ * test reaches ...`. A `no test reaches` line printed after the stage's totals
+ * is the coverage floor's failure instead: the tests passed and the floor
+ * check found a file none loaded. `coverage floor: skipped (...)` means no
+ * changed file needed coverage: the stage reads `skipped (no changed coverage
+ * files)`, which `reviewOk` counts as ok.
  *
  * The vitest section is mostly pino JSON lines (`{"level":"error",...}`)
  * that tests print on purpose while they exercise error paths. They are test
@@ -154,18 +156,22 @@ const VITEST_TESTS = /^\s*Tests\s+(\d+ (?:passed|failed|skipped|todo)\b.*)$/;
 const VITEST_FAIL = /^ FAIL {2}(\S.*)$/;
 const VITEST_UNHANDLED = /^Vitest caught \d+ unhandled errors?\b/;
 const VITEST_COVERAGE_ERROR = /^ERROR: (?:Coverage|Uncovered) /;
-// What `node scripts/gate-select.mjs <stage>` (scripts/_lib/gate-select.mjs)
-// prints for a Vitest stage of an `app` plan. The count line, on stdout, opens
-// the stage's output ahead of Vitest's own banner (`gate-select: 11 of 914 test
-// files selected (9 by import graph, 2 by rule); coverage on 1 changed files`),
-// and is all a stage that selected nothing prints. The other two are on stderr,
-// so they allow the `npm : ` PowerShell puts on the first one. A rule line
-// comes before any count line, since that run ends there; `no test reaches` is
-// printed by two checks, one before the run (nothing selected for a file that
-// needs coverage) and one after it (a selected file no test loaded).
+// What `node scripts/gate-select.mjs <stage>` (scripts/gate-select.mjs and
+// scripts/_lib/gate-select.mjs) prints for a Vitest stage of an `app` plan.
+// The count line, on stdout, opens the stage's output ahead of Vitest's own
+// banner (`gate-select: 11 of 914 test files selected (9 by import graph, 2 by
+// rule); coverage on 1 changed files`), and is all a stage that selected
+// nothing prints. The run-all notice (`gate-select: more than half the test
+// files are selected, so all of them run`) is also stdout, and not a failure.
+// Every other `gate-select:` line is a failure and ends the run, on stderr, so
+// it allows the `npm : ` PowerShell puts on the first one: a rule that matches
+// no test file (before any count line), a stage it does not know, no plan on
+// record, and the message of anything it threw. `no test reaches` is printed by
+// two checks, one before the run (nothing selected for a file that needs
+// coverage) and one after it (a selected file no test loaded).
 const GATE_SELECT_COUNT = /^gate-select: \d+ of \d+ test files selected\b/;
-const GATE_SELECT_RULE_UNMATCHED =
-  /^(?:\S+ : )?gate-select: rule test .+ matches no test file$/;
+const GATE_SELECT_FAILURE =
+  /^(?:\S+ : )?gate-select:(?! (?:\d+ of \d+ test files selected|more than half the test files are selected)\b)/;
 const GATE_SELECT_UNREACHED =
   /^(?:\S+ : )?no test reaches .+; the full gate would fail it at 0%$/;
 // `OK` and `FAILED` come from check-coverage-floor.mjs and from gate-select,
@@ -225,7 +231,7 @@ const ZONE_STARTS = [
       VITEST_RUN.test(line) ||
       VITEST_FILES.test(line) ||
       GATE_SELECT_COUNT.test(line) ||
-      GATE_SELECT_RULE_UNMATCHED.test(line),
+      GATE_SELECT_FAILURE.test(line),
   ],
   [ZONE['coverage-floor'], (line) => FLOOR_RESULT.test(line)],
   [ZONE['scripts-vitest'], (line) => STAGE_MARKER.test(line)],
@@ -486,11 +492,11 @@ function scanVitest(scan, line, state) {
     run.failedTests.add(failed[1] ?? '');
   } else if (VITEST_UNHANDLED.test(line) || VITEST_COVERAGE_ERROR.test(line)) {
     run.errors.push(line);
+  } else if (GATE_SELECT_FAILURE.test(line)) {
+    run.errors.push(withoutShellPrefix(line));
   } else if (GATE_SELECT_COUNT.test(line)) {
     // The first one is the stage's: its zone opened on it.
     run.selection ||= line;
-  } else if (GATE_SELECT_RULE_UNMATCHED.test(line)) {
-    run.errors.push(withoutShellPrefix(line));
   } else if (GATE_SELECT_UNREACHED.test(line)) {
     scanUnreached(scan, run, withoutShellPrefix(line));
   } else if (FLOOR_VIOLATION.test(line)) {

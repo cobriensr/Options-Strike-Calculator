@@ -1768,9 +1768,7 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
 
   describe('fail-app-plan-unreached.txt: no test reaches a changed file, so no Vitest banner', () => {
     it('fails vitest with the line as its detail, and reaches nothing after it', () => {
-      expect(statusesOf(unreached)).toEqual({
-        ...expectedStatuses(5, true),
-      });
+      expect(statusesOf(unreached)).toEqual(expectedStatuses(5, true));
       expect(detailOf(unreached, 'vitest')).toEqual([UNREACHED]);
       expect(summarizeReviewLog(unreached).ok).toBe(false);
     });
@@ -1851,6 +1849,101 @@ describe('an app plan (hand-made logs, one gate-select run per Vitest config)', 
       expect(detailOf(log, 'scripts-vitest')).toEqual([RULE_OF_SCRIPTS]);
       expect(detailOf(log, 'vitest')).toEqual([]);
       expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+    });
+  });
+
+  // The other `gate-select:` lines scripts/gate-select.mjs prints, each on
+  // stderr, and each ending the run: no plan on record, a stage it does not
+  // know, and the message of anything it threw. The count line and the run-all
+  // notice, which are the stage's output and not a failure, are the other
+  // two `gate-select:` strings of scripts/_lib/gate-select.mjs.
+  describe("gate-select's own failure lines: no plan on record, an unknown stage, an error it threw", () => {
+    const RUN_ALL =
+      'gate-select: more than half the test files are selected, so all of them run';
+    const THREW =
+      "gate-select: Cannot read properties of undefined (reading 'paths')";
+    const FAILURES = [
+      [
+        'no plan on record',
+        'gate-select: no plan on record for this run; run npm run review',
+      ],
+      [
+        'an unknown stage',
+        'gate-select: unknown stage vitest-two; expected vitest or scripts-vitest',
+      ],
+      ['an error it threw', THREW],
+    ];
+
+    /** The log of an app run that ends on `line`, where the app stage's count line would be. */
+    const endsInAppStage = (line) =>
+      `${cutAfter(pass, 'build output:')}${line}\n`;
+    /** The log of an app run that passed, and ends on `line` in the scripts stage. */
+    const endsInScriptsStage = (line) => `${cutAfter(pass, MARKER)}${line}\n`;
+
+    it.each(FAILURES)(
+      'fails vitest with the line as its detail for %s, and reaches nothing after it',
+      (_what, line) => {
+        const log = endsInAppStage(line);
+
+        expect(statusesOf(log)).toEqual(expectedStatuses(5, true));
+        expect(detailOf(log, 'vitest')).toEqual([line]);
+        expect(summarizeReviewLog(log).ok).toBe(false);
+      },
+    );
+
+    it.each(FAILURES)(
+      'fails scripts-vitest, not vitest, with the line as its detail for %s',
+      (_what, line) => {
+        const log = endsInScriptsStage(line);
+
+        expect(statusesOf(log)).toEqual(expectedStatuses(7, true));
+        expect(detailOf(log, 'scripts-vitest')).toEqual([line]);
+        expect(detailOf(log, 'vitest')).toEqual([]);
+        expect(noteOfStage(log, 'vitest')).toBe(`${COUNT_APP}; ${APP_TOTALS}`);
+      },
+    );
+
+    it.each(FAILURES)(
+      'prints the line for %s under its stage',
+      (_what, line) => {
+        const { lines } = summarizeReviewLog(endsInAppStage(line));
+        const at = lines.findIndex((l) => /^vitest\s+fail/.test(l));
+
+        expect(lines[at + 1]).toBe(`  ${line}`);
+      },
+    );
+
+    it.each(FAILURES)(
+      'reads the line behind the PowerShell npm : prefix the same, and prints it without, for %s',
+      (_what, line) => {
+        const log = endsInAppStage(`npm : ${line}`);
+
+        expect(statusesOf(log)).toEqual(expectedStatuses(5, true));
+        expect(detailOf(log, 'vitest')).toEqual([line]);
+        expect(summarizeReviewLog(log).lines.join('\n')).not.toContain('npm :');
+      },
+    );
+
+    it('fails vitest with the message of an error thrown after the count line, with no totals', () => {
+      const log = `${cutAfter(pass, COUNT_APP)}${THREW}\n`;
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(5, true));
+      expect(detailOf(log, 'vitest')).toEqual([THREW]);
+    });
+
+    it('takes the run-all notice and the count line of either stage for output, not a failure', () => {
+      const log = replaceLine(
+        replaceLine(pass, 'gate-select: 11 of', COUNT_APP, RUN_ALL),
+        'gate-select: 2 of',
+        COUNT_SCRIPTS,
+        RUN_ALL,
+      );
+
+      expect(log.split('\n').filter((l) => l === RUN_ALL)).toHaveLength(2);
+      expect(statusesOf(log)).toEqual(ALL_PASS);
+      expect(detailOf(log, 'vitest')).toEqual([]);
+      expect(detailOf(log, 'scripts-vitest')).toEqual([]);
+      expect(summarizeReviewLog(log).ok).toBe(true);
     });
   });
 

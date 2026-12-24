@@ -2372,8 +2372,8 @@ describe('formatPlanLine and parsePlanLine', () => {
     ['text after the bracket', 'scripts [vitest]x'],
     ['an unknown area', 'bogus [vitest]'],
     ['an uppercase id', 'scripts [Vitest]'],
-    // A plan runs a Vitest stage only for a scripts or guarded area, so
-    // brackets on a label with neither are not from this gate.
+    // A plan runs a Vitest stage only for a scripts, guarded or app area, so
+    // brackets on a label with none of them are not from this gate.
     ['brackets on docs, which has no tests', 'docs [vitest]'],
     ['brackets on python, which has no tests', 'python [scripts-vitest]'],
     ['brackets on none, which has no tests', 'none [vitest+scripts-vitest]'],
