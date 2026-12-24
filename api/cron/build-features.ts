@@ -426,7 +426,8 @@ type RunMode = 'daily' | 'date' | 'backfill';
  * leaving training is the silent loss this alert exists for, and the project's
  * high-priority issue rule skips warnings. `?date=` and backfill runs repair
  * and rebuild known dates (a backfill names the known no-pick ones), so they
- * stay warnings.
+ * stay warnings. So does the previous day a daily run builds again after a
+ * net-flow repair: the run reports it as `date`, apart from today.
  */
 const NO_PICK_LEVEL: Record<RunMode, 'error' | 'warning'> = {
   daily: 'error',
@@ -785,9 +786,11 @@ const wrappedCron = withCronInstrumentation(
         // day and, when it rewrites that day's labels, does so after the day's
         // own build. Build it again (first, so `completeness` is today's). It
         // is idempotent, so a second daily run under daylight time may do it
-        // too. A failed check does not stop today's build.
-        const previous = priorTradingDay(dates[0]!);
+        // too. The lookup of the day and the check are both optional: a throw
+        // from either does not stop today's build.
+        let previous: string | undefined;
         try {
+          previous = priorTradingDay(dates[0]!);
           if (await previousDayRepairedAfterIt(previous)) {
             dates = [previous, ...dates];
             previousDayRebuilt = previous;
@@ -797,9 +800,11 @@ const wrappedCron = withCronInstrumentation(
           // A retry-exhausted Neon blip is a warning only, as the wrapper
           // treats one (reportThrownError in cron-instrumentation.ts).
           if (!(err instanceof TransientDbError)) Sentry.captureException(err);
+          // Tomorrow's run looks at tomorrow, not at the previous day, so
+          // nothing retries it: the text says how.
           log.warn(
-            { err, date: previous },
-            'build-features: check of the previous day for a net-flow repair failed',
+            { err, date: dates[0], previousDay: previous },
+            'build-features: check of the previous day for a net-flow repair failed; the previous day was not rebuilt (rerun with ?date=<previous day> if a repair of it landed)',
           );
         }
       }
@@ -868,7 +873,17 @@ const wrappedCron = withCronInstrumentation(
       }
     }
 
-    if (noPickDates.length > 0) reportNoPickDates(noPickDates, mode);
+    // The previous day a daily run built again is a known date, already
+    // reported on its own run: it goes out as a `?date=` rebuild does (a
+    // warning under its own fingerprint), and never in the daily event, which
+    // is for a new day leaving training. When no previous day was rebuilt,
+    // `previousDayRebuilt` is undefined and every date is a live one.
+    const rebuiltNoPick = noPickDates.filter(
+      (d) => d.date === previousDayRebuilt,
+    );
+    const liveNoPick = noPickDates.filter((d) => d.date !== previousDayRebuilt);
+    if (liveNoPick.length > 0) reportNoPickDates(liveNoPick, mode);
+    if (rebuiltNoPick.length > 0) reportNoPickDates(rebuiltNoPick, 'date');
 
     // The run's summary is a warning when a dark-pool read, a 10:00 CT read or
     // the check of the previous day failed (the status is then `partial`); the

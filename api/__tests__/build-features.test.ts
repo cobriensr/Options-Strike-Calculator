@@ -56,6 +56,14 @@ vi.mock('../_lib/net-flow-repair-store.js', () => ({
   previousDayRepairedAfterIt: mockPrevRepaired,
 }));
 
+// priorTradingDay as it is, wrapped in a spy: a test makes the lookup of the
+// previous day throw. vi.resetAllMocks puts the real function back.
+vi.mock('../../src/data/marketHours.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/data/marketHours.js')>();
+  return { ...actual, priorTradingDay: vi.fn(actual.priorTradingDay) };
+});
+
 // DP_COLUMNS as it is, unless a test sets `overwriteNames`: the handler then
 // hands the upsert a name that is no column, and the real upsert refuses it.
 const overwriteNames = vi.hoisted(() => ({
@@ -91,6 +99,7 @@ import {
 import type { FeatureRow } from '../_lib/build-features-types.js';
 import logger from '../_lib/logger.js';
 import { TransientDbError } from '../_lib/transient-db-error.js';
+import { priorTradingDay } from '../../src/data/marketHours.js';
 import { parseEntryTimeMinutes } from '../../src/utils/entry-time.js';
 
 // Fixed times for deterministic tests
@@ -381,7 +390,7 @@ describe('build-features handler', () => {
 
   // ── Normal mode (table has rows) ──────────────────────────
 
-  it('processes only today when table has rows', async () => {
+  it('processes only today when table has rows and no net-flow repair of the previous day landed', async () => {
     prefillHandlerPreamble();
     vi.setSystemTime(POST_CLOSE_TIME);
 
@@ -428,6 +437,25 @@ describe('build-features handler', () => {
   async function dailyRun() {
     mockDateList(['2026-03-24'], '5');
     return runHandler({});
+  }
+
+  /**
+   * The text of the warning a failed check leaves: that the previous day was
+   * not rebuilt and how to rebuild it. Tomorrow's run looks at tomorrow, not
+   * at that day, so nothing retries it.
+   */
+  const STALE_TEXT = expect.stringMatching(/was not rebuilt.*\?date=/);
+
+  /** That warning, with today's date and the previous day that was left as it was. */
+  function expectStaleWarning(err: Error) {
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        err,
+        date: '2026-03-24',
+        previousDay: '2026-03-23',
+      }),
+      STALE_TEXT,
+    );
   }
 
   it('a daily run adds the previous trading day when a net-flow repair of it landed after it', async () => {
@@ -521,10 +549,7 @@ describe('build-features handler', () => {
     expect(featureUpsertValue('date')).toBe('2026-03-24');
     expect(mockCaptureException).toHaveBeenCalledTimes(1);
     expect(mockCaptureException).toHaveBeenCalledWith(failure);
-    expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: failure, date: '2026-03-23' }),
-      expect.stringContaining('previous day'),
-    );
+    expectStaleWarning(failure);
   });
 
   it('a transient rejection of the repair check is reported but not captured', async () => {
@@ -544,9 +569,41 @@ describe('build-features handler', () => {
     });
     expect(featureUpsertValue('date')).toBe('2026-03-24');
     expect(mockCaptureException).not.toHaveBeenCalled();
+    expectStaleWarning(blip);
+  });
+
+  it('a failed lookup of the previous day still builds today and reports it by name (R4)', async () => {
+    // The lookup is as optional as the check: a throw from it must not fail
+    // the run, and there is no date to name in the log but today's.
+    const failure = new Error(
+      'priorTradingDay: no trading day within 10 days of 2026-03-24',
+    );
+    vi.mocked(priorTradingDay).mockImplementationOnce(() => {
+      throw failure;
+    });
+
+    const res = await dailyRun();
+
+    expect(mockPrevRepaired).not.toHaveBeenCalled();
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 1,
+      featuresBuilt: 1,
+      errors: 0,
+      previousDayCheck: 'failed',
+    });
+    expect(featureUpsertValue('date')).toBe('2026-03-24');
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(failure);
+    // No previous day is named: the lookup that would have found it failed.
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ err: blip, date: '2026-03-23' }),
-      expect.stringContaining('previous day'),
+      expect.objectContaining({ err: failure, date: '2026-03-24' }),
+      STALE_TEXT,
+    );
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ previousDay: expect.any(String) }),
+      STALE_TEXT,
     );
   });
 
@@ -1544,6 +1601,79 @@ describe('build-features handler', () => {
         extra: { dates: ['2026-03-24'], count: 1 },
       });
       expect(res._json).toMatchObject({ noPickDates: 1, featuresBuilt: 3 });
+    });
+
+    // ── A daily run that builds the previous day again ──
+    // That day is a known date: it was reported on its own run, and a rebuild
+    // of a known date is a warning under the `date` fingerprint, as a ?date=
+    // run is. Only today is a new day leaving training, so only today reaches
+    // the owner at the daily level.
+
+    const DATE_MODE = {
+      level: 'warning',
+      fingerprint: ['build-features', 'no-trusted-snapshot-row', 'date'],
+      tags: { 'build_features.mode': 'date' },
+    };
+    const DAILY_MODE = {
+      level: 'error',
+      fingerprint: ['build-features', 'no-trusted-snapshot-row', 'daily'],
+      tags: { 'build_features.mode': 'daily' },
+    };
+    /** What `untrustedRows` is rejected for, once per date. */
+    const REJECTED = { 'stale-tab': 1, 'saved-late': 1 };
+
+    it('reports a rebuilt previous day with no pick as a date-mode warning and today as a daily error', async () => {
+      mockPrevRepaired.mockResolvedValue(true);
+      mockDates(['2026-03-24'], () => untrustedRows());
+
+      const res = await run({});
+
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(2);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(ALERT, {
+        ...DAILY_MODE,
+        extra: { dates: ['2026-03-24'], count: 1, rejected: REJECTED },
+      });
+      expect(mockCaptureMessage).toHaveBeenCalledWith(ALERT, {
+        ...DATE_MODE,
+        extra: { dates: ['2026-03-23'], count: 1, rejected: REJECTED },
+      });
+      expect(res._json).toMatchObject({
+        status: 'success',
+        dates: 2,
+        noPickDates: 2,
+        previousDayRebuilt: '2026-03-23',
+      });
+    });
+
+    it('sends no daily-level event when only the rebuilt previous day has no pick', async () => {
+      mockPrevRepaired.mockResolvedValue(true);
+      mockDates(['2026-03-24'], (date) =>
+        date === '2026-03-23' ? untrustedRows() : trustedRows(),
+      );
+
+      const res = await run({});
+
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(ALERT, {
+        ...DATE_MODE,
+        extra: { dates: ['2026-03-23'], count: 1, rejected: REJECTED },
+      });
+      expect(res._json).toMatchObject({ noPickDates: 1, featuresBuilt: 2 });
+    });
+
+    it('names only today in the daily event when the rebuilt previous day has a pick', async () => {
+      mockPrevRepaired.mockResolvedValue(true);
+      mockDates(['2026-03-24'], (date) =>
+        date === '2026-03-24' ? untrustedRows() : trustedRows(),
+      );
+
+      await run({});
+
+      expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockCaptureMessage).toHaveBeenCalledWith(ALERT, {
+        ...DAILY_MODE,
+        extra: { dates: ['2026-03-24'], count: 1, rejected: REJECTED },
+      });
     });
 
     it('sends nothing, and reports noPickDates 0, when every date has a pick', async () => {
