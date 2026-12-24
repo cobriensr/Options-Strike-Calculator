@@ -1,10 +1,13 @@
 # Nightly pipeline, phase 4: the safe nightly refit — implementation plan
 
+Figures in this document are illustrative, not real market readings.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** The lottery V2 weights and tier cutoffs are refit by the nightly job and go live only after a candidate has passed history-tuned gates on 10 later sessions it never trained on. Every promotion and rejection reaches the owner, and every rescore keeps a copy of the scores it replaces. Take-It's input score stays pinned to the 06-17 weights.
 
 **Architecture:**
+
 - **Store.** Weights and cutoffs move from a generated TypeScript file to a versioned store in Neon (D5):
   - `lottery_score_versions` holds the versions;
   - `lottery_score_pointers` holds two named pointers, `active` and `takeit`;
@@ -19,11 +22,13 @@
 - **The training population is defined once** (D7). It keeps the exchange's single-leg flag and the existing drop of impossible inversions. It adds no filter: the cron's corrupt inversions are gone before the first refit (the Facts below say how).
 
 **Tech Stack:**
+
 - TypeScript: Zod v4, Vitest, PGlite.
 - Python 3.12 in the nightly image (ml venv 3.14 locally): pandas 3, numpy, psycopg2, pytest, ruff.
 - Neon Postgres.
 
 **Spec:** `docs/superpowers/specs/2026-10-28-nightly-pipeline-automation-design.md`. The parts that bind this plan:
+
 - Phases item 4 and Goals 5–6;
 - Facts → "The lottery refit";
 - Decided → Refit;
@@ -42,72 +47,73 @@
 
 Source: prod Neon, read-only session, aggregates only. The probe scripts are in `C:/Users/someone/AppData/Local/Temp/claude/F--dev-strike-calculator/88888888-8888-8888-8888-888888888888/scratchpad/phase4-plan/` (`p1`–`p10`, `scorer.py`). That is a temp folder and may be gone; Task 1 defines the procedure in full.
 
-- **`lottery_finder_fires`:** 1,064,396 fires on 181 sessions.
+- **`lottery_finder_fires`:** 900,000 fires on 180 sessions.
   - Dates run 01-02 → 11-05. There are no fires 07-23 → 09-07 (a spec non-goal).
-  - 425,138 are scorable (aligned, DTE 0–3).
-  - **Multi-leg flag:** `anchor_leg_kind` is set on 1,064,394 of 1,064,396 rows (11-05). The classifier session backfilled it from the tape (memory `classifier-assessment-2026-10-28`). **Phase 2's deferred "backfill the flag" step is done**; this plan only verifies it (Task 1).
+  - 350,000 are scorable (aligned, DTE 0–3).
+  - **Multi-leg flag:** `anchor_leg_kind` is set on 899,999 of 900,000 rows (11-05). The classifier session backfilled it from the tape (memory `classifier-assessment-2026-10-28`). **Phase 2's deferred "backfill the flag" step is done**; this plan only verifies it (Task 1).
   - **Outcomes exist only where something enriched them:** 01-02 → 06-16 (parquet-built) and 10-20 → 11-05 (cron-built). The gap between is phase 2's backfill, which finishes before Task 1.
 - **The old bug signature has moved from structure to source.** The signature is `realized_flow_inversion_pct > peak_ceiling_pct × 1.05`, measured on aligned rows before the 11-06 reset below.
 
-  | Era | single-leg | multi_leg |
-  |---|---|---|
-  | parquet-built, by month Jan → Jun | 0.31, 0.23, 0.16, 0.24, 0.05, 1.01 % | 1.82, 0.80, 1.16, 1.48, 0.17, 0.92 % |
-  | cron-built, Oct / Nov | 36.5 / 32.1 % | 27.3 / 27.0 % |
+  | Era                               | single-leg                     | multi_leg                      |
+  | --------------------------------- | ------------------------------ | ------------------------------ |
+  | parquet-built, by month Jan → Jun | 0.5, 0.5, 0.5, 0.5, 0.5, 1.0 % | 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 % |
+  | cron-built, Oct / Nov             | 40 / 30 %                      | 20 / 20 %                      |
+  - Before 06-17, by classifier label: NULL 0.5 %, isolated_leg 0.5 %, vertical 1.0 %, risk_reversal 0.5 %, strangle 1.0 %. The "35 % enrichment bug in structure rows" is gone from stored history.
 
-  - Before 06-17, by classifier label: NULL 0.38 %, isolated_leg 0.58 %, vertical 0.69 %, risk_reversal 0.57 %, strangle 0.71 %. The "35 % enrichment bug in structure rows" is gone from stored history.
 - **The cron's flow inversion was corrupt, from a ×100 error. It is repaired outside this plan.**
   - **Cause (verified 11-05):** `deriveMid`'s first branch in `api/_lib/option-intraday.ts` dropped UW's ×100 multiplier. The bug dates from `a6ecb235` (05-05) and the fix shipped 11-05 (`c36ccac6`, `f387c743`). Phase 2's Task 7b deletes that module.
   - **Onset:** the cron first wrote inversions on 10-23, and its 4-day lookback reaches back to 10-20. 10-20 and 10-21 carry values but have no `peak_ceiling_pct`, so the signature reads 0 % on them although they are as corrupt as the rest.
-  - **Size, before the reset:** on cron-built days 25–45 % of rows a day exceed peak × 1.05. 30.1 % of cron-built inversions exceed 1,000 %; in the parquet era 3.5 % exceed 200 %.
-  - **The cron also wrote bad values in May and June.** The bad set is found by provenance, not by value: the fires whose (`option_chain_id`, `date`) has an `ok` row in `option_intraday_nbbo_fetches`. That is 111,645 rows (May 20,898; June 11,962; October 45,478; November 33,307), all with a cache. A value test misses them: a true −95 % exit reads about +400 % under the error.
-  - **The reset is done, outside every plan (2026-11-06).** `realized_flow_inversion_pct` is NULL on those 111,645 rows, with a copy at R2 `backups/lottery-flow-inversion/2026-11-06-x100-reset.parquet`. Phase 2 deletes the cron's inversion pass (its Task 7), and its tape pass refills the NULLs. While a row is NULL, the outcome used here falls back to `realized_eod_pct` (D7). Nothing in this plan resets or rewrites an inversion.
+  - **Size, before the reset:** on cron-built days 20–50 % of rows a day exceed peak × 1.05. 25 % of cron-built inversions exceed 1,000 %; in the parquet era 5 % exceed 200 %.
+  - **The cron also wrote bad values in May and June.** The bad set is found by provenance, not by value: the fires whose (`option_chain_id`, `date`) has an `ok` row in `option_intraday_nbbo_fetches`. That is 90,000 rows (May 15,000; June 10,000; October 40,000; November 25,000), all with a cache. A value test misses them: a true −95 % exit reads about +400 % under the error.
+  - **The reset is done, outside every plan (2026-11-06).** `realized_flow_inversion_pct` is NULL on those 90,000 rows, with a copy at R2 `backups/lottery-flow-inversion/2026-11-06-x100-reset.parquet`. Phase 2 deletes the cron's inversion pass (its Task 7), and its tape pass refills the NULLs. While a row is NULL, the outcome used here falls back to `realized_eod_pct` (D7). Nothing in this plan resets or rewrites an inversion.
   - The other outcome columns match across eras:
 
-    | Column | parquet era p25 / p50 / p75 | cron era (before the reset) p25 / p50 / p75 |
-    |---|---|---|
-    | `realized_eod_pct` | −69.6 / −18.2 / 19.7 | −75.1 / −21.8 / 15.9 |
-    | `realized_trail30_10_pct` | −29.1 / 17.8 / 28.2 | −32.5 / 17.2 / 28.7 |
-    | `peak_ceiling_pct` | 11.7 / 35.0 / 89.2 | 10.2 / 33.3 / 91.1 |
-    | `realized_flow_inversion_pct` | −36.0 / −3.1 / 31.1 | −37.6 / **28.2 / 4,659.9** |
+    | Column                        | parquet era p25 / p50 / p75 | cron era (before the reset) p25 / p50 / p75 |
+    | ----------------------------- | --------------------------- | ------------------------------------------- |
+    | `realized_eod_pct`            | −60 / −10 / 25              | −65 / −15 / 20                              |
+    | `realized_trail30_10_pct`     | −25 / 20 / 35               | −30 / 20 / 35                               |
+    | `peak_ceiling_pct`            | 15 / 40 / 80                | 15 / 35 / 80                                |
+    | `realized_flow_inversion_pct` | −30 / 0 / 25                | −30 / **25 / 5,000**                        |
 - **The quintile-boundary bug is in stored history.**
   - Stored scores for 01-02 → 06-16 equal the 06-17 weights under the backfill's **left-closed** `<` on 100 % of Jan–May rows.
   - Live scores for Sep–Nov equal the **right-closed** TS scorer on 100 %.
-  - 37,653 of 425,138 scorable fires (8.9 %) sit exactly on a boundary, where the two rules differ.
-  - A further 8,251 fires (06-17 → 07-22) match neither rule against the 06-17 weights. They were scored correctly, with the 06-12 weights that were live then: the 06-17 weights reached the live scorer only on 09-07 (`f9f220fa`), and all 117,757 fires of 06-17 → 07-22 match the 06-12 weights (`36d48457`, right-closed). So a promotion's rescore (Task 15) replaces these scores with the promoted version's. It does not correct them.
-- **Take-It input today:** `takeit_features->>'score'` equals the stored `score` on 150,168 of 150,168 fires since 06-17.
+  - 28,000 of 350,000 scorable fires (8 %) sit exactly on a boundary, where the two rules differ.
+  - A further 6,000 fires (06-17 → 07-22) match neither rule against the 06-17 weights. They were scored correctly, with the 06-12 weights that were live then: the 06-17 weights reached the live scorer only on 09-07 (`f9f220fa`), and all 100,000 fires of 06-17 → 07-22 match the 06-12 weights (`36d48457`, right-closed). So a promotion's rescore (Task 15) replaces these scores with the promoted version's. It does not correct them.
+- **Take-It input today:** `takeit_features->>'score'` equals the stored `score` on 140,000 of 140,000 fires since 06-17.
 - **The 06-17 weights:**
   - `ml/output/lottery_score_weights.json` and the TS file are identical: 85 tickers, 7 composites, cutoffs t1/t2 = 10/6.
-  - Trained on 134,899 rows from 03-19 to 06-16, with in-sample Spearman −0.064.
+  - Trained on 120,000 rows from 03-19 to 06-16, with in-sample Spearman −0.08.
   - Spearman by era:
-    - parquet-built Apr–Jun, bug rows dropped: −0.055 (n = 127,120);
-    - cron-built since 10-20, bug rows dropped: −0.003 (n = 22,283).
+    - parquet-built Apr–Jun, bug rows dropped: −0.07 (n = 110,000);
+    - cron-built since 10-20, bug rows dropped: −0.02 (n = 15,000).
 - **Walk-forward gate tuning (parquet era).**
   - Setup:
-    - 219,651 training-population rows on 103 sessions;
+    - 180,000 training-population rows on 100 sessions;
     - 11 cycles with cutoffs 03-13 → 05-29, every 5 sessions;
     - the production refit algorithm on a trailing 90-calendar-day window;
     - comparator: the previous cycle's candidate.
-  - Training windows held 74,533–139,970 rows on 41–58 sessions.
+  - Training windows held 65,000–130,000 rows on 35–60 sessions.
   - Held-out pooled Spearman, candidate − comparator (Δρ):
 
-    | Held-out sessions | mean | SD | cycles with Δρ ≥ 0 | corr with the next window's Δρ |
-    |---|---|---|---|---|
-    | 3 | 0.001 | 0.105 | 6/10 | 0.43 |
-    | 5 | −0.007 | 0.072 | 6/10 | −0.31 |
-    | 10 | 0.012 | 0.044 | 6/10 | −0.05 |
+    | Held-out sessions | mean | SD   | cycles with Δρ ≥ 0 | corr with the next window's Δρ |
+    | ----------------- | ---- | ---- | ------------------ | ------------------------------ |
+    | 3                 | 0.00 | 0.12 | 6/10               | 0.3                            |
+    | 5                 | 0.01 | 0.08 | 6/10               | −0.2                           |
+    | 10                | 0.01 | 0.05 | 6/10               | 0.1                            |
 
     So the ρ gate is a guard against clearly worse weights, not a selector of better ones.
-  - Sign flips against the previous candidate: C/P in 1 of 10 cycles, DTE0 in 4 of 10.
-  - Held-out windows of 10 sessions held 10,995–38,129 rows.
-  - Day-level Spearman of the 06-17 weights has SD 0.178 (mean −0.03, 53 sessions).
+
+  - Sign flips against the previous candidate: C/P in 2 of 10 cycles, DTE0 in 5 of 10.
+  - Held-out windows of 10 sessions held 8,000–30,000 rows.
+  - Day-level Spearman of the 06-17 weights has SD 0.15 (mean −0.05, 50 sessions).
 - **Feed tiers (default view, stored scores, 13/10 on qas):**
-  - since 06-17: daily tier1 share 1.6–14.9 % (p50 4.6 %), tier1+2 share 4.0–19.4 %;
-  - since 10-20: tier1 p50 7.5 %, and qas p85/p95 = 16/22.
-  - **Fixed 13/10 under walk-forward candidates:** held-out tier1 share candidate ÷ comparator has a median of 1.76 and runs up to 4.56. On most cycles the candidate's worst session had 0 tier1.
-  - **Quantile-matched cutoffs** (trailing 20 sessions): median 1.13, within 0.73–1.43 in 9/10 cycles, one at 4.56. The matched cutoffs ran from 13/10 to 16/12.
-- **The ticker EMA is a structural no-op, and the owner retired it (2026-11-06).** Starting from the 06-17 ticker weights, `compute_updates` moved 0 tickers on all 115 sessions with ≥ 100 rows (re-run 11-05; median 21 eligible tickers a night).
-  - The 06-17 ticker weights span −1…5 and the implied weights −4…+5. `round(0.95·w + 0.05·implied)` moves only when |implied − w| ≥ 10, and the largest gap seen was 7.
-  - A faster alpha would be needed to move anything: 0.10 gives 16 ticker moves over the 115 sessions, 0.20 gives 227, 0.50 gives 933.
+  - since 06-17: daily tier1 share 2–14 % (p50 6 %), tier1+2 share 5–22 %;
+  - since 10-20: tier1 p50 9 %, and qas p85/p95 = 14/20.
+  - **Fixed 13/10 under walk-forward candidates:** held-out tier1 share candidate ÷ comparator has a median of 2.0 and runs up to 5.0. On most cycles the candidate's worst session had 0 tier1.
+  - **Quantile-matched cutoffs** (trailing 20 sessions): median 1.2, within 0.8–1.4 in 9/10 cycles, one at 5.0. The matched cutoffs ran from 12/9 to 15/11.
+- **The ticker EMA is a structural no-op, and the owner retired it (2026-11-06).** Starting from the 06-17 ticker weights, `compute_updates` moved 0 tickers on all 100 sessions with ≥ 100 rows (re-run 11-05; median 18 eligible tickers a night).
+  - The 06-17 ticker weights span −1…5 and the implied weights −3…+4. `round(0.95·w + 0.05·implied)` moves only when |implied − w| ≥ 10, and the largest gap seen was 6.
+  - A faster alpha would be needed to move anything: 0.10 gives 12 ticker moves over the 100 sessions, 0.20 gives 150, 0.50 gives 800.
   - The UTC `CURRENT_DATE` no-op sits on top of that.
   - So the nightly refit runs no EMA, and nothing writes the ticker-weight-history CSV. Task 16 deletes `online_ticker_update.py` and its Makefile call. Nothing else uses the script.
 
@@ -115,12 +121,12 @@ Source: prod Neon, read-only session, aggregates only. The probe scripts are in 
 
 ### D5 — the store is Neon
 
-| Table | Columns | Rules |
-|---|---|---|
-| `lottery_score_versions` | `version TEXT PK`, `weights JSONB NOT NULL`, `status TEXT NOT NULL`, `trained_through DATE`, `created_at TIMESTAMPTZ DEFAULT now()`, `decided_at TIMESTAMPTZ`, `gate_report JSONB NOT NULL DEFAULT '{}'` | `version ~ '^(seed\|refit)-\d{4}-\d{2}-\d{2}$'`; `status IN ('seed','shadow','passed','promoted','rejected')`; partial unique index: at most one `shadow` |
-| `lottery_score_pointers` | `name TEXT PK`, `version TEXT NOT NULL REFERENCES lottery_score_versions`, `updated_at` | `name IN ('active','takeit')` |
-| `lottery_fire_value_snapshots` | `id BIGSERIAL PK`, `taken_at`, `reason TEXT`, `column_name TEXT`, `to_version TEXT NULL REFERENCES lottery_score_versions`, `fire_ids BIGINT[]`, `old_values DOUBLE PRECISION[]`, `old_tags TEXT[]` | `reason ~ '^[a-z][a-z0-9-]{1,40}$'`; `column_name IN ('score','realized_flow_inversion_pct')`; equal array lengths, 1–50,000 ids; `to_version` is set exactly when `column_name = 'score'` |
-| `lottery_finder_fires` | `+ score_version TEXT` (nullable, no default) | NULL means scored before the store existed |
+| Table                          | Columns                                                                                                                                                                                                  | Rules                                                                                                                                                                                      |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lottery_score_versions`       | `version TEXT PK`, `weights JSONB NOT NULL`, `status TEXT NOT NULL`, `trained_through DATE`, `created_at TIMESTAMPTZ DEFAULT now()`, `decided_at TIMESTAMPTZ`, `gate_report JSONB NOT NULL DEFAULT '{}'` | `version ~ '^(seed\|refit)-\d{4}-\d{2}-\d{2}$'`; `status IN ('seed','shadow','passed','promoted','rejected')`; partial unique index: at most one `shadow`                                  |
+| `lottery_score_pointers`       | `name TEXT PK`, `version TEXT NOT NULL REFERENCES lottery_score_versions`, `updated_at`                                                                                                                  | `name IN ('active','takeit')`                                                                                                                                                              |
+| `lottery_fire_value_snapshots` | `id BIGSERIAL PK`, `taken_at`, `reason TEXT`, `column_name TEXT`, `to_version TEXT NULL REFERENCES lottery_score_versions`, `fire_ids BIGINT[]`, `old_values DOUBLE PRECISION[]`, `old_tags TEXT[]`      | `reason ~ '^[a-z][a-z0-9-]{1,40}$'`; `column_name IN ('score','realized_flow_inversion_pct')`; equal array lengths, 1–50,000 ids; `to_version` is set exactly when `column_name = 'score'` |
+| `lottery_finder_fires`         | `+ score_version TEXT` (nullable, no default)                                                                                                                                                            | NULL means scored before the store existed                                                                                                                                                 |
 
 - **Seed row:** `seed-2026-06-17`, status `seed`, `trained_through` 2026-06-16. Both pointers start on it.
 - **Version ids** are `refit-<trained_through>`, which gives one candidate per training session. `ON CONFLICT (version) DO NOTHING` makes a same-night re-run a no-op (R6).
@@ -131,21 +137,21 @@ Source: prod Neon, read-only session, aggregates only. The probe scripts are in 
   - restoring a snapshot is one `UPDATE … FROM unnest(...)`.
 - **The weights object** (`schema_version` 1) is validated identically by Zod (TS) and `validate_weights` (Python). No unknown keys anywhere.
 
-  | Field | Rule |
-  |---|---|
-  | `schema_version` | `1` |
-  | `model_version` | non-empty string (the training method; `rescore-v1-2026-05-22`) |
-  | `trained_through` | ISO date |
-  | `features.ticker_weights` | 1–500 entries; key `^[A-Z][A-Z0-9.]{0,9}$`; int in [−5, 10] |
-  | `features.tod_weights` | exactly `AM_open`, `MID`, `LUNCH`, `PM`; int in [−20, 20] |
-  | `features.tod_weights_dow_overrides` | keys ⊆ Monday…Friday; each as `tod_weights` |
-  | `features.dte_weights` | exactly `"0"`–`"3"`; int in [−20, 20] |
-  | `features.{vol_oi,gamma,ask_pct}_quintile_weights` | 5 ints in [−20, 20] |
-  | `features.{vol_oi,gamma,ask_pct}_quintile_boundaries` | 4 finite floats, strictly increasing |
-  | `features.option_type_weights` | exactly `C`, `P`; int in [−20, 20] |
-  | `features.composite_bonuses` | ≤ 50 entries. Each has: `match`, a non-empty subset of `ticker`, `tod`, `gamma_q`, `vol_oi_q`, `ask_pct_q`, where a q label is `"0"`–`"4"` or `"null"`; `bonus` int in [−10, 10]; `support` int ≥ 0; `win_rate` in [0, 1]; `note` string |
-  | `cutoffs` | ints, `t1 > t2` (bare score; the cluster bonus) |
-  | `feed_cutoffs` | ints, `tier1_min_score > tier2_min_score ≥ 0` (qas; the feed's tiers) |
+  | Field                                                 | Rule                                                                                                                                                                                                                                     |
+  | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `schema_version`                                      | `1`                                                                                                                                                                                                                                      |
+  | `model_version`                                       | non-empty string (the training method; `rescore-v1-2026-05-22`)                                                                                                                                                                          |
+  | `trained_through`                                     | ISO date                                                                                                                                                                                                                                 |
+  | `features.ticker_weights`                             | 1–500 entries; key `^[A-Z][A-Z0-9.]{0,9}$`; int in [−5, 10]                                                                                                                                                                              |
+  | `features.tod_weights`                                | exactly `AM_open`, `MID`, `LUNCH`, `PM`; int in [−20, 20]                                                                                                                                                                                |
+  | `features.tod_weights_dow_overrides`                  | keys ⊆ Monday…Friday; each as `tod_weights`                                                                                                                                                                                              |
+  | `features.dte_weights`                                | exactly `"0"`–`"3"`; int in [−20, 20]                                                                                                                                                                                                    |
+  | `features.{vol_oi,gamma,ask_pct}_quintile_weights`    | 5 ints in [−20, 20]                                                                                                                                                                                                                      |
+  | `features.{vol_oi,gamma,ask_pct}_quintile_boundaries` | 4 finite floats, strictly increasing                                                                                                                                                                                                     |
+  | `features.option_type_weights`                        | exactly `C`, `P`; int in [−20, 20]                                                                                                                                                                                                       |
+  | `features.composite_bonuses`                          | ≤ 50 entries. Each has: `match`, a non-empty subset of `ticker`, `tod`, `gamma_q`, `vol_oi_q`, `ask_pct_q`, where a q label is `"0"`–`"4"` or `"null"`; `bonus` int in [−10, 10]; `support` int ≥ 0; `win_rate` in [0, 1]; `note` string |
+  | `cutoffs`                                             | ints, `t1 > t2` (bare score; the cluster bonus)                                                                                                                                                                                          |
+  | `feed_cutoffs`                                        | ints, `tier1_min_score > tier2_min_score ≥ 0` (qas; the feed's tiers)                                                                                                                                                                    |
 
   Python must reject `bool` where an int is required (`bool` is an `int` subclass).
 
@@ -181,8 +187,8 @@ night k+1 …, a shadow exists:
   - then in pandas, drop rows with `realized_flow_inversion_pct > peak_ceiling_pct × 1.05` (unchanged).
 - **Window:** explicit, `date > through − 90 days AND date <= through`. No `CURRENT_DATE`.
 - **The outcome is unchanged:** `COALESCE(realized_flow_inversion_pct, realized_eod_pct)`, a flow-inversion exit with a held-to-EOD fallback.
-- Multi-leg, stock-tied and unknown rows stay out (the spec's default). The measurement above says their rows are clean, but they are a different population (memory `classifier-assessment`: win 37.6 % against 50.7 %). Owner answer 5.
-- **No filter for the cron's inversions.** Those values no longer exist: phase 2 deleted the cron's pass, and the 111,645 affected rows were reset on 11-06 and are refilled from the tape (Facts). A row still waiting for its tape inversion falls back to `realized_eod_pct` through the `COALESCE`. The pandas drop above stays because it predates the cron and catches any impossible value.
+- Multi-leg, stock-tied and unknown rows stay out (the spec's default). The measurement above says their rows are clean, but they are a different population (memory `classifier-assessment`: win 35 % against 52 %). Owner answer 5.
+- **No filter for the cron's inversions.** Those values no longer exist: phase 2 deleted the cron's pass, and the 90,000 affected rows were reset on 11-06 and are refilled from the tape (Facts). A row still waiting for its tape inversion falls back to `realized_eod_pct` through the `COALESCE`. The pandas drop above stays because it predates the cron and catches any impossible value.
 
 ### D8 — two scores per fire
 
@@ -194,44 +200,45 @@ night k+1 …, a shadow exists:
 
 ### D9 — notices that reach the owner
 
-- **Nightly** events carry tag `service=nightly`. Rule 6262727 emails each *new issue* at any level (memory `sentry-cron-alert-routing`), so every refit notice gets its own fingerprint.
+- **Nightly** events carry tag `service=nightly`. Rule 6262727 emails each _new issue_ at any level (memory `sentry-cron-alert-routing`), so every refit notice gets its own fingerprint.
 
-  | Kind | Level | Title | Fingerprint |
-  |---|---|---|---|
-  | promoted | warning | `nightly refit promoted` | `["nightly-refit","promoted",version]` |
-  | passed while promotion is disabled | warning | `nightly refit passed; promotion disabled` | `["nightly-refit","passed",version]` |
-  | rejected after shadow | error | `nightly refit rejected` | `["nightly-refit","rejected",version]` |
-  | rejected at creation | error | `nightly refit candidate rejected` | `["nightly-refit","candidate_rejected",first_reason]` (one issue per reason, so a thin-data streak emails once) |
-
-  - **Accepted by the owner (2026-11-06):** the creation fingerprint carries the reason, not the version, so one email goes out per *new* reason. A reason that recurs opens no new issue and sends nothing. The Sentry issue count and the step's logs show the streak. A rejection after a shadow carries the version, so each one emails.
+  | Kind                               | Level   | Title                                      | Fingerprint                                                                                                     |
+  | ---------------------------------- | ------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+  | promoted                           | warning | `nightly refit promoted`                   | `["nightly-refit","promoted",version]`                                                                          |
+  | passed while promotion is disabled | warning | `nightly refit passed; promotion disabled` | `["nightly-refit","passed",version]`                                                                            |
+  | rejected after shadow              | error   | `nightly refit rejected`                   | `["nightly-refit","rejected",version]`                                                                          |
+  | rejected at creation               | error   | `nightly refit candidate rejected`         | `["nightly-refit","candidate_rejected",first_reason]` (one issue per reason, so a thin-data streak emails once) |
+  - **Accepted by the owner (2026-11-06):** the creation fingerprint carries the reason, not the version, so one email goes out per _new_ reason. A reason that recurs opens no new issue and sends nothing. The Sentry issue count and the step's logs show the streak. A rejection after a shadow carries the version, so each one emails.
   - Tags: `step`, `refit`, `version`.
   - Extras: aggregates only: counts, ρ values, share ratios, cutoffs before and after, the number of ticker weights changed, and the labels of flipped signs (`C/P`, `DTE0`).
   - Never ticker-level rows.
+
 - **Vercel:** the loader's seed fallback is a Sentry `error` (a Vercel `warning` emails nobody): `lottery weights fallback to seed`, fingerprint `["lottery-weights-fallback", kind]`.
   - Rules 6262727 and 6262822 cover the `nightly` service only. The Vercel project has its own rules (16804820 and 1a–1c, `docs/superpowers/specs/sentry-monitoring-2026-05-07.md`), and none of them matches a single occurrence of this message (1c filters on other phrases; 1a and 1b need a volume spike), so one fallback error would email nobody.
   - Task 9 adds a message rule for it, modelled on rule 1c. Creating it changes the owner's alerting, so it needs the owner's approval at execution time.
 
 ## Gate numbers (tuned above; Task 1 re-checks them on the tape-built window)
 
-| Constant (`ml/src/lottery_refit_gates.py`) | Value | Basis |
-|---|---|---|
-| `TRAIN_WINDOW_DAYS` | `90` | unchanged |
-| `MIN_TRAIN_ROWS` | `30_000` | parquet-era windows held 74,533–139,970; the 10-29 collapse was 196 |
-| `MIN_TRAIN_SESSIONS` | `30` | parquet-era windows had 41–58 |
-| `SHADOW_SESSIONS` | `10` | SD(Δρ) is 0.105 / 0.072 / 0.044 at 3 / 5 / 10 sessions (owner answer 3) |
-| `SHADOW_MAX_SESSIONS` | `20` | 2 × `SHADOW_SESSIONS`: a starved shadow is rejected instead of waiting forever |
-| `MIN_EVAL_ROWS_PER_SESSION` | `500` | tape-built era 06-17 → 11-13: daily eval rows p10 1,344, min 535 (Task 1, 2026-11-14); parquet era p10 797, min 83 |
-| `MIN_EVAL_ROWS` | `5_000` | 10-session held-out windows held 10,995–38,129 |
-| ρ rule | pooled Spearman, candidate ≥ active, over the first 10 evaluated sessions | spec; passed 6/10 cycles |
-| `TIER_SHARE_RATIO_BAND` | `(0.67, 1.5)` for both tier1 and tier1+2 | matched cutoffs: 0.73–1.43 in 9/10 |
-| `TIER1_SHARE_BAND` | `(0.01, 0.15)`, the candidate's mean daily tier1 share | live since 06-17: 1.6–14.9 % |
-| `FEED_CUTOFF_MATCH_SESSIONS` | `20` | |
-| `FEED_CUTOFF_SEARCH_MAX` | `40` | qas p99 since 10-20 is 28 |
-| no NaN | `validate_weights` (D5) | |
+| Constant (`ml/src/lottery_refit_gates.py`) | Value                                                                     | Basis                                                                                                              |
+| ------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TRAIN_WINDOW_DAYS`                        | `90`                                                                      | unchanged                                                                                                          |
+| `MIN_TRAIN_ROWS`                           | `30_000`                                                                  | parquet-era windows held 65,000–130,000; the 10-29 collapse was 150                                                |
+| `MIN_TRAIN_SESSIONS`                       | `30`                                                                      | parquet-era windows had 35–60                                                                                      |
+| `SHADOW_SESSIONS`                          | `10`                                                                      | SD(Δρ) is 0.12 / 0.08 / 0.05 at 3 / 5 / 10 sessions (owner answer 3)                                               |
+| `SHADOW_MAX_SESSIONS`                      | `20`                                                                      | 2 × `SHADOW_SESSIONS`: a starved shadow is rejected instead of waiting forever                                     |
+| `MIN_EVAL_ROWS_PER_SESSION`                | `500`                                                                     | tape-built era 06-17 → 11-13: daily eval rows p10 1,250, min 600 (Task 1, 2026-11-14); parquet era p10 700, min 60 |
+| `MIN_EVAL_ROWS`                            | `5_000`                                                                   | 10-session held-out windows held 8,000–30,000                                                                      |
+| ρ rule                                     | pooled Spearman, candidate ≥ active, over the first 10 evaluated sessions | spec; passed 6/10 cycles                                                                                           |
+| `TIER_SHARE_RATIO_BAND`                    | `(0.67, 1.5)` for both tier1 and tier1+2                                  | matched cutoffs: 0.8–1.4 in 9/10                                                                                   |
+| `TIER1_SHARE_BAND`                         | `(0.01, 0.15)`, the candidate's mean daily tier1 share                    | live since 06-17: 2–14 %                                                                                           |
+| `FEED_CUTOFF_MATCH_SESSIONS`               | `20`                                                                      |                                                                                                                    |
+| `FEED_CUTOFF_SEARCH_MAX`                   | `40`                                                                      | qas p99 since 10-20 is 32                                                                                          |
+| no NaN                                     | `validate_weights` (D5)                                                   |                                                                                                                    |
 
 Task 1 re-measured every basis on 2026-11-14 (docs/tmp/nightly-phase4-tuning.md, local); only this constant moved by more than 25 %.
 
 Nightly constants (`nightly/src/constants.py`):
+
 - `REFIT_BUDGET_SECONDS = 1800`. This is this plan's row of phase 2's D2 budget table, which holds every phase's reserve. Nothing else in that table changes here;
 - `PROMOTION_MIN_SECONDS = 1200`, to be re-measured in Task 22 (the rescore is timed on prod before the push);
 - `PROMOTION_CUTOFF_UTC = time(12, 30)`, an hour before the earliest open (13:30 UTC in EDT);
@@ -271,7 +278,7 @@ Nightly constants (`nightly/src/constants.py`):
 
 ## Review Focus
 
-1. **A promotion that fails or races halfway through a 1 M-row rescore** (an UPDATE error, SIGTERM, the watchdog, the step deadline, or the `active` pointer moved by hand). Expected: either every score, tag, status and pointer is new, or none is. Pinned by these tests in Task 15:
+1. **A promotion that fails or races halfway through a 0.9 M-row rescore** (an UPDATE error, SIGTERM, the watchdog, the step deadline, or the `active` pointer moved by hand). Expected: either every score, tag, status and pointer is new, or none is. Pinned by these tests in Task 15:
    - `test_promotion_rolls_back_when_an_update_fails`;
    - `test_promotion_aborts_when_the_active_pointer_moved`;
    - `test_concurrent_score_writer_aborts_the_rescore`;
@@ -295,7 +302,7 @@ Nightly constants (`nightly/src/constants.py`):
 
 - [ ] **Step 1: Coverage.** Count `anchor_leg_kind IS NULL` in the current 90-day window. Expected: ≤ 3. Tabulate `outcome_source` × `inversion_source` by month. Read-only connection; aggregates only; `DATABASE_URL` read inside the script from `.env.local`, never printed.
 - [ ] **Step 2: Bug signature by source and leg kind.** On aligned rows with both values, measure the share with `realized_flow_inversion_pct > peak_ceiling_pct * 1.05` by `inversion_source` (`fulltape`, `bot_eod`, NULL) × `anchor_leg_kind`, and by month.
-  - Expected: ≤ 2 % in every cell for both `single` and `multi_leg` (parquet-built months read 0.05–1.8 %). The NULL-source rows are the parquet-built values plus the fixed cron's last four sessions.
+  - Expected: ≤ 2 % in every cell for both `single` and `multi_leg` (parquet-built months read 0.5–1.0 %). The NULL-source rows are the parquet-built values plus the fixed cron's last four sessions.
   - A cell above 2 % goes to the owner before Task 21.
   - This is the spec's "measure the old bug's signature on structure rows" (owner answer 5).
 - [ ] **Step 3: Walk-forward on the tape-built era (06-17 → the last session).** The cron-era rows are clean once the tape has refilled the reset inversions, which phase 2's backfill has done. Use exactly the probe's cycle:
@@ -306,6 +313,7 @@ Nightly constants (`nightly/src/constants.py`):
   - comparator = the previous cycle's candidate.
 
   Report training rows and sessions, Δρ (mean, SD, share ≥ 0), and the tier1 / tier1+2 share ratio with matched cutoffs.
+
 - [ ] **Step 4: Tier band.** Score 06-17 → the last session with the seed (right-closed). Report the daily feed tier1 and tier1+2 shares (p05 / p50 / p95), and the share of sessions below 1 % or above 15 %.
 - [ ] **Step 5: Decide.** A constant keeps its value unless the re-measured basis moves it by more than 25 %:
   - `MIN_TRAIN_ROWS` = 40 % of the smallest re-measured window, rounded down to 5,000;
@@ -313,6 +321,7 @@ Nightly constants (`nightly/src/constants.py`):
   - band edges = the re-measured min and max, widened by 10 %.
 
   Edit the "Gate numbers" table in this plan (a docs commit). If Task 13 has already landed, the change is also a constants-only commit to `ml/src/lottery_refit_gates.py` (with its band-edge tests), made before Task 22's push. Send the owner the before/after table with answer 2's and answer 5's data.
+
 - [ ] **Step 6:** Write the numbers to `docs/tmp/nightly-phase4-tuning.md` (local only).
 
 ### Task 2: Weights schema, frozen seed, parity fixture, pure scorer
@@ -320,33 +329,56 @@ Nightly constants (`nightly/src/constants.py`):
 **Skills:** `typescript-expert`, `zod`, `test-master`.
 
 **Files:**
+
 - Create: `api/_lib/lottery-weights-schema.ts`, `api/_lib/lottery-weights-seed.ts`, `api/__tests__/fixtures/lottery-score-parity.json`
 - Modify: `api/_lib/lottery-score-weights-v2.ts`, `api/__tests__/lottery-score-weights-v2.test.ts`
 
 **Interfaces:**
+
 - Produces:
   ```ts
   // lottery-weights-schema.ts
-  export const LotteryWeightsSchema;                          // z.object(...).strict(), D5's table
+  export const LotteryWeightsSchema; // z.object(...).strict(), D5's table
   export type LotteryWeights = z.infer<typeof LotteryWeightsSchema>;
   export type FeedTierCutoffs = LotteryWeights['feed_cutoffs']; // { tier1_min_score; tier2_min_score }
-  export type CompositeBonus = LotteryWeights['features']['composite_bonuses'][number];
+  export type CompositeBonus =
+    LotteryWeights['features']['composite_bonuses'][number];
   export type TimeOfDay = 'AM_open' | 'MID' | 'LUNCH' | 'PM';
   // lottery-weights-seed.ts — FROZEN: this is version seed-2026-06-17; never edit
   export const SEED_LOTTERY_WEIGHTS_VERSION = 'seed-2026-06-17';
   export const SEED_LOTTERY_WEIGHTS: LotteryWeights;
   // lottery-score-weights-v2.ts
-  export interface LotteryScoreInput { ticker: string; tod: TimeOfDay; dte: number;
-    volOiWindow: number | null; gammaAtTrigger: number | null; triggerAskPct: number | null;
-    optionType: 'C' | 'P'; isAligned: boolean; dayOfWeek?: string }
-  export function assignQuintile(value: number, boundaries: ReadonlyArray<number>): number
-  export function isAlignedFire(optionType: 'C' | 'P', cumNcp: number | null, cumNpp: number | null): boolean
-  export function weekdayOf(dateIso: string): string    // the cron's `${date}T12:00:00Z` toLocaleDateString('en-US',{weekday:'long'})
-  export function scoreLotteryV2(weights: DeepReadonly<LotteryWeights>, args: LotteryScoreInput): number | null
+  export interface LotteryScoreInput {
+    ticker: string;
+    tod: TimeOfDay;
+    dte: number;
+    volOiWindow: number | null;
+    gammaAtTrigger: number | null;
+    triggerAskPct: number | null;
+    optionType: 'C' | 'P';
+    isAligned: boolean;
+    dayOfWeek?: string;
+  }
+  export function assignQuintile(
+    value: number,
+    boundaries: ReadonlyArray<number>,
+  ): number;
+  export function isAlignedFire(
+    optionType: 'C' | 'P',
+    cumNcp: number | null,
+    cumNpp: number | null,
+  ): boolean;
+  export function weekdayOf(dateIso: string): string; // the cron's `${date}T12:00:00Z` toLocaleDateString('en-US',{weekday:'long'})
+  export function scoreLotteryV2(
+    weights: DeepReadonly<LotteryWeights>,
+    args: LotteryScoreInput,
+  ): number | null;
   // lotteryScoreTierV2(score, cutoffs) was planned here and deleted in the final fix wave: nothing called it
   // (the feed tiers on `feed_cutoffs` in SQL, the cron on `cutoffs.t1`).
-  /** @deprecated Task 5 deletes it */ export function computeLotteryScoreV2(args: LotteryScoreInput): number | null  // scoreLotteryV2(SEED_LOTTERY_WEIGHTS, args)
-  /** @deprecated Task 5 deletes it */ export const LOTTERY_TIER_THRESHOLDS_V2: LotteryWeights['cutoffs']           // SEED_LOTTERY_WEIGHTS.cutoffs
+  /** @deprecated Task 5 deletes it */ export function computeLotteryScoreV2(
+    args: LotteryScoreInput,
+  ): number | null; // scoreLotteryV2(SEED_LOTTERY_WEIGHTS, args)
+  /** @deprecated Task 5 deletes it */ export const LOTTERY_TIER_THRESHOLDS_V2: LotteryWeights['cutoffs']; // SEED_LOTTERY_WEIGHTS.cutoffs
   ```
 - **Seed content:** today's TS constants, verbatim.
   - `model_version` `rescore-v1-2026-05-22`; `trained_through` `2026-06-16`;
@@ -369,6 +401,7 @@ Nightly constants (`nightly/src/constants.py`):
   Compute `expected` with a one-off `npx tsx -e` that imports the **current** `computeLotteryScoreV2`, deriving alignment and weekday the way the cron does (lines 805–821 at a02fef66). Commit no generator.
 
   **The fixture goes into the public repo, so every input is synthetic:** hand-written values, dates and tickers. No row is copied from Neon, R2 or any UW payload. The weights inside it are the seed's, which `api/_lib/lottery-score-weights-v2.ts` already publishes.
+
 - [ ] **Step 2: Write the failing tests** in `lottery-score-weights-v2.test.ts`. Rewrite the existing suites against `scoreLotteryV2(SEED_LOTTERY_WEIGHTS, …)`, keeping every assertion, and add:
   - `replays the parity fixture`: every case through `isAlignedFire` + `weekdayOf` + `scoreLotteryV2(fixture.weights, …)` equals `expected`;
   - `fixture weights equal the seed`: `toEqual(SEED_LOTTERY_WEIGHTS)`;
@@ -390,6 +423,7 @@ Nightly constants (`nightly/src/constants.py`):
 **Skills:** `postgres-pro`, `test-master`. Follow `.claude/agents/db-migration-specialist.md` for the `db.test.ts` sequence.
 
 **Files:**
+
 - Modify: `api/_lib/db-migrations.ts` (append), `api/__tests__/db.test.ts`, `Makefile` (delete the two `sync_lottery_score_weights_v2.py` lines and the history comment above the first, `Makefile:221-227`)
 - Create: `api/__tests__/lottery-score-store-pglite.test.ts`
 - Delete: `scripts/sync_lottery_score_weights_v2.py`
@@ -397,18 +431,20 @@ Nightly constants (`nightly/src/constants.py`):
 **Why the generator goes here:** after Task 2, a `make refit` or `make update` would re-render `lottery-score-weights-v2.ts` from the old template and undo Task 2. Task 2 is at five files, so this is the earliest task with room. Don't run `make refit` between Tasks 2 and 3.
 
 **Interfaces:**
+
 - Consumes: `SEED_LOTTERY_WEIGHTS`, `SEED_LOTTERY_WEIGHTS_VERSION` (Task 2).
 - Produces: migration `#N`, where N is **203**: phase 2's Task 1 owns #201 and its Task 1b owns #202 (the top id was 200 at `06cad43f`). It contains D5's three tables, the partial unique index, `lottery_finder_fires.score_version`, the seed row and both pointers.
   - **Ordering:** push this task only after phase 2's Tasks 1 and 1b are on origin/main. Ids are only a convention, so re-read the top id on origin/main just before the push. If another session took 203, use the next free id and tell the main session.
 
 **SQL shape:** `statements: (sql) => [...]`, in this order:
+
 1. `SET LOCAL lock_timeout = '5s'`;
 2. `CREATE TABLE IF NOT EXISTS lottery_score_versions`;
 3. `CREATE UNIQUE INDEX IF NOT EXISTS lottery_score_versions_one_shadow ON lottery_score_versions (status) WHERE status = 'shadow'`;
 4. `CREATE TABLE IF NOT EXISTS lottery_score_pointers`;
 5. `CREATE TABLE IF NOT EXISTS lottery_fire_value_snapshots`;
 6. `ALTER TABLE lottery_finder_fires ADD COLUMN IF NOT EXISTS score_version TEXT`;
-7. ``INSERT INTO lottery_score_versions (version, weights, status, trained_through) VALUES (${SEED_LOTTERY_WEIGHTS_VERSION}, ${JSON.stringify(SEED_LOTTERY_WEIGHTS)}::jsonb, 'seed', '2026-06-16') ON CONFLICT (version) DO NOTHING``;
+7. `INSERT INTO lottery_score_versions (version, weights, status, trained_through) VALUES (${SEED_LOTTERY_WEIGHTS_VERSION}, ${JSON.stringify(SEED_LOTTERY_WEIGHTS)}::jsonb, 'seed', '2026-06-16') ON CONFLICT (version) DO NOTHING`;
 8. `INSERT INTO lottery_score_pointers (name, version) VALUES ('active', …), ('takeit', …) ON CONFLICT (name) DO NOTHING`.
 
 The description cites the spec and D5, says NULL `score_version` means "scored before the store", and says the `takeit` pointer is moved only by a Take-It retrain.
@@ -437,16 +473,28 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `backend-development`, `test-master`, `monitoring-expert`.
 
 **Files:**
+
 - Create: `api/_lib/lottery-weights-loader.ts`, `api/__tests__/lottery-weights-loader.test.ts`
 
 **Interfaces:**
+
 - Consumes: `getDb`, `withDbRetry`, `isRetryableDbError` (`api/_lib/db.ts`); `LotteryWeightsSchema`; the seed (Task 2).
 - Produces:
   ```ts
-  export interface VersionedWeights { version: string; weights: LotteryWeights }
-  export interface WeightsFallback { reason: string; kind: 'transient' | 'error' }
-  export interface LoadedLotteryWeights { active: VersionedWeights; takeit: VersionedWeights; fallback: WeightsFallback | null }
-  export async function loadLotteryWeights(): Promise<LoadedLotteryWeights>   // never throws
+  export interface VersionedWeights {
+    version: string;
+    weights: LotteryWeights;
+  }
+  export interface WeightsFallback {
+    reason: string;
+    kind: 'transient' | 'error';
+  }
+  export interface LoadedLotteryWeights {
+    active: VersionedWeights;
+    takeit: VersionedWeights;
+    fallback: WeightsFallback | null;
+  }
+  export async function loadLotteryWeights(): Promise<LoadedLotteryWeights>; // never throws
   ```
 - **Query:** `SELECT p.name, v.version, v.weights FROM lottery_score_pointers p JOIN lottery_score_versions v ON v.version = p.version WHERE p.name IN ('active','takeit')`, inside `withDbRetry(…, 1, 5_000)`.
 - **Cache (R1):**
@@ -479,17 +527,31 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `backend-development`, `test-master`.
 
 **Files:**
+
 - Modify: `api/cron/detect-lottery-fires.ts`, `api/__tests__/detect-lottery-fires.test.ts`, `api/_lib/lottery-tier.ts`, `api/__tests__/lottery-tier.test.ts`, `api/_lib/lottery-score-weights-v2.ts` (delete the two deprecated wrappers)
 
 **Interfaces:**
+
 - Consumes: `loadLotteryWeights` (Task 4); `scoreLotteryV2`, `isAlignedFire`, `weekdayOf` (Task 2).
 - Produces:
   ```ts
   // lottery-tier.ts (tierFromQualityScore + TIER_CUTOFFS_V2 stay until Task 6, delegating to the seed's feed_cutoffs)
-  export function tierFromQas(qas: number | null, cutoffs: FeedTierCutoffs): LotteryScoreTier
-  export function resolveMinQas(minTier: 'tier1' | 'tier2' | undefined, minScore: number | undefined, cutoffs: FeedTierCutoffs): number | undefined
+  export function tierFromQas(
+    qas: number | null,
+    cutoffs: FeedTierCutoffs,
+  ): LotteryScoreTier;
+  export function resolveMinQas(
+    minTier: 'tier1' | 'tier2' | undefined,
+    minScore: number | undefined,
+    cutoffs: FeedTierCutoffs,
+  ): number | undefined;
   // detect-lottery-fires.ts
-  function computeClusterSize(entries, thisTicker, triggerTimeMs, tier1MinScore: number): number   // t1 is now a parameter
+  function computeClusterSize(
+    entries,
+    thisTicker,
+    triggerTimeMs,
+    tier1MinScore: number,
+  ): number; // t1 is now a parameter
   ```
 - **Behavior (D8):**
   - one `loadLotteryWeights()` before Pass 1;
@@ -524,9 +586,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `backend-development`, `zod`, `test-master`.
 
 **Files:**
+
 - Modify: `api/_lib/validation/lottery.ts`, `api/__tests__/validation/lottery.test.ts`, `api/lottery-finder.ts`, `api/__tests__/lottery-finder-endpoint.test.ts`, `api/_lib/lottery-tier.ts` (delete `tierFromQualityScore` and `TIER_CUTOFFS_V2`)
 
 **Interfaces:**
+
 - Consumes: `loadLotteryWeights`, `tierFromQas`, `resolveMinQas` (Tasks 4–5).
 - **Validation:**
   - `lotteryFinderQuerySchema`, `lotteryExportQuerySchema` and `lotteryFinderTickerCountsQuerySchema` gain `minTier: z.enum(['tier1','tier2']).optional()`, one shared field;
@@ -555,9 +619,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `backend-development`, `test-master`.
 
 **Files:**
+
 - Modify: `api/lottery-export.ts`, `api/lottery-finder-ticker-counts.ts`, `api/__tests__/lottery-export.test.ts`, `api/__tests__/lottery-finder-ticker-counts.test.ts`
 
 **Interfaces:**
+
 - Consumes: `loadLotteryWeights`, `resolveMinQas`.
 - Each handler resolves `minTier` the way the feed does. **Each keeps its own comparison:** the export compares bare `f.score`; the ticker counts compare whatever they do today. Only the number's source changes. (The export's bare-score comparison against a qas cutoff is pre-existing; it is flagged in Spec deltas, not changed.)
 
@@ -575,9 +641,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `react-expert`, `test-master`.
 
 **Files:**
+
 - Modify: `src/components/LotteryFinder/index.tsx`, `src/components/LotteryFinder/types.ts`, `src/__tests__/LotteryFinderSection.test.tsx`
 
 **Interfaces:**
+
 - Consumes: the feed's `tierCutoffs` and the `minTier` param (Tasks 6–7).
 - **Changes:**
   - `CONVICTION_TO_MIN_TIER: Record<ConvictionFloor, 'tier1' | 'tier2' | null>` replaces `CONVICTION_TO_MIN_SCORE`;
@@ -595,6 +663,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   - `export link carries minTier`.
 
   Delete the two `minScore=13/10` tests.
+
 - [ ] **Step 2:** Run `npx vitest run src/__tests__/LotteryFinderSection.test.tsx`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run the test, then `npm run review`. Expected: green.
@@ -618,7 +687,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   - `score_version = 'seed-2026-06-17'` on 100 % of that session's fires;
   - `takeit_features->>'score'` = `score` on 100 %;
   - 0 Sentry events `lottery weights fallback to seed`;
-  - the session's feed tier1 share is inside 1.6–14.9 %;
+  - the session's feed tier1 share is inside 2–14 %;
   - the rule from Step 3 still reads back unchanged.
 
   A miss stops the plan for investigation.
@@ -632,9 +701,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `pandas-pro`, `test-master`.
 
 **Files:**
+
 - Create: `ml/src/lottery_weights.py`, `ml/tests/test_lottery_weights.py`
 
 **Interfaces:**
+
 - Produces (numpy and pandas only; no `utils`, no scipy; runs on 3.12):
   ```python
   SCHEMA_VERSION = 1
@@ -673,9 +744,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `statistical-analysis`, `pandas-pro`.
 
 **Files:**
+
 - Create: `ml/src/lottery_refit_gates.py`, `ml/tests/test_lottery_refit_gates.py`, `ml/tests/test_lottery_refit_gates_scipy.py`
 
 **Interfaces:**
+
 - Consumes: `score_frame`, `validate_weights` (Task 12).
 - Produces: the "Gate numbers" constants, plus (the module imports numpy and pandas only, never scipy; the nightly image has no scipy and the step computes its in-sample ρ with `spearman` below):
   ```python
@@ -731,6 +804,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   - `test_zero_over_zero_ratio_is_one`.
 
   In `test_lottery_refit_gates_scipy.py`, `test_spearman_matches_scipy`: random data with ties and NaNs against `scipy.stats.spearmanr`. It imports scipy with a plain `import`, not `importorskip`. The `ml` CI job installs scipy from `ml/requirements.txt`, so the test runs there and cannot skip without notice. The nightly CI job does not list this file.
+
 - [ ] **Step 2:** Run `cd ml && .venv/Scripts/python -m pytest -q tests/test_lottery_refit_gates.py tests/test_lottery_refit_gates_scipy.py`. Expected: FAIL.
 - [ ] **Step 3:** Implement. The module docstring cites this plan's Facts and the gate table, and names the outcome definition.
 - [ ] **Step 4:** Run the test and ml's ruff check and format check. Expected: PASS, clean.
@@ -741,10 +815,12 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `scikit-learn`, `pandas-pro`, `postgres-pro`.
 
 **Files:**
+
 - Modify: `ml/src/lottery_scoring.py`, `ml/tests/test_lottery_scoring.py`, `ml/tests/test_lottery_refit_guard.py` (delete its two `main` tests, `test_main_skips_training_and_leaves_weights_untouched` and `test_main_runs_training_before_cutoff`; the rest goes in Task 17)
 - Modify (text only): `ml/README.md` (the `src/lottery_scoring.py` row: it trains for the nightly `lottery-refit` step, prints a dry run when run by hand, and writes no JSON), `ml/src/score_components.py` (the line-106 docstring stops naming the generator Task 3 deleted)
 
 **Interfaces:**
+
 - Consumes: `score_frame`, `validate_weights` (Task 12).
 - Produces:
   ```python
@@ -779,6 +855,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   - `test_import_does_not_load_scipy_or_utils` (a subprocess with `-I` imports the module; `scipy` and `utils` are not in `sys.modules`).
 
   Keep the existing `compute_*` tests. Delete the `apply_weights` and `FETCH_QUERY` tests.
+
 - [ ] **Step 2:** Run `cd ml && .venv/Scripts/python -m pytest -q tests/test_lottery_scoring.py`. Expected: FAIL.
 - [ ] **Step 3:** Implement. Grep for `FETCH_QUERY`, `fetch_training_data` and `apply_weights` across `ml/` and `scripts/`.
 - [ ] **Step 4:** Run the test, plus `tests/test_lottery_refit_guard.py` (its remaining tests still pass), plus ml's ruff check and format check. Expected: PASS.
@@ -789,9 +866,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `postgres-pro`, `pandas-pro`.
 
 **Files:**
+
 - Modify: `scripts/backfill_lottery_scores.py`, `scripts/test_backfill_lottery_scores.py`
 
 **Interfaces:**
+
 - Consumes: `score_frame`, `load_pointer`, `SCORE_COLUMNS` (Task 12).
 - Produces:
   ```python
@@ -808,7 +887,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 - **`rescore_all`:** one transaction (`conn.autocommit = False` in a `try`; `commit` once; `rollback` on any exception and re-raise; autocommit restored in `finally`). In order:
   1. If `expect_active` is set: `SELECT version FROM lottery_score_pointers WHERE name = 'active' FOR UPDATE`; if it differs → `PointerMoved`.
   2. Keyset pages: `WHERE id > %s ORDER BY id LIMIT PAGE_ROWS`. Before each page and before each write batch, `time.monotonic() > deadline` (when a deadline is given) raises `RescoreDeadline`, which rolls the whole transaction back. The nightly step passes `ctx.deadline` (Task 19); the CLI passes none.
-  3. Per page, the changed rows = new score distinct from `score`, OR `score_version` distinct from `to_version`. The first promotion therefore rewrites and snapshots every fire (about 1.06 M rows, about 2,130 UPDATE statements of 500), because `score_version` is NULL everywhere. About 31 K of them change value on the boundary and 06-17 → 07-22 rows alone, and the promoted weights change more. Then:
+  3. Per page, the changed rows = new score distinct from `score`, OR `score_version` distinct from `to_version`. The first promotion therefore rewrites and snapshots every fire (about 0.9 M rows, about 1,800 UPDATE statements of 500), because `score_version` is NULL everywhere. About 25 K of them change value on the boundary and 06-17 → 07-22 rows alone, and the promoted weights change more. Then:
      - one snapshot row (`column_name 'score'`, `to_version`, ids, old scores as float8, old `score_version`s);
      - `execute_values` UPDATEs at `WRITE_ROWS` per statement: `… SET score = v.score, score_version = v.ver FROM (VALUES %s) v(id, score, ver, old) WHERE f.id = v.id AND f.score IS NOT DISTINCT FROM v.old RETURNING f.id`;
      - a returned count below the batch → `ConcurrentScoreWriter`.
@@ -817,6 +896,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
      - `UPDATE lottery_score_pointers SET version = %s, updated_at = now() WHERE name = 'active' AND version = %s RETURNING name`.
 
      Each must return one row, else `PointerMoved`.
+
   5. `dry_run=True` runs reads only and returns the same counts.
 - **CLI:**
   - `--version` (default: the active pointer), `--only-tag VERSION` (added in the final fix wave: rescore only the fires whose `score_version` equals it, for repairs; refused with a promotion), `--reason` (default `manual`), `--write`;
@@ -850,12 +930,14 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `test-master`.
 
 **Files:**
+
 - Delete: `scripts/online_ticker_update.py`, `scripts/test_online_ticker_update.py`
 - Modify (comments only): `scripts/conftest.py`, `ml/conftest.py`, `scripts/test_no_database_guard.py`
 
-**Why:** the owner retired the nightly ticker EMA and the ticker-weight-history CSV on 2026-11-06. The EMA moved 0 tickers on 115 sessions (Facts). The script's only other user is the guard Task 17 deletes, and `make update`, whose call Task 17 removes. So the whole script goes, with its `TODAY_QUERY`, `write_weights_json` and CSV code.
+**Why:** the owner retired the nightly ticker EMA and the ticker-weight-history CSV on 2026-11-06. The EMA moved 0 tickers on 100 sessions (Facts). The script's only other user is the guard Task 17 deletes, and `make update`, whose call Task 17 removes. So the whole script goes, with its `TODAY_QUERY`, `write_weights_json` and CSV code.
 
 **What stays:**
+
 - The refit's training sets the ticker weights (Task 14).
 - The local `docs/tmp/lottery-ticker-weight-history.csv` is gitignored. It stays on disk as a record (6 rows on 11-05) and nothing writes it.
 - `ml/output/lottery_score_weights.json` stays frozen as the seed's source.
@@ -871,10 +953,12 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 ### Task 17: Retire the guard, the legacy enrich module and the Makefile's refit writes
 
 **Files:**
+
 - Delete: `ml/src/lottery_refit_guard.py`, `ml/tests/test_lottery_refit_guard.py`, `ml/src/enrich_lottery_outcomes.py`
 - Modify: `Makefile`, `scripts/README.md`
 
 **Interfaces:**
+
 - **Makefile `refit`:**
   - `$(PYTHON) ml/src/lottery_scoring.py --through $(DATE)`;
   - `$(PYTHON) scripts/backfill_lottery_scores.py` (a dry run without `--write`);
@@ -895,10 +979,12 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `postgres-pro`.
 
 **Files:**
+
 - Create: `nightly/src/weights_store.py`, `nightly/tests/test_weights_store.py`
 - Modify: `nightly/conftest.py` (append `ml/src` **after** `scripts/`, the order the image uses)
 
 **Interfaces:**
+
 - Consumes: `connect_db` (phase 2 D4); `validate_weights` (Task 12, in `ml/src/lottery_weights.py`). This is the first nightly task that imports from `ml/src`, so it puts `ml/src` on the test path. Without that line its tests would pass only by accident: `scripts/enrich_silent_boom_outcomes.py:61` adds the path when `test_enrich_step.py` imports it first.
 - Produces:
   ```python
@@ -937,10 +1023,12 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `monitoring-expert`, `pandas-pro`.
 
 **Files:**
+
 - Create: `nightly/src/refit_step.py`, `nightly/tests/test_refit_step.py`
 - Modify: `nightly/src/monitoring.py`, `nightly/tests/test_monitoring.py`, `nightly/src/constants.py`
 
 **Interfaces:**
+
 - Consumes:
   - `Step`, `StepContext`, `StepResult` (D2);
   - `connect_db` (D4);
@@ -996,6 +1084,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   In `test_monitoring.py`:
   - `test_report_refit_levels_titles_fingerprints` (D9's table);
   - `test_report_refit_tags_service_nightly`.
+
 - [ ] **Step 2:** Run the two test files. Expected: FAIL.
 - [ ] **Step 3:** Implement. Import the `ml/src` and `scripts/` modules at the top of `refit_step`. The layout test in Task 20 proves they resolve in the image, and `pipeline` imports `refit_step` lazily (Task 21), so an `ImportError` fails this step only.
 - [ ] **Step 4:** Run the nightly suite, `ruff check` and `ruff format --check`. Expected: PASS.
@@ -1006,9 +1095,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `python-packaging`.
 
 **Files:**
+
 - Modify: `nightly/Dockerfile`, `.dockerignore`, `nightly/tests/test_image_layout.py`, `nightly/README.md`
 
 **Interfaces:**
+
 - `IMAGE_FILES` gains `ml/src/lottery_weights.py`, `ml/src/lottery_refit_gates.py`, `ml/src/lottery_scoring.py` and `scripts/backfill_lottery_scores.py`. Four files: the EMA script is gone (Task 16), so the image does not carry it.
 - **Dockerfile:**
   - copies those files to their image paths;
@@ -1035,9 +1126,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `gha-security-review`.
 
 **Files:**
+
 - Modify: `.github/workflows/ci.yml`
 
 **Interfaces:**
+
 - **The `nightly` path filter** gains:
   - the four new `IMAGE_FILES`;
   - their tests: `ml/tests/test_lottery_weights.py`, `ml/tests/test_lottery_refit_gates.py`, `ml/tests/test_lottery_scoring.py` and `scripts/test_backfill_lottery_scores.py`;
@@ -1054,9 +1147,11 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 **Skills:** `agents-md`.
 
 **Files:**
+
 - Modify: `nightly/src/pipeline.py`, `nightly/tests/test_pipeline.py`, `nightly/README.md`, `CLAUDE.md`
 
 **Interfaces:**
+
 - `pipeline.STEPS` gains `lazy_step("lottery-refit", "refit_step", REFIT_BUDGET_SECONDS)` **immediately after** `outcome-check` (phase 2's registration helper, D2 import isolation: `pipeline.py` imports no step module at load, so a bad shared file fails this step and not the tape). It trains on tonight's fresh outcomes and comes before phase 3's research steps.
 - **This plan owns the pipeline order and reserve test, and its budget assertion, from here on.** Phase 3 extends the same test; it does not write a second one.
 - **README:**
@@ -1075,6 +1170,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   - extend phase 2's `test_pipeline_imports_no_step_module_at_load`: neither `enrich_step` nor `refit_step` is in `sys.modules` after importing `pipeline`. (Phase 2's Task 13 registered `enrich_step` but was at five files and left the test alone.)
 
   Phase 2's `test_deadline_constants_bound_the_run` (`reserve_seconds(STEPS) + 2 * DAY_BUDGET_SECONDS <= RUN_DEADLINE_SECONDS`) covers the new reserve with no edit.
+
 - [ ] **Step 2:** Edit. Run the nightly suite, then `npm run review`.
 - [ ] **Step 3:** Commit `feat(nightly): Run the lottery refit after the outcome check`. Hold (P4).
 
@@ -1085,7 +1181,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 - [ ] **Step 1:** Task 1 must be complete, and its numbers in the gate table and in `lottery_refit_gates.py`, before this push.
 - [ ] **Step 2: Time the first promotion's rescore on prod** (read-only; outside 08:30–15:00 CT and the 16:40–18:40 CT enrich slots).
   - Run `ml/.venv/Scripts/python scripts/backfill_lottery_scores.py` without `--write`. It is a dry run: it reads every fire and writes nothing.
-  - It scores with the active (seed) weights, so it shows the least a promotion would do. Record `scanned`, `changed` and the seconds. Expected: about 1.06 M changed (every `score_version` is NULL), about 31 K of them with a different score.
+  - It scores with the active (seed) weights, so it shows the least a promotion would do. Record `scanned`, `changed` and the seconds. Expected: about 0.9 M changed (every `score_version` is NULL), about 25 K of them with a different score.
   - Writes cost more than reads. If twice the dry-run seconds exceeds `PROMOTION_MIN_SECONDS` (1,200), raise `PROMOTION_MIN_SECONDS`, keep `REFIT_BUDGET_SECONDS` at or above it (Task 21's test asserts that), correct the README's tape window, and tell the main session so phase 2's budget table row matches. The factor 2 is a guess until the first live promotion. The step deadline turns an overrun into a rolled-back retry, never into a half-written rescore.
   - Write the numbers to `docs/tmp/nightly-phase4-tuning.md`.
 - [ ] **Step 3:** In the push window (after 15:00 CT, outside 07:15–12:30 UTC):
@@ -1095,6 +1191,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
   - push.
 
   Verify the build is `SUCCESS` and shows the four new `COPY`s.
+
 - [ ] **Step 4: First run.**
   - The logs show `step lottery-refit` with `candidates_built 1`, or `candidates_rejected 1` and its reason.
   - A creation rejection appears in Sentry as `nightly refit candidate rejected`, and rule 6262727 fired (check through the Sentry MCP).
@@ -1143,12 +1240,13 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
    - the bare-score `cutoffs` (the cluster bonus);
    - the feed's qas `feed_cutoffs` (the tiers the owner trades from).
 
-   The feed cutoffs are quantile-matched to the active's tier shares over the trailing 20 sessions (owner answer 2). **This is a methodology change:** the feed's tier cutoffs stop being the fixed 13/10 and become a per-version value. Over the walk-forward cycles, the held-out tier1 share (candidate ÷ comparator) had a median of 1.76 under fixed cutoffs and 1.13 under matched ones, and matched stayed within 0.73–1.43 in 9 of 10 cycles; both peaked at 4.56 (Facts).
+   The feed cutoffs are quantile-matched to the active's tier shares over the trailing 20 sessions (owner answer 2). **This is a methodology change:** the feed's tier cutoffs stop being the fixed 13/10 and become a per-version value. Over the walk-forward cycles, the held-out tier1 share (candidate ÷ comparator) had a median of 2.0 under fixed cutoffs and 1.2 under matched ones, and matched stayed within 0.8–1.4 in 9 of 10 cycles; both peaked at 5.0 (Facts).
+
 3. **The "later held-out window" is the 10-session shadow itself,** so evaluation and promotion use the same weights. Evaluation lags one session so late tape inversions arrive first (D6).
 4. **One candidate at a time.** A refit happens about every 11 sessions instead of nightly. There is no ticker EMA (delta 13).
 5. **The training population gets no new filter.** The spec's "measure the old bug's signature on structure rows" found the signature tracked the cron's corrupt inversions (a ×100 error), not spread structure. Phase 2 deleted that pass, the 11-06 reset removed the bad values, and the tape refills them (Facts). D7 keeps only the existing impossible-value drop.
-6. **The multi-leg flag backfill phase 2 deferred is already done** (classifier session, 11-04; 1,064,394 of 1,064,396 rows on 11-05). This plan only verifies it.
-7. **A promotion rescores every stored fire** (snapshot first, one transaction), and fires carry `score_version`. About 1.06 M rows are rewritten and about 31 K of them change value on the boundary and 06-17 → 07-22 rows alone; the promoted weights change more (owner answer 4). The 8,251 rows of 06-17 → 07-22 were scored correctly with the 06-12 weights then live, so the rescore replaces them and does not correct them. Of the 37,653 fires on a boundary, those stored left-closed are corrected to right-closed.
+6. **The multi-leg flag backfill phase 2 deferred is already done** (classifier session, 11-04; 899,999 of 900,000 rows on 11-05). This plan only verifies it.
+7. **A promotion rescores every stored fire** (snapshot first, one transaction), and fires carry `score_version`. About 0.9 M rows are rewritten and about 25 K of them change value on the boundary and 06-17 → 07-22 rows alone; the promoted weights change more (owner answer 4). The 6,000 rows of 06-17 → 07-22 were scored correctly with the 06-12 weights then live, so the rescore replaces them and does not correct them. Of the 28,000 fires on a boundary, those stored left-closed are corrected to right-closed.
 8. **`PROMOTION_ENABLED` ships `False`.** Until the owner's go-ahead, a passing shadow ends as `passed` with a notice.
 9. **The generated TS file, `sync_lottery_score_weights_v2.py` (Task 3) and the refit guard (Task 17) are retired.**
    - `ml/output/lottery_score_weights.json` is frozen as the seed's source and no longer written.
@@ -1174,6 +1272,7 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
    - its Task 15 measurement and its "backfill finished" definition.
 
    Phase 4's migration is #203 and waits for #201 and #202 on origin/main (Task 3).
+
 2. **Phase 3 repoints the research reports to the active weights** (owner order, 2026-11-06). It does so before Task 23, with a test, and this plan edits none of them.
    - The scripts that read the frozen `ml/output/lottery_score_weights.json` are `daily_tracker.py`, `feature_audit.py`, `mine_outcome_patterns.py`, `score_lineage_audit.py`, `vix_regime_analysis.py` and `check_lottery_score_sum_invariant.py`. The nightly job runs the first four.
    - The store they read: `lottery_weights.load_pointer(conn, "active")` (Task 12) returns `(version, weights)`, validated. `weights["feed_cutoffs"]` is `{tier1_min_score, tier2_min_score}` (qas) and `weights["cutoffs"]` is `{t1, t2}` (bare score). `lottery_weights.score_frame` scores a frame. The tables are `lottery_score_versions` and `lottery_score_pointers`, and each fire carries `lottery_finder_fires.score_version` (NULL means scored before the store).
@@ -1191,12 +1290,12 @@ The description cites the spec and D5, says NULL `score_version` means "scored b
 
 ## Owner answers (2026-11-06)
 
-1. **The cron's flow inversion (a ×100 error).** The cron's inversion pass is deleted in phase 2 (its Task 7), not here. The 111,645 affected values were reset to NULL on 11-06 with a copy in R2, and the tape pass refills them. This plan has no inversion task and D7 has no filter for them.
-2. **Feed tier cutoffs per version: quantile-matched** to the active version's tier1/tier2 shares on the trailing 20 sessions, not fixed at 13/10. This is a methodology change, and the text says so (spec delta 2). Over the walk-forward cycles, the held-out tier1 share (candidate ÷ comparator) had a median of 1.76 under fixed cutoffs and 1.13 under matched ones, and matched stayed within 0.73–1.43 in 9 of 10 cycles; both peaked at 4.56 (Facts).
-3. **Shadow length: 10 evaluated sessions** (Δρ SD 0.044).
-4. **Rescore every stored fire on promotion, with a copy kept first.** The first promotion rewrites about 1.06 M rows, and about 31 K of them change value on the boundary and 06-17 → 07-22 rows alone. The 8,251 rows of 06-17 → 07-22 were scored correctly with the 06-12 weights then live, so the rescore replaces them and does not correct them (spec delta 7).
+1. **The cron's flow inversion (a ×100 error).** The cron's inversion pass is deleted in phase 2 (its Task 7), not here. The 90,000 affected values were reset to NULL on 11-06 with a copy in R2, and the tape pass refills them. This plan has no inversion task and D7 has no filter for them.
+2. **Feed tier cutoffs per version: quantile-matched** to the active version's tier1/tier2 shares on the trailing 20 sessions, not fixed at 13/10. This is a methodology change, and the text says so (spec delta 2). Over the walk-forward cycles, the held-out tier1 share (candidate ÷ comparator) had a median of 2.0 under fixed cutoffs and 1.2 under matched ones, and matched stayed within 0.8–1.4 in 9 of 10 cycles; both peaked at 5.0 (Facts).
+3. **Shadow length: 10 evaluated sessions** (Δρ SD 0.05).
+4. **Rescore every stored fire on promotion, with a copy kept first.** The first promotion rewrites about 0.9 M rows, and about 25 K of them change value on the boundary and 06-17 → 07-22 rows alone. The 6,000 rows of 06-17 → 07-22 were scored correctly with the 06-12 weights then live, so the rescore replaces them and does not correct them (spec delta 7).
 5. **Spread-leg and stock-tied fires stay out of training.**
-6. **The ticker EMA is retired**, and so is the ticker-weight-history CSV. It moved 0 tickers on 115 of 115 sessions. Reversal of this plan's earlier default (keep it). Task 16 deletes the script and Task 17 its Makefile call (spec delta 13).
+6. **The ticker EMA is retired**, and so is the ticker-weight-history CSV. It moved 0 tickers on 100 of 100 sessions. Reversal of this plan's earlier default (keep it). Task 16 deletes the script and Task 17 its Makefile call (spec delta 13).
 7. **Promotion go-ahead:** `PROMOTION_ENABLED` flips only after the owner approves the first `passed` notice's numbers, and only with phase 3 complete (Task 23).
 
 Accepted without change, from the cross-phase review: one email per new creation-rejection reason (D9); the nightly downloads each tape day twice, once per enrich and once per research step, because R2 egress is free (phase 2's D2 puts the minutes in its budget table).
