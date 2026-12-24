@@ -172,8 +172,8 @@ interface SchwabOptionContract {
   putCall: 'PUT' | 'CALL';
   /**
    * OSI-format symbol, e.g. "SPXW  260424P07030000". Used to filter
-   * SPXW vs SPX and NDXP vs NDX contracts from the shared `$SPX` /
-   * `$NDX` chain responses.
+   * SPXW vs SPX, NDXP vs NDX and RUTW vs RUT contracts from the shared
+   * `$SPX` / `$NDX` / `$RUT` chain responses.
    */
   symbol: string;
   bid: number;
@@ -265,8 +265,11 @@ function parseExpKey(key: string): string {
  *     SPXW weeklies in the same chain, so we filter by OSI root downstream.
  *   - NDXP (weekly NDX) → `$NDX`: same pattern — NDX monthlies + NDXP
  *     weeklies come back together, filtered by root after fetch.
- *   - All other tickers (SPY/QQQ/IWM/SMH/NVDA/TSLA/META/MSFT/SNDK/MSTR/MU)
- *     → bare symbol (ETF + equity option roots are root-unique).
+ *   - RUTW (weekly RUT) → `$RUT`: same pattern — RUT monthlies + RUTW
+ *     weeklies come back together, filtered by root after fetch.
+ *   - All other tickers (SPY/QQQ/IWM/SMH/NVDA/TSLA/META/MSFT/GOOGL/NFLX/
+ *     TSM/SNDK/MSTR/MU) → bare symbol (ETF + equity option roots are
+ *     root-unique).
  *
  * The `$`-prefix convention matches api/chain.ts; cash indices take it,
  * ETFs and single-name equities don't.
@@ -337,16 +340,18 @@ function minOiFor(ticker: StrikeIVTicker): number {
 
 /**
  * OTM range as a fraction of spot. Four-tier 2026-04-28:
- *   - Cash-index weeklies (SPXW/NDXP/RUTW): ±12% — captures lottery-ticket
- *     whale prints at 8-12% OTM (e.g. NDXP 27300C +2,155% on
- *     2026-04-24 was 11.4% OTM, invisible to a ±3% gate).
+ *   - Cash-index weeklies (SPXW/NDXP/RUTW; RUTW joined on 2026-04-29): ±12%
+ *     — captures lottery-ticket whale prints at 8-12% OTM (e.g. NDXP
+ *     27300C +2,155% on 2026-04-24 was 11.4% OTM, invisible to a ±3%
+ *     gate).
  *   - Broad ETFs (SPY/QQQ/IWM): ±3% — reaction surface, flow
  *     concentrates near ATM.
  *   - High-liq single names (NVDA/TSLA/META/MSFT/GOOGL/NFLX/TSM): ±12% —
- *     widened from ±5% to catch deep-OTM whales (TSLA 400C @ 11.4% OTM
- *     was profitable on 2026-04-27 but invisible to the prior ±5% gate).
- *     Liquidity supports it: $1-spaced strikes through ~15% OTM with
- *     tradeable OI on these names.
+ *     NVDA/TSLA/META/MSFT were widened from ±5% on 2026-04-28 to catch
+ *     deep-OTM whales (TSLA 400C @ 11.4% OTM was profitable on 2026-04-27
+ *     but invisible to the prior ±5% gate); GOOGL joined that day at ±12%,
+ *     NFLX and TSM on 2026-04-29. Liquidity supports it: $1-spaced strikes
+ *     through ~15% OTM with tradeable OI on these names.
  *   - Sector ETF + mid-liq single names (SMH/SNDK/MSTR/MU): ±5% —
  *     thinner ladders, informed flow concentrates 4-5% OTM.
  */
@@ -386,14 +391,15 @@ function isCashIndexWeekly(ticker: StrikeIVTicker): boolean {
 }
 
 /**
- * OSI-root filter. SPXW/NDXP chains come back under the parent `$SPX` /
- * `$NDX` fetch mixed with the monthly (SPX / NDX) contracts; we only want
- * the weekly root. A Schwab OSI symbol is `<ROOT-padded-to-6><YYMMDD><C|P><strike-pad>`,
- * so the first token (whitespace-separated) is the root.
+ * OSI-root filter. SPXW/NDXP/RUTW chains come back under the parent `$SPX` /
+ * `$NDX` / `$RUT` fetch mixed with the monthly (SPX / NDX / RUT) contracts;
+ * we only want the weekly root. A Schwab OSI symbol is
+ * `<ROOT-padded-to-6><YYMMDD><C|P><strike-pad>`, so the first token
+ * (whitespace-separated) is the root.
  *
  * For everything else the fetch is already root-unique — returns `true`.
  * ETF and single-name equity roots don't have parallel weekly-vs-monthly
- * namespaces like SPX/SPXW and NDX/NDXP do.
+ * namespaces like SPX/SPXW, NDX/NDXP and RUT/RUTW do.
  */
 function matchesRoot(
   ticker: StrikeIVTicker,
@@ -497,7 +503,8 @@ function extractRows(
       for (const rawStrikeKey of Object.keys(strikesMap)) {
         const contracts = strikesMap[rawStrikeKey]!;
         // OSI root filter — discards SPX monthlies returned alongside
-        // SPXW weeklies (same for NDX / NDXP). No-op for SPY/QQQ/IWM.
+        // SPXW weeklies (same for NDX / NDXP and RUT / RUTW). No-op for
+        // every other ticker.
         const c = contracts.find((cx) => matchesRoot(ticker, cx.symbol));
         if (!c) continue;
 

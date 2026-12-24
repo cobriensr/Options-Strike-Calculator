@@ -90,6 +90,8 @@ export const UW_BASE = 'https://api.unusualwhales.com/api';
  *     hyperscaler complex; deep 0DTE OI)
  *   - Mid-liquidity single names: SNDK (memory), MSTR (BTC proxy), MU
  *     (memory peer to SNDK)
+ * Today's set is `STRIKE_IV_TICKERS` below (17): GOOGL joined on 2026-04-28,
+ * and TSM, NFLX and RUTW on 2026-04-29.
  *
  * SPX monthlies (3rd-Friday expiry under the `SPX` root) are intentionally
  * excluded — 0DTE lives on SPXW, and mixing SPX monthlies into the same
@@ -122,9 +124,10 @@ export const UW_BASE = 'https://api.unusualwhales.com/api';
  * `otmRangePctFor` in api/cron/fetch-strike-iv.ts maps each ticker to its
  * tier:
  *
- *   - Cash-index weeklies (SPXW, NDXP, RUTW): ±12%. These are the only
- *     roots where institutional traders concentrate "lottery-ticket" 0DTE
- *     flow at 8-12% OTM strikes. Empirical: NDXP 27300C at 11.4% OTM on
+ *   - Cash-index weeklies (SPXW, NDXP, RUTW; RUTW joined on 2026-04-29):
+ *     ±12%. With the high-liquidity names below, these are the roots where
+ *     institutional traders concentrate "lottery-ticket" 0DTE flow at
+ *     8-12% OTM strikes. Empirical: NDXP 27300C at 11.4% OTM on
  *     2026-04-24 ran $1.90 → $42.85 (+2,155%) on 51× vol/OI. Same
  *     pattern visible on SPXW deep-OTM puts during flush days. The
  *     ±3% gate filtered all of these out.
@@ -143,7 +146,9 @@ export const STRIKE_IV_OTM_RANGE_PCT_BROAD_ETF = 0.03;
 export const STRIKE_IV_OTM_RANGE_PCT_SINGLE_NAME = 0.05;
 /**
  * High-liquidity single names (NVDA, TSLA, META, MSFT, GOOGL, NFLX, TSM) —
- * widened to ±12% on 2026-04-28 to match the cash-index band. Deep-OTM
+ * ±12% to match the cash-index band. NVDA, TSLA, META and MSFT were
+ * widened to it from ±5% on 2026-04-28; GOOGL joined the watchlist that
+ * day at ±12%, and NFLX and TSM on 2026-04-29. Deep-OTM
  * lottery-ticket whales on these names sit 8-12% OTM (e.g., TSLA 400C
  * 2026-05-01 @ 11.4% OTM was profitable on 2026-04-27 but invisible to
  * the prior ±5% gate). Liquidity supports the wider window — these
@@ -160,9 +165,10 @@ export const STRIKE_IV_OTM_RANGE_PCT_HIGH_LIQ_NAME = 0.12;
  * floor). New floors keep the signal-to-noise ratio acceptable while
  * widening the detector's operating envelope.
  *
- * Cash-index weekly roots (SPXW, NDXP, RUTW) — lowered to 50 to capture the
- * deep-OTM lottery-ticket whale strikes that cluster at low OI but
- * carry massive vol/OI ratios (51-256× on the 2026-04-24 NDXP whales).
+ * Cash-index weekly roots (SPXW, NDXP, RUTW) — 50. SPXW and NDXP were
+ * lowered to it on 2026-04-25 to capture the deep-OTM lottery-ticket whale
+ * strikes that cluster at low OI but carry massive vol/OI ratios (51-256×
+ * on the 2026-04-24 NDXP whales); RUTW joined at 50 on 2026-04-29.
  */
 export const STRIKE_IV_MIN_OI_CASH_INDEX = 50;
 export const STRIKE_IV_MIN_OI_SPY_QQQ = 150;

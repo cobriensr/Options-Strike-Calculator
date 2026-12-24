@@ -53,11 +53,13 @@ const UW_BASE = 'https://api.unusualwhales.com/api';
 // already handled by the live cron and backfill-strike-exposure.ts
 // — they are excluded here to avoid double writes on overlap.
 //
-// SPX is not in the lottery universe (SPXW is), so listing it filters
-// nothing; it names the cron's third ticker. SPY and QQQ ARE in the
-// lottery universe but excluded here because the recurring cron already
-// covers them at much finer cadence. NDX is not listed: the cron dropped
-// it on 2026-05-16, and it is not in the lottery universe (NDXP is).
+// The recurring cron covers three tickers (ZERO_GAMMA_TICKERS in
+// api/_lib/zero-gamma-tickers.ts: SPX, SPY, QQQ). SPX is the one of them
+// that is not in the lottery universe (SPXW is), so listing it filters
+// nothing; the set just matches the cron's three. SPY and QQQ ARE in
+// the lottery universe but excluded here because the recurring cron
+// already covers them at much finer cadence. NDX is not listed: the cron
+// dropped it on 2026-05-16, and it is not in the lottery universe (NDXP is).
 const RECURRING_CRON_COVERED = new Set(['SPX', 'SPY', 'QQQ']);
 
 // NDXP and RUTW rows are stored under their own labels, but the Greek Heatmap history reads them as NDX and RUT.
