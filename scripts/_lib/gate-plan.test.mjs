@@ -96,8 +96,8 @@ const APP_TSX_TESTS = [
   'src/__tests__/App.live-spx-wiring.test.ts',
   'src/__tests__/App.nav-anchors.test.ts',
 ];
-// The 8 the spec names, then the two the guard found that it doesn't.
-const VERCEL_JSON_TESTS = [
+// The 8 the spec names, and the two the guard found that it doesn't.
+const VERCEL_JSON_SPEC_TESTS = [
   'api/__tests__/archive-gexbot.test.ts',
   'api/__tests__/cron-check-live-snapshots.test.ts',
   CRON_SCHEDULES_TEST,
@@ -106,15 +106,24 @@ const VERCEL_JSON_TESTS = [
   'api/__tests__/rollup-ws-gex-strike-expiry.test.ts',
   'api/__tests__/vercel-ignore-command.test.ts',
   'api/__tests__/vercel-security-headers.test.ts',
+];
+const VERCEL_JSON_FOUND_TESTS = [
   'api/__tests__/cron-jobs.test.ts',
   'api/__tests__/crontab.test.ts',
 ];
-// The four the spec names, then the one the guard found that it doesn't.
-const FIXTURE_TESTS = [
+const VERCEL_JSON_TESTS = [
+  ...VERCEL_JSON_SPEC_TESTS,
+  ...VERCEL_JSON_FOUND_TESTS,
+];
+// The four the spec names, and the one the guard found that it doesn't.
+const FIXTURE_SPEC_TESTS = [
   'api/__tests__/day-analog-builder.test.ts',
   'api/__tests__/futures-contracts.test.ts',
   'api/__tests__/lottery-score-weights-v2.test.ts',
   'api/__tests__/takeit-backfill-mapper.test.ts',
+];
+const FIXTURE_TESTS = [
+  ...FIXTURE_SPEC_TESTS,
   'api/__tests__/net-flow-labels.test.ts',
 ];
 const ARIA_TESTS = [
@@ -703,6 +712,61 @@ describe('rulesFor', () => {
   });
 });
 
+/**
+ * The `API_COMPILED_SRC` list in eslint.config.ts, read from its source text.
+ * The const is not exported, and importing the config would load every ESLint
+ * plugin (2.4 s idle here, 80 s on a loaded gate), so the pin reads the text.
+ * Throws when the const is missing or empty, so a rename fails loudly.
+ *
+ * @param {string} configSource
+ * @returns {string[]}
+ */
+function apiCompiledSrcOf(configSource) {
+  const body = /\bconst API_COMPILED_SRC = \[([^\]]*)\]/.exec(
+    configSource,
+  )?.[1];
+  if (body == null) throw new Error('no `const API_COMPILED_SRC = [` found');
+  const patterns = [...body.replace(/\/\/[^\n]*/g, '').matchAll(/'([^']+)'/g)];
+  if (patterns.length === 0)
+    throw new Error('API_COMPILED_SRC holds no pattern');
+  return patterns.map((match) => match[1]);
+}
+
+describe('apiCompiledSrcOf', () => {
+  it('reads the quoted patterns, skipping comments and blank lines', () => {
+    const source = [
+      '// src/ modules that api/ compiles, so they get the `.js` rule: "x".',
+      'const API_COMPILED_SRC = [',
+      "  'src/utils/**/*.ts', // the first",
+      '',
+      "  // 'src/old/**/*.ts',",
+      "  'src/components/LotteryFinder/ct-window.ts',",
+      '];',
+      "const SRC_TESTS = ['src/__tests__/**'];",
+    ].join('\n');
+    expect(apiCompiledSrcOf(source)).toEqual([
+      'src/utils/**/*.ts',
+      'src/components/LotteryFinder/ct-window.ts',
+    ]);
+  });
+
+  it('fails loudly on a config with no such const, or an empty one', () => {
+    expect(() => apiCompiledSrcOf('const SRC_TESTS = [];')).toThrow(
+      /no `const API_COMPILED_SRC = \[` found/,
+    );
+    expect(() => apiCompiledSrcOf('const API_COMPILED_SRC = [];')).toThrow(
+      /holds no pattern/,
+    );
+  });
+
+  it('reads the real list from eslint.config.ts', () => {
+    const patterns = apiCompiledSrcOf(
+      readFileSync(path.join(REPO_ROOT, 'eslint.config.ts'), 'utf8'),
+    );
+    expect(patterns.every((pattern) => pattern.startsWith('src/'))).toBe(true);
+  });
+});
+
 describe('rulesFor: the app rules', () => {
   // `toEqual(expect.arrayContaining(...))`: these paths match several rows, so
   // each case names the tests its own row is for, and the next block pins the
@@ -764,19 +828,52 @@ describe('rulesFor: the app rules', () => {
     );
     // a file under api/cron/ only: not one in a deeper folder
     expect(rulesFor(['api/cron/sub/x.ts'])).not.toContain(CRON_SCHEDULES_TEST);
-    // the api/ source rules leave src/ alone
-    for (const test of [
-      NO_SESSION_SET_TEST,
-      BOTID_SYNC_TEST,
-      API_SRC_SCOPE_TEST,
-      API_GUARD_TEST,
-    ]) {
+    // the api/ source rules leave src/ alone (the API scope test has its own
+    // src/ rows, below)
+    for (const test of [NO_SESSION_SET_TEST, BOTID_SYNC_TEST, API_GUARD_TEST]) {
       expect(rulesFor(['src/utils/x.ts']), test).not.toContain(test);
     }
     // the .tsx rule is for .tsx
     expect(rulesFor(['src/utils/x.ts'])).not.toEqual(
       expect.arrayContaining(ARIA_TESTS),
     );
+  });
+
+  it.each([
+    ['src/utils/x.ts'],
+    ['src/utils/deep/er/x.ts'],
+    ['src/types/x.ts'],
+    ['src/data/x.ts'],
+    ['src/constants/x.ts'],
+    ['src/components/LotteryFinder/ct-window.ts'],
+  ])('%s, a file api/ compiles, names the API scope test', (filePath) => {
+    expect(rulesFor([filePath])).toContain(API_SRC_SCOPE_TEST);
+  });
+
+  it.each([
+    ['src/hooks/useX.ts'],
+    ['src/components/X/Panel.tsx'],
+    ['src/components/LotteryFinder/other.ts'],
+    ['src/utils/x.tsx'],
+    ['src/App.tsx'],
+    ['src/main.tsx'],
+    ['api/x.json'],
+  ])(
+    '%s, a file api/ does not compile, leaves the API scope test out',
+    (filePath) => {
+      expect(rulesFor([filePath])).not.toContain(API_SRC_SCOPE_TEST);
+    },
+  );
+
+  it('copies API_COMPILED_SRC from eslint.config.ts into the src/ rows of the API scope test', () => {
+    const rows = RULES.filter(
+      ({ pattern, tests }) =>
+        pattern.startsWith('src/') && tests.includes(API_SRC_SCOPE_TEST),
+    ).map(({ pattern }) => pattern);
+    const listed = apiCompiledSrcOf(
+      readFileSync(path.join(REPO_ROOT, 'eslint.config.ts'), 'utf8'),
+    );
+    expect(rows.sort()).toEqual(listed.sort());
   });
 
   it('adds no spawn-test-group row for a scripts/_lib/ change, whose area runs every scripts test', () => {
@@ -1985,7 +2082,13 @@ const CWD_WORD = /\bcwd\b/;
  * together with an `fs` import, a glob, or an `ESLint` built with a `cwd` (how
  * coverage-thresholds and eslint-api-guard read the repo, which a plain-`fs`
  * check missed). It reads text, comments and strings included, so it flags more
- * than it should (a root constant in a string, a mock of `fs`) and never fewer.
+ * than it should (a root constant in a string, a mock of `fs`).
+ *
+ * It can also miss a test that only spawns a repo script: an anchor but no `fs`
+ * import (backfill-cli.test.mjs and backfill-sidecar-startup.test.mjs resolve
+ * `scripts/<file>` from `process.cwd()` and run it). That is safe today because
+ * a spawned script under scripts/ stays in the `scripts` area, which runs every
+ * scripts test. If one starts importing api/ or src/, this guard won't see it.
  *
  * @param {string} source
  * @returns {boolean}
@@ -2023,7 +2126,8 @@ function filesUnder(root, dir) {
  * The test files a Vitest config's include globs collect, walked with `fs`: the
  * folder each glob names (the text before its first `/**`), filtered by the
  * glob. No glob library, and the same files `globSync` finds in
- * spawn-test-group.test.mjs.
+ * spawn-test-group.test.mjs. Throws on a glob with no folder before a `/**`,
+ * which would otherwise slice a wrong folder name.
  *
  * @param {string} root
  * @param {readonly string[]} includes
@@ -2031,7 +2135,13 @@ function filesUnder(root, dir) {
  */
 function testFilesOf(root, includes) {
   const dirs = new Set(
-    includes.map((glob) => glob.slice(0, glob.indexOf('/**'))),
+    includes.map((glob) => {
+      const at = glob.indexOf('/**');
+      if (at < 1) {
+        throw new Error(`include glob ${glob} has no folder before a /**`);
+      }
+      return glob.slice(0, at);
+    }),
   );
   return [...dirs]
     .flatMap((dir) => filesUnder(root, dir))
@@ -2047,7 +2157,7 @@ function testFilesOf(root, includes) {
  * "6 `src/App.*-wiring` / `App.nav-anchors` files".
  */
 const FACTS_TABLE_TESTS = [
-  ...VERCEL_JSON_TESTS.slice(0, 8),
+  ...VERCEL_JSON_SPEC_TESTS,
   ...APP_TSX_TESTS,
   ...MAIN_TSX_TESTS,
   NO_SESSION_SET_TEST,
@@ -2057,7 +2167,7 @@ const FACTS_TABLE_TESTS = [
   BUILD_FILE_SET_TEST,
   FLOW_BACKFILL_TEST,
   COVERAGE_THRESHOLDS_TEST,
-  ...FIXTURE_TESTS.slice(0, 4),
+  ...FIXTURE_SPEC_TESTS,
   'api/__tests__/fomc-schedule.test.ts',
   'api/__tests__/ml-findings-merge-pglite.test.ts',
   'api/__tests__/futures-front-month-python-sql-pglite.test.ts',
@@ -2161,19 +2271,44 @@ describe('the tests whose inputs are not imports', () => {
   const ruleTests = () => new Set(RULES.flatMap(({ tests }) => tests));
 
   it('walks the test files of both configs, not an empty or wrong folder', () => {
-    expect(appFiles.length).toBeGreaterThan(800);
-    expect(scriptsFiles.length).toBeGreaterThan(100);
+    // each include glob collects something, and every file is a test file under
+    // the folders the globs name (no helper, fixture or other non-test file)
+    for (const [files, includes] of [
+      [appFiles, TEST_INCLUDE],
+      [scriptsFiles, SCRIPTS_TEST_INCLUDE],
+    ]) {
+      for (const glob of includes) {
+        expect(
+          files.some((file) => path.posix.matchesGlob(file, glob)),
+          `${glob} collects no file`,
+        ).toBe(true);
+      }
+      expect(files.length).toBeGreaterThan(0);
+      expect(files.every((file) => /\.(?:test|spec)\.\w+$/.test(file))).toBe(
+        true,
+      );
+    }
     expect(appFiles.every((f) => /^(?:src|api)\//.test(f))).toBe(true);
     expect(scriptsFiles.every((f) => f.startsWith('scripts/_lib/'))).toBe(true);
+    // the files this suite itself names (the RULES-names-real-files test fails
+    // first if one is renamed)
     expect(appFiles).toContain(CRON_SCHEDULES_TEST);
     expect(scriptsFiles).toContain(GUARD_TEST);
-    // a test next to its source, and a .test.tsx
-    expect(appFiles).toContain(
-      'src/components/PeriscopeLottery/PeriscopeLotteryPanel.test.tsx',
+    // a test next to its source, outside any __tests__ folder, and a .tsx test
+    expect(appFiles.some((f) => !f.includes('/__tests__/'))).toBe(true);
+    expect(appFiles.some((f) => f.endsWith('.test.tsx'))).toBe(true);
+  });
+
+  it('walks a config glob with no folder before a /** as an error, not as a wrong folder', () => {
+    expect(() => testFilesOf(REPO_ROOT, ['**/*.test.ts'])).toThrow(
+      /no folder before a \/\*\*/,
     );
-    // no helper, fixture or non-test file
-    expect(appFiles).not.toContain('api/__tests__/helpers.ts');
-    expect(scriptsFiles).not.toContain('scripts/_lib/review-gate.fixtures.mjs');
+    expect(() => testFilesOf(REPO_ROOT, ['src/*.test.ts'])).toThrow(
+      /no folder before a \/\*\*/,
+    );
+    expect(() => testFilesOf(REPO_ROOT, ['/**/*.test.ts'])).toThrow(
+      /no folder before a \/\*\*/,
+    );
   });
 
   it('flags every test file the spec names as one whose inputs are not imports', () => {
@@ -2196,7 +2331,9 @@ describe('the tests whose inputs are not imports', () => {
         'file they read would not select them, and only CI would catch it. Add a ' +
         'RULES row for the path they read, or list them in READS_ONLY_TEMP (they ' +
         'read only temp dirs) or READS_ONLY_COVERED (they read only paths whose ' +
-        'area already runs them), with a comment saying what they read',
+        'area already runs them; gate-runner.test.mjs is its one exception, a ' +
+        'decision of the owner and no precedent), with a comment saying what ' +
+        'they read',
     ).toEqual([]);
   });
 

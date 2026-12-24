@@ -203,6 +203,7 @@ const BUILD_FILE_SET_TEST = 'scripts/_lib/vercel-build-file-set.test.mjs';
 const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
 const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
 const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
+const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
 
 /**
  * The tests that read a file the JS tree doesn't import, so no graph finds
@@ -216,8 +217,9 @@ const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
  * reader that is in none of them, so a new one can't be left out of a selected
  * run. The `app` rows are the spec's table plus what the guard found beyond
  * it. This file has no node_modules, so it can't import `TEST_INCLUDE` or
- * `coverage.include` from vite.config.ts: the catch-all rows copy them, and
- * the guard test fails when a copy drifts.
+ * `coverage.include` from vite.config.ts, or `API_COMPILED_SRC` from
+ * eslint.config.ts: the catch-all rows copy them, and the guard test fails when
+ * a copy drifts.
  *
  * @type {ReadonlyArray<{ pattern: string, tests: string[], why: string }>}
  */
@@ -368,10 +370,25 @@ export const RULES = Object.freeze(
         NO_SESSION_SET_TEST,
         BOTID_SYNC_TEST,
         'scripts/_lib/eslint-api-guard.test.mjs',
-        'scripts/_lib/eslint-api-src-scope.test.mjs',
+        API_SRC_SCOPE_TEST,
       ],
-      why: 'no-session-set scans every api/ source file; botid-protect-sync reads each handler; the two ESLint tests lint against the api/ files and the src/ files they import (a src/ file those reach is not covered: only a full run catches a new import there)',
+      why: 'no-session-set scans every api/ source file; botid-protect-sync reads each handler; eslint-api-guard lints against the api/ import rules; eslint-api-src-scope walks the api/ import graph into src/, so a new api/ import can reach a src/ file the .js extension rule misses (the src/ side is the API_COMPILED_SRC rows below)',
     },
+    // eslint-api-src-scope also reads the src/ files api/ imports. A new import
+    // inside one of them can reach a file outside API_COMPILED_SRC, so an edit
+    // to a file in that list runs it. A copy of API_COMPILED_SRC in
+    // eslint.config.ts.
+    ...[
+      'src/utils/**/*.ts',
+      'src/types/**/*.ts',
+      'src/data/**/*.ts',
+      'src/constants/**/*.ts',
+      'src/components/LotteryFinder/ct-window.ts',
+    ].map((pattern) => ({
+      pattern,
+      tests: [API_SRC_SCOPE_TEST],
+      why: 'eslint-api-src-scope.test.mjs walks the import graph from api/ into src/ and fails on a reached file the .js extension rule does not cover; an import added here can reach one (each pattern is one API_COMPILED_SRC entry)',
+    })),
     {
       pattern: 'api/cron/*.ts',
       tests: ['api/__tests__/cron-schedules.test.ts'],
@@ -480,9 +497,15 @@ export const READS_ONLY_TEMP = Object.freeze([
 /**
  * Test files that read repo-root paths, but only ones whose area already runs
  * them: `scripts` paths for a scripts test (that area runs every scripts test),
- * or `global` paths (a full plan). The test is by area, not by folder:
- * scripts/README.md is `docs`, so a test that reads it needs a RULES row
- * instead. The guard skips these. Each entry says what it reads.
+ * or `global` paths (a full plan). The test is by area, not by folder: a test
+ * that reads a `guarded` or `app` path (scripts/README.md is `guarded`) needs a
+ * RULES row instead. The guard skips these. Each entry says what it reads.
+ *
+ * One entry is an exception to that, by owner decision: gate-runner.test.mjs
+ * reads every file under scripts/, and the python, shell and Markdown ones
+ * among them are checked only by CI's full run ("ml isnt vitest, its python",
+ * spec Design 1). It is not a precedent: a new reader of files its area does
+ * not run gets a RULES row, not an entry here.
  *
  * @type {readonly string[]}
  */
@@ -503,9 +526,10 @@ export const READS_ONLY_COVERED = Object.freeze([
   'scripts/_lib/format-staged.test.mjs',
   // Child processes import scripts/_lib/gate-lock.mjs (global).
   'scripts/_lib/gate-lock.test.mjs',
-  // Reads every file under scripts/ for the Windows tree-kill tool's name. The
-  // scripts and global ones are covered; the python-area ones (.py, .sh, ...)
-  // are not, so a change to one is checked only in a full run, which CI does.
+  // THE EXCEPTION (see above). Reads every file under scripts/ for the Windows
+  // tree-kill tool's name. The scripts and global ones are covered; the
+  // python-area ones (.py, .sh, ...) and the docs ones are not, so a change to
+  // one is checked only in a full run, which CI does.
   'scripts/_lib/gate-runner.test.mjs',
   // Runs scripts/prune-merged-worktrees.mjs (scripts) over scratch repos.
   'scripts/_lib/prune-worktrees.test.mjs',
