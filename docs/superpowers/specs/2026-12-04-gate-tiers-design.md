@@ -136,7 +136,7 @@ Of 961 test files, about 66 (7%) read repo files at run time or spawn repo scrip
 | `ml/tests/fixtures/takeit_parity_fixture.json`, `ml/data/takeit/*` | `takeit-score.parity` |
 | `nightly/Dockerfile`, `nightly/src/main.py`, `nightly/src/constants.py`, `.githooks/pre-push` | `scripts/_lib/nightly-push-window` |
 | `docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md` (existence only) | `cron-schedules` |
-| `scripts/<entry>.mjs` run by a `*.cli` or spawn test | that test, which imports only fixtures; e.g. `watch-deploy.cli` → `_lib/watch-deploy.mjs` |
+| `scripts/<entry>.mjs` run by a `*.cli` or spawn test | that test, which imports only fixtures; e.g. `watch-deploy.cli` → `_lib/watch-deploy.mjs`. An `app` file the entry imports needs a rule of its own for that test, unless the test imports the file itself: `api/_lib/bulk-upsert.ts` → `greek-nope-backfill.cli`, through three backfill scripts. The guard enforces it (Design 3, Guard test) |
 | any test file, or any module a test imports, in `src/`, `api/` or `scripts/_lib/` | `scripts/_lib/spawn-test-group` (it globs every `TEST_INCLUDE` file and follows its imports to check `SPAWN_TEST_FILES` membership, `:59`, `:559`) |
 
 There are 31 spawn tests. 29 are under `scripts/_lib/`; the other two are `api/__tests__/no-database-guard` (which runs a nested Vitest with `src/__tests__/setup.ts`) and `api/__tests__/vercel-ignore-command`.
@@ -236,6 +236,8 @@ The rules live in one table in `gate-plan.mjs`, as (path pattern → test files)
 - **Guard test.** `scripts/_lib/gate-plan.test.mjs` fails when a test file under `src/`, `api/` or `scripts/_lib/` reads a repo path at run time and appears in no rule and no "reads only temp dirs" allowlist.
   - "Reads a repo path" means the file imports `fs`, `node:fs` or `fs/promises` together with a repo-root anchor such as `process.cwd()`, `import.meta.url` or `__dirname` resolved upward, or `ROOT`.
   - The heuristic is the builder's to sharpen. It must at least catch every file in the facts table.
+  - **A second block follows the scripts each spawn test runs.** It reads the quoted script names in each test of `SPAWN_TEST_FILES` and `SCRIPTS_SPAWN_TEST_FILES`, finds those files under `scripts/` and `.githooks/`, and follows their static imports (`.js` read as `.ts` where the `.js` file is missing, as Vite does). It fails when a `src/` or `api/` file a spawned script reaches is neither in the test's own import closure nor named by a rule for that test, and when an import of a spawned script names no file. The message gives the test, the script, the file and the import chain.
+  - It can't see a script whose name the test builds at run time, or the `node scripts/x.mjs` line inside a shell hook. Such a test gets its rules by hand.
 
 **How the selection reaches Vitest.** A new `scripts/_lib/gate-select.mjs` (it needs `node_modules`; `gate-plan.mjs` stays builtin-only) starts Vitest through the Node API.
 - It gets the graph part from `getRelevantTestSpecifications`, adds the rule specs, and runs the union with `runTestSpecifications`.
@@ -321,7 +323,9 @@ The rules live in one table in `gate-plan.mjs`, as (path pattern → test files)
 - **Type-only changes.** A change to a module that only type-imports another selects no tests through the graph. tsc still checks it in the same run.
 - **A helper that reads repo files** on a test's behalf. Only `helpers/app-source-files.ts` is known today. The guard heuristic may miss a new one.
 - **Deleted modules.** Vitest's graph walk keeps only dependencies that exist on disk (`existsSync`, `cli-api.B0Pz1_R7.js` near `:11598`), so a deleted module selects nothing. tsc catches its `.ts` importers. It doesn't catch the 10 `scripts/_lib/*.test.mjs` files that import `api/` or `src/` code (`flow-data-backfill-pglite`, `rebuild-backup-pglite`, `vega-writer-parity-pglite` and others). Deleting an app file one of them imports goes unselected locally, and CI catches it before the deploy goes live.
-- **Deleting a module's only test, with the module unchanged.** The deleted test is excluded from coverage and gone from disk, so the coverage set is empty and nothing is selected. The `app` tier passes, while the full gate fails the module at 0%. CI catches it before the deploy goes live (found in the Phase 3 plan review, 2026-12-23).
+- **A change to a test or a caller that lowers an unchanged module's coverage** below its per-file floor or its folder aggregate. The coverage set is the changed files, and measuring an unchanged module from only the selected tests would fail it for no reason, so the `app` tier doesn't judge it. The full gate does, and so does CI: it merges the shard coverage and runs `check-coverage-floor.mjs`, which holds the deploy (Design 5).
+  - Example: deleting a module's only test, with the module unchanged. The deleted test is excluded from coverage and gone from disk, so the coverage set is empty and nothing is selected; the `app` tier passes, while the full gate fails the module at 0% (found in the Phase 3 plan review, 2026-12-23).
+  - Another: a change to `a.ts` that removes the only call path into an unchanged `b.ts`, or an edit to a test that drops the cases that reached a branch of one (found in the final Phase 3 review, 2026-12-24).
 - **Python tests.** `ml/`, `sidecar/`, `uw-stream/` and `nightly/` keep their own pytest suites in CI. The local gate doesn't run them, as today.
 - **e2e (Playwright)** stays in CI, and the deploy waits for it (owner decision 2).
 
