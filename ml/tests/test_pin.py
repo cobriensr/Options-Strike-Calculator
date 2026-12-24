@@ -4448,6 +4448,67 @@ class TestFloatNoiseNeverShowsAsMinusZero:
         )
         assert "-0.00" not in sentence
 
+    @pytest.mark.parametrize(
+        ("value", "digits", "shown"),
+        [
+            (-1e-17, 2, "+0.00"),
+            (-1e-17, 1, "+0.0"),
+            (-0.04, 1, "+0.0"),
+            (-0.06, 1, "-0.1"),
+            (2.5, 1, "+2.5"),
+            (-2.5, 2, "-2.50"),
+        ],
+    )
+    def test_signed_rounds_to_the_digits_it_is_given(self, value, digits, shown):
+        assert pin_analysis._signed(value, digits) == shown
+
+
+class TestSection8NeverPrintsMinusZero:
+    """Section 8's improvement line and the sweep's "vs Base" column are the
+    always-0-DTE mean (pandas) less the strategy's (numpy). Today the two agree
+    to the last bit, so the difference is never below 0. A faster mean in
+    pandas' place (bottleneck sums in another order) could leave it one ulp
+    below, and that must print +0.0, not -0.0. These tests move the baseline's
+    mean by one ulp to stand in for it. Every day's gamma sits on one strike, so
+    the sweep never switches and each of its rows is that difference."""
+
+    SWEEP_ROW = re.compile(r"^ +\d+% +[\d.]+ +\d+% +\d+% +\d+% +([+-]\d+\.\d)", re.M)
+
+    def _section_8(self, monkeypatch, capsys, toward: float) -> str:
+        """Section 8 with the always-0-DTE mean one ulp toward `toward`."""
+        real_mean = pd.Series.mean
+
+        def mean(self, *args, **kw):
+            value = real_mean(self, *args, **kw)
+            if self.name == "dist_0dte" and self.dtype == float:
+                return float(np.nextafter(value, toward))
+            return value
+
+        monkeypatch.setattr(pd.Series, "mean", mean)
+        backtest_composite_strategy(
+            _serve_modes(monkeypatch, _BEFORE_CLOSE_DAYS),
+            price_comparison=_comparison("beats"),
+        )
+        return capsys.readouterr().out
+
+    def test_a_loss_of_one_ulp_prints_plus_zero_in_the_improvement_and_the_sweep(
+        self, monkeypatch, capsys
+    ):
+        out = self._section_8(monkeypatch, capsys, -np.inf)
+
+        assert "  Improvement over baseline: +0.0 pts avg" in out.splitlines()
+        assert self.SWEEP_ROW.findall(out) == ["+0.0"] * 9
+        assert "-0.0" not in out
+
+    def test_a_gain_of_one_ulp_prints_plus_zero_in_the_marginal_takeaway(
+        self, monkeypatch, capsys
+    ):
+        out = self._section_8(monkeypatch, capsys, np.inf)
+
+        assert "  Improvement over baseline: +0.0 pts avg" in out.splitlines()
+        assert "Composite strategy is marginally better (+0.0 pts)." in out
+        assert "-0.0" not in out
+
 
 class TestAsFindings:
     def test_the_stored_value_of_the_beats_set(self):

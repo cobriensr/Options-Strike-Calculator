@@ -770,10 +770,10 @@ def _days(n: int) -> str:
     return f"{n} day" if n == 1 else f"{n} days"
 
 
-def _signed(value: float) -> str:
-    """`value` to 2 decimals with its sign, as the stored findings round it: float
-    noise below 0.005 prints +0.00, never -0.00."""
-    return f"{round(value, 2) + 0.0:+.2f}"
+def _signed(value: float, digits: int = 2) -> str:
+    """`value` to `digits` decimals with its sign, as the stored findings round it:
+    float noise too small to show prints +0.00 (or +0.0), never -0.00."""
+    return f"{round(value, digits) + 0.0:+.{digits}f}"
 
 
 def _verdict_sentence(comparison: PriceComparison, subject: str, price: str) -> str:
@@ -2420,7 +2420,7 @@ def backtest_composite_strategy(
 
         print(
             f"  {thresh:>9.0%} {avg:>8.1f} {w10:>4.0%} {w20:>4.0%} "
-            f"{switch_pct:>7.0%} {delta:>+7.1f}{marker}"
+            f"{switch_pct:>7.0%} {_signed(delta, 1):>7}{marker}"
         )
 
     print(f"\n  Best threshold: {best_thresh:.0%} (avg {best_avg:.1f} pts)")
@@ -2512,7 +2512,7 @@ def backtest_composite_strategy(
         f"{strat_w10:>4.0%} {strat_w20:>4.0%}"
     )
 
-    print(f"\n  Improvement over baseline: {improvement:+.1f} pts avg")
+    print(f"\n  Improvement over baseline: {_signed(improvement, 1)} pts avg")
     print(f"  Beat baseline on {beat_count}/{n} days ({beat_count / n:.0%})")
 
     # Confidence tier breakdown
@@ -2542,7 +2542,7 @@ def backtest_composite_strategy(
     elif improvement > 0:
         takeaway(
             f"Composite strategy is marginally better "
-            f"({improvement:+.1f} pts).\n"
+            f"({_signed(improvement, 1)} pts).\n"
             "            The signal exists but needs more data to confirm.\n"
             f"            Tentative rule: switch to 1 DTE when "
             f"0 DTE conc < {best_thresh:.0%}."
