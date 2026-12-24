@@ -65,6 +65,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=("cluster",),
     ),
+    "nope-eda": Study(
+        slug="nope-eda",
+        entry_files=("ml/src/nope_eda.py",),
+        modules=(),
+        make_targets=("nope",),
+    ),
 }
 
 

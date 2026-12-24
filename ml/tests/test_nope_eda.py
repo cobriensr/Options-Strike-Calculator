@@ -12,6 +12,7 @@ Run:
 
 from __future__ import annotations
 
+import ledger_fakes
 import numpy as np
 import pandas as pd
 import pytest
@@ -391,6 +392,23 @@ def test_morning_results_carry_no_timing(func, png) -> None:
     assert func(_make_empty_nope_df()).get("timing") is None
 
 
+_ALL_PLOTS = {
+    "nope_direction_by_sign.png",
+    "nope_mt_agreement.png",
+    "nope_flips_vs_range.png",
+    "nope_cumdelta_vs_move.png",
+    "nope_magnitude_vs_move.png",
+}
+
+_QUESTIONS = [
+    ("q1", q1_direction_by_sign),
+    ("q2", q2_mt_agreement),
+    ("q3", q3_flips_vs_range),
+    ("q4", q4_cumdelta_vs_move),
+    ("q5", q5_magnitude_vs_move),
+]
+
+
 class TestSavedFeatureRows:
     """The saved `features` list names every NOPE column, and says which ones no
     10:00 CT model may read."""
@@ -451,6 +469,120 @@ class TestSavedFeatureRows:
         assert results["q3"]["timing"] == EOD_TIMING
         assert results["q4"]["timing"] == EOD_TIMING
         assert results["q1"].get("timing") is None
+
+    # ── the research ledger ──────────────────────────────────
+
+    def test_main_records_one_run_with_the_five_plots(
+        self, monkeypatch, ledger_store
+    ) -> None:
+        from research_ledger.ledger import Run
+
+        # Nothing observes a date, so the window is null with or without the call:
+        # only a spy shows the load was declared undated.
+        declared = []
+        real = Run.observe_all_history
+
+        def spy(self):
+            declared.append(self.run_id)
+            real(self)
+
+        monkeypatch.setattr(Run, "observe_all_history", spy)
+
+        findings = self._run_main(monkeypatch, _make_nope_df(40))
+
+        assert len(declared) == 1
+        [(start, finish)] = ledger_fakes.runs(ledger_store.client, "nope-eda")
+        assert start["mode"] == "exploratory"
+        assert start["params"] == {}
+        assert start["seeds"] is None
+        assert start["declared_window"] == {"start": None, "end": None}
+        assert finish["status"] == "ok"
+        assert finish["error"] is None
+        assert finish["observed_window"] is None
+        assert finish["variants"] == []
+        # The metrics are the findings the run saves, key for key.
+        assert set(finish["metrics"]) == set(findings)
+        assert set(finish["metrics"]["results"]) == {"q1", "q2", "q3", "q4", "q5"}
+        assert {kept["name"] for kept in finish["attachments"]} == _ALL_PLOTS
+
+    def test_a_question_with_too_few_days_keeps_no_plot_even_if_an_old_one_is_there(
+        self, monkeypatch, plot_dir, ledger_store
+    ) -> None:
+        # No Market Tide call on any day: Q2 returns before it draws.
+        frame = _make_nope_df(40).assign(mt_ncp_t1=np.nan)
+        (plot_dir / "nope_mt_agreement.png").write_bytes(b"an older run's plot")
+
+        findings = self._run_main(monkeypatch, frame)
+
+        assert findings["results"]["q2"]["status"] == "insufficient_data"
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "nope-eda")
+        assert finish["status"] == "ok"
+        kept = {item["name"] for item in finish["attachments"]}
+        assert kept == _ALL_PLOTS - {"nope_mt_agreement.png"}
+
+    def test_the_no_data_run_keeps_no_plot_and_records_its_findings(
+        self, monkeypatch, plot_dir, ledger_store
+    ) -> None:
+        (plot_dir / "nope_direction_by_sign.png").write_bytes(b"an older run's plot")
+
+        findings = self._run_main(monkeypatch, _make_empty_nope_df())
+
+        assert findings["status"] == "no_data"
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "nope-eda")
+        assert finish["status"] == "ok"
+        assert finish["observed_window"] is None
+        assert finish["attachments"] == []
+        assert set(finish["metrics"]) == set(findings)
+        assert finish["metrics"]["status"] == "no_data"
+
+    def test_a_failed_question_records_the_error_and_no_metrics(
+        self, monkeypatch, ledger_store
+    ) -> None:
+        def fail(df):
+            raise ValueError("no column to correlate")
+
+        monkeypatch.setattr(nope_eda, "q3_flips_vs_range", fail)
+
+        with pytest.raises(ValueError, match="no column to correlate"):
+            self._run_main(monkeypatch, _make_nope_df(40))
+
+        [(_, finish)] = ledger_fakes.runs(ledger_store.client, "nope-eda")
+        assert finish["status"] == "error"
+        assert finish["error"] == {
+            "type": "ValueError",
+            "message": "no column to correlate",
+        }
+        assert finish["metrics"] == {}
+        assert finish["attachments"] == []
+
+
+class TestPlotFilesNameWhatEachQuestionWrites:
+    """`main` attaches `PLOT_FILES[question]` for each question that drew, so the
+    table must name the file the question really writes, and a question that
+    returns `insufficient_data` must write none."""
+
+    def test_the_table_has_the_five_files(self) -> None:
+        assert set(nope_eda.PLOT_FILES) == {"q1", "q2", "q3", "q4", "q5"}
+        assert set(nope_eda.PLOT_FILES.values()) == _ALL_PLOTS
+
+    @pytest.mark.parametrize(("question", "func"), _QUESTIONS)
+    def test_a_question_with_data_writes_the_file_it_is_listed_under(
+        self, question, func, plot_dir
+    ) -> None:
+        func(_make_nope_df(40))
+
+        assert [path.name for path in plot_dir.iterdir()] == [
+            nope_eda.PLOT_FILES[question]
+        ]
+
+    @pytest.mark.parametrize(("question", "func"), _QUESTIONS)
+    def test_a_question_with_too_few_days_writes_nothing(
+        self, question, func, plot_dir
+    ) -> None:
+        result = func(_make_empty_nope_df())
+
+        assert result["status"] == "insufficient_data"
+        assert list(plot_dir.iterdir()) == []
 
 
 # ── Data loading keeps only complete days ───────────────────────────

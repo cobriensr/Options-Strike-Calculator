@@ -43,6 +43,7 @@ except ImportError:
     print("  ml/.venv/Scripts/pip install matplotlib seaborn scipy pandas")
     sys.exit(1)
 
+from research_ledger import research_run  # noqa: E402
 from utils import (  # noqa: E402
     EOD_TIMING,
     ML_ROOT,
@@ -62,6 +63,17 @@ from utils import (  # noqa: E402
 
 PLOT_DIR = ML_ROOT / "plots"
 PLOT_DIR.mkdir(exist_ok=True)
+
+# The PNG each question writes under PLOT_DIR, and only when it has enough days
+# (a question that returns "insufficient_data" draws nothing). `main` keeps the
+# ones its run drew, so the table is the one place that names them.
+PLOT_FILES = {
+    "q1": "nope_direction_by_sign.png",
+    "q2": "nope_mt_agreement.png",
+    "q3": "nope_flips_vs_range.png",
+    "q4": "nope_cumdelta_vs_move.png",
+    "q5": "nope_magnitude_vs_move.png",
+}
 
 sns.set_theme(style="darkgrid", palette="muted")
 plt.rcParams.update(
@@ -210,7 +222,7 @@ def q1_direction_by_sign(df: pd.DataFrame) -> dict:
         else f"NOPE @ T1 sign vs settlement direction (n={len(d)})"
     )
     ax.legend()
-    plt.savefig(PLOT_DIR / "nope_direction_by_sign.png", dpi=150)
+    plt.savefig(PLOT_DIR / PLOT_FILES["q1"], dpi=150)
     plt.close(fig)
 
     verdict_str = verdict(
@@ -299,7 +311,7 @@ def q2_mt_agreement(df: pd.DataFrame) -> dict:
     ax.set_ylabel("Correct directional prediction rate")
     ax.set_title(f"NOPE × Market Tide agreement (T1, n={len(d)})")
     ax.legend()
-    plt.savefig(PLOT_DIR / "nope_mt_agreement.png", dpi=150)
+    plt.savefig(PLOT_DIR / PLOT_FILES["q2"], dpi=150)
     plt.close(fig)
 
     takeaway_text = (
@@ -354,7 +366,7 @@ def q3_flips_vs_range(df: pd.DataFrame) -> dict:
         f"Sign flips vs day range (n={len(d)}, ρ={rho:.2f}, p={p_value:.3f})"
         + EOD_TITLE_SUFFIX
     )
-    plt.savefig(PLOT_DIR / "nope_flips_vs_range.png", dpi=150)
+    plt.savefig(PLOT_DIR / PLOT_FILES["q3"], dpi=150)
     plt.close(fig)
 
     print(verdict(rho > 0 and p_value < 0.05, f"ρ={rho:.2f}, p={p_value:.3f}"))
@@ -403,7 +415,7 @@ def q4_cumdelta_vs_move(df: pd.DataFrame) -> dict:
         f"AM cum_delta vs session move (n={len(d)}, r={r:.2f}, p={p_value:.3f})"
         + EOD_TITLE_SUFFIX
     )
-    plt.savefig(PLOT_DIR / "nope_cumdelta_vs_move.png", dpi=150)
+    plt.savefig(PLOT_DIR / PLOT_FILES["q4"], dpi=150)
     plt.close(fig)
 
     print(verdict(r > 0 and p_value < 0.05, f"r={r:.2f}, p={p_value:.3f}"))
@@ -457,7 +469,7 @@ def q5_magnitude_vs_move(df: pd.DataFrame) -> dict:
         )
     ax.set_ylabel("Mean |close − open| (pts)")
     ax.set_title(f"|NOPE @ T1| magnitude vs move size (n={len(d)}, ρ={rho:.2f})")
-    plt.savefig(PLOT_DIR / "nope_magnitude_vs_move.png", dpi=150)
+    plt.savefig(PLOT_DIR / PLOT_FILES["q5"], dpi=150)
     plt.close(fig)
 
     print(verdict(rho > 0 and p_value < 0.05, f"ρ={rho:.2f}, p={p_value:.3f}"))
@@ -477,42 +489,58 @@ def q5_magnitude_vs_move(df: pd.DataFrame) -> dict:
 
 
 def main() -> None:
-    section("NOPE EDA — Phase 4.5")
-    df = load_data_nope()
-    print(
-        f"Loaded {len(df)} rows; NOPE populated on {_has_nope_data(df).shape[0]} of them."
-    )
-
-    if _has_nope_data(df).empty:
-        print("\n  No NOPE data yet. Run backfill-nope and build-features first:")
-        print("    node scripts/backfill-nope.mjs 60")
+    # Every run is recorded in the research ledger; see research_ledger/README.md.
+    with research_run(
+        "nope-eda", params={}, declared_window=(None, None), seed=None
+    ) as run:
+        section("NOPE EDA — Phase 4.5")
+        df = load_data_nope()
+        # The rows do carry their dates (f.date), so observe_dates would be exact. The
+        # plan records the ml loaders, which return whole tables, as all history.
+        run.observe_all_history()
         print(
-            "    curl 'https://<host>/api/cron/build-features?backfill=true' -H 'Authorization: Bearer $CRON_SECRET'"
+            f"Loaded {len(df)} rows; NOPE populated on {_has_nope_data(df).shape[0]} of them."
         )
-        save_section_findings(
-            "nope_eda",
-            {
+
+        if _has_nope_data(df).empty:
+            print("\n  No NOPE data yet. Run backfill-nope and build-features first:")
+            print("    node scripts/backfill-nope.mjs 60")
+            print(
+                "    curl 'https://<host>/api/cron/build-features?backfill=true' -H 'Authorization: Bearer $CRON_SECRET'"
+            )
+            no_data = {
                 "status": "no_data",
                 "note": "NOPE columns empty in training_features — backfill and build-features needed.",
                 "features": _feature_rows(),
-            },
+            }
+            save_section_findings("nope_eda", no_data)
+            run.metrics(no_data)
+            return
+
+        findings = {
+            "n_rows_total": int(len(df)),
+            "n_rows_with_nope": int(_has_nope_data(df).shape[0]),
+            "features": _feature_rows(),
+            "results": {},
+        }
+        findings["results"]["q1"] = q1_direction_by_sign(df)
+        findings["results"]["q2"] = q2_mt_agreement(df)
+        findings["results"]["q3"] = q3_flips_vs_range(df)
+        findings["results"]["q4"] = q4_cumdelta_vs_move(df)
+        findings["results"]["q5"] = q5_magnitude_vs_move(df)
+
+        save_section_findings("nope_eda", findings)
+        # The metrics are the findings the run saved, so a run that stopped before
+        # this point records none. Keep the plots this run drew: a question with
+        # too few days draws none, and the file under PLOT_DIR is then an older
+        # run's.
+        run.metrics(findings)
+        for question, result in findings["results"].items():
+            if result.get("status") != "insufficient_data":
+                run.attach(PLOT_DIR / PLOT_FILES[question])
+        print(
+            "\nDone. Plots saved to ml/plots/nope_*.png; findings in ml/findings.json."
         )
-        return
-
-    findings = {
-        "n_rows_total": int(len(df)),
-        "n_rows_with_nope": int(_has_nope_data(df).shape[0]),
-        "features": _feature_rows(),
-        "results": {},
-    }
-    findings["results"]["q1"] = q1_direction_by_sign(df)
-    findings["results"]["q2"] = q2_mt_agreement(df)
-    findings["results"]["q3"] = q3_flips_vs_range(df)
-    findings["results"]["q4"] = q4_cumdelta_vs_move(df)
-    findings["results"]["q5"] = q5_magnitude_vs_move(df)
-
-    save_section_findings("nope_eda", findings)
-    print("\nDone. Plots saved to ml/plots/nope_*.png; findings in ml/findings.json.")
 
 
 if __name__ == "__main__":
