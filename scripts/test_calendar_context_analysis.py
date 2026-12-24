@@ -419,13 +419,6 @@ def outputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return tmp_path
 
 
-def the_run(ledger_store: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The start and finish records of the one run of the study this test's ledger holds."""
-    [(start, finish)] = ledger_fakes.runs(ledger_store.client, SLUG)
-    assert finish is not None
-    return start, finish
-
-
 def assert_kept(finish: dict[str, Any], *files: Path) -> None:
     """The run kept exactly these files, in this order, as they are on disk."""
     assert [a['name'] for a in finish['attachments']] == [f.name for f in files]
@@ -466,7 +459,7 @@ def test_main_lists_only_the_calendar_days_inside_the_sample_window(
     assert flags.loc['2026-10-28'].tolist() == [False, False, True]
     # One run, ok, with no arguments to record and no seed. The tags read FRED's whole release
     # history and the Fed schedule, which no window bounds, so the run declares all history.
-    start, finish = the_run(ledger_store)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert finish['error'] is None
     assert start['params'] == {}
@@ -493,7 +486,7 @@ def test_main_writes_no_findings_when_fred_fails(
     assert not (outputs / 'findings.md').exists()
     assert list(outputs.glob('*_tagged.csv')) == []
     # The run ends in error with FRED's message; it kept nothing and recorded no figure.
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'SystemExit', 'message': str(stopped.value.code)}
     assert finish['attachments'] == []
@@ -515,7 +508,7 @@ def test_a_missing_trades_csv_ends_the_run_in_error_and_reads_nothing(
     cca.main()
 
     assert capsys.readouterr().out.startswith('missing: ')
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'MissingInput', 'message': 'not-there.csv is missing'}
     assert declared == []  # nothing was loaded
@@ -538,7 +531,7 @@ def test_a_failed_findings_write_ends_the_run_in_error_and_keeps_nothing(
         cca.main()
 
     # The findings never landed whole, so none is kept and no figure is recorded.
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
     assert finish['attachments'] == []
@@ -558,7 +551,7 @@ def test_a_failed_csv_write_keeps_the_findings_already_written(
 
     # The findings were written and attached before the CSV failed: they stay, with the error;
     # the figures wait for both files.
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
     assert_kept(finish, outputs / 'findings.md')

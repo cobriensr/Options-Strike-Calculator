@@ -72,13 +72,6 @@ def plumbing(tmp_path, monkeypatch):
     return seen
 
 
-def the_run(ledger_store) -> tuple[dict, dict]:
-    """The start and finish records of the one run this test's ledger holds."""
-    [(start, finish)] = ledger_fakes.runs(ledger_store.client, SLUG)
-    assert finish is not None
-    return start, finish
-
-
 def test_a_run_is_recorded_with_its_dates_its_report_and_its_numbers(
     plumbing, ledger_store, monkeypatch
 ):
@@ -89,7 +82,7 @@ def test_a_run_is_recorded_with_its_dates_its_report_and_its_numbers(
     assert plumbing.report.is_file()
     assert plumbing.connected == [MADE_UP_URL]
     assert len(plumbing.closed) == 1
-    start, finish = the_run(ledger_store)
+    start, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'ok'
     assert finish['error'] is None
     # The query bounds its window against the database's own CURRENT_DATE, so the
@@ -150,7 +143,7 @@ def test_a_failed_query_ends_the_run_in_error_and_keeps_nothing(
         study.main()
 
     assert not plumbing.report.exists()
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'RuntimeError', 'message': 'connection lost'}
     # Nothing was read, so no window; nothing was written, so nothing to keep.
@@ -171,7 +164,7 @@ def test_a_failed_report_write_ends_the_run_in_error_without_numbers(
     with pytest.raises(OSError, match='disk full'):
         study.main()
 
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
     # The days were read before the report failed; the report was never written
@@ -195,7 +188,7 @@ def test_a_missing_env_file_ends_the_run_in_error_before_anything_connects(
         study.main()
 
     assert plumbing.connected == []
-    _, finish = the_run(ledger_store)
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'SystemExit'
     assert finish['observed_window'] is None
