@@ -95,6 +95,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "interval-ba-confluence": Study(
+        slug="interval-ba-confluence",
+        entry_files=("scripts/analyze_confluence_vs_solo.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

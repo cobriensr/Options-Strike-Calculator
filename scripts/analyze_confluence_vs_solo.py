@@ -48,6 +48,12 @@ Sources (--source), the same three as enrich_interval_ba_outcomes.py (_interval_
     had one counts as solo. Paths: the newest docs/tmp/interval-ba-outcomes-*.csv (SPXW).
 The report is written to docs/tmp/interval-ba-confluence-vs-solo[-days|-export]-{stamp}.md.
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study
+`interval-ba-confluence`), a write-once run log in R2 that fails closed: the arguments, the days the
+run read, the two cohorts it compared (confluence and solo, with the window that tagged them), the
+counts of the report's header and the report it wrote. --dry-run keeps no report, and a run that
+fails is recorded too. --help and a usage error record nothing.
+
 Note: every alert in interval_ba_alerts is 0DTE for its underlying
 (backfill applies expiry == executed_at::CT date for SPY/SPXW/QQQ —
 all three have daily expiries during this window). The comparison is
@@ -70,7 +76,7 @@ import statistics as st
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 import psycopg2
 
@@ -83,6 +89,17 @@ import enrich_interval_ba_outcomes as eio
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT / '.env.local'
 OUT_DIR = ROOT / 'docs' / 'tmp'
+
+# The run log (ml/src/research_ledger) records every run of this script. Appended, never put
+# first, so a module of ml/src cannot shadow one of this folder's.
+ML_SRC = ROOT / 'ml' / 'src'
+if str(ML_SRC) not in sys.path:
+    sys.path.append(str(ML_SRC))
+
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'interval-ba-confluence'  # the slug in research_ledger.registry.STUDIES
 
 
 def load_env() -> None:
@@ -212,6 +229,16 @@ def load_paths(
     return paths
 
 
+def export_bucket_times(paths: dict[int | str, dict[int, float]]) -> list[datetime]:
+    """The bucket start of each export alert id, `<chain>@<epoch seconds>`, as an aware UTC
+    datetime. The rows `load_paths` keeps carry no date; the epoch in an id is when the alert's
+    bucket began."""
+    return [
+        datetime.fromtimestamp(int(str(alert_id).rpartition('@')[2]), UTC)
+        for alert_id in paths
+    ]
+
+
 def eod(path: dict[int, float]) -> float | None:
     return path[max(path)] if path else None
 
@@ -241,6 +268,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--csv', type=str, default=None)
     args = parser.parse_args(argv)
     days.check_source_arguments(parser, args)
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before load_env, so a missing env file ends the run in error and the secrets load_env reads
+    # are in the environment when the ledger scans what the run keeps. The params are the
+    # arguments, `source` as check_source_arguments settled it. No window is declared: neither
+    # the alerts nor the outcomes CSV is read under a date bound this script enforces.
+    with research_run(
+        STUDY, params=vars(args), declared_window=(None, None), seed=None
+    ) as run:
+        return compare(args, run)
+
+
+def compare(args: argparse.Namespace, run: Run) -> int:
+    """What `main` does inside the open run: load the paths and the alerts, tag and compare the
+    cohorts, and write the report (nothing with --dry-run)."""
     source = args.source
     load_env()
 
@@ -256,6 +297,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if source == days.DAYS:
         # Only the days the CSV covers: the check, the repair and the read stop there.
         first, last = days.csv_days(csv_path)
+        # load_paths keeps no date: the CSV's own days are the first and last session date of its
+        # fired_at column.
+        run.observe_dates([first, last])
         con = eio.open_connection()
         try:
             files = days.ensure_day_files(con, first, last, dry_run=args.dry_run)
@@ -274,6 +318,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f'  NOTE: {note}')
             source_note += f' {note}'
     elif source == days.EXPORT:
+        # load_paths keeps no date; an export id is `<chain>@<epoch of the alert's bucket>`, so
+        # the CSV's days are the days of those epochs.
+        run.observe_dates(export_bucket_times(paths))
         con = eio.open_connection()
         try:
             end = eio.resolve_export_end(con, args.export_end)
@@ -283,11 +330,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             con.close()
         source_note = f' Alerts from the replay export `{eio.export_key(end)}`.'
     else:
+        # A table id is a plain integer, which carries no date, and load_paths keeps none from
+        # the row: this load is undated.
+        run.observe_all_history()
         conn = psycopg2.connect(os.environ['DATABASE_URL'])
         try:
             alerts = load_alerts(conn)
         finally:
             conn.close()
+    # The alerts as the source returned them, before any tagging, partners included. Each carries
+    # its fired_at as an aware instant (UTC from the day files and the snapshot, TIMESTAMPTZ from
+    # the table), which the run reads as its New York date. A --dry-run of the day files has
+    # returned by now: it read no alert.
+    run.observe_dates([a['fired_at'] for a in alerts])
     print(f'Loaded {len(alerts)} alerts across all three tickers')
 
     spxw_tags = tag_spxw_alerts_by_confluence(alerts, args.window_sec)
@@ -322,6 +377,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         v_eod = eod(path)
         if v_eod is not None:
             eod_by_cohort[(tag, opt)].append(v_eod)
+    # The two cohorts the report compares, each tagged under the same backward window: a partner
+    # of either other ticker (2way and 3way) against none (solo).
+    for cohort in ('confluence', 'solo'):
+        run.variant(cohort, params={'window_sec': args.window_sec})
 
     # Build markdown
     md: list[str] = []
@@ -411,8 +470,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.dry_run:
         out_path = OUT_DIR / f'interval-ba-confluence-vs-solo{days.kind_of(source)}-{stamp}.md'
         out_path.write_text(text, encoding='utf-8')
+        run.attach(out_path)
         print(f'\nwrote {out_path}')
     print('\n' + text)
+    # The figures the report prints (the header's counts and the cohort counts table), recorded
+    # once the report is out: a --dry-run printed it and kept no file.
+    run.metrics(
+        {
+            'n_alerts': len(alerts),
+            'n_spxw_alerts': len(spxw_tags),
+            'n_joined': joined,
+            'n_3way': counts.get('3way', 0),
+            'n_2way': counts.get('2way', 0),
+            'n_solo': counts.get('solo', 0),
+        }
+    )
     return 0
 
 
