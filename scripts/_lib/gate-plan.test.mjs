@@ -11,25 +11,12 @@
  * docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 1 and 2.
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import os from 'node:os';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import config, { SPAWN_TEST_FILES, TEST_INCLUDE } from '../../vite.config.ts';
-import {
-  SCRIPTS_SPAWN_TEST_FILES,
-  SCRIPTS_TEST_INCLUDE,
-} from '../../vitest.scripts.config.ts';
+import { beforeAll, describe, expect, it } from 'vitest';
+import config, { TEST_INCLUDE } from '../../vite.config.ts';
+import { SCRIPTS_TEST_INCLUDE } from '../../vitest.scripts.config.ts';
 import {
   AREAS,
   AREA_PATTERNS,
@@ -53,6 +40,7 @@ import {
   vitestStagesOf,
 } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
+import { walkImports } from './import-closure.mjs';
 
 const PACKAGE_JSON = JSON.parse(
   readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
@@ -86,6 +74,7 @@ const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
 const ENVIRONMENT_LINES_TEST = 'scripts/_lib/test-environment-lines.test.mjs';
 const FLOW_BACKFILL_TEST = 'scripts/_lib/flow-data-backfill.test.mjs';
 const GREEK_NOPE_TEST = 'scripts/_lib/greek-nope-backfill.cli.test.mjs';
+const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
 const XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
 const PRIVATE_HOOK_TEST = 'scripts/_lib/private-content.hook.test.mjs';
 /** The guard: the describe block at the end of this file. */
@@ -376,167 +365,6 @@ describe('classifyPath', () => {
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-/**
- * A relative import in source: `from './x'`, `import './x'`, `import('./x')`,
- * `require('./x')`.
- */
-const RELATIVE_IMPORT =
-  /\b(?:from|import|require)[\s(]+['"](\.{1,2}\/[^'"]+)['"]/g;
-
-/**
- * An import the transform drops: `import type ... from './x'`, and the
- * `export type ... from` form. The span between the keywords can run over
- * lines.
- */
-const TYPE_ONLY_IMPORT =
-  /\b(?:import|export)\s+type\b[^;'"]*?\bfrom\s+['"][^'"]*['"]/g;
-
-/** A file the walk reads for imports of its own. */
-const SOURCE_FILE = /\.(?:mjs|cjs|js|mts|cts|ts|tsx|jsx)$/;
-
-/** What a compiled extension can stand for in source, when the compiled file is not there. */
-const SOURCE_OF = {
-  '.js': ['.ts', '.tsx'],
-  '.mjs': ['.mts'],
-  '.cjs': ['.cts'],
-  '.jsx': ['.tsx'],
-};
-
-/** The suffixes an import with no extension may take, in the order tried. */
-const IMPORT_SUFFIXES = [
-  '.ts',
-  '.tsx',
-  '.mts',
-  '.cts',
-  '.js',
-  '.mjs',
-  '.cjs',
-  '.jsx',
-  '.json',
-];
-
-/** `source` without its comment lines: a line that starts `*`, `//` or `/*`. */
-function withoutCommentLines(source) {
-  return source
-    .split(/\r?\n/)
-    .filter((line) => !/^\s*(?:\*|\/\/|\/\*)/.test(line))
-    .join('\n');
-}
-
-/** Whether a repo-relative path is a file under `root`. */
-function isFileIn(root, file) {
-  try {
-    return statSync(path.join(root, file)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The file a relative import of `importer` names, as Vite finds it: the path
- * as written; the source file a compiled extension stands for (`.js` is
- * `.ts` or `.tsx`) when the compiled file isn't there; the path with each
- * suffix added; a folder's index file. Undefined when none is a file.
- *
- * @param {string} root
- * @param {string} importer Repo-relative.
- * @param {string} specifier Starts with `./` or `../`.
- * @returns {string | undefined}
- */
-function resolveImport(root, importer, specifier) {
-  const base = path.posix.join(path.posix.dirname(importer), specifier);
-  const extension = path.posix.extname(base);
-  const stem = base.slice(0, base.length - extension.length);
-  return [
-    base,
-    ...(SOURCE_OF[extension] ?? []).map((suffix) => `${stem}${suffix}`),
-    ...IMPORT_SUFFIXES.map((suffix) => `${base}${suffix}`),
-    ...IMPORT_SUFFIXES.map((suffix) => `${base}/index${suffix}`),
-  ].find((candidate) => isFileIn(root, candidate));
-}
-
-/**
- * The files reached from `entries` (repo-relative, forward slashes) by
- * relative imports, followed through every source file they import. Lines that
- * are only a comment are skipped, and an import is read wherever it ends, so a
- * multi-line `import {\n a,\n} from './x.mjs'` counts. An import is resolved
- * the way Vite does (`resolveImport`), and one that is type-only (`import
- * type`) is not an edge. A data file (`.json`) is reached and not read.
- *
- * An edge's `target` is the file the import resolved to. An import that
- * resolves to no file is an edge to the path as written and is also in
- * `missing`.
- *
- * @param {string} root
- * @param {string[]} entries
- * @returns {{ reached: string[], edges: Array<{ importer: string, target: string }>, missing: string[] }}
- */
-function walkImports(root, entries) {
-  const seen = new Set();
-  const edges = [];
-  const missing = [];
-  const queue = [...entries];
-  while (queue.length > 0) {
-    const file = queue.shift();
-    if (seen.has(file)) continue;
-    seen.add(file);
-    if (!SOURCE_FILE.test(file)) continue;
-    const code = withoutCommentLines(
-      readFileSync(path.join(root, file), 'utf8'),
-    ).replaceAll(TYPE_ONLY_IMPORT, '');
-    for (const [, specifier] of code.matchAll(RELATIVE_IMPORT)) {
-      const resolved = resolveImport(root, file, specifier);
-      const target =
-        resolved ?? path.posix.join(path.posix.dirname(file), specifier);
-      edges.push({ importer: file, target });
-      if (resolved === undefined) missing.push(target);
-      else queue.push(target);
-    }
-  }
-  return { reached: [...seen].sort(), edges, missing };
-}
-
-/**
- * The chain of imports from `entry` to `file`, by the first import of each
- * file that `edges` (in the order `walkImports` found them) lists: the entry,
- * each file between, then `file`. Just `[file]` when no edge leads to it.
- *
- * @param {Array<{ importer: string, target: string }>} edges
- * @param {string} entry
- * @param {string} file
- * @returns {string[]}
- */
-function importChain(edges, entry, file) {
-  const via = new Map();
-  for (const { importer, target } of edges) {
-    if (!via.has(target)) via.set(target, importer);
-  }
-  const chain = [file];
-  while (chain[0] !== entry && chain.length <= edges.length) {
-    const importer = via.get(chain[0]);
-    if (importer === undefined) break;
-    chain.unshift(importer);
-  }
-  return chain;
-}
-
-/** The scratch trees `treeOf` made, removed after each test. */
-const scratch = [];
-afterEach(() => {
-  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true });
-});
-
-/** A scratch tree: `files` maps repo-relative paths to their text. */
-function treeOf(files) {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'gate-plan-walk-'));
-  scratch.push(root);
-  for (const [file, text] of Object.entries(files)) {
-    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
-    writeFileSync(path.join(root, file), text);
-  }
-  return root;
-}
-
 describe('the _lib modules the global gate scripts import', () => {
   it('are all global, so a change to one runs the full gate', () => {
     const gateScripts = AREA_PATTERNS.global.filter(
@@ -575,201 +403,6 @@ describe('the _lib modules the global gate scripts import', () => {
           `${importer} imports ${target}, which is ${classifyPath(target)}`,
       );
     expect(offenders).toEqual([]);
-  });
-
-  describe('walkImports', () => {
-    it('follows imports through every file it reaches', () => {
-      const root = treeOf({
-        'scripts/entry.mjs': "import { a } from './_lib/mid.mjs';\n",
-        'scripts/_lib/mid.mjs': "export * from './deep.mjs';\n",
-        'scripts/_lib/deep.mjs': 'export const deep = 1;\n',
-        'scripts/_lib/unreached.mjs': 'export const unreached = 1;\n',
-      });
-      expect(walkImports(root, ['scripts/entry.mjs'])).toEqual({
-        reached: [
-          'scripts/_lib/deep.mjs',
-          'scripts/_lib/mid.mjs',
-          'scripts/entry.mjs',
-        ],
-        edges: [
-          { importer: 'scripts/entry.mjs', target: 'scripts/_lib/mid.mjs' },
-          { importer: 'scripts/_lib/mid.mjs', target: 'scripts/_lib/deep.mjs' },
-        ],
-        missing: [],
-      });
-    });
-
-    it('reads multi-line, side-effect and dynamic imports, and a parent folder', () => {
-      const root = treeOf({
-        'scripts/_lib/entry.mjs': [
-          'import {',
-          '  one,',
-          '  two,',
-          "} from './multi.mjs';",
-          "import './side.mjs';",
-          "const dyn = await import('./dyn.mjs');",
-          "import { up } from '../top.mjs';",
-        ].join('\n'),
-        'scripts/_lib/multi.mjs': '',
-        'scripts/_lib/side.mjs': '',
-        'scripts/_lib/dyn.mjs': '',
-        'scripts/top.mjs': '',
-      });
-      expect(
-        walkImports(root, ['scripts/_lib/entry.mjs']).edges.map(
-          ({ target }) => target,
-        ),
-      ).toEqual([
-        'scripts/_lib/multi.mjs',
-        'scripts/_lib/side.mjs',
-        'scripts/_lib/dyn.mjs',
-        'scripts/top.mjs',
-      ]);
-    });
-
-    it('skips comment lines and names an import that resolves to no file', () => {
-      const root = treeOf({
-        'scripts/entry.mjs': [
-          "// import { ghost } from './ghost.mjs';",
-          '/**',
-          " * import { ghost } from './ghost-doc.mjs';",
-          ' */',
-          "import { gone } from './absent.mjs';",
-        ].join('\n'),
-      });
-      const { edges, missing } = walkImports(root, ['scripts/entry.mjs']);
-      expect(edges.map(({ target }) => target)).toEqual(['scripts/absent.mjs']);
-      expect(missing).toEqual(['scripts/absent.mjs']);
-    });
-
-    it('does not read a file twice when two files import it', () => {
-      const root = treeOf({
-        'scripts/entry.mjs': "import './a.mjs';\nimport './b.mjs';\n",
-        'scripts/a.mjs': "import './b.mjs';\n",
-        'scripts/b.mjs': "import './a.mjs';\n",
-      });
-      expect(walkImports(root, ['scripts/entry.mjs']).reached).toEqual([
-        'scripts/a.mjs',
-        'scripts/b.mjs',
-        'scripts/entry.mjs',
-      ]);
-    });
-
-    // What Vite does for the import graph the gate selects tests from.
-    describe('resolves an import as Vite does', () => {
-      /** The targets `entry.mjs` of a scratch tree imports, in order. */
-      function targetsOf(files) {
-        const root = treeOf({ 'scripts/entry.mjs': '', ...files });
-        return walkImports(root, ['scripts/entry.mjs']);
-      }
-
-      it('maps a .js import to the .ts file when no .js file is there', () => {
-        const { edges, missing } = targetsOf({
-          'scripts/entry.mjs': "import { a } from '../api/_lib/one.js';\n",
-          'api/_lib/one.ts': 'export const a = 1;\n',
-        });
-        expect(edges).toEqual([
-          { importer: 'scripts/entry.mjs', target: 'api/_lib/one.ts' },
-        ]);
-        expect(missing).toEqual([]);
-      });
-
-      it('keeps the .js file when it is there, and tries .tsx after .ts', () => {
-        const { edges } = targetsOf({
-          'scripts/entry.mjs':
-            "import '../api/both.js';\nimport '../src/view.js';\n",
-          'api/both.js': '',
-          'api/both.ts': '',
-          'src/view.tsx': '',
-        });
-        expect(edges.map(({ target }) => target)).toEqual([
-          'api/both.js',
-          'src/view.tsx',
-        ]);
-      });
-
-      it('finds a file with no extension, and a folder by its index file', () => {
-        const { edges, missing } = targetsOf({
-          'scripts/entry.mjs':
-            "import '../api/plain';\nimport '../api/folder';\nimport '../src/data';\n",
-          'api/plain.ts': '',
-          'api/folder/index.ts': '',
-          'src/data.json': '{}',
-        });
-        expect(edges.map(({ target }) => target)).toEqual([
-          'api/plain.ts',
-          'api/folder/index.ts',
-          'src/data.json',
-        ]);
-        expect(missing).toEqual([]);
-      });
-
-      it('reads a require, and counts a data file it reaches without reading it', () => {
-        const { reached } = targetsOf({
-          'scripts/entry.mjs': "const x = require('../src/data.json');\n",
-          'src/data.json': 'import "../nowhere.mjs"',
-        });
-        expect(reached).toEqual(['scripts/entry.mjs', 'src/data.json']);
-      });
-
-      it('skips an import the transform drops: import type and export type', () => {
-        const { edges } = targetsOf({
-          'scripts/entry.mjs': [
-            "import type { A } from '../api/types-only.ts';",
-            'import type {',
-            '  B,',
-            "} from '../api/multi-line.ts';",
-            "export type { C } from '../api/re-export.ts';",
-            "import { real } from '../api/real.ts';",
-          ].join('\n'),
-          'api/types-only.ts': '',
-          'api/multi-line.ts': '',
-          'api/re-export.ts': '',
-          'api/real.ts': '',
-        });
-        expect(edges.map(({ target }) => target)).toEqual(['api/real.ts']);
-      });
-
-      it('names an import that no candidate file matches', () => {
-        const { edges, missing } = targetsOf({
-          'scripts/entry.mjs': "import '../api/ghost.js';\n",
-        });
-        expect(edges.map(({ target }) => target)).toEqual(['api/ghost.js']);
-        expect(missing).toEqual(['api/ghost.js']);
-      });
-    });
-  });
-});
-
-describe('importChain', () => {
-  const edges = [
-    { importer: 'scripts/s.mjs', target: 'scripts/_lib/m.mjs' },
-    { importer: 'scripts/s.mjs', target: 'api/short.ts' },
-    { importer: 'scripts/_lib/m.mjs', target: 'api/deep.ts' },
-    { importer: 'api/deep.ts', target: 'api/deeper.ts' },
-    // a second way in, found later, and an import back to the start
-    { importer: 'api/short.ts', target: 'api/deeper.ts' },
-    { importer: 'api/deeper.ts', target: 'scripts/s.mjs' },
-  ];
-
-  it.each([
-    [
-      'a file the entry imports',
-      'api/short.ts',
-      ['scripts/s.mjs', 'api/short.ts'],
-    ],
-    [
-      'a file two imports away, by the first way found',
-      'api/deeper.ts',
-      ['scripts/s.mjs', 'scripts/_lib/m.mjs', 'api/deep.ts', 'api/deeper.ts'],
-    ],
-    [
-      'the entry itself, which an import cycle also reaches',
-      'scripts/s.mjs',
-      ['scripts/s.mjs'],
-    ],
-  ])('names %s', (_what, file, chain) => {
-    expect(importChain(edges, 'scripts/s.mjs', file)).toEqual(chain);
   });
 });
 
@@ -864,6 +497,7 @@ describe('rulesFor', () => {
         SPAWN_GROUP_TEST,
         COVERAGE_THRESHOLDS_TEST,
         IMPORT_CYCLES_TEST,
+        SPAWN_CLOSURE_TEST,
       ]),
     ],
     [['vercel.json'], sorted(VERCEL_JSON_TESTS)],
@@ -1044,8 +678,37 @@ describe('rulesFor: the app rules', () => {
         SPAWN_GROUP_TEST,
         COVERAGE_THRESHOLDS_TEST,
         IMPORT_CYCLES_TEST,
+        SPAWN_CLOSURE_TEST,
       ]),
     );
+  });
+
+  it('names the spawned-script guard for any .ts, .tsx or .mjs file under src/ or api/, test files included', () => {
+    // The guard follows the imports of the scripts a spawn test runs into
+    // src/ and api/, so an import added to any file there can change what it
+    // sees. It sits in its own file, apart from gate-plan.test.mjs, so these
+    // rows do not run the guard that the pins below keep off app paths.
+    for (const filePath of [
+      'api/x.ts',
+      'api/_lib/bulk-upsert.ts',
+      'api/__tests__/x.test.ts',
+      'api/x.mjs',
+      'src/x.ts',
+      'src/x.tsx',
+      'src/__tests__/x.test.tsx',
+    ]) {
+      expect(rulesFor([filePath]), filePath).toContain(SPAWN_CLOSURE_TEST);
+    }
+    for (const filePath of [
+      'api/x.json',
+      'api/x.py',
+      'src/x.css',
+      'e2e/x.ts',
+      'scripts/_lib/x.mjs',
+      'public/vix-data.json',
+    ]) {
+      expect(rulesFor([filePath]), filePath).not.toContain(SPAWN_CLOSURE_TEST);
+    }
   });
 
   it('keeps the api/ rules off paths that are not api/ source or the other way round', () => {
@@ -1124,6 +787,7 @@ describe('rulesFor: the app rules', () => {
       SPAWN_GROUP_TEST,
       COVERAGE_THRESHOLDS_TEST,
       IMPORT_CYCLES_TEST,
+      SPAWN_CLOSURE_TEST,
     ]) {
       expect(tests, test).not.toContain(test);
     }
@@ -1338,6 +1002,14 @@ describe('buildPlan', () => {
       ]);
     }
     expect(planFor(['public/x.json']).extraTests).toEqual([]);
+  });
+
+  it('selects the spawned-script guard for a non-test api/ file and for a src/ file', () => {
+    // An import added to a file that a spawned script reaches is an app change
+    // only: no scripts file changes, so no scripts test would run without it.
+    for (const file of ['api/x.ts', 'src/x.tsx']) {
+      expect(planFor([file]).extraTests, file).toContain(SPAWN_CLOSURE_TEST);
+    }
   });
 
   it('keeps the other areas an app change touches, and the scripts tests it adds', () => {
@@ -2110,6 +1782,7 @@ describe('chainFor', () => {
         BUILD_FILE_SET_TEST,
         COVERAGE_THRESHOLDS_TEST,
         IMPORT_CYCLES_TEST,
+        SPAWN_CLOSURE_TEST,
         SPAWN_GROUP_TEST,
       ]);
       expect(chain).toBe(
@@ -2774,12 +2447,12 @@ const CWD_WORD = /\bcwd\b/;
  * `scripts` area, which runs every scripts test. The `src/` or `api/` file the
  * script imports is not: no graph links it to the test, so a change to it
  * selects nothing (greek-nope-backfill.cli.test.mjs and `api/_lib/bulk-upsert.ts`
- * were the first such case). The block "the scripts a spawn test runs" below
- * catches it: every `src/` or `api/` file a spawned script reaches must be in
- * the test's own import closure or in a RULES row that names the test. What it
- * still can't see is a script whose name the test builds at run time (a join or
- * a template with a variable), since it reads names from quoted strings; a
- * spawn test that builds its script names needs its RULES rows by hand.
+ * were the first such case). spawn-closure-guard.test.mjs catches it: every
+ * `src/` or `api/` file a spawned script reaches must be in the test's own
+ * import closure or in a RULES row that names the test. What it still can't see
+ * is a script whose name the test builds at run time (a join or a template with
+ * a variable), since it reads names from quoted strings; a spawn test that
+ * builds its script names needs its RULES rows by hand.
  *
  * @param {string} source
  * @returns {boolean}
@@ -3050,498 +2723,5 @@ describe('the tests whose inputs are not imports', () => {
       expect(Object.isFrozen(list)).toBe(true);
       expect(() => list.push('scripts/_lib/x.test.mjs')).toThrow(TypeError);
     }
-  });
-});
-
-// ── The guard: the scripts a spawn test runs ────────────────────────────────
-//
-// A spawn test runs a repo script as a child process, and Vitest's graph stops
-// at the spawn: the `src/` and `api/` files that script imports are not in the
-// test's graph, so a change to one selects nothing. A change to the script
-// itself is safe (the `scripts` area runs every scripts test). This guard finds
-// the scripts each spawn test names, follows their static imports, and fails on
-// a `src/` or `api/` file that is neither in the test's own import closure nor
-// named by a RULES row for the test.
-//
-// Limits, each of which leaves a hole it can't see:
-//   - A script name built at run time (`['run', 'x'].join('-') + '.mjs'`, or a
-//     template with a variable in the name) is not a quoted string with a script
-//     name in it, so the script is not found. Give that test its RULES rows by
-//     hand.
-//   - A shell hook is not read: a `.githooks/` file with no JS extension is not
-//     a script here, and the `node scripts/x.mjs` line inside it is not
-//     followed. The test that runs the hook usually names x.mjs too.
-//   - A test file named in a string is not a script (`scriptFilesOf` leaves
-//     it out). A spawn test that runs a nested Vitest over one is not followed
-//     into that file's imports.
-//   - It reads imports as text: a specifier built at run time, and an import
-//     that esbuild drops without an `import type` (a value import used only as
-//     a type), are not seen as the transform sees them.
-//   - It finds a script by the end of its path, so a bare name (`'run.mjs'`)
-//     matches every script of that name, and a name a test uses for a made-up
-//     file can match a real one. That fails the guard with a RULES row to add,
-//     never a pass.
-// An import of a spawned script that resolves to no file fails the guard too,
-// since the closure behind it is unknown. An unresolved import in the test's
-// own closure doesn't: that only shrinks the closure, and a smaller closure can
-// only add a failure (a test file holds fixture sources with imports of its
-// own, which name no file).
-
-/** A script a child can run, and one `walkImports` can read for imports. */
-const SCRIPT_NAME = /\.(?:mjs|cjs|js|mts|ts|tsx)$/;
-/** A test file by its name. */
-const TEST_FILE = /\.(?:test|spec)\.\w+$/;
-/** A quoted string: single, double or backtick, ending on its own line. */
-const QUOTED_STRING = /'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`\r\n]*)`/g;
-/** Where a word ends inside a quoted string: a command line, a flag, a path list. */
-const WORD_BREAK = /[\s:,()=;|&<>]+/;
-/** A file of the app: under `src/` or `api/`. */
-const APP_FILE = /^(?:src|api)\//;
-
-/** Whether a repo-relative file exists in this checkout. */
-function statExists(file) {
-  try {
-    return statSync(path.join(REPO_ROOT, file)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The script files of a tree: every file under scripts/ and .githooks/ with a
- * script extension, repo-relative, sorted. A test file is not one: a test that
- * names another test file passes it to a nested Vitest run or quotes it in a
- * message, and the fixture sources a test holds read as imports that name no
- * file.
- *
- * @param {string} root
- * @returns {string[]}
- */
-function scriptFilesOf(root) {
-  return ['scripts', '.githooks']
-    .filter((dir) => existsSync(path.join(root, dir)))
-    .flatMap((dir) => filesUnder(root, dir))
-    .filter((file) => SCRIPT_NAME.test(file) && !TEST_FILE.test(file))
-    .sort();
-}
-
-/**
- * The script files a test's source names in a quoted string: a word of the
- * string that ends in a script extension, and is, or ends with, the end of a
- * script's path (`'run.mjs'`, `'../run.mjs'`, `'scripts\\run.mjs'`,
- * `node scripts/run.mjs`, `${ROOT}/scripts/run.mjs`). Comment lines are
- * skipped. Sorted, each once.
- *
- * @param {string} source
- * @param {string[]} scriptFiles
- * @returns {string[]}
- */
-function spawnedScriptsOf(source, scriptFiles) {
-  const named = new Set();
-  for (const match of withoutCommentLines(source).matchAll(QUOTED_STRING)) {
-    const text = (match[1] ?? match[2] ?? match[3] ?? '').replaceAll(
-      /\\+/g,
-      '/',
-    );
-    for (const word of text.split(WORD_BREAK)) {
-      if (!SCRIPT_NAME.test(word)) continue;
-      const tail = word.replace(/^(?:\.{1,2}\/)+/, '');
-      for (const file of scriptFiles) {
-        if (
-          file === tail ||
-          file.endsWith(`/${tail}`) ||
-          word.endsWith(`/${file}`)
-        ) {
-          named.add(file);
-        }
-      }
-    }
-  }
-  return [...named].sort();
-}
-
-/**
- * For each spawn test, the `src/` and `api/` files that a script it names
- * reaches and its own import closure does not.
- *
- * `gaps` lists each as the test, the script, the file and the import chain
- * from the script to it. `unresolved` lists each import of a spawned script
- * that names no file, with the test and the script that led to it. Neither
- * looks at RULES: the caller decides what covers a gap.
- *
- * @param {string} root
- * @param {string[]} tests Repo-relative spawn test files.
- * @returns {{
- *   gaps: Array<{ test: string, script: string, file: string, chain: string[] }>,
- *   unresolved: Array<{ test: string, script: string, importer: string, target: string }>,
- * }}
- */
-function spawnGapsOf(root, tests) {
-  const scripts = scriptFilesOf(root);
-  const gaps = [];
-  const unresolved = [];
-  for (const test of tests) {
-    const own = new Set(walkImports(root, [test]).reached);
-    const source = readFileSync(path.join(root, test), 'utf8');
-    for (const script of spawnedScriptsOf(source, scripts)) {
-      const { reached, edges, missing } = walkImports(root, [script]);
-      for (const target of missing) {
-        const importer = edges.find((edge) => edge.target === target)?.importer;
-        unresolved.push({ test, script, importer, target });
-      }
-      for (const file of reached) {
-        if (!APP_FILE.test(file) || own.has(file)) continue;
-        gaps.push({
-          test,
-          script,
-          file,
-          chain: importChain(edges, script, file),
-        });
-      }
-    }
-  }
-  return { gaps, unresolved };
-}
-
-/**
- * What a failing gap says, which is what the author has to act on.
- *
- * @param {{ test: string, script: string, file: string, chain: string[] }} gap
- * @returns {string}
- */
-function describeGap({ test, script, file, chain }) {
-  return (
-    `${test} runs ${script}, which reaches ${file} (${chain.join(' -> ')}); ` +
-    `a change to ${file} selects ${test} by no graph: add a RULES row for ` +
-    `${file} that names ${test}`
-  );
-}
-
-describe('spawnedScriptsOf', () => {
-  const SCRIPTS = [
-    '.githooks/hook-demo.mjs',
-    'scripts/_lib/mid-demo.mjs',
-    'scripts/run-demo.mjs',
-    'scripts/run-demo.ts',
-  ];
-
-  it.each([
-    ['a bare name', "const RUN = 'run-demo.mjs';", ['scripts/run-demo.mjs']],
-    [
-      'a path up from the test folder',
-      "new URL('../run-demo.mjs', import.meta.url)",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a path in the same folder',
-      "import './mid-demo.mjs';",
-      ['scripts/_lib/mid-demo.mjs'],
-    ],
-    [
-      'a path from the repo root',
-      "path.join(ROOT, 'scripts/run-demo.mjs')",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a word in a command line',
-      'const cmd = "node scripts/run-demo.mjs --flag";',
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a name after a flag and a colon',
-      "'usage: node --import=x scripts/run-demo.mjs'",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a Windows path, whose backslashes are doubled in source',
-      "'scripts\\\\run-demo.mjs'",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a template literal path with a variable before the folder',
-      '`${base}/scripts/run-demo.mjs`',
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a hook script under .githooks',
-      "path.join('.githooks', 'hook-demo.mjs')",
-      ['.githooks/hook-demo.mjs'],
-    ],
-    [
-      'a name with the other extension',
-      "'run-demo.ts'",
-      ['scripts/run-demo.ts'],
-    ],
-    [
-      'two names in one string, and one name twice',
-      "['run-demo.mjs mid-demo.mjs', 'run-demo.mjs']",
-      ['scripts/_lib/mid-demo.mjs', 'scripts/run-demo.mjs'],
-    ],
-  ])('finds %s', (_what, source, expected) => {
-    expect(spawnedScriptsOf(source, SCRIPTS)).toEqual(expected);
-  });
-
-  it.each([
-    ['a name no script has', "'other-demo.mjs'"],
-    ['a name that only ends like a script', "'xrun-demo.mjs'"],
-    ['a script name in a comment line', "// 'run-demo.mjs' is the entry"],
-    ['a script name in a block comment line', " * spawns 'run-demo.mjs'"],
-    ['a bare extension', "'.mjs'"],
-    ['a glob', "'*.test.mjs'"],
-    ['a name that is not in a quoted string', 'spawn(run-demo.mjs)'],
-    // the known limit: a name built at run time is not a quoted script name
-    [
-      'a name built at run time (a known limit, not a pass)',
-      "const name = ['run', 'demo'].join('-') + '.mjs';",
-    ],
-    ['a name built from a template variable', '`${name}.mjs`'],
-  ])('finds nothing in %s', (_what, source) => {
-    expect(spawnedScriptsOf(source, SCRIPTS)).toEqual([]);
-  });
-
-  it('matches a bare name to every script of that name, and a longer path to one', () => {
-    const twins = ['scripts/_lib/twin-demo.mjs', 'scripts/twin-demo.mjs'];
-    expect(spawnedScriptsOf("'twin-demo.mjs'", twins)).toEqual(twins);
-    expect(spawnedScriptsOf("'./twin-demo.mjs'", twins)).toEqual(twins);
-    expect(spawnedScriptsOf("'scripts/twin-demo.mjs'", twins)).toEqual([
-      'scripts/twin-demo.mjs',
-    ]);
-    expect(spawnedScriptsOf("'_lib/twin-demo.mjs'", twins)).toEqual([
-      'scripts/_lib/twin-demo.mjs',
-    ]);
-  });
-});
-
-describe('scriptFilesOf', () => {
-  it('lists the scripts under scripts/ and .githooks/, sorted, and leaves out tests and other files', () => {
-    const root = treeOf({
-      'scripts/z-demo.mjs': '',
-      'scripts/_lib/a-demo.cjs': '',
-      'scripts/_lib/typed-demo.ts': '',
-      'scripts/_lib/a-demo.test.mjs': '',
-      'scripts/_lib/b-demo.spec.ts': '',
-      'scripts/notes-demo.md': '',
-      'scripts/job-demo.py': '',
-      '.githooks/hook-demo.mjs': '',
-      '.githooks/pre-demo': '',
-      'api/other-demo.mjs': '',
-    });
-    expect(scriptFilesOf(root)).toEqual([
-      '.githooks/hook-demo.mjs',
-      'scripts/_lib/a-demo.cjs',
-      'scripts/_lib/typed-demo.ts',
-      'scripts/z-demo.mjs',
-    ]);
-  });
-
-  it('takes a tree with no .githooks folder', () => {
-    expect(scriptFilesOf(treeOf({ 'scripts/only-demo.mjs': '' }))).toEqual([
-      'scripts/only-demo.mjs',
-    ]);
-  });
-});
-
-describe('spawnGapsOf, on a made-up tree', () => {
-  const TEST = 'scripts/_lib/demo.cli.test.mjs';
-  const RUN = 'scripts/run-demo.mjs';
-  const tree = () =>
-    treeOf({
-      // imports a helper that reaches covered.ts, names run-demo.mjs, builds
-      // another script's name at run time, and names a file no script has
-      [TEST]: [
-        "import { shared } from './demo-helper.mjs';",
-        "const RUN = 'run-demo.mjs';",
-        "const LATER = ['run', 'later'].join('-') + '.mjs';",
-        "const NONE = 'unrelated.mjs';",
-      ].join('\n'),
-      'scripts/_lib/demo-helper.mjs': "import '../../api/_lib/covered.ts';\n",
-      [RUN]: [
-        "import { a } from '../api/_lib/direct.js';",
-        "import { c } from '../api/_lib/covered.js';",
-        "import type { T } from '../api/_lib/types-only.ts';",
-        "import { m } from './_lib/mid-demo.mjs';",
-        "const lazy = await import('../src/lazy-demo.ts');",
-        "import './gone-demo.mjs';",
-      ].join('\n'),
-      'scripts/_lib/mid-demo.mjs': "import '../../api/_lib/deep.ts';\n",
-      'scripts/run-later.mjs': "import '../api/_lib/later-only.ts';\n",
-      'api/_lib/direct.ts': 'export const a = 1;\n',
-      'api/_lib/covered.ts': 'export const c = 1;\n',
-      'api/_lib/types-only.ts': 'export type T = 1;\n',
-      'api/_lib/deep.ts': "import { x } from './deeper.js';\n",
-      'api/_lib/deeper.ts': 'export const x = 1;\n',
-      'api/_lib/later-only.ts': 'export const l = 1;\n',
-      'src/lazy-demo.ts': 'export const z = 1;\n',
-    });
-
-  it('lists each src/ or api/ file a spawned script reaches that the test does not import, with its chain', () => {
-    const { gaps } = spawnGapsOf(tree(), [TEST]);
-    expect(gaps).toEqual([
-      {
-        test: TEST,
-        script: RUN,
-        file: 'api/_lib/deep.ts',
-        chain: [RUN, 'scripts/_lib/mid-demo.mjs', 'api/_lib/deep.ts'],
-      },
-      {
-        test: TEST,
-        script: RUN,
-        file: 'api/_lib/deeper.ts',
-        chain: [
-          RUN,
-          'scripts/_lib/mid-demo.mjs',
-          'api/_lib/deep.ts',
-          'api/_lib/deeper.ts',
-        ],
-      },
-      {
-        test: TEST,
-        script: RUN,
-        file: 'api/_lib/direct.ts',
-        chain: [RUN, 'api/_lib/direct.ts'],
-      },
-      {
-        test: TEST,
-        script: RUN,
-        file: 'src/lazy-demo.ts',
-        chain: [RUN, 'src/lazy-demo.ts'],
-      },
-    ]);
-  });
-
-  it('leaves out a file the test reaches itself, a type-only import, and a script it can not see', () => {
-    const files = spawnGapsOf(tree(), [TEST]).gaps.map(({ file }) => file);
-    // reached through the test's own import of demo-helper.mjs
-    expect(files).not.toContain('api/_lib/covered.ts');
-    // an import the transform drops
-    expect(files).not.toContain('api/_lib/types-only.ts');
-    // THE KNOWN LIMIT: run-later.mjs is named by a name built at run time, so
-    // the scan never meets it. If the scan learns to see such names, this
-    // expectation changes on purpose.
-    expect(files).not.toContain('api/_lib/later-only.ts');
-  });
-
-  it('names an import of a spawned script that resolves to no file, with the importer', () => {
-    expect(spawnGapsOf(tree(), [TEST]).unresolved).toEqual([
-      {
-        test: TEST,
-        script: RUN,
-        importer: RUN,
-        target: 'scripts/gone-demo.mjs',
-      },
-    ]);
-  });
-
-  it('does not fail on an unresolved import in the test itself', () => {
-    const root = treeOf({
-      [TEST]: "const SRC = \"import './fixture-only.mjs';\"; 'run-demo.mjs';",
-      [RUN]: '',
-    });
-    expect(spawnGapsOf(root, [TEST])).toEqual({ gaps: [], unresolved: [] });
-  });
-
-  it('reports a script for each spawn test that names it', () => {
-    const root = treeOf({
-      'scripts/_lib/one.cli.test.mjs': "'run-demo.mjs'",
-      'scripts/_lib/two.cli.test.mjs': "'run-demo.mjs'",
-      [RUN]: "import '../api/_lib/shared.ts';",
-      'api/_lib/shared.ts': '',
-    });
-    expect(
-      spawnGapsOf(root, [
-        'scripts/_lib/one.cli.test.mjs',
-        'scripts/_lib/two.cli.test.mjs',
-      ]).gaps.map(({ test, file }) => [test, file]),
-    ).toEqual([
-      ['scripts/_lib/one.cli.test.mjs', 'api/_lib/shared.ts'],
-      ['scripts/_lib/two.cli.test.mjs', 'api/_lib/shared.ts'],
-    ]);
-  });
-
-  it('finds nothing for a test that names no script, and takes a tree with no .githooks', () => {
-    const root = treeOf({ [TEST]: "const NONE = 'unrelated.mjs';" });
-    expect(spawnGapsOf(root, [TEST])).toEqual({ gaps: [], unresolved: [] });
-  });
-
-  it('puts a gap, its test, its script, the file and the chain in one line', () => {
-    expect(
-      describeGap({
-        test: TEST,
-        script: RUN,
-        file: 'api/_lib/deep.ts',
-        chain: [RUN, 'scripts/_lib/mid-demo.mjs', 'api/_lib/deep.ts'],
-      }),
-    ).toBe(
-      `${TEST} runs ${RUN}, which reaches api/_lib/deep.ts ` +
-        `(${RUN} -> scripts/_lib/mid-demo.mjs -> api/_lib/deep.ts); a change ` +
-        `to api/_lib/deep.ts selects ${TEST} by no graph: add a RULES row ` +
-        `for api/_lib/deep.ts that names ${TEST}`,
-    );
-  });
-});
-
-describe('the scripts a spawn test runs', () => {
-  const spawnTests = [...SPAWN_TEST_FILES, ...SCRIPTS_SPAWN_TEST_FILES];
-  let scan = { gaps: [], unresolved: [] };
-
-  // About 40 spawn tests and the scripts they name: under a second idle, and
-  // run here for the same reason as the walk above, so a loaded gate can't
-  // stretch it past the testTimeout.
-  beforeAll(() => {
-    scan = spawnGapsOf(REPO_ROOT, spawnTests);
-  }, 120_000);
-
-  it('reads both configs spawn lists, every file there once', () => {
-    expect(spawnTests.length).toBeGreaterThan(30);
-    expect(new Set(spawnTests).size).toBe(spawnTests.length);
-    expect(spawnTests.filter((file) => !statExists(file))).toEqual([]);
-    expect(spawnTests).toContain(GREEK_NOPE_TEST);
-    expect(spawnTests).toContain('api/__tests__/no-database-guard.test.ts');
-  });
-
-  it('finds the scripts a real spawn test runs, and a src/ or api/ file behind them', () => {
-    const source = readFileSync(path.join(REPO_ROOT, GREEK_NOPE_TEST), 'utf8');
-    expect(spawnedScriptsOf(source, scriptFilesOf(REPO_ROOT))).toEqual(
-      expect.arrayContaining([
-        'scripts/backfill-greek-flow-etf-0dte.mjs',
-        'scripts/backfill-greek-flow-etf.mjs',
-        'scripts/backfill-nope.mjs',
-      ]),
-    );
-    // the reason for the RULES row below: the test imports none of these
-    const bulk = scan.gaps.filter(
-      ({ test, file }) =>
-        test === GREEK_NOPE_TEST && file === 'api/_lib/bulk-upsert.ts',
-    );
-    expect(bulk.map(({ script }) => script)).toEqual([
-      'scripts/backfill-greek-flow-etf-0dte.mjs',
-      'scripts/backfill-greek-flow-etf.mjs',
-      'scripts/backfill-nope.mjs',
-    ]);
-    expect(bulk[0].chain).toEqual([
-      'scripts/backfill-greek-flow-etf-0dte.mjs',
-      'scripts/_lib/greek-nope-backfill.mjs',
-      'api/_lib/bulk-upsert.ts',
-    ]);
-  });
-
-  it('follows every import of every script a spawn test runs', () => {
-    expect(
-      scan.unresolved,
-      'an import of a spawned script names no file, so what it reaches is ' +
-        'unknown: fix the import, or the scan if it reads the file wrong',
-    ).toEqual([]);
-  });
-
-  it('covers every src/ or api/ file a spawned script reaches, by the test importing it or a RULES row', () => {
-    const uncovered = scan.gaps.filter(
-      ({ test, file }) => !rulesFor([file]).includes(test),
-    );
-    expect(
-      uncovered.map(describeGap),
-      'these tests run a script that reaches a src/ or api/ file the test ' +
-        'does not import, and no RULES row names the test for it: a change ' +
-        'to the file would pass the app tier unrun',
-    ).toEqual([]);
   });
 });

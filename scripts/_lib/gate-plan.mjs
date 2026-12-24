@@ -209,6 +209,7 @@ const SPAWN_GROUP_TEST = 'scripts/_lib/spawn-test-group.test.mjs';
 const COVERAGE_THRESHOLDS_TEST = 'scripts/_lib/coverage-thresholds.test.mjs';
 const BUILD_FILE_SET_TEST = 'scripts/_lib/vercel-build-file-set.test.mjs';
 const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
+const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
 const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
 const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
 const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
@@ -226,9 +227,11 @@ const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
  * run. The `app` rows are the spec's table plus what the guard found beyond
  * it.
  *
- * A second block of the guard follows the scripts each spawn test runs, and
- * fails on an `app` file such a script imports that the test does not import
- * itself: that file gets a row naming the test.
+ * A second guard, spawn-closure-guard.test.mjs, follows the scripts each spawn
+ * test runs, and fails on an `app` file such a script imports that the test
+ * does not import itself: that file gets a row naming the test. It reads app
+ * files, so it has rows of its own below (any source file under `src/` or
+ * `api/`), not a READS_ONLY_COVERED entry.
  *
  * This file has no node_modules, so it can't import `TEST_INCLUDE` or
  * `coverage.include` from vite.config.ts, or `API_COMPILED_SRC` from
@@ -414,9 +417,9 @@ export const RULES = Object.freeze(
       why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it)",
     },
     // A spawn test whose spawned scripts import an `src/` or `api/` file that
-    // the test does not import itself: no graph links the file to the test. The
-    // guard in gate-plan.test.mjs ("the scripts a spawn test runs") fails on a
-    // file like that with no row here, so each such file gets one.
+    // the test does not import itself: no graph links the file to the test.
+    // spawn-closure-guard.test.mjs fails on a file like that with no row here,
+    // so each such file gets one.
     {
       pattern: 'api/_lib/bulk-upsert.ts',
       tests: ['scripts/_lib/greek-nope-backfill.cli.test.mjs'],
@@ -461,6 +464,15 @@ export const RULES = Object.freeze(
       pattern,
       tests: [IMPORT_CYCLES_TEST],
       why: 'import-cycles.test.mjs reads every non-test .ts and .tsx file under api/ and src/ for its imports, to find a new cycle (an import added in one file can close a cycle through others)',
+    })),
+    // spawn-closure-guard follows the imports of the scripts the spawn tests run
+    // into src/ and api/, so an import added to any file there (a test file
+    // too, as a spawn test's own source is read) can change what it sees. The
+    // extensions are the ones spawn-test-group's rows use, further down.
+    ...['src/**/*.{ts,tsx,mjs}', 'api/**/*.{ts,tsx,mjs}'].map((pattern) => ({
+      pattern,
+      tests: [SPAWN_CLOSURE_TEST],
+      why: 'spawn-closure-guard.test.mjs follows the imports of every script a spawn test runs into src/ and api/, and fails on a file the spawn test does not import itself and no row names the test for; an import added to a file under src/ or api/ can put one there, and the app tier would otherwise run no scripts test',
     })),
     // coverage-thresholds lists the files coverage.include matches. The Facts
     // row says "adding, removing or renaming a covered file", which a path alone
