@@ -17,7 +17,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { GitError } from './git-run.mjs';
-import { ignoredPaths, netAddedPaths, netBase } from './ignored-adds.mjs';
+import {
+  basePaths,
+  ignoredPaths,
+  netAddedPaths,
+  netBase,
+} from './ignored-adds.mjs';
 import {
   cleanEnv,
   git,
@@ -52,6 +57,25 @@ function makeRepo(files) {
   const repo = makeTempDir('ignored-adds-');
   git(repo, 'init', '-q', '-b', 'main');
   return { repo, sha: commit(repo, files) };
+}
+
+/**
+ * A scratch repo whose one commit holds `files` at exactly these paths, built
+ * from objects and not from a working tree: a case-insensitive file system
+ * cannot hold `Docs/.gitignore` and `docs/.gitignore` at once, git can.
+ */
+function makeRepoFromObjects(files) {
+  const repo = makeTempDir('ignored-adds-');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'core.ignorecase', 'false');
+  const blob = path.join(makeTempDir('ignored-adds-blob-'), 'blob');
+  for (const [name, text] of Object.entries(files)) {
+    writeFileSync(blob, text);
+    const oid = git(repo, 'hash-object', '-w', blob);
+    git(repo, 'update-index', '--add', '--cacheinfo', `100644,${oid},${name}`);
+  }
+  const tree = git(repo, 'write-tree');
+  return { repo, sha: git(repo, 'commit-tree', tree, '-m', 'objects') };
 }
 
 /**
@@ -423,6 +447,19 @@ describe('ignoredPaths', () => {
       ]);
     });
 
+    // check-ignore reads a name that starts with `:` as pathspec magic: `:secret`
+    // would be asked about as `secret`, and `:!x.log` is refused outright.
+    it.each([':secret', ':!x.log', ':(top)y'])(
+      'matches the top-level name %s as written, not as pathspec magic',
+      (name) => {
+        const { repo, sha } = makeRepo({ '.gitignore': `${name}\n` });
+
+        expect(ask(repo, sha, [name, 'src/a.ts'])).toEqual([
+          hit(name, name, false),
+        ]);
+      },
+    );
+
     it('answers 3,000 paths in one call', () => {
       const { repo, sha } = makeRepo({ '.gitignore': 'docs/tmp/\n' });
       const ignored = Array.from(
@@ -445,6 +482,30 @@ describe('ignoredPaths', () => {
       );
     });
 
+    // One folder on a case-insensitive file system: whichever file is written
+    // last would replace the other's rules, and the push would pass.
+    it('refuses two .gitignore files whose paths differ only in letter case', () => {
+      const { repo, sha } = makeRepoFromObjects({
+        'Docs/.gitignore': '*.md\n',
+        'docs/.gitignore': '# no rules here\n',
+      });
+
+      expect(() => ask(repo, sha, ['Docs/x.md'])).toThrow(
+        /differ only in letter case/,
+      );
+    });
+
+    it('reads .gitignore files whose folders differ in more than letter case', () => {
+      const { repo, sha } = makeRepoFromObjects({
+        'Docs/.gitignore': '*.md\n',
+        'docs2/.gitignore': '# no rules here\n',
+      });
+
+      expect(ask(repo, sha, ['Docs/x.md', 'docs2/x.md'])).toEqual([
+        hit('Docs/x.md', '*.md', false, 'Docs/.gitignore'),
+      ]);
+    });
+
     it('refuses a path that leaves its temporary folder, and creates nothing there', () => {
       const { repo, sha } = makeRepo({ '.gitignore': 'docs/tmp/\n' });
       const stray = `ignored-adds-escape-${process.pid}`;
@@ -457,6 +518,59 @@ describe('ignoredPaths', () => {
         rmSync(path.join(tmpdir(), stray), { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe('basePaths', () => {
+  it('lists every path the commit holds, in folders too, as written', () => {
+    const { repo, sha } = makeRepo({
+      a: 'a\n',
+      'x/y/b': 'b\n',
+      'sp ace/é.md': 'c\n',
+      "it's.md": 'd\n',
+    });
+
+    expect(basePaths(sha, envFor(repo))).toEqual(
+      new Set(['a', 'x/y/b', 'sp ace/é.md', "it's.md"]),
+    );
+  });
+
+  it('lists a path that a later commit deleted as absent', () => {
+    const { repo } = makeRepo({ a: 'a\n', b: 'b\n' });
+    git(repo, 'rm', '-q', '--', 'b');
+    git(repo, 'commit', '-q', '-m', 'delete b');
+
+    expect(basePaths(git(repo, 'rev-parse', 'HEAD'), envFor(repo))).toEqual(
+      new Set(['a']),
+    );
+  });
+
+  it('answers the empty tree with no paths', () => {
+    const { repo } = makeRepo({ a: 'a\n' });
+
+    expect(basePaths(EMPTY_TREE, envFor(repo))).toEqual(new Set());
+  });
+
+  it('reads the commit as it is, through no replace ref', () => {
+    const { repo, sha } = makeRepo({ a: 'a\n' });
+    writeFiles(repo, { b: 'b\n' });
+    git(repo, 'add', 'b');
+    const twin = git(
+      repo,
+      'commit-tree',
+      git(repo, 'write-tree'),
+      '-m',
+      'twin',
+    );
+    git(repo, 'replace', '-f', sha, twin);
+
+    expect(basePaths(sha, envFor(repo))).toEqual(new Set(['a']));
+  });
+
+  it('throws the GitError for a commit it cannot read', () => {
+    const { repo } = makeRepo({ a: 'a\n' });
+
+    expect(() => basePaths('0'.repeat(40), envFor(repo))).toThrow(GitError);
   });
 });
 

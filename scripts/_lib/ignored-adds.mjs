@@ -8,7 +8,9 @@
  *
  *   ignoredPaths(rev, paths, env)   the paths among `paths` that `rev`'s rules ignore
  *   netAddedPaths(base, tip, env)   the paths `tip` has and `base` lacks
+ *   basePaths(base, env)            every path `base` holds
  *   netBase(remote, localSha, remoteSha, env)   the commit `netAddedPaths` starts from
+ *   EMPTY_TREE                      what `netBase` answers when nothing is shared
  *
  * Why not `git check-ignore` in the real repository: it reads the rules of the
  * working tree, which can differ from the commit being pushed, and of the
@@ -44,15 +46,24 @@
  *    output as UTF-8, and written back as UTF-8. A byte that is not valid UTF-8
  *    in a rule file or in a path (a Latin-1 file name, say) is replaced by
  *    U+FFFD on the way. CRLF survives, and git strips the CR itself.
- *  - On Windows, NTFS finds a nested `.gitignore` in any letter case, so
- *    `Docs/.gitignore` and `docs/.gitignore`, two folders in git, are one folder
- *    in the temporary repository, and the rules of one apply to the other. The
- *    patterns themselves stay case-sensitive. Not fixed here.
+ *  - Letter case in folder names. Two `.gitignore` files whose paths differ only
+ *    in letter case (`Docs/.gitignore` and `docs/.gitignore`) are one file on a
+ *    case-insensitive file system, where whichever is written last replaces the
+ *    other's rules and a push would pass that the rules refuse: the call throws
+ *    instead, on every system. A folder name that differs from another's only
+ *    in case is one folder there too (on NTFS, `Docs/.gitignore` also applies
+ *    to a path under `docs/`), so a push can be refused on Windows that a
+ *    case-sensitive file system passes. The patterns themselves stay
+ *    case-sensitive.
  *  - A path is matched as a file: a submodule's path (a folder in a checkout)
  *    is not matched by a rule that ends in `/`.
- *  - A folder or file name that the file system cannot hold (`:` or `"` on
- *    Windows, a name that is too long) fails the call with the file system's
- *    error: the push is refused, not passed.
+ *  - A folder name that the file system cannot hold (`:` or `"` on Windows, a
+ *    name that is too long) fails the call with the file system's error: the
+ *    push is refused, not passed. Only folders and `.gitignore` files are
+ *    written to disk, so a file name never fails this way.
+ *  - `check-ignore` is asked about `./<path>` for every path: a name that
+ *    starts with `:` would otherwise be read as pathspec magic (`:secret` as
+ *    `secret`, `:!x` refused).
  *
  * Node builtins and git-run.mjs only: the push scan runs from a temporary copy
  * of origin/main's scan modules with no node_modules.
@@ -63,7 +74,7 @@ import path from 'node:path';
 import { git, LOCAL_ENV_VARS } from './git-run.mjs';
 
 /** git's id for the empty tree: the base of a history that shares nothing. */
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 /**
  * rmSync's retry policy, copied from REMOVE_OPTIONS in vercel-build-file-set.mjs
@@ -176,6 +187,7 @@ function readRuleFiles(rev, env) {
     env,
   );
   const files = [];
+  const byLowerCase = new Map();
   for (const record of listing.split('\0')) {
     if (record === '') continue;
     const parts = TREE_RECORD.exec(record);
@@ -187,6 +199,15 @@ function readRuleFiles(rev, env) {
     const [, type, oid, file] = parts;
     if (type !== 'blob') continue;
     if (file !== RULE_FILE && !file.endsWith(`/${RULE_FILE}`)) continue;
+    // One file on a case-insensitive file system: the second write would
+    // replace the first's rules, and a push would pass that they refuse.
+    const twin = byLowerCase.get(file.toLowerCase());
+    if (twin !== undefined) {
+      throw new Error(
+        `ignored-adds: the rule files ${JSON.stringify(twin)} and ${JSON.stringify(file)} differ only in letter case, so a case-insensitive file system holds one of them and their rules cannot be rebuilt`,
+      );
+    }
+    byLowerCase.set(file.toLowerCase(), file);
     files.push({
       file,
       text: git(['--no-replace-objects', 'cat-file', 'blob', oid], env),
@@ -196,11 +217,19 @@ function readRuleFiles(rev, env) {
 }
 
 /**
+ * How `check-ignore` is asked about `name`, and what it echoes back: with `./`
+ * in front, so that a name that starts with `:` is not read as pathspec magic
+ * (`:secret` would be matched as `secret`, and `:!x` refused).
+ */
+const askedAs = (name) => `./${name}`;
+
+/**
  * Parse `check-ignore -v -n -z` output: four NUL-terminated fields for each
- * name asked about, in the order asked (source, line number, pattern, name), the
- * first three empty for a name no rule matches. A pattern that re-includes
- * starts with `!`. Output that does not have that shape is an error: reading
- * it as "nothing ignored" would pass a push that the rules refuse.
+ * name asked about, in the order asked (source, line number, pattern, name as
+ * `askedAs` wrote it), the first three empty for a name no rule matches. A
+ * pattern that re-includes starts with `!`. Output that does not have that
+ * shape is an error: reading it as "nothing ignored" would pass a push that
+ * the rules refuse.
  *
  * @returns {Map<string, { source: string, pattern: string }>}
  */
@@ -215,7 +244,7 @@ function parseVerdicts(stdout, asked) {
   const verdicts = new Map();
   for (const [index, name] of asked.entries()) {
     const [source, , pattern, echoed] = fields.slice(index * 4, index * 4 + 4);
-    if (echoed !== name) {
+    if (echoed !== askedAs(name)) {
       throw new Error(
         `ignored-adds: check-ignore answered for ${JSON.stringify(echoed)}, which was not the next path asked about`,
       );
@@ -263,7 +292,7 @@ function matchInFolder(dir, rev, paths, env) {
   const asked = [...new Set([...paths, ...folders])];
   const verdicts = parseVerdicts(
     gitInFolder(['check-ignore', '--no-index', '-v', '-n', '-z', '--stdin'], {
-      input: `${asked.join('\0')}\0`,
+      input: `${asked.map(askedAs).join('\0')}\0`,
       okStatuses: [0, 1],
     }),
     asked,
@@ -351,6 +380,34 @@ export function netAddedPaths(base, tip, env) {
 }
 
 /**
+ * Every path that commit `base` holds, as a set: what the push's base has
+ * published already, so a name that a pushed commit adds can be told from a file
+ * that is new to the remote (a tracked file that the push deletes and adds back
+ * is not new). The empty tree holds none. A git failure throws the GitError, as
+ * the other reads do: the answer decides what is checked.
+ *
+ * @param {string} base A commit (or tree) in the repository `env` points at.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {Set<string>}
+ */
+export function basePaths(base, env) {
+  if (base === EMPTY_TREE) return new Set();
+  const names = git(
+    [
+      '--no-replace-objects',
+      'ls-tree',
+      '-r',
+      '-z',
+      '--name-only',
+      '--full-tree',
+      base,
+    ],
+    env,
+  );
+  return new Set(names.split('\0').filter((name) => name !== ''));
+}
+
+/**
  * The commit a push's net change starts from, by id: the merge base of the
  * pushed tip and the remote's old commit when this clone has that commit
  * (`remoteSha`, which the caller passes as null when it does not, for a new
@@ -358,11 +415,9 @@ export function netAddedPaths(base, tip, env) {
  * `remoteSha` itself, which is what every push to `main` is. When git finds no
  * common ancestor (exit 1, no output) the base is the empty tree, so every file
  * of the tip counts as added. Any other git failure, such as a remote with no
- * main here, is a GitError: unlike private-content.mjs's `resetBase`, which
- * returns '' because its answer is only advice, this one decides what is
- * checked, so it fails closed. It picks the same refs as `resetBase`; the
- * choice is copied, not shared: `resetBase` is private to private-content.mjs,
- * which imports this module, so importing it back would make a cycle.
+ * main here, is a GitError: the answer decides what is checked, so it fails
+ * closed. private-content.mjs also takes the id its remedy resets to from
+ * here, and maps EMPTY_TREE to "no id".
  *
  * Why the merge base and not the remote's old tip itself, when the remote has
  * moved on: the tip would list the files the remote deleted since the branch

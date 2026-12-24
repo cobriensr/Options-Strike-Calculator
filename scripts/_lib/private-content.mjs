@@ -106,14 +106,17 @@
  *    ref the base is the merge base with `<remote>/main`, and when the
  *    histories share nothing, the empty tree.
  * A file that is only modified is on neither list, so a tracked file that a
- * rule matches can still change. A push with no new commits publishes no new
- * content and gets no rule C finding. A failure of rule C's git calls, in a
- * temporary folder or in an answer it cannot read, refuses the push and says
- * so. The finding is printed as `<short sha> <file>  rule C: ignored by
- * <.gitignore> (<pattern>)`; the remedy first keeps the file private (take it
- * out of the commits), then, by kind of rule, says to opt it in with a `!`
- * rule in the same push, or, where a folder above it is excluded and no `!`
- * rule can reach it, to move it or rewrite the rules.
+ * rule matches can still change. A name that a commit adds but the base already
+ * holds (a tracked file that the push deletes and adds back) is dropped before
+ * the rules are asked, for the same reason. A push with no new commits
+ * publishes no new content and gets no rule C finding. A failure of rule C's
+ * git calls, in a temporary folder or in an answer it cannot read, refuses the
+ * push and says so. The finding is printed as `<short sha> <file>  rule C:
+ * ignored by <.gitignore> (<pattern>)`; the remedy first keeps the file private
+ * (take it out of the commits), then, by kind of rule, says to opt it in with a
+ * `!` rule in the same push, or, where a folder above it is excluded and no `!`
+ * rule can reach it, to move it or rewrite the rules. The reset it advises
+ * starts from the same base as the net check (`netBase`).
  *
  * Limits. A clean pass is not more than this:
  *  - Prompt, task and tool-use ids are not checked: they name no file on disk.
@@ -165,6 +168,11 @@
  *    against the merge base with `<remote>/main` (netBase). So a file that is
  *    public on `<remote>/<other>` and that a rule matches shows as net-added,
  *    and is refused. It errs toward refusing.
+ *  - A new ref, or a remote commit this clone has not fetched, pushed to a
+ *    remote that has tracking refs but no `<remote>/main`: netBase finds no base
+ *    to compare with, so the push is refused with "the check failed: ... Not a
+ *    valid object name" and no remedy. Before rule C that push was scanned. A
+ *    fetch that brings in `<remote>/main` clears it.
  *
  * Node builtins, git-run.mjs and ignored-adds.mjs only: the hook runs this in
  * worktrees with no node_modules, and the push scan from a temporary copy of
@@ -175,7 +183,13 @@ import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git, GitError, hasCommit } from './git-run.mjs';
-import { ignoredPaths, netAddedPaths, netBase } from './ignored-adds.mjs';
+import {
+  basePaths,
+  EMPTY_TREE,
+  ignoredPaths,
+  netAddedPaths,
+  netBase,
+} from './ignored-adds.mjs';
 
 /** How many findings a block lists before it says how many more there were. */
 const MAX_SHOWN = 50;
@@ -856,24 +870,6 @@ function remoteProblem(remote) {
   return undefined;
 }
 
-/**
- * The commit the push starts from, by id, for the remedy: the merge base of
- * the pushed tip and the remote's old commit when that commit is here, else of
- * the tip and the remote's main. '' when git cannot say (no such ref, no common
- * ancestor): the remedy is advice, so that never hides the findings.
- */
-function resetBase(remote, localSha, remoteSha, remoteHere) {
-  const other = remoteHere ? remoteSha : `refs/remotes/${remote}/main`;
-  try {
-    return git(['merge-base', localSha, other], process.env, {
-      okStatuses: [0, 1],
-    }).trim();
-  } catch (error) {
-    if (error instanceof GitError) return '';
-    throw error;
-  }
-}
-
 const MADE_UP = 'with made-up names and ids';
 
 const BRANCH_PREFIX = 'refs/heads/';
@@ -964,8 +960,9 @@ function ignoredAdvice(ignored) {
 
 /**
  * How to rewrite the commits: amend when only the last one is affected, else
- * reset to the commit the push starts from (`base`, by id; '' when git cannot
- * say) and commit again. A private value (rule A or B) is changed ahead of the
+ * reset to the commit the push starts from (`base`, by id; '' when the push
+ * shares no commit with the remote) and commit again. A private value (rule A
+ * or B) is changed ahead of the
  * commit, a rule C file is taken out of the index first.
  */
 function rewriteAdvice({ ignored, hasPrivate, tipOnly, base }) {
@@ -996,22 +993,16 @@ function rewriteAdvice({ ignored, hasPrivate, tipOnly, base }) {
   return `Change those commits before pushing: ${reset}, then ${remove}commit again${madeUp}${pushAgain}${notEnough}`;
 }
 
-/** What to change, for the findings of one ref. */
-function pushRemedy({
-  findings,
-  tip,
-  remote,
-  localRef,
-  localSha,
-  remoteSha,
-  remoteHere,
-}) {
+/**
+ * What to change, for the findings of one ref. `baseId` is the commit the push
+ * starts from, as `netBase` gave it: the empty tree stands for "no common
+ * commit", and the advice then names no id.
+ */
+function pushRemedy({ findings, tip, localRef, localSha, baseId }) {
   const step = checkoutStep(localRef, localSha);
   const ignored = findings.filter(({ rule }) => rule === 'C');
   const tipOnly = findings.every(({ sha }) => sha === tip);
-  const base = tipOnly
-    ? ''
-    : resetBase(remote, localSha, remoteSha, remoteHere);
+  const base = tipOnly || baseId === EMPTY_TREE ? '' : baseId;
   return `${step}${rewriteAdvice({
     ignored,
     hasPrivate: ignored.length < findings.length,
@@ -1077,9 +1068,16 @@ const maskedWith = (text, scanner) => maskedText(text, scanner.scanLine(text));
  * A modified file is on neither list, so a file that is public already can
  * change.
  *
+ * A name that a commit adds but `base` holds is no add: the file is tracked
+ * already, and the push deleted it and added it back. It is dropped before the
+ * rules are asked (`basePaths`, read only when a commit adds a name). A file
+ * that the base lacks stays, though a later commit deletes it again; so does a
+ * rename into an ignored path whose new name the base lacks. The net list needs
+ * no such filter: the base lacks every file on it.
+ *
  * One `ignoredPaths` call, over every candidate once, and none when there are
- * none. Throws what `netAddedPaths` and `ignoredPaths` throw: the caller must
- * refuse the push on any throw.
+ * none. Throws what `netAddedPaths`, `basePaths` and `ignoredPaths` throw: the
+ * caller must refuse the push on any throw.
  *
  * @param {object} push
  * @param {Map<string, string[]>} push.names `pushedNames` of the commits sent.
@@ -1090,7 +1088,11 @@ const maskedWith = (text, scanner) => maskedText(text, scanner.scanLine(text));
  */
 export function ruleCFindings({ names, tip, base, env, scanner }) {
   const netAdded = netAddedPaths(base, tip, env);
-  const candidates = [...new Set([...[...names.values()].flat(), ...netAdded])];
+  const added = [...new Set([...names.values()].flat())];
+  const held = added.length === 0 ? new Set() : basePaths(base, env);
+  const candidates = [
+    ...new Set([...added.filter((file) => !held.has(file)), ...netAdded]),
+  ];
   if (candidates.length === 0) return [];
   const hits = new Map(
     ignoredPaths(tip, candidates, env).map((hit) => [hit.path, hit]),
@@ -1118,10 +1120,13 @@ export function ruleCFindings({ names, tip, base, env, scanner }) {
 }
 
 /**
- * Rule C for one ref, with the base `netBase` gives. A failure of any kind
- * (a git call, a temporary folder that cannot be made, an answer it cannot
- * read) is rethrown naming rule C: the push is refused, and the reason says
- * which check could not run.
+ * Rule C for one ref, with the base `netBase` gives, which is also the commit
+ * the remedy resets to (`baseId`). A failure of any kind (a git call, a
+ * temporary folder that cannot be made, an answer it cannot read) is rethrown
+ * naming rule C: the push is refused before any remedy is built, and the
+ * reason says which check could not run.
+ *
+ * @returns {{ findings: object[], baseId: string }}
  */
 function pushRuleC({
   remote,
@@ -1133,13 +1138,22 @@ function pushRuleC({
   scanner,
 }) {
   try {
-    const base = netBase(
+    const baseId = netBase(
       remote,
       localSha,
       remoteHere ? remoteSha : null,
       process.env,
     );
-    return ruleCFindings({ names, tip, base, env: process.env, scanner });
+    return {
+      findings: ruleCFindings({
+        names,
+        tip,
+        base: baseId,
+        env: process.env,
+        scanner,
+      }),
+      baseId,
+    };
   } catch (error) {
     throw new Error(
       `rule C (a pushed file that .gitignore matches) could not be checked: ${messageOf(error)}`,
@@ -1191,33 +1205,30 @@ function scanPushedRef(remote, ref, scanner) {
     );
   }
   const [tip] = listed[0];
-  const findings = [
-    ...commits.flatMap(({ sha, message, diff }) =>
-      [
-        ...scanDiff(diff, scanner),
-        ...scanPaths(names.get(sha) ?? [], scanner),
-        ...scanLines(message, MESSAGE, MESSAGE, scanner),
-      ].map((finding) => ({ sha, ...finding })),
-    ),
-    ...pushRuleC({
-      remote,
-      localSha,
-      remoteSha,
-      remoteHere,
-      tip,
-      names,
-      scanner,
-    }),
-  ];
+  const privateFindings = commits.flatMap(({ sha, message, diff }) =>
+    [
+      ...scanDiff(diff, scanner),
+      ...scanPaths(names.get(sha) ?? [], scanner),
+      ...scanLines(message, MESSAGE, MESSAGE, scanner),
+    ].map((finding) => ({ sha, ...finding })),
+  );
+  const ruleC = pushRuleC({
+    remote,
+    localSha,
+    remoteSha,
+    remoteHere,
+    tip,
+    names,
+    scanner,
+  });
+  const findings = [...privateFindings, ...ruleC.findings];
   if (findings.length === 0) return [];
   const remedy = pushRemedy({
     findings,
     tip,
-    remote,
     localRef,
     localSha,
-    remoteSha,
-    remoteHere,
+    baseId: ruleC.baseId,
   });
   return [{ kind: 'findings', ref: remoteRef, findings, remedy }];
 }

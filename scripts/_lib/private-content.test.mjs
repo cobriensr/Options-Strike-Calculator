@@ -42,7 +42,12 @@ import {
   vi,
 } from 'vitest';
 import { GitError } from './git-run.mjs';
-import { ignoredPaths, netAddedPaths, netBase } from './ignored-adds.mjs';
+import {
+  basePaths,
+  ignoredPaths,
+  netAddedPaths,
+  netBase,
+} from './ignored-adds.mjs';
 import {
   createScanner,
   main,
@@ -117,11 +122,13 @@ beforeEach(() => {
   homedir.mockReturnValue(home);
   userInfo.mockReturnValue({ username: NAME });
   spawnSync.mockReset();
-  // Rule C's answers: no ignore rule matches, nothing is net-added, and the
-  // push starts from BASE_OF_PUSH. A case that needs another answer sets it.
+  // Rule C's answers: no ignore rule matches, nothing is net-added, the base
+  // holds no path, and the push starts from BASE (also what the remedy resets
+  // to). A case that needs another answer sets it.
   ignoredPaths.mockReset().mockReturnValue([]);
   netAddedPaths.mockReset().mockReturnValue([]);
-  netBase.mockReset().mockReturnValue(BASE_OF_PUSH);
+  basePaths.mockReset().mockReturnValue(new Set());
+  netBase.mockReset().mockReturnValue(BASE);
   readdirSync.mockClear();
   readFileSync.mockReset();
   // The one fd 0 a test may read is the stdin it gave (setStdin below): a real
@@ -1048,8 +1055,8 @@ const BASE = sha('3');
 const PARENT_A = sha('4');
 const PARENT_B = sha('5');
 const PARENT_C = sha('6');
-/** What the mocked `netBase` answers: the commit the push's net change starts from. */
-const BASE_OF_PUSH = sha('e');
+/** git's id for the empty tree: what `netBase` answers when nothing is shared. */
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 const refLine = (localRef, localSha, remoteRef, remoteSha) =>
   `${localRef} ${localSha} ${remoteRef} ${remoteSha}`;
@@ -1335,7 +1342,6 @@ describe('scanPush and main --push, with the git calls mocked', () => {
     listed = [[TIP, PARENT_A]],
     log = listed.map(([id]) => logRecord(id, 'clean\n')).join(''),
     names = '',
-    mergeBase = BASE,
     checkedOut = 'refs/heads/main',
     symbolicRefBroken = false,
     notCommits = [],
@@ -1368,15 +1374,6 @@ describe('scanPush and main --push, with the git calls mocked', () => {
       }
       if (args.includes('rev-list')) {
         return done(listed.map((ids) => `${ids.join(' ')}\n`).join(''));
-      }
-      if (args[0] === 'merge-base') {
-        return mergeBase === null
-          ? {
-              status: 128,
-              stdout: '',
-              stderr: 'fatal: Not a valid object name',
-            }
-          : done(`${mergeBase}\n`);
       }
       if (args.includes('--name-only')) return done(names);
       if (args.includes('log')) return done(log);
@@ -1822,7 +1819,7 @@ describe('scanPush and main --push, with the git calls mocked', () => {
       [PARENT_A, BASE],
     ];
 
-    it('says to amend when only the last commit is affected, and asks for no base', () => {
+    it('says to amend when only the last commit is affected', () => {
       answerGit({
         listed: TWO_COMMITS,
         log: LEAK_IN_TIP + logRecord(PARENT_A, 'clean\n'),
@@ -1832,7 +1829,6 @@ describe('scanPush and main --push, with the git calls mocked', () => {
 
       expect(block.remedy).toContain('git commit --amend');
       expect(block.remedy).not.toContain('reset');
-      expect(callsTo('merge-base')).toHaveLength(0);
     });
 
     it('says to reset, not to amend, when the last commit and an older one are both affected', () => {
@@ -1841,7 +1837,6 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         log:
           logRecord(TIP, `leak /home/${NAME}/x\n`) +
           logRecord(PARENT_A, `leak /home/${NAME}/y\n`),
-        mergeBase: BASE,
       });
 
       const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
@@ -1857,7 +1852,6 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         log:
           logRecord(TIP, 'clean\n') +
           logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
-        mergeBase: BASE,
       });
 
       const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
@@ -1866,48 +1860,54 @@ describe('scanPush and main --push, with the git calls mocked', () => {
       expect(block.remedy).not.toContain('origin/main');
     });
 
+    // The one base of the push, from `netBase`, serves rule C's net check and
+    // the remedy: no second merge-base call (the git mock answers none).
     it.each([
       [
         'an update of a remote ref whose commit is here, or a force push over one',
         UPDATE_MAIN,
         true,
-        ['merge-base', TIP, REMOTE_OLD],
+        REMOTE_OLD,
       ],
       [
         'a force push over a remote commit that was never fetched',
         UPDATE_MAIN,
         false,
-        ['merge-base', TIP, 'refs/remotes/origin/main'],
+        null,
       ],
-      [
-        'a new ref',
-        NEW_BRANCH,
-        true,
-        ['merge-base', TIP, 'refs/remotes/origin/main'],
-      ],
-    ])('finds the base for %s', (_label, stdin, remoteHere, expectedCall) => {
+      ['a new ref', NEW_BRANCH, true, null],
+    ])(
+      'takes the base from netBase for %s',
+      (_label, stdin, remoteHere, expectedRemote) => {
+        answerGit({
+          remoteHere,
+          listed: TWO_COMMITS,
+          log:
+            logRecord(TIP, 'clean\n') +
+            logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
+        });
+
+        const [block] = scanPush('origin', stdin, createScanner());
+
+        expect(netBase).toHaveBeenCalledTimes(1);
+        expect(netBase).toHaveBeenCalledWith(
+          'origin',
+          TIP,
+          expectedRemote,
+          process.env,
+        );
+        expect(callsTo('merge-base')).toHaveLength(0);
+        expect(block.remedy).toContain(`git reset --soft ${BASE}`);
+      },
+    );
+
+    it('still reports the findings, with a remedy that names no id, when the histories share nothing', () => {
+      netBase.mockReturnValue(EMPTY_TREE);
       answerGit({
-        remoteHere,
         listed: TWO_COMMITS,
         log:
           logRecord(TIP, 'clean\n') +
           logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
-        mergeBase: BASE,
-      });
-
-      const [block] = scanPush('origin', stdin, createScanner());
-
-      expect(callsTo('merge-base')).toEqual([expectedCall]);
-      expect(block.remedy).toContain(`git reset --soft ${BASE}`);
-    });
-
-    it('still reports the findings, with a remedy that names no id, when there is no merge base', () => {
-      answerGit({
-        listed: TWO_COMMITS,
-        log:
-          logRecord(TIP, 'clean\n') +
-          logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
-        mergeBase: null,
       });
 
       const [block] = scanPush('origin', UPDATE_MAIN, createScanner());
@@ -1915,6 +1915,21 @@ describe('scanPush and main --push, with the git calls mocked', () => {
       expect(block.findings).toHaveLength(1);
       expect(block.remedy).toContain('git reset --soft');
       expect(block.remedy).not.toMatch(/[0-9a-f]{40}/);
+      expect(block.remedy).not.toContain(EMPTY_TREE);
+    });
+
+    it('refuses the push, naming rule C, when netBase fails, though only rule A has a finding', () => {
+      netBase.mockImplementation(() => {
+        throw new GitError(['merge-base'], 'fatal: Not a valid object name');
+      });
+      answerGit({ log: LEAK_IN_TIP });
+      setStdin(UPDATE_MAIN);
+
+      expect(main(['--push', 'origin'])).toBe(1);
+      expect(written()).toContain('push blocked, the check failed');
+      expect(written()).toContain('rule C');
+      expect(written()).toContain('Not a valid object name');
+      expect(written()).not.toContain('git commit --amend');
     });
 
     describe('which commits the advice acts on', () => {
@@ -1970,7 +1985,8 @@ describe('scanPush and main --push, with the git calls mocked', () => {
       );
 
       it('gives the check-out step before the reset advice that has no base id, too', () => {
-        answerGit({ ...RESET, mergeBase: null });
+        netBase.mockReturnValue(EMPTY_TREE);
+        answerGit({ ...RESET });
 
         const [block] = scanPush('origin', PUSH_TOPIC, createScanner());
 
@@ -2111,11 +2127,7 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         REMOTE_OLD,
         process.env,
       );
-      expect(netAddedPaths).toHaveBeenCalledWith(
-        BASE_OF_PUSH,
-        TIP,
-        process.env,
-      );
+      expect(netAddedPaths).toHaveBeenCalledWith(BASE, TIP, process.env);
       expect(ignoredPaths).toHaveBeenCalledWith(TIP, [NAMED], process.env);
     });
 
@@ -2182,6 +2194,72 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         [PARENT_A, 'docs/tmp/b.md'],
         [TIP, 'docs/tmp/c.md'],
       ]);
+    });
+
+    // A tracked file under a rule that the push deletes and adds back is not
+    // an add: its net change is nothing (or a modification), which rule C
+    // passes. The base's paths tell it from a file that is new to the remote.
+    describe('a file that the base already holds', () => {
+      it('is dropped before the rules are asked, so a tracked file that the push deletes and adds back passes', () => {
+        answerGit({ names: nameRecord(TIP, NAMED) });
+        basePaths.mockReturnValue(new Set([NAMED]));
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        expect(blocks()).toEqual([]);
+        expect(basePaths).toHaveBeenCalledWith(BASE, process.env);
+        expect(ignoredPaths).not.toHaveBeenCalled();
+      });
+
+      it('leaves the other files of the push to the rules, in the one call', () => {
+        answerGit({
+          names: nameRecord(TIP, NAMED, 'docs/tmp/y.md', 'src/a.ts'),
+        });
+        basePaths.mockReturnValue(new Set([NAMED]));
+        ignoredPaths.mockReturnValue([ignoredHit('docs/tmp/y.md')]);
+
+        const block = blockOf();
+
+        expect(ignoredPaths).toHaveBeenCalledTimes(1);
+        expect(ignoredPaths).toHaveBeenCalledWith(
+          TIP,
+          ['docs/tmp/y.md', 'src/a.ts'],
+          process.env,
+        );
+        expect(block.findings.map(({ file }) => file)).toEqual([
+          'docs/tmp/y.md',
+        ]);
+      });
+
+      it('still refuses a file that the base lacks, which a commit adds and a later one deletes', () => {
+        answerGit({
+          listed: TWO_COMMITS,
+          names: nameRecord(PARENT_A, NAMED),
+        });
+        basePaths.mockReturnValue(new Set(['src/old.ts']));
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        const block = blockOf();
+
+        expect(block.findings.map(({ sha: id, file }) => [id, file])).toEqual([
+          [PARENT_A, NAMED],
+        ]);
+      });
+
+      it('is read only when a commit adds a file', () => {
+        answerGit({ names: '' });
+        netAddedPaths.mockReturnValue([NAMED]);
+        ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
+
+        expect(blockOf().findings).toHaveLength(1);
+        expect(basePaths).not.toHaveBeenCalled();
+      });
+
+      it('is not read when nothing is a candidate', () => {
+        answerGit({ names: '' });
+
+        expect(blocks()).toEqual([]);
+        expect(basePaths).not.toHaveBeenCalled();
+      });
     });
 
     it('reports a path once for each commit that adds it', () => {
@@ -2282,6 +2360,14 @@ describe('scanPush and main --push, with the git calls mocked', () => {
               throw new GitError(['diff'], 'fatal: bad revision');
             }),
           'fatal: bad revision',
+        ],
+        [
+          'a GitError from basePaths',
+          () =>
+            basePaths.mockImplementation(() => {
+              throw new GitError(['ls-tree'], 'fatal: not a tree object');
+            }),
+          'fatal: not a tree object',
         ],
       ];
 
@@ -2389,14 +2475,12 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         );
         expect(remedy).not.toContain(MADE_UP_WORDS);
         expect(remedy).not.toContain('reset');
-        expect(callsTo('merge-base')).toHaveLength(0);
       });
 
       it('says to reset to the merge base, remove the file from the index and commit again, when an older commit adds it', () => {
         answerGit({
           listed: TWO_COMMITS,
           names: nameRecord(PARENT_A, NAMED),
-          mergeBase: BASE,
         });
         ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
 
@@ -2416,15 +2500,19 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         answerGit({
           listed: TWO_COMMITS,
           names: nameRecord(PARENT_A, NAMED),
-          mergeBase: BASE,
         });
         ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
 
         const { remedy } = blockOf();
 
-        expect(callsTo('merge-base')).toEqual([
-          ['merge-base', TIP, REMOTE_OLD],
-        ]);
+        expect(netBase).toHaveBeenCalledTimes(1);
+        expect(netBase).toHaveBeenCalledWith(
+          'origin',
+          TIP,
+          REMOTE_OLD,
+          process.env,
+        );
+        expect(callsTo('merge-base')).toHaveLength(0);
         expect(remedy).toContain(`git reset --soft ${BASE}`);
         expect(remedy).not.toContain(REMOTE_OLD);
         expect(remedy).not.toContain('origin/main');
@@ -2447,11 +2535,11 @@ describe('scanPush and main --push, with the git calls mocked', () => {
         );
       });
 
-      it('still advises a reset, naming no id, when there is no merge base', () => {
+      it('still advises a reset, naming no id, when the histories share nothing', () => {
+        netBase.mockReturnValue(EMPTY_TREE);
         answerGit({
           listed: TWO_COMMITS,
           names: nameRecord(PARENT_A, NAMED),
-          mergeBase: null,
         });
         ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
 
@@ -2461,6 +2549,7 @@ describe('scanPush and main --push, with the git calls mocked', () => {
           `git reset --soft to the last commit the remote already has, then git rm --cached ${NAMED}`,
         );
         expect(remedy).not.toMatch(/[0-9a-f]{40}/);
+        expect(remedy).not.toContain(EMPTY_TREE);
       });
 
       it.each([
@@ -2572,7 +2661,6 @@ describe('scanPush and main --push, with the git calls mocked', () => {
           log:
             logRecord(TIP, 'clean\n') +
             logRecord(PARENT_A, `leak /home/${NAME}/x\n`),
-          mergeBase: BASE,
         });
         ignoredPaths.mockReturnValue([ignoredHit(NAMED)]);
 
@@ -2629,6 +2717,28 @@ describe('scanPush and main --push, with the git calls mocked', () => {
           }),
         ).toEqual([]);
         expect(ignoredPaths).not.toHaveBeenCalled();
+        expect(basePaths).not.toHaveBeenCalled();
+      });
+
+      it('ruleCFindings drops a name that the base it is given holds', () => {
+        basePaths.mockReturnValue(new Set(['docs/tmp/held.md']));
+        ignoredPaths.mockReturnValue([ignoredHit('docs/tmp/new.md')]);
+
+        const findings = ruleCFindings({
+          names: new Map([[PARENT_A, ['docs/tmp/held.md', 'docs/tmp/new.md']]]),
+          tip: TIP,
+          base: BASE,
+          env: process.env,
+          scanner: createScanner(),
+        });
+
+        expect(basePaths).toHaveBeenCalledWith(BASE, process.env);
+        expect(ignoredPaths).toHaveBeenCalledWith(
+          TIP,
+          ['docs/tmp/new.md'],
+          process.env,
+        );
+        expect(findings.map(({ file }) => file)).toEqual(['docs/tmp/new.md']);
       });
 
       it('ruleCFindings masks the path with the scanner it is given', () => {

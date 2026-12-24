@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { git as runGit, GitError } from './git-run.mjs';
-import { ignoredPaths } from './ignored-adds.mjs';
+import { basePaths, EMPTY_TREE, ignoredPaths } from './ignored-adds.mjs';
 import {
   cleanEnv,
   git,
@@ -105,6 +105,15 @@ function failure({ rev, env }) {
   }
   return { thrown, dir: madeFolder() };
 }
+
+describe('basePaths', () => {
+  it('answers the empty tree with no paths, without asking git', () => {
+    vi.mocked(runGit).mockClear();
+
+    expect(basePaths(EMPTY_TREE, {})).toEqual(new Set());
+    expect(runGit).not.toHaveBeenCalled();
+  });
+});
 
 describe('ignoredPaths failures', () => {
   afterEach(() => {
