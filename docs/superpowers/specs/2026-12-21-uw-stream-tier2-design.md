@@ -468,7 +468,7 @@ pool acquire, one explicit `conn.transaction()`, and one multi-row `INSERT … V
 up to `MAX_INSERT_PARAMS` (30,000) parameters. A normal flush of 500 rows is one chunk. Its round trips:
 
 1. `BEGIN`.
-2. Parse/Describe: the SQL text differs for every row count, and a statement over 15 KB
+2. Parse/Describe: the SQL text differs for every row count, and a statement over 15 KiB
    (`max_cacheable_statement_size`, asyncpg 0.32.0) is never cached. 500 option_trades rows are 56 KB.
 3. Bind/Execute/Sync.
 4. `COMMIT`.
@@ -574,10 +574,12 @@ Percentiles run over the minutes.
   statement is prepared.
 - **Round trips, as built.** A flush whose cached statement is small goes from 4 round trips (`BEGIN`,
   Bind/Execute, `COMMIT`, reset) to 1 (Bind/Execute) on a cache hit; a miss goes from 5 to 2 (Parse/Describe and
-  Bind/Execute remain; a Close for an evicted statement adds one before and after). A statement over 15 KiB goes
-  from 5 (`BEGIN`, Parse/Describe, Bind/Execute, `COMMIT`, reset) to 4: only the reset goes. A typical (285-row
-  mean) `option_trades` flush is over 15 KiB (56 KB for 500 rows), so Step 3's fixed-text statements are what
-  bring the big flushes down.
+  Bind/Execute remain). A statement over 15 KiB goes from 5 (`BEGIN`, Parse/Describe, Bind/Execute, `COMMIT`,
+  reset) to 4: only the reset goes. A Close for an evicted or expired statement adds one round trip to the before
+  and the after count of a miss, small or over 15 KiB (a small miss goes 6 to 3, a statement over 15 KiB 6 to 5),
+  because asyncpg's `_get_statement` runs `_cleanup_stmts` after it prepares any new statement, named or not; a
+  cache hit prepares nothing and sends no Close. A typical (285-row mean) `option_trades` flush is over 15 KiB
+  (56 KB for 500 rows), so Step 3's fixed-text statements are what bring the big flushes down.
 
 ### P4: step 3 (only past the bar): one fixed statement per table
 
