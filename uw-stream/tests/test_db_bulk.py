@@ -483,7 +483,7 @@ class TestBulkInsertReturnsParsedCount:
 
 
 # ----------------------------------------------------------------------
-# One statement runs on its own; several chunks keep one transaction
+# A small one-chunk statement runs on its own; every other batch keeps its transaction
 # (spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md, P4 step 2)
 # ----------------------------------------------------------------------
 
@@ -499,55 +499,126 @@ def _statements(steps: list[tuple]) -> list[str]:
     return [step[0] for step in steps]
 
 
+def _executed_sql(steps: list[tuple]) -> list[str]:
+    """The text of each statement a double ran, in order."""
+    return [step[1] for step in steps if step[0] == "execute"]
+
+
+def _suffix_for_sql_of(length: int, rows: list[tuple[int, int]]) -> str:
+    """The suffix that makes the one INSERT of ``rows`` into ``t`` exactly ``length``
+    characters long. The builder joins a suffix with one space."""
+    bare_sql, _ = _build_multi_row_insert("t", _FLUSH_COLS, rows)
+    suffix = "x" * (length - len(bare_sql) - 1)
+    sql, _ = _build_multi_row_insert("t", _FLUSH_COLS, rows, suffix=suffix)
+    assert len(sql) == length
+    return suffix
+
+
 class TestFlushTransaction:
-    """A batch that is one chunk runs its one INSERT bare; a batch of several chunks
-    runs them in one transaction, so it commits whole or not at all.
+    """A batch that is one chunk and whose INSERT asyncpg will name and cache (at most
+    ``db.MAX_CACHEABLE_STATEMENT_SIZE`` characters) runs bare. Every other batch, one
+    chunk or several, runs in one transaction, so it commits whole or not at all.
 
     A single statement is atomic by itself, and the bare path saves the ``BEGIN`` and
-    ``COMMIT`` round trips (about 20 ms each to Neon). ``_periscope_conn``'s double logs
-    a transaction's ``("begin",)`` and ``("end", exc_type)`` and each statement in order:
-    ``("end", None)`` is a COMMIT, and an exit with an error is a ROLLBACK, as asyncpg's
-    ``Transaction.__aexit__`` does. Its header script is unused here.
+    ``COMMIT`` round trips (about 20 ms each to Neon). A longer statement is prepared
+    unnamed, and under Neon's transaction-mode pooler an unnamed statement's Bind can
+    reach a different server connection than its Parse unless a transaction holds the
+    connection. ``_periscope_conn``'s double logs a transaction's ``("begin",)`` and
+    ``("end", exc_type)`` and each statement in order: ``("end", None)`` is a COMMIT, and
+    an exit with an error is a ROLLBACK, as asyncpg's ``Transaction.__aexit__`` does. Its
+    header script is unused here.
     """
 
     @pytest.mark.asyncio
-    async def test_one_chunk_batch_runs_without_a_transaction(self):
+    async def test_a_small_one_chunk_batch_runs_without_a_transaction(self):
+        conn, pool, steps = _periscope_conn(execute=["INSERT 0 20"])
+
+        with patch("db.get_pool", return_value=pool):
+            result = await bulk_insert_ignore_conflict(
+                table="t", columns=_FLUSH_COLS, rows=_flush_rows(20), conflict_cols=["a"]
+            )
+
+        assert result == 20
+        assert _statements(steps) == ["execute"]
+        assert len(_executed_sql(steps)[0]) <= db.MAX_CACHEABLE_STATEMENT_SIZE
+        conn.transaction.assert_not_called()
+        assert pool.acquire.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_one_chunk_statement_at_the_cacheable_limit_runs_without_a_transaction(self):
+        rows = _flush_rows(3)
+        suffix = _suffix_for_sql_of(db.MAX_CACHEABLE_STATEMENT_SIZE, rows)
+        conn, pool, steps = _periscope_conn(execute=["INSERT 0 3"])
+
+        with patch("db.get_pool", return_value=pool):
+            result = await db._insert_chunks_with_retry("label", "t", _FLUSH_COLS, rows, suffix)
+
+        assert result == 3
+        assert len(_executed_sql(steps)[0]) == db.MAX_CACHEABLE_STATEMENT_SIZE
+        assert _statements(steps) == ["execute"]
+        conn.transaction.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_one_chunk_statement_one_character_over_the_limit_runs_in_a_transaction(self):
+        rows = _flush_rows(3)
+        suffix = _suffix_for_sql_of(db.MAX_CACHEABLE_STATEMENT_SIZE + 1, rows)
+        conn, pool, steps = _periscope_conn(execute=["INSERT 0 3"])
+
+        with patch("db.get_pool", return_value=pool):
+            result = await db._insert_chunks_with_retry("label", "t", _FLUSH_COLS, rows, suffix)
+
+        assert result == 3
+        assert len(_executed_sql(steps)[0]) == db.MAX_CACHEABLE_STATEMENT_SIZE + 1
+        assert _statements(steps) == ["begin", "execute", "end"]
+        assert steps[-1] == ("end", None)
+        assert conn.transaction.call_count == 1
+        assert pool.acquire.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_realistic_flush_over_the_cacheable_size_keeps_its_transaction(self):
+        """500 rows x 10 columns is one chunk (5,000 parameters) but a 30 KB-plus INSERT,
+        the size of a real option_trades flush, which asyncpg prepares unnamed."""
+        columns = [f"c{i}" for i in range(10)]
+        rows = [tuple(range(i, i + 10)) for i in range(500)]
         conn, pool, steps = _periscope_conn(execute=["INSERT 0 500"])
 
         with patch("db.get_pool", return_value=pool):
             result = await bulk_insert_ignore_conflict(
-                table="t", columns=_FLUSH_COLS, rows=_flush_rows(500), conflict_cols=["a"]
+                table="t", columns=columns, rows=rows, conflict_cols=["c0"]
             )
 
         assert result == 500
-        assert _statements(steps) == ["execute"]
-        conn.transaction.assert_not_called()
-        assert pool.acquire.call_count == 1
+        assert len(_executed_sql(steps)[0]) > 2 * db.MAX_CACHEABLE_STATEMENT_SIZE
+        assert _statements(steps) == ["begin", "execute", "end"]
+        assert steps[-1] == ("end", None)
+        assert conn.transaction.call_count == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("count", "statuses", "expected_steps"),
         [
+            pytest.param(2, ["INSERT 0 2"], ["execute"], id="exactly-one-chunk-is-bare"),
             pytest.param(
-                _ROWS_PER_CHUNK, ["INSERT 0 15000"], ["execute"], id="exactly-one-chunk-is-bare"
-            ),
-            pytest.param(
-                _ROWS_PER_CHUNK + 1,
-                ["INSERT 0 15000", "INSERT 0 1"],
+                3,
+                ["INSERT 0 2", "INSERT 0 1"],
                 ["begin", "execute", "execute", "end"],
                 id="one-row-more-is-two-chunks-in-a-transaction",
             ),
         ],
     )
     async def test_the_edge_between_one_chunk_and_two(self, count, statuses, expected_steps):
+        """With the chunk size cut to 2 rows x 2 columns, every statement here is tiny, so
+        only the chunk count decides: one chunk bare, two chunks in a transaction even
+        though each statement alone would be small enough to run bare."""
         _conn, pool, steps = _periscope_conn(execute=statuses)
 
-        with patch("db.get_pool", return_value=pool):
+        with patch("db.get_pool", return_value=pool), patch("db.MAX_INSERT_PARAMS", 4):
             result = await bulk_insert_ignore_conflict(
                 table="t", columns=_FLUSH_COLS, rows=_flush_rows(count), conflict_cols=["a"]
             )
 
         assert result == count
+        assert all(len(sql) <= db.MAX_CACHEABLE_STATEMENT_SIZE for sql in _executed_sql(steps))
         assert _statements(steps) == expected_steps
 
     @pytest.mark.asyncio

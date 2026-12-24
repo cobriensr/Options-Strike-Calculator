@@ -455,6 +455,13 @@ async def _with_db_retry[T](
 # bigger gets sliced into multiple round-trips by `_chunked_rows`.
 MAX_INSERT_PARAMS = 30000
 
+# The longest statement text, in characters, that asyncpg prepares as a NAMED, cached
+# statement; a longer one is prepared unnamed. This is asyncpg 0.32.0's own default,
+# passed to the pool explicitly in `init_pool` so the pool and
+# `_insert_chunks_with_retry`'s gate read one number. Never 0: asyncpg reads 0 as "no
+# limit", which the gate's plain `<=` does not mirror.
+MAX_CACHEABLE_STATEMENT_SIZE = 15 * 1024
+
 
 def _build_multi_row_insert(
     table: str,
@@ -736,6 +743,10 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
         # docs/superpowers/specs/2026-11-16-uw-stream-pool-floor.md.
         #
         # reset is a no-op, so a release costs no round trip: see _no_reset.
+        #
+        # max_cacheable_statement_size is asyncpg's own default, passed so that
+        # _insert_chunks_with_retry reads the same number when it decides whether a
+        # statement is one asyncpg will name (a statement over it is prepared unnamed).
         pool = await asyncpg.create_pool(
             dsn=settings.database_url,
             min_size=0,
@@ -743,6 +754,7 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
             command_timeout=30,
             init=_init_connection,
             reset=_no_reset,
+            max_cacheable_statement_size=MAX_CACHEABLE_STATEMENT_SIZE,
         )
         # fetch() reads the pool through get_pool(), so _pool is set before the check.
         _pool = pool
@@ -955,14 +967,32 @@ async def _insert_chunks_with_retry(
 ) -> int:
     """Write ``rows`` as chunked multi-row INSERTs, all of them or none.
 
-    A batch that is one chunk (a normal flush) runs its one INSERT on the
-    acquired connection with no explicit transaction: a single statement is
-    atomic by itself, and skipping ``BEGIN`` and ``COMMIT`` saves two round
-    trips to Neon. A batch of several chunks runs them in one explicit
-    transaction, so a chunk-mid failure rolls the whole batch back, keeping
-    semantics tight if a malformed payload sneaks past a handler's
-    ``_transform`` validator. No rows make no chunks and take the transaction
-    path, as they always did; the public helpers return before that.
+    A batch that is one chunk whose INSERT asyncpg will name and cache, its text
+    at most ``MAX_CACHEABLE_STATEMENT_SIZE`` characters, runs on the acquired
+    connection with no explicit transaction. A single statement is atomic by
+    itself, and skipping ``BEGIN`` and ``COMMIT`` saves two round trips to Neon
+    (about 20 ms each). Every other batch runs in one explicit transaction: a
+    batch of several chunks, so a chunk-mid failure rolls the whole batch back
+    (keeping semantics tight if a malformed payload sneaks past a handler's
+    ``_transform`` validator), and a one-chunk statement over the limit, for the
+    reason below. No rows make no chunks and take the transaction path, as they
+    always did; the public helpers return before that.
+
+    Why only a named statement runs bare: ``DATABASE_URL`` is Neon's pooler
+    (PgBouncer, ``pool_mode=transaction``), which hands the client a server
+    connection only while a transaction is open or a statement is running, and
+    may pick another one at each Sync that leaves the client idle. asyncpg
+    prepares a statement over the limit unnamed, as Parse + Describe + Flush
+    with no Sync. Between that Parse and its Bind it can send a Close + Sync
+    (``_cleanup_stmts``, for cached statements that expired after 300 s) or an
+    introspection Sync. Outside a transaction the pooler may then route the
+    Bind to a different server connection, where the unnamed statement does not
+    exist: error 26000, not transient, and the batch is lost. Inside
+    ``conn.transaction()`` the server connection stays the same until the
+    ``COMMIT``. A named statement is one the pooler tracks
+    (``max_prepared_statements``) and prepares again wherever it is sent. Owner
+    decision 2026-12-23; spec:
+    docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md, P4 step 2.
 
     Wrapped in ``_with_db_retry`` so a transient Neon-side connection
     tear-down (scale-down, restart, admin terminate) absorbs into a
@@ -971,23 +1001,31 @@ async def _insert_chunks_with_retry(
 
     Returns the summed row counts from asyncpg's ``"INSERT 0 N"`` status.
     """
-    # Materialized once, so "is this one chunk?" is decided without consuming the
-    # generator twice.
-    chunks = list(_chunked_rows(rows, len(columns)))
+    # Every statement is built here, once, before the gate below reads the one
+    # statement's length.
+    statements = [
+        _build_multi_row_insert(table, columns, chunk, suffix=suffix)
+        for chunk in _chunked_rows(rows, len(columns))
+    ]
+    # The test asyncpg 0.32.0 applies in Connection._get_statement (connection.py,
+    # `use_cache`): a statement is named and cached when the statement cache is on
+    # (statement_cache_size, left at its default of 100) and
+    # `len(query) <= max_cacheable_statement_size`, the length of the str in
+    # characters. init_pool passes that size from the same constant.
+    run_bare = len(statements) == 1 and len(statements[0][0]) <= MAX_CACHEABLE_STATEMENT_SIZE
 
-    async def _insert_chunk(conn: asyncpg.Connection, chunk: Sequence[tuple[Any, ...]]) -> int:
-        sql, flat_params = _build_multi_row_insert(table, columns, chunk, suffix=suffix)
+    async def _execute(conn: asyncpg.Connection, sql: str, flat_params: list) -> int:
         return parse_insert_status(await conn.execute(sql, *flat_params))
 
     async def _attempt() -> int:
         pool = get_pool()
         async with pool.acquire() as conn:
-            if len(chunks) == 1:
-                return await _insert_chunk(conn, chunks[0])
+            if run_bare:
+                return await _execute(conn, *statements[0])
             total_inserted = 0
             async with conn.transaction():
-                for chunk in chunks:
-                    total_inserted += await _insert_chunk(conn, chunk)
+                for sql, flat_params in statements:
+                    total_inserted += await _execute(conn, sql, flat_params)
             return total_inserted
 
     return await _with_db_retry(label, _attempt)

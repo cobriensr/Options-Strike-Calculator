@@ -533,9 +533,11 @@ Percentiles run over the minutes.
   under both.
 - **The max proxy goes the other way.** Every handler's `flush_max_s` 95th percentile is over 250 ms, except
   `futures_blocks` and `periscope`. By Task 9 Step 2, that split goes to the owner if it survives Step 2.
-- **Not a decision, a projection.** Step 2 removes 3 round trips, about 60 ms a flush, which would put
-  `option_trades` near 240 ms and about 14% of a minute. The bar is applied to the measurement after Step 2,
-  not to this projection.
+- **Not a decision, a projection.** A typical `option_trades` flush (285 rows, about 32 KB at 56 KB for 500 rows)
+  is over 15 KiB, so Step 2 removes one round trip from it (the reset, about 20 ms a flush; the transaction
+  stays, see "P4: step 2"), which would put
+  `option_trades` near 285 ms and about 16% of a minute: still over the bar. A flush of at most 15 KiB loses
+  three round trips, about 60 ms. The bar is applied to the measurement after Step 2, not to this projection.
 - **One stall minute:** 08:44 CT had event-loop lag of 2.9 s and 9 of the pool's 10 connections in use.
   `option_trades` logged one 5.2 s flush that minute, and its share reached 116%: its flushes overlap, so a
   share can pass 100%. No hold or split line was logged. Every other minute was ordinary.
@@ -548,12 +550,32 @@ Percentiles run over the minutes.
   `pg_advisory_lock(`, `pg_try_advisory_lock(`, `add_listener(`, `.cursor(`, `set_config(`, or a SQL string
   literal that starts with `SET `, `LISTEN ` or `DECLARE ` (a regex on the opening quote, so `DO UPDATE SET` and
   docstrings do not match). The scan must pass on today's tree.
-- **No transaction for one statement.** In `_insert_chunks_with_retry`, a batch that is one chunk runs its one
-  statement without `conn.transaction()`: a single statement is atomic on its own. Batches of several chunks
-  keep the transaction, so they stay all-or-nothing. Under the pooler this is safe: asyncpg 0.32.0 sends Parse
-  with a Flush, not a Sync (`_prepare_and_describe` in `asyncpg/protocol/coreproto.pyx`), so an unnamed
-  statement's Parse and Bind stay on one server connection.
-- Together these take a normal flush from 5 round trips to 2.
+- **No transaction for one statement that asyncpg names.** In `_insert_chunks_with_retry`, a batch that is one
+  chunk **and** whose INSERT text is at most `max_cacheable_statement_size` (15 KiB, asyncpg 0.32.0's default,
+  passed to `create_pool` from the same constant, `MAX_CACHEABLE_STATEMENT_SIZE`, that the gate reads) runs its one
+  statement without `conn.transaction()`: a single statement is atomic on its own. The gate mirrors asyncpg's own
+  test in `Connection._get_statement` (`len(query) <= max_cacheable_statement_size`, the length of the str in
+  characters). Batches of several chunks keep the transaction, so they stay all-or-nothing, and so does a
+  one-chunk statement over the size.
+- **This is safe only for a statement asyncpg names.** A statement over the size is prepared unnamed, as Parse +
+  Describe + Flush with no Sync (`_prepare_and_describe` in `asyncpg/protocol/coreproto.pyx`). Between that Parse
+  and the Bind, asyncpg can send a Close + Sync (`_cleanup_stmts`, for cached statements 300 s after they were
+  created) or an introspection Sync. Outside a transaction the ReadyForQuery after that Sync is idle, so Neon's
+  pooler (PgBouncer, `pool_mode=transaction`) may send the Bind to a different server connection: error 26000,
+  which is not transient, so the batch is lost, or 08P01. Inside `conn.transaction()` the ReadyForQuery is "in
+  transaction" and the server connection stays linked until the `COMMIT`. A named statement is one the pooler
+  tracks (Neon's `max_prepared_statements` is 1000) and prepares again wherever it sends it. The first version of
+  this bullet said "Parse with a Flush, not a Sync, so an unnamed statement's Parse and Bind stay on one server
+  connection", which holds only until one of those Syncs; the review of `f77587fca` found it and a verifier
+  confirmed it against asyncpg 0.32.0, PgBouncer and Neon's docs.
+- **Owner decision, 2026-12-23 ("Bare only when small"):** a one-chunk batch skips `conn.transaction()` only when
+  its statement is within `max_cacheable_statement_size`; a bigger one-chunk statement keeps `BEGIN` and `COMMIT`;
+  a batch of several chunks keeps the transaction. The no-reset half is unaffected: it does not depend on how a
+  statement is prepared.
+- **Round trips, as built.** A flush whose cached statement is small goes from 4 round trips (`BEGIN`,
+  Bind/Execute, `COMMIT`, reset) to 1 (Bind/Execute). A statement over 15 KiB goes from 5 (`BEGIN`,
+  Parse/Describe, Bind/Execute, `COMMIT`, reset) to 4: only the reset goes. Most `option_trades` flushes are over
+  15 KiB (56 KB for 500 rows), so Step 3's fixed-text statements are what bring the big flushes down.
 
 ### P4: step 3 (only past the bar): one fixed statement per table
 
@@ -654,8 +676,9 @@ premises; the owner chose the recommended replacement for each:
   It is limited to half the run's page budget, pages oldest first, and takes only roots whose measured page cost
   fits. Every option measures first.
 - P4 Step 3 keeps VALUES for any table with an array column.
-- P4 Step 2 ships without waiting for the measurement: it removes three round trips with no change to what is
-  written.
+- P4 Step 2 ships without waiting for the measurement: it removes the reset round trip from every flush, and
+  `BEGIN` and `COMMIT` from a one-chunk statement of at most 15 KiB, with no change to what is written (owner,
+  2026-12-23: a one-chunk statement over 15 KiB keeps its transaction).
 
 ## Out of scope
 

@@ -98,11 +98,11 @@ async def test_pool_size_supports_handler_count():
 @pytest.mark.asyncio
 async def test_pool_is_created_with_a_no_op_reset():
     """asyncpg's default reset costs one round trip to Neon on every release (about
-    20 ms, a third of a one-chunk flush's). The pool is made with ``reset=`` the no-op
+    20 ms, a fifth of a one-chunk flush's five). The pool is made with ``reset=`` the no-op
     ``db._no_reset``: asyncpg still rolls back an open transaction before it calls the
     reset, and ``tests/test_no_session_state.py`` pins that nothing in ``src/`` leaves
-    session state for a reset to clear (spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md,
-    P4 step 2).
+    session state for a reset to clear (spec: docs/superpowers/specs/
+    2026-12-21-uw-stream-tier2-design.md, P4 step 2).
     """
     create_pool_mock = AsyncMock(return_value=_fake_pool())
 
@@ -110,6 +110,27 @@ async def test_pool_is_created_with_a_no_op_reset():
         await db.init_pool(stop=asyncio.Event())
 
     assert create_pool_mock.await_args.kwargs["reset"] is db._no_reset
+
+
+@pytest.mark.asyncio
+async def test_pool_is_created_with_the_size_limit_the_flush_gate_reads():
+    """``_insert_chunks_with_retry`` runs a one-chunk INSERT without a transaction only
+    when asyncpg will name and cache it, which is when its text is at most
+    ``max_cacheable_statement_size`` characters. The pool is told that size from the
+    one constant the gate reads, so the two cannot drift apart."""
+    create_pool_mock = AsyncMock(return_value=_fake_pool())
+
+    with patch("db.asyncpg.create_pool", create_pool_mock), patch("db.fetch", AsyncMock()):
+        await db.init_pool(stop=asyncio.Event())
+
+    kwargs = create_pool_mock.await_args.kwargs
+    assert kwargs["max_cacheable_statement_size"] == db.MAX_CACHEABLE_STATEMENT_SIZE
+
+
+def test_the_cacheable_size_is_asyncpgs_own_default_and_never_zero():
+    """15 KiB is asyncpg 0.32.0's default. Zero would mean "every statement is cached"
+    to asyncpg, which the gate's plain ``<=`` does not mirror."""
+    assert db.MAX_CACHEABLE_STATEMENT_SIZE == 15 * 1024
 
 
 @pytest.mark.asyncio

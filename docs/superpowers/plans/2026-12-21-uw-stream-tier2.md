@@ -505,15 +505,22 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
 - [ ] **Step 1: Write the failing tests.**
   - `test_db.py`: `test_pool_is_created_with_a_no_op_reset`: the patched `db.asyncpg.create_pool` got
     `reset=db._no_reset`.
-  - `test_db_bulk.py`: `test_one_chunk_batch_runs_without_a_transaction` (the fake connection's `transaction()`
-    is never entered), and `test_several_chunk_batch_runs_in_one_transaction` (Review Focus 5: a batch over
+  - `test_db_bulk.py`: `test_a_small_one_chunk_batch_runs_without_a_transaction` (the fake connection's
+    `transaction()` is never entered; a statement at the cacheable limit runs bare, one character over runs in
+    one transaction, and a realistic 500-row flush over it keeps its transaction; `test_db.py` checks the pool
+    got `max_cacheable_statement_size=db.MAX_CACHEABLE_STATEMENT_SIZE`), and
+    `test_several_chunk_batch_runs_in_one_transaction` (Review Focus 5: a batch over
     `MAX_INSERT_PARAMS` enters `transaction()` once, and a failing second chunk raises with nothing committed).
   - `test_no_session_state.py`: scans `uw-stream/src/**/*.py` and fails on `pg_advisory_lock(`,
     `pg_try_advisory_lock(`, `add_listener(`, `.cursor(`, `set_config(`, or a string literal opening with `SET `,
     `LISTEN ` or `DECLARE ` (regex `["']\s*(SET|LISTEN|DECLARE)\s`). It passes on today's tree, and a second test
     shows the matcher catches each pattern in a planted sample string.
 - [ ] **Step 2: Run them; they fail. Step 3: Implement** in `_insert_chunks_with_retry`: when the rows make one
-      chunk, run its statement on the acquired connection without `conn.transaction()`; otherwise as today.
+      chunk AND its statement is within the cacheable size (`len(sql) <= MAX_CACHEABLE_STATEMENT_SIZE`, asyncpg's
+      15 KiB, also passed to `create_pool` as `max_cacheable_statement_size`), run it on the acquired connection
+      without `conn.transaction()`; otherwise as today. A longer statement is prepared unnamed, and under Neon's
+      pooler its Bind can reach another server connection outside a transaction (owner decision 2026-12-23,
+      "Bare only when small"; spec, P4 step 2).
 - [ ] **Step 4: Run the uw-stream checks; commit:** `perf(uw-stream): Skip the pool reset and the transaction
 around a one-statement flush`. Full-tier review, then push 16:00–16:45 CT, in the futures break, on the owner's go.
 
