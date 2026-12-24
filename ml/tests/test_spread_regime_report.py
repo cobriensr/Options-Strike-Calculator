@@ -24,7 +24,6 @@ from spread_regime_report_fixtures import (
 )
 
 from research_ledger import constants
-from research_ledger.ledger import Run
 from research_ledger.store import LedgerError
 from src.spread_regime import (
     features,
@@ -139,16 +138,7 @@ def test_run_writes_both_reports_and_the_three_plots(
     plots = tmp_path / "plots"
     monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
     out = tmp_path / "out"
-    # The recorded window is null either way while the study observes no date, so
-    # only a spy shows it declared the loads undated.
-    declared = []
-    real = Run.observe_all_history
-
-    def spy(self):
-        declared.append(self.run_id)
-        real(self)
-
-    monkeypatch.setattr(Run, "observe_all_history", spy)
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
     assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 0
     assert len(declared) == 1
     tracked = sorted(out.glob("credit-spread-regime-backtest-*[0-9].md"))
