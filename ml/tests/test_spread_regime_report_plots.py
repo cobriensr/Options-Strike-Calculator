@@ -27,6 +27,7 @@ def saved(monkeypatch):
 
     def keep(fig, path):
         figures[path.name] = fig
+        return path
 
     monkeypatch.setattr(report_plots, "save", keep)
     yield figures
@@ -57,6 +58,21 @@ def test_each_plot_saves_under_its_own_name(saved):
     )
     assert tuple(saved) == named
     assert report_rules.PLOT_FILES == named
+
+
+def test_write_plots_returns_the_paths_it_saved(tmp_path, monkeypatch):
+    # The caller keeps what it is handed, so the paths come from the saves, in the
+    # order of the plots, and each is a file on disk.
+    plots = tmp_path / "plots"
+    monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
+    trades, day_features, manifest = study()
+
+    written = report_plots.write_plots(
+        report_analysis.analyze(trades, day_features, manifest)
+    )
+
+    assert written == [plots / name for name in report_rules.PLOT_FILES]
+    assert all(path.stat().st_size > 0 for path in written)
 
 
 @pytest.mark.parametrize("deep_days", [0, 2])
@@ -183,7 +199,7 @@ def test_the_day_curve_steps_over_every_day_in_date_order(saved, tmp_path):
 def test_a_plot_saves_to_its_path_and_makes_the_folder(tmp_path, capsys):
     fig, _ = plt.subplots()
     path = tmp_path / "new" / "folder" / "plot.png"
-    report_plots.save(fig, path)
+    assert report_plots.save(fig, path) == path
     assert path.stat().st_size > 0
     assert str(path) in capsys.readouterr().out
 

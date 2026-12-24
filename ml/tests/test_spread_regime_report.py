@@ -470,12 +470,13 @@ def test_run_refuses_a_held_out_day_inside_a_hypothesis_group(
     assert not out.exists()
     assert not plots.exists()
     assert_the_run_ended_in_error(ledger_store)
-    # The hypotheses were all tested before the refusal, so the run names them,
-    # and it kept no file.
+    # The hypotheses were all tested before the refusal, so the run names them. It
+    # printed no summary figure and kept no file, so it records no metric.
     [(_, finish)] = recorded_runs(ledger_store)
     assert [variant["name"] for variant in finish["variants"]] == list(
         report_stats.HYPOTHESES
     )
+    assert finish["metrics"] == {}
     assert finish["attachments"] == []
 
 

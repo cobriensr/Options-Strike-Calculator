@@ -89,21 +89,25 @@ def _style() -> dict:
     }
 
 
-def save(fig: plt.Figure, path: Path) -> None:
-    """visualize.py's save(), to `path`, making its folder."""
+def save(fig: plt.Figure, path: Path) -> Path:
+    """visualize.py's save(), to `path`, making its folder. Returns `path`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     _log(f"  Saved: {path}")
+    return path
 
 
-def write_plots(analysis: Analysis) -> None:
-    """The three tracked plots, over the tracked days."""
+def write_plots(analysis: Analysis) -> list[Path]:
+    """The three tracked plots, over the tracked days. Returns the paths it
+    wrote, in the order of `report_rules.PLOT_FILES`."""
     days = tracked(analysis).days
     with plt.rc_context(_style()):
-        _plot_cumulative(days)
-        _plot_distribution(days)
-        _plot_hold_vs_settlement(days)
+        return [
+            _plot_cumulative(days),
+            _plot_distribution(days),
+            _plot_hold_vs_settlement(days),
+        ]
 
 
 def write_day_curve(analysis: Analysis, path: Path) -> None:
@@ -159,7 +163,7 @@ def bars_drawn(means: Sequence[float], days: Sequence[int]) -> np.ndarray:
     )
 
 
-def _plot_cumulative(days: pd.DataFrame) -> None:
+def _plot_cumulative(days: pd.DataFrame) -> Path:
     fig, axes = plt.subplots(
         2, 3, figsize=(17, 9), sharey="row", constrained_layout=True, squeeze=False
     )
@@ -191,10 +195,10 @@ def _plot_cumulative(days: pd.DataFrame) -> None:
         "Cumulative day P&L by G bucket (each bucket steps over its own days; "
         f"a bucket under {MIN_TRACKED_DAYS} days is left out)"
     )
-    save(fig, PLOT_DIR / CUMULATIVE_PLOT)
+    return save(fig, PLOT_DIR / CUMULATIVE_PLOT)
 
 
-def _plot_distribution(days: pd.DataFrame) -> None:
+def _plot_distribution(days: pd.DataFrame) -> Path:
     fig, axes = plt.subplots(
         2, 3, figsize=(17, 9), sharey="row", constrained_layout=True, squeeze=False
     )
@@ -239,10 +243,10 @@ def _plot_distribution(days: pd.DataFrame) -> None:
         "Day P&L by G bucket (box: quartiles; line: median; triangle: mean; "
         f"circles: tails; a bucket under {MIN_TRACKED_DAYS} days is left out)"
     )
-    save(fig, PLOT_DIR / DISTRIBUTION_PLOT)
+    return save(fig, PLOT_DIR / DISTRIBUTION_PLOT)
 
 
-def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
+def _plot_hold_vs_settlement(days: pd.DataFrame) -> Path:
     fig, axes = plt.subplots(
         2, 3, figsize=(17, 9), sharey="row", constrained_layout=True, squeeze=False
     )
@@ -281,4 +285,4 @@ def _plot_hold_vs_settlement(days: pd.DataFrame) -> None:
             )
             ax.legend(fontsize=8, loc="best")
     fig.suptitle(f"Mean day P&L: the {EXIT_CLOCK} exit against settlement, by G bucket")
-    save(fig, PLOT_DIR / SETTLEMENT_PLOT)
+    return save(fig, PLOT_DIR / SETTLEMENT_PLOT)

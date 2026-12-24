@@ -70,7 +70,6 @@ from pathlib import Path
 import pandas as pd
 import pyarrow.parquet as pq
 
-from src.spread_regime import report_plots
 from src.spread_regime.extract import (
     CHICAGO,
     DEFAULT_DATA_DIR,
@@ -90,7 +89,6 @@ from src.spread_regime.report_rules import (
     DAY_READ_COLUMNS,
     G_BUCKETS,
     MISSING,
-    PLOT_FILES,
     SAMPLES,
     SEED,
     TRADE_READ_COLUMNS,
@@ -331,7 +329,6 @@ def run(data_dir: Path, out_dir: Path, record: Run) -> int:
     # not it goes on to write.
     for key, hypothesis in HYPOTHESES.items():
         record.variant(key, params={"claim": hypothesis.claim, "test": hypothesis.test})
-    record.metrics(summary_metrics(analysis))
     inside = held_out_in_hypotheses(analysis)
     if inside:
         _log(
@@ -347,15 +344,13 @@ def run(data_dir: Path, out_dir: Path, record: Run) -> int:
     )
     _log(f"wrote {tracked}")
     _log(f"wrote {companion} (local only: never add it to git)")
-    write_plots(analysis)
+    plots = write_plots(analysis)
     write_day_curve(analysis, curve)
     _log(f"wrote {curve} (local only: never add it to git)")
-    for written in (
-        tracked,
-        companion,
-        curve,
-        *(report_plots.PLOT_DIR / name for name in PLOT_FILES),
-    ):
+    # The summary figures are what the report prints, so a run that refused above
+    # records none.
+    record.metrics(summary_metrics(analysis))
+    for written in (tracked, companion, curve, *plots):
         record.attach(written)
     for line in summary_lines(analysis):
         _log(line)
