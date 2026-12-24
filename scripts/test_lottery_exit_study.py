@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import gc
+import hashlib
 import inspect
 import io
 import json
@@ -39,8 +40,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _report_weights  # noqa: E402
 import enrich_lottery_outcomes as enrich  # noqa: E402
+import ledger_fakes  # noqa: E402
 import lottery_exit_study as study  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+from research_ledger.store import LedgerError  # noqa: E402
 
+SLUG = 'lottery-exit-study'
 CT = ZoneInfo('America/Chicago')
 DAY = '2026-05-20'
 CHAIN_A = 'SPXW260520C07400000'
@@ -56,6 +61,65 @@ TAPE_COLUMNS = [
     'nbbo_ask',
     'size',
 ]
+
+# ── The research ledger ─────────────────────────────────────────────────────
+#
+# Every run of `main` after the arguments parse is one run of the ledger. The
+# function-scoped fixtures below send each `main` call through `_recorded`, so a
+# test of any subcommand also checks that the run was recorded and how it ended.
+# The module-scoped `reported` and `report_base` fixtures write to the session's
+# fallback store, which no test reads.
+
+
+def _run_ids(ledger_store) -> set[str]:
+    return {start['run_id'] for start, _ in ledger_fakes.runs(ledger_store.client, SLUG)}
+
+
+def _recorded(ledger_store, argv: list[str]) -> int:
+    """`study.main(argv)`, after which this test's ledger holds exactly one new run
+    of the study. It finished `ok` for exit code 0; for any other code it finished
+    `error`, naming that code."""
+    before = _run_ids(ledger_store)
+    code = study.main(argv)
+    new = [
+        finish
+        for start, finish in ledger_fakes.runs(ledger_store.client, SLUG)
+        if start['run_id'] not in before
+    ]
+    assert len(new) == 1, f'{len(new)} new runs of {SLUG}, not one'
+    [finish] = new
+    assert finish is not None, 'the run has a start record and no finish'
+    if code == 0:
+        assert finish['status'] == 'ok'
+        assert finish['error'] is None
+    else:
+        assert finish['status'] == 'error'
+        assert finish['error'] == {'type': 'ExitCode', 'message': str(code)}
+    return code
+
+
+def _the_run(ledger_store) -> tuple[dict, dict]:
+    """The start and finish records of the one run this test's ledger holds."""
+    [(start, finish)] = ledger_fakes.runs(ledger_store.client, SLUG)
+    assert finish is not None
+    return start, finish
+
+
+def _spy_on_observe_dates(monkeypatch) -> list[list[str]]:
+    """The dates each `Run.observe_dates` call is given, as lists of text, in call
+    order. The real method still runs. Needed where a run also declares all
+    history: its window is then null, and the record cannot show which days the
+    study observed."""
+    seen: list[list[str]] = []
+    real = Run.observe_dates
+
+    def spy(self, values):
+        seen.append([str(value) for value in values])
+        real(self, values)
+
+    monkeypatch.setattr(Run, 'observe_dates', spy)
+    return seen
+
 
 # ── Full Tape fixtures ──────────────────────────────────────────────────────
 
@@ -510,10 +574,11 @@ WEIGHTS = ('v7', {'feed_cutoffs': {'tier1_min_score': 16, 'tier2_min_score': 12}
 
 
 @pytest.fixture
-def neon(monkeypatch, tmp_path):
+def neon(monkeypatch, tmp_path, ledger_store):
     """Everything `main(['neon'])` reaches outside this file, replaced: the env
     file (never read), the R2 listing, the Neon connection and the active
-    weights. The clock reads 10:00 CT unless a test freezes another."""
+    weights. The clock reads 10:00 CT unless a test freezes another. `run()`
+    checks that each call was recorded (see `_recorded`)."""
     helpers = study._load_helpers()
     env_file = tmp_path / 'env.local'
     db = FakeDb(stats=STATS)
@@ -533,7 +598,7 @@ def neon(monkeypatch, tmp_path):
     monkeypatch.setattr(helpers, 'connect_neon', plumbing.connect)
     monkeypatch.setattr(_report_weights, 'load_active_weights', plumbing.weights)
     freeze_clock(monkeypatch, datetime(2026, 5, 20, 10, 0, tzinfo=CT))
-    plumbing.run = lambda: study.main(['--out-dir', str(plumbing.out_dir), 'neon'])
+    plumbing.run = lambda: _recorded(ledger_store, ['--out-dir', str(plumbing.out_dir), 'neon'])
     return plumbing
 
 
@@ -584,7 +649,9 @@ def test_tape_does_not_need_neon_to_be_awake(tape, monkeypatch):
     assert study.tape_path(tape.out_dir, DAY).is_file()
 
 
-def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon):
+def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon, ledger_store, monkeypatch):
+    observed = _spy_on_observe_dates(monkeypatch)
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
     neon.landed.return_value = ['2025-12-31', DAY, '2026-05-21', '2026-12-09']
     neon.db.fires[DAY] = [
         fire(1, 'TSLA', CHAIN_C, 'C', inversion='62.5', version=1),
@@ -675,6 +742,29 @@ def test_neon_writes_the_fires_the_flow_and_the_reference_files(neon):
         'tier2_min_score': 12,
     }
     neon.weights.assert_called_once()
+
+    # The run observed the two dates it read, not the four the tape lists, and it
+    # declared the stats table (all of lottery_ticker_stats) as all history, so its
+    # window records null.
+    assert observed == [[DAY, '2026-05-21']]
+    assert len(declared) == 1
+    start, finish = _the_run(ledger_store)
+    assert start['mode'] == 'exploratory'
+    assert start['seeds'] is None
+    assert start['declared_window'] == {'start': study.STUDY_FROM, 'end': study.STUDY_TO}
+    assert start['params'] == {'out_dir': str(out), 'env_file': None, 'command': 'neon'}
+    assert finish['observed_window'] is None
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
+    # The two reference files are kept, as written; the per-day files never are.
+    assert [kept['name'] for kept in finish['attachments']] == [
+        'ticker_stats.parquet',
+        'feed_cutoffs.json',
+    ]
+    for kept in finish['attachments']:
+        body = (out / kept['name']).read_bytes()
+        assert kept['size'] == len(body)
+        assert kept['sha256'] == hashlib.sha256(body).hexdigest()
 
 
 def test_a_done_date_is_not_pulled_again_but_the_reference_files_are(neon, capsys):
@@ -807,7 +897,7 @@ def test_the_fires_file_is_written_last(neon, monkeypatch):
     assert study.fires_path(neon.out_dir, day).is_file()
 
 
-def test_one_bad_day_does_not_stop_the_rest_in_neon(neon, capsys):
+def test_one_bad_day_does_not_stop_the_rest_in_neon(neon, capsys, ledger_store):
     first, second, third = three_days(neon)
     neon.db.errors[first] = psycopg2.OperationalError(
         'connection to postgresql://trader:hunter2@db.example.neon.tech/neondb lost'
@@ -824,6 +914,13 @@ def test_one_bad_day_does_not_stop_the_rest_in_neon(neon, capsys):
     # The error's text can hold the connection string, and never reaches the output.
     assert 'hunter2' not in captured.out + captured.err
     assert 'postgresql://' not in captured.out + captured.err
+    # The run ends in error, and the reference files it had written before the
+    # bad day are kept: they are attached as they are written, not at the end.
+    _, finish = _the_run(ledger_store)
+    assert [kept['name'] for kept in finish['attachments']] == [
+        'ticker_stats.parquet',
+        'feed_cutoffs.json',
+    ]
 
 
 def test_neon_stops_when_neon_goes_to_sleep_mid_run(neon, monkeypatch, capsys):
@@ -842,7 +939,7 @@ def test_neon_stops_when_neon_goes_to_sleep_mid_run(neon, monkeypatch, capsys):
     assert f'stopped before {second}' in capsys.readouterr().err
 
 
-def test_unreadable_weights_stop_the_run_before_any_date(neon, capsys):
+def test_unreadable_weights_stop_the_run_before_any_date(neon, capsys, ledger_store):
     three_days(neon)
     neon.weights.side_effect = _report_weights.ActiveWeightsError(
         '[study] cannot read the active lottery weights (OperationalError); no report written'
@@ -854,6 +951,9 @@ def test_unreadable_weights_stop_the_run_before_any_date(neon, capsys):
     assert neon.db.queries('lottery_finder_fires') == []
     assert not (neon.out_dir / 'fires').exists()
     assert not (neon.out_dir / 'feed_cutoffs.json').exists()
+    # Nothing was written, so the run keeps nothing.
+    _, finish = _the_run(ledger_store)
+    assert finish['attachments'] == []
 
 
 def test_a_failed_connection_is_reported_by_class_only(neon, capsys):
@@ -999,10 +1099,11 @@ class RecordingConnection:
 
 
 @pytest.fixture
-def tape(monkeypatch, tmp_path):
+def tape(monkeypatch, tmp_path, ledger_store):
     """Everything `main(['tape'])` reaches outside this file: the env file
     (never read), a local DuckDB connection in place of R2's, and the day's
-    Parquet in a local folder in place of its s3:// URL."""
+    Parquet in a local folder in place of its s3:// URL. `run()` checks that each
+    call was recorded (see `_recorded`)."""
     helpers = study._load_helpers()
     source_dir = tmp_path / 'r2'
     source_dir.mkdir()
@@ -1036,11 +1137,11 @@ def tape(monkeypatch, tmp_path):
             pq.write_table(sample_tape('current'), source_dir / f'{day}-fulltape.parquet')
 
     plumbing.add_day = add_day
-    plumbing.run = lambda: study.main(['--out-dir', str(plumbing.out_dir), 'tape'])
+    plumbing.run = lambda: _recorded(ledger_store, ['--out-dir', str(plumbing.out_dir), 'tape'])
     return plumbing
 
 
-def test_tape_extracts_each_date_with_fires_and_no_tape(tape, capsys):
+def test_tape_extracts_each_date_with_fires_and_no_tape(tape, capsys, ledger_store):
     for day in ('2026-05-20', '2026-05-21'):
         tape.add_day(day)
 
@@ -1063,6 +1164,13 @@ def test_tape_extracts_each_date_with_fires_and_no_tape(tape, capsys):
     assert tape.statements == [f"SET temp_directory = '{spill}'"] * 2
     tape.neon.assert_not_called()
     assert not list(tape.out_dir.rglob('*.part'))
+    # The days it extracted are the days it read. It writes only per-day files, so
+    # it keeps no report and has nothing to record as a variant or a metric.
+    _, finish = _the_run(ledger_store)
+    assert finish['observed_window'] == {'start': '2026-05-20', 'end': '2026-05-21'}
+    assert finish['attachments'] == []
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
 
 
 def test_a_fired_chain_with_no_prints_shows_in_the_day_line(tape, capsys):
@@ -1076,7 +1184,7 @@ def test_a_fired_chain_with_no_prints_shows_in_the_day_line(tape, capsys):
     assert set(pq.read_table(study.tape_path(tape.out_dir, DAY))['option_chain_id'].to_pylist()) == {CHAIN_A}
 
 
-def test_tape_with_nothing_to_do_never_connects(tape):
+def test_tape_with_nothing_to_do_never_connects(tape, ledger_store):
     tape.add_day(DAY)
     assert tape.run() == 0
     tape.connect.reset_mock()
@@ -1084,6 +1192,10 @@ def test_tape_with_nothing_to_do_never_connects(tape):
     assert tape.run() == 0
 
     tape.connect.assert_not_called()
+    # The second run read no day, so its window is null, and the first run's is its day.
+    first, second = ledger_fakes.runs(ledger_store.client, SLUG)
+    assert first[1]['observed_window'] == {'start': DAY, 'end': DAY}
+    assert second[1]['observed_window'] is None
 
 
 def test_one_bad_day_does_not_stop_the_rest(tape, capsys):
@@ -1115,15 +1227,17 @@ def test_one_bad_day_does_not_stop_the_rest(tape, capsys):
 # ── The command line ────────────────────────────────────────────────────────
 
 
-def test_main_wants_a_subcommand_the_study_has():
+def test_main_wants_a_subcommand_the_study_has(ledger_store):
     # No later task adds a subcommand by this name, so the test outlives them.
     for argv in ([], ['frobnicate']):
         with pytest.raises(SystemExit) as stop:
             study.main(argv)
         assert stop.value.code == 2
+    # A usage error exits before the run block opens, so it writes no record.
+    assert ledger_fakes.runs(ledger_store.client, SLUG) == []
 
 
-def test_the_help_says_what_the_study_is_in_one_whole_sentence(capsys):
+def test_the_help_says_what_the_study_is_in_one_whole_sentence(capsys, ledger_store):
     # main() takes the docstring's first line as the description, so the
     # sentence must end on that line.
     first = (study.__doc__ or '').split('\n')[0]
@@ -1134,6 +1248,8 @@ def test_the_help_says_what_the_study_is_in_one_whole_sentence(capsys):
 
     assert stop.value.code == 0
     assert ' '.join(first.split()) in ' '.join(capsys.readouterr().out.split())
+    # --help exits before the run block opens, so it writes no record.
+    assert ledger_fakes.runs(ledger_store.client, SLUG) == []
 
 
 def test_main_without_an_env_file_exits_2(tape, capsys):
@@ -1145,12 +1261,21 @@ def test_main_without_an_env_file_exits_2(tape, capsys):
     tape.connect.assert_not_called()
 
 
-def test_the_env_file_option_reaches_the_resolver(tape):
+def test_the_env_file_option_reaches_the_resolver(tape, ledger_store):
     tape.add_day(DAY)
 
-    code = study.main(['--out-dir', str(tape.out_dir), '--env-file', 'my.env', 'tape'])
+    code = _recorded(
+        ledger_store, ['--out-dir', str(tape.out_dir), '--env-file', 'my.env', 'tape']
+    )
 
     assert code == 0
+    # The recorded params are the parsed arguments, the folder as text.
+    start, _ = _the_run(ledger_store)
+    assert start['params'] == {
+        'out_dir': str(tape.out_dir),
+        'env_file': 'my.env',
+        'command': 'tape',
+    }
     tape.resolve.assert_called_once_with('my.env')
     tape.load_env.assert_called_once_with(tape.resolve.return_value)
 
@@ -2071,9 +2196,10 @@ TUNE_COLUMNS = [
 
 
 @pytest.fixture
-def tuning(monkeypatch, tmp_path):
+def tuning(monkeypatch, tmp_path, ledger_store):
     """`main(['tune'])` with no env file and no connection to anything: any
-    call to the helpers that open one fails the test."""
+    call to the helpers that open one fails the test. `run()` checks that each
+    call was recorded (see `_recorded`)."""
     helpers = study._load_helpers()
     refused = mock.Mock(side_effect=AssertionError('tune reaches nothing outside the folder'))
     for name in ('resolve_env_file', 'load_env_local', 'connect_neon', 'fulltape_connection'):
@@ -2088,7 +2214,7 @@ def tuning(monkeypatch, tmp_path):
         return written
 
     plumbing.add = add
-    plumbing.run = lambda: study.main(['--out-dir', str(out_dir), 'tune'])
+    plumbing.run = lambda: _recorded(ledger_store, ['--out-dir', str(out_dir), 'tune'])
     plumbing.table = lambda: pd.read_csv(out_dir / 'tune.csv')
     plumbing.choice = lambda: json.loads((out_dir / 'choice.json').read_text(encoding='utf-8'))
     return plumbing
@@ -2099,7 +2225,7 @@ def add_all(tuning, days=TUNE_DAYS, first_seed=30, **kwargs):
         tuning.add(day, first_seed + i, **kwargs)
 
 
-def test_tune_writes_a_row_a_setting_and_the_best_choice(tuning, capsys):
+def test_tune_writes_a_row_a_setting_and_the_best_choice(tuning, capsys, ledger_store):
     add_all(tuning)
 
     assert tuning.run() == 0
@@ -2132,6 +2258,30 @@ def test_tune_writes_a_row_a_setting_and_the_best_choice(tuning, capsys):
     assert 'entries=24' in out and 'days=3' in out
     tuning.refused.assert_not_called()  # no env file, no Neon, no R2
     assert not list(tuning.out_dir.rglob('*.part'))
+
+    # The run: its window is the tune days read, both ends of TUNE here; one
+    # variant for each of the 96 settings, named by position in GRID order since a
+    # setting's own label is not a name, with the setting itself as its params;
+    # the table and the choice kept; and the figures the printed summary shows.
+    start, finish = _the_run(ledger_store)
+    assert start['declared_window'] == {'start': study.STUDY_FROM, 'end': study.STUDY_TO}
+    assert start['params'] == {'out_dir': str(tuning.out_dir), 'env_file': None, 'command': 'tune'}
+    assert start['seeds'] is None
+    assert finish['observed_window'] == {'start': TUNE_DAYS[0], 'end': TUNE_DAYS[-1]}
+    assert finish['variants'] == [
+        {'name': f'setting-{ordinal}', 'params': dataclasses.asdict(settings)}
+        for ordinal, settings in enumerate(study.GRID, start=1)
+    ]
+    assert [kept['name'] for kept in finish['attachments']] == ['tune.csv', 'choice.json']
+    for kept in finish['attachments']:
+        assert kept['sha256'] == hashlib.sha256((tuning.out_dir / kept['name']).read_bytes()).hexdigest()
+    assert set(finish['metrics']) == {
+        'days',
+        'entries',
+        'best_score',
+        'defaults_score',
+        'defaults_rank',
+    }
 
 
 def test_tune_scores_what_the_days_say(tuning):
@@ -2169,7 +2319,7 @@ def test_tune_prints_the_days_it_scored_not_only_the_days_with_a_file(tuning, ca
     assert 'tune: days=2 (3 with a fires file) entries=16' in capsys.readouterr().out
 
 
-def test_tune_never_reads_the_confirm_window(tuning, monkeypatch):
+def test_tune_never_reads_the_confirm_window(tuning, monkeypatch, ledger_store):
     add_all(tuning)
     add_all(tuning, OUTSIDE_DAYS, first_seed=50)
     prepared: list[str] = []
@@ -2197,6 +2347,10 @@ def test_tune_never_reads_the_confirm_window(tuning, monkeypatch):
     assert dates_read == set(TUNE_DAYS)
     for name in read:
         assert study.TUNE[0] <= name[:10] <= study.TUNE[1]
+    # The record says the same: the days outside the tune window, on disk beside
+    # these, are not in the observed window.
+    _, finish = _the_run(ledger_store)
+    assert finish['observed_window'] == {'start': TUNE_DAYS[0], 'end': TUNE_DAYS[-1]}
 
 
 def test_tune_holds_one_days_inputs_at_a_time(tuning, monkeypatch):
@@ -2234,7 +2388,7 @@ def test_tune_breaks_a_tie_toward_the_defaults(tuning):
     assert enrich.ExitSettings(**{k: v for k, v in choice.items() if k != 'score'}) == enrich.ExitSettings()
 
 
-def test_tune_stops_when_a_day_has_not_all_its_files(tuning, capsys):
+def test_tune_stops_when_a_day_has_not_all_its_files(tuning, capsys, ledger_store):
     add_all(tuning)
     study.tape_path(tuning.out_dir, '2026-05-20').unlink()
 
@@ -2245,6 +2399,11 @@ def test_tune_stops_when_a_day_has_not_all_its_files(tuning, capsys):
     assert '2026-05-01' not in captured.err
     assert not (tuning.out_dir / 'tune.csv').exists()
     assert not (tuning.out_dir / 'choice.json').exists()
+    # A run that refuses before it scores records no variant, no metric and no file.
+    _, finish = _the_run(ledger_store)
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
+    assert finish['attachments'] == []
 
 
 def test_tune_with_no_day_in_the_window_stops(tuning, capsys):
@@ -2256,13 +2415,50 @@ def test_tune_with_no_day_in_the_window_stops(tuning, capsys):
     assert not (tuning.out_dir / 'choice.json').exists()
 
 
-def test_tune_with_one_day_has_no_spread_and_so_no_choice(tuning, capsys):
+@pytest.mark.parametrize(
+    'command',
+    [
+        ['neon'],
+        ['tape'],
+        ['check'],
+        ['tune'],
+        ['report'],
+        ['verify', '--dates', DAY],
+    ],
+    ids=lambda command: command[0],
+)
+def test_an_out_dir_the_ledger_could_not_keep_refuses_the_run_before_it_does_anything(
+    tuning, ledger_store, command
+):
+    # Only docs/tmp/, ml/experiments/ and ml/plots/ can be attached from, so a run
+    # whose reports would land anywhere else stops first. `tuning` refuses every
+    # helper that reaches Neon, R2 or an env file, so a command that got past the
+    # check would fail there, not here.
+    elsewhere = study.REPO_ROOT / 'docs' / 'not-under-tmp' / 'lottery-exit-fix'
+
+    with pytest.raises(LedgerError, match='outside docs/tmp/'):
+        study.main(['--out-dir', str(elsewhere), *command])
+
+    tuning.refused.assert_not_called()
+    assert not elsewhere.exists()
+    _, finish = _the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error']['type'] == 'LedgerError'
+    assert finish['observed_window'] is None
+    assert finish['attachments'] == []
+
+
+def test_tune_with_one_day_has_no_spread_and_so_no_choice(tuning, capsys, ledger_store):
     add_all(tuning, TUNE_DAYS[:1])
 
     assert tuning.run() == 1
 
     assert 'no score' in capsys.readouterr().err
     assert not (tuning.out_dir / 'choice.json').exists()
+    # No choice was written, so there is nothing to keep and no figure to record.
+    _, finish = _the_run(ledger_store)
+    assert finish['metrics'] == {}
+    assert finish['attachments'] == []
 
 
 def test_tune_names_a_day_it_cannot_read_by_its_class_only(tuning, capsys):
@@ -2292,7 +2488,7 @@ def test_tune_goes_on_without_the_fires_it_cannot_price(tuning, capsys):
     assert 'no_chain=1' in capsys.readouterr().out
 
 
-def test_a_failed_tune_write_leaves_no_half_file(tuning, monkeypatch):
+def test_a_failed_tune_write_leaves_no_half_file(tuning, monkeypatch, ledger_store):
     add_all(tuning)
 
     def half_a_file(self, target, *args, **kwargs):
@@ -2306,6 +2502,13 @@ def test_a_failed_tune_write_leaves_no_half_file(tuning, monkeypatch):
 
     assert not list(tuning.out_dir.rglob('tune.csv*'))
     assert not (tuning.out_dir / 'choice.json').exists()
+    # The run ends in error with the exception's own type, and records no figure
+    # for outputs that were never written.
+    _, finish = _the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
 
 
 # ── check: the tape's minutes ───────────────────────────────────────────────
@@ -2508,10 +2711,11 @@ def passing_world(tmp_path_factory):
 
 
 @pytest.fixture
-def checking(monkeypatch, tmp_path, passing_world):
+def checking(monkeypatch, tmp_path, passing_world, ledger_store):
     """`main(['check'])` over a world that passes every check: R2 is a local
     folder, the study's own folder holds the days, and Neon is never reached.
-    The folders are this test's own copy."""
+    The folders are this test's own copy. `run()` checks that each call was
+    recorded (see `_recorded`)."""
     helpers = study._load_helpers()
     out_dir, r2_root, env_file = tmp_path / 'out', tmp_path / 'r2', tmp_path / 'env.local'
     shutil.copytree(passing_world.out_dir, out_dir)
@@ -2539,7 +2743,7 @@ def checking(monkeypatch, tmp_path, passing_world):
     monkeypatch.setenv('R2_BUCKET_FULLTAPE', 'test-bucket')
     # The real floor of 500 values a date would need 500 fires a day here.
     monkeypatch.setattr(study, 'EXTRACTION_MIN_VALUES', 10)
-    plumbing.run = lambda: study.main(['--out-dir', str(out_dir), 'check'])
+    plumbing.run = lambda: _recorded(ledger_store, ['--out-dir', str(out_dir), 'check'])
     return plumbing
 
 
@@ -2600,6 +2804,32 @@ def test_check_passes_on_good_data(checking, capsys):
     assert held > 10  # a hundred percent of something
     assert out.splitlines()[-1] == 'check: ok'
     checking.neon.assert_not_called()
+
+
+def test_check_observes_the_days_it_reads_and_keeps_no_report(
+    checking, ledger_store, monkeypatch
+):
+    observed = _spy_on_observe_dates(monkeypatch)
+
+    assert checking.run() == 0
+
+    # The three timestamp days, the old-layout day, and every fires file of each
+    # extraction window (`most_values_date` reads them all to pick one).
+    assert observed == [
+        [*TS_DAYS, OLD_DAY, '2026-07-13', '2026-07-14', '2026-09-10', '2026-09-12', '2026-11-05']
+    ]
+    _, finish = _the_run(ledger_store)
+    assert finish['observed_window'] == {'start': OLD_DAY, 'end': '2026-11-05'}
+    assert finish['attachments'] == []
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
+
+
+def test_every_day_check_reads_lies_inside_the_study_window():
+    # A day outside the declared window would stop the run the moment it was observed.
+    window_ends = [end for window in study.EXTRACTION_WINDOWS for end in window]
+    for day in (*study.TS_DAYS, study.OLD_LAYOUT_DAY, *window_ends):
+        assert study.STUDY_FROM <= day <= study.STUDY_TO, day
 
 
 def test_check_fails_on_a_shifted_series(checking, capsys):
@@ -4238,16 +4468,20 @@ def report_base(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         for name in ('PARQUET_DIR', 'PARQUET_FILE_PATTERN', 'SOURCE_TAG'):
             patch.setattr(enrich, name, getattr(enrich, name))
+        # Through `main`, as a person runs it: its run goes to the session's
+        # fallback store, which no test reads.
         with redirect_stdout(io.StringIO()):
-            assert study.run_tune(out_dir) == 0
+            assert study.main(['--out-dir', str(out_dir), 'tune']) == 0
     return SimpleNamespace(out_dir=out_dir, written=written)
 
 
 @pytest.fixture
-def reporting(monkeypatch, tmp_path, report_base):
+def reporting(monkeypatch, tmp_path, report_base, ledger_store):
     """`main(['report'])` over this test's own copy of the base folder, with no
     env file and no connection to anything. The month starts and the session
-    floor are the small world's."""
+    floor are the small world's. `run()` checks that each call was recorded (see
+    `_recorded`). The runs of `report_base` and `reported` are in the fallback
+    store, so no test reads them."""
     helpers = study._load_helpers()
     refused = mock.Mock(side_effect=AssertionError('report reaches nothing outside the folder'))
     for name in ('resolve_env_file', 'load_env_local', 'connect_neon', 'fulltape_connection'):
@@ -4259,7 +4493,7 @@ def reporting(monkeypatch, tmp_path, report_base):
     plumbing = SimpleNamespace(
         out_dir=out_dir, refused=refused, written=report_base.written, helpers=helpers
     )
-    plumbing.run = lambda: study.main(['--out-dir', str(out_dir), 'report'])
+    plumbing.run = lambda: _recorded(ledger_store, ['--out-dir', str(out_dir), 'report'])
     plumbing.text = lambda: (out_dir / 'report.md').read_text(encoding='utf-8')
     plumbing.list = lambda: pd.read_csv(out_dir / 'list.csv', keep_default_na=False)
     return plumbing
@@ -4706,6 +4940,35 @@ def test_every_per_fire_file_lists_the_fires_a_left_out_reason_covers(reporting)
     assert got['pct'].iloc[3:].notna().sum() >= 6
 
 
+def test_report_records_its_run(reporting, ledger_store, monkeypatch):
+    observed = _spy_on_observe_dates(monkeypatch)
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+
+    assert reporting.run() == 0
+
+    # It priced every day with a fires file, and it read the stats and the cutoffs
+    # (ticker_stats.parquet and feed_cutoffs.json), which carry no session date, so
+    # the window records null whatever the days were.
+    assert observed == [sorted(REPORT_DAYS)]
+    assert len(declared) == 1
+    start, finish = _the_run(ledger_store)
+    assert start['declared_window'] == {'start': study.STUDY_FROM, 'end': study.STUDY_TO}
+    assert start['params'] == {
+        'out_dir': str(reporting.out_dir),
+        'env_file': None,
+        'command': 'report',
+    }
+    assert finish['observed_window'] is None
+    assert finish['variants'] == []
+    # The list and the report are kept as written; the per-day files never are.
+    assert [kept['name'] for kept in finish['attachments']] == ['list.csv', 'report.md']
+    for kept in finish['attachments']:
+        body = (reporting.out_dir / kept['name']).read_bytes()
+        assert kept['size'] == len(body)
+        assert kept['sha256'] == hashlib.sha256(body).hexdigest()
+    assert set(finish['metrics']) == {'days', 'tune_day_score'}
+
+
 def test_a_missing_reference_file_stops_the_report_and_names_it(reporting, capsys):
     for name in ('choice.json', 'ticker_stats.parquet', 'feed_cutoffs.json'):
         path = reporting.out_dir / name
@@ -4746,7 +5009,9 @@ def test_a_choice_from_other_data_stops_the_report(reporting, capsys):
     assert not (reporting.out_dir / 'report.md').exists()
 
 
-def test_a_day_it_cannot_read_stops_the_report_and_names_every_such_day(reporting, capsys):
+def test_a_day_it_cannot_read_stops_the_report_and_names_every_such_day(
+    reporting, capsys, ledger_store
+):
     (reporting.out_dir / 'report.md').write_text('the report of an earlier run', encoding='utf-8')
     study.tape_path(reporting.out_dir, '2026-09-10').unlink()
     study.fires_path(reporting.out_dir, '2026-10-05').write_bytes(b'not parquet: SECRET-TEXT')
@@ -4760,21 +5025,25 @@ def test_a_day_it_cannot_read_stops_the_report_and_names_every_such_day(reportin
     # No new report: a report missing a day would mislead.
     assert reporting.text() == 'the report of an earlier run'
     assert not (reporting.out_dir / 'list.csv').exists()
+    # So the run keeps no file, the earlier run's report.md included, and records no figure.
+    _, finish = _the_run(ledger_store)
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
 
 
-def test_report_with_no_fires_files_stops(reporting, tmp_path, capsys):
+def test_report_with_no_fires_files_stops(reporting, tmp_path, capsys, ledger_store):
     bare = tmp_path / 'bare'
     bare.mkdir()
     for name in ('choice.json', 'ticker_stats.parquet', 'feed_cutoffs.json'):
         shutil.copy(reporting.out_dir / name, bare / name)
 
-    assert study.main(['--out-dir', str(bare), 'report']) == 1
+    assert _recorded(ledger_store, ['--out-dir', str(bare), 'report']) == 1
 
     assert 'no fires file' in capsys.readouterr().err
     assert not (bare / 'report.md').exists()
 
 
-def test_a_failed_report_write_leaves_no_half_file(reporting, monkeypatch):
+def test_a_failed_report_write_leaves_no_half_file(reporting, monkeypatch, ledger_store):
     def half_a_file(self, text, *args, **kwargs):
         self.write_bytes(b'# half')
         raise OSError('disk full')
@@ -4785,6 +5054,14 @@ def test_a_failed_report_write_leaves_no_half_file(reporting, monkeypatch):
         reporting.run()
 
     assert not list(reporting.out_dir.glob('report.md*'))
+    # The run ends in error with the exception's own type. list.csv was written
+    # before report.md failed, so the run keeps it: each report is attached as it
+    # is written. No figure is recorded for a report that was never written.
+    _, finish = _the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'OSError', 'message': 'disk full'}
+    assert [kept['name'] for kept in finish['attachments']] == ['list.csv']
+    assert finish['metrics'] == {}
 
 
 def test_report_holds_one_days_inputs_at_a_time(reporting, monkeypatch):
@@ -4859,9 +5136,10 @@ def neon_state(fire_id: int, value: float | None, source: str | None, version: i
 
 
 @pytest.fixture
-def verifying(monkeypatch, tmp_path):
+def verifying(monkeypatch, tmp_path, ledger_store):
     """`main(['verify', ...])` with the connection replaced and the clock at
-    10:00 CT. A day's expected rows and its Neon rows are set with `set_day`."""
+    10:00 CT. A day's expected rows and its Neon rows are set with `set_day`.
+    `run()` checks that each call was recorded (see `_recorded`)."""
     helpers = study._load_helpers()
     env_file = tmp_path / 'env.local'
     db = FakeDb()
@@ -4882,8 +5160,8 @@ def verifying(monkeypatch, tmp_path):
         db.fires[day] = neon_rows
 
     plumbing.set_day = set_day
-    plumbing.run = lambda *days: study.main(
-        ['--out-dir', str(plumbing.out_dir), 'verify', '--dates', *days]
+    plumbing.run = lambda *days: _recorded(
+        ledger_store, ['--out-dir', str(plumbing.out_dir), 'verify', '--dates', *days]
     )
     return plumbing
 
@@ -4981,7 +5259,9 @@ def test_a_fire_neon_no_longer_has_is_a_mismatch(verifying, capsys):
     assert f'MISMATCH {VERIFY_DAY} id=8' in capsys.readouterr().out
 
 
-def test_verify_goes_through_every_date_and_exits_1_on_any_mismatch(verifying, capsys):
+def test_verify_goes_through_every_date_and_exits_1_on_any_mismatch(
+    verifying, capsys, ledger_store
+):
     verifying.set_day('2026-05-20', [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
     verifying.set_day('2026-05-21', [(8, 'sold', 12.5)], [neon_state(8, 1.0, 'fulltape', 2)])
     verifying.set_day('2026-05-22', [(9, 'sold', 12.5)], [neon_state(9, 12.5, 'fulltape', 2)])
@@ -4994,6 +5274,42 @@ def test_verify_goes_through_every_date_and_exits_1_on_any_mismatch(verifying, c
     assert '2026-05-22 fires=1 ok=1' in out
     assert verifying.db.queries('lottery_finder_fires') == [('2026-05-20',), ('2026-05-21',), ('2026-05-22',)]
     assert all(conn.closed for conn in verifying.db.connections)
+    # The dates it checked are the window; it writes no report, so it keeps none.
+    start, finish = _the_run(ledger_store)
+    assert start['params'] == {
+        'out_dir': str(verifying.out_dir),
+        'env_file': None,
+        'command': 'verify',
+        'dates': ['2026-05-20', '2026-05-21', '2026-05-22'],
+    }
+    assert finish['observed_window'] == {'start': '2026-05-20', 'end': '2026-05-22'}
+    assert finish['attachments'] == []
+    assert finish['variants'] == []
+    assert finish['metrics'] == {}
+
+
+def test_verify_of_a_date_outside_the_study_fails_that_date_and_ends_the_run_in_error(
+    verifying, capsys, ledger_store
+):
+    verifying.set_day(VERIFY_DAY, [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
+    outside = '2025-12-31'  # the study starts on 2026-01-02
+
+    # Not through `_recorded`: the run's first cause is the window, not the exit code.
+    code = study.main(
+        ['--out-dir', str(verifying.out_dir), 'verify', '--dates', outside, VERIFY_DAY]
+    )
+
+    # The date is named as failed, as any date that can't be checked is, and the
+    # other date is still checked.
+    assert code == 1
+    captured = capsys.readouterr()
+    assert f'{outside} FAILED: LedgerWindowError' in captured.err
+    assert f'{VERIFY_DAY} fires=1 ok=1' in captured.out
+    assert verifying.db.queries('lottery_finder_fires') == [(VERIFY_DAY,)]
+    _, finish = _the_run(ledger_store)
+    assert finish['status'] == 'error'
+    assert finish['error']['type'] == 'LedgerWindowError'
+    assert outside in finish['error']['message']
 
 
 def test_verify_reads_and_never_writes(verifying):
@@ -5018,7 +5334,9 @@ def test_verify_refuses_overnight(verifying, monkeypatch, capsys):
     verifying.resolve.assert_not_called()
 
 
-def test_verify_stops_when_neon_goes_to_sleep_mid_run(verifying, monkeypatch, capsys):
+def test_verify_stops_when_neon_goes_to_sleep_mid_run(
+    verifying, monkeypatch, capsys, ledger_store
+):
     verifying.set_day('2026-05-20', [(7, 'sold', 12.5)], [neon_state(7, 12.5, 'fulltape', 2)])
     verifying.set_day('2026-05-21', [(8, 'sold', 12.5)], [neon_state(8, 12.5, 'fulltape', 2)])
     freeze_clock(
@@ -5035,6 +5353,9 @@ def test_verify_stops_when_neon_goes_to_sleep_mid_run(verifying, monkeypatch, ca
     assert 'stopped before 2026-05-21' in captured.err
     # The last line still comes, and says where it stopped.
     assert 'verify: dates=2 mismatches=0 failed=0 stopped_before=2026-05-21' in captured.out
+    # Only the date it checked is observed: the one it stopped before was never read.
+    _, finish = _the_run(ledger_store)
+    assert finish['observed_window'] == {'start': '2026-05-20', 'end': '2026-05-20'}
 
 
 def test_verify_that_stops_for_the_night_after_a_mismatch_exits_1_and_still_sums_up(
@@ -5090,7 +5411,7 @@ def test_verify_names_a_date_with_no_per_fire_file(verifying, capsys):
     assert 'report' in err  # which command writes it
 
 
-def test_verify_wants_dates_and_dates_that_are_dates(verifying, capsys):
+def test_verify_wants_dates_and_dates_that_are_dates(verifying, capsys, ledger_store):
     for argv in (['verify'], ['verify', '--dates'], ['verify', '--dates', '2026-5-20'],
                  ['verify', '--dates', 'yesterday'], ['verify', '--dates', '2026-13-45'],
                  ['verify', '--dates', DAY, '2026-02-30'], ['verify', '--dates', '20260520']):
@@ -5098,6 +5419,7 @@ def test_verify_wants_dates_and_dates_that_are_dates(verifying, capsys):
             study.main(['--out-dir', str(verifying.out_dir), *argv])
         assert stop.value.code == 2
     verifying.connect.assert_not_called()
+    assert ledger_fakes.runs(ledger_store.client, SLUG) == []  # no usage error opens a run
 
 
 def test_verify_without_an_env_file_exits_2(verifying, capsys):

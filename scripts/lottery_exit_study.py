@@ -107,6 +107,17 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 DEFAULT_OUT_DIR = REPO_ROOT / 'docs' / 'tmp' / 'lottery-exit-fix'
 
+# The run log (ml/src/research_ledger) records every run of this study. Appended,
+# never put first, so a module of ml/src cannot shadow one of this folder's.
+ML_SRC = REPO_ROOT / 'ml' / 'src'
+if str(ML_SRC) not in sys.path:
+    sys.path.append(str(ML_SRC))
+
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'lottery-exit-study'  # the slug in research_ledger.registry.STUDIES
+
 # The first landed tape, so the report can say what every day of the recompute
 # would lose; and the last session before the study.
 STUDY_FROM = '2026-01-02'
@@ -728,11 +739,12 @@ def day_score(pct: pd.Series, day: pd.Series) -> DayScore:
 # ── tune ────────────────────────────────────────────────────────────────────
 
 
-def run_tune(out_dir: Path) -> int:
+def run_tune(out_dir: Path, run: Run) -> int:
     """Price the first entries of every tune-window day under every setting of
     GRID and keep the best score. One day's inputs are in memory at a time; the
     confirm window is never read."""
     days = fires_dates(out_dir, TUNE)
+    run.observe_dates(days)  # the days it prices, all inside TUNE
     if not days:
         print(
             f'no fires file from {TUNE[0]} to {TUNE[1]}: run neon first',
@@ -773,6 +785,10 @@ def run_tune(out_dir: Path) -> int:
 
     days_of_entries = pd.Series(np.concatenate(day_of), dtype='str')
     table = _grid_table(pct_of, days_of_entries, None)
+    # Every setting of GRID was scored. A setting's own label is no variant name,
+    # so each is named by its place in GRID, the defaults first.
+    for ordinal, settings in enumerate(GRID, start=1):
+        run.variant(f'setting-{ordinal}', params=dataclasses.asdict(settings))
 
     priced = int(table.loc[0, 'entries'])
     notes = dict(left_out)
@@ -795,9 +811,22 @@ def run_tune(out_dir: Path) -> int:
         return 1
     winner = GRID[int(best.name)]
     write_csv_atomic(table, out_dir / 'tune.csv')
+    run.attach(out_dir / 'tune.csv')
     write_json_atomic(
         {**dataclasses.asdict(winner), 'score': float(best['score'])},
         out_dir / 'choice.json',
+    )
+    run.attach(out_dir / 'choice.json')
+    # The numbers the summary lines print (the tune line above, the two below),
+    # recorded once both files are written.
+    run.metrics(
+        {
+            'days': scored_days,
+            'entries': priced,
+            'best_score': float(best['score']),
+            'defaults_score': float(table.loc[0, 'score']),
+            'defaults_rank': int(table.loc[0, 'rank']),
+        }
     )
     print(f'best: {winner} score={best["score"]:.4f}', flush=True)
     print(
@@ -1390,9 +1419,21 @@ def check_old_layout(out_dir: Path) -> list[str]:
     return []
 
 
-def run_check(out_dir: Path, env_file: Path) -> int:
+def check_days(out_dir: Path) -> list[str]:
+    """The days `check` reads: its timestamp days, its old-layout day, and every
+    fires file inside each extraction window, because `most_values_date` opens
+    them all to pick the day it replays."""
+    return [
+        *TS_DAYS,
+        OLD_LAYOUT_DAY,
+        *(day for window in EXTRACTION_WINDOWS for day in fires_dates(out_dir, window)),
+    ]
+
+
+def run_check(out_dir: Path, env_file: Path, run: Run) -> int:
     helpers = _load_helpers()
     helpers.load_env_local(env_file)
+    run.observe_dates(check_days(out_dir))
     try:
         con = helpers.fulltape_connection(threads=TAPE_THREADS, memory_limit=TAPE_MEMORY)
     except Exception as exc:
@@ -2499,16 +2540,21 @@ def _concat(frames: Iterable[pd.DataFrame | None]) -> pd.DataFrame:
     return pd.concat(kept, ignore_index=True) if kept else pd.DataFrame()
 
 
-def run_report(out_dir: Path) -> int:
+def run_report(out_dir: Path, run: Run) -> int:
     """Price every fire under the chosen settings and write per_fire/, list.csv
     and report.md. Reads only the folder. A day it can't read is named by
     exception class, the rest go on, and the exit is 1 with no new report: a
     report missing a day would mislead."""
+    # `_report_inputs` reads ticker_stats.parquet, all of `lottery_ticker_stats`
+    # as `neon` pulled it, and feed_cutoffs.json, the active weights' tier
+    # cutoffs: neither carries a session date.
+    run.observe_all_history()
     inputs = _report_inputs(out_dir)
     if inputs is None:
         return 1
     settings, chosen_score, stats_frame, cutoffs = inputs
     days = fires_dates(out_dir, (STUDY_FROM, STUDY_TO))
+    run.observe_dates(days)  # the days it prices
     if not days:
         print(f'no fires file from {STUDY_FROM} to {STUDY_TO}: run neon first', file=sys.stderr)
         return 1
@@ -2586,7 +2632,10 @@ def run_report(out_dir: Path) -> int:
         ]
     )
     write_csv_atomic(listing, out_dir / 'list.csv')
+    run.attach(out_dir / 'list.csv')
     write_text_atomic(text, out_dir / 'report.md')
+    run.attach(out_dir / 'report.md')  # the per-day files in per_fire/ are not kept
+    run.metrics({'days': len(parts), 'tune_day_score': tuned})
     print(f'report: {len(parts)} days; wrote report.md, list.csv and per_fire/', flush=True)
     return 0
 
@@ -2636,7 +2685,7 @@ def _finish(pulled: int, failed: list[str], skipped: int | None = None) -> None:
         print(f'failed dates: {", ".join(failed)}', file=sys.stderr)
 
 
-def run_neon(out_dir: Path, env_file: Path) -> int:
+def run_neon(out_dir: Path, env_file: Path, run: Run) -> int:
     helpers = _load_helpers()
     from _report_weights import ActiveWeightsError
 
@@ -2647,6 +2696,12 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
         print(f'listing the landed tape days failed: {type(exc).__name__}', file=sys.stderr)
         return 1
     dates = [d for d in landed if STUDY_FROM <= d <= STUDY_TO]
+    # The days it pulls, not `landed`: the landed days outside the study are
+    # listed and never read.
+    run.observe_dates(dates)
+    # `_STATS_SQL` reads all of `lottery_ticker_stats`, whose rows carry no
+    # session date.
+    run.observe_all_history()
 
     try:
         con = _connect_neon(helpers, env_file)
@@ -2662,6 +2717,9 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
             f'ticker stats and feed cutoffs failed: {type(exc).__name__}', file=sys.stderr
         )
         return 1
+    # Both reference files are written; keep them as they are now.
+    run.attach(out_dir / 'ticker_stats.parquet')
+    run.attach(out_dir / 'feed_cutoffs.json')
     print(f'{len(dates)} date(s); active weights {version}', flush=True)
 
     pulled = skipped = 0
@@ -2710,10 +2768,11 @@ def run_neon(out_dir: Path, env_file: Path) -> int:
     return 1 if failed else 0
 
 
-def run_tape(out_dir: Path, env_file: Path) -> int:
+def run_tape(out_dir: Path, env_file: Path, run: Run) -> int:
     helpers = _load_helpers()
     helpers.load_env_local(env_file)
     dates = tape_todo(out_dir)
+    run.observe_dates(dates)  # one Full Tape file a day, each read below
     print(f'{len(dates)} tape day(s) to extract', flush=True)
     spill = out_dir / 'duckdb-tmp'  # DuckDB's default would be .tmp in the cwd
     pulled = 0
@@ -2828,7 +2887,7 @@ def _read_per_fire(out_dir: Path, day: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def run_verify(out_dir: Path, env_file: Path, dates: Sequence[str]) -> int:
+def run_verify(out_dir: Path, env_file: Path, dates: Sequence[str], run: Run) -> int:
     """Compare Neon's value, source and version of each fire of `dates` with the
     per-fire files `report` wrote. Read-only. Prints each mismatch and a line a
     date, and a last line. Exit 1 on any mismatch or any date that could not be
@@ -2845,6 +2904,11 @@ def run_verify(out_dir: Path, env_file: Path, dates: Sequence[str]) -> int:
             stopped = day
             break
         try:
+            # The day it reads from Neon and from the per-fire file. A day outside
+            # the declared window raises here: this handler reports it as a failed
+            # date and the rest go on, and the run still ends in error, since
+            # observe_dates has already failed it.
+            run.observe_dates([day])
             expected = _read_per_fire(out_dir, day)
             con = _connect_neon(helpers, env_file)
             try:
@@ -2917,8 +2981,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # What was typed: the arguments of the command, a folder as its text.
+    params = {
+        name: str(value) if isinstance(value, Path) else value
+        for name, value in vars(args).items()
+    }
+    with research_run(
+        STUDY, params=params, declared_window=(STUDY_FROM, STUDY_TO), seed=None
+    ) as run:
+        run.require_attachable_dir(args.out_dir)
+        code = _dispatch(args, run)
+        if code:
+            run.mark_error('ExitCode', str(code))
+    return code
+
+
+def _dispatch(args: argparse.Namespace, run: Run) -> int:
+    """The command `args` names, and its exit code."""
     if args.command in _LOCAL_COMMANDS:
-        return _LOCAL_COMMANDS[args.command](args.out_dir)
+        return _LOCAL_COMMANDS[args.command](args.out_dir, run)
     if args.command in _NEON_COMMANDS and not _awake_now():
         print(
             'Neon sleeps from 18:00 to 05:00 CT: run '
@@ -2932,8 +3013,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print('no .env.local found; pass --env-file', file=sys.stderr)
         return 2
     if args.command == 'verify':
-        return run_verify(args.out_dir, env_file, args.dates)
-    return _COMMANDS[args.command](args.out_dir, env_file)
+        return run_verify(args.out_dir, env_file, args.dates, run)
+    return _COMMANDS[args.command](args.out_dir, env_file, run)
 
 
 if __name__ == '__main__':
