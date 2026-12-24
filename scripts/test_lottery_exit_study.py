@@ -923,6 +923,55 @@ def test_one_bad_day_does_not_stop_the_rest_in_neon(neon, capsys, ledger_store):
     ]
 
 
+def test_a_failed_cutoffs_write_still_keeps_the_stats_file_already_written(
+    neon, monkeypatch, capsys, ledger_store
+):
+    three_days(neon)
+
+    def cutoffs_write_fails(payload, path):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(study, 'write_json_atomic', cutoffs_write_fails)
+
+    assert neon.run() == 1
+
+    assert 'ticker stats and feed cutoffs failed: OSError' in capsys.readouterr().err
+    # ticker_stats.parquet is written first and stays on disk; feed_cutoffs.json
+    # never lands, and no date is pulled.
+    assert (neon.out_dir / 'ticker_stats.parquet').is_file()
+    assert not (neon.out_dir / 'feed_cutoffs.json').exists()
+    assert not (neon.out_dir / 'fires').exists()
+    # The run ends in error, and keeps the one file it wrote, as written: a file
+    # is attached the moment it is renamed into place, not when both are.
+    _, finish = _the_run(ledger_store)
+    assert finish['status'] == 'error'
+    [kept] = finish['attachments']
+    body = (neon.out_dir / 'ticker_stats.parquet').read_bytes()
+    assert kept['name'] == 'ticker_stats.parquet'
+    assert kept['size'] == len(body)
+    assert kept['sha256'] == hashlib.sha256(body).hexdigest()
+
+
+def test_pull_reference_reports_each_file_once_it_is_in_place(neon, tmp_path):
+    saved: list[tuple[Path, bool]] = []
+
+    def on_saved(path: Path) -> None:
+        # The file must already be under its final name, with no `.part` beside it.
+        saved.append((path, path.is_file() and not Path(f'{path}.part').exists()))
+
+    con = neon.db.connect(None)
+    out_dir = tmp_path / 'direct'
+    out_dir.mkdir()
+
+    version = study.pull_reference(con, out_dir, on_saved)
+
+    assert version == 'v7'
+    assert saved == [
+        (out_dir / 'ticker_stats.parquet', True),
+        (out_dir / 'feed_cutoffs.json', True),
+    ]
+
+
 def test_neon_stops_when_neon_goes_to_sleep_mid_run(neon, monkeypatch, capsys):
     first, second, _third = three_days(neon)
     freeze_clock(
@@ -4967,6 +5016,8 @@ def test_report_records_its_run(reporting, ledger_store, monkeypatch):
         assert kept['size'] == len(body)
         assert kept['sha256'] == hashlib.sha256(body).hexdigest()
     assert set(finish['metrics']) == {'days', 'tune_day_score'}
+    # The report says where its copies are: the folder, and the private ledger.
+    assert 'and as a copy in the private research ledger: do not publish it.' in reporting.text()
 
 
 def test_a_missing_reference_file_stops_the_report_and_names_it(reporting, capsys):
@@ -5304,6 +5355,13 @@ def test_verify_of_a_date_outside_the_study_fails_that_date_and_ends_the_run_in_
     assert code == 1
     captured = capsys.readouterr()
     assert f'{outside} FAILED: LedgerWindowError' in captured.err
+    # The operator is told why, in the study's own words and values: the exception's
+    # text is not printed.
+    assert (
+        f'{outside} is outside the study ({study.STUDY_FROM}..{study.STUDY_TO})'
+        in captured.err
+    )
+    assert 'declared window' not in captured.err
     assert f'{VERIFY_DAY} fires=1 ok=1' in captured.out
     assert verifying.db.queries('lottery_finder_fires') == [(VERIFY_DAY,)]
     _, finish = _the_run(ledger_store)

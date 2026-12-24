@@ -16,11 +16,13 @@ file holds its subcommands; so far six:
   tune   prices the first entry of each contract under all 96 settings of
          GRID over the tune window and picks the best score; one more line
          names the best over the entries the feed shows (0.10 or more), which
-         is not saved. Reads only the folder: no env file, no Neon, no R2.
+         is not saved. Reads only the folder for its data: no Neon, no R2 tape,
+         no --env-file (the run log below still applies).
   report prices every fire under the chosen setting, writes per_fire/, list.csv
          and report.md (the list, the feed, whether hiding helps, the numbers
-         and the values the recompute would blank). Reads only the folder; exit
-         1 if any day can't be read, and then it writes no report.
+         and the values the recompute would blank). Reads only the folder for
+         its data; exit 1 if any day can't be read, and then it writes no
+         report.
   verify with --dates: compares Neon's value, source and version of each fire
          of those dates with per_fire/ (read-only, 05:00 to 18:00 CT only);
          exit 1 on any mismatch, 2 if Neon's sleeping hour came before the last
@@ -60,10 +62,25 @@ a fires file as proof that the date was pulled whole. A check day whose flow
 file lacks one of the check's tickers (it was pulled before `check` wanted them)
 gets just that flow added; its fires file is not touched.
 
-The study writes nothing to Neon or R2. A date that fails is named with its
-exception's class and nothing else (a database or R2 error's text can hold a
-connection string), the run goes on, and the exit code is 1 at the end. Exit 2:
-bad usage, no env file, or Neon asleep.
+The study writes nothing to Neon. Its R2 access is reading the Full Tape; the
+only thing it writes to R2 is the run log below. A date that fails is named
+with its exception's class and nothing else (a database or R2 error's text can
+hold a connection string), the run goes on, and the exit code is 1 at the end.
+Exit 2: bad usage, no env file for Neon and R2, or Neon asleep.
+
+The run log: every run of every subcommand, `tune` and `report` included, is
+recorded in the research ledger (ml/src/research_ledger), a write-once log in
+the private ledger bucket in R2: a start record before the study reads
+anything, and a finish record with the dates it read, the settings it compared
+and the numbers it recorded. The files the run keeps are copied there as they
+are written: ticker_stats.parquet and feed_cutoffs.json (`neon`), tune.csv and
+choice.json (`tune`), list.csv and report.md (`report`); never the per-day
+files. The ledger reads its R2 settings from .env and .env.local itself and
+fails closed: without them no run starts, and the study raises LedgerUnavailable
+before it reads anything, rather than returning an exit code. --out-dir must lie
+under docs/tmp/, ml/experiments/ or ml/plots/, where the ledger can keep the
+files; any other folder is refused before the run does anything. `--help` and
+bad usage write no record.
 
 Usage (from the repo root; secrets come from .env.local, never printed):
 
@@ -87,7 +104,7 @@ import re
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
@@ -114,7 +131,7 @@ if str(ML_SRC) not in sys.path:
     sys.path.append(str(ML_SRC))
 
 from research_ledger import research_run  # noqa: E402
-from research_ledger.ledger import Run  # noqa: E402
+from research_ledger.ledger import LedgerWindowError, Run  # noqa: E402
 
 STUDY = 'lottery-exit-study'  # the slug in research_ledger.registry.STUDIES
 
@@ -467,10 +484,11 @@ def top_up_flow(con: Any, date: str, out_dir: Path, tickers: Sequence[str]) -> i
     return len(extra)
 
 
-def pull_reference(con: Any, out_dir: Path) -> str:
+def pull_reference(con: Any, out_dir: Path, on_saved: Callable[[Path], None]) -> str:
     """All of lottery_ticker_stats and the active weights' feed cutoffs.
     Returns the weights' version; raises ActiveWeightsError when they can't be
-    read."""
+    read. `on_saved` is called with each file's path once it is under its final
+    name, so a failure writing the second still leaves the first reported."""
     from _report_weights import FeedCutoffs, load_active_weights
 
     with con.cursor() as cur:
@@ -479,6 +497,7 @@ def pull_reference(con: Any, out_dir: Path) -> str:
     version, weights = load_active_weights(con, 'study')
     cutoffs = FeedCutoffs.from_weights(weights)
     write_parquet_atomic(stats, out_dir / 'ticker_stats.parquet')
+    on_saved(out_dir / 'ticker_stats.parquet')
     write_json_atomic(
         {
             'version': version,
@@ -487,6 +506,7 @@ def pull_reference(con: Any, out_dir: Path) -> str:
         },
         out_dir / 'feed_cutoffs.json',
     )
+    on_saved(out_dir / 'feed_cutoffs.json')
     return version
 
 
@@ -2621,8 +2641,8 @@ def run_report(out_dir: Path, run: Run) -> int:
             f'Tiers: active weights {cutoffs["version"]}, tier 1 from qas {cutoffs["tier1_min_score"]}, '
             f'tier 2 from {cutoffs["tier2_min_score"]}.',
             '',
-            'This file holds values computed from Unusual Whales data. It stays in this folder, which '
-            'git ignores: do not publish it.',
+            'This file holds values computed from Unusual Whales data. It is kept in this folder, which '
+            'git ignores, and as a copy in the private research ledger: do not publish it.',
             '',
             *_list_section(listing, stats_day),
             *_feed_section(feed, sessions, lists, rows, frozen, slim, cutoffs),
@@ -2706,7 +2726,9 @@ def run_neon(out_dir: Path, env_file: Path, run: Run) -> int:
     try:
         con = _connect_neon(helpers, env_file)
         try:
-            version = pull_reference(con, out_dir)
+            # Each file is kept as it is written, so one that landed before the
+            # other failed is still in the run's record.
+            version = pull_reference(con, out_dir, run.attach)
         finally:
             con.close()
     except ActiveWeightsError as exc:
@@ -2717,9 +2739,6 @@ def run_neon(out_dir: Path, env_file: Path, run: Run) -> int:
             f'ticker stats and feed cutoffs failed: {type(exc).__name__}', file=sys.stderr
         )
         return 1
-    # Both reference files are written; keep them as they are now.
-    run.attach(out_dir / 'ticker_stats.parquet')
-    run.attach(out_dir / 'feed_cutoffs.json')
     print(f'{len(dates)} date(s); active weights {version}', flush=True)
 
     pulled = skipped = 0
@@ -2920,6 +2939,12 @@ def run_verify(out_dir: Path, env_file: Path, dates: Sequence[str], run: Run) ->
             _report_failure(day, exc)
             if isinstance(exc, FileNotFoundError):
                 print(f'  {exc}', file=sys.stderr)  # our own text: a date and a command
+            elif isinstance(exc, LedgerWindowError):
+                # Built from our own values, not the exception's text.
+                print(
+                    f'  {day} is outside the study ({STUDY_FROM}..{STUDY_TO})',
+                    file=sys.stderr,
+                )
             continue
         for line in lines:
             print(line, flush=True)
