@@ -2866,6 +2866,24 @@ describe('git push through the push scan', () => {
       expect(remoteHas(repo, 'refs/heads/topic')).toBe(true);
     });
 
+    // The tracked file leaves the index in one commit and comes back, with
+    // `git add -f`, in the next: the commit that re-adds it names it, yet the
+    // push changes nothing the remote does not already hold.
+    it('passes a tracked ignored file deleted and added back in one push', () => {
+      const { repo, published } = makePushRepo({ seed: seedFileThenRule });
+      branch(repo, 'topic', published);
+      git(repo, 'rm', '-q', '--cached', '--', 'secret/a.txt');
+      git(repo, 'commit', '-q', '-m', 'untrack it');
+      commitForced(repo, { 'secret/a.txt': 'secret\n' }, 'track it again');
+      expect(git(repo, 'diff', '--name-only', published, 'HEAD')).toBe('');
+
+      const result = push(repo, ['origin', 'topic']);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(remoteHas(repo, 'refs/heads/topic')).toBe(true);
+    });
+
     it('passes a new branch name for a commit that the remote already has, whatever its tree holds', () => {
       const { repo, published } = makePushRepo({ seed: seedFileThenRule });
 

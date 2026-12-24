@@ -107,8 +107,11 @@ ml/.coverage
 # take it out of the unpushed commits: `git rm --cached <file>`, then amend
 # the last commit, or `git reset --soft` to the commit the push starts from
 # and commit again. To put it in the repo, add a `!` rule for it BELOW this
-# rule, in the same push (for example `!/path/to/file.parquet`). A file that
-# is already tracked stays tracked and can change: stage it with `git add -f`.
+# rule, in the same push (for example `!/path/to/file.parquet`). A parquet
+# under an excluded folder (such as `ml/data/` or `docs/tmp/`) cannot be put
+# back with a `!` rule, because git does not look inside an excluded folder:
+# move it out of the folder first. A file that is already tracked stays
+# tracked and can change: stage it with `git add -f`.
 **/*.parquet
 
 # Python bytecode caches — single pattern covers all current + future subdirs
