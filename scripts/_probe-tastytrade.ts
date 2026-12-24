@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { getMarketCloseHourET, isTradingDay } from '../src/data/marketHours.js';
 import {
   atRequestedStart,
+  BarTimeBudget,
   buildCandleRequests,
   CANDIDATE_INDEX_SYMBOLS,
   CANDLE_FLAG,
@@ -41,18 +42,22 @@ import {
   fieldListDifferences,
   filledFieldNames,
   findSymbolMatches,
+  FirstEventTracker,
   FirstQualifying,
   fromTimeVerdict,
   INTERNALS_SYMBOLS,
-  medianLagMs,
+  lagStats,
+  maskOptionSymbols,
   medianUpdatesPerMinute,
   mergeFeedConfig,
+  nameIndexFlags,
   normalizeCandleSymbol,
   parseCompactFeedData,
   parseDecimal,
   pickExpiration,
   pickSpot,
   redactSecrets,
+  RestStopRules,
   subscriptionFrames,
   valueStats,
   type CandleDepth,
@@ -89,6 +94,14 @@ const KEEPALIVE_MS = 30_000;
 const SOCKET_OPEN_TIMEOUT_MS = 15_000;
 const HANDSHAKE_TIMEOUT_MS = 20_000;
 const FEED_CONFIG_TIMEOUT_MS = 10_000;
+// The process deadline is both windows plus this, started just before Pass A.
+// It has to hold the worst case of setting up both passes: per pass, a socket
+// that opens in 15 s and answers SETUP and AUTH in 20 s each (55 s), a channel
+// that takes 20 s to open and 10 s to configure (30 s), then the same again
+// when the retry reopens the socket (85 s): 170 s a pass, 340 s for two. On top
+// of that, two full 60 s waits for the change budget (Pass A's clear frame
+// after a short window, and a large chain's subscription): 460 s, rounded up.
+const DEADLINE_SLACK_S = 480;
 
 // Channel numbers are any non-zero number; each retry gets a channel of its own.
 const PASS_A_CHANNELS = { first: 3, retry: 7 };
@@ -103,6 +116,9 @@ const MAX_VALUE_SAMPLES = 100_000;
 const MAX_RAW_FRAMES = 200;
 const MAX_RAW_UNEXPECTED = 50;
 const MAX_BARS_PER_SUBSCRIPTION = 1_000_000;
+// All Candle subscriptions together: a server that dumps all its history for
+// 100 of them must not exhaust the heap before a report is written.
+const MAX_STORED_BAR_TIMES = 5_000_000;
 const MAX_ANOMALY_EXAMPLES = 5;
 
 // The field lists the docs show (docs), and the same with the time fields added
@@ -216,6 +232,14 @@ for (const name of ENV_NAMES) addSecret(process.env[name]);
 
 const redact = (text: string): string => redactSecrets(text, [...secrets]);
 
+/**
+ * For everything Claude may read (printed lines, run.log, report.json): the
+ * secrets are masked, and so is any option contract name, which owner decision
+ * 3 keeps out of these. raw/ uses `redact` alone and keeps the names.
+ */
+const redactAggregate = (text: string): string =>
+  maskOptionSymbols(redact(text));
+
 // ── Output: every line is redacted, echoed and kept for run.log ───────────────
 
 const RUN_STAMP = new Date().toISOString().replace(/[:.]/g, '-');
@@ -231,10 +255,15 @@ const RAW_DIR = join(OUT_DIR, 'raw');
 
 const printed: string[] = [];
 function log(line = ''): void {
-  const safe = redact(line);
+  const safe = redactAggregate(line);
   printed.push(safe);
   console.log(safe);
 }
+
+// For the few lines that cannot go through log(): no run folder yet, or it is
+// already written. Still redacted, like every other printed line.
+const printOut = (line: string): void => console.log(redactAggregate(line));
+const printErr = (line: string): void => console.error(redactAggregate(line));
 
 function slug(text: string): string {
   return text
@@ -304,6 +333,11 @@ interface IndexDelivery {
   logical: string;
   names: Array<{
     name: string;
+    /**
+     * Discovery's `is-index` for this name form. False means the equities
+     * endpoint lists it, so its prices are an equity's (TRIN is a Nasdaq stock).
+     */
+    isIndex: boolean | null;
     delivered: boolean;
     eventCounts: Record<string, number>;
     liveTradeStats: ValueStats | null;
@@ -320,6 +354,8 @@ interface AnomalySummary {
 
 interface PassAReport {
   skipped: string | null;
+  /** True when the results were taken from a window cut short. */
+  partial: boolean;
   setupAttempts: SetupAttempt[];
   timeFieldsAvailable: boolean;
   feedConfigsReceived: number;
@@ -334,8 +370,21 @@ interface PassAReport {
   windowSeconds: number;
   spot: { available: boolean; source: string | null; name: string | null };
   coverage: CoverageRow[];
+  /** Counts every Greeks event but each contract's first (its snapshot). */
   greeksUpdatesPerMinuteNearMoney: number | null;
-  lags: Record<string, { samples: number; medianMs: number | null }>;
+  /**
+   * Receipt minus event time per type, over every event but each symbol's
+   * first; `snapshot*` is over those first events alone (their age).
+   */
+  lags: Record<
+    string,
+    {
+      samples: number;
+      medianMs: number | null;
+      snapshotSamples: number;
+      snapshotMedianMs: number | null;
+    }
+  >;
   indexDelivery: IndexDelivery[];
   anomalies: AnomalySummary;
 }
@@ -343,8 +392,11 @@ interface PassAReport {
 interface CandleResult {
   symbol: string;
   logical: string;
+  /** Discovery's `is-index` for the name form; false means an equity's bars. */
+  isIndex: boolean | null;
   period: string;
   row: number;
+  /** Approximate once `capped`: an upper bound. */
   bars: number;
   earliest: string | null;
   latest: string | null;
@@ -367,6 +419,8 @@ interface CandleResult {
 
 interface PassBReport {
   skipped: string | null;
+  /** True when the results were taken from a window cut short. */
+  partial: boolean;
   setupAttempts: SetupAttempt[];
   feedConfigsReceived: number;
   fieldDifferences: FieldListDifference[];
@@ -472,7 +526,7 @@ const args = (() => {
   try {
     return parseArgs(process.argv.slice(2));
   } catch (err) {
-    console.error(errorText(err));
+    printErr(errorText(err));
     process.exit(2);
   }
 })();
@@ -522,6 +576,14 @@ const rawUnexpectedFrames: unknown[] = [];
 let finishing = false;
 let deadlineTimer: NodeJS.Timeout | null = null;
 
+/**
+ * A pass that is streaming registers how to turn what it has collected so far
+ * into its report results, and removes itself once it has done that on its
+ * own. A run cut short (a socket close, the deadline, Ctrl-C) then still
+ * reports the coverage, lags and candle depths of the data already in memory.
+ */
+const pendingResults = new Map<string, () => void>();
+
 function finish(exitCode: number, partialReason: string | null): never {
   if (!finishing) {
     finishing = true;
@@ -532,6 +594,15 @@ function finish(exitCode: number, partialReason: string | null): never {
       report.partialReason = partialReason;
       log(`\nPARTIAL RUN: ${partialReason}`);
     }
+    for (const [name, takeResults] of pendingResults) {
+      try {
+        takeResults();
+        log(`${name}: results taken from the data received so far (partial)`);
+      } catch (err) {
+        log(`${name}: could not take partial results: ${errorText(err)}`);
+      }
+    }
+    report.dxlink.frameCounts = Object.fromEntries(frameCounts);
     try {
       printReport();
     } catch (err) {
@@ -547,15 +618,15 @@ function finish(exitCode: number, partialReason: string | null): never {
       }
       writeFileSync(
         join(OUT_DIR, 'report.json'),
-        redact(JSON.stringify(report, null, 2)),
+        redactAggregate(JSON.stringify(report, null, 2)),
       );
       writeFileSync(
         join(OUT_DIR, 'run.log'),
-        redact(`${printed.join('\n')}\n`),
+        redactAggregate(`${printed.join('\n')}\n`),
       );
-      console.log(`\nrun folder: ${OUT_DIR}`);
+      printOut(`\nrun folder: ${OUT_DIR}`);
     } catch (err) {
-      console.error(`could not write the report: ${errorText(err)}`);
+      printErr(`could not write the report: ${errorText(err)}`);
     }
   }
   process.exit(exitCode);
@@ -578,11 +649,15 @@ interface RestResult {
   errorCode: string | null;
   errorMessage: string | null;
   note: string | null;
+  /** True when no request was made: a stop rule or the call budget said no. */
+  skipped: boolean;
 }
 
 let accessToken = '';
 let restCallCount = 0;
 let lastRestAt = 0;
+const restRules = new RestStopRules();
+let restStopAnnounced = false;
 
 const SECRET_KEYS = new Set([
   'access_token',
@@ -602,11 +677,19 @@ function harvestSecrets(node: unknown, depth = 0): void {
   }
 }
 
+const isTimeout = (err: unknown): boolean =>
+  err instanceof Error && err.name === 'TimeoutError';
+
 function describeFetchError(err: unknown): string {
-  if (err instanceof Error && err.name === 'TimeoutError') {
-    return `timed out after ${REST_TIMEOUT_MS / 1000} s`;
-  }
+  if (isTimeout(err)) return `timed out after ${REST_TIMEOUT_MS / 1000} s`;
   return `network error (${errorText(err)})`;
+}
+
+/** An error code a server sent, if it looks like a code: short, no spaces. */
+function codeText(value: unknown): string | null {
+  return typeof value === 'string' && /^[\w.:-]{1,80}$/.test(value)
+    ? value
+    : null;
 }
 
 async function rest(
@@ -615,14 +698,32 @@ async function rest(
   path: string,
   options: { body?: string; auth: boolean },
 ): Promise<RestResult> {
-  if (restCallCount >= MAX_REST_CALLS) {
+  const stop =
+    restCallCount >= MAX_REST_CALLS
+      ? 'REST call budget used up'
+      : restRules.skipReason(options.auth);
+  if (stop !== null) {
+    report.restCalls.push({
+      label,
+      status: null,
+      ms: 0,
+      errorCode: null,
+      note: stop,
+    });
+    if (!restStopAnnounced) {
+      restStopAnnounced = true;
+      log(
+        `   REST: ${stop}; each later call is skipped and noted in report.json`,
+      );
+    }
     return {
       ok: false,
       status: null,
       body: null,
       errorCode: null,
       errorMessage: null,
-      note: 'REST call budget used up',
+      note: stop,
+      skipped: true,
     };
   }
   restCallCount += 1;
@@ -634,6 +735,7 @@ async function rest(
   const started = Date.now();
   let result: RestResult;
   let rawText: string | null = null;
+  let timedOut = false;
   try {
     const headers: Record<string, string> = {
       'User-Agent': USER_AGENT,
@@ -660,17 +762,24 @@ async function rest(
       }
     }
     harvestSecrets(body);
-    const error = asRecord(asRecord(body).error);
+    // tastytrade's errors are {error: {code, message}}; the OAuth endpoint's
+    // are RFC 6749's {error: "invalid_grant", error_description}.
+    const errorField = asRecord(body).error;
+    const error = asRecord(errorField);
     result = {
       ok: response.ok && note === null,
       status: response.status,
       body,
-      errorCode: typeof error.code === 'string' ? error.code : null,
+      errorCode: codeText(
+        typeof errorField === 'string' ? errorField : error.code,
+      ),
       errorMessage:
         typeof error.message === 'string' ? error.message.slice(0, 200) : null,
       note,
+      skipped: false,
     };
   } catch (err) {
+    timedOut = isTimeout(err);
     result = {
       ok: false,
       status: null,
@@ -678,8 +787,10 @@ async function rest(
       errorCode: null,
       errorMessage: null,
       note: describeFetchError(err),
+      skipped: false,
     };
   }
+  restRules.record({ auth: options.auth, status: result.status, timedOut });
 
   report.restCalls.push({
     label,
@@ -717,6 +828,7 @@ function noteAccountCause(label: string, result: RestResult): void {
 }
 
 function restLine(label: string, result: RestResult): void {
+  if (result.skipped) return;
   const status =
     result.status === null ? 'no HTTP status' : `HTTP ${result.status}`;
   const detail = [result.errorCode, result.note].filter(Boolean).join(', ');
@@ -809,7 +921,9 @@ class DxSession {
   static open(url: string): Promise<DxSession> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
+      let timedOut = false;
       const timer = setTimeout(() => {
+        timedOut = true;
         ws.close();
         reject(new Error('the socket did not open in time'));
       }, SOCKET_OPEN_TIMEOUT_MS);
@@ -817,7 +931,10 @@ class DxSession {
         'open',
         () => {
           clearTimeout(timer);
-          resolve(new DxSession(ws));
+          // Opened after all, past the timeout: nobody is waiting for it, so
+          // it must not start a keepalive that nothing would stop.
+          if (timedOut) ws.close();
+          else resolve(new DxSession(ws));
         },
         { once: true },
       );
@@ -834,6 +951,24 @@ class DxSession {
 
   send(frame: Frame | SubscriptionFrame): void {
     this.ws.send(JSON.stringify(frame));
+  }
+
+  /**
+   * Sends a frame and resolves with the first reply the test accepts. The wait
+   * is registered before the frame goes out, so no reply can arrive unseen.
+   */
+  request(
+    frame: Frame,
+    test: (frame: Frame) => boolean,
+    timeoutMs: number,
+    what: string,
+  ): Promise<Frame> {
+    const reply = this.waitFor(test, timeoutMs, what);
+    // If send() throws, nobody awaits `reply`: keep its later timeout or close
+    // rejection from becoming an unhandled rejection that ends the run.
+    reply.catch(() => undefined);
+    this.send(frame);
+    return reply;
   }
 
   /** Resolves with the first frame the test accepts; rejects on timeout or close. */
@@ -911,24 +1046,31 @@ async function openSession(
   quoteToken: string,
 ): Promise<DxSession> {
   const next = await DxSession.open(url);
-  next.send({
-    type: 'SETUP',
-    channel: 0,
-    version: '0.1-DXF-JS/0.3.0',
-    keepaliveTimeout: 60,
-    acceptKeepaliveTimeout: 60,
-  });
-  await next.waitFor(
-    (f) => f.type === 'AUTH_STATE' && f.state === 'UNAUTHORIZED',
-    HANDSHAKE_TIMEOUT_MS,
-    'AUTH_STATE UNAUTHORIZED',
-  );
-  next.send({ type: 'AUTH', channel: 0, token: quoteToken });
-  await next.waitFor(
-    (f) => f.type === 'AUTH_STATE' && f.state === 'AUTHORIZED',
-    HANDSHAKE_TIMEOUT_MS,
-    'AUTH_STATE AUTHORIZED',
-  );
+  try {
+    await next.request(
+      {
+        type: 'SETUP',
+        channel: 0,
+        version: '0.1-DXF-JS/0.3.0',
+        keepaliveTimeout: 60,
+        acceptKeepaliveTimeout: 60,
+      },
+      (f) => f.type === 'AUTH_STATE' && f.state === 'UNAUTHORIZED',
+      HANDSHAKE_TIMEOUT_MS,
+      'AUTH_STATE UNAUTHORIZED',
+    );
+    await next.request(
+      { type: 'AUTH', channel: 0, token: quoteToken },
+      (f) => f.type === 'AUTH_STATE' && f.state === 'AUTHORIZED',
+      HANDSHAKE_TIMEOUT_MS,
+      'AUTH_STATE AUTHORIZED',
+    );
+  } catch (err) {
+    // A socket that never finished its handshake is not used again: close it,
+    // or it stays open with its keepalive running.
+    next.close();
+    throw err;
+  }
   changeLog = [];
   return next;
 }
@@ -949,28 +1091,31 @@ async function setupChannel(
     configs: 0,
   });
   try {
-    live.send({
-      type: 'CHANNEL_REQUEST',
-      channel,
-      service: 'FEED',
-      parameters: { contract: 'AUTO' },
-    });
-    await live.waitFor(
+    await live.request(
+      {
+        type: 'CHANNEL_REQUEST',
+        channel,
+        service: 'FEED',
+        parameters: { contract: 'AUTO' },
+      },
       (f) => f.type === 'CHANNEL_OPENED' && f.channel === channel,
       HANDSHAKE_TIMEOUT_MS,
       'CHANNEL_OPENED',
     );
-    live.send({
-      type: 'FEED_SETUP',
-      channel,
-      acceptAggregationPeriod: 0.1,
-      acceptDataFormat: 'COMPACT',
-      ...(requested ? { acceptEventFields: requested } : {}),
-    });
-    const reply = await live.waitFor(
+    // An ERROR for another channel (or one the socket raised earlier) is not
+    // this channel's rejection; one with no channel number could be anyone's.
+    const reply = await live.request(
+      {
+        type: 'FEED_SETUP',
+        channel,
+        acceptAggregationPeriod: 0.1,
+        acceptDataFormat: 'COMPACT',
+        ...(requested ? { acceptEventFields: requested } : {}),
+      },
       (f) =>
         (f.type === 'FEED_CONFIG' && f.channel === channel) ||
-        f.type === 'ERROR',
+        (f.type === 'ERROR' &&
+          (f.channel === channel || typeof f.channel !== 'number')),
       FEED_CONFIG_TIMEOUT_MS,
       'FEED_CONFIG',
     );
@@ -1005,7 +1150,9 @@ interface FeedHandle {
  * FEED_CONFIG in 10 s) is retried once, on a new channel, with `fallback`: the
  * docs' lists for Pass A, no field list at all (the server's default) for the
  * candles. If the socket closed, the retry opens a new socket and repeats the
- * handshake. Null when both attempts fail.
+ * handshake. Null when both attempts fail. Every attempt, including one that
+ * could not even open a socket, is recorded in `attempts` under its own
+ * channel; this never throws for a failed attempt.
  */
 async function establishFeed(
   urlAndToken: { url: string; token: string },
@@ -1014,9 +1161,22 @@ async function establishFeed(
   fallback: FieldsByType | null,
   attempts: SetupAttempt[],
 ): Promise<FeedHandle | null> {
-  let live: DxSession =
-    session ?? (await openSession(urlAndToken.url, urlAndToken.token));
-  if (live.closed) live = await openSession(urlAndToken.url, urlAndToken.token);
+  const retryFields = fallback ? 'docs-only' : 'server-default';
+  let live: DxSession;
+  try {
+    live =
+      session && !session.closed
+        ? session
+        : await openSession(urlAndToken.url, urlAndToken.token);
+  } catch (err) {
+    attempts.push({
+      channel: channels.first,
+      fields: 'requested',
+      outcome: 'rejected',
+      reason: `could not open a socket: ${errorText(err)}`,
+    });
+    return null;
+  }
   session = live;
 
   const first = await setupChannel(live, channels.first, requested);
@@ -1033,13 +1193,23 @@ async function establishFeed(
     `   feed setup rejected (${first.reason}); retrying once on a new channel`,
   );
   if (first.socketClosed) {
-    live = await openSession(urlAndToken.url, urlAndToken.token);
+    try {
+      live = await openSession(urlAndToken.url, urlAndToken.token);
+    } catch (err) {
+      attempts.push({
+        channel: channels.retry,
+        fields: retryFields,
+        outcome: 'rejected',
+        reason: `could not reopen the socket: ${errorText(err)}`,
+      });
+      return null;
+    }
     session = live;
   }
   const second = await setupChannel(live, channels.retry, fallback);
   attempts.push({
     channel: channels.retry,
-    fields: fallback ? 'docs-only' : 'server-default',
+    fields: retryFields,
     outcome: second.ok ? 'ok' : 'rejected',
     reason: second.ok ? null : second.reason,
   });
@@ -1115,7 +1285,7 @@ interface Plan {
 async function main(): Promise<void> {
   const missing = ENV_NAMES.slice(0, 2).filter((name) => !process.env[name]);
   if (missing.length > 0) {
-    console.error(`missing in .env.local: ${missing.join(', ')}`);
+    printErr(`missing in .env.local: ${missing.join(', ')}`);
     process.exit(1);
   }
   mkdirSync(RAW_DIR, { recursive: true });
@@ -1153,11 +1323,12 @@ async function main(): Promise<void> {
     return finish(0, null);
   }
 
-  // The deadline starts just before the first socket opens: both windows plus
-  // 60 s. The 60 s also has to absorb any wait for the change budget.
+  // The deadline starts just before Pass A opens its socket (the REST calls
+  // before it are not counted): both windows plus DEADLINE_SLACK_S, which holds
+  // the worst case of both passes' setup and the change budget's waits.
   deadlineTimer = setTimeout(
     () => finish(1, 'the process deadline passed'),
-    (args.seconds + args.candleSeconds + 60) * 1000,
+    (args.seconds + args.candleSeconds + DEADLINE_SLACK_S) * 1000,
   );
 
   const delivered = await runPassA(plan);
@@ -1391,30 +1562,44 @@ async function readByType(plan: Plan): Promise<void> {
   const returnedIndexSymbols = new Set<string>();
   const indexFilled = new Set<string>();
 
-  /** One call; on failure its symbols are retried one at a time, capped. */
+  /**
+   * One call; on failure its symbols are retried one at a time, capped. The
+   * labels are fixed text and an index: they go into report.json, and a symbol
+   * in one would be a picked contract's name in an aggregate file.
+   */
   async function call(
     label: string,
     groups: Partial<Record<ByTypeGroup, string[]>>,
   ): Promise<Record<string, unknown>[]> {
-    const requested = Object.values(groups).flat().length;
+    const singles = (
+      Object.entries(groups) as Array<[ByTypeGroup, string[]]>
+    ).flatMap(([group, symbols]) =>
+      symbols.map((symbol) => ({ group, symbol })),
+    );
+    const requested = singles.length;
     const result = await rest(label, 'GET', byTypePath(groups), { auth: true });
     noteAccountCause(label, result);
     let items = result.ok ? itemsOf(result.body) : [];
-    if (!result.ok) {
-      for (const [group, symbols] of Object.entries(groups) as Array<
-        [ByTypeGroup, string[]]
-      >) {
-        for (const symbol of symbols) {
-          if (summary.singleRetries >= MAX_SINGLE_RETRIES) break;
-          summary.singleRetries += 1;
-          const single = await rest(
-            `${label}-single-${symbol}`,
-            'GET',
-            byTypePath({ [group]: [symbol] }),
-            { auth: true },
-          );
-          if (single.ok) items = [...items, ...itemsOf(single.body)];
-        }
+    // A 401 or 403 is about the caller, not a symbol, and a call for one symbol
+    // has nothing to split: a retry would repeat the request.
+    const worthSplitting =
+      !result.ok &&
+      !result.skipped &&
+      result.status !== 401 &&
+      result.status !== 403 &&
+      requested > 1;
+    if (worthSplitting) {
+      for (const [at, { group, symbol }] of singles.entries()) {
+        if (summary.singleRetries >= MAX_SINGLE_RETRIES) break;
+        summary.singleRetries += 1;
+        const single = await rest(
+          `${label}-single-${at + 1}`,
+          'GET',
+          byTypePath({ [group]: [symbol] }),
+          { auth: true },
+        );
+        if (single.skipped) break;
+        if (single.ok) items = [...items, ...itemsOf(single.body)];
       }
     }
     summary.calls.push({
@@ -1426,6 +1611,23 @@ async function readByType(plan: Plan): Promise<void> {
     restLine(label, result);
     return items;
   }
+
+  const hasRestSpot = (): boolean =>
+    plan.restSpot !== null &&
+    (plan.restSpot.last !== null || plan.restSpot.mark !== null);
+
+  /** Files an index item: its name, its filled fields, and SPX's last and mark. */
+  const noteIndexItem = (item: Record<string, unknown>): void => {
+    const symbol = String(item.symbol ?? '');
+    returnedIndexSymbols.add(symbol);
+    for (const name of filledFieldNames(item).filled) indexFilled.add(name);
+    if (symbol.replace(/^\$/, '') === 'SPX' && !hasRestSpot()) {
+      plan.restSpot = {
+        last: parseDecimal(item.last),
+        mark: parseDecimal(item.mark),
+      };
+    }
+  };
 
   const core = await call('by-type-core', {
     index: ['SPX'],
@@ -1439,18 +1641,9 @@ async function readByType(plan: Plan): Promise<void> {
     ) {
       summary.equitiesReturned.push(symbol);
     }
-    if (symbol.replace(/^\$/, '') === 'SPX') {
-      returnedIndexSymbols.add(symbol);
-      for (const name of filledFieldNames(item).filled) indexFilled.add(name);
-      plan.restSpot = {
-        last: parseDecimal(item.last),
-        mark: parseDecimal(item.mark),
-      };
-    }
+    if (symbol.replace(/^\$/, '') === 'SPX') noteIndexItem(item);
   }
-  summary.restSpotAvailable =
-    plan.restSpot !== null &&
-    (plan.restSpot.last !== null || plan.restSpot.mark !== null);
+  summary.restSpotAvailable = hasRestSpot();
 
   // One near-the-money SPXW option. The spot comes from the call above, so this
   // is a second request rather than part of the first; without a spot it takes
@@ -1489,20 +1682,22 @@ async function readByType(plan: Plan): Promise<void> {
   }
 
   // The remaining index candidates, in batches, so one rejected symbol cannot
-  // hide the answers that matter.
-  const candidates = CANDIDATE_INDEX_SYMBOLS.filter((n) => n !== 'SPX').flatMap(
-    candidateForms,
-  );
+  // hide the answers that matter. The core call asked for the bare SPX, so the
+  // batches start with its `$` form.
+  const candidates = [
+    '$SPX',
+    ...CANDIDATE_INDEX_SYMBOLS.filter((n) => n !== 'SPX').flatMap(
+      candidateForms,
+    ),
+  ];
   for (let at = 0; at < candidates.length; at += BY_TYPE_BATCH) {
     const batch = candidates.slice(at, at + BY_TYPE_BATCH);
     const items = await call(`by-type-index-batch-${at / BY_TYPE_BATCH + 1}`, {
       index: batch,
     });
-    for (const item of items) {
-      returnedIndexSymbols.add(String(item.symbol ?? ''));
-      for (const name of filledFieldNames(item).filled) indexFilled.add(name);
-    }
+    for (const item of items) noteIndexItem(item);
   }
+  summary.restSpotAvailable = hasRestSpot();
   const allIndexNames = ['SPX', ...candidates];
   summary.indexNamesReturned = allIndexNames.filter((n) =>
     returnedIndexSymbols.has(n),
@@ -1576,6 +1771,7 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
   const delivered = new Set<string>();
   const passA: PassAReport = {
     skipped: null,
+    partial: false,
     setupAttempts: [],
     timeFieldsAvailable: false,
     feedConfigsReceived: 0,
@@ -1604,26 +1800,15 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
   const quote = plan.quoteToken;
   if (quote === null) return delivered;
 
-  let feed: FeedHandle | null;
-  try {
-    feed = await establishFeed(
-      quote,
-      PASS_A_CHANNELS,
-      CHAIN_FIELDS,
-      DOC_FIELDS,
-      passA.setupAttempts,
-    );
-  } catch (err) {
-    feed = null;
-    passA.setupAttempts.push({
-      channel: PASS_A_CHANNELS.first,
-      fields: 'requested',
-      outcome: 'rejected',
-      reason: errorText(err),
-    });
-  }
+  const feed = await establishFeed(
+    quote,
+    PASS_A_CHANNELS,
+    CHAIN_FIELDS,
+    DOC_FIELDS,
+    passA.setupAttempts,
+  );
   if (feed === null) {
-    passA.skipped = 'the feed setup was rejected twice';
+    passA.skipped = 'the feed setup failed on both attempts';
     log(`   skipped: ${passA.skipped}`);
     return delivered;
   }
@@ -1652,14 +1837,18 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
   const greeksCount = new Map<string, number>();
   const latestCallDelta = new Map<string, number>();
   const eventCounts = new Map<string, Record<string, number>>();
-  const lagSamples: Record<
-    (typeof LAG_TYPES)[number],
-    Array<{ receivedMs: number; eventTimeMs: number }>
-  > = {
+  // The first event of each type and symbol is the snapshot dxFeed sends when a
+  // subscription starts: the last known value, hours old on a quiet contract.
+  // It stays out of the lags and the Greeks update count, and gets its own list.
+  const firstEvents = new FirstEventTracker();
+  type LagList = Array<{ receivedMs: number; eventTimeMs: number }>;
+  const newLagLists = (): Record<(typeof LAG_TYPES)[number], LagList> => ({
     Quote: [],
     Trade: [],
     Greeks: [],
-  };
+  });
+  const lagSamples = newLagLists();
+  const snapshotSamples = newLagLists();
   const latestIndex = new Map<
     string,
     { trade: number | null; bid: number | null; ask: number | null }
@@ -1687,13 +1876,15 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
     const counts = eventCounts.get(symbol) ?? {};
     counts[event.type] = (counts[event.type] ?? 0) + 1;
     eventCounts.set(symbol, counts);
+    // Coverage keeps the snapshot: it is what "has delivered" means.
     for (const metric of COVERAGE_METRICS) {
       tracker.note(metric, symbol, receivedMs, event);
     }
+    const isSnapshot = firstEvents.isFirst(event.type, symbol);
 
     if (event.type === 'Greeks') {
       const sent = subscribedAtMs.get(symbol);
-      if (sent !== undefined && receivedMs - sent <= windowMs) {
+      if (!isSnapshot && sent !== undefined && receivedMs - sent <= windowMs) {
         greeksCount.set(symbol, (greeksCount.get(symbol) ?? 0) + 1);
       }
       const delta = num(event.values.delta);
@@ -1716,7 +1907,7 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
         event.type === 'Greeks') &&
       eventTime !== null
     ) {
-      const list = lagSamples[event.type];
+      const list = (isSnapshot ? snapshotSamples : lagSamples)[event.type];
       if (list.length < MAX_LAG_SAMPLES)
         list.push({ receivedMs, eventTimeMs: eventTime });
     }
@@ -1767,6 +1958,130 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
     for (const event of parsed.events) handleEvent(event, receivedMs);
   };
 
+  // Turns what the handler has collected into the report's results. It runs
+  // once the window is over, and finish() runs it on whatever has arrived when
+  // a run is cut short (`partial`), so a closed socket or the deadline does not
+  // empty the coverage, spot, lags and index delivery.
+  const takeResults = (partial: boolean): void => {
+    passA.partial = partial;
+    passA.contractsSubscribed = subscribedAtMs.size;
+    passA.budgetWaitMs = budgetWaitMs;
+    const state = channelFields.get(channel);
+    passA.feedConfigsReceived = state?.configs ?? 0;
+    passA.fieldDifferences = fieldListDifferences(
+      state?.requested ?? {},
+      state?.configured ?? {},
+    );
+    passA.anomalies = anomalies.summary;
+
+    // An index name delivered when a Quote, Trade or Summary with a usable
+    // value arrived for it.
+    for (const name of indexNames) {
+      if (
+        tracker.firstMs('quote').has(name) ||
+        tracker.firstMs('trade').has(name) ||
+        tracker.firstMs('summary').has(name)
+      ) {
+        delivered.add(name);
+      }
+    }
+
+    // Spot: a DXLink SPX name, then REST, then the delta-0.5 strike.
+    const spxNames = plan.namesTried.SPX ?? [];
+    const pick = pickSpot({
+      dxlink: spxNames
+        .filter((name) => delivered.has(name))
+        .map((name) => ({
+          name,
+          tradePrice: latestIndex.get(name)?.trade ?? null,
+          bid: latestIndex.get(name)?.bid ?? null,
+          ask: latestIndex.get(name)?.ask ?? null,
+        })),
+      rest: plan.restSpot,
+      callDeltas: [...latestCallDelta].flatMap(([symbol, delta]) => {
+        const contract = contractBySymbol.get(symbol);
+        return contract ? [{ strike: contract.strike, delta }] : [];
+      }),
+    });
+    passA.spot = {
+      available: pick !== null,
+      source: pick?.source ?? null,
+      name: pick?.name ?? null,
+    };
+    // The report shows whether there is a spot and where it came from, never
+    // the value: that is a price, and goes under raw/ only (saved last below).
+    const spot = pick?.spot ?? null;
+
+    const checkpoints = CHECKPOINTS_S.filter((s) => s <= args.seconds);
+    passA.coverage = [];
+    for (const metric of COVERAGE_METRICS) {
+      for (const distance of contracts.length > 0 ? DISTANCES : []) {
+        const result = coverageAt({
+          firstMs: tracker.firstMs(metric),
+          subscribedAtMs,
+          contracts,
+          checkpointsS: checkpoints,
+          spot,
+          maxDistance: distance,
+        });
+        passA.coverage.push({
+          metric,
+          distance:
+            distance === null ? 'all strikes' : `within ${distance} points`,
+          contracts: result.status === 'ok' ? result.contracts : null,
+          notSubscribed: result.status === 'ok' ? result.notSubscribed : null,
+          shares: result.status === 'ok' ? result.byCheckpoint : [],
+          note: result.status === 'ok' ? null : 'no spot to measure from',
+        });
+      }
+    }
+
+    passA.greeksUpdatesPerMinuteNearMoney = null;
+    if (spot !== null) {
+      const near = contracts.filter(
+        (c) =>
+          Math.abs(c.strike - spot) <= 50 &&
+          subscribedAtMs.has(c.streamerSymbol),
+      );
+      passA.greeksUpdatesPerMinuteNearMoney = medianUpdatesPerMinute(
+        near.map((c) => greeksCount.get(c.streamerSymbol) ?? 0),
+        args.seconds,
+      );
+    }
+
+    for (const type of LAG_TYPES) {
+      const live = lagStats(lagSamples[type]);
+      const snapshot = lagStats(snapshotSamples[type]);
+      passA.lags[type] = {
+        samples: live.samples,
+        medianMs: live.medianMs,
+        snapshotSamples: snapshot.samples,
+        snapshotMedianMs: snapshot.medianMs,
+      };
+    }
+
+    const indexFlags = nameIndexFlags(report.discovery);
+    passA.indexDelivery = Object.keys(plan.namesTried).map((logical) => ({
+      logical,
+      names: (plan.namesTried[logical] ?? []).map((name) => ({
+        name,
+        isIndex: indexFlags.get(name) ?? null,
+        delivered: delivered.has(name),
+        eventCounts: eventCounts.get(name) ?? {},
+        liveTradeStats: internalsNames.has(name)
+          ? valueStats(liveTrade.get(name) ?? [])
+          : null,
+        liveQuoteMidStats: internalsNames.has(name)
+          ? valueStats(liveMid.get(name) ?? [])
+          : null,
+      })),
+    }));
+
+    // Last, so a failed write cannot cost the results above.
+    saveRaw('spot', pick);
+  };
+  pendingResults.set('Pass A', () => takeResults(true));
+
   // Subscribe. Index names first, so spot arrives early; then the contracts,
   // each one's four types together so a frame boundary splits at most one.
   const entries: SubscriptionEntry[] = [
@@ -1802,122 +2117,21 @@ async function runPassA(plan: Plan): Promise<Set<string>> {
       }
     },
   );
-  passA.contractsSubscribed = subscribedAtMs.size;
 
   // Listen: every contract gets the full window after its own frame.
   await sleep(Math.max(0, lastSentAt + windowMs - Date.now()));
   active = false;
   onFeedData = null;
 
+  // The data is all in: take the results now, so a stall in the clear frame
+  // below (the change budget can hold it for up to a minute) cannot lose them.
+  takeResults(false);
+  pendingResults.delete('Pass A');
+
   // End Pass A's subscriptions (through the change budget too).
   const clear = subscriptionFrames(channel, [], MAX_FRAME_BYTES, true);
   await sendFrames(live, clear.frames, () => entries.length);
-
-  // Results.
-  const state = channelFields.get(channel);
-  passA.feedConfigsReceived = state?.configs ?? 0;
-  passA.fieldDifferences = fieldListDifferences(
-    state?.requested ?? {},
-    state?.configured ?? {},
-  );
-  passA.anomalies = anomalies.summary;
   passA.budgetWaitMs = budgetWaitMs;
-
-  // An index name delivered when a Quote, Trade or Summary with a usable value
-  // arrived for it.
-  for (const name of indexNames) {
-    if (
-      tracker.firstMs('quote').has(name) ||
-      tracker.firstMs('trade').has(name) ||
-      tracker.firstMs('summary').has(name)
-    ) {
-      delivered.add(name);
-    }
-  }
-
-  // Spot: a DXLink SPX name, then REST, then the delta-0.5 strike.
-  const spxNames = plan.namesTried.SPX ?? [];
-  const pick = pickSpot({
-    dxlink: spxNames
-      .filter((name) => delivered.has(name))
-      .map((name) => ({
-        name,
-        tradePrice: latestIndex.get(name)?.trade ?? null,
-        bid: latestIndex.get(name)?.bid ?? null,
-        ask: latestIndex.get(name)?.ask ?? null,
-      })),
-    rest: plan.restSpot,
-    callDeltas: [...latestCallDelta].flatMap(([symbol, delta]) => {
-      const contract = contractBySymbol.get(symbol);
-      return contract ? [{ strike: contract.strike, delta }] : [];
-    }),
-  });
-  passA.spot = {
-    available: pick !== null,
-    source: pick?.source ?? null,
-    name: pick?.name ?? null,
-  };
-  // The spot value is a price, so it goes under raw/ only.
-  saveRaw('spot', pick);
-  const spot = pick?.spot ?? null;
-
-  const checkpoints = CHECKPOINTS_S.filter((s) => s <= args.seconds);
-  for (const metric of COVERAGE_METRICS) {
-    for (const distance of contracts.length > 0 ? DISTANCES : []) {
-      const result = coverageAt({
-        firstMs: tracker.firstMs(metric),
-        subscribedAtMs,
-        contracts,
-        checkpointsS: checkpoints,
-        spot,
-        maxDistance: distance,
-      });
-      passA.coverage.push({
-        metric,
-        distance:
-          distance === null ? 'all strikes' : `within ${distance} points`,
-        contracts: result.status === 'ok' ? result.contracts : null,
-        notSubscribed: result.status === 'ok' ? result.notSubscribed : null,
-        shares: result.status === 'ok' ? result.byCheckpoint : [],
-        note: result.status === 'ok' ? null : 'no spot to measure from',
-      });
-    }
-  }
-
-  if (spot !== null) {
-    const near = contracts.filter(
-      (c) =>
-        Math.abs(c.strike - spot) <= 50 && subscribedAtMs.has(c.streamerSymbol),
-    );
-    passA.greeksUpdatesPerMinuteNearMoney = medianUpdatesPerMinute(
-      near.map((c) => greeksCount.get(c.streamerSymbol) ?? 0),
-      args.seconds,
-    );
-  }
-
-  for (const type of LAG_TYPES) {
-    passA.lags[type] = {
-      samples: lagSamples[type].length,
-      medianMs: feed.timeFieldsAvailable ? medianLagMs(lagSamples[type]) : null,
-    };
-  }
-
-  for (const logical of Object.keys(plan.namesTried)) {
-    passA.indexDelivery.push({
-      logical,
-      names: (plan.namesTried[logical] ?? []).map((name) => ({
-        name,
-        delivered: delivered.has(name),
-        eventCounts: eventCounts.get(name) ?? {},
-        liveTradeStats: internalsNames.has(name)
-          ? valueStats(liveTrade.get(name) ?? [])
-          : null,
-        liveQuoteMidStats: internalsNames.has(name)
-          ? valueStats(liveMid.get(name) ?? [])
-          : null,
-      })),
-    });
-  }
   log('   Pass A done');
   return delivered;
 }
@@ -1944,6 +2158,7 @@ async function runPassB(
   });
   const passB: PassBReport = {
     skipped: null,
+    partial: false,
     setupAttempts: [],
     feedConfigsReceived: 0,
     fieldDifferences: [],
@@ -1965,34 +2180,24 @@ async function runPassB(
   const quote = plan.quoteToken;
   if (quote === null) return;
 
-  let feed: FeedHandle | null;
-  try {
-    feed = await establishFeed(
-      quote,
-      PASS_B_CHANNELS,
-      CANDLE_FIELDS,
-      null,
-      passB.setupAttempts,
-    );
-  } catch (err) {
-    feed = null;
-    passB.setupAttempts.push({
-      channel: PASS_B_CHANNELS.first,
-      fields: 'requested',
-      outcome: 'rejected',
-      reason: errorText(err),
-    });
-  }
+  const feed = await establishFeed(
+    quote,
+    PASS_B_CHANNELS,
+    CANDLE_FIELDS,
+    null,
+    passB.setupAttempts,
+  );
   if (feed === null) {
-    passB.skipped = 'the feed setup was rejected twice';
+    passB.skipped = 'the feed setup failed on both attempts';
     log(`   skipped: ${passB.skipped}`);
     return;
   }
   const { live, channel } = feed;
 
+  const barTimes = new BarTimeBudget(MAX_STORED_BAR_TIMES);
   const entries: CandleEntry[] = built.requests.map((request) => ({
     request,
-    accumulator: new CandleAccumulator(MAX_BARS_PER_SUBSCRIPTION),
+    accumulator: new CandleAccumulator(MAX_BARS_PER_SUBSCRIPTION, barTimes),
     done: false,
     closes: [],
   }));
@@ -2059,6 +2264,75 @@ async function runPassB(
     }
   };
 
+  // Turns what the handler has collected into the report's results. It runs
+  // once the window is over, and finish() runs it on whatever has arrived when
+  // a run is cut short (`partial`), so a closed socket, the deadline or Ctrl-C
+  // still reports the depths of the series already in memory.
+  const takeResults = (partial: boolean): void => {
+    passB.partial = partial;
+    passB.allDone = doneCount === entries.length;
+    const state = channelFields.get(channel);
+    passB.feedConfigsReceived = state?.configs ?? 0;
+    passB.fieldDifferences = fieldListDifferences(
+      state?.requested ?? {},
+      state?.configured ?? {},
+    );
+    passB.anomalies = anomalies.summary;
+    passB.unmatchedEventSymbols = [...unmatched];
+
+    const depths = new Map<CandleEntry, CandleDepth>();
+    for (const entry of entries) depths.set(entry, entry.accumulator.depth());
+    const control = entries.find((e) => e.request.control);
+    const controlDepth = control ? (depths.get(control) ?? null) : null;
+    const controlRequest = control?.request;
+    passB.fromTimeVerdict = controlRequest
+      ? fromTimeVerdict(controlDepth, controlRequest.fromS, nowS)
+      : 'unknown';
+
+    const indexFlags = nameIndexFlags(report.discovery);
+    passB.results = [];
+    for (const entry of entries) {
+      const depth = depths.get(entry);
+      if (!depth) continue;
+      const { request } = entry;
+      const atStart = atRequestedStart(depth, request.fromS);
+      passB.results.push({
+        symbol: request.symbol,
+        logical: request.logical,
+        isIndex: indexFlags.get(request.name) ?? null,
+        period: request.period,
+        row: request.row,
+        bars: depth.bars,
+        earliest: iso(depth.earliestMs),
+        latest: iso(depth.latestMs),
+        complete: depth.complete,
+        snapshotEnd: depth.flags.snapshotEnd,
+        snapshotSnip: depth.flags.snapshotSnip,
+        capped: depth.capped,
+        atRequestedStart: atStart,
+        requestedBackDays: Math.round((nowS - request.fromS) / 86_400),
+        atLeastDays:
+          atStart && depth.earliestMs !== null && depth.latestMs !== null
+            ? Math.floor((depth.latestMs - depth.earliestMs) / 86_400_000)
+            : null,
+        control: request.control,
+        valueStats: internals.has(request.logical)
+          ? valueStats(entry.closes)
+          : null,
+        sameSymbolAs:
+          depth.bars > 0
+            ? null
+            : ((
+                byNormalized.get(normalizeCandleSymbol(request.symbol)) ?? []
+              ).find(
+                (other) =>
+                  other !== entry && (depths.get(other)?.bars ?? 0) > 0,
+              )?.request.symbol ?? null),
+      });
+    }
+  };
+  pendingResults.set('Pass B', () => takeResults(true));
+
   const subscriptions: SubscriptionEntry[] = entries.map((e) => ({
     type: 'Candle',
     symbol: e.request.symbol,
@@ -2076,66 +2350,12 @@ async function runPassB(
   await sendFrames(live, planned.frames, (frame) => frame.add.length);
   await Promise.race([allDone, sleep(args.candleSeconds * 1000)]);
   onFeedData = null;
-  passB.allDone = doneCount === entries.length;
 
-  // Results.
+  // The data is all in: take the results before the clear frame goes out.
+  takeResults(false);
+  pendingResults.delete('Pass B');
   const clear = subscriptionFrames(channel, [], MAX_FRAME_BYTES, true);
   await sendFrames(live, clear.frames, () => subscriptions.length);
-  const state = channelFields.get(channel);
-  passB.feedConfigsReceived = state?.configs ?? 0;
-  passB.fieldDifferences = fieldListDifferences(
-    state?.requested ?? {},
-    state?.configured ?? {},
-  );
-  passB.anomalies = anomalies.summary;
-  passB.unmatchedEventSymbols = [...unmatched];
-
-  const depths = new Map<CandleEntry, CandleDepth>();
-  for (const entry of entries) depths.set(entry, entry.accumulator.depth());
-  const control = entries.find((e) => e.request.control);
-  const controlDepth = control ? (depths.get(control) ?? null) : null;
-  const controlRequest = control?.request;
-  passB.fromTimeVerdict = controlRequest
-    ? fromTimeVerdict(controlDepth, controlRequest.fromS, nowS)
-    : 'unknown';
-
-  for (const entry of entries) {
-    const depth = depths.get(entry);
-    if (!depth) continue;
-    const { request } = entry;
-    const atStart = atRequestedStart(depth, request.fromS, request.periodS);
-    passB.results.push({
-      symbol: request.symbol,
-      logical: request.logical,
-      period: request.period,
-      row: request.row,
-      bars: depth.bars,
-      earliest: iso(depth.earliestMs),
-      latest: iso(depth.latestMs),
-      complete: depth.complete,
-      snapshotEnd: depth.flags.snapshotEnd,
-      snapshotSnip: depth.flags.snapshotSnip,
-      capped: depth.capped,
-      atRequestedStart: atStart,
-      requestedBackDays: Math.round((nowS - request.fromS) / 86_400),
-      atLeastDays:
-        atStart && depth.earliestMs !== null && depth.latestMs !== null
-          ? Math.floor((depth.latestMs - depth.earliestMs) / 86_400_000)
-          : null,
-      control: request.control,
-      valueStats: internals.has(request.logical)
-        ? valueStats(entry.closes)
-        : null,
-      sameSymbolAs:
-        depth.bars > 0
-          ? null
-          : ((
-              byNormalized.get(normalizeCandleSymbol(request.symbol)) ?? []
-            ).find(
-              (other) => other !== entry && (depths.get(other)?.bars ?? 0) > 0,
-            )?.request.symbol ?? null),
-    });
-  }
   log('   Pass B done');
 }
 
@@ -2143,6 +2363,14 @@ async function runPassB(
 
 const pct = (share: number | null): string =>
   share === null ? 'n/a' : `${(share * 100).toFixed(0)}%`;
+
+/**
+ * Marks a name the equities endpoint lists (discovery's is-index is false): a
+ * bare internals name such as TRIN is also a Nasdaq stock, and its prices are
+ * the equity's, not the index's.
+ */
+const equityMarker = (isIndex: boolean | null): string =>
+  isIndex === false ? ' (equities endpoint: not an index)' : '';
 
 function describeStats(stats: ValueStats | null): string {
   return stats
@@ -2214,6 +2442,11 @@ function printReport(): void {
     log('\n--- Chain feed ---');
     printSetupAttempts(passA.setupAttempts);
     if (passA.skipped) log(`   skipped: ${passA.skipped}`);
+    if (passA.partial) {
+      log(
+        '   PARTIAL: the window was cut short; these results cover only what had arrived',
+      );
+    }
     log(
       `   contracts: ${passA.contractsSubscribed} subscribed of ${passA.contractsTotal}; ${passA.entriesSent} entries in ${passA.framesSent} frames; ${passA.oversizedEntries} oversized; waited ${passA.budgetWaitMs} ms for the change budget`,
     );
@@ -2237,12 +2470,22 @@ function printReport(): void {
       );
     }
     log(
-      `   median Greeks updates a minute, near the money (within 50 points): ${passA.greeksUpdatesPerMinuteNearMoney ?? 'n/a'}`,
+      `   median Greeks updates a minute, near the money (within 50 points; each contract's first, snapshot, event not counted): ${passA.greeksUpdatesPerMinuteNearMoney ?? 'n/a'}`,
     );
     for (const [type, lag] of Object.entries(passA.lags)) {
       const median = lag.medianMs === null ? 'n/a' : lag.medianMs + ' ms';
+      const snapshot =
+        lag.snapshotMedianMs === null ? 'n/a' : lag.snapshotMedianMs + ' ms';
       log(
-        `   median lag, receipt minus event time, ${type}: ${median} (${lag.samples} samples)`,
+        `   median lag, receipt minus event time, ${type}: ${median} (${lag.samples} usable samples, each symbol's first, snapshot, event left out)`,
+      );
+      if (type === 'Quote') {
+        log(
+          '      caveat: Quote bidTime and askTime may be whole seconds, which adds up to about 500 ms to this median',
+        );
+      }
+      log(
+        `   median age of each symbol's first (snapshot) ${type} event: ${snapshot} (${lag.snapshotSamples} usable samples)`,
       );
     }
     for (const line of describeDifferences(
@@ -2257,17 +2500,18 @@ function printReport(): void {
       const names = group.names
         .map(
           (n) =>
-            `${n.name}: ${n.delivered ? 'delivered' : 'nothing'} ${JSON.stringify(n.eventCounts)}`,
+            `${n.name}${equityMarker(n.isIndex)}: ${n.delivered ? 'delivered' : 'nothing'} ${JSON.stringify(n.eventCounts)}`,
         )
         .join('; ');
       log(`   ${group.logical}: ${names}`);
       for (const n of group.names) {
         if (n.liveTradeStats || n.liveQuoteMidStats) {
+          const label = `${n.name}${equityMarker(n.isIndex)}`;
           log(
-            `      ${n.name} live trade price: ${describeStats(n.liveTradeStats)}`,
+            `      ${label} live trade price: ${describeStats(n.liveTradeStats)}`,
           );
           log(
-            `      ${n.name} live quote mid: ${describeStats(n.liveQuoteMidStats)}`,
+            `      ${label} live quote mid: ${describeStats(n.liveQuoteMidStats)}`,
           );
         }
       }
@@ -2279,6 +2523,11 @@ function printReport(): void {
     log('\n--- Candle history ---');
     printSetupAttempts(passB.setupAttempts);
     if (passB.skipped) log(`   skipped: ${passB.skipped}`);
+    if (passB.partial) {
+      log(
+        '   PARTIAL: the window was cut short; these results cover only what had arrived',
+      );
+    }
     const dropped =
       passB.droppedForCap > 0
         ? ' (' + passB.droppedForCap + ' dropped over the 100 cap)'
@@ -2291,13 +2540,14 @@ function printReport(): void {
         ? 'fromTime was honoured as seconds'
         : passB.fromTimeVerdict === 'milliseconds-or-ignored'
           ? "fromTime was read as milliseconds or ignored: the server sent all the history it has, so every depth below is the server's, not the request's"
-          : 'unknown (no complete control row)';
+          : 'unknown (the control row was missing or empty, or its snapshot was incomplete with few bars, or its first bar was 1 to 3 days early)';
     log(`   fromTime verdict: ${passB.fromTimeVerdict}: ${verdictText}`);
     for (const r of passB.results) {
+      // Past a cap the count is an upper bound, not exact.
       const depthText =
         r.bars === 0
           ? 'no bars'
-          : `${r.bars}${r.capped ? '+' : ''} bars, ${r.earliest} to ${r.latest}`;
+          : `${r.capped ? '~' : ''}${r.bars} bars, ${r.earliest} to ${r.latest}`;
       const limit = r.atRequestedStart
         ? `at least ${r.atLeastDays} days (the request set the limit at ${r.requestedBackDays} days back)`
         : 'the server set the limit';
@@ -2305,15 +2555,17 @@ function printReport(): void {
         ? 'complete'
         : `INCOMPLETE (${r.snapshotSnip ? 'snip' : 'no SNAPSHOT_END'})`;
       log(
-        `   ${r.symbol}${r.control ? ' [control]' : ''}: ${depthText}; ${completeness}; ${limit}`,
+        `   ${r.symbol}${equityMarker(r.isIndex)}${r.control ? ' [control]' : ''}: ${depthText}; ${completeness}; ${limit}`,
       );
       if (r.sameSymbolAs) {
         log(
           `      no events under this exact symbol, but ${r.sameSymbolAs} has bars and normalizes to the same symbol: the server may echo one form for both`,
         );
       }
-      if (r.valueStats)
-        log(`      bar close values: ${describeStats(r.valueStats)}`);
+      if (r.valueStats) {
+        const kind = r.isIndex === false ? 'equity prices' : 'bar close values';
+        log(`      ${kind}: ${describeStats(r.valueStats)}`);
+      }
     }
     if (passB.unmatchedEventSymbols.length > 0) {
       log(
@@ -2347,7 +2599,7 @@ function printReport(): void {
   const dx = report.dxlink;
   log('\n--- DXLink frames ---');
   log(
-    `   frames by type: ${JSON.stringify(Object.fromEntries(frameCounts))}; unparseable: ${dx.unparseableFrames}`,
+    `   frames by type: ${JSON.stringify(dx.frameCounts)}; unparseable: ${dx.unparseableFrames}`,
   );
   for (const e of dx.errorFrames)
     log(`   ERROR frame: ${e.error} ${e.message}`);
