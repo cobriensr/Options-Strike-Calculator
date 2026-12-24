@@ -18,6 +18,9 @@ A new variable goes in the code that reads it, `api/_lib/env.ts`, this table and
 | `CRON_SECRET`                                            | Vercel (cron job auth)                                      |
 | `UW_API_KEY`                                             | Unusual Whales                                              |
 | `GEXBOT_API_KEY`                                         | GEXBot (Orderflow tier key; Periscope + GEXBot crons)       |
+| `TASTYTRADE_CLIENT_SECRET`                               | tastytrade OAuth (local probe script only)                  |
+| `TASTYTRADE_REFRESH_TOKEN`                               | tastytrade OAuth (local probe script only)                  |
+| `TASTYTRADE_CLIENT_ID`                                   | tastytrade OAuth client id (opt.; local probe script only)  |
 | `GUEST_ACCESS_KEYS`                                      | Comma-separated guest keys (opt.)                           |
 | `AXIOM_API_KEY`                                          | Axiom (opt.; cron-run events)                               |
 | `AXIOM_DATASET`                                          | Axiom dataset name (opt.)                                   |
