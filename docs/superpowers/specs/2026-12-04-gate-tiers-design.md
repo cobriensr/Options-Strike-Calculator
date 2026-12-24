@@ -188,7 +188,7 @@ A new builtin-only module, `scripts/_lib/gate-plan.mjs`, turns the changed paths
 `global` or unknown anywhere → full. Otherwise the plan is the union of what each area present runs.
 
 - **Why the gate's tooling is `global`:** the `scripts` tier would pass a change to, say, `FLOORS` or a build-output rule without running it against a real gate's output. Every later full gate would then fail.
-- **Why `scripts` is narrowed to JS:** 60 of the 463 commits since 11-04 that touched `scripts/` changed only `.py` files there. In the owner's words, "ml isnt vitest, its python." A JS test that reads one of the other `scripts/` files needs a rule (Design 3), and the guard test catches one that has none.
+- **Why `scripts` is narrowed to JS:** 60 of the 463 commits since 11-04 that touched `scripts/` changed only `.py` files there. In the owner's words, "ml isnt vitest, its python." A JS test that reads one of the other `scripts/` files needs a rule (Design 3), and the guard test catches one that has none. One exception, by the same owner decision (Phase 3 build, 2026-12-24): `gate-runner.test.mjs` reads every file under `scripts/`, Python included, and is not given a rule for the Python ones, so a Python-only edit there stays out of Vitest. CI's full run checks it. `READS_ONLY_COVERED` in `gate-plan.mjs` names it as the only such entry.
 
 **Forcing a full run.**
 - `npm run review -- --full`.
