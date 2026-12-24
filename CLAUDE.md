@@ -40,7 +40,8 @@ nightly/          Railway cron, Tue–Sat 07:15 UTC. Lands the UW Full Tape in R
 
 scripts/          Backfill, probe and analysis scripts, plus build/coverage tooling (_lib/)
 ml/               Python ML pipeline. Run scripts with ml/.venv/Scripts/python (ml/.venv/bin/python on
-                  macOS/Linux), not system python3. plots/ is tracked in git: do NOT gitignore it
+                  macOS/Linux), not system python3. plots/ is tracked in git: do NOT gitignore it,
+                  apart from the raw per-row outputs .gitignore names
 docs/             Guides (INDEX.md lists them); superpowers/ holds feature specs/ and plans/
 e2e/              Playwright specs, including a11y
 ```

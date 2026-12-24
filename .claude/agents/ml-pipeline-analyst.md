@@ -38,7 +38,7 @@ For method, load the matching skill: `scikit-learn` (walk-forward validation, Ta
   - `ml/Makefile` (`PYTHON ?= .venv/bin/python`): `cd ml && make <target> PYTHON=.venv/Scripts/python`
   - repo-root `Makefile` (`PYTHON := ml/.venv/bin/python`, `SHELL := /bin/bash`): `make <target> PYTHON=ml/.venv/Scripts/python`
 - **Import path**: `ml/conftest.py` puts `ml/src` and `ml/tests` on `sys.path` for pytest, so tests import `from utils import ...` and share helpers across test files. Scripts run as `src/<name>.py` from `ml/` get `ml/src` from their own directory. Don't add `sys.path` edits. Package entry points that run with `-m` (`takeit`, `setups_backtest`) are listed with their exact commands in the README's "Other modules".
-- **Plots**: written to `ml/plots/`, which is tracked in git. Never gitignore it.
+- **Plots**: written to `ml/plots/`, which is tracked in git. Never gitignore it, apart from the raw per-row outputs `.gitignore` names.
 - **Database**: scripts read `DATABASE_URL` from the environment or the repo-root `.env` (`load_env()` in `ml/src/utils/__init__.py`). The Vercel development environment shares production's Neon branch, so treat that URL as production. Never edit `.env*` files (CLAUDE.md).
   - `save_section_findings()` writes `ml/findings.json` and upserts it into the `ml_findings` table. The analyze prompt reads that table (`fetchMlCalibrationContext` in `api/_lib/analyze-context-fetchers.ts`), and so do the ML research carousel (`api/ml/plots.ts`) and `api/ml/analyze-plots.ts`. A findings run changes what production shows.
 

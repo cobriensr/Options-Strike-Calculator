@@ -17,6 +17,7 @@ The repo (github.com/cobriensr/Options-Strike-Calculator) is public. The data-li
 3. **The Take-It parity fixture gets synthetic rows**, scored by the owner's real local model bundle. The test stays local-only, as today.
 4. **The push scan refuses a newly added file that an ignore rule matches**, plus narrow ignore rules for the raw output paths.
 5. **Row-level files built from UW data come out too**, not only files with raw readings: one row per fire, per trade or per contract, when the rows were built from UW data (fires, flow, UW quotes, UW futures bars). This is the 2026-10-28 spec's own test ("row-level"). Summaries and aggregates stay.
+6. **Widened on 2026-12-24.** The removal set also takes row-level files from Databento (the four `ml/experiments/futures-setups-2026-05-15/*/trades.parquet` trade logs and ten Databento one-mark-per-day charts), which overrides the keep-if-non-UW rule for row 8, and two dense per-fire scatters (`payoff_eda_takeit_vs_peak.png` and `lottery-net-flow-eda/exit_simulation_distribution.png`). Seven charts with one mark per day of a UW-derived daily reading stay for now; they are decided with the Tier B aggregates.
 
 These amend two earlier rules:
 

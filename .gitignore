@@ -116,6 +116,8 @@ ml/.coverage
 /ml/plots/vega-spike-confluence-vs-solo.png
 /ml/plots/outlier-discovery/04-time-to-itm-vs-mfe.png
 /ml/plots/periscope-eda/magnet_predictor_quality.png
+
+# Dense per-fire scatters (owner decision 2026-12-24): docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md
 /ml/plots/lottery-net-flow-eda/exit_simulation_distribution.png
 /ml/plots/payoff_eda_takeit_vs_peak.png
 
@@ -191,25 +193,26 @@ scripts/gamma-capture/screenshots/
 scripts/gamma-capture/*.csv
 scripts/gamma-capture/*.csv.bak
 
-# Lottery Finder backtest (docs/tmp/options-flow-analysis/) — track scripts
-# and load-bearing outputs (p14, p26-p31, macro_*) referenced by the spec at
-# docs/superpowers/specs/lottery-finder-2026-05-02.md. Ignore exploratory
-# intermediates from earlier phases (q*, p1-p9, p11-p22) so they don't
-# pollute git on every pipeline re-run.
+# Lottery Finder backtest (docs/tmp/options-flow-analysis/) — none of it is
+# tracked now: the whole docs/tmp/ folder came out of the tree (spec
+# docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md), scripts
+# and outputs both, so the files stay local. The rules below name the
+# exploratory intermediates from earlier phases (q*, p1-p9, p11-p22); the
+# load-bearing outputs (p14, p26-p31, macro_*) are referenced by the spec at
+# docs/superpowers/specs/lottery-finder-2026-05-02.md.
 docs/tmp/options-flow-analysis/outputs/q*.csv
 # Single glob for all numbered phase intermediates (p<N>_*.csv and the
 # p6b/p6c/p6d suffixed variants). Replaces the prior brittle enumeration
 # (p1_…p22_) which let an unlisted phase number leak an 8.4MB CSV past the
-# ignore. Load-bearing summaries already tracked (p26_*, p27_policy_summary,
-# p28_*, p30_*, p31_*) are unaffected — gitignore does not re-ignore
-# already-committed files.
+# ignore. The load-bearing summaries (p26_*, p27_policy_summary, p28_*,
+# p30_*, p31_*) match it too, and are untracked like everything else here.
 docs/tmp/options-flow-analysis/outputs/p*_*.csv
 docs/tmp/options-flow-analysis/outputs/v3_alerts.csv
 docs/tmp/options-flow-analysis/outputs/*.log
 
 # Lottery Finder — also ignore the 3 BIG computational intermediates
-# (>20MB each, ~155MB combined). These are regenerable from committed
-# scripts in <20 min total. Keep small load-bearing summaries tracked.
+# (>20MB each, ~155MB combined). These are regenerable from the local
+# scripts in <20 min total. The small load-bearing summaries are untracked too.
 #   p14_event_triggers.csv  (60MB) — regen: p14_event_trigger.py (~10 min)
 #   p27_policy_grid.csv     (22MB) — regen: p27_exit_policy_grid.py (~5 min)
 #   macro_strike_gex.csv    (72MB) — regen: dump_macro_tables.ts (~1 min)

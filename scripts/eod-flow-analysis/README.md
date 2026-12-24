@@ -23,12 +23,13 @@ manifest that decides which days are rebuilt, and the alerts are in
 
 ## Local runs: nothing they write is committed
 
-The files under `scripts/eod-flow-analysis/output/` that git tracks are frozen history
-(owner, 2026-11-06): the 23 by-day files from 2026-04-13 to 2026-05-15, `cumulative-rollup.json`
-and `cumulative-headlines.txt`. They are not updated any more. A new by-day parquet is
-ignored by git (`**/*.parquet`), but a local run rewrites the tracked rollup and
-headlines, and `--force` on one of the 23 days rewrites a tracked parquet. Do not commit
-any of them. Pass `--out-dir` with a scratch folder to keep a run away from them.
+Git ignores `scripts/eod-flow-analysis/output/` (`/scripts/eod-flow-analysis/output/` in
+`.gitignore`) and tracks none of it. A fresh clone has no files there. The owner's local copy
+holds frozen history (owner, 2026-11-06): the 23 by-day files from 2026-04-13 to 2026-05-15,
+`cumulative-rollup.json` and `cumulative-headlines.txt`. They are not updated any more, but a
+local run rewrites the rollup and headlines there, and `--force` on one of the 23 days
+rewrites its parquet. Pass `--out-dir` with a scratch folder to keep a run away from the
+local copy.
 
 ## Quick start
 

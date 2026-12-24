@@ -48,7 +48,7 @@ New to the repo? Read [README.md](../README.md) → [ONBOARDING.md](ONBOARDING.m
 - [e2e/README.md](../e2e/README.md): Playwright suites, conventions, CI
 - [scripts/README.md](../scripts/README.md): backfills, analyses, ops scripts
 - [scripts/eod-flow-analysis/README.md](../scripts/eod-flow-analysis/README.md): multi-day EOD option-flow analyzer used by `make nightly`
-- [tmp/README.md](tmp/README.md): scratch-space rules
+- `tmp/README.md`: scratch-space rules (local only: `docs/tmp/` is not tracked)
 
 ## Plans (newest first)
 
@@ -128,7 +128,7 @@ The convention is to update a spec in-place if scope evolves during implementati
 
 ## `docs/tmp/`
 
-Ephemeral analysis outputs from EDA scripts in `scripts/` and `ml/`. **Read at your own risk**: findings here may have been refuted or superseded. Rules are in [tmp/README.md](tmp/README.md); new files there are gitignored by default. Durable conclusions migrate into either:
+Ephemeral analysis outputs from EDA scripts in `scripts/` and `ml/`. **Read at your own risk**: findings here may have been refuted or superseded. Rules are in `tmp/README.md` (local only); the folder is gitignored and none of its files is tracked. Durable conclusions migrate into either:
 
 - A spec under `superpowers/specs/`, or
 - A runbook at the docs/ root.

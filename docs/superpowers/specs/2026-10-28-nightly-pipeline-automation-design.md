@@ -241,6 +241,7 @@ Made while amending the phase 2–4 plans after the cross-phase review.
    - On 2026-11-06 they were set to NULL, with a copy in R2 at `backups/lottery-flow-inversion/2026-11-06-x100-reset.parquet`. The tape pass is the only writer from now on, and its backfill refills them. While a value is NULL, the Lottery Finder chip falls back to `realized_eod_pct`.
 3. **The ticker EMA and the ticker-weight-history CSV are retired.** It moved 0 tickers in 115 sessions. The nightly refit takes ticker weights from its training alone, so Goal 4's CSV, Goal 5's "nightly ticker-weight update", the matching line under Decided → Refit, the weight-history CSV in Phases item 3 and `scripts/online_ticker_update.py` in Files item 4 (phase 4 deletes it) no longer apply.
 4. **UW-derived files already tracked stay.** The by-day parquets, the rollup, the headlines and the plots that are in the public repo today are not removed, so "Row-level files stop being tracked in git" under Decided → Research outputs, "Untrack the row-level files" in Phases item 3 and `.gitignore` in Files item 3 are not carried out. The rule that UW row-level data stays out of the public repo covers new outputs: the job still never commits any.
+   - Superseded on 2026-12-23 by `2026-12-23-remove-raw-uw-data-design.md` for the paths in its removal set: those files are no longer tracked.
 
 ## Left to the builder
 

@@ -55,7 +55,7 @@ ml/
     ...               research packages: imbalance/, nq_flow_leadership/, periscope_eda/, options_features/, features/
   tests/              pytest suite (52 test modules as of 2026-10-29)
   docs/               ROADMAP.md, PHASE-*.md, research findings write-ups
-  plots/              generated plots, tracked in git (83 top-level PNGs plus 19 per-study subfolders, as of 2026-10-29)
+  plots/              generated plots (top-level PNGs plus per-study subfolders), tracked in git, apart from the raw per-row outputs .gitignore names
   findings/, reports/ dated research outputs (JSON / Markdown)
   experiments/        saved experiment results (JSON, Markdown reports)
   output/             lottery_score_weights.json, the frozen seed of the lottery weights (no script writes it now)
