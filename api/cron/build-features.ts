@@ -738,6 +738,8 @@ const wrappedCron = withCronInstrumentation(
     // could not be made.
     let previousDayRebuilt: string | undefined;
     let previousDayCheckFailed = false;
+    // Daily runs only: today's date, the one the run exists for.
+    let liveDate: string | undefined;
 
     if (dateParam != null) {
       // Explicit single-date mode - highest precedence. Used for
@@ -782,6 +784,7 @@ const wrappedCron = withCronInstrumentation(
       } else {
         mode = 'daily';
         dates = [getETDateStr(new Date())];
+        liveDate = dates[0];
         // The after-close net-flow repair also re-checks the previous trading
         // day and, when it rewrites that day's labels, does so after the day's
         // own build. Build it again (first, so `completeness` is today's). It
@@ -797,9 +800,24 @@ const wrappedCron = withCronInstrumentation(
           }
         } catch (err) {
           previousDayCheckFailed = true;
-          // A retry-exhausted Neon blip is a warning only, as the wrapper
-          // treats one (reportThrownError in cron-instrumentation.ts).
-          if (!(err instanceof TransientDbError)) Sentry.captureException(err);
+          if (err instanceof TransientDbError) {
+            // A retry-exhausted Neon blip is not captured as an exception, as
+            // the wrapper treats one (reportThrownError in
+            // cron-instrumentation.ts). But that wrapper path also files a
+            // warning-level cron_health event, and this one returns `partial`,
+            // which files nothing. This check is the last automatic chance to
+            // rebuild the previous day, so a warning of its own names it.
+            const day = previous ?? 'the previous trading day';
+            Sentry.captureMessage(
+              `build-features: could not check whether ${day} needs a rebuild after a net-flow repair (Neon unavailable). If a repair of it landed, rerun with ?date=${previous ?? '<previous day>'}.`,
+              {
+                level: 'warning',
+                fingerprint: ['build-features', 'previous-day-check'],
+              },
+            );
+          } else {
+            Sentry.captureException(err);
+          }
           // Tomorrow's run looks at tomorrow, not at the previous day, so
           // nothing retries it: the text says how.
           log.warn(
@@ -826,6 +844,9 @@ const wrappedCron = withCronInstrumentation(
     let featuresBuilt = 0;
     let labelsExtracted = 0;
     let errors = 0;
+    // The dates counted in `errors`, so the status can tell today's from the
+    // previous day's.
+    const failedDates: string[] = [];
     let latestCompleteness: number | undefined;
     // Dates whose features row was written with no trusted snapshot row
     // (completeness 0). A date whose features write failed is an error and is
@@ -870,6 +891,7 @@ const wrappedCron = withCronInstrumentation(
           'build-features: error processing date',
         );
         errors++;
+        failedDates.push(dateStr);
       }
     }
 
@@ -917,9 +939,19 @@ const wrappedCron = withCronInstrumentation(
     // count (one date of one would read as a failed write, and `error`), and
     // it is set here, by hand, to lower a success to 'partial' and never to
     // lift an 'error'.
+    //
+    // A daily run exists for today: when its build failed, the run is 'error'
+    // even if the previous day it also rebuilt succeeded. Counted over two
+    // dates that failure would be 1 of 2, which `deriveCronStatus` calls
+    // 'partial' (a monitor check-in of ok); a failed previous-day rebuild alone
+    // stays 'partial', as today was built.
+    const todayFailed = liveDate != null && failedDates.includes(liveDate);
     const derived = deriveCronStatus(errors, dates.length);
-    const status: CronStatus =
-      derived === 'success' && readFailed ? 'partial' : derived;
+    const status: CronStatus = todayFailed
+      ? 'error'
+      : derived === 'success' && readFailed
+        ? 'partial'
+        : derived;
 
     return {
       status,

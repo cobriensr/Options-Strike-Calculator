@@ -549,12 +549,16 @@ describe('build-features handler', () => {
     expect(featureUpsertValue('date')).toBe('2026-03-24');
     expect(mockCaptureException).toHaveBeenCalledTimes(1);
     expect(mockCaptureException).toHaveBeenCalledWith(failure);
+    // The exception is the Sentry trace; the warning below is for a blip only.
+    expect(mockCaptureMessage).not.toHaveBeenCalled();
     expectStaleWarning(failure);
   });
 
-  it('a transient rejection of the repair check is reported but not captured', async () => {
-    // The wrapper's own rule for a retry-exhausted Neon blip (reportThrownError
-    // in cron-instrumentation.ts): a warning, never a Sentry exception.
+  it('a transient rejection of the repair check is a Sentry warning naming the day and the ?date= rerun, not an exception', async () => {
+    // A retry-exhausted Neon blip is not a Sentry exception, as the wrapper
+    // treats one (reportThrownError in cron-instrumentation.ts). But the run's
+    // `partial` files nothing, and this check is the last automatic chance to
+    // rebuild the previous day, so a warning says so.
     const blip = new TransientDbError(new Error('fetch failed'));
     mockPrevRepaired.mockRejectedValue(blip);
 
@@ -569,6 +573,16 @@ describe('build-features handler', () => {
     });
     expect(featureUpsertValue('date')).toBe('2026-03-24');
     expect(mockCaptureException).not.toHaveBeenCalled();
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockCaptureMessage).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /2026-03-23.*net-flow repair.*Neon unavailable.*\?date=2026-03-23/,
+      ),
+      {
+        level: 'warning',
+        fingerprint: ['build-features', 'previous-day-check'],
+      },
+    );
     expectStaleWarning(blip);
   });
 
@@ -634,6 +648,106 @@ describe('build-features handler', () => {
     expect(mockCaptureException).toHaveBeenCalledTimes(2);
     expect(mockCaptureException).toHaveBeenCalledWith(checkFailure);
     expect(mockCaptureException).toHaveBeenCalledWith(buildFailure);
+  });
+
+  /**
+   * A daily run that rebuilds the previous day (2026-03-23) as well as today
+   * (2026-03-24), where the market_snapshots read of `failingDate` rejects.
+   */
+  async function dailyRunRebuildingPreviousWithFailingBuildOf(
+    failingDate: string,
+    failure: Error,
+  ) {
+    mockPrevRepaired.mockResolvedValue(true);
+    mockSql.mockImplementation(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join(' ');
+        if (text.includes('SELECT COUNT(*) AS cnt FROM training_features')) {
+          return Promise.resolve([{ cnt: '5' }]);
+        }
+        if (
+          text.includes('FROM market_snapshots') &&
+          values.includes(failingDate)
+        ) {
+          return Promise.reject(failure);
+        }
+        return Promise.resolve([]);
+      },
+    );
+    return runHandler({});
+  }
+
+  it("a failed build of today is an error even when the rebuilt previous day succeeded: today's build is the run's point", async () => {
+    // deriveCronStatus(1, 2) alone would say partial, and the monitor check-in
+    // would then be ok on a run that did not build today.
+    const failure = new Error('market_snapshots read failed');
+
+    const res = await dailyRunRebuildingPreviousWithFailingBuildOf(
+      '2026-03-24',
+      failure,
+    );
+
+    expect(res._json).toMatchObject({
+      status: 'error',
+      dates: 2,
+      featuresBuilt: 1,
+      errors: 1,
+      previousDayRebuilt: '2026-03-23',
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(featureUpsertValue('date')).toBe('2026-03-23');
+    expect(mockCaptureException).toHaveBeenCalledWith(failure);
+  });
+
+  it('a failed rebuild of the previous day alone is partial: today still built', async () => {
+    const failure = new Error('market_snapshots read failed');
+
+    const res = await dailyRunRebuildingPreviousWithFailingBuildOf(
+      '2026-03-23',
+      failure,
+    );
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 2,
+      featuresBuilt: 1,
+      errors: 1,
+      previousDayRebuilt: '2026-03-23',
+    });
+    expect(featureUpsertValue('date')).toBe('2026-03-24');
+    expect(mockCaptureException).toHaveBeenCalledWith(failure);
+  });
+
+  it('a backfill whose latest date fails is still partial: only a daily run has a today', async () => {
+    // Two dates, the later one failing: partial, as deriveCronStatus says.
+    const failure = new Error('market_snapshots read failed');
+    mockSql.mockImplementation(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join(' ');
+        if (text.includes('SELECT DISTINCT date FROM flow_data')) {
+          return Promise.resolve([
+            { date: '2026-03-23' },
+            { date: '2026-03-24' },
+          ]);
+        }
+        if (
+          text.includes('FROM market_snapshots') &&
+          values.includes('2026-03-24')
+        ) {
+          return Promise.reject(failure);
+        }
+        return Promise.resolve([]);
+      },
+    );
+
+    const res = await runHandler({ backfill: 'true' });
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 2,
+      featuresBuilt: 1,
+      errors: 1,
+    });
   });
 
   it.each<[string, Record<string, string>, string]>([
