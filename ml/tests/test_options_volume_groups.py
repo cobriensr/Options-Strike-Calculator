@@ -268,7 +268,7 @@ def test_cluster_heatmap_reads_the_previous_days_pcr_and_no_eod_column(
     labels = np.array([0] * 6 + [1] * 6)
     X_pca = rng.standard_normal((n, 2))
 
-    clustering.save_plots(X_pca, labels, 2, frame)
+    clustering.save_plots(X_pca, labels, 2, frame, lambda path: None)
 
     heatmaps = [seen for seen in labels_seen if "vix" in seen]
     assert len(heatmaps) == 1

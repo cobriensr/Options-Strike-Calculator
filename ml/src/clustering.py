@@ -807,16 +807,12 @@ def plot_cluster_transitions(plot_dir: Path, labels: np.ndarray, k: int) -> Path
     return out_path
 
 
-def _discard(path: Path) -> None:
-    """The default `on_saved` of `save_plots`: the caller wants no word of each file."""
-
-
 def save_plots(
     X_pca: np.ndarray,
     labels: np.ndarray,
     k: int,
     df: pd.DataFrame,
-    on_saved: Callable[[Path], None] = _discard,
+    on_saved: Callable[[Path], None],
 ) -> None:
     """Save PCA scatter plot and cluster summary.
 

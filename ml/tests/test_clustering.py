@@ -800,7 +800,7 @@ def test_a_usage_error_records_nothing(monkeypatch, capsys, ledger_store):
     assert ledger_fakes.runs(ledger_store.client, "clustering") == []
 
 
-# ── save_plots and plot_cluster_transitions return what they wrote ──────
+# ── save_plots reports each file it wrote; plot_cluster_transitions returns its path ──
 
 
 def _plot_inputs(n: int = 40) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
@@ -841,16 +841,6 @@ def test_save_plots_tells_of_the_three_files_it_wrote(plot_root, capsys):
     for path in written:
         assert f"Saved: {path}" in out
     assert "ml/plots" not in out
-
-
-def test_save_plots_draws_without_a_callback(plot_root):
-    import clustering
-
-    X_pca, labels, df = _plot_inputs()
-
-    assert clustering.save_plots(X_pca, labels, 2, df) is None
-
-    assert sorted(path.name for path in plot_root.iterdir()) == sorted(_PLOT_NAMES)
 
 
 def test_save_plots_leaves_out_a_heatmap_with_no_summary_column(plot_root):

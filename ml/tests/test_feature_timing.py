@@ -406,7 +406,7 @@ def _describe(frame: pd.DataFrame, labels: np.ndarray) -> None:
 
 def _plot(frame: pd.DataFrame, labels: np.ndarray) -> None:
     X_pca = np.random.default_rng(3).standard_normal((len(frame), 2))
-    clustering.save_plots(X_pca, labels, 2, frame)
+    clustering.save_plots(X_pca, labels, 2, frame, lambda path: None)
 
 
 @pytest.mark.parametrize(
