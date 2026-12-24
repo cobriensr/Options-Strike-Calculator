@@ -108,6 +108,8 @@ Env:
 
 For `netBase`, read `resetBase` in `private-content.mjs` first: it picks the same refs for the remedy. Share the ref choice if it fits, but keep `netBase`'s fail-closed errors.
 
+As built, 2026-12-24: the Phase 1 review folded `resetBase` into `netBase`, so the remedy's reset id is `netBase`'s merge base. Read `netBase` wherever this plan says `resetBase`.
+
 - [ ] **Step 1: Write the failing tests** in `ignored-adds.test.mjs`, on real scratch repos (`setupScratchGit`, `makeTempDir`, `git` from `./scratch-git.fixtures.mjs`). Each case commits a `.gitignore` and asks about paths:
   - `refuses a file under a folder rule`: rule `docs/tmp/`, path `docs/tmp/a.md`. Expect `[{ path: 'docs/tmp/a.md', pattern: 'docs/tmp/', source: '.gitignore', folderRule: true }]`.
   - `refuses a file under a file-pattern rule`: `**/*.parquet` and `x/y.parquet`. Expect `folderRule: false`.

@@ -109,6 +109,14 @@ Code: `scripts/_lib/private-content.mjs` (push mode) and its tests; `.githooks/p
   2. If it really belongs in the repo, under a file-pattern rule (such as `**/*.parquet`), add a `!` rule for the file in the same push.
   3. Under a folder rule (such as `docs/tmp/`), git cannot re-include a file inside an excluded folder: move the file out, or rewrite the rule as `dir/*` plus `!dir/file`.
 - Modified files are not checked, so the tracked-but-ignored files that stay (Phase 2, step 3's list) can still change.
+- As built, 2026-12-24 (Phase 1 reviews), all in `scripts/_lib/private-content.mjs` and `ignored-adds.mjs`:
+  - The per-commit check skips a path that the push's base already holds. The base is the same one the net check uses. So a tracked file deleted and added back in one push passes, as a modification would; Phase 2 relies on this when a review round puts one file of the removal set back. A name that git hands back as invalid UTF-8 (holding U+FFFD) is never skipped.
+  - Three more cases fail closed rather than answer, because NTFS would read one folder's rules for another:
+    - two `.gitignore` files whose paths differ only in letter case;
+    - a pushed path's folder that matches a rule file's folder only in letter case;
+    - a top-level name that starts with `:` is asked as `./<name>`, so git does not read it as pathspec magic.
+  - The remedy's reset id comes from `netBase`; `resetBase` is gone.
+  - The dry run over the 4,031 `origin/main` commits since 2026-09-01 found exactly the 8 expected `docs/tmp` files (7 in 7141d1ab7, 1 in e520f8261) and nothing else.
 - **Tests first (TDD):**
   - an added ignored file is refused; an added file that no rule matches passes; a modified ignored file passes;
   - a rename into an ignored path is refused;
