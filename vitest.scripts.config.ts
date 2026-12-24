@@ -56,6 +56,7 @@ export const SCRIPTS_SPAWN_TEST_FILES = [
   'scripts/_lib/gate-changes.git.test.mjs',
   'scripts/_lib/gate-lock.test.mjs',
   'scripts/_lib/gate-runner.test.mjs',
+  'scripts/_lib/gate-select.cli.test.mjs',
   'scripts/_lib/git-run.test.mjs',
   'scripts/_lib/greek-nope-backfill.cli.test.mjs',
   'scripts/_lib/ignored-adds.cleanup.test.mjs',

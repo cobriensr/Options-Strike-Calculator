@@ -531,6 +531,9 @@ export const READS_ONLY_COVERED = Object.freeze([
   // python-area ones (.py, .sh, ...) and the docs ones are not, so a change to
   // one is checked only in a full run, which CI does.
   'scripts/_lib/gate-runner.test.mjs',
+  // Copies its scripts/_lib/gate-select-fixtures folder (global) into temp
+  // dirs, and runs scripts/gate-select.mjs and review-gate.mjs (global) there.
+  'scripts/_lib/gate-select.cli.test.mjs',
   // Runs scripts/prune-merged-worktrees.mjs (scripts) over scratch repos.
   'scripts/_lib/prune-worktrees.test.mjs',
   // Runs scripts/review-gate.mjs and the .githooks hooks (global) over scratch
@@ -722,7 +725,7 @@ function reasonFor({ paths, full, ci }) {
  * @param {string} test A normalized test path or filter.
  * @returns {string} A `VITEST_STAGES` id.
  */
-function vitestStageOf(test) {
+export function vitestStageOf(test) {
   if (test.startsWith('src/') || test.startsWith('api/')) return 'vitest';
   if (test.startsWith('scripts/')) return 'scripts-vitest';
   throw new Error(

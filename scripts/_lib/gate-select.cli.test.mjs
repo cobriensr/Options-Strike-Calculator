@@ -1,0 +1,634 @@
+// @vitest-environment node
+import {
+  cpSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  cleanEnv,
+  git,
+  makeTempDir,
+  setupScratchGit,
+} from './scratch-git.fixtures.mjs';
+import { spawnChild } from './spawn-timeout.fixtures.mjs';
+
+/**
+ * gate-select.mjs end to end: each case copies the fixture project
+ * (gate-select-fixtures/project, laid out like the repo) into a temp dir and
+ * runs a nested Vitest there, through drive.mjs (which calls runGateSelect)
+ * or through the real CLI, scripts/gate-select.mjs. The copy keeps its
+ * coverage/ folder and any plan record out of this worktree, whose own plan
+ * record is live while a gate runs this test. The pure parts are in
+ * gate-select.test.mjs.
+ *
+ * Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3.
+ */
+
+setupScratchGit();
+
+const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(LIB_DIR, '..', '..');
+const FIXTURES = path.join(LIB_DIR, 'gate-select-fixtures');
+const PROJECT = path.join(FIXTURES, 'project');
+const DRIVE = path.join(FIXTURES, 'drive.mjs');
+const CLI = path.join(REPO_ROOT, 'scripts', 'gate-select.mjs');
+const REVIEW_GATE_URL = pathToFileURL(path.join(LIB_DIR, 'review-gate.mjs'));
+
+/**
+ * What a nested Vitest run gets before spawnSync kills it. It starts a Vite
+ * server and a worker pool, so it is slower than a plain node child (and a
+ * gate on a loaded machine slower again), and below setupScratchGit's test
+ * limit (600 s), so a stuck run fails with an error that names it.
+ */
+const NESTED_RUN_LIMIT = 240_000;
+
+/**
+ * The environment of a nested run: no GIT_* (so a hook's repo isn't the
+ * copy's), and nothing that makes it think it is a worker of this run
+ * (every VITEST* name and NODE_OPTIONS, as no-database-guard.test.ts does for
+ * its nested run). No colour, so the output reads as plain text.
+ */
+function nestedEnv() {
+  const env = cleanEnv({ NO_COLOR: '1', FORCE_COLOR: undefined });
+  for (const key of Object.keys(env)) {
+    const name = key.toUpperCase();
+    if (name.startsWith('VITEST') || name === 'NODE_OPTIONS') delete env[key];
+  }
+  return env;
+}
+
+/**
+ * Run node with `args`, from `cwd`; the status and the output (stdout, then
+ * stderr). A child that is killed at its limit throws an error that names it.
+ */
+function node(args, cwd) {
+  const result = spawnChild(process.execPath, args, {
+    cwd,
+    env: nestedEnv(),
+    encoding: 'utf8',
+    timeout: NESTED_RUN_LIMIT,
+    windowsHide: true,
+  });
+  return {
+    status: result.status,
+    output: `${result.stdout}${result.stderr}`,
+  };
+}
+
+/** A fresh copy of the fixture project, removed with the other temp dirs. */
+function copyProject() {
+  const dir = makeTempDir('gate-select-project-');
+  cpSync(PROJECT, dir, { recursive: true });
+  return dir;
+}
+
+/** The copy as a git repo, so the CLI finds its own plan record there. */
+function gitCopy() {
+  const dir = copyProject();
+  git(dir, 'init', '-q');
+  return dir;
+}
+
+/** Write `text` to a repo-relative `name` in the copy. */
+function put(copy, name, text) {
+  writeFileSync(path.join(copy, name), text);
+}
+
+/** Read a repo-relative `name` from the copy. */
+function get(copy, name) {
+  return readFileSync(path.join(copy, name), 'utf8');
+}
+
+/** Change `name` in the copy: its text, with `from` replaced by `to`. */
+function edit(copy, name, from, to) {
+  const before = get(copy, name);
+  expect(before, `${name} has no ${from}`).toContain(from);
+  put(copy, name, before.replace(from, to));
+}
+
+/**
+ * runGateSelect over the copy, through drive.mjs. The defaults are the app
+ * stage: the config Vitest finds on its own, with coverage.
+ */
+function drive(copy, options) {
+  const given = {
+    config: null,
+    coverage: true,
+    changed: [],
+    extraTests: [],
+    ...options,
+    root: copy,
+  };
+  return node([DRIVE, JSON.stringify(given)], REPO_ROOT);
+}
+
+/**
+ * Record a plan in the copy's own git dir. `writePlanRecord` resolves the file
+ * from its cwd, so it runs in a child from the copy: run here, it would
+ * overwrite this worktree's live record.
+ */
+function recordPlan(copy, { paths, extraTests = [] }) {
+  const plan = { full: false, areas: ['app'], extraTests, paths, reason: '' };
+  const script =
+    `import { writePlanRecord } from ${JSON.stringify(REVIEW_GATE_URL.href)};\n` +
+    'writePlanRecord({ plan: JSON.parse(process.argv[1]) });';
+  const result = node(
+    ['--input-type=module', '-e', script, JSON.stringify(plan)],
+    copy,
+  );
+  expect(result.status, result.output).toBe(0);
+}
+
+/** `scripts/gate-select.mjs <stage>`, run from `cwd` (the copy by default). */
+function cli(copy, stage, cwd = copy) {
+  return node([CLI, stage], cwd);
+}
+
+/** The lcov text under the copy's coverage/ folder. */
+function lcov(copy) {
+  return get(copy, 'coverage/lcov.info');
+}
+
+/** The `SF:` paths of an lcov report, with forward slashes (Vitest writes backslashes on Windows). */
+function sourceFiles(text) {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('SF:'))
+    .map((line) => line.slice(3).replaceAll('\\', '/'));
+}
+
+/** The line count of one `SF:` record: `{ found, hit }`. */
+function lineCounts(text, file) {
+  const record = text
+    .replaceAll('\\', '/')
+    .split('end_of_record')
+    .find((part) => part.includes(`SF:${file}`));
+  const found = /^LF:(\d+)$/m.exec(record ?? '');
+  const hit = /^LH:(\d+)$/m.exec(record ?? '');
+  expect(found, `no LF line for ${file}`).not.toBeNull();
+  expect(hit, `no LH line for ${file}`).not.toBeNull();
+  return { found: Number(found[1]), hit: Number(hit[1]) };
+}
+
+/**
+ * b.mjs with four functions no test calls: one of its five lines runs, which is
+ * under the per-file floor (lines 60). It still returns what b.mjs did.
+ */
+const MOSTLY_UNTESTED_B = `import { shared } from './shared.mjs';
+
+export function b(n) {
+  return shared(n) + 2;
+}
+
+export function unusedOne() {
+  return 1;
+}
+
+export function unusedTwo() {
+  return 2;
+}
+
+export function unusedThree() {
+  return 3;
+}
+
+export function unusedFour() {
+  return 4;
+}
+`;
+
+/** The edits that take the fixture config's global and folder thresholds to 0. */
+const THRESHOLDS_OFF = [
+  ['statements: 90,', 'statements: 0,'],
+  ['branches: 80,', 'branches: 0,'],
+  ['functions: 90,', 'functions: 0,'],
+  ['        lines: 90,\n', '        lines: 0,\n'],
+  [
+    "'src/**': { branches: 90, lines: 90 }",
+    "'src/**': { branches: 0, lines: 0 }",
+  ],
+];
+
+const BANNER = /RUN\s+v\d/;
+const NO_COVERAGE_SET =
+  'coverage floor: skipped (no changed coverage-included files)';
+const UNTESTED = 'export function c(n) {\n  return n + 100;\n}\n';
+/**
+ * b.mjs with a function no test calls: 4 of its 5 lines run, which the per-file
+ * floor (lines 60) passes and the fixture config's global and folder floors
+ * (lines 90) do not. It still returns what b.mjs did, for its test.
+ */
+const PARTLY_TESTED_B = `import { shared } from './shared.mjs';
+
+function twice(n) {
+  return n + 2;
+}
+
+export function b(n) {
+  const x = shared(n);
+  const y = twice(x);
+  return y;
+}
+
+export function unusedB(n) {
+  return n * 3;
+}
+`;
+
+describe('gate-select, through drive.mjs', () => {
+  it('(a) selects the tests that reach the changed file and reports its coverage', () => {
+    const copy = copyProject();
+    const result = drive(copy, { changed: ['src/a.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 1 of 4 test files selected (1 by import graph, 0 by rule); coverage on 1 changed files',
+    );
+    expect(result.output).toMatch(BANNER);
+    expect(result.output).toMatch(/Test Files\s+1 passed \(1\)/);
+    expect(result.output).toContain('a.fixture-test.mjs');
+    expect(result.output).not.toContain('b.fixture-test.mjs');
+    expect(sourceFiles(lcov(copy))).toEqual(['src/a.mjs']);
+    expect(result.output).toContain('coverage floor: OK (1 changed files)');
+  });
+
+  it('(b) leaves the global and folder thresholds off for the changed files', () => {
+    const copy = copyProject();
+    put(copy, 'src/b.mjs', PARTLY_TESTED_B);
+    const result = drive(copy, { changed: ['src/b.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).not.toContain('does not meet');
+    expect(result.output).toContain('coverage floor: OK (1 changed files)');
+    // The case only means something when b.mjs is under the folder floor
+    // (lines 90) and over the per-file one (lines 60).
+    const { found, hit } = lineCounts(lcov(copy), 'src/b.mjs');
+    expect(hit * 100).toBeGreaterThanOrEqual(60 * found);
+    expect(hit * 100).toBeLessThan(90 * found);
+  });
+
+  it('(c) fails a changed file that no test reaches, without running', () => {
+    const copy = copyProject();
+    put(copy, 'src/c.mjs', UNTESTED);
+    const result = drive(copy, { changed: ['src/c.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'no test reaches src/c.mjs; the full gate would fail it at 0%',
+    );
+    expect(result.output).not.toMatch(BANNER);
+    expect(result.output).not.toContain('Test Files');
+    expect(existsSync(path.join(copy, 'coverage'))).toBe(false);
+  });
+
+  it('(d) runs nothing for a change no test reaches and nothing covers', () => {
+    const copy = copyProject();
+    const result = drive(copy, { changed: ['public/x.txt'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 0 of 4 test files selected (0 by import graph, 0 by rule); coverage on 0 changed files',
+    );
+    expect(result.output).toContain(NO_COVERAGE_SET);
+    expect(result.output).not.toContain('Test Files');
+  });
+
+  it('(e) runs every test, and reports every file, when a change reaches more than half', () => {
+    const copy = copyProject();
+    const result = drive(copy, { changed: ['src/shared.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 3 of 4 test files selected (3 by import graph, 0 by rule); coverage on 1 changed files',
+    );
+    expect(result.output).toContain(
+      'gate-select: more than half the test files are selected, so all of them run',
+    );
+    expect(result.output).toMatch(/Test Files\s+4 passed \(4\)/);
+    expect(sourceFiles(lcov(copy)).sort()).toEqual([
+      'src/a.mjs',
+      'src/b.mjs',
+      'src/d.mjs',
+      'src/e.mjs',
+      'src/shared.mjs',
+    ]);
+    expect(result.output).toContain('coverage floor: OK, 5 files checked');
+  });
+
+  it('(g) fails a selected test that fails, and prints no coverage floor line', () => {
+    const copy = copyProject();
+    edit(copy, 'tests/a.fixture-test.mjs', 'toBe(5)', 'toBe(999)');
+    const result = drive(copy, { changed: ['src/a.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain('FAIL');
+    expect(result.output).not.toContain('coverage floor:');
+    expect(result.output).not.toContain('no coverage in lcov.info');
+  });
+
+  it('(t) fails an unhandled error that comes after the tests pass', () => {
+    const copy = copyProject();
+    edit(
+      copy,
+      'tests/a.fixture-test.mjs',
+      '    expect(a(2)).toBe(5);\n',
+      "    expect(a(2)).toBe(5);\n    setTimeout(() => {\n      throw new Error('late failure');\n    }, 0);\n",
+    );
+    const result = drive(copy, { changed: ['src/a.mjs'] });
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain('late failure');
+    expect(result.output).not.toContain('coverage floor:');
+  });
+
+  it('(h) fails a coverage aggregate below the config threshold when every test runs', () => {
+    const copy = copyProject();
+    put(copy, 'src/b.mjs', PARTLY_TESTED_B);
+    edit(
+      copy,
+      'vitest.config.mjs',
+      '        lines: 90,\n',
+      '        lines: 100,\n',
+    );
+    const result = drive(copy, { changed: ['src/shared.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'gate-select: more than half the test files are selected, so all of them run',
+    );
+    expect(result.output).toContain('does not meet');
+    expect(result.output).not.toContain('coverage floor:');
+  });
+
+  it('(u) fails a changed file under the per-file floor, with the lines it measured', () => {
+    const copy = copyProject();
+    put(copy, 'src/b.mjs', MOSTLY_UNTESTED_B);
+    const result = drive(copy, { changed: ['src/b.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toMatch(/^coverage floor: FAILED$/m);
+    expect(result.output).toMatch(/src[\\/]b\.mjs: lines \d+\.\d% < 60%/);
+    expect(result.output).not.toContain('coverage floor: OK');
+    expect(result.output).not.toContain('does not meet');
+  });
+
+  it('(v) holds a full run to the per-file floor once the config thresholds pass', () => {
+    const copy = copyProject();
+    put(copy, 'src/b.mjs', MOSTLY_UNTESTED_B);
+    for (const [from, to] of THRESHOLDS_OFF) {
+      edit(copy, 'vitest.config.mjs', from, to);
+    }
+    const result = drive(copy, { changed: ['src/shared.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'gate-select: more than half the test files are selected, so all of them run',
+    );
+    expect(result.output).not.toContain('does not meet');
+    expect(result.output).toMatch(/src[\\/]b\.mjs: lines \d+\.\d% < 60%/);
+    expect(result.output).toContain('coverage floor: FAILED, ');
+    expect(result.output).not.toContain('coverage floor: OK');
+  });
+
+  it('(w) names a changed file whose coverage the run did not write, and says what usually causes it', () => {
+    const copy = copyProject();
+    edit(copy, 'vitest.config.mjs', "['lcovonly']", "['json']");
+    const result = drive(copy, { changed: ['src/a.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'coverage floor: FAILED: src/a.mjs have no coverage in lcov.info. The known cause is a lowercase-drive cwd (f:\\); run the gate from F:\\',
+    );
+    expect(result.output).not.toContain('no test reaches');
+    expect(result.output).not.toContain('coverage floor: OK');
+  });
+
+  it('(x) fails a full run whose coverage report is not there', () => {
+    const copy = copyProject();
+    edit(copy, 'vitest.config.mjs', "['lcovonly']", "['json']");
+    const result = drive(copy, { changed: ['src/shared.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'coverage floor: FAILED, coverage/lcov.info not found or unreadable.',
+    );
+    expect(result.output).not.toContain('coverage floor: OK');
+  });
+
+  it('(i) runs a test that only a rule names, besides the ones the import graph reaches', () => {
+    const copy = copyProject();
+    const result = drive(copy, {
+      changed: ['src/e.mjs'],
+      extraTests: ['tests/d.fixture-test.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 2 of 4 test files selected (1 by import graph, 1 by rule); coverage on 1 changed files',
+    );
+    expect(result.output).toContain('d.fixture-test.mjs');
+    expect(result.output).toContain('e.fixture-test.mjs');
+    expect(result.output).not.toContain('a.fixture-test.mjs');
+    expect(result.output).not.toContain('b.fixture-test.mjs');
+  });
+
+  it('(j) fails the untested file among tested ones as unreached, not as a missing report', () => {
+    const copy = copyProject();
+    put(copy, 'src/c.mjs', UNTESTED);
+    const result = drive(copy, { changed: ['src/a.mjs', 'src/c.mjs'] });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toMatch(/Test Files\s+1 passed \(1\)/);
+    expect(result.output).toContain(
+      'no test reaches src/c.mjs; the full gate would fail it at 0%',
+    );
+    expect(result.output).not.toContain('no test reaches src/a.mjs');
+    expect(result.output).not.toContain('lowercase-drive');
+    expect(result.output).not.toContain('coverage floor: OK');
+  });
+
+  it('(k) fails a rule that names no test file, without running', () => {
+    const copy = copyProject();
+    const result = drive(copy, {
+      changed: ['src/a.mjs'],
+      extraTests: ['tests/nope.fixture-test.mjs'],
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'gate-select: rule test tests/nope.fixture-test.mjs matches no test file',
+    );
+    expect(result.output).not.toContain('Test Files');
+  });
+
+  it('(l) passes a deletion, which covers nothing and reaches no test', () => {
+    const copy = copyProject();
+    rmSync(path.join(copy, 'src', 'e.mjs'));
+    rmSync(path.join(copy, 'tests', 'e.fixture-test.mjs'));
+    const result = drive(copy, {
+      changed: ['src/e.mjs', 'tests/e.fixture-test.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('gate-select: 0 of 3 test files selected');
+    expect(result.output).toContain(NO_COVERAGE_SET);
+    expect(result.output).not.toContain('no coverage in lcov.info');
+  });
+
+  it('(m) runs the test of a renamed file and reports the new name', () => {
+    const copy = copyProject();
+    renameSync(
+      path.join(copy, 'src', 'e.mjs'),
+      path.join(copy, 'src', 'e2.mjs'),
+    );
+    edit(copy, 'tests/e.fixture-test.mjs', '../src/e.mjs', '../src/e2.mjs');
+    const result = drive(copy, {
+      changed: ['src/e.mjs', 'src/e2.mjs', 'tests/e.fixture-test.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('e.fixture-test.mjs');
+    expect(sourceFiles(lcov(copy))).toEqual(['src/e2.mjs']);
+    expect(result.output).toContain('coverage floor: OK (1 changed files)');
+    expect(result.output).not.toContain('no coverage in lcov.info');
+  });
+
+  it('(s) finds a changed file whose name holds glob characters, and no other', () => {
+    const copy = copyProject();
+    put(copy, 'src/[g].mjs', 'export function g(n) {\n  return n + 7;\n}\n');
+    // The name read as a glob also matches this file, which no test loads.
+    put(copy, 'src/g.mjs', 'export function plain(n) {\n  return n;\n}\n');
+    put(
+      copy,
+      'tests/g.fixture-test.mjs',
+      "/* global describe, it, expect */\nimport { g } from '../src/[g].mjs';\n\ndescribe('g', () => {\n  it('adds seven', () => {\n    expect(g(1)).toBe(8);\n  });\n});\n",
+    );
+    const result = drive(copy, { changed: ['src/[g].mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(sourceFiles(lcov(copy))).toEqual(['src/[g].mjs']);
+    expect(result.output).toContain('coverage floor: OK (1 changed files)');
+  });
+
+  it('(o) runs the scripts config with no coverage', () => {
+    const copy = copyProject();
+    const result = drive(copy, {
+      config: 'vitest.scripts.config.ts',
+      coverage: false,
+      changed: ['src/a.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toMatch(
+      /gate-select: 1 of 2 test files selected \(1 by import graph, 0 by rule\); no coverage$/m,
+    );
+    expect(result.output).toContain('scripts/a.fixture-test.mjs');
+    expect(result.output).not.toContain('scripts/f.fixture-test.mjs');
+    expect(result.output).not.toContain('coverage floor:');
+    expect(existsSync(path.join(copy, 'coverage'))).toBe(false);
+  });
+
+  it('(p) never judges coverage for the scripts config', () => {
+    const copy = copyProject();
+    put(copy, 'src/c.mjs', UNTESTED);
+    const result = drive(copy, {
+      config: 'vitest.scripts.config.ts',
+      coverage: false,
+      changed: ['src/c.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('gate-select: 0 of 2 test files selected');
+    expect(result.output).not.toContain('no test reaches');
+    expect(result.output).not.toContain('coverage floor:');
+  });
+});
+
+describe('gate-select, through the CLI', () => {
+  it('(n) reads the plan record and runs its changed paths', () => {
+    const copy = gitCopy();
+    const missing = cli(copy, 'vitest');
+    expect(missing.status).toBe(1);
+    expect(missing.output).toContain(
+      'gate-select: no plan on record for this run; run npm run review',
+    );
+
+    recordPlan(copy, { paths: ['public/x.txt'] });
+    const result = cli(copy, 'vitest');
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('gate-select: 0 of 4 test files selected');
+    expect(result.output).toContain(NO_COVERAGE_SET);
+  });
+
+  it('(q) leaves the app stage tests of the plan out of the scripts stage', () => {
+    const copy = gitCopy();
+    recordPlan(copy, {
+      paths: ['src/a.mjs'],
+      extraTests: ['api/__tests__/nope.test.ts', 'scripts/f.fixture-test.mjs'],
+    });
+    const result = cli(copy, 'scripts-vitest');
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('scripts/a.fixture-test.mjs');
+    expect(result.output).toContain('scripts/f.fixture-test.mjs');
+    expect(result.output).not.toContain('matches no test file');
+    expect(result.output).toContain('no coverage');
+  });
+
+  it('(r) refuses a stage it does not know', () => {
+    const copy = gitCopy();
+    const result = cli(copy, 'other');
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'gate-select: unknown stage other; expected vitest or scripts-vitest',
+    );
+  });
+
+  it('reports a corrupt plan record instead of running on it', () => {
+    const copy = gitCopy();
+    const where = git(copy, 'rev-parse', '--absolute-git-dir');
+    writeFileSync(path.join(where, 'review-gate-plan.json'), '{not json');
+    const result = cli(copy, 'vitest');
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain('gate-select: corrupt plan record');
+    expect(result.output).not.toContain('Test Files');
+  });
+
+  it.runIf(process.platform === 'win32')(
+    '(f) selects and covers from a working directory with a lowercase drive letter',
+    () => {
+      const copy = gitCopy();
+      const lower = copy.replace(/^[A-Z]:/, (drive) => drive.toLowerCase());
+      // The case means nothing unless the child sees the lowercase letter.
+      expect(lower).not.toBe(copy);
+      expect(node(['-p', 'process.cwd()'], lower).output.trim()).toBe(lower);
+
+      recordPlan(copy, { paths: ['src/a.mjs'] });
+      const result = cli(copy, 'vitest', lower);
+      expect(result.status, result.output).toBe(0);
+      expect(result.output).toContain(
+        'gate-select: 1 of 4 test files selected',
+      );
+      expect(result.output).toContain('a.fixture-test.mjs');
+      expect(result.output).not.toContain('b.fixture-test.mjs');
+      expect(sourceFiles(lcov(copy))).toEqual(['src/a.mjs']);
+
+      // A changed test file selects itself, which Vitest compares with the
+      // drive letter's case.
+      recordPlan(copy, { paths: ['tests/d.fixture-test.mjs'] });
+      const own = cli(copy, 'vitest', lower);
+      expect(own.status, own.output).toBe(0);
+      expect(own.output).toContain('gate-select: 1 of 4 test files selected');
+      expect(own.output).toContain('d.fixture-test.mjs');
+      expect(own.output).not.toContain('a.fixture-test.mjs');
+    },
+  );
+});
