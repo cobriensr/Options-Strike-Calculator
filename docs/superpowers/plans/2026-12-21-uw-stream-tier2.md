@@ -10,8 +10,8 @@ shippable alone.
 **Architecture:** S4 adds two early returns to `IntervalBAHandler._observe`, anchored on the channel's
 subscription ack. S1 moves Periscope's Neon write onto a writer task fed by a bounded job queue. F1 adds a
 short-bar pass to the futures gap cron that flags minutes with REST candles, rebuilds them from REST prints, and
-backs the old values up to R2 before rewriting. P4 drops the pool reset and the transaction around one-statement
-flushes, with an unnest rewrite only past a measured bar.
+backs the old values up to R2 before rewriting. P4 drops the pool reset, and the transaction around a
+one-statement flush of at most 15 KiB, with an unnest rewrite only past a measured bar.
 
 **Tech Stack:** uw-stream: Python 3.12, asyncio, asyncpg 0.32.0, pytest, ruff. F1: TypeScript on Vercel (Node 24),
 Neon via `getDb()`, R2 via `api/_lib/r2.ts`, vitest.
@@ -489,7 +489,7 @@ volume, buyVolume, sellVolume, buyPrints, sellPrints, contract`) as JSONL to R2 
 - [x] **Step 2:** Record it in the spec ("As measured (P4 baseline)"), with Edit, naming the proxy: single flushes
       are not logged, so the per-minute mean understates the tail and `flush_max_s` overstates it.
 
-### Task 8: No pool reset; no transaction around one statement
+### Task 8: No pool reset; no transaction around one statement of at most 15 KiB
 
 **Files:**
 

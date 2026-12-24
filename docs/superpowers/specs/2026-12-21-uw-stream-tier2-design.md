@@ -573,9 +573,11 @@ Percentiles run over the minutes.
   a batch of several chunks keeps the transaction. The no-reset half is unaffected: it does not depend on how a
   statement is prepared.
 - **Round trips, as built.** A flush whose cached statement is small goes from 4 round trips (`BEGIN`,
-  Bind/Execute, `COMMIT`, reset) to 1 (Bind/Execute). A statement over 15 KiB goes from 5 (`BEGIN`,
-  Parse/Describe, Bind/Execute, `COMMIT`, reset) to 4: only the reset goes. Most `option_trades` flushes are over
-  15 KiB (56 KB for 500 rows), so Step 3's fixed-text statements are what bring the big flushes down.
+  Bind/Execute, `COMMIT`, reset) to 1 (Bind/Execute) on a cache hit; a miss goes from 5 to 2 (Parse/Describe and
+  Bind/Execute remain; a Close for an evicted statement adds one before and after). A statement over 15 KiB goes
+  from 5 (`BEGIN`, Parse/Describe, Bind/Execute, `COMMIT`, reset) to 4: only the reset goes. A typical (285-row
+  mean) `option_trades` flush is over 15 KiB (56 KB for 500 rows), so Step 3's fixed-text statements are what
+  bring the big flushes down.
 
 ### P4: step 3 (only past the bar): one fixed statement per table
 
