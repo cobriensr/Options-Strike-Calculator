@@ -157,6 +157,14 @@
  *    gained since the fork point when a rebased branch is force-pushed to its
  *    own remote branch (the base is then the old fork point): that errs toward
  *    refusing.
+ *  - A file that only the net change shows is reported at the tip, and the
+ *    amend clears it there. An earlier merge in the same push can still hold
+ *    it: its content is already on the remote, or is a change to a tracked
+ *    file, which rule C passes.
+ *  - A new ref cut from a remote branch other than main: the net check compares
+ *    against the merge base with `<remote>/main` (netBase). So a file that is
+ *    public on `<remote>/<other>` and that a rule matches shows as net-added,
+ *    and is refused. It errs toward refusing.
  *
  * Node builtins, git-run.mjs and ignored-adds.mjs only: the hook runs this in
  * worktrees with no node_modules, and the push scan from a temporary copy of
@@ -904,9 +912,17 @@ function checkoutStep(localRef, localSha) {
 /** How many ignored files a remedy names one by one, before it says how many there are. */
 const MAX_NAMED = 5;
 
-/** `word` as one shell word: as it is when it needs no quoting. */
-const shellWord = (word) =>
-  /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+/**
+ * A file name as one shell word, as it is when it needs no quoting. A name that
+ * starts with `-` gets `./` in front, or `git rm --cached` would read it as an
+ * option.
+ */
+const shellWord = (name) => {
+  const word = name.startsWith('-') ? `./${name}` : name;
+  return /^[\w@%+=:,./-]+$/.test(word)
+    ? word
+    : `'${word.replaceAll("'", "'\\''")}'`;
+};
 
 /**
  * The command that takes the rule C files out of the index, by the names a

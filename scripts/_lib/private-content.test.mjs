@@ -2506,8 +2506,12 @@ describe('scanPush and main --push, with the git calls mocked', () => {
       it.each([
         ['a space', 'docs/tmp/my notes.md', "'docs/tmp/my notes.md'"],
         ['a single quote', "docs/tmp/it's.md", "'docs/tmp/it'\\''s.md'"],
+        // git would read a bare `-x.md` as an option: `./` keeps it a path.
+        ['a leading dash', '-x.md', './-x.md'],
+        ['a leading dash and a space', '-my notes.md', "'./-my notes.md'"],
+        ['a dash inside the path', 'docs/-x.md', 'docs/-x.md'],
       ])(
-        'quotes a file name with %s for a shell, and names each file once',
+        'writes a file name with %s so a shell and git read it as one path, and names each file once',
         (_label, file, quoted) => {
           answerGit({
             listed: TWO_COMMITS,
@@ -2521,6 +2525,17 @@ describe('scanPush and main --push, with the git calls mocked', () => {
           expect(remedy.split('git rm --cached')).toHaveLength(2);
         },
       );
+
+      it('keeps a dash-led file name out of git rm options in the amend form too', () => {
+        tipAdds('-x.md');
+
+        const { remedy } = blockOf();
+
+        expect(remedy).toContain(
+          'Only the last commit is affected: git rm --cached ./-x.md, then git commit --amend --no-edit',
+        );
+        expect(remedy).not.toContain('git rm --cached -x.md');
+      });
 
       it('does not list a long run of files, and says how many there are', () => {
         const files = Array.from({ length: 12 }, (_, i) => `docs/tmp/${i}.md`);

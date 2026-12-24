@@ -13,14 +13,13 @@
  * origin/main).
  *
  * The push scan, through real git pushes: a scratch main folder, on main, holds
- * copies of the wrapper, the scanner and the two modules it imports,
- * committed and pushed to a
- * bare remote, so that origin/main holds them: the registered command and the
- * wrapper read them from there. The entry is registered with the setup lines of
- * scripts/README.md, read from the file, and core.hooksPath names the folder's
- * `.githooks`, as the wrapper requires. The pushes come from a linked worktree
- * of that folder, as they do in real use, and from the main folder itself where
- * a case needs it. No case reaches an outside host.
+ * copies of the wrapper, the scanner and the two modules it imports, committed
+ * and pushed to a bare remote, so that origin/main holds them: the registered
+ * command and the wrapper read them from there. The entry is registered with
+ * the setup lines of scripts/README.md, read from the file, and core.hooksPath
+ * names the folder's `.githooks`, as the wrapper requires. The pushes come from
+ * a linked worktree of that folder, as they do in real use, and from the main
+ * folder itself where a case needs it. No case reaches an outside host.
  *
  * The child's home folder is a made-up one: both USERPROFILE (what
  * os.homedir() reads on Windows) and HOME (everywhere else) point at
