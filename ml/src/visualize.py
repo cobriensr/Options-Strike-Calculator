@@ -1141,7 +1141,9 @@ def main() -> None:
     ) as run:
         print("Loading data ...")
         df = load_data_viz()
-        # The loader returns the whole table, so the plots' window is all history.
+        # load_data_viz drops the days under 80% completeness before this study sees
+        # a row, so the dates of the rows left would understate what was read. The
+        # plan records the ml loaders as all history.
         run.observe_all_history()
         validate_dataframe(
             df,

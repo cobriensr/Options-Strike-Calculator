@@ -495,8 +495,9 @@ def main() -> None:
     ) as run:
         section("NOPE EDA — Phase 4.5")
         df = load_data_nope()
-        # The rows do carry their dates (f.date), so observe_dates would be exact. The
-        # plan records the ml loaders, which return whole tables, as all history.
+        # load_data_nope drops the days under 80% completeness before this study sees
+        # a row, so the dates of the rows left would understate what was read. The
+        # plan records the ml loaders as all history.
         run.observe_all_history()
         print(
             f"Loaded {len(df)} rows; NOPE populated on {_has_nope_data(df).shape[0]} of them."

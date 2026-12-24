@@ -996,8 +996,9 @@ def main() -> None:
     with research_run("eda", params={}, declared_window=(None, None), seed=None) as run:
         print("Loading data ...")
         df = load_data_eda()
-        # The rows do carry their dates (f.date), so observe_dates would be exact. The
-        # plan records the ml loaders, which return whole tables, as all history.
+        # load_data_eda drops the days under 80% completeness before this study sees
+        # a row, so the dates of the rows left would understate what was read. The
+        # plan records the ml loaders as all history.
         run.observe_all_history()
         # No day at all has no date range to print: validate_dataframe below exits
         # with its message, and formatting a NaT would raise first.
