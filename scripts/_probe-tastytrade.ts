@@ -319,6 +319,8 @@ interface DiscoverySummary {
   symbolSearch: { status: number | null; matched: number };
   equity: { status: number | null; matched: number };
   streamerSymbols: string[];
+  /** What each streamer symbol is, by the item that listed it. */
+  streamerKinds: Record<string, IndexKind | null>;
   /** The form's own exact matches; a `conflict` is two sources disagreeing. */
   indexKind: IndexKind | null;
 }
@@ -337,9 +339,10 @@ interface IndexDelivery {
   names: Array<{
     name: string;
     /**
-     * What discovery says this name is. `not-index` means the equities endpoint
-     * lists it, so its prices are a stock's (TRIN is a Nasdaq stock); `conflict`
-     * means two sources disagree.
+     * What discovery says this name is. `not-index` means a discovery match
+     * says it is not an index (the equities endpoint returns TRIN, a Nasdaq
+     * stock), so its prices are a stock's; `conflict` means two readings
+     * disagree.
      */
     indexKind: IndexKind | null;
     delivered: boolean;
@@ -1553,6 +1556,7 @@ async function discoverSymbols(plan: Plan): Promise<void> {
         },
         equity: { status: equity.status, matched: found.matched[2] ?? 0 },
         streamerSymbols: found.streamerSymbols,
+        streamerKinds: found.streamerKinds,
         indexKind: found.indexKind,
       };
       report.discovery.push(summary);
@@ -2411,11 +2415,12 @@ const pct = (share: number | null): string =>
 /**
  * Marks a name discovery does not plainly call an index: a bare internals name
  * such as TRIN is also a Nasdaq stock, and its prices are the stock's, not the
- * index's. Printed whenever any exact source says not an index, even when
- * another says index.
+ * index's. Printed whenever any exact match says not an index (from any of the
+ * discovery endpoints, not only the equities one), even when another says
+ * index.
  */
 function equityMarker(kind: IndexKind | null): string {
-  if (kind === 'not-index') return ' (equities endpoint: not an index)';
+  if (kind === 'not-index') return ' (discovery: not an index)';
   if (kind === 'conflict') {
     return " (discovery sources conflict on whether this is an index: its prices may be a stock's)";
   }
