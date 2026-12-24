@@ -4,11 +4,14 @@ and the report modules' one-way import graph."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
+import ledger_fakes
 import pandas as pd
 import pytest
 from spread_regime_report_fixtures import (
@@ -20,15 +23,37 @@ from spread_regime_report_fixtures import (
     write_study,
 )
 
+from research_ledger import constants
+from research_ledger.ledger import Run
+from research_ledger.store import LedgerError
 from src.spread_regime import (
     features,
     report,
     report_plots,
     report_rules,
+    report_stats,
     simulate,
 )
 
 ML_DIR = Path(__file__).resolve().parents[1]
+SLUG = "credit-spread-regime"
+
+
+def recorded_runs(ledger_store):
+    """Each run of the study the in-memory ledger holds, as (start, finish)."""
+    return ledger_fakes.runs(ledger_store.client, SLUG)
+
+
+def assert_the_run_ended_in_error(ledger_store, *, runs_made=1):
+    """`main` returned 1, so the last of its `runs_made` runs finished `error` with
+    the ExitCode the block marks (wiring rule 9)."""
+    found = recorded_runs(ledger_store)
+    assert len(found) == runs_made
+    finish = found[-1][1]
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "ExitCode", "message": "1"}
+
 
 # ── Columns ─────────────────────────────────────────────────────────────────
 
@@ -106,13 +131,26 @@ def test_importing_the_report_modules_in_order_never_loads_a_later_one():
 # ── The command line ────────────────────────────────────────────────────────
 
 
-def test_run_writes_both_reports_and_the_three_plots(tmp_path, monkeypatch, capsys):
+def test_run_writes_both_reports_and_the_three_plots(
+    tmp_path, monkeypatch, capsys, ledger_store
+):
     data = tmp_path / "data"
     write_study(data)
     plots = tmp_path / "plots"
     monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
     out = tmp_path / "out"
+    # The recorded window is null either way while the study observes no date, so
+    # only a spy shows it declared the loads undated.
+    declared = []
+    real = Run.observe_all_history
+
+    def spy(self):
+        declared.append(self.run_id)
+        real(self)
+
+    monkeypatch.setattr(Run, "observe_all_history", spy)
     assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 0
+    assert len(declared) == 1
     tracked = sorted(out.glob("credit-spread-regime-backtest-*[0-9].md"))
     companion = sorted(out.glob("credit-spread-regime-backtest-*-days.md"))
     curve = sorted(out.glob("credit-spread-regime-backtest-*-days-cumulative.png"))
@@ -124,12 +162,100 @@ def test_run_writes_both_reports_and_the_three_plots(tmp_path, monkeypatch, caps
     assert {path.name for path in plots.iterdir()} == set(report_rules.PLOT_FILES)
     assert "deep-negative cut" in capsys.readouterr().out
 
+    [(start, finish)] = recorded_runs(ledger_store)
+    assert start["mode"] == "exploratory"
+    assert start["params"] == {
+        "command": "run",
+        "data_dir": str(data),
+        "out_dir": str(out),
+    }
+    assert start["declared_window"] == {"start": None, "end": None}
+    assert start["seeds"] == [report_rules.SEED]
+    assert finish["status"] == "ok"
+    assert finish["error"] is None
+    # Both parquet files are read whole, so the run observes all history.
+    assert finish["observed_window"] is None
+    assert [variant["name"] for variant in finish["variants"]] == list(
+        report_stats.HYPOTHESES
+    )
+    assert set(finish["metrics"]) == {
+        "deep_cut",
+        "vix1d_cut_low",
+        "vix1d_cut_high",
+        "verdicts",
+    }
+    assert set(finish["metrics"]["verdicts"]) == set(report_stats.HYPOTHESES)
+    # The run keeps the two reports, the day curve and the three plots, as written.
+    written = {
+        path.name: path for path in (*tracked, *companion, *curve, *plots.iterdir())
+    }
+    assert {kept["name"] for kept in finish["attachments"]} == set(written)
+    for kept in finish["attachments"]:
+        body = written[kept["name"]].read_bytes()
+        assert kept["size"] == len(body)
+        assert kept["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_run_refuses_an_out_dir_the_ledger_could_not_keep_before_it_writes(
+    tmp_path, monkeypatch, ledger_store
+):
+    # The reports must stay inside the ledger's attachment roots, so a folder
+    # elsewhere is refused up front: nothing is read, written or plotted.
+    allowed = tmp_path / "allowed"
+    monkeypatch.setattr(constants, "ATTACHMENT_ROOTS", (allowed,))
+    data = tmp_path / "data"
+    write_study(data)
+    plots = tmp_path / "plots"
+    monkeypatch.setattr(report_plots, "PLOT_DIR", plots)
+    out = tmp_path / "elsewhere"
+    with pytest.raises(LedgerError, match="outside docs/tmp/"):
+        report.main(["run", "--data-dir", str(data), "--out-dir", str(out)])
+    assert not out.exists()
+    assert not plots.exists()
+    [(_, finish)] = recorded_runs(ledger_store)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerError"
+    assert finish["variants"] == []
+    assert finish["attachments"] == []
+
+
+def test_a_command_line_error_records_nothing(ledger_store):
+    # `--help` and a usage error exit before the run block opens.
+    with pytest.raises(SystemExit):
+        report.main(["--help"])
+    with pytest.raises(SystemExit):
+        report.main(["nonsense"])
+    assert recorded_runs(ledger_store) == []
+
+
+def test_a_failure_inside_the_study_is_recorded_and_still_raised(
+    tmp_path, monkeypatch, ledger_store
+):
+    data = tmp_path / "data"
+    write_study(data)
+    monkeypatch.setattr(report_plots, "PLOT_DIR", tmp_path / "plots")
+
+    def explode(*_):
+        raise RuntimeError("the analysis broke")
+
+    monkeypatch.setattr(report, "analyze", explode)
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="the analysis broke"):
+        report.main(["run", "--data-dir", str(data), "--out-dir", str(out)])
+    [(_, finish)] = recorded_runs(ledger_store)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "RuntimeError",
+        "message": "the analysis broke",
+    }
+    assert finish["attachments"] == []
+
 
 @pytest.mark.parametrize(
     "name", [simulate.TRADES_FILE, features.FEATURES_FILE, "manifest.csv"]
 )
 def test_run_with_a_missing_input_file_exits_1_and_names_it(
-    tmp_path, monkeypatch, capsys, name
+    tmp_path, monkeypatch, capsys, ledger_store, name
 ):
     data = tmp_path / "data"
     write_study(data)
@@ -140,6 +266,7 @@ def test_run_with_a_missing_input_file_exits_1_and_names_it(
     assert name in capsys.readouterr().out
     assert not out.exists()
     assert not (tmp_path / "plots").exists()
+    assert_the_run_ended_in_error(ledger_store)
 
 
 @pytest.mark.parametrize(
@@ -153,7 +280,7 @@ def test_run_with_a_missing_input_file_exits_1_and_names_it(
     ],
 )
 def test_run_with_a_missing_column_exits_1_and_names_it(
-    tmp_path, monkeypatch, capsys, name, missing
+    tmp_path, monkeypatch, capsys, ledger_store, name, missing
 ):
     data = tmp_path / "data"
     write_study(data)
@@ -165,6 +292,7 @@ def test_run_with_a_missing_column_exits_1_and_names_it(
     expected = ", ".join(report_order(missing, name))
     assert f"{path} lacks {expected}" in capsys.readouterr().out
     assert not out.exists()
+    assert_the_run_ended_in_error(ledger_store)
 
 
 def report_order(missing: list[str], name: str) -> list[str]:
@@ -178,7 +306,7 @@ def report_order(missing: list[str], name: str) -> list[str]:
 
 
 def test_run_with_inconsistent_trades_exits_1_and_says_why(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, ledger_store
 ):
     monkeypatch.setattr(report_plots, "PLOT_DIR", tmp_path / "plots")
     data = tmp_path / "data"
@@ -191,6 +319,7 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     out = tmp_path / "out"
     assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 1
     assert "skipped rows with a non-zero P&L: 1" in capsys.readouterr().out
+    assert_the_run_ended_in_error(ledger_store, runs_made=1)
 
     other = tmp_path / "other"
     write_study(other)
@@ -199,6 +328,7 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     day_features.to_parquet(other / features.FEATURES_FILE, index=False)
     assert report.main(["run", "--data-dir", str(other), "--out-dir", str(out)]) == 1
     assert "trade days with no day_features.parquet row: 1" in capsys.readouterr().out
+    assert_the_run_ended_in_error(ledger_store, runs_made=2)
 
     blank = tmp_path / "blank"
     write_study(blank)
@@ -210,6 +340,7 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     assert report.main(["run", "--data-dir", str(blank), "--out-dir", str(out)]) == 1
     assert "traded rows with a missing P&L: 1" in capsys.readouterr().out
     assert not out.exists()
+    assert_the_run_ended_in_error(ledger_store, runs_made=3)
 
     third = tmp_path / "third"
     write_study(third)
@@ -220,6 +351,7 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     assert report.main(["run", "--data-dir", str(third), "--out-dir", str(out)]) == 1
     assert "traded rows with a missing P&L: 1" in capsys.readouterr().out
     assert not out.exists()
+    assert_the_run_ended_in_error(ledger_store, runs_made=4)
 
     # The gross day P&L is a plain sum too, so its columns are held to the same.
     gross = tmp_path / "gross"
@@ -234,11 +366,12 @@ def test_run_with_inconsistent_trades_exits_1_and_says_why(
     assert "skipped rows with a non-zero P&L: 1" in printed
     assert "traded rows with a missing P&L: 1" in printed
     assert not out.exists()
+    assert_the_run_ended_in_error(ledger_store, runs_made=5)
 
 
 @pytest.mark.parametrize("skipped_hold", [False, True])
 def test_run_refuses_a_traded_entry_with_no_settlement_row(
-    tmp_path, monkeypatch, capsys, skipped_hold
+    tmp_path, monkeypatch, capsys, ledger_store, skipped_hold
 ):
     # Every traded 14:30 row needs its settlement row: the companion's worked
     # example reads it. A skipped entry closes nothing, so it needs none.
@@ -264,10 +397,13 @@ def test_run_refuses_a_traded_entry_with_no_settlement_row(
     if skipped_hold:
         assert code == 0
         assert said not in printed
+        [(_, finish)] = recorded_runs(ledger_store)
+        assert finish["status"] == "ok"
     else:
         assert code == 1
         assert said in printed
         assert not out.exists()
+        assert_the_run_ended_in_error(ledger_store)
 
 
 def _hold_out_a_v_day(day_features: pd.DataFrame, calm: pd.Series) -> None:
@@ -309,7 +445,7 @@ def _hold_out_two_deep_days(day_features: pd.DataFrame, calm: pd.Series) -> None
     ],
 )
 def test_run_refuses_a_held_out_day_inside_a_hypothesis_group(
-    tmp_path, monkeypatch, capsys, hold_out, said
+    tmp_path, monkeypatch, capsys, ledger_store, hold_out, said
 ):
     # The tracked tables hold the day out, but a hypothesis group's mean beside
     # them would still carry it, so the run stops before writing anything.
@@ -333,6 +469,14 @@ def test_run_refuses_a_held_out_day_inside_a_hypothesis_group(
     assert re.findall(r"\d{4}-\d{2}-\d{2}", printed) == []
     assert not out.exists()
     assert not plots.exists()
+    assert_the_run_ended_in_error(ledger_store)
+    # The hypotheses were all tested before the refusal, so the run names them,
+    # and it kept no file.
+    [(_, finish)] = recorded_runs(ledger_store)
+    assert [variant["name"] for variant in finish["variants"]] == list(
+        report_stats.HYPOTHESES
+    )
+    assert finish["attachments"] == []
 
 
 # ── Where the companion may land ────────────────────────────────────────────
@@ -350,7 +494,7 @@ def git_work_tree(root: Path, ignored: str) -> Path:
 
 @pytest.mark.parametrize("place", ["open", "open/deeper"])
 def test_run_refuses_an_out_dir_in_a_work_tree_where_git_would_track_the_companion(
-    tmp_path, monkeypatch, capsys, place
+    tmp_path, monkeypatch, capsys, ledger_store, place
 ):
     data = tmp_path / "data"
     write_study(data)
@@ -362,12 +506,16 @@ def test_run_refuses_an_out_dir_in_a_work_tree_where_git_would_track_the_compani
     printed = capsys.readouterr().out
     assert "-days.md" in printed
     assert "not git-ignored" in printed
+    # The advice names the one folder the ledger can keep reports from.
+    assert "pick an --out-dir under docs/tmp/" in printed
+    assert "outside the repo" not in printed
     assert not out.exists()
     assert not plots.exists()
+    assert_the_run_ended_in_error(ledger_store)
 
 
 def test_run_refuses_an_out_dir_where_git_would_track_the_day_curve(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, ledger_store
 ):
     # Git ignores the companion here but not the dated curve beside it, so
     # nothing is written.
@@ -386,6 +534,7 @@ def test_run_refuses_an_out_dir_where_git_would_track_the_day_curve(
     assert "-days.md:" not in printed
     assert not out.exists()
     assert not plots.exists()
+    assert_the_run_ended_in_error(ledger_store)
 
 
 @pytest.mark.parametrize(
@@ -449,7 +598,7 @@ def test_run_writes_the_companion_inside_the_git_folder_which_nothing_tracks(
     ],
 )
 def test_run_refuses_when_git_cannot_say_whether_the_companion_is_ignored(
-    tmp_path, monkeypatch, capsys, answers, said
+    tmp_path, monkeypatch, capsys, ledger_store, answers, said
 ):
     # A git that cannot answer leaves the question open, so nothing is written.
     data = tmp_path / "data"
@@ -465,9 +614,17 @@ def test_run_refuses_when_git_cannot_say_whether_the_companion_is_ignored(
         code, out, err = answer
         return subprocess.CompletedProcess(args, code, out, err)
 
-    monkeypatch.setattr(report.subprocess, "run", git)
+    # Only the report's own `subprocess` is replaced. Patching `subprocess.run`
+    # itself would also answer the ledger's git calls for the run record, and
+    # use up the replies meant for the report.
+    monkeypatch.setattr(
+        report,
+        "subprocess",
+        types.SimpleNamespace(run=git, TimeoutExpired=subprocess.TimeoutExpired),
+    )
     out = tmp_path / "out"
     assert report.main(["run", "--data-dir", str(data), "--out-dir", str(out)]) == 1
     assert said in capsys.readouterr().out
     assert not out.exists()
     assert not plots.exists()
+    assert_the_run_ended_in_error(ledger_store)

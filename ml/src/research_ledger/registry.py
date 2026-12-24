@@ -40,7 +40,14 @@ class Study:
 
 
 # Each wiring task adds its entries here. A plain dict, so a test can add one.
-STUDIES: Mapping[str, Study] = {}
+STUDIES: Mapping[str, Study] = {
+    "credit-spread-regime": Study(
+        slug="credit-spread-regime",
+        entry_files=("ml/src/spread_regime/report.py",),
+        modules=("src.spread_regime.report",),
+        make_targets=(),
+    ),
+}
 
 
 def require_registered(slug: str) -> Study:

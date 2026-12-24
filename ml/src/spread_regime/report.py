@@ -49,6 +49,14 @@ the tracked P&L that sits inside a hypothesis group, or a companion or
 day-curve path inside a git work tree that git does not ignore (or a git that
 cannot say, or cannot be run), found before anything is written; 2 a bad
 argument.
+
+Every run is recorded in the research ledger (study `credit-spread-regime`; see
+ml/src/research_ledger/README.md): a start record before the first read, and a
+finish record with the four hypotheses as variants, the summary figures as
+metrics and the two reports, the day curve and the three plots as attachments.
+The ledger can only keep files under docs/tmp/, ml/experiments/ and ml/plots/, so
+`--out-dir` must lie under docs/tmp/: any other folder raises before anything is
+read or written. A run that returns 1 is recorded as an error.
 """
 
 from __future__ import annotations
@@ -62,6 +70,7 @@ from pathlib import Path
 import pandas as pd
 import pyarrow.parquet as pq
 
+from src.spread_regime import report_plots
 from src.spread_regime.extract import (
     CHICAGO,
     DEFAULT_DATA_DIR,
@@ -81,7 +90,9 @@ from src.spread_regime.report_rules import (
     DAY_READ_COLUMNS,
     G_BUCKETS,
     MISSING,
+    PLOT_FILES,
     SAMPLES,
+    SEED,
     TRADE_READ_COLUMNS,
 )
 from src.spread_regime.report_stats import HYPOTHESES, group_dates
@@ -91,10 +102,21 @@ from src.spread_regime.report_tracked import (
 )
 from src.spread_regime.simulate import HOLD_1430, SETTLEMENT, TRADES_FILE
 
+# `python -m src.spread_regime.report` runs from ml/, which puts `src` on the path
+# but not ml/src, where research_ledger lives. Append, never insert: ml/src must
+# not shadow a module of ml/ itself.
+_ML_SRC = str(Path(__file__).resolve().parents[1])
+if _ML_SRC not in sys.path:
+    sys.path.append(_ML_SRC)
+
+from research_ledger import research_run
+from research_ledger.ledger import Run
+
 MANIFEST_FILE = "manifest.csv"
 REPORT_STEM = "credit-spread-regime-backtest"
 DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "tmp"
 EXIT_ERROR = 1
+STUDY = "credit-spread-regime"
 
 
 def _log(line: str = "") -> None:
@@ -208,6 +230,18 @@ def summary_lines(analysis: Analysis) -> list[str]:
     return lines
 
 
+def summary_metrics(analysis: Analysis) -> dict[str, object]:
+    """The run's headline figures for the ledger: the cuts and verdicts that
+    `summary_lines` prints. Aggregates only, like the report."""
+    low, high = analysis.v_cuts
+    return {
+        "deep_cut": analysis.deep_cut,
+        "vix1d_cut_low": low,
+        "vix1d_cut_high": high,
+        "verdicts": {key: analysis.verdicts[key] for key in HYPOTHESES},
+    }
+
+
 def held_out_in_hypotheses(analysis: Analysis) -> list[str]:
     """Each hypothesis and sample whose groups hold a day the tracked P&L holds
     out, as "H1a OOS 1 day": counts only, never a date. The report prints every
@@ -266,10 +300,11 @@ def companion_exposure(path: Path) -> str | None:
     return f"git could not check it: {ignored.stderr.strip()}"
 
 
-def run(data_dir: Path, out_dir: Path) -> int:
-    """Write the tracked report, its companion, the plots and the day curve.
-    Returns the exit code; an input problem, or a companion or day curve git
-    could pick up, stops it before anything is written."""
+def run(data_dir: Path, out_dir: Path, record: Run) -> int:
+    """Write the tracked report, its companion, the plots and the day curve, and
+    keep them with `record`, the ledger's run. Returns the exit code; an input
+    problem, or a companion or day curve git could pick up, stops it before
+    anything is written."""
     today = run_date()
     tracked = out_dir / f"{REPORT_STEM}-{today}.md"
     companion = out_dir / f"{REPORT_STEM}-{today}-days.md"
@@ -279,11 +314,12 @@ def run(data_dir: Path, out_dir: Path) -> int:
         if exposure is not None:
             _log(
                 f"{private}: {exposure}. The per-day companion and its day curve "
-                "must never be committed: pick an --out-dir git ignores "
-                "(docs/tmp/) or one outside the repo"
+                "must never be committed: pick an --out-dir under docs/tmp/"
             )
             return EXIT_ERROR
     inputs = load_inputs(data_dir)
+    # Both parquet files are read whole, whatever the dates in them.
+    record.observe_all_history()
     if inputs is None:
         return EXIT_ERROR
     try:
@@ -291,6 +327,11 @@ def run(data_dir: Path, out_dir: Path) -> int:
     except ValueError as error:
         _log(str(error))
         return EXIT_ERROR
+    # `analyze` has tested every hypothesis, so the run tried them all, whether or
+    # not it goes on to write.
+    for key, hypothesis in HYPOTHESES.items():
+        record.variant(key, params={"claim": hypothesis.claim, "test": hypothesis.test})
+    record.metrics(summary_metrics(analysis))
     inside = held_out_in_hypotheses(analysis)
     if inside:
         _log(
@@ -309,6 +350,13 @@ def run(data_dir: Path, out_dir: Path) -> int:
     write_plots(analysis)
     write_day_curve(analysis, curve)
     _log(f"wrote {curve} (local only: never add it to git)")
+    for written in (
+        tracked,
+        companion,
+        curve,
+        *(report_plots.PLOT_DIR / name for name in PLOT_FILES),
+    ):
+        record.attach(written)
     for line in summary_lines(analysis):
         _log(line)
     return 0
@@ -329,7 +377,18 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     command.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     args = parser.parse_args(argv)
-    return run(args.data_dir, args.out_dir)
+    params = {
+        name: str(value) if isinstance(value, Path) else value
+        for name, value in vars(args).items()
+    }
+    with research_run(
+        STUDY, params=params, declared_window=(None, None), seed=SEED
+    ) as record:
+        record.require_attachable_dir(args.out_dir)
+        code = run(args.data_dir, args.out_dir, record)
+        if code:
+            record.mark_error("ExitCode", str(code))
+    return code
 
 
 if __name__ == "__main__":
