@@ -1,7 +1,9 @@
 /**
  * The Postgres access the net-flow repair needs after the close: two reads and
- * one write. The pure repair logic in `net-flow-repair.ts` does no I/O; the cron
- * (`fetch-net-flow-history`) calls these and hands their output to it.
+ * one write, and the one read build-features makes to learn whether a repair
+ * reached the previous day. The pure repair logic in `net-flow-repair.ts` does
+ * no I/O; the cron (`fetch-net-flow-history`) calls the first three and hands
+ * their output to it.
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
  *  - `readWsNetFlow(tickers, startIso, endIso)`: what the websocket stored for
@@ -18,6 +20,9 @@
  *  - `writeNetFlowRepair(date, source, rows)`: the repair itself, one statement
  *    for one source and day (see `WRITE_SQL`). It returns the labels the
  *    statement inserted and updated, which is what the cron alerts on.
+ *  - `previousDayRepairedAfterIt(previousDay)`: whether a repair of the previous
+ *    trading day was logged after that day's own ET midnight, so build-features
+ *    has to build the day again (see its comment).
  *
  * The websocket read filters on `ticker = ANY(list) AND ts >= start AND ts <
  * end`, one source-day at a time. The covering unique index
@@ -60,6 +65,7 @@
  * follows, does not retry either.
  */
 import { getDb, withDbRetry } from './db.js';
+import { NET_FLOW_SOURCES } from './net-flow-labels.js';
 import { SHORT_GAP_S, centsToText, toCents } from './net-flow-repair.js';
 import type {
   RepairRow,
@@ -189,6 +195,21 @@ WITH input AS (
   SELECT $1::date, timestamp, $2::text, ncp, npp, net_volume, otm_ncp, otm_npp, $8::text, is_first FROM up
 )
 SELECT (extract(epoch FROM timestamp) * 1000)::float8 AS label_ms, is_first FROM up
+`;
+
+/**
+ * Whether the repair logged a revision of one day after that day's ET midnight.
+ * $1 the day, $2 the sources (`NET_FLOW_SOURCES`' keys), $3 the repair's writer.
+ * The bound goes through `::timestamp` (a bare `date AT TIME ZONE` would read
+ * the date in the session zone first), so it is the same instant whatever zone
+ * the session runs in.
+ */
+const PREVIOUS_DAY_REPAIRED_SQL = `
+SELECT EXISTS (
+  SELECT 1 FROM flow_data_revisions
+  WHERE date = $1::date AND source = ANY($2::text[]) AND writer = $3::text
+    AND seen_at >= (($1::date + 1)::timestamp AT TIME ZONE 'America/New_York')
+) AS repaired
 `;
 
 type Row = Record<string, unknown>;
@@ -374,4 +395,45 @@ export async function writeNetFlowRepair(
     );
   });
   return outcome;
+}
+
+/**
+ * Whether the repair rewrote a label of `previousDay` (an ISO date, the trading
+ * day before the one build-features is running for) after that day's own ET
+ * midnight: a revision with `writer` `REPAIR_WRITER`, in any of
+ * `NET_FLOW_SOURCES`, whose `seen_at` is at or after the midnight that ends
+ * the day. build-features built the day's features before then, from the old
+ * labels, so it builds the day again.
+ *
+ * The bound is the midnight that ends `previousDay`, not today's. A repair made
+ * on a holiday's run lands a day before the next build-features run, and
+ * today's midnight would miss it. The previous day's own same-day repair is
+ * before that midnight and so excluded: build-features ran after it that day.
+ * All three sources count, `spx_flow` too: it is shadow-only until the owner
+ * picks its start date, so the repair writes no revisions for it yet and it
+ * needs no case of its own.
+ *
+ * Known limit: a repair made by a manual run after build-features' last daily
+ * run of the same day (21:45 UTC) is also before that midnight, so it is not
+ * seen. Rerun build-features with `?date=` for that day.
+ *
+ * Runs inside `withDbRetry` like the other reads. Throws on a rejected query
+ * and on a result that is not one boolean; the caller treats a throw as "could
+ * not tell".
+ */
+export async function previousDayRepairedAfterIt(
+  previousDay: string,
+): Promise<boolean> {
+  const sql = getDb();
+  const rows = (await withDbRetry(
+    () =>
+      sql.query(PREVIOUS_DAY_REPAIRED_SQL, [
+        previousDay,
+        Object.keys(NET_FLOW_SOURCES),
+        REPAIR_WRITER,
+      ]),
+    2,
+    10_000,
+  )) as Row[];
+  return boolean(rows[0] ?? {}, 'repaired', `${previousDay} repair check`);
 }

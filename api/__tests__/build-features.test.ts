@@ -46,6 +46,16 @@ vi.mock('../_lib/build-features-phase2.js', async (importOriginal) => ({
   dpDayComplete: mockDpDayComplete,
 }));
 
+// The check of the previous trading day is the one read of the net-flow repair
+// store a daily run makes. Its SQL runs against pglite in
+// net-flow-repair-store-pglite.test.ts; here it is replaced at its module, so no
+// mockSql queue shifts. The default is false and is set in beforeEach, since
+// vi.resetAllMocks clears it.
+const mockPrevRepaired = vi.hoisted(() => vi.fn());
+vi.mock('../_lib/net-flow-repair-store.js', () => ({
+  previousDayRepairedAfterIt: mockPrevRepaired,
+}));
+
 // DP_COLUMNS as it is, unless a test sets `overwriteNames`: the handler then
 // hands the upsert a name that is no column, and the real upsert refuses it.
 const overwriteNames = vi.hoisted(() => ({
@@ -80,6 +90,7 @@ import {
 } from '../_lib/build-features-upsert.js';
 import type { FeatureRow } from '../_lib/build-features-types.js';
 import logger from '../_lib/logger.js';
+import { TransientDbError } from '../_lib/transient-db-error.js';
 import { parseEntryTimeMinutes } from '../../src/utils/entry-time.js';
 
 // Fixed times for deterministic tests
@@ -113,12 +124,13 @@ function featureUpserts(): unknown[][] {
 }
 
 /**
- * The value the first training_features INSERT binds for `column`. The index
- * comes from the INSERT's own column list, which upsertFeatures keeps in the
- * same order as its values, so a reordered column list does not break it.
+ * The value the nth training_features INSERT (the first by default) binds for
+ * `column`. The index comes from the INSERT's own column list, which
+ * upsertFeatures keeps in the same order as its values, so a reordered column
+ * list does not break it.
  */
-function featureUpsertValue(column: string): unknown {
-  const call = featureUpserts()[0];
+function featureUpsertValue(column: string, nth = 0): unknown {
+  const call = featureUpserts()[nth];
   expect(call).toBeDefined();
   const list = /INSERT INTO training_features\s*\(([^)]*)\)/.exec(
     sqlText(call!),
@@ -217,6 +229,7 @@ describe('build-features handler', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mockSql.mockResolvedValue([]);
+    mockPrevRepaired.mockResolvedValue(false);
     process.env = { ...originalEnv };
     vi.setSystemTime(POST_CLOSE_TIME);
     process.env.CRON_SECRET = 'test-secret';
@@ -387,6 +400,200 @@ describe('build-features handler', () => {
     expect(res._status).toBe(200);
     // Should process exactly 1 date (today)
     expect(res._json).toMatchObject({ dates: 1 });
+  });
+
+  // ── Previous trading day after a net-flow repair ──────────
+  // The after-close net-flow repair also re-checks the previous trading day, and
+  // rewrites its flow labels. Those labels feed that day's features, which
+  // build-features built before the repair landed, so the daily run builds the
+  // day again (previous first, so the run's completeness is today's). The SQL
+  // behind `previousDayRepairedAfterIt` is tested in
+  // net-flow-repair-store-pglite.test.ts.
+
+  /** Send the handler a request with `query`, as the cron would. */
+  async function runHandler(query: Record<string, string>) {
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        query,
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+    return res;
+  }
+
+  /** A daily run: the scheduled post-close request, with rows in training_features. */
+  async function dailyRun() {
+    mockDateList(['2026-03-24'], '5');
+    return runHandler({});
+  }
+
+  it('a daily run adds the previous trading day when a net-flow repair of it landed after it', async () => {
+    mockPrevRepaired.mockResolvedValue(true);
+
+    const res = await dailyRun();
+
+    expect(mockPrevRepaired).toHaveBeenCalledTimes(1);
+    expect(mockPrevRepaired).toHaveBeenCalledWith('2026-03-23');
+    // Previous first, so the `completeness` the run reports is today's.
+    expect(featureUpserts()).toHaveLength(2);
+    expect([0, 1].map((n) => featureUpsertValue('date', n))).toEqual([
+      '2026-03-23',
+      '2026-03-24',
+    ]);
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      dates: 2,
+      featuresBuilt: 2,
+      errors: 0,
+      previousDayRebuilt: '2026-03-23',
+    });
+    expect(
+      (res._json as { previousDayCheck?: string }).previousDayCheck,
+    ).toBeUndefined();
+    expect(mockCaptureException).not.toHaveBeenCalled();
+  });
+
+  it('a daily run with no repair of the previous day builds today only', async () => {
+    mockPrevRepaired.mockResolvedValue(false);
+
+    const res = await dailyRun();
+
+    expect(mockPrevRepaired).toHaveBeenCalledWith('2026-03-23');
+    expect(featureUpserts()).toHaveLength(1);
+    expect(featureUpsertValue('date')).toBe('2026-03-24');
+    expect(res._json).toMatchObject({
+      status: 'success',
+      dates: 1,
+      featuresBuilt: 1,
+    });
+    const json = res._json as {
+      previousDayRebuilt?: string;
+      previousDayCheck?: string;
+    };
+    expect(json.previousDayRebuilt).toBeUndefined();
+    expect(json.previousDayCheck).toBeUndefined();
+  });
+
+  it('asks about the prior trading day, not the prior calendar day', async () => {
+    // Monday 2026-04-06, 5:30 PM EDT; Friday 2026-04-03 is Good Friday, so the
+    // prior trading day is Thursday 2026-04-02.
+    vi.setSystemTime(new Date('2026-04-06T21:30:00.000Z'));
+    mockPrevRepaired.mockResolvedValue(true);
+
+    const res = await dailyRun();
+
+    expect(mockPrevRepaired).toHaveBeenCalledTimes(1);
+    expect(mockPrevRepaired).toHaveBeenCalledWith('2026-04-02');
+    expect(res._json).toMatchObject({
+      dates: 2,
+      previousDayRebuilt: '2026-04-02',
+    });
+    expect([0, 1].map((n) => featureUpsertValue('date', n))).toEqual([
+      '2026-04-02',
+      '2026-04-06',
+    ]);
+  });
+
+  it('a rejected repair check still builds today and reports it by name (R4)', async () => {
+    const failure = new Error('flow_data_revisions read failed');
+    mockPrevRepaired.mockRejectedValue(failure);
+
+    const res = await dailyRun();
+
+    // Today is built and nothing failed to write: partial, not error. The one
+    // sign of the skipped check is the metadata key.
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 1,
+      featuresBuilt: 1,
+      errors: 0,
+      previousDayCheck: 'failed',
+    });
+    expect(
+      (res._json as { previousDayRebuilt?: string }).previousDayRebuilt,
+    ).toBeUndefined();
+    expect(featureUpserts()).toHaveLength(1);
+    expect(featureUpsertValue('date')).toBe('2026-03-24');
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(failure);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: failure, date: '2026-03-23' }),
+      expect.stringContaining('previous day'),
+    );
+  });
+
+  it('a transient rejection of the repair check is reported but not captured', async () => {
+    // The wrapper's own rule for a retry-exhausted Neon blip (reportThrownError
+    // in cron-instrumentation.ts): a warning, never a Sentry exception.
+    const blip = new TransientDbError(new Error('fetch failed'));
+    mockPrevRepaired.mockRejectedValue(blip);
+
+    const res = await dailyRun();
+
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      dates: 1,
+      featuresBuilt: 1,
+      errors: 0,
+      previousDayCheck: 'failed',
+    });
+    expect(featureUpsertValue('date')).toBe('2026-03-24');
+    expect(mockCaptureException).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: blip, date: '2026-03-23' }),
+      expect.stringContaining('previous day'),
+    );
+  });
+
+  it('a failed repair check never lifts an error: if today also fails to build, the run is error', async () => {
+    const checkFailure = new Error('flow_data_revisions read failed');
+    const buildFailure = new Error('market_snapshots read failed');
+    mockPrevRepaired.mockRejectedValue(checkFailure);
+    mockSql.mockImplementation((strings: TemplateStringsArray) => {
+      const text = strings.join(' ');
+      if (text.includes('SELECT COUNT(*) AS cnt FROM training_features')) {
+        return Promise.resolve([{ cnt: '5' }]);
+      }
+      if (text.includes('FROM market_snapshots')) {
+        return Promise.reject(buildFailure);
+      }
+      return Promise.resolve([]);
+    });
+
+    const res = await runHandler({});
+
+    expect(res._json).toMatchObject({
+      status: 'error',
+      dates: 1,
+      featuresBuilt: 0,
+      errors: 1,
+      previousDayCheck: 'failed',
+    });
+    expect(mockCaptureException).toHaveBeenCalledTimes(2);
+    expect(mockCaptureException).toHaveBeenCalledWith(checkFailure);
+    expect(mockCaptureException).toHaveBeenCalledWith(buildFailure);
+  });
+
+  it.each<[string, Record<string, string>, string]>([
+    ['?date=', { date: '2026-03-24' }, '5'],
+    ['backfill', { backfill: 'true' }, '5'],
+    ['first-run backfill (empty training_features)', {}, '0'],
+  ])('a %s run never asks', async (_label, query, count) => {
+    mockPrevRepaired.mockResolvedValue(true);
+    mockDateList(['2026-03-24'], count);
+
+    const res = await runHandler(query);
+
+    expect(mockPrevRepaired).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({ status: 'success', dates: 1 });
+    expect(
+      (res._json as { previousDayRebuilt?: string }).previousDayRebuilt,
+    ).toBeUndefined();
   });
 
   // ── Success path ──────────────────────────────────────────

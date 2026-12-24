@@ -4,10 +4,12 @@
  * REAL-SQL test for the net-flow repair's database access after the close: the
  * two reads, the websocket's 30-second buckets and no-tick stretches for one
  * ticker and window (`readWsNetFlow`) and the stored `flow_data` labels for one
- * date and source (`readStoredLabels`), and the write
+ * date and source (`readStoredLabels`), the write
  * (`writeNetFlowRepair`: one upsert into `flow_data` with its revisions in
- * `flow_data_revisions`). The statements run against pglite (real Postgres in
- * WASM) on tables built by the real migrations: #121
+ * `flow_data_revisions`), and the check build-features makes before it
+ * rebuilds the previous day (`previousDayRepairedAfterIt`: did a repair of
+ * that day land after the day's own ET midnight). The statements run against
+ * pglite (real Postgres in WASM) on tables built by the real migrations: #121
  * (`ws_net_flow_per_ticker`), #4 and #48 (`flow_data`), #206
  * (`flow_data_revisions`).
  *
@@ -46,9 +48,11 @@ vi.mock('../_lib/db.js', () => ({
 
 import { BUCKET_S } from '../_lib/net-flow-repair.js';
 import type { RepairRow } from '../_lib/net-flow-repair.js';
+import { NET_FLOW_SOURCES } from '../_lib/net-flow-labels.js';
 import {
   REPAIR_WRITER,
   SEED_WRITER,
+  previousDayRepairedAfterIt,
   readStoredLabels,
   readWsNetFlow,
   writeNetFlowRepair,
@@ -1044,4 +1048,150 @@ describe('writeNetFlowRepair', () => {
       ).rejects.toThrow(message);
     });
   });
+});
+
+// ── previousDayRepairedAfterIt ───────────────────────────────
+
+/**
+ * One revision row of `date`'s label at 15:00 UTC, seen at `seenAt`. Only the
+ * columns the check reads vary: the day, the source, the writer and the instant.
+ */
+async function insertRevision(
+  date: string,
+  seenAt: string,
+  source = 'spy_flow',
+  writer: string = REPAIR_WRITER,
+) {
+  await pg.query(
+    `INSERT INTO flow_data_revisions
+       (date, timestamp, source, ncp, npp, net_volume, seen_at, writer, is_first)
+     VALUES ($1::date, $2::timestamptz, $3, 1, 1, 1, $4::timestamptz, $5, false)`,
+    [date, `${date}T15:00:00Z`, source, seenAt, writer],
+  );
+}
+
+describe('previousDayRepairedAfterIt', () => {
+  it('true for a repair revision of the previous day seen at the ET midnight that ends it', async () => {
+    // 2026-11-02 is EST (UTC-5): the midnight that ends it is 2026-11-03 05:00Z.
+    await insertRevision('2026-11-02', '2026-11-03T05:00:00Z');
+
+    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(true);
+  });
+
+  it('false for its own same-day repair, seen a second before that midnight', async () => {
+    // The day's own repair ran before build-features did, so it is already in
+    // the day's features.
+    await insertRevision('2026-11-02', '2026-11-03T04:59:59Z');
+
+    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+  });
+
+  it("true for a repair made on a holiday's run", async () => {
+    // Thanksgiving 2026-11-26 has no build-features run, so a repair of
+    // Wednesday 2026-11-25 made that afternoon waits until Friday's run: the
+    // bound is the midnight that ends the previous day, not today's.
+    await insertRevision('2026-11-25', '2026-11-26T21:30:00Z');
+
+    expect(await previousDayRepairedAfterIt('2026-11-25')).toBe(true);
+  });
+
+  it('false for another writer (the seed) or another date', async () => {
+    // The seed is the original value, appended by the same statement, with the
+    // old created_at as its seen_at: a writer other than the repair's.
+    await insertRevision(
+      '2026-11-02',
+      '2026-11-03T05:00:00Z',
+      'spy_flow',
+      SEED_WRITER,
+    );
+    await insertRevision(
+      '2026-11-02',
+      '2026-11-03T05:00:00Z',
+      'spy_flow',
+      'another-writer',
+    );
+    // The repair's own rows, but of the days either side.
+    await insertRevision('2026-10-30', '2026-11-03T05:00:00Z');
+    await insertRevision('2026-11-03', '2026-11-04T05:00:00Z');
+
+    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+
+    // The same rows plus one that qualifies: the read does see the table.
+    await insertRevision('2026-11-02', '2026-11-03T05:00:00Z');
+    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(true);
+  });
+
+  it('false for a source that is not a net-flow source', async () => {
+    await insertRevision('2026-11-02', '2026-11-03T05:00:00Z', 'spy_etf_tide');
+
+    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+  });
+
+  it.each(Object.keys(NET_FLOW_SOURCES))(
+    'true for a %s revision (every net-flow source counts, spx_flow too)',
+    async (source) => {
+      await insertRevision('2026-11-02', '2026-11-03T05:00:00Z', source);
+
+      expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(true);
+    },
+  );
+
+  it('false when there are no revisions at all', async () => {
+    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+  });
+
+  it('uses the EDT midnight in summer', async () => {
+    // 2026-10-29 is EDT (UTC-4): the midnight that ends it is 2026-10-30 04:00Z.
+    // A bound read in the session zone (Chicago) or taken as EST would put it
+    // at 05:00Z or an hour off.
+    await insertRevision('2026-10-29', '2026-10-30T03:59:59Z');
+    expect(await previousDayRepairedAfterIt('2026-10-29')).toBe(false);
+
+    await insertRevision('2026-10-29', '2026-10-30T04:00:00Z');
+    expect(await previousDayRepairedAfterIt('2026-10-29')).toBe(true);
+  });
+
+  it('runs inside withDbRetry with 2 retries and a 10 s attempt timeout', async () => {
+    await previousDayRepairedAfterIt('2026-11-02');
+
+    expect(mocks.withDbRetry).toHaveBeenCalledTimes(1);
+    expect(mocks.withDbRetry).toHaveBeenCalledWith(
+      expect.any(Function),
+      2,
+      10_000,
+    );
+  });
+
+  it('throws when the read is rejected (R4)', async () => {
+    mocks.sql = {
+      query: () => Promise.reject(new Error('connection lost')),
+    };
+
+    await expect(previousDayRepairedAfterIt('2026-11-02')).rejects.toThrow(
+      'connection lost',
+    );
+  });
+
+  it.each<[string, unknown[], RegExp]>([
+    [
+      'a repaired that is text',
+      [{ repaired: 'true' }],
+      /repaired is not a boolean/,
+    ],
+    [
+      'a repaired that is null',
+      [{ repaired: null }],
+      /repaired is not a boolean/,
+    ],
+    ['no row at all', [], /repaired is not a boolean/],
+  ])(
+    'a result of a shape the read does not expect throws and names what was wrong, %s (R4)',
+    async (_name, rows, message) => {
+      answerWith(rows);
+
+      await expect(previousDayRepairedAfterIt('2026-11-02')).rejects.toThrow(
+        message,
+      );
+    },
+  );
 });
