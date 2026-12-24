@@ -1131,7 +1131,7 @@ def test_dry_run_lists_the_days_to_repair_and_writes_no_report(
     with pytest.raises(SystemExit) as stopped:
         acs.main(['--dry-run'])
 
-    assert str(stopped.value).startswith('--dry-run: nothing was written.')
+    assert str(stopped.value).startswith('--dry-run: no day file was written.')
     assert '2026-11-17  missing' in str(stopped.value)
     assert day_world.write.call_count == 0
     assert not list((run / 'out').glob('interval-ba-confluence*'))
@@ -1139,7 +1139,7 @@ def test_dry_run_lists_the_days_to_repair_and_writes_no_report(
     _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'SystemExit'
-    assert finish['error']['message'].startswith('--dry-run: nothing was written.')
+    assert finish['error']['message'].startswith('--dry-run: no day file was written.')
     assert finish['observed_window'] == {'start': DAY_ISO, 'end': DAY_ISO}
     assert finish['attachments'] == []
 

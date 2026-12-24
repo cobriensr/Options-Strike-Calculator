@@ -823,7 +823,7 @@ def _dry_run_report(p: Plan, listing: Listing, problems: Sequence[str]) -> str:
     def at(moment: datetime) -> str:
         return f"{moment:%Y-%m-%d %H:%M} UTC"
 
-    lines = ["--dry-run: nothing was written."]
+    lines = ["--dry-run: no day file was written."]
     if p.to_repair:
         lines.append(f"{len(p.to_repair)} day file(s) would be repaired:")
     for day in p.to_repair:

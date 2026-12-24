@@ -954,7 +954,7 @@ def test_dry_run_never_writes_and_lists_the_days_to_repair(day_world, con):
 
     message = refused(con, MON, THU, dry_run=True)
 
-    assert message.splitlines()[0] == "--dry-run: nothing was written."
+    assert message.splitlines()[0] == "--dry-run: no day file was written."
     assert "2 day file(s) would be repaired:" in message
     assert (
         "2026-11-18  stale: its file (2026-11-19 08:45 UTC) is older than its tape "
@@ -998,7 +998,7 @@ def test_dry_run_with_a_problem_and_nothing_to_repair_lists_the_problem(day_worl
 
     message = refused(con, MON, WED, dry_run=True)  # WED: no tape at all
 
-    assert message.startswith("--dry-run: nothing was written.\nNo tape in R2 for 2026-11-18")
+    assert message.startswith("--dry-run: no day file was written.\nNo tape in R2 for 2026-11-18")
     assert "would be repaired" not in message
 
 

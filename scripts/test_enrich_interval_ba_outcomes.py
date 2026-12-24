@@ -1217,7 +1217,7 @@ def test_dry_run_never_writes_and_lists_the_days_to_repair(run, day_world):
     with pytest.raises(SystemExit) as stopped:
         mod.main(['--dry-run', '--from-date', DAY_ISO, '--to-date', DAY_ISO])
 
-    assert str(stopped.value).startswith('--dry-run: nothing was written.')
+    assert str(stopped.value).startswith('--dry-run: no day file was written.')
     assert '1 day file(s) would be repaired:' in str(stopped.value)
     assert '2026-11-17  missing' in str(stopped.value)
     assert day_world.write.call_count == 0
