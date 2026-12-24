@@ -44,6 +44,7 @@ import {
   rulesFor,
   shouldClearCaches,
   stagesFor,
+  vitestStageOf,
   vitestStagesOf,
 } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
@@ -1168,6 +1169,25 @@ describe('buildPlan', () => {
     const paths = ['src\\b.ts', 'README.md'];
     planFor(paths);
     expect(paths).toEqual(['src\\b.ts', 'README.md']);
+  });
+});
+
+describe('vitestStageOf', () => {
+  // Exported for gate-select.mjs, which sorts a plan's extra tests into the
+  // two Vitest runs with it.
+  it.each([
+    ['src/__tests__/a.test.ts', 'vitest'],
+    ['api/__tests__/a.test.ts', 'vitest'],
+    ['scripts/_lib/a.test.mjs', 'scripts-vitest'],
+    ['scripts/_lib/', 'scripts-vitest'],
+  ])('puts %s in the %s stage', (test, stage) => {
+    expect(vitestStageOf(test)).toBe(stage);
+  });
+
+  it('throws for a path outside src/, api/ and scripts/', () => {
+    expect(() => vitestStageOf('ml/tests/x.test.ts')).toThrow(
+      'gate-plan: ml/tests/x.test.ts is under neither src/, api/ nor scripts/',
+    );
   });
 });
 
