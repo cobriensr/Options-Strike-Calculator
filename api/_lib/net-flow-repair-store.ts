@@ -50,9 +50,14 @@
  * attempt that commits after 10 s would leave the retry to find every value
  * already equal and return no rows: the rows and their revisions would be
  * written, but the cron would send no `net_flow_repaired` email. A rejected
- * write throws to the cron, which reports it as `failed`; the next run's
- * re-check retries it. `upsertClosedBuckets` (`flow-bucket-store.ts`), whose
- * pattern the write follows, does not retry either.
+ * write throws to the cron, which reports it as `failed`. Whether the day is
+ * tried again depends on the day: a failed write of today's labels is checked
+ * again by tomorrow's run, as that run's previous day; a failed write of the
+ * previous day's labels was that day's last look, so the cron has to be run
+ * again before ET midnight (23:00 CT), as the `net_flow_repair_unchecked`
+ * message tells the owner for a day Neon cost. `upsertClosedBuckets`
+ * (`flow-bucket-store.ts`), whose pattern the write follows, does not retry
+ * either.
  */
 import { getDb, withDbRetry } from './db.js';
 import { SHORT_GAP_S, centsToText, toCents } from './net-flow-repair.js';

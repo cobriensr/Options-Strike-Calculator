@@ -31,15 +31,18 @@
  * left alone. The same statement appends to `flow_data_revisions` the value it
  * replaced (seeded once, as the rollup's) and the value it wrote, so the
  * original is never lost. The write has no retry, and a rejected one is
- * `failed`: the next run's re-check tries the day again. A
- * `net_flow_repaired` Sentry message goes out for each source and day whose
- * statement inserted or updated a row, counted from the rows it returned, so a
- * run that finds everything already written sends nothing. `spx_flow` is the
- * sum of websocket SPX and SPXW, read against REST's SPX (both chains). A
- * source is checked against its stored rows, and written, from its `checkFrom`
- * session on (`NET_FLOW_SOURCES`); a day before it is a SHADOW check: the same
- * check against the websocket-only rebuild, since the stored rows are still the
- * REST cron's (for `spx_flow`, until Task 11's commit B2 deletes the cron). A
+ * `failed`. A failed write of today's labels is checked again by tomorrow's
+ * run, as that run's previous day; a failed write of the previous day's labels
+ * was that day's last look, so the cron has to be run again before 23:00 CT
+ * (ET midnight). A `net_flow_repaired` Sentry message goes out for each source
+ * and day whose statement inserted or updated a row, counted from the rows it
+ * returned, so a run that finds everything already written sends nothing.
+ * `spx_flow` is the sum of websocket SPX and SPXW, read against REST's SPX
+ * (both chains). A source is checked against its stored rows, and written,
+ * from its `checkFrom` session on (`NET_FLOW_SOURCES`); a day before it is a
+ * SHADOW check: the same check against the websocket-only rebuild, since the
+ * stored rows are still the REST cron's (for `spx_flow`, until Task 11's
+ * commit B2 deletes the cron). A
  * shadow check NEVER writes: a trip is only a `net_flow_repair_would_write`
  * message and the report's `wouldInsert` and `wouldUpdate`. Its report carries
  * `shadow: true`, its alerts say so, and it reads no `flow_data`. Today's
@@ -510,12 +513,17 @@ function problemAlert(
  * out-of-range amount) is the `failed` outcome with an error alert, never a
  * throw out of the run. A rejected write is `failed` too: the write has no
  * retry (see `net-flow-repair-store.ts`), so it never throws a
- * `TransientDbError`, and the next run's re-check tries the day again. The one
- * exception is a read rejected with a `TransientDbError`, a Neon blip that
- * outlasted the read's retries: that is `neon_unavailable` with no alert and no
- * problem here, and `neonBlip` tells the run to skip its later checks.
- * (Whether a previous day's `neon_unavailable` is then a problem, and alerts,
- * is the run's call, in `runRepair`.)
+ * `TransientDbError`. Whether the day is tried again depends on the day: a
+ * failed write of today's labels is checked again by tomorrow's run, as that
+ * run's previous day; a failed write of the previous day's labels was that
+ * day's last look, so the cron has to be run again before 23:00 CT (ET
+ * midnight).
+ *
+ * The one exception to `failed` is a read rejected with a `TransientDbError`,
+ * a Neon blip that outlasted the read's retries: that is `neon_unavailable`
+ * with no alert and no problem here, and `neonBlip` tells the run to skip its
+ * later checks. (Whether a previous day's `neon_unavailable` is then a problem,
+ * and alerts, is the run's call, in `runRepair`.)
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the three silent checks (Neon down, holiday, too early) come first, so
