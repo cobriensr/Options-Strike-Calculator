@@ -263,6 +263,42 @@ function describeLowest(metric, entry) {
 }
 
 /**
+ * What is wrong with a report as a record of the files a run was meant to
+ * cover (`set`, repo-relative with forward slashes):
+ *
+ * - `missing`: the report has no `SF:` record for the file, though the run was
+ *   meant to cover it: a broken run (the known cause is a gate started from a
+ *   lowercase-drive working directory).
+ * - `unreached`: the record has lines (`LF` above 0) and none was hit. That is
+ *   what Vitest writes, at 0%, for a file in `coverage.include` that no test
+ *   that ran has loaded, once `allTestsRun` is set. A record with `LF:0` is
+ *   reached, as `checkFloors` treats it: it passes with nothing to cover.
+ *
+ * Both lists follow the order of `set`. Throws LcovParseError on a malformed
+ * report, as `parseLcov` does.
+ *
+ * @param {string} lcovText
+ * @param {string[]} set
+ * @param {{ root?: string }} [options] root: absolute repo root to strip.
+ * @returns {{ missing: string[], unreached: string[] }}
+ */
+export function diagnoseCoverage(lcovText, set, { root } = {}) {
+  const records = new Map(
+    parseLcov(lcovText, { root }).map((record) => [record.file, record]),
+  );
+  const missing = [];
+  const unreached = [];
+  for (const file of set) {
+    const record = records.get(file);
+    if (record === undefined) missing.push(file);
+    else if (record.lines.found > 0 && record.lines.hit === 0) {
+      unreached.push(file);
+    }
+  }
+  return { missing, unreached };
+}
+
+/**
  * Parse + check in one call, for the CLI. Returns `{ ok, messages }`; never
  * throws on bad lcov text. Fails on a malformed report, on a report with no
  * records, and on any violation (one message per violation, then a footer).

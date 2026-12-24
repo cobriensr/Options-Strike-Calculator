@@ -12,6 +12,7 @@ import {
   formatViolation,
   lowestByMetric,
   evaluateLcov,
+  diagnoseCoverage,
 } from './coverage-floor.mjs';
 import { CHILD_TEST_TIMEOUT, spawnChild } from './spawn-timeout.fixtures.mjs';
 
@@ -451,6 +452,86 @@ describe('evaluateLcov', () => {
 
   it('re-throws anything that is not an LcovParseError (a programming error)', () => {
     expect(() => evaluateLcov(undefined)).toThrow(TypeError);
+  });
+});
+
+describe('diagnoseCoverage', () => {
+  it('calls a file with no SF record missing', () => {
+    const text = rec('api/other.ts', { ln: [4, 4] });
+    expect(diagnoseCoverage(text, ['api/a.ts'], {})).toEqual({
+      missing: ['api/a.ts'],
+      unreached: [],
+    });
+  });
+
+  it('calls a record with lines found and none hit unreached', () => {
+    const text = rec('api/a.ts', { ln: [5, 0] });
+    expect(diagnoseCoverage(text, ['api/a.ts'], {})).toEqual({
+      missing: [],
+      unreached: ['api/a.ts'],
+    });
+  });
+
+  it('counts a record with no lines at all as reached, as checkFloors does', () => {
+    const text = rec('api/a.ts', { ln: [0, 0] });
+    expect(diagnoseCoverage(text, ['api/a.ts'], {})).toEqual({
+      missing: [],
+      unreached: [],
+    });
+  });
+
+  it('counts a record with some lines hit as neither missing nor unreached, whatever the other metrics say', () => {
+    const text = rec('api/a.ts', { fn: [4, 0], ln: [5, 1], br: [4, 0] });
+    expect(diagnoseCoverage(text, ['api/a.ts'], {})).toEqual({
+      missing: [],
+      unreached: [],
+    });
+  });
+
+  it('sorts a set of several files into the two lists, in set order', () => {
+    const text = [
+      rec('api/hit.ts', { ln: [5, 5] }),
+      rec('api/zero.ts', { ln: [5, 0] }),
+      rec('api/empty.ts', { ln: [0, 0] }),
+      rec('api/zero2.ts', { ln: [2, 0] }),
+    ].join('\n');
+    expect(
+      diagnoseCoverage(
+        text,
+        [
+          'api/zero2.ts',
+          'api/gone.ts',
+          'api/hit.ts',
+          'api/zero.ts',
+          'api/empty.ts',
+        ],
+        {},
+      ),
+    ).toEqual({
+      missing: ['api/gone.ts'],
+      unreached: ['api/zero2.ts', 'api/zero.ts'],
+    });
+  });
+
+  it('calls every file missing when the report is empty', () => {
+    expect(diagnoseCoverage('', ['api/a.ts', 'api/b.ts'], {})).toEqual({
+      missing: ['api/a.ts', 'api/b.ts'],
+      unreached: [],
+    });
+  });
+
+  it('reads an absolute SF path with a lowercase drive against the root', () => {
+    const text = rec('f:\\repo\\api\\a.ts', { ln: [5, 5] });
+    expect(diagnoseCoverage(text, ['api/a.ts'], { root: 'F:\\repo' })).toEqual({
+      missing: [],
+      unreached: [],
+    });
+  });
+
+  it('throws the parse error on a malformed report, as parseLcov does', () => {
+    expect(() =>
+      diagnoseCoverage('SF:api/a.ts\nLF:4\nLH:4', ['api/a.ts'], {}),
+    ).toThrow(LcovParseError);
   });
 });
 
