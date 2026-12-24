@@ -1160,9 +1160,9 @@ export function etDateTime(ms: number): {
 const MAX_FIELD_DEPTH = 6;
 
 /**
- * What discovery says a name is: an `index`, a `not-index` (the equities
- * endpoint lists it, so its prices are a stock's), or a `conflict` where two
- * exact matches disagree.
+ * What discovery says a name is: an `index`, a `not-index` (a match says
+ * `is-index` false, as the equities endpoint does for the stock TRIN, so its
+ * prices are a stock's), or a `conflict` where two readings disagree.
  */
 export type IndexKind = 'index' | 'not-index' | 'conflict';
 
@@ -1185,6 +1185,14 @@ export interface SymbolMatches {
    * never become the name's.
    */
   streamerSymbols: string[];
+  /**
+   * What each of those streamer symbols is, by its own listing: the `is-index`
+   * of the item that listed it (merged when several items list it), null when
+   * that item carried no flag. The form's reading below never reaches them: an
+   * item for a different instrument (the `$TRIN` index next to the TRIN stock)
+   * lists streamer symbols of its own.
+   */
+  streamerKinds: Record<string, IndexKind | null>;
   /**
    * What the `is-index` flags say, read from the objects whose `symbol` is
    * exactly the form (the case does not matter, a `$` does): `$TRIN` the index
@@ -1212,7 +1220,7 @@ const bareSymbol = (symbol: string): string =>
 export function findSymbolMatches(body: unknown, name: string): SymbolMatches {
   const wanted = bareSymbol(name);
   const wantedForm = name.toUpperCase();
-  const streamers = new Set<string>();
+  const streamers = new Map<string, IndexKind | null>();
   let matched = 0;
   let indexKind: IndexKind | null = null;
   const walk = (node: unknown, depth: number): void => {
@@ -1225,21 +1233,31 @@ export function findSymbolMatches(body: unknown, name: string): SymbolMatches {
     const symbol = node.symbol;
     if (typeof symbol === 'string' && bareSymbol(symbol) === wanted) {
       matched += 1;
+      const flag = node['is-index'];
+      let itemKind: IndexKind | null = null;
+      if (typeof flag === 'boolean') itemKind = flag ? 'index' : 'not-index';
       for (const key of STREAMER_KEYS) {
         const streamer = node[key];
         if (typeof streamer === 'string' && streamer !== '') {
-          streamers.add(streamer);
+          streamers.set(
+            streamer,
+            mergeIndexKinds(streamers.get(streamer) ?? null, itemKind),
+          );
         }
       }
-      const flag = node['is-index'];
-      if (typeof flag === 'boolean' && symbol.toUpperCase() === wantedForm) {
-        indexKind = mergeIndexKinds(indexKind, flag ? 'index' : 'not-index');
+      if (symbol.toUpperCase() === wantedForm) {
+        indexKind = mergeIndexKinds(indexKind, itemKind);
       }
     }
     for (const child of Object.values(node)) walk(child, depth + 1);
   };
   walk(body, 0);
-  return { matched, streamerSymbols: [...streamers], indexKind };
+  return {
+    matched,
+    streamerSymbols: [...streamers.keys()],
+    streamerKinds: Object.fromEntries(streamers),
+    indexKind,
+  };
 }
 
 /** What the discovery endpoints together said about one name form. */
@@ -1248,6 +1266,8 @@ export interface FormDiscovery {
   matched: number[];
   /** Every distinct streamer symbol the matches listed. */
   streamerSymbols: string[];
+  /** What each streamer symbol is, merged across the bodies: see `SymbolMatches`. */
+  streamerKinds: Record<string, IndexKind | null>;
   /**
    * The `is-index` readings of all the bodies, merged: an exact match on the
    * equities endpoint that says false, next to another that says true, is a
@@ -1262,9 +1282,19 @@ export function summarizeDiscovery(
   bodies: readonly unknown[],
 ): FormDiscovery {
   const found = bodies.map((body) => findSymbolMatches(body, form));
+  const streamerKinds = new Map<string, IndexKind | null>();
+  for (const f of found) {
+    for (const [symbol, kind] of Object.entries(f.streamerKinds)) {
+      streamerKinds.set(
+        symbol,
+        mergeIndexKinds(streamerKinds.get(symbol) ?? null, kind),
+      );
+    }
+  }
   return {
     matched: found.map((f) => f.matched),
-    streamerSymbols: [...new Set(found.flatMap((f) => f.streamerSymbols))],
+    streamerSymbols: [...streamerKinds.keys()],
+    streamerKinds: Object.fromEntries(streamerKinds),
     indexKind: found.reduce<IndexKind | null>(
       (kind, f) => mergeIndexKinds(kind, f.indexKind),
       null,
@@ -1276,8 +1306,8 @@ export function summarizeDiscovery(
 export interface NameFlagRow {
   /** The form searched for: bare or `$`-prefixed. */
   form: string;
-  /** The streamer symbols its matches listed. */
-  streamerSymbols: readonly string[];
+  /** What each streamer symbol its matches listed is, by its own listing. */
+  streamerKinds: Readonly<Record<string, IndexKind | null>>;
   /** What the form's own exact matches said: null when none had a flag. */
   indexKind: IndexKind | null;
 }
@@ -1286,10 +1316,12 @@ export interface NameFlagRow {
  * What discovery says about each name the probe subscribes to. A searched form
  * is read from its own row alone, so the stock TRIN is not made an index by
  * the `$TRIN` index that its search also listed. A streamer symbol that is not
- * a form with a flag takes the merged reading of the rows that listed it
- * (disagreeing rows give a `conflict`, a flag beats unknown). The report marks
- * a name that is not, or may not be, an index, so a stock's prices are not read
- * as the index's.
+ * a form with a flag takes the merged reading of the items that listed it,
+ * each item's own `is-index` and never its row's: the row of the stock TRIN
+ * also lists the streamer symbols of the `$TRIN` index item, and the index must
+ * not inherit the stock's reading (disagreeing items give a `conflict`, a flag
+ * beats unknown). The report marks a name that is not, or may not be, an index,
+ * so a stock's prices are not read as the index's.
  */
 export function nameIndexFlags(
   rows: readonly NameFlagRow[],
@@ -1305,9 +1337,9 @@ export function nameIndexFlags(
     [...flags].filter(([, kind]) => kind !== null).map(([name]) => name),
   );
   for (const row of rows) {
-    for (const name of row.streamerSymbols) {
+    for (const [name, kind] of Object.entries(row.streamerKinds)) {
       if (flaggedForms.has(name)) continue;
-      flags.set(name, mergeIndexKinds(flags.get(name) ?? null, row.indexKind));
+      flags.set(name, mergeIndexKinds(flags.get(name) ?? null, kind));
     }
   }
   return flags;
