@@ -656,7 +656,8 @@ class PriceComparison:
         the interval to 2 decimals, p values to 4 significant figures."""
 
         def rounded(value: float | None) -> float | None:
-            return None if value is None else round(value, 2)
+            # + 0.0 turns a -0.0 (float noise rounded away) into 0.0
+            return None if value is None else round(value, 2) + 0.0
 
         def four_figures(p: float | None) -> float | None:
             return None if p is None else float(f"{p:.4g}")
@@ -688,7 +689,9 @@ def compare_to_price(
 
     `anchor_miss` and `price_miss` are each day's distance in points from
     settlement of the anchor and of the snapshot price, in the same order, with
-    no NaN. The figures, all on unrounded values:
+    no NaN. It raises ValueError when the two differ in length or either holds
+    a NaN, so that a day the caller meant to drop cannot slip into the figures.
+    The figures, all on unrounded values:
 
     - the mean of each miss, and of d = anchor miss - price miss, with a 95%
       percentile bootstrap interval of that mean (`resamples` resamples of the
@@ -711,6 +714,12 @@ def compare_to_price(
     anchor = np.asarray(anchor_miss, dtype=float)
     price = np.asarray(price_miss, dtype=float)
     n = len(anchor)
+    if len(price) != n:
+        raise ValueError(
+            f"compare_to_price: {n} anchor misses but {len(price)} price misses"
+        )
+    if np.isnan(anchor).any() or np.isnan(price).any():
+        raise ValueError("compare_to_price: a miss is NaN; drop that day first")
     if n == 0:
         return PriceComparison(n_days=0)
 
@@ -761,22 +770,34 @@ def _days(n: int) -> str:
     return f"{n} day" if n == 1 else f"{n} days"
 
 
+def _signed(value: float) -> str:
+    """`value` to 2 decimals with its sign, as the stored findings round it: float
+    noise below 0.005 prints +0.00, never -0.00."""
+    return f"{round(value, 2) + 0.0:+.2f}"
+
+
 def _verdict_sentence(comparison: PriceComparison, subject: str, price: str) -> str:
     """What `comparison` found for `subject` against `price`: a sentence with no
-    full stop, giving both means, the days, the Wilcoxon p and the verdict."""
+    full stop, giving both means, the days, the Wilcoxon p and the verdict (with
+    no day, only the verdict: there are no means)."""
     c = comparison
     if c.verdict == "untested":
         if c.n_days == 0:
             reason = "there is no day with both readings"
-        elif c.n_days == 1:
-            reason = "1 day is too few"
+            shown = "verdict untested"
         else:
-            reason = (
-                f"the two miss by the same distance on every one of the {c.n_days} days"
+            if c.n_days == 1:
+                reason = "1 day is too few"
+            else:
+                reason = (
+                    "the two miss by the same distance on every one of the "
+                    f"{c.n_days} days"
+                )
+            shown = (
+                f"{c.mean_anchor:.1f} vs {c.mean_price:.1f} pts avg over "
+                f"{_days(c.n_days)}, Wilcoxon p not tested, verdict untested"
             )
-        return (
-            f"{subject} could not be compared with {price}: {reason} (verdict untested)"
-        )
+        return f"{subject} could not be compared with {price}: {reason} ({shown})"
     figures = (
         f"{c.mean_anchor:.1f} vs {c.mean_price:.1f} pts avg over {_days(c.n_days)}, "
         f"Wilcoxon p = {c.wilcoxon_p:.4g}, verdict {c.verdict}"
@@ -787,18 +808,21 @@ def _verdict_sentence(comparison: PriceComparison, subject: str, price: str) -> 
         return f"{subject} misses by more than {price} ({figures})"
     if c.verdict == "no_better":
         return f"{subject} did no better than {price} ({figures})"
-    # mixed: the signed-rank test leans one way and the average gap does not follow
-    if c.hl_estimate < 0:
-        lean = "closer than"
-    elif c.hl_estimate > 0:
-        lean = "farther than"
+    # mixed: the signed-rank test leans one way and the average gap does not follow.
+    # The Hodges-Lehmann estimate is the typical day's difference, not a count of
+    # days: the lean is read from it as printed, so that +0.00 is "level".
+    hl = round(c.hl_estimate, 2)
+    if hl < 0:
+        lean = f"typically closer than {price}"
+    elif hl > 0:
+        lean = f"typically farther than {price}"
     else:
-        lean = "level with"
+        lean = f"level with {price} on the typical day"
     low, high = c.ci95
     return (
-        f"{subject} was {lean} {price} on most days "
-        f"(Hodges-Lehmann {c.hl_estimate:+.2f} pts), but its average gap, "
-        f"{c.mean_diff:+.2f} pts (95% interval {low:+.2f} to {high:+.2f}), "
+        f"{subject} was {lean} (Hodges-Lehmann {_signed(hl)} pts), "
+        f"but its average gap, {_signed(c.mean_diff)} pts "
+        f"(95% interval {_signed(low)} to {_signed(high)}), "
         f"does not back that up ({figures})"
     )
 
@@ -836,10 +860,10 @@ def _print_price_comparison(anchor: str, c: PriceComparison) -> None:
         f"    Avg miss: {anchor} {c.mean_anchor:.1f}, snapshot price {c.mean_price:.1f}"
     )
     print(
-        f"    Mean difference {c.mean_diff:+.2f}, "
-        f"95% bootstrap interval {low:+.2f} to {high:+.2f}"
+        f"    Mean difference {_signed(c.mean_diff)}, "
+        f"95% bootstrap interval {_signed(low)} to {_signed(high)}"
     )
-    print(f"    Hodges-Lehmann difference {c.hl_estimate:+.2f}")
+    print(f"    Hodges-Lehmann difference {_signed(c.hl_estimate)}")
     if c.wilcoxon_p is None:
         why = "fewer than 2 days" if c.n_days < 2 else "no day differs"
         print(f"    Wilcoxon signed-rank: not run ({why})")
@@ -3034,7 +3058,7 @@ def main() -> None:
     if args.plot:
         section("GENERATING PLOTS")
         generate_plots(df, strike_data)
-    strike_data.release("1dte")  # the findings read 0 DTE only
+    strike_data.release("1dte")  # nothing below reads it
 
     save_section_findings(
         "pin_analysis",

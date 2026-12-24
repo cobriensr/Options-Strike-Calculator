@@ -118,6 +118,10 @@ DAY_SETS: dict[str, tuple[list[float], list[float]]] = {
     "mixed": ([5.0] * 90 + [25.0] * 10, [6.0] * 90 + [5.0] * 10),
     # Its mirror: 1 pt farther on 90 days, 20 pts closer on 10. Mean -1.1.
     "mixed_mirror": ([6.0] * 90 + [5.0] * 10, [5.0] * 90 + [25.0] * 10),
+    # 1 pt farther on 60 days, 1.5 pts closer on 40: mean 0, Hodges-Lehmann -0.25,
+    # p 0.013. The anchor is closer on 40 days of 100, so a lean to "closer" is
+    # about the typical day, not a count of days.
+    "typical_day_closer": ([6.0] * 60 + [3.5] * 40, [5.0] * 100),
     # Wilcoxon p 0.038, but the interval across zero and a lean farther: mixed.
     "p_under_05": (
         [
@@ -3960,6 +3964,20 @@ _EXPECTED: dict[str, dict] = {
         "mcnemar_p": 0.001953125,  # binomtest(10, 10)
         "verdict": "mixed",
     },
+    "typical_day_closer": {
+        "n_days": 100,
+        "mean_anchor": 5.0,
+        "mean_price": 5.0,
+        "mean_diff": 0.0,
+        "ci95": (-0.25, 0.225),
+        "hl_estimate": -0.25,
+        "wilcoxon_p": 0.013266923692496607,
+        "tied_days": 0,
+        "within_10_anchor": 100,
+        "within_10_price": 100,
+        "mcnemar_p": None,
+        "verdict": "mixed",
+    },
     "p_under_05": {
         "n_days": 30,
         "mean_anchor": 12.1,
@@ -4208,6 +4226,20 @@ class TestComparePricesVerdicts:
         assert got.ci95[0] < 0
         assert got.verdict == "mixed"
 
+    def test_a_lean_to_closer_is_about_the_typical_day_not_a_count_of_days(self):
+        """1 pt farther on 60 days, 1.5 pts closer on 40: p 0.013 and an estimate
+        of -0.25 with a mean gap of 0, though the anchor is closer on 40 days."""
+        anchor, price = DAY_SETS["typical_day_closer"]
+
+        got = compare_to_price(anchor, price)
+
+        assert sum(a < p for a, p in zip(anchor, price)) == 40
+        assert got.wilcoxon_p == pytest.approx(0.0133, abs=1e-4)
+        assert got.hl_estimate == pytest.approx(-0.25)
+        assert got.mean_diff == 0.0
+        assert got.ci95[0] < 0 < got.ci95[1]
+        assert got.verdict == "mixed"
+
     def test_a_p_just_under_05_with_a_lean_farther_is_mixed_not_no_better(self):
         got = compare_to_price(*DAY_SETS["p_under_05"])
 
@@ -4301,6 +4333,35 @@ class TestComparePricesWhenItCannotTest:
             assert getattr(got, field) is None, field
 
 
+class TestComparePricesRefusesInputItCannotPair:
+    """Two lengths, or a NaN: a day the caller meant to drop must not slip into
+    the figures (the callers filter, so these are the guard's own tests)."""
+
+    @pytest.mark.parametrize(
+        ("anchor", "price", "message"),
+        [
+            ([5.0, 6.0], [9.0], "2 anchor misses but 1 price misses"),
+            ([9.0], [5.0, 6.0], "1 anchor misses but 2 price misses"),
+            ([], [5.0], "0 anchor misses but 1 price misses"),
+        ],
+    )
+    def test_two_lengths_raise(self, anchor, price, message):
+        with pytest.raises(ValueError, match=message):
+            compare_to_price(anchor, price)
+
+    @pytest.mark.parametrize(
+        ("anchor", "price"),
+        [
+            ([5.0, float("nan"), 7.0], [5.0, 6.0, 7.0]),
+            ([5.0, 6.0, 7.0], [5.0, float("nan"), 7.0]),
+            ([float("nan")], [float("nan")]),
+        ],
+    )
+    def test_a_nan_in_either_raises(self, anchor, price):
+        with pytest.raises(ValueError, match="a miss is NaN"):
+            compare_to_price(anchor, price)
+
+
 # ── as_findings: the stored value ───────────────────────────
 
 
@@ -4315,6 +4376,77 @@ def _plain_json(value) -> None:
             _plain_json(item)
     else:
         assert type(value) in (int, float, str, type(None)), type(value)
+
+
+#: A set whose only difference is float noise: 0.3 against 0.1 + 0.2, which
+#: is 5.5e-17 more, so the anchor's mean gap, estimate and interval are a hair
+#: under 0 and round to -0.0 unless they are normalised.
+_NOISE = ([0.3, 5.0, 6.0], [0.1 + 0.2, 5.0, 6.0])
+
+
+def _noisy_mixed() -> PriceComparison:
+    """A comparison whose estimate, mean gap and interval are all float noise."""
+    return PriceComparison(
+        n_days=3,
+        mean_anchor=5.0,
+        mean_price=5.0,
+        mean_diff=-1.85e-17,
+        ci95=(-3.7e-17, 1e-17),
+        hl_estimate=-1.85e-17,
+        wilcoxon_p=0.02,
+        tied_days=0,
+        within_10_anchor=3,
+        within_10_price=3,
+        mcnemar_p=None,
+        verdict="mixed",
+    )
+
+
+class TestFloatNoiseNeverShowsAsMinusZero:
+    def test_the_stored_value_rounds_noise_to_0_0(self):
+        got = compare_to_price(*_NOISE)
+        assert got.mean_diff < 0
+        assert got.hl_estimate < 0
+        assert got.ci95[0] < 0
+
+        stored = got.as_findings()
+
+        for value in (stored["mean_diff"], stored["hl_estimate"], *stored["ci95"]):
+            assert repr(value) == "0.0"
+        assert "-0.0" not in json.dumps(stored)
+
+    def test_a_value_that_rounds_to_zero_is_stored_0_0_and_the_others_keep_their_sign(
+        self,
+    ):
+        shown = PriceComparison(n_days=2, mean_diff=-0.004, ci95=(-0.4, 0.004))
+
+        stored = shown.as_findings()
+
+        assert repr(stored["mean_diff"]) == "0.0"
+        assert [repr(x) for x in stored["ci95"]] == ["-0.4", "0.0"]
+
+    def test_the_printed_block_shows_plus_zero(self, capsys):
+        got = compare_to_price(*_NOISE)
+        assert got.mean_diff < 0
+
+        pin_analysis._print_price_comparison("X", got)
+
+        out = capsys.readouterr().out
+        assert (
+            "    Mean difference +0.00, 95% bootstrap interval +0.00 to +0.00\n" in out
+        )
+        assert "    Hodges-Lehmann difference +0.00\n" in out
+        assert "-0.00" not in out
+
+    def test_the_mixed_sentence_reads_noise_as_level_and_prints_plus_zero(self):
+        sentence = pin_analysis._verdict_sentence(_noisy_mixed(), "X", "the price")
+
+        assert sentence.startswith(
+            "X was level with the price on the typical day "
+            "(Hodges-Lehmann +0.00 pts), but its average gap, +0.00 pts "
+            "(95% interval +0.00 to +0.00), does not back that up"
+        )
+        assert "-0.00" not in sentence
 
 
 class TestAsFindings:
@@ -4497,7 +4629,7 @@ class TestSection4ComparesBestWithThePrice:
             "            Centering on the snapshot price alone does as well here.\n"
         )
 
-    def test_the_mixed_takeaway_says_closer_on_most_days_and_why_that_is_not_enough(
+    def test_the_mixed_takeaway_says_typically_closer_and_why_that_is_not_enough(
         self, capsys
     ):
         out = self._section("mixed", capsys)
@@ -4505,23 +4637,47 @@ class TestSection4ComparesBestWithThePrice:
         assert out.endswith(
             f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
             "the 100 days every row shares (7.0 pts).\n"
-            f"            {_BEST} was closer than the snapshot price on most days "
+            f"            {_BEST} was typically closer than the snapshot price "
             "(Hodges-Lehmann -1.00 pts), but its average gap, +1.10 pts "
             "(95% interval -0.16 to +2.36), does not back that up "
             "(7.0 vs 5.9 pts avg over 100 days, Wilcoxon p = 2.516e-09, "
             "verdict mixed).\n"
         )
+        assert "most days" not in out
 
-    def test_the_mirror_says_farther_on_most_days(self, capsys):
+    def test_the_mirror_says_typically_farther(self, capsys):
         out = self._section("mixed_mirror", capsys)
 
-        assert f"{_BEST} was farther than the snapshot price on most days" in out
+        assert (
+            f"{_BEST} was typically farther than the snapshot price "
+            "(Hodges-Lehmann +1.00 pts), but its average gap, -1.10 pts"
+        ) in out
+        assert "most days" not in out
 
-    def test_an_estimate_of_zero_is_level_with_the_price(self, capsys):
+    def test_an_estimate_of_zero_is_level_on_the_typical_day(self, capsys):
         out = self._section("ties_heavy", capsys)
 
-        assert f"{_BEST} was level with the snapshot price on most days" in out
+        assert (
+            f"{_BEST} was level with the snapshot price on the typical day "
+            "(Hodges-Lehmann +0.00 pts), but its average gap, -0.12 pts"
+        ) in out
+        assert "most days" not in out
         assert "days with no difference (dropped by the test): 60" in out
+
+    def test_a_lean_from_the_estimate_does_not_claim_a_count_of_days(self, capsys):
+        """The anchor is 1 pt farther on 60 of 100 days and 1.5 pts closer on 40:
+        the estimate says closer for the typical day, the mean gap is 0, and the
+        takeaway must not say it was closer on most days."""
+        out = self._section("typical_day_closer", capsys)
+
+        assert out.endswith(
+            f"            {_BEST} was typically closer than the snapshot price "
+            "(Hodges-Lehmann -0.25 pts), but its average gap, +0.00 pts "
+            "(95% interval -0.25 to +0.23), does not back that up "
+            "(5.0 vs 5.0 pts avg over 100 days, Wilcoxon p = 0.01327, "
+            "verdict mixed).\n"
+        )
+        assert "most days" not in out
 
     def test_a_day_with_no_difference_is_counted_in_the_block(self, capsys):
         out = self._section("ties", capsys)
@@ -4547,7 +4703,8 @@ class TestSection4ComparesBestWithThePrice:
             f"\n  TAKEAWAY: {_BEST} is the best predictor by avg distance over "
             "the 1 days every row shares (8.0 pts).\n"
             f"            {_BEST} could not be compared with the snapshot price: "
-            "1 day is too few (verdict untested).\n"
+            "1 day is too few (8.0 vs 9.5 pts avg over 1 day, "
+            "Wilcoxon p not tested, verdict untested).\n"
         )
 
     def test_a_set_with_no_difference_on_any_day_does_not_differ(self, capsys):
@@ -4559,7 +4716,8 @@ class TestSection4ComparesBestWithThePrice:
         assert out.endswith(
             f"            {_BEST} could not be compared with the snapshot price: "
             "the two miss by the same distance on every one of the 4 days "
-            "(verdict untested).\n"
+            "(14.8 vs 14.8 pts avg over 4 days, Wilcoxon p not tested, "
+            "verdict untested).\n"
         )
 
     def test_no_discordant_day_is_printed_and_the_verdict_stands(self, capsys):
@@ -4873,15 +5031,16 @@ _PROX_FINDING = {
         "(10.0 vs 10.0 pts avg over 30 days, Wilcoxon p = 1, verdict no_better)"
     ),
     "mixed": (
-        "The 0 DTE prox-centroid was closer than the 2:30 PM CT price on most "
-        "days (Hodges-Lehmann -1.00 pts), but its average gap, +1.10 pts "
+        "The 0 DTE prox-centroid was typically closer than the 2:30 PM CT price "
+        "(Hodges-Lehmann -1.00 pts), but its average gap, +1.10 pts "
         "(95% interval -0.16 to +2.36), does not back that up (7.0 vs 5.9 pts "
         "avg over 100 days, Wilcoxon p = 2.516e-09, verdict mixed)"
     ),
     "untested": (
         "The 0 DTE prox-centroid could not be compared with the 2:30 PM CT "
         "price: the two miss by the same distance on every one of the 4 days "
-        "(verdict untested)"
+        "(14.8 vs 14.8 pts avg over 4 days, Wilcoxon p not tested, "
+        "verdict untested)"
     ),
 }
 _NOT_BEATS = list(_PROX_FINDING)
