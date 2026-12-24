@@ -654,7 +654,7 @@ def generate_shap_plot(
         out_path = plot_dir / "phase2_shap.png"
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
         plt.close("all")
-        print("  Saved: ml/plots/phase2_shap.png")
+        print(f"  Saved: {out_path}")
         return out_path
     except Exception as e:
         print(f"  SHAP plot failed: {e}")

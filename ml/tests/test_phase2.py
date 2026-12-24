@@ -1574,7 +1574,8 @@ class TestGenerateShapPlot:
         # A multi-class explanation is cut to the one class the plot draws.
         [explanation] = drawn
         assert explanation.values.ndim == 2
-        assert "Saved: ml/plots/phase2_shap.png" in capsys.readouterr().out
+        # The line names the file it wrote, wherever plot_dir is.
+        assert f"  Saved: {path}\n" in capsys.readouterr().out
 
     def test_draws_a_real_multi_class_explanation(self, tmp_path):
         pytest.importorskip("shap")
