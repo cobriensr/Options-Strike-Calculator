@@ -483,6 +483,203 @@ class TestBulkInsertReturnsParsedCount:
 
 
 # ----------------------------------------------------------------------
+# One statement runs on its own; several chunks keep one transaction
+# (spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md, P4 step 2)
+# ----------------------------------------------------------------------
+
+_FLUSH_COLS = ["a", "b"]  # 2 columns: MAX_INSERT_PARAMS // 2 = 15000 rows to a chunk
+_ROWS_PER_CHUNK = MAX_INSERT_PARAMS // len(_FLUSH_COLS)
+
+
+def _flush_rows(count: int) -> list[tuple[int, int]]:
+    return [(i, i) for i in range(count)]
+
+
+def _statements(steps: list[tuple]) -> list[str]:
+    return [step[0] for step in steps]
+
+
+class TestFlushTransaction:
+    """A batch that is one chunk runs its one INSERT bare; a batch of several chunks
+    runs them in one transaction, so it commits whole or not at all.
+
+    A single statement is atomic by itself, and the bare path saves the ``BEGIN`` and
+    ``COMMIT`` round trips (about 20 ms each to Neon). ``_periscope_conn``'s double logs
+    a transaction's ``("begin",)`` and ``("end", exc_type)`` and each statement in order:
+    ``("end", None)`` is a COMMIT, and an exit with an error is a ROLLBACK, as asyncpg's
+    ``Transaction.__aexit__`` does. Its header script is unused here.
+    """
+
+    @pytest.mark.asyncio
+    async def test_one_chunk_batch_runs_without_a_transaction(self):
+        conn, pool, steps = _periscope_conn(execute=["INSERT 0 500"])
+
+        with patch("db.get_pool", return_value=pool):
+            result = await bulk_insert_ignore_conflict(
+                table="t", columns=_FLUSH_COLS, rows=_flush_rows(500), conflict_cols=["a"]
+            )
+
+        assert result == 500
+        assert _statements(steps) == ["execute"]
+        conn.transaction.assert_not_called()
+        assert pool.acquire.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("count", "statuses", "expected_steps"),
+        [
+            pytest.param(
+                _ROWS_PER_CHUNK, ["INSERT 0 15000"], ["execute"], id="exactly-one-chunk-is-bare"
+            ),
+            pytest.param(
+                _ROWS_PER_CHUNK + 1,
+                ["INSERT 0 15000", "INSERT 0 1"],
+                ["begin", "execute", "execute", "end"],
+                id="one-row-more-is-two-chunks-in-a-transaction",
+            ),
+        ],
+    )
+    async def test_the_edge_between_one_chunk_and_two(self, count, statuses, expected_steps):
+        _conn, pool, steps = _periscope_conn(execute=statuses)
+
+        with patch("db.get_pool", return_value=pool):
+            result = await bulk_insert_ignore_conflict(
+                table="t", columns=_FLUSH_COLS, rows=_flush_rows(count), conflict_cols=["a"]
+            )
+
+        assert result == count
+        assert _statements(steps) == expected_steps
+
+    @pytest.mark.asyncio
+    async def test_several_chunk_batch_runs_in_one_transaction(self):
+        """30001 rows x 4 columns is 5 chunks: one transaction opens first, holds all
+        five statements and ends with no error (a COMMIT), on one connection."""
+        statuses = ["INSERT 0 7500"] * 4 + ["INSERT 0 1"]
+        conn, pool, steps = _periscope_conn(execute=statuses)
+        rows = [(i, i, i, i) for i in range(30001)]
+
+        with patch("db.get_pool", return_value=pool):
+            result = await bulk_insert_ignore_conflict(
+                table="t", columns=["a", "b", "c", "d"], rows=rows, conflict_cols=["a"]
+            )
+
+        assert result == 30001
+        assert _statements(steps) == ["begin", *["execute"] * 5, "end"]
+        assert steps[-1] == ("end", None)
+        assert conn.transaction.call_count == 1
+        assert pool.acquire.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failing_second_chunk_raises_with_nothing_committed(self):
+        """The first chunk's INSERT ran and the second raised: the one transaction ends
+        with that error (asyncpg rolls it back), no transaction ends cleanly, and the
+        error reaches the caller. A non-transient error is not retried."""
+        error = asyncpg.exceptions.NumericValueOutOfRangeError("value out of range")
+        conn, pool, steps = _periscope_conn(execute=["INSERT 0 15000", error])
+
+        with (
+            patch("db.get_pool", return_value=pool),
+            patch("asyncio.sleep", new=AsyncMock()) as sleep_mock,
+            pytest.raises(asyncpg.exceptions.NumericValueOutOfRangeError) as raised,
+        ):
+            await bulk_insert_ignore_conflict(
+                table="t",
+                columns=_FLUSH_COLS,
+                rows=_flush_rows(_ROWS_PER_CHUNK + 1),
+                conflict_cols=["a"],
+            )
+
+        assert raised.value is error
+        assert _statements(steps) == ["begin", "execute", "execute", "end"]
+        assert steps[-1] == ("end", asyncpg.exceptions.NumericValueOutOfRangeError)
+        assert ("end", None) not in steps  # no COMMIT
+        assert conn.transaction.call_count == 1
+        assert pool.acquire.call_count == 1
+        sleep_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_one_chunk_batch_raises_the_same_error_with_no_transaction(self):
+        error = asyncpg.exceptions.NumericValueOutOfRangeError("value out of range")
+        conn, pool, steps = _periscope_conn(execute=[error])
+
+        with (
+            patch("db.get_pool", return_value=pool),
+            pytest.raises(asyncpg.exceptions.NumericValueOutOfRangeError) as raised,
+        ):
+            await bulk_insert_ignore_conflict(
+                table="t", columns=_FLUSH_COLS, rows=_flush_rows(3), conflict_cols=["a"]
+            )
+
+        assert raised.value is error
+        assert _statements(steps) == ["execute"]
+        conn.transaction.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_transient_error_retries_a_one_chunk_batch_on_a_fresh_connection(self):
+        """The retry wrapper is unchanged around the bare path: each attempt acquires
+        again and runs the one statement, still with no transaction."""
+        conn, pool, steps = _periscope_conn(execute=[TimeoutError("command_timeout"), "INSERT 0 3"])
+
+        with patch("db.get_pool", return_value=pool), patch("asyncio.sleep", new=AsyncMock()):
+            result = await bulk_insert_ignore_conflict(
+                table="t", columns=_FLUSH_COLS, rows=_flush_rows(3), conflict_cols=["a"]
+            )
+
+        assert result == 3
+        assert _statements(steps) == ["execute", "execute"]
+        assert pool.acquire.call_count == 2
+        conn.transaction.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_transient_error_in_a_later_chunk_retries_the_whole_transaction(self):
+        """The first attempt's second chunk times out and the transaction ends with the
+        error; the retry opens a new transaction and writes both chunks again."""
+        _conn, pool, steps = _periscope_conn(
+            execute=[
+                "INSERT 0 15000",
+                TimeoutError("command_timeout"),
+                "INSERT 0 15000",
+                "INSERT 0 1",
+            ]
+        )
+
+        with patch("db.get_pool", return_value=pool), patch("asyncio.sleep", new=AsyncMock()):
+            result = await bulk_insert_ignore_conflict(
+                table="t",
+                columns=_FLUSH_COLS,
+                rows=_flush_rows(_ROWS_PER_CHUNK + 1),
+                conflict_cols=["a"],
+            )
+
+        assert result == 15001
+        assert _statements(steps) == [
+            *["begin", "execute", "execute", "end"],
+            *["begin", "execute", "execute", "end"],
+        ]
+        assert [step for step in steps if step[0] == "end"] == [
+            ("end", TimeoutError),
+            ("end", None),
+        ]
+        assert pool.acquire.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_no_rows_keeps_the_transaction_it_always_opened(self):
+        """``bulk_insert_ignore_conflict`` and the other two helpers return 0 for an
+        empty batch before this point, so it is reached only by a direct call. It still
+        acquires a connection and opens an empty transaction, as it did before the
+        one-chunk path: that path is for exactly one chunk."""
+        conn, pool, steps = _periscope_conn()
+
+        with patch("db.get_pool", return_value=pool):
+            result = await db._insert_chunks_with_retry("label", "t", _FLUSH_COLS, [], "")
+
+        assert result == 0
+        assert _statements(steps) == ["begin", "end"]
+        assert steps[-1] == ("end", None)
+        conn.execute.assert_not_awaited()
+
+
+# ----------------------------------------------------------------------
 # Transient-error retry behavior — added 2026-05-14 after a Neon scale-down
 # produced 7+ Sentry groups from one event because flush sites raised
 # without any reconnect / retry path. See sentry_setup._before_send for

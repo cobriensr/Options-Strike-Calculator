@@ -96,6 +96,32 @@ async def test_pool_size_supports_handler_count():
 
 
 @pytest.mark.asyncio
+async def test_pool_is_created_with_a_no_op_reset():
+    """asyncpg's default reset costs one round trip to Neon on every release (about
+    20 ms, a third of a one-chunk flush's). The pool is made with ``reset=`` the no-op
+    ``db._no_reset``: asyncpg still rolls back an open transaction before it calls the
+    reset, and ``tests/test_no_session_state.py`` pins that nothing in ``src/`` leaves
+    session state for a reset to clear (spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md,
+    P4 step 2).
+    """
+    create_pool_mock = AsyncMock(return_value=_fake_pool())
+
+    with patch("db.asyncpg.create_pool", create_pool_mock), patch("db.fetch", AsyncMock()):
+        await db.init_pool(stop=asyncio.Event())
+
+    assert create_pool_mock.await_args.kwargs["reset"] is db._no_reset
+
+
+@pytest.mark.asyncio
+async def test_the_no_op_reset_sends_nothing_to_the_connection():
+    conn = AsyncMock()  # a call on it is awaitable, so a statement sent is recorded, not raised
+
+    assert await db._no_reset(conn) is None
+
+    assert conn.mock_calls == []
+
+
+@pytest.mark.asyncio
 async def test_init_pool_is_idempotent():
     """Subsequent calls return the same pool without recreating it."""
     fake_pool = _fake_pool()

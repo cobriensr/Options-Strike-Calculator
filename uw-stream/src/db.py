@@ -577,6 +577,23 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
     )
 
 
+async def _no_reset(conn: asyncpg.Connection) -> None:
+    """The pool's ``reset=``: leave the connection as it is when it goes back.
+
+    asyncpg's default reset sends ``pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *;
+    RESET ALL;`` on every release, one more round trip to Neon (about 20 ms) per
+    flush. Before it calls a custom reset, ``PoolConnectionHolder.release`` still
+    runs ``Connection._reset()``, which drops the listeners and rolls back an open
+    transaction (asyncpg 0.32.0, ``pool.py`` and ``connection.py``); only the
+    server-side session reset is skipped.
+
+    Safe because nothing in ``src/`` keeps session state on a connection: an advisory
+    lock, a ``LISTEN``, a cursor, a ``SET``. ``tests/test_no_session_state.py`` fails
+    when something does. Spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md,
+    P4 step 2.
+    """
+
+
 # The boot check waits out a database outage instead of exiting: every Railway
 # restart spends part of a fixed budget, and an exit during a Neon outage spent
 # one per cycle. The pause between tries doubles from the first value to the
@@ -717,12 +734,15 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
         # idle connections close after 300 s and the next write opens one (the
         # reconnect is covered by _with_db_retry). Spec:
         # docs/superpowers/specs/2026-11-16-uw-stream-pool-floor.md.
+        #
+        # reset is a no-op, so a release costs no round trip: see _no_reset.
         pool = await asyncpg.create_pool(
             dsn=settings.database_url,
             min_size=0,
             max_size=10,
             command_timeout=30,
             init=_init_connection,
+            reset=_no_reset,
         )
         # fetch() reads the pool through get_pool(), so _pool is set before the check.
         _pool = pool
@@ -933,11 +953,16 @@ async def _insert_chunks_with_retry(
     rows: Sequence[tuple[Any, ...]],
     suffix: str,
 ) -> int:
-    """Write ``rows`` as chunked multi-row INSERTs in one transaction.
+    """Write ``rows`` as chunked multi-row INSERTs, all of them or none.
 
-    Single explicit transaction so a chunk-mid failure rolls the whole
-    batch back, keeping semantics tight if a malformed payload sneaks
-    past a handler's ``_transform`` validator.
+    A batch that is one chunk (a normal flush) runs its one INSERT on the
+    acquired connection with no explicit transaction: a single statement is
+    atomic by itself, and skipping ``BEGIN`` and ``COMMIT`` saves two round
+    trips to Neon. A batch of several chunks runs them in one explicit
+    transaction, so a chunk-mid failure rolls the whole batch back, keeping
+    semantics tight if a malformed payload sneaks past a handler's
+    ``_transform`` validator. No rows make no chunks and take the transaction
+    path, as they always did; the public helpers return before that.
 
     Wrapped in ``_with_db_retry`` so a transient Neon-side connection
     tear-down (scale-down, restart, admin terminate) absorbs into a
@@ -946,16 +971,24 @@ async def _insert_chunks_with_retry(
 
     Returns the summed row counts from asyncpg's ``"INSERT 0 N"`` status.
     """
+    # Materialized once, so "is this one chunk?" is decided without consuming the
+    # generator twice.
+    chunks = list(_chunked_rows(rows, len(columns)))
+
+    async def _insert_chunk(conn: asyncpg.Connection, chunk: Sequence[tuple[Any, ...]]) -> int:
+        sql, flat_params = _build_multi_row_insert(table, columns, chunk, suffix=suffix)
+        return parse_insert_status(await conn.execute(sql, *flat_params))
 
     async def _attempt() -> int:
         pool = get_pool()
-        total_inserted = 0
-        async with pool.acquire() as conn, conn.transaction():
-            for chunk in _chunked_rows(rows, len(columns)):
-                sql, flat_params = _build_multi_row_insert(table, columns, chunk, suffix=suffix)
-                status = await conn.execute(sql, *flat_params)
-                total_inserted += parse_insert_status(status)
-        return total_inserted
+        async with pool.acquire() as conn:
+            if len(chunks) == 1:
+                return await _insert_chunk(conn, chunks[0])
+            total_inserted = 0
+            async with conn.transaction():
+                for chunk in chunks:
+                    total_inserted += await _insert_chunk(conn, chunk)
+            return total_inserted
 
     return await _with_db_retry(label, _attempt)
 
