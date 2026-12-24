@@ -126,8 +126,7 @@ describe('ignoredPaths', () => {
       '.gitignore': 'docs/tmp/*\n!docs/tmp/keep.md\n',
     });
 
-    expect(ask(repo, sha, ['docs/tmp/keep.md'])).toEqual([]);
-    expect(ask(repo, sha, ['docs/tmp/other.md'])).toEqual([
+    expect(ask(repo, sha, ['docs/tmp/keep.md', 'docs/tmp/other.md'])).toEqual([
       hit('docs/tmp/other.md', 'docs/tmp/*', false),
     ]);
   });
@@ -197,16 +196,18 @@ describe('ignoredPaths', () => {
   });
 
   describe('the commit is the only source of rules', () => {
-    it('reads the commit, not the working tree', () => {
-      const ruled = makeRepo({ '.gitignore': 'a/\n' });
-      writeFileSync(path.join(ruled.repo, '.gitignore'), '');
-      const bare = makeRepo({ '.gitignore': '' });
-      writeFileSync(path.join(bare.repo, '.gitignore'), 'a/\n');
+    it('keeps a rule that only the working tree has dropped', () => {
+      const { repo, sha } = makeRepo({ '.gitignore': 'a/\n' });
+      writeFileSync(path.join(repo, '.gitignore'), '');
 
-      expect(ask(ruled.repo, ruled.sha, ['a/x'])).toEqual([
-        hit('a/x', 'a/', true),
-      ]);
-      expect(ask(bare.repo, bare.sha, ['a/x'])).toEqual([]);
+      expect(ask(repo, sha, ['a/x'])).toEqual([hit('a/x', 'a/', true)]);
+    });
+
+    it('does not apply a rule that only the working tree has added', () => {
+      const { repo, sha } = makeRepo({ '.gitignore': '' });
+      writeFileSync(path.join(repo, '.gitignore'), 'a/\n');
+
+      expect(ask(repo, sha, ['a/x'])).toEqual([]);
     });
 
     it("ignores the clone's excludes and ignorecase", () => {
@@ -323,6 +324,30 @@ describe('ignoredPaths', () => {
       );
     });
 
+    // What `git -c core.ignorecase=true push` exports to the pre-push hook: a
+    // command-line setting, which outranks the temporary repository's own config
+    // unless the module drops it.
+    it.each([
+      [
+        'GIT_CONFIG_COUNT with its key and value',
+        {
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'core.ignorecase',
+          GIT_CONFIG_VALUE_0: 'true',
+        },
+      ],
+      [
+        'GIT_CONFIG_PARAMETERS',
+        { GIT_CONFIG_PARAMETERS: "'core.ignorecase=true'" },
+      ],
+    ])("ignores the outer push's config override in %s", (_label, extra) => {
+      const { repo, sha } = makeRepo({ '.gitignore': 'docs/tmp/\n' });
+
+      expect(ask(repo, sha, ['Docs/Tmp/a.md', 'docs/tmp/a.md'], extra)).toEqual(
+        BASELINE,
+      );
+    });
+
     it('keeps the hook variables out of its temporary repository', () => {
       const { repo, sha } = makeRepo({ '.gitignore': 'docs/tmp/\n' });
       const before = git(repo, 'config', '--local', '--list');
@@ -349,21 +374,19 @@ describe('ignoredPaths', () => {
   });
 
   describe('rule text and path names', () => {
-    it('reads a CRLF .gitignore as it reads an LF one', () => {
+    it('reads a CRLF .gitignore with the CR stripped from each rule', () => {
       const lines = ['docs/tmp/', '!docs/tmp/keep.md', '*.log', 'dist'];
-      const crlf = makeRepo({ '.gitignore': `${lines.join('\r\n')}\r\n` });
-      const lf = makeRepo({ '.gitignore': `${lines.join('\n')}\n` });
+      const { repo, sha } = makeRepo({
+        '.gitignore': `${lines.join('\r\n')}\r\n`,
+      });
       const paths = ['docs/tmp/keep.md', 'a/b.log', 'dist/x.js', 'src/a.ts'];
 
-      expect(git(crlf.repo, 'show', 'HEAD:.gitignore')).toContain('\r');
-      expect(ask(crlf.repo, crlf.sha, paths)).toEqual([
+      expect(git(repo, 'show', 'HEAD:.gitignore')).toContain('\r');
+      expect(ask(repo, sha, paths)).toEqual([
         hit('docs/tmp/keep.md', 'docs/tmp/', true),
         hit('a/b.log', '*.log', false),
         hit('dist/x.js', 'dist', true),
       ]);
-      expect(ask(lf.repo, lf.sha, paths)).toEqual(
-        ask(crlf.repo, crlf.sha, paths),
-      );
     });
 
     it('reads an escaped hash as a rule, not a comment', () => {
