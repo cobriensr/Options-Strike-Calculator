@@ -1337,7 +1337,8 @@ describe('analyze system prompt — the pin-risk validation states the 2026-12-2
     // "The review graded 94% of days correct (49/52)", an unrelated figure.
     expect(block).not.toContain('94% of days');
     expect(PROMPT).not.toContain('best single anchor');
-    expect(PROMPT).not.toContain('5.9 pts');
+    // No digit or dot before it, so "15.9 pts" and "25.9 pts" are not matches.
+    expect(PROMPT).not.toMatch(/(?<![\d.])5\.9 pts/);
     expect(PROMPT).not.toContain('Pin Risk ML Validation (16 days');
     expect(PROMPT).not.toContain('100% within ±10 pts');
   });

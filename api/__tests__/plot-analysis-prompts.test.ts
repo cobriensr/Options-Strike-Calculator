@@ -2713,9 +2713,9 @@ describe('plot-analysis-prompts.ts', () => {
     // 2026-12-25 (As run, step 3 of the pin composite one-rule spec): the 12-24
     // and 12-25 write-ups both called the -78 pt day (12-09) "centroid above
     // settlement". It was below: Plot 1 draws error = prox_pred - settlement
-    // as x, so a negative x is a centroid below settlement. The description said only
-    // "signed pts from settlement", so it now says which way the axis runs, and
-    // the excerpt shows the line that computes the plotted value.
+    // as x, so a negative x is a centroid below settlement. The description
+    // said only "signed pts from settlement", so it now says which way the axis
+    // runs, and the excerpt shows the lines that compute the plotted value.
     const PIN_SETTLEMENT_ERROR_LINES = [
       'prox_pred = prof_0["prox_centroid"]',
       'error = prox_pred - settlement',
@@ -2761,7 +2761,7 @@ describe('plot-analysis-prompts.ts', () => {
       );
 
       expect(py).toMatch(
-        /conf_rows\.append\(\s*\{\s*"error": error,\s*"confidence": conf,/,
+        /conf_rows\.append\(\s*\{\s*"error": error,\s*"confidence": conf,?/,
       );
       expect(py).toMatch(
         /ax\.scatter\(\s*subset\["error"\],\s*subset\["error"\]\.abs\(\),/,

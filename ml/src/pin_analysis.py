@@ -94,7 +94,9 @@ SNAPSHOT_TIMES = tuple(sorted({*CHECKPOINTS.values(), *SNAP_CASCADE}))
 # prox-centroid, and any other day the 0 DTE one. It is fixed, not the best row
 # of section 8's threshold sweep: that best is picked on the days it is scored
 # on, and when no row beats always 0 DTE it is no rule at all. 0.40 is the rule
-# the analyze prompt gives the trader (owner decision 2026-12-24).
+# api/bwb-anchor.ts uses live and the analyze prompt gave until its 2026-12-25
+# restatement, so the composite tests the rule in use (owner decision
+# 2026-12-24).
 COMPOSITE_CONC_THRESHOLD = 0.40
 
 
