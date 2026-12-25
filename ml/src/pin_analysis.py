@@ -100,6 +100,17 @@ SNAPSHOT_TIMES = tuple(sorted({*CHECKPOINTS.values(), *SNAP_CASCADE}))
 # composite tests the rule that was in use (owner decision 2026-12-24).
 COMPOSITE_CONC_THRESHOLD = 0.40
 
+# The cut-offs section 7 tries for each threshold rule, in the order it tries them.
+# Each rule picks 1 DTE when its feature is on the stated side of a cut-off, so
+# `analyze_dte_regime` loops over these and `regime_rules` lists the same rules for
+# the run's variants. A section-7 rule never read from here would go unrecorded.
+REGIME_CONC_CUTOFFS = (0.10, 0.15, 0.20, 0.25, 0.30)  # conc_0dte below a cut-off
+REGIME_MAG_RATIO_CUTOFFS = (0.5, 1.0, 2.0, 5.0, 10.0)  # mag_ratio above a cut-off
+REGIME_DISAGREE_CUTOFFS = (10, 20, 30, 50, 75)  # peak_disagree above a cut-off
+
+# Section 8's sweep: the concentration thresholds it prints a row for, lowest first.
+CONC_SWEEP_THRESHOLDS = (0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
+
 # The two seeds of a run, which main records with its research ledger run: the
 # regime tree's random_state (section 7) and the bootstrap of compare_to_price.
 REGIME_TREE_SEED = 42
@@ -2091,7 +2102,7 @@ def analyze_dte_regime(
 
     # Rule 1: Low 0 DTE concentration → 1 DTE
     if "conc_0dte" in results.columns:
-        for threshold in [0.10, 0.15, 0.20, 0.25, 0.30]:
+        for threshold in REGIME_CONC_CUTOFFS:
             pred = results["conc_0dte"].apply(
                 lambda x, t=threshold: "1dte" if x < t else "0dte"
             )
@@ -2105,7 +2116,7 @@ def analyze_dte_regime(
 
     # Rule 2: High magnitude ratio → 1 DTE
     if "mag_ratio" in results.columns:
-        for threshold in [0.5, 1.0, 2.0, 5.0, 10.0]:
+        for threshold in REGIME_MAG_RATIO_CUTOFFS:
             pred = results["mag_ratio"].apply(
                 lambda x, t=threshold: "1dte" if x > t else "0dte"
             )
@@ -2119,7 +2130,7 @@ def analyze_dte_regime(
 
     # Rule 3: High peak disagreement → 1 DTE
     if "peak_disagree" in results.columns:
-        for threshold in [10, 20, 30, 50, 75]:
+        for threshold in REGIME_DISAGREE_CUTOFFS:
             pred = results["peak_disagree"].apply(
                 lambda x, t=threshold: "1dte" if x > t else "0dte"
             )
@@ -2465,7 +2476,7 @@ def backtest_composite_strategy(
     best_thresh: float | None = None
     best_avg = baseline_0  # must beat always-0-DTE
 
-    for thresh in [0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85]:
+    for thresh in CONC_SWEEP_THRESHOLDS:
         dists = []
         switches = 0
         for _, r in results.iterrows():
@@ -3124,6 +3135,38 @@ def main() -> None:
         run_analysis(args.plot, run)
 
 
+def regime_rules() -> list[tuple[str, str, float | str]]:
+    """Section 7's 16 threshold rules in the order `analyze_dte_regime` tries them,
+    each as (feature, comparison, cut-off): the rule picks 1 DTE when the feature
+    is below (`<`), above (`>`) or equal to (`==`) the cut-off."""
+    return [
+        *(("conc_0dte", "<", cut) for cut in REGIME_CONC_CUTOFFS),
+        *(("mag_ratio", ">", cut) for cut in REGIME_MAG_RATIO_CUTOFFS),
+        *(("peak_disagree", ">", cut) for cut in REGIME_DISAGREE_CUTOFFS),
+        ("net_gamma_sign", "==", "negative"),
+    ]
+
+
+def declare_variants(run: Run) -> None:
+    """Declare every candidate the analysis scores, before it scores any (owner
+    decisions D1 and D2, 2026-12-25), in the order the sections take them: section
+    4's ten predictors, section 7's rules, then section 8's two baselines, the
+    sweep's thresholds and the composite. A candidate's own label is no variant
+    name, so each is named `<kind>-<ordinal>`, with the label in its params."""
+    for ordinal, (label, column) in enumerate(_PREDICTORS, start=1):
+        run.variant(f"predictor-{ordinal}", params={"label": label, "column": column})
+    for ordinal, (feature, comparison, cutoff) in enumerate(regime_rules(), start=1):
+        run.variant(
+            f"rule-{ordinal}",
+            params={"feature": feature, "op": comparison, "threshold": cutoff},
+        )
+    run.variant("always-0dte")
+    run.variant("always-1dte")
+    for threshold in CONC_SWEEP_THRESHOLDS:
+        run.variant(f"conc-threshold={threshold:.2f}", params={"threshold": threshold})
+    run.variant("composite", params={"conc_threshold": COMPOSITE_CONC_THRESHOLD})
+
+
 def run_analysis(with_plots: bool, run: Run) -> None:
     """The analysis `main` records as one ledger run: `with_plots` is --plot."""
     # No load gives the study dates to observe: the strike read is cut to the
@@ -3148,6 +3191,8 @@ def run_analysis(with_plots: bool, run: Run) -> None:
     if n_days < 3:
         print("Error: Need at least 3 days with strike + settlement data.")
         sys.exit(1)
+
+    declare_variants(run)
 
     # The findings are computed first: the key findings and sections 7 and 8
     # follow the verdict of the prox-centroid-vs-price comparison.

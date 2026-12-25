@@ -479,6 +479,51 @@ class TestStrikeDataByMode:
 #: with 1DTE rows does.
 PNGS = {"pin_settlement.png", "pin_time_decay.png", "pin_composite.png"}
 
+#: The candidates the run declares before it scores any (owner decision D1 and D2,
+#: 2026-12-25), in the order sections 4, 7 and 8 take them: the ten predictors, the
+#: sixteen regime rules, the two baselines and nine concentration thresholds of
+#: section 8, then its composite. Written out here, not read from the module, so a
+#: change to one of its lists shows in this test.
+PIN_VARIANTS = [
+    {"name": f"predictor-{n}", "params": {"label": label, "column": column}}
+    for n, (label, column) in enumerate(
+        [
+            ("Pos γ Peak (pin)", "pp_dist"),
+            ("Neg γ Peak (repel)", "np_dist"),
+            ("Abs γ Peak", "pg_dist"),
+            ("All-γ Centroid", "gc_dist"),
+            ("Pos-γ Centroid", "pc_dist"),
+            ("Prox-wt Centroid", "prox_dist"),
+            ("Charm-wt Centroid", "charm_dist"),
+            ("SPXW 0DTE max pain", "spxw_max_pain_dist"),
+            ("SPXW 0DTE OI pin", "spxw_oi_pin_dist"),
+            ("SPXW 0DTE OI centroid", "spxw_oi_centroid_dist"),
+        ],
+        start=1,
+    )
+]
+PIN_VARIANTS += [
+    {"name": f"rule-{n}", "params": {"feature": feature, "op": op, "threshold": cut}}
+    for n, (feature, op, cut) in enumerate(
+        [
+            *(("conc_0dte", "<", cut) for cut in (0.10, 0.15, 0.20, 0.25, 0.30)),
+            *(("mag_ratio", ">", cut) for cut in (0.5, 1.0, 2.0, 5.0, 10.0)),
+            *(("peak_disagree", ">", cut) for cut in (10, 20, 30, 50, 75)),
+            ("net_gamma_sign", "==", "negative"),
+        ],
+        start=1,
+    )
+]
+PIN_VARIANTS += [
+    {"name": "always-0dte", "params": {}},
+    {"name": "always-1dte", "params": {}},
+    *(
+        {"name": f"conc-threshold={cut:.2f}", "params": {"threshold": cut}}
+        for cut in (0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
+    ),
+    {"name": "composite", "params": {"conc_threshold": 0.40}},
+]
+
 
 class TestMainReads:
     @pytest.mark.parametrize("plot", [False, True])
@@ -489,8 +534,9 @@ class TestMainReads:
         result = run_main(pin_analysis, db, plot=plot, plot_dir=tmp_path)
 
         assert [read.mode for read in db.calls] == ["0dte", "1dte", "combined"]
-        # The run it is recorded as: one `ok` run that observed no dates, with no
-        # variants, the saved findings as metrics and, with --plot, the three plots.
+        # The run it is recorded as: one `ok` run that observed no dates, with the
+        # 38 candidates it scored, the saved findings as metrics and, with --plot, the
+        # three plots.
         assert len(declared) == 1
         start, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
         assert start["mode"] == "exploratory"
@@ -500,7 +546,8 @@ class TestMainReads:
         assert finish["status"] == "ok"
         assert finish["error"] is None
         assert finish["observed_window"] is None
-        assert finish["variants"] == []
+        assert finish["variants"] == PIN_VARIANTS
+        assert len(PIN_VARIANTS) == 38
         [(_, saved)] = result["findings"]
         assert set(finish["metrics"]) == set(saved)
         assert {kept["name"] for kept in finish["attachments"]} == (
@@ -597,6 +644,58 @@ class TestMainRecordsItsRun:
         assert finish["error"] == {"type": "SystemExit", "message": "1"}
         assert finish["metrics"] == {}
         assert finish["attachments"] == []
+        assert finish["variants"] == []  # it stopped before it scored any
+
+    def test_every_candidate_is_declared_before_the_first_is_scored(
+        self, tmp_path, ledger_store
+    ):
+        """A section that fails leaves the record naming every candidate the run
+        was to score, not only the ones before it."""
+        with (
+            patch.object(
+                pin_analysis,
+                "compute_pin_findings",
+                side_effect=RuntimeError("the first section broke"),
+            ),
+            pytest.raises(RuntimeError, match="first section broke"),
+        ):
+            run_main(
+                pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
+            )
+
+        _, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert finish["status"] == "error"
+        assert finish["variants"] == PIN_VARIANTS
+        assert finish["metrics"] == {}
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "REGIME_CONC_CUTOFFS",
+            "REGIME_MAG_RATIO_CUTOFFS",
+            "REGIME_DISAGREE_CUTOFFS",
+            "CONC_SWEEP_THRESHOLDS",
+        ],
+    )
+    def test_the_sections_score_the_lists_the_variants_are_declared_from(
+        self, name, tmp_path, monkeypatch, ledger_store
+    ):
+        """Each list is read twice in a run: by the declaration, and by the loop that
+        scores it. A loop that went back to a list of its own would read it once."""
+        reads: list[str] = []
+
+        class Counting(tuple):
+            def __iter__(self):
+                reads.append(name)
+                return super().__iter__()
+
+        monkeypatch.setattr(pin_analysis, name, Counting(getattr(pin_analysis, name)))
+
+        run_main(
+            pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
+        )
+
+        assert reads == [name, name]
 
     def test_a_read_that_fails_is_recorded_with_its_error(self, tmp_path, ledger_store):
         with (
