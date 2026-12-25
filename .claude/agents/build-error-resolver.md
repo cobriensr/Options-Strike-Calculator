@@ -31,7 +31,7 @@ If not already provided, run the gate and keep its output:
 npm run review 2>&1
 ```
 
-`review` (root `package.json`) runs these stages in order and stops at the first one that fails, so a red run shows only that stage's errors:
+`npm run review` plans its checks by area from the files that differ from `origin/main` (`npm run review -- --full` runs everything), and a chain stops at the first stage that fails, so a red run shows only that stage's errors. A full plan runs the `review:steps` script (root `package.json`), which is these stages in order:
 
 1. `node scripts/review-gate.mjs clear` (drops the commit-gate marker)
 2. `npm run type-check` (tsc for `tsconfig.json`, `tsconfig.api.json` and `tsconfig.scripts.json`)
@@ -44,6 +44,8 @@ npm run review 2>&1
 9. `node scripts/review-gate.mjs stage scripts-vitest` (prints the marker the review summary reads; not a failure source)
 10. `vitest run --config vitest.scripts.config.ts` (the `scripts/_lib` tests, with no coverage)
 11. `node scripts/review-gate.mjs seal`
+
+A smaller plan runs part of that. An `app` plan runs stages 1-6, then `scripts/gate-select.mjs` for the two Vitest stages (the tests the change reaches, and the per-file coverage floor on the changed files). A `scripts` plan runs the scripts type-check, ESLint, Prettier and every scripts test. The first output line, `review-gate: plan ...`, names the plan.
 
 To check types and lint without building or testing, run `npm run lint` (type-check, then eslint). It stops at the first failing tsconfig; run `npx eslint .` separately to see lint errors too.
 
@@ -101,7 +103,7 @@ Parse the output. Group errors by type:
 ### Build-output and coverage-floor failures
 
 - `scripts/check-build-output.mjs` (rules in `scripts/_lib/build-output.mjs`) reads `dist/` after `vite build`. It fails on an inline `<script>` (the CSP in `vercel.json` would block it), a missing entry or chunk, or a `LAZY_ONLY` library in a first-paint chunk. Fix the source the message names.
-- Coverage has two gates. `vitest run --coverage` (stage 7) fails by itself, even when every test passes, if the global thresholds or a folder glob floor in `vite.config.ts` `coverage.thresholds` is missed; the message names the glob. `scripts/check-coverage-floor.mjs` (stage 8) then fails when a single file in `coverage/lcov.info` is below `FLOORS` in `scripts/_lib/coverage-floor.mjs` (branches 50, functions 50, lines 60). Fix either with tests. Never lower a floor to make a run pass (CLAUDE.md). Neither gate sees the `scripts/_lib` tests: stage 10 runs them under `vitest.scripts.config.ts`, with no coverage, and a failure there names the test.
+- Coverage has two gates in a full run (an `app` plan applies only the per-file floor, to the changed files). `vitest run --coverage` (stage 7) fails by itself, even when every test passes, if the global thresholds or a folder glob floor in `vite.config.ts` `coverage.thresholds` is missed; the message names the glob. `scripts/check-coverage-floor.mjs` (stage 8) then fails when a single file in `coverage/lcov.info` is below `FLOORS` in `scripts/_lib/coverage-floor.mjs` (branches 50, functions 50, lines 60). Fix either with tests. Never lower a floor to make a run pass (CLAUDE.md). Neither gate sees the `scripts/_lib` tests: stage 10 runs them under `vitest.scripts.config.ts`, with no coverage, and a failure there names the test.
 
 ## Step 3 — Fix
 
@@ -119,12 +121,12 @@ These are for iterating. None of them is the finish line.
 
 ## Step 4 — Verify clean
 
-Only declare done when the full gate exits 0 after your last edit:
+Only declare done when the gate exits 0 after your last edit. Run `npm run review -- --full` instead when the brief asks for the whole-repo check:
 ```bash
 npm run review
 ```
 
-Its last stage, `node scripts/review-gate.mjs seal`, records the working tree the review passed on. `.githooks/pre-commit` then blocks a Claude Code commit whose staged files differ from that tree. So any edit after the run, even a one-line fix, needs another full `npm run review` before the work can be committed.
+Its last stage, `node scripts/review-gate.mjs seal`, records the working tree the review passed on. `.githooks/pre-commit` then blocks a Claude Code commit whose staged files differ from that tree. So any edit after the run, even a one-line fix, needs another `npm run review` before the work can be committed.
 
 The gate can wait its turn behind another session's gate. If it runs in the background, bound your poll at about 200 min, which is the 120-min wait cap plus the 75-min hold cap. While its log's last line starts with `review-gate: waiting for the gate`, poll every 3 min. A run that ends with `review-gate: gave up after waiting` or `review-gate: the chain hit the` hit a cap; it isn't a code failure, so report it to the owner as it is.
 
@@ -141,7 +143,7 @@ Errors found: [N TypeScript | M ESLint | P test failures]
 - [api/__tests__/db.test.ts] migration #200 counts: mockSql 712 → 715 (2 statements + 1 tracking INSERT), mockSql.transaction 186 → 187
 
 ### Verification
-npm run review: ✓ exit 0 (review-gate sealed)
+npm run review: ✓ exit 0 (plan app+scripts, review-gate sealed)
 
 ### Not fixed (requires architectural decision)
 - [description of any error that needs user guidance]

@@ -78,7 +78,7 @@ For a migration whose SQL is worth running for real (a backfill, a constraint, a
 4. Read `db.test.ts` to find the applied-migrations array, the expected-output list and the two call counts.
 5. Update all three places precisely.
 6. Iterate with `npx vitest run api/__tests__/db.test.ts` until the counts match.
-7. Only report done after `npm run review` exits 0 following your last edit. A file-scoped run is not the finish line. The review's last stage (`node scripts/review-gate.mjs seal`) records the tree it passed on, and `.githooks/pre-commit` blocks a Claude Code commit whose staged files differ from that tree.
+7. Only report done after `npm run review` exits 0 following your last edit. A file-scoped run is not the finish line. The review plans by area: a migration is an `app` change, so it type-checks, lints, builds and runs the tests that reach `db-migrations.ts`, `db.test.ts` among them. The review's last stage (`node scripts/review-gate.mjs seal`) records the tree it passed on, and `.githooks/pre-commit` blocks a Claude Code commit whose staged files differ from that tree.
    - The gate can wait its turn behind another session's gate. If it runs in the background, bound your poll at about 200 min (the 120-min wait cap plus the 75-min hold cap). While its log's last line starts with `review-gate: waiting for the gate`, poll every 3 min.
 
 ## Common mistakes to catch

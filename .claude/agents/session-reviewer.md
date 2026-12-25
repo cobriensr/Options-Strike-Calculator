@@ -41,7 +41,7 @@ Scan for these signals, in priority order:
 ### 2. Pattern violations (high priority)
 - Code committed that violates project patterns (e.g., `console.log` in `api/`, `run()` instead of `statements()` in migrations, unconditional polling in hooks)
 - Tests skipped or not written for new code
-- `npm run review` not run before committing
+- `npm run review` not run before committing code or config (a commit of only Python, docs or `.github` files needs no seal, except a `guarded` file such as `.github/workflows/ci.yml` or `scripts/README.md`)
 - `initDb()` touched instead of `migrateDb()`
 
 ### 3. Frustration signals (medium priority)
