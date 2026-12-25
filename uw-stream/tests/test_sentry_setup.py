@@ -1033,7 +1033,7 @@ def _fail(throttle: ThrottledCapture, *, site="flush", handler="gex", context=No
 
 
 class TestThrottledCapture:
-    def test_it_sends_the_first_ten_and_counts_the_rest(self, captured_exceptions):
+    def test_throttled_capture_sends_the_first_ten_and_counts_the_rest(self, captured_exceptions):
         throttle = ThrottledCapture()
 
         results = [_fail(throttle) for _ in range(100)]
@@ -1092,7 +1092,7 @@ class TestThrottledCapture:
         assert _fail(throttle, handler="a") is True
         assert _fail(throttle, handler="b") is False
 
-    def test_keys_are_per_site_and_handler(self, captured_exceptions):
+    def test_throttled_capture_keys_are_per_site_and_handler(self, captured_exceptions):
         throttle = ThrottledCapture()
 
         same_site = [_fail(throttle, handler=name) for name in ("a", "b") for _ in range(20)]
@@ -1152,6 +1152,26 @@ class TestThrottledCapture:
             "sample": "payload",
             "failures_not_sent": 0,
         }
+
+    def test_a_callable_context_that_raises_leaves_the_throttle_as_it_was(
+        self, captured_exceptions
+    ):
+        throttle = ThrottledCapture()
+        for _ in range(12):  # ten sent, two held back
+            _fail(throttle)
+        captured_exceptions.advance(CAPTURE_THROTTLE_S)  # the next call opens a new window
+
+        def broken() -> dict[str, str]:
+            raise ValueError("cannot build the sample")
+
+        with pytest.raises(ValueError, match="cannot build the sample"):
+            _fail(throttle, context=broken)
+
+        assert len(captured_exceptions.events) == 10  # the raising call sent nothing
+        results = [_fail(throttle) for _ in range(10)]
+        assert results == [True] * 10  # and it did not use one of the window's ten sends
+        # the two held back are still owed: the first send after the raise carries them
+        assert captured_exceptions.failures_not_sent == [0] * 10 + [2] + [0] * 9
 
     def test_capture_throttle_window_matches_the_malformed_log_window(self):
         assert CAPTURE_THROTTLE_S == MALFORMED_PAYLOAD_LOG_INTERVAL_S

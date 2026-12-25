@@ -338,7 +338,8 @@ class ThrottledCapture:
         """Send ``exc`` unless this key's window has used its sends; return whether it was sent.
 
         ``context`` may be a callable: it is called only for a send, so a failure held back
-        never pays for building it (``str(payload)``).
+        never pays for building it (``str(payload)``). One that raises propagates, and
+        leaves the counts as they were.
         """
         now = time.monotonic()
         key = (site, handler)
@@ -351,13 +352,16 @@ class ThrottledCapture:
         if window.sends >= CAPTURE_THROTTLE_SENDS:
             window.not_sent += 1
             return False
+        # Build the context before the counters move: a callable that raises (it
+        # propagates, as ``str(payload)`` did at the call site) then neither spends a send
+        # nor loses the count held back.
+        base_context = context() if callable(context) else (context or {})
         window.sends += 1
         held_back, window.not_sent = window.not_sent, 0
-        sent = context() if callable(context) else (context or {})
         capture_exception(
             exc,
             tags=tags,
-            context={**sent, "failures_not_sent": held_back},
+            context={**base_context, "failures_not_sent": held_back},
         )
         return True
 
