@@ -351,6 +351,8 @@ def test_top_level_names_are_modules_and_packages(tmp_path: Path):
 
 
 # The folders of the image, besides nightly/src, that PYTHONPATH reaches and IMAGE_FILES fills.
+# The shadowing check below scans the same folders as they stand in the repo, so a folder added
+# here is covered by both checks.
 IMAGE_IMPORT_FOLDERS: tuple[str, ...] = ("scripts", "ml/src")
 
 
@@ -415,9 +417,9 @@ def test_no_nightly_module_is_shadowed_in_the_test_layout():
     # while the image, which copies twenty-eight files, stays fine.
     nightly = _top_level_names(NIGHTLY_SRC)
     shadowed = {
-        f"{directory.relative_to(REPO_ROOT).as_posix()}/{name}"
-        for directory in (REPO_ROOT / "scripts", REPO_ROOT / "ml" / "src")
-        for name in nightly & _top_level_names(directory)
+        f"{folder}/{name}"
+        for folder in IMAGE_IMPORT_FOLDERS
+        for name in nightly & _top_level_names(REPO_ROOT / folder)
     }
 
     assert not shadowed, f"a nightly/src module name also exists in the test layout: {shadowed}"
