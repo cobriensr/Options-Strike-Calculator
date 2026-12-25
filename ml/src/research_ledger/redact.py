@@ -12,7 +12,8 @@ real records (owner decision 10, 2026-12-22; the spec,
    (or an app name there that the owner ruled public: `APP_URL` and `SENTRY_ORG`),
    or a tool family (`ALLOWED_PREFIXES`) name with none of `SECRET_NAME_WORDS` in
    it. Without this, `GITHUB_SHA` would blank `git.head` in CI. The ledger's own
-   two child-run variables (`_LEDGER_NAMES`) are non-secret too.
+   parent-run variable is non-secret too, while it holds a run id
+   (`_is_non_secret`).
 2. A non-secret name holds the same value. The hostname sits in `COMPUTERNAME`
    and in `USERDOMAIN_ROAMINGPROFILE`; `production` sits in
    `RAILWAY_ENVIRONMENT_NAME`. Another variable that happens to hold it is not
@@ -117,19 +118,21 @@ def _shown_name(name: str) -> str:
     return name if _SHOWN_NAME_RE.fullmatch(name) else "UNNAMED"
 
 
-# The two variables the nightly hands a child run: its parent's run id and the path of the summary
-# file it writes back. Neither is a secret, and the child writes the run id into its summary as
-# `parent_id`, so a value the scan took for a secret would blank that field and the parent would
-# refuse the summary. Not in `ALLOWED_NAMES`, the owner-approved set of outside names.
-_LEDGER_NAMES: frozenset[str] = frozenset(
-    (constants.PARENT_RUN_ENV, constants.CHILD_SUMMARY_ENV)
-)
+def _is_non_secret(name: str, value: str) -> bool:
+    """Whether the variable `name`, holding `value`, is no secret by its name.
 
-
-def _is_non_secret(name: str) -> bool:
+    The ledger's own variable for the parent's run id counts only while it holds a
+    run id (`constants.RUN_ID_RE`): the nightly hands it to a child run, which writes
+    it into its summary as `parent_id`, so a scan that took it for a secret would blank
+    that field and the parent would refuse the summary. A secret set under the name is
+    still a secret. It is not in `ALLOWED_NAMES`, the owner-approved set of outside
+    names. The path of the summary file needs no exemption: the summary never holds it.
+    """
     upper = name.upper()
-    if upper in ALLOWED_NAMES or upper in _LEDGER_NAMES:
+    if upper in ALLOWED_NAMES:
         return True
+    if upper == constants.PARENT_RUN_ENV:
+        return constants.RUN_ID_RE.fullmatch(value) is not None
     return upper.startswith(ALLOWED_PREFIXES) and not any(
         word in upper for word in SECRET_NAME_WORDS
     )
@@ -147,7 +150,8 @@ def _host_of(value: str) -> str | None:
     must hide), no port, no user or password, and no name without a dot, since
     `postgres` or `db` would blank every `postgresql` and `db` of a record. The
     value is read by hand, not with `urlsplit`: it raises on a bracket and quotes
-    the URL in its message.
+    the URL in its message. A URL whose password holds an unescaped `/`, `?` or `#`
+    yields no host: libpq rejects such a URL, so no driver connects with it.
     """
     start = _URL_START_RE.match(value)
     if start is None:
@@ -170,7 +174,7 @@ def _secrets_of(pairs: Sequence[tuple[str, str]]) -> dict[str, str]:
     """The secret values among `(name, value)` pairs, each mapped to its variable's
     name; for each URL-shaped one, its host too (`_host_of`), under the same name.
     A host that a non-secret value holds, as `APP_URL` holds the app's, is left."""
-    non_secret_values = {value for name, value in pairs if _is_non_secret(name)}
+    non_secret_values = {value for name, value in pairs if _is_non_secret(name, value)}
     named: dict[str, str] = {}
 
     def hold(text: str, name: str) -> None:
@@ -181,7 +185,7 @@ def _secrets_of(pairs: Sequence[tuple[str, str]]) -> dict[str, str]:
     for name, value in pairs:
         if len(value) < constants.REDACTION_MIN_LENGTH:
             continue
-        if _is_non_secret(name) or value in non_secret_values:
+        if _is_non_secret(name, value) or value in non_secret_values:
             continue
         hold(value, name)
         host = _host_of(value)

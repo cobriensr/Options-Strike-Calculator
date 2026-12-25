@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import socket
+import stat
 import subprocess
 import sys
 import types
@@ -524,7 +525,11 @@ def unregistered_run(entry: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         return run_block(UNREGISTERED)
     if entry == "scheduled_run":
         return scheduled_run(
-            UNREGISTERED, argv=["nightly.py"], params={}, attach_root=tmp_path
+            UNREGISTERED,
+            argv=["nightly.py"],
+            params={},
+            attach_root=tmp_path,
+            child_environ={},
         )
     monkeypatch.setenv(constants.PARENT_RUN_ENV, "not a run id")
     monkeypatch.setenv(constants.CHILD_SUMMARY_ENV, str(tmp_path / "child.json"))
@@ -4855,6 +4860,7 @@ def scheduled_block(root: Path, **overrides: Any):
         "argv": ["nightly.py", "report"],
         "params": {},
         "attach_root": root,
+        "child_environ": {},
     }
     kwargs.update(overrides)
     return scheduled_run(STUDY, **kwargs)
@@ -5295,6 +5301,65 @@ def test_a_summary_that_is_a_folder_is_invalid_but_a_missing_one_is_not(fake, tm
     assert tmp_path.name not in error["message"]
 
 
+def test_a_summary_that_is_not_a_regular_file_is_refused_before_it_is_wrapped(
+    fake, tmp_path, monkeypatch
+):
+    """The kind of file is read off the raw descriptor, before `os.fdopen` wraps it: on Linux a
+    folder opens, and wrapping one raises `IsADirectoryError`, which leaks the descriptor and
+    words the refusal as a read error. Windows will not open a folder, so the descriptor here
+    is a real file's, made to report one."""
+    summary = put(tmp_path / "ledger-child.json", b"{}")
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+
+    def open_spy(path, *args, **kwargs):
+        descriptor = real_open(path, *args, **kwargs)
+        if Path(path) == summary:
+            opened.append(descriptor)
+        return descriptor
+
+    def close_spy(descriptor):
+        if (
+            opened
+        ):  # the run's own subprocesses close descriptors before the summary opens
+            closed.append(descriptor)
+        real_close(descriptor)
+
+    def fstat_as_a_folder(descriptor):
+        reported = real_fstat(descriptor)
+        if descriptor not in opened:
+            return reported
+        return os.stat_result((stat.S_IFDIR | 0o755, *tuple(reported)[1:10]))
+
+    def wrapped(*args, **kwargs):
+        raise AssertionError("the descriptor was wrapped before its kind was checked")
+
+    monkeypatch.setattr(os, "open", open_spy)
+    monkeypatch.setattr(os, "close", close_spy)
+    monkeypatch.setattr(os, "fstat", fstat_as_a_folder)
+    monkeypatch.setattr(os, "fdopen", wrapped)
+
+    error = adopt_error(fake, tmp_path, summary)
+
+    assert error == {
+        "type": "ChildSummaryInvalid",
+        "message": "the child summary is not a regular file",
+    }
+    assert len(opened) == 1
+    assert closed[:1] == opened  # the first close after the open is the refusal's own
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows will not open a folder")
+def test_a_summary_that_is_a_folder_is_refused_as_not_a_regular_file(fake, tmp_path):
+    error = adopt_error(fake, tmp_path, tmp_path)
+
+    assert error == {
+        "type": "ChildSummaryInvalid",
+        "message": "the child summary is not a regular file",
+    }
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe needs POSIX")
 def test_a_summary_that_is_a_named_pipe_is_refused_without_waiting_for_a_writer(
     fake, tmp_path
@@ -5323,9 +5388,7 @@ def test_a_summary_that_is_a_link_is_not_followed(fake, tmp_path):
     assert finish_of(fake)["variants"] == []  # nothing of the real file was merged
 
 
-def test_a_summary_of_exactly_the_cap_is_read_and_one_byte_more_is_refused(
-    fake, tmp_path, parent_run, monkeypatch
-):
+def test_a_summary_of_exactly_the_cap_is_read(fake, tmp_path, parent_run, monkeypatch):
     content = json.dumps(valid_summary()).encode()
     summary = write_summary(tmp_path / "ledger-child.json", content)
     monkeypatch.setattr(constants, "SUMMARY_MAX_BYTES", len(content))
@@ -5820,6 +5883,7 @@ def test_scheduled_run_refuses_bad_input_before_anything_else_runs(
         "argv": ["python", "run.py"],
         "params": {},
         "attach_root": tmp_path,
+        "child_environ": {},
         **overrides,
     }
     study = kwargs.pop("study", STUDY)
@@ -5829,6 +5893,18 @@ def test_scheduled_run_refuses_bad_input_before_anything_else_runs(
         ran.append(True)
 
     assert ran == []
+    assert fake.calls == []
+    assert current_mode() is None
+
+
+def test_a_scheduled_run_without_the_childs_environment_is_refused(fake, tmp_path):
+    """No default: a caller that forgot to say what its child's environment holds would
+    silently lose the redaction of the child's own secrets."""
+    with pytest.raises(TypeError, match="child_environ"):
+        scheduled_run(
+            STUDY, argv=["nightly.py", "report"], params={}, attach_root=tmp_path
+        )
+
     assert fake.calls == []
     assert current_mode() is None
 

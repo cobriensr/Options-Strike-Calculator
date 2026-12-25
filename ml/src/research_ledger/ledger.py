@@ -911,9 +911,19 @@ def _read_summary(path: Path) -> bytes:
     for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):  # not on every platform
         flags |= getattr(os, name, 0)
     cap = constants.SUMMARY_MAX_BYTES
-    with os.fdopen(os.open(path, flags), "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+    descriptor = os.open(path, flags)
+    try:
+        # The kind is read off the raw descriptor, before `os.fdopen` wraps it: on Linux
+        # a folder opens, and wrapping one raises, which would leave the descriptor open
+        # and word the refusal as a read error.
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError("is not a regular file")
+        handle = os.fdopen(descriptor, "rb")
+    except BaseException:
+        with suppress(OSError):  # the failure that matters is the one raised
+            os.close(descriptor)
+        raise
+    with handle:  # owns the descriptor from here
         raw = handle.read(cap + 1)
     if len(raw) > cap:
         raise ValueError(f"is larger than {cap} bytes")
@@ -1825,7 +1835,7 @@ def scheduled_run(
     argv: Sequence[str],
     params: Mapping[str, Any],
     attach_root: Path,
-    child_environ: Mapping[str, str] | None = None,
+    child_environ: Mapping[str, str],
 ) -> Iterator[Run]:
     """Record a nightly step the parent runs as a child process, in mode `scheduled`.
 
@@ -1836,7 +1846,9 @@ def scheduled_run(
     parent gives the child: the secrets it holds that the parent's own does not
     (a direct database URL beside the parent's pooled one) are redacted from the
     record and refused in an attachment, as the parent's are, and the parent's
-    `os.environ` is not changed. Everything else is as in `research_run`.
+    `os.environ` is not changed. It has no default: a caller that forgot it would
+    lose that redaction without a sign (pass `{}` for a child with no variables of
+    its own). Everything else is as in `research_run`.
     """
     _refuse_nested()
     slug = _checked_slug(study)
