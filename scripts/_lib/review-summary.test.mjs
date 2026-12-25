@@ -2553,6 +2553,19 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
       expect(prefixed).not.toBe(log);
       expect(summarizeReviewLog(prefixed)).toEqual(summarizeReviewLog(log));
     });
+
+    it('settles a last waiting line that gives a place in line, and keeps the place in its note', () => {
+      const placed = log.replace(
+        'review-gate: waiting for the gate in F:/work/repo-b (pid 7312, running 0 min)',
+        'review-gate: waiting for the gate in F:/work/repo-b (pid 7312, running 0 min); place 2 of 3 in line',
+      );
+      expect(placed).not.toBe(log);
+
+      expect(statusesOf(placed)).toEqual(expectedStatuses(9, false));
+      expect(summarizeReviewLog(placed).lines[0]).toBe(
+        'gate lock           pass  waited for the gate in F:/work/repo-b (pid 7312, running 0 min); place 2 of 3 in line',
+      );
+    });
   });
 
   describe('a run still waiting when the log ends', () => {

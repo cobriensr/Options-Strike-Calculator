@@ -11,8 +11,10 @@
  *
  * The holder also keeps the line of waiting gates, oldest first: a gate that
  * sends it a ticket (when it queued, its pid) is told its place, and told
- * again whenever the line moves. Spec:
- * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 1 and 3.
+ * again whenever the line moves. When the holder goes, the gate in first
+ * place takes the lock at once and the others hold back for a few seconds,
+ * so the gates take their turns in the order they queued. Spec:
+ * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 1–5.
  *
  * Node builtins only: .githooks/pre-commit loads scripts/review-gate.mjs in
  * worktrees that have no node_modules.
@@ -34,11 +36,21 @@ export const FALLBACK_MS = 15_000;
 
 /**
  * How long a holder gets to send its identifying line, from the waiter's
- * connect. A holder that is slow (a loaded machine) is named when its line
- * does arrive; this only bounds the "waiting for the gate" line that would
+ * connect, and a holder that keeps a line the waiter's place as well. A holder
+ * that is slow (a loaded machine) is named when its line does arrive; this
+ * only bounds the wait for the first "waiting for the gate" line, which would
  * otherwise never print.
  */
 export const HANDSHAKE_MS = 2_000;
+
+/**
+ * How long a waiter that was not first in line holds back when its holder
+ * goes, so that the first one takes the lock: it connects in that time, and
+ * never listens. Long enough for the first one's listen plus a few RETRY_MS
+ * rounds on a loaded box; short enough that a first place that has died costs
+ * only seconds on a handover that follows minutes of hold.
+ */
+export const HANDOVER_GRACE_MS = 5_000;
 
 /**
  * The pause before a waiter tries again after a connect found nothing there,
@@ -83,14 +95,20 @@ const MINUTE_MS = 60_000;
  *   Who holds the lock: the runner's pid, the worktree it runs in, and when
  *   it took the lock (epoch ms).
  *
+ * @typedef {{ k: number, n: number }} GatePlace
+ *   A waiting gate's place in its holder's line: k of n, first place 1.
+ *
  * @typedef {{
  *   holder: GateHolder | null,
  *   runningMin: number | null,
+ *   place: GatePlace | null,
  *   line: string,
  * }} GateWait
  *   What `onWait` gets. `holder` is null when the holder did not identify
- *   itself (no line, a cut-short one, or one that is not ours); `line` is the
- *   text to print.
+ *   itself (no line, a cut-short one, or one that is not ours). `place` is null
+ *   while the holder has told this gate none: it keeps no line, it has not
+ *   ranked the gate yet, or the gate is between holders. `line` is the text to
+ *   print, with `; place k of n in line` at its end while a place is known.
  */
 
 /**
@@ -142,10 +160,11 @@ function warn(message) {
 /**
  * The holder's line, or null for anything else: not JSON, not an object, or
  * the wrong fields. The line comes from another process, so nothing in it is
- * trusted until it has the shape.
+ * trusted until it has the shape. `queue` is whether the holder keeps a line
+ * of waiting gates: its line's `queue` is this protocol's QUEUE_VERSION.
  *
  * @param {string} text
- * @returns {GateHolder | null}
+ * @returns {{ holder: GateHolder, queue: boolean } | null}
  */
 function parseHolder(text) {
   let data;
@@ -159,7 +178,32 @@ function parseHolder(text) {
   if (!Number.isInteger(pid)) return null;
   if (typeof worktree !== 'string') return null;
   if (!Number.isFinite(startedAt)) return null;
-  return { pid, worktree, startedAt };
+  return {
+    holder: { pid, worktree, startedAt },
+    queue: data.queue === QUEUE_VERSION,
+  };
+}
+
+/**
+ * A place line from the holder, `{"place":k,"of":n}`, checked: whole numbers
+ * with 1 ≤ k ≤ n, or null for anything else, so a waiter never shows a place
+ * it was not validly told.
+ *
+ * @param {string} text
+ * @returns {GatePlace | null}
+ */
+function parsePlace(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (data === null || typeof data !== 'object') return null;
+  const { place: k, of: n } = data;
+  if (!Number.isInteger(k) || !Number.isInteger(n)) return null;
+  if (k < 1 || k > n) return null;
+  return { k, n };
 }
 
 /** Whole minutes the holder has been running, never negative. */
@@ -181,8 +225,20 @@ function sameHolder(a, b) {
   );
 }
 
+/** `place 2 of 3 in line`. */
+function describePlace(place) {
+  return `place ${place.k} of ${place.n} in line`;
+}
+
+/** Whether `a` and `b` are the same place, or both none. */
+function samePlace(a, b) {
+  if (a === null || b === null) return a === b;
+  return a.k === b.k && a.n === b.n;
+}
+
 /**
- * Take the lock, waiting for it if another gate holds it.
+ * Take the lock, waiting for it if another gate holds it, in the order the
+ * gates queued.
  *
  * Resolves to `{ release }` once this process listens on the pipe. Rejects
  * after WAIT_CAP_MS of waiting. A waiter is always in one of three states, and
@@ -197,8 +253,31 @@ function sameHolder(a, b) {
  *   hangs up before it speaks is an unknown holder (same pause). Any other
  *   error is warned about and retried at the next fallback tick.
  * - waiting: the connection is open and the holder is named. Its socket
- *   closing sends the waiter straight to trying; the fallback tick sends it
- *   there too, and that never opens a second connection.
+ *   closing is the waiter's turn (below); the fallback tick sends it to
+ *   trying, and that never opens a second connection.
+ *
+ * The line (spec: docs/superpowers/specs/2026-12-23-gate-first-come-design.md,
+ * Design 2, 4, 5 and 9):
+ *
+ * - The ticket. A holder whose line has `queue` keeps a line of waiting gates.
+ *   The waiter sends it one ticket per connection: when this call was made
+ *   (the same for every holder it meets) and its pid. The holder tells it its
+ *   place, and tells it again whenever the line moves. A holder without
+ *   `queue` cannot read a ticket and is sent none.
+ * - The waiting line. A connection's first one waits for the place, or for
+ *   HANDSHAKE_MS, whichever comes first (a holder without `queue` is shown at
+ *   once), and a place that moves prints again. A line that would say just
+ *   what the last one said is not printed twice.
+ * - The turn. When the holder's connection closes, the waiter drops its place,
+ *   since a place from one holder never counts for the next, and its progress
+ *   lines. With the go-ahead (it was first in line, or its holder kept no line
+ *   or never said who it was) it tries `listen` at once. Any other waiter
+ *   holds back for HANDOVER_GRACE_MS: every attempt connects and none
+ *   listens, the fallback tick's included, so the first in line takes the
+ *   name. A connection that opens ends the hold-back, because someone holds
+ *   the name, and the waiter waits on it. The grace running out means the
+ *   first in line is gone, and the waiters left race for the name.
+ * - A gate that stops loses its place: its ticket goes with its process.
  *
  * The lock rules (R6):
  *
@@ -219,12 +298,15 @@ function sameHolder(a, b) {
  *   holder: { worktree: string },
  *   onWait: (wait: GateWait) => void,
  * }} options `onWait` is called when the holder is first known (or found to be
- *   unknown) and every PROGRESS_MS after, and again when a different gate takes
- *   over. `holder.worktree` is what this process tells its own waiters.
+ *   unknown) and every PROGRESS_MS after, and again when this gate's place
+ *   moves or a different gate takes over. `holder.worktree` is what this
+ *   process tells its own waiters.
  * @returns {Promise<{ release: () => Promise<void> }>}
  */
 export function acquireGateLock({ pipeName, holder, onWait }) {
   return new Promise((resolve, reject) => {
+    /** When this gate queued: its ticket, the same for every holder. */
+    const queuedAt = Date.now();
     /** 'idle' | 'trying' | 'connecting' */
     let phase = 'idle';
     let done = false;
@@ -232,8 +314,15 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
     let client = null;
     /** Whether `client` has delivered its line, or the wait for it ran out. */
     let handshaken = false;
-    /** The holder as last read; null while unknown. */
+    /** The holder as last shown; null while unknown. */
     let known = null;
+    /**
+     * This gate's place in the line of the holder it is connected to, as last
+     * told; null while it has none.
+     */
+    let place = null;
+    /** The place the last waiting line showed, for `announce`. */
+    let shownPlace = null;
     /** Whether anything has been shown yet, for `announce`. */
     let announced = false;
     /**
@@ -242,15 +331,22 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
      */
     let lastRetried;
     /**
-     * Refused connects in a row. A listen or connect that fails some other way
-     * starts the count again. (A connection that opens needs no reset: it
-     * always announces, after which `announce` does nothing more.)
+     * Refused connects in a row. A listen or connect that fails some other way,
+     * or a connection that opens, starts the count again; a refusal during a
+     * hold-back does not count.
      */
     let refusals = 0;
+    /**
+     * Whether this gate is holding back after a handover it was not first in
+     * line for: every attempt connects, and none listens.
+     */
+    let holdingBack = false;
     let fallbackTimer;
     let retryTimer;
+    /** The progress lines' interval; undefined while they are stopped. */
     let progressTimer;
     let handshakeTimer;
+    let holdBackTimer;
     let capTimer;
 
     function teardown() {
@@ -258,28 +354,67 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
       clearTimeout(retryTimer);
       clearInterval(progressTimer);
       clearTimeout(handshakeTimer);
+      clearTimeout(holdBackTimer);
       clearTimeout(capTimer);
       client?.destroy();
       client = null;
     }
 
     function printWait() {
+      shownPlace = place;
+      const where = place === null ? '' : `; ${describePlace(place)}`;
       onWait({
         holder: known,
         runningMin: known === null ? null : minutesRunning(known),
-        line: `review-gate: waiting for the gate ${describeHolder(known)}`,
+        place,
+        line: `review-gate: waiting for the gate ${describeHolder(known)}${where}`,
       });
     }
 
-    /** Show the holder now, and every PROGRESS_MS, when it is a new one. */
-    function announce(next) {
-      const changed = !announced || !sameHolder(known, next);
-      known = next;
-      announced = true;
-      if (!changed) return;
-      printWait();
+    function restartProgress() {
       clearInterval(progressTimer);
       progressTimer = setInterval(printWait, PROGRESS_MS);
+    }
+
+    function stopProgress() {
+      clearInterval(progressTimer);
+      progressTimer = undefined;
+    }
+
+    /**
+     * Show `next` as the holder, with this gate's place as it is now: print
+     * it when it says something new (the first line, another holder, another
+     * place), and every PROGRESS_MS from then on. A line that would say what
+     * the last one said is not printed again, or a holder that hangs up and
+     * is connected to again, four times a second, would fill the log.
+     */
+    function announce(next) {
+      const changed =
+        !announced || !sameHolder(known, next) || !samePlace(shownPlace, place);
+      known = next;
+      announced = true;
+      if (changed) printWait();
+      // A connection that closed stopped the progress lines: start them again.
+      if (changed || progressTimer === undefined) restartProgress();
+    }
+
+    /**
+     * Hold back for HANDOVER_GRACE_MS from now, so the gate in first place
+     * takes the name. When the grace runs out with no connection opened, the
+     * first in line is gone, and the gates left race for the name.
+     */
+    function startHoldBack() {
+      holdingBack = true;
+      clearTimeout(holdBackTimer);
+      holdBackTimer = setTimeout(() => {
+        holdingBack = false;
+        tryListen();
+      }, HANDOVER_GRACE_MS);
+    }
+
+    function endHoldBack() {
+      holdingBack = false;
+      clearTimeout(holdBackTimer);
     }
 
     function retrySoon() {
@@ -291,11 +426,12 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
     function onCap() {
       done = true;
       const waited = WAIT_CAP_MS / MINUTE_MS;
+      const where = place === null ? '' : ` (${describePlace(place)})`;
       teardown();
       reject(
         new Error(
           `review-gate: gave up after waiting ${waited} min for the gate ` +
-            `${describeHolder(known)}. The hold cap ends a hung holder at ` +
+            `${describeHolder(known)}${where}. The hold cap ends a hung holder at ` +
             `${HOLD_CAP_MS / MINUTE_MS} min, so a long wait is queue, not a hang. ` +
             `Do not stop another session's process; report to the owner.`,
         ),
@@ -304,8 +440,15 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
 
     function tryListen() {
       if (done || phase !== 'idle') return;
-      phase = 'trying';
       clearTimeout(retryTimer);
+      if (holdingBack) {
+        // Connect, never listen: the first in line is taking the name. A
+        // connect still pending (its wait for a line ran out) is waited on,
+        // not doubled.
+        if (client === null) connectToHolder();
+        return;
+      }
+      phase = 'trying';
       const server = net.createServer();
       const onError = (err) => {
         if (done) return;
@@ -343,45 +486,116 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
       phase = 'connecting';
       handshaken = false;
       let connected = false;
+      /** Whether the holder's line has been read. */
       let lineSeen = false;
+      /** Whether this connection is still read (a holder that keeps a line). */
+      let reading = true;
+      /** The holder this connection's line named; null until it did. */
+      let lineHolder = null;
+      /** Whether that line said the holder keeps a line of waiting gates. */
+      let keepsLine = false;
+      /** Whether this connection has shown its first waiting line. */
+      let firstShown = false;
       let text = '';
       const socket = net.connect(pipeName);
       client = socket;
       socket.setEncoding('utf8');
 
-      const finish = (holderLine) => {
-        if (done || socket !== client || handshaken) return;
-        handshaken = true;
-        phase = 'idle';
+      const current = () => !done && socket === client;
+
+      /** This connection's first waiting line: its holder, and any place. */
+      const showFirst = () => {
+        firstShown = true;
         clearTimeout(handshakeTimer);
-        announce(holderLine);
+        announce(lineHolder);
       };
-      handshakeTimer = setTimeout(() => finish(null), HANDSHAKE_MS);
+      handshakeTimer = setTimeout(() => {
+        if (!current() || firstShown) return;
+        // No line in time, or a line but no place: show what is known.
+        if (!handshaken) {
+          handshaken = true;
+          phase = 'idle';
+        }
+        showFirst();
+      }, HANDSHAKE_MS);
+
+      /** The holder's line: who it is, and whether it keeps a line. */
+      const readHolderLine = (lineText) => {
+        lineSeen = true;
+        const parsed = lineText === null ? null : parseHolder(lineText);
+        lineHolder = parsed === null ? null : parsed.holder;
+        keepsLine = parsed !== null && parsed.queue;
+        // Only a holder that keeps a line has more to say: places.
+        if (!keepsLine) reading = false;
+        if (handshaken) {
+          // Late: the wait for the line ran out and it was shown as unknown.
+          if (lineHolder !== null) announce(lineHolder);
+        } else {
+          handshaken = true;
+          phase = 'idle';
+          // No place will come from a holder that keeps no line.
+          if (!keepsLine) showFirst();
+        }
+        if (keepsLine) {
+          socket.write(`${JSON.stringify({ queuedAt, pid: process.pid })}\n`);
+        }
+      };
+
+      /**
+       * A place line. Before the first waiting line, it goes in that line;
+       * after it, a place that moves is a line of its own.
+       */
+      const readPlaceLine = (lineText) => {
+        const told = parsePlace(lineText);
+        if (told === null) return;
+        if (!firstShown) {
+          place = told;
+          showFirst();
+        } else if (!samePlace(place, told)) {
+          place = told;
+          printWait();
+          restartProgress();
+        }
+      };
 
       socket.once('connect', () => {
         connected = true;
+        refusals = 0;
+        // Someone holds the name, the first in line or a newcomer: wait on it.
+        endHoldBack();
       });
       socket.on('data', (chunk) => {
-        if (lineSeen || done || socket !== client) return;
+        if (!reading || !current()) return;
         text += chunk;
-        const end = text.indexOf('\n');
-        if (end === -1 && text.length <= MAX_LINE_LENGTH) return;
-        lineSeen = true;
-        const holderLine = end === -1 ? null : parseHolder(text.slice(0, end));
-        if (!handshaken) {
-          finish(holderLine);
-        } else if (holderLine !== null) {
-          // Late: the wait for the line ended and it was shown as unknown.
-          announce(holderLine);
+        let end = text.indexOf('\n');
+        while (end !== -1) {
+          const lineText = text.slice(0, end);
+          text = text.slice(end + 1);
+          if (lineSeen) readPlaceLine(lineText);
+          else readHolderLine(lineText);
+          if (!reading) return;
+          end = text.indexOf('\n');
         }
+        if (text.length <= MAX_LINE_LENGTH) return;
+        // Longer than any line of ours: not ours. Read no more from it.
+        reading = false;
+        if (lineSeen) place = null;
+        else readHolderLine(null);
       });
 
       const gone = (err) => {
-        if (done || socket !== client) return;
+        if (!current()) return;
         client = null;
         clearTimeout(handshakeTimer);
         if (handshaken) {
-          // The holder released, or died: take its place if we can, at once.
+          // The holder released, or died. Its place goes with it, and nothing
+          // prints until the next connection's first line.
+          const first = place !== null && place.k === 1;
+          place = null;
+          stopProgress();
+          // First in its line, or a holder that kept none: take its place if
+          // we can, at once. Anyone else in a line holds back.
+          if (keepsLine && !first) startHoldBack();
           // A holder that is still there to connect to after it hung up (not
           // a real gate, which never comes back) is retried after a pause the
           // second time, or the two would loop with nothing between them.
@@ -397,8 +611,13 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
         if (!connected && err !== undefined) {
           const code = codeOf(err);
           if (code === 'ENOENT' || code === 'ECONNREFUSED') {
-            refusals += 1;
-            if (refusals >= REFUSALS_BEFORE_ANNOUNCING) announce(known);
+            // In a hold-back nobody holds the name yet: that is expected, not
+            // a name that answers nobody (which would name the holder that
+            // just left).
+            if (!holdingBack) {
+              refusals += 1;
+              if (refusals >= REFUSALS_BEFORE_ANNOUNCING) announce(known);
+            }
             retrySoon();
             return;
           }

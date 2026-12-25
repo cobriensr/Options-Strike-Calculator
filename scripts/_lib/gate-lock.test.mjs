@@ -22,6 +22,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FALLBACK_MS,
+  HANDOVER_GRACE_MS,
   HANDSHAKE_MS,
   HOLD_CAP_MS,
   MAX_LINE_LENGTH,
@@ -99,27 +100,41 @@ function soon(promise, what) {
   );
 }
 
-/** The calls to an `onWait`, and a promise for the nth one. */
+/**
+ * The calls to an `onWait`: a promise for the nth one, or for the first moment
+ * the calls so far meet a test (`until`, named `what` if it never comes).
+ */
 function recorder() {
   const calls = [];
   let waiting = [];
+  const until = (met, what) => {
+    if (met(calls)) return Promise.resolve();
+    return soon(new Promise((resolve) => waiting.push({ met, resolve })), what);
+  };
   return {
     calls,
     onWait(info) {
       calls.push(info);
       waiting = waiting.filter((entry) => {
-        if (calls.length < entry.count) return true;
+        if (!entry.met(calls)) return true;
         entry.resolve();
         return false;
       });
     },
-    reach(count) {
-      if (calls.length >= count) return Promise.resolve();
-      return soon(
-        new Promise((resolve) => waiting.push({ count, resolve })),
-        `waiting line ${count}`,
-      );
-    },
+    reach: (count) =>
+      until((all) => all.length >= count, `waiting line ${count}`),
+    until,
+  };
+}
+
+/**
+ * A test for `until`: the last waiting line names the gate in `worktree`, in
+ * a line of `n` waiting gates.
+ */
+function lastLineIn(worktree, n) {
+  return (calls) => {
+    const last = calls.at(-1);
+    return last?.holder?.worktree === worktree && last.place?.n === n;
   };
 }
 
@@ -339,19 +354,27 @@ function ticket(queuedAt, pid) {
 }
 
 /**
- * A client that stands in for a gate, with none of a real waiter's logic: it
- * reads whole lines from the holder and sends exactly what the test hands it,
- * so a test can send a bad ticket, a split one, or none, and can make a gate
- * "die" by destroying the socket. `lines` is every complete line received so
- * far, parsed: the holder's own line first, then each place line.
+ * A stand-in holder's line: today's three fields, then whatever `extra` adds
+ * (`{ queue: 1 }` for a holder that keeps a line). `pid` stays first.
  */
-function rawWaiter(pipeName) {
-  const socket = net.createConnection(pipeName);
+function holderLine(extra = {}) {
+  return `${JSON.stringify({ pid: 4321, worktree: 'fake-wt', startedAt: T0, ...extra })}\n`;
+}
+
+/** A place line, as a holder writes it. */
+function placeLine(place, of) {
+  return `${JSON.stringify({ place, of })}\n`;
+}
+
+/**
+ * Every complete line `socket` receives, parsed, in `lines`, and `reach(n)`,
+ * which resolves once n have arrived.
+ */
+function linesFrom(socket, label) {
   const lines = [];
-  const arrived = counter('a line to a raw waiter');
+  const arrived = counter(label);
   let text = '';
   socket.setEncoding('utf8');
-  socket.on('error', () => {});
   socket.on('data', (chunk) => {
     text += chunk;
     for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n')) {
@@ -360,15 +383,44 @@ function rawWaiter(pipeName) {
       arrived.hit();
     }
   });
+  return { lines, reach: (count) => arrived.reach(count) };
+}
+
+/**
+ * A client that stands in for a gate, with none of a real waiter's logic: it
+ * reads whole lines from the holder and sends exactly what the test hands it,
+ * so a test can send a bad ticket, a split one, or none, and can make a gate
+ * "die" by destroying the socket. `lines` is every complete line received so
+ * far, parsed: the holder's own line first, then each place line.
+ */
+function rawWaiter(pipeName) {
+  const socket = net.createConnection(pipeName);
+  socket.on('error', () => {});
+  const { lines, reach } = linesFrom(socket, 'a line to a raw waiter');
   cleanups.push(() => socket.destroy());
   return {
     socket,
     lines,
     /** Resolves once `count` lines have arrived. */
-    reach: (count) => arrived.reach(count),
+    reach,
     /** Writes `data` as given: no newline is added. */
     send: (data) => socket.write(data),
   };
+}
+
+/**
+ * A stand-in holder that keeps a line: on each connection it writes a holder
+ * line with `queue: 1` (and `after`, when given, in the same write), and
+ * reads what the waiter sends back. `tickets(i)` is the lines read from the
+ * ith connection (from 0), once it has come.
+ */
+async function queueHolder(pipeName, after = '') {
+  const read = [];
+  const holder = await fakeHolder(pipeName, (socket) => {
+    read.push(linesFrom(socket, 'a ticket to the stand-in holder'));
+    socket.write(holderLine({ queue: 1 }) + after);
+  });
+  return { ...holder, tickets: (i) => read[i] };
 }
 
 /**
@@ -452,6 +504,52 @@ function spyOnConnect() {
 function spyOnServers() {
   const spy = vi.spyOn(net, 'createServer');
   return () => spy.mock.results.map((result) => result.value);
+}
+
+/**
+ * Spy on every `listen` from here on, passing through, and return the fake
+ * clock's time at each call: a waiter that holds back makes none.
+ */
+function spyOnListens() {
+  const realListen = net.Server.prototype.listen;
+  const times = [];
+  vi.spyOn(net.Server.prototype, 'listen').mockImplementation(function (
+    ...args
+  ) {
+    times.push(Date.now());
+    return realListen.apply(this, args);
+  });
+  return times;
+}
+
+/**
+ * Move the fake clock `ms` forward in RETRY_MS steps, with a moment of real
+ * time after each for the sockets, so a waiter's retries run as they would
+ * over that much time and none of its timers is skipped past.
+ */
+async function pass(ms) {
+  for (let left = ms; left > 0; left -= RETRY_MS) {
+    vi.advanceTimersByTime(Math.min(RETRY_MS, left));
+    await realSleep(10);
+  }
+}
+
+/**
+ * fakeHolder, on a name a holder has just released: the OS can list the name
+ * for a moment after its holder went, and a listen then fails with
+ * EADDRINUSE, so this tries again until it gets the name.
+ */
+async function fakeHolderOnceFree(pipeName, onConnection) {
+  const started = performance.now();
+  for (;;) {
+    try {
+      return await fakeHolder(pipeName, onConnection);
+    } catch (error) {
+      const late = performance.now() - started > WAIT_DEADLINE_MS;
+      if (error?.code !== 'EADDRINUSE' || late) throw error;
+      await realSleep(20);
+    }
+  }
 }
 
 /** An error with a code, as Node's own socket errors carry. */
@@ -644,15 +742,16 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       startedAt: T0,
     });
     expect(wait.calls[0].line).toBe(
-      `review-gate: waiting for the gate in wt-A (pid ${process.pid}, running 0 min)`,
+      `review-gate: waiting for the gate in wt-A (pid ${process.pid}, running 0 min); place 1 of 1 in line`,
     );
+    expect(wait.calls[0].place).toEqual({ k: 1, n: 1 });
 
     vi.advanceTimersByTime(PROGRESS_MS - 1);
     expect(wait.calls).toHaveLength(1);
     vi.advanceTimersByTime(1);
     expect(wait.calls).toHaveLength(2);
     expect(wait.calls[1].line).toBe(
-      `review-gate: waiting for the gate in wt-A (pid ${process.pid}, running 1 min)`,
+      `review-gate: waiting for the gate in wt-A (pid ${process.pid}, running 1 min); place 1 of 1 in line`,
     );
     expect(wait.calls[1].runningMin).toBe(1);
 
@@ -723,8 +822,22 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
     await Promise.all(waits.map((wait) => wait.reach(1)));
 
     let holder = first;
+    let holderWorktree = 'wt-0';
     const remaining = new Set([0, 1, 2]);
     while (remaining.size > 0) {
+      // A ranked waiter prints again whenever the line moves, so its count
+      // is read only once the line under this holder has settled: else a late
+      // place line from this holder would pass for the next one's.
+      await handover(
+        Promise.all(
+          [...remaining].map((i) =>
+            waits[i].until(
+              lastLineIn(holderWorktree, remaining.size),
+              `wt-${i + 1} ranked in a line of ${remaining.size} under ${holderWorktree}`,
+            ),
+          ),
+        ),
+      );
       const before = new Map(
         [...remaining].map((i) => [i, waits[i].calls.length]),
       );
@@ -742,6 +855,7 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
         expect(isSettled(waiters[i])).toBe(false);
       }
       holder = await waiters[winner];
+      holderWorktree = `wt-${winner + 1}`;
     }
   });
 
@@ -1109,6 +1223,713 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
     });
   });
 
+  describe('a waiting gate takes its turn in the line', () => {
+    /** A raw gate with the oldest ticket, in first place under the holder. */
+    async function firstInLine(pipe, pid) {
+      const first = rawWaiter(pipe);
+      await first.reach(1);
+      first.send(ticket(T0, pid));
+      await first.reach(2);
+      return first;
+    }
+
+    /** A real waiter whose ticket says it queued at `queuedAt`. */
+    function queueAt(queuedAt, pipe, worktree, wait) {
+      vi.setSystemTime(queuedAt);
+      return acquire(pipe, worktree, wait.onWait);
+    }
+
+    it('gives each release to the gate that queued first, until none is left', async () => {
+      const pipe = uniquePipe();
+      let holder = await acquire(pipe, 'wt-A');
+      const names = ['wt-B', 'wt-C', 'wt-D'];
+      const waits = names.map(() => recorder());
+      const waiters = [];
+      for (const [i, name] of names.entries()) {
+        waiters.push(queueAt(T0 + (i + 1) * MINUTE, pipe, name, waits[i]));
+        await waits[i].reach(1);
+        // Ranked before its first line: last in a line of all so far.
+        expect(waits[i].calls[0].place).toEqual({ k: i + 1, n: i + 1 });
+      }
+
+      let holderName = 'wt-A';
+      for (let next = 0; next < names.length; next += 1) {
+        // Every gate left is ranked under this holder. A gate still holding
+        // back from the last release would race when its grace ran out.
+        const left = names.length - next;
+        await handover(
+          Promise.all(
+            waits
+              .slice(next)
+              .map((wait, j) =>
+                wait.until(
+                  lastLineIn(holderName, left),
+                  `${names[next + j]} ranked under ${holderName}`,
+                ),
+              ),
+          ),
+        );
+        await release(holder);
+        const winner = await handover(
+          Promise.race(
+            waiters.slice(next).map((promise, j) => promise.then(() => j)),
+          ),
+        );
+        expect(names[next + winner]).toBe(names[next]);
+        holder = await waiters[next];
+        holderName = names[next];
+      }
+    });
+
+    it('tells each gate its place in its first line, and again whenever the line moves', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const first = await firstInLine(pipe, 101);
+      const b = recorder();
+      const c = recorder();
+
+      queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].line).toBe(
+        `review-gate: waiting for the gate in wt-A (pid ${process.pid}, running 1 min); place 2 of 2 in line`,
+      );
+      expect(b.calls[0].place).toEqual({ k: 2, n: 2 });
+
+      queueAt(T0 + 2 * MINUTE, pipe, 'wt-C', c);
+      await Promise.all([c.reach(1), b.reach(2)]);
+      expect(c.calls[0].line).toMatch(
+        /\(pid \d+, running 2 min\); place 3 of 3 in line$/,
+      );
+      expect(b.calls[1].line).toMatch(/; place 2 of 3 in line$/);
+
+      // The gate in first place dies: the two behind it move up, and say so.
+      first.socket.destroy();
+      await Promise.all([b.reach(3), c.reach(2)]);
+      expect(b.calls[2].line).toMatch(/; place 1 of 2 in line$/);
+      expect(c.calls[1].line).toMatch(/; place 2 of 2 in line$/);
+      expect(b.calls.map((call) => call.place)).toEqual([
+        { k: 2, n: 2 },
+        { k: 2, n: 3 },
+        { k: 1, n: 2 },
+      ]);
+    });
+
+    it('holds back at a release when an older ticket has moved it down the line', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+
+      // Tickets reach a new holder in the order the gates reconnect, so an
+      // older one often joins after a younger one is told it is first.
+      await firstInLine(pipe, 102);
+      await b.reach(2);
+      expect(b.calls[1].place).toEqual({ k: 2, n: 2 });
+
+      const listens = spyOnListens();
+      const releasedAt = Date.now();
+      await release(holder);
+      // B has seen the release: it connects again, and does not listen.
+      await connects.made.reach(2);
+      await pass(HANDOVER_GRACE_MS - RETRY_MS);
+      expect(listens).toEqual([]);
+      expect(isSettled(waiter)).toBe(false);
+
+      // Nobody took the name in the grace, so B does.
+      await handover(waiter);
+      expect(Math.min(...listens)).toBeGreaterThanOrEqual(
+        releasedAt + HANDOVER_GRACE_MS,
+      );
+    });
+
+    it('lets nobody listen in the grace when the first in line is gone at the release, and prints nothing in it', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      await firstInLine(pipe, 103);
+      const b = recorder();
+      const c = recorder();
+      const waiterB = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      const waiterC = queueAt(T0 + 2 * MINUTE, pipe, 'wt-C', c);
+      await Promise.all([c.reach(1), b.reach(2)]);
+      expect(b.calls.at(-1).place).toEqual({ k: 2, n: 3 });
+
+      // Both printed just now, so their next progress lines are due a
+      // minute from here. Release 2 s before that: the tick falls in the
+      // grace. (The fallback ticks on the way find the name taken.)
+      vi.advanceTimersByTime(PROGRESS_MS - 2_000);
+      await realSleep(50);
+      const printed = [b.calls.length, c.calls.length];
+      const listens = spyOnListens();
+      const releasedAt = Date.now();
+      // The raw gate in first place goes with the release, and never listens.
+      await release(holder);
+      await connects.made.reach(4);
+      await pass(HANDOVER_GRACE_MS - 1);
+
+      expect(listens).toEqual([]);
+      // No progress line naming the holder that left, and no refusal counted
+      // up to an "answers nobody" line: nothing at all.
+      expect([b.calls.length, c.calls.length]).toEqual(printed);
+
+      // The grace is over with nobody on the name: B and C race for it, as
+      // every gate did before first-come order, and one of them wins.
+      const winner = await handover(
+        Promise.race([waiterB.then(() => 'wt-B'), waiterC.then(() => 'wt-C')]),
+      );
+      await turn();
+      expect([waiterB, waiterC].filter(isSettled)).toHaveLength(1);
+      expect(Math.min(...listens)).toBeGreaterThanOrEqual(
+        releasedAt + HANDOVER_GRACE_MS,
+      );
+      const loser = winner === 'wt-B' ? c : b;
+      await handover(
+        loser.until(
+          lastLineIn(winner, 1),
+          'the other gate ranked under the winner',
+        ),
+      );
+      const after = [
+        ...b.calls.slice(printed[0]),
+        ...c.calls.slice(printed[1]),
+      ];
+      for (const call of after) expect(call.line).not.toContain('wt-A');
+    });
+
+    it('gives a release inside the grace to the gate that queued first, too', async () => {
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-H');
+      const names = ['wt-A', 'wt-B', 'wt-C'];
+      const waits = names.map(() => recorder());
+      const waiters = names.map((name, i) =>
+        queueAt(T0 + (i + 1) * MINUTE, pipe, name, waits[i]),
+      );
+      await handover(
+        Promise.all(
+          waits.map((wait, i) =>
+            wait.until(lastLineIn('wt-H', 3), `${names[i]} ranked under wt-H`),
+          ),
+        ),
+      );
+
+      const releasedAt = Date.now();
+      await release(holder);
+      const a = await handover(waiters[0]);
+      // B and C were holding back: they connect to A at once and are ranked.
+      await handover(
+        Promise.all(
+          [1, 2].map((i) =>
+            waits[i].until(
+              lastLineIn('wt-A', 2),
+              `${names[i]} ranked under wt-A`,
+            ),
+          ),
+        ),
+      );
+      expect(waits[1].calls.at(-1).place).toEqual({ k: 1, n: 2 });
+
+      // A is a gate of a second or two: it is done before the grace from
+      // the first release would have run out.
+      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+      await release(a);
+      const next = await handover(
+        Promise.race([
+          waiters[1].then(() => 'wt-B'),
+          waiters[2].then(() => 'wt-C'),
+        ]),
+      );
+      expect(next).toBe('wt-B');
+      // At once: its hold-back from the first release ended when it
+      // connected to A.
+      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+    });
+
+    it('keeps the go-ahead through a failed first listen, and takes the lock with the next', async () => {
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+
+      // On a loaded box the name stays taken until the old holder has closed
+      // every connection, so the first listen after the release fails.
+      const listens = spyOnListens();
+      vi.mocked(net.Server.prototype.listen).mockImplementationOnce(
+        function () {
+          listens.push(Date.now());
+          process.nextTick(() =>
+            this.emit('error', codeError('in use', 'EADDRINUSE')),
+          );
+          return this;
+        },
+      );
+      const releasedAt = Date.now();
+      await release(holder);
+      await handover(waiter);
+
+      // The failed listen, then a listen RETRY_MS later that took it.
+      expect(listens.length).toBeGreaterThanOrEqual(2);
+      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+    });
+
+    it('ends the hold-back when a connection opens, and sends its ticket to a holder that speaks late', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      await firstInLine(pipe, 104);
+      const b = recorder();
+      const queuedAt = T0 + MINUTE;
+      queueAt(queuedAt, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 2 });
+
+      const releasedAt = Date.now();
+      await release(holder);
+      await connects.made.reach(2);
+      // The next holder takes the name, and is busy: it says nothing yet.
+      let tickets;
+      const slow = await fakeHolderOnceFree(pipe, (socket) => {
+        tickets = linesFrom(socket, "B's ticket");
+      });
+      await handover(slow.connections.reach(1));
+      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+      const listens = spyOnListens();
+
+      vi.advanceTimersByTime(HANDSHAKE_MS);
+      await b.reach(2);
+      expect(b.calls[1].line).toBe(
+        'review-gate: waiting for the gate held by an unknown holder',
+      );
+      // The connection ended the hold-back: B waits on it, and does not
+      // listen when the grace would have run out.
+      await pass(releasedAt + HANDOVER_GRACE_MS + RETRY_MS - Date.now());
+      expect(listens).toEqual([]);
+
+      // The line comes late. B names the holder at once and sends its ticket.
+      slow.sockets[0].write(holderLine({ queue: 1 }));
+      await Promise.all([b.reach(3), tickets.reach(1)]);
+      expect(tickets.lines).toEqual([{ queuedAt, pid: process.pid }]);
+      const running = Math.floor((Date.now() - T0) / MINUTE);
+      expect(b.calls[2].line).toBe(
+        `review-gate: waiting for the gate in fake-wt (pid 4321, running ${running} min)`,
+      );
+      expect(b.calls[2].place).toBeNull();
+
+      // Its place is one more line.
+      slow.sockets[0].write(placeLine(1, 1));
+      await b.reach(4);
+      expect(b.calls[3].line).toBe(
+        `review-gate: waiting for the gate in fake-wt (pid 4321, running ${running} min); place 1 of 1 in line`,
+      );
+    });
+
+    it('prints at once, with no place, and sends no ticket to a holder that keeps no line', async () => {
+      const tickets = [];
+      const realWrite = net.Socket.prototype.write;
+      vi.spyOn(net.Socket.prototype, 'write').mockImplementation(function (
+        data,
+        ...rest
+      ) {
+        if (typeof data === 'string' && data.startsWith('{"queuedAt"')) {
+          tickets.push(data);
+        }
+        return realWrite.call(this, data, ...rest);
+      });
+      const pipe = uniquePipe();
+      let received = '';
+      await fakeHolder(pipe, (socket) => {
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk) => {
+          received += chunk;
+        });
+        socket.write(holderLine());
+      });
+      const b = recorder();
+      acquire(pipe, 'wt-B', b.onWait);
+
+      await b.reach(1);
+      expect(b.calls[0].line).toBe(
+        'review-gate: waiting for the gate in fake-wt (pid 4321, running 0 min)',
+      );
+      expect(b.calls[0].place).toBeNull();
+      // A ticket would be written in the handler that printed the line.
+      expect(tickets).toEqual([]);
+      await realSleep(50);
+      expect(received).toBe('');
+    });
+
+    it.each([
+      ['in the same write as its line', true],
+      ['in a later write', false],
+    ])(
+      'reads no place from a holder that keeps no line, %s',
+      async (_what, together) => {
+        const pipe = uniquePipe();
+        const old = await fakeHolder(pipe, (socket) =>
+          socket.write(holderLine() + (together ? placeLine(1, 1) : '')),
+        );
+        const b = recorder();
+        acquire(pipe, 'wt-B', b.onWait);
+        await b.reach(1);
+        if (!together) old.sockets[0].write(placeLine(1, 1));
+        await realSleep(20);
+
+        // It sent no ticket, so a place cannot be its own: a progress line
+        // still shows none.
+        vi.advanceTimersByTime(PROGRESS_MS);
+        await b.reach(2);
+        expect(b.calls.map((call) => call.place)).toEqual([null, null]);
+      },
+    );
+
+    it("prints a reconnect's first line to the same holder only when it says something new", async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const told = [placeLine(2, 3), placeLine(2, 3), placeLine(1, 2)];
+      const tickets = [];
+      const same = await fakeHolder(pipe, (socket) => {
+        const i = tickets.length;
+        tickets.push(linesFrom(socket, `a ticket on connection ${i + 1}`));
+        const lines = holderLine({ queue: 1 }) + told[i];
+        // It hangs up on the first connection, as a holder that is not a
+        // real gate can, again and again.
+        if (i === 0) socket.end(lines);
+        else socket.write(lines);
+      });
+      const b = recorder();
+      acquire(pipe, 'wt-B', b.onWait);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 3 });
+
+      // B is in again, at the same place: no new line, but the progress
+      // lines, which the hang-up stopped, go on.
+      await same.connections.reach(2);
+      await tickets[1].reach(1);
+      vi.advanceTimersByTime(PROGRESS_MS);
+      await b.reach(2);
+      expect(b.calls).toHaveLength(2);
+      expect(b.calls[1].place).toEqual({ k: 2, n: 3 });
+
+      // Once more, and this time the place has moved: that is a line.
+      same.sockets[1].end();
+      await closed(connects.sockets[1]);
+      vi.advanceTimersByTime(RETRY_MS);
+      await b.reach(3);
+      expect(b.calls[2].place).toEqual({ k: 1, n: 2 });
+      expect(b.calls[2].line).toMatch(/in fake-wt .*; place 1 of 2 in line$/);
+    });
+
+    it('waits for its place before its first line, and names the holder when the wait runs out', async () => {
+      const pipe = uniquePipe();
+      const holder = await queueHolder(pipe);
+      const b = recorder();
+      acquire(pipe, 'wt-B', b.onWait);
+      await holder.connections.reach(1);
+      await holder.tickets(0).reach(1);
+
+      vi.advanceTimersByTime(HANDSHAKE_MS - 1);
+      await turn();
+      expect(b.calls).toEqual([]);
+      vi.advanceTimersByTime(1);
+      await b.reach(1);
+      expect(b.calls[0].line).toBe(
+        'review-gate: waiting for the gate in fake-wt (pid 4321, running 0 min)',
+      );
+      expect(b.calls[0].place).toBeNull();
+    });
+
+    it.each([
+      ['keeps no line', holderLine()],
+      ['never says who it is', ''],
+    ])(
+      'takes the lock at once when a holder that %s goes',
+      async (_what, line) => {
+        const pipe = uniquePipe();
+        const old = await fakeHolder(pipe, (socket) => {
+          if (line !== '') socket.write(line);
+        });
+        const b = recorder();
+        const waiter = acquire(pipe, 'wt-B', b.onWait);
+        await old.connections.reach(1);
+        if (line === '') vi.advanceTimersByTime(HANDSHAKE_MS);
+        await b.reach(1);
+        expect(b.calls[0].place).toBeNull();
+
+        const goneAt = Date.now();
+        await old.close();
+        await handover(waiter);
+        expect(Date.now() - goneAt).toBeLessThan(HANDOVER_GRACE_MS);
+      },
+    );
+
+    it('does not listen on a fallback tick during a hold-back', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      await firstInLine(pipe, 105);
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 2 });
+
+      // B's fallback tick is a second away when the holder releases.
+      vi.advanceTimersByTime(FALLBACK_MS - 1_000);
+      const listens = spyOnListens();
+      const releasedAt = Date.now();
+      await release(holder);
+      await connects.made.reach(2);
+      await pass(1_000);
+      expect(listens).toEqual([]);
+
+      await pass(releasedAt + HANDOVER_GRACE_MS - Date.now());
+      await handover(waiter);
+      expect(listens.length).toBeGreaterThan(0);
+      expect(Math.min(...listens)).toBeGreaterThanOrEqual(
+        releasedAt + HANDOVER_GRACE_MS,
+      );
+    });
+
+    it('gives its place in the give-up message', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const b = recorder();
+      const waiter = acquire(pipe, 'wt-B', b.onWait);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+
+      vi.advanceTimersByTime(WAIT_CAP_MS);
+      const error = await soon(
+        waiter.catch((caught) => caught),
+        'the wait cap to reject',
+      );
+
+      expect(error.message).toContain(
+        `for the gate in wt-A (pid ${process.pid}, running ${WAIT_CAP_MS / MINUTE} min) (place 1 of 1 in line). The hold cap`,
+      );
+    });
+
+    it('stops its hold-back too when the wait cap fires in one', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      await firstInLine(pipe, 108);
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 2 });
+
+      vi.advanceTimersByTime(WAIT_CAP_MS - 1_000);
+      await realSleep(50);
+      await release(holder);
+      await connects.made.reach(2);
+      vi.advanceTimersByTime(1_000);
+      const error = await soon(
+        waiter.catch((caught) => caught),
+        'the wait cap to reject',
+      );
+
+      // Between holders it has no place, so the message gives none.
+      expect(error.message).toMatch(
+        /for the gate in wt-A \(pid \d+, running \d+ min\)\. The hold cap/,
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('reads a holder line and a place line that come in one write', async () => {
+      const pipe = uniquePipe();
+      await queueHolder(pipe, placeLine(1, 1));
+      const b = recorder();
+      acquire(pipe, 'wt-B', b.onWait);
+
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+      expect(b.calls[0].line).toMatch(/; place 1 of 1 in line$/);
+    });
+
+    it('reads a place line that comes in two writes', async () => {
+      const pipe = uniquePipe();
+      const holder = await queueHolder(pipe);
+      const b = recorder();
+      acquire(pipe, 'wt-B', b.onWait);
+      await holder.connections.reach(1);
+      await holder.tickets(0).reach(1);
+
+      holder.sockets[0].write('{"place":2,');
+      await realSleep(20);
+      holder.sockets[0].write('"of":3}\n');
+      await b.reach(1);
+
+      expect(b.calls).toHaveLength(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 3 });
+    });
+
+    it.each([
+      ['not JSON', 'not json\n'],
+      ['a place of 0', placeLine(0, 1)],
+      ['a place past the end of the line', placeLine(4, 3)],
+      ['a place that is not a whole number', placeLine(1.5, 3)],
+      ['a line with no length', '{"place":1}\n'],
+      ['the JSON null', 'null\n'],
+      ['the same place again', placeLine(2, 3)],
+    ])(
+      'keeps its place, and prints nothing, on a place line that is %s',
+      async (_what, line) => {
+        const pipe = uniquePipe();
+        const holder = await queueHolder(pipe, placeLine(2, 3));
+        const b = recorder();
+        acquire(pipe, 'wt-B', b.onWait);
+        await b.reach(1);
+        expect(b.calls[0].place).toEqual({ k: 2, n: 3 });
+
+        holder.sockets[0].write(line);
+        await realSleep(20);
+        // A progress line shows the place it holds now.
+        vi.advanceTimersByTime(PROGRESS_MS);
+        await b.reach(2);
+        // A good line after it: every line before this one has been read.
+        holder.sockets[0].write(placeLine(1, 3));
+        await b.reach(3);
+
+        expect(b.calls.map((call) => call.place)).toEqual([
+          { k: 2, n: 3 },
+          { k: 2, n: 3 },
+          { k: 1, n: 3 },
+        ]);
+        expect(b.calls[1].line).toMatch(/; place 2 of 3 in line$/);
+      },
+    );
+
+    it('starts its count of refused connects again at every connection that opens', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const inUse = function () {
+        process.nextTick(() =>
+          this.emit('error', codeError('in use', 'EADDRINUSE')),
+        );
+        return this;
+      };
+      // Two refusals before any holder: the name looks taken, by nobody.
+      vi.spyOn(net.Server.prototype, 'listen')
+        .mockImplementationOnce(inUse)
+        .mockImplementationOnce(inUse);
+      const b = recorder();
+      const waiter = acquire(pipe, 'wt-B', b.onWait);
+      await connects.made.reach(1);
+      await closed(connects.sockets[0]);
+      vi.advanceTimersByTime(RETRY_MS);
+      await connects.made.reach(2);
+      await closed(connects.sockets[1]);
+
+      // A holder takes the name, and B connects to it and is first in line.
+      const holder = await acquire(pipe, 'wt-A');
+      vi.advanceTimersByTime(RETRY_MS);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+
+      // One more refusal at the release is the first of a new run, not the
+      // third in a row: no line naming the holder that left.
+      vi.mocked(net.Server.prototype.listen).mockImplementationOnce(inUse);
+      await release(holder);
+      await handover(waiter);
+      expect(b.calls).toHaveLength(1);
+    });
+
+    it('tries the name the moment the grace runs out, with no retry waiting', async () => {
+      const warned = counter('a warning');
+      vi.spyOn(console, 'warn').mockImplementation(() => warned.hit());
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      await firstInLine(pipe, 107);
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 2 });
+
+      // B's connect after the release fails in a way that is not a refusal:
+      // warned about, and left to the next tick, which is 15 s away.
+      vi.spyOn(net, 'connect').mockImplementationOnce(() => {
+        const socket = new net.Socket();
+        process.nextTick(() =>
+          socket.destroy(codeError('connect EACCES', 'EACCES')),
+        );
+        return socket;
+      });
+      const releasedAt = Date.now();
+      await release(holder);
+      await warned.reach(1);
+
+      await pass(HANDOVER_GRACE_MS);
+      await soon(waiter, 'B to take the name when the grace ran out');
+      expect(Date.now() - releasedAt).toBe(HANDOVER_GRACE_MS);
+    });
+
+    it('opens no second connection in a hold-back while a connect is still pending', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      await firstInLine(pipe, 106);
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 2, n: 2 });
+
+      // The fallback tick comes 3 s into the grace. B's connect after the
+      // release hangs: a socket that never connects and never fails.
+      vi.advanceTimersByTime(FALLBACK_MS - 3_000);
+      vi.mocked(net.connect).mockImplementationOnce(() => {
+        const socket = new net.Socket();
+        cleanups.push(() => socket.destroy());
+        connects.sockets.push(socket);
+        connects.made.hit();
+        return socket;
+      });
+      const listens = spyOnListens();
+      const releasedAt = Date.now();
+      await release(holder);
+      await connects.made.reach(2);
+      // The wait for its line runs out (it is shown as unknown), then the
+      // tick: B is still on that connect, and opens no other.
+      await pass(3_000);
+      expect(connects.sockets).toHaveLength(2);
+      expect(listens).toEqual([]);
+
+      await pass(releasedAt + HANDOVER_GRACE_MS - Date.now());
+      await handover(waiter);
+      expect(connects.sockets).toHaveLength(2);
+    });
+
+    it('drops its place on a line from the holder past the limit, so it holds back when that holder goes', async () => {
+      const pipe = uniquePipe();
+      // First in line, then a line that is not one of ours, then the holder
+      // goes. Data comes before the close on the one connection, so the
+      // waiter has read it all by the time it decides how to take over.
+      let served = 0;
+      const old = await fakeHolder(pipe, (socket) => {
+        served += 1;
+        if (served === 1) {
+          socket.write(holderLine({ queue: 1 }) + placeLine(1, 2));
+        }
+      });
+      const b = recorder();
+      acquire(pipe, 'wt-B', b.onWait);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 2 });
+
+      const listens = spyOnListens();
+      old.sockets[0].end('x'.repeat(MAX_LINE_LENGTH + 1));
+      // Not first any more: it holds back and connects, and the stand-in,
+      // still on the name, takes the connection. First in line, it would
+      // have tried to listen first.
+      await old.connections.reach(2);
+      expect(listens).toEqual([]);
+    });
+  });
+
   describe('a holder that does not identify itself', () => {
     it.each([
       ['says nothing', ''],
@@ -1254,6 +2075,34 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       expect(connects.sockets).toHaveLength(3);
       // The holder is the same one each time: one line, however many rounds.
       expect(wait.calls).toHaveLength(1);
+    });
+
+    it('does not spin on a holder that keeps a line, names itself and hangs up, again and again', async () => {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const squatter = await fakeHolder(pipe, (socket) =>
+        socket.end(holderLine({ queue: 1 })),
+      );
+      acquire(pipe, 'wt-B');
+
+      // Each hang-up comes before any place, so the waiter holds back and
+      // only connects. The first is retried at once, as a handover is; the
+      // same again waits for the retry timer.
+      await connects.made.reach(2);
+      await closed(connects.sockets[1]);
+      await probe(pipe, squatter, 5);
+      expect(connects.sockets).toHaveLength(2);
+      expect(squatter.connections.count).toBe(2 + 5);
+
+      vi.advanceTimersByTime(RETRY_MS - 1);
+      await probe(pipe, squatter, 1);
+      expect(connects.sockets).toHaveLength(2);
+
+      vi.advanceTimersByTime(1);
+      await connects.made.reach(3);
+      await closed(connects.sockets[2]);
+      await probe(pipe, squatter, 1);
+      expect(connects.sockets).toHaveLength(3);
     });
   });
 

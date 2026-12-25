@@ -838,7 +838,7 @@ describe('review-gate run', () => {
     // The holder's running time is whatever the machine's speed made it.
     expect(line[0]).toMatch(
       new RegExp(
-        `^review-gate: waiting for the gate in holder-wt \\(pid ${holder.child.pid}, running \\d+ min\\)\\n$`,
+        `^review-gate: waiting for the gate in holder-wt \\(pid ${holder.child.pid}, running \\d+ min\\)(?:; place \\d+ of \\d+ in line)?\\n$`,
       ),
     );
     await new Promise((resolve) => setTimeout(resolve, 300));
