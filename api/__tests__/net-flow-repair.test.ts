@@ -1189,19 +1189,20 @@ describe('repairAlertText', () => {
     source: 'spy_flow',
     date: DAY,
     day: 'previous' as const,
+    look: 2 as const,
     inserted: 1,
     updated: 2,
     short: [at('10:16:00'), at('10:17:00'), at('10:18:00')],
   };
 
-  it('spells out a previous-day would-write alert in Central time', () => {
+  it('spells out an earlier-day would-write alert in Central time', () => {
     expect(
       repairAlertText({
         ...base,
         decision: decision({ changedWithoutShort: true }),
       }),
     ).toBe(
-      'net-flow repair would write spy_flow 2026-12-15 (next-day re-check): ' +
+      'net-flow repair would write spy_flow 2026-12-15 (re-check, look 2 of 3): ' +
         '1 inserted, 2 updated; 3 short minutes (09:16–09:18 CT); ' +
         'largest ncp change +410000.00 at 09:35 CT; ' +
         'largest npp change -12.50 at 10:05 CT; ' +
@@ -1213,7 +1214,7 @@ describe('repairAlertText', () => {
   it('says what the brief names for a would-write alert', () => {
     const text = repairAlertText({ ...base, decision: decision() });
     expect(text).toContain('2026-12-15');
-    expect(text).toContain('next-day re-check');
+    expect(text).toContain('re-check, look 2 of 3');
     expect(text).toContain('1 inserted, 2 updated');
     expect(text).toContain('09:16');
     expect(text).toContain('09:18');
@@ -1233,8 +1234,46 @@ describe('repairAlertText', () => {
     expect(text.startsWith('net-flow repair wrote spy_flow 2026-12-15: ')).toBe(
       true,
     );
-    expect(text).not.toContain('next-day re-check');
+    expect(text).not.toContain('re-check');
     expect(text).not.toContain('report only');
+  });
+
+  it.each([1, 2, 3] as const)(
+    'names look %i of 3 on an earlier day, and nothing about a look on today',
+    (look) => {
+      const earlier = repairAlertText({
+        ...base,
+        kind: 'net_flow_repaired',
+        look,
+        decision: decision(),
+      });
+      expect(
+        earlier.startsWith(
+          `net-flow repair wrote spy_flow 2026-12-15 (re-check, look ${look} of 3): `,
+        ),
+      ).toBe(true);
+      expect(earlier).not.toContain('next-day');
+
+      // `look` is for earlier days: today's text ignores one that is passed.
+      const today = repairAlertText({
+        ...base,
+        kind: 'net_flow_repaired',
+        day: 'today',
+        look,
+        decision: decision(),
+      });
+      expect(today).not.toContain('re-check');
+    },
+  );
+
+  it('prints no look for an earlier day that was given none', () => {
+    const text = repairAlertText({
+      ...base,
+      look: undefined,
+      decision: decision(),
+    });
+    expect(text).toContain('would write spy_flow 2026-12-15: ');
+    expect(text).not.toContain('re-check');
   });
 
   it('says there was no change in a column whose differences are all zero', () => {
@@ -1254,7 +1293,7 @@ describe('repairAlertText', () => {
       decision: decision(),
     });
     expect(text).toContain(
-      'would write spy_flow 2026-12-15 (next-day re-check) (shadow check: compared with the websocket-only rebuild, not flow_data): ',
+      'would write spy_flow 2026-12-15 (re-check, look 2 of 3) (shadow check: compared with the websocket-only rebuild, not flow_data): ',
     );
     expect(text).toContain('report only; nothing written');
     expect(

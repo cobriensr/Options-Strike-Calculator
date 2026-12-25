@@ -27,7 +27,7 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import { neon, neonConfig } from '@neondatabase/serverless';
-import { _resetDb, getDb } from '../_lib/db.js';
+import { _resetDb, getDb, isRetryableDbError } from '../_lib/db.js';
 
 const URL_REJECTED = 'DATABASE_URL is not a URL the database driver accepts';
 const STOPPED = 'stopped before sending';
@@ -237,5 +237,42 @@ describe('a signal in the fetchOptions of a query, with the real driver', () => 
     expect(failure.message).toMatch(
       /^Error connecting to database: .*timed out by the test/,
     );
+  });
+
+  // The write's own abort is `AbortSignal.timeout(60_000)`, whose reason is a
+  // `TimeoutError`, not an error a test makes up. The repair cron sorts a
+  // rejected write with `isRetryableDbError`: retryable is `write_uncertain`
+  // (the save may have landed, so the run stops its later checks), anything
+  // else is `failed` (the run goes on). So the real abort must stay retryable
+  // through the driver's own message wrapping, and a hand-made reason like the
+  // one above would not show it (it says "timed out", which the pattern does
+  // not match). A short timeout stands in for the 60 s one: the reason is the
+  // same.
+  it('a timeout abort rejects the query with an error isRetryableDbError accepts', async () => {
+    neonConfig.fetchFunction = (
+      _endpoint: string,
+      init: { signal?: AbortSignal },
+    ) =>
+      new Promise((_resolve, reject) => {
+        const { signal } = init;
+        if (signal?.aborted === true) {
+          reject(signal.reason);
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+      });
+
+    const failure = await failureOf(() =>
+      neon(VALID).query('SELECT 1', [], {
+        fetchOptions: { signal: AbortSignal.timeout(10) },
+      }),
+    );
+
+    expect(failure.message).toMatch(
+      /^Error connecting to database: TimeoutError: /,
+    );
+    expect(isRetryableDbError(failure)).toBe(true);
   });
 });

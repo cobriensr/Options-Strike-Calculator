@@ -46,7 +46,10 @@
  */
 import { getCTTime, getETMarketOpenUtcIso } from '../../src/utils/timezone.js';
 import type { NetFlowGridLabel } from './net-flow-labels.js';
-import { netFlowSessionStartIso } from './net-flow-labels.js';
+import {
+  REPAIR_LOOKBACK_DAYS,
+  netFlowSessionStartIso,
+} from './net-flow-labels.js';
 
 /** A stretch with no websocket tick this long (in seconds) or longer can mark a minute short. */
 export const SHORT_GAP_S = 10;
@@ -63,12 +66,14 @@ const MINUTE_MS = 60_000;
 export const SHADOW_NOTE =
   '(shadow check: compared with the websocket-only rebuild, not flow_data)';
 
+/** `previous` is any of the three earlier trading days (`REPAIR_LOOKBACK_DAYS`); its look says which. */
 export type RepairDay = 'today' | 'previous';
 export type RepairAlertKind =
   | 'net_flow_repaired'
   | 'net_flow_repair_would_write'
   | 'net_flow_repair_failed'
   | 'net_flow_repair_skipped'
+  | 'net_flow_repair_write_uncertain'
   | 'net_flow_repair_unchecked';
 
 /** Premiums in cents, volumes as integers. */
@@ -628,13 +633,16 @@ function largestChangeText(
  * write reported (or would have), not the decision's counts. Times are
  * Central. Sign convention: a positive change means the stored value was too
  * low and the repair raises it. A `shadow` check (see `valuesAsStored`) says so,
- * because its "stored" side is the websocket-only rebuild, not `flow_data`.
+ * because its "stored" side is the websocket-only rebuild, not `flow_data`. An
+ * earlier day's text names its look: `(re-check, look 2 of 3)`.
  */
 export function repairAlertText(a: {
   kind: 'net_flow_repaired' | 'net_flow_repair_would_write';
   source: string;
   date: string;
   day: RepairDay;
+  /** Which of the earlier days this is, nearest first. Read only when `day` is `previous`. */
+  look?: number;
   inserted: number;
   updated: number;
   short: readonly number[];
@@ -643,9 +651,11 @@ export function repairAlertText(a: {
 }): string {
   const wouldWrite = a.kind === 'net_flow_repair_would_write';
   const verb = wouldWrite ? 'would write' : 'wrote';
-  const suffix =
-    (a.day === 'previous' ? ' (next-day re-check)' : '') +
-    (a.shadow === true ? ' ' + SHADOW_NOTE : '');
+  const recheck =
+    a.day === 'previous' && a.look != null
+      ? ` (re-check, look ${a.look} of ${REPAIR_LOOKBACK_DAYS})`
+      : '';
+  const suffix = recheck + (a.shadow === true ? ' ' + SHADOW_NOTE : '');
   const first = a.short[0];
   const last = a.short.at(-1);
   const range =
