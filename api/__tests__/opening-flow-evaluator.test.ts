@@ -58,7 +58,7 @@ describe('evaluateOpeningFlow', () => {
         executed_at: '2026-05-13T13:31:00Z',
         strike: 745,
         option_type: 'C',
-        price: 1.36,
+        price: 1.2,
         size: 30_000,
       },
     ]);
@@ -85,7 +85,7 @@ describe('evaluateOpeningFlow', () => {
         executed_at: '2026-05-13T13:31:00Z',
         strike: 745,
         option_type: 'C',
-        price: 1.36,
+        price: 1.2,
         size: 30_000,
       },
     ]);
@@ -96,7 +96,7 @@ describe('evaluateOpeningFlow', () => {
         executed_at: '2026-05-13T13:31:00Z',
         strike: '745.000',
         option_type: 'C',
-        price: '1.36',
+        price: '1.2',
         size: '30000',
       },
     ]);

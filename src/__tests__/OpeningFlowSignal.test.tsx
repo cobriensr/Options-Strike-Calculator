@@ -106,7 +106,7 @@ describe('OpeningFlowSignal', () => {
   });
 
   it('renders SPY signal card with BUY action when rule fires', async () => {
-    const contract = makeTicket('call', 745, 3_350_000, 24_683, 1.36);
+    const contract = makeTicket('call', 745, 2_520_000, 21_000, 1.2);
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () =>
@@ -116,23 +116,23 @@ describe('OpeningFlowSignal', () => {
             SPY: {
               slice1: {
                 tickets: [contract],
-                callPremium: 3_350_000,
+                callPremium: 2_520_000,
                 putPremium: 0,
                 biasSide: 'call',
                 biasRatio: 1,
                 top3SameSide: true,
               },
               slice2: {
-                totalPremium: 12_710_000,
-                biasPremium: 9_910_000,
-                biasShare: 0.78,
+                totalPremium: 12_000_000,
+                biasPremium: 7_800_000,
+                biasShare: 0.65,
                 confirms: true,
               },
               signal: {
                 fired: true,
                 side: 'call',
                 contract,
-                entryPrice: 1.36,
+                entryPrice: 1.2,
               },
             },
             QQQ: { slice1: null, slice2: null, signal: null },
@@ -141,11 +141,11 @@ describe('OpeningFlowSignal', () => {
     });
     render(<OpeningFlowSignal />);
     expect(await screen.findByText(/BUY 745C 0DTE/i)).toBeInTheDocument();
-    expect(screen.getByText(/24,683 contracts/i)).toBeInTheDocument();
+    expect(screen.getByText(/21,000 contracts/i)).toBeInTheDocument();
   });
 
   it('shows the blocking reason when rule does not fire', async () => {
-    const c1 = makeTicket('call', 745, 3_350_000, 24_683, 1.36);
+    const c1 = makeTicket('call', 745, 2_520_000, 21_000, 1.2);
     const c2 = makeTicket('put', 743, 1_170_000, 11_223, 1.05);
     fetchMock.mockResolvedValue({
       ok: true,
@@ -156,10 +156,10 @@ describe('OpeningFlowSignal', () => {
             SPY: {
               slice1: {
                 tickets: [c1, c2],
-                callPremium: 3_350_000,
+                callPremium: 2_520_000,
                 putPremium: 1_170_000,
                 biasSide: 'call',
-                biasRatio: 0.74,
+                biasRatio: 0.68,
                 top3SameSide: false,
               },
               slice2: {
@@ -181,7 +181,7 @@ describe('OpeningFlowSignal', () => {
   });
 
   it('persists last-good payload to localStorage after a successful fetch', async () => {
-    const contract = makeTicket('call', 745, 3_350_000, 24_683, 1.36);
+    const contract = makeTicket('call', 745, 2_520_000, 21_000, 1.2);
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () =>
@@ -190,7 +190,7 @@ describe('OpeningFlowSignal', () => {
             SPY: {
               slice1: {
                 tickets: [contract],
-                callPremium: 3_350_000,
+                callPremium: 2_520_000,
                 putPremium: 0,
                 biasSide: 'call',
                 biasRatio: 1,
@@ -413,7 +413,7 @@ describe('OpeningFlowSignal', () => {
   });
 
   it('renders call ticket with emerald chip and a UW anchor with correct OCC', async () => {
-    const callT = makeTicket('call', 745, 3_350_000, 24_683, 1.36);
+    const callT = makeTicket('call', 745, 2_520_000, 21_000, 1.2);
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () =>
@@ -423,7 +423,7 @@ describe('OpeningFlowSignal', () => {
             SPY: {
               slice1: {
                 tickets: [callT],
-                callPremium: 3_350_000,
+                callPremium: 2_520_000,
                 putPremium: 0,
                 biasSide: 'call',
                 biasRatio: 1,

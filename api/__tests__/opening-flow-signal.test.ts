@@ -81,7 +81,7 @@ describe('opening-flow rule library', () => {
   describe('evaluateSlice1', () => {
     it('aggregates and sorts $1M+ tickets by premium', () => {
       const trades = ticketTrades([
-        { strike: 745, side: 'call', premium: 3_350_000, volume: 24_683 },
+        { strike: 745, side: 'call', premium: 2_520_000, volume: 21_000 },
         { strike: 746, side: 'call', premium: 1_510_000, volume: 16_421 },
         { strike: 743, side: 'put', premium: 1_170_000, volume: 11_223 },
         // Sub-$1M: should be excluded
@@ -90,7 +90,7 @@ describe('opening-flow rule library', () => {
       const r = evaluateSlice1(trades);
       expect(r.tickets.length).toBe(3);
       expect(r.tickets[0]?.strike).toBe(745); // largest first
-      expect(r.tickets[0]?.premium).toBeCloseTo(3_350_000, -2);
+      expect(r.tickets[0]?.premium).toBeCloseTo(2_520_000, -2);
       expect(r.biasSide).toBe('call');
       expect(r.biasRatio).toBeGreaterThan(0.5);
     });
@@ -181,24 +181,24 @@ describe('opening-flow rule library', () => {
   describe('evaluateSlice2', () => {
     it('computes bias share across ALL trades (no $1M filter)', () => {
       const trades: RawTrade[] = [
-        // 78% calls is the SPY 5/14 number
+        // 65% calls clears the 60% bar
         {
           executedAt: 'x',
           strike: 745,
           optionTypeChar: 'C',
           price: 1,
-          size: 78_000,
+          size: 65_000,
         },
         {
           executedAt: 'x',
           strike: 743,
           optionTypeChar: 'P',
           price: 1,
-          size: 22_000,
+          size: 35_000,
         },
       ];
       const r = evaluateSlice2(trades, 'call');
-      expect(r.biasShare).toBeCloseTo(0.78, 2);
+      expect(r.biasShare).toBeCloseTo(0.65, 2);
       expect(r.confirms).toBe(true);
     });
 
@@ -230,20 +230,20 @@ describe('opening-flow rule library', () => {
           strike: 745,
           optionTypeChar: 'C',
           price: 1,
-          size: 22_000,
+          size: 35_000,
         },
         {
           executedAt: 'x',
           strike: 743,
           optionTypeChar: 'P',
           price: 1,
-          size: 78_000,
+          size: 65_000,
         },
       ];
       const r = evaluateSlice2(trades, 'put');
-      expect(r.biasPremium).toBe(7_800_000);
+      expect(r.biasPremium).toBe(6_500_000);
       expect(r.totalPremium).toBe(10_000_000);
-      expect(r.biasShare).toBe(0.78);
+      expect(r.biasShare).toBe(0.65);
       expect(r.confirms).toBe(true);
     });
   });
@@ -275,8 +275,8 @@ describe('opening-flow rule library', () => {
 
   describe('evaluateRule', () => {
     const winningSlice1 = ticketTrades([
-      { strike: 745, side: 'call', premium: 3_350_000, volume: 24_683 },
-      { strike: 744, side: 'call', premium: 2_530_000, volume: 13_554 },
+      { strike: 745, side: 'call', premium: 2_520_000, volume: 21_000 },
+      { strike: 744, side: 'call', premium: 2_100_000, volume: 12_000 },
       { strike: 746, side: 'call', premium: 1_510_000, volume: 16_421 },
     ]);
     const winningSlice2: RawTrade[] = [
@@ -285,14 +285,14 @@ describe('opening-flow rule library', () => {
         strike: 745,
         optionTypeChar: 'C',
         price: 1,
-        size: 78_000,
+        size: 65_000,
       },
       {
         executedAt: 'x',
         strike: 743,
         optionTypeChar: 'P',
         price: 1,
-        size: 22_000,
+        size: 35_000,
       },
     ];
 
@@ -306,7 +306,7 @@ describe('opening-flow rule library', () => {
       if (r.signal.fired) {
         expect(r.signal.side).toBe('call');
         expect(r.signal.contract.strike).toBe(745); // highest volume in winningSlice1
-        expect(r.signal.contract.volume).toBe(24_683);
+        expect(r.signal.contract.volume).toBe(21_000);
       }
     });
 
@@ -430,15 +430,15 @@ describe('opening-flow-signal endpoint', () => {
           executed_at: '2026-05-13T13:30:00Z',
           strike: 745,
           option_type: 'C',
-          price: 1.36,
-          size: 24_683,
+          price: 1.2,
+          size: 21_000,
         },
         {
           executed_at: '2026-05-13T13:30:30Z',
           strike: 744,
           option_type: 'C',
-          price: 1.87,
-          size: 13_554,
+          price: 1.75,
+          size: 12_000,
         },
         {
           executed_at: '2026-05-13T13:31:00Z',
@@ -482,7 +482,7 @@ describe('opening-flow-signal endpoint', () => {
     expect(body.windowStatus).toBe('closed');
     expect(body.tickers.SPY?.signal.fired).toBe(true);
     expect(body.tickers.SPY?.signal.side).toBe('call');
-    // Highest-volume call across the synthetic trades is 745C (24,683)
+    // Highest-volume call across the synthetic trades is 745C (21,000)
     expect(body.tickers.SPY?.signal.contract?.strike).toBe(745);
   });
 
@@ -526,10 +526,10 @@ describe('opening-flow-signal endpoint', () => {
           strike: 745,
           side: 'call',
           premium: 1_000_000,
-          volume: 24_000,
-          avgFill: 1.36,
+          volume: 21_000,
+          avgFill: 1.2,
         },
-        entryPrice: 1.36,
+        entryPrice: 1.2,
       },
       as_of_utc: '2026-05-13T13:50:00Z',
       // Neon NUMERIC binds back as string — verify the store coerces.
