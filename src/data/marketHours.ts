@@ -242,6 +242,23 @@ export function priorTradingDay(date: string): string {
   throw new Error(`priorTradingDay: no trading day within 10 days of ${date}`);
 }
 
+/**
+ * The `n` trading days strictly before `date` ('YYYY-MM-DD'), nearest first:
+ * `priorTradingDay` applied `n` times, each step from the day before. So
+ * `tradingDaysBefore(d, 3)` is look 1, 2 and 3 of the net-flow repair's
+ * three-day re-check. `n <= 0` gives `[]`. Throws on a malformed `date`, as
+ * `priorTradingDay` does.
+ */
+export function tradingDaysBefore(date: string, n: number): string[] {
+  const days: string[] = [];
+  let day = date;
+  for (let i = 0; i < n; i++) {
+    day = priorTradingDay(day);
+    days.push(day);
+  }
+  return days;
+}
+
 /** 9:30 ET, the cash open, in ET minutes after midnight. */
 export const CASH_OPEN_MIN_ET = 9 * 60 + 30;
 

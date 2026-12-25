@@ -1,9 +1,9 @@
 /**
  * The Postgres access the net-flow repair needs after the close: two reads and
- * one write, and the one read build-features makes to learn whether a repair
- * reached the previous day. The pure repair logic in `net-flow-repair.ts` does
- * no I/O; the cron (`fetch-net-flow-history`) calls the first three and hands
- * their output to it.
+ * one write, and the one read build-features makes to learn which earlier days
+ * a repair rewrote. The pure repair logic in `net-flow-repair.ts` does no I/O;
+ * the cron (`fetch-net-flow-history`) calls the first three and hands their
+ * output to it.
  * Spec: docs/superpowers/specs/2026-12-16-net-flow-repair-design.md.
  *
  *  - `readWsNetFlow(tickers, startIso, endIso)`: what the websocket stored for
@@ -20,9 +20,9 @@
  *  - `writeNetFlowRepair(date, source, rows)`: the repair itself, one statement
  *    for one source and day (see `WRITE_SQL`). It returns the labels the
  *    statement inserted and updated, which is what the cron alerts on.
- *  - `previousDayRepairedAfterIt(previousDay)`: whether a repair of the previous
- *    trading day was logged after that day's own ET midnight, so build-features
- *    has to build the day again (see its comment).
+ *  - `repairedDaysToRebuild(sinceDay, today)`: every day before `today` that the
+ *    repair rewrote after the ET midnight that ends look 3 (`sinceDay`), oldest
+ *    first; build-features builds each again before today (see its comment).
  *
  * The websocket read filters on `ticker = ANY(list) AND ts >= start AND ts <
  * end`, one source-day at a time. The covering unique index
@@ -55,14 +55,14 @@
  * attempt that commits after 10 s would leave the retry to find every value
  * already equal and return no rows: the rows and their revisions would be
  * written, but the cron would send no `net_flow_repaired` email. A rejected
- * write throws to the cron, which reports it as `failed`. Whether the day is
- * tried again depends on the day: a failed write of today's labels is checked
- * again by tomorrow's run, as that run's previous day; a failed write of the
- * previous day's labels was that day's last look, so the cron has to be run
- * again before ET midnight (23:00 CT); the `net_flow_repair_failed` alert says
- * so, as the `net_flow_repair_unchecked` one does for a day Neon cost; both
- * also name the build-features run for that day that the rerun needs (see
- * `previousDayRepairedAfterIt`).
+ * write throws to the cron, which reports it as `failed` (the later checks
+ * still run), or as `write_uncertain` when the error is one `isRetryableDbError`
+ * accepts, the 60 s abort included: that save may have landed, and the run
+ * stops its later checks as it does for a Neon blip. Either way the day is
+ * tried again with no one acting: each daily run re-checks the three trading
+ * days before today (looks 1 to 3), and build-features rebuilds every day a
+ * run rewrote (`repairedDaysToRebuild`). Only a write that fails on a day's
+ * last look has no later run; its alert says so.
  * `upsertClosedBuckets` (`flow-bucket-store.ts`), whose pattern the write
  * follows, does not retry either.
  *
@@ -203,18 +203,21 @@ SELECT (extract(epoch FROM timestamp) * 1000)::float8 AS label_ms, is_first FROM
 `;
 
 /**
- * Whether the repair logged a revision of one day after that day's ET midnight.
- * $1 the day, $2 the sources (`NET_FLOW_SOURCES`' keys), $3 the repair's writer.
- * The bound goes through `::timestamp` (a bare `date AT TIME ZONE` would read
- * the date in the session zone first), so it is the same instant whatever zone
- * the session runs in.
+ * The days before `today` that the repair rewrote at or after the ET midnight
+ * that ends `sinceDay`, oldest first. $1 `sinceDay`, $2 `today`, $3 the sources
+ * (`NET_FLOW_SOURCES`' keys), $4 the repair's writer. The bound goes through
+ * `::timestamp` (a bare `date AT TIME ZONE` would read the date in the session
+ * zone first), so it is the same instant whatever zone the session runs in.
+ * `date < today` leaves out today, which build-features builds anyway; there is
+ * no lower bound on `date` (see `repairedDaysToRebuild`).
  */
-const PREVIOUS_DAY_REPAIRED_SQL = `
-SELECT EXISTS (
-  SELECT 1 FROM flow_data_revisions
-  WHERE date = $1::date AND source = ANY($2::text[]) AND writer = $3::text
-    AND seen_at >= (($1::date + 1)::timestamp AT TIME ZONE 'America/New_York')
-) AS repaired
+const REPAIRED_DAYS_SQL = `
+SELECT DISTINCT to_char(date, 'YYYY-MM-DD') AS day
+FROM flow_data_revisions
+WHERE source = ANY($3::text[]) AND writer = $4::text
+  AND date < $2::date
+  AND seen_at >= (($1::date + 1)::timestamp AT TIME ZONE 'America/New_York')
+ORDER BY day
 `;
 
 type Row = Record<string, unknown>;
@@ -260,6 +263,17 @@ function text(row: Row, column: string, where: string): string {
   if (typeof value !== 'string') {
     throw new Error(
       `net-flow-repair-store: ${where}: ${column} is not text: ${shown(value)}`,
+    );
+  }
+  return value;
+}
+
+/** A date column the statement formats with `to_char(…, 'YYYY-MM-DD')`. */
+function isoDay(row: Row, column: string, where: string): string {
+  const value = row[column];
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error(
+      `net-flow-repair-store: ${where}: ${column} is not a YYYY-MM-DD string: ${shown(value)}`,
     );
   }
   return value;
@@ -375,11 +389,12 @@ export async function readStoredLabels(
  * merges into its `fetch` call (checked against @neondatabase/serverless 1.2.2;
  * db-real-driver.test.ts is the canary). A hung Neon HTTP request would
  * otherwise hold the function to its 300 s limit, and the checks after this one
- * and the unchecked email would be lost with it. The abort rejects like any
- * other failed statement (the driver wraps it in an error that is not a
- * `TransientDbError`), so the day is `failed`. It cancels the request, not
- * necessarily the statement: the write may have committed anyway, and the rerun
- * the alert asks for then finds every value equal, writes nothing and sends no
+ * and the unchecked email would be lost with it. The abort rejects with a
+ * timeout error that `isRetryableDbError` accepts (nothing wraps it in a
+ * `TransientDbError`, as nothing retries the write), so the cron reports the
+ * day as `write_uncertain`, not `failed`. It cancels the request, not
+ * necessarily the statement: the write may have committed anyway, and the next
+ * run's check then finds every value equal, writes nothing and sends no
  * `net_flow_repaired` email (the rows and their revisions are there).
  */
 export async function writeNetFlowRepair(
@@ -418,46 +433,49 @@ export async function writeNetFlowRepair(
 }
 
 /**
- * Whether the repair rewrote a label of `previousDay` (an ISO date, the trading
- * day before the one build-features is running for) after that day's own ET
- * midnight: a revision with `writer` `REPAIR_WRITER`, in any of
- * `NET_FLOW_SOURCES`, whose `seen_at` is at or after the midnight that ends
- * the day. build-features built the day's features before then, from the old
- * labels, so it builds the day again.
+ * The days before `today` (ISO dates) whose labels the repair rewrote at or
+ * after the ET midnight that ends `sinceDay`, oldest first, each once: a day
+ * with a revision whose `writer` is `REPAIR_WRITER`, whose `source` is one of
+ * `NET_FLOW_SOURCES`, and whose `seen_at` is at or after that midnight.
+ * Build-features' daily run builds each of them again before it builds `today`:
+ * it built them from the labels as they were before the repair.
  *
- * The bound is the midnight that ends `previousDay`, not today's. A repair made
- * on a holiday's run lands a day before the next build-features run, and
- * today's midnight would miss it. The previous day's own same-day repair is
- * before that midnight and so excluded: build-features ran after it that day.
+ * `sinceDay` is look 3 of the run (`tradingDaysBefore(today,
+ * REPAIR_LOOKBACK_DAYS).at(-1)`). The bound is the midnight that ends it, so it
+ * takes in the repair runs of the last two trading days, of today, and of any
+ * holiday between them (Thanksgiving's run, which re-checks the Wednesday, lands
+ * a day before the next build-features run). A repair is therefore seen by up
+ * to three daily runs, whatever its look; that repeat is what makes a daily
+ * run whose own check or rebuild failed good by the next one.
+ *
+ * The day has no lower bound of its own: a day repaired on its own last look
+ * (look 3), by a run two trading days ago, is older than `sinceDay` and is still
+ * returned (spec review 2026-12-24, finding 1). At most five days can qualify.
  * All three sources count, `spx_flow` too: it is shadow-only until the owner
  * picks its start date, so the repair writes no revisions for it yet and it
  * needs no case of its own.
  *
- * Known limit: a repair made by a run after build-features' last daily run of
- * the same day (21:45 UTC) is also before that midnight, so it is not seen.
- * That is the normal case for the rerun a `net_flow_repair_failed` or
- * `net_flow_repair_unchecked` alert asks for (the cron runs at 21:25 UTC, the
- * owner reads the alert later), and tomorrow's daily run asks about tomorrow's
- * previous day, never this one. Rerun build-features with `?date=` for that day:
- * both alerts end with that step.
- *
  * Runs inside `withDbRetry` like the other reads. Throws on a rejected query
- * and on a result that is not one boolean; the caller treats a throw as "could
- * not tell".
+ * and on a row whose `day` is not a `YYYY-MM-DD` string; the caller treats a
+ * throw as "could not tell" and builds today alone.
  */
-export async function previousDayRepairedAfterIt(
-  previousDay: string,
-): Promise<boolean> {
+export async function repairedDaysToRebuild(
+  sinceDay: string,
+  today: string,
+): Promise<string[]> {
   const sql = getDb();
   const rows = (await withDbRetry(
     () =>
-      sql.query(PREVIOUS_DAY_REPAIRED_SQL, [
-        previousDay,
+      sql.query(REPAIRED_DAYS_SQL, [
+        sinceDay,
+        today,
         Object.keys(NET_FLOW_SOURCES),
         REPAIR_WRITER,
       ]),
     2,
     10_000,
   )) as Row[];
-  return boolean(rows[0] ?? {}, 'repaired', `${previousDay} repair check`);
+  return rows.map((row, index) =>
+    isoDay(row, 'day', `${sinceDay}..${today} repaired day row ${index}`),
+  );
 }

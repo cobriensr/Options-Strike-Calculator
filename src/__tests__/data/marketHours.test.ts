@@ -8,6 +8,7 @@ import {
   isTradingDay,
   parseIsoDate,
   priorTradingDay,
+  tradingDaysBefore,
   cashSessionMinutes,
   currentSessionStage,
   ACTIVE_SESSION_STAGES,
@@ -229,6 +230,55 @@ describe('priorTradingDay', () => {
     );
     // One calendar lookup per step back, ten steps: not nine, not eleven.
     expect(lookups).toBe(10);
+  });
+});
+
+describe('tradingDaysBefore', () => {
+  it('lists the n trading days before a day, nearest first', () => {
+    expect(tradingDaysBefore('2026-04-22', 3)).toEqual([
+      '2026-04-21',
+      '2026-04-20',
+      '2026-04-17', // the Friday before the weekend
+    ]);
+  });
+
+  it('skips a weekend and a full-day holiday (Friday 2026-12-25 is Christmas)', () => {
+    expect(tradingDaysBefore('2026-12-28', 3)).toEqual([
+      '2026-12-24', // a half day, which counts
+      '2026-12-23',
+      '2026-12-22',
+    ]);
+  });
+
+  it('skips Thanksgiving and counts the half day after it', () => {
+    expect(tradingDaysBefore('2026-11-27', 2)).toEqual([
+      '2026-11-25', // Thursday 2026-11-26 is Thanksgiving
+      '2026-11-24',
+    ]);
+    expect(tradingDaysBefore('2026-11-30', 1)).toEqual(['2026-11-27']);
+  });
+
+  it('starts from a day that is not a trading day, as priorTradingDay does', () => {
+    expect(tradingDaysBefore('2026-12-26', 2)).toEqual([
+      '2026-12-24',
+      '2026-12-23',
+    ]);
+  });
+
+  it('agrees with repeated priorTradingDay', () => {
+    const first = priorTradingDay('2026-12-28');
+    const second = priorTradingDay(first);
+    const third = priorTradingDay(second);
+    expect(tradingDaysBefore('2026-12-28', 3)).toEqual([first, second, third]);
+  });
+
+  it.each([0, -1, -5])('gives an empty list for n = %i', (n) => {
+    expect(tradingDaysBefore('2026-12-28', n)).toEqual([]);
+  });
+
+  it('throws on a malformed day, as priorTradingDay does', () => {
+    expect(() => tradingDaysBefore('not-a-date', 3)).toThrow(/YYYY-MM-DD/);
+    expect(() => tradingDaysBefore('2026-02-30', 3)).toThrow(/YYYY-MM-DD/);
   });
 });
 

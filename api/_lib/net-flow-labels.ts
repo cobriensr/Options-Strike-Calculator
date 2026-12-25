@@ -71,6 +71,16 @@ export const NET_FLOW_SOURCES: Readonly<Record<string, NetFlowSource>> = {
   },
 };
 
+/**
+ * How many trading days before today each run of the repair re-checks (looks 1
+ * to 3). A day's own run is its first check, so a day gets up to four: its own
+ * run, then the next three, and the last of them is its last look. Owner,
+ * 2026-12-24 (spec open question 8): "look back 3 days", so that a repair that
+ * failed is retried by the next runs, with no one acting. Build-features reads
+ * it too, to find the days a later look repaired (`repairedDaysToRebuild`).
+ */
+export const REPAIR_LOOKBACK_DAYS = 3;
+
 /** Whether `date` (an ISO date) is a session before the source's first checked one. */
 export function isBeforeCheckFrom(
   checkFrom: NetFlowCheckFrom,

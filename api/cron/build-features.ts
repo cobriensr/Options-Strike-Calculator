@@ -7,8 +7,14 @@
  *
  * Runs ~15 min after fetch-outcomes to ensure settlement data is available.
  * On first run, backfills all historical dates. After that, only processes today,
- * plus the previous trading day when the net-flow repair rewrote its labels
- * after that day's own build (previousDayRepairedAfterIt).
+ * plus every earlier day the net-flow repair rewrote after the ET midnight that
+ * ends look 3, the third trading day before today (repairedDaysToRebuild).
+ * Those days are built oldest first, before today. The repair re-checks three
+ * earlier days each run, so a day it repairs on a later look, or whose own
+ * repair failed and a later run made good, is built again by the daily runs that
+ * follow, with no one acting: a repair is seen by up to three daily runs, and
+ * the rebuild is idempotent. If the check for those days fails, today is still
+ * built, the run is partial, and the next daily run checks again.
  * Weekends and NYSE holidays are never built, whatever selects the date.
  *
  * A date's static features (VIX, regime, SPX open, ...) come from its
@@ -40,7 +46,8 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getDb, withDbRetry } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
-import { previousDayRepairedAfterIt } from '../_lib/net-flow-repair-store.js';
+import { REPAIR_LOOKBACK_DAYS } from '../_lib/net-flow-labels.js';
+import { repairedDaysToRebuild } from '../_lib/net-flow-repair-store.js';
 import { TransientDbError } from '../_lib/transient-db-error.js';
 import {
   deriveCronStatus,
@@ -57,7 +64,7 @@ import {
 import {
   getMarketCloseHourET,
   isTradingDay,
-  priorTradingDay,
+  tradingDaysBefore,
 } from '../../src/data/marketHours.js';
 import { parseEntryTimeMinutes } from '../../src/utils/entry-time.js';
 import type { FeatureRow, SnapshotRow } from '../_lib/build-features-types.js';
@@ -426,8 +433,8 @@ type RunMode = 'daily' | 'date' | 'backfill';
  * leaving training is the silent loss this alert exists for, and the project's
  * high-priority issue rule skips warnings. `?date=` and backfill runs repair
  * and rebuild known dates (a backfill names the known no-pick ones), so they
- * stay warnings. So does the previous day a daily run builds again after a
- * net-flow repair: the run reports it as `date`, apart from today.
+ * stay warnings. So do the earlier days a daily run builds again after a
+ * net-flow repair: the run reports them as `date`, apart from today.
  */
 const NO_PICK_LEVEL: Record<RunMode, 'error' | 'warning'> = {
   daily: 'error',
@@ -733,11 +740,11 @@ const wrappedCron = withCronInstrumentation(
     // alert)
     let dates: string[];
     let mode: RunMode;
-    // Set by the daily branch only: the previous trading day when a net-flow
-    // repair of it landed after its own build, and whether the check for that
+    // Set by the daily branch only: the earlier days a net-flow repair rewrote
+    // after their own build (oldest first), and whether the check for them
     // could not be made.
-    let previousDayRebuilt: string | undefined;
-    let previousDayCheckFailed = false;
+    let repairedDays: string[] = [];
+    let repairedDaysCheckFailed = false;
     // Daily runs only: today's date, the one the run exists for.
     let liveDate: string | undefined;
 
@@ -785,44 +792,47 @@ const wrappedCron = withCronInstrumentation(
         mode = 'daily';
         dates = [getETDateStr(new Date())];
         liveDate = dates[0];
-        // The after-close net-flow repair also re-checks the previous trading
-        // day and, when it rewrites that day's labels, does so after the day's
-        // own build. Build it again (first, so `completeness` is today's). It
-        // is idempotent, so a second daily run under daylight time may do it
-        // too. The lookup of the day and the check are both optional: a throw
-        // from either does not stop today's build.
-        let previous: string | undefined;
+        // The after-close net-flow repair re-checks the three trading days
+        // before today and, when it rewrites one day's labels, does so after
+        // that day's own build. Build every such day again, oldest first and
+        // before today, so `completeness` is today's. The read asks from the
+        // ET midnight that ends look 3, so it takes in the repair runs of the
+        // last two trading days and of any holiday between them: a repair is
+        // seen by up to three daily runs, and the rebuild is idempotent. That
+        // repeat is the retry: a daily run whose check or rebuild failed is
+        // made good by the next one, with no one acting. The lookup of look 3
+        // and the read are both optional: a throw from either does not stop
+        // today's build.
         try {
-          previous = priorTradingDay(dates[0]!);
-          if (await previousDayRepairedAfterIt(previous)) {
-            dates = [previous, ...dates];
-            previousDayRebuilt = previous;
-          }
+          const lookThree = tradingDaysBefore(
+            dates[0]!,
+            REPAIR_LOOKBACK_DAYS,
+          ).at(-1)!;
+          repairedDays = await repairedDaysToRebuild(lookThree, dates[0]!);
+          dates = [...repairedDays, ...dates];
         } catch (err) {
-          previousDayCheckFailed = true;
+          repairedDaysCheckFailed = true;
           if (err instanceof TransientDbError) {
             // A retry-exhausted Neon blip is not captured as an exception, as
             // the wrapper treats one (reportThrownError in
             // cron-instrumentation.ts). But that wrapper path also files a
             // warning-level cron_health event, and this one returns `partial`,
-            // which files nothing. This check is the last automatic chance to
-            // rebuild the previous day, so a warning of its own names it.
-            const day = previous ?? 'the previous trading day';
+            // which files nothing. So a warning of its own names it.
             Sentry.captureMessage(
-              `build-features: could not check whether ${day} needs a rebuild after a net-flow repair (Neon unavailable). If a repair of it landed, rerun with ?date=${previous ?? '<previous day>'}.`,
+              'build-features: could not check whether an earlier day needs a rebuild after a net-flow repair (Neon unavailable). The next daily run checks again.',
               {
                 level: 'warning',
-                fingerprint: ['build-features', 'previous-day-check'],
+                fingerprint: ['build-features', 'repaired-days-check'],
               },
             );
           } else {
             Sentry.captureException(err);
           }
-          // Tomorrow's run looks at tomorrow, not at the previous day, so
-          // nothing retries it: the text says how.
+          // The next daily run asks from its own look 3, which still takes in
+          // any repair this run could not see: nothing needs rerunning.
           log.warn(
-            { err, date: dates[0], previousDay: previous },
-            'build-features: check of the previous day for a net-flow repair failed; the previous day was not rebuilt (rerun with ?date=<previous day> if a repair of it landed)',
+            { err, date: dates[0] },
+            'build-features: check of the earlier days for a net-flow repair failed; no earlier day was rebuilt (the next daily run checks again)',
           );
         }
       }
@@ -844,8 +854,8 @@ const wrappedCron = withCronInstrumentation(
     let featuresBuilt = 0;
     let labelsExtracted = 0;
     let errors = 0;
-    // The dates counted in `errors`, so the status can tell today's from the
-    // previous day's.
+    // The dates counted in `errors`, so the status can tell today's from an
+    // earlier day's.
     const failedDates: string[] = [];
     let latestCompleteness: number | undefined;
     // Dates whose features row was written with no trusted snapshot row
@@ -895,26 +905,28 @@ const wrappedCron = withCronInstrumentation(
       }
     }
 
-    // The previous day a daily run built again is a known date, already
-    // reported on its own run: it goes out as a `?date=` rebuild does (a
-    // warning under its own fingerprint), and never in the daily event, which
-    // is for a new day leaving training. When no previous day was rebuilt,
-    // `previousDayRebuilt` is undefined and every date is a live one.
-    const rebuiltNoPick = noPickDates.filter(
-      (d) => d.date === previousDayRebuilt,
+    // An earlier day a daily run built again is a known date, already reported
+    // on its own run: it goes out as a `?date=` rebuild does (one warning under
+    // its own fingerprint, however many such days), and never in the daily
+    // event, which is for a new day leaving training. When no earlier day was
+    // rebuilt, `repairedDays` is empty and every date is a live one.
+    const rebuiltNoPick = noPickDates.filter((d) =>
+      repairedDays.includes(d.date),
     );
-    const liveNoPick = noPickDates.filter((d) => d.date !== previousDayRebuilt);
+    const liveNoPick = noPickDates.filter(
+      (d) => !repairedDays.includes(d.date),
+    );
     if (liveNoPick.length > 0) reportNoPickDates(liveNoPick, mode);
     if (rebuiltNoPick.length > 0) reportNoPickDates(rebuiltNoPick, 'date');
 
     // The run's summary is a warning when a dark-pool read, a 10:00 CT read or
-    // the check of the previous day failed (the status is then `partial`); the
+    // the check of the earlier days failed (the status is then `partial`); the
     // failure itself is logged, and captured unless it is a Neon blip, as it
     // happens.
     const readFailed =
       dpReadFailedDates.length > 0 ||
       morningReadFailedDates.length > 0 ||
-      previousDayCheckFailed;
+      repairedDaysCheckFailed;
     const completed = {
       dates: dates.length,
       featuresBuilt,
@@ -934,17 +946,17 @@ const wrappedCron = withCronInstrumentation(
     // Every date failing is 'error' (red Sentry monitor), not 'partial'; no
     // dates to process is 'success'. A no-pick date is a data state, not a
     // failure, so it never moves the status. A dark-pool read or a 10:00 CT
-    // read that failed does, and so does a failed check of the previous day
+    // read that failed does, and so does a failed check of the earlier days
     // (today was still built): the row was written, so it is not an `errors`
     // count (one date of one would read as a failed write, and `error`), and
     // it is set here, by hand, to lower a success to 'partial' and never to
     // lift an 'error'.
     //
     // A daily run exists for today: when its build failed, the run is 'error'
-    // even if the previous day it also rebuilt succeeded. Counted over two
-    // dates that failure would be 1 of 2, which `deriveCronStatus` calls
-    // 'partial' (a monitor check-in of ok); a failed previous-day rebuild alone
-    // stays 'partial', as today was built.
+    // even if the earlier days it also rebuilt succeeded. Counted over every
+    // date that failure would be 1 of 2 or more, which `deriveCronStatus`
+    // calls 'partial' (a monitor check-in of ok); a failed earlier-day rebuild
+    // alone stays 'partial', as today was built.
     const todayFailed = liveDate != null && failedDates.includes(liveDate);
     const derived = deriveCronStatus(errors, dates.length);
     const status: CronStatus = todayFailed
@@ -976,14 +988,15 @@ const wrappedCron = withCronInstrumentation(
         // read failed; another reason the status is 'partial' with no
         // errors. Inside `meta` in Axiom, like dpKept.
         morningReadFailed: morningReadFailedDates,
-        // Daily runs only. The previous trading day, when a net-flow repair of
-        // it landed after its own build and this run built it again, so that
-        // `dates` is 2. Absent otherwise. Inside `meta` in Axiom, like dpKept.
-        previousDayRebuilt,
+        // Daily runs only. The earlier days, oldest first, whose labels a
+        // net-flow repair rewrote after that day's own build and that this run
+        // built again, ahead of today. Absent when there were none. Inside
+        // `meta` in Axiom, like dpKept.
+        repairedDaysRebuilt: repairedDays.length > 0 ? repairedDays : undefined,
         // Daily runs only. 'failed' when the check for such a repair could not
         // be made: one more reason the status is 'partial' with no errors.
         // Absent otherwise.
-        previousDayCheck: previousDayCheckFailed ? 'failed' : undefined,
+        repairedDaysCheck: repairedDaysCheckFailed ? 'failed' : undefined,
       },
     };
   },

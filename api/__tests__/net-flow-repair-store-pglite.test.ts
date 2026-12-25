@@ -6,9 +6,9 @@
  * ticker and window (`readWsNetFlow`) and the stored `flow_data` labels for one
  * date and source (`readStoredLabels`), the write
  * (`writeNetFlowRepair`: one upsert into `flow_data` with its revisions in
- * `flow_data_revisions`), and the check build-features makes before it
- * rebuilds the previous day (`previousDayRepairedAfterIt`: did a repair of
- * that day land after the day's own ET midnight). The statements run against
+ * `flow_data_revisions`), and the read build-features makes before a daily run
+ * (`repairedDaysToRebuild`: which earlier days a repair rewrote after the ET
+ * midnight that ends look 3). The statements run against
  * pglite (real Postgres in WASM) on tables built by the real migrations: #121
  * (`ws_net_flow_per_ticker`), #4 and #48 (`flow_data`), #206
  * (`flow_data_revisions`).
@@ -52,8 +52,8 @@ import { NET_FLOW_SOURCES } from '../_lib/net-flow-labels.js';
 import {
   REPAIR_WRITER,
   SEED_WRITER,
-  previousDayRepairedAfterIt,
   readStoredLabels,
+  repairedDaysToRebuild,
   readWsNetFlow,
   writeNetFlowRepair,
 } from '../_lib/net-flow-repair-store.js';
@@ -1091,11 +1091,12 @@ describe('writeNetFlowRepair', () => {
   });
 });
 
-// ── previousDayRepairedAfterIt ───────────────────────────────
+// ── repairedDaysToRebuild ────────────────────────────────────
 
 /**
  * One revision row of `date`'s label at 15:00 UTC, seen at `seenAt`. Only the
- * columns the check reads vary: the day, the source, the writer and the instant.
+ * columns the read looks at vary: the day, the source, the writer and the
+ * instant.
  */
 async function insertRevision(
   date: string,
@@ -1111,89 +1112,133 @@ async function insertRevision(
   );
 }
 
-describe('previousDayRepairedAfterIt', () => {
-  it('true for a repair revision of the previous day seen at the ET midnight that ends it', async () => {
-    // 2026-11-02 is EST (UTC-5): the midnight that ends it is 2026-11-03 05:00Z.
-    await insertRevision('2026-11-02', '2026-11-03T05:00:00Z');
+// ── repairedDaysToRebuild ────────────────────────────────────
 
-    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(true);
+/**
+ * `repairedDaysToRebuild(sinceDay, today)`: the days before `today` that the
+ * repair rewrote at or after the ET midnight that ends `sinceDay` (look 3 of
+ * the run build-features is making). `insertRevision` (above) writes the
+ * revisions. 2026-12-17 to 2026-12-22 is EST (ET is UTC-5): the midnight that
+ * ends 2026-12-17 is 2026-12-18 05:00Z.
+ */
+describe('repairedDaysToRebuild', () => {
+  it('returns a day repaired by a later run, seen after the midnight that ends look 3', async () => {
+    await insertRevision('2026-12-18', '2026-12-22T21:30:00Z');
+
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+      '2026-12-18',
+    ]);
   });
 
-  it('false for its own same-day repair, seen a second before that midnight', async () => {
-    // The day's own repair ran before build-features did, so it is already in
-    // the day's features.
-    await insertRevision('2026-11-02', '2026-11-03T04:59:59Z');
+  it('includes a revision seen at that midnight and not one a minute before it', async () => {
+    await insertRevision('2026-12-17', '2026-12-18T04:59:00Z');
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([]);
 
-    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+    await insertRevision('2026-12-17', '2026-12-18T05:00:00Z');
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+      '2026-12-17',
+    ]);
   });
 
-  it("true for a repair made on a holiday's run", async () => {
-    // Thanksgiving 2026-11-26 has no build-features run, so a repair of
-    // Wednesday 2026-11-25 made that afternoon waits until Friday's run: the
-    // bound is the midnight that ends the previous day, not today's.
-    await insertRevision('2026-11-25', '2026-11-26T21:30:00Z');
+  it('has no lower bound on the day: a look-3 repair by the run of 2026-12-18 is still returned on 2026-12-22 (finding 1)', async () => {
+    // 2026-12-15 was look 3 of the 2026-12-18 run, which repaired it at 21:30Z
+    // that day. Build-features' runs of 12-18, 12-21 and 12-22 each see it
+    // (the bound reaches back to the end of 12-17).
+    await insertRevision('2026-12-15', '2026-12-18T21:30:00Z');
 
-    expect(await previousDayRepairedAfterIt('2026-11-25')).toBe(true);
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+      '2026-12-15',
+    ]);
   });
 
-  it('false for another writer (the seed) or another date', async () => {
-    // The seed is the original value, appended by the same statement, with the
-    // old created_at as its seen_at: a writer other than the repair's.
+  it('excludes today, a repair seen before the bound, another writer and a source that is not a net-flow source', async () => {
+    // Today: the day build-features is building anyway.
+    await insertRevision('2026-12-22', '2026-12-22T21:30:00Z');
+    // Seen well before the bound: made by a run whose build-features already ran.
+    await insertRevision('2026-12-16', '2026-12-16T21:30:00Z');
+    // The seed (the original value) and another writer, both after the bound.
     await insertRevision(
-      '2026-11-02',
-      '2026-11-03T05:00:00Z',
+      '2026-12-18',
+      '2026-12-22T21:30:00Z',
       'spy_flow',
       SEED_WRITER,
     );
     await insertRevision(
-      '2026-11-02',
-      '2026-11-03T05:00:00Z',
+      '2026-12-18',
+      '2026-12-22T21:30:00Z',
       'spy_flow',
       'another-writer',
     );
-    // The repair's own rows, but of the days either side.
-    await insertRevision('2026-10-30', '2026-11-03T05:00:00Z');
-    await insertRevision('2026-11-03', '2026-11-04T05:00:00Z');
+    await insertRevision('2026-12-18', '2026-12-22T21:30:00Z', 'spy_etf_tide');
 
-    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([]);
 
-    // The same rows plus one that qualifies: the read does see the table.
-    await insertRevision('2026-11-02', '2026-11-03T05:00:00Z');
-    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(true);
+    // The same table with one row that qualifies: the read does see it.
+    await insertRevision('2026-12-21', '2026-12-21T21:30:00Z');
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+      '2026-12-21',
+    ]);
   });
 
-  it('false for a source that is not a net-flow source', async () => {
-    await insertRevision('2026-11-02', '2026-11-03T05:00:00Z', 'spy_etf_tide');
+  it('returns the days oldest first, each once however many labels and sources were rewritten', async () => {
+    // Inserted newest first, with two sources and two labels on one day.
+    await insertRevision('2026-12-21', '2026-12-21T21:30:00Z');
+    await insertRevision('2026-12-21', '2026-12-22T21:30:00Z', 'qqq_flow');
+    await insertRevision('2026-12-21', '2026-12-22T21:31:00Z');
+    await insertRevision('2026-12-18', '2026-12-22T21:30:00Z');
+    await insertRevision('2026-12-15', '2026-12-18T21:30:00Z');
 
-    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+      '2026-12-15',
+      '2026-12-18',
+      '2026-12-21',
+    ]);
   });
 
   it.each(Object.keys(NET_FLOW_SOURCES))(
-    'true for a %s revision (every net-flow source counts, spx_flow too)',
+    'counts a %s revision (every net-flow source, spx_flow too)',
     async (source) => {
-      await insertRevision('2026-11-02', '2026-11-03T05:00:00Z', source);
+      await insertRevision('2026-12-18', '2026-12-22T21:30:00Z', source);
 
-      expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(true);
+      expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+        '2026-12-18',
+      ]);
     },
   );
 
-  it('false when there are no revisions at all', async () => {
-    expect(await previousDayRepairedAfterIt('2026-11-02')).toBe(false);
+  it("returns the Wednesday for a revision made on Thanksgiving's run (a holiday run, look 3 = 2026-11-23)", async () => {
+    // Thursday 2026-11-26 has no build-features run. Its repair of Wednesday
+    // 2026-11-25 (21:30Z, 16:30 ET) is seen by Friday's run, whose look 3 is
+    // Monday 2026-11-23: the bound is the midnight that ends the 23rd, so the
+    // repair is after it.
+    await insertRevision('2026-11-25', '2026-11-26T21:30:00Z');
+
+    expect(await repairedDaysToRebuild('2026-11-23', '2026-11-27')).toEqual([
+      '2026-11-25',
+    ]);
   });
 
   it('uses the EDT midnight in summer', async () => {
-    // 2026-10-29 is EDT (UTC-4): the midnight that ends it is 2026-10-30 04:00Z.
-    // A bound read in the session zone (Chicago) or taken as EST would put it
-    // at 05:00Z or an hour off.
+    // 2026-10-29 is EDT (UTC-4): the midnight that ends it is 2026-10-30 04:00Z,
+    // whatever zone the session (Chicago) runs in.
     await insertRevision('2026-10-29', '2026-10-30T03:59:59Z');
-    expect(await previousDayRepairedAfterIt('2026-10-29')).toBe(false);
+    expect(await repairedDaysToRebuild('2026-10-29', '2026-11-02')).toEqual([]);
 
     await insertRevision('2026-10-29', '2026-10-30T04:00:00Z');
-    expect(await previousDayRepairedAfterIt('2026-10-29')).toBe(true);
+    expect(await repairedDaysToRebuild('2026-10-29', '2026-11-02')).toEqual([
+      '2026-10-29',
+    ]);
   });
 
-  it('runs inside withDbRetry with 2 retries and a 10 s attempt timeout', async () => {
-    await previousDayRepairedAfterIt('2026-11-02');
+  it('is empty when there are no revisions at all', async () => {
+    expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([]);
+  });
+
+  it('runs inside withDbRetry with 2 retries and a 10 s attempt timeout, and asks with the days, the sources and the writer in order', async () => {
+    const query = vi.fn().mockResolvedValue([]);
+    mocks.sql = { query };
+
+    await repairedDaysToRebuild('2026-12-17', '2026-12-22');
 
     expect(mocks.withDbRetry).toHaveBeenCalledTimes(1);
     expect(mocks.withDbRetry).toHaveBeenCalledWith(
@@ -1201,6 +1246,13 @@ describe('previousDayRepairedAfterIt', () => {
       2,
       10_000,
     );
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[1]).toEqual([
+      '2026-12-17',
+      '2026-12-22',
+      Object.keys(NET_FLOW_SOURCES),
+      REPAIR_WRITER,
+    ]);
   });
 
   it('throws when the read is rejected (R4)', async () => {
@@ -1208,31 +1260,35 @@ describe('previousDayRepairedAfterIt', () => {
       query: () => Promise.reject(new Error('connection lost')),
     };
 
-    await expect(previousDayRepairedAfterIt('2026-11-02')).rejects.toThrow(
-      'connection lost',
-    );
+    await expect(
+      repairedDaysToRebuild('2026-12-17', '2026-12-22'),
+    ).rejects.toThrow('connection lost');
   });
 
-  it.each<[string, unknown[], RegExp]>([
-    [
-      'a repaired that is text',
-      [{ repaired: 'true' }],
-      /repaired is not a boolean/,
-    ],
-    [
-      'a repaired that is null',
-      [{ repaired: null }],
-      /repaired is not a boolean/,
-    ],
-    ['no row at all', [], /repaired is not a boolean/],
-  ])(
-    'a result of a shape the read does not expect throws and names what was wrong, %s (R4)',
-    async (_name, rows, message) => {
-      answerWith(rows);
+  describe('a row whose day is not a YYYY-MM-DD string throws and names the column (R4)', () => {
+    it.each<[string, unknown]>([
+      ['a number', 20_261_218],
+      ['null', null],
+      ['a Date', new Date('2026-12-18T00:00:00Z')],
+      ['text in another format', '12/18/2026'],
+      ['a timestamp', '2026-12-18T00:00:00Z'],
+      ['an empty string', ''],
+    ])('%s', async (_name, day) => {
+      // The bad row comes last, so a check of the first row alone would pass it.
+      answerWith([{ day: '2026-12-18' }, { day }]);
 
-      await expect(previousDayRepairedAfterIt('2026-11-02')).rejects.toThrow(
-        message,
-      );
-    },
-  );
+      await expect(
+        repairedDaysToRebuild('2026-12-17', '2026-12-22'),
+      ).rejects.toThrow(/day is not a YYYY-MM-DD string/);
+    });
+
+    it('returns good rows as they come', async () => {
+      answerWith([{ day: '2026-12-15' }, { day: '2026-12-18' }]);
+
+      expect(await repairedDaysToRebuild('2026-12-17', '2026-12-22')).toEqual([
+        '2026-12-15',
+        '2026-12-18',
+      ]);
+    });
+  });
 });
