@@ -11,6 +11,7 @@ Every slug, path and Makefile line here is made up. The one real file read is
 
 from __future__ import annotations
 
+import ast
 import os
 import posixpath
 import re
@@ -521,6 +522,107 @@ def test_a_variable_assignment_and_a_phony_line_are_not_targets():
     assert recipes["other"].count("\n") == 2
 
 
+def research_run_slugs(source: str) -> list[str | None]:
+    """The study slug each `research_run(...)` call in `source` passes first.
+
+    The text of the first argument when it is a string literal, or a module-level
+    name bound to one; None for anything else (a computed slug cannot be checked
+    against the registry by reading the file).
+    """
+    tree = ast.parse(source)
+    module_strings = {
+        target.id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    found: list[str | None] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name != "research_run":
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            found.append(first.value)
+        elif isinstance(first, ast.Name):
+            found.append(module_strings.get(first.id))
+        else:
+            found.append(None)
+    return found
+
+
+def slug_call_problems(study: Study, read: Mapping[str, str]) -> list[str]:
+    """Each entry file calls `research_run` and passes its own study's slug."""
+    problems = []
+    for file in study.entry_files:
+        slugs = research_run_slugs(read[file])
+        if not slugs:
+            problems.append(f"{file}: no research_run call")
+        problems.extend(
+            f"{file}: research_run is given {slug!r}, not {study.slug!r}"
+            for slug in slugs
+            if slug != study.slug
+        )
+    return problems
+
+
+GOOD_ENTRY = Study(slug="demo", entry_files=("a.py",), modules=(), make_targets=())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'with research_run("demo", params={}) as run: pass',
+        'STUDY = "demo"\nwith research_run(STUDY, params={}) as run: pass',
+        'import research_ledger\nwith research_ledger.research_run("demo") as run: pass',
+    ],
+    ids=["a literal", "a module constant", "through the module"],
+)
+def test_an_entry_file_that_passes_its_own_slug_has_no_problem(source):
+    assert slug_call_problems(GOOD_ENTRY, {"a.py": source}) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "problem"),
+    [
+        pytest.param(
+            'with research_run("other"): pass',
+            "a.py: research_run is given 'other', not 'demo'",
+            id="another study's slug",
+        ),
+        pytest.param(
+            'STUDY = "other"\nwith research_run(STUDY): pass',
+            "a.py: research_run is given 'other', not 'demo'",
+            id="a constant that holds another slug",
+        ),
+        pytest.param(
+            "with research_run(slug_of(name)): pass",
+            "a.py: research_run is given None, not 'demo'",
+            id="a computed slug",
+        ),
+        pytest.param(
+            "with research_run(STUDY): pass",
+            "a.py: research_run is given None, not 'demo'",
+            id="a name that is no module constant",
+        ),
+        pytest.param("print('no run')", "a.py: no research_run call", id="no call"),
+        pytest.param(
+            "run = research_run()",  # no argument: nothing to check
+            "a.py: no research_run call",
+            id="a call with no slug",
+        ),
+    ],
+)
+def test_an_entry_file_that_passes_another_slug_or_none_is_a_problem(source, problem):
+    assert slug_call_problems(GOOD_ENTRY, {"a.py": source}) == [problem]
+
+
 # ── every real entry ────────────────────────────────────────────────────────
 
 REAL_MAKEFILE = constants.REPO_ROOT / "ml" / "Makefile"
@@ -543,6 +645,17 @@ def test_no_registered_entry_file_belongs_to_two_studies():
 @pytest.mark.parametrize("slug", list(registry.STUDIES))
 def test_each_registered_module_maps_to_one_of_its_entry_files(slug):
     assert module_problems(registry.STUDIES[slug]) == []
+
+
+@pytest.mark.parametrize("slug", list(registry.STUDIES))
+def test_each_registered_entry_file_records_its_own_slug(slug):
+    study = registry.STUDIES[slug]
+    read = {
+        file: (constants.REPO_ROOT / file).read_text(encoding="utf-8")
+        for file in study.entry_files
+    }
+
+    assert slug_call_problems(study, read) == []
 
 
 @pytest.mark.parametrize("slug", list(registry.STUDIES))

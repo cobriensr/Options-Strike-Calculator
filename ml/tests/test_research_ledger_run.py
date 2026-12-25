@@ -82,6 +82,37 @@ def no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("research_ledger.redact.secret_values", lambda: {})
 
 
+# The names of the operating system that a subprocess (`git`) needs. All of them are
+# non-secret names, so their values are never taken for secrets.
+OS_ENVIRONMENT_NAMES = (
+    "PATH",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+)
+
+
+@pytest.fixture
+def fixed_environment(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """`os.environ` with only the operating system's names, for a test that runs the
+    real secret scan (`REAL_SECRET_VALUES`).
+
+    Without it the scan would read the environment of whoever runs the test, and the
+    test would see that machine's secrets, or fail on a value another setup holds. A
+    test adds what it needs with `monkeypatch.setenv`, which this dict takes.
+    """
+    kept = {
+        name: os.environ[name] for name in OS_ENVIRONMENT_NAMES if name in os.environ
+    }
+    monkeypatch.setattr(os, "environ", kept)
+    return kept
+
+
 @pytest.fixture
 def fake(ledger_store) -> FakeS3:
     """The conftest's in-memory ledger for this test."""
@@ -636,6 +667,7 @@ def test_a_start_step_that_cannot_run_raises_before_the_body(
     assert current_mode() is None
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_an_env_file_that_cannot_be_read_refuses_the_run_before_the_body(
     fake, monkeypatch
 ):
@@ -699,6 +731,7 @@ def test_params_and_argv_are_normalised_then_redacted(fake, monkeypatch):
     assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_secrets_come_from_the_environment_through_redact_secret_values(
     fake, monkeypatch
 ):
@@ -709,6 +742,22 @@ def test_secrets_come_from_the_environment_through_redact_secret_values(
         pass
 
     assert start_of(fake)["params"] == {"note": "uses [redacted:DEMO_STUDY_TOKEN] here"}
+
+
+@pytest.fixture
+def machine_secret(monkeypatch: pytest.MonkeyPatch) -> str:
+    """A secret in the real `os.environ`, set before `fixed_environment` replaces it."""
+    monkeypatch.setenv("MACHINE_ONLY_TOKEN", "machine-token-5566-qq")
+    return "machine-token-5566-qq"
+
+
+def test_the_fixed_environment_hides_what_the_machine_holds(
+    machine_secret, fixed_environment
+):
+    assert "MACHINE_ONLY_TOKEN" not in os.environ
+    assert machine_secret not in REAL_SECRET_VALUES()
+    # pytest itself writes this one name into `os.environ` while a test runs
+    assert set(fixed_environment) - {"PYTEST_CURRENT_TEST"} <= set(OS_ENVIRONMENT_NAMES)
 
 
 @pytest.mark.parametrize(
@@ -833,6 +882,7 @@ LATE = "late-token-4455-xyz"
 ROTATED = "rotated-token-9876-abc"
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_secret_that_enters_the_environment_after_start_is_redacted_at_finish(
     fake, monkeypatch
 ):
@@ -852,6 +902,7 @@ def test_a_secret_that_enters_the_environment_after_start_is_redacted_at_finish(
     assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_secret_removed_from_the_environment_after_start_is_still_redacted(
     fake, monkeypatch
 ):
@@ -883,6 +934,7 @@ def test_a_secret_set_that_shrinks_mid_run_still_redacts_at_finish(fake, monkeyp
     assert all(SECRET.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_variant_sees_a_secret_added_to_the_environment_mid_run(fake, monkeypatch):
     monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
 
@@ -898,6 +950,7 @@ def test_variant_sees_a_secret_added_to_the_environment_mid_run(fake, monkeypatc
     assert LATE not in finish["error"]["message"]
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_secret_that_appears_only_in_an_env_file_mid_run_is_redacted_at_finish(
     fake, monkeypatch
 ):
@@ -916,6 +969,7 @@ def test_a_secret_that_appears_only_in_an_env_file_mid_run_is_redacted_at_finish
     assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_variant_scan_that_fails_leaves_what_the_run_knew_and_is_tried_again(
     fake, monkeypatch
 ):
@@ -938,6 +992,7 @@ def test_a_variant_scan_that_fails_leaves_what_the_run_knew_and_is_tried_again(
             run.variant(f"rule-{LATE}")
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_variants_scan_the_environment_again_only_when_it_has_changed(
     fake, monkeypatch
 ):
@@ -2031,6 +2086,7 @@ def test_a_finish_that_fails_for_another_reason_still_keeps_the_study_exception(
 # ── git, modules and the checkout ───────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_records_resolve_from_the_package_checkout_not_the_cwd(
     fake, monkeypatch, tmp_path
 ):
@@ -3559,6 +3615,7 @@ def test_a_text_file_that_is_not_utf8_is_scanned_after_replacement(
             run.attach(put(roots.docs_tmp / "broken.txt", body))
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_attach_sees_a_secret_added_to_the_environment_mid_run(
     fake, roots, monkeypatch
 ):
@@ -3579,6 +3636,7 @@ def test_attach_sees_a_secret_added_to_the_environment_mid_run(
     assert finish_of(fake)["attachments"] == []
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_secret_that_enters_the_environment_mid_run_is_caught_at_finish(
     fake, roots, monkeypatch
 ):
@@ -3606,6 +3664,7 @@ def test_a_secret_that_enters_the_environment_mid_run_is_caught_at_finish(
     assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_every_leaky_file_is_dropped_but_the_first_cause_is_kept(
     fake, roots, monkeypatch
 ):
@@ -3685,6 +3744,7 @@ def test_a_cause_found_at_finish_never_replaces_an_earlier_one(
 
 
 @pytest.mark.parametrize("suffix", [".md", ".png"])
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_file_name_that_holds_a_secret_by_finish_is_left_out(
     fake, roots, monkeypatch, suffix
 ):
@@ -3711,6 +3771,7 @@ def test_a_file_name_that_holds_a_secret_by_finish_is_left_out(
     assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_variant_name_that_holds_a_secret_by_finish_keeps_the_daily_file_out(
     fake, monkeypatch
 ):
@@ -3736,6 +3797,7 @@ def test_a_variant_name_that_holds_a_secret_by_finish_keeps_the_daily_file_out(
     assert all(LATE.encode() not in stored.body for stored in fake.objects.values())
 
 
+@pytest.mark.usefixtures("fixed_environment")
 def test_a_variant_name_with_no_daily_rows_does_not_keep_the_daily_file_out(
     fake, monkeypatch
 ):
