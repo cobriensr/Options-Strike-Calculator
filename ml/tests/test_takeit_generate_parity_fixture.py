@@ -1,14 +1,26 @@
 """Tests for the parity fixture generator's coverage gate (no bundle needed).
 
 `generate_one` needs the gitignored model bundle, so these tests cover only what
-runs on its output: `_coverage_gaps` and the exit status of `main`.
+runs on its output: `_coverage` (on a stub calibrator), `_coverage_gaps` and the
+exit status of `main`.
 """
 
 import json
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from takeit import generate_parity_fixture as gen
+
+# `_coverage` reads only the calibrator's knots and segments from the bundle:
+# four knots, and one riser (slope 5) between the second and third.
+_CALIBRATOR = SimpleNamespace(
+    knots=np.array([0.1, 0.3, 0.5, 0.9]),
+    seg_left=np.array([0.1, 0.3, 0.5]),
+    seg_right=np.array([0.3, 0.5, 0.9]),
+    slopes=np.array([0.0, 5.0, 0.0]),
+)
 
 
 def _stats(**changes: int) -> dict[str, int]:
@@ -57,6 +69,37 @@ def test_small_bundle_is_held_to_its_own_size() -> None:
     # A calibrator with 6 knots and 2 risers cannot owe 25 near knots or 8 risers.
     stats = _stats(knots=6, knots_near=3, risers=2, risers_hit=1)
     assert gen._coverage_gaps(stats) == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "first", "last"),
+    [
+        ([0.1], 1, 0),  # a row on the first knot only
+        ([0.9], 0, 1),  # a row on the last knot only
+        ([0.1, 0.9], 1, 1),
+        ([0.3, 0.5], 0, 0),  # inner knots only: neither end
+    ],
+)
+def test_coverage_flags_the_end_knots_separately(
+    raw: list[float], first: int, last: int
+) -> None:
+    stats = gen._coverage(_CALIBRATOR, np.array(raw))
+    assert (stats["first_knot_near"], stats["last_knot_near"]) == (first, last)
+
+
+def test_coverage_counts_knots_risers_and_clip_rows() -> None:
+    # 0.05 and 0.95 lie outside the knots, 0.4 inside the riser, 0.1 on a knot.
+    stats = gen._coverage(_CALIBRATOR, np.array([0.05, 0.1, 0.4, 0.95]))
+    assert stats == {
+        "knots": 4,
+        "knots_near": 1,
+        "first_knot_near": 1,
+        "last_knot_near": 0,
+        "risers": 1,
+        "risers_hit": 1,
+        "clip_below": 1,
+        "clip_above": 1,
+    }
 
 
 def _block(alert_type: str) -> dict:

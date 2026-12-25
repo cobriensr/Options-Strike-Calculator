@@ -541,11 +541,10 @@ function nullableBooleanToFeature(
  * fixture's 50-row sample at c90641acd, since replaced by synthetic rows: 18
  * real, 19 null, 13 zero), and the bundle splits on them (116 splits on
  * spy_etf_diff, 95 on qqq_etf_diff, at real thresholds such as -179,339,250).
- * Feeding real values is in-distribution
- * too, so both choices are defensible. Keeping 0, retraining on repaired data,
- * or dropping both features is the owner's call (spec open question 3,
- * default: keep feeding 0). The pin stays until the next Take-It retrain
- * decides; remove it only with that decision.
+ * Feeding real values is in-distribution too, so both choices are defensible.
+ * Keeping 0, retraining on repaired data, or dropping both features is the
+ * owner's call (spec open question 3, default: keep feeding 0). The pin stays
+ * until the next Take-It retrain decides; remove it only with that decision.
  *
  * What the pin does and does not touch:
  * - Scoring only: detect-lottery-fires.ts keeps writing the real values to the
