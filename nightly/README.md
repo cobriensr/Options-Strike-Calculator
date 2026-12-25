@@ -1378,6 +1378,26 @@ output appears: Railway's log and Sentry get a step's name, status, counts, exit
 and an exception class name, never text. When a research step fails, read its log first.
 `takeit-drift`'s log also holds the report's text when no metric was written.
 
+**The research ledger.** A report whose script a study of the ledger's registry (`STUDIES`
+in `ml/src/research_ledger/registry.py`) names as its entry file gets a `scheduled` start
+record and a finish record in the same bucket, under `research-ledger/runs/{study}/{run_id}/`
+(`start.json`, `finish.json`, and `files/` for the outputs its globs matched). The parent
+process writes both, around the script: the start before it runs, the finish once its
+outputs are published. The script gets no R2 key for this. Its environment gains two names
+only: `RESEARCH_LEDGER_PARENT_RUN`, the run's id, and `RESEARCH_LEDGER_CHILD_SUMMARY`, a file
+in the step's work folder where it may write what it observed, which the parent reads back
+and never publishes. The ledger's own lines (`research-ledger: run {id} started`,
+`finished (ok)` and the lock warning) are printed to stdout with the job's logs, not to
+stderr, which Railway labels an error. A `research-ledger: WARNING the lock check failed`
+line means `lock_verified` is false in that run's start record: the step goes on, and
+`python -m research_ledger verify-lock` (see `ml/src/research_ledger/README.md`) checks the
+bucket's lock again. **No script is registered yet.** Each gets its entry with the commit
+that wires it into the ledger (Task 14 of
+`docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`), so no step writes a record
+today. A script no study names runs and publishes as it always did. The alerts in "Research
+step alerts" that come from the ledger (`LedgerUnavailable`, `SecretInAttachment`,
+`AttachmentTooLarge`) can only appear once a script is registered.
+
 ### The derive manifest
 
 `research/_state/derive-manifest.json` is `{"version": 1, "families": {...}}`, where
@@ -1679,10 +1699,16 @@ step publishes only its log.
 | `lottery-tracking`                                                                              | partial | `tracking dates dropped`                     | A date the stored state had has no row tonight: its fires were deleted or lost their outcomes. The snapshot and the state are published all the same, so the next night compares against the new state and alerts once. `dates_dropped` in `counts` is how many.                                                         | The tracker's log in R2 (`research/_logs/{session}/lottery-tracking.log`) names the dates, ten at most; this alert does not. Check the enrich-outcomes log and Neon for them: the previous night's snapshot, `research/lottery-tracking/{session}/lottery-tracking.csv`, has the lost row. If a date comes back the next night there is nothing to fix. The issue auto-resolves after 12 quiet hours, so a lost date on a later night mails again.      |
 | `quality-sim`                                                                                   | failed  | `no scored fires`                            | The simulation CSV has no data row: no scored fire in its 90-day window. Only the log is published.                                                                                                                                                                                                                      | Read the log; check that recent fires carry scores.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `takeit-drift`                                                                                  | failed  | `no drift metrics`                           | The run wrote no `ml_` metric row to `takeit_health_daily`, whether or not plots were drawn. Nothing is published under `research/takeit-drift/`.                                                                                                                                                                        | Read the log: it ends with the report's text, which says why.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| a report step whose script is registered in the ledger                                          | failed  | none: the exception `LedgerUnavailable`      | The ledger could not use R2. Before the script (the store did not open, or the start record was refused): the script did not run and nothing was published, not even the log. After the outputs (the finish record was refused): they and the log are in R2, and the run shows as never finished.                        | The message names the missing `R2_*` variable or the failed call, never a value. Check those variables and R2's status; the next night writes a new record. The unfinished one stays, because the ledger never overwrites: explain it with `python -m research_ledger note` (see `ml/src/research_ledger/README.md`).                                                                                                                                                             |
+| a report step whose script is registered in the ledger                                          | failed  | none: the exception `SecretInAttachment`     | An output holds the value of a secret the job holds; the message names the file and the variable, never the value. The ledger keeps that file out of its record and ends the run as `error`. The step publishes every output first, the refused one too, as it did before the ledger, then fails.                        | The report is in R2, and the alert comes every night until the cause is gone. Find where the script prints that value and stop it, then delete the published copy under `research/{family}/{session}/` if it should not stay.                                                                                                                                                                                                                                                     |
+| a report step whose script is registered in the ledger                                          | failed  | none: the exception `AttachmentTooLarge`     | An output is over the ledger's per-file attachment cap, or would take the run past its total cap; the message names the file and the cap. The ledger keeps that file out of its record and ends the run as `error`. The step publishes every output first, as it did before the ledger, then fails.                      | The report is in R2, and the alert comes every night until the output is smaller. Shrink what the script writes. The caps are in the ledger package (`ml/src/research_ledger/constants.py`), which the owner reads before any change.                                                                                                                                                                                                                                             |
 
 A research step that raises instead (R2, Neon, an import error) is the exception row
-of the table above. `quality-sim` and `takeit-drift` publish their log before they
-re-raise, and a report step publishes its log before its outputs.
+of the table above. The three ledger rows at the end of this table are exceptions too:
+the step is `failed` with no `detail`, and the alert is that exception, tagged `step`.
+`quality-sim` and `takeit-drift` publish their log before they re-raise, and a report
+step publishes its log before its outputs. No script is registered in the ledger yet, so
+none of the three can come from it today (see "The research ledger").
 
 **`research-derive`'s failure cap, and what it remembers.** The step stops after
 `RESEARCH_MAX_DAY_FAILURES` (3) failed days in a night, and a failed retry of a
