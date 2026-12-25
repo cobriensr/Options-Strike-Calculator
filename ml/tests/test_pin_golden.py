@@ -2,7 +2,21 @@
 
 fixtures/pin_analysis_golden.json holds main()'s stdout, the findings it hands
 to save_section_findings and the data of every scatter, line and bar plot,
-captured from pin_analysis.py as of 493ada394, which tests section 4's Best
+captured from pin_analysis.py as of 9743b6e88, which runs section 8 and Plot
+3's composite at one fixed concentration threshold (COMPOSITE_CONC_THRESHOLD,
+40%) in place of the sweep's best row and Plot 3's 0.65, prints how many days
+the composite switched to 1 DTE and three centroid-gap lines, and words the
+sweep's header and best-threshold line as in-sample. Against the goldens
+before it only section 8 of all_1dte_with_plots moved: the centroid-gap lines,
+the sweep header, the best-threshold line, the detail header, the detail rows'
+regime, anchor, dist and better columns, the composite row, the switch,
+improvement and beat lines and the tier lines. Every golden day has a
+concentration under 40%, so the fixed rule sends all 11 to 1 DTE where the
+sweep's best sent none. The conf column, the sweep rows, the takeaway, the
+findings, every plot and the other two scenarios are the same: Plot 3's
+composite bar sent all 11 days to 1 DTE at 0.65 too, and the goldens record no
+annotation, so the bar's third label line is checked in test_pin.py. Before
+9743b6e88 the goldens came from 493ada394, which tests section 4's Best
 against the snapshot price over the days they share (a paired comparison with
 a verdict), stores the snapshot-price baseline and the prox centroid's
 comparison with the price in the findings, and has section 4's takeaway, the
@@ -60,9 +74,9 @@ tree's copy. Everything else it imports comes from the working tree:
 pin_fixtures (the scenarios, the synthetic days and the patched reads) and the
 utils package. From ml/:
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 5de8d864c
+    .venv/Scripts/python tests/capture_pin_goldens.py 9743b6e88
 
-Re-capture from the module at 5de8d864c whenever golden_days or
+Re-capture from the module at 9743b6e88 whenever golden_days or
 synthetic_oi_day changes, then run this file on the changed one.
 
 The three scenarios: 1DTE rows on most days, with --plot; no 1DTE rows, with
