@@ -131,6 +131,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "lottery-score-lineage": Study(
+        slug="lottery-score-lineage",
+        entry_files=("scripts/score_lineage_audit.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

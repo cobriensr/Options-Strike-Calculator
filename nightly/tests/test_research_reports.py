@@ -973,7 +973,14 @@ def test_nonzero_exit_names_the_class_only(
     # The log is the one place the message goes.
     log = rig.body(f"research/_logs/{SESSION}/feature-audit.log").decode()
     assert "SPY 450C premium 1,234,567" in log
-    assert "SPY" not in caplog.text
+    # The HTTP libraries' DEBUG lines carry random request ids, which spell "SPY" by chance
+    # (the run's own ledger writes add some), so the check reads only this code's lines.
+    ours = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if not record.name.startswith(("botocore", "boto3", "s3transfer", "urllib3", "moto"))
+    )
+    assert "SPY" not in ours
     captured = capfd.readouterr()
     assert "SPY" not in captured.out + captured.err
 

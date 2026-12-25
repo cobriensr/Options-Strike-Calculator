@@ -16,6 +16,13 @@ single-leg fires (`lottery_scoring.SINGLE_LEG_FILTER`, the population the refit
 trains on). Components are recovered from the ACTIVE weights, read from the
 store; a failed read ends the run, with no fallback.
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study
+`lottery-score-lineage`), a write-once run log in R2 that fails closed: the
+arguments, the window it read, the figures of the report and the report it wrote.
+A run that ends in error is recorded too; --help and a usage error record
+nothing. Run by the nightly (its run id in the environment) the script is a
+child: it records nothing itself and leaves a summary file for the parent.
+
 Usage:
     ml/.venv/Scripts/python scripts/score_lineage_audit.py [--as-of YYYY-MM-DD] [--out-dir DIR]
 """
@@ -25,7 +32,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -48,6 +55,17 @@ from _cli_paths import load_env_file  # noqa: E402
 from _report_weights import load_active_weights  # noqa: E402
 from lottery_scoring import SINGLE_LEG_FILTER  # noqa: E402
 from score_components import compute_components  # noqa: E402
+
+# `_report_weights` has put ml/src on sys.path, so the run log (ml/src/research_ledger),
+# which records every run of this script, imports here.
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = "lottery-score-lineage"  # the slug in research_ledger.registry.STUDIES
+
+# How far back from --as-of the query reads, both ends inclusive. The query and the window
+# the run declares to the ledger both take it from here.
+WINDOW_DAYS = 30
 
 # ---------------------------------------------------------------------------
 # SQL fetch — the 30 days up to --as-of, same alignment gate as Phase 1
@@ -72,7 +90,7 @@ SELECT
     score
 FROM lottery_finder_fires
 WHERE
-    date >= %(as_of)s::date - INTERVAL '30 days'
+    date >= %(as_of)s::date - INTERVAL '{WINDOW_DAYS} days'
     AND date <= %(as_of)s::date
     AND cum_ncp_at_fire IS NOT NULL
     AND cum_npp_at_fire IS NOT NULL
@@ -96,14 +114,17 @@ def connect():
     return psycopg2.connect(db_url, sslmode="require")
 
 
-def fetch_fires(conn, as_of: date) -> pd.DataFrame:
+def fetch_fires(conn, as_of: date, run: Run) -> pd.DataFrame:
     """Fetch aligned, filtered fires for the 30 days ending on `as_of`.
 
     Both ends are inclusive, so a run for a session never reads a fire dated
-    after it, whenever it runs.
+    after it, whenever it runs. The dates of every row the query returns go to
+    the run before the bug-row filter below drops any: the fires were read,
+    filtered or not.
     """
     print(f"Fetching fires (30 days up to {as_of.isoformat()})...")
     df = pd.read_sql_query(FETCH_QUERY, conn, params={"as_of": as_of})
+    run.observe_dates(df["date"])
     print(f"Fetched {len(df):,} rows before final filter")
 
     # Outcome column: prefer flow_inversion, fall back to eod
@@ -438,6 +459,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     as_of = args.as_of or date.today()
+    # What was typed, as the run resolved it: the session the window ends on is the day the
+    # run is for even when --as-of was left out (it then means today), a folder as its text.
+    params = {"as_of": as_of, "out_dir": str(args.out_dir)}
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before the env file and the first read, so a failure in either ends the run in error.
+    # The window is the one the query bounds, both ends inclusive.
+    with research_run(
+        STUDY,
+        params=params,
+        declared_window=(as_of - timedelta(days=WINDOW_DAYS), as_of),
+        seed=None,
+    ) as run:
+        run.require_attachable_dir(args.out_dir)
+        audit(args, as_of, run)
+
+
+def audit(args: argparse.Namespace, as_of: date, run: Run) -> None:
+    """What `main` does inside the open run: read the window's fires, attribute each score
+    component to winners and losers, and write the report."""
     load_env_file(ENV_FILE)
 
     conn = connect()
@@ -448,7 +488,7 @@ def main(argv: list[str] | None = None) -> None:
         model_version = weights["model_version"]
         print(f"Loaded weights: {version} (model_version {model_version})")
 
-        df = fetch_fires(conn, as_of)
+        df = fetch_fires(conn, as_of, run)
     finally:
         conn.close()
 
@@ -496,7 +536,18 @@ def main(argv: list[str] | None = None) -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     report_path = args.out_dir / f"lottery-score-lineage-{as_of.strftime('%Y-%m-%d')}.md"
     report_path.write_text(report_md, encoding="utf-8")
+    run.attach(report_path)
     print(f"\nWrote report: {report_path}")
+    # The figures of the report's summary, recorded once the report is out: the sample, the
+    # flagged cells, the sanity check and each component's mean gap.
+    run.metrics(
+        {
+            "n_fires": len(df),
+            "n_flagged": n_flagged,
+            "am_open_sanity_passed": sanity_passed,
+            "component_health": health,
+        }
+    )
 
 
 if __name__ == "__main__":

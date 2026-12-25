@@ -66,6 +66,7 @@ SESSION = date(2026, 11, 4)
 FAKE_URL = 'postgresql://fake/db'
 AUDIT_STUDY = 'lottery-feature-audit'
 MINING_STUDY = 'lottery-outcome-mining'
+LINEAGE_STUDY = 'lottery-score-lineage'
 # What a nightly parent hands its child: any run id of the ledger's shape.
 PARENT_RUN_ID = '20261224T031500123Z-1a2b3c4d'
 ACTIVE_VERSION = 'refit-2026-11-01'
@@ -144,19 +145,17 @@ def _in_the_sql_window(sql: str, params: dict, frame: pd.DataFrame) -> pd.DataFr
     The lower bound is read from `date >= %(as_of)s::date - INTERVAL 'N days'`
     and must be there. The upper bound, `AND date <= %(as_of)s::date`, is applied
     only when the SQL has it, so a query that loses it hands the report a fire
-    from after the session.
+    from after the session. The SELECT must list `date` on its own line: the run observes
+    the dates of the rows it reads.
     """
+    assert re.search(r'^\s+date,\s*$', sql, re.MULTILINE), 'the SELECT does not list date'
     lower = re.search(r"date >= %\(as_of\)s::date - INTERVAL '(\d+) days'", sql)
     assert lower, 'the query has no as_of lower bound'
     as_of = params['as_of']
     keep = frame['date'] >= as_of - timedelta(days=int(lower.group(1)))
     if 'AND date <= %(as_of)s::date' in sql:
         keep &= frame['date'] <= as_of
-    served = frame[keep]
-    # Only the columns the SELECT lists: lineage's names `date`, mining's does not.
-    return served if re.search(r'^\s+date,\s*$', sql, re.MULTILINE) else served.drop(
-        columns='date'
-    )
+    return frame[keep]
 
 
 def _serve(
@@ -1499,7 +1498,7 @@ def test_mining_window_is_anchored_to_as_of(
 
 
 def test_lineage_window_is_anchored_to_as_of(
-    tmp_path, monkeypatch, default_dir, legacy_text_default
+    tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
 ):
     run = lineage_run(tmp_path, monkeypatch)
     shipped_before = _snapshot(SHIPPED_DOCS_TMP)
@@ -1521,6 +1520,30 @@ def test_lineage_window_is_anchored_to_as_of(
     assert '✓' in text
     assert _snapshot(default_dir) == {}
     assert _snapshot(SHIPPED_DOCS_TMP) == shipped_before
+
+    start, finish = ledger_fakes.the_run(ledger_store, LINEAGE_STUDY)
+    assert (start['mode'], finish['status'], finish['error']) == ('exploratory', 'ok', None)
+    assert start['params'] == {'as_of': SESSION.isoformat(), 'out_dir': str(run.out_dir)}
+    # The window the query bounds, both ends inclusive: the 30 days up to the session.
+    assert start['declared_window'] == {
+        'start': (SESSION - timedelta(days=30)).isoformat(),
+        'end': SESSION.isoformat(),
+    }
+    # The four fires the query returned, dated 11-02 to the session; the one 50 days back is
+    # in mining's window, not this one.
+    assert finish['observed_window'] == {
+        'start': FIRE_DATES[1].isoformat(),
+        'end': SESSION.isoformat(),
+    }
+    assert finish['variants'] == []  # the audit compares nothing: it scores one table
+    assert finish['metrics'] == {
+        'n_fires': 4,
+        'n_flagged': 0,
+        'am_open_sanity_passed': True,
+        'component_health': {'tod': 0.5},
+    }
+    assert set(finish['metrics']) == LINEAGE_METRICS
+    assert_report_kept(finish, run.output)
 
 
 @pytest.mark.parametrize(
@@ -1681,6 +1704,7 @@ def test_a_database_failure_ends_the_run_and_writes_nothing(
 LEDGER_STUDIES = {
     'feature_audit': AUDIT_STUDY,
     'mining': MINING_STUDY,
+    'lineage': LINEAGE_STUDY,
 }
 # What the mining run records of its report: the sample, the combinations scanned and the
 # candidates that survived both thresholds.
@@ -1688,6 +1712,11 @@ MINING_METRICS = {
     'n_fires', 'n_winners', 'n_losers', 'n_scanned', 'n_passed_support',
     'n_winning_candidates', 'n_losing_candidates',
 }  # fmt: skip
+# What the lineage run records of its summary: the sample, the flagged cells, the sanity
+# check and each component's mean gap.
+LINEAGE_METRICS = {'n_fires', 'n_flagged', 'am_open_sanity_passed', 'component_health'}
+# How many days back from the session each as-of report's query reads.
+WINDOW_DAYS = {'mining': 90, 'lineage': 30}
 
 
 def assert_report_kept(finish: dict, report: Path) -> None:
@@ -1808,16 +1837,24 @@ def test_a_child_run_of_a_report_script_writes_nothing_and_leaves_the_parent_a_s
     assert left['metrics']
 
 
-# ── the research ledger: mining ──────────────────────────────────────────────
+# ── the research ledger: the reports anchored to a session ───────────────────
 
 
-def test_mining_observes_the_dates_the_query_returned_before_the_bug_filter(
-    tmp_path, monkeypatch, default_dir, ledger_store
+@pytest.mark.parametrize(
+    ('name', 'bug_date'),
+    [
+        pytest.param('mining', date(2026, 8, 20), id='mining'),
+        pytest.param('lineage', date(2026, 10, 20), id='lineage'),
+    ],
+)
+def test_a_report_observes_the_dates_the_query_returned_before_the_bug_filter(
+    name, bug_date, tmp_path, monkeypatch, default_dir, ledger_store
 ):
-    """A fire the enrichment-bug filter drops was still read, so its date is observed."""
+    """A fire the enrichment-bug filter drops was still read, so its date is observed.
+
+    `bug_date` is the earliest the frame holds and inside the report's window."""
     observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
-    run = mining_run(tmp_path, monkeypatch)
-    bug_date = date(2026, 8, 20)  # earlier than any other fire of the frame
+    run = BUILDERS[name](tmp_path, monkeypatch)
     bug_row = pd.DataFrame(
         {
             'id': [8],
@@ -1837,17 +1874,18 @@ def test_mining_observes_the_dates_the_query_returned_before_the_bug_filter(
     assert bug_date in fetched
     (analysed,) = run.analysed
     assert 8 not in set(analysed['id'])  # the filter did drop it
-    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert finish['observed_window']['start'] == bug_date.isoformat()
 
 
-def test_mining_declares_a_window_as_wide_as_the_query_reads(
-    tmp_path, monkeypatch, default_dir, ledger_store
+@pytest.mark.parametrize('name', AS_OF_REPORTS)
+def test_a_report_declares_a_window_as_wide_as_the_query_reads(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
 ):
     """Fires on both ends of the window, the first and the last day the query returns, are
     inside the declared one: a window a day short would fail the run on the first of them."""
-    run = mining_run(tmp_path, monkeypatch)
-    first = SESSION - timedelta(days=90)
+    run = BUILDERS[name](tmp_path, monkeypatch)
+    first = SESSION - timedelta(days=WINDOW_DAYS[name])
     ends = pd.DataFrame(
         {
             'id': [8, 9],
@@ -1861,43 +1899,45 @@ def test_mining_declares_a_window_as_wide_as_the_query_reads(
 
     run.main(run.argv)
 
-    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert finish['status'] == 'ok'
     assert finish['observed_window'] == {'start': first.isoformat(), 'end': SESSION.isoformat()}
 
 
+@pytest.mark.parametrize('name', AS_OF_REPORTS)
 def test_a_run_without_as_of_records_the_day_it_ran_for(
-    tmp_path, monkeypatch, default_dir, ledger_store
+    name, tmp_path, monkeypatch, default_dir, ledger_store
 ):
-    run = mining_run(tmp_path, monkeypatch)
+    run = BUILDERS[name](tmp_path, monkeypatch)
 
     class Today(date):
         @classmethod
         def today(cls):
             return cls(2026, 11, 6)
 
-    monkeypatch.setattr(mining, 'date', Today)
+    monkeypatch.setattr(MODULES[name], 'date', Today)
 
     run.main(['--out-dir', str(run.out_dir)])
 
-    start, _ = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    start, _ = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert start['params'] == {'as_of': '2026-11-06', 'out_dir': str(run.out_dir)}
     assert start['declared_window'] == {
-        'start': (date(2026, 11, 6) - timedelta(days=90)).isoformat(),
+        'start': (date(2026, 11, 6) - timedelta(days=WINDOW_DAYS[name])).isoformat(),
         'end': '2026-11-06',
     }
 
 
-def test_an_empty_window_ends_the_mining_run_in_error_with_nothing_observed(
-    tmp_path, monkeypatch, default_dir, ledger_store
+@pytest.mark.parametrize('name', AS_OF_REPORTS)
+def test_an_empty_window_ends_the_run_in_error_with_nothing_observed(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
 ):
-    run = mining_run(tmp_path, monkeypatch)
+    run = BUILDERS[name](tmp_path, monkeypatch)
     _serve(monkeypatch, 'read_sql_query', _fetched_fires().iloc[0:0])
 
     with pytest.raises(SystemExit) as exit_info:
         run.main(run.argv)
 
-    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'SystemExit'
     assert 'No fires found' in finish['error']['message']
