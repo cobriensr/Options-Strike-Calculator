@@ -2636,6 +2636,26 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
     },
   );
 
+  it('fails the gate lock with the refusal when another gate holds the worktree', () => {
+    // A second gate in a busy worktree is refused before it plans or queues,
+    // so its log is the `run` header and the refusal, with no waiting line.
+    const refusal =
+      'review-gate run failed: another gate holds this worktree (pid 7312, since 15:07 CT, queued or running); ' +
+      'let it finish, then run npm run review again';
+    const header = fixture('pass-after-wait.txt').split('\n').slice(0, 4);
+    const log = `${header.join('\n')}\n${refusal}\n`;
+
+    const summary = summarizeReviewLog(log);
+
+    expect(summary.recognised).toBe(true);
+    expect(summary.ok).toBe(false);
+    expect(statusesOf(log)).toEqual(expectedStatuses(0, false));
+    expect(summary.lines.slice(0, 2)).toEqual([
+      'gate lock           fail',
+      `  ${refusal}`,
+    ]);
+  });
+
   it('credits a failed `review-gate clear` after a wait to type-check, not to the wait', () => {
     // `clear` is the chain's first step and prints no banner before it, so
     // the chain has started even though the type-check banner never came.
