@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 
 import router as router_module
 from router import Router
+from sentry_setup import CAPTURE_THROTTLE_S
 from state import state
 
 
@@ -134,6 +136,66 @@ async def test_handler_exception_does_not_propagate(monkeypatch):
     r = Router({"flow-alerts": BadHandler()})
     # If this raises, the test fails. We just care that it doesn't.
     await r.dispatch(_wire("flow-alerts", {"x": 1}))
+
+
+class _RaisingHandler:
+    """A handler whose ``enqueue`` always raises, as a payload shape change makes it."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    async def enqueue(self, payload: dict) -> None:
+        raise RuntimeError("boom")
+
+
+@pytest.mark.asyncio
+async def test_enqueue_exceptions_send_ten_events_a_window_per_handler(
+    captured_exceptions, service_log_records
+):
+    r = Router({"flow-alerts": _RaisingHandler("flow-alerts")})
+
+    for _ in range(100):
+        await r.dispatch(_wire("flow-alerts", {"x": 1}))
+
+    assert len(captured_exceptions.events) == 10
+    assert {tuple(kw["tags"].items()) for _, kw in captured_exceptions.events} == {
+        (("component", "router"), ("channel", "flow-alerts"))
+    }
+    # The 90 held back write nothing: no error line beside the sends (the patched
+    # capture writes none of its own).
+    assert [rec for rec in service_log_records if rec.levelno >= logging.ERROR] == []
+
+    captured_exceptions.advance(CAPTURE_THROTTLE_S)
+    await r.dispatch(_wire("flow-alerts", {"x": 1}))
+
+    assert len(captured_exceptions.events) == 11
+    assert captured_exceptions.failures_not_sent[-1] == 90
+
+
+@pytest.mark.asyncio
+async def test_two_channels_of_one_handler_share_the_key(captured_exceptions):
+    shared = _RaisingHandler("net_flow")
+    r = Router({"net_flow:SPY": shared, "net_flow:QQQ": shared})
+
+    for i in range(20):
+        await r.dispatch(_wire(("net_flow:SPY", "net_flow:QQQ")[i % 2], {"x": 1}))
+
+    assert len(captured_exceptions.events) == 10
+    sent_channels = [kw["tags"]["channel"] for _, kw in captured_exceptions.events]
+    assert sent_channels[0] == "net_flow:SPY"  # the channel that raised first
+    assert sent_channels == ["net_flow:SPY", "net_flow:QQQ"] * 5
+
+
+@pytest.mark.asyncio
+async def test_two_handlers_each_get_their_own_ten_events_a_window(captured_exceptions):
+    r = Router({"a": _RaisingHandler("a"), "b": _RaisingHandler("b")})
+
+    for _ in range(20):
+        await r.dispatch(_wire("a", {"x": 1}))
+        await r.dispatch(_wire("b", {"x": 1}))
+
+    channels = [kw["tags"]["channel"] for _, kw in captured_exceptions.events]
+    assert sorted(channels) == ["a"] * 10 + ["b"] * 10
 
 
 @pytest.mark.asyncio

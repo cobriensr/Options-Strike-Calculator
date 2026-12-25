@@ -25,6 +25,7 @@ import asyncpg.exceptions
 import pytest
 
 import db
+import sentry_setup
 from conftest import (
     INT32_MAX,
     INT32_MIN,
@@ -185,7 +186,7 @@ class TestIntegerColumns:
     def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
         payload["open_interest"] = "Infinity"
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -279,7 +280,7 @@ class TestDecimalColumns:
     def test_a_bad_decimal_does_not_reach_the_exception_report(self, handler, payload, column, bad):
         payload[column] = bad
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -756,7 +757,7 @@ async def test_a_failed_write_through_safe_flush_leaves_the_stamp_alone(
         ),
     )
 
-    with patch("handlers.base.capture_exception") as capture:
+    with patch("sentry_setup.capture_exception") as capture:
         await handler._safe_flush([handler._transform(payload)])
 
     capture.assert_called_once()
@@ -1166,7 +1167,9 @@ async def test_a_flush_that_turns_its_cancel_into_an_exception_is_not_counted_lo
     messages: list[dict] = []
     exceptions: list[BaseException] = []
     monkeypatch.setattr(base_mod, "capture_message", lambda _msg, **kw: messages.append(kw))
-    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **_kw: exceptions.append(exc))
+    monkeypatch.setattr(
+        sentry_setup, "capture_exception", lambda exc, **_kw: exceptions.append(exc)
+    )
 
     class _H(Handler):
         def __init__(self) -> None:
@@ -1218,7 +1221,7 @@ async def test_a_consumer_busy_deadline_cancels_the_flush_it_reported_as_lost(mo
     state.handlers.clear()
     messages: list[dict] = []
     monkeypatch.setattr(base_mod, "capture_message", lambda _msg, **kw: messages.append(kw))
-    monkeypatch.setattr(base_mod, "capture_exception", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sentry_setup, "capture_exception", lambda *_a, **_kw: None)
 
     class _H(Handler):
         def __init__(self) -> None:
@@ -2025,6 +2028,195 @@ async def test_on_tick_cancel_unwinding_does_not_use_up_the_report(monkeypatch):
 
 
 # ----------------------------------------------------------------------
+# Handler._add_row and the failed-flush reports: Sentry sends are throttled per handler
+# ----------------------------------------------------------------------
+
+
+def _failing_handler(name: str):
+    """A handler whose ``_transform`` raises on a payload with ``bad`` set and whose
+    ``_flush`` always raises a plain ``RuntimeError``: not an outage and not row data,
+    so a failed batch is counted lost whole (``_report_lost``)."""
+    from handlers.base import Handler
+
+    class _H(Handler):
+        def _transform(self, payload: dict) -> tuple | None:
+            if payload.get("bad"):
+                raise ValueError("bad payload")
+            return (payload.get("seq"),)
+
+        async def _flush(self, rows: list[tuple]) -> None:
+            raise RuntimeError("write boom")
+
+    return _H(name)
+
+
+def _flush_failed_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [rec for rec in records if rec.getMessage() == "flush failed"]
+
+
+@pytest.mark.asyncio
+async def test_add_row_transform_failures_send_ten_events_a_window(captured_exceptions):
+    from sentry_setup import CAPTURE_THROTTLE_S
+    from state import state
+
+    state.handlers.clear()
+    h = _failing_handler("add-row-throttle-test")
+    try:
+        for seq in range(100):
+            h._add_row({"bad": True, "seq": seq})
+        h._add_row({"seq": 1})  # a good payload is still taken
+
+        assert len(captured_exceptions.events) == 10
+        for exc, kwargs in captured_exceptions.events:
+            assert str(exc) == "bad payload"
+            assert kwargs["tags"] == {"component": "handler", "channel": "add-row-throttle-test"}
+            assert kwargs["context"]["sample"].startswith("{'bad': True, 'seq': ")
+        assert captured_exceptions.failures_not_sent == [0] * 10
+        assert h._batch == [(1,)]
+
+        captured_exceptions.advance(CAPTURE_THROTTLE_S)
+        h._add_row({"bad": True, "seq": 100})
+
+        assert captured_exceptions.failures_not_sent[-1] == 90
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_stage_tag_still_rides_the_add_row_report(captured_exceptions):
+    from state import state
+
+    state.handlers.clear()
+    h = _failing_handler("add-row-stage-test")
+    try:
+        h._add_row({"bad": True}, stage="drain_transform")
+
+        assert captured_exceptions.events[0][1]["tags"] == {
+            "component": "handler",
+            "channel": "add-row-stage-test",
+            "stage": "drain_transform",
+        }
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_held_back_transform_failure_never_builds_its_sample(captured_exceptions):
+    """The sample is ``str(payload)``, and a held-back failure must not pay for it."""
+    from state import state
+
+    class _Payload(dict):
+        str_calls = 0
+
+        def __str__(self) -> str:
+            type(self).str_calls += 1
+            return super().__str__()
+
+    state.handlers.clear()
+    h = _failing_handler("add-row-lazy-sample-test")
+    try:
+        for _ in range(100):
+            h._add_row(_Payload(bad=True))
+
+        assert len(captured_exceptions.events) == 10
+        assert _Payload.str_calls == 10
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_thirty_failed_flushes_send_ten_events_and_thirty_lines(
+    captured_exceptions, service_log_records
+):
+    from state import state
+
+    state.handlers.clear()
+    h = _failing_handler("flush-throttle-test")
+    try:
+        for _ in range(30):
+            await h._safe_flush([(1,), (2,), (3,)])
+
+        assert len(captured_exceptions.events) == 10
+        for _, kwargs in captured_exceptions.events:
+            assert kwargs["tags"] == {
+                "component": "handler",
+                "channel": "flush-throttle-test",
+                "stage": "flush",
+            }
+            assert kwargs["context"] == {"batch_size": 3, "failures_not_sent": 0}
+        assert state.handler("flush-throttle-test").lost_rows == 90  # every row of the 30
+        lines = _flush_failed_lines(service_log_records)
+        assert len(lines) == 30
+        assert [line.sent_to_sentry for line in lines] == [True] * 10 + [False] * 20
+        assert {line.batch_size for line in lines} == {3}
+        assert {line.err for line in lines} == {"write boom"}
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_two_handlers_failing_flushes_in_one_window_each_get_their_own_ten(
+    captured_exceptions, service_log_records
+):
+    """Review Focus 3: the dark pool and the gex handler fail in the same minute. The key
+    is the handler, so neither one's sends use up the other's ten."""
+    from state import state
+
+    state.handlers.clear()
+    dark_pool = _failing_handler("off_lit_trades")
+    gex = _failing_handler("gex_strike_expiry")
+    try:
+        for _ in range(15):
+            await dark_pool._safe_flush([(1,)])
+            await gex._safe_flush([(1,)])
+
+        channels = [kwargs["tags"]["channel"] for _, kwargs in captured_exceptions.events]
+        assert sorted(channels) == ["gex_strike_expiry"] * 10 + ["off_lit_trades"] * 10
+        lines = _flush_failed_lines(service_log_records)
+        assert len(lines) == 30
+        assert sum(line.sent_to_sentry for line in lines) == 20
+    finally:
+        state.handlers.clear()
+
+
+@pytest.mark.asyncio
+async def test_each_kind_of_report_of_one_handler_has_its_own_ten(monkeypatch, captured_exceptions):
+    """The router's failed ``enqueue``, ``_add_row``'s failed transform and a lost batch
+    are three keys of one handler: a minute of one of them sends its ten and leaves the
+    other two their own."""
+    import orjson
+
+    from router import Router
+    from state import state
+
+    state.handlers.clear()
+    h = _failing_handler("three-kinds-test")
+
+    async def enqueue_boom(payload: dict) -> None:
+        raise RuntimeError("enqueue boom")
+
+    monkeypatch.setattr(h, "enqueue", enqueue_boom)
+    router = Router({"three-kinds-test": h})
+    frame = orjson.dumps(["three-kinds-test", {"x": 1}])
+    try:
+        for _ in range(15):
+            await router.dispatch(frame)
+            h._add_row({"bad": True})
+            await h._safe_flush([(1,)])
+
+        kinds = [
+            (kwargs["tags"]["component"], kwargs["tags"].get("stage"))
+            for _, kwargs in captured_exceptions.events
+        ]
+        assert sorted(kinds, key=str) == sorted(
+            [("router", None)] * 10 + [("handler", None)] * 10 + [("handler", "flush")] * 10,
+            key=str,
+        )
+    finally:
+        state.handlers.clear()
+
+
+# ----------------------------------------------------------------------
 # Handler.run: the timeout path's work runs outside the ``except TimeoutError``
 # ----------------------------------------------------------------------
 
@@ -2058,12 +2250,11 @@ async def test_on_tick_exception_on_timeout_path_has_no_timeout_context(monkeypa
 async def test_flush_exception_on_timeout_path_has_no_timeout_context(monkeypatch):
     """The time-based flush is on the same path: a write that fails there is
     reported without the ``TimeoutError`` as its ``__context__`` either."""
-    import handlers.base as base_mod
     from state import state
 
     state.handlers.clear()
     captured: list[BaseException] = []
-    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **_kw: captured.append(exc))
+    monkeypatch.setattr(sentry_setup, "capture_exception", lambda exc, **_kw: captured.append(exc))
     h = _TickHandlers.build("flush-context-test")
 
     async def _failing_flush(rows: list[tuple]) -> None:

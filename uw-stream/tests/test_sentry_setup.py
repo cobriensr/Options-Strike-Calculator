@@ -34,8 +34,8 @@ import health
 import memory_stats
 import sentry_setup
 from config import settings
-from logger_setup import log
-from sentry_setup import _before_send
+from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S, log
+from sentry_setup import CAPTURE_THROTTLE_S, CAPTURE_THROTTLE_SENDS, ThrottledCapture, _before_send
 
 
 def _hint_with(exc: BaseException) -> dict:
@@ -1017,3 +1017,155 @@ class TestMetricsRequestEvents:
         assert event["exception"]["values"][0]["type"] == "RuntimeError"
         assert self._request_headers(event)["x-metrics-token"] == "[Filtered]"
         assert _CONFIGURED_TOKEN.encode() not in b"".join(production_client.transport.payloads)
+
+
+# ----------------------------------------------------------------------
+# ThrottledCapture: at most CAPTURE_THROTTLE_SENDS reports per key per window
+# ----------------------------------------------------------------------
+
+_THROTTLE_TAGS = {"component": "handler", "channel": "gex", "stage": "flush"}
+
+
+def _fail(throttle: ThrottledCapture, *, site="flush", handler="gex", context=None) -> bool:
+    return throttle.exception(
+        RuntimeError("boom"), site=site, handler=handler, tags=_THROTTLE_TAGS, context=context
+    )
+
+
+class TestThrottledCapture:
+    def test_it_sends_the_first_ten_and_counts_the_rest(self, captured_exceptions):
+        throttle = ThrottledCapture()
+
+        results = [_fail(throttle) for _ in range(100)]
+
+        assert results == [True] * 10 + [False] * 90
+        assert len(captured_exceptions.events) == 10
+        assert captured_exceptions.failures_not_sent == [0] * 10
+
+        captured_exceptions.advance(CAPTURE_THROTTLE_S)
+        assert _fail(throttle) is True
+        assert captured_exceptions.failures_not_sent[-1] == 90
+        assert len(captured_exceptions.events) == 11
+
+    def test_the_count_is_what_was_held_back_since_the_previous_send(self, captured_exceptions):
+        throttle = ThrottledCapture()
+        for _ in range(12):  # ten sent, two held back
+            _fail(throttle)
+
+        captured_exceptions.advance(CAPTURE_THROTTLE_S)
+        _fail(throttle)  # sent with the two
+        _fail(throttle)  # sent with none: the count restarted
+
+        assert captured_exceptions.failures_not_sent == [0] * 10 + [2, 0]
+
+    def test_a_new_window_sends_ten_again(self, captured_exceptions):
+        throttle = ThrottledCapture()
+        for _ in range(15):
+            _fail(throttle)
+        captured_exceptions.advance(CAPTURE_THROTTLE_S)
+
+        results = [_fail(throttle) for _ in range(15)]
+
+        assert results == [True] * 10 + [False] * 5
+        assert len(captured_exceptions.events) == 20
+
+    def test_the_window_reopens_at_exactly_its_length_and_not_before(self, captured_exceptions):
+        throttle = ThrottledCapture()
+        for _ in range(10):
+            _fail(throttle)
+
+        captured_exceptions.advance(CAPTURE_THROTTLE_S - 0.1)
+        assert _fail(throttle) is False
+        captured_exceptions.advance(0.1)
+        assert _fail(throttle) is True
+
+    def test_each_key_has_its_own_window(self, captured_exceptions):
+        throttle = ThrottledCapture()
+        for _ in range(10):
+            _fail(throttle, handler="a")
+        captured_exceptions.advance(CAPTURE_THROTTLE_S / 2)
+        for _ in range(10):
+            _fail(throttle, handler="b")
+
+        captured_exceptions.advance(CAPTURE_THROTTLE_S / 2)  # a's window is over, b's is not
+
+        assert _fail(throttle, handler="a") is True
+        assert _fail(throttle, handler="b") is False
+
+    def test_keys_are_per_site_and_handler(self, captured_exceptions):
+        throttle = ThrottledCapture()
+
+        same_site = [_fail(throttle, handler=name) for name in ("a", "b") for _ in range(20)]
+        same_handler = [
+            _fail(throttle, site=site, handler="c")
+            for site in ("router", "handler")
+            for _ in range(20)
+        ]
+
+        assert same_site == ([True] * 10 + [False] * 10) * 2
+        assert same_handler == ([True] * 10 + [False] * 10) * 2
+        assert len(captured_exceptions.events) == 40
+
+    def test_it_sends_the_exception_its_tags_and_its_context_with_the_count(
+        self, captured_exceptions
+    ):
+        throttle = ThrottledCapture()
+        exc = RuntimeError("the one")
+        given = {"batch_size": 5}
+
+        throttle.exception(exc, site="flush", handler="gex", tags=_THROTTLE_TAGS, context=given)
+        throttle.exception(exc, site="flush", handler="gex", tags=_THROTTLE_TAGS)
+
+        (first_exc, first), (_, second) = captured_exceptions.events
+        assert first_exc is exc
+        assert first["tags"] == _THROTTLE_TAGS
+        assert first["context"] == {"batch_size": 5, "failures_not_sent": 0}
+        assert given == {"batch_size": 5}  # the caller's mapping is not written to
+        assert second["context"] == {"failures_not_sent": 0}
+
+    def test_a_held_back_failure_writes_no_log_line_and_sends_nothing(
+        self, captured_exceptions, service_log_records
+    ):
+        throttle = ThrottledCapture()
+        for _ in range(10):
+            _fail(throttle)
+        lines_before = len(service_log_records)
+
+        assert _fail(throttle) is False
+
+        assert len(service_log_records) == lines_before
+        assert len(captured_exceptions.events) == 10
+
+    def test_a_held_back_failure_never_calls_a_callable_context(self, captured_exceptions):
+        throttle = ThrottledCapture()
+        calls: list[int] = []
+
+        def context() -> dict[str, str]:
+            calls.append(1)
+            return {"sample": "payload"}
+
+        results = [_fail(throttle, context=context) for _ in range(12)]
+
+        assert results == [True] * 10 + [False] * 2
+        assert len(calls) == 10  # once for each send, never for a held-back failure
+        assert captured_exceptions.events[0][1]["context"] == {
+            "sample": "payload",
+            "failures_not_sent": 0,
+        }
+
+    def test_capture_throttle_window_matches_the_malformed_log_window(self):
+        assert CAPTURE_THROTTLE_S == MALFORMED_PAYLOAD_LOG_INTERVAL_S
+        assert CAPTURE_THROTTLE_SENDS == 10
+
+    @pytest.mark.parametrize("run", [1, 2])
+    def test_the_module_instance_starts_every_test_empty(self, captured_exceptions, run):
+        """Both runs fill the same key's ten sends, so a run that found the first run's
+        count left over would send fewer. The conftest fixture empties it between tests."""
+        results = [
+            sentry_setup.throttled_capture.exception(
+                RuntimeError("boom"), site="flush", handler="gex", tags=_THROTTLE_TAGS
+            )
+            for _ in range(10)
+        ]
+
+        assert results == [True] * 10

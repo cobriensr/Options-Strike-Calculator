@@ -219,7 +219,7 @@ class TestIntegerColumns:
     def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
         payload["net_call_vol"] = "Infinity"
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -318,7 +318,7 @@ class TestPremiumColumns:
     def test_a_bad_premium_does_not_reach_the_exception_report(self, handler, payload, field, bad):
         payload[field] = bad
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -834,7 +834,7 @@ async def test_flushed_through_is_unchanged_through_safe_flush_when_the_write_fa
         ),
     )
 
-    with patch("handlers.base.capture_exception") as capture:
+    with patch("sentry_setup.capture_exception") as capture:
         await handler._safe_flush([_row(_T_NEWEST)])
 
     capture.assert_called_once()

@@ -32,6 +32,7 @@ def _isolated_state(monkeypatch):
     state.handlers.clear()
     state.receive_queue_hwm = 0
     monkeypatch.setattr(base_mod, "capture_exception", lambda *_a, **_kw: None)
+    monkeypatch.setattr("sentry_setup.capture_exception", lambda *_a, **_kw: None)
     monkeypatch.setattr(base_mod, "capture_message", lambda *_a, **_kw: None)
     yield
     state.handlers.clear()

@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Sequence
-from typing import Any
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from logger_setup import log, scrub_log_tokens
 
@@ -275,6 +277,92 @@ def capture_exception(
             sentry_sdk.capture_exception(exc)
     except Exception as inner:
         log.error("Failed to forward exception to Sentry: %s", inner)
+
+
+# ``ThrottledCapture``: each (site, handler) key sends at most this many exceptions in a
+# window of this many seconds. The window is as long as the malformed-payload log's
+# (``logger_setup.MALFORMED_PAYLOAD_LOG_INTERVAL_S``, pinned equal in a test). A payload
+# or database shape change that fails every frame or every batch of a handler would
+# otherwise send ~1,800 events an hour from it (owner decision 8, spec
+# 2026-12-24-uw-stream-tier2b-design.md, Phase 1b).
+CAPTURE_THROTTLE_S = 60.0
+CAPTURE_THROTTLE_SENDS = 10
+
+
+@dataclass(slots=True)
+class _CaptureWindow:
+    """One key's state: when its window opened, what it sent, what it held back."""
+
+    opened_at: float
+    sends: int = 0
+    # Failures held back since the key's last send; the next send carries it. It
+    # outlives the window it was counted in, so a failure held back at the end of one
+    # window is told of by the first send of the next.
+    not_sent: int = 0
+
+
+class ThrottledCapture:
+    """At most ``CAPTURE_THROTTLE_SENDS`` exceptions per key per ``CAPTURE_THROTTLE_S``.
+
+    For a report made once per frame or once per batch, where a shape change makes every
+    one fail (``Router.dispatch``, ``Handler._add_row``, ``IntervalBAHandler._transform``,
+    ``Handler._report_lost`` and ``_report_split_loss``). The key is ``(site, handler)``:
+    a closed set, at most four per handler instance (the two flush reports share one),
+    so ``_slots`` stays a few dozen entries (R1). A key that is a payload value, or a
+    channel, would not be closed: never key on one.
+
+    A key's window opens at its first call, and again at the first call once
+    ``CAPTURE_THROTTLE_S`` has passed since it opened. In a window the first
+    ``CAPTURE_THROTTLE_SENDS`` calls send through ``capture_exception``, each with
+    ``failures_not_sent``, the failures held back since the key's last send, in its
+    context. Any other call only counts: no log line, no event. The caller writes its own
+    line (``_report_lost``'s ``flush failed``) and says from ``exception``'s result
+    whether the event was sent.
+
+    The clock is ``time.monotonic``, read through this module's ``time``.
+    ``Handler._safe_tick`` keeps its own throttle, one send per 600 s.
+    """
+
+    def __init__(self) -> None:
+        self._slots: dict[tuple[str, str], _CaptureWindow] = {}
+
+    def exception(
+        self,
+        exc: BaseException,
+        *,
+        site: Literal["router", "handler", "interval_ba", "flush"],
+        handler: str,
+        tags: dict[str, str],
+        context: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
+    ) -> bool:
+        """Send ``exc`` unless this key's window has used its sends; return whether it was sent.
+
+        ``context`` may be a callable: it is called only for a send, so a failure held back
+        never pays for building it (``str(payload)``).
+        """
+        now = time.monotonic()
+        key = (site, handler)
+        window = self._slots.get(key)
+        if window is None or now - window.opened_at >= CAPTURE_THROTTLE_S:
+            window = _CaptureWindow(
+                opened_at=now, not_sent=0 if window is None else window.not_sent
+            )
+            self._slots[key] = window
+        if window.sends >= CAPTURE_THROTTLE_SENDS:
+            window.not_sent += 1
+            return False
+        window.sends += 1
+        held_back, window.not_sent = window.not_sent, 0
+        sent = context() if callable(context) else (context or {})
+        capture_exception(
+            exc,
+            tags=tags,
+            context={**sent, "failures_not_sent": held_back},
+        )
+        return True
+
+
+throttled_capture = ThrottledCapture()
 
 
 # The stdlib level of ``capture_message``'s own log line, by the Sentry level the

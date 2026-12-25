@@ -160,7 +160,7 @@ class TestTimestampGuard:
 
         with (
             patch("handlers.gex_strike_expiry.rate_limited_log") as mock_log,
-            patch("handlers.base.capture_exception") as mock_capture,
+            patch("sentry_setup.capture_exception") as mock_capture,
         ):
             handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
 
@@ -421,7 +421,7 @@ class TestUnusableStrike:
     ):
         payload["strike"] = bad
 
-        with patch("handlers.base.capture_exception") as mock_capture:
+        with patch("sentry_setup.capture_exception") as mock_capture:
             handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
 
         assert handler._batch == []
@@ -630,7 +630,7 @@ class TestUnusablePriceAndGreeks:
     def test_a_bad_value_does_not_reach_the_exception_report(self, handler, payload, column, bad):
         payload[column] = bad
 
-        with patch("handlers.base.capture_exception") as mock_capture:
+        with patch("sentry_setup.capture_exception") as mock_capture:
             handler._add_row(payload)
 
         mock_capture.assert_not_called()
@@ -662,7 +662,7 @@ class TestUnusablePriceAndGreeks:
     ):
         payload[column] = infinity
 
-        with patch("handlers.base.capture_exception") as mock_capture:
+        with patch("sentry_setup.capture_exception") as mock_capture:
             handler._add_row(payload)
 
         mock_capture.assert_not_called()

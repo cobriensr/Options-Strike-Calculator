@@ -53,7 +53,7 @@ from handlers.option_trades import OptionTradesHandler
 from handlers.recent_fires import lookup_confluence, record
 from logger_setup import log, rate_limited_log
 from notify import build_payload, schedule_notify
-from sentry_setup import capture_exception, capture_message
+from sentry_setup import capture_exception, capture_message, throttled_capture
 from state import state
 from utils import numbers
 
@@ -370,19 +370,21 @@ class IntervalBAHandler(OptionTradesHandler):
         # Handler._add_row, which reports it to Sentry and drops the frame,
         # so the raw tick built above would never reach the batch. Capture
         # and swallow here instead — alerts are non-critical, raw ticks are.
+        # A tick shape ``_observe`` cannot take fails on every tick, so the
+        # report is throttled per handler: at most 10 events a minute.
         try:
             self._observe(payload, row)
-        except Exception as exc:  # pragma: no cover - defensive
-            capture_exception(
+        except Exception as exc:
+            throttled_capture.exception(
                 exc,
+                site="interval_ba",
+                handler=self.name,
                 tags={
                     "component": "handler",
                     "channel": self.name,
                     "stage": "interval_ba_observe",
                 },
-                context={
-                    "option_chain": row[_C["option_chain"]],
-                },
+                context=lambda: {"option_chain": row[_C["option_chain"]]},
             )
         return row
 

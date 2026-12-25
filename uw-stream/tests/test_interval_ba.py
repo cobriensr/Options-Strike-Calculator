@@ -28,6 +28,7 @@ import pytest
 
 import handlers.base as base_mod
 import memory_stats
+import sentry_setup
 from config import settings
 from conftest import INT32_MAX, INT32_MIN
 from handlers import interval_ba as interval_ba_mod
@@ -42,7 +43,9 @@ from handlers.interval_ba import (
     _has_flag,
     _occ_root,
 )
+from handlers.option_trades import OptionTradesHandler
 from logger_setup import RateLimitedLogger
+from sentry_setup import CAPTURE_THROTTLE_S
 from state import state
 from utils import timestamps
 from utils.timestamps import MAX_FUTURE_SKEW_MS
@@ -661,7 +664,7 @@ class TestRejectedPrice:
         """
         captured: list[Exception] = []
         monkeypatch.setattr(
-            interval_ba_mod, "capture_exception", lambda exc, **_kwargs: captured.append(exc)
+            sentry_setup, "capture_exception", lambda exc, **_kwargs: captured.append(exc)
         )
         chain = "SPXW260512C07360000"
         # $100 a tick: well under the $250K floor, so no alert is queued either way.
@@ -2140,7 +2143,7 @@ class TestAlertFlush:
             alert_db.bad = {_chain(alerts[1])}
         flush_reports: list[BaseException] = []
         monkeypatch.setattr(
-            base_mod, "capture_exception", lambda exc, **kw: flush_reports.append(exc)
+            sentry_setup, "capture_exception", lambda exc, **kw: flush_reports.append(exc)
         )
         metrics = state.handler(handler.name)
         before = (metrics.write_attempted, metrics.write_count, metrics.lost_rows)
@@ -2440,7 +2443,7 @@ class TestAlertFlush:
         alert_db.bad_raw = {bad_tick}
         flush_reports: list[BaseException] = []
         monkeypatch.setattr(
-            base_mod, "capture_exception", lambda exc, **kw: flush_reports.append(exc)
+            sentry_setup, "capture_exception", lambda exc, **kw: flush_reports.append(exc)
         )
         metrics = state.handler(handler.name)
         lost_before = metrics.lost_rows
@@ -3941,6 +3944,66 @@ class TestObserveSwallow:
 
         raw_idx = {n: i for i, n in enumerate(_RAW_COLS)}
         assert row[raw_idx["option_chain"]] == "SPXW260512C07360000"
+
+    def test_observe_failures_send_ten_events_a_window(
+        self, handler, base_payload, monkeypatch, captured_exceptions
+    ):
+        """A tick shape ``_observe`` cannot take fails on every tick, which would send an
+        event per tick. The report is throttled per handler; the raw ticks all go on."""
+
+        def boom(self, payload, row):
+            raise RuntimeError("simulated _observe bug")
+
+        monkeypatch.setattr(SPXWIntervalBAHandler, "_observe", boom)
+        payload = _payload(
+            base_payload, executed_at_ms=_BUCKET_ANCHOR_MS + 60_000, price="4.60", size=888
+        )
+
+        rows = [handler._transform(payload) for _ in range(100)]
+
+        assert all(row is not None for row in rows)  # every raw tick is still returned
+        assert len(captured_exceptions.events) == 10
+        for exc, kwargs in captured_exceptions.events:
+            assert str(exc) == "simulated _observe bug"
+            assert kwargs["tags"] == {
+                "component": "handler",
+                "channel": handler.name,
+                "stage": "interval_ba_observe",
+            }
+            assert kwargs["context"] == {
+                "option_chain": "SPXW260512C07360000",
+                "failures_not_sent": 0,
+            }
+
+        captured_exceptions.advance(CAPTURE_THROTTLE_S)
+        handler._transform(payload)
+
+        assert captured_exceptions.failures_not_sent[-1] == 90
+
+    def test_observe_and_add_row_failures_each_get_their_own_ten(
+        self, handler, base_payload, monkeypatch, captured_exceptions
+    ):
+        """``_observe`` failing for a minute does not use up the ten that a payload the
+        raw transform cannot take (``_add_row``) is entitled to, and the reverse."""
+
+        def boom(self, payload, row):
+            raise RuntimeError("simulated _observe bug")
+
+        def raw_boom(self, payload):
+            raise ValueError("simulated raw transform bug")
+
+        payload = _payload(
+            base_payload, executed_at_ms=_BUCKET_ANCHOR_MS + 60_000, price="4.60", size=888
+        )
+        monkeypatch.setattr(SPXWIntervalBAHandler, "_observe", boom)
+        for _ in range(15):
+            handler._transform(payload)
+        monkeypatch.setattr(OptionTradesHandler, "_transform", raw_boom)
+        for _ in range(15):
+            handler._add_row(payload)
+
+        stages = [kwargs["tags"].get("stage") for _, kwargs in captured_exceptions.events]
+        assert stages == ["interval_ba_observe"] * 10 + [None] * 10
 
 
 # ----------------------------------------------------------------------

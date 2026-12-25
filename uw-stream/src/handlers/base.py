@@ -61,7 +61,7 @@ from bounded import pause_or_stop, run_bounded
 from config import settings
 from db import is_outage_db_error, is_row_data_error, single_attempt
 from logger_setup import log, rate_limited_log
-from sentry_setup import capture_exception, capture_message
+from sentry_setup import capture_exception, capture_message, throttled_capture
 from state import state
 
 # Per-handler shutdown deadline. Railway SIGKILLs the old deploy
@@ -502,7 +502,13 @@ class Handler(ABC):
             task.cancel()
 
     def _add_row(self, payload: dict, *, stage: str | None = None) -> None:
-        """Transform one payload onto the batch; report a bad one, never raise."""
+        """Transform one payload onto the batch; report a bad one, never raise.
+
+        A payload shape change can fail every frame, so the report is throttled per
+        handler: at most 10 events a minute (``ThrottledCapture``), the rest only
+        counted. The sample is built as the event is sent, not before, so a payload held
+        back never pays for ``str(payload)``.
+        """
         try:
             row = self._transform(payload)
             if row is not None:
@@ -511,7 +517,13 @@ class Handler(ABC):
             tags = {"component": "handler", "channel": self.name}
             if stage is not None:
                 tags["stage"] = stage
-            capture_exception(exc, tags=tags, context={"sample": str(payload)[:500]})
+            throttled_capture.exception(
+                exc,
+                site="handler",
+                handler=self.name,
+                tags=tags,
+                context=lambda: {"sample": str(payload)[:500]},
+            )
 
     def _take_backlog(self) -> None:
         """Top a full batch up from the queue, to at most BACKLOG_BATCH_MAX rows.
@@ -764,11 +776,12 @@ class Handler(ABC):
         writes it again in halves and counts what came of it: ``write_attempted``
         still once, ``write_count`` what the halves wrote, ``lost_rows`` the rows
         dropped or left unresolved, and one flush record timed over the first
-        call and the split. It reports one capture and one ``flush failed`` line
-        only when it lost rows. Every other failure takes the path above. A split
-        that stops on shutdown or on an outage error leaves rows unresolved; for a
-        handler that opted in to the hold they are not lost but handed back or held
-        (``_flush_split``), and only the rows dropped for bad data count lost.
+        call and the split. It reports one ``flush failed`` line and one capture
+        (throttled, see ``_report_lost``) only when it lost rows. Every other failure
+        takes the path above. A split that stops on shutdown or on an outage error
+        leaves rows unresolved; for a handler that opted in to the hold they are not
+        lost but handed back or held (``_flush_split``), and only the rows dropped for
+        bad data count lost.
 
         The hold (``hold_on_outage``; spec
         2026-12-20-uw-stream-lease-acquire-and-flush-hold-design, Part 3): a first
@@ -837,16 +850,29 @@ class Handler(ABC):
         ``lost_rows`` by the batch size, one ``stage=flush`` capture and one ``flush
         failed`` log line. Shared by ``_safe_flush`` and the hold, whose retry can fail
         with an error that takes this path.
+
+        A database shape change fails every batch, one every ``batch_interval``, so the
+        capture is throttled (``ThrottledCapture``): at most 10 events a minute for this
+        handler, shared with ``_report_split_loss``. The line is written for every batch,
+        one per batch interval at most, and says in ``sent_to_sentry`` whether this
+        batch's event was sent.
         """
         state.handler(self.name).lost_rows += len(rows)
-        capture_exception(
+        sent = throttled_capture.exception(
             exc,
+            site="flush",
+            handler=self.name,
             tags={"component": "handler", "channel": self.name, "stage": "flush"},
             context={"batch_size": len(rows)},
         )
         log.error(
             "flush failed",
-            extra={"channel": self.name, "batch_size": len(rows), "err": str(exc)},
+            extra={
+                "channel": self.name,
+                "batch_size": len(rows),
+                "err": str(exc),
+                "sent_to_sentry": sent,
+            },
         )
 
     def _takes_hold(self, exc: BaseException) -> bool:
@@ -1221,6 +1247,12 @@ class Handler(ABC):
         taken. ``taken`` is how many unresolved rows the hold took instead (held, or
         handed back to the drain), which are not in ``lost``. When it is above 0 the event
         carries it as ``held_rows``, so a reader can see where the other rows went.
+
+        The capture shares ``_report_lost``'s throttle key: a shape change that hits some
+        rows of each batch splits every batch and would send an event per batch, with no
+        cooldown to slow it. The line is written for every split and says in
+        ``sent_to_sentry`` whether the event was sent. ``cooldown_s`` is in the context
+        either way: in the event when it is the one sent, and in the line always.
         """
         # Report the error that stopped the split, else the first dropped row's, else the
         # first call's: a shutdown stop with nothing dropped, or a time stop before any
@@ -1248,16 +1280,22 @@ class Handler(ABC):
             context["held_rows"] = taken
         if cooldown:
             # Says the cooldown has begun: the failed batches of the next SPLIT_COOLDOWN_S
-            # are lost whole, and their events carry only ``batch_size``. Always reported,
-            # since a split that starts it lost rows: it dropped every row, or the budget
-            # or the time ran out with rows left.
+            # are lost whole, and their events carry only ``batch_size``. Always in the
+            # context, since a split that starts it lost rows: it dropped every row, or the
+            # budget or the time ran out with rows left. The event carries it only when it
+            # is the one the throttle sends; the ``flush failed`` line always does.
             context["cooldown_s"] = SPLIT_COOLDOWN_S
-        capture_exception(
+        sent = throttled_capture.exception(
             error,
+            site="flush",
+            handler=self.name,
             tags={"component": "handler", "channel": self.name, "stage": "flush"},
             context=context,
         )
-        log.error("flush failed", extra={"channel": self.name, **context, "err": str(error)})
+        log.error(
+            "flush failed",
+            extra={"channel": self.name, **context, "err": str(error), "sent_to_sentry": sent},
+        )
 
     async def _isolate_bad_rows(
         self,

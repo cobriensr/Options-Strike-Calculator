@@ -3746,7 +3746,7 @@ class TestFlushFailure:
         ]
         with (
             patch("handlers.futures_trades.db") as mock_db,
-            patch("handlers.base.capture_exception") as mock_capture,
+            patch("sentry_setup.capture_exception") as mock_capture,
         ):
             mock_db.bulk_insert_ignore_conflict = AsyncMock(
                 side_effect=RuntimeError("simulated Neon reject")

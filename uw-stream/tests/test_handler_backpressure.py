@@ -252,13 +252,14 @@ async def test_backlog_top_up_stops_at_the_drain_sentinel(monkeypatch):
 @pytest.mark.asyncio
 async def test_backlog_top_up_reports_a_bad_payload_and_keeps_going(monkeypatch):
     from config import settings
-    from handlers import base as base_mod
 
     monkeypatch.setattr(settings, "ws_batch_size", 2)
     monkeypatch.setattr(settings, "ws_batch_interval_ms", 60_000)
     monkeypatch.setattr(settings, "ws_queue_size", 16)
     captured: list[tuple[BaseException, dict]] = []
-    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+    monkeypatch.setattr(
+        "sentry_setup.capture_exception", lambda exc, **kw: captured.append((exc, kw))
+    )
     h = _BatchRecordingHandler()
     for seq in (0, 1, "bad", 3):
         h.queue.put_nowait({"seq": seq})
@@ -274,11 +275,12 @@ async def test_backlog_top_up_reports_a_bad_payload_and_keeps_going(monkeypatch)
 async def test_drain_reports_a_bad_payload_with_its_stage_and_flushes_the_rest(monkeypatch):
     # drain() shares _add_row with run(); its Sentry tags carry the stage.
     from config import settings
-    from handlers import base as base_mod
 
     monkeypatch.setattr(settings, "ws_queue_size", 16)
     captured: list[tuple[BaseException, dict]] = []
-    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+    monkeypatch.setattr(
+        "sentry_setup.capture_exception", lambda exc, **kw: captured.append((exc, kw))
+    )
     h = _BatchRecordingHandler()
     for seq in (0, "bad", 2):
         h.queue.put_nowait({"seq": seq})
@@ -375,11 +377,12 @@ async def test_drain_deadline_counts_only_the_slices_not_yet_written(monkeypatch
 
 @pytest.mark.asyncio
 async def test_a_failed_slice_is_counted_lost_and_the_next_slice_still_goes_out(monkeypatch):
-    from handlers import base as base_mod
     from handlers.base import BACKLOG_BATCH_MAX
 
     captured: list[tuple[BaseException, dict]] = []
-    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+    monkeypatch.setattr(
+        "sentry_setup.capture_exception", lambda exc, **kw: captured.append((exc, kw))
+    )
 
     class _FailsFirstSlice(_BatchRecordingHandler):
         async def _flush(self, rows: list[tuple]) -> None:

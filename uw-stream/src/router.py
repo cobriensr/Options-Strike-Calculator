@@ -28,7 +28,7 @@ import orjson
 
 from config import settings
 from logger_setup import log, rate_limited_log
-from sentry_setup import capture_exception, capture_message
+from sentry_setup import capture_message, throttled_capture
 from state import state
 
 # A bare ``{"error": ...}`` frame (see ``Router._report_error_frame``): the text is
@@ -218,8 +218,13 @@ class Router:
         try:
             await handler.enqueue(payload)
         except Exception as exc:
-            capture_exception(
+            # A payload shape change can fail every frame of a channel: at most 10
+            # events a minute per handler (``ThrottledCapture``). Two channels of one
+            # handler share the key, and an event carries the channel that raised it.
+            throttled_capture.exception(
                 exc,
+                site="router",
+                handler=handler.name,
                 tags={"component": "router", "channel": channel},
             )
 

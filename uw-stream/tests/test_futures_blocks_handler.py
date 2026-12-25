@@ -695,7 +695,7 @@ class TestFlushFailure:
 
         with (
             patch.object(fb.db, "bulk_upsert_if_newer", AsyncMock(side_effect=err)),
-            patch("handlers.base.capture_exception") as capture,
+            patch("sentry_setup.capture_exception") as capture,
             patch("handlers.base.log") as base_log,
         ):
             await handler._safe_flush(rows)

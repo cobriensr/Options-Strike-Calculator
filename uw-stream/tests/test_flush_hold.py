@@ -59,19 +59,21 @@ def _rows(n: int) -> list[tuple]:
 
 
 @pytest.fixture
-def reports(monkeypatch):
+def reports(monkeypatch, captured_exceptions):
     """A clean handlers map; Sentry captures and log lines recorded, not sent.
 
-    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``, ``messages``
-    every ``capture_message`` call as ``(msg, kwargs)``, ``errors`` and ``infos`` every
-    ``log.error`` and ``log.info`` call as ``(msg, extra)``, and ``retry_warnings`` the
-    keyword arguments of every ``rate_limited_log.warning`` call.
+    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``: the flush
+    reports are throttled (``ThrottledCapture``) and send through ``sentry_setup``'s own
+    ``capture_exception``, which ``captured_exceptions`` records, and a send's context
+    carries ``failures_not_sent``. ``messages`` holds every ``capture_message`` call as
+    ``(msg, kwargs)``, ``errors`` and ``infos`` every ``log.error`` and ``log.info`` call
+    as ``(msg, extra)``, and ``retry_warnings`` the keyword arguments of every
+    ``rate_limited_log.warning`` call.
     """
     saved = dict(state.handlers)
     state.handlers.clear()
-    seen = SimpleNamespace(captured=[], messages=[], errors=[], infos=[], retry_warnings=[])
-    monkeypatch.setattr(
-        base_mod, "capture_exception", lambda exc, **kw: seen.captured.append((exc, kw))
+    seen = SimpleNamespace(
+        captured=captured_exceptions.events, messages=[], errors=[], infos=[], retry_warnings=[]
     )
     monkeypatch.setattr(
         base_mod, "capture_message", lambda msg, **kw: seen.messages.append((msg, kw))
@@ -223,9 +225,18 @@ async def _enqueue(h: Handler, seqs: range) -> None:
 
 def _assert_lost_as_today(reports, exc: BaseException, batch_size: int) -> None:
     """Today's report of a failed flush: one capture, one ``flush failed`` line."""
-    assert reports.captured == [(exc, {"tags": _FLUSH_TAGS, "context": {"batch_size": batch_size}})]
+    sent = {"batch_size": batch_size, "failures_not_sent": 0}
+    assert reports.captured == [(exc, {"tags": _FLUSH_TAGS, "context": sent})]
     assert reports.errors == [
-        ("flush failed", {"channel": _HANDLER, "batch_size": batch_size, "err": str(exc)})
+        (
+            "flush failed",
+            {
+                "channel": _HANDLER,
+                "batch_size": batch_size,
+                "err": str(exc),
+                "sent_to_sentry": True,
+            },
+        )
     ]
     metrics = state.handler(_HANDLER)
     assert metrics.lost_rows == batch_size
@@ -1249,6 +1260,7 @@ async def test_an_outage_that_stops_a_split_holds_the_unresolved_rows(reports, p
         "stop_reason": "error",
         "sample": str((3,)),
         "held_rows": 4,  # where the other rows went: [4..7] to the hold
+        "failures_not_sent": 0,
     }
     assert [msg for msg, _ in reports.errors] == ["flush failed"]
     assert (reports.errors[0][1]["lost_rows"], reports.errors[0][1]["held_rows"]) == (1, 4)
@@ -1447,6 +1459,7 @@ async def test_a_shutdown_stop_that_dropped_a_row_reports_it_and_hands_back_the_
         "stop_reason": "shutdown",
         "sample": str((1,)),
         "held_rows": 6,  # handed back to the drain
+        "failures_not_sent": 0,
     }
     assert reports.messages == []  # no hold started
     assert pauses.seconds == []
@@ -2098,7 +2111,7 @@ async def test_interval_ba_loses_a_failed_batch_and_keeps_observing(reports, pau
             outage,
             {
                 "tags": {"component": "handler", "channel": h.name, "stage": "flush"},
-                "context": {"batch_size": 2},
+                "context": {"batch_size": 2, "failures_not_sent": 0},
             },
         )
     ]

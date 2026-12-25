@@ -225,7 +225,8 @@ Single asyncio process:
      rows it left unresolved unless a transient error stopped it: those go
      back to the front of the held rows for the retry and are not counted.
 
-     A split that loses rows sends one Sentry exception (tag `stage=flush`)
+     A split that loses rows sends one Sentry exception (tag `stage=flush`;
+     throttled, see Throttled reports below)
      and one `flush failed` log line, both with `batch_size`, `lost_rows`,
      `split_calls` (the extra `_flush` calls it made), `stop_reason` and
      `sample` (the first row it dropped, else the first row it left
@@ -248,9 +249,28 @@ Single asyncio process:
      report carries `cooldown_s` (60.0). The
      cost: for those 60 s a failed batch is lost whole as before, even one with
      a single bad row, and its `flush failed` Sentry context has only
-     `batch_size`, so lost batches right after a report with `cooldown_s` are
-     the cooldown at work. On `option_trades`, which runs two flush tasks, both
-     can split before either starts the cooldown.
+     `batch_size` (and `failures_not_sent`, below), so lost batches right after a
+     report with `cooldown_s` are the cooldown at work. On `option_trades`, which
+     runs two flush tasks, both can split before either starts the cooldown.
+
+     **Throttled reports.** A payload or database shape change can fail every
+     frame or every batch, which sent about 1,800 Sentry events an hour from one
+     handler. Four reports now go through one throttle (`ThrottledCapture` in
+     `src/sentry_setup.py`), each key at most `CAPTURE_THROTTLE_SENDS`, 10, in a
+     window of `CAPTURE_THROTTLE_S`, 60 s: `Router.dispatch`'s failed `enqueue`
+     (`component=router`), `Handler._add_row`'s failed `_transform`, Interval B/A's
+     failed `_observe` (`stage=interval_ba_observe`) and the `stage=flush`
+     reports of a lost batch and of a split that lost rows. The key is the report
+     and the handler's name, so one handler's failures never use up another's ten,
+     and two channels of one handler share theirs (the event keeps its `channel`
+     tag). The flush reports share one key. A failure held back sends nothing and
+     writes no line of its own; the event that is sent carries `failures_not_sent`,
+     how many were held back since the key's last send. Every lost batch and every
+     split that lost rows still writes its `flush failed` line, with
+     `sent_to_sentry` (true or false), and `lost_rows` counts every row either
+     way. A split's `cooldown_s` is in that line always, and in the event only
+     when it is the one sent. `on_tick failed` keeps its own, slower throttle
+     (one event per 600 s).
 
      **Outage hold.** Five handlers (`option_trades`, `flow-alerts`,
      `off_lit_trades`, `net_flow` and `gex_strike_expiry`) hold a batch whose

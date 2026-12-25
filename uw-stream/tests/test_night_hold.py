@@ -1298,7 +1298,7 @@ async def test_a_night_split_that_starts_the_cooldown_turns_splitting_off_for_60
     night write nor a day ``_safe_flush`` splits. A split after that runs again."""
     flush_captures: list[tuple[BaseException, dict]] = []
     monkeypatch.setattr(
-        base_mod, "capture_exception", lambda exc, **kw: flush_captures.append((exc, kw))
+        "sentry_setup.capture_exception", lambda exc, **kw: flush_captures.append((exc, kw))
     )
     handler.isolate_bad_rows = True  # so a day _safe_flush may split as well
     writes = _Writes(bad={1, 2, 3, 4, 5, 6, 7, 8})
@@ -1319,7 +1319,7 @@ async def test_a_night_split_that_starts_the_cooldown_turns_splitting_off_for_60
     clock[0] = _at(15, 0)  # 10:00 CDT: _Toy's _flush writes
     await handler._safe_flush([(6,), (11,)])
     assert writes.calls[8:] == [[6, 11]]
-    assert flush_captures[-1][1]["context"] == {"batch_size": 2}
+    assert flush_captures[-1][1]["context"] == {"batch_size": 2, "failures_not_sent": 0}
 
     mono.t += 1.0  # 60 s after the split ended: both split again
     await handler._safe_flush([(7,), (12,)])
@@ -1332,7 +1332,7 @@ async def test_a_night_split_that_starts_the_cooldown_turns_splitting_off_for_60
 async def test_a_safe_flush_split_that_starts_the_cooldown_turns_the_night_split_off(
     handler, clock, reports, mono, monkeypatch
 ):
-    monkeypatch.setattr(base_mod, "capture_exception", lambda exc, **kw: None)
+    monkeypatch.setattr("sentry_setup.capture_exception", lambda exc, **kw: None)
     handler.isolate_bad_rows = True
     writes = _Writes(bad={1, 2, 5})
     handler._write_rows = writes

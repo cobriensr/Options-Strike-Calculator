@@ -308,7 +308,7 @@ class TestIntegerColumns:
     def test_an_infinity_does_not_reach_the_exception_report(self, handler, payload):
         payload["size"] = "Infinity"
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -460,7 +460,7 @@ class TestDecimalColumns:
     def test_a_bad_decimal_does_not_reach_the_exception_report(self, handler, payload, field, bad):
         payload[field] = bad
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -533,7 +533,7 @@ class TestPremium:
         payload["price"] = "99999999.9999"
         payload["size"] = INT32_MAX
 
-        with patch("handlers.base.capture_exception") as capture:
+        with patch("sentry_setup.capture_exception") as capture:
             handler._add_row(payload)
 
         capture.assert_not_called()
@@ -743,7 +743,7 @@ class TestExecutedAtGuard:
 
         with (
             patch("handlers.off_lit_trades.rate_limited_log") as mock_log,
-            patch("handlers.base.capture_exception") as mock_capture,
+            patch("sentry_setup.capture_exception") as mock_capture,
         ):
             handler._add_row(payload)  # the path a frame takes; it reports a raise to Sentry
 

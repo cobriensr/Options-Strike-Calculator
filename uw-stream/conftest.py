@@ -41,10 +41,13 @@ runs in, for the Periscope and futures handler tests.
 
 Also holds `sentry_alerts`, which gives the handler tests a real throttled logger on a
 fake clock and records the Sentry events it sends for a value no column can hold,
+`captured_exceptions`, which records the exceptions `sentry_setup.capture_exception` is
+asked to send, on a fake clock for the per-handler throttle in front of it,
 `service_log_records`, the fixture that captures what the service
-logger emits, shared by the connector and Sentry-setup tests, and five autouse
+logger emits, shared by the connector and Sentry-setup tests, and six autouse
 fixtures: one gives every test an empty `memory_stats` gauge registry (every
-handler constructor registers gauges there), one resets the Interval B/A
+handler constructor registers gauges there), one empties the per-handler capture
+throttle (`sentry_setup.throttled_capture`), one resets the Interval B/A
 live-settings flags so every test starts as a freshly booted process, one pins
 `handlers.interval_ba._now` to 2000-01-01 so a tick stamped at any later instant
 counts as after the handler began watching, one removes the three Interval B/A
@@ -316,6 +319,27 @@ def _empty_gauge_registry(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _empty_capture_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with no sends or held-back failures on any throttled report.
+
+    ``sentry_setup.throttled_capture`` is one instance for the whole process, keyed by
+    ``(site, handler)``, and each key sends at most 10 exceptions a minute. Without a
+    reset, the tests that fail a handler named alike (or a test that fails the same
+    handler 12 times) would use up another test's sends, by test order. The instance's
+    slot dict is replaced through monkeypatch, so a handler or router that imported
+    ``throttled_capture`` by name, or through the module, sees the same empty dict, and
+    the original is put back afterwards.
+
+    It looks the module up in ``sys.modules`` for the same reason as
+    ``_empty_gauge_registry`` above: the probe suites in test_no_database_guard.py run
+    under a copy of this file where ``src/`` is not on the path.
+    """
+    module = sys.modules.get("sentry_setup")
+    if module is not None:
+        monkeypatch.setattr(module.throttled_capture, "_slots", {})
+
+
+@pytest.fixture(autouse=True)
 def _fresh_interval_ba_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test as a freshly booted process for the live-settings record.
 
@@ -458,6 +482,50 @@ def sentry_alerts(monkeypatch: pytest.MonkeyPatch) -> SentryAlerts:
     ):
         monkeypatch.setattr(importlib.import_module(name), "rate_limited_log", limiter)
     return alerts
+
+
+class CapturedExceptions:
+    """The exceptions ``sentry_setup.capture_exception`` was asked to send, on a clock the test sets.
+
+    ``events`` holds each call as ``(exc, kwargs)``; ``kwargs`` has ``tags`` and
+    ``context``, which carries ``failures_not_sent``. ``advance`` moves the monotonic
+    clock ``ThrottledCapture`` reads, so a test can step past its 60 s window. The
+    object stands in for ``sentry_setup.time``: the throttle reads only ``monotonic``.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[BaseException, dict]] = []
+        self._now = 1000.0
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+    @property
+    def failures_not_sent(self) -> list[int]:
+        """The ``failures_not_sent`` of each event sent, in order."""
+        return [kwargs["context"]["failures_not_sent"] for _, kwargs in self.events]
+
+
+@pytest.fixture
+def captured_exceptions(monkeypatch: pytest.MonkeyPatch) -> CapturedExceptions:
+    """Record every exception sent through ``sentry_setup.capture_exception``, on a fake clock.
+
+    The throttled reports (``ThrottledCapture``) call ``capture_exception`` through
+    ``sentry_setup``'s module global, so patching it there sees every send whatever
+    module the report came from. The throttle's clock is ``sentry_setup.time``,
+    replaced here; a test that counts sends counts what the window lets through.
+    """
+    import sentry_setup
+
+    captures = CapturedExceptions()
+    monkeypatch.setattr(
+        sentry_setup, "capture_exception", lambda exc, **kw: captures.events.append((exc, kw))
+    )
+    monkeypatch.setattr(sentry_setup, "time", captures)
+    return captures
 
 
 class _AttemptsSinceTestStart:

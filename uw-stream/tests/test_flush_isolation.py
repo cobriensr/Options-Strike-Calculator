@@ -45,6 +45,7 @@ from handlers.gex_strike_expiry import GexStrikeExpiryHandler
 from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
 from handlers.net_flow import NetFlowHandler
 from handlers.night_hold import NightHoldHandler
+from sentry_setup import CAPTURE_THROTTLE_S
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
 
@@ -171,19 +172,19 @@ _NOT_ROW_DATA = [
 
 
 @pytest.fixture
-def reports(monkeypatch):
+def reports(monkeypatch, captured_exceptions):
     """A clean handlers map; Sentry captures and log lines recorded, not sent.
 
-    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``,
-    ``messages`` every ``capture_message`` call as ``(msg, kwargs)``, and
-    ``errors`` / ``infos`` every ``log.error`` / ``log.info`` call as ``(msg, extra)``.
+    ``captured`` holds every ``capture_exception`` call as ``(exc, kwargs)``: the
+    throttled reports (``ThrottledCapture``) send through ``sentry_setup``'s own
+    ``capture_exception``, which ``captured_exceptions`` records, and a send's context
+    carries ``failures_not_sent``. ``messages`` holds every ``capture_message`` call as
+    ``(msg, kwargs)``, and ``errors`` / ``infos`` every ``log.error`` / ``log.info`` call
+    as ``(msg, extra)``.
     """
     saved = dict(state.handlers)
     state.handlers.clear()
-    seen = SimpleNamespace(captured=[], messages=[], errors=[], infos=[])
-    monkeypatch.setattr(
-        base_mod, "capture_exception", lambda exc, **kw: seen.captured.append((exc, kw))
-    )
+    seen = SimpleNamespace(captured=captured_exceptions.events, messages=[], errors=[], infos=[])
     monkeypatch.setattr(
         base_mod, "capture_message", lambda msg, **kw: seen.messages.append((msg, kw))
     )
@@ -272,10 +273,19 @@ def _each_call_takes(h: _Recording, clock: SimpleNamespace, seconds: float) -> N
 
 def _assert_todays_failure(reports, h: Handler, exc: BaseException, batch_size: int) -> None:
     """Today's report of a failed flush: the whole batch lost, one capture, one log line."""
-    assert reports.captured == [(exc, {"tags": _TAGS, "context": {"batch_size": batch_size}})]
+    sent = {"batch_size": batch_size, "failures_not_sent": 0}
+    assert reports.captured == [(exc, {"tags": _TAGS, "context": sent})]
     assert reports.messages == []  # the one capture is the only Sentry event
     assert reports.errors == [
-        ("flush failed", {"channel": _HANDLER, "batch_size": batch_size, "err": str(exc)})
+        (
+            "flush failed",
+            {
+                "channel": _HANDLER,
+                "batch_size": batch_size,
+                "err": str(exc),
+                "sent_to_sentry": True,
+            },
+        )
     ]
     assert reports.infos == []
     metrics = state.handler(h.name)
@@ -289,21 +299,25 @@ def _split_failure(
 ) -> tuple[BaseException, dict]:
     """The one capture and the one ``flush failed`` line of a split that lost rows.
 
-    Both carry the same context; returns the captured exception and that context.
-    ``channel`` is the handler's name: the test-local one unless a real handler ran.
-    ``cooldown`` says the split started the cooldown: its context then also holds
+    Both carry the same context, and the event also carries ``failures_not_sent`` (0
+    here) and the line ``sent_to_sentry``; returns the captured exception and that
+    context. ``channel`` is the handler's name: the test-local one unless a real handler
+    ran. ``cooldown`` says the split started the cooldown: its context then also holds
     ``cooldown_s``, the cooldown's length, and no other split's context does.
     """
     assert len(reports.captured) == 1
     assert reports.messages == []  # the one capture is the only Sentry event
     exc, kwargs = reports.captured[0]
     assert kwargs["tags"] == {**_TAGS, "channel": channel}
-    context = kwargs["context"]
+    context = dict(kwargs["context"])
+    assert context.pop("failures_not_sent") == 0
     keys = {"batch_size", "lost_rows", "split_calls", "stop_reason", "sample"}
     assert set(context) == keys | ({"cooldown_s"} if cooldown else set())
     if cooldown:
         assert context["cooldown_s"] == base_mod.SPLIT_COOLDOWN_S
-    assert reports.errors == [("flush failed", {"channel": channel, **context, "err": str(exc)})]
+    assert reports.errors == [
+        ("flush failed", {"channel": channel, **context, "err": str(exc), "sent_to_sentry": True})
+    ]
     assert reports.infos == []
     return exc, context
 
@@ -796,7 +810,12 @@ async def test_an_all_dropped_split_turns_splitting_off_for_60_seconds(reports, 
     reports.captured.clear()
     reports.errors.clear()
     assert await _calls_for_one_flush(h, 4) == 1  # no split: lost as today
-    assert reports.captured == [(h.raised[-1][1], {"tags": _TAGS, "context": {"batch_size": 4}})]
+    assert reports.captured == [
+        (
+            h.raised[-1][1],
+            {"tags": _TAGS, "context": {"batch_size": 4, "failures_not_sent": 0}},
+        )
+    ]
     assert state.handler(h.name).lost_rows == 8
 
     clock.t = 1_000.0 + 60.0
@@ -923,6 +942,78 @@ async def test_a_split_that_starts_no_cooldown_carries_no_cooldown_s(reports, cl
     h._stopping = False  # only to look: no shutdown ends in practice
     h.on_call = None
     assert await _calls_for_one_flush(h, 4) > 1  # the next failed batch splits
+
+
+# ----------------------------------------------------------------------
+# The Sentry throttle: a failed flush and a failed split share one key per handler
+# ----------------------------------------------------------------------
+
+
+async def test_thirty_batches_each_with_one_bad_row_send_ten_events(reports, captured_exceptions):
+    h = _Rows()
+    h.bad = {0}  # one bad row in four: dropped alone, so no split starts the cooldown
+
+    for _ in range(30):
+        await h._safe_flush(_rows(4))
+
+    assert h.written == [1, 2, 3] * 30  # every good row of every batch: none was lost whole
+    assert state.handler(h.name).lost_rows == 30
+    assert len(reports.captured) == 10
+    for _, kwargs in reports.captured:
+        assert kwargs["tags"] == _TAGS
+        assert kwargs["context"]["lost_rows"] == 1
+        assert "cooldown_s" not in kwargs["context"]
+    assert captured_exceptions.failures_not_sent == [0] * 10
+    assert reports.messages == []
+    assert [msg for msg, _ in reports.errors] == ["flush failed"] * 30
+    assert [extra["sent_to_sentry"] for _, extra in reports.errors] == [True] * 10 + [False] * 20
+
+    captured_exceptions.advance(CAPTURE_THROTTLE_S)
+    await h._safe_flush(_rows(4))
+
+    assert captured_exceptions.failures_not_sent[-1] == 20
+
+
+async def test_a_failed_flush_and_a_failed_split_share_the_key(reports):
+    h = _Rows()
+    h.bad = {0}
+
+    async def fail_the_whole_batch(_seqs: list[int]) -> None:
+        raise TimeoutError("command_timeout")
+
+    for _ in range(10):
+        h.on_call = fail_the_whole_batch
+        await h._safe_flush(_rows(4))  # not row data: lost whole, one report
+        h.on_call = None
+        await h._safe_flush(_rows(4))  # row 0 is bad: split, one report
+
+    assert len(reports.captured) == 10  # between them, not ten each
+    contexts = [kwargs["context"] for _, kwargs in reports.captured]
+    assert sum("split_calls" in context for context in contexts) == 5
+    assert sum("split_calls" not in context for context in contexts) == 5
+    assert [extra["sent_to_sentry"] for _, extra in reports.errors] == [True] * 10 + [False] * 10
+
+
+async def test_a_cooldown_split_reports_cooldown_s_in_its_line_when_not_sent(reports):
+    h = _Rows()
+
+    async def fail_the_whole_batch(_seqs: list[int]) -> None:
+        raise TimeoutError("command_timeout")
+
+    h.on_call = fail_the_whole_batch
+    for _ in range(10):
+        await h._safe_flush(_rows(4))  # the key's ten sends
+    h.on_call = None
+    h.bad = {0, 1, 2, 3}
+
+    await h._safe_flush(_rows(4))  # every row dropped: the cooldown starts, the report is held back
+
+    assert len(reports.captured) == 10
+    _, line = reports.errors[-1]
+    assert line["cooldown_s"] == base_mod.SPLIT_COOLDOWN_S
+    assert line["lost_rows"] == 4
+    assert line["sent_to_sentry"] is False
+    assert h._split_cooldown_active()  # and the cooldown did start
 
 
 # ----------------------------------------------------------------------

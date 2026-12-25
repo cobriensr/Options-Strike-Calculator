@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 import handlers.base as base_mod
+import sentry_setup
 from config import settings
 from handlers.base import Handler
 from state import state
@@ -30,14 +31,21 @@ from state import state
 
 @pytest.fixture(autouse=True)
 def _isolated_state(monkeypatch):
-    """A clean handlers map per test, and Sentry captures recorded, not sent."""
+    """A clean handlers map per test, and Sentry captures recorded, not sent.
+
+    ``exceptions`` holds both kinds of report a flush task makes: the throttled flush
+    report, which sends through ``sentry_setup``'s own ``capture_exception``, and the
+    flush task's bookkeeping failure (``_on_flush_task_done``), which calls the name
+    ``handlers.base`` imported.
+    """
     state.handlers.clear()
     reports = SimpleNamespace(exceptions=[], messages=[])
-    monkeypatch.setattr(
-        base_mod,
-        "capture_exception",
-        lambda exc, **kw: reports.exceptions.append((exc, kw)),
-    )
+    for module in (base_mod, sentry_setup):
+        monkeypatch.setattr(
+            module,
+            "capture_exception",
+            lambda exc, **kw: reports.exceptions.append((exc, kw)),
+        )
     monkeypatch.setattr(
         base_mod,
         "capture_message",
