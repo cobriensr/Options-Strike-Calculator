@@ -4,7 +4,9 @@ The report scripts are tiny Python files under a `tmp_path` APP_ROOT. They run a
 subprocesses, through the module's own env, working directory and log capture. R2 is moto: the
 real ResearchStore and R2Store list, sync and publish. The database connection and `targets`
 (the fingerprint each family should hold) are patched at research_reports' boundary; the
-manifest, the tape listing and `fresh_days` are the real ones.
+manifest, the tape listing and `fresh_days` are the real ones. The research ledger section runs
+the real `research_ledger` over the same moto bucket: its store is patched at `open_store`, and a
+registry entry for `scripts/feature_audit.py` is added with `monkeypatch.setitem`.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -34,6 +36,10 @@ from _eod_flow import CHAINS_COLUMNS
 from botocore.exceptions import ClientError
 from moto import mock_aws
 from pydantic import SecretStr
+from research_ledger import constants as ledger_constants
+from research_ledger import envfiles, registry, store
+from research_ledger.registry import Study
+from research_ledger.store import LedgerStore, LedgerUnavailable
 
 import research_derive
 import research_reports
@@ -1428,6 +1434,423 @@ def test_a_failed_log_upload_is_not_swallowed(rig: Rig, monkeypatch: pytest.Monk
 
     with pytest.raises(ClientError):
         run_report(report_for("feature-audit"), rig.ctx())
+
+
+# --- run_report: the research ledger --------------------------------------------------------
+
+LEDGER_STUDY = "lottery-feature-audit"
+LEDGER_RUNS = f"research-ledger/runs/{LEDGER_STUDY}/"
+REPORT_NAME = "lottery-feature-audit-2026-11-11.md"
+LEAKY_NAME = "lottery-feature-audit-a-leaky.md"  # sorts before CLEAN_NAME: the step goes on past it
+CLEAN_NAME = "lottery-feature-audit-b-clean.md"
+# A made-up value for a variable the ledger must treat as secret, whatever its name.
+SECRET_VALUE = "made-up-report-secret-4f9a1c"
+
+# What a registered report's child writes at exit, as `research_ledger` writes it: the six-field
+# summary, to the path the parent names in the child's environment.
+WRITE_SUMMARY = """
+import json
+import os
+
+summary = {
+    "schema": SCHEMA,
+    "observed_window": WINDOW,
+    "all_history": False,
+    "variants": VARIANTS,
+    "metrics": METRICS,
+    "error": ERROR,
+}
+with open(os.environ[CHILD_SUMMARY_ENV], "w", encoding="utf-8") as handle:
+    json.dump(summary, handle)
+"""
+# Several outputs of different content: FILES maps each name to its text.
+WRITE_FILES = """
+import argparse
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--out-dir", type=Path, required=True)
+args, _ = parser.parse_known_args()
+args.out_dir.mkdir(parents=True, exist_ok=True)
+for name, text in FILES.items():
+    (args.out_dir / name).write_bytes(text.encode("utf-8"))
+"""
+
+
+def summary_names(**overrides: object) -> dict[str, object]:
+    """The constants WRITE_SUMMARY reads: a window, two variants, a metric and no error."""
+    names: dict[str, object] = {
+        "SCHEMA": ledger_constants.SCHEMA_VERSION,
+        "CHILD_SUMMARY_ENV": ledger_constants.CHILD_SUMMARY_ENV,
+        "WINDOW": {"start": "2026-01-02", "end": "2026-11-10"},
+        "VARIANTS": [
+            {"name": "base", "params": {"k": 1}},
+            {"name": "wide", "params": {"k": 2}},
+        ],
+        "METRICS": {"fires": 12},
+        "ERROR": None,
+    }
+    return {**names, **overrides}
+
+
+@dataclass
+class LedgerRun:
+    """What one report run left under the ledger prefix: its keys and its two records."""
+
+    prefix: str
+    keys: list[str]
+    start: dict[str, Any]
+    finish: dict[str, Any] | None
+
+
+def the_ledger_run(rig: Rig) -> LedgerRun:
+    keys = rig.keys(LEDGER_RUNS)
+    starts = [key for key in keys if key.endswith("/start.json")]
+    assert len(starts) == 1, keys
+    prefix = starts[0].removesuffix("start.json")
+    finish_key = prefix + "finish.json"
+    return LedgerRun(
+        prefix=prefix,
+        keys=[key for key in keys if key.startswith(prefix)],
+        start=json.loads(rig.body(starts[0])),
+        finish=json.loads(rig.body(finish_key)) if finish_key in keys else None,
+    )
+
+
+def run_as_step(rig: Rig, name: str = "feature-audit") -> steps.StepOutcome:
+    """The step through `run_steps`, as the job runs it: an exception becomes a failed outcome."""
+    outcomes: list[steps.StepOutcome] = []
+    run_steps(
+        [Step(name, lambda ctx: run_step(name, ctx), 1)],
+        settings=rig.settings,
+        now_utc=NOW,
+        last_session=LAST_SESSION,
+        run_deadline=time.monotonic() + 120,
+        tape=(),
+        on_outcome=outcomes.append,
+    )
+    (outcome,) = outcomes
+    return outcome
+
+
+@pytest.fixture
+def registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`scripts/feature_audit.py` as a registered study. No entry is wired yet (each wiring
+    commit adds its own), so a test that needs one adds it here."""
+    monkeypatch.setitem(
+        registry.STUDIES,
+        LEDGER_STUDY,
+        Study(
+            slug=LEDGER_STUDY,
+            entry_files=("scripts/feature_audit.py",),
+            modules=(),
+            make_targets=(),
+        ),
+    )
+
+
+@pytest.fixture
+def ledger(rig: Rig, registered: None, monkeypatch: pytest.MonkeyPatch) -> LedgerStore:
+    """A ledger store over the rig's moto bucket, in place of the conftest's refusing one.
+
+    moto has no bucket lock rule, so the run's lock check answers no and `lock_verified` is
+    false in every start record here.
+    """
+    store = LedgerStore(rig.s3, BUCKET)
+    monkeypatch.setattr("research_ledger.store.open_store", lambda: store)
+    return store
+
+
+def test_a_registered_report_writes_scheduled_start_and_finish_around_the_script(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    rig.script("scripts/feature_audit.py", WRITE_OUTPUT, OUTPUTS=[REPORT_NAME], BODY="# audit\n")
+
+    result = run_report(report_for("feature-audit"), rig.ctx())
+
+    assert result.status == "ok"
+    run = the_ledger_run(rig)
+    assert ledger_constants.RUN_ID_RE.fullmatch(run.start["run_id"])
+    assert run.prefix == f"{LEDGER_RUNS}{run.start['run_id']}/"
+    assert run.keys == sorted(
+        [run.prefix + "start.json", run.prefix + "finish.json", f"{run.prefix}files/{REPORT_NAME}"]
+    )
+    assert run.start["mode"] == "scheduled"
+    assert run.start["study"] == LEDGER_STUDY
+    assert run.start["argv"][:2] == ["scripts/feature_audit.py", "--out-dir"]
+    assert run.start["params"] == {"step": "feature-audit", "session": SESSION}
+    assert run.start["lock_verified"] is False  # moto has no bucket lock
+    assert run.finish is not None
+    assert run.finish["status"] == "ok"
+    assert run.finish["error"] is None
+    assert [item["name"] for item in run.finish["attachments"]] == [REPORT_NAME]
+    # The report is published as today, and the ledger keeps a copy of it.
+    assert rig.body(f"research/feature-audit/{SESSION}/{REPORT_NAME}") == b"# audit\n"
+    assert rig.body(f"{run.prefix}files/{REPORT_NAME}") == b"# audit\n"
+
+
+def test_the_child_env_adds_only_the_two_ledger_variables(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.script("scripts/feature_audit.py", WRITE_OUTPUT, OUTPUTS=[REPORT_NAME], BODY="x")
+    seen: list[dict[str, str]] = []
+    real_run_script = research_reports.run_script
+
+    def spying(script: str, argv: Sequence[str], **kwargs: Any) -> ScriptRun:
+        seen.append(dict(kwargs["env"]))
+        return real_run_script(script, argv, **kwargs)
+
+    monkeypatch.setattr(research_reports, "run_script", spying)
+
+    run_report(report_for("feature-audit"), rig.ctx())
+
+    (env,) = seen
+    plain = script_env(rig.settings, "feature-audit")
+    assert set(env) - set(plain) == {
+        ledger_constants.PARENT_RUN_ENV,
+        ledger_constants.CHILD_SUMMARY_ENV,
+    }
+    assert {name: env[name] for name in plain} == plain
+    assert env[ledger_constants.PARENT_RUN_ENV] == the_ledger_run(rig).start["run_id"]
+    summary = Path(env[ledger_constants.CHILD_SUMMARY_ENV])
+    step_dir = rig.work / "reports" / "feature-audit"
+    assert summary.parent == step_dir  # the step's work folder ...
+    assert not summary.is_relative_to(step_dir / OUT_DIR)  # ... and not what `publish` uploads
+    # The parent holds the store's variables, and the child none of them.
+    assert os.environ["R2_ACCESS_KEY_ID"]
+    assert not [name for name in env if name.startswith("R2_")]
+
+
+def test_the_parent_records_the_child_summary(rig: Rig, ledger: LedgerStore) -> None:
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_OUTPUT + WRITE_SUMMARY,
+        OUTPUTS=[REPORT_NAME],
+        BODY="x",
+        **summary_names(),
+    )
+
+    result = run_report(report_for("feature-audit"), rig.ctx())
+
+    assert result.status == "ok"
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "ok"
+    assert finish["observed_window"] == {"start": "2026-01-02", "end": "2026-11-10"}
+    assert finish["variants"] == [
+        {"name": "base", "params": {"k": 1}},
+        {"name": "wide", "params": {"k": 2}},
+    ]
+    assert finish["metrics"] == {"fires": 12}
+
+
+def test_the_child_summary_is_not_published(rig: Rig, ledger: LedgerStore) -> None:
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_OUTPUT + WRITE_SUMMARY,
+        OUTPUTS=[REPORT_NAME],
+        BODY="x",
+        **summary_names(),
+    )
+
+    run_report(report_for("feature-audit"), rig.ctx())
+
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["variants"]  # the parent did read the file
+    everything = rig.keys("")  # the whole bucket, ledger prefix included
+    assert [key for key in everything if key.endswith("ledger-child.json")] == []
+
+
+def test_a_failed_script_is_a_scheduled_error_with_the_fixed_phrase(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    rig.script("scripts/feature_audit.py", RAISE)  # writes no summary
+
+    result = run_report(report_for("feature-audit"), rig.ctx())
+
+    assert result == StepResult(
+        "failed", {**NO_COUNTS, "exit_code": 1}, "script exited 1 (ValueError)"
+    )
+    run = the_ledger_run(rig)
+    assert run.finish is not None
+    assert run.finish["status"] == "error"
+    assert run.finish["error"] == {
+        "type": "ScriptFailed",
+        "message": "script exited 1 (ValueError)",
+    }
+    assert run.finish["attachments"] == []
+    assert "SPY" not in json.dumps(run.finish)  # the script's own message stays in its log
+
+
+def test_a_failed_child_that_wrote_its_error_records_the_childs_cause(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    child_error = {"type": "ValueError", "message": "made-up failure text"}
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_SUMMARY + "import sys\nsys.exit(1)\n",
+        **summary_names(WINDOW=None, VARIANTS=[], METRICS={}, ERROR=child_error),
+    )
+
+    result = run_report(report_for("feature-audit"), rig.ctx())
+
+    assert result == StepResult("failed", {**NO_COUNTS, "exit_code": 1}, "script exited 1")
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == child_error  # the first cause wins over `ScriptFailed`
+
+
+def test_an_unregistered_report_writes_no_ledger_record(rig: Rig, ledger: LedgerStore) -> None:
+    rig.script("ml/src/whale_plots.py", WRITE_OUTPUT, OUTPUTS=["chart.png"], BODY="png")
+
+    result = run_report(report_for("whale-plots"), rig.ctx())
+
+    assert result.status == "ok"
+    assert rig.keys(f"research/whale-plots/{SESSION}/") == [
+        f"research/whale-plots/{SESSION}/chart.png"
+    ]
+    assert rig.keys("research-ledger/") == []  # no run, and so no lock check either
+
+
+def test_a_ledger_outage_fails_the_step_before_the_script_runs(
+    rig: Rig, registered: None, tmp_path: Path
+) -> None:
+    # No `ledger`: the conftest's `open_store` stays in place and raises.
+    marker = tmp_path / "script-ran"
+    rig.script(
+        "scripts/feature_audit.py",
+        "from pathlib import Path\nPath(MARKER).write_text('ran')\n",
+        MARKER=str(marker),
+    )
+
+    with pytest.raises(LedgerUnavailable, match="this test has no ledger store"):
+        run_report(report_for("feature-audit"), rig.ctx())
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "LedgerUnavailable"
+    assert not marker.exists()
+    assert rig.keys("research/") == []  # the script never ran, so there is no log either
+    assert rig.keys("research-ledger/") == []
+    assert not (rig.work / "reports" / "feature-audit").exists()
+
+
+def test_an_output_the_ledger_refuses_is_published_as_today_and_fails_the_step(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REPORT_TEST_API_TOKEN", SECRET_VALUE)
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_FILES,
+        FILES={LEAKY_NAME: f"token {SECRET_VALUE}\n", CLEAN_NAME: "# clean\n"},
+    )
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "SecretInAttachment"  # the class name, and nothing else
+    assert outcome.detail == ""
+    assert SECRET_VALUE not in repr(outcome)
+    family = f"research/feature-audit/{SESSION}/"
+    assert rig.keys(family) == [family + LEAKY_NAME, family + CLEAN_NAME]  # both, as today
+    run = the_ledger_run(rig)
+    assert run.finish is not None
+    assert run.finish["status"] == "error"
+    assert run.finish["error"]["type"] == "SecretInAttachment"
+    assert "REPORT_TEST_API_TOKEN" in run.finish["error"]["message"]  # the name, never the value
+    assert [item["name"] for item in run.finish["attachments"]] == [CLEAN_NAME]
+    assert run.keys == sorted(
+        [run.prefix + "start.json", run.prefix + "finish.json", f"{run.prefix}files/{CLEAN_NAME}"]
+    )
+    assert all(SECRET_VALUE.encode() not in rig.body(key) for key in rig.keys("research-ledger/"))
+
+
+def test_an_output_over_the_size_cap_is_published_as_today_and_fails_the_step(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("research_ledger.constants.ATTACHMENT_MAX_BYTES", 16)
+    big, small = "lottery-feature-audit-a-big.md", "lottery-feature-audit-b-small.md"
+    rig.script("scripts/feature_audit.py", WRITE_FILES, FILES={big: "x" * 64, small: "ok\n"})
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "AttachmentTooLarge"
+    family = f"research/feature-audit/{SESSION}/"
+    assert rig.keys(family) == [family + big, family + small]
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "AttachmentTooLarge"
+    assert [item["name"] for item in finish["attachments"]] == [small]
+
+
+def test_any_other_ledger_error_while_attaching_stops_before_publishing(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    # A name the ledger's attachment pattern refuses (a space) is a plain LedgerError: only a
+    # secret or a size refusal lets the step go on to publish.
+    spaced = "lottery-feature-audit-with space.md"
+    rig.script("scripts/feature_audit.py", WRITE_FILES, FILES={spaced: "# report\n"})
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "LedgerError"
+    assert rig.keys(f"research/feature-audit/{SESSION}/") == []
+    assert rig.keys("research/_logs/") == [f"research/_logs/{SESSION}/feature-audit.log"]
+    finish = the_ledger_run(rig).finish
+    assert finish is not None  # the run still ended, as an error
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerError"
+    assert finish["attachments"] == []
+
+
+def test_a_finish_write_failure_fails_the_step_after_publishing(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_put_new = LedgerStore.put_new
+
+    def failing(self: LedgerStore, key: str, body: bytes, *, content_type: str) -> str:
+        if key.endswith("/finish.json"):
+            raise LedgerUnavailable(f"R2 write of {key} failed: InternalError, HTTP 500")
+        return real_put_new(self, key, body, content_type=content_type)
+
+    monkeypatch.setattr(LedgerStore, "put_new", failing)
+    rig.script("scripts/feature_audit.py", WRITE_OUTPUT, OUTPUTS=[REPORT_NAME], BODY="# audit\n")
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "LedgerUnavailable"
+    # The outputs went out before the run ended, and stay.
+    family = f"research/feature-audit/{SESSION}/"
+    assert rig.keys(family) == [family + REPORT_NAME]
+    run = the_ledger_run(rig)
+    assert run.finish is None  # the run shows as running, then abandoned
+
+
+@pytest.fixture(scope="module")
+def child_variables_in_the_shell() -> Iterator[None]:
+    """The two child-mode variables set before any function-scoped fixture runs."""
+    with pytest.MonkeyPatch.context() as shell:
+        shell.setenv(ledger_constants.PARENT_RUN_ENV, "20261222T231500123Z-1a2b3c4d")
+        shell.setenv(ledger_constants.CHILD_SUMMARY_ENV, "shell-summary.json")
+        yield
+
+
+def test_the_conftest_leaves_a_test_no_ledger_store_env_files_or_child_variables(
+    child_variables_in_the_shell: None,
+) -> None:
+    with pytest.raises(LedgerUnavailable, match="this test has no ledger store"):
+        store.open_store()
+    # Not the package's own reader, which would read the repo's `.env.local`.
+    assert envfiles.read_env_files.__module__ != envfiles.__name__
+    assert envfiles.read_env_files() == []
+    assert ledger_constants.PARENT_RUN_ENV not in os.environ
+    assert ledger_constants.CHILD_SUMMARY_ENV not in os.environ
 
 
 # --- run_rollup -----------------------------------------------------------------------------

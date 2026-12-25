@@ -126,6 +126,35 @@ def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", _guard_lookup)
 
 
+def _no_env_files() -> list[tuple[str, str]]:
+    return []
+
+
+@pytest.fixture(autouse=True)
+def _no_ledger_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reaches the research ledger's bucket or the repo's env files, unless its rig opts in.
+
+    A report step whose script is registered in the ledger starts a run, and the run reads the
+    secret values (`os.environ` and the repo's `.env` and `.env.local`) before it opens the
+    store. So the env files read as empty here: no nightly test reads the real `.env.local`.
+    `open_store` raises `LedgerUnavailable` by name. A test that runs a registered step gives
+    itself a store in its own rig, which patches `open_store` after this fixture has run, and
+    any other path to a registered step fails with this message. The two child-mode variables
+    are deleted, so a shell that set them cannot turn a `research_run` in a test into a child's
+    (it would then record nothing).
+    """
+    from research_ledger import constants as ledger_constants
+    from research_ledger.store import LedgerUnavailable
+
+    def no_store() -> None:
+        raise LedgerUnavailable("this test has no ledger store")
+
+    monkeypatch.setattr("research_ledger.store.open_store", no_store)
+    monkeypatch.setattr("research_ledger.envfiles.read_env_files", _no_env_files)
+    monkeypatch.delenv(ledger_constants.PARENT_RUN_ENV, raising=False)
+    monkeypatch.delenv(ledger_constants.CHILD_SUMMARY_ENV, raising=False)
+
+
 @pytest.fixture
 def db_block_attempts() -> list[str]:
     """The attempt log. A self-test that provokes a block on purpose deletes its own entries."""

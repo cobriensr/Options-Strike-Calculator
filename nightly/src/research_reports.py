@@ -27,6 +27,20 @@ Status of a report step:
 The log is published whatever happens, before the outputs. An exception (R2, the manifest,
 the database) propagates to `run_steps`, which reports the step failed with its class name.
 
+The research ledger. A script that a study of `research_ledger.registry` names as its entry file
+runs inside `research_ledger.scheduled_run`, which writes a `scheduled` start record before the
+script starts and a finish record once the outputs are published (the span from the script
+through `publish`). Both go to a write-once store in R2, so an exception of the ledger (the store
+cannot be opened or written to) propagates like any other, and the step is reported failed with
+its class name. The child gets two more environment names, the parent's run id and the path of the
+summary it writes at exit (`RESEARCH_LEDGER_PARENT_RUN`, `RESEARCH_LEDGER_CHILD_SUMMARY`), and the
+parent reads that summary back right after the script ends. A script that failed is marked
+`ScriptFailed` with the status phrase above, unless its summary named an earlier cause. The outputs
+the globs matched are attached to the run; one the ledger refuses (a secret value in it, or over a
+size cap) stays out of the record, and the step still publishes every output as it did before the
+ledger, then raises the refusal, so the step fails and the owner is told. A script no study names
+(`whale-plots`) runs as before and records nothing.
+
 The rollup (`eod-flow-rollup`) runs `_eod_flow.rollup` in-process over every chains day and
 publishes `cumulative-rollup.json` and `cumulative-headlines.txt`: `failed` with no days,
 `partial` when the newest day is older than the last session, else `ok`.
@@ -50,6 +64,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -57,6 +72,10 @@ from time import monotonic
 from typing import Literal
 
 from _eod_flow import rollup, write_headlines
+from research_ledger import constants as ledger_constants
+from research_ledger import registry, scheduled_run
+from research_ledger.ledger import AttachmentTooLarge, Run
+from research_ledger.redact import SecretInAttachment
 
 from config import Settings
 from constants import DB_CONNECT_TIMEOUT_SECONDS, DB_STATEMENT_TIMEOUT_MS, RESEARCH_WORK_DIR
@@ -76,6 +95,9 @@ APP_ROOT = next(
 
 ROLLUP_STEP = "eod-flow-rollup"
 _ROLLUP_FAMILY = "eod-flow"
+# The error type a failed script gets in the ledger's finish record, unless its own summary named
+# an earlier cause.
+_SCRIPT_FAILED = "ScriptFailed"
 # Fixed phrases: they are part of the `nightly step failed` / `partial` fingerprint.
 _TIMED_OUT_DETAIL = "script timed out"
 _NO_OUTPUT_DETAIL = "no output written"
@@ -88,6 +110,9 @@ _NOT_IN_ROLLUP_DETAIL = "latest session not in rollup"
 IN_DIR = "in"  # what the step downloads before it runs
 OUT_DIR = "out"  # what the step publishes
 LOG_NAME = "step.log"  # the step's log file, in the step's own folder
+# The summary a registered script's ledger child writes. It sits in the step's own folder, beside
+# the log and outside OUT_DIR, so `publish` never uploads it.
+_CHILD_SUMMARY_NAME = "ledger-child.json"
 _HOME, _MPL = "home", "matplotlib"
 # The names a script inherits from the job; every other name is built here or left out.
 _INHERITED_ENV = ("PATH", "PYTHONPATH", "POLARS_MAX_THREADS")
@@ -422,6 +447,29 @@ def failure_detail(run: ScriptRun, patterns: Sequence[str], out_dir: Path) -> st
     return ""
 
 
+def _attach_outputs(
+    ledger_run: Run, out_dir: Path, patterns: Sequence[str]
+) -> SecretInAttachment | AttachmentTooLarge | None:
+    """Attach each file the output globs matched to the ledger run; the first refusal, or None.
+
+    A file the ledger refuses for a secret value (in its text or its name) or for its size stays
+    out of the record, and `Run.attach` has already marked the run `error`. The step goes on: the
+    report family in R2 is private and its objects can be deleted, and it has always received
+    these files unchecked, so a refusal must not stop a report reaching it, night after night,
+    until someone changes the code. The rest of the files are attached. Any other `LedgerError`
+    propagates at once.
+    """
+    first: SecretInAttachment | AttachmentTooLarge | None = None
+    matched = {path for pattern in patterns for path in out_dir.glob(pattern) if path.is_file()}
+    for path in sorted(matched):
+        try:
+            ledger_run.attach(path)
+        except (SecretInAttachment, AttachmentTooLarge) as refusal:
+            if first is None:
+                first = refusal
+    return first
+
+
 def log_step(logger: logging.Logger, step: str, result: StepResult, started: float) -> None:
     """One line, through the caller's logger: the step, its status, its counts and its seconds.
     Nothing of a script's."""
@@ -437,25 +485,67 @@ def log_step(logger: logging.Logger, step: str, result: StepResult, started: flo
 
 # `run_report`, not `report_step`: monitoring.report_step is the Sentry report of a step.
 def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
-    """Run one report script and publish its outputs and its log to R2."""
+    """Run one report script and publish its outputs and its log to R2.
+
+    A script that names a study in the research ledger (`registry.study_for_entry`) runs inside
+    a `scheduled_run`: the ledger writes the run's start record before the script starts and its
+    finish record after the outputs are published, so a ledger that cannot be written to fails
+    the step. The child's env gains the two child-mode variables, and the parent reads back the
+    summary the child wrote. A script with no study, such as `whale-plots`, runs exactly as it
+    did before the ledger.
+    """
     started = monotonic()
     store = ResearchStore(ctx.settings)
     work = prepare_step_dir(report.step)
+    study = registry.study_for_entry(report.script)
+    refusal: SecretInAttachment | AttachmentTooLarge | None = None
     try:
         synced, missing = _sync_inputs(report, ctx, store, work / IN_DIR)
-        run = run_script(
-            report.script,
-            report.extra_args(ctx.last_session, work / IN_DIR, work / OUT_DIR),
-            log_path=work / LOG_NAME,
-            timeout=ctx.seconds_left(),
-            env=script_env(ctx.settings, report.step),
+        args = report.extra_args(ctx.last_session, work / IN_DIR, work / OUT_DIR)
+        summary = work / _CHILD_SUMMARY_NAME
+        recorded: AbstractContextManager[Run | None] = (
+            nullcontext()
+            if study is None
+            else scheduled_run(
+                study.slug,
+                argv=[report.script, *args],
+                params={"step": report.step, "session": ctx.last_session.isoformat()},
+                attach_root=work,
+            )
         )
-        # The log goes first: it is the evidence when anything after it fails.
-        log_uploaded = publish_log(store, work / LOG_NAME, ctx.last_session, report.step)
-        detail = failure_detail(run, report.outputs, work / OUT_DIR)
-        files = size = 0
-        if not detail:
-            files, size = publish(store, work / OUT_DIR, report.family, ctx.last_session)
+        with recorded as ledger_run:
+            env = script_env(ctx.settings, report.step)
+            if ledger_run is not None:
+                env = {
+                    **env,
+                    ledger_constants.PARENT_RUN_ENV: ledger_run.run_id,
+                    ledger_constants.CHILD_SUMMARY_ENV: str(summary),
+                }
+            run = run_script(
+                report.script,
+                args,
+                log_path=work / LOG_NAME,
+                timeout=ctx.seconds_left(),
+                env=env,
+            )
+            if ledger_run is not None:
+                # Before `mark_error` below: the first cause wins, so a child that named its own
+                # error is recorded with that one, and `ScriptFailed` is for a child that did not.
+                ledger_run.adopt_child_summary(summary)
+            # The log goes first: it is the evidence when anything after it fails.
+            log_uploaded = publish_log(store, work / LOG_NAME, ctx.last_session, report.step)
+            detail = failure_detail(run, report.outputs, work / OUT_DIR)
+            files = size = 0
+            if not detail:
+                if ledger_run is not None:
+                    refusal = _attach_outputs(ledger_run, work / OUT_DIR, report.outputs)
+                files, size = publish(store, work / OUT_DIR, report.family, ctx.last_session)
+            elif ledger_run is not None:
+                ledger_run.mark_error(_SCRIPT_FAILED, detail)
+        # The block has closed, so the finish record is written and says `error`. The files went
+        # out as before; the step now fails, so the alert tells the owner to look.
+        if refusal is not None:
+            raise refusal
     finally:
         shutil.rmtree(work, ignore_errors=True)
     counts = {
