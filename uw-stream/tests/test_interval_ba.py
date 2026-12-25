@@ -2158,6 +2158,40 @@ class TestAlertFlush:
         assert flush_reports == []  # nothing for the base class to report
         assert len(alert_reports.captured) == 1  # the alert path reported it
 
+    @pytest.mark.parametrize(
+        "bad_alert", [False, True], ids=["one-insert-commits", "a-split-commits-the-rest"]
+    )
+    async def test_write_clock_stays_on_an_interval_ba_alert_write(
+        self, handler, alert_db, notified, bad_alert
+    ):
+        """The clock follows the raw-tick table, the handler's channel write. An alert insert,
+        whole or by the split's subsets, is a second table's write and leaves it alone."""
+        alerts = _stage(handler, 4)
+        chains = [_chain(a) for a in alerts]
+        if bad_alert:
+            alert_db.bad = {chains[2]}
+
+        failure = await handler._write_alerts_or_split(alerts, set())
+
+        assert (failure is not None) is bad_alert
+        assert alert_db.committed == [c for c in chains if c not in alert_db.bad]  # they landed
+        assert handler.last_written_at is None
+
+    async def test_write_clock_moves_on_the_raw_ticks_whatever_the_alert_insert_does(
+        self, handler, alert_db, alert_reports
+    ):
+        _stage(handler, 2)
+
+        async def down(_chains: list[str]) -> None:
+            raise TimeoutError("command_timeout")
+
+        alert_db.on_alert_call = down
+
+        await handler._safe_flush([("a",), ("b",)])
+
+        assert alert_db.calls  # the alert insert was tried, and failed
+        assert handler.last_written_at is not None  # the raw ticks landed
+
     async def test_a_one_alert_list_that_fails_on_row_data_is_dropped_with_the_plain_inserts_error(
         self, handler, alert_db, notified, alert_reports
     ):
