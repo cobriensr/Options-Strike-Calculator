@@ -1175,20 +1175,31 @@ without one, `build_passes` leaves it out and the service logs
 - **After an outage.** The pass never rewrites a label (`DO NOTHING`), so a gap in
   the ticks leaves every later label of the session low. After the close, the
   `fetch-net-flow-history` cron (Vercel, 21:25 UTC: 15:25 CT in winter, 16:25 CT
-  under daylight time) re-derives today's and the previous trading day's
-  `spy_flow` and `qqq_flow` labels from these ticks plus UW's REST minutes. A day
-  trips when a label is missing or off by at least 1% of the day's largest `ncp`
-  or `npp` (the per-column floor), and is then corrected, in one upsert per
-  source and day. The value each correction replaces goes to
-  `flow_data_revisions` (writer `fetch-net-flow-history`; the original is seeded
-  as `uw-stream-rollup`), and every correction emails (Sentry,
-  `component=rollups`). A previous-day repair that fails, and a previous-day
-  check that Neon cost, end their alert with the rerun note: run the cron again
-  before 23:00 CT, then run `build-features` with `?date=` for that day.
-  `build-features` rebuilds a previous day after the scheduled next-afternoon
-  repair. A manual rerun lands after its last daily run (21:45 UTC), so it needs
-  that `?date=` run. `spx_flow` is checked in shadow (against the websocket-only
-  rebuild, writing nothing) until its start date in `NET_FLOW_SOURCES`
+  under daylight time) re-derives today's and the three trading days before it
+  (looks 1 to 3, nearest first) for `spy_flow` and `qqq_flow` from these ticks
+  plus UW's REST minutes. A day trips when a label is missing or off by at least
+  1% of the day's largest `ncp` or `npp` (the per-column floor), and is then
+  corrected, in one upsert per source and day. The value each correction
+  replaces goes to `flow_data_revisions` (writer `fetch-net-flow-history`; the
+  original is seeded as `uw-stream-rollup`), and every correction emails
+  (Sentry, `component=rollups`). The three looks are the retry, with no one
+  acting: a day whose repair did not happen (REST failed, Neon was down, the save
+  failed, the run was skipped) is repaired by the next run that reaches it, and
+  a day already repaired trips nothing, so it costs a read. `build-features`
+  rebuilds every day a repair rewrote since look 3 (`repairedDaysRebuilt` in its
+  metadata). A check that ran and failed (a read or the save rejected, an
+  unreadable or empty REST answer, another day's ticks) emails on every look, as
+  `net_flow_repair_failed` or `net_flow_repair_skipped`, and its text says
+  whether a later look comes ("The next run re-checks <date>." or "This was the
+  last re-check of <date>; no later run looks at it."). A check that could not
+  run (Neon unavailable, out of time, REST fetch failed) is silent while a later
+  look covers the day; on its last look it is named in one
+  `net_flow_repair_unchecked` message for the run. A save Neon did not answer,
+  the 60 s abort included, may have landed: it sends one warning on every look,
+  `net_flow_repair_write_uncertain`, with the same ending, and stops the later
+  checks. A check starts only within 150 s of the run's start.
+  `spx_flow` is checked in shadow (against the websocket-only rebuild, writing
+  nothing, on today and look 1 only) until its start date in `NET_FLOW_SOURCES`
   (`api/_lib/net-flow-labels.ts`); setting that date also switches its writes on.
   Spec: `docs/superpowers/specs/2026-12-16-net-flow-repair-design.md`.
 
