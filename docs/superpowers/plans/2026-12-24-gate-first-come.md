@@ -152,7 +152,7 @@ The spec's test list leaves these five cases open. Each line gets a test in the 
 **The waiter's state (Design 2, 4, 5, 6, 9),** event by event, because the code paths cross.
 
 - **Per connection,** keep the holder that connection's line named (`lineHolder`, null until it arrives) and whether that line had `queue`. Do not set the shared `known` from the line until the line is shown: `announce`'s dedupe, and `lastRetried` in `gone`, compare against `known`.
-- **A connection's first waiting line always prints,** even when it names the same holder as the last connection (a reconnect to a squatter, or to the same holder). So `announce` needs a "this connection has printed" flag beside its holder comparison.
+- **A connection's first waiting line prints when it says something new:** a holder or a place that differs from the last line printed. `announce` dedupes on holder and place together, never on holder alone, so a held line that brings a new place always prints. A reconnect at an unchanged holder and place prints nothing, and its progress lines restart. (As built, Task 2: the earlier wording, "always prints", would print four lines a second for a holder that names itself and hangs up, and break the existing 'does not spin on a holder that names itself and hangs up, again and again'.)
 - **`acquireGateLock` is called:** `queuedAt = Date.now()`, kept for this call.
 - **A holder line arrives in time** (before `HANDSHAKE_MS`):
   - Set `lineHolder`, `handshaken` and `phase` idle, as today, and clear the go-ahead.
@@ -173,6 +173,7 @@ The spec's test list leaves these five cases open. Each line gets a test in the 
 - **`tryListen` runs during a hold-back** (any caller): connect instead of listening. The fallback tick lands here too, so it never listens during a hold-back.
 - **A refused connect:** `retrySoon()` as today, so the next attempt comes `RETRY_MS` later. During a hold-back that attempt connects. With the go-ahead it listens, so a failed first `listen` is retried as a `listen`.
   - During a hold-back a refusal is expected (nobody holds the name yet), so it does not count toward `REFUSALS_BEFORE_ANNOUNCING`. Otherwise it would print the holder that just left.
+  - A connection that opens starts the count again. With the go-ahead, the line that `REFUSALS_BEFORE_ANNOUNCING` refusals print names an unknown holder, never the one that left. (As built, Task 2 and its fix round 1: places drop at every close, so a count carried across handovers, or `announce(known)`, would print the departed holder.)
 - **A connection opens during a hold-back:** end the hold-back (clear its timer), and wait on that connection as usual.
   - If that connection reaches the departing holder and closes with no line, the waiter gets the go-ahead and races. That is today's race, the accepted fallback (spec Design 5).
 - **The grace runs out with no connection opened:** end the hold-back, and `tryListen` if idle. The waiters left race, as today.
