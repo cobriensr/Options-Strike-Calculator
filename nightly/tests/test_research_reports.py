@@ -974,9 +974,10 @@ def test_nonzero_exit_names_the_class_only(
     log = rig.body(f"research/_logs/{SESSION}/feature-audit.log").decode()
     assert "SPY 450C premium 1,234,567" in log
     # The HTTP libraries' DEBUG lines carry random request ids, which spell "SPY" by chance
-    # (the run's own ledger writes add some), so the check reads only this code's lines.
+    # (the run's own ledger writes add some), so the check reads only this code's lines, each
+    # as `caplog.text` has it, a traceback after it included.
     ours = "\n".join(
-        record.getMessage()
+        caplog.handler.format(record)
         for record in caplog.records
         if not record.name.startswith(("botocore", "boto3", "s3transfer", "urllib3", "moto"))
     )

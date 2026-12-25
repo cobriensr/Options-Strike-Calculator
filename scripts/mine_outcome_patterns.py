@@ -63,8 +63,9 @@ from research_ledger.ledger import Run  # noqa: E402
 
 STUDY = "lottery-outcome-mining"  # the slug in research_ledger.registry.STUDIES
 
-# How far back from --as-of the query reads, both ends inclusive. The query and the window
-# the run declares to the ledger both take it from here.
+# How far back from --as-of the query reads, both ends inclusive. The query, the window the
+# run declares to the ledger and every line the script prints or writes take it from here;
+# only the docstrings repeat the number by hand.
 WINDOW_DAYS = 90
 
 # ---------------------------------------------------------------------------
@@ -403,7 +404,7 @@ def render_report(
         "",
         "Trigger: nightly mine_outcome_patterns.py",
         f"Active lottery weights: {version} (model_version {model_version})",
-        f"Sample: the 90 days up to {date_str}, aligned single-leg (n={n_total:,}) | "
+        f"Sample: the {WINDOW_DAYS} days up to {date_str}, aligned single-leg (n={n_total:,}) | "
         f"winners (>=50%) = {n_winners:,} | losers (<=-50%) = {n_losers:,}",
         f"Mining threshold: support >= {MIN_SUPPORT}, "
         f"net_score lift over best singleton >= {MARGINAL_DELTA}",
@@ -458,7 +459,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=date.fromisoformat,
         default=None,
         metavar="YYYY-MM-DD",
-        help="Session date: the 90-day window ends here and names the report "
+        help=f"Session date: the {WINDOW_DAYS}-day window ends here and names the report "
         "(default: today).",
     )
     parser.add_argument(
@@ -601,7 +602,7 @@ def mine(args: argparse.Namespace, as_of: date, run: Run) -> None:
         print(
             f"\n  NOTE: Only {n_candidates} combo(s) passed the marginal threshold of {MARGINAL_DELTA}. "
             "This may indicate the additive linear V2 model already captures most signal, "
-            "or that 90-day data is insufficient for reliable interaction detection. "
+            f"or that {WINDOW_DAYS}-day data is insufficient for reliable interaction detection. "
             "Consider lowering MARGINAL_DELTA to 0.15 to surface weaker interactions."
         )
 

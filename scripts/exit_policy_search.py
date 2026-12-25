@@ -450,7 +450,7 @@ def search(args: argparse.Namespace, run: Run) -> None:
         skipped_summary = f'{len(missing)} day(s) skipped for a missing archive'
         no_day_note = 'no archive day to read — no report written'
         values_source = 'parquet-derived'
-    # The policy values of those fires, from the day files or derived from the tapes: a row a
+    # The policy values of those fires, from the day files or derived from the tapes: a row per
     # fire with its id and the values, and no session date, so this load declares all history
     # too.
     run.observe_all_history()

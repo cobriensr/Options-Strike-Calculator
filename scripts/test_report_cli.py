@@ -1569,6 +1569,39 @@ def test_the_window_ends_at_as_of_and_reaches_back_its_length(
 
 
 @pytest.mark.parametrize('name', AS_OF_REPORTS)
+def test_the_help_names_the_window_in_days(name, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        MODULES[name].main(['--help'])
+
+    assert exit_info.value.code == 0
+    text = ' '.join(capsys.readouterr().out.split())  # argparse wraps to the terminal's width
+    assert (
+        f'Session date: the {WINDOW_DAYS[name]}-day window ends here and names the report '
+        '(default: today).'
+    ) in text
+
+
+@pytest.mark.parametrize(
+    ('name', 'line'),
+    [
+        pytest.param(
+            'mining',
+            'or that 90-day data is insufficient for reliable interaction detection.',
+            id='mining-note',
+        ),
+        pytest.param('lineage', 'Fetching fires (30 days up to 2026-11-04)...', id='lineage-fetch'),
+    ],
+)
+def test_a_run_prints_the_window_it_reads_in_days(name, line, tmp_path, monkeypatch, capsys):
+    """The stub scans one combination a size, so mining has two candidates, under its ten."""
+    run = BUILDERS[name](tmp_path, monkeypatch)
+
+    run.main(run.argv)
+
+    assert line in ' '.join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize('name', AS_OF_REPORTS)
 def test_an_empty_window_ends_the_run_and_writes_nothing(
     name, tmp_path, monkeypatch, default_dir
 ):

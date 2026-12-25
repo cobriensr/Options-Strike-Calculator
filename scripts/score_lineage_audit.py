@@ -63,8 +63,9 @@ from research_ledger.ledger import Run  # noqa: E402
 
 STUDY = "lottery-score-lineage"  # the slug in research_ledger.registry.STUDIES
 
-# How far back from --as-of the query reads, both ends inclusive. The query and the window
-# the run declares to the ledger both take it from here.
+# How far back from --as-of the query reads, both ends inclusive. The query, the window the
+# run declares to the ledger and every line the script prints or writes take it from here;
+# only the docstrings and the section comment below repeat the number by hand.
 WINDOW_DAYS = 30
 
 # ---------------------------------------------------------------------------
@@ -122,7 +123,7 @@ def fetch_fires(conn, as_of: date, run: Run) -> pd.DataFrame:
     the run before the bug-row filter below drops any: the fires were read,
     filtered or not.
     """
-    print(f"Fetching fires (30 days up to {as_of.isoformat()})...")
+    print(f"Fetching fires ({WINDOW_DAYS} days up to {as_of.isoformat()})...")
     df = pd.read_sql_query(FETCH_QUERY, conn, params={"as_of": as_of})
     run.observe_dates(df["date"])
     print(f"Fetched {len(df):,} rows before final filter")
@@ -334,7 +335,7 @@ def render_report(
         f"# Lottery Score Lineage Audit — {date_str}",
         "",
         f"Active lottery weights: {version} (model_version {model_version})",
-        f"Window: the 30 days up to {date_str}, enriched aligned single-leg (n={n_fires:,})",
+        f"Window: the {WINDOW_DAYS} days up to {date_str}, enriched aligned single-leg (n={n_fires:,})",
         "Winner threshold: outcome_pct >= +50% | Loser: outcome_pct <= -50%",
         f"Flag criteria: attribution_gap < 0 AND (n_win + n_loss) >= {MIN_SUPPORT}",
         "",
@@ -444,7 +445,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=date.fromisoformat,
         default=None,
         metavar="YYYY-MM-DD",
-        help="Session date: the 30-day window ends here and names the report "
+        help=f"Session date: the {WINDOW_DAYS}-day window ends here and names the report "
         "(default: today).",
     )
     parser.add_argument(
