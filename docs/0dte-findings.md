@@ -25,7 +25,7 @@ Across 8 trading days, SPXW carries ~10.1M prints and $70B+ of premium. 78-84% o
 
 ## Finding 1: A recurring institutional call-spread program is visible every single day
 
-Every trading day in the sample, 20-30k contract blocks print at strikes **8000-8200 with ~260 DTE expiry** (9-month calls at 15-20% OTM). All via exchange XCBO with condition `mfsl`. Examples:
+Every trading day in the sample, 20-27k contract blocks print at strikes **8000-8200 with ~260 DTE expiry** (9-month calls at 15-20% OTM). All via exchange XCBO with condition `mfsl`. Examples:
 
 - **2026-04-16 15:51 CT**: 27,000× 8150C + 27,000× 8170C, both at MID — $20-wide call spread, $270M premium combined
 - **2026-04-14 19:47 CT**: 26,000× 8150C + 26,000× 8170C SELL — same structure, different day

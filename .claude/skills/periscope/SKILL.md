@@ -94,7 +94,7 @@ At 9:31 AM ET, Periscope computes the theoretical 0DTE straddle (nearest ATM cal
 
 **Visual identification matters.** The Cone diagonals look superficially like a TA triangle pattern — they aren't. They're the market's priced-in expected move bounds. Identify the cone before reading anything else, because the bounds frame every other interpretation on the chart. If you see two diagonal yellow dashed lines tapering toward the right, that's the Cone — not a triangle, not a wedge, not a TA pattern.
 
-**Cone width = market's expected daily move.** Half-width (distance from cone midpoint to one bound) ≈ ATM straddle premium. An 84-pt-wide cone on SPX prices in a ±42 pt expected move; a 30-pt-wide cone prices in tight chop.
+**Cone width = market's expected daily move.** Half-width (distance from cone midpoint to one bound) ≈ ATM straddle premium. An 82-pt-wide cone on SPX prices in a ±41 pt expected move; a 30-pt-wide cone prices in tight chop.
 
 **Cone asymmetry is not put/call skew.** The cone this app stores in `cone_levels` (and prints in the Periscope context block) is the ATM strike plus and minus the full straddle (call + put), so it is centered on the strike, not on spot. That describes the stored cone, not necessarily the one drawn on a pasted UW chart. At calculation time the stored center sits a few points from spot, only because the strike grid is coarse. By put-call parity the ATM put minus call mark approximates that offset (strike − spot) to within a couple of points, so an off-center stored cone, or a nonzero `asymmetry_pts`, says where the strike sits against spot and nothing about how richly puts are priced. Don't read a vol view from it. Later in the day, uneven room to the two bounds is spot's drift from the calc-time center.
 
@@ -102,7 +102,7 @@ At 9:31 AM ET, Periscope computes the theoretical 0DTE straddle (nearest ATM cal
 
 **Trade-thesis framing with the cone:**
 
-- **Inside-cone targets** (e.g. a +γ magnet at +$15 from spot when cone is ±$42) = high-probability but low-reward. The market already expects the move; the trade is paying you for vol you could have collected by selling the straddle.
+- **Inside-cone targets** (e.g. a +γ magnet at +$15 from spot when cone is ±$41) = high-probability but low-reward. The market already expects the move; the trade is paying you for vol you could have collected by selling the straddle.
 - **Outside-cone targets** = low-probability but high-reward (vol extension). The trade pays when the market under-priced vol.
 - **Uneven room to the bounds** (e.g. spot twice as far from the lower bound as from the upper) = the far side has more room to run before a cone breach. That is spot's drift from the calc-time center, not a skew read.
 
@@ -342,7 +342,7 @@ This is the canonical "drift up, get capped at +γ cluster" day.
 **Setup at the open:**
 
 - SPX spot ~7,140 at 9:20–9:30 ET.
-- Levels marked: 7,105 (lower yellow dashed), 7,189 (upper yellow dashed).
+- Levels marked: 7,105 (lower yellow dashed), 7,187 (upper yellow dashed).
 - 3-panel Periscope: Gamma + Charm + Positions.
 
 **What the chart showed:**

@@ -20,7 +20,7 @@ WS daemon writing `ws_option_trades`.
 
 Today's post-mortem (see [docs/tmp/run-up-signal-hunt-2026-05-21-v2.log](../../tmp/run-up-signal-hunt-2026-05-21-v2.log))
 shows the kickoff minute had n=32,000 trades vs ~3K trailing average,
-+$2.90B net cust delta, on top of a 60-min IV crush from 0.253 → 0.229.
++$2.90B net cust delta, on top of a 30-min IV crush from 0.253 → 0.229 (−9.5%).
 None of these are currently surfaced anywhere in the app. Building the
 panel pays back immediately on the next vanna squeeze setup.
 
@@ -156,7 +156,7 @@ Wrap in existing `<SectionBox label="Vol Setup / Trigger" badge="0DTE" defaultCo
 ┌─ VOL SETUP / TRIGGER ─────────────────────────── 0DTE ─┐
 │ ┌─ Vol Crush ──┐ ┌─ Vol Burst ──┐ ┌─ Δ Inflection ─┐   │
 │ │   ARMED      │ │    IDLE      │ │     IDLE       │   │
-│ │ IV −9.0%/30m │ │  1.2× trail  │ │  −$120M cum    │   │
+│ │ IV −9.5%/30m │ │  1.2× trail  │ │  −$120M cum    │   │
 │ └──────────────┘ └──────────────┘ └────────────────┘   │
 │                                                        │
 │  SPY ────╮                ╭─────                       │
