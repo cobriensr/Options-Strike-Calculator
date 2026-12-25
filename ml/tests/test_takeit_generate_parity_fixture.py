@@ -7,6 +7,10 @@ tests never touch them. What they cover instead:
   (the missing-value counts walk those trees the way the TypeScript scorer does);
 * the row path, `bundle_from_parts` then `generate_one`, on a tiny XGBoost model
   trained here on seeded random numbers;
+* the tree walk and the tree fields `_read_trees` copies, on that same model and
+  the rows `generate_one` picked, against XGBoost itself: the missing values it
+  sends left and right (found by walking up from each row's leaf), and the leaf
+  every row reaches in every tree (`pred_leaf`);
 * the guards of `bundle_from_parts` and `_load_bundle`;
 * the exit status of `main`.
 """
@@ -456,21 +460,45 @@ def _xgboost_missing_routes(model, rows: np.ndarray, feature_cols: list[str]):
     return sent_left, sent_right
 
 
-def test_the_walk_counts_missing_values_as_xgboost_routes_them(
-    tiny_parts, tiny_run
-) -> None:
-    model, _, _ = tiny_parts
-    bundle, block, _ = tiny_run
-    rows = np.array(
+def _block_rows(block: dict) -> np.ndarray:
+    """A block's feature matrix, NaN where the fixture says null."""
+    return np.array(
         [
             [np.nan if v is None else v for v in row["features"].values()]
             for row in block["rows"]
         ]
     )
+
+
+def test_the_walk_counts_missing_values_as_xgboost_routes_them(
+    tiny_parts, tiny_run
+) -> None:
+    model, _, _ = tiny_parts
+    bundle, block, _ = tiny_run
+    rows = _block_rows(block)
     expected = _xgboost_missing_routes(model, rows, bundle.feature_cols)
     assert gen._missing_value_routes(bundle, rows) == expected
     # Both directions are used, so a swap or a constant direction would show.
     assert min(expected) > 0
+
+
+def test_the_walk_reaches_the_leaf_xgboost_gives_for_every_row_and_tree(
+    tiny_parts, tiny_run
+) -> None:
+    # The missing-value counts above pin how a missing value is routed, not how a
+    # value is compared with a threshold. The rows sit on the thresholds and one
+    # float32 step either side, so a threshold read one step off, or a `<` taken
+    # as `<=`, sends a row down the wrong branch and ends in another leaf.
+    model, _, _ = tiny_parts
+    bundle, block, _ = tiny_run
+    rows = _block_rows(block)
+    expected = model.get_booster().predict(
+        xgb.DMatrix(pd.DataFrame(rows, columns=bundle.feature_cols)), pred_leaf=True
+    )
+    assert expected.shape == (len(rows), len(bundle.left_children))
+    for tree in range(len(bundle.left_children)):
+        leaf, _, _ = gen._walk_tree(bundle, tree, rows)
+        assert leaf.tolist() == expected[:, tree].tolist(), f"tree {tree}"
 
 
 def test_knots_that_differ_from_the_calibrator_are_refused(tiny_parts) -> None:

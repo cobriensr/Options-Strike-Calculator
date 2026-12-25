@@ -659,34 +659,46 @@ def _coerce(value: float) -> float | None:
     return None if not np.isfinite(value) else float(value)
 
 
+def _walk_tree(
+    bundle: Bundle, tree: int, rows: np.ndarray
+) -> tuple[np.ndarray, int, int]:
+    """Walk every row down one tree as `walkTree` in the TypeScript scorer does.
+
+    A row goes left when float32(value) < float32(threshold), and a NaN follows
+    the node's `default_left`. Returns the leaf node each row reaches, then how
+    often a missing value went left and right: every (row, node) pair where the
+    row reaches a node whose split feature is NaN in that row counts once, on the
+    side the row goes.
+    """
+    values = rows.astype(np.float32)
+    left, right = bundle.left_children[tree], bundle.right_children[tree]
+    default_left = bundle.default_left[tree]
+    feature, threshold = bundle.split_indices[tree], bundle.split_thresholds[tree]
+    at = np.zeros(len(values), dtype=np.int64)
+    sent_left = sent_right = 0
+    walking = np.flatnonzero(left[at] != -1)
+    while len(walking):
+        node = at[walking]
+        value = values[walking, feature[node]]
+        missing = np.isnan(value)
+        go_left = np.where(missing, default_left[node], value < threshold[node])
+        sent_left += int((missing & go_left).sum())
+        sent_right += int((missing & ~go_left).sum())
+        at[walking] = np.where(go_left, left[node], right[node])
+        walking = walking[left[at[walking]] != -1]
+    return at, sent_left, sent_right
+
+
 def _missing_value_routes(bundle: Bundle, rows: np.ndarray) -> tuple[int, int]:
     """How often a missing value goes left, and right, at a split a row reaches.
 
-    Each row walks every tree as `walkTree` in the TypeScript scorer does: it goes
-    left when float32(value) < float32(threshold), and a NaN follows the node's
-    `default_left`. Every (row, node) pair where the row reaches a node whose
-    split feature is NaN in that row counts once, on the side the row goes.
+    Every row walks every tree (`_walk_tree`), and the counts add up.
     """
-    values = rows.astype(np.float32)
     sent_left = sent_right = 0
-    for left, right, default_left, feature, threshold in zip(
-        bundle.left_children,
-        bundle.right_children,
-        bundle.default_left,
-        bundle.split_indices,
-        bundle.split_thresholds,
-    ):
-        at = np.zeros(len(values), dtype=np.int64)
-        walking = np.flatnonzero(left[at] != -1)
-        while len(walking):
-            node = at[walking]
-            value = values[walking, feature[node]]
-            missing = np.isnan(value)
-            go_left = np.where(missing, default_left[node], value < threshold[node])
-            sent_left += int((missing & go_left).sum())
-            sent_right += int((missing & ~go_left).sum())
-            at[walking] = np.where(go_left, left[node], right[node])
-            walking = walking[left[at[walking]] != -1]
+    for tree in range(len(bundle.left_children)):
+        _, went_left, went_right = _walk_tree(bundle, tree, rows)
+        sent_left += went_left
+        sent_right += went_right
     return sent_left, sent_right
 
 
