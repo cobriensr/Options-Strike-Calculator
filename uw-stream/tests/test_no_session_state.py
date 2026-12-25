@@ -18,7 +18,8 @@ argument): the setting then reverts when the transaction ends, so nothing is lef
 connection for the reset to clear. ``db.execute_in_transaction`` sends the trade-volume
 rollup's planner settings that way (spec
 docs/superpowers/specs/2026-12-23-trade-volume-ticker-read-design.md). The scan reads the
-text, so ``is_local`` passed as a parameter or ``false`` still fails it.
+text, in any letter case and with any space before the parenthesis, so ``is_local`` passed
+as a parameter or ``false`` still fails it.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     "pg_try_advisory_lock(": re.compile(re.escape("pg_try_advisory_lock(")),
     "add_listener(": re.compile(re.escape("add_listener(")),
     ".cursor(": re.compile(re.escape(".cursor(")),
-    _SET_CONFIG_SESSION: re.compile(r"set_config\((?![^()]*,\s*(?i:true)\s*\))"),
+    _SET_CONFIG_SESSION: re.compile(r"set_config\s*\((?![^()]*,\s*true\s*\))", re.IGNORECASE),
     "a SET / LISTEN / DECLARE string literal": re.compile(r"[\"']\s*(SET|LISTEN|DECLARE)\s"),
 }
 
@@ -108,6 +109,16 @@ def test_the_scan_reads_the_source_tree():
             id="set-config-one-local-and-one-session-wide",
         ),
         pytest.param(
+            'await conn.execute("SELECT SET_CONFIG($1, $2, false)", name, value)',
+            _SET_CONFIG_SESSION,
+            id="set-config-upper-case",
+        ),
+        pytest.param(
+            'await conn.execute("SELECT set_config ($1, $2, false)", name, value)',
+            _SET_CONFIG_SESSION,
+            id="set-config-space-before-the-parenthesis",
+        ),
+        pytest.param(
             'await conn.execute("SET statement_timeout = 0")',
             "a SET / LISTEN / DECLARE string literal",
             id="set-literal",
@@ -152,6 +163,8 @@ def test_the_matcher_catches_each_pattern(sample: str, name: str):
         ),
         pytest.param('"SELECT set_config($1, $2, true)"', id="set-config-local"),
         pytest.param('"SELECT set_config($1, $2, TRUE)"', id="set-config-local-upper-case"),
+        pytest.param('"SELECT SET_CONFIG($1, $2, TRUE)"', id="set-config-upper-case-local"),
+        pytest.param('"SELECT set_config ($1, $2, true)"', id="set-config-space-then-local"),
         pytest.param("\"SELECT set_config('work_mem', '64MB', true)\"", id="set-config-literals"),
         pytest.param('"""SELECT set_config(\n    $1, $2, true\n)"""', id="set-config-on-two-lines"),
     ],
