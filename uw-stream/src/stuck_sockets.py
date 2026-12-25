@@ -128,18 +128,56 @@ stuck-shard checks do not depend on the window, and a failure reading it (logged
 ``kind="window"``) skips only the group check, so a wrong calendar cannot switch
 them off.
 
-Not covered: the non-trade sockets (``conn2`` to ``conn5``), a feed that stops
-outside the window, and a holiday listed in neither calendar (the window treats it
-as a trading day, so the alert fires once per trade group, and the trade sockets
-are reconnected every 5 min all day).
+**A non-trade socket that goes quiet or stays down (Tier 2b, Phase 3).** The rules
+above watch trade sockets only. The shard rule judges every connector with no
+``option_trades:`` channel that is not Periscope-only (``_in_scope``, read from the
+channels; today the gex_strike_expiry and net_flow sockets, ``conn2`` to ``conn5``).
+Periscope-only sockets heal themselves through the handler's own reconnect. It runs
+last in a pass, from ``SHARD_WATCH_AFTER_OPEN`` (15 min) after the session's open to
+its close (``market_calendar.session_bounds``; this is not the trade window). Each
+shard has two alarms, armed or fired for the current outage (``_ShardState``):
+
+* **Silent.** Connected, and ``SHARD_SILENT_S`` or more with no *data frame* on any of
+  its channels. A data frame is one ``Router.dispatch`` passes on: not a join ack,
+  not an ``{"error": ...}`` payload (``ChannelMetrics.last_data_at``, monotonic). The
+  shard's clock is the newest of that stamp, the watch start and the session start,
+  so a reconnect restarts it, and a shard dead since before the open is judged at
+  the first check inside the window. A shard judged silent gets its one forced
+  reconnect (``FORCED_REASON_SILENT_SHARD``, under the cooldown ``_force_shard``
+  shares with the other rules: a cooldown or a no-op leaves it for a later check),
+  then one Sentry warning, ``uw-stream socket silent: <shards>``, which says whether
+  the reconnect acted. Nothing more of either until data frames resume: the alarm
+  re-arms when the newest data stamp is later than the check that judged it. The
+  floored clock must not decide that. ``session_start`` moves it at every connect,
+  the forced reconnect included, so the shard would be emailed and reconnected
+  every ``SHARD_SILENT_S`` for as long as UW sent nothing.
+* **Down.** Not connected for ``SHARD_DOWN_S``, from the first check that saw it so:
+  one Sentry warning, ``uw-stream socket down: <shards>``, and no reconnect (``run``
+  is reconnecting it). It re-arms when the shard is connected again. This covers the
+  stale ``subscribed`` flags the subscription watchdog cannot see past.
+
+Shards due at one check share one event, named by their sorted names in the message
+so that Sentry files a different set as its own issue. The alert floor is one per
+shard, shared by both alarms (``_claim_floor``): at most one event per shard per
+``FORCED_RECONNECT_COOLDOWN_S``. A shard under its floor is left out of the event,
+logs ``socket alert held back`` once per outage and alarm, and stays due. A silent
+event stays due until data resumes, connected or not (a down shard delivers none),
+so one held back goes out before a down event held back at the same time. The
+reconnect does not wait for the email. A new ET date clears the shard state, which
+arms both alarms again.
+
+Not covered: a feed that stops outside the window, a holiday listed in neither
+calendar (the window treats it as a trading day, so the alert fires once per trade
+group, and the trade sockets are reconnected every 5 min all day), and one channel
+of a non-trade socket going quiet while the socket's other channels keep sending.
 
 Per-shard and per-group state lives in dicts keyed by shard or group name, a
 closed set the shard layout fixes at boot. The loop never dies of a failed pass:
 ``main`` treats the death of any background task as fatal (it restarts the container
 and drops every socket), so each pass is guarded, as in ``pipeline_stats``, and only
-a cancel ends the loop. Each stuck shard's handling and each group's check is
-guarded on its own as well, under its own rate-limit key, so one failure does not
-skip the ones after it.
+a cancel ends the loop. Each stuck shard's handling, each group's check and each
+shard-rule shard is guarded on its own as well, under its own rate-limit key, so one
+failure does not skip the ones after it.
 """
 
 from __future__ import annotations
@@ -148,7 +186,8 @@ import asyncio
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import market_calendar
 import socket_stats
@@ -170,8 +209,20 @@ FORCED_REASON_SILENT_FEED = "silent_trade_feed"
 # No trade frame on any copy of a trade feed for this long, inside the trade
 # window, opens an incident (see ``_check_group``).
 GROUP_SILENT_S = 60.0
+# A non-trade shard (``_in_scope``) that is connected and has received no data frame
+# for this long, inside the shard window, is silent (``_update_shard``). One value for
+# every in-scope shard, from the Phase 0 frame-gap measurement.
+SHARD_SILENT_S = 360.0
+# A shard that has been down this long, measured from the first check that saw it down.
+SHARD_DOWN_S = 120.0
+# The shard rule watches from this long after the session's open until its close.
+SHARD_WATCH_AFTER_OPEN = timedelta(minutes=15)
+# The ``forced`` value on the disconnect line of a drop the silent-shard rule asked for.
+FORCED_REASON_SILENT_SHARD = "silent_shard"
 
 _TAGS = {"component": "stuck_sockets"}
+_ET = ZoneInfo("America/New_York")
+_PERISCOPE_PREFIX = "periscope:"
 _GROUP_EVENT = "uw-stream option trades silent on every copy"
 _GROUP_STILL_EVENT = "uw-stream option trades still silent after a forced reconnect"
 
@@ -214,6 +265,25 @@ class _SilentIncident:
 
 
 @dataclass
+class _ShardState:
+    """One in-scope shard's alarms: each is armed, or fired for the current outage."""
+
+    # Monotonic time of the check that judged the shard silent; ``None`` is armed.
+    silent_at: float | None = None
+    # This outage's one forced reconnect has acted.
+    reconnect_forced: bool = False
+    # The silent event went out, and the alert floor's held-back line is logged.
+    silent_sent: bool = False
+    silent_held_logged: bool = False
+    # Monotonic time of the first check that saw the shard not connected; ``None``
+    # while it is connected.
+    down_seen_at: float | None = None
+    # The down event went out, and the alert floor's held-back line is logged.
+    down_sent: bool = False
+    down_held_logged: bool = False
+
+
+@dataclass
 class _Watch:
     """What the loop remembers between passes, keyed by shard name (or group name, where said)."""
 
@@ -240,6 +310,20 @@ class _Watch:
     group_incidents: dict[str, _SilentIncident] = field(default_factory=dict)
     # Monotonic time of each group's last Sentry event; the group's alert floor.
     last_group_alerted_at: dict[str, float] = field(default_factory=dict)
+    # Monotonic time the loop began, which is the process start. The shard rule floors
+    # each shard's clock at it, so a shard that died before the window opened is judged
+    # at the first check inside the window, not N after it. ``default_factory`` binds
+    # the real clock: a test that scripts ``time`` for the loop does not consume ticks.
+    started_at: float = field(default_factory=time.monotonic)
+    # The shard rule's state, one entry per in-scope shard (a closed set, fixed by the
+    # shard layout at boot). Cleared at each new ET session date.
+    shards: dict[str, _ShardState] = field(default_factory=dict)
+    # Monotonic time of each shard's last Sentry event of the shard rule, silent and
+    # down alike; the shard rule's alert floor.
+    last_shard_alerted_at: dict[str, float] = field(default_factory=dict)
+    # The ET date of the session the shard rule last ran in; ``None`` before the first
+    # check inside the window. A different date clears ``shards``.
+    shard_session: date | None = None
 
 
 @dataclass(frozen=True)
@@ -709,6 +793,233 @@ def _check_groups(
             )
 
 
+def _in_scope(connector: Connector) -> bool:
+    """Whether the shard rule judges this connector, from its channels alone.
+
+    Not a trade shard (no ``option_trades:`` channel: the stuck and silent-feed
+    rules watch those), and not Periscope-only (``main._bind_periscope_reconnect``
+    binds those to the handler's own self-heal). A shard that holds Periscope next
+    to another family is in scope. Today that is the gex and net_flow shards. The
+    test reads the channels, so a new ``WS_CHANNELS`` order moves it with them.
+    """
+    channels = connector.channels
+    if any(channel.startswith(socket_stats.TRADE_CHANNEL_PREFIX) for channel in channels):
+        return False
+    return not all(channel.startswith(_PERISCOPE_PREFIX) for channel in channels)
+
+
+def _newest_data(channels: list[str]) -> float | None:
+    """The newest ``last_data_at`` over ``channels``, or ``None`` if none has had a data frame.
+
+    Reads ``state.channels`` without creating entries. The channels of one in-scope
+    shard belong to it alone: only ``option_trades:`` channels are on two shards.
+    """
+    stamps = [
+        stamp
+        for channel in channels
+        if (metrics := state.channels.get(channel)) is not None
+        and (stamp := metrics.last_data_at) is not None
+    ]
+    return max(stamps, default=None)
+
+
+def _families(channels: list[str]) -> list[str]:
+    """The sorted, unique prefixes of ``channels``: the part before the first ``:``, or the whole name."""
+    return sorted({channel.split(":", 1)[0] for channel in channels})
+
+
+def _rearm_silent(st: _ShardState) -> None:
+    """Clear the silent alarm: the shard's next silence is a new outage."""
+    st.silent_at = None
+    st.reconnect_forced = False
+    st.silent_sent = False
+    st.silent_held_logged = False
+
+
+def _update_shard(
+    watch: _Watch, connectors: Mapping[str, Connector], name: str, now: float
+) -> None:
+    """Move one in-scope shard's alarms, then force its one reconnect if it is silent.
+
+    In this order:
+
+    1. **Down.** Not connected (``state.connections``): the first check that sees it
+       starts the count. Connected: the down alarm is armed again.
+    2. **Resumed.** A fired silent alarm re-arms when the newest data frame on the
+       shard's channels is later than the check that judged it. It is the raw stamp,
+       not the floored clock: ``session_start`` moves the floored clock at every
+       connect, the forced reconnect included, with no data at all.
+    3. **Silent, only while connected.** An armed shard whose clock (the raw stamp,
+       floored at the watch start and at the session start) is ``SHARD_SILENT_S`` or
+       more old is judged silent at this check. A silent shard that has not had its
+       reconnect is forced (``_force_shard``): once per outage, the cooldown and a
+       no-op leave it for a later check. The event goes out after (``_alert_shards``),
+       so it can say whether the reconnect acted.
+    """
+    st = watch.shards.setdefault(name, _ShardState())
+    connected = bool(state.connections.get(name))
+    if connected:
+        st.down_seen_at = None
+        st.down_sent = False
+        st.down_held_logged = False
+    elif st.down_seen_at is None:
+        st.down_seen_at = now
+
+    channels = connectors[name].channels
+    raw = _newest_data(channels)
+    if st.silent_at is not None and raw is not None and raw > st.silent_at:
+        log.info(
+            "data resumed on a silent socket",
+            extra={"shard": name, "silent_s": round(now - st.silent_at, 3)},
+        )
+        _rearm_silent(st)
+    if not connected:
+        return
+
+    if st.silent_at is None:
+        clock = max(
+            stamp
+            for stamp in (raw, watch.started_at, socket_stats.get(name).session_started_at)
+            if stamp is not None
+        )
+        if now - clock >= SHARD_SILENT_S:
+            st.silent_at = now
+    if (
+        st.silent_at is not None
+        and not st.reconnect_forced
+        and _force_shard(watch, connectors, name, FORCED_REASON_SILENT_SHARD, now)
+    ):
+        st.reconnect_forced = True
+        log.warning(
+            "forcing reconnect of a silent socket",
+            extra={
+                "shard": name,
+                "channels": len(channels),
+                "since_data_s": None if raw is None else round(now - raw, 3),
+            },
+        )
+
+
+def _shard_context(
+    watch: _Watch, connectors: Mapping[str, Connector], name: str, silent: bool, now: float
+) -> dict[str, object]:
+    """One shard's entry in an event's ``shards`` context.
+
+    A silent shard carries the seconds since its newest data frame (``None`` if it
+    has had none) and whether this outage's reconnect has acted; a down one, the
+    seconds since the first check that saw it down.
+    """
+    channels = connectors[name].channels
+    context: dict[str, object] = {"channels": len(channels), "families": _families(channels)}
+    st = watch.shards[name]
+    if silent:
+        raw = _newest_data(channels)
+        context["since_data_s"] = None if raw is None else round(now - raw, 3)
+        context["reconnect_forced"] = st.reconnect_forced
+    else:
+        context["down_s"] = None if st.down_seen_at is None else round(now - st.down_seen_at, 3)
+    return context
+
+
+def _alert_shards(
+    watch: _Watch, connectors: Mapping[str, Connector], silent: bool, now: float
+) -> None:
+    """Send one event for the shards whose alarm is due and whose alert floor is clear.
+
+    Silent: a shard judged silent whose event has not gone out. It stays due until
+    data frames resume, connected or not (a down shard delivers no data either).
+    Down: a shard not connected for ``SHARD_DOWN_S``. Shards due at the same check
+    share one event, named by sorted shard names in the message so that Sentry files
+    a different set as its own issue. The names come from a closed set. A shard goes
+    in only if ``_claim_floor`` clears for it, one floor per shard shared by both
+    alarms; one under its floor is left out, logs ``socket alert held back`` once per
+    outage and alarm, and stays due.
+    """
+    alert = "socket_silent" if silent else "socket_down"
+    sending: list[str] = []
+    for name in sorted(watch.shards):
+        st = watch.shards[name]
+        if silent:
+            due = st.silent_at is not None and not st.silent_sent
+        else:
+            due = (
+                st.down_seen_at is not None
+                and not st.down_sent
+                and now - st.down_seen_at >= SHARD_DOWN_S
+            )
+        if not due:
+            continue
+        since_last = _claim_floor(watch.last_shard_alerted_at, name, now)
+        if since_last is None:
+            sending.append(name)
+            continue
+        logged = st.silent_held_logged if silent else st.down_held_logged
+        if not logged:
+            log.warning(
+                "socket alert held back",
+                extra={"shard": name, "alert": alert, "since_last_alert_s": round(since_last, 3)},
+            )
+            if silent:
+                st.silent_held_logged = True
+            else:
+                st.down_held_logged = True
+    if not sending:
+        return
+    capture_message(
+        ("uw-stream socket silent: " if silent else "uw-stream socket down: ") + ", ".join(sending),
+        level="warning",
+        tags={**_TAGS, "alert": alert},
+        context={
+            "shards": {
+                name: _shard_context(watch, connectors, name, silent, now) for name in sending
+            }
+        },
+    )
+    for name in sending:
+        if silent:
+            watch.shards[name].silent_sent = True
+        else:
+            watch.shards[name].down_sent = True
+
+
+def _check_shards(watch: _Watch, connectors: Mapping[str, Connector], now: float) -> None:
+    """Judge each in-scope shard, each on its own, then send the silent and down events.
+
+    Does nothing outside the shard window: from ``SHARD_WATCH_AFTER_OPEN`` after the
+    session's open to its close (``market_calendar.session_bounds``, which is not the
+    trade window), and it keeps no state up to date there, so the first check inside
+    judges the clocks as they stand. The first check of a new ET date clears
+    ``watch.shards``, which arms both alarms again. A failure of one shard is logged
+    under its own rate-limit key and leaves the rest judged.
+    """
+    wall = datetime.now(UTC)
+    day = wall.astimezone(_ET).date()
+    bounds = market_calendar.session_bounds(day)
+    if bounds is None:
+        return
+    opens, closes = bounds
+    if not (opens + SHARD_WATCH_AFTER_OPEN <= wall < closes):
+        return
+    if watch.shard_session != day:
+        watch.shards.clear()
+        watch.shard_session = day
+    for name, connector in connectors.items():
+        if not _in_scope(connector):
+            continue
+        try:
+            _update_shard(watch, connectors, name, now)
+        except Exception as exc:
+            rate_limited_log.error(
+                scope="stuck_sockets",
+                kind="check",
+                key=f"shard:{name}",
+                message="stuck-socket check failed",
+                extra={"shard": name, "err_type": type(exc).__name__, "err": str(exc)},
+            )
+    _alert_shards(watch, connectors, True, now)
+    _alert_shards(watch, connectors, False, now)
+
+
 def _update_window(watch: _Watch, now: float) -> bool | None:
     """Read the trade window from the wall clock and end the incidents a change ends.
 
@@ -734,14 +1045,16 @@ def _update_window(watch: _Watch, now: float) -> bool | None:
 
 
 def _check(watch: _Watch, connectors: Mapping[str, Connector], now: float) -> None:
-    """One pass at monotonic time ``now``: the trade window, the stuck shards, the silent groups.
+    """One pass at monotonic time ``now``: the trade window, the stuck shards, the silent groups, the shard rule.
 
     The trade window is read first, and a change ends the incidents it ends. If that
     fails the group check is skipped and the rest goes on. Then recovered shard
     incidents end and each stuck shard is handled, each on its own: a failure for one
     (a connector missing from ``connectors``, a ``force_reconnect`` that raises) is
     logged under its own rate-limit key, and the shards after it are still handled.
-    Last, each trade group is checked the same way.
+    Then each trade group is checked the same way. Last, the shard rule judges the
+    non-trade shards (``_check_shards``), which reads its own window and needs none
+    of the above.
     """
     in_window = _update_window(watch, now)
     _end_recovered(watch, now)
@@ -758,6 +1071,7 @@ def _check(watch: _Watch, connectors: Mapping[str, Connector], now: float) -> No
             )
     if in_window is not None:
         _check_groups(watch, connectors, now, in_window)
+    _check_shards(watch, connectors, now)
 
 
 async def run_stuck_socket_watchdog(connectors: Mapping[str, Connector]) -> None:

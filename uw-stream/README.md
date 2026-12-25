@@ -462,7 +462,10 @@ Single asyncio process:
    60 s while its twin kept receiving, sends a Sentry alert and forces a
    reconnect of it. It also sends a Sentry alert, and forces a reconnect of each
    connected copy, when no trade frame has reached any copy of a trade feed for
-   60 s inside the trade window. See Stuck trade sockets.
+   60 s inside the trade window. A non-trade socket (`conn2` to `conn5`) that is
+   connected but delivers no data frame for 360 s gets one forced reconnect and
+   one alert, and one that stays down for 120 s one alert. See Stuck trade
+   sockets.
 10. **Periscope R2 archive** (`src/archive.py`): the one part that is not
     asyncio. A single daemon worker thread gzips each finalized Periscope
     snapshot and puts it in R2, so the event loop never waits on R2. Off
@@ -2171,18 +2174,20 @@ inside the floor. The floor does not limit the forced reconnects, which have
 their own 300 s cooldown.
 
 **Who gets the email.** Every Sentry event tagged `component=stuck_sockets` (the
-stuck-shard alert and escalation, the silent-feed alert and escalation, and the
-watchdog's own `check failed` errors) emails the owner through Sentry Alert
+stuck-shard alert and escalation, the silent-feed alert and escalation, the
+non-trade socket alerts `socket_silent` and `socket_down`, and the watchdog's own
+`check failed` errors) emails the owner through Sentry Alert
 6345235, at most once per issue per 5 minutes. The project's high-priority rule
 (3176627) cannot do it alone: it emails nobody for a repeat on an issue that is
 already open.
 
 The `forced` field on the disconnect line (`WS connection unavailable`, `WS
 transport error` and the clean-close line) is the reason the watchdog gave for a
-drop it asked for, and `null` for every other drop. It has two values:
-`stuck_trade_socket` (the stuck-shard rule above) and `silent_trade_feed` (the
-silent-feed rule below). Leave the lines with any non-null `forced` out of any
-statistic on genuine drops, such as the RST and FIN counts.
+drop it asked for, and `null` for every other drop. It has three values:
+`stuck_trade_socket` (the stuck-shard rule above), `silent_trade_feed` (the
+silent-feed rule below) and `silent_shard` (the non-trade socket rule below). Leave
+the lines with any non-null `forced` out of any statistic on genuine drops, such as
+the RST and FIN counts.
 
 A pass is skipped when its own sleep overran by 1 s or more
 (`LOOP_LAG_FLAG_S`). After a loop stall the first socket to resume drains its
@@ -2194,11 +2199,12 @@ before it cancels the connectors. A cancelled connector leaves its shard marked
 connected with its last trade frame frozen, so a watchdog still running would
 find a quiet socket stuck while the service is closing it.
 
-Each stuck shard's handling, each trade group's check (below) and each pass is
-guarded on its own: a failure logs `stuck-socket check failed` at error level,
-one Sentry event a minute per shard or group, and the ones after it and the loop
-carry on. A forced reconnect only acts while the connector's receive loop is
-running, so a drop the server started is never labelled `forced`. A call that
+Each stuck shard's handling, each trade group's check (below), each non-trade
+socket's check and each pass is guarded on its own: a failure logs
+`stuck-socket check failed` at error level, one Sentry event a minute per shard or
+group, and the ones after it and the loop carry on. A forced reconnect only acts
+while the connector's receive loop is running, so a drop the server started is
+never labelled `forced`. A call that
 does nothing for that reason is not counted as a forced reconnect: no log line,
 no count and no cooldown, and the next pass that finds the shard stuck tries
 again. Read the lines with:
@@ -2363,23 +2369,91 @@ is missing. The uw-stream CI job checks out the whole repository, so the test ca
 read it there. Edit both files together when a year's holidays are added. A
 comment in `marketHours.ts` says so.
 
+**Non-trade sockets: silent or down.** The rules above watch trade sockets. The
+shard rule (`_check_shards`, last in each pass) watches every other socket that is
+not Periscope-only: a connector with no `option_trades:` channel, and with some
+channel that does not start with `periscope:`. Today that is the gex and net_flow
+sockets, `conn2` to `conn5`. The scope is read from each connector's channels, so a
+new `WS_CHANNELS` order moves it with them. A socket that holds Periscope next to
+another family is watched. A Periscope-only socket (`conn6`) is not: its handler
+heals it (see Not covered).
+
+| Alarm           | Fires when                                                              | What goes out                                                              | Once per |
+| --------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------- |
+| `socket_silent` | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s) | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage |
+| `socket_down`   | the socket has not been connected for `SHARD_DOWN_S` (120 s)            | a Sentry warning `uw-stream socket down: <shards>`, no reconnect           | outage |
+
+- **A data frame** is one the router passes on: a payload that is not a join ack and
+  has no `error` key. It stamps `ChannelMetrics.last_data_at`, a monotonic time per
+  channel. A connect brings up to 45 join acks, and an `{"error": ...}` payload
+  from UW would not mean the channel is alive, so neither counts.
+- **The clock for silence** is the newest data frame on any of the socket's
+  channels, but never earlier than the start of the process or the start of the
+  socket's current connection. So a reconnect restarts it. A socket that was dead
+  before the window opened is judged at the first check of the window.
+  360 s is one N for every watched socket, from the rows watches' rule
+  (`max(300 s, 3 x the worst gap)`, rounded up to a minute): over the 8 sessions
+  from 12-15 to 12-24 no socket had a minute without frames, so the worst gap was
+  under 120 s.
+- **The clock for down** starts at the first check that sees the socket not
+  connected, and is cleared when it is connected. A socket that has never connected
+  counts from its first check in the window. `run` is already reconnecting a down
+  socket (its backoff caps at 60 s), so this alarm forces nothing. It covers the
+  stale `subscribed` flags the subscription watchdog cannot see past.
+- **The window** is from the session's open + 15 minutes to its close
+  (`market_calendar.session_bounds`: 09:45 to 16:00 ET, or to 13:00 on an early
+  close). It is not the trade window. Outside it the rule does nothing and keeps no
+  state, so the first check inside judges the clocks as they stand: a socket dead
+  since the evening before is reported at 09:45 ET, and one down at that time
+  120 s later.
+- **Once per outage.** Each alarm is armed or fired, per socket. A silent socket
+  re-arms when a data frame arrives later than the check that judged it
+  (`data resumed on a silent socket` logs). A reconnect alone never re-arms it: the
+  forced one moves the connection start, and a socket that UW has stopped
+  publishing on would otherwise be emailed and reconnected every 6 minutes all
+  session. A down socket re-arms when it is connected again. A new ET date arms
+  both alarms for every socket.
+- **The one reconnect.** `Connector.force_reconnect` with reason `silent_shard`,
+  through the same per-shard 300 s cooldown as the other two rules. It is forced
+  while the socket is connected, whether or not the email has gone out. A cooldown
+  still running, or a call that did nothing (the receive loop was not running),
+  leaves it for a later check, so the event can say `reconnect_forced: false`.
+  No further reconnect is forced for the outage.
+- **The event.** Sockets that fall due at one check share one event, named by their
+  sorted names in the message, so Sentry files each set as its own issue. Its
+  context has `shards`: for each, `channels` (how many), `families` (the sorted
+  channel prefixes), and for a silent one `since_data_s` and `reconnect_forced`,
+  for a down one `down_s`. Tags are `component=stuck_sockets` and
+  `alert=socket_silent` or `alert=socket_down`.
+- **The alert floor** is the one above: at most one event per socket per 300 s,
+  shared by both alarms. A socket under its floor is left out of the event, logs
+  `socket alert held back` (with `alert`) once per outage and alarm, and stays due.
+  It goes out at the first check after the floor lifts if the alarm still holds,
+  and nothing is sent if the socket recovered first. For example, `conn2` goes
+  silent and its event and reconnect go out at 10:00:00. The reconnect fails and
+  the socket stays down from 10:00:02, so `socket_down` is due at 10:02:02 but held,
+  and goes out at the first check after 10:05:00 if the socket is still down. A
+  silent event stays due until data frames resume, connected or not (a down socket
+  delivers none). So a silent event the floor held back, on a socket that then
+  dropped, goes out first when the floor lifts, and `socket_down` waits for the
+  floor in turn.
+
 **Not covered:**
 
-- The non-trade sockets (`conn2` to `conn5`): nothing alerts when they go quiet.
-  The minute line's per-socket frame counts and the subscription watchdog are
-  what there is. The Periscope socket (`conn6`) is not covered by this watchdog
-  either, but its handler watches it: a stale-feed alert, and a forced reconnect
-  when no snapshot has closed for 5 minutes. One exception on `conn2` to `conn5`:
-  the rollups net-flow pass alarms when the `net_flow` ticks of SPY, QQQ, SPX or
-  SPXW go stale during the session (`net_flow_stale`, see Rollups). No other
-  ticker is watched. A second exception covers the tables, not the sockets: the
-  rows watches alarm when `ws_gex_strike_expiry` or `dark_pool_prints` stops
-  getting rows during the session (`rows_stopped`, see Rollups). That catches only
-  a silence that stops every channel of a table. `off_lit_trades` is one channel
-  on `conn1`, so `conn1` going quiet is caught, without saying which socket. The
-  gex channels are split across `conn2` and `conn3` (see the shard table in
-  Architecture): the other socket keeps landing rows, so one gex socket going
-  quiet, or one ticker's channel going quiet, is not caught.
+- A single channel going quiet while the other channels of its socket keep
+  sending data: the socket's clock is its newest data frame. That includes one
+  ticker's channel on a gex or net_flow socket.
+- The Periscope socket (`conn6`), which this watchdog does not watch. Its handler
+  does: a stale-feed alert, and a forced reconnect when no snapshot has closed for
+  5 minutes. Two further watches cover rows, not sockets: the rollups net-flow
+  pass alarms when the `net_flow` ticks of SPY, QQQ, SPX or SPXW go stale during
+  the session (`net_flow_stale`, see Rollups), and the rows watches alarm when
+  `ws_gex_strike_expiry` or `dark_pool_prints` stops getting rows (`rows_stopped`,
+  see Rollups). The rows watches catch only a silence that stops every channel of
+  a table. `off_lit_trades` is one channel on `conn1`, so `conn1` going quiet is
+  caught, without saying which socket.
+- A non-trade socket that goes quiet or drops outside the shard rule's window
+  (09:45 ET to the close).
 - A feed that stops outside the trade window.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with

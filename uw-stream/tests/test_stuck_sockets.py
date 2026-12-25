@@ -22,6 +22,11 @@ each connected copy (reason ``silent_trade_feed``), under the per-shard cooldown
 shares with Task 6, and escalates once if the feed is still silent a minute after
 the first forced reconnect.
 
+Tier 2b Phase 3 adds the shard rule, for the non-trade sockets: a connected shard with no data
+frame for ``SHARD_SILENT_S`` gets one reconnect and one event, a shard down for ``SHARD_DOWN_S``
+one event, each re-armed once per outage, under an alert floor shared by both. Its tests are at
+the end of the file, after the loop tests.
+
 Most tests call ``_check`` with a synthetic monotonic ``now``. ``_NOW`` and the
 offsets are exact in binary, so a gap of 60.0 is exactly ``STUCK_S``. The loop
 tests replace the module's clock and sleep, as test_pipeline_stats.py does, and
@@ -31,18 +36,21 @@ end the loop with a CancelledError from the scripted sleep.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Mapping
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import orjson
 import pytest
 
+import router as router_module
 import socket_stats
 import stuck_sockets
 from connector import Connector
 from logger_setup import RateLimitedLogger
 from pipeline_stats import LOOP_LAG_FLAG_S
+from router import Router
 from state import state
 from stuck_sockets import (
     FORCED_REASON,
@@ -111,10 +119,11 @@ def wall_clock(monkeypatch) -> _Clock:
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
-    """An empty socket registry, no twins and no connections, so no test sees another's."""
+    """An empty socket registry, no twins, no connections and no channel stamps, so no test sees another's."""
     monkeypatch.setattr(socket_stats, "_registry", {})
     monkeypatch.setattr(socket_stats, "_twins", {})
     monkeypatch.setattr(state, "connections", {})
+    monkeypatch.setattr(state, "channels", {})
 
 
 @pytest.fixture
@@ -169,18 +178,26 @@ def _feed(stats: socket_stats.SocketStats, times: list[float]) -> None:
         stats.on_frame(TRADE, t)
 
 
-def _connectors(*names: str, non_trade: tuple[str, ...] = ()) -> dict[str, MagicMock]:
+def _connectors(
+    *names: str,
+    non_trade: tuple[str, ...] = (),
+    channels: Mapping[str, list[str]] | None = None,
+) -> dict[str, MagicMock]:
     """Mock connectors by name. Each joins trade channels unless it is named in ``non_trade``.
 
+    ``channels`` gives a connector named in it that exact channel list instead.
     ``force_reconnect`` returns True, "acted": the receive loop was running and the
     abort was issued. A test of the no-op sets ``return_value = False``.
     """
     connectors = {}
     for name in names or ("conn0", "conn1"):
         connector = MagicMock(spec=Connector)
-        connector.channels = (
-            ["net_flow:SPY"] if name in non_trade else ["option_trades:SPY", "option_trades:QQQ"]
-        )
+        if channels is not None and name in channels:
+            connector.channels = list(channels[name])
+        elif name in non_trade:
+            connector.channels = ["net_flow:SPY"]
+        else:
+            connector.channels = ["option_trades:SPY", "option_trades:QQQ"]
         connector.force_reconnect.return_value = True
         connectors[name] = connector
     return connectors
@@ -1064,8 +1081,14 @@ class TestGroupsFollowTheTwinMap:
     def test_a_non_trade_shard_is_not_a_group(self, wall_clock, events):
         wall_clock.utc = _IN_WINDOW
         connectors = _connectors("conn2", "conn3", non_trade=("conn2", "conn3"))
-        watch = _Watch()
+        # The shard rule judges these two. Connected and receiving, they give it
+        # nothing to send, so an event could only come from the group rule.
+        state.set_connection("conn2", True)
+        state.set_connection("conn3", True)
+        watch = _Watch(started_at=_T0)
+        state.channel("net_flow:SPY").last_data_at = _T0
         _check(watch, connectors, _T0)
+        state.channel("net_flow:SPY").last_data_at = _T0 + 599.0
 
         _check(watch, connectors, _T0 + 600.0)
 
@@ -1075,7 +1098,9 @@ class TestGroupsFollowTheTwinMap:
         wall_clock.utc = _IN_WINDOW
         _pair("conn0", "conn6")
         connectors = _connectors("conn0", "conn6", "conn2", non_trade=("conn2",))
-        watch = _Watch()
+        state.set_connection("conn2", True)  # up and receiving: the shard rule has nothing to say
+        state.channel("net_flow:SPY").last_data_at = _T0 + 59.0
+        watch = _Watch(started_at=_T0)
         _check(watch, connectors, _T0)
 
         _check(watch, connectors, _T0 + 60.0)
@@ -2195,3 +2220,772 @@ async def test_a_pass_whose_sleep_overran_is_skipped_by_the_group_rule_too(
     assert events.call_args.kwargs["context"]["since_last_trade_s"] == 66.0
     for connector in connectors.values():
         connector.force_reconnect.assert_called_once_with(_SILENT_REASON)
+
+
+# --- Tier 2b Phase 3: a non-trade socket that goes silent or stays down --------------
+#
+# The shard rule judges every connector with no ``option_trades:`` channel that is not
+# Periscope-only. Its clocks are monotonic, on the tests' own scale: ``_S0`` is the
+# watch's start (the process start), and a test stamps ``state.channel(ch).last_data_at``
+# directly, or through ``Router.dispatch`` where the test is about which frames count.
+# The ``wall_clock`` fixture only sets the window: Friday 10:00 ET unless a test moves it.
+# A test that needs a second silence inside the 300 s floor patches ``SHARD_SILENT_S``
+# to 60: with 360 a second silence cannot come within 5 minutes of the first alert.
+
+_S0 = 20_000.0
+_BEFORE_THE_WATCH = datetime(2026, 11, 13, 14, 44, 55, tzinfo=UTC)  # 09:44:55 ET
+_OPEN_PLUS_15 = datetime(2026, 11, 13, 14, 45, 0, tzinfo=UTC)  # 09:45:00 ET: the shard window opens
+_LATE = datetime(2026, 11, 13, 20, 59, 30, tzinfo=UTC)  # 15:59:30 ET: past the trade window
+
+_SHARD_SILENT = "uw-stream socket silent: "
+_SHARD_DOWN = "uw-stream socket down: "
+_SHARD_FORCING = "forcing reconnect of a silent socket"
+_SHARD_HELD = "socket alert held back"
+_SHARD_RESUMED = "data resumed on a silent socket"
+_SHARD_REASON = "silent_shard"
+
+_CHANNELS = {
+    "conn2": ["net_flow:SPY", "gex_strike_expiry:SPX", "net_flow:QQQ"],
+    "conn3": ["gex_strike_expiry:QQQ"],
+    "conn4": ["net_flow:IWM", "net_flow:DIA"],
+}
+_CONN2_FAMILIES = ["gex_strike_expiry", "net_flow"]
+
+
+def _shards(wall_clock: _Clock, *names: str, at: datetime = _IN_WINDOW, connected=True):
+    """Non-trade connectors by name, each up (``connected=None``: never connected), and a watch.
+
+    The watch started at ``_S0``. The wall clock is moved to ``at``.
+    """
+    wall_clock.utc = at
+    connectors = _connectors(
+        *names, non_trade=names, channels={name: _CHANNELS[name] for name in names}
+    )
+    if connected is not None:
+        for name in names:
+            state.set_connection(name, connected)
+    return _Watch(started_at=_S0), connectors
+
+
+def _stamp(at: float, *shards: str) -> None:
+    """Stamp the latest data frame of every channel of the named shards at ``at``."""
+    for shard in shards:
+        for channel in _CHANNELS[shard]:
+            state.channel(channel).last_data_at = at
+
+
+def _lines(logs: dict[str, list[tuple[str, dict]]], message: str) -> list[dict]:
+    """The extras of every ``log.warning`` or ``log.info`` line with this message."""
+    return [extra for level in logs.values() for m, extra in level if m == message]
+
+
+class _Sink:
+    """A handler that takes every payload and does nothing with it."""
+
+    name = "sink"
+
+    async def enqueue(self, payload: dict) -> None:
+        return None
+
+
+class _RouterClock:
+    """Stands in for ``router.time``, on the shard tests' scale: the router reads only ``monotonic``."""
+
+    def __init__(self) -> None:
+        self.now = _S0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def router_clock(monkeypatch) -> _RouterClock:
+    clock = _RouterClock()
+    monkeypatch.setattr(router_module, "time", clock)
+    return clock
+
+
+def _frame(channel: str, payload: dict) -> bytes:
+    return orjson.dumps([channel, payload])
+
+
+def test_the_shard_watch_constants_are_the_spec_values():
+    assert stuck_sockets.SHARD_SILENT_S == 360.0
+    assert stuck_sockets.SHARD_DOWN_S == 120.0
+    assert stuck_sockets.SHARD_WATCH_AFTER_OPEN.total_seconds() == 900.0
+    assert stuck_sockets.FORCED_REASON_SILENT_SHARD == _SHARD_REASON
+
+
+class TestASilentShard:
+    def test_a_silent_shard_gets_one_reconnect_then_one_event_carrying_reconnect_forced(
+        self, wall_clock, events, logs
+    ):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        order: list[str] = []
+        events.side_effect = lambda *_a, **_k: order.append("event")
+        connectors["conn2"].force_reconnect.side_effect = lambda _r: order.append("force") or True
+
+        _check(watch, connectors, _S0 + 359.5)
+
+        events.assert_not_called()
+        connectors["conn2"].force_reconnect.assert_not_called()
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        assert order == ["force", "event"]
+        connectors["conn2"].force_reconnect.assert_called_once_with(_SHARD_REASON)
+        assert events.call_args.args == (_SHARD_SILENT + "conn2",)
+        assert events.call_args.kwargs == {
+            "level": "warning",
+            "tags": {"component": "stuck_sockets", "alert": "socket_silent"},
+            "context": {
+                "shards": {
+                    "conn2": {
+                        "channels": 3,
+                        "families": _CONN2_FAMILIES,
+                        "since_data_s": 360.0,
+                        "reconnect_forced": True,
+                    }
+                }
+            },
+        }
+        assert len(_lines(logs, _SHARD_FORCING)) == 1
+
+        # Still silent N and 2N later: no second reconnect and no second event.
+        _check(watch, connectors, _S0 + 720.0)
+        _check(watch, connectors, _S0 + 1080.0)
+
+        assert events.call_count == 1
+        assert connectors["conn2"].force_reconnect.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_the_forced_reconnect_does_not_rearm(self, wall_clock, events, router_clock):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        _check(watch, connectors, _S0 + 360.0)
+        assert events.call_count == 1
+
+        # The connect path: a new session (the floored clock moves), a burst of 45 join
+        # acks and one error payload on the shard's channels, and no data frame.
+        socket_stats.get("conn2").session_start(_S0 + 362.0)
+        router_clock.now = _S0 + 362.0
+        router = Router({channel: _Sink() for channel in _CHANNELS["conn2"]})
+        for i in range(45):
+            channel = _CHANNELS["conn2"][i % 3]
+            await router.dispatch(_frame(channel, {"response": {}, "status": "ok"}))
+        await router.dispatch(_frame(_CHANNELS["conn2"][0], {"error": "channel unavailable"}))
+
+        for later in (_S0 + 365.0, _S0 + 362.0 + 360.0, _S0 + 362.0 + 720.0):
+            _check(watch, connectors, later)
+
+        assert events.call_count == 1
+        assert connectors["conn2"].force_reconnect.call_count == 1
+
+    def test_with_the_cooldown_running_the_event_says_false_and_the_reconnect_follows_later(
+        self, wall_clock, events
+    ):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        watch.last_forced_at["conn2"] = _S0 + 260.0  # forced 100 s before it was judged
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        connectors["conn2"].force_reconnect.assert_not_called()
+        assert events.call_args.args == (_SHARD_SILENT + "conn2",)
+        context = events.call_args.kwargs["context"]["shards"]["conn2"]
+        assert context["reconnect_forced"] is False
+
+        _check(watch, connectors, _S0 + 555.0)  # 295 s into the cooldown
+
+        connectors["conn2"].force_reconnect.assert_not_called()
+
+        _check(watch, connectors, _S0 + 560.0)  # 300 s: the reconnect follows
+
+        connectors["conn2"].force_reconnect.assert_called_once_with(_SHARD_REASON)
+        assert events.call_count == 1  # and sends no second event
+
+    def test_a_no_op_force_is_retried_next_check(self, wall_clock, events, logs):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        connectors["conn2"].force_reconnect.return_value = False  # the receive loop is not running
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        assert connectors["conn2"].force_reconnect.call_count == 1
+        assert watch.last_forced_at == {}
+        assert _lines(logs, _SHARD_FORCING) == []
+        context = events.call_args.kwargs["context"]["shards"]["conn2"]
+        assert context["reconnect_forced"] is False
+        connectors["conn2"].force_reconnect.return_value = True  # run has reconnected it
+
+        _check(watch, connectors, _S0 + 365.0)
+
+        assert connectors["conn2"].force_reconnect.call_count == 2
+        assert watch.last_forced_at == {"conn2": _S0 + 365.0}
+        assert len(_lines(logs, _SHARD_FORCING)) == 1
+        assert events.call_count == 1  # the event had gone out already
+
+        _check(watch, connectors, _S0 + 370.0)
+
+        assert connectors["conn2"].force_reconnect.call_count == 2  # one reconnect per outage
+
+    def test_a_raising_force_is_logged_and_the_loop_goes_on(
+        self, wall_clock, events, errors, monkeypatch
+    ):
+        monkeypatch.setattr("sentry_setup.capture_message", MagicMock())
+        watch, connectors = _shards(wall_clock, "conn2", "conn3")
+        _stamp(_S0, "conn2", "conn3")
+        connectors["conn2"].force_reconnect.side_effect = RuntimeError("abort failed")
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        ((message, extra),) = errors
+        assert message == _CHECK_FAILED
+        assert (extra["scope"], extra["kind"], extra["shard"]) == (
+            "stuck_sockets",
+            "check",
+            "conn2",
+        )
+        assert (extra["err_type"], extra["err"]) == ("RuntimeError", "abort failed")
+        connectors["conn3"].force_reconnect.assert_called_once_with(_SHARD_REASON)
+        # The raise counts against the cooldown only, and the event still names both.
+        assert watch.last_forced_at == {"conn2": _S0 + 360.0, "conn3": _S0 + 360.0}
+        assert events.call_args.args == (_SHARD_SILENT + "conn2, conn3",)
+        shards = events.call_args.kwargs["context"]["shards"]
+        assert (shards["conn2"]["reconnect_forced"], shards["conn3"]["reconnect_forced"]) == (
+            False,
+            True,
+        )
+
+        _check(watch, connectors, _S0 + 365.0)
+
+        assert connectors["conn2"].force_reconnect.call_count == 1  # not retried every pass
+        assert len(errors) == 1
+
+    def test_each_shard_is_guarded_on_its_own(self, wall_clock, events, errors, monkeypatch):
+        monkeypatch.setattr("sentry_setup.capture_message", MagicMock())
+        watch, connectors = _shards(wall_clock, "conn2", "conn3")
+        _stamp(_S0, "conn2", "conn3")
+        for connector in connectors.values():
+            connector.force_reconnect.side_effect = RuntimeError("abort failed")
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        # Each shard has its own rate-limit key, so neither error is swallowed by the other's window.
+        assert [extra["shard"] for _message, extra in errors] == ["conn2", "conn3"]
+
+    @pytest.mark.asyncio
+    async def test_data_rearms_a_silent_shard_for_a_second_outage(
+        self, wall_clock, events, logs, router_clock
+    ):
+        watch, connectors = _shards(wall_clock, "conn3")
+        router = Router({"gex_strike_expiry:QQQ": _Sink()})
+        router_clock.now = _S0
+        await router.dispatch(_frame("gex_strike_expiry:QQQ", {"x": 1}))
+        _check(watch, connectors, _S0 + 360.0)  # silent: the first event and reconnect
+        assert _calls(events) == [_SHARD_SILENT + "conn3"]
+
+        router_clock.now = _S0 + 400.0
+        await router.dispatch(_frame("gex_strike_expiry:QQQ", {"x": 2}))  # data again
+        _check(watch, connectors, _S0 + 405.0)
+
+        assert _lines(logs, _SHARD_RESUMED) == [{"shard": "conn3", "silent_s": 45.0}]
+        _check(watch, connectors, _S0 + 400.0 + 359.5)
+        assert events.call_count == 1
+
+        _check(watch, connectors, _S0 + 10_000.0)  # silent again, hours later
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3"] * 2
+        assert events.call_args.kwargs["context"]["shards"]["conn3"] == {
+            "channels": 1,
+            "families": ["gex_strike_expiry"],
+            "since_data_s": 9_600.0,
+            "reconnect_forced": True,
+        }
+        assert connectors["conn3"].force_reconnect.call_count == 2
+
+    def test_a_reconnect_restarts_the_clock(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        socket_stats.get("conn2").session_start(_S0 + 300.0)
+
+        _check(watch, connectors, _S0 + 360.0)  # 360 s since the data, 60 s since the connect
+        _check(watch, connectors, _S0 + 659.5)
+
+        events.assert_not_called()
+
+        _check(watch, connectors, _S0 + 660.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+
+    @pytest.mark.parametrize(
+        "order",
+        [["net_flow:SPY", "gex_strike_expiry:SPX"], ["gex_strike_expiry:SPX", "net_flow:SPY"]],
+    )
+    def test_the_newest_channel_decides_in_either_channel_order(self, order, wall_clock, events):
+        wall_clock.utc = _IN_WINDOW
+        connectors = _connectors("conn2", non_trade=("conn2",), channels={"conn2": order})
+        state.set_connection("conn2", True)
+        watch = _Watch(started_at=_S0)
+        state.channel("gex_strike_expiry:SPX").last_data_at = _S0
+        state.channel("net_flow:SPY").last_data_at = _S0 + 100.0
+
+        _check(watch, connectors, _S0 + 459.5)  # 459.5 s after one channel, 359.5 s after the other
+
+        events.assert_not_called()
+
+        _check(watch, connectors, _S0 + 460.0)
+
+        assert events.call_args.kwargs["context"]["shards"]["conn2"] == {
+            "channels": 2,
+            "families": ["gex_strike_expiry", "net_flow"],
+            "since_data_s": 360.0,
+            "reconnect_forced": True,
+        }
+
+    def test_the_numbers_in_the_events_are_rounded_to_three_places(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", "conn3")
+        _stamp(_S0 + 0.1234567, "conn2")
+        state.set_connection("conn3", False)
+
+        _check(watch, connectors, _S0 + 0.1234567)  # conn3's down count starts here
+        _check(watch, connectors, _S0 + 361.0)  # conn2 silent 360.8765433 s, conn3 down as long
+
+        silent, down = events.call_args_list
+        assert silent.kwargs["context"]["shards"]["conn2"]["since_data_s"] == 360.877
+        assert down.kwargs["context"]["shards"]["conn3"]["down_s"] == 360.877
+
+
+class TestADownShard:
+    def test_a_shard_down_for_120_s_gets_one_down_event_and_no_reconnect(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", connected=False)
+        _check(watch, connectors, _S0)  # the first check that saw it down
+        _check(watch, connectors, _S0 + 119.5)
+
+        events.assert_not_called()
+
+        _check(watch, connectors, _S0 + 120.0)
+
+        assert events.call_args.args == (_SHARD_DOWN + "conn2",)
+        assert events.call_args.kwargs == {
+            "level": "warning",
+            "tags": {"component": "stuck_sockets", "alert": "socket_down"},
+            "context": {
+                "shards": {"conn2": {"channels": 3, "families": _CONN2_FAMILIES, "down_s": 120.0}}
+            },
+        }
+        _check(watch, connectors, _S0 + 240.0)
+        _check(watch, connectors, _S0 + 600.0)
+
+        assert events.call_count == 1  # once per outage
+        connectors["conn2"].force_reconnect.assert_not_called()  # run is reconnecting it already
+        assert watch.last_forced_at == {}
+
+    def test_down_for_100_s_then_back_sends_nothing(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", connected=False)
+        _check(watch, connectors, _S0)
+        _check(watch, connectors, _S0 + 100.0)
+        state.set_connection("conn2", True)
+        socket_stats.get("conn2").session_start(_S0 + 101.0)
+        _stamp(_S0 + 101.0, "conn2")
+        _check(watch, connectors, _S0 + 105.0)
+        _check(watch, connectors, _S0 + 300.0)
+        state.set_connection("conn2", False)  # down again: the 120 s count starts over
+        _check(watch, connectors, _S0 + 310.0)
+        _check(watch, connectors, _S0 + 410.0)
+
+        events.assert_not_called()
+
+    def test_reconnecting_rearms_socket_down(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", connected=False)
+        _check(watch, connectors, _S0)
+        _check(watch, connectors, _S0 + 120.0)
+        assert _calls(events) == [_SHARD_DOWN + "conn2"]
+        state.set_connection("conn2", True)
+        socket_stats.get("conn2").session_start(_S0 + 130.0)
+        _stamp(_S0 + 135.0, "conn2")
+        _check(watch, connectors, _S0 + 135.0)
+        state.set_connection("conn2", False)  # a second outage, well past the floor
+
+        _check(watch, connectors, _S0 + 400.0)
+        _check(watch, connectors, _S0 + 519.5)
+
+        assert events.call_count == 1
+
+        _check(watch, connectors, _S0 + 520.0)
+
+        assert _calls(events) == [_SHARD_DOWN + "conn2"] * 2
+
+    def test_a_shard_down_at_the_window_open_alerts_at_open_plus_fifteen_plus_120_s(
+        self, wall_clock, events
+    ):
+        # Down since long before the open, and never connected: no key in state.connections.
+        watch, connectors = _shards(wall_clock, "conn2", at=_BEFORE_THE_WATCH, connected=None)
+        _check(watch, connectors, _S0 + 10_000.0)  # 09:44:55 ET: outside the window
+
+        wall_clock.utc = _OPEN_PLUS_15
+        _check(watch, connectors, _S0 + 10_005.0)  # the first check in the window starts the count
+        events.assert_not_called()
+        wall_clock.utc = _OPEN_PLUS_15 + timedelta(seconds=119.5)
+        _check(watch, connectors, _S0 + 10_124.5)
+        events.assert_not_called()
+
+        wall_clock.utc = _OPEN_PLUS_15 + timedelta(seconds=120)
+        _check(watch, connectors, _S0 + 10_125.0)
+
+        assert _calls(events) == [_SHARD_DOWN + "conn2"]
+        assert events.call_args.kwargs["context"]["shards"]["conn2"]["down_s"] == 120.0
+        connectors["conn2"].force_reconnect.assert_not_called()
+
+
+class TestTheAlertFloor:
+    def test_a_second_silence_inside_the_floor_is_held_and_sent_once_it_lifts(
+        self, wall_clock, events, logs, monkeypatch
+    ):
+        monkeypatch.setattr(stuck_sockets, "SHARD_SILENT_S", 60.0)
+        watch, connectors = _shards(wall_clock, "conn3")
+        _stamp(_S0, "conn3")
+        _check(watch, connectors, _S0 + 60.0)  # the first outage: event and reconnect
+        _stamp(_S0 + 70.0, "conn3")
+        _check(watch, connectors, _S0 + 75.0)  # data resumed: armed again
+
+        _check(watch, connectors, _S0 + 130.0)  # silent again, 70 s after the first alert
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3"]  # held back
+        assert connectors["conn3"].force_reconnect.call_count == 1  # the cooldown holds it too
+        assert _lines(logs, _SHARD_HELD) == [
+            {"shard": "conn3", "alert": "socket_silent", "since_last_alert_s": 70.0}
+        ]
+
+        _check(watch, connectors, _S0 + 135.0)
+        _check(watch, connectors, _S0 + 359.5)
+
+        assert events.call_count == 1
+        assert len(_lines(logs, _SHARD_HELD)) == 1  # once per outage
+
+        _check(watch, connectors, _S0 + 360.0)  # 300 s since the first alert: both lift
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3"] * 2
+        assert events.call_args.kwargs["context"]["shards"]["conn3"]["reconnect_forced"] is True
+        assert connectors["conn3"].force_reconnect.call_count == 2
+
+    def test_a_held_silent_event_goes_out_before_down_when_the_shard_went_down(
+        self, wall_clock, events, logs, monkeypatch
+    ):
+        monkeypatch.setattr(stuck_sockets, "SHARD_SILENT_S", 60.0)
+        watch, connectors = _shards(wall_clock, "conn3")
+        _stamp(_S0, "conn3")
+        _check(watch, connectors, _S0 + 60.0)
+        _stamp(_S0 + 70.0, "conn3")
+        _check(watch, connectors, _S0 + 75.0)
+        _check(watch, connectors, _S0 + 130.0)  # silent again, held by the floor
+        state.set_connection("conn3", False)  # and the socket went down meanwhile
+
+        _check(watch, connectors, _S0 + 140.0)  # the down count starts
+        _check(watch, connectors, _S0 + 260.0)  # down 120 s: held by the floor as well
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3"]
+
+        _check(watch, connectors, _S0 + 359.5)
+
+        assert events.call_count == 1
+
+        _check(watch, connectors, _S0 + 360.0)  # the floor lifts: the silent event first
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3"] * 2
+        silent = events.call_args.kwargs["context"]["shards"]["conn3"]
+        assert silent["reconnect_forced"] is False  # no attempt while the shard is down
+        assert connectors["conn3"].force_reconnect.call_count == 1
+        _check(watch, connectors, _S0 + 659.5)
+
+        assert events.call_count == 2  # the down event waits for the floor in turn
+
+        _check(watch, connectors, _S0 + 660.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3"] * 2 + [_SHARD_DOWN + "conn3"]
+        assert [extra["alert"] for extra in _lines(logs, _SHARD_HELD)] == [
+            "socket_silent",
+            "socket_down",
+        ]
+
+    def test_a_held_down_event_goes_out_after_the_floor_if_still_down(
+        self, wall_clock, events, logs
+    ):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        _check(watch, connectors, _S0 + 360.0)  # 10:00: silent, reconnect and event
+        state.set_connection("conn2", False)  # the reconnect failed: down from here
+        _check(watch, connectors, _S0 + 365.0)
+
+        _check(watch, connectors, _S0 + 485.0)  # 10:02: down 120 s, held by the floor
+        _check(watch, connectors, _S0 + 659.5)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+        assert [extra["alert"] for extra in _lines(logs, _SHARD_HELD)] == ["socket_down"]
+
+        _check(watch, connectors, _S0 + 660.0)  # the first check after 10:05
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2", _SHARD_DOWN + "conn2"]
+        assert events.call_args.kwargs["context"]["shards"]["conn2"]["down_s"] == 295.0
+        _check(watch, connectors, _S0 + 900.0)
+
+        assert events.call_count == 2
+
+    def test_a_held_down_event_sends_nothing_if_the_shard_reconnected(
+        self, wall_clock, events, logs
+    ):
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        _check(watch, connectors, _S0 + 360.0)
+        state.set_connection("conn2", False)
+        _check(watch, connectors, _S0 + 365.0)
+        _check(watch, connectors, _S0 + 485.0)  # down 120 s, held
+        state.set_connection("conn2", True)
+        socket_stats.get("conn2").session_start(_S0 + 500.0)
+
+        _check(watch, connectors, _S0 + 505.0)
+        _check(watch, connectors, _S0 + 660.0)
+        _check(watch, connectors, _S0 + 1_000.0)
+
+        # The silent alarm had fired and the shard sent no data since: nothing more of it.
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+
+    def test_two_shards_silent_at_one_check_share_an_event(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn3", "conn2")  # not in name order
+        _stamp(_S0, "conn2", "conn3")
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2, conn3"]
+        assert events.call_args.kwargs["context"]["shards"] == {
+            "conn2": {
+                "channels": 3,
+                "families": _CONN2_FAMILIES,
+                "since_data_s": 360.0,
+                "reconnect_forced": True,
+            },
+            "conn3": {
+                "channels": 1,
+                "families": ["gex_strike_expiry"],
+                "since_data_s": 360.0,
+                "reconnect_forced": True,
+            },
+        }
+        for connector in connectors.values():
+            connector.force_reconnect.assert_called_once_with(_SHARD_REASON)
+
+    def test_a_third_later_gets_its_own_event(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", "conn3", "conn4")
+        _stamp(_S0, "conn2", "conn3")
+        _stamp(_S0 + 60.0, "conn4")
+
+        _check(watch, connectors, _S0 + 360.0)
+        _check(watch, connectors, _S0 + 420.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2, conn3", _SHARD_SILENT + "conn4"]
+
+    def test_a_shard_under_its_floor_is_left_out_and_sent_later_alone(
+        self, wall_clock, events, logs, monkeypatch
+    ):
+        monkeypatch.setattr(stuck_sockets, "SHARD_SILENT_S", 60.0)
+        watch, connectors = _shards(wall_clock, "conn2", "conn3")
+        _stamp(_S0, "conn2")
+        _stamp(_S0 + 59.0, "conn3")
+        _check(watch, connectors, _S0 + 60.0)  # conn2's first outage
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+        _stamp(_S0 + 70.0, "conn2", "conn3")
+        _check(watch, connectors, _S0 + 75.0)  # conn2 armed again
+
+        _check(watch, connectors, _S0 + 130.0)  # both silent: conn2 is under its floor
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2", _SHARD_SILENT + "conn3"]
+        assert [extra["shard"] for extra in _lines(logs, _SHARD_HELD)] == ["conn2"]
+
+        _check(watch, connectors, _S0 + 360.0)  # conn2's floor lifts: it goes out alone
+
+        assert _calls(events) == [
+            _SHARD_SILENT + "conn2",
+            _SHARD_SILENT + "conn3",
+            _SHARD_SILENT + "conn2",
+        ]
+        assert list(events.call_args.kwargs["context"]["shards"]) == ["conn2"]
+
+
+class TestWhichShardsAndWhen:
+    @pytest.mark.parametrize(
+        ("channels", "expected"),
+        [
+            (["net_flow:SPY", "net_flow:QQQ"], True),
+            (["gex_strike_expiry:SPX"], True),
+            (["flow-alerts", "net_flow:SPY"], True),
+            (["periscope:SPX", "net_flow:SPY"], True),
+            (["net_flow:SPY", "periscope:SPX"], True),
+            (["option_trades:SPY", "option_trades:QQQ"], False),
+            (["net_flow:SPY", "option_trades:SPY"], False),
+            (["option_trades:SPY", "net_flow:SPY"], False),
+            (["periscope:SPX"], False),
+            (["periscope:SPX", "periscope:SPY"], False),
+            ([], False),
+        ],
+    )
+    def test_membership_is_taken_from_the_channels_in_either_order(self, channels, expected):
+        connector = MagicMock(spec=Connector)
+        connector.channels = channels
+
+        assert stuck_sockets._in_scope(connector) is expected
+
+    def test_trade_and_periscope_only_shards_are_never_judged(self, wall_clock, events):
+        wall_clock.utc = _LATE  # inside the shard window, past the trade window
+        connectors = _connectors(
+            "conn0", "conn6", non_trade=("conn6",), channels={"conn6": ["periscope:SPX"]}
+        )
+        watch = _Watch(started_at=_S0)  # neither is connected, and neither ever received a frame
+
+        _check(watch, connectors, _S0 + 10_000.0)
+        _check(watch, connectors, _S0 + 10_200.0)
+
+        events.assert_not_called()
+        for connector in connectors.values():
+            connector.force_reconnect.assert_not_called()
+        assert watch.shards == {}
+
+    def test_a_mixed_periscope_shard_is_judged(self, wall_clock, events):
+        wall_clock.utc = _IN_WINDOW
+        connectors = _connectors(
+            "conn6",
+            non_trade=("conn6",),
+            channels={"conn6": ["periscope:SPX", "net_flow:SPY"]},
+        )
+        state.set_connection("conn6", True)
+        watch = _Watch(started_at=_S0)
+
+        _check(watch, connectors, _S0 + 359.5)  # no frame yet: the clock runs from the watch start
+
+        events.assert_not_called()
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        assert events.call_args.args == (_SHARD_SILENT + "conn6",)
+        context = events.call_args.kwargs["context"]["shards"]["conn6"]
+        assert context["families"] == ["net_flow", "periscope"]
+        assert context["since_data_s"] is None  # no data frame since the process started
+
+    def test_data_on_one_channel_keeps_the_whole_shard_quiet(self, wall_clock, events):
+        # Not covered: a channel that goes quiet while its socket's others keep sending.
+        watch, connectors = _shards(wall_clock, "conn2")
+        _stamp(_S0, "conn2")
+        state.channel("net_flow:QQQ").last_data_at = _S0 + 1_000.0
+
+        _check(watch, connectors, _S0 + 1_300.0)
+
+        events.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "instant",
+        [
+            datetime(2026, 11, 13, 14, 44, 59, tzinfo=UTC),  # 09:44:59 ET
+            datetime(2026, 11, 13, 21, 0, 0, tzinfo=UTC),  # 16:00:00 ET, the close
+            datetime(2026, 11, 14, 15, 0, tzinfo=UTC),  # Saturday
+            datetime(2026, 11, 26, 15, 0, tzinfo=UTC),  # Thanksgiving
+            datetime(2026, 11, 27, 18, 0, tzinfo=UTC),  # 13:00 ET on the early-close day
+        ],
+    )
+    def test_nothing_fires_outside_the_window(self, instant, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", "conn3", at=instant)
+        state.set_connection("conn3", False)  # conn2 silent since the start, conn3 down
+
+        _check(watch, connectors, _S0 + 10_000.0)
+        _check(watch, connectors, _S0 + 10_200.0)
+
+        events.assert_not_called()
+        for connector in connectors.values():
+            connector.force_reconnect.assert_not_called()
+        assert watch.shards == {}  # it keeps no state up to date outside the window
+        assert watch.shard_session is None
+
+    @pytest.mark.parametrize(
+        "instant",
+        [
+            _OPEN_PLUS_15,
+            datetime(2026, 11, 13, 20, 59, 59, tzinfo=UTC),  # 15:59:59 ET, past the trade window
+            datetime(2026, 11, 27, 17, 59, 59, tzinfo=UTC),  # 12:59:59 ET, early-close day
+        ],
+    )
+    def test_it_watches_from_open_plus_fifteen_to_the_close(self, instant, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", at=instant)
+
+        _check(watch, connectors, _S0 + 10_000.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+
+    def test_a_shard_dead_since_before_the_open_is_judged_at_open_plus_fifteen(
+        self, wall_clock, events
+    ):
+        watch, connectors = _shards(wall_clock, "conn2", at=_BEFORE_THE_WATCH)
+        _check(watch, connectors, _S0 + 10_000.0)  # the process started hours ago
+
+        events.assert_not_called()
+        connectors["conn2"].force_reconnect.assert_not_called()
+
+        wall_clock.utc = _OPEN_PLUS_15
+        _check(watch, connectors, _S0 + 10_005.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+        connectors["conn2"].force_reconnect.assert_called_once_with(_SHARD_REASON)
+
+    def test_a_new_session_rearms_both_alerts(self, wall_clock, events):
+        watch, connectors = _shards(wall_clock, "conn2", "conn3")
+        state.set_connection("conn3", False)
+        _stamp(_S0, "conn2")
+        _check(watch, connectors, _S0 + 360.0)  # conn2 silent, conn3's down count starts
+        _check(watch, connectors, _S0 + 480.0)  # conn3 down 120 s
+        assert _calls(events) == [_SHARD_SILENT + "conn2", _SHARD_DOWN + "conn3"]
+
+        wall_clock.utc = _NEXT_SESSION
+        monday = _S0 + 3 * 86_400.0
+        _check(watch, connectors, monday)  # the new ET date clears the state
+        _check(watch, connectors, monday + 120.0)
+
+        assert _calls(events) == [
+            _SHARD_SILENT + "conn2",
+            _SHARD_DOWN + "conn3",
+            _SHARD_SILENT + "conn2",
+            _SHARD_DOWN + "conn3",
+        ]
+        assert connectors["conn2"].force_reconnect.call_count == 2
+        assert watch.shard_session == date(2026, 11, 16)
+
+    def test_a_failing_trade_window_read_does_not_stop_the_shard_rule(
+        self, wall_clock, events, errors, monkeypatch
+    ):
+        # The shard rule reads the session bounds itself, not the trade window.
+        monkeypatch.setattr("sentry_setup.capture_message", MagicMock())
+
+        def _raising(*_args, **_kwargs):
+            raise RuntimeError("calendar broke")
+
+        monkeypatch.setattr(stuck_sockets.market_calendar, "in_trade_window", _raising)
+        watch, connectors = _shards(wall_clock, "conn2")
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        assert [extra["kind"] for _message, extra in errors] == ["window"]
+        assert _calls(events) == [_SHARD_SILENT + "conn2"]
+
+
+@pytest.mark.asyncio
+async def test_the_loop_runs_the_shard_rule(monkeypatch, wall_clock, events):
+    wall_clock.utc = _IN_WINDOW
+    connectors = _connectors("conn2", non_trade=("conn2",))
+    state.set_connection("conn2", False)
+    monkeypatch.setattr(stuck_sockets, "_Watch", lambda: _Watch(started_at=1_000.5))
+    _script_sleep(monkeypatch, [lambda: None] * 25)
+    _script_monotonic(monkeypatch, *_on_time_passes(25))
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_stuck_socket_watchdog(connectors)
+
+    # The first pass checked at 1005.5 and saw it down; the 25th, at 1125.5, is 120 s on.
+    assert _calls(events) == [_SHARD_DOWN + "conn2"]
+    assert events.call_args.kwargs["context"]["shards"]["conn2"]["down_s"] == 120.0
