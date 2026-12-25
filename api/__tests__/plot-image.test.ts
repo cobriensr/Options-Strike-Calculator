@@ -23,6 +23,7 @@ vi.mock('../_lib/logger.js', () => ({
 import handler from '../ml/plot-image.js';
 import logger from '../_lib/logger.js';
 import { rejectIfRateLimited } from '../_lib/auth-helpers.js';
+import { PUBLIC_ML_PLOT_NAMES } from '../../src/data/ml-plot-groups.js';
 
 // ── Helpers ───────────────────────────────────────────────────
 function makeStreamResult(
@@ -242,10 +243,7 @@ describe('GET /api/ml/plot-image', () => {
     expect(res._json).toEqual({ error: 'Invalid plot name' });
   });
 
-  it('allows names with underscores and hyphens', async () => {
-    const imageData = new Uint8Array([137, 80, 78, 71]); // PNG magic bytes
-    mockGet.mockResolvedValueOnce(makeStreamResult(imageData));
-
+  it('lets underscores and hyphens past the name check, to the list check', async () => {
     const req = mockRequest({
       method: 'GET',
       query: { name: 'feature_importance-comparison' },
@@ -253,10 +251,120 @@ describe('GET /api/ml/plot-image', () => {
     const res = mockResponse();
     await handler(req, res);
 
-    expect(res._status).toBe(200);
-    expect(mockGet).toHaveBeenCalledWith(
-      'ml-plots/latest/feature_importance-comparison.png',
-      expect.objectContaining({ access: 'private' }),
+    // A 404, not the regex's 400, and no Blob call: the name is well formed
+    // but not one of the carousel's charts.
+    expect(res._status).toBe(404);
+    expect(res._json).toEqual({ error: 'Plot not found' });
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  describe('the carousel list', () => {
+    it.each([
+      'flow_q1_distributions',
+      'flow_q5_premium_vs_return',
+      'nope_mt_agreement',
+      'phase2_shap',
+      'vega-spike-1',
+      'Timeline',
+    ])(
+      'answers 404 Plot not found for the well-formed unlisted name %s, with no Blob call',
+      async (name) => {
+        const res = mockResponse();
+
+        await handler(mockRequest({ method: 'GET', query: { name } }), res);
+
+        expect(res._status).toBe(404);
+        expect(res._json).toEqual({ error: 'Plot not found' });
+        expect(mockGet).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])(
+      'answers 404 for the Object.prototype name %s: the check is a set lookup',
+      async (name) => {
+        const res = mockResponse();
+
+        await handler(mockRequest({ method: 'GET', query: { name } }), res);
+
+        expect(res._status).toBe(404);
+        expect(res._json).toEqual({ error: 'Plot not found' });
+        expect(mockGet).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers an unlisted name the same way to the owner: nothing needs a back door', async () => {
+      vi.stubEnv('OWNER_SECRET', 'plot-list-test-owner-secret-0123456789');
+      const res = mockResponse();
+
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { name: 'flow_q1_distributions' },
+          headers: {
+            cookie: 'sc-owner=plot-list-test-owner-secret-0123456789',
+          },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(404);
+      expect(res._json).toEqual({ error: 'Plot not found' });
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it('still answers 400 for a malformed name: the regex runs before the list', async () => {
+      const res = mockResponse();
+
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { name: 'flow_q1 distributions' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(res._json).toEqual({ error: 'Invalid plot name' });
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it('counts an unlisted name against the limiter: the limiter runs before the list', async () => {
+      vi.mocked(rejectIfRateLimited).mockImplementationOnce(async (_r, res) => {
+        res
+          .status(429)
+          .json({ error: 'Too many requests. Try again in 30 seconds.' });
+        return true;
+      });
+      const res = mockResponse();
+
+      await handler(
+        mockRequest({
+          method: 'GET',
+          query: { name: 'flow_q1_distributions' },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(429);
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it.each([...PUBLIC_ML_PLOT_NAMES])(
+      'reads the listed chart %s from its Blob path',
+      async (name) => {
+        mockGet.mockResolvedValueOnce(
+          makeStreamResult(new Uint8Array([137, 80, 78, 71])),
+        );
+        const res = mockResponse();
+
+        await handler(mockRequest({ method: 'GET', query: { name } }), res);
+
+        expect(res._status).toBe(200);
+        expect(mockGet).toHaveBeenCalledWith(
+          `ml-plots/latest/${name}.png`,
+          expect.objectContaining({ access: 'private' }),
+        );
+      },
     );
   });
 

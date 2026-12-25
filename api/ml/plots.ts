@@ -1,9 +1,10 @@
 /**
  * GET /api/ml/plots
  *
- * Returns all ML pipeline plot analyses and findings data for
- * the frontend carousel. Public read — no auth required (matches
- * existing data endpoint pattern: only Claude API calls are
+ * Returns the ML pipeline plot analyses for the carousel's charts
+ * (`ML_PLOT_GROUPS` in `src/data/ml-plot-groups.ts`) and the findings data.
+ * Rows for any other chart are dropped here. Public read — no auth required
+ * (matches existing data endpoint pattern: only Claude API calls are
  * owner-gated, all data reads are public for guests).
  *
  * Response shape:
@@ -20,6 +21,7 @@
 import { getDb, withDbRetry } from '../_lib/db.js';
 import { DB_RETRY_ATTEMPTS, DB_RETRY_TIMEOUT_MS } from '../_lib/constants.js';
 import { withDbReader } from '../_lib/request-scope.js';
+import { isPublicMLPlotName } from '../../src/data/ml-plot-groups.js';
 
 interface PlotAnalysis {
   what_it_means: string;
@@ -47,7 +49,7 @@ export default withDbReader(
     // OWN withDbRetry so a transient failure of one retries only that
     // query — wrapping the whole Promise.all would retry both reads when
     // either blips.
-    const [plotRows, findingsRows] = await Promise.all([
+    const [allPlotRows, findingsRows] = await Promise.all([
       withDbRetry(
         () => sql`
           SELECT plot_name, blob_url, analysis, model,
@@ -72,7 +74,13 @@ export default withDbReader(
         ? (findingsRows[0]!.findings as Record<string, unknown>)
         : null;
 
-    // Derive pipeline date from the most recent plot analysis
+    // The table holds a row for every chart the pipeline ever analyzed; only
+    // the carousel's charts leave this endpoint. The filter runs here, not in
+    // SQL, so the list stays in one module and the query stays as it was (the
+    // table holds about 27 rows).
+    const plotRows = allPlotRows.filter((r) => isPublicMLPlotName(r.plot_name));
+
+    // Derive pipeline date from the first kept plot analysis
     const latestDate = plotRows.length > 0 ? plotRows[0]!.pipeline_date : null;
     const pipelineDate = latestDate
       ? latestDate instanceof Date

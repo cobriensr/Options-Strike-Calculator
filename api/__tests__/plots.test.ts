@@ -260,6 +260,88 @@ describe('GET /api/ml/plots', () => {
     );
   });
 
+  describe('the carousel list', () => {
+    function plotsOf(json: unknown): Array<{ name: string }> {
+      return (json as { plots: Array<{ name: string }> }).plots;
+    }
+
+    it('drops a row for a chart outside the list', async () => {
+      mockDbFn.mockResolvedValueOnce([
+        makePlotRow({ plot_name: 'flow_q1_distributions' }),
+        makePlotRow({ plot_name: 'timeline' }),
+      ]);
+      mockDbFn.mockResolvedValueOnce([makeFindingsRow()]);
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      expect(plotsOf(res._json).map((p) => p.name)).toEqual(['timeline']);
+    });
+
+    it('keeps every listed row when rows for unlisted charts sit among them', async () => {
+      mockDbFn.mockResolvedValueOnce([
+        makePlotRow({ plot_name: 'clusters_pca' }),
+        makePlotRow({ plot_name: 'flow_q2_time_of_day' }),
+        makePlotRow({ plot_name: 'nope_direction_by_sign' }),
+        makePlotRow({ plot_name: 'timeline' }),
+      ]);
+      mockDbFn.mockResolvedValueOnce([makeFindingsRow()]);
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(plotsOf(res._json).map((p) => p.name)).toEqual([
+        'clusters_pca',
+        'timeline',
+      ]);
+    });
+
+    it('takes pipelineDate from the first listed row when an unlisted row sorts first', async () => {
+      mockDbFn.mockResolvedValueOnce([
+        makePlotRow({
+          plot_name: 'flow_q1_distributions',
+          pipeline_date: new Date('2026-03-01T00:00:00Z'),
+        }),
+        makePlotRow({
+          plot_name: 'timeline',
+          pipeline_date: new Date('2026-04-03T00:00:00Z'),
+        }),
+      ]);
+      mockDbFn.mockResolvedValueOnce([makeFindingsRow()]);
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      const json = res._json as {
+        plots: Array<{ pipelineDate: string }>;
+        pipelineDate: string | null;
+      };
+      expect(json.plots).toHaveLength(1);
+      expect(json.plots[0]!.pipelineDate).toBe('2026-04-03');
+      expect(json.pipelineDate).toBe('2026-04-03');
+    });
+
+    it('returns no plots and a null pipelineDate when every row is unlisted', async () => {
+      mockDbFn.mockResolvedValueOnce([
+        makePlotRow({ plot_name: 'flow_q1_distributions' }),
+        makePlotRow({ plot_name: 'constructor' }),
+      ]);
+      mockDbFn.mockResolvedValueOnce([makeFindingsRow()]);
+
+      const res = mockResponse();
+      await handler(mockRequest({ method: 'GET' }), res);
+
+      expect(res._status).toBe(200);
+      const json = res._json as {
+        plots: unknown[];
+        pipelineDate: string | null;
+      };
+      expect(json.plots).toEqual([]);
+      expect(json.pipelineDate).toBeNull();
+    });
+  });
+
   it('returns multiple plots in order', async () => {
     const rows = [
       makePlotRow({ plot_name: 'clusters_pca' }),

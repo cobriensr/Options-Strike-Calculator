@@ -5,18 +5,22 @@
  * from the private store and streams it to the client with
  * ETag-based caching.
  *
- * Public read — no auth required (plot images are not sensitive).
+ * Public read, no auth required, but only for the charts the ML Insights
+ * carousel lists (`ML_PLOT_GROUPS` in `src/data/ml-plot-groups.ts`). Any other
+ * name is a 404 with no Blob read, whether or not a PNG sits under that name,
+ * so an upload under a new name stays private until it is listed.
  *
  * Rate-limited per client address (a valid owner cookie exempt). The carousel
- * lists 17 plots (`PLOT_GROUPS` in `PlotCarousel.tsx`), loads only the active
- * one and the browser caches it for an hour, so flipping through every plot
- * in a minute is 17 requests; 30 covers that with room for revalidations.
+ * lists 17 plots, loads only the active one and the browser caches it for an
+ * hour, so flipping through every plot in a minute is 17 requests; 30 covers
+ * that with room for revalidations.
  */
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { get } from '@vercel/blob';
 import { isOwner, rejectIfRateLimited } from '../_lib/auth-helpers.js';
 import logger from '../_lib/logger.js';
+import { isPublicMLPlotName } from '../../src/data/ml-plot-groups.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') {
@@ -39,6 +43,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // Sanitize: only allow alphanumeric, underscore, hyphen
   if (!/^[\w-]+$/.test(name)) {
     return res.status(400).json({ error: 'Invalid plot name' });
+  }
+
+  // Serve only the carousel's charts. The answer is the one a missing blob
+  // gets, so a listed-but-absent chart and an unlisted one look alike.
+  if (!isPublicMLPlotName(name)) {
+    return res.status(404).json({ error: 'Plot not found' });
   }
 
   const blobPath = `ml-plots/latest/${name}.png`;
