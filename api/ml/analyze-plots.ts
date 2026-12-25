@@ -1,21 +1,25 @@
 /**
  * POST /api/ml/analyze-plots
  *
- * Runs Claude Sonnet vision analysis on the ML pipeline plots (all of them,
- * or those a body names) stored in Vercel Blob. Called from GitHub Actions
- * after the nightly pipeline uploads plots. Authenticated via CRON_SECRET
- * Bearer token.
+ * Runs Claude Sonnet vision analysis on the listed ML pipeline plots (every
+ * chart in `ML_PLOT_GROUPS`, or those a body names) stored in Vercel Blob.
+ * Called from GitHub Actions after the nightly pipeline uploads plots.
+ * Authenticated via CRON_SECRET Bearer token.
+ *
+ * Only a listed chart is analyzed: a PNG in Blob whose name is not in
+ * `src/data/ml-plot-groups.ts` is never sent to Claude and gets no row.
  *
  * Body (optional): `{ "plots": ["flow_by_vix"] }` analyzes only the named
  * plots, each a PNG basename under ml-plots/latest/, so one write-up can be
- * re-run. No body, `''`, `{}` or no `plots` key analyzes every plot, which is
- * what the GitHub workflow and the UI trigger (api/ml/trigger-analyze.ts) send.
- * A malformed body is a plain JSON 400. A named plot with no PNG ends the
- * stream with the NDJSON line `{ error: 'Unknown plot', plots }` before any
- * Claude call (status 400, or 200 if a keepalive ping already sent the head).
+ * re-run. No body, `''`, `{}` or no `plots` key analyzes every listed plot,
+ * which is what the GitHub workflow and the UI trigger
+ * (api/ml/trigger-analyze.ts) send. A malformed body is a plain JSON 400. A
+ * named plot that is not listed, or has no PNG, ends the stream with the
+ * NDJSON line `{ error: 'Unknown plot', plots }` before any Claude call
+ * (status 400, or 200 if a keepalive ping already sent the head).
  *
  * Flow:
- *   1. List blobs under ml-plots/latest/
+ *   1. List blobs under ml-plots/latest/, keeping the listed charts
  *   2. Load findings from ml_findings table
  *   3. Process plots in batches of 3 (Promise.allSettled)
  *   4. For each plot: fetch → base64 → Claude vision → upsert DB
@@ -37,6 +41,10 @@ import { bearerMatches } from '../_lib/secret-compare.js';
 import { analyzePlotsBodySchema } from '../_lib/validation.js';
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
+import {
+  isPublicMLPlotName,
+  type MLPlotName,
+} from '../../src/data/ml-plot-groups.js';
 
 export const config = { maxDuration: 780 };
 
@@ -101,7 +109,7 @@ function plotNameFromPath(pathname: string): string {
  * Extract the relevant findings slice for a given plot name.
  */
 function getPlotFindings(
-  plotName: string,
+  plotName: MLPlotName,
   findings: Record<string, unknown> | null,
 ): string {
   if (!findings) return 'No findings data available.';
@@ -111,9 +119,11 @@ function getPlotFindings(
   // `eda`. The same keys at the top level of the row, the grade-based results
   // eda.py wrote before the review grade was pulled, `phase2` and `backtest`
   // are retired: no script writes them, so naming one would feed Claude frozen
-  // April values. A plot with no entry here (a pulled plot whose PNG still sits
-  // in Blob) gets the `dataset` section only.
-  const sectionMap: Record<string, string[]> = {
+  // April values. The map holds the listed plots and no others: the type fails
+  // the build on a listed plot with no entry, and the handler skips a PNG that
+  // is not listed (a pulled plot whose PNG still sits in Blob), so no name
+  // reaches this lookup without one.
+  const sectionMap: Record<MLPlotName, string[]> = {
     correlations: ['eda', 'dataset'],
     timeline: ['eda', 'dataset'],
     stationarity: ['health', 'dataset'],
@@ -131,19 +141,9 @@ function getPlotFindings(
     cone_consumption: ['eda', 'dataset'],
     flow_by_vix: ['eda', 'dataset'],
     cluster_transitions: ['clustering', 'dataset'],
-    flow_q1_distributions: ['flow_eda', 'dataset'],
-    flow_q2_time_of_day: ['flow_eda', 'dataset'],
-    flow_q3_directional: ['flow_eda', 'dataset'],
-    flow_q4_returns_by_rule: ['flow_eda', 'dataset'],
-    flow_q5_premium_vs_return: ['flow_eda', 'dataset'],
-    nope_direction_by_sign: ['nope_eda', 'dataset'],
-    nope_mt_agreement: ['nope_eda', 'dataset'],
-    nope_flips_vs_range: ['nope_eda', 'dataset'],
-    nope_cumdelta_vs_move: ['nope_eda', 'dataset'],
-    nope_magnitude_vs_move: ['nope_eda', 'dataset'],
   };
 
-  const sections = sectionMap[plotName] ?? ['dataset'];
+  const sections = sectionMap[plotName];
   const slice: Record<string, unknown> = {};
   for (const key of sections) {
     if (key in findings) {
@@ -160,7 +160,7 @@ function getPlotFindings(
  * Analyze a single plot with Claude vision.
  */
 async function analyzePlot(
-  plotName: string,
+  plotName: MLPlotName,
   findings: Record<string, unknown> | null,
   systemPrompt: string,
 ): Promise<{
@@ -308,15 +308,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const { blobs } = await list({ prefix: 'ml-plots/latest/' });
     const allPngBlobs = blobs.filter((b) => b.pathname.endsWith('.png'));
 
-    // A named plot with no PNG is a 400 that names it, before any Claude call.
-    // This runs before the empty-listing branch below, so naming a plot against
-    // an empty listing is a 400 too, not a 200 with analyzed: 0. The response
-    // is NDJSON by now, so the status is set only while no header has gone out
-    // (a keepalive ping that fired while list() was pending sends the head).
+    // Keep only the charts in the shared list, each blob with its typed name.
+    // A PNG whose name is not listed (a pulled plot, or a chart added in ml/
+    // and not yet listed) is never analyzed, so no write-up of it is made.
+    const listedPlots: {
+      blob: (typeof blobs)[number];
+      plotName: MLPlotName;
+    }[] = [];
+    const unlistedNames: string[] = [];
+    for (const blob of allPngBlobs) {
+      const plotName = plotNameFromPath(blob.pathname);
+      if (isPublicMLPlotName(plotName)) {
+        listedPlots.push({ blob, plotName });
+      } else {
+        unlistedNames.push(plotName);
+      }
+    }
+
+    // A named plot that is not listed, or has no PNG, is a 400 that names it,
+    // before any Claude call. This runs before the empty-listing branch below,
+    // so naming a plot against an empty listing is a 400 too, not a 200 with
+    // analyzed: 0. The response is NDJSON by now, so the status is set only
+    // while no header has gone out (a keepalive ping that fired while list()
+    // was pending sends the head).
     if (namedPlots) {
-      const present = new Set(
-        allPngBlobs.map((b) => plotNameFromPath(b.pathname)),
-      );
+      const present = new Set<string>(listedPlots.map((p) => p.plotName));
       const missing = [
         ...new Set(namedPlots.filter((name) => !present.has(name))),
       ];
@@ -332,25 +348,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const named = namedPlots ? new Set(namedPlots) : null;
-    const pngBlobs = named
-      ? allPngBlobs.filter((b) => named.has(plotNameFromPath(b.pathname)))
-      : allPngBlobs;
+    const plotsToRun = named
+      ? listedPlots.filter((p) => named.has(p.plotName))
+      : listedPlots;
 
-    if (pngBlobs.length === 0) {
+    if (plotsToRun.length === 0) {
       clearInterval(keepalive);
       done({ status: 200 });
+      // PNGs found but none listed: say which were skipped, so a chart added
+      // in ml/ and not to ML_PLOT_GROUPS is not an unexplained `analyzed: 0`.
+      // Names only. An empty listing skips nothing and logs nothing.
+      if (unlistedNames.length > 0) {
+        logger.info(
+          { skipped: unlistedNames },
+          'No listed plot to analyze; skipped unlisted PNGs',
+        );
+      }
       res.write(
         JSON.stringify({
           analyzed: 0,
           failed: [],
           duration_ms: Date.now() - startTime,
-          message: 'No plots found under ml-plots/latest/',
+          message: 'No listed plot found under ml-plots/latest/',
         }) + '\n',
       );
       return res.end();
     }
 
-    logger.info({ plotCount: pngBlobs.length }, 'Starting plot analysis');
+    logger.info({ plotCount: plotsToRun.length }, 'Starting plot analysis');
 
     // ── 2. Load findings from DB ──────────────────────────
     const sql = getDb();
@@ -374,8 +399,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const failed: string[] = [];
     let analyzed = 0;
 
-    const processPlot = async (blob: (typeof pngBlobs)[0]) => {
-      const plotName = plotNameFromPath(blob.pathname);
+    const processPlot = async ({
+      blob,
+      plotName,
+    }: (typeof plotsToRun)[number]) => {
       const { analysis } = await analyzePlot(plotName, findings, systemPrompt);
 
       await sql`
@@ -396,16 +423,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         JSON.stringify({
           plot: plotName,
           status: 'done',
-          progress: `${analyzed}/${pngBlobs.length}`,
+          progress: `${analyzed}/${plotsToRun.length}`,
         }) + '\n',
       );
       return plotName;
     };
 
     // First plot: sequential — writes the prompt cache
-    const [firstBlob, ...remainingBlobs] = pngBlobs;
+    const [firstPlot, ...remainingPlots] = plotsToRun;
     try {
-      await processPlot(firstBlob!);
+      await processPlot(firstPlot!);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       failed.push(reason);
@@ -414,9 +441,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // Remaining plots: all concurrent — read from prompt cache
-    if (remainingBlobs.length > 0) {
+    if (remainingPlots.length > 0) {
       const results = await Promise.allSettled(
-        remainingBlobs.map((blob) => processPlot(blob)),
+        remainingPlots.map((plot) => processPlot(plot)),
       );
 
       for (const result of results) {

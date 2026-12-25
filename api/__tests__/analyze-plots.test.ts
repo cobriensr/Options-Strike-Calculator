@@ -68,9 +68,13 @@ import { ANTHROPIC_CLIENT_DEFAULTS } from '../_lib/anthropic-call.js';
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
+import { PUBLIC_ML_PLOT_NAMES } from '../../src/data/ml-plot-groups.js';
 
 // ── Helpers ───────────────────────────────────────────────────
 const CRON_SECRET = 'test-cron-secret';
+
+// The one message for an empty listing and for a listing with no listed plot.
+const NO_LISTED_PLOT_MESSAGE = 'No listed plot found under ml-plots/latest/';
 
 function makeAuthRequest(
   overrides: Partial<Parameters<typeof mockRequest>[0]> = {},
@@ -118,6 +122,13 @@ function makeBlobGetResult(base64Data = 'iVBORw0KGgo=') {
       },
     }),
   };
+}
+
+/** Every NDJSON line the handler wrote, keepalive pings left out. */
+function ndjson(res: ReturnType<typeof mockResponse>) {
+  return res._chunks
+    .filter((c) => !c.includes('"ping"'))
+    .map((c) => JSON.parse(c) as Record<string, unknown>);
 }
 
 // ── Tests ─────────────────────────────────────────────────────
@@ -338,7 +349,7 @@ describe('POST /api/ml/analyze-plots', () => {
     expect(chunks.length).toBeGreaterThanOrEqual(1);
     const lastChunk = JSON.parse(chunks.at(-1)!);
     expect(lastChunk.analyzed).toBe(0);
-    expect(lastChunk.message).toContain('No plots found');
+    expect(lastChunk.message).toBe(NO_LISTED_PLOT_MESSAGE);
   });
 
   it('filters non-PNG blobs', async () => {
@@ -355,7 +366,7 @@ describe('POST /api/ml/analyze-plots', () => {
 
     const lastChunk = JSON.parse(res._chunks.at(-1)!);
     expect(lastChunk.analyzed).toBe(0);
-    expect(lastChunk.message).toContain('No plots found');
+    expect(lastChunk.message).toBe(NO_LISTED_PLOT_MESSAGE);
   });
 
   // ── Successful single plot analysis ───────────────────────
@@ -457,12 +468,6 @@ describe('POST /api/ml/analyze-plots', () => {
       mockStream.mockImplementation(() =>
         mockStreamReturn(makeFinalMessage('{"what_it_means":"ok"}')),
       );
-    }
-
-    function ndjson(res: ReturnType<typeof mockResponse>) {
-      return res._chunks
-        .filter((c) => !c.includes('"ping"'))
-        .map((c) => JSON.parse(c) as Record<string, unknown>);
     }
 
     it('analyzes only the named plot when the body names one', async () => {
@@ -679,6 +684,166 @@ describe('POST /api/ml/analyze-plots', () => {
     });
   });
 
+  // ── Only the charts in the shared list ────────────────────
+  // A PNG whose name is not in ML_PLOT_GROUPS (a chart pulled from the
+  // carousel, or one added in ml/ and not yet listed) can sit in Blob. It is
+  // never sent to Claude, so no write-up of it is made or stored.
+  describe('only the listed charts', () => {
+    const MIXED_LISTING = {
+      blobs: [
+        makeBlobEntry('ml-plots/latest/correlations.png'),
+        makeBlobEntry('ml-plots/latest/flow_q1_distributions.png'),
+        makeBlobEntry('ml-plots/latest/timeline.png'),
+        makeBlobEntry('ml-plots/latest/nope_mt_agreement.png'),
+        makeBlobEntry('ml-plots/latest/readme.txt'),
+      ],
+    };
+
+    beforeEach(() => {
+      // Not reset by restoreAllMocks; clear it so a check below is this test's own.
+      vi.mocked(logger.info).mockClear();
+    });
+
+    /** Every plot name a Claude call was made for. */
+    function plotsSentToClaude(): string[] {
+      return mockStream.mock.calls.map(
+        (call) =>
+          /^Analyze the plot: (\S+)\n/.exec(
+            (call[0] as { messages: { content: { text: string }[] }[] })
+              .messages[0]!.content[0]!.text,
+          )![1]!,
+      );
+    }
+
+    it('calls Claude and upserts only the listed charts when no body names any', async () => {
+      mockList.mockResolvedValueOnce(MIXED_LISTING);
+      mockDbFn.mockResolvedValueOnce([{ findings: { eda: {} } }]);
+      mockDbFn.mockResolvedValue([]);
+      mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      mockStream.mockImplementation(() =>
+        mockStreamReturn(makeFinalMessage('{"what_it_means":"ok"}')),
+      );
+      const res = mockResponse();
+
+      await handler(makeAuthRequest(), res);
+
+      expect(plotsSentToClaude().sort()).toEqual(['correlations', 'timeline']);
+      expect(mockBlobGet.mock.calls.map((call) => call[0]).sort()).toEqual([
+        'ml-plots/latest/correlations.png',
+        'ml-plots/latest/timeline.png',
+      ]);
+      // The findings read, then one upsert per listed chart and none more.
+      expect(mockDbFn).toHaveBeenCalledTimes(3);
+      expect(
+        mockDbFn.mock.calls
+          .slice(1)
+          .map((call) => call[1] as string)
+          .sort(),
+      ).toEqual(['correlations', 'timeline']);
+      // The progress counts the charts that run, not the PNGs in the listing.
+      const chunks = ndjson(res);
+      expect(
+        chunks
+          .filter((c) => c.status === 'done')
+          .map((c) => c.progress)
+          .sort(),
+      ).toEqual(['1/2', '2/2']);
+      expect(chunks.at(-1)).toMatchObject({ analyzed: 2, failed: [] });
+      expect(res._status).toBe(200);
+    });
+
+    it('400s a body naming an unlisted chart that has a PNG, before any Claude call', async () => {
+      mockList.mockResolvedValueOnce(MIXED_LISTING);
+      const res = mockResponse();
+
+      await handler(
+        makeAuthRequest({ body: { plots: ['flow_q1_distributions'] } }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(res._chunks).toHaveLength(1);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['flow_q1_distributions'],
+      });
+      expect(mockStream).not.toHaveBeenCalled();
+      expect(mockBlobGet).not.toHaveBeenCalled();
+      expect(mockDbFn).not.toHaveBeenCalled();
+    });
+
+    it('names only the unlisted and the missing plots when the body mixes them with listed ones', async () => {
+      mockList.mockResolvedValueOnce(MIXED_LISTING);
+      const res = mockResponse();
+
+      await handler(
+        makeAuthRequest({
+          body: {
+            plots: [
+              'timeline',
+              'flow_q1_distributions',
+              'correlations',
+              'nope',
+              'flow_q1_distributions',
+            ],
+          },
+        }),
+        res,
+      );
+
+      expect(res._status).toBe(400);
+      expect(res._chunks).toHaveLength(1);
+      expect(JSON.parse(res._chunks[0]!)).toEqual({
+        error: 'Unknown plot',
+        plots: ['flow_q1_distributions', 'nope'],
+      });
+      expect(mockStream).not.toHaveBeenCalled();
+      expect(mockDbFn).not.toHaveBeenCalled();
+    });
+
+    it('answers analyzed 0 with the no-listed-plot message, logs the skipped names and calls nothing when every PNG is unlisted', async () => {
+      mockList.mockResolvedValueOnce({
+        blobs: [
+          makeBlobEntry('ml-plots/latest/flow_q1_distributions.png'),
+          makeBlobEntry('ml-plots/latest/readme.txt'),
+          makeBlobEntry('ml-plots/latest/nope_mt_agreement.png'),
+        ],
+      });
+      const res = mockResponse();
+
+      await handler(makeAuthRequest(), res);
+
+      expect(res._status).toBe(200);
+      expect(ndjson(res).at(-1)).toMatchObject({
+        analyzed: 0,
+        failed: [],
+        message: NO_LISTED_PLOT_MESSAGE,
+      });
+      // Names only: the skipped PNGs' names, never their paths or URLs.
+      expect(logger.info).toHaveBeenCalledTimes(1);
+      expect(logger.info).toHaveBeenCalledWith(
+        { skipped: ['flow_q1_distributions', 'nope_mt_agreement'] },
+        expect.stringContaining('unlisted'),
+      );
+      expect(mockStream).not.toHaveBeenCalled();
+      expect(mockBlobGet).not.toHaveBeenCalled();
+      expect(mockDbFn).not.toHaveBeenCalled();
+    });
+
+    it('gives an empty listing the same message and logs no skipped names', async () => {
+      mockList.mockResolvedValueOnce({ blobs: [] });
+      const res = mockResponse();
+
+      await handler(makeAuthRequest(), res);
+
+      expect(ndjson(res).at(-1)).toMatchObject({
+        analyzed: 0,
+        message: NO_LISTED_PLOT_MESSAGE,
+      });
+      expect(logger.info).not.toHaveBeenCalled();
+    });
+  });
+
   // ── Claude returns fenced JSON ────────────────────────────
   it('strips markdown code fences from Claude response', async () => {
     mockList.mockResolvedValueOnce({
@@ -799,7 +964,7 @@ describe('POST /api/ml/analyze-plots', () => {
   // ── First plot fails, rest still proceed ──────────────────
   it('records failure when first plot analysis throws', async () => {
     mockList.mockResolvedValueOnce({
-      blobs: [makeBlobEntry('ml-plots/latest/bad_plot.png')],
+      blobs: [makeBlobEntry('ml-plots/latest/cone_consumption.png')],
     });
     mockDbFn.mockResolvedValueOnce([]); // no findings
     mockBlobGet.mockResolvedValueOnce(null); // blob not found triggers error in analyzePlot
@@ -820,8 +985,8 @@ describe('POST /api/ml/analyze-plots', () => {
   it('handles failure in concurrent plots', async () => {
     mockList.mockResolvedValueOnce({
       blobs: [
-        makeBlobEntry('ml-plots/latest/good.png'),
-        makeBlobEntry('ml-plots/latest/bad.png'),
+        makeBlobEntry('ml-plots/latest/timeline.png'),
+        makeBlobEntry('ml-plots/latest/day_of_week.png'),
       ],
     });
     mockDbFn.mockResolvedValueOnce([]); // no findings
@@ -910,8 +1075,8 @@ describe('POST /api/ml/analyze-plots', () => {
   it('handles non-Error rejection in concurrent plots', async () => {
     mockList.mockResolvedValueOnce({
       blobs: [
-        makeBlobEntry('ml-plots/latest/good.png'),
-        makeBlobEntry('ml-plots/latest/string_fail.png'),
+        makeBlobEntry('ml-plots/latest/timeline.png'),
+        makeBlobEntry('ml-plots/latest/gex_vs_range.png'),
       ],
     });
     mockDbFn.mockResolvedValueOnce([]); // no findings
@@ -975,8 +1140,8 @@ describe('POST /api/ml/analyze-plots', () => {
     ];
 
     // The 8 plots built on the review grade, pulled on 2026-12-04. Blob may
-    // still hold their PNGs until the owner's refresh, and analyze-plots
-    // analyzes every PNG under latest/, so they get no section of their own.
+    // still hold their PNGs until the owner's refresh. They are not in
+    // ML_PLOT_GROUPS, so analyze-plots skips them and they get no section.
     const PULLED_PLOTS = [
       'structure_by_vix',
       'rolling_accuracy',
@@ -988,9 +1153,9 @@ describe('POST /api/ml/analyze-plots', () => {
       'pnl_distribution',
     ];
 
-    // Every plot the handler maps, and the sections its analysis reads. The
-    // two results eda.py still writes (flow_reliability, top_range_predictors)
-    // live under `eda`.
+    // Every listed plot, and the sections its analysis reads. The two results
+    // eda.py still writes (flow_reliability, top_range_predictors) live under
+    // `eda`.
     const EXPECTED_SECTIONS: Record<string, string[]> = {
       correlations: ['dataset', 'eda'],
       timeline: ['dataset', 'eda'],
@@ -1009,16 +1174,6 @@ describe('POST /api/ml/analyze-plots', () => {
       cone_consumption: ['dataset', 'eda'],
       flow_by_vix: ['dataset', 'eda'],
       cluster_transitions: ['clustering', 'dataset'],
-      flow_q1_distributions: ['dataset', 'flow_eda'],
-      flow_q2_time_of_day: ['dataset', 'flow_eda'],
-      flow_q3_directional: ['dataset', 'flow_eda'],
-      flow_q4_returns_by_rule: ['dataset', 'flow_eda'],
-      flow_q5_premium_vs_return: ['dataset', 'flow_eda'],
-      nope_direction_by_sign: ['dataset', 'nope_eda'],
-      nope_mt_agreement: ['dataset', 'nope_eda'],
-      nope_flips_vs_range: ['dataset', 'nope_eda'],
-      nope_cumdelta_vs_move: ['dataset', 'nope_eda'],
-      nope_magnitude_vs_move: ['dataset', 'nope_eda'],
     };
 
     /** A findings row that holds every section, the removed keys included. */
@@ -1074,6 +1229,10 @@ describe('POST /api/ml/analyze-plots', () => {
 
     it('sends each plot exactly the sections it maps to, never a removed top-level key', async () => {
       const plots = Object.keys(EXPECTED_SECTIONS);
+      // The table covers the 17 listed charts and nothing else; slicesSentFor
+      // then checks that all of them were analyzed.
+      expect(plots).toHaveLength(17);
+      expect([...plots].sort()).toEqual([...PUBLIC_ML_PLOT_NAMES].sort());
       const sent = await slicesSentFor(plots, everySectionFindings());
 
       expect(Object.keys(sent).sort()).toEqual([...plots].sort());
@@ -1107,23 +1266,28 @@ describe('POST /api/ml/analyze-plots', () => {
       });
     });
 
-    it.each(PULLED_PLOTS)(
-      'gives %s, a pulled plot whose PNG may still sit in Blob, only the dataset section',
-      async (plot) => {
-        const sent = await slicesSentFor([plot], everySectionFindings());
+    // These once got the `dataset` section from a fallback. A PNG that is not
+    // listed now gets no analysis at all, so no findings slice is read for it.
+    it('skips an unlisted PNG, a pulled plot or a stale blob, with no findings read and no Claude call', async () => {
+      const unlisted = [
+        ...PULLED_PLOTS,
+        'phase2_shap',
+        'flow_q1_distributions',
+      ];
+      mockList.mockResolvedValueOnce({
+        blobs: unlisted.map((p) => makeBlobEntry(`ml-plots/latest/${p}.png`)),
+      });
+      const res = mockResponse();
 
-        expect(sent[plot]).toEqual({ dataset: { section: 'dataset' } });
-      },
-    );
+      await handler(makeAuthRequest(), res);
 
-    it('gives a plot with no map entry only the dataset section, so a stale phase2_shap blob reads no phase2', async () => {
-      const sent = await slicesSentFor(
-        ['phase2_shap', 'not_a_plot'],
-        everySectionFindings(),
-      );
-
-      expect(sent['phase2_shap']).toEqual({ dataset: { section: 'dataset' } });
-      expect(sent['not_a_plot']).toEqual({ dataset: { section: 'dataset' } });
+      expect(JSON.parse(res._chunks.at(-1)!)).toMatchObject({
+        analyzed: 0,
+        failed: [],
+      });
+      expect(mockStream).not.toHaveBeenCalled();
+      expect(mockBlobGet).not.toHaveBeenCalled();
+      expect(mockDbFn).not.toHaveBeenCalled();
     });
   });
 
@@ -1314,7 +1478,7 @@ describe('POST /api/ml/analyze-plots', () => {
     it.each([
       ['ml-plots/latest/correlations.png', 'correlations'],
       ['nested/ml-plots/latest/timeline.png', 'timeline'],
-      ['lonely.png', 'lonely'],
+      ['stationarity.png', 'stationarity'],
     ])(
       'names the plot from the last path segment of %s',
       async (pathname, plot) => {

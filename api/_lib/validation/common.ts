@@ -48,10 +48,12 @@ export type AlertAckBody = z.infer<typeof alertAckSchema>;
 /**
  * POST /api/ml/analyze-plots body: the plots to analyze, each a PNG basename
  * under `ml-plots/latest/` such as `flow_by_vix`. No `plots` key means every
- * plot. The handler reads an absent body (`undefined`, `null` or `''`) as `{}`,
- * so the GitHub workflow and the UI trigger, which send none, keep analyzing
- * every plot. An empty list and an unknown key are errors, not "every plot":
- * an owner who names plots and gets all 27 re-run pays for 27 Claude calls.
+ * listed plot (the charts in `src/data/ml-plot-groups.ts`). The handler reads
+ * an absent body (`undefined`, `null` or `''`) as `{}`, so the GitHub workflow
+ * and the UI trigger, which send none, keep analyzing every listed plot. An
+ * empty list and an unknown key are errors, not "every listed plot": an owner
+ * who names plots and gets every listed chart re-run pays for a Claude call
+ * on each.
  */
 export const analyzePlotsBodySchema = z
   .object({
