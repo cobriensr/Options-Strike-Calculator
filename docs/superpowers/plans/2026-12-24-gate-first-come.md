@@ -76,9 +76,9 @@ The spec's test list leaves these five cases open. Each line gets a test in the 
 
 **The holder's line of waiters (Design 3), in `hold()`:**
 
-- **The line:** an array of `{ socket, queuedAt, seq, sent }`.
+- **The line:** an array of `{ socket, queuedAt, seq }`.
   - `seq` is a per-holder counter taken when the ticket is accepted.
-  - `sent` is the last `{k, n}` written to that socket, or null.
+  - As built, `sent` was dropped in Task 1's fix round 1: every join or leave moves `of`, so a "skip if unchanged" check could never skip a write.
 - **Reading a connection:** buffer `utf8` data until the first `\n`.
   - Past `MAX_LINE_LENGTH` with no `\n`: warn `longer than 4096 characters` and stop reading.
   - After the first line, valid or not, ignore any further data on that connection.
@@ -87,8 +87,8 @@ The spec's test list leaves these five cases open. Each line gets a test in the 
   - Anything but an object whose `queuedAt` passes `Number.isFinite` and whose `pid` passes `Number.isInteger` gives `wrong fields`. That includes `null`, arrays and JSON's `1e400`.
   - A valid ticket goes in after every entry whose `queuedAt` is less than or equal to its own. That keeps arrival order on a tie.
 - **When a ranked connection closes,** take it out of the line.
-- **After every change to the line,** write `{"place":i+1,"of":length}` to each entry whose `sent` differs, and update `sent`.
-  - Skip a socket that is `destroyed`.
+- **After every change to the line,** write `{"place":i+1,"of":length}` to every entry.
+  - Skip a socket that is not `writable` (as built: it is destroyed, or its peer has hung up).
   - Write nothing once `release()` has begun: set a flag before the destroy loop.
   - A write error goes to the socket's existing `error` handler, which logs and drops it.
 
