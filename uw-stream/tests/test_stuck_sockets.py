@@ -2709,6 +2709,40 @@ class TestTheAlertFloor:
             "socket_down",
         ]
 
+    def test_data_reaching_a_down_shard_rearms_it_and_the_held_silent_event_is_dropped(
+        self, wall_clock, events, logs, monkeypatch
+    ):
+        # The re-arm reads the data stamp before the connected gate: a data frame that
+        # reaches a shard already marked down (a late one from the receive queue) still
+        # ends the silence, so the silent event the floor held back is never sent.
+        monkeypatch.setattr(stuck_sockets, "SHARD_SILENT_S", 60.0)
+        watch, connectors = _shards(wall_clock, "conn3")
+        _stamp(_S0, "conn3")
+        _check(watch, connectors, _S0 + 60.0)  # the first outage: event and reconnect
+        _stamp(_S0 + 70.0, "conn3")
+        _check(watch, connectors, _S0 + 75.0)  # data resumed: armed again
+        _check(watch, connectors, _S0 + 130.0)  # silent again, held by the floor
+        assert _calls(events) == [_SHARD_SILENT + "conn3"]
+        _stamp(_S0 + 140.0, "conn3")  # a frame lands, and the shard is down by the next check
+        state.set_connection("conn3", False)
+
+        _check(watch, connectors, _S0 + 150.0)
+
+        # Two lines: the first outage's end, and this one, 20 s after the judged silence.
+        assert _lines(logs, _SHARD_RESUMED) == [
+            {"shard": "conn3", "silent_s": 15.0},
+            {"shard": "conn3", "silent_s": 20.0},
+        ]
+        _check(watch, connectors, _S0 + 270.0)  # down 120 s, held by the floor
+        _check(watch, connectors, _S0 + 359.5)
+
+        assert events.call_count == 1
+
+        _check(watch, connectors, _S0 + 360.0)  # the floor lifts
+
+        assert _calls(events) == [_SHARD_SILENT + "conn3", _SHARD_DOWN + "conn3"]
+        assert connectors["conn3"].force_reconnect.call_count == 1  # none while down
+
     def test_a_held_down_event_goes_out_after_the_floor_if_still_down(
         self, wall_clock, events, logs
     ):

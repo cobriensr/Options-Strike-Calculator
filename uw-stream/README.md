@@ -462,10 +462,10 @@ Single asyncio process:
    60 s while its twin kept receiving, sends a Sentry alert and forces a
    reconnect of it. It also sends a Sentry alert, and forces a reconnect of each
    connected copy, when no trade frame has reached any copy of a trade feed for
-   60 s inside the trade window. A non-trade socket (`conn2` to `conn5`) that is
-   connected but delivers no data frame for 360 s gets one forced reconnect and
-   one alert, and one that stays down for 120 s one alert. See Stuck trade
-   sockets.
+   60 s inside the trade window. Between 09:45 ET and the close, a non-trade
+   socket (`conn2` to `conn5`) that is connected but delivers no data frame for
+   360 s gets one forced reconnect and one alert, and one that stays down for
+   120 s one alert, each once per outage. See Stuck trade sockets.
 10. **Periscope R2 archive** (`src/archive.py`): the one part that is not
     asyncio. A single daemon worker thread gzips each finalized Periscope
     snapshot and puts it in R2, so the event loop never waits on R2. Off
@@ -2378,10 +2378,10 @@ new `WS_CHANNELS` order moves it with them. A socket that holds Periscope next t
 another family is watched. A Periscope-only socket (`conn6`) is not: its handler
 heals it (see Not covered).
 
-| Alarm           | Fires when                                                              | What goes out                                                              | Once per |
-| --------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------- |
-| `socket_silent` | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s) | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage |
-| `socket_down`   | the socket has not been connected for `SHARD_DOWN_S` (120 s)            | a Sentry warning `uw-stream socket down: <shards>`, no reconnect           | outage |
+| Alarm           | Fires when                                                                         | What goes out                                                                   | Once per |
+| --------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------- |
+| `socket_silent` | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s) | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage   |
+| `socket_down`   | the socket has not been connected for `SHARD_DOWN_S` (120 s)                       | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage   |
 
 - **A data frame** is one the router passes on: a payload that is not a join ack and
   has no `error` key. It stamps `ChannelMetrics.last_data_at`, a monotonic time per
@@ -2408,7 +2408,12 @@ heals it (see Not covered).
   120 s later.
 - **Once per outage.** Each alarm is armed or fired, per socket. A silent socket
   re-arms when a data frame arrives later than the check that judged it
-  (`data resumed on a silent socket` logs). A reconnect alone never re-arms it: the
+  (`data resumed on a silent socket` logs, with `silent_s`: the seconds from the
+  check that judged the socket silent to the check that saw the data, not from
+  its last data frame, so 45 for a socket judged silent at 360 s whose data came
+  back after 400 s). It re-arms the same way if the data frame lands on a socket
+  that has meanwhile dropped, and a silent event the alert floor was still holding
+  back is then never sent. A reconnect alone never re-arms it: the
   forced one moves the connection start, and a socket that UW has stopped
   publishing on would otherwise be emailed and reconnected every 6 minutes all
   session. A down socket re-arms when it is connected again. A new ET date arms

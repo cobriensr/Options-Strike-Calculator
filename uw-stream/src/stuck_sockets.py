@@ -290,9 +290,9 @@ class _Watch:
     incidents: dict[str, _Incident] = field(default_factory=dict)
     # Monotonic time of each shard's last forced reconnect, or last failed attempt
     # at one (a ``force_reconnect`` that raised); kept across incidents. The stuck
-    # rule and the silent-feed rule share it, so a shard is forced at most once per
-    # ``FORCED_RECONNECT_COOLDOWN_S`` whichever asked (ruling R36). A call that did
-    # nothing leaves it alone (``_force_shard``).
+    # rule, the silent-feed rule and the silent-shard rule share it, so a shard is
+    # forced at most once per ``FORCED_RECONNECT_COOLDOWN_S`` whichever asked
+    # (ruling R36). A call that did nothing leaves it alone (``_force_shard``).
     last_forced_at: dict[str, float] = field(default_factory=dict)
     # Monotonic time of each shard's last Sentry event, of either kind; kept
     # across incidents. The alert floor reads it.
@@ -370,8 +370,10 @@ def _claim_floor(last_alerted: dict[str, float], key: str, now: float) -> float 
     seconds since the key's last event when that was within
     ``FORCED_RECONNECT_COOLDOWN_S``: the floor holds this one back and nothing is
     recorded. The floor bounds Sentry at 12 an hour per key however often a degraded
-    socket or feed opens a new incident. It is shared by the shard events and the
-    group event, each with its own dict.
+    socket or feed opens a new incident. It is shared by the stuck-shard events
+    (``last_alerted_at``), the group event (``last_group_alerted_at``) and the
+    shard rule's silent and down events (``last_shard_alerted_at``), each with its
+    own dict.
     """
     last = last_alerted.get(key)
     if last is not None and now - last < FORCED_RECONNECT_COOLDOWN_S:
@@ -434,7 +436,8 @@ def _force_shard(
     A call that raises still counts against the cooldown, so it is not retried every
     pass, but it is no forced reconnect: the error propagates for the pass's guard to
     log, and the caller counts and logs nothing. The cooldown is per shard and
-    shared by both rules, which pass their own ``reason`` for the disconnect line.
+    shared by all three rules (stuck shard, silent feed, silent shard), which pass
+    their own ``reason`` for the disconnect line.
     """
     last_forced = watch.last_forced_at.get(shard)
     if last_forced is not None and now - last_forced < FORCED_RECONNECT_COOLDOWN_S:
@@ -848,7 +851,14 @@ def _update_shard(
     2. **Resumed.** A fired silent alarm re-arms when the newest data frame on the
        shard's channels is later than the check that judged it. It is the raw stamp,
        not the floored clock: ``session_start`` moves the floored clock at every
-       connect, the forced reconnect included, with no data at all.
+       connect, the forced reconnect included, with no data at all. This runs before
+       the connected gate on purpose: a data frame that reaches a shard already
+       marked down still ends the silence, so a silent event the alert floor held
+       back is dropped, not sent. The ``silent_s`` on the ``data resumed on a silent
+       socket`` line counts from the check that judged the shard silent, not from
+       its last data frame: a shard judged silent at 360 s whose data came back
+       after 400 s logs 45 (from the judging check to the check that saw data),
+       not 400.
     3. **Silent, only while connected.** An armed shard whose clock (the raw stamp,
        floored at the watch start and at the session start) is ``SHARD_SILENT_S`` or
        more old is judged silent at this check. A silent shard that has not had its
@@ -1075,7 +1085,7 @@ def _check(watch: _Watch, connectors: Mapping[str, Connector], now: float) -> No
 
 
 async def run_stuck_socket_watchdog(connectors: Mapping[str, Connector]) -> None:
-    """Check for stuck trade sockets every ``STUCK_CHECK_INTERVAL_S``, forever.
+    """Check for stuck and silent sockets every ``STUCK_CHECK_INTERVAL_S``, forever.
 
     ``connectors`` are keyed by shard name. A pass that raises is logged, at
     error level and rate limited (one Sentry event a window), and the loop goes
