@@ -22,6 +22,13 @@ fixes its tier at the fire, so the deduct is not in the qas.)
 
 Read-only — does not modify the DB or production code.
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study
+`flow-inversion-timing`), a write-once run log in R2 that fails closed: the
+arguments, the figures of the report and the report it wrote. A run that ends in
+error is recorded too; --help and a usage error record nothing. Run by the nightly
+(its run id in the environment) the script is a child: it records nothing itself and
+leaves a summary file for the parent.
+
 The per-day numbers come from `derive_day`, which turns one tape day into one
 small frame (`DERIVED_COLUMNS`: the fire id, minutes to the sale and the
 sale's return in pct). The report joins those rows to the fires on id, so the ticker, mode,
@@ -85,6 +92,13 @@ from enrich_lottery_outcomes import (  # noqa: E402
     usable_entry,
     usable_quotes,
 )
+
+# `_report_weights` has put ml/src on sys.path, so the run log (ml/src/research_ledger),
+# which records every run of this script, imports here.
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'flow-inversion-timing'  # the slug in research_ledger.registry.STUDIES
 
 # Bump when derive_day's numbers change: the nightly re-derives every day.
 # 2: the causal rollover rule (a sale at the bid after the signal), replacing
@@ -327,6 +341,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    # What was typed: the arguments of the command, a folder as its text.
+    params = {
+        name: str(value) if isinstance(value, Path) else value
+        for name, value in vars(args).items()
+    }
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before the env file and the first read, so a failure in either ends the run in error. No
+    # window is declared: the query bounds no date.
+    with research_run(
+        STUDY, params=params, declared_window=(None, None), seed=None
+    ) as run:
+        run.require_attachable_dir(args.out_dir)
+        analyse(args, run)
+
+
+def analyse(args: argparse.Namespace, run: Run) -> None:
+    """What `main` does inside the open run: read the fires and their derived sale timings,
+    cut the timings by mode, tier, DTE, option type and ticker, and write the report."""
     load_env_file(ENV_FILE)
     db_url = os.environ.get('DATABASE_URL_UNPOOLED') or os.environ['DATABASE_URL']
     conn = psycopg2.connect(db_url)
@@ -336,6 +368,10 @@ def main(argv: list[str] | None = None) -> None:
 
     print('[timing] loading fires…')
     fires = pd.read_sql(FIRES_SQL + ' ORDER BY f.date, f.trigger_time_ct', conn)
+    # Every fire with a flow-inversion value, with each ticker's current stats joined on: the
+    # query bounds no date and the join is an aggregate over all history, with no session date
+    # of its own, so this load declares all history.
+    run.observe_all_history()
     fires['tier'] = tier_labels(fires, cutoffs)
     print(f'[timing] {len(fires):,} fires with non-null flow_inv across '
           f'{fires["date"].nunique()} dates')
@@ -372,6 +408,10 @@ def main(argv: list[str] | None = None) -> None:
         skipped_why = 'archive missing'
         skipped_summary = f'{len(missing)} day(s) skipped for a missing archive'
         no_day_note = 'no archive day to read — no report written'
+    # The sale timings of those fires, from the day files or derived from the tapes: a row is a
+    # fire with its id and the timing, and no session date, so this load declares all history
+    # too.
+    run.observe_all_history()
 
     # The fire is the source of ticker, mode, tier, dte and option type: a
     # derived row whose fire has since left the population is left out.
@@ -480,8 +520,21 @@ def main(argv: list[str] | None = None) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text('\n'.join(lines), encoding='utf-8')
+    run.attach(out_path)
     print('\n'.join(lines))
     print(f'\n[timing] report → {out_path}')
+    # The counts the run prints: the fires it read, the dates they fall on, the timings it kept
+    # and the days it read or skipped. No variants: it times one rule (`simulate_rollover_exit`)
+    # and compares no second one. Recorded once the report is out.
+    run.metrics(
+        {
+            'n_fires': len(fires),
+            'n_dates': len(day_groups),
+            'n_timings': len(df),
+            'n_days_read': days_read,
+            'n_days_skipped': len(missing),
+        }
+    )
 
 
 if __name__ == '__main__':

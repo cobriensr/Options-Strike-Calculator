@@ -318,6 +318,34 @@ def write_archive(directory: Path, fires: pd.DataFrame, layout: str = 'new') -> 
 
 # ── the two scripts, side by side ─────────────────────────────
 
+# The policies the exit report ranks, in the order it lists them, with the label it prints:
+# each is a variant of its run. `peak`, the look-ahead ceiling, is listed too but is no
+# policy anyone could run, so it is not a variant.
+EXIT_POLICIES = (
+    ('flow_inv', 'flow_inv (existing)'),
+    ('trail', 'trail30/10 (existing)'),
+    ('hard30', 'hard30m (existing)'),
+    ('tier50', 'tier50_hold (existing)'),
+    ('eod', 'EOD_hold (existing)'),
+    ('at_15m', 'exit at 15 min'),
+    ('at_30m', 'exit at 30 min'),
+    ('at_45m', 'exit at 45 min'),
+    ('at_60m', 'exit at 60 min'),
+    ('at_90m', 'exit at 90 min'),
+    ('at_120m', 'exit at 120 min'),
+    ('at_180m', 'exit at 180 min'),
+    ('trail_25_10', 'trail 25/10'),
+    ('trail_50_15', 'trail 50/15'),
+    ('trail_75_25', 'trail 75/25'),
+    ('cap25_floor10', 'cap25_floor10'),
+)
+EXIT_METRICS = frozenset({'n_fires', 'n_days', 'n_tickers', 'n_days_skipped', 'mean_pct'})
+# The timing report compares no variants: it cuts one rule's sale times by mode, tier, DTE,
+# option type and ticker.
+TIMING_METRICS = frozenset({'n_fires', 'n_dates', 'n_timings', 'n_days_read', 'n_days_skipped'})
+# What a nightly parent hands its child: any run id of the ledger's shape.
+PARENT_RUN_ID = '20261224T031500123Z-1a2b3c4d'
+
 
 @dataclass(frozen=True)
 class Kit:
@@ -328,6 +356,10 @@ class Kit:
     report_stem: str
     order_by: str
     tag: str  # the log prefix: "[search]" / "[timing]"
+    slug: str  # the study's slug in research_ledger.registry.STUDIES
+    variants: tuple[tuple[str, str], ...]  # (name, label) of each variant the run compares
+    metrics: frozenset[str]  # the keys of the metrics the run records
+    nothing_to_report: str  # what the run exits with when the days it read hold no row
 
     def derive(self, tape: Path, fires_for_day: pd.DataFrame, day: str) -> pd.DataFrame:
         if self.module is timing:
@@ -346,9 +378,38 @@ class Kit:
         found = {t: int(n.replace(',', '')) for t, n in re.findall(pattern, report, re.M)}
         return {t: found.get(t, 0) for t in ('T1', 'T2', 'T3')}
 
+    def dataset_line(self, metrics: dict) -> str:
+        """The start of the report's dataset line, built from the figures the run recorded."""
+        if self.module is timing:
+            return f'Dataset: {metrics["n_timings"]:,} fires the exit rule sold'
+        return (
+            f'Dataset: {metrics["n_fires"]:,} enriched fires across '
+            f'{metrics["n_days"]} trading days'
+        )
 
-EXIT_KIT = Kit(policy, POLICY_COLUMNS, 'lottery-exit-policy-search', 'f.id', 'search')
-TIMING_KIT = Kit(timing, TIMING_COLUMNS, 'flow-inversion-timing', 'f.trigger_time_ct', 'timing')
+
+EXIT_KIT = Kit(
+    policy,
+    POLICY_COLUMNS,
+    'lottery-exit-policy-search',
+    'f.id',
+    'search',
+    slug='lottery-exit-policy-search',
+    variants=EXIT_POLICIES,
+    metrics=EXIT_METRICS,
+    nothing_to_report='no fire produced a policy row',
+)
+TIMING_KIT = Kit(
+    timing,
+    TIMING_COLUMNS,
+    'flow-inversion-timing',
+    'f.trigger_time_ct',
+    'timing',
+    slug='flow-inversion-timing',
+    variants=(),
+    metrics=TIMING_METRICS,
+    nothing_to_report='no inversion timings collected',
+)
 
 
 @pytest.fixture(params=[EXIT_KIT, TIMING_KIT], ids=['exit_policy_search', 'flow_inversion_timing'])
@@ -1139,32 +1200,7 @@ def test_exit_report_counts_the_tickers_in_its_dataset_line(exit_harness: Harnes
     assert '?' not in report.split('## Aggregate')[0]
 
 
-# ── the research ledger: exit_policy_search ───────────────────
-
-EXIT_SLUG = 'lottery-exit-policy-search'
-# What a nightly parent hands its child: any run id of the ledger's shape.
-PARENT_RUN_ID = '20261224T031500123Z-1a2b3c4d'
-# The policies the report ranks, in the order it lists them, with the label it prints.
-# `peak`, the look-ahead ceiling, is listed too but is no policy: it is not a variant.
-EXIT_POLICIES = [
-    ('flow_inv', 'flow_inv (existing)'),
-    ('trail', 'trail30/10 (existing)'),
-    ('hard30', 'hard30m (existing)'),
-    ('tier50', 'tier50_hold (existing)'),
-    ('eod', 'EOD_hold (existing)'),
-    ('at_15m', 'exit at 15 min'),
-    ('at_30m', 'exit at 30 min'),
-    ('at_45m', 'exit at 45 min'),
-    ('at_60m', 'exit at 60 min'),
-    ('at_90m', 'exit at 90 min'),
-    ('at_120m', 'exit at 120 min'),
-    ('at_180m', 'exit at 180 min'),
-    ('trail_25_10', 'trail 25/10'),
-    ('trail_50_15', 'trail 50/15'),
-    ('trail_75_25', 'trail 75/25'),
-    ('cap25_floor10', 'cap25_floor10'),
-]
-EXIT_METRICS = {'n_fires', 'n_days', 'n_tickers', 'n_days_skipped', 'mean_pct'}
+# ── the research ledger: both scripts record their runs ───────
 
 
 def assert_report_kept(finish: dict, report: Path) -> None:
@@ -1176,21 +1212,19 @@ def assert_report_kept(finish: dict, report: Path) -> None:
 
 
 @pytest.mark.parametrize('source', ['parquet-dir', 'derived-dir'])
-def test_exit_policy_search_records_its_run(
-    source: str,
-    exit_harness: Harness,
-    ledger_store: object,
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_report_script_records_its_run(
+    source: str, harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    kit = harness.kit
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
     fires = make_fires({}, {'day': DAYS[1]}, {'day': DAYS[1], 'ticker': 'AAPL'})
-    exit_harness.serve(fires)
-    archive = write_archive(exit_harness.tmp / 'archive', fires)
-    folder = archive if source == 'parquet-dir' else exit_harness.derive_all(fires, archive)
+    harness.serve(fires)
+    archive = write_archive(harness.tmp / 'archive', fires)
+    folder = archive if source == 'parquet-dir' else harness.derive_all(fires, archive)
 
-    out_dir = exit_harness.run(f'--{source}', str(folder))
+    out_dir = harness.run(f'--{source}', str(folder))
 
-    start, finish = ledger_fakes.the_run(ledger_store, EXIT_SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, kit.slug)
     assert finish['status'] == 'ok'
     assert finish['error'] is None
     assert start['mode'] == 'exploratory'
@@ -1206,50 +1240,65 @@ def test_exit_policy_search_records_its_run(
     # values: neither carries a session date, so each load declares all history.
     assert declared == [start['run_id']] * 2
     assert finish['observed_window'] is None
-    # The 16 policies of the ranking, in its order: the 5 existing ones and the 11 candidates.
     assert finish['variants'] == [
-        {'name': name, 'params': {'label': label}} for name, label in EXIT_POLICIES
+        {'name': name, 'params': {'label': label}} for name, label in kit.variants
     ]
-    assert set(finish['metrics']) == EXIT_METRICS
+    assert set(finish['metrics']) == kit.metrics
+    report = out_dir / f'{kit.report_stem}-2026-07-24.md'
+    assert kit.dataset_line(finish['metrics']) in report.read_text(encoding='utf-8')
+    assert_report_kept(finish, report)
+
+
+def test_the_exit_policy_run_records_the_mean_of_every_row_of_its_first_table(
+    exit_harness: Harness, ledger_store: object
+) -> None:
+    fires = make_fires({}, {'day': DAYS[1]})
+    exit_harness.serve(fires)
+    archive = write_archive(exit_harness.tmp / 'archive', fires)
+
+    exit_harness.run('--parquet-dir', str(archive))
+
+    _, finish = ledger_fakes.the_run(ledger_store, EXIT_KIT.slug)
+    # The 16 policies of the ranking and the look-ahead ceiling, which is no variant.
     assert set(finish['metrics']['mean_pct']) == {name for name, _ in EXIT_POLICIES} | {'peak'}
-    assert_report_kept(finish, out_dir / f'{EXIT_KIT.report_stem}-2026-07-24.md')
 
 
 def test_a_run_with_no_day_to_read_ends_ok_and_keeps_nothing(
-    exit_harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
-    exit_harness.serve(make_fires({}, {'day': DAYS[1]}))
-    empty = exit_harness.tmp / 'derived'
+    harness.serve(make_fires({}, {'day': DAYS[1]}))
+    empty = harness.tmp / 'derived'
     empty.mkdir()
 
-    out_dir = exit_harness.run('--derived-dir', str(empty))  # returns: exit 0
+    out_dir = harness.run('--derived-dir', str(empty))  # returns: exit 0
 
     assert not out_dir.exists()
-    start, finish = ledger_fakes.the_run(ledger_store, EXIT_SLUG)
+    start, finish = ledger_fakes.the_run(ledger_store, harness.kit.slug)
     assert finish['status'] == 'ok'
-    # Both loads happened and found nothing to compare: no policy, no figure, no report.
+    # Both loads happened and found nothing to compare: no variant, no figure, no report.
     assert declared == [start['run_id']] * 2
     assert finish['variants'] == []
     assert finish['metrics'] == {}
     assert finish['attachments'] == []
 
 
-def test_a_run_whose_days_hold_no_policy_row_ends_in_error(
-    exit_harness: Harness, ledger_store: object
+def test_a_run_whose_days_hold_no_row_ends_in_error(
+    harness: Harness, ledger_store: object
 ) -> None:
-    exit_harness.serve(make_fires({}))
-    derived = exit_harness.tmp / 'derived'
+    kit = harness.kit
+    harness.serve(make_fires({}))
+    derived = harness.tmp / 'derived'
     derived.mkdir()
-    EXIT_KIT.derive(derived, make_fires(), DAYS[0]).to_parquet(
+    kit.derive(derived, make_fires(), DAYS[0]).to_parquet(
         derived / f'{DAYS[0]}.parquet', index=False
     )
 
     with pytest.raises(SystemExit) as stopped:
-        exit_harness.run('--derived-dir', str(derived))
+        harness.run('--derived-dir', str(derived))
 
-    assert 'no fire produced a policy row' in str(stopped.value.code)
-    _, finish = ledger_fakes.the_run(ledger_store, EXIT_SLUG)
+    assert kit.nothing_to_report in str(stopped.value.code)
+    _, finish = ledger_fakes.the_run(ledger_store, kit.slug)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'SystemExit', 'message': str(stopped.value.code)}
     assert finish['variants'] == []
@@ -1258,21 +1307,24 @@ def test_a_run_whose_days_hold_no_policy_row_ends_in_error(
 
 
 def test_a_failed_weights_read_ends_the_run_in_error_before_any_load(
-    exit_harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    kit = harness.kit
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
-    exit_harness.serve(make_fires({}))
-    exit_harness.failure = psycopg2.OperationalError('host=db.example password=hunter2')
-    derived = exit_harness.tmp / 'derived'
+    harness.serve(make_fires({}))
+    harness.failure = psycopg2.OperationalError('host=db.example password=hunter2')
+    derived = harness.tmp / 'derived'
     derived.mkdir()
 
     with pytest.raises(report_weights.ActiveWeightsError):
-        exit_harness.run('--derived-dir', str(derived))
+        harness.run('--derived-dir', str(derived))
 
-    _, finish = ledger_fakes.the_run(ledger_store, EXIT_SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, kit.slug)
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'ActiveWeightsError'
-    assert finish['error']['message'].startswith('[search] cannot read the active lottery weights')
+    assert finish['error']['message'].startswith(
+        f'[{kit.tag}] cannot read the active lottery weights'
+    )
     assert 'hunter2' not in json.dumps(finish)  # the DB error's text is not in the record
     assert declared == []  # no fire was read
     assert finish['metrics'] == {}
@@ -1280,95 +1332,97 @@ def test_a_failed_weights_read_ends_the_run_in_error_before_any_load(
 
 
 def test_a_failed_fires_read_ends_the_run_in_error_and_declares_no_load(
-    exit_harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
     def refuse(*_args: object, **_kwargs: object) -> pd.DataFrame:
         raise psycopg2.OperationalError('connection refused')
 
-    monkeypatch.setattr(policy.pd, 'read_sql', refuse)
-    derived = exit_harness.tmp / 'derived'
+    monkeypatch.setattr(harness.kit.module.pd, 'read_sql', refuse)
+    derived = harness.tmp / 'derived'
     derived.mkdir()
 
     with pytest.raises(psycopg2.OperationalError):
-        exit_harness.run('--derived-dir', str(derived))
+        harness.run('--derived-dir', str(derived))
 
-    _, finish = ledger_fakes.the_run(ledger_store, EXIT_SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, harness.kit.slug)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OperationalError', 'message': 'connection refused'}
     assert declared == []
     assert finish['attachments'] == []
 
 
-def test_help_and_a_usage_error_record_no_exit_policy_run(
-    exit_harness: Harness, ledger_store: object
-) -> None:
+def test_help_and_a_usage_error_record_no_run(harness: Harness, ledger_store: object) -> None:
     with pytest.raises(SystemExit) as helped:
-        policy.main(['--help'])
+        harness.kit.module.main(['--help'])
     with pytest.raises(SystemExit) as refused:
-        policy.main([])
+        harness.kit.module.main([])
 
     assert (helped.value.code, refused.value.code) == (0, 2)
-    assert ledger_fakes.runs(ledger_store.client, EXIT_SLUG) == []
+    assert ledger_fakes.runs(ledger_store.client, harness.kit.slug) == []
 
 
-def test_an_out_dir_the_ledger_could_not_keep_refuses_the_exit_policy_run_first(
-    exit_harness: Harness, ledger_store: object
+def test_an_out_dir_the_ledger_could_not_keep_refuses_the_run_first(
+    harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Only docs/tmp/, ml/experiments/ and ml/plots/ can be attached from, so a run whose
-    # report would land anywhere else stops before it reads the weights or a fire.
-    elsewhere = ledger_constants.REPO_ROOT / 'docs' / 'not-under-tmp'
-    derived = exit_harness.tmp / 'derived'
+    """Only the folders a run can attach from (docs/tmp/, ml/experiments/ and ml/plots/ in a
+    checkout) are kept, so a run whose report would land anywhere else stops before it reads
+    the weights or a fire. Here the one folder is a sibling of `elsewhere`."""
+    monkeypatch.setattr(ledger_constants, 'ATTACHMENT_ROOTS', (harness.tmp / 'kept',))
+    elsewhere = harness.tmp / 'elsewhere'
+    derived = harness.tmp / 'derived'
     derived.mkdir()
-    exit_harness.serve(make_fires({}))
+    harness.serve(make_fires({}))
 
     with pytest.raises(LedgerError, match='outside docs/tmp/'):
-        policy.main(['--derived-dir', str(derived), '--out-dir', str(elsewhere)])
+        harness.kit.module.main(['--derived-dir', str(derived), '--out-dir', str(elsewhere)])
 
-    assert exit_harness.pointer_names == []
-    assert exit_harness.fire_reads == 0
+    assert harness.pointer_names == []
+    assert harness.fire_reads == 0
     assert not elsewhere.exists()
-    _, finish = ledger_fakes.the_run(ledger_store, EXIT_SLUG)
+    _, finish = ledger_fakes.the_run(ledger_store, harness.kit.slug)
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'LedgerError'
     assert finish['attachments'] == []
 
 
 def test_a_child_run_of_a_report_script_writes_nothing(
-    exit_harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Run by the nightly parent (its run id in the environment) a script records nothing
     itself: the parent does, from the summary file. Here there is none to write."""
+    kit = harness.kit
     monkeypatch.setenv(ledger_constants.PARENT_RUN_ENV, PARENT_RUN_ID)
     fires = make_fires({}, {'day': DAYS[1]})
-    exit_harness.serve(fires)
-    archive = write_archive(exit_harness.tmp / 'archive', fires)
+    harness.serve(fires)
+    archive = write_archive(harness.tmp / 'archive', fires)
 
-    out_dir = exit_harness.run('--parquet-dir', str(archive))
+    out_dir = harness.run('--parquet-dir', str(archive))
 
-    assert (out_dir / f'{EXIT_KIT.report_stem}-2026-07-24.md').is_file()  # it ran in full
+    assert (out_dir / f'{kit.report_stem}-2026-07-24.md').is_file()  # it ran in full
     assert ledger_store.client.calls == []  # no store was opened, so not a put to runs/
-    assert ledger_fakes.runs(ledger_store.client, EXIT_SLUG) == []
+    assert ledger_fakes.runs(ledger_store.client, kit.slug) == []
 
 
 def test_a_child_run_leaves_the_parent_what_it_observed_and_compared(
-    exit_harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, ledger_store: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    summary = exit_harness.tmp / 'ledger-child.json'
+    kit = harness.kit
+    summary = harness.tmp / 'ledger-child.json'
     monkeypatch.setenv(ledger_constants.PARENT_RUN_ENV, PARENT_RUN_ID)
     monkeypatch.setenv(ledger_constants.CHILD_SUMMARY_ENV, str(summary))
     fires = make_fires({}, {'day': DAYS[1]})
-    exit_harness.serve(fires)
-    archive = write_archive(exit_harness.tmp / 'archive', fires)
+    harness.serve(fires)
+    archive = write_archive(harness.tmp / 'archive', fires)
 
-    exit_harness.run('--derived-dir', str(exit_harness.derive_all(fires, archive)))
+    harness.run('--derived-dir', str(harness.derive_all(fires, archive)))
 
     left = json.loads(summary.read_text(encoding='utf-8'))
     assert left['all_history'] is True
     assert left['observed_window'] is None
-    assert [v['name'] for v in left['variants']] == [name for name, _ in EXIT_POLICIES]
-    assert set(left['metrics']) == EXIT_METRICS
+    assert [v['name'] for v in left['variants']] == [name for name, _ in kit.variants]
+    assert set(left['metrics']) == kit.metrics
     assert left['error'] is None
     assert ledger_store.client.calls == []
 

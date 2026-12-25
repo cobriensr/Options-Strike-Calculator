@@ -119,6 +119,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "flow-inversion-timing": Study(
+        slug="flow-inversion-timing",
+        entry_files=("scripts/flow_inversion_timing.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 
