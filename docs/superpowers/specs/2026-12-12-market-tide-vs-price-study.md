@@ -30,7 +30,7 @@ No study has checked what happens after one fires.
 - **Sample:** the same 0DTE index |NPP| / |NCP| ratio from `flow_ratio_monitor`, read at 9:05, 10:00 and 11:05 CT on 170–177 days between 2026-01-26 and 2026-11-25.
 - **Result:** none of the study's 21 tests survived BH; the smallest q was 0.24. The one lean was contrarian at 11:05 (ρ +0.15 against the rest of the day), which is worth watching but not established.
 - **Readings above 1.5:** NPP was negative in 8 to 10 of every 10 to 12. Negative NPP means puts sold, which is bullish, so a "bearish" label on a high ratio was mostly wrong.
-- **Small denominator:** the ratio jumps when it is small. On 2026-11-24 it read 2.5 at 9:00, 30 at 9:30 (|NCP| about $0.25M) and 1.5 at 10:00.
+- **Small denominator:** the ratio jumps when it is small. On 2026-11-24 it read 2.4 at 9:00, 28 at 9:30 (|NCP| about $0.15M) and 1.5 at 10:00.
 
 That study graded the level at fixed times. This one grades the alert fires, and the sign-blind ratio against signed alternatives.
 
@@ -229,7 +229,7 @@ The sweep (Phase 5) gives every universe every feature it can compute. Each regi
 - "NPP greater than NCP" means the raw value NPP > NCP: the red line sits above the green.
 - The bull spread is B = NCP − NPP.
 
-Example from the owner's 12-11 screenshot at 14:59: NCP +40M and NPP −260M give B = +300M, which is bullish. NV was −150K, which is bearish, so premium and volume disagreed.
+Example from the owner's 12-11 screenshot at 14:59: NCP +35M and NPP −330M give B = +365M, which is bullish. NV was −150K, which is bearish, so premium and volume disagreed.
 
 ### Feature families (per universe; Phase 4's code fixes the full list before any target is read)
 

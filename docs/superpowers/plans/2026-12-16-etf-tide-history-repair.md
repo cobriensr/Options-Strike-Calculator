@@ -213,7 +213,7 @@ Two tools, one per kind of column.
   - **Derived columns.** `repair-flow-sign --include-drift` applied 2026-11-06 first (1 row), then the rest with `--all` (160 rows: 157 `training_features`, 3 `day_labels`). A new dry run planned 0 rows.
   - **Step 4.** Of 1,712 ETF cells (214 dates × 8 columns), 0 are zero and 0 are NULL.
 - **The backups.** Every backup and plan file is copied to the main checkout at `docs/tmp/etf-tide-repair-2026-12-17/`, because removing the worktree deletes its ignored files.
-- **The look-ahead the labels caused.** Before the repair, the 10:00 ET features held the bucket that STARTS at 10:00. On 02-11, SPY's `ncp_t1` was UW's 10:04 minute, 38,000,000. The repaired value is the 09:59 minute, 43,000,000.
+- **The look-ahead the labels caused.** Before the repair, the 10:00 ET features held the bucket that STARTS at 10:00. On 02-11, SPY's `ncp_t1` was UW's 10:04 minute, 35,000,000. The repaired value is the 09:59 minute, 37,000,000.
 
 **Not here:**
 

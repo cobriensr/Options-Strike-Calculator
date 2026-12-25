@@ -9,7 +9,7 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 
 ## Goal
 
-Replace the IV-spread-position proxy in the side-skew gate of `detectAnomalies` with real bid/ask trade volume from the existing `strike_trade_volume` table. The proxy was producing systematically inverted labels (SPY showing "BID 100%" while UW tape showed 85% ask-side flow) because Schwab's `mark` field rounds to penny ticks for low-priced options, pinning `iv_mid = iv_ask` and tripping `bidSkew = 1.0` everywhere.
+Replace the IV-spread-position proxy in the side-skew gate of `detectAnomalies` with real bid/ask trade volume from the existing `strike_trade_volume` table. The proxy was producing systematically inverted labels (SPY showing "BID 100%" while UW tape showed 78% ask-side flow) because Schwab's `mark` field rounds to penny ticks for low-priced options, pinning `iv_mid = iv_ask` and tripping `bidSkew = 1.0` everywhere.
 
 ## Why now
 
@@ -17,9 +17,9 @@ Diagnostic on 2026-04-27 across 4 contracts that the user surfaced from UW scree
 
 | Contract         | Real tape (UW + DB)   | Proxy label                     |
 | ---------------- | --------------------- | ------------------------------- |
-| TSLA 375C 0DTE   | 35% ask / 50% bid     | uniform "BID 100%" (45 alerts)  |
-| NVDA 212.5C 0DTE | 40% ask / 45% bid     | uniform "BID 100%" (9 alerts)   |
-| SPY 706P 0DTE    | **85% ask** / 10% bid | uniform "BID 100%" (137 alerts) |
+| TSLA 375C 0DTE   | 27% ask / 48% bid     | uniform "BID 100%" (45 alerts)  |
+| NVDA 212.5C 0DTE | 38% ask / 49% bid     | uniform "BID 100%" (9 alerts)   |
+| SPY 706P 0DTE    | **78% ask** / 14% bid | uniform "BID 100%" (137 alerts) |
 
 Cross-ticker pinning rate (iv_mid ≥ 95% of way to iv_ask) on the same day:
 SPY 35%, QQQ 25%, NVDA 24%, TSLA 21%, IWM 19%, MSFT 13%, META 10% — only SPXW/NDXP escape because they're dollar-priced. The `mark`-as-mid heuristic in `extractRows` is the root cause.
@@ -44,7 +44,7 @@ SPY 35%, QQQ 25%, NVDA 24%, TSLA 21%, IWM 19%, MSFT 13%, META 10% — only SPXW/
 ### Phase 3 — UI swap (2-3 files)
 
 - `src/components/IVAnomalies/types.ts` — extend `IVAnomalyRow` with `bidPct` / `askPct` / `midPct` / `totalVolAtDetect`.
-- `src/components/IVAnomalies/AnomalyRow.tsx` — rewrite `SideSkewPill` to render `ASK 88%` from `askPct` directly (use `sideDominant` for amber/cyan tier; show `BID 56%` on bid-dominant). Update tooltip to "X% of N trades printed at the ask/bid" with the real volume in the title. Fall back to old `sideSkew` for legacy rows where `bidPct` is null.
+- `src/components/IVAnomalies/AnomalyRow.tsx` — rewrite `SideSkewPill` to render `ASK 78%` from `askPct` directly (use `sideDominant` for amber/cyan tier; show `BID 48%` on bid-dominant). Update tooltip to "X% of N trades printed at the ask/bid" with the real volume in the title. Fall back to old `sideSkew` for legacy rows where `bidPct` is null.
 - Update related test files (`AnomalyRow.test.tsx`, `banner-store.test.ts`, hook tests).
 - Verify `npm run review`.
 

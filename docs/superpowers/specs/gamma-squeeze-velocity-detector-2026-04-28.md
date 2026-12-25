@@ -17,8 +17,8 @@ Sibling — not replacement — to the IV anomaly detector. Different signal, di
 
 2026-04-27 review case studies:
 
-- TSLA 375C 0DTE: 35% ask / 50% bid (balanced) → IV anomaly detector correctly filtered. Profitable due to spot trending into strike + 30× vol/OI.
-- NVDA 212.5C 0DTE: 40% ask / 45% bid (balanced) → same.
+- TSLA 375C 0DTE: 27% ask / 48% bid (balanced) → IV anomaly detector correctly filtered. Profitable due to spot trending into strike + 26× vol/OI.
+- NVDA 212.5C 0DTE: 38% ask / 49% bid (balanced) → same.
 - GOOGL 350C 0DTE: not on watchlist (now added 2026-04-28).
 
 The detector will catch **vol/OI added in last 15 min ≥ 5×** at strikes near spot — which would have flagged both contracts ~30-60 min before their peak.

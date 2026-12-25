@@ -116,8 +116,8 @@ A previous push_subscriptions table existed (#78) and was dropped in #115 when t
 
 ```python
 {
-  "title": "SPXW 7360C 75% ASK",
-  "body": "$1.50M premium / 5 trades — top: $400K sweep",
+  "title": "SPXW 7360C 79% ASK",
+  "body": "$1.55M premium / 5 trades — top: $560K sweep",
   "tag": "interval-ba-{id}",
   "requireInteraction": severity != "warning",
   "url": "/"  # optional click-to-focus deep link

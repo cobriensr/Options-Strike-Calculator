@@ -162,7 +162,7 @@ These answer Q3–Q8, Q12, Q13, Q16, Q17, Q20 and Q21 below.
 - **Q17 + T2, README (3.17):** Claude drafts "How this was built" and the owner rewrites it in their own voice. Un-ignore `.claude/agents/` after a privacy scan.
 
 **O4 measured** (prod, read-only, 2026-10-27):
-- **Cone vs UW: no usable comparison.** `periscope_analyses` cones are DB-anchored (the chat is given our `cone_levels` row), so they match ours exactly and say nothing about UW. No independent capture of UW's cone exists. UW labels its lines "straddle breakeven", which is K ± (C+P), and the skill's 04-29 reading of the UW chart (a 71-pt cone) fits that.
+- **Cone vs UW: no usable comparison.** `periscope_analyses` cones are DB-anchored (the chat is given our `cone_levels` row), so they match ours exactly and say nothing about UW. No independent capture of UW's cone exists. UW labels its lines "straddle breakeven", which is K ± (C+P), and the skill's 04-29 example cone fits that.
 - **Cone breach, 72 days (2026-05-08 → 10-27, median straddle 31.6 pts):**
 
   | Cone | Day's high/low touched it | Closed outside it |

@@ -463,13 +463,13 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
   - **As built (2026-12-16 and 2026-12-17).** 0a's rebuild failed its own gate, so both sessions were judged against 0a's history-vs-REST gap. Result files: `docs/tmp/retire-ws-crons/task9-step6-session1-2026-12-16.md` and `…-session2-2026-12-17.md` (not tracked).
     - Both sessions: the live rows equal a rebuild from `ws_net_flow_per_ticker` at the 90 s cutoff on 156 of 156 labels, in all three fields. Signs pass.
     - Session 1 failed only SPY npp, from one label (13:45). Session 2 failed five of six fields against that allowance:
-      - QQQ ncp: median 3.50M vs 2.34M allowed.
-      - QQQ net volume: max 16,025 vs 14,009.
-      - SPY ncp: median 4.39M vs 2.03M, max 27.9M vs 6.14M.
+      - QQQ ncp: median 2.85M vs 2.34M allowed.
+      - QQQ net volume: max 18,300 vs 14,009.
+      - SPY ncp: median 5.20M vs 2.03M, max 23.1M vs 6.14M.
       - SPY npp: correlation 0.99302 vs 0.99381.
-      - SPY net volume: max 122,312 vs 105,229.
+      - SPY net volume: max 138,000 vs 105,229.
     - Every miss traces to what the history can't see:
-      - Pre-open flow: the history starts at 08:30 CT. On 12-17 the pre-open net call premium was QQQ 3.20M and SPY 3.80M, against at most 2.4M in 0a. The old REST rows carried pre-open flow too.
+      - Pre-open flow: the history starts at 08:30 CT. On 12-17 the pre-open net call premium was QQQ 2.90M and SPY 5.10M, against at most 2.4M in 0a. The old REST rows carried pre-open flow too.
       - Bursts between 60 and 90 s after a label: the live row includes them and the per-minute history can't. The largest was SPY +18.0M call premium from 14:46:00 to 14:46:30 CT, checked on Neon.
     - Rulings 27 and 38: both sessions pass on everything the reference can see.
     - A fixed allowance doesn't scale with the day's pre-open flow; a later compare should net that out first.

@@ -5,7 +5,7 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 **Date:** 2026-05-27
 **Status:** Draft v2 (awaiting user review)
 **Origin:** Discord debrief after META news 2026-05-27. Two gated Silent Boom 0DTE
-calls (617.5C +2,500%, 615C +900%) were hard-suppressed for printing counter to
+calls (617.5C +2,200%, 615C +800%) were hard-suppressed for printing counter to
 flow/tide yet exploded. Both scored TAKE-IT **0.78**. The aligned, longer-dated
 650C (TAKE-IT 0.17) only did +25%. The model was right; the gate overrode it.
 

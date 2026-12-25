@@ -9,7 +9,7 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 
 ## TL;DR
 
-- A **recurring institutional 9-month call-spread program** (strikes ~8000-8200, sized 10-30k contracts) prints every single trading day via floor-brokered blocks.
+- A **recurring institutional 9-month call-spread program** (strikes ~8000-8200, sized 10-28k contracts) prints every single trading day via floor-brokered blocks.
 - **~35% of 0DTE premium is multi-leg** (spread legs, not directional bets). Our previous "burst" analysis was partially picking these up as signal.
 - **Big 0DTE blocks concentrate in the first 2 hours** after open (60%+ of daily block count).
 - **Put/call baseline is 0.5, not 1.0** — SPX 0DTE is systematically call-heavy.
@@ -27,10 +27,10 @@ Across 8 trading days, SPXW carries ~10.1M prints and $70B+ of premium. 78-84% o
 
 Every trading day in the sample, 20-30k contract blocks print at strikes **8000-8200 with ~260 DTE expiry** (9-month calls at 15-20% OTM). All via exchange XCBO with condition `mfsl`. Examples:
 
-- **2026-04-16 15:50 CT**: 30,000× 8150C + 30,000× 8170C, both at MID — $20-wide call spread, $300M premium combined
-- **2026-04-14 19:40 CT**: 28,000× 8150C + 28,000× 8170C SELL — same structure, different day
-- **2026-04-21 19:50 CT**: 25,000× 8120C + 24,000× 8100C SELL
-- **2026-04-13 14:10 CT**: 20,000× 8170C + 20,000× 8190C
+- **2026-04-16 15:51 CT**: 27,000× 8150C + 27,000× 8170C, both at MID — $20-wide call spread, $270M premium combined
+- **2026-04-14 19:47 CT**: 26,000× 8150C + 26,000× 8170C SELL — same structure, different day
+- **2026-04-21 19:41 CT**: 22,500× 8120C + 21,500× 8100C SELL
+- **2026-04-13 14:07 CT**: 24,800× 8170C + 24,100× 8190C
 
 **What this is:** A systematic call-spread selling program — probably an overwrite / covered-call / structured-product hedge. Institutional.
 

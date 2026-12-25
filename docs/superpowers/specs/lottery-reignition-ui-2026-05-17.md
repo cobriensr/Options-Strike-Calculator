@@ -19,7 +19,7 @@ Both tasks share an API extension that exposes per-chain fire history.
 
 Tuned against 93 days of `lottery_finder_fires` (626K rows, 2026-01-02 → 2026-05-15) via `docs/tmp/reignition-tuning-v{3,4}-2026-05-17.py` and `docs/tmp/reignition-profitability-2026-05-17.py`.
 
-**Anchor case:** QQQ 708P 2026-05-15 — 20 fires from 08:30 CT to 15:00 CT, a 160-min mid-day gap (10:50 → 13:30), then 5 post-gap fires that peaked at 150–500%. The locked rule catches this and ~half of the QQQ put chain that fired alongside it.
+**Anchor case:** QQQ 708P 2026-05-15 — 17 fires from 08:30 CT to 14:41 CT, a 144-min mid-day gap (10:44 → 13:08), then 4 post-gap fires that peaked at 120–470%. The locked rule catches this and ~half of the QQQ put chain that fired alongside it.
 
 **Locked rule — REIGNITED = Top 5/day from (3, 30, 2):**
 
@@ -39,7 +39,7 @@ Tuned against 93 days of `lottery_finder_fires` (626K rows, 2026-01-02 → 2026-
 
 Top 5/day chosen for UX clarity (denser high-quality set, badge means "actually rare"). Profitability is indistinguishable between Top 5 and Top 10. **This is a visual surfacing tool, NOT an auto-trade signal — mean R is negative, the trader filters further by context.**
 
-**Critical implementation note:** the precomputed `minutes_since_prev_fire` and `burst_ratio_vs_prev` columns are unreliable (NULL/0 on the anchor chain despite 20 distinct fires). All gap math MUST use `trigger_time_ct` differences directly.
+**Critical implementation note:** the precomputed `minutes_since_prev_fire` and `burst_ratio_vs_prev` columns are unreliable (NULL/0 on the anchor chain despite 17 distinct fires). All gap math MUST use `trigger_time_ct` differences directly.
 
 ## Phases
 
@@ -135,7 +135,7 @@ Render every fire's entry-price line on the expanded contract chart.
 
 **Acceptance:**
 
-- A chain with 21 fires renders 20 orange lines + 1 purple (last fire is the marker)
+- A chain with 17 fires renders 16 orange lines + 1 purple (last fire is the marker)
 - When `historicalFires` is undefined/null/empty, behavior matches current production (just the purple line)
 - No regression in chart hover tooltip behavior
 

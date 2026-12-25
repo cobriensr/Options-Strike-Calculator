@@ -17,11 +17,11 @@ Two tables hold a ticker's net flow:
 - `ws_net_flow_per_ticker`: one row per websocket tick, `ts` with milliseconds (for example `14:30:00.984`). Written live by uw-stream since 2026-05-04.
 - `net_flow_per_ticker_history`: one REST row per minute, `ts` minute-aligned, `source = 'rest'`. Loaded once a day at 21:25 UTC by `api/cron/fetch-net-flow-history.ts`, so it is empty for today until then.
 
-After the close both tables hold the same day's flow at different resolutions (QQQ 2026-11-13 14:30 to 15:30 UTC: 3,638 WS rows and 60 history rows, both summing to -6,500,000.00 call premium).
+After the close both tables hold the same day's flow at different resolutions (QQQ 2026-11-13 14:30 to 15:30 UTC: 3,638 WS rows and 60 history rows, both summing to -5,800,000.00 call premium).
 
 The series was built as `UNION ALL` of the two tables, `DISTINCT ON (ts)` (WS first), then a running `SUM`. WS `ts` carries milliseconds and history `ts` does not, so `DISTINCT ON (ts)` almost never merges a pair, and the sum counts the day twice.
 
-Evidence: META fire 1073415 (2026-10-29, 16:00:57Z) stores `cum_ncp_at_fire` 40,000,000. WS-only is 19,800,000, history-only is 20,200,000, and the sum is 40,000,000 to the unit. Fifteen sampled repaired fires held 1.98x to 2.03x the WS-only call premium.
+Evidence: META fire 1073415 (2026-10-29, 16:00:57Z) stores `cum_ncp_at_fire` 35,000,000. WS-only is 17,400,000, history-only is 17,600,000, and the sum is 35,000,000 to the unit. Fifteen sampled repaired fires held 1.98x to 2.03x the WS-only call premium.
 
 Two consequences:
 

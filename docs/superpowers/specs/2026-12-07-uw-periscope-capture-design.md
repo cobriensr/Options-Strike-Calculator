@@ -42,12 +42,12 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 - **Parity check passed** (owner screenshots, recorded 2026-12-09):
   - 08:30 CT, 0DTE: all 28 strikes from 7170 to 7305 match the stored 08:30 gamma. The
     signs agree, and the magnitudes agree within pixel-reading precision (e.g. 7260
-    +800 read vs +802.5 stored, 7280 −700 vs −698.5). The scale factor is 1: UW's chart
+    +940 read vs +941.5 stored, 7280 −640 vs −638.7). The scale factor is 1: UW's chart
     and the feed use the same units.
   - 15:00 CT, set to "Expiry All", so only approximate: near spot, where the 0DTE
-    dominates, the bars match the stored 0DTE (7260 gamma ≈ −40,000 vs −40,300; charm
-    ≈ −800M vs −802M). Each dot matches the stored 14:59 value (7260 ≈ −50,000 vs
-    −49,800). UW's minute label is our `snapshot_ts`, and in the UI's 1m mode a dot is
+    dominates, the bars match the stored 0DTE (7260 gamma ≈ −36,000 vs −36,250; charm
+    ≈ −740M vs −738M). Each dot matches the stored 14:59 value (7260 ≈ −46,000 vs
+    −45,800). UW's minute label is our `snapshot_ts`, and in the UI's 1m mode a dot is
     the previous minute.
 - Found in the parity data (one day; check against later sessions):
   - The 08:28, 08:29 and 08:30 boards are identical, and 08:31 is the first that
@@ -58,12 +58,12 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 - Positions (owner's required notes, read from the 08:30 chart). Each strike has two
   bars: their direction is the sign, and their colour is a fixed pair, most likely calls
   (green) and puts (red). Gamma follows the net of the two at every strike read. The
-  ratio gamma ÷ net position is a smooth bell, from 0.25 at 7170 to about 0.70 at
+  ratio gamma ÷ net position is a smooth bell, from 0.20 at 7170 to about 0.60 at
   7240–7255 to 0.35 at 7300. It centres near 7245–7250, not the 7234 open.
   - Net positions can therefore be derived from gamma, given the right spot and an IV
     per strike.
   - The call/put split can't be derived: a call and a put at one strike have the same
-    gamma. At 7205, about +400 calls and −300 puts show only as net +100 and gamma +50.
+    gamma. At 7205, about +520 calls and −340 puts show only as net +180 and gamma +80.
   - The first study's spec decides both the derivation and whether the split matters.
 
 **As built (phase 2, 2026-12-09):**

@@ -30,8 +30,8 @@ those quality filters gets removed from the main list (by the flag) yet
 also excluded from Hot Right Now (by the payload filters) → **vanishes
 from both**.
 
-Concrete: SNDK 1670C fired 20×, peaked **+1,500%** off $1.50, but
-`chain_max_takeit = 0.65` < the 0.70 default floor. The main feed hides
+Concrete: SNDK 1670C fired 18×, peaked **+1,650%** off $1.55, but
+`chain_max_takeit = 0.58` < the 0.70 default floor. The main feed hides
 it; a filtered Hot Right Now would too. The trader wants exactly this
 chain surfaced — the reignition section is the right home for
 "cadence-hot movers the floor hid."

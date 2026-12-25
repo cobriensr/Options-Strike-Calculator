@@ -81,7 +81,7 @@ windows before disqualifying:
   Type 1–4 normally.
 
 Worked example: 2026-04-29 SPXW 7150 had both a call sequence
-(09:35 → 11:55:30) and a put sequence (11:55:30 → 14:30:15). The call
+(09:44 → 11:51:40) and a put sequence (11:51:40 → 14:29:05). The call
 _closed_ at the exact second the put _opened_. That's a roll — the trader
 pivoted from long calls to short puts, both bullish expressions. The
 checklist treats this as a Type 1 (floor declared) via the active put-sell
@@ -163,22 +163,22 @@ checklist in real time would have caught it.
 | Filter                     | Required                         | This print                                                                                                                 | Pass? |
 | -------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----- |
 | Index / ETF                | yes                              | SPXW                                                                                                                       | ✅    |
-| Premium ≥ $5M              | yes                              | $10,500,000                                                                                                                | ✅    |
-| ≥ 85% one-sided            | yes                              | 90% BID                                                                                                                    | ✅    |
+| Premium ≥ $5M              | yes                              | $9,800,000                                                                                                                 | ✅    |
+| ≥ 85% one-sided            | yes                              | 86% BID                                                                                                                    | ✅    |
 | Trade count ≥ 5            | yes                              | 6                                                                                                                          | ✅    |
 | Moneyness ≤ 5%             | yes                              | +0.42% (ITM put — strike > spot)                                                                                           | ✅    |
 | DTE ≤ 14                   | yes                              | 0                                                                                                                          | ✅    |
-| No simultaneous paired leg | required                         | 7150 C closed at 11:55:30 — same second the 7150 P opened — **sequential, not overlapping** = position roll, not synthetic | ✅    |
+| No simultaneous paired leg | required                         | 7150 C closed at 11:51:40 — same second the 7150 P opened — **sequential, not overlapping** = position roll, not synthetic | ✅    |
 | **Classification**         | —                                | **Type 1 (floor declared)** via the active put-sell leg                                                                    | —     |
-| Time modifier              | session extreme required mid-day | 11:55 CT, immediately after the morning low at 11:30                                                                       | ✅    |
+| Time modifier              | session extreme required mid-day | 11:52 CT, immediately after the morning low at 11:27                                                                       | ✅    |
 | **Trade signal**           | —                                | **Long SPX/NQ, target 7150, stop 7113**                                                                                    | —     |
 
 **Pairing detail:**
 
-| Strike | Side  | First trade | Last trade | Trade count | Vol    | Premium     |
-| ------ | ----- | ----------- | ---------- | ----------- | ------ | ----------- |
-| 7150 C | calls | 09:35:10    | 11:55:30   | 8           | 36,000 | $2,400,000  |
-| 7150 P | puts  | 11:55:30    | 14:30:15   | 6           | 12,000 | $10,500,000 |
+| Strike | Side  | First trade | Last trade | Trade count | Vol    | Premium    |
+| ------ | ----- | ----------- | ---------- | ----------- | ------ | ---------- |
+| 7150 C | calls | 09:44:20    | 11:51:40   | 9           | 35,000 | $2,350,000 |
+| 7150 P | puts  | 11:51:40    | 14:29:05   | 6           | 10,500 | $9,800,000 |
 
 The call sequence's last trade and the put sequence's first trade share the
 same timestamp to the second. The trader was long calls in the morning
@@ -189,7 +189,7 @@ qualifies as a Type 1 whale move via the active put-sell leg.
 
 **Trade map that would have resulted:**
 
-- Entry: 11:55 CT at SPX ~7,120 / QQQ ~$658
+- Entry: 11:52 CT at SPX ~7,120 / QQQ ~$658
 - Stop: SPX 7,113 (the morning flush low) — risk 7 points
 - Target: SPX 7,150 (the strike of the sold put) — reward 30 points
 - R:R ≈ 1:4

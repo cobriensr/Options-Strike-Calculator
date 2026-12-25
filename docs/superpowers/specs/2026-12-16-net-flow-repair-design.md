@@ -153,7 +153,7 @@ Only minutes that start before the close label's cutoff are classified. A minute
 Why the test needs the gap and not only the sums:
 
 - **Small differences are normal.** Phase 0a (Q3b) found 1 to 11 minutes per ticker-session where full websocket minutes differ slightly from REST. 0a counted them but didn't establish the cause. Ticks shifted across a minute edge is the likely one, and Phase 0 checks it: an edge shift shows up as adjacent minutes with opposite differences. Those minutes must not count as missed.
-- **Real gaps stand out.** Regular-session gaps on healthy sessions were at most 2 to 5 s (0a Q4, ten sessions). The only gap of 10 s or more was the 33 s feed gap on 12-07, which cost 420k of ncp in one minute.
+- **Real gaps stand out.** Regular-session gaps on healthy sessions were at most 2 to 5 s (0a Q4, ten sessions). The only gap of 10 s or more was the 33 s feed gap on 12-07, which cost 410k of ncp in one minute.
 - **Pre-open is the open risk.** Before 08:30 CT trading is thinner, at about 37 ticks a minute, so 10 s stretches are likely there. In those minutes the sums test does most of the work. Phase 0 bounds this, and Phase 2 measures it live before any write.
 
 ### Repaired value R
@@ -288,7 +288,7 @@ Read-only. It runs the exact live rule on history.
 
 - Run the short-minute rule, neighbors included, with the fetched REST minutes.
 - Compare R with S, where S is:
-  - **before the cutover:** the plain websocket recompute with the pass's grid. The stored rows came from the REST cron, so comparing with them would mix the REST-versus-websocket difference (0a Q2d: medians up to 476k) into every session;
+  - **before the cutover:** the plain websocket recompute with the pass's grid. The stored rows came from the REST cron, so comparing with them would mix the REST-versus-websocket difference (measured in 0a Q2d) into every session;
   - **from the cutover on:** the stored row.
 - Per ticker-session, report:
   - the number of short minutes, split into pre-open (before 08:30 CT), regular and the close minute;
@@ -424,11 +424,11 @@ Gate: at least 5 sessions of Phase 2 reports with no trip on a healthy day, plus
 
 ## Open questions
 
-1. ~~**Owner: how the floor reads.**~~ **Settled 2026-12-17, 00:14 CT: one floor per column** ("yes, use a separate floor per column"). `ncp` is compared against 1% of the day's largest absolute R `ncp`, and `npp` against 1% of its own. On QQQ 12-07 the 33 s gap moved ncp by 420k against an ncp floor of at most 250k, so that day trips and is repaired. A shared floor would have been at least 700k (npp reached 70M), and the day would not have been repaired. Phase 0 still reports both readings, as evidence for the threshold.
+1. ~~**Owner: how the floor reads.**~~ **Settled 2026-12-17, 00:14 CT: one floor per column** ("yes, use a separate floor per column"). `ncp` is compared against 1% of the day's largest absolute R `ncp`, and `npp` against 1% of its own. On QQQ 12-07 the 33 s gap moved ncp by 410k against an ncp floor of at most 320k, so that day trips and is repaired. A shared floor would have been at least 600k (npp reached 60M), and the day would not have been repaired. Phase 0 still reports both readings, as evidence for the threshold.
    - This is not the parent spec's net-flow gate. That gate uses 1% of the largest |ncp| to pick which labels its sign test covers, not as a difference threshold.
 2. **The label whose cutoff falls inside a short minute.** Author's default: the websocket ticks before the cutoff count, and the REST minute counts only from the next label on. No look-ahead, at the cost of understating that one label by at most the missed part of 30 s.
 3. **Log the original value in `flow_data_revisions`.** Author's default: yes, seeded once, on the first change, as P0.7 intends for every rewritten source.
-4. **Email a day whose short minutes stay under the floor.** Author's default: no; metadata only. Under the per-column floor, a gap whose effect stays below 1% of the day's largest value is never repaired and never emailed. For example, on QQQ 12-07 a one-minute crash costing 200k (floor ≤ 250k) would stay low for the rest of the session.
+4. **Email a day whose short minutes stay under the floor.** Author's default: no; metadata only. Under the per-column floor, a gap whose effect stays below 1% of the day's largest value is never repaired and never emailed. For example, on QQQ 12-07 a one-minute crash costing 200k (floor ≤ 320k) would stay low for the rest of the session.
 5. **Sessions between the cutover and ship.** Author's default: Phase 0 lists them; if one has short minutes, the owner decides.
 6. ~~**Owner: a day whose 15:25 CT repair can't run stays wrong.**~~ **Settled 2026-12-17, 00:50 CT: (b), each run also re-checks the previous trading day** ("yes, re-check the previous trading day"). See "Two days per run". The options were:
    - (a) accept it: the owner can press "Run" in Vercel before ET midnight;

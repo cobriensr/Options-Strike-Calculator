@@ -104,21 +104,21 @@ Response:
 │ Opening Flow Signal                          09:37 CT (slice 2) │
 ├─────────────────────────────────────────────────────────────────┤
 │ SPY                                                              │
-│ Bias: CALL 85%  · Top-3: 3/3 calls ✓ · Slice-2: 75% ✓             │
+│ Bias: CALL 92%  · Top-3: 3/3 calls ✓ · Slice-2: 65% ✓             │
 │                                                                  │
 │ ▶ TRADE: BUY SPY 745C 0DTE                                       │
-│   Entry: $1.50 (slice-1 avg)  Volume: 20,000 contracts          │
-│   Stop: −30% ($1.05)   Exit: 10:40 CT (in 1h 03m)               │
+│   Entry: $1.20 (slice-1 avg)  Volume: 21,000 contracts          │
+│   Stop: −30% ($0.84)   Exit: 10:40 CT (in 1h 03m)               │
 │                                                                  │
 │ ▼ Slice 1 tickets (7 qualifying):                                │
-│   745C $3.00M  20,000v  · 744C $2.40M  12,000v  · 746C ...      │
+│   745C $2.52M  21,000v  · 744C $2.10M  12,000v  · 746C ...      │
 ├─────────────────────────────────────────────────────────────────┤
 │ QQQ                                                              │
 │ Bias: CALL 100% · Top-3: 3/3 calls ✓ · Slice-2: 100% ✓            │
 │                                                                  │
 │ ▶ TRADE: BUY QQQ 716C 0DTE                                       │
-│   Entry: $2.50  Volume: 13,000 contracts                         │
-│   Stop: −30% ($1.75)   Exit: 10:40 CT (in 1h 03m)               │
+│   Entry: $2.80  Volume: 11,000 contracts                         │
+│   Stop: −30% ($1.96)   Exit: 10:40 CT (in 1h 03m)               │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
