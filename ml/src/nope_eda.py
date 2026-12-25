@@ -531,6 +531,10 @@ def main() -> None:
             ("q4", q4_cumdelta_vs_move),
             ("q5", q5_magnitude_vs_move),
         )
+        # Each question is a hypothesis test the run asks, declared before the first is
+        # asked, in the order it asks them (owner decision D2, 2026-12-25).
+        for question, _ in questions:
+            run.variant(question)
         for question, ask in questions:
             result = ask(df)
             findings["results"][question] = result

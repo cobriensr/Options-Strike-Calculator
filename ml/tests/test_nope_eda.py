@@ -408,6 +408,9 @@ _QUESTIONS = [
     ("q5", q5_magnitude_vs_move),
 ]
 
+# What the ledger holds for them: a name each and no params.
+_QUESTION_VARIANTS = [{"name": name, "params": {}} for name, _ in _QUESTIONS]
+
 
 class TestSavedFeatureRows:
     """The saved `features` list names every NOPE column, and says which ones no
@@ -488,7 +491,9 @@ class TestSavedFeatureRows:
         assert finish["status"] == "ok"
         assert finish["error"] is None
         assert finish["observed_window"] is None
-        assert finish["variants"] == []
+        # The five questions the run asks, each a hypothesis test (owner decision D2,
+        # 2026-12-25), in the order it asks them.
+        assert finish["variants"] == _QUESTION_VARIANTS
         # The metrics are the findings the run saves, key for key.
         assert set(finish["metrics"]) == set(findings)
         assert set(finish["metrics"]["results"]) == {"q1", "q2", "q3", "q4", "q5"}
@@ -521,6 +526,7 @@ class TestSavedFeatureRows:
         assert finish["status"] == "ok"
         assert finish["observed_window"] is None
         assert finish["attachments"] == []
+        assert finish["variants"] == []  # no question was asked
         assert set(finish["metrics"]) == set(findings)
         assert finish["metrics"]["status"] == "no_data"
 
@@ -542,6 +548,9 @@ class TestSavedFeatureRows:
             "message": "no column to correlate",
         }
         assert finish["metrics"] == {}
+        # The questions are declared before the first is asked, so the record names all five
+        # though Q3 failed and Q4 and Q5 never ran.
+        assert finish["variants"] == _QUESTION_VARIANTS
         # Q1 and Q2 drew their plots before Q3 failed, and those are kept.
         assert {item["name"] for item in finish["attachments"]} == {
             "nope_direction_by_sign.png",
