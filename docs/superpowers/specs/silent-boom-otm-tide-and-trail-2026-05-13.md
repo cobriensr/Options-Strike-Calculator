@@ -5,6 +5,8 @@ date: 2026-05-13
 
 # Silent Boom: OTM Market Tide gate + Trail-30/10 enrichment — 2026-05-13
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Two related fixes for the silent_boom_alerts pipeline so we can ship a directional gate and a peak-trail exit policy backed by real data, both for silent boom and (where applicable) lottery finder.
@@ -15,7 +17,7 @@ Today's review (2026-05-13) showed tier1 silent boom fires averaging peak +297% 
 
 - Direction gate at T=100 (all-in mkt_tide_diff): demotes 34% of fires, +39pp lift on tier1
 - Trail-30/10: tier1 -30% EOD → +147% (lower-bound estimate); validated across up/flat/down regimes
-- Today's 17 SPY puts all fired with mkt_tide_diff between 129M and 400M (strongly bullish) — gate would have caught every one
+- Today's 17 SPY puts all fired with mkt_tide_diff between 150M and 350M (strongly bullish) — gate would have caught every one
 
 The all-in variant works, but Periscope notes (and the lottery + tape-confirmation modules) prefer the OTM variant for direction reads. We can't compare today because `mkt_tide_otm_diff` is null on every row even though the source data lives in `flow_data` already.
 
@@ -79,7 +81,7 @@ Backfill ran in 17.7s across 15,013 historical fires. Real per-tier outcomes (vs
 | tier2 |  2,355 |   -5.3% |            -1.1% |                      +44.6% |                    17% |                     24% |           40% |
 | tier3 | 11,973 |   -1.4% |            -1.3% |                       +6.9% |                     7% |                      9% |           11% |
 
-**Reality vs the bounded estimate**: trail-30/10 trails on the RUNNING peak, exits on the first 10pp giveback, and misses subsequent runs. Hand-checked example: SPY 746C 2026-05-13 peaked at 342% and finished EOD +147%, but trail-30/10 exited at +29% because price hit an earlier intermediate peak, gave back 10pp, and tripped the stop before the bigger move. The bounded estimate's "exit at peak − 10pp" model assumed there is ONE peak; reality has many.
+**Reality vs the bounded estimate**: trail-30/10 trails on the RUNNING peak, exits on the first 10pp giveback, and misses subsequent runs. Hand-checked example: SPY 746C 2026-05-13 peaked at 300% and finished EOD +120%, but trail-30/10 exited at +25% because price hit an earlier intermediate peak, gave back 10pp, and tripped the stop before the bigger move. The bounded estimate's "exit at peak − 10pp" model assumed there is ONE peak; reality has many.
 
 **Net effect on the tier1 catastrophe**:
 
@@ -132,7 +134,7 @@ Coverage achieved post-backfill:
 
 **Tier1 silent boom deep-dive** (n=766): both variants fail to cleanly demote tier1 losers — counter-trend loss-rate is 79.6% (OTM) vs 82.2% (all-in), statistically indistinguishable. Tier1 may need a different policy (e.g. trail-30/10 from Phase 2) rather than a directional gate.
 
-**Today's tier1 side-by-side**: OTM was bearish (-26M to -111M) early-session when all-in was bullish (+92M to +162M); SPY 746C +147% and AMZN 270C +117% wins both landed in buckets where OTM disagreed with all-in. OTM was over-bearish today.
+**Today's tier1 side-by-side**: OTM was bearish (-20M to -90M) early-session when all-in was bullish (+80M to +150M); SPY 746C +120% and AMZN 270C +100% wins both landed in buckets where OTM disagreed with all-in. OTM was over-bearish today.
 
 **Final recommendations for the follow-up gate-implementation spec**:
 

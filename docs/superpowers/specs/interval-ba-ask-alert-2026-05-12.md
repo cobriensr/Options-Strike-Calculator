@@ -5,8 +5,10 @@ date: 2026-05-12
 
 # Interval B/A Ask Alert — SPXW (and SPX) 0DTE
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Created:** 2026-05-12
-**Trigger event:** 12:05-12:10 CT bucket on SPXW 7360c 0DTE printed **71% Interval B/A** on $1.33M premium; root cause was two back-to-back sweep-lit ASK prints at 12:06:23 ($408K @ 888 + $366K @ 796 = $774K in ~1 second). SPX rallied off that bucket.
+**Trigger event:** 12:05-12:10 CT bucket on SPXW 7360c 0DTE printed **75% Interval B/A** on $1.50M premium; root cause was two back-to-back sweep-lit ASK prints at 12:06:00 ($400K @ 900 + $350K @ 800 = $750K in ~1 second). SPX rallied off that bucket.
 
 ## Goal
 
@@ -137,7 +139,7 @@ After 7-10 days of alerts, run a query (one-off `scripts/analyze-interval-ba-edg
 
 | Q                                                         | Default                                                                                        | Where it's settled                 |
 | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------- |
-| Premium floor per alert?                                  | **$250K** (filters retail noise; the validating event was $1.33M so safely above)              | Phase 1 env var, Phase 5 empirical |
+| Premium floor per alert?                                  | **$250K** (filters retail noise; the validating event was $1.50M so safely above)              | Phase 1 env var, Phase 5 empirical |
 | 0DTE only or all SPX/SPXW expiries?                       | **0DTE only** in v1 (per `feedback_periscope_0dte_only`); handler filters `expiry == today_ct` | Phase 1 transform                  |
 | Fire on calls AND puts?                                   | **Yes both** — but distinct chime tones (call = bullish tone, put = bearish tone)              | Phase 4 audio                      |
 | SPX (non-weekly) included?                                | **No in v1**, add in v2 — SPXW covers the 0DTE chain user trades                               | Phase 2 channel reg                |

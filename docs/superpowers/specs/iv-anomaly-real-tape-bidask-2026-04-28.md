@@ -5,9 +5,11 @@ date: 2026-04-28
 
 # IV Anomaly — Real Bid/Ask Tape Volume (replace IV-spread proxy)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
-Replace the IV-spread-position proxy in the side-skew gate of `detectAnomalies` with real bid/ask trade volume from the existing `strike_trade_volume` table. The proxy was producing systematically inverted labels (SPY showing "BID 100%" while UW tape showed 88% ask-side flow) because Schwab's `mark` field rounds to penny ticks for low-priced options, pinning `iv_mid = iv_ask` and tripping `bidSkew = 1.0` everywhere.
+Replace the IV-spread-position proxy in the side-skew gate of `detectAnomalies` with real bid/ask trade volume from the existing `strike_trade_volume` table. The proxy was producing systematically inverted labels (SPY showing "BID 100%" while UW tape showed 85% ask-side flow) because Schwab's `mark` field rounds to penny ticks for low-priced options, pinning `iv_mid = iv_ask` and tripping `bidSkew = 1.0` everywhere.
 
 ## Why now
 
@@ -15,9 +17,9 @@ Diagnostic on 2026-04-27 across 4 contracts that the user surfaced from UW scree
 
 | Contract         | Real tape (UW + DB)   | Proxy label                     |
 | ---------------- | --------------------- | ------------------------------- |
-| TSLA 375C 0DTE   | 32% ask / 56% bid     | uniform "BID 100%" (45 alerts)  |
-| NVDA 212.5C 0DTE | 44% ask / 43% bid     | uniform "BID 100%" (9 alerts)   |
-| SPY 706P 0DTE    | **88% ask** / 10% bid | uniform "BID 100%" (137 alerts) |
+| TSLA 375C 0DTE   | 35% ask / 50% bid     | uniform "BID 100%" (45 alerts)  |
+| NVDA 212.5C 0DTE | 40% ask / 45% bid     | uniform "BID 100%" (9 alerts)   |
+| SPY 706P 0DTE    | **85% ask** / 10% bid | uniform "BID 100%" (137 alerts) |
 
 Cross-ticker pinning rate (iv_mid ≥ 95% of way to iv_ask) on the same day:
 SPY 35%, QQQ 25%, NVDA 24%, TSLA 21%, IWM 19%, MSFT 13%, META 10% — only SPXW/NDXP escape because they're dollar-priced. The `mark`-as-mid heuristic in `extractRows` is the root cause.

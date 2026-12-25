@@ -1,5 +1,7 @@
 # Hot Right Now — floor-blind cadence view + dedup-hole fix
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-29
 **Status:** approved, implementing
 **Decision:** Hot Right Now = cadence-hot, **floor-blind**, relabeled.
@@ -28,8 +30,8 @@ those quality filters gets removed from the main list (by the flag) yet
 also excluded from Hot Right Now (by the payload filters) → **vanishes
 from both**.
 
-Concrete: SNDK 1670C fired 24×, peaked **+1974%** off $1.35, but
-`chain_max_takeit = 0.685` < the 0.70 default floor. The main feed hides
+Concrete: SNDK 1670C fired 20×, peaked **+1,500%** off $1.50, but
+`chain_max_takeit = 0.65` < the 0.70 default floor. The main feed hides
 it; a filtered Hot Right Now would too. The trader wants exactly this
 chain surfaced — the reignition section is the right home for
 "cadence-hot movers the floor hid."

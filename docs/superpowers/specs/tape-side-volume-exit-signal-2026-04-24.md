@@ -5,6 +5,8 @@ date: 2026-04-24
 
 # Tape-Side Volume for Exit-Signal Detection
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Replace the IV-proxy exit signals in `useIVAnomalies` with real UW tape-side
@@ -28,8 +30,8 @@ looks like distribution. Real tape-side data would let us see the actual
 liquidation signature.
 
 The 2026-04-23 fixture (spec `strike-iv-anomaly-detector-2026-04-23.md`,
-"Live validation" section) had a clear tape fingerprint: SPY 705P hit 454K
-vol at 97% ask during accumulation, then ask-side % collapsed to 44% as
+"Live validation" section) had a clear tape fingerprint: SPY 705P hit 400K
+vol at 95% ask during accumulation, then ask-side % collapsed to 40% as
 holders scaled out around 12:00 CT. That collapse is directly observable
 from tape data, invisible from IV alone.
 

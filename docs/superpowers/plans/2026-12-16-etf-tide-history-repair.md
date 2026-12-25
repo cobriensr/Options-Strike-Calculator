@@ -1,5 +1,7 @@
 # ETF tide history repair (2026-12-16)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 Status: rev 3, 2026-12-16. Two adversarial reviews (the cap), and every author finding is settled. **DONE 2026-12-17 02:09 CT: Phases A–D built, pushed and run on production; every check passed (see "As built" under Phases C and D).**
 
 - Rev 1 moved the early start-labelled rows to window-end labels; rev 2 replaces them (decision D1).
@@ -211,7 +213,7 @@ Two tools, one per kind of column.
   - **Derived columns.** `repair-flow-sign --include-drift` applied 2026-11-06 first (1 row), then the rest with `--all` (160 rows: 157 `training_features`, 3 `day_labels`). A new dry run planned 0 rows.
   - **Step 4.** Of 1,712 ETF cells (214 dates × 8 columns), 0 are zero and 0 are NULL.
 - **The backups.** Every backup and plan file is copied to the main checkout at `docs/tmp/etf-tide-repair-2026-12-17/`, because removing the worktree deletes its ignored files.
-- **The look-ahead the labels caused.** Before the repair, the 10:00 ET features held the bucket that STARTS at 10:00. On 02-11, SPY's `ncp_t1` was UW's 10:04 minute, 41,593,672. The repaired value is the 09:59 minute, 42,239,872.
+- **The look-ahead the labels caused.** Before the repair, the 10:00 ET features held the bucket that STARTS at 10:00. On 02-11, SPY's `ncp_t1` was UW's 10:04 minute, 38,000,000. The repaired value is the 09:59 minute, 43,000,000.
 
 **Not here:**
 

@@ -7,6 +7,8 @@ date_added: '2026-04-30'
 version: 3
 ---
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## What Periscope is
 
 The Unusual Whales **Periscope** chart is a per-strike view of dealer (Market Maker) option exposure for a single SPX expiry, typically 0DTE. Periscope renders **horizontal histograms across strikes** — each strike has one bar per panel, and the user can configure which panels are visible. Common configurations:
@@ -16,7 +18,7 @@ The Unusual Whales **Periscope** chart is a per-strike view of dealer (Market Ma
 
 A small candle chart on the left shows SPX intraday price; horizontal dashed lines mark intraday levels. The top control bar shows date, expiry, intraday timeframe (the 10-min slice the bars summarize), DTE, and chart-type controls.
 
-Periscope's huge per-strike $-labeled bars _are_ the levels that move price — a 10K-contract Positions bar at 7240 isn't a region of "support," it's a single strike where dealer flow concentrates and price gets capped or attracted. Use the per-strike resolution; don't smooth it back into "zones."
+Periscope's huge per-strike $-labeled bars _are_ the levels that move price — an 8K-contract Positions bar at 7240 isn't a region of "support," it's a single strike where dealer flow concentrates and price gets capped or attracted. Use the per-strike resolution; don't smooth it back into "zones."
 
 ## Numeric heat maps + injected per-strike values
 
@@ -24,11 +26,11 @@ The user typically provides **Net GEX Heat Map** and **Net Charm Heat Map** scre
 
 ```
 [Heat-map extracted strikes (MM-attributed Net GEX / Net Charm from UW)]
-GEX:  7,275 +977.72  |  7,250 -1,560.05  |  7,260 +625.15  | ...
-Charm: 7,275 +1.45M  |  7,295 -1.37M     |  7,210 +72.5K   | ...
+GEX:  7,275 +800.00  |  7,250 -1,200.00  |  7,260 +500.00  | ...
+Charm: 7,275 +1.20M  |  7,295 -1.00M     |  7,210 +60K     | ...
 ```
 
-**Lean on these injected numbers, not visual estimation.** They are UW's MM-attributed Net GEX / Net Charm — same values shown in the heat-map cells, transcribed exactly. Quote magnitudes directly in the read: _"7,275 = +977 γ ceiling, 7,250 = −1,560 γ acceleration trigger."_
+**Lean on these injected numbers, not visual estimation.** They are UW's MM-attributed Net GEX / Net Charm — same values shown in the heat-map cells, transcribed exactly. Quote magnitudes directly in the read: _"7,275 = +800 γ ceiling, 7,250 = −1,200 γ acceleration trigger."_
 
 **What injection does NOT cover (still read from the chart visually):**
 
@@ -46,7 +48,7 @@ Charm: 7,275 +1.45M  |  7,295 -1.37M     |  7,210 +72.5K   | ...
 
 1. Use the injected heat-map values as the structural map (exact $-magnitudes per strike).
 2. Cross-reference with the Periscope visual for dots (momentum), cone bounds, orange/purple highlights, and far-strike structure outside the heat-map range.
-3. Quote numeric magnitudes in the read (e.g. "7,250 = −1,560 γ"); never "huge red bar."
+3. Quote numeric magnitudes in the read (e.g. "7,250 = −1,200 γ"); never "huge red bar."
 4. Use precise magnitudes for trigger placement and R:R sizing.
 
 When heat-map injection is absent (e.g. pre-trade chart-only mode), fall back to visual estimation and flag the precision loss in the read.
@@ -92,7 +94,7 @@ At 9:31 AM ET, Periscope computes the theoretical 0DTE straddle (nearest ATM cal
 
 **Visual identification matters.** The Cone diagonals look superficially like a TA triangle pattern — they aren't. They're the market's priced-in expected move bounds. Identify the cone before reading anything else, because the bounds frame every other interpretation on the chart. If you see two diagonal yellow dashed lines tapering toward the right, that's the Cone — not a triangle, not a wedge, not a TA pattern.
 
-**Cone width = market's expected daily move.** Half-width (distance from cone midpoint to one bound) ≈ ATM straddle premium. A 71-pt-wide cone on SPX prices in a ±35 pt expected move; a 30-pt-wide cone prices in tight chop.
+**Cone width = market's expected daily move.** Half-width (distance from cone midpoint to one bound) ≈ ATM straddle premium. An 80-pt-wide cone on SPX prices in a ±40 pt expected move; a 30-pt-wide cone prices in tight chop.
 
 **Cone asymmetry is not put/call skew.** The cone this app stores in `cone_levels` (and prints in the Periscope context block) is the ATM strike plus and minus the full straddle (call + put), so it is centered on the strike, not on spot. That describes the stored cone, not necessarily the one drawn on a pasted UW chart. At calculation time the stored center sits a few points from spot, only because the strike grid is coarse. By put-call parity the ATM put minus call mark approximates that offset (strike − spot) to within a couple of points, so an off-center stored cone, or a nonzero `asymmetry_pts`, says where the strike sits against spot and nothing about how richly puts are priced. Don't read a vol view from it. Later in the day, uneven room to the two bounds is spot's drift from the calc-time center.
 
@@ -209,8 +211,8 @@ ITM flips the sign because charm pushes ITM delta _toward_ ±1 (gets more extrem
 Each panel answers a different question per strike:
 
 - **Positions** — "How big is the MM's contract inventory at this strike, in calls and in puts?" Two bars per strike: green = calls, red = puts. Direction is the sign (right of zero = MM long, left = MM short); length = contracts. Read this for _which strikes matter_. It shows inventory that Gamma can hide:
-  - A call and a put at one strike carry the same gamma, so Gamma reflects only the net of the two bars. Calls and puts that offset each other show a large position with little gamma. Example, 2026-12-08 08:30: 7205 held about +433 calls and −303 puts (736 contracts), but gamma was only +68.
-  - A contract's gamma shrinks with distance from spot, so a far strike's large position shows small gamma. Example, same board: 7170 held net −418 contracts but gamma was only −126, about 40% of what the same position carries near spot.
+  - A call and a put at one strike carry the same gamma, so Gamma reflects only the net of the two bars. Calls and puts that offset each other show a large position with little gamma. Example, 2026-12-08 08:30: 7205 held about +400 calls and −300 puts (700 contracts), but gamma was only +50.
+  - A contract's gamma shrinks with distance from spot, so a far strike's large position shows small gamma. Example, same board: 7170 held net −400 contracts but gamma was only −100, about 35% of what the same position carries near spot.
   - Into the close the 0DTE gamma narrows to a few strikes around spot. Positions outside that band show little or no gamma, yet become large gamma quickly if price reaches them.
 - **Gamma** — "How will MM hedging respond to a price move at this strike?" Sign + magnitude per the 4-case primitive. Read this for **support / resistance / acceleration topology**.
 - **Charm** — "How will MM hedging drift just from time passing at this strike?" Read this for **mechanical EoD /ES drift direction**.
@@ -340,33 +342,33 @@ This is the canonical "drift up, get capped at +γ cluster" day.
 **Setup at the open:**
 
 - SPX spot ~7,140 at 9:20–9:30 ET.
-- Levels marked: 7,124.49 (lower yellow dashed), 7,198.69 (upper yellow dashed).
+- Levels marked: 7,120 (lower yellow dashed), 7,200 (upper yellow dashed).
 - 3-panel Periscope: Gamma + Charm + Positions.
 
 **What the chart showed:**
 
-- **~7240** — massive green Positions bar (~10K contracts, the biggest on the chart) + huge green Charm bar (~+7.2M) + mixed Gamma in the immediate cluster (red and green bars near each other 7240–7250).
+- **~7240** — massive green Positions bar (~8K contracts, the biggest on the chart) + huge green Charm bar (~+5M) + mixed Gamma in the immediate cluster (red and green bars near each other 7240–7250).
   - Reading: MM has a major net-long inventory at 7240. The +charm = mechanical /ES buying drift toward 7240 as time decays. The +γ in the surrounding strikes 7220–7250 = once price arrives, suppressive hedging caps it.
 - **~7220** — green Gamma cluster with smaller magnitudes than 7240 but still meaningful.
   - Reading: first soft suppression layer below 7240.
 - **~7160** — small red Gamma.
   - Reading: minor acceleration zone in the path between spot (7140) and the cluster overhead.
-- **~7125–7130** — green Gamma matching the lower yellow line at 7124.49.
-  - Reading: the structural floor for the day. Long stops go just below 7124.
+- **~7120–7125** — green Gamma matching the lower yellow line at 7,120.
+  - Reading: the structural floor for the day. Long stops go just below 7120.
 - **Below 7100** — small red bars on Positions and Gamma.
-  - Reading: no defense on a break of 7124; price would accelerate down.
+  - Reading: no defense on a break of 7120; price would accelerate down.
 
 **Directional thesis from the open chart:**
 
 - **Drift target:** 7240 (charm-driven mechanical buy + biggest position cluster).
 - **Cap:** the +γ cluster at 7220–7250 should suppress price. Full break of 7240 unlikely without absorbing the entire long-position cluster.
-- **Long entry context:** anything trading inside 7140–7160 has a ~15-pt cushion to the 7124 floor.
-- **Stop level for a long:** below 7124.
+- **Long entry context:** anything trading inside 7140–7160 has a ~20-pt cushion to the 7120 floor.
+- **Stop level for a long:** below 7120.
 - **No-trade zone:** stop placement at 7160 (acceleration); skip or widen past it.
 
 **What actually happened:**
 
-Day rallied 7,140 → high ~7,220–7,225 → settled **7,209.01** (+1.01%). The +γ cluster at 7220–7250 capped the move; price didn't break 7240. The 7124 floor was never tested. Settled inside the +γ cluster, just below the strongest node — textbook "drift up, get capped, pin into the cluster."
+Day rallied 7,140 → high ~7,220–7,225 → settled **7,209.01** (+1.01%). The +γ cluster at 7220–7250 capped the move; price didn't break 7240. The 7120 floor was never tested. Settled inside the +γ cluster, just below the strongest node — textbook "drift up, get capped, pin into the cluster."
 
 **The chart called the day cleanly:**
 

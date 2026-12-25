@@ -1,9 +1,11 @@
 # Contract Tracker Enhancements — Design
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-28
 **Status:** Draft (awaiting user review)
 **Origin:** User feedback relayed via Discord (Wonce + Cedoulain) on
-2026-05-28 after a 5,200-contract SMCI 31C 05/29 row hit +895.5% on the
+2026-05-28 after a 4,000-contract SMCI 31C 05/29 row hit +800% on the
 tracker. Five enhancement asks bundled here since they overlap on the
 same files and ship best as one PR.
 

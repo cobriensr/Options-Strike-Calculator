@@ -1,5 +1,7 @@
 # Institutional Program Tracker — Build Spec
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Status:** Design + inline code ready to implement.
 **Date:** 2026-04-23
 **Revised:** 2026-04-23 post-audit — widened scope to cover all 3 mfsl implications
@@ -20,7 +22,7 @@ Plus a **strike-concentration heatmap** showing where institutional money has be
 
 From `docs/0dte-findings.md` Finding 1 + the subsequent deep dive:
 
-- Every trading day, an institutional participant sells 10-32k contract blocks at paired SPXW strikes in the 8000-8200 range (9-month expiry).
+- Every trading day, an institutional participant sells 10-30k contract blocks at paired SPXW strikes in the 8000-8200 range (9-month expiry).
 - The strikes = institutional consensus on the medium-term SPX ceiling.
 - **Strike migration is a regime signal**: ceiling moving up = bullish institutional view. Ceiling pulling in = risk-off.
 - Direction flip (buy-side or put-side) = major regime change.
@@ -972,8 +974,8 @@ describe('fetch-spxw-blocks', () => {
         option_type: 'call',
         expiry: '2026-12-18',
         size: 30000,
-        price: '55.85',
-        premium: '167550000',
+        price: '55.00',
+        premium: '165000000',
         underlying_price: '7044.27',
         upstream_condition_detail: 'mfsl',
         tags: ['ask_side'],

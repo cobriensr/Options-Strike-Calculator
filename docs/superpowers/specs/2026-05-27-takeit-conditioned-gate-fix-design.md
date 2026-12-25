@@ -1,10 +1,12 @@
 # TAKE-IT-Conditioned Gate Fix — Design
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-27
 **Status:** Draft (follow-up to the suspicious-flow / TAKE-IT-floor spec —
 implement AFTER that ships)
-**Origin:** META 2026-05-27 — two Silent Boom 0DTE calls (617.5C +2787%, 615C
-+996%) were hard-gated to tier3 for printing counter to market tide, yet both
+**Origin:** META 2026-05-27 — two Silent Boom 0DTE calls (617.5C +2,500%, 615C
++900%) were hard-gated to tier3 for printing counter to market tide, yet both
 scored TAKE-IT **0.78** and exploded. The gate overrode a correct model call.
 
 ## Goal

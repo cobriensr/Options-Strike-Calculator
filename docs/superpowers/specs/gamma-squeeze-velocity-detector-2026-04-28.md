@@ -5,6 +5,8 @@ date: 2026-04-28
 
 # Gamma Squeeze Velocity Detector
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Detect 0DTE gamma-squeeze setups in the 14 watchlist tickers in real time. The current IV anomaly detector requires asymmetric tape (≥65% one-sided), so it correctly filters out balanced-tape setups like TSLA 375C and NVDA 212.5C 2026-04-27 — both of which were "stupidly profitable" via dealer hedging reflexivity, not informed flow. This new detector keys off **velocity** (rate of change in vol/OI) instead of side concentration, so we catch the gamma-squeeze archetype without contaminating the IV anomaly board.
@@ -15,8 +17,8 @@ Sibling — not replacement — to the IV anomaly detector. Different signal, di
 
 2026-04-27 review case studies:
 
-- TSLA 375C 0DTE: 32% ask / 56% bid (balanced) → IV anomaly detector correctly filtered. Profitable due to spot trending into strike + 31× vol/OI.
-- NVDA 212.5C 0DTE: 44% ask / 43% bid (balanced) → same.
+- TSLA 375C 0DTE: 35% ask / 50% bid (balanced) → IV anomaly detector correctly filtered. Profitable due to spot trending into strike + 30× vol/OI.
+- NVDA 212.5C 0DTE: 40% ask / 45% bid (balanced) → same.
 - GOOGL 350C 0DTE: not on watchlist (now added 2026-04-28).
 
 The detector will catch **vol/OI added in last 15 min ≥ 5×** at strikes near spot — which would have flagged both contracts ~30-60 min before their peak.

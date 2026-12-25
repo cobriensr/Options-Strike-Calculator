@@ -1,5 +1,7 @@
 # Lottery Finder — alerts must never disappear intraday
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-29
 **Status:** approved, implementing
 
@@ -22,10 +24,10 @@ api/lottery-finder.ts:475 and the 3 sibling branches). The default
 Each fire's `takeit_prob` is immutable, but *which* fire is the representative
 changes every time the chain re-fires. So visibility is **non-monotonic**:
 
-- TSLA 435P: `08:30 → 0.71 ✓` visible; `08:35 → 0.667 ✗` → vanished, and every
-  later P fire stayed < 0.70 (down to 0.21). Gone for the day.
+- TSLA 435P: `08:30 → 0.72 ✓` visible; `08:35 → 0.65 ✗` → vanished, and every
+  later P fire stayed < 0.70 (down to 0.20). Gone for the day.
 - TSLA 435C: flickered in/out all day as the latest C fire crossed 0.70
-  (visible 0.70–0.79, gone at 0.682/0.685 at 11:11, 11:16, 11:31, 14:51 …).
+  (visible 0.70–0.80, gone at 0.68/0.69 at 11:10, 11:20, 11:30, 14:50 …).
 
 **Only `takeit_prob` has this bug.** Confirmed during implementation: the
 `minScore` (api/lottery-finder.ts:489 etc.) and `minPremium` (491 etc.) gates

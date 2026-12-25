@@ -5,6 +5,8 @@ date: 2026-05-12
 
 # Interval B/A Web Push — v2 (Phase 4)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Created:** 2026-05-12 (evening, market closed)
 **Parent spec:** [interval-ba-ask-alert-2026-05-12.md](./interval-ba-ask-alert-2026-05-12.md) (Phase 4 was listed there as "Audio cue + Web Push background" — v1 shipped audio + a dormant SW handler; v2 lights up the actual server fan-out).
 
@@ -114,8 +116,8 @@ A previous push_subscriptions table existed (#78) and was dropped in #115 when t
 
 ```python
 {
-  "title": "SPXW 7360C 71% ASK",
-  "body": "$1.33M premium / 5 trades — top: $408K sweep",
+  "title": "SPXW 7360C 75% ASK",
+  "body": "$1.50M premium / 5 trades — top: $400K sweep",
   "tag": "interval-ba-{id}",
   "requireInteraction": severity != "warning",
   "url": "/"  # optional click-to-focus deep link

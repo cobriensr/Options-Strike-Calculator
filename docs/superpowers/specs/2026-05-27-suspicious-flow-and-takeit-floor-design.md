@@ -1,11 +1,13 @@
 # Suspicious-Flow Cluster Badge + TAKE-IT Floor — Design
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-27
 **Status:** Draft v2 (awaiting user review)
 **Origin:** Discord debrief after META news 2026-05-27. Two gated Silent Boom 0DTE
-calls (617.5C +2787%, 615C +996%) were hard-suppressed for printing counter to
+calls (617.5C +2,500%, 615C +900%) were hard-suppressed for printing counter to
 flow/tide yet exploded. Both scored TAKE-IT **0.78**. The aligned, longer-dated
-650C (TAKE-IT 0.17) only did +34%. The model was right; the gate overrode it.
+650C (TAKE-IT 0.17) only did +25%. The model was right; the gate overrode it.
 
 ## Goal
 
@@ -23,7 +25,7 @@ trailing-stop return AND hold-to-EOD, not peak.
 
 1. **No realized edge under any exit.** Cheap-OTM-0DTE-ask cohort is negative
    expectancy under both a trailing stop (mean −4.7%) and hold-to-EOD (mean
-   −24%, median −67%, ~26% near-total-loss). Today's META 617.5C (+5056% EOD)
+   −24%, median −67%, ~26% near-total-loss). Today's META 617.5C (+4,000% EOD)
    was a genuine news-catalyst tail, not the cohort's normal behavior.
    → The badge is a **descriptive attention-flag, not a +EV signal.**
 2. **Single-contract "suspicious flow" is not separable.** The loosened

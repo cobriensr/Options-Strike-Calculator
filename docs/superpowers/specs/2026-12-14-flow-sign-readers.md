@@ -224,7 +224,7 @@ No code. This is run by the main session, daytime, from the main checkout's `ml/
      - the Rule 8 numbers in `SYSTEM_PROMPT_PART1`;
      - the SPX Net Flow 31% "anti-signal" paragraph;
      - the "When SPX Net Flow NCP diverges…" passage;
-     - the `<etf_tide_divergence>` rule's example ("SPY Net Flow NCP +40.2M (bullish) but SPY ETF Tide NCP -94.5M (bearish)") and its "59% directional accuracy" line;
+     - the `<etf_tide_divergence>` rule's example (a bullish SPY Net Flow NCP against a bearish SPY ETF Tide NCP, with its two figures) and its "59% directional accuracy" line;
      - any other that `rg -n "NCP" api/_lib/analyze-prompts.ts` shows.
    - The owner decides what Rule 8 and those passages say. This work does not edit the analyze prompt.
 3. **Publish**, as `docs/superpowers/specs/2026-12-04-ml-pull-hindsight-grade-outputs-design.md` items 15–17 do.

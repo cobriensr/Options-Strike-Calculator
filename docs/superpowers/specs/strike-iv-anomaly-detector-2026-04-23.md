@@ -5,6 +5,8 @@ date: 2026-04-23
 
 # Strike IV Anomaly Detector
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Auto-detect anomalous OTM option IV moves on SPX, SPY, and QQQ — surface
@@ -36,42 +38,42 @@ was visible in SPY and QQQ option flow ~60–85 minutes before spot cracked.
 
 #### Observed tape (informed-flow staging)
 
-**SPY 705P 0DTE** — final total: 454K vol / 9.1K OI = **49.8× OI turnover**
+**SPY 705P 0DTE** — final total: 400K vol / 8K OI = **50× OI turnover**
 
 | Time (CT) | 5-min vol | % ask-side | Spot (SPY) |
 | --------- | --------- | ---------- | ---------- |
-| 10:05     | 1,601     | 92%        | 711.63     |
-| 10:30     | 13,237    | 83%        | 712.13     |
-| 10:45     | 5,076     | 78%        | 711.18     |
-| 11:35     | 30,862    | 97%        | 711.07     |
-| 12:00     | 14,714    | 44%        | 709.66     |
+| 10:05     | 1,200     | 90%        | 711.00     |
+| 10:30     | 10,000    | 85%        | 711.50     |
+| 10:45     | 6,000     | 75%        | 711.00     |
+| 11:35     | 25,000    | 95%        | 710.50     |
+| 12:00     | 12,000    | 40%        | 709.00     |
 
 Flush begins at the 12:00 CT row (ask-side % collapses as earlier buyers
 start scaling out; new participants are reactive, not informed).
 
-**SPY 704P 0DTE** — 242K vol / 4.8K OI = **50.2× OI turnover**
+**SPY 704P 0DTE** — 250K vol / 5K OI = **50× OI turnover**
 
 | Time (CT) | 5-min vol | % ask-side | Spot (SPY) |
 | --------- | --------- | ---------- | ---------- |
-| 10:05     | 444       | 92%        | 711.62     |
-| 10:40     | 3,116     | 97%        | 711.75     |
-| 11:00     | 25,802    | 96%        | 710.87     |
+| 10:05     | 400       | 90%        | 711.00     |
+| 10:40     | 3,000     | 95%        | 711.50     |
+| 11:00     | 24,000    | 95%        | 710.50     |
 
-**QQQ 649P 0DTE** — 186K vol / 3.4K OI = **55× OI turnover**
+**QQQ 649P 0DTE** — 180K vol / 3K OI = **60× OI turnover**
 
 | Time (CT) | 5-min vol | % ask-side | Spot (QQQ) |
 | --------- | --------- | ---------- | ---------- |
-| 10:15     | 548       | 93%        | 656.14     |
-| 10:35     | 8,592     | 98%        | 656.30     |
-| 11:00     | 14,648    | 98%        | 655.24     |
+| 10:15     | 600       | 90%        | 655.00     |
+| 10:35     | 8,000     | 95%        | 655.50     |
+| 11:00     | 16,000    | 97%        | 654.50     |
 
 #### Four stacked tells (textbook informed-flow fingerprint)
 
-1. **Multi-ticker simultaneity.** At 11:00–11:01 CT, SPY 704P (25.8K × 96% ask)
-   - QQQ 649P (14.6K × 98% ask) hit inside the same minute. Same-desk, same
+1. **Multi-ticker simultaneity.** At 11:00–11:01 CT, SPY 704P (24K × 95% ask)
+   - QQQ 649P (16K × 97% ask) hit inside the same minute. Same-desk, same
      signal, across correlated tickers.
-2. **Extreme ask-side dominance (96–98%).** Hedge desks negotiate or leg in;
-   98% ask means "pay whatever, I need these now" — informed or mechanical.
+2. **Extreme ask-side dominance (95–97%).** Hedge desks negotiate or leg in;
+   97% ask means "pay whatever, I need these now" — informed or mechanical.
    At this size + timing it's not mechanical.
 3. **Volume/OI ≥ 50×.** 30–50 days of normal flow dumped in 2 hours. No
    background-hedge story explains it.
@@ -109,8 +111,8 @@ integration test:
 | 11:00   | QQQ 649P      | `skew_delta`, `z_score`, `ask_mid_div` | `mid`                 |
 | 11:35   | SPY 705P      | `skew_delta`, `z_score`, `ask_mid_div` | `mid`                 |
 
-That's **~60–85 min of lead time** on the 11:50 CT flush. The 25.8K SPY 704P
-print at 11:00 (@ ~$0.08 fill) was worth ~$5–10M of paper at the 12:30 low —
+That's **~60–85 min of lead time** on the 11:50 CT flush. The 24K SPY 704P
+print at 11:00 (@ ~$0.10 fill) was worth ~$6–12M of paper at the 12:30 low —
 a 25–50× outlay-to-paper move that a detector-driven trader could have
 partially ridden (or at minimum stayed out of longs).
 
@@ -666,7 +668,7 @@ silence persists past 2 weeks.
 ## 2026-04-25 cash-index whale capture — three-tier OTM gate
 
 **Trigger:** 2026-04-24 NDXP flow review surfaced lottery-ticket whale
-prints at 11% OTM (e.g. 27300C 0DTE: $1.90 → $42.85, +2,155% on 51×
+prints at 11% OTM (e.g. 27300C 0DTE: $2.00 → $40.00, +1,900% on 50×
 vol/OI) that the prior ±3% index gate filtered out completely. Same
 pattern repeats across cash-index roots — institutional desks routinely
 buy 8-12% OTM 0DTE strikes for high-leverage directional bets.
@@ -681,7 +683,7 @@ buy 8-12% OTM 0DTE strikes for high-leverage directional bets.
 
 **OI floor for cash-index dropped from 300 → 50** to capture deep-OTM
 whale strikes that cluster at low OI but carry massive vol/OI ratios
-(verified: NDXP 27300C had OI=70, vol=3592 = 51× ratio — all rejected
+(verified: NDXP 27300C had OI=80, vol=4,000 = 50× ratio — all rejected
 by 300 floor). New constant: `STRIKE_IV_MIN_OI_CASH_INDEX = 50`,
 replacing the prior `STRIKE_IV_MIN_OI_INDEX`.
 

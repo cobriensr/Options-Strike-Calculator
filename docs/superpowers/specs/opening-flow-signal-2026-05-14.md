@@ -5,6 +5,8 @@ date: 2026-05-14
 
 # Opening Flow Signal Widget (V4 Rule + Highest-Volume Strike)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-14
 **Author:** charlesobrien (drafted with Claude)
 **Source rule:** `docs/tmp/spy-opening-flow/FINDINGS_V5_WALKFORWARD.md` (V4 rule, OOS validated) + `docs/tmp/spy-opening-flow/strike_selection_test.py` (highest-volume strike winner)
@@ -102,21 +104,21 @@ Response:
 │ Opening Flow Signal                          09:37 CT (slice 2) │
 ├─────────────────────────────────────────────────────────────────┤
 │ SPY                                                              │
-│ Bias: CALL 81%  · Top-3: 3/3 calls ✓ · Slice-2: 78% ✓             │
+│ Bias: CALL 85%  · Top-3: 3/3 calls ✓ · Slice-2: 75% ✓             │
 │                                                                  │
 │ ▶ TRADE: BUY SPY 745C 0DTE                                       │
-│   Entry: $1.36 (slice-1 avg)  Volume: 24,683 contracts          │
-│   Stop: −30% ($0.95)   Exit: 10:40 CT (in 1h 03m)               │
+│   Entry: $1.50 (slice-1 avg)  Volume: 20,000 contracts          │
+│   Stop: −30% ($1.05)   Exit: 10:40 CT (in 1h 03m)               │
 │                                                                  │
 │ ▼ Slice 1 tickets (7 qualifying):                                │
-│   745C $3.35M  24,683v  · 744C $2.53M  13,554v  · 746C ...      │
+│   745C $3.00M  20,000v  · 744C $2.40M  12,000v  · 746C ...      │
 ├─────────────────────────────────────────────────────────────────┤
 │ QQQ                                                              │
 │ Bias: CALL 100% · Top-3: 3/3 calls ✓ · Slice-2: 100% ✓            │
 │                                                                  │
 │ ▶ TRADE: BUY QQQ 716C 0DTE                                       │
-│   Entry: $2.47  Volume: 13,036 contracts                         │
-│   Stop: −30% ($1.73)   Exit: 10:40 CT (in 1h 03m)               │
+│   Entry: $2.50  Volume: 13,000 contracts                         │
+│   Stop: −30% ($1.75)   Exit: 10:40 CT (in 1h 03m)               │
 └─────────────────────────────────────────────────────────────────┘
 ```
 

@@ -1,5 +1,7 @@
 # Vol Setup / Trigger Panel — 2026-05-21
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Build a single live intraday top-level section that surfaces the three
@@ -17,8 +19,8 @@ WS daemon writing `ws_option_trades`.
 ## Why now
 
 Today's post-mortem (see [docs/tmp/run-up-signal-hunt-2026-05-21-v2.log](../../tmp/run-up-signal-hunt-2026-05-21-v2.log))
-shows the kickoff minute had n=26,716 trades vs ~3K trailing average,
-+$2.36B net cust delta, on top of a 60-min IV crush from 0.209 → 0.196.
+shows the kickoff minute had n=25,000 trades vs ~3K trailing average,
++$2.50B net cust delta, on top of a 60-min IV crush from 0.220 → 0.200.
 None of these are currently surfaced anywhere in the app. Building the
 panel pays back immediately on the next vanna squeeze setup.
 

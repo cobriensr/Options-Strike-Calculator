@@ -1,5 +1,7 @@
 # Market tide against price: a point-in-time study of every tide element
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Status:** draft, 2026-12-12, revised after three adversarial reviews (the most CLAUDE.md allows). Awaiting the owner.
 **Owner request (2026-12-12):** "It feels like we haven't looked at the relationship of all of the elements of market tide vs price … I want to make sure we account for all of the individual data points with questions like does increasing NPP and NPP being greater than NCP even though volume is positive predict price falling or does the slope of (change in volume) better predict price movement than NPP vs NCP changes or does NCP being over X amount correlate with price increase, things like that … Like really wring every little drop of data out of market tide that we can."
 
@@ -28,7 +30,7 @@ No study has checked what happens after one fires.
 - **Sample:** the same 0DTE index |NPP| / |NCP| ratio from `flow_ratio_monitor`, read at 9:05, 10:00 and 11:05 CT on 170–177 days between 2026-01-26 and 2026-11-25.
 - **Result:** none of the study's 21 tests survived BH; the smallest q was 0.24. The one lean was contrarian at 11:05 (ρ +0.15 against the rest of the day), which is worth watching but not established.
 - **Readings above 1.5:** NPP was negative in 8 to 10 of every 10 to 12. Negative NPP means puts sold, which is bullish, so a "bearish" label on a high ratio was mostly wrong.
-- **Small denominator:** the ratio jumps when it is small. On 2026-11-24 it read 2.82 at 9:00, 36.8 at 9:30 (|NCP| about $0.2M) and 1.14 at 10:00.
+- **Small denominator:** the ratio jumps when it is small. On 2026-11-24 it read 2.5 at 9:00, 30 at 9:30 (|NCP| about $0.25M) and 1.5 at 10:00.
 
 That study graded the level at fixed times. This one grades the alert fires, and the sign-blind ratio against signed alternatives.
 
@@ -227,7 +229,7 @@ The sweep (Phase 5) gives every universe every feature it can compute. Each regi
 - "NPP greater than NCP" means the raw value NPP > NCP: the red line sits above the green.
 - The bull spread is B = NCP − NPP.
 
-Example from the owner's 12-11 screenshot at 14:59: NCP +53M and NPP −272M give B = +325M, which is bullish. NV was −224K, which is bearish, so premium and volume disagreed.
+Example from the owner's 12-11 screenshot at 14:59: NCP +40M and NPP −260M give B = +300M, which is bullish. NV was −150K, which is bearish, so premium and volume disagreed.
 
 ### Feature families (per universe; Phase 4's code fixes the full list before any target is read)
 

@@ -5,6 +5,8 @@ date: 2026-05-02
 
 # Lottery Finder — replaces Gamma Squeezes (Velocity)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-02
 **Author:** Session continued from options-flow-analysis backtest
 **Status:** Spec — pending user approval before implementation
@@ -71,7 +73,7 @@ The user is fully aware of these caveats and chose to ship this as a discretiona
   - `realizedHardStop30m(prices, entry, ts_minutes)` — EV-best in backtest
   - `realizedTier50HoldEod(prices, entry, ts_minutes)` — middle ground
   - `peakCeiling(prices, entry)` — diagnostic only
-- [ ] Unit tests: each function tested against fixtures derived from the SNDK 1175C 5/1 fire #4 case (entry $1.30 → peak $14.25). Assert known outputs from `docs/tmp/options-flow-analysis/outputs/p27_policy_grid.csv`.
+- [ ] Unit tests: each function tested against fixtures derived from the SNDK 1175C 5/1 fire #4 case (entry $1.50 → peak $15.00). Assert known outputs from `docs/tmp/options-flow-analysis/outputs/p27_policy_grid.csv`.
 - **Verify:** `npm run test:run -- lottery-finder lottery-exit-policies` all pass
 
 ### Task 1.4 — Cron handler `api/cron/detect-lottery-fires.ts`

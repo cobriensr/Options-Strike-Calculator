@@ -5,6 +5,8 @@ date: 2026-05-03
 
 # Lottery Finder — Per-Fire Net Flow Panel
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Status:** Draft v0.1 (2026-05-03)
 **Owner:** user
 **Depends on:** `lottery-finder-2026-05-02.md` v0.2 (live)
@@ -21,7 +23,7 @@ price decline) without leaving the app.
 
 ## User-observed motivating pattern (TSLA 2026-05-01, 395C)
 
-- 12:45 PM CT → 1:50 PM CT: NCP flatlined 80–85M for ~65 minutes
+- 12:45 PM CT → 1:50 PM CT: NCP flatlined 70–75M for ~65 minutes
 - 1:25 PM CT: spot price started downtrending
 - 1:42 PM CT: contract net volume flipped bullish → bearish, contract
   price collapsed shortly after
@@ -240,8 +242,8 @@ distribution shift before any code that uses the flag for selection.
 
 ## Open questions
 
-1. **NCP "stall" magnitude vs slope** — user described 80-85M absolute
-   range. Should we ALSO surface the magnitude (e.g. 80M is
+1. **NCP "stall" magnitude vs slope** — user described 70-75M absolute
+   range. Should we ALSO surface the magnitude (e.g. 70M is
    institutional-large)? Could be a secondary heuristic: plateau-AT-
    high-magnitude is more meaningful than plateau-at-low-magnitude.
 

@@ -1,5 +1,7 @@
 # Retire Four Websocket-Duplicated UW Crons: Implementation Plan
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Retire `fetch-gex-strike-expiry-etfs`, `fetch-flow-alerts`, `fetch-net-flow` (SPY/QQQ, then SPX if it passes) and `fetch-strike-trade-volume`, with uw-stream rollups keeping `flow_data` and `strike_trade_volume` filled, and fix the websocket ticker-label readers.
@@ -467,8 +469,8 @@ Work in a worktree branch, `worktree-whale-flow-ws`.
       - SPY npp: correlation 0.99302 vs 0.99381.
       - SPY net volume: max 122,312 vs 105,229.
     - Every miss traces to what the history can't see:
-      - Pre-open flow: the history starts at 08:30 CT. On 12-17 the pre-open net call premium was QQQ 3.51M and SPY 4.27M, against at most 2.4M in 0a. The old REST rows carried pre-open flow too.
-      - Bursts between 60 and 90 s after a label: the live row includes them and the per-minute history can't. The largest was SPY +23.6M call premium from 14:46:00 to 14:46:30 CT, checked on Neon.
+      - Pre-open flow: the history starts at 08:30 CT. On 12-17 the pre-open net call premium was QQQ 3.20M and SPY 3.80M, against at most 2.4M in 0a. The old REST rows carried pre-open flow too.
+      - Bursts between 60 and 90 s after a label: the live row includes them and the per-minute history can't. The largest was SPY +18.0M call premium from 14:46:00 to 14:46:30 CT, checked on Neon.
     - Rulings 27 and 38: both sessions pass on everything the reference can see.
     - A fixed allowance doesn't scale with the day's pre-open flow; a later compare should net that out first.
     - Write time: label + 90 s, where the REST cron wrote at about + 89.5 s. Pre-open labels now land from 06:35 CT onward instead of in one batch at 08:31:29.

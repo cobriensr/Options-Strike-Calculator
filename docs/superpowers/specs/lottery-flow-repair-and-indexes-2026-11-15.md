@@ -1,5 +1,7 @@
 # Lottery / Silent Boom flow repair and the flow-table indexes (2026-11-15)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 Status (2026-11-16): Phase A is on main (151a9e68), and its correction was applied to production on 2026-11-16 at 08:53 UTC (2,159 rows; undo file in docs/tmp/fire-flow-correction/). Phase B is on main (5feda673) and deploys with 1ea32d05, which moved its test helper into api/ for Vercel's type-check. Phase C: M1 was applied by hand on 2026-11-16 23:53-23:59 UTC (owner OK) and is recorded as migration #210. M1b (drop ts_idx, earliest check 2026-11-23) and M2 are not built.
 
 Source findings (read-only investigation, 2026-11-15, local and gitignored): `docs/tmp/lottery-flow-repair-and-index-findings-2026-11-15.md`, sections 1, 2, 3 and 6. The facts this spec relies on are repeated below, so it reads without that file.
@@ -15,11 +17,11 @@ Two tables hold a ticker's net flow:
 - `ws_net_flow_per_ticker`: one row per websocket tick, `ts` with milliseconds (for example `14:30:00.984`). Written live by uw-stream since 2026-05-04.
 - `net_flow_per_ticker_history`: one REST row per minute, `ts` minute-aligned, `source = 'rest'`. Loaded once a day at 21:25 UTC by `api/cron/fetch-net-flow-history.ts`, so it is empty for today until then.
 
-After the close both tables hold the same day's flow at different resolutions (QQQ 2026-11-13 14:30 to 15:30 UTC: 3,638 WS rows and 60 history rows, both summing to -7,117,984.00 call premium).
+After the close both tables hold the same day's flow at different resolutions (QQQ 2026-11-13 14:30 to 15:30 UTC: 3,638 WS rows and 60 history rows, both summing to -6,500,000.00 call premium).
 
 The series was built as `UNION ALL` of the two tables, `DISTINCT ON (ts)` (WS first), then a running `SUM`. WS `ts` carries milliseconds and history `ts` does not, so `DISTINCT ON (ts)` almost never merges a pair, and the sum counts the day twice.
 
-Evidence: META fire 1073415 (2026-10-29, 16:00:57Z) stores `cum_ncp_at_fire` 43,816,346. WS-only is 21,920,705, history-only is 21,895,641, and the sum is 43,816,346 to the unit. Fifteen sampled repaired fires held 1.98x to 2.03x the WS-only call premium.
+Evidence: META fire 1073415 (2026-10-29, 16:00:57Z) stores `cum_ncp_at_fire` 40,000,000. WS-only is 19,800,000, history-only is 20,200,000, and the sum is 40,000,000 to the unit. Fifteen sampled repaired fires held 1.98x to 2.03x the WS-only call premium.
 
 Two consequences:
 

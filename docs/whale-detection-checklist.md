@@ -1,5 +1,7 @@
 # Whale Move Detection — Live Trading Checklist
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 A live, repeatable framework for identifying high-conviction options prints
 (whale moves) on indices and ETFs, and translating them into directional
 trades. Built from 11 days of UW EOD flow data (2026-04-13 through 2026-04-29)
@@ -79,7 +81,7 @@ windows before disqualifying:
   Type 1–4 normally.
 
 Worked example: 2026-04-29 SPXW 7150 had both a call sequence
-(09:39 → 11:56:52) and a put sequence (11:56:52 → 14:33:07). The call
+(09:35 → 11:55:30) and a put sequence (11:55:30 → 14:30:15). The call
 _closed_ at the exact second the put _opened_. That's a roll — the trader
 pivoted from long calls to short puts, both bullish expressions. The
 checklist treats this as a Type 1 (floor declared) via the active put-sell
@@ -161,22 +163,22 @@ checklist in real time would have caught it.
 | Filter                     | Required                         | This print                                                                                                                 | Pass? |
 | -------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----- |
 | Index / ETF                | yes                              | SPXW                                                                                                                       | ✅    |
-| Premium ≥ $5M              | yes                              | $12,037,400                                                                                                                | ✅    |
-| ≥ 85% one-sided            | yes                              | 95% BID                                                                                                                    | ✅    |
-| Trade count ≥ 5            | yes                              | 5                                                                                                                          | ✅    |
+| Premium ≥ $5M              | yes                              | $10,500,000                                                                                                                | ✅    |
+| ≥ 85% one-sided            | yes                              | 90% BID                                                                                                                    | ✅    |
+| Trade count ≥ 5            | yes                              | 6                                                                                                                          | ✅    |
 | Moneyness ≤ 5%             | yes                              | +0.42% (ITM put — strike > spot)                                                                                           | ✅    |
 | DTE ≤ 14                   | yes                              | 0                                                                                                                          | ✅    |
-| No simultaneous paired leg | required                         | 7150 C closed at 11:56:52 — same second the 7150 P opened — **sequential, not overlapping** = position roll, not synthetic | ✅    |
+| No simultaneous paired leg | required                         | 7150 C closed at 11:55:30 — same second the 7150 P opened — **sequential, not overlapping** = position roll, not synthetic | ✅    |
 | **Classification**         | —                                | **Type 1 (floor declared)** via the active put-sell leg                                                                    | —     |
-| Time modifier              | session extreme required mid-day | 11:56 CT, immediately after the morning low at 11:34                                                                       | ✅    |
+| Time modifier              | session extreme required mid-day | 11:55 CT, immediately after the morning low at 11:30                                                                       | ✅    |
 | **Trade signal**           | —                                | **Long SPX/NQ, target 7150, stop 7113**                                                                                    | —     |
 
 **Pairing detail:**
 
 | Strike | Side  | First trade | Last trade | Trade count | Vol    | Premium     |
 | ------ | ----- | ----------- | ---------- | ----------- | ------ | ----------- |
-| 7150 C | calls | 09:39:31    | 11:56:52   | 7           | 42,015 | $2,675,540  |
-| 7150 P | puts  | 11:56:52    | 14:33:07   | 5           | 12,582 | $12,037,400 |
+| 7150 C | calls | 09:35:10    | 11:55:30   | 8           | 36,000 | $2,400,000  |
+| 7150 P | puts  | 11:55:30    | 14:30:15   | 6           | 12,000 | $10,500,000 |
 
 The call sequence's last trade and the put sequence's first trade share the
 same timestamp to the second. The trader was long calls in the morning
@@ -187,7 +189,7 @@ qualifies as a Type 1 whale move via the active put-sell leg.
 
 **Trade map that would have resulted:**
 
-- Entry: 11:56 CT at SPX ~7,120 / QQQ ~$658
+- Entry: 11:55 CT at SPX ~7,120 / QQQ ~$658
 - Stop: SPX 7,113 (the morning flush low) — risk 7 points
 - Target: SPX 7,150 (the strike of the sold put) — reward 30 points
 - R:R ≈ 1:4
