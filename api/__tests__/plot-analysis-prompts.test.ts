@@ -2510,7 +2510,11 @@ describe('plot-analysis-prompts.ts', () => {
       ['pin_time_decay', '_move_labels_off_the_line(fig, ax, line, notes)'],
       ['pin_composite', 'n_days = len(dists_always_0)'],
       ['pin_composite', 'f"{avg:.1f} pts"'],
-      ['pin_composite', 'f"+/-10: {w10:.0%}\\nn={n_days}"'],
+      // The composite bar's own third line: the days its rule sent to 1DTE.
+      // The other two bars add an empty string, so they keep two lines.
+      ['pin_composite', 'f"\\n1DTE: {n_to_1dte} of {n_days}"'],
+      ['pin_composite', 'for bar, avg, w10, extra in zip('],
+      ['pin_composite', 'f"+/-10: {w10:.0%}\\nn={n_days}{extra}"'],
     ];
 
     it.each(DRAWN_LABEL_LINES)(
@@ -2600,25 +2604,51 @@ describe('plot-analysis-prompts.ts', () => {
 
     // Plot 3 sends a day to 1DTE when its concentration is BELOW the threshold,
     // so the direction sentence is read against the code, not against the prose.
-    it('pin_analysis.py sends a day to 1DTE when its concentration is below 0.65, the direction the pin_composite guidance states', () => {
+    // The threshold is the one module constant section 8 uses too (2026-12-24,
+    // docs/superpowers/specs/2026-12-24-pin-composite-one-rule.md, D1).
+    it('pin_analysis.py sends a day to 1DTE when its concentration is below COMPOSITE_CONC_THRESHOLD (0.40), the direction the pin_composite guidance states', () => {
       const py = readFileSync(
         resolve(process.cwd(), 'ml/src/pin_analysis.py'),
         'utf8',
       );
 
+      expect(py).toMatch(/^COMPOSITE_CONC_THRESHOLD = 0\.40$/m);
       expect(py).toMatch(
-        /if conc < 0\.65:\s+dists_composite\.append\(dist_1\)\s+composite_w10_list\.append\(dist_1 <= 10\)\s+else:\s+dists_composite\.append\(dist_0\)/,
+        /if conc < COMPOSITE_CONC_THRESHOLD:\s+dists_composite\.append\(dist_1\)\s+composite_w10_list\.append\(dist_1 <= 10\)\s+n_to_1dte \+= 1\s+else:\s+dists_composite\.append\(dist_0\)/,
       );
-      expect(tagText(plotBlock('pin_composite'), 'source_code')).toContain(
-        'if 0DTE gamma concentration < 0.65,',
+      // The excerpt names the constant and its value, and has no other rule.
+      const excerpt = tagText(plotBlock('pin_composite'), 'source_code');
+      expect(excerpt).toContain('COMPOSITE_CONC_THRESHOLD = 0.40');
+      expect(excerpt).toContain(
+        'if 0DTE gamma concentration < COMPOSITE_CONC_THRESHOLD (0.40),',
       );
+      expect(excerpt).not.toContain('0.65');
+    });
+
+    it('the pin_composite description gives the percent of the constant pin_analysis.py uses as its threshold', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const value = /^COMPOSITE_CONC_THRESHOLD = (\d\.\d+)$/m.exec(py)?.[1];
+      expect(value).toBeDefined();
+      const percent = `${Math.round(Number.parseFloat(value ?? '') * 100)}%`;
+      const description = tagText(
+        plotBlock('pin_composite'),
+        'feature_context',
+      );
+
+      expect(description).toContain(
+        `uses 0DTE gamma when concentration >= ${percent}, otherwise switches to 1DTE gamma`,
+      );
+      expect(description).not.toContain('65%');
     });
 
     it('pin_composite guidance says a higher threshold switches more days to 1DTE and rules out advice the other way', () => {
       const g = guidance('pin_composite');
 
       expect(g).toContain(
-        'the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.65 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis',
+        'the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.40 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis',
       );
     });
 
@@ -2951,7 +2981,7 @@ describe('plot-analysis-prompts.ts', () => {
     // pin_time_decay has the checkpoints: each other sentence stays with its
     // own plot.
     it.each([
-      ['a higher threshold than the 0.65 drawn here', 'pin_composite'],
+      ['a higher threshold than the 0.40 drawn here', 'pin_composite'],
       ['on how many days the rule switched to 1DTE', 'pin_composite'],
       ['equal at that precision only', 'pin_composite'],
       ['with no 2:00 PM CT fallback', 'pin_time_decay'],

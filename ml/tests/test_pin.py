@@ -3165,6 +3165,11 @@ def _serve_modes(monkeypatch, days: dict) -> StrikeDataByMode:
         for mode, snapshots in zip(("0dte", "1dte"), by_mode, strict=True):
             for clock, peak, *gamma in snapshots:
                 rows[mode] += _peak_snapshot(day, clock, peak, settlement, *gamma)
+    return _serve_rows(monkeypatch, rows)
+
+
+def _serve_rows(monkeypatch, rows: dict[str, list[dict]]) -> StrikeDataByMode:
+    """Serve made-up rows, by DTE mode, through load_strike_data (see _serve_modes)."""
     frames = {mode: pd.DataFrame(r, columns=_SET_COLUMNS) for mode, r in rows.items()}
     frames["combined"] = pd.concat([frames["0dte"], frames["1dte"]]).sort_values(
         ["date", "timestamp", "strike"], kind="stable", ignore_index=True
@@ -3290,10 +3295,12 @@ class TestTheDaySetIsReadBeforeTheClose:
         [(bars, _)] = drawn["bar"]
         assert list(bars[1]) == pytest.approx([10.0, 15.0, 10.0])
         hit_rates = [a[2] for a, _ in drawn["text"] if a[2].startswith("+/-10")]
+        # No day has gamma spread wide enough to go to 1 DTE: the composite
+        # bar's third line counts none of the six
         assert hit_rates == [
             "+/-10: 100%\nn=6",
             "+/-10: 50%\nn=6",
-            "+/-10: 100%\nn=6",
+            "+/-10: 100%\nn=6\n1DTE: 0 of 6",
         ]
 
     def test_plot_1_gives_a_day_with_no_1dte_snapshot_before_the_close_medium(
@@ -5238,3 +5245,437 @@ class TestSections7And8FollowTheVerdict:
 
         assert f"\n  TAKEAWAY: {first}\n            {_PROX_FINDING[verdict]}.\n" in out
         assert "Stick with" not in out
+
+
+# ── Section 8 and Plot 3 run one rule: a fixed threshold ─────
+#
+# Section 8's strategy detail, summary, tiers and takeaway, and Plot 3's
+# composite bar, send a day to 1 DTE when its 0 DTE gamma concentration is below
+# COMPOSITE_CONC_THRESHOLD. The sweep's best row is picked on the days it is
+# scored on, so it names no rule. Each figure below was worked out by hand.
+
+#: The strikes that hold one unit of gamma each in a snapshot whose top-3 share
+#: is below 100%: ten above 5800 and ten below, 1000 to 1450 pts from it.
+_FAR_STRIKES = tuple(
+    5800.0 + sign * (1000 + 50 * i) for sign in (1, -1) for i in range(10)
+)
+
+
+def _rule_snapshot(
+    day: str, peak: float, settlement: float, conc: float = 1.0, price: float = 5800.0
+) -> list[dict]:
+    """One 2:30 PM CT snapshot on `day` whose top-3 gamma share is `conc`.
+
+    At 1.0 all the gamma is on `peak`, so its prox centroid is `peak`. Below it,
+    `peak` holds the gamma g that makes the top three strikes (it and two of the
+    far strikes) hold g + 2 of the g + 20 in all, (g + 2) / (g + 20) = conc, and
+    each of _FAR_STRIKES holds 1. A far strike weighs 1 / d² with d at least
+    1000, so the far strikes move the prox centroid under 0.01 pt toward 5800.
+    """
+    far = conc < 1.0
+    peak_gamma = (20 * conc - 2) / (1 - conc) if far else 50.0
+    strikes = (peak, *_FAR_STRIKES) if far else (peak,)
+    return [
+        {
+            "date": pd.Timestamp(day),
+            "timestamp": _ct(day, "14:30"),
+            "strike": strike,
+            "price": price,
+            "call_gamma_oi": peak_gamma if strike == peak else 1.0,
+            "put_gamma_oi": 0.0,
+            "call_charm_oi": 0.0,
+            "put_charm_oi": 0.0,
+            "settlement": settlement,
+            "day_open": settlement,
+        }
+        for strike in strikes
+    ]
+
+
+def _serve_rule_days(monkeypatch, days: list[tuple]) -> StrikeDataByMode:
+    """Serve one day for each tuple of `days`, in both modes at 2:30 PM CT.
+
+    The days run from 2026-03-02 and every one settles at 5800. A tuple is the
+    0 DTE concentration, the 0 DTE peak, the 1 DTE peak (all 1 DTE gamma is on
+    it) and, if it is not 5800, the 0 DTE snapshot's price.
+    """
+    dates = [f"{d:%Y-%m-%d}" for d in pd.bdate_range("2026-03-02", periods=len(days))]
+    rows: dict[str, list[dict]] = {"0dte": [], "1dte": []}
+    for date, (conc, peak_0, peak_1, *price) in zip(dates, days, strict=True):
+        rows["0dte"] += _rule_snapshot(date, peak_0, 5800.0, conc, *price)
+        rows["1dte"] += _rule_snapshot(date, peak_1, 5800.0)
+    return _serve_rows(monkeypatch, rows)
+
+
+def _by_miss(days: list[tuple[float, float, float]]) -> list[tuple]:
+    """Days given as (0 DTE concentration, 0 DTE miss, 1 DTE miss) in pts, as
+    _serve_rule_days takes them: each peak sits its miss above the settlement,
+    so each prox centroid misses the settlement by that much, to 0.01 pt."""
+    return [(conc, 5800.0 + miss_0, 5800.0 + miss_1) for conc, miss_0, miss_1 in days]
+
+
+def _section_8(monkeypatch, capsys, days: list[tuple]) -> str:
+    backtest_composite_strategy(
+        _serve_rule_days(monkeypatch, days), price_comparison=_comparison("beats")
+    )
+    return capsys.readouterr().out
+
+
+#: A row of section 8's sweep: threshold, average, ±10, ±20, switch %, vs base, mark.
+_SWEEP = re.compile(
+    r"^ +(\d+)% +([\d.]+) +(\d+)% +(\d+)% +(\d+)% +[+-][\d.]+( ◀)?$", re.M
+)
+#: The composite row of section 8's summary: average, ±10 and ±20.
+_COMPOSITE_ROW = re.compile(
+    r"^  Composite \(conc-gated\) +([\d.]+) +(\d+)% +(\d+)%$", re.M
+)
+
+# (0 DTE concentration, 0 DTE miss, 1 DTE miss), ten days each. A miss is kept off
+# the 10 and 20 pt edges of the hit rates, which the far strikes could tip.
+
+#: Always 0 DTE averages 16.0 pts. At 0.40 days 1 and 2 go to 1 DTE (26 and 3
+#: instead of 22 and 6): 161 / 10 = 16.1. The sweep's lowest row is 0.65, which
+#: also sends the three days at 62% (46 + 58 = 104, 10.4), and nothing above it
+#: sends another. Always 1 DTE averages 10.5.
+_SWEEP_BEST_IS_65 = _by_miss(
+    [
+        (0.30, 22, 26),
+        (0.30, 6, 3),
+        (0.62, 30, 6),
+        (0.62, 30, 6),
+        (0.62, 14, 5),
+        (0.90, 8, 9),
+        (0.90, 12, 15),
+        (0.90, 4, 2),
+        (0.90, 16, 14),
+        (0.90, 18, 19),
+    ]
+)
+#: 1 DTE is never closer on a day that goes to it, so no row beats always 0 DTE
+#: (12.4 pts). At 0.40 days 1 and 2 go to 1 DTE (12 and 27 instead of 6 and 22):
+#: 135 / 10 = 13.5.
+_NO_ROW_BEATS_0DTE = _by_miss(
+    [
+        (0.30, 6, 12),
+        (0.35, 22, 27),
+        (0.50, 8, 9),
+        (0.62, 15, 18),
+        (0.70, 4, 7),
+        (0.78, 12, 13),
+        (0.90, 18, 5),
+        (0.90, 9, 3),
+        (0.90, 16, 17),
+        (0.90, 14, 15),
+    ]
+)
+#: Always 0 DTE averages 17.6. At 0.40 days 1 to 3 go to 1 DTE: 116 / 10 = 11.6,
+#: 6.0 better. The lowest sweep row is 0.65: 69 / 10 = 6.9.
+_GAIN_OVER_HALF_A_POINT = _by_miss(
+    [
+        (0.30, 30, 6),
+        (0.30, 26, 8),
+        (0.30, 22, 4),
+        (0.62, 28, 2),
+        (0.62, 24, 3),
+        (0.90, 8, 9),
+        (0.90, 12, 15),
+        (0.90, 4, 2),
+        (0.90, 16, 14),
+        (0.90, 6, 7),
+    ]
+)
+#: Always 0 DTE averages 15.1. At 0.40 days 1 and 2 go to 1 DTE (19 and 11
+#: instead of 25 and 8): 148 / 10 = 14.8, 0.3 better. The lowest sweep row is
+#: 0.65: 110 / 10 = 11.0.
+_SMALL_GAIN = _by_miss(
+    [
+        (0.30, 25, 19),
+        (0.30, 8, 11),
+        (0.62, 30, 12),
+        (0.62, 28, 8),
+        (0.90, 8, 9),
+        (0.90, 12, 15),
+        (0.90, 4, 2),
+        (0.90, 16, 14),
+        (0.90, 6, 7),
+        (0.90, 14, 17),
+    ]
+)
+
+
+class TestSection8RunsTheFixedThreshold:
+    def test_the_constant_is_40_percent(self):
+        assert pin_analysis.COMPOSITE_CONC_THRESHOLD == 0.40
+
+    def test_the_detail_the_summary_and_the_tiers_run_at_it_not_at_the_sweeps_best(
+        self, monkeypatch, capsys
+    ):
+        out = _section_8(monkeypatch, capsys, _SWEEP_BEST_IS_65)
+        lines = out.splitlines()
+
+        # The sweep still finds 0.65 its lowest row, and says it picked it in-sample
+        sweep = {int(t): (avg, bool(mark)) for t, avg, *_, mark in _SWEEP.findall(out)}
+        assert sweep[40] == ("16.1", False)
+        assert sweep[65] == ("10.4", True)
+        assert {t for t, (_, mark) in sweep.items() if mark} == {65}
+        assert (
+            "  Lowest in-sample average: 65% (avg 10.4 pts), picked on these same days"
+            in lines
+        )
+        # The detail, summary and tiers run at 0.40: two days go to 1 DTE
+        assert "  --- Strategy detail (fixed threshold = 40%) ---" in lines
+        assert "threshold = 65%" not in out
+        regimes = [ln.split()[3] for ln in lines if _DAY_ROW.match(ln)]
+        assert regimes == ["1DTE", "1DTE"] + ["0DTE"] * 8
+        assert _COMPOSITE_ROW.search(out).groups() == ("16.1", "30", "70")
+        assert "  Improvement over baseline: -0.1 pts avg" in lines
+        assert "  Beat baseline on 1/10 days (10%)" in lines
+        # The two days at 62% stay on 0 DTE (30 pts each), as the LOW tier shows
+        assert re.search(r"^ +LOW +n=2 +avg 30\.0 pts, 0% within ±10$", out, re.M)
+
+    def test_the_sweep_header_says_its_rows_are_in_sample(self, monkeypatch, capsys):
+        out = _section_8(monkeypatch, capsys, _SWEEP_BEST_IS_65)
+
+        assert (
+            "  Strategy: if 0 DTE conc < threshold, use 1 DTE; else 0 DTE "
+            "(in-sample: scored on the same days)\n"
+        ) in out
+
+    def test_with_no_row_beating_always_0_dte_the_composite_still_runs_at_it(
+        self, monkeypatch, capsys
+    ):
+        out = _section_8(monkeypatch, capsys, _NO_ROW_BEATS_0DTE)
+        lines = out.splitlines()
+
+        assert "  No threshold beat always 0 DTE on these days." in lines
+        assert "Best threshold" not in out
+        assert "Lowest in-sample average" not in out
+        assert "◀" not in out
+        assert "  --- Strategy detail (fixed threshold = 40%) ---" in lines
+        # Not always 0 DTE's 12.4 / 40% / 90%: days 1 and 2 go to 1 DTE
+        assert _COMPOSITE_ROW.search(out).groups() == ("13.5", "30", "90")
+        assert "  Improvement over baseline: -1.1 pts avg" in lines
+
+    def test_a_takeaway_that_names_a_gain_of_over_half_a_point_names_the_constant(
+        self, monkeypatch, capsys
+    ):
+        out = _section_8(monkeypatch, capsys, _GAIN_OVER_HALF_A_POINT)
+
+        assert (
+            "  Lowest in-sample average: 65% (avg 6.9 pts), picked on these same days"
+            in out.splitlines()
+        )
+        assert "Composite strategy beats always-0-DTE by 6.0 pts." in out
+        assert (
+            "Rule: if 0 DTE concentration < 40%, switch to 1 DTE prox-centroid." in out
+        )
+        assert "< 65%" not in out
+
+    def test_a_takeaway_that_names_a_small_gain_names_the_constant(
+        self, monkeypatch, capsys
+    ):
+        out = _section_8(monkeypatch, capsys, _SMALL_GAIN)
+
+        assert (
+            "  Lowest in-sample average: 65% (avg 11.0 pts), picked on these same days"
+            in out.splitlines()
+        )
+        assert "  Improvement over baseline: +0.3 pts avg" in out.splitlines()
+        assert "Composite strategy is marginally better (+0.3 pts)." in out
+        assert "Tentative rule: switch to 1 DTE when 0 DTE conc < 40%." in out
+        assert "< 65%" not in out
+
+
+class TestSection8CountsTheDaysItSwitched:
+    SWITCH_LINE = re.compile(r"^  Composite switched to 1 DTE on .*$", re.M)
+
+    def test_the_line_follows_the_summary_table_and_comes_before_the_improvement(
+        self, monkeypatch, capsys
+    ):
+        lines = _section_8(monkeypatch, capsys, _SWEEP_BEST_IS_65).splitlines()
+
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("  Composite ("))
+        assert lines[at + 1 : at + 5] == [
+            "",
+            "  Composite switched to 1 DTE on 2 of 10 days (20%).",
+            "  Improvement over baseline: -0.1 pts avg",
+            "  Beat baseline on 1/10 days (10%)",
+        ]
+
+    def test_with_no_day_below_the_threshold_it_counts_none(self, monkeypatch, capsys):
+        # Every day's gamma sits on one strike: concentration 100%
+        backtest_composite_strategy(
+            _serve_modes(monkeypatch, _BEFORE_CLOSE_DAYS),
+            price_comparison=_comparison("beats"),
+        )
+
+        assert (
+            "  Composite switched to 1 DTE on 0 of 6 days (0%)."
+            in capsys.readouterr().out.splitlines()
+        )
+
+    def test_with_every_day_below_the_threshold_it_counts_all(
+        self, monkeypatch, capsys
+    ):
+        days = _by_miss([(0.30, 6, 3)] * 5)
+
+        out = _section_8(monkeypatch, capsys, days)
+
+        assert "  Composite switched to 1 DTE on 5 of 5 days (100%)." in out
+
+    def test_a_day_at_exactly_the_threshold_stays_on_0_dte(self, monkeypatch, capsys):
+        days = _by_miss([(0.39, 6, 3), (0.40, 6, 3), (0.41, 6, 3)] + [(0.30, 6, 3)] * 2)
+        # The second day's share is 0.40 to the last bit: (10 + 1 + 1) / (10 + 20)
+        exactly_at = pd.DataFrame(_rule_snapshot("2026-03-02", 5806.0, 5800.0, 0.40))
+        assert pin_analysis.gamma_concentration(exactly_at) == 0.40
+
+        out = _section_8(monkeypatch, capsys, days)
+
+        assert "  Composite switched to 1 DTE on 3 of 5 days (60%)." in out
+        assert [ln.split()[3] for ln in out.splitlines() if _DAY_ROW.match(ln)] == [
+            "1DTE",
+            "0DTE",
+            "0DTE",
+            "1DTE",
+            "1DTE",
+        ]
+
+
+class TestPlot3ShowsTheSameRule:
+    @staticmethod
+    def _inside_labels(drawn) -> list[str]:
+        return [a[2] for a, _ in drawn["text"] if a[2].startswith("+/-10")]
+
+    def test_the_composite_label_has_a_third_line_and_the_others_have_two(
+        self, monkeypatch, drawn
+    ):
+        strike_data = _serve_rule_days(monkeypatch, _SWEEP_BEST_IS_65)
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        [(bars, _)] = drawn["bar"]
+        assert list(bars[1]) == pytest.approx([16.0, 10.5, 16.1], abs=0.02)
+        assert self._inside_labels(drawn) == [
+            "+/-10: 30%\nn=10",
+            "+/-10: 60%\nn=10",
+            "+/-10: 30%\nn=10\n1DTE: 2 of 10",
+        ]
+
+    def test_with_no_day_below_the_threshold_the_third_line_counts_none(
+        self, monkeypatch, drawn
+    ):
+        strike_data = _serve_modes(monkeypatch, _BEFORE_CLOSE_DAYS)
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        assert self._inside_labels(drawn)[2] == "+/-10: 100%\nn=6\n1DTE: 0 of 6"
+
+    def test_the_bar_and_section_8_give_one_average_one_rate_and_one_count(
+        self, monkeypatch, capsys, drawn
+    ):
+        strike_data = _serve_rule_days(monkeypatch, _SWEEP_BEST_IS_65)
+        backtest_composite_strategy(strike_data, price_comparison=_comparison("beats"))
+        out = capsys.readouterr().out
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        [(bars, _)] = drawn["bar"]
+        avg, w10, _w20 = _COMPOSITE_ROW.search(out).groups()
+        k, n = re.search(r"switched to 1 DTE on (\d+) of (\d+) days", out).groups()
+        assert f"{bars[1][2]:.1f}" == avg
+        assert (
+            self._inside_labels(drawn)[2] == f"+/-10: {w10}%\nn={n}\n1DTE: {k} of {n}"
+        )
+        assert (avg, w10, k, n) == ("16.1", "30", "2", "10")
+
+    def test_a_day_at_exactly_the_threshold_stays_on_0_dte_in_the_bar_too(
+        self, monkeypatch, drawn
+    ):
+        days = _by_miss([(0.39, 6, 3), (0.40, 6, 3), (0.41, 6, 3)] + [(0.30, 6, 3)] * 2)
+        strike_data = _serve_rule_days(monkeypatch, days)
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        assert self._inside_labels(drawn)[2].endswith("\n1DTE: 3 of 5")
+
+
+# ── D4: how far the two centroids sit from the price and from each other ──
+
+#: The header of the three gap lines, which end section 8's "Baselines".
+_GAPS_HEADER = "  Centroid gaps (pts), median / 90th percentile / max:"
+
+#: (concentration, 0 DTE centroid, 1 DTE centroid, 0 DTE snapshot price). The
+#: gap of the 0 DTE centroid to the price, of the 1 DTE centroid to it, and of
+#: the two centroids to each other, in turn, are 10, 4, 6 / 5, 5, 10 / 15, 7
+#: (to the 0 DTE price 5805, not the 1 DTE price 5800), 8 / 12, 4, 8 / 5, 5, 0 /
+#: 30, 10, 20 / 1, 1, 2.
+_GAP_DAYS = [
+    (1.0, 5810.0, 5804.0, 5800.0),
+    (1.0, 5795.0, 5805.0, 5800.0),
+    (1.0, 5820.0, 5812.0, 5805.0),
+    (1.0, 5790.0, 5798.0, 5802.0),
+    (1.0, 5805.0, 5805.0, 5800.0),
+    (1.0, 5830.0, 5810.0, 5800.0),
+    (1.0, 5801.0, 5799.0, 5800.0),
+]
+
+
+def _gap_block(out: str) -> list[str]:
+    lines = out.splitlines()
+    at = lines.index(_GAPS_HEADER)
+    return lines[at + 1 : at + 4]
+
+
+class TestSection8PrintsTheCentroidGaps:
+    def test_each_line_has_the_median_the_90th_percentile_and_the_max(
+        self, monkeypatch, capsys
+    ):
+        out = _section_8(monkeypatch, capsys, _GAP_DAYS)
+
+        # 0 DTE to price, sorted: 1 5 5 10 12 15 30. Median 10; the 90th percentile
+        # is 6 x 0.9 = 5.4 places up: 15 + 0.4 x (30 - 15) = 21. Max 30.
+        # 1 DTE to price: 1 4 4 5 5 7 10. Median 5; 7 + 0.4 x 3 = 8.2; max 10.
+        # Between them: 0 2 6 8 8 10 20. Median 8; 10 + 0.4 x 10 = 14; max 20.
+        assert _gap_block(out) == [
+            "    0 DTE centroid to price: 10.0 / 21.0 / 30.0",
+            "    1 DTE centroid to price: 5.0 / 8.2 / 10.0",
+            "    0 DTE to 1 DTE centroid: 8.0 / 14.0 / 20.0",
+        ]
+
+    def test_they_end_the_baselines_before_the_sweep(self, monkeypatch, capsys):
+        lines = _section_8(monkeypatch, capsys, _GAP_DAYS).splitlines()
+
+        at = lines.index(_GAPS_HEADER)
+        assert lines[at - 2].startswith("  Always 1 DTE prox-centroid:")
+        assert lines[at - 1] == ""
+        assert lines[at + 4 :][:2] == ["", "  --- Concentration threshold sweep ---"]
+        assert lines.index("  --- Baselines ---") < at
+
+    def test_a_day_with_no_price_is_left_out_of_the_two_price_lines_only(
+        self, monkeypatch, capsys
+    ):
+        # Its centroids are 5900 and 5700, 200 apart: only the last line sees it
+        days = [*_GAP_DAYS, (1.0, 5900.0, 5700.0, float("nan"))]
+
+        out = _section_8(monkeypatch, capsys, days)
+
+        # The price lines keep the seven days above. Between the centroids, the
+        # eight sorted: 0 2 6 8 8 10 20 200. Median (8 + 8) / 2 = 8; the 90th
+        # percentile is 7 x 0.9 = 6.3 places up: 20 + 0.3 x (200 - 20) = 74.
+        assert _gap_block(out) == [
+            "    0 DTE centroid to price: 10.0 / 21.0 / 30.0 (n=7)",
+            "    1 DTE centroid to price: 5.0 / 8.2 / 10.0 (n=7)",
+            "    0 DTE to 1 DTE centroid: 8.0 / 74.0 / 200.0",
+        ]
+
+    def test_with_no_priced_day_the_price_lines_say_so(self, monkeypatch, capsys):
+        days = [(1.0, 5810.0 + i, 5804.0, float("nan")) for i in range(5)]
+
+        out = _section_8(monkeypatch, capsys, days)
+
+        assert _gap_block(out) == [
+            "    0 DTE centroid to price: n/a (n=0)",
+            "    1 DTE centroid to price: n/a (n=0)",
+            # 6 7 8 9 10: median 8; 9 + 0.6 x (10 - 9) = 9.6 at 4 x 0.9 = 3.6 places up
+            "    0 DTE to 1 DTE centroid: 8.0 / 9.6 / 10.0",
+        ]

@@ -88,6 +88,15 @@ SNAP_CASCADE = ("14:30", "14:00")
 # quoted "HH:MM" in this file that is not in this tuple.
 SNAPSHOT_TIMES = tuple(sorted({*CHECKPOINTS.values(), *SNAP_CASCADE}))
 
+# The one composite rule, in section 8 (its detail, summary, tiers and takeaway)
+# and in Plot 3's composite bar: a day whose 0 DTE gamma concentration
+# (gamma_concentration, the top-3 strike share) is below this uses the 1 DTE
+# prox-centroid, and any other day the 0 DTE one. It is fixed, not the best row
+# of section 8's threshold sweep: that best is picked on the days it is scored
+# on, and when no row beats always 0 DTE it is no rule at all. 0.40 is the rule
+# the analyze prompt gives the trader (owner decision 2026-12-24).
+COMPOSITE_CONC_THRESHOLD = 0.40
+
 
 # ── Data Loading ─────────────────────────────────────────────
 
@@ -2281,6 +2290,24 @@ def gamma_concentration(snapshot: pd.DataFrame) -> float:
     return float(top3 / total)
 
 
+def _gap_line(label: str, gaps: pd.Series, n_days: int) -> str:
+    """One of section 8's centroid-gap lines: the median, the 90th percentile and
+    the max of `gaps`, in pts to one decimal.
+
+    `gaps` has a NaN for a day it cannot measure. Such a day is left out, and a
+    line over fewer than `n_days` days ends with its own day count, "n/a" when
+    no day is left.
+    """
+    gaps = gaps.dropna()
+    figures = (
+        f"{np.median(gaps):.1f} / {np.percentile(gaps, 90):.1f} / {gaps.max():.1f}"
+        if len(gaps) > 0
+        else "n/a"
+    )
+    n_note = f" (n={len(gaps)})" if len(gaps) < n_days else ""
+    return f"    {label}: {figures}{n_note}"
+
+
 def backtest_composite_strategy(
     strike_data: StrikeDataByMode, *, price_comparison: PriceComparison
 ) -> None:
@@ -2292,9 +2319,14 @@ def backtest_composite_strategy(
 
     Strategy:
       1. Compute 0 DTE gamma concentration (top-3 share)
-      2. HIGH concentration (≥ threshold): trust 0 DTE prox-centroid
-      3. LOW concentration (< threshold): switch to 1 DTE prox-centroid
+      2. HIGH concentration (≥ COMPOSITE_CONC_THRESHOLD): trust 0 DTE prox-centroid
+      3. LOW concentration (< COMPOSITE_CONC_THRESHOLD): switch to 1 DTE
+         prox-centroid
       4. Confidence tiers based on alignment of 0 DTE and 1 DTE centroids
+
+    The threshold is that one fixed constant, the one Plot 3 uses. The sweep of
+    thresholds is printed for comparison and its best row, picked on the days it
+    is scored on, runs nothing.
 
     Compares against baselines:
       A) Always use 0 DTE prox-centroid
@@ -2351,6 +2383,7 @@ def backtest_composite_strategy(
                 "date": date,
                 "settlement": settlement,
                 "conc_0dte": conc,
+                "price_0dte": prof_0["price"],
                 "centroid_0dte": centroid_0,
                 "centroid_1dte": centroid_1,
                 "disagreement": disagreement,
@@ -2385,9 +2418,29 @@ def backtest_composite_strategy(
         f"avg {baseline_1:.1f} pts, {baseline_1_w10:.0%} within ±10"
     )
 
+    # How far each centroid sits from the 0 DTE snapshot's price and from the other
+    # centroid, a check on whether the composite has two close numbers to choose
+    # between. Printed only: nothing stores it and no guidance reads it.
+    price = results["price_0dte"]
+    print("\n  Centroid gaps (pts), median / 90th percentile / max:")
+    print(
+        _gap_line(
+            "0 DTE centroid to price", (results["centroid_0dte"] - price).abs(), n
+        )
+    )
+    print(
+        _gap_line(
+            "1 DTE centroid to price", (results["centroid_1dte"] - price).abs(), n
+        )
+    )
+    print(_gap_line("0 DTE to 1 DTE centroid", results["disagreement"], n))
+
     # ── Sweep concentration thresholds ──
     subsection("Concentration threshold sweep")
-    print("  Strategy: if 0 DTE conc < threshold, use 1 DTE; else 0 DTE\n")
+    print(
+        "  Strategy: if 0 DTE conc < threshold, use 1 DTE; else 0 DTE "
+        "(in-sample: scored on the same days)\n"
+    )
 
     print(
         f"  {'Threshold':>10s} {'Avg Dist':>9s} {'±10':>5s} {'±20':>5s} "
@@ -2395,7 +2448,9 @@ def backtest_composite_strategy(
     )
     print(f"  {'─' * 10} {'─' * 9} {'─' * 5} {'─' * 5} {'─' * 8} {'─' * 8}")
 
-    best_thresh = 0.0
+    # The sweep's lowest row, when one beats always-0-DTE. Only the lines below
+    # read it: the strategy detail, summary and takeaway run the fixed threshold.
+    best_thresh: float | None = None
     best_avg = baseline_0  # must beat always-0-DTE
 
     for thresh in [0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85]:
@@ -2425,10 +2480,16 @@ def backtest_composite_strategy(
             f"{switch_pct:>7.0%} {_signed(delta, 1):>7}{marker}"
         )
 
-    print(f"\n  Best threshold: {best_thresh:.0%} (avg {best_avg:.1f} pts)")
+    if best_thresh is None:
+        print("\n  No threshold beat always 0 DTE on these days.")
+    else:
+        print(
+            f"\n  Lowest in-sample average: {best_thresh:.0%} "
+            f"(avg {best_avg:.1f} pts), picked on these same days"
+        )
 
-    # ── Run best strategy with confidence tiers ──
-    subsection(f"Strategy detail (threshold = {best_thresh:.0%})")
+    # ── Run the fixed-threshold strategy with confidence tiers ──
+    subsection(f"Strategy detail (fixed threshold = {COMPOSITE_CONC_THRESHOLD:.0%})")
 
     CONFIDENCE_TIERS = [
         ("HIGH — aligned", 10),
@@ -2448,15 +2509,17 @@ def backtest_composite_strategy(
     )
 
     strat_dists = []
+    n_to_1dte = 0
     confidence_results = {"HIGH": [], "MEDIUM": [], "LOW": []}
 
     for _, r in results.iterrows():
         date_str = pd.Timestamp(r["date"]).strftime("%Y-%m-%d")
         conc = r["conc_0dte"]
 
-        if conc < best_thresh:
+        if conc < COMPOSITE_CONC_THRESHOLD:
             regime = "1DTE"
             anchor = r["centroid_1dte"]
+            n_to_1dte += 1
         else:
             regime = "0DTE"
             anchor = r["centroid_0dte"]
@@ -2514,7 +2577,11 @@ def backtest_composite_strategy(
         f"{strat_w10:>4.0%} {strat_w20:>4.0%}"
     )
 
-    print(f"\n  Improvement over baseline: {_signed(improvement, 1)} pts avg")
+    print(
+        f"\n  Composite switched to 1 DTE on {n_to_1dte} of {n} days "
+        f"({n_to_1dte / n:.0%})."
+    )
+    print(f"  Improvement over baseline: {_signed(improvement, 1)} pts avg")
     print(f"  Beat baseline on {beat_count}/{n} days ({beat_count / n:.0%})")
 
     # Confidence tier breakdown
@@ -2536,7 +2603,8 @@ def backtest_composite_strategy(
         takeaway(
             f"Composite strategy beats always-0-DTE by "
             f"{improvement:.1f} pts.\n"
-            f"            Rule: if 0 DTE concentration < {best_thresh:.0%}, "
+            "            Rule: if 0 DTE concentration < "
+            f"{COMPOSITE_CONC_THRESHOLD:.0%}, "
             f"switch to 1 DTE prox-centroid.\n"
             "            When 0 DTE and 1 DTE centroids align within 10 pts,"
             " highest confidence."
@@ -2547,7 +2615,7 @@ def backtest_composite_strategy(
             f"({_signed(improvement, 1)} pts).\n"
             "            The signal exists but needs more data to confirm.\n"
             f"            Tentative rule: switch to 1 DTE when "
-            f"0 DTE conc < {best_thresh:.0%}."
+            f"0 DTE conc < {COMPOSITE_CONC_THRESHOLD:.0%}."
         )
     else:
         takeaway(
@@ -2894,6 +2962,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             dists_always_1 = []
             dists_composite = []
             composite_w10_list = []
+            n_to_1dte = 0
 
             for day in common_days:
                 settlement = day.settlement
@@ -2911,13 +2980,11 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                 dists_always_0.append(dist_0)
                 dists_always_1.append(dist_1)
 
-                # Composite: use concentration threshold sweep
-                # (use 0.65 as a reasonable default; the exact best
-                # threshold was computed in backtest but we use a
-                # sensible middle value here)
-                if conc < 0.65:
+                # Composite: the one fixed rule section 8 runs too
+                if conc < COMPOSITE_CONC_THRESHOLD:
                     dists_composite.append(dist_1)
                     composite_w10_list.append(dist_1 <= 10)
+                    n_to_1dte += 1
                 else:
                     dists_composite.append(dist_0)
                     composite_w10_list.append(dist_0 <= 10)
@@ -2954,7 +3021,10 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
 
                 # Value labels on bars; every bar covers the same days
                 n_days = len(dists_always_0)
-                for bar, avg, w10 in zip(bars, avgs, w10_rates):
+                # The composite bar's label adds a line: how many of its days its
+                # rule sent to 1 DTE. The other two bars have no such line.
+                to_1dte = ["", "", f"\n1DTE: {n_to_1dte} of {n_days}"]
+                for bar, avg, w10, extra in zip(bars, avgs, w10_rates, to_1dte):
                     ax.text(
                         bar.get_x() + bar.get_width() / 2,
                         bar.get_height() + 0.5,
@@ -2968,7 +3038,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                     ax.text(
                         bar.get_x() + bar.get_width() / 2,
                         bar.get_height() / 2,
-                        f"+/-10: {w10:.0%}\nn={n_days}",
+                        f"+/-10: {w10:.0%}\nn={n_days}{extra}",
                         ha="center",
                         va="center",
                         fontsize=10,

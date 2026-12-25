@@ -663,7 +663,9 @@ const SRC_PIN_COMPOSITE = String.raw`# Pin composite strategy comparison:
     strategies = ["Always 0DTE", "Always 1DTE",
                   "Composite (conc-gated)"]
 
-    # Composite strategy: if 0DTE gamma concentration < 0.65,
+    COMPOSITE_CONC_THRESHOLD = 0.40
+
+    # Composite strategy: if 0DTE gamma concentration < COMPOSITE_CONC_THRESHOLD (0.40),
     # use 1DTE gamma; otherwise use 0DTE gamma
     # Gamma concentration = top-3 strike share of total |gamma|
 
@@ -674,13 +676,18 @@ const SRC_PIN_COMPOSITE = String.raw`# Pin composite strategy comparison:
     # (each mode is read at 2:30 PM CT, else 2:00 PM CT)
     # Value labels on bars; every bar covers the same days
     n_days = len(dists_always_0)
-    for bar, avg, w10 in zip(bars, avgs, w10_rates):
+    # n_to_1dte counts the days the composite rule sent to 1DTE
+    # (concentration below COMPOSITE_CONC_THRESHOLD). Only the composite
+    # bar's label has this third line
+    to_1dte = ["", "", f"\n1DTE: {n_to_1dte} of {n_days}"]
+    for bar, avg, w10, extra in zip(bars, avgs, w10_rates, to_1dte):
         # Above the bar: its average distance
         ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.5,
                 f"{avg:.1f} pts", ha="center", va="bottom")
-        # Inside the bar: its +/-10 pt hit rate and its day count
+        # Inside the bar: its +/-10 pt hit rate and its day count, and on the
+        # composite bar the days it sent to 1DTE
         ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() / 2,
-                f"+/-10: {w10:.0%}\nn={n_days}", ha="center", va="center")
+                f"+/-10: {w10:.0%}\nn={n_days}{extra}", ha="center", va="center")
 
     ax.set_ylabel("Avg Distance to Settlement (pts)\n(lower is better)")
     ax.set_title("0DTE vs 1DTE vs Composite Strategy")`;
@@ -1127,8 +1134,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'pin_composite',
   SRC_PIN_COMPOSITE,
-  'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 65%, otherwise switches to 1DTE gamma. Each bar prints its average distance above it ("<average> pts") and, inside it, its +/-10 pt hit rate and its day count ("+/-10: <rate>", then "n=<days>"); all three bars cover the same days, so the n is the same on each. Lower bars = better prediction accuracy.',
-  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis; the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.65 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis; neither the chart nor anything stored says on how many days the rule switched to 1DTE, so give no count or share of days for it, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings); each bar prints its average distance to one decimal and its +/-10 pt hit rate as a whole percent, so two bars that print the same value are equal at that precision only, and the chart does not show them equal day by day: do not write that they match, or are identical, on every day, (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset; the n= on each bar is that count, the same on all three. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
+  'Bar chart comparing three pin risk strategies by average distance to settlement: (1) Always use 0DTE gamma (blue), (2) Always use 1DTE gamma (orange), (3) Composite strategy (green) — uses 0DTE gamma when concentration >= 40%, otherwise switches to 1DTE gamma. Each bar prints its average distance above it ("<average> pts") and, inside it, its +/-10 pt hit rate and its day count ("+/-10: <rate>", then "n=<days>"); all three bars cover the same days, so the n is the same on each. Lower bars = better prediction accuracy.',
+  `Focus on: (1) whether the composite strategy outperforms both pure strategies — if so, that suggests the concentration-gated switching rule adds value; say whether a test in the data checks the gap, and if none does, call it a hypothesis; the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.40 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis; neither the chart nor anything stored says on how many days the rule switched to 1DTE, so give no count or share of days for it, (2) the magnitude of improvement — a 2-3 pt improvement in avg distance is meaningful for BWB placement (20-pt wide wings); each bar prints its average distance to one decimal and its +/-10 pt hit rate as a whole percent, so two bars that print the same value are equal at that precision only, and the chart does not show them equal day by day: do not write that they match, or are identical, on every day, (3) whether 1DTE is ever better than 0DTE in aggregate — if so, that suggests late-session gamma dynamics follow tomorrow's expiry more than today's, a hypothesis unless a test in the data checks it, (4) the hit rate comparison — the +/-10 pt hit rates printed in the bars are computed for the chart and not stored, and they cover the days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE, not the days behind the stored pin_accuracy_by_method rates, so do not set the two against each other; no test checks the gaps between the bars, so compare them as rates only, (5) sample size concerns — this comparison requires days with a 2:30 or 2:00 PM CT snapshot in both 0DTE and 1DTE strike data, which may be a subset of the full dataset; the n= on each bar is that count, the same on all three. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(
