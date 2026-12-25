@@ -110,7 +110,7 @@ export { __resetChimesForTests } from '../utils/alert-chime';
 
 // ── Display helpers (exported for the banner component) ────
 
-/** Short alert title — e.g. "SPXW 7360C 71% ASK".
+/** Short alert title — e.g. "SPXW 7360C 79% ASK".
  *
  * Does NOT include the confluence-partner suffix — the in-app banner
  * renders a separate "+SPY" pill so the title-and-pill combo would
@@ -141,7 +141,7 @@ export function formatIntervalBANotificationTitle(
   return `${base} ${suffix}`;
 }
 
-/** Sentence-form alert body — e.g. "$1.33M premium / 5 trades — top: $408K sweep". */
+/** Sentence-form alert body — e.g. "$1.55M premium / 5 trades — top: $560K sweep". */
 export function formatIntervalBABody(alert: IntervalBAAlert): string {
   const premiumK = Math.round(alert.total_premium / 1000);
   const premiumStr =

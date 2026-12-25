@@ -20,14 +20,14 @@ const sample: IntervalBAAlert = {
   expiry: '2026-05-12',
   bucket_start: '2026-05-12T17:05:00.000Z',
   bucket_end: '2026-05-12T17:10:00.000Z',
-  fired_at: '2026-05-12T17:06:24.000Z',
-  ratio_pct: 71.23,
-  ask_premium: 950000,
-  total_premium: 1330000,
+  fired_at: '2026-05-12T17:08:42.000Z',
+  ratio_pct: 79.03,
+  ask_premium: 1225000,
+  total_premium: 1550000,
   trade_count: 5,
-  top_trade_premium: 408480,
-  top_trade_size: 888,
-  top_trade_executed_at: '2026-05-12T17:06:23.000Z',
+  top_trade_premium: 560040,
+  top_trade_size: 780,
+  top_trade_executed_at: '2026-05-12T17:08:41.000Z',
   top_trade_is_sweep: true,
   top_trade_is_floor: false,
   underlying_price: 7355,
@@ -62,9 +62,9 @@ describe('IntervalBAAlertBanner', () => {
       />,
     );
     expect(screen.getByRole('alert')).toBeInTheDocument();
-    expect(screen.getByText('SPXW 7360C 71% ASK')).toBeInTheDocument();
+    expect(screen.getByText('SPXW 7360C 79% ASK')).toBeInTheDocument();
     expect(
-      screen.getByText('$1.33M premium / 5 trades — top: $408K sweep'),
+      screen.getByText('$1.55M premium / 5 trades — top: $560K sweep'),
     ).toBeInTheDocument();
   });
 

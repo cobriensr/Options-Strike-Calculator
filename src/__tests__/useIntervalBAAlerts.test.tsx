@@ -50,14 +50,14 @@ const baseAlert: IntervalBAAlert = {
   expiry: '2026-05-12',
   bucket_start: '2026-05-12T17:05:00.000Z',
   bucket_end: '2026-05-12T17:10:00.000Z',
-  fired_at: '2026-05-12T17:06:24.000Z',
-  ratio_pct: 71.23,
-  ask_premium: 950000,
-  total_premium: 1330000,
+  fired_at: '2026-05-12T17:08:42.000Z',
+  ratio_pct: 79.03,
+  ask_premium: 1225000,
+  total_premium: 1550000,
   trade_count: 5,
-  top_trade_premium: 408480,
-  top_trade_size: 888,
-  top_trade_executed_at: '2026-05-12T17:06:23.000Z',
+  top_trade_premium: 560040,
+  top_trade_size: 780,
+  top_trade_executed_at: '2026-05-12T17:08:41.000Z',
   top_trade_is_sweep: true,
   top_trade_is_floor: false,
   underlying_price: 7355,
@@ -76,18 +76,18 @@ function mockFetchJson(payload: unknown, ok = true): void {
 
 describe('formatIntervalBATitle', () => {
   it('formats ticker + strike + type + ratio rounded to int', () => {
-    expect(formatIntervalBATitle(baseAlert)).toBe('SPXW 7360C 71% ASK');
+    expect(formatIntervalBATitle(baseAlert)).toBe('SPXW 7360C 79% ASK');
   });
 
   it('renders put option_type', () => {
     expect(
       formatIntervalBATitle({ ...baseAlert, option_type: 'P', strike: 7350 }),
-    ).toBe('SPXW 7350P 71% ASK');
+    ).toBe('SPXW 7350P 79% ASK');
   });
 
   it('rounds non-integer strike', () => {
     expect(formatIntervalBATitle({ ...baseAlert, strike: 7355.5 })).toBe(
-      'SPXW 7356C 71% ASK',
+      'SPXW 7356C 79% ASK',
     );
   });
 
@@ -100,14 +100,14 @@ describe('formatIntervalBATitle', () => {
         ...baseAlert,
         confluence_tickers: ['SPY', 'QQQ'],
       }),
-    ).toBe('SPXW 7360C 71% ASK');
+    ).toBe('SPXW 7360C 79% ASK');
   });
 });
 
 describe('formatIntervalBANotificationTitle', () => {
   it('returns the bare title when no confluence partners', () => {
     expect(formatIntervalBANotificationTitle(baseAlert)).toBe(
-      'SPXW 7360C 71% ASK',
+      'SPXW 7360C 79% ASK',
     );
   });
 
@@ -117,7 +117,7 @@ describe('formatIntervalBANotificationTitle', () => {
         ...baseAlert,
         confluence_tickers: ['SPY'],
       }),
-    ).toBe('SPXW 7360C 71% ASK +SPY');
+    ).toBe('SPXW 7360C 79% ASK +SPY');
   });
 
   it('sorts and appends multiple +TICKER suffixes alphabetically', () => {
@@ -127,7 +127,7 @@ describe('formatIntervalBANotificationTitle', () => {
         ...baseAlert,
         confluence_tickers: ['SPY', 'QQQ'],
       }),
-    ).toBe('SPXW 7360C 71% ASK +QQQ +SPY');
+    ).toBe('SPXW 7360C 79% ASK +QQQ +SPY');
   });
 });
 
@@ -136,26 +136,26 @@ describe('formatIntervalBABody', () => {
     expect(
       formatIntervalBABody({
         ...baseAlert,
-        total_premium: 408480,
+        total_premium: 560040,
         trade_count: 1,
-        top_trade_premium: 408480,
-        top_trade_size: 888,
+        top_trade_premium: 560040,
+        top_trade_size: 780,
         top_trade_is_sweep: true,
         top_trade_is_floor: false,
       }),
-    ).toBe('$408K premium / 1 trade — top: $408K sweep');
+    ).toBe('$560K premium / 1 trade — top: $560K sweep');
   });
 
   it('renders >= $1M premium in $X.XXM form', () => {
     expect(
       formatIntervalBABody({
         ...baseAlert,
-        total_premium: 1_330_000,
+        total_premium: 1_550_000,
         trade_count: 5,
-        top_trade_premium: 408_480,
+        top_trade_premium: 560_040,
         top_trade_is_sweep: true,
       }),
-    ).toBe('$1.33M premium / 5 trades — top: $408K sweep');
+    ).toBe('$1.55M premium / 5 trades — top: $560K sweep');
   });
 
   it('omits top-trade clause when fields are null', () => {
@@ -215,14 +215,14 @@ describe('formatIntervalBABody', () => {
     expect(
       formatIntervalBABody({
         ...baseAlert,
-        total_premium: 408_480,
+        total_premium: 560_040,
         trade_count: 1,
-        top_trade_premium: 408_480,
-        top_trade_size: 888,
+        top_trade_premium: 560_040,
+        top_trade_size: 780,
         top_trade_is_sweep: false,
         top_trade_is_floor: false,
       }),
-    ).toBe('$408K premium / 1 trade — top: $408K');
+    ).toBe('$560K premium / 1 trade — top: $560K');
   });
 });
 
@@ -322,7 +322,7 @@ describe('useIntervalBAAlerts', () => {
     const secondCallUrl = (globalThis.fetch as ReturnType<typeof vi.fn>).mock
       .calls[1]?.[0] as string;
     expect(secondCallUrl).toContain('?since=');
-    expect(secondCallUrl).toContain('2026-05-12T17%3A06%3A24.000Z');
+    expect(secondCallUrl).toContain('2026-05-12T17%3A08%3A42.000Z');
 
     unmount();
   });
@@ -718,9 +718,9 @@ describe('useIntervalBAAlerts — feed edges, notifications and guest dismissals
 
     expect(constructed).toHaveLength(1);
     expect(constructed[0]).toEqual({
-      title: 'SPXW 7360C 71% ASK +SPY',
+      title: 'SPXW 7360C 79% ASK +SPY',
       options: {
-        body: '$1.33M premium / 5 trades — top: $408K sweep',
+        body: '$1.55M premium / 5 trades — top: $560K sweep',
         icon: '/icon-192.png',
         tag: 'interval-ba-1',
         requireInteraction: true,
