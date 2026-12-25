@@ -2,7 +2,7 @@
 
 **Goal:** make section 8's printed "Composite (conc-gated)" and Plot 3's composite bar the same strategy, show on how many days it switched to 1DTE, and close the four slips the 2026-12-24 pin write-ups made.
 
-**Status:** DRAFT 2026-12-24, reviewed once (spec-reviewer, opus, ~18:05 CT). Its blocker and should-fix findings are settled in this text; Q1 and Q3 wait on the owner. Follows the owner's "Keep, spec the fix (Recommended)" (2026-12-24, about 17:45 CT) on `2026-12-23-pin-drop-close-readings.md` (its "As run", step 5 and "Found"). Today's three pin write-ups stay live until Phase 2 re-runs them.
+**Status:** APPROVED by the owner 2026-12-24 ~18:35 CT ("Approve (Recommended)"), after one review (spec-reviewer, opus, ~18:05 CT) whose blocker and should-fix findings are settled in this text. Q1 and Q3 answered below. Follows the owner's "Keep, spec the fix (Recommended)" (2026-12-24, about 17:45 CT) on `2026-12-23-pin-drop-close-readings.md` (its "As run", step 5 and "Found"). Today's three pin write-ups stay live until Phase 2 re-runs them.
 
 ## Owner decisions
 
