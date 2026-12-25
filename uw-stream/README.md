@@ -1483,8 +1483,9 @@ without one, `build_passes` leaves it out. A watch that is off logs nothing.
   `held rows` above 0 means the rows are held by a Neon outage, not lost to a
   shape change. Tags `component=rollups`, `alert=rows_stopped` and `source`, so
   workflow 6507899 emails it.
-- **Not covered.** A partial loss, such as a field missing on some rows only:
-  rows keep landing, and this watch sees only that they stopped.
+- **Not covered.** A partial loss, such as a field missing on some rows only, or
+  one gex socket or one ticker going quiet: rows keep landing, and this watch
+  sees only that they all stopped.
 
 ## Environment
 
@@ -2328,11 +2329,13 @@ comment in `marketHours.ts` says so.
   the rollups net-flow pass alarms when the `net_flow` ticks of SPY, QQQ, SPX or
   SPXW go stale during the session (`net_flow_stale`, see Rollups). No other
   ticker is watched. A second exception covers the tables, not the sockets: the
-  rows watches alarm when `ws_gex_strike_expiry` (on `conn2` and `conn3`) or
-  `dark_pool_prints` (on `conn1`) stops getting rows during the session
-  (`rows_stopped`, see Rollups). A socket that goes quiet stops those rows too, so
-  it is caught as a stopped table, once N has passed, without telling which
-  socket.
+  rows watches alarm when `ws_gex_strike_expiry` or `dark_pool_prints` stops
+  getting rows during the session (`rows_stopped`, see Rollups). That catches only
+  a silence that stops every channel of a table. `off_lit_trades` is one channel
+  on `conn1`, so `conn1` going quiet is caught, without saying which socket. The
+  gex channels are split across `conn2` and `conn3` (see the shard table in
+  Architecture): the other socket keeps landing rows, so one gex socket going
+  quiet, or one ticker's channel going quiet, is not caught.
 - A feed that stops outside the trade window.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with

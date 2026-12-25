@@ -4105,14 +4105,23 @@ async def test_two_tables_stopped_by_one_outage_each_get_an_event(start_clock, f
     ]
 
 
+@pytest.mark.parametrize(
+    "minutes_before_start",
+    [None, 2],
+    ids=["no-write-clock", "write-stamped-before-the-start"],
+)
 async def test_rows_watch_after_a_restart_fires_at_start_plus_n_with_no_write(
-    start_clock, fresh, events
+    start_clock, fresh, events, service_log_records, minutes_before_start
 ):
-    # A crash-restart mid-session: the new handler has no write clock. A write from before the
-    # restart does not count, and one that never comes fires at start + N.
+    # A crash-restart mid-session: the new handler has no write clock (None). A write clock
+    # stamped before the watch started does not count either, since the clock is the later of
+    # the two. With no write after the start, the event fires at start + N.
     start_clock(_ct(14, 10))
     source = _dark_pool_source()
-    assert source.handler.last_written_at is None
+    if minutes_before_start is None:
+        assert source.handler.last_written_at is None
+    else:
+        source.handler.last_written_at = _ct(14, 10) - timedelta(minutes=minutes_before_start)
     watch = _rows_pass(source)
 
     await watch.run(_ct(14, 10))
@@ -4123,6 +4132,12 @@ async def test_rows_watch_after_a_restart_fires_at_start_plus_n_with_no_write(
 
     ((_template, kwargs),) = events
     assert kwargs["params"][2] == _ct(14, 10).isoformat()  # the start
+
+    await watch.run(_ct(14, 10, 7))
+    await watch.run(_ct(14, 10, 30))
+    # The same outage: no write landed, so nothing re-armed and no second event went out.
+    assert len(events) == 1
+    assert [r for r in service_log_records if r.getMessage() == "rows resumed"] == []
 
 
 async def test_rows_watch_after_a_restart_is_quiet_while_rows_land(start_clock, fresh, events):
@@ -4299,6 +4314,18 @@ def test_a_per_outage_rows_watch_needs_a_rows_source():
             n_s=300,
             mark=lambda: None,
             per_outage=True,
+        )
+
+
+def test_a_once_per_session_rows_watch_is_the_flow_alerts_watch():
+    # Its message template names flow-alerts, so another source would send a wrong message.
+    with pytest.raises(ValueError, match="flow-alerts"):
+        rollups._RowsWatch(
+            source=_DARK_POOL,
+            alarm="flow_alerts_silent",
+            n_s=300,
+            mark=lambda: None,
+            per_outage=False,
         )
 
 

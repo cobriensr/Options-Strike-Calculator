@@ -63,7 +63,7 @@ from sentry_setup import capture_message
 from state import state
 
 if TYPE_CHECKING:
-    # Only the dataclass annotation below names it, so nothing here imports the handlers.
+    # Only annotations name it, so nothing here imports the handlers at run time.
     from handlers.base import Handler
 
 # A pass that is active, and has gone longer than this without a success, is stuck.
@@ -134,7 +134,7 @@ def build_passes(
     passes: list[RollupPass] = []
     if flow_alerts_mark is not None:
         watch = _RowsWatch(
-            source="flow-alerts",
+            source=_FLOW_ALERTS_SOURCE,
             alarm="flow_alerts_silent",
             n_s=FLOW_ALERTS_SILENT_S,
             mark=flow_alerts_mark,
@@ -190,6 +190,23 @@ def _next_minute(now: datetime) -> datetime:
     return now.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
+def _send_alarm(alarm: str, source: str, template: str, *params: object) -> None:
+    """Send one rollup alarm to Sentry: a warning with the routing tags.
+
+    ``component=rollups`` is what routes the event to the owner's email (Sentry workflow
+    6507899, which emails every event), so every alarm here is sent through this one call.
+    ``template`` is a ``%``-style message and ``params`` its arguments, sent apart so Sentry
+    groups every event of one template into one issue, whatever the arguments. The tags
+    ``alert`` and ``source`` do not change the grouping, which follows the template.
+    """
+    capture_message(
+        template,
+        level="warning",
+        tags={"component": "rollups", "alert": alarm, "source": source},
+        params=params,
+    )
+
+
 def fire_once(alarm: str, source: str, session: date, template: str, *params: object) -> None:
     """Send a Sentry warning at most once per ``(alarm, source, session)``.
 
@@ -212,12 +229,7 @@ def fire_once(alarm: str, source: str, session: date, template: str, *params: ob
     oldest_kept = _today_et(datetime.now(UTC)) - timedelta(days=_FIRED_KEEP_DAYS)
     _fired.difference_update({k for k in _fired if k[2] < oldest_kept})
     _fired.add(key)
-    capture_message(
-        template,
-        level="warning",
-        tags={"component": "rollups", "alert": alarm, "source": source},
-        params=params,
-    )
+    _send_alarm(alarm, source, template, *params)
 
 
 def _error_fields(exc: Exception) -> dict[str, str]:
@@ -1456,6 +1468,7 @@ ROWS_STOPPED_S: Mapping[str, int] = {"off_lit_trades": 300, "gex_strike_expiry":
 # ``column_empty``: a Neon slowdown that stops one table must not send an email a minute.
 ROWS_ALERT_FLOOR_S = 300
 
+_FLOW_ALERTS_SOURCE = "flow-alerts"
 _FLOW_ALERTS_SILENT_TEMPLATE = (
     "flow-alerts has written no row for over %d s (newest write, or the start: %s)"
 )
@@ -1469,9 +1482,10 @@ _ROWS_STOPPED_TEMPLATE = (
 class RowsSource:
     """A table a rows watch covers: the handler that writes it, and the channels it serves.
 
-    Both are read live: ``handler.last_written_at`` and the handler's held rows when the
-    watch runs, ``ChannelMetrics.last_message_ts`` of each channel when it fires. ``channels``
-    is every channel that maps to this handler (``main._row_sources`` sorts them).
+    Both are read live. ``handler.last_written_at`` is read on every run of the watch. The
+    handler's ``held_rows`` (``state.handler(handler.name)``) and each channel's
+    ``ChannelMetrics.last_message_ts`` are read only when an event fires. ``channels`` is
+    every channel that maps to this handler (``main._row_sources`` sorts them).
     """
 
     handler: Handler
@@ -1529,6 +1543,9 @@ class _RowsWatch:
             raise ValueError(
                 "a per-outage rows watch needs a rows_source (its handler and channels)"
             )
+        if not per_outage and source != _FLOW_ALERTS_SOURCE:
+            # The once-per-session message names flow-alerts in its template.
+            raise ValueError(f"a once-per-session rows watch is the {_FLOW_ALERTS_SOURCE} watch")
         self._source = source
         self._alarm = alarm
         self._n_s = n_s
@@ -1614,12 +1631,7 @@ class _RowsWatch:
         )
         self._fired_on = since
         self.last_event_at = now
-        capture_message(
-            _ROWS_STOPPED_TEMPLATE,
-            level="warning",
-            tags={"component": "rollups", "alert": self._alarm, "source": self._source},
-            params=params,
-        )
+        _send_alarm(self._alarm, self._source, _ROWS_STOPPED_TEMPLATE, *params)
 
     def _frame_age(self, now: datetime) -> str:
         """How old the newest frame on the source's channels is, as the alarm message says it.
