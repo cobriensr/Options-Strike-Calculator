@@ -4,6 +4,8 @@
 
 **Status:** APPROVED by the owner 2026-12-24 ~18:35 CT ("Approve (Recommended)"), after one review (spec-reviewer, opus, ~18:05 CT) whose blocker and should-fix findings are settled in this text. Q1 and Q3 answered below. Follows the owner's "Keep, spec the fix (Recommended)" (2026-12-24, about 17:45 CT) on `2026-12-23-pin-drop-close-readings.md` (its "As run", step 5 and "Found"). Today's three pin write-ups stay live until Phase 2 re-runs them.
 
+**Phase 1 LIVE 2026-12-24** (pushed `c90641acd..fa4dcb149` at ~22:58 CT, Vercel ~23:21 CT; final-review fixes live 12-25 ~01:53 CT through `efd306389`). **Phase 2 RUN 2026-12-25 05:07–15:10 CT** (see "As run").
+
 ## Owner decisions
 
 - **Q1, 2026-12-24 ~18:15 CT: "40% (Recommended)".** `COMPOSITE_CONC_THRESHOLD = 0.40` for section 8 and Plot 3.
@@ -125,6 +127,31 @@ Conf never moves: it comes only from the 0DTE–1DTE disagreement. The always-0D
    - anchor advice under `no_better`;
    - "real", "significant" or "proven" said of a step between checkpoints.
 4. Record an "As run" note here and a ledger entry.
+
+### As built (2026-12-24)
+
+Commits: Task 1 `9743b6e88` (`pin_analysis.py`, byte-identical to the owner-approved `057a48053`), `ddb3f34ed` (goldens) and `579a00f65`; Task 2 `49150b782` and `fa4dcb149`; final-review fixes `5ee519d18` and `efd306389`. Corrections to the text above, settled in the task and final reviews:
+
+- **Task 1 / Task 2 split:** the three phrases that state the composite's threshold (in the `pin_composite` description and item (1)) went with Task 1's code, so each commit stayed true.
+- **D4:** the median and 90th percentile are `np.median` and `np.percentile(x, 90)` (numpy's default linear method). A gap line with no day to measure prints `n/a (n=0)`.
+- **D5, rule (a):** a share of days may also come from "a count the chart labels ("k of n")", so the `1DTE: k of n` line is a lawful source.
+- **Drift tests:** Task 2 added one pinning `pin_analysis.py`'s `mean_diff` and `hl_estimate` lines and `np.triu_indices(n)`; the DRIFT RISK header lists the seven pin drift checks.
+- **`api/bwb-anchor.ts`** uses the same rule (`concentration < 0.4 && has1dte`). No test ties it to `COMPOSITE_CONC_THRESHOLD`: that couples a live trade-math constant, so it is the owner's call.
+
+### As run (2026-12-25)
+
+- **Live check (05:04 CT):** `efd306389` is in `origin/main`; its CI passed and Vercel Production finished ~01:53 CT.
+- **Step 1 (05:07–05:10 CT):** the cache fill fetched 1 day (12-24, 728 contracts; 217 cached). `pin_analysis --plot` exited 0 in 140 s, peak 1.3 GB. Every check passed:
+  - section 8's detail header reads "fixed threshold = 40%"; the sweep still prints, then "No threshold beat always 0 DTE on these days.";
+  - the switch line reads "Composite switched to 1 DTE on 29 of 125 days (23%).";
+  - the composite row (10.3 pts, 64% within ±10) equals the Plot 3 bar (10.3 pts, "+/-10: 64%", "n=125", "1DTE: 29 of 125");
+  - D4: 0 DTE centroid to price 0.2 / 0.7 / 2.9 pts (median / p90 / max), 1 DTE centroid to price 0.3 / 2.4 / 9.2, 0 DTE to 1 DTE centroid 0.4 / 1.9 / 9.3.
+  - No stored figure moved: `findings.json` changed only `generated_at`. 12-24 has a T-4hr snapshot only, so it joins no 2:30 PM figure.
+- **Step 2 (05:17 CT):** `2f3892ff5` (findings and `pin_composite.png`; the other two charts were byte-identical), pushed `828853cee..2f3892ff5`. The upload matched at the origin and through `/api/ml/plot-image` (the composite's endpoint copy on the second read).
+- **Step 3 (14:17–15:10 CT):** the write-up call waited about 9 hours before it ran, and the script refused at 14:17 CT, outside its 05:00–08:30 CT window. It was re-windowed to 14:15–17:45 CT: the 08:30–15:00 CT bar is for the UW cache fill only, and the window note above allows any time in 05:00–18:00 CT with no day to fill. `pin_settlement` and `pin_time_decay` ran at 14:25 CT; `pin_composite` failed once on malformed model JSON and passed on a single retry at 15:02 CT. All 72 flagged sentences were read:
+  - `pin_composite` passes, the four new flags included. It quotes "29 of 125 days (23%)" from the 1DTE line, doesn't mention the Hodges–Lehmann figure, advises neither keeping the centroid nor switching under `no_better`, and calls the gaps between the bars untested. The 12-24 write-up's three slips are gone.
+  - `pin_time_decay` passes the new flags: "No test in the data checks whether any between-checkpoint drop is statistically real". Minor slips: it names "the analysis guidance" (rule (c)); it asks for a pipeline check on the T-4hr day (145 vs 144), which is 12-24's half day; it reads "most days settle closer than the average" off the median, not a stored rate (rule (a)); and it says the two anchors "performed equivalently".
+  - `pin_settlement` passes the new flags but has one factual error, verified by a read-only check: it calls the −78-pt outlier "centroid above settlement". Plot 1 draws `error = prox_pred - settlement`, and that day (12-09) had the centroid at 7180, below the 7257.4 settlement. Its "large errors skew toward anchoring too high" rests on that reversed outlier, although the other large misses (+41, +38.5, +35, +30) do lean high. The 12-24 write-up made the same sign error: the description gives the x-axis only as "signed pts from settlement". Minor slips: "the guidance notes" (rule (c)); a date range, 02-11 to 12-18, taken from `findings.dataset` rather than the chart's days; "perform equivalently"; and a conditional switch to `charm_centroid` "if it clears p<0.05 with a no-better-or-better verdict".
 
 ## Data dependencies
 
