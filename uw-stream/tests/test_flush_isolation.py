@@ -1304,6 +1304,36 @@ async def test_write_clock_moves_on_a_split_that_landed_rows(
     assert_the_same_rows(calls[0], [rows[seq] for seq in landed])
 
 
+class _Columned(_Rows):
+    """Opted in, and watching the value in place 1 of its row, as gex watches ``call_gamma_oi``."""
+
+    watched_columns = (("call_gamma_oi", 1),)
+
+
+@pytest.mark.parametrize(
+    ("carrying", "moved"),
+    [
+        pytest.param({0, 1, 2, 3, 4, 6, 7}, True, id="the-rest-carry-a-value"),
+        pytest.param({5}, False, id="only-the-dropped-row-carries-one"),
+    ],
+)
+async def test_mark_written_moves_a_column_clock_from_a_split_s_landed_rows(
+    reports, wall, carrying, moved
+):
+    """One bad row in 8: a column the dropped row alone carries a value in stays empty, and
+    one the rest carry is filled. A split that left the column clocks alone would have
+    ``column_empty`` name every watched column of a table whose good rows have values."""
+    h = _Columned()
+    h.bad = {5}
+    rows = [(seq, 1 if seq in carrying else None) for seq in range(8)]
+
+    await h._safe_flush(rows)
+
+    assert h.written == [0, 1, 2, 3, 4, 6, 7]  # row 5 was dropped
+    assert h.last_written_at == _WRITTEN_AT
+    assert h.column_filled_at == {"call_gamma_oi": _WRITTEN_AT if moved else None}
+
+
 @pytest.mark.parametrize("stop", ["all-dropped", "all-unresolved"])
 async def test_write_clock_stays_on_a_split_that_landed_nothing(reports, wall, monkeypatch, stop):
     h = _Rows()

@@ -36,6 +36,7 @@ from conftest import (
     largest_in_numeric_column,
     past_the_numeric_column,
 )
+from handlers.base import Handler
 from handlers.flow_alerts import (
     _COLUMNS,
     FlowAlertsHandler,
@@ -761,6 +762,91 @@ async def test_a_flush_that_raises_leaves_the_stamp_alone(
 
     capture.assert_called_once()
     assert handler.last_written_at == before
+
+
+# ----------------------------------------------------------------------
+# column_filled_at: for each column a handler names in ``watched_columns``, the time a landed
+# write last carried a value in it. ``_mark_written`` moves it beside the write clock, and the
+# rollups' empty-column check reads it.
+# ----------------------------------------------------------------------
+
+
+class _Watching(Handler):
+    """A handler watching two columns, at places 1 and 2 of its row tuple."""
+
+    watched_columns = (("alpha", 1), ("beta", 2))
+
+    def _transform(self, payload: dict) -> tuple | None:
+        return None
+
+    async def _flush(self, rows: list[tuple]) -> int:
+        return len(rows)
+
+
+def test_a_handler_watches_no_column_unless_it_names_them(handler):
+    assert Handler.watched_columns == ()
+    assert FlowAlertsHandler.watched_columns == ()
+    assert handler.column_filled_at == {}
+
+
+def test_column_filled_at_has_one_key_per_watched_column_and_starts_with_no_value():
+    watching = _Watching(name="watching")
+
+    assert watching.column_filled_at == {"alpha": None, "beta": None}
+
+
+@pytest.mark.parametrize(
+    ("rows", "filled"),
+    [
+        pytest.param([(1, None, None)], [], id="a-row-with-no-value"),
+        pytest.param([(1, "x", None)], ["alpha"], id="a-value-in-one-column"),
+        pytest.param([(1, None, 0)], ["beta"], id="zero-is-a-value"),
+        pytest.param([(1, "x", "y")], ["alpha", "beta"], id="a-value-in-both"),
+        pytest.param(
+            [(1, None, None), (2, None, None), (3, None, "y")],
+            ["beta"],
+            id="a-value-only-in-the-last-row",
+        ),
+    ],
+)
+def test_mark_written_moves_a_column_clock_only_for_a_value(wall_clock, rows, filled):
+    watching = _Watching(name="watching")
+
+    watching._mark_written(rows)
+
+    assert watching.last_written_at == _WRITTEN_AT  # the write clock moves for any write
+    assert watching.column_filled_at == {
+        "alpha": _WRITTEN_AT if "alpha" in filled else None,
+        "beta": _WRITTEN_AT if "beta" in filled else None,
+    }
+
+
+def test_a_later_write_with_no_value_leaves_the_column_clock_where_it_was(wall_clock):
+    watching = _Watching(name="watching")
+    watching._mark_written([(1, "x", None)])
+    wall_clock.now.return_value = _WRITTEN_AT + timedelta(minutes=3)
+
+    watching._mark_written([(2, None, None)])
+
+    assert watching.last_written_at == _WRITTEN_AT + timedelta(minutes=3)
+    assert watching.column_filled_at == {"alpha": _WRITTEN_AT, "beta": None}
+
+
+class _LookedPastTheValue(tuple):
+    """A row that fails the test when anything reads a column of it."""
+
+    def __getitem__(self, index):
+        raise AssertionError("a column was read in a row after every watched column had a value")
+
+
+def test_mark_written_reads_the_clock_once_and_stops_at_the_first_value(wall_clock):
+    watching = _Watching(name="watching")
+    rows = [(1, "x", "y"), _LookedPastTheValue((2, "x", "y"))]
+
+    watching._mark_written(rows)
+
+    assert wall_clock.now.call_count == 1
+    assert watching.column_filled_at == {"alpha": _WRITTEN_AT, "beta": _WRITTEN_AT}
 
 
 # ----------------------------------------------------------------------

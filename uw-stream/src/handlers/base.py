@@ -43,6 +43,12 @@ and may set three class attributes, each an opt-in that is safe only when callin
         A flush that fails because Neon is down or out of connections or memory is held
         and retried, not lost (``_hold_batch``). Its ``_flush`` must leave the same end
         state when it runs again on the same rows.
+
+and may name the columns the rollups' empty-column check judges:
+
+    watched_columns: ClassVar[tuple[tuple[str, int], ...]] = ()
+        (column name, index in the row tuple) for each column UW fills on every row.
+        ``_mark_written`` keeps a clock for each in ``column_filled_at``.
 """
 
 from __future__ import annotations
@@ -55,7 +61,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Final, Literal
+from typing import ClassVar, Final, Literal
 
 from bounded import pause_or_stop, run_bounded
 from config import settings
@@ -215,6 +221,14 @@ class Handler(ABC):
     # rows.
     hold_on_outage: bool = False
 
+    # The columns the rollups' empty-column check judges, each as (name, index in the row tuple
+    # ``_transform`` returns). A column belongs here only when UW fills it on every row, so a
+    # table whose rows keep landing with it NULL on every row means a field was renamed or
+    # dropped and the parser wrote NULL. A subclass builds the list from its ``_COLUMNS``
+    # with ``_COLUMNS.index(name)``, so a reorder moves the index with the name. A fixed list
+    # per class: the clocks and the watch's fired state hold one entry for each, and no more.
+    watched_columns: ClassVar[tuple[tuple[str, int], ...]] = ()
+
     def __init__(self, name: str) -> None:
         if self.flush_concurrency < 1:
             raise ValueError(f"flush_concurrency must be at least 1, got {self.flush_concurrency}")
@@ -303,6 +317,13 @@ class Handler(ABC):
         # ``_flush`` holds its rows in memory returns 0 and moves the clock on that return, so
         # for it the clock is not a database write; no night-hold handler is watched.
         self.last_written_at: datetime | None = None
+        # One clock per watched column, the same shape: the time (UTC) a landed write last carried
+        # a value there, None until one does and again after a restart. ``_mark_written`` moves
+        # them with the write clock, from the rows that write landed. The keys are the fixed
+        # ``watched_columns``, so the dict never grows.
+        self.column_filled_at: dict[str, datetime | None] = {
+            name: None for name, _index in type(self).watched_columns
+        }
 
     # ------------------------------------------------------------------
     # Producer side — called by the router on every payload.
@@ -1464,10 +1485,17 @@ class Handler(ABC):
 
         Call it only once the database has taken the rows. ``rows`` are the rows that write
         landed, not the batch: after a split, the batch minus the rows it dropped or left
-        unresolved. The clock itself does not read them; an override that keeps more than
-        the time can.
+        unresolved. The write clock does not read them. Each watched column's clock
+        (``column_filled_at``) moves to the same time when some row of ``rows`` has a value
+        there (not None: zero is a value). The look stops at the first such row, so on
+        healthy rows it costs one read a column. A later write with no value leaves the
+        column's clock where it was.
         """
-        self.last_written_at = datetime.now(UTC)
+        now = datetime.now(UTC)
+        self.last_written_at = now
+        for name, index in type(self).watched_columns:
+            if any(row[index] is not None for row in rows):
+                self.column_filled_at[name] = now
 
     # ------------------------------------------------------------------
     # Subclass hooks.
