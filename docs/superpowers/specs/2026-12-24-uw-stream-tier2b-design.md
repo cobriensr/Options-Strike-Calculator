@@ -41,6 +41,13 @@ work (S1, S4, F1, P4) is `2026-12-21-uw-stream-tier2-design.md`.
    that blocks one table, would have emailed no one (rejected: re-arm `flow_alerts_silent` per
    outage, which misses a one-table lock; accept the gap). A long Neon outage can now send three
    emails: flow-alerts, dark pool and gex.
+8. **The throttle sends up to 10 events per key a minute** (asked after the plan review,
+   2026-12-24). At one a minute, Sentry rule 3396290 (an error issue with more than 25 events in
+   5 minutes, which emails the owner) could never fire for these errors, and rule 3396289 (50 an
+   hour) only after about 50 minutes. Nothing else watches Interval B/A's detector, so a UW field
+   change that breaks it would go unnoticed that long. At 10 a minute, 3396290 still emails about
+   3 minutes into a failure that keeps going, and Sentry drops from about 290,000 events an hour to
+   at most 600 per key (rejected: one a minute, accepting the delay).
 
 ## What the 2026-12-24 re-check found
 
@@ -185,11 +192,12 @@ Two parts, each its own commit and review. Both can ship in the same break.
 #### Phase 1b: one throttle for the per-frame and per-batch error reports
 
 1. **One throttle for the three capture sites, and the failed-flush reports.**
-   - A helper in `sentry_setup.py` sends the first exception per key per window through
-     `capture_exception`, with its stack and a `failures_not_sent` count of what it held back since
-     the last send. It only counts the rest, so it writes no error line and sends no event for them.
+   - A helper in `sentry_setup.py` sends the first 10 exceptions per key per window through
+     `capture_exception` (owner decision 8), each with its stack and a `failures_not_sent` count of
+     what it held back since the last send. It only counts the rest, so it writes no error line and
+     sends no event for them.
    - This is `Handler._safe_tick`'s pattern (`TICK_REPORT_INTERVAL_S`, `failures_not_sent`) moved
-     to one place.
+     to one place, with 10 sends a window in place of one.
    - Window: 60 s, the same as `MALFORMED_PAYLOAD_LOG_INTERVAL_S`.
    - Keys come from a closed set, all on the handler's name: `("router", handler name)` for
      `Router.dispatch`, `("handler", handler name)` for `Handler._add_row`,
@@ -203,7 +211,7 @@ Two parts, each its own commit and review. Both can ship in the same break.
      `trade_code` turning from a string into a list, which `db._insert_chunks_with_retry` can't
      bind) fails every batch. The first batch splits and drops every row, which starts the 60 s
      `SPLIT_COOLDOWN_S`, and every batch in that minute goes to `_report_lost`: one event every 2 s
-     per handler, about 1,800 an hour. Through the helper that is one event a minute. `lost_rows`
+     per handler, about 1,800 an hour. Through the helper that is at most 10 events a minute. `lost_rows`
      still counts every row, and `_report_lost`'s own `flush failed` line stays, one per batch, with
      a `sent_to_sentry` field as `_safe_tick`'s line has: one line per batch interval doesn't load
      the loop, and it keeps a record of each lost batch.
@@ -220,10 +228,12 @@ Two parts, each its own commit and review. Both can ship in the same break.
      stays as it is, its `on_tick failed` line on every failure included: its Sentry is already
      throttled (600 s), and its line comes at most once per batch interval and says whether the
      event was sent.
-2. **No change to email routing.** No uw-stream rule matches `component=router` or the handler stage
-   tags. Whether the project's high-priority rule (3176627) emails a new issue of these once is
-   `unverified`; either way, Phase 1b changes nothing about it. It only cuts the number of events. If
-   rows stop, Phase 2's watch is what emails.
+2. **No new email routing.** No uw-stream rule matches `component=router` or the handler stage
+   tags. The project's volume rules do: 3396290 (an error issue with more than 25 events in 5
+   minutes) and 3396289 (more than 50 an hour) both email the owner (read 2026-12-24). At 10 events a
+   minute per key (owner decision 8), 3396290 still fires about 3 minutes into a failure that keeps
+   going. Whether the high-priority rule (3176627) emails a new issue of these once is `unverified`;
+   Phase 1b changes nothing about it. If rows stop, Phase 2's watch emails too.
 
 **Owner read: no (author's call).**
 
@@ -237,19 +247,19 @@ Two parts, each its own commit and review. Both can ship in the same break.
 
 **Tests (1b, R4):**
 
-- 100 `enqueue` exceptions within one window give one `capture_exception` call and no extra error
-  lines. The next send after the window carries `failures_not_sent=99`.
-- For `Router.dispatch`, two channels of one handler share one key: exceptions on both within a
-  window give one send, and it carries the channel that raised first. (`_add_row` knows only its
+- 100 `enqueue` exceptions within one window give 10 `capture_exception` calls and no extra error
+  lines. The next send after the window carries `failures_not_sent=90`.
+- For `Router.dispatch`, two channels of one handler share one key: 20 exceptions alternating
+  between them within a window give 10 sends, the first carrying the channel that raised first. (`_add_row` knows only its
   handler's name, and each Interval B/A handler has one channel, so this check is the router's
   alone.)
 - The 100-in-a-window check for `_add_row` and for `IntervalBAHandler._transform`.
-- 30 failed flushes in a row within one window give one `stage=flush` capture, `lost_rows` up by
-  every row of all 30, and 30 `flush failed` lines, the first with `sent_to_sentry` true and the
-  rest false.
-- 30 batches in a row, each with one row the database rejects (so no cooldown starts), give one
-  `stage=flush` capture, 30 `flush failed` lines and every good row written. A failed flush and a
-  failed split within one window share the key: one capture between them.
+- 30 failed flushes in a row within one window give 10 `stage=flush` captures, `lost_rows` up by
+  every row of all 30, and 30 `flush failed` lines, the first 10 with `sent_to_sentry` true and
+  the rest false.
+- 30 batches in a row, each with one row the database rejects (so no cooldown starts), give 10
+  `stage=flush` captures, 30 `flush failed` lines and every good row written. A failed flush and a
+  failed split within one window share the key's 10 sends.
 - `Router.run` keeps consuming after a throttled exception, as `test_handler_exception_does_not_propagate`
   already pins.
 
