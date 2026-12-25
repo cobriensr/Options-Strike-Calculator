@@ -14,6 +14,13 @@ bonus, no round-trip deduct) against the feed cutoffs of the ACTIVE weights
 version, read from the store (phase 3 D8). A weights read that fails ends the
 run before any report is written; there is no fallback.
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study
+`lottery-feature-audit`), a write-once run log in R2 that fails closed: the
+arguments, the figures of the report and the report it wrote. A run that ends in
+error is recorded too; --help and a usage error record nothing. Run by the nightly
+(its run id in the environment) the script is a child: it records nothing itself and
+leaves a summary file for the parent.
+
 Usage:
     ml/.venv/Scripts/python scripts/feature_audit.py [--out-dir DIR]
 """
@@ -47,6 +54,12 @@ from _report_weights import (  # noqa: E402
 # `_report_weights` puts ml/src on sys.path. The audit's drift watch needs the
 # qas values themselves, which `tier_labels` does not return.
 from lottery_refit_gates import feed_qas  # noqa: E402
+
+# Also from ml/src: the run log (ml/src/research_ledger), which records every run of this script.
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'lottery-feature-audit'  # the slug in research_ledger.registry.STUDIES
 
 
 def scoring_regime_lines(
@@ -137,6 +150,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    # What was typed: the arguments of the command, a folder as its text.
+    params = {
+        name: str(value) if isinstance(value, Path) else value
+        for name, value in vars(args).items()
+    }
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before the env file and the first read, so a failure in either ends the run in error. No
+    # window is declared: the query bounds no date.
+    with research_run(
+        STUDY, params=params, declared_window=(None, None), seed=None
+    ) as run:
+        run.require_attachable_dir(args.out_dir)
+        audit(args, run)
+
+
+def audit(args: argparse.Namespace, run: Run) -> None:
+    """What `main` does inside the open run: read the fires, stratify the Tier 2+ subset by
+    each feature, and write the report."""
     load_env_file(ENV_FILE)
     db_url = os.environ.get('DATABASE_URL_UNPOOLED') or os.environ['DATABASE_URL']
     conn = psycopg2.connect(db_url)
@@ -168,6 +199,10 @@ def main(argv: list[str] | None = None) -> None:
         """,
         conn,
     )
+    # Every fire with its flow inversion, with each ticker's current stats joined on: the query
+    # bounds no date and the join is an aggregate over all history, with no session date of its
+    # own, so this load declares all history.
+    run.observe_all_history()
     print(f'[audit] {len(df):,} fires with flow_inversion populated')
 
     # Tier the way the feed does (api/lottery-finder.ts): qas against the
@@ -331,8 +366,18 @@ def main(argv: list[str] | None = None) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text('\n'.join(lines), encoding='utf-8')
+    run.attach(out_path)
     print('\n'.join(lines))
     print(f'\n[audit] report → {out_path}')
+    # The figures of the report's dataset line, its Tier 2+ count and its last table (the
+    # spread of each feature, ranked), recorded once the report is out.
+    run.metrics(
+        {
+            'n_fires': len(df),
+            'n_tier2_plus': len(base),
+            'feature_spread': {col: spread for col, _best, _worst, spread, _label, _n in feature_lifts},
+        }
+    )
 
 
 if __name__ == '__main__':

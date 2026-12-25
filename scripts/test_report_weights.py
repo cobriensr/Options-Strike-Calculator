@@ -55,6 +55,7 @@ import mine_outcome_patterns as mining  # noqa: E402
 import score_lineage_audit as lineage  # noqa: E402
 from lottery_scoring import SINGLE_LEG_FILTER  # noqa: E402  (_report_weights put ml/src on sys.path)
 from lottery_weights import WeightsInvalid, validate_weights  # noqa: E402
+from research_ledger import constants as ledger_constants  # noqa: E402
 
 SESSION = date(2026, 11, 4)
 MONDAY = date(2026, 11, 2)
@@ -771,6 +772,11 @@ def test_a_failed_weights_read_ends_the_script_with_a_named_error_and_no_dsn(
     env['PYTHONUTF8'] = '1'
     env['DATABASE_URL'] = 'postgresql://test/none'
     env['DATABASE_URL_UNPOOLED'] = 'postgresql://test/none'
+    # Run as the nightly's child, as the parent records the run. A subprocess has no fake
+    # ledger, and a script a study names would otherwise start a run in the real one (the
+    # `PYTEST_CURRENT_TEST` it inherits makes `open_store` refuse that, which would stand
+    # in for the error this test is about).
+    env[ledger_constants.PARENT_RUN_ENV] = '20261224T031500123Z-1a2b3c4d'
     out = tmp_path / 'out'
     destination = (
         ['--csv', str(out / 'lottery-tracking.csv')]

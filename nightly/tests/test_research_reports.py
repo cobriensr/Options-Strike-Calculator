@@ -6,7 +6,8 @@ real ResearchStore and R2Store list, sync and publish. The database connection a
 (the fingerprint each family should hold) are patched at research_reports' boundary; the
 manifest, the tape listing and `fresh_days` are the real ones. The research ledger section runs
 the real `research_ledger` over the same moto bucket: the rig patches `open_store` to a store over
-it, and a registry entry for `scripts/feature_audit.py` is added with `monkeypatch.setitem`.
+it, and the real registry names the scripts that record (`scripts/feature_audit.py` is the one
+the section runs).
 """
 
 from __future__ import annotations
@@ -37,8 +38,7 @@ from botocore.exceptions import ClientError
 from moto import mock_aws
 from pydantic import SecretStr
 from research_ledger import constants as ledger_constants
-from research_ledger import envfiles, registry, store
-from research_ledger.registry import Study
+from research_ledger import envfiles, store
 from research_ledger.store import LedgerStore, LedgerUnavailable
 
 import research_derive
@@ -1058,7 +1058,11 @@ def test_the_script_gets_the_steps_remaining_time_no_stdin_and_one_log_stream(
     real_run = subprocess.run
 
     def spying(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-        seen.append(kwargs)
+        # `research_reports.subprocess` is the global module, so this also sees the `git` calls
+        # the ledger makes in the parent to stamp the checkout on the run's start record. They
+        # are not the script.
+        if args[0][0] != "git":
+            seen.append(kwargs)
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(research_reports.subprocess, "run", spying)
@@ -1549,24 +1553,12 @@ def run_as_step(rig: Rig, name: str = "feature-audit") -> steps.StepOutcome:
 
 
 @pytest.fixture
-def registered(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`scripts/feature_audit.py` as a registered study. Its real entry comes with the commit
-    that wires the script (Task 14), so until then a test that needs one adds it here."""
-    monkeypatch.setitem(
-        registry.STUDIES,
-        LEDGER_STUDY,
-        Study(
-            slug=LEDGER_STUDY,
-            entry_files=("scripts/feature_audit.py",),
-            modules=(),
-            make_targets=(),
-        ),
-    )
+def ledger(rig: Rig) -> LedgerStore:
+    """The rig's ledger store: the one every registered step of this file opens.
 
-
-@pytest.fixture
-def ledger(rig: Rig, registered: None) -> LedgerStore:
-    """The rig's ledger store, with `scripts/feature_audit.py` registered as a study."""
+    `scripts/feature_audit.py` is a study in the real registry, so the tests of this section
+    run that step; a test that takes this fixture reads or breaks the store it writes to.
+    """
     return rig.ledger
 
 
@@ -1832,7 +1824,7 @@ def test_an_unregistered_report_writes_no_ledger_record(
 
 
 def test_a_ledger_outage_fails_the_step_before_the_script_runs(
-    rig: Rig, registered: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def unreachable() -> None:
         raise LedgerUnavailable("the ledger bucket did not answer")
@@ -2172,7 +2164,9 @@ def test_a_report_writes_only_under_research(rig: Rig) -> None:
     run_report(report_for("feature-audit"), rig.ctx())
 
     everything = rig.keys()
-    assert [k for k in everything if not k.startswith("research/")] == [
-        f"fulltape/{D4.isoformat()}-fulltape.parquet"  # the tape, which the report never touches
+    # The report goes under research/. The step is a registered study, so its run log goes under
+    # research-ledger/ too, and nothing else is written besides the tape the report never touches.
+    assert [k for k in everything if not k.startswith(("research/", "research-ledger/"))] == [
+        f"fulltape/{D4.isoformat()}-fulltape.parquet"
     ]
     assert rig.body(f"fulltape/{D4.isoformat()}-fulltape.parquet") == b"tape 2026-11-11"

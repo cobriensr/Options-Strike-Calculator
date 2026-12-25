@@ -113,6 +113,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "lottery-feature-audit": Study(
+        slug="lottery-feature-audit",
+        entry_files=("scripts/feature_audit.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

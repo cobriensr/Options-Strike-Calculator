@@ -35,6 +35,8 @@ fails on any host, UTF-8 mode or not. Run:
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import re
 import sys
 from collections.abc import Callable
@@ -54,11 +56,17 @@ sys.path.insert(0, str(SCRIPTS))
 import _report_weights  # noqa: E402
 import daily_tracker  # noqa: E402
 import feature_audit  # noqa: E402
+import ledger_fakes  # noqa: E402
 import mine_outcome_patterns as mining  # noqa: E402
 import score_lineage_audit as lineage  # noqa: E402
+from research_ledger import constants as ledger_constants  # noqa: E402  (ml/src is on the path)
+from research_ledger.store import LedgerError  # noqa: E402
 
 SESSION = date(2026, 11, 4)
 FAKE_URL = 'postgresql://fake/db'
+AUDIT_STUDY = 'lottery-feature-audit'
+# What a nightly parent hands its child: any run id of the ledger's shape.
+PARENT_RUN_ID = '20261224T031500123Z-1a2b3c4d'
 ACTIVE_VERSION = 'refit-2026-11-01'
 # What the four reports read of the active weights: the tracker its bare
 # cutoffs, the audit its feed cutoffs and header fields. Mining and lineage
@@ -667,8 +675,9 @@ AS_OF_REPORTS = ('mining', 'lineage')
 
 
 def test_feature_audit_writes_into_out_dir(
-    tmp_path, monkeypatch, default_dir, legacy_text_default
+    tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
 ):
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
     run = feature_audit_run(tmp_path, monkeypatch)
     shipped_before = _snapshot(SHIPPED_DOCS_TMP)
 
@@ -684,6 +693,24 @@ def test_feature_audit_writes_into_out_dir(
     assert f'T1 = qas ≥ 16, T2 = qas ≥ 12 (feed cutoffs of version {ACTIVE_VERSION})' in text
     assert _snapshot(default_dir) == {}
     assert _snapshot(SHIPPED_DOCS_TMP) == shipped_before
+
+    start, finish = ledger_fakes.the_run(ledger_store, AUDIT_STUDY)
+    assert (start['mode'], finish['status'], finish['error']) == ('exploratory', 'ok', None)
+    assert start['params'] == {'out_dir': str(run.out_dir)}
+    assert start['declared_window'] == {'start': None, 'end': None}
+    # One load, every enriched fire with each ticker's current stats joined on: the query
+    # bounds no date, so the load declares all history.
+    assert declared == [start['run_id']]
+    assert finish['observed_window'] is None
+    assert finish['variants'] == []  # the audit ranks features, it compares no variants
+    assert set(finish['metrics']) == {'n_fires', 'n_tier2_plus', 'feature_spread'}
+    assert finish['metrics']['n_fires'] == 300  # the report's "Dataset: 300 fires"
+    # The features of the report's last table, ranked by lift, are the spreads it records.
+    ranked = text.split('## Ranked feature lift')[1].splitlines()[3:]
+    assert set(finish['metrics']['feature_spread']) == {
+        line.split()[0] for line in ranked if line.strip()
+    }
+    assert_report_kept(finish, run.output)
 
 
 def test_tracker_csv_path_is_respected_and_every_row_is_computed_again(
@@ -1620,3 +1647,128 @@ def test_a_database_failure_ends_the_run_and_writes_nothing(
 
     assert _snapshot(run.out_dir) == before
     assert _snapshot(default_dir) == {}
+
+
+# ── the research ledger ──────────────────────────────────────────────────────
+
+# The reports of this file a study names, so each runs inside a research_run. The tracker
+# is no study: it keeps a CSV and records nothing.
+LEDGER_STUDIES = {
+    'feature_audit': AUDIT_STUDY,
+}
+
+
+def assert_report_kept(finish: dict, report: Path) -> None:
+    """The run kept the report as it is on disk, and nothing else."""
+    body = report.read_bytes()
+    assert finish['attachments'] == [
+        {'name': report.name, 'size': len(body), 'sha256': hashlib.sha256(body).hexdigest()}
+    ]
+
+
+@pytest.mark.parametrize('name', LEDGER_STUDIES)
+def test_a_failed_read_of_the_fires_ends_the_run_in_error_and_declares_no_load(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
+):
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    run = BUILDERS[name](tmp_path, monkeypatch)
+
+    def refuse(*args, **kwargs):
+        raise psycopg2.OperationalError('connection refused')
+
+    monkeypatch.setattr(pd, run.reader, refuse)
+
+    with pytest.raises(psycopg2.OperationalError):
+        run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
+    assert finish['status'] == 'error'
+    assert finish['error'] == {'type': 'OperationalError', 'message': 'connection refused'}
+    assert declared == []  # no fire was read
+    assert finish['metrics'] == {}
+    assert finish['attachments'] == []
+
+
+@pytest.mark.parametrize('name', LEDGER_STUDIES)
+def test_a_failed_weights_read_ends_the_run_in_error_before_any_load(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
+):
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    run = BUILDERS[name](tmp_path, monkeypatch)
+
+    def refuse(_conn, _name):
+        raise psycopg2.OperationalError('host=db.example password=hunter2')
+
+    monkeypatch.setattr(_report_weights, 'load_pointer', refuse)
+
+    with pytest.raises(_report_weights.ActiveWeightsError):
+        run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
+    assert finish['status'] == 'error'
+    assert finish['error']['type'] == 'ActiveWeightsError'
+    assert 'hunter2' not in json.dumps(finish)  # the database error's text is not recorded
+    assert declared == []
+    assert run.queries == []
+    assert finish['attachments'] == []
+
+
+@pytest.mark.parametrize('name', LEDGER_STUDIES)
+def test_help_and_a_usage_error_record_no_run(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
+):
+    run = BUILDERS[name](tmp_path, monkeypatch)
+
+    with pytest.raises(SystemExit) as helped:
+        run.main(['--help'])
+    with pytest.raises(SystemExit) as refused:
+        run.main(['--no-such-flag'])
+
+    assert (helped.value.code, refused.value.code) == (0, 2)
+    assert ledger_fakes.runs(ledger_store.client, LEDGER_STUDIES[name]) == []
+
+
+@pytest.mark.parametrize('name', LEDGER_STUDIES)
+def test_an_out_dir_the_ledger_could_not_keep_refuses_the_run_before_any_connection(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
+):
+    """Only the folders a run can attach from (docs/tmp/, ml/experiments/ and ml/plots/ in a
+    checkout) are kept, so a run whose report would land anywhere else stops before it
+    connects, not after it has read. Here the one folder is a sibling of `elsewhere`."""
+    run = BUILDERS[name](tmp_path, monkeypatch)
+    monkeypatch.setattr(ledger_constants, 'ATTACHMENT_ROOTS', (tmp_path / 'kept',))
+    elsewhere = tmp_path / 'elsewhere'
+
+    with pytest.raises(LedgerError, match='outside docs/tmp/'):
+        run.main([*run.bare_argv, '--out-dir', str(elsewhere)])
+
+    assert run.urls == []
+    assert run.queries == []
+    assert not elsewhere.exists()
+    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
+    assert finish['status'] == 'error'
+    assert finish['error']['type'] == 'LedgerError'
+    assert finish['attachments'] == []
+
+
+@pytest.mark.parametrize('name', LEDGER_STUDIES)
+def test_a_child_run_of_a_report_script_writes_nothing_and_leaves_the_parent_a_summary(
+    name, tmp_path, monkeypatch, default_dir, ledger_store
+):
+    """Run by the nightly parent (its run id in the environment) a report records nothing
+    itself: the parent does, from the summary file the child leaves."""
+    summary = tmp_path / 'ledger-child.json'
+    monkeypatch.setenv(ledger_constants.PARENT_RUN_ENV, PARENT_RUN_ID)
+    monkeypatch.setenv(ledger_constants.CHILD_SUMMARY_ENV, str(summary))
+    run = BUILDERS[name](tmp_path, monkeypatch)
+
+    run.main(run.argv)
+
+    assert run.output.is_file()  # it ran in full
+    assert ledger_store.client.calls == []  # no store was opened, so not a put to runs/
+    left = json.loads(summary.read_text(encoding='utf-8'))
+    assert left['error'] is None
+    assert set(left) == {
+        'schema', 'observed_window', 'all_history', 'variants', 'metrics', 'error'
+    }  # fmt: skip
+    assert left['metrics']
