@@ -176,8 +176,8 @@ def test_peak_zero_entry():
     assert peak_ceiling([1, 2], 0) == 0
 
 
-def test_peak_sndk_archetype():
-    # SNDK 5/1 fire #4: $0.05 → $0.55 = +1000%
+def test_peak_ten_bagger_archetype():
+    # A ten-bagger: $0.05 → $0.55 = +1000%
     assert isclose(peak_ceiling([0.05, 0.1, 0.55, 0.4], 0.05), 1000)
 
 

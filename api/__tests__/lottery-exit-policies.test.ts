@@ -149,7 +149,7 @@ describe('peakCeiling', () => {
     expect(peakCeiling([1, 2], 0)).toBe(0);
   });
 
-  it('handles the SNDK 5/1 fire #4 archetype (+1000% peak)', () => {
+  it('handles a ten-bagger archetype (entry $0.05, peak $0.55)', () => {
     // Entry $0.05, peak $0.55 → +1000%
     expect(peakCeiling([0.05, 0.1, 0.55, 0.4], 0.05)).toBeCloseTo(1000, 6);
   });
