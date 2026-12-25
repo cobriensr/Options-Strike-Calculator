@@ -1505,7 +1505,10 @@ it out. A watch that is off logs nothing.
   latest of its last value, the start of the process, and the first pass that saw
   rows land after a pass that saw them stopped, so a restart, or an outage that
   has ended, is not read as a column that has been empty. It is empty when that
-  clock is _more than_ N old (the table's N, as above).
+  clock is _more than_ N old (the table's N, as above). A new ET session clears
+  the pass-based floor, so a column with no value since the previous session is
+  reported at the session's first pass (08:45 CT), as the flow-alerts watch
+  reports a channel that was already quiet at the open.
 - **Once per column.** One event a pass names every column that is empty at that
   pass, so two that go empty together share an email, and a column that goes empty
   later gets its own. A column fires once: a value that lands after the clock it

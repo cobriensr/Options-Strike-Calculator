@@ -489,6 +489,37 @@ def test_the_decimal_columns_are_price_and_the_24_greeks():
     assert _DECIMAL_COLUMNS[-1] == "put_vanna_bid_vol"
 
 
+# The 25 columns the spec's 12-24 measurement found never NULL, written out: a list built from
+# ``_COLUMNS`` would follow the handler's own slice and prove nothing about it.
+_WATCHED = [
+    "price",
+    "call_gamma_oi",
+    "put_gamma_oi",
+    "call_charm_oi",
+    "put_charm_oi",
+    "call_vanna_oi",
+    "put_vanna_oi",
+    "call_gamma_vol",
+    "put_gamma_vol",
+    "call_charm_vol",
+    "put_charm_vol",
+    "call_vanna_vol",
+    "put_vanna_vol",
+    "call_gamma_ask_vol",
+    "call_gamma_bid_vol",
+    "put_gamma_ask_vol",
+    "put_gamma_bid_vol",
+    "call_charm_ask_vol",
+    "call_charm_bid_vol",
+    "put_charm_ask_vol",
+    "put_charm_bid_vol",
+    "call_vanna_ask_vol",
+    "call_vanna_bid_vol",
+    "put_vanna_ask_vol",
+    "put_vanna_bid_vol",
+]
+
+
 class TestWatchedColumns:
     """The columns the rows watch's empty-column check judges: ``price`` and the 24 Greeks.
 
@@ -499,7 +530,8 @@ class TestWatchedColumns:
     def test_the_watched_columns_are_price_and_the_24_greeks_in_table_order(self):
         names = [name for name, _index in GexStrikeExpiryHandler.watched_columns]
 
-        assert names == _DECIMAL_COLUMNS
+        assert len(_WATCHED) == 25
+        assert names == _WATCHED
 
     def test_watched_columns_name_real_columns(self):
         for name, index in GexStrikeExpiryHandler.watched_columns:
@@ -517,7 +549,7 @@ class TestWatchedColumns:
             assert row[index] == sent[name], name
 
     def test_the_handler_keeps_a_fill_clock_for_each_watched_column_only(self, handler):
-        assert list(handler.column_filled_at) == _DECIMAL_COLUMNS
+        assert list(handler.column_filled_at) == _WATCHED
         assert set(handler.column_filled_at.values()) == {None}
 
 

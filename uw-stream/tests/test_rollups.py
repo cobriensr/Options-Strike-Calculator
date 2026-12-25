@@ -4719,6 +4719,27 @@ async def test_a_new_session_rearms_every_column(start_clock, fresh, events):
     assert [kw["params"][1] for _t, kw in events] == [f"{_CALL_GAMMA}, {_PUT_GAMMA}"] * 2
 
 
+async def test_a_new_session_reports_a_column_with_no_value_since_yesterday_at_its_first_pass(
+    start_clock, fresh, events
+):
+    # Yesterday's last pass saw rows stopped, so the resume floor was armed. A new session
+    # clears it with the fired state: the column has had no value since yesterday's 10:00
+    # write, and today's first pass (08:45 CT, open + 15) reports it, as the flow-alerts watch
+    # reports a channel that was already quiet at the open.
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_pass(source)
+    _land(source, _ct(14, 10))  # every watched column has a value at 10:00, then rows stop
+    await watch.run(_ct(14, 10, 6))
+    assert _alerts(events) == ["rows_stopped"]
+
+    _land(source, _ct(15, 8, 45), empty=[_CALL_GAMMA])  # Tuesday: rows land, the column is empty
+    await watch.run(_ct(15, 8, 45))
+
+    assert _alerts(events) == ["rows_stopped", "column_empty"]
+    assert events[1][1]["params"] == (_GEX, _CALL_GAMMA, 300, _ct(15, 8, 45).isoformat())
+
+
 async def test_after_a_restart_rows_with_values_trip_no_column_at_start_plus_n(
     start_clock, fresh, events
 ):

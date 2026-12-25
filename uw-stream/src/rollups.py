@@ -1492,10 +1492,11 @@ _COLUMN_EMPTY_TEMPLATE = (
 class RowsSource:
     """A table a rows watch covers: the handler that writes it, and the channels it serves.
 
-    Both are read live. ``handler.last_written_at`` is read on every run of the watch. The
-    handler's ``held_rows`` (``state.handler(handler.name)``) and each channel's
-    ``ChannelMetrics.last_message_ts`` are read only when an event fires. ``channels`` is
-    every channel that maps to this handler (``main._row_sources`` sorts them).
+    Both are read live. ``handler.last_written_at`` and ``handler.column_filled_at`` are read
+    on every run of the watch. The handler's ``held_rows`` (``state.handler(handler.name)``)
+    and each channel's ``ChannelMetrics.last_message_ts`` are read only when an event fires.
+    ``channels`` is every channel that maps to this handler (``main._row_sources`` sorts
+    them).
     """
 
     handler: Handler
@@ -1529,7 +1530,7 @@ class _RowsWatch:
     - It fires once while the source is armed and the clock is over N old.
     - A write later than the clock it fired on ends the outage: the source is armed again and
       a line logs that rows resumed. A new ET session arms it as well.
-    - At most one event goes out per ``ROWS_ALERT_FLOOR_S`` (``last_event_at``, which the
+    - At most one event goes out per ``ROWS_ALERT_FLOOR_S`` (``_last_event_at``, which the
       empty-column check shares). An event the floor holds back stays due: a line logs it
       once per outage, and it is sent at the first later pass where it is still due and the
       floor has lifted. If rows come back first, nothing is sent.
@@ -1545,10 +1546,12 @@ class _RowsWatch:
     a closed set, R1): the clock the event went out on, None while armed.
 
     - One event a pass names every armed column that is due, with the newest write. It
-      shares the floor above, and moves ``last_event_at`` when it is sent. A column the floor
+      shares the floor above, and moves ``_last_event_at`` when it is sent. A column the floor
       holds back stays due, and is sent at the first later pass where it is still due.
     - A column fires once. A value that lands later than the clock it fired on arms it again,
-      and a line logs that the column filled again. A new ET session arms every column.
+      and a line logs that the column filled again. A new ET session arms every column and
+      clears the resume floor, so a column with no value since the previous session is
+      reported at the session's first pass.
     - Not covered: a column empty on some rows only. That is a partial loss.
 
     The pass records a success on every run it finishes, a stopped table included: what it
@@ -1587,13 +1590,13 @@ class _RowsWatch:
         self._fired_on: datetime | None = None
         self._session: date | None = None
         self._held_back_logged = False
-        # When this source last sent an event: the floor counts from it. Public so the
-        # empty-column check can read and move it too.
-        self.last_event_at: datetime | None = None
+        # When this source last sent an event: the floor counts from it.
+        self._last_event_at: datetime | None = None
         # The empty-column state, one entry per watched column of the handler (a fixed list).
         # ``_column_fired_on`` is the clock each column's event went out on, None while it is
         # armed. ``_was_stopped`` says the last pass saw rows stopped, and ``_resumed_at`` is
-        # the first pass that saw them land after that: both floor a column's clock.
+        # the first pass that saw them land after that: both floor a column's clock, and a new
+        # session clears both.
         self._handler = None if rows_source is None else rows_source.handler
         self._columns: tuple[str, ...] = (
             () if self._handler is None else tuple(n for n, _i in self._handler.watched_columns)
@@ -1627,7 +1630,11 @@ class _RowsWatch:
             )
 
     def _judge(self, now: datetime, last: datetime | None, since: datetime) -> None:
-        """One per-outage pass: re-arm, then send the event or hold it back."""
+        """One per-outage pass: re-arm, then send the event or hold it back.
+
+        While rows land (the clock at most ``n_s`` old), the pass also re-arms the watched
+        columns and judges them (``_judge_columns``). While rows are stopped it does not.
+        """
         session = _today_et(now)
         if session != self._session:
             self._session = session
@@ -1635,6 +1642,11 @@ class _RowsWatch:
             self._held_back_logged = False
             self._column_fired_on = dict.fromkeys(self._columns)
             self._column_held_back_logged = False
+            # The resume floor is not carried over: a column with no value since the previous
+            # session is reported at this session's first pass, as flow-alerts reports a
+            # channel that was already quiet at the open.
+            self._was_stopped = False
+            self._resumed_at = None
         if self._fired_on is not None and last is not None and last > self._fired_on:
             log.info(
                 "rows resumed",
@@ -1671,7 +1683,7 @@ class _RowsWatch:
             state.handler(self._handler_name).held_rows,
         )
         self._fired_on = since
-        self.last_event_at = now
+        self._last_event_at = now
         _send_alarm(self._alarm, self._source, _ROWS_STOPPED_TEMPLATE, *params)
 
     def _inside_floor(self, now: datetime) -> timedelta | None:
@@ -1679,9 +1691,9 @@ class _RowsWatch:
 
         None when there has been none, or it went out ``ROWS_ALERT_FLOOR_S`` ago or longer.
         """
-        if self.last_event_at is None:
+        if self._last_event_at is None:
             return None
-        since_last_event = now - self.last_event_at
+        since_last_event = now - self._last_event_at
         if since_last_event < timedelta(seconds=ROWS_ALERT_FLOOR_S):
             return since_last_event
         return None
@@ -1715,7 +1727,9 @@ class _RowsWatch:
         has a clock over ``n_s`` old that is no earlier than the start, so the start is over
         ``n_s`` old too, and ``since``, the later of the start and the mark, is not: it is the
         mark. A column the floor holds back stays armed and due, and is sent at a later pass
-        where it still is.
+        where it still is. A column with no value since the previous session is due at the
+        session's first pass (08:45 CT), since a new session clears the resume floor, as the
+        flow-alerts watch reports a channel that was already quiet at the open.
         """
         if self._handler is None:
             return
@@ -1742,7 +1756,7 @@ class _RowsWatch:
             return
         self._column_held_back_logged = False
         self._column_fired_on.update(due)
-        self.last_event_at = now
+        self._last_event_at = now
         _send_alarm(
             COLUMN_EMPTY,
             self._source,
