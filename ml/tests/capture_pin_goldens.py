@@ -2,7 +2,9 @@
 
 Usage, from ml/ (the venv's python; .venv/bin/python on macOS/Linux):
 
-    .venv/Scripts/python tests/capture_pin_goldens.py 58dc80249
+    .venv/Scripts/python tests/capture_pin_goldens.py <commit>
+
+test_pin_golden.py's docstring names the commit the current goldens came from.
 
 It takes ml/src/pin_analysis.py as of the named commit with `git show`, never
 the working tree, so the goldens record what the module did before a change:

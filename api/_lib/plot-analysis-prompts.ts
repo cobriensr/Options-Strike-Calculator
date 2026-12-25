@@ -125,13 +125,18 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // DRIFT RISK: these blocks are hand-abridged copies of functions in
 // ml/src/visualize.py and ml/src/clustering.py (mostly; also flow_eda.py,
 // nope_eda.py and pin_analysis.py), and nothing checks them
-// against those files, except two things in the pin blocks, which
+// against those files, except for the pin blocks and the pin guidance, which
 // api/__tests__/plot-analysis-prompts.test.ts compares with
-// ml/src/pin_analysis.py: SRC_PIN_TIME_DECAY's copy of CHECKPOINTS, and the
-// label and layout lines that SRC_PIN_TIME_DECAY and SRC_PIN_COMPOSITE quote
-// (the test finds each one in that file). Nothing else is checked. When a plot
-// changes there, change its block here too, or the analysis reads code that no
-// longer produced the picture.
+// ml/src/pin_analysis.py: SRC_PIN_TIME_DECAY's copy of CHECKPOINTS; the label
+// and layout lines that SRC_PIN_TIME_DECAY and SRC_PIN_COMPOSITE quote (the
+// test finds each one in that file, the composite bar's "1DTE: <k> of <n>"
+// line among them); COMPOSITE_CONC_THRESHOLD's value, the direction of its rule
+// and the percent the pin_composite description gives for it; the keys, fields
+// and verdicts PIN_READING_NOTE names, with the mean_diff and hl_estimate
+// lines; and how the Plot 2 loop and the stored rates read the 2:30 PM CT
+// snapshot. The other blocks are not checked. When a plot changes there,
+// change its block here too, or the analysis reads code that no longer
+// produced the picture.
 // Last synced for the pin composite's one fixed threshold and the write-up
 // guidance that follows it (2026-12-24, Phase 1 of docs/superpowers/specs/
 // 2026-12-24-pin-composite-one-rule.md), the pin drop-close readings and the
@@ -178,7 +183,9 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //     (1) points to that line for the days switched, in place of the clause
 //     that no count was shown, and never infers a count or share of days from
 //     bar heights or from two bars that print the same value; rule (a) of
-//     PIN_READING_NOTE adds "or from two figures that print the same value";
+//     PIN_READING_NOTE adds "or from two figures that print the same value"
+//     and names a count the chart labels ("k of n") among the sources of a
+//     share of days, in generic words that name no plot;
 //     its parenthetical after mean_diff, ci95 and hl_estimate defines them on
 //     the per-day difference d, with hl_estimate the median of the pairwise
 //     averages of d (each day also paired with itself); its no_better
@@ -978,14 +985,15 @@ const PIN_DAY_COUNTS_NOTE =
  * n_days, and never takes the prox verdict.
  *
  * 2026-12-24 (D5 of docs/superpowers/specs/2026-12-24-pin-composite-one-rule.md):
- * the first point adds "or from two figures that print the same value"; the
+ * the first point adds "or from two figures that print the same value" and a
+ * count the chart labels ("k of n") among the sources of a share of days; the
  * parenthetical after mean_diff, ci95 and hl_estimate defines them on the
  * per-day difference d (hl_estimate is the median of the pairwise averages of
  * d, each day also paired with itself, not one median minus another); and the
  * statement for `no_better` advises neither keeping the centroid nor switching
  * to the price as the primary anchor.
  */
-const PIN_READING_NOTE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average, or from two figures that print the same value. The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them. pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (each a figure of the per-day difference d, the centroid's miss minus the price's miss, in pts: below 0 means the centroid was closer; mean_diff is the mean of d and ci95 its interval, and hl_estimate is the Hodges–Lehmann estimate of d, the median of the averages of every pair of days' d, each day also paired with itself, and not one median minus another), wilcoxon_p, tied_days, within_10_days (day counts, not rates), mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and, when the test ran, its wilcoxon_p. prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates (each with its own n_days, which can differ), says no stored test compares the two, and never takes the prox centroid's verdict for it. Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days, so centering on the price alone did as well, and advise neither keeping the centroid nor switching to the price as the primary anchor on these figures; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
+const PIN_READING_NOTE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, a count the chart labels ("k of n"), or a stored rate: never infer one from an average, or from two figures that print the same value. The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them. pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (each a figure of the per-day difference d, the centroid's miss minus the price's miss, in pts: below 0 means the centroid was closer; mean_diff is the mean of d and ci95 its interval, and hl_estimate is the Hodges–Lehmann estimate of d, the median of the averages of every pair of days' d, each day also paired with itself, and not one median minus another), wilcoxon_p, tied_days, within_10_days (day counts, not rates), mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and, when the test ran, its wilcoxon_p. prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates (each with its own n_days, which can differ), says no stored test compares the two, and never takes the prox centroid's verdict for it. Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days, so centering on the price alone did as well, and advise neither keeping the centroid nor switching to the price as the primary anchor on these figures; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
 
 // ── Assembled System Prompt ─────────────────────────────────
 

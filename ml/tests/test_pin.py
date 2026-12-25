@@ -5270,7 +5270,8 @@ def _rule_snapshot(
     `peak` holds the gamma g that makes the top three strikes (it and two of the
     far strikes) hold g + 2 of the g + 20 in all, (g + 2) / (g + 20) = conc, and
     each of _FAR_STRIKES holds 1. A far strike weighs 1 / d² with d at least
-    1000, so the far strikes move the prox centroid under 0.01 pt toward 5800.
+    1000, so the far strikes move the prox centroid under 0.07 pt toward 5800,
+    most at low concentration and a 30 pt miss (0.066 pt at 0.30 and 30 pts).
     """
     far = conc < 1.0
     peak_gamma = (20 * conc - 2) / (1 - conc) if far else 50.0
@@ -5310,7 +5311,8 @@ def _serve_rule_days(monkeypatch, days: list[tuple]) -> StrikeDataByMode:
 def _by_miss(days: list[tuple[float, float, float]]) -> list[tuple]:
     """Days given as (0 DTE concentration, 0 DTE miss, 1 DTE miss) in pts, as
     _serve_rule_days takes them: each peak sits its miss above the settlement,
-    so each prox centroid misses the settlement by that much, to 0.01 pt."""
+    so each prox centroid misses the settlement by that much, to within 0.07 pt
+    (the far strikes' pull, see _rule_snapshot)."""
     return [(conc, 5800.0 + miss_0, 5800.0 + miss_1) for conc, miss_0, miss_1 in days]
 
 
@@ -5569,6 +5571,15 @@ class TestPlot3ShowsTheSameRule:
         generate_plots(strike_data.get("0dte").rows, strike_data)
 
         assert self._inside_labels(drawn)[2] == "+/-10: 100%\nn=6\n1DTE: 0 of 6"
+
+    def test_with_every_day_below_the_threshold_the_third_line_counts_all(
+        self, monkeypatch, drawn
+    ):
+        strike_data = _serve_rule_days(monkeypatch, _by_miss([(0.30, 6, 3)] * 5))
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        assert self._inside_labels(drawn)[2].endswith("\n1DTE: 5 of 5")
 
     def test_the_bar_and_section_8_give_one_average_one_rate_and_one_count(
         self, monkeypatch, capsys, drawn

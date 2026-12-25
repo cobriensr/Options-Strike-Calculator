@@ -2768,7 +2768,10 @@ describe('plot-analysis-prompts.ts', () => {
     // (b), then D7c's, in several sentences) follow the day-count sentence in
     // all three pin guidances, so each ending test below reads the reading
     // note between the day-count sentence and what closes the guidance.
-    const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average, or from two figures that print the same value.`;
+    // 2026-12-24: rule (a) also lets a share come from a count the chart labels
+    // ("k of n"), which the composite bar's third line now is. It stays generic,
+    // so the three guidances carry one sentence.
+    const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, a count the chart labels ("k of n"), or a stored rate: never infer one from an average, or from two figures that print the same value.`;
     const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
     // 2026-12-24 (D5 of the pin composite one-rule spec): the parenthetical
     // defines mean_diff, ci95 and hl_estimate on the per-day difference d, and
