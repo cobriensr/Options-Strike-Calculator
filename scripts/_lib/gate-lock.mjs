@@ -36,10 +36,10 @@ export const FALLBACK_MS = 15_000;
 
 /**
  * How long a holder gets to send its identifying line, from the waiter's
- * connect, and a holder that keeps a line the waiter's place as well. A holder
- * that is slow (a loaded machine) is named when its line does arrive; this
- * only bounds the wait for the first "waiting for the gate" line, which would
- * otherwise never print.
+ * connect; a holder that keeps a line has the same time to send the waiter's
+ * place. A holder that is slow (a loaded machine) is named when its line does
+ * arrive; this only bounds the wait for the first "waiting for the gate" line,
+ * which would otherwise never print.
  */
 export const HANDSHAKE_MS = 2_000;
 
@@ -61,7 +61,8 @@ export const HANDOVER_GRACE_MS = 5_000;
 export const RETRY_MS = 250;
 
 /**
- * How many refused connects in a row make a waiter say it is waiting. One is
+ * How many refused connects in a row make a waiter say it is waiting, on an
+ * unknown holder (whoever it saw last has gone, or it would answer). One is
  * the blip a handover makes (the name is listed for a moment after its holder
  * went), two is still a blip; three in a row, about half a second at RETRY_MS,
  * is a name that is taken but answers nobody, and the waiter would otherwise
@@ -589,7 +590,8 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
         clearTimeout(handshakeTimer);
         if (handshaken) {
           // The holder released, or died. Its place goes with it, and nothing
-          // prints until the next connection's first line.
+          // prints until the next connection's first line, or a name that
+          // answers nobody (an unknown holder, never the one that left).
           const first = place !== null && place.k === 1;
           place = null;
           stopProgress();
@@ -612,11 +614,11 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
           const code = codeOf(err);
           if (code === 'ENOENT' || code === 'ECONNREFUSED') {
             // In a hold-back nobody holds the name yet: that is expected, not
-            // a name that answers nobody (which would name the holder that
-            // just left).
+            // a name that answers nobody. Whoever has a name that answers
+            // nobody is unknown, whoever was last shown.
             if (!holdingBack) {
               refusals += 1;
-              if (refusals >= REFUSALS_BEFORE_ANNOUNCING) announce(known);
+              if (refusals >= REFUSALS_BEFORE_ANNOUNCING) announce(null);
             }
             retrySoon();
             return;

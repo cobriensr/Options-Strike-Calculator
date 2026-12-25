@@ -276,6 +276,38 @@ async function handover(promise) {
 }
 
 /**
+ * handover, for one that must finish inside the grace of the gates that began
+ * holding back at `releasedAt`. The fake clock moves as handover moves it, but
+ * it stops RETRY_MS short of that grace's end. However slowly the box hands
+ * the name over, no gate in a line runs out of grace while this waits, so it
+ * can't join a race and win out of turn. After that only real time passes.
+ * Work that needs the grace to run out (a gate still holding back, say)
+ * never finishes, and the wait fails after WAIT_DEADLINE_MS, naming `what`.
+ */
+async function inGrace(promise, releasedAt, what) {
+  const stopsAt = releasedAt + HANDOVER_GRACE_MS - RETRY_MS;
+  const started = performance.now();
+  let done = false;
+  const mark = () => {
+    done = true;
+  };
+  promise.then(mark, mark);
+  while (!done) {
+    await Promise.race([promise.catch(() => {}), realSleep(100)]);
+    if (done) break;
+    const step = Math.min(RETRY_MS, stopsAt - Date.now());
+    if (step > 0) vi.advanceTimersByTime(step);
+    if (performance.now() - started > WAIT_DEADLINE_MS) {
+      throw new Error(
+        `gave up after ${WAIT_DEADLINE_MS / 1000} s waiting for ${what}, ` +
+          'with the clock stopped short of the grace',
+      );
+    }
+  }
+  return promise;
+}
+
+/**
  * Release every lock won and let every waiter that is left win in its turn,
  * so no test leaves a pipe held or a socket open for the next one. A waiter
  * parked on a retry timer needs the fake clock to move, so each round moves
@@ -555,6 +587,12 @@ async function fakeHolderOnceFree(pipeName, onConnection) {
 /** An error with a code, as Node's own socket errors carry. */
 function codeError(message, code) {
   return Object.assign(new Error(message), { code });
+}
+
+/** A stand-in for Server#listen that finds the name taken. */
+function inUse() {
+  process.nextTick(() => this.emit('error', codeError('in use', 'EADDRINUSE')));
+  return this;
 }
 
 /** Set process.platform for the rest of the test; afterEach puts it back. */
@@ -1269,11 +1307,14 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
               ),
           ),
         );
+        const releasedAt = Date.now();
         await release(holder);
-        const winner = await handover(
+        const winner = await inGrace(
           Promise.race(
             waiters.slice(next).map((promise, j) => promise.then(() => j)),
           ),
+          releasedAt,
+          `a gate to take the name after ${holderName}`,
         );
         expect(names[next + winner]).toBe(names[next]);
         holder = await waiters[next];
@@ -1416,11 +1457,12 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
         ),
       );
 
+      // Every wait from here on ends inside the grace from this release.
       const releasedAt = Date.now();
       await release(holder);
-      const a = await handover(waiters[0]);
+      const a = await inGrace(waiters[0], releasedAt, 'wt-A to take the name');
       // B and C were holding back: they connect to A at once and are ranked.
-      await handover(
+      await inGrace(
         Promise.all(
           [1, 2].map((i) =>
             waits[i].until(
@@ -1429,23 +1471,25 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
             ),
           ),
         ),
+        releasedAt,
+        'wt-B and wt-C ranked under wt-A',
       );
       expect(waits[1].calls.at(-1).place).toEqual({ k: 1, n: 2 });
 
-      // A is a gate of a second or two: it is done before the grace from
-      // the first release would have run out.
-      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+      // A is a gate of a second or two, done inside that grace. B takes the
+      // name at once: its hold-back from the first release ended when it
+      // connected to A. Still holding back, it would wait for that grace to
+      // run out, which it never does here.
       await release(a);
-      const next = await handover(
+      const next = await inGrace(
         Promise.race([
           waiters[1].then(() => 'wt-B'),
           waiters[2].then(() => 'wt-C'),
         ]),
+        releasedAt,
+        'a gate to take the name after wt-A',
       );
       expect(next).toBe('wt-B');
-      // At once: its hold-back from the first release ended when it
-      // connected to A.
-      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
     });
 
     it('keeps the go-ahead through a failed first listen, and takes the lock with the next', async () => {
@@ -1470,11 +1514,37 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       );
       const releasedAt = Date.now();
       await release(holder);
-      await handover(waiter);
+      // First in line, it waits for no grace to run out.
+      await inGrace(waiter, releasedAt, 'wt-B to take the name');
 
       // The failed listen, then a listen RETRY_MS later that took it.
       expect(listens.length).toBeGreaterThanOrEqual(2);
-      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+    });
+
+    it('names no gate that has gone when, first in line, it finds the name taken by nobody', async () => {
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      const b = recorder();
+      const waiter = queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+
+      // After the release the name looks taken for three listens in a row,
+      // and no connect finds anyone on it: three refusals, which say so.
+      vi.spyOn(net.Server.prototype, 'listen')
+        .mockImplementationOnce(inUse)
+        .mockImplementationOnce(inUse)
+        .mockImplementationOnce(inUse);
+      await release(holder);
+      await handover(waiter);
+
+      // Whoever has a name that answers nobody is unknown. It is not wt-A,
+      // which has gone.
+      const after = b.calls.slice(1);
+      for (const call of after) expect(call.line).not.toContain('wt-A');
+      expect(after.map((call) => call.line)).toEqual([
+        'review-gate: waiting for the gate held by an unknown holder',
+      ]);
     });
 
     it('ends the hold-back when a connection opens, and sends its ticket to a holder that speaks late', async () => {
@@ -1496,8 +1566,13 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       const slow = await fakeHolderOnceFree(pipe, (socket) => {
         tickets = linesFrom(socket, "B's ticket");
       });
-      await handover(slow.connections.reach(1));
-      expect(Date.now() - releasedAt).toBeLessThan(HANDOVER_GRACE_MS);
+      // B connects inside its grace, so the grace can't be what ends its
+      // hold-back.
+      await inGrace(
+        slow.connections.reach(1),
+        releasedAt,
+        'wt-B to connect to the next holder',
+      );
       const listens = spyOnListens();
 
       vi.advanceTimersByTime(HANDSHAKE_MS);
@@ -1662,8 +1737,8 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
 
         const goneAt = Date.now();
         await old.close();
-        await handover(waiter);
-        expect(Date.now() - goneAt).toBeLessThan(HANDOVER_GRACE_MS);
+        // No hold-back: it waits for no grace to run out.
+        await inGrace(waiter, goneAt, 'wt-B to take the name');
       },
     );
 
@@ -1807,12 +1882,6 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
     it('starts its count of refused connects again at every connection that opens', async () => {
       const connects = spyOnConnect();
       const pipe = uniquePipe();
-      const inUse = function () {
-        process.nextTick(() =>
-          this.emit('error', codeError('in use', 'EADDRINUSE')),
-        );
-        return this;
-      };
       // Two refusals before any holder: the name looks taken, by nobody.
       vi.spyOn(net.Server.prototype, 'listen')
         .mockImplementationOnce(inUse)
