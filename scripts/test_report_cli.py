@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -706,7 +707,9 @@ def test_feature_audit_writes_into_out_dir(
     # bounds no date, so the load declares all history.
     assert declared == [start['run_id']]
     assert finish['observed_window'] is None
-    assert finish['variants'] == []  # the audit ranks features, it compares no variants
+    # Each bin the audit scores is a candidate (owner decision D2, 2026-12-25): this small
+    # frame has 14 with the 50 fires a score needs. The next test checks the names and the order.
+    assert [v['name'] for v in finish['variants']] == [f'bin-{n}' for n in range(1, 15)]
     assert set(finish['metrics']) == {'n_fires', 'n_tier2_plus', 'feature_spread'}
     assert finish['metrics']['n_fires'] == 300  # the report's "Dataset: 300 fires"
     # The features of the report's last table, ranked by lift, are the spreads it records.
@@ -715,6 +718,66 @@ def test_feature_audit_writes_into_out_dir(
         line.split()[0] for line in ranked if line.strip()
     }
     assert_report_kept(finish, run.output)
+
+
+AUDIT_SCAN_ORDER = [  # the features the audit scores, in the order it scans them
+    'reload_tagged', 'cheap_call_pm_tagged', 'option_type', 'tod', 'alert_seq_bucket', 'dte',
+    'burst_ratio_vs_prev', 'entry_drop_pct_vs_prev', 'entry_price', 'trigger_iv',
+    'trigger_delta', 'trigger_ask_pct', 'trigger_vol_to_oi_window', 'mkt_tide_diff',
+    'mkt_tide_otm_diff', 'spx_flow_diff', 'spy_etf_diff', 'qqq_etf_diff', 'zero_dte_diff',
+    'spx_spot_gamma_oi', 'spx_spot_gamma_vol', 'spx_spot_charm_oi', 'spx_spot_vanna_oi',
+    'gex_strike_call_minus_put', 'gex_strike_call_ask_minus_bid',
+    'gex_strike_put_ask_minus_bid',
+]  # fmt: skip
+AUDIT_DISCRETE = AUDIT_SCAN_ORDER[:6]
+
+
+def test_the_feature_audit_records_each_bin_it_scores_in_scan_order(
+    tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
+):
+    run = feature_audit_run(tmp_path, monkeypatch)
+    _serve(monkeypatch, 'read_sql', _audit_frame(4000))  # enough fires for every bin to score
+
+    run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, AUDIT_STUDY)
+    assert finish['status'] == 'ok'
+    variants = finish['variants']
+    # One variant a bin, numbered in the order the bins were scored.
+    assert [v['name'] for v in variants] == [f'bin-{n}' for n in range(1, len(variants) + 1)]
+    assert all(set(v['params']) == {'feature', 'bin'} for v in variants)
+    # A feature's bins sit together, and the features come in scan order: the six discrete
+    # ones, then the twenty continuous. All 26 score in this frame.
+    order = [feature for feature, _ in itertools.groupby(v['params']['feature'] for v in variants)]
+    assert order == AUDIT_SCAN_ORDER
+    # Each is a row of the report: the bin's label opens a line of its feature's table.
+    text = run.output.read_text(encoding='utf-8')
+    sections = {part.split()[0]: part for part in text.split('### ')[1:]}
+    for v in variants:
+        rows = sections[v['params']['feature']].splitlines()[1:]
+        assert v['params']['bin'] in {line.split()[0] for line in rows if line.strip()}, v
+
+
+def test_the_feature_audit_records_the_bins_scored_before_a_failure(
+    tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
+):
+    run = feature_audit_run(tmp_path, monkeypatch)
+    _serve(monkeypatch, 'read_sql', _audit_frame(4000))
+
+    def cannot_bin(series, q=5):
+        raise ValueError('cannot bin')
+
+    monkeypatch.setattr(feature_audit, 'bin_continuous', cannot_bin)
+
+    with pytest.raises(ValueError, match='cannot bin'):
+        run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, AUDIT_STUDY)
+    assert finish['status'] == 'error'
+    # The six discrete features were scored before the first continuous one failed.
+    scored = {v['params']['feature'] for v in finish['variants']}
+    assert scored == set(AUDIT_DISCRETE)
+    assert finish['attachments'] == []
 
 
 def test_tracker_csv_path_is_respected_and_every_row_is_computed_again(

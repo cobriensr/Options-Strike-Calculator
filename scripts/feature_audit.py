@@ -16,8 +16,9 @@ run before any report is written; there is no fallback.
 
 Every run is recorded in the research ledger (ml/src/research_ledger, study
 `lottery-feature-audit`), a write-once run log in R2 that fails closed: the
-arguments, the figures of the report and the report it wrote. A run that ends in
-error is recorded too; --help and a usage error record nothing. Run by the nightly
+arguments, each bin it scored as a variant (`bin-<n>`, in scan order, with its
+feature and bin label), the figures of the report and the report it wrote. A run that
+ends in error is recorded too; --help and a usage error record nothing. Run by the nightly
 (its run id in the environment) the script is a child: it records nothing itself and
 leaves a summary file for the parent.
 
@@ -28,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import sys
 from collections.abc import Mapping
@@ -300,6 +302,10 @@ def audit(args: argparse.Namespace, run: Run) -> None:
     print(f'[audit] Tier 2+ subset: {len(base):,}')
 
     feature_lifts = []  # (feature, best_sharpe, worst_sharpe, lift, best_label, n_best)
+    # Each bin the audit scores (50 fires or more) is a candidate for best or worst (owner
+    # decision D2, 2026-12-25). The bins depend on the data, so a bin is declared the moment it
+    # is scored, in scan order, and a bin's own label is no variant name: `bin-<n>` names it.
+    bin_ordinals = itertools.count(1)
 
     lines.append('\n## Discrete features (Tier 2+ subset)\n')
     for col, _ in DISCRETE:
@@ -311,6 +317,7 @@ def audit(args: argparse.Namespace, run: Run) -> None:
             n, mean, med, win, sh = stats(sub['flow_inv'])
             if n >= 50:
                 rows.append((label, n, mean, med, win, sh))
+                run.variant(f'bin-{next(bin_ordinals)}', params={'feature': col, 'bin': label})
         rows.sort(key=lambda r: -r[5] if not np.isnan(r[5]) else 1)
         for r in rows:
             lines.append(f'    {r[0]:<12} {r[1]:>7,} {r[2]:>+6.2f}% {r[3]:>+6.2f}% {r[4]:>4.1f}% {r[5]:>+8.4f}')
@@ -338,6 +345,7 @@ def audit(args: argparse.Namespace, run: Run) -> None:
                 lo = vals.min() if len(vals) else np.nan
                 hi = vals.max() if len(vals) else np.nan
                 rows.append((label, n, mean, med, win, sh, lo, hi))
+                run.variant(f'bin-{next(bin_ordinals)}', params={'feature': col, 'bin': label})
         if len(rows) < 2:
             continue
         # Sort by quintile label for readability

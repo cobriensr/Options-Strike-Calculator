@@ -96,7 +96,9 @@ def test_a_run_is_recorded_with_its_dates_its_report_and_its_numbers(
         'start': DAYS[0].isoformat(),
         'end': DAYS[-1].isoformat(),
     }
-    assert finish['variants'] == []
+    # Each of the seven features is scored STRONG, MODERATE or SKIP, so each is a candidate
+    # (owner decision D2, 2026-12-25), in the order the study scores them.
+    assert finish['variants'] == [{'name': feature, 'params': {}} for feature in study.FEATURES]
     # The report as it was written.
     [kept] = finish['attachments']
     body = plumbing.report.read_bytes()
@@ -146,10 +148,29 @@ def test_a_failed_query_ends_the_run_in_error_and_keeps_nothing(
     _, finish = ledger_fakes.the_run(ledger_store, SLUG)
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'RuntimeError', 'message': 'connection lost'}
-    # Nothing was read, so no window; nothing was written, so nothing to keep.
+    # Nothing was read, so no window and nothing scored; nothing was written, so nothing to keep.
     assert finish['observed_window'] is None
+    assert finish['variants'] == []
     assert finish['attachments'] == []
     assert finish['metrics'] == {}
+
+
+def test_every_feature_is_declared_before_the_first_is_scored(
+    plumbing, ledger_store, monkeypatch
+):
+    def cannot_score(df, feature):
+        raise ValueError('cannot score')
+
+    monkeypatch.setattr(study, 'analyze_feature', cannot_score)
+
+    with pytest.raises(ValueError, match='cannot score'):
+        study.main()
+
+    # The first feature failed, yet the record names all seven the study was to score.
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert [variant['name'] for variant in finish['variants']] == study.FEATURES
+    assert finish['attachments'] == []
 
 
 def test_a_failed_report_write_ends_the_run_in_error_without_numbers(

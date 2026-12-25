@@ -442,6 +442,11 @@ def main() -> None:
             df["realized_eod_pct"]
         )
 
+        # Each feature is scored STRONG, MODERATE or SKIP below, so each is a candidate
+        # (owner decision D2, 2026-12-25), declared before the first is scored.
+        for feat in FEATURES:
+            run.variant(feat)
+
         results: list[FeatureResult] = []
         for feat in FEATURES:
             r = analyze_feature(df, feat)
