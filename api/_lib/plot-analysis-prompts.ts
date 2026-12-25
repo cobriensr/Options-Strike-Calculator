@@ -132,9 +132,11 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // test finds each one in that file, the composite bar's "1DTE: <k> of <n>"
 // line among them); COMPOSITE_CONC_THRESHOLD's value, the direction of its rule
 // and the percent the pin_composite description gives for it; the keys, fields
-// and verdicts PIN_READING_NOTE names, with the mean_diff and hl_estimate
-// lines; and how the Plot 2 loop and the stored rates read the 2:30 PM CT
-// snapshot. The other blocks are not checked. When a plot changes there,
+// and verdicts PIN_READING_NOTE names, with the lines that compute and store
+// the anchor-vs-price fields (diff = anchor - price, the mean_diff and
+// hl_estimate lines, the rounded hl, and the line that stores no p for an
+// untested comparison); and how the Plot 2 loop and the stored rates read the
+// 2:30 PM CT snapshot. The other blocks are not checked. When a plot changes there,
 // change its block here too, or the analysis reads code that no longer
 // produced the picture.
 // Last synced for the pin composite's one fixed threshold and the write-up
@@ -959,9 +961,9 @@ const PIN_DAY_COUNTS_NOTE =
  * D5 and D7c of docs/superpowers/specs/2026-12-23-pin-drop-close-readings.md),
  * directly after PIN_DAY_COUNTS_NOTE: before PIN_OI_PREDICTORS_NOTE in
  * pin_settlement and pin_composite, and last in pin_time_decay.
- * - A share of days comes only from a drawn or stored rate or a count of the
- *   chart's points, never from an average or from two figures that print the
- *   same value (2026-12-24).
+ * - A share of days comes only from a drawn, labeled or stored rate, a count of
+ *   the chart's points or a count the chart labels ("k of n"), never from an
+ *   average or from two figures that print the same value (2026-12-24).
  * - The pin charts' HIGH / MEDIUM / LOW tiers come from 0DTE-1DTE disagreement,
  *   and MEDIUM also holds the days with no 1DTE snapshot, so they are not the
  *   shared rules' sizing tiers, and nothing drawn or stored gives an accuracy

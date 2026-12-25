@@ -64,7 +64,8 @@ _MODE_NAMES = dict(zip(_MODE_CLAUSES, ("0dte", "1dte", "combined"), strict=True)
 _ORDER_BY = "ORDER BY se.date, se.timestamp, se.strike"
 #: The ticker filter load_strike_data puts before its DTE clause. Every row
 #: the fake serves is an SPX row, so a read with or without it gets the same
-#: rows: the module the goldens come from (58dc80249) has no filter.
+#: rows. The module the goldens come from (9743b6e88) has the filter; one from
+#: before 54dbf578e does not.
 _SPX_ONLY = "se.ticker = 'SPX' AND "
 
 
