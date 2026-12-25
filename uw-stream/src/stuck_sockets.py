@@ -176,8 +176,8 @@ judges each of ``conn2`` to ``conn5`` silent at its first check inside its windo
 ET, or 360 s after its last connect if that came after 09:39 ET. The shards due at one
 check share one ``socket_silent`` event, once per outage, and each is forced to
 reconnect once. The rollups' rows watches send ``rows_stopped`` for ``dark_pool_prints``
-and ``ws_gex_strike_expiry``, once each, at their first pass in the window, 09:45 ET
-(later if the process started in the 5 minutes before).
+and ``ws_gex_strike_expiry``, once each, at 09:45 ET, or at the first pass over 300 s
+after the process start if that is later.
 
 Per-shard and per-group state lives in dicts keyed by shard or group name, a
 closed set the shard layout fixes at boot. The loop never dies of a failed pass:

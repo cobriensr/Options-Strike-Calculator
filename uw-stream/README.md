@@ -1503,9 +1503,10 @@ it out. A watch that is off logs nothing.
   in the row tuple, built from the handler's `_COLUMNS`), and `_mark_written` keeps
   a clock for each (`column_filled_at`): the time a landed write last had a value
   there. A split moves them from the rows it landed, not the rows it dropped. For
-  gex the rows are the batch (or slice) before `_flush`'s per-key dedupe, so a
-  superseded row's value counts, even if the table kept a NULL for that key; that
-  is harmless for the every-row check, which is about a column empty on every row.
+  gex the rows are those handed to `_flush`, before its per-key dedupe (after a
+  split, the batch less the rows it dropped or left unresolved), so a superseded
+  row's value counts, even if the table kept a NULL for that key; that is
+  harmless for the every-row check, which is about a column empty on every row.
   - Dark pool: `volume`, `nbbo_bid`, `nbbo_ask`, `nbbo_bid_quantity` and
     `nbbo_ask_quantity`. None was NULL on any row of the 8 sessions from 12-15 to
     12-24.
@@ -1517,11 +1518,11 @@ it out. A watch that is off logs nothing.
   latest of its last value (`column_filled_at`, with the gex caveat above), the
   start of the process, and the first pass that saw rows land after a pass that
   saw them stopped, so a restart, or an outage that has ended, is not read as a
-  column that has been empty. It is empty when that
-  clock is _more than_ N old (the table's N, as above). A new ET session clears
-  the pass-based floor, so a column with no value since the previous session is
-  reported at the session's first pass (08:45 CT), as the flow-alerts watch
-  reports a channel that was already quiet at the open.
+  column that has been empty. It is empty when that clock is _more than_ N old
+  (the table's N, as above). A new ET session clears the pass-based floor, so a
+  column with no value since the previous session is reported at the session's
+  first pass (08:45 CT), as the flow-alerts watch reports a channel that was
+  already quiet at the open.
 - **Once per column.** One event a pass names every column that is empty at that
   pass, so two that go empty together share an email, and a column that goes empty
   later gets its own. A column fires once: a value that lands after the clock it
@@ -2478,8 +2479,9 @@ heals it (see Not covered).
   ET): one `socket_silent` event for the sockets due at a check, once per
   outage, and one forced reconnect for each. The rows watches send
   `rows_stopped` for `dark_pool_prints` and `ws_gex_strike_expiry`, once each, at
-  their first pass in the window (09:45 ET, or later if the process started in
-  the 5 minutes before). The calendar runs through 2028. The TypeScript
+  09:45 ET, or at the first pass over 300 s after the process start if that is
+  later (a redeploy at 11:00 fires at about 11:05). The calendar runs through
+  2028. The TypeScript
   file's own test fails once its last listed holiday is under 60 days out, and
   the parity test then carries the update across.
 

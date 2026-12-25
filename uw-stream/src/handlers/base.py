@@ -319,8 +319,9 @@ class Handler(ABC):
         self.last_written_at: datetime | None = None
         # One clock per watched column, the same shape: the time (UTC) a landed write last carried
         # a value there, None until one does and again after a restart. ``_mark_written`` moves
-        # them with the write clock, from the rows that write landed. The keys are the fixed
-        # ``watched_columns``, so the dict never grows.
+        # them with the write clock, from the rows that write landed (for gex, the rows before
+        # its dedupe; see ``_mark_written``). The keys are the fixed ``watched_columns``, so
+        # the dict never grows.
         self.column_filled_at: dict[str, datetime | None] = {
             name: None for name, _index in type(self).watched_columns
         }
@@ -1491,11 +1492,12 @@ class Handler(ABC):
         healthy rows it costs one read a column. A later write with no value leaves the
         column's clock where it was.
 
-        For gex, ``rows`` is the batch (or slice) before ``_flush``'s per-key dedupe, which
-        keeps the last row per key: ``_safe_flush``, ``_hold_batch`` and ``_flush_split`` all
-        pass the rows that way. So a superseded row's value counts, even if the table kept a
-        NULL for that key. That is harmless for the every-row check, which is about a column
-        empty on every row.
+        For gex, ``rows`` are the rows handed to ``_flush`` before its per-key dedupe, which
+        keeps the last row per key: ``_safe_flush`` passes the batch, ``_hold_batch`` the rows
+        it holds and ``_flush_split`` the batch less the rows a split dropped or left
+        unresolved. So a superseded row's value counts, even if the table kept a NULL for that
+        key. That is harmless for the every-row check, which is about a column empty on every
+        row.
         """
         now = datetime.now(UTC)
         self.last_written_at = now
