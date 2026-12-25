@@ -3,7 +3,9 @@
 /**
  * Tests for the machine-wide review-gate lock (gate-lock.mjs): one named pipe
  * the OS holds, so only one `npm run review` runs at a time across every
- * worktree of this repo. Spec: docs/superpowers/specs/gate-lock-2026-11-21.md.
+ * worktree of this repo, given to waiting gates in the order they queued.
+ * Specs: docs/superpowers/specs/gate-lock-2026-11-21.md and
+ * docs/superpowers/specs/2026-12-23-gate-first-come-design.md.
  *
  * Every lock test takes its own pipe name (a fresh scratch directory), so the
  * tests never meet and never touch the real gate's pipe. Real pipes and real
@@ -1682,7 +1684,7 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       expect(b.calls[0].place).toEqual({ k: 2, n: 3 });
 
       // B is in again, at the same place: no new line, but the progress
-      // lines, which the hang-up stopped, go on.
+      // lines, which the hang-up held, go on.
       await same.connections.reach(2);
       await tickets[1].reach(1);
       vi.advanceTimersByTime(PROGRESS_MS);
@@ -2172,6 +2174,120 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       await closed(connects.sockets[2]);
       await probe(pipe, squatter, 1);
       expect(connects.sockets).toHaveLength(3);
+    });
+
+    it.each([
+      ['keeps no line', holderLine(), ''],
+      [
+        'puts the waiter first in its line',
+        holderLine({ queue: 1 }) + placeLine(1, 1),
+        '; place 1 of 1 in line',
+      ],
+    ])(
+      'tells a waiting gate once a minute about a holder that %s, names itself and hangs up, again and again',
+      async (_what, lines, where) => {
+        const connects = spyOnConnect();
+        const pipe = uniquePipe();
+        await fakeHolder(pipe, (socket) => socket.end(lines));
+        const wait = recorder();
+        acquire(pipe, 'wt-B', wait.onWait);
+        await wait.reach(1);
+
+        // A round every few seconds of the clock, each one a reconnect to the
+        // same holder at the same place, which says nothing new. The minute
+        // between lines still counts from the last line printed.
+        const step = 5_000;
+        for (let made = 2; made <= 2 + (2 * PROGRESS_MS) / step; made += 1) {
+          await connects.made.reach(made);
+          await closed(connects.sockets[made - 1]);
+          vi.advanceTimersByTime(step);
+        }
+
+        expect(wait.calls.map((call) => call.line)).toEqual(
+          [0, 1, 2].map(
+            (minutes) =>
+              `review-gate: waiting for the gate in fake-wt (pid 4321, running ${minutes} min)${where}`,
+          ),
+        );
+      },
+    );
+
+    /**
+     * B waiting on a holder that keeps a line and puts it first. The holder
+     * hangs up on the first two connections, as a squatter does, and stays
+     * on the third. `third()` resolves once B has read its lines there.
+     */
+    async function waitOnHolderThatStaysOnTheThird() {
+      const connects = spyOnConnect();
+      const pipe = uniquePipe();
+      const lines = holderLine({ queue: 1 }) + placeLine(1, 1);
+      let tickets;
+      let served = 0;
+      const same = await fakeHolder(pipe, (socket) => {
+        served += 1;
+        if (served < 3) {
+          socket.end(lines);
+          return;
+        }
+        tickets = linesFrom(socket, 'the ticket on the third connection');
+        socket.write(lines);
+      });
+      const wait = recorder();
+      acquire(pipe, 'wt-B', wait.onWait);
+      await wait.reach(1);
+      // The first hang-up is retried at once; the next waits for its timer.
+      await connects.made.reach(2);
+      await closed(connects.sockets[1]);
+      const third = async () => {
+        await same.connections.reach(3);
+        // B writes its ticket as it reads the holder's line, and reads the
+        // place that came in the same write right after it.
+        await tickets.reach(1);
+        await realSleep(20);
+      };
+      return { wait, third };
+    }
+
+    const running = (minutes) =>
+      `review-gate: waiting for the gate in fake-wt (pid 4321, running ${minutes} min); place 1 of 1 in line`;
+
+    it('keeps the minute through a reconnect that prints nothing: the next line is due a minute after the last one printed', async () => {
+      const { wait, third } = await waitOnHolderThatStaysOnTheThird();
+
+      // Half a minute on, the retry finds the same holder at the same place,
+      // and stays connected: no new line.
+      vi.advanceTimersByTime(PROGRESS_MS / 2);
+      await third();
+      expect(wait.calls).toHaveLength(1);
+
+      // The next line is due a minute after the first, not after the
+      // reconnect.
+      vi.advanceTimersByTime(PROGRESS_MS / 2 - 1);
+      expect(wait.calls).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(wait.calls.map((call) => call.line)).toEqual([
+        running(0),
+        running(1),
+      ]);
+    });
+
+    it('prints a line that fell due between connections once it is connected again, and counts the next minute from it', async () => {
+      const { wait, third } = await waitOnHolderThatStaysOnTheThird();
+
+      // The minute runs out while B is between connections: that line is
+      // owed, and the reconnect a second later prints it.
+      vi.advanceTimersByTime(PROGRESS_MS + 1_000);
+      await third();
+      expect(wait.calls.map((call) => call.line)).toEqual([
+        running(0),
+        running(1),
+      ]);
+
+      // A minute after that line, not after the first.
+      vi.advanceTimersByTime(PROGRESS_MS - 1);
+      expect(wait.calls).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(wait.calls.map((call) => call.line).at(-1)).toBe(running(2));
     });
   });
 

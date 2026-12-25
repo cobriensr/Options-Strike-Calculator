@@ -268,11 +268,13 @@ function samePlace(a, b) {
  * - The waiting line. A connection's first one waits for the place, or for
  *   HANDSHAKE_MS, whichever comes first (a holder without `queue` is shown at
  *   once), and a place that moves prints again. A line that would say just
- *   what the last one said is not printed twice.
+ *   what the last one said is not printed twice, and the progress lines keep
+ *   their minute through it: one every PROGRESS_MS from the last line printed.
  * - The turn. When the holder's connection closes, the waiter drops its place,
- *   since a place from one holder never counts for the next, and its progress
- *   lines. With the go-ahead (it was first in line, or its holder kept no line
- *   or never said who it was) it tries `listen` at once. Any other waiter
+ *   since a place from one holder never counts for the next, and holds its
+ *   progress lines until the next connection's first line. With the go-ahead
+ *   (it was first in line, or its holder kept no line or never said who it
+ *   was) it tries `listen` at once. Any other waiter
  *   holds back for HANDOVER_GRACE_MS: every attempt connects and none
  *   listens, the fallback tick's included, so the first in line takes the
  *   name. A connection that opens ends the hold-back, because someone holds
@@ -344,8 +346,15 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
     let holdingBack = false;
     let fallbackTimer;
     let retryTimer;
-    /** The progress lines' interval; undefined while they are stopped. */
+    /** The progress lines' interval, counted from the last line printed. */
     let progressTimer;
+    /**
+     * Whether the progress lines are held: from a close to the next
+     * connection's first line, so that none names a holder that has left.
+     */
+    let progressHeld = false;
+    /** Whether a progress line fell due while they were held. */
+    let progressMissed = false;
     let handshakeTimer;
     let holdBackTimer;
     let capTimer;
@@ -372,31 +381,51 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
       });
     }
 
-    function restartProgress() {
-      clearInterval(progressTimer);
-      progressTimer = setInterval(printWait, PROGRESS_MS);
+    /** A progress line; while they are held, one is owed instead. */
+    function progressTick() {
+      if (progressHeld) progressMissed = true;
+      else printWait();
     }
 
-    function stopProgress() {
+    /** Count the progress lines from a line just printed. */
+    function restartProgress() {
       clearInterval(progressTimer);
-      progressTimer = undefined;
+      progressHeld = false;
+      progressMissed = false;
+      progressTimer = setInterval(progressTick, PROGRESS_MS);
     }
 
     /**
-     * Show `next` as the holder, with this gate's place as it is now: print
-     * it when it says something new (the first line, another holder, another
-     * place), and every PROGRESS_MS from then on. A line that would say what
-     * the last one said is not printed again, or a holder that hangs up and
-     * is connected to again, four times a second, would fill the log.
+     * Let held progress lines go on in the minute they kept: one that fell due
+     * in the hold prints now, and the count starts again from it.
+     */
+    function resumeProgress() {
+      progressHeld = false;
+      if (!progressMissed) return;
+      printWait();
+      restartProgress();
+    }
+
+    /**
+     * Show `next` as the holder, with this gate's place as it is now. A line
+     * that says something new (the first line, another holder, another place)
+     * prints, and the progress lines count PROGRESS_MS from it. A line that
+     * would say what the last one said is not printed again, or a holder that
+     * hangs up and is connected to again, four times a second, would fill the
+     * log. It only lets progress lines that a close held go on, in the minute
+     * they kept, so such a holder is still named once a minute.
      */
     function announce(next) {
       const changed =
         !announced || !sameHolder(known, next) || !samePlace(shownPlace, place);
       known = next;
       announced = true;
-      if (changed) printWait();
-      // A connection that closed stopped the progress lines: start them again.
-      if (changed || progressTimer === undefined) restartProgress();
+      if (changed) {
+        printWait();
+        restartProgress();
+      } else if (progressHeld) {
+        resumeProgress();
+      }
     }
 
     /**
@@ -589,12 +618,15 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
         client = null;
         clearTimeout(handshakeTimer);
         if (handshaken) {
-          // The holder released, or died. Its place goes with it, and nothing
-          // prints until the next connection's first line, or a name that
-          // answers nobody (an unknown holder, never the one that left).
+          // The holder released, or died. Its place goes with it, and its
+          // progress lines are held: nothing prints until the next
+          // connection's first line, or a name that answers nobody (an
+          // unknown holder, never the one that left). A first line that says
+          // what the last one said prints only a progress line that fell due
+          // in the hold, so the lines keep their minute.
           const first = place !== null && place.k === 1;
           place = null;
-          stopProgress();
+          progressHeld = true;
           // First in its line, or a holder that kept none: take its place if
           // we can, at once. Anyone else in a line holds back.
           if (keepsLine && !first) startHoldBack();
