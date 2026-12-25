@@ -125,6 +125,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "lottery-outcome-mining": Study(
+        slug="lottery-outcome-mining",
+        entry_files=("scripts/mine_outcome_patterns.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

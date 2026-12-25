@@ -14,6 +14,14 @@ losers (outcome_pct <= -50) beyond the marginal threshold.
 Writes a daily Markdown report to:
   docs/tmp/lottery-composite-candidates-{as-of date}.md   (or --out-dir)
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study
+`lottery-outcome-mining`), a write-once run log in R2 that fails closed: the
+arguments, the window it read, each combination it scanned as a variant, the
+figures of the report and the report it wrote. A run that ends in error is
+recorded too; --help and a usage error record nothing. Run by the nightly (its
+run id in the environment) the script is a child: it records nothing itself and
+leaves a summary file for the parent.
+
 Usage:
     ml/.venv/Scripts/python scripts/mine_outcome_patterns.py [--as-of YYYY-MM-DD] [--out-dir DIR]
 """
@@ -23,7 +31,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 from itertools import combinations
 from pathlib import Path
 
@@ -48,6 +56,17 @@ from _report_weights import load_active_weights  # noqa: E402
 from lottery_scoring import SINGLE_LEG_FILTER  # noqa: E402
 from score_components import assign_quintile  # noqa: E402
 
+# `_report_weights` has put ml/src on sys.path, so the run log (ml/src/research_ledger),
+# which records every run of this script, imports here.
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = "lottery-outcome-mining"  # the slug in research_ledger.registry.STUDIES
+
+# How far back from --as-of the query reads, both ends inclusive. The query and the window
+# the run declares to the ledger both take it from here.
+WINDOW_DAYS = 90
+
 # ---------------------------------------------------------------------------
 # SQL fetch: TRAINING_FILTER_SQL's population (ml/src/lottery_scoring.py) except
 # for its inversion_version test and its `NEW_RULE_FROM` date floor, left out on
@@ -61,6 +80,7 @@ from score_components import assign_quintile  # noqa: E402
 FETCH_QUERY = f"""
 SELECT
     id,
+    date,
     underlying_symbol,
     option_type,
     tod,
@@ -75,7 +95,7 @@ SELECT
     cum_npp_at_fire
 FROM lottery_finder_fires
 WHERE
-    date >= %(as_of)s::date - INTERVAL '90 days'
+    date >= %(as_of)s::date - INTERVAL '{WINDOW_DAYS} days'
     AND date <= %(as_of)s::date
     AND cum_ncp_at_fire IS NOT NULL
     AND cum_npp_at_fire IS NOT NULL
@@ -99,14 +119,17 @@ def connect():
     return psycopg2.connect(db_url, sslmode="require")
 
 
-def fetch_fires(conn, as_of: date) -> pd.DataFrame:
+def fetch_fires(conn, as_of: date, run: Run) -> pd.DataFrame:
     """Fetch aligned, filtered fires and return with outcome_pct column.
 
     The window is the 90 days ending on `as_of`, both ends inclusive, so a run
-    for a session never reads a fire dated after it, whenever it runs.
+    for a session never reads a fire dated after it, whenever it runs. The
+    dates of every row the query returns go to the run before the bug-row
+    filter below drops any: the fires were read, filtered or not.
     """
     print("Fetching fires...")
     df = pd.read_sql_query(FETCH_QUERY, conn, params={"as_of": as_of})
+    run.observe_dates(df["date"])
     print(f"Fetched {len(df):,} rows before final filter")
 
     # Outcome column: prefer flow_inversion, fall back to eod
@@ -235,15 +258,18 @@ def scan_combos(
     p_loss: float,
     singleton_scores: dict[tuple, float],
     combo_size: int,
-) -> tuple[list[dict], int, int]:
+) -> tuple[list[dict], int, int, list[str]]:
     """
     Scan all sub-tuples of `combo_size` features.
 
-    Returns (results, n_scanned, n_passed_support) — results is the list of
-    dicts for combos that pass both support and the directional marginal
-    threshold.
+    Returns (results, n_scanned, n_passed_support, labels) — results is the
+    list of dicts for combos that pass both support and the directional
+    marginal threshold. labels is the label of every combination scanned, in
+    scan order, those the gates turn away included, so len(labels) is
+    n_scanned.
     """
     results = []
+    labels: list[str] = []
     feature_pairs = list(combinations(FEATURE_KEYS, combo_size))
     n_scanned = 0
     n_passed_support = 0
@@ -261,6 +287,10 @@ def scan_combos(
             n_loss = int(is_loser[grp.index].sum())
 
             n_scanned += 1
+            combo_label = " & ".join(
+                f"{k}={v}" for k, v in zip(feat_tuple, val_strs)
+            )
+            labels.append(combo_label)
 
             # Support gate: at least MIN_SUPPORT winners OR losers
             if n_win < MIN_SUPPORT and n_loss < MIN_SUPPORT:
@@ -284,9 +314,6 @@ def scan_combos(
             if marginal < MARGINAL_DELTA:
                 continue
 
-            combo_label = " & ".join(
-                f"{k}={v}" for k, v in zip(feat_tuple, val_strs)
-            )
             results.append(
                 {
                     "combo": combo_label,
@@ -303,7 +330,7 @@ def scan_combos(
                 }
             )
 
-    return results, n_scanned, n_passed_support
+    return results, n_scanned, n_passed_support, labels
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +473,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     as_of = args.as_of or date.today()
+    # What was typed, as the run resolved it: the session the window ends on is the day the
+    # run is for even when --as-of was left out (it then means today), a folder as its text.
+    params = {"as_of": as_of, "out_dir": str(args.out_dir)}
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before the env file and the first read, so a failure in either ends the run in error.
+    # The window is the one the query bounds, both ends inclusive.
+    with research_run(
+        STUDY,
+        params=params,
+        declared_window=(as_of - timedelta(days=WINDOW_DAYS), as_of),
+        seed=None,
+    ) as run:
+        run.require_attachable_dir(args.out_dir)
+        mine(args, as_of, run)
+
+
+def mine(args: argparse.Namespace, as_of: date, run: Run) -> None:
+    """What `main` does inside the open run: read the window's fires, scan the 2- and
+    3-feature combinations for lift, and write the report."""
     load_env_file(ENV_FILE)
 
     conn = connect()
@@ -456,7 +502,7 @@ def main(argv: list[str] | None = None) -> None:
         model_version = weights["model_version"]
         print(f"Loaded weights: {version} (model_version {model_version})")
 
-        df_raw = fetch_fires(conn, as_of)
+        df_raw = fetch_fires(conn, as_of, run)
     finally:
         conn.close()
 
@@ -497,21 +543,28 @@ def main(argv: list[str] | None = None) -> None:
 
     # Scan 2- and 3-feature combos
     all_results: list[dict] = []
+    all_labels: list[str] = []
     total_scanned = 0
     total_passed_support = 0
 
     for size in (2, 3):
         print(f"\nScanning {size}-feature combos...")
-        results, n_scanned, n_passed = scan_combos(
+        results, n_scanned, n_passed, labels = scan_combos(
             df, is_winner, is_loser, p_win, p_loss, singleton_scores, size
         )
         print(f"  Scanned: {n_scanned:,}  |  passed support: {n_passed:,}  |  passed marginal: {len(results):,}")
         all_results.extend(results)
+        all_labels.extend(labels)
         total_scanned += n_scanned
         total_passed_support += n_passed
 
     print(f"\nTotal: {total_scanned:,} combos scanned, {total_passed_support:,} passed support, "
           f"{len(all_results):,} passed both thresholds")
+
+    # Every combination the scan counted is a variant, numbered in scan order, so the run's
+    # variants are as many as the report's "Total combinations scanned".
+    for ordinal, label in enumerate(all_labels, start=1):
+        run.variant(f"combo-{ordinal}", params={"combo": label})
 
     # Split and sort
     winning_combos = sorted(
@@ -569,7 +622,20 @@ def main(argv: list[str] | None = None) -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     report_path = args.out_dir / f"lottery-composite-candidates-{as_of.strftime('%Y-%m-%d')}.md"
     report_path.write_text(report_md, encoding="utf-8")
+    run.attach(report_path)
     print(f"\nWrote report: {report_path}")
+    # The figures of the report's sample line and summary, recorded once the report is out.
+    run.metrics(
+        {
+            "n_fires": n_total,
+            "n_winners": n_winners,
+            "n_losers": n_losers,
+            "n_scanned": total_scanned,
+            "n_passed_support": total_passed_support,
+            "n_winning_candidates": len(winning_combos),
+            "n_losing_candidates": len(losing_combos),
+        }
+    )
 
 
 if __name__ == "__main__":

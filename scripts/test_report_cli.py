@@ -65,6 +65,7 @@ from research_ledger.store import LedgerError  # noqa: E402
 SESSION = date(2026, 11, 4)
 FAKE_URL = 'postgresql://fake/db'
 AUDIT_STUDY = 'lottery-feature-audit'
+MINING_STUDY = 'lottery-outcome-mining'
 # What a nightly parent hands its child: any run id of the ledger's shape.
 PARENT_RUN_ID = '20261224T031500123Z-1a2b3c4d'
 ACTIVE_VERSION = 'refit-2026-11-01'
@@ -93,6 +94,8 @@ SHIPPED_DESTINATIONS = {
 }
 # The repo's real docs/tmp. No test may change it; the happy-path tests snapshot it.
 SHIPPED_DOCS_TMP = SHIPPED_DESTINATIONS['feature_audit']
+# Read before `mining_run` replaces it with a stub.
+REAL_SCAN_COMBOS = mining.scan_combos
 
 
 # ── fakes at the module boundary ─────────────────────────────────────────────
@@ -613,7 +616,9 @@ def mining_run(tmp_path, monkeypatch) -> Run:
         'lift_loss': 0.5, 'net_score': 2.5, 'best_singleton_net': 1.0, 'marginal': 1.5,
     }  # fmt: skip
     monkeypatch.setattr(mining, 'build_feature_tuples', build_feature_tuples)
-    monkeypatch.setattr(mining, 'scan_combos', lambda *args, **kwargs: ([combo], 1, 1))
+    monkeypatch.setattr(
+        mining, 'scan_combos', lambda *args, **kwargs: ([combo], 1, 1, [combo['combo']])
+    )
     return Run(
         main=mining.main,
         argv=['--as-of', '2026-11-04', '--out-dir', str(out_dir)],
@@ -1449,7 +1454,7 @@ def test_the_shipped_defaults_are_docs_tmp_under_the_repo_root():
 
 
 def test_mining_window_is_anchored_to_as_of(
-    tmp_path, monkeypatch, default_dir, legacy_text_default
+    tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
 ):
     run = mining_run(tmp_path, monkeypatch)
     shipped_before = _snapshot(SHIPPED_DOCS_TMP)
@@ -1471,6 +1476,26 @@ def test_mining_window_is_anchored_to_as_of(
     assert f'ticker={NON_ASCII_TICKER} & tod=AM_open' in text
     assert _snapshot(default_dir) == {}
     assert _snapshot(SHIPPED_DOCS_TMP) == shipped_before
+
+    start, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    assert (start['mode'], finish['status'], finish['error']) == ('exploratory', 'ok', None)
+    # The session the window ends on is recorded as resolved, not as typed or defaulted.
+    assert start['params'] == {'as_of': SESSION.isoformat(), 'out_dir': str(run.out_dir)}
+    # The window the query bounds, both ends inclusive: the 90 days up to the session.
+    assert start['declared_window'] == {
+        'start': (SESSION - timedelta(days=90)).isoformat(),
+        'end': SESSION.isoformat(),
+    }
+    # The dates of the five fires the query returned, the earliest one 50 days back.
+    assert finish['observed_window'] == {
+        'start': INSIDE_90_NOT_30.isoformat(),
+        'end': SESSION.isoformat(),
+    }
+    # The stub scans one combination for each of the two sizes, and the run counts both.
+    assert [v['name'] for v in finish['variants']] == ['combo-1', 'combo-2']
+    assert finish['metrics']['n_scanned'] == 2
+    assert set(finish['metrics']) == MINING_METRICS
+    assert_report_kept(finish, run.output)
 
 
 def test_lineage_window_is_anchored_to_as_of(
@@ -1655,7 +1680,14 @@ def test_a_database_failure_ends_the_run_and_writes_nothing(
 # is no study: it keeps a CSV and records nothing.
 LEDGER_STUDIES = {
     'feature_audit': AUDIT_STUDY,
+    'mining': MINING_STUDY,
 }
+# What the mining run records of its report: the sample, the combinations scanned and the
+# candidates that survived both thresholds.
+MINING_METRICS = {
+    'n_fires', 'n_winners', 'n_losers', 'n_scanned', 'n_passed_support',
+    'n_winning_candidates', 'n_losing_candidates',
+}  # fmt: skip
 
 
 def assert_report_kept(finish: dict, report: Path) -> None:
@@ -1671,6 +1703,7 @@ def test_a_failed_read_of_the_fires_ends_the_run_in_error_and_declares_no_load(
     name, tmp_path, monkeypatch, default_dir, ledger_store
 ):
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
     run = BUILDERS[name](tmp_path, monkeypatch)
 
     def refuse(*args, **kwargs):
@@ -1684,7 +1717,7 @@ def test_a_failed_read_of_the_fires_ends_the_run_in_error_and_declares_no_load(
     _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OperationalError', 'message': 'connection refused'}
-    assert declared == []  # no fire was read
+    assert (declared, observed) == ([], [])  # no fire was read, so no load is declared
     assert finish['metrics'] == {}
     assert finish['attachments'] == []
 
@@ -1694,6 +1727,7 @@ def test_a_failed_weights_read_ends_the_run_in_error_before_any_load(
     name, tmp_path, monkeypatch, default_dir, ledger_store
 ):
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
     run = BUILDERS[name](tmp_path, monkeypatch)
 
     def refuse(_conn, _name):
@@ -1708,7 +1742,7 @@ def test_a_failed_weights_read_ends_the_run_in_error_before_any_load(
     assert finish['status'] == 'error'
     assert finish['error']['type'] == 'ActiveWeightsError'
     assert 'hunter2' not in json.dumps(finish)  # the database error's text is not recorded
-    assert declared == []
+    assert (declared, observed) == ([], [])
     assert run.queries == []
     assert finish['attachments'] == []
 
@@ -1772,3 +1806,170 @@ def test_a_child_run_of_a_report_script_writes_nothing_and_leaves_the_parent_a_s
         'schema', 'observed_window', 'all_history', 'variants', 'metrics', 'error'
     }  # fmt: skip
     assert left['metrics']
+
+
+# ── the research ledger: mining ──────────────────────────────────────────────
+
+
+def test_mining_observes_the_dates_the_query_returned_before_the_bug_filter(
+    tmp_path, monkeypatch, default_dir, ledger_store
+):
+    """A fire the enrichment-bug filter drops was still read, so its date is observed."""
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
+    run = mining_run(tmp_path, monkeypatch)
+    bug_date = date(2026, 8, 20)  # earlier than any other fire of the frame
+    bug_row = pd.DataFrame(
+        {
+            'id': [8],
+            'date': [bug_date],
+            # A flow-inversion outcome above 1.05 times the fire's peak cannot be real.
+            'realized_flow_inversion_pct': [100.0],
+            'realized_eod_pct': [10.0],
+            'peak_ceiling_pct': [40.0],
+        }
+    )
+    fires = pd.concat([_fetched_fires(), bug_row], ignore_index=True)
+    _serve(monkeypatch, 'read_sql_query', fires, _in_the_sql_window)
+
+    run.main(run.argv)
+
+    (fetched,) = observed  # one load, one call
+    assert bug_date in fetched
+    (analysed,) = run.analysed
+    assert 8 not in set(analysed['id'])  # the filter did drop it
+    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    assert finish['observed_window']['start'] == bug_date.isoformat()
+
+
+def test_mining_declares_a_window_as_wide_as_the_query_reads(
+    tmp_path, monkeypatch, default_dir, ledger_store
+):
+    """Fires on both ends of the window, the first and the last day the query returns, are
+    inside the declared one: a window a day short would fail the run on the first of them."""
+    run = mining_run(tmp_path, monkeypatch)
+    first = SESSION - timedelta(days=90)
+    ends = pd.DataFrame(
+        {
+            'id': [8, 9],
+            'date': [first, SESSION],
+            'realized_flow_inversion_pct': [20.0, 20.0],
+            'realized_eod_pct': [18.0, 18.0],
+            'peak_ceiling_pct': [50.0, 50.0],
+        }
+    )
+    _serve(monkeypatch, 'read_sql_query', ends, _in_the_sql_window)
+
+    run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    assert finish['status'] == 'ok'
+    assert finish['observed_window'] == {'start': first.isoformat(), 'end': SESSION.isoformat()}
+
+
+def test_a_run_without_as_of_records_the_day_it_ran_for(
+    tmp_path, monkeypatch, default_dir, ledger_store
+):
+    run = mining_run(tmp_path, monkeypatch)
+
+    class Today(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 11, 6)
+
+    monkeypatch.setattr(mining, 'date', Today)
+
+    run.main(['--out-dir', str(run.out_dir)])
+
+    start, _ = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    assert start['params'] == {'as_of': '2026-11-06', 'out_dir': str(run.out_dir)}
+    assert start['declared_window'] == {
+        'start': (date(2026, 11, 6) - timedelta(days=90)).isoformat(),
+        'end': '2026-11-06',
+    }
+
+
+def test_an_empty_window_ends_the_mining_run_in_error_with_nothing_observed(
+    tmp_path, monkeypatch, default_dir, ledger_store
+):
+    run = mining_run(tmp_path, monkeypatch)
+    _serve(monkeypatch, 'read_sql_query', _fetched_fires().iloc[0:0])
+
+    with pytest.raises(SystemExit) as exit_info:
+        run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    assert finish['status'] == 'error'
+    assert finish['error']['type'] == 'SystemExit'
+    assert 'No fires found' in finish['error']['message']
+    assert 'No fires found' in str(exit_info.value.code)
+    assert finish['observed_window'] is None
+    assert finish['variants'] == []
+    assert finish['attachments'] == []
+
+
+def _scan_frame() -> tuple[pd.DataFrame, pd.Series, pd.Series]:
+    """Four fires whose ticker and time of day tell them apart; every other feature is flat."""
+    df = pd.DataFrame({key: ['x', 'x', 'y', 'y'] for key in mining.FEATURE_KEYS})
+    df['ticker'] = ['SPY', 'SPY', 'QQQ', 'QQQ']
+    df['tod'] = ['am', 'pm', 'am', 'pm']
+    is_winner = pd.Series([True, False, False, True])
+    return df, is_winner, ~is_winner
+
+
+def test_scan_combos_labels_every_combination_it_scans_in_scan_order(monkeypatch):
+    # Both gates wide open, so every combination scanned is also a result.
+    monkeypatch.setattr(mining, 'MIN_SUPPORT', 0)
+    monkeypatch.setattr(mining, 'MARGINAL_DELTA', -1e9)
+    df, is_winner, is_loser = _scan_frame()
+
+    results, n_scanned, n_passed_support, labels = REAL_SCAN_COMBOS(
+        df, is_winner, is_loser, 0.5, 0.5, {}, 2
+    )
+
+    assert len(labels) == n_scanned
+    # The first feature pair is (ticker, tod); its groups come in sorted order.
+    assert labels[:4] == [
+        'ticker=QQQ & tod=am',
+        'ticker=QQQ & tod=pm',
+        'ticker=SPY & tod=am',
+        'ticker=SPY & tod=pm',
+    ]
+    assert n_passed_support == n_scanned
+    assert [r['combo'] for r in results] == labels  # a result keeps the label it was scanned as
+
+
+def test_scan_combos_labels_the_combinations_the_gates_turn_away_too():
+    df, is_winner, is_loser = _scan_frame()
+
+    results, n_scanned, n_passed_support, labels = REAL_SCAN_COMBOS(
+        df, is_winner, is_loser, 0.5, 0.5, {}, 2
+    )
+
+    # Four fires cannot pass the support gate (10 winners or losers), and each is still counted.
+    assert (results, n_passed_support) == ([], 0)
+    assert len(labels) == n_scanned > 0
+
+
+def test_mining_records_each_combination_it_scans_as_a_variant(
+    tmp_path, monkeypatch, default_dir, ledger_store
+):
+    run = mining_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(mining, 'scan_combos', REAL_SCAN_COMBOS)
+
+    run.main(run.argv)
+
+    _, finish = ledger_fakes.the_run(ledger_store, MINING_STUDY)
+    variants = finish['variants']
+    # The four fires carry the same two values on every feature, so each of the 21 pairs and
+    # 35 triples of the 7 features has 2 groups: 56 * 2 combinations.
+    assert len(variants) == finish['metrics']['n_scanned'] == 112
+    assert f'Total combinations scanned: {len(variants):,}' in run.output.read_text(
+        encoding='utf-8'
+    )
+    assert [v['name'] for v in variants] == [f'combo-{n}' for n in range(1, 113)]
+    # In scan order: the first feature pair's two groups come first, the pairs before the triples.
+    assert [v['params'] for v in variants[:2]] == [
+        {'combo': 'ticker=x & tod=x'},
+        {'combo': 'ticker=y & tod=y'},
+    ]
+    assert variants[-1]['params'] == {'combo': 'gamma_q=y & ask_pct_q=y & option_type=y'}
