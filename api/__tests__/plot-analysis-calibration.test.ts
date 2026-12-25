@@ -6,6 +6,7 @@ import {
   PLOT_CALIBRATIONS,
   getPlotCalibration,
 } from '../_lib/plot-analysis-calibration.js';
+import { PUBLIC_ML_PLOT_NAMES } from '../../src/data/ml-plot-groups.js';
 
 // The 8 carousel plots built on the review grade, pulled on 2026-12-04.
 const PULLED_PLOTS = [
@@ -24,42 +25,24 @@ describe('plot-analysis-calibration.ts', () => {
   // PLOT_CALIBRATIONS
   // ============================================================
   describe('PLOT_CALIBRATIONS', () => {
-    it('contains all expected plot names', () => {
-      const expectedPlots = [
-        'correlations',
-        'range_by_regime',
-        'flow_reliability',
-        'gex_vs_range',
-        'timeline',
-        'day_of_week',
-        'stationarity',
-        'dark_pool_vs_range',
-        'cone_consumption',
-        'prev_day_transition',
-        'clusters_pca',
-        'clusters_heatmap',
-        'pin_settlement',
-        'pin_time_decay',
-        'pin_composite',
-        'flow_by_vix',
-        'cluster_transitions',
-        'flow_q1_distributions',
-        'flow_q2_time_of_day',
-        'flow_q3_directional',
-        'flow_q4_returns_by_rule',
-        'flow_q5_premium_vs_return',
-        'nope_direction_by_sign',
-        'nope_mt_agreement',
-        'nope_flips_vs_range',
-        'nope_cumdelta_vs_move',
-        'nope_magnitude_vs_move',
-      ];
+    // Both directions: a listed chart with no entry fails, and so does an entry
+    // for a chart the carousel doesn't list. The same pairing is checked for
+    // the prompt's blocks in plot-analysis-prompts.test.ts, which mocks this
+    // module, so this half lives here.
+    it('holds an entry for exactly the 17 carousel plots', () => {
+      const keys = Object.keys(PLOT_CALIBRATIONS);
 
-      for (const name of expectedPlots) {
-        expect(PLOT_CALIBRATIONS).toHaveProperty(name);
-      }
-      expect(Object.keys(PLOT_CALIBRATIONS)).toHaveLength(expectedPlots.length);
-      expect(expectedPlots).toHaveLength(27);
+      expect([...keys].sort()).toEqual([...PUBLIC_ML_PLOT_NAMES].sort());
+      expect(keys).toHaveLength(17);
+    });
+
+    it.each([
+      'flow_q1_distributions',
+      'flow_q5_premium_vs_return',
+      'nope_mt_agreement',
+      'nope_magnitude_vs_move',
+    ])('%s, a chart the carousel does not list, has no entry', (name) => {
+      expect(PLOT_CALIBRATIONS).not.toHaveProperty(name);
     });
 
     it('has no phase2_shap entry: its image and its model section are gone', () => {

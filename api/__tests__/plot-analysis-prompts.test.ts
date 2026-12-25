@@ -26,6 +26,7 @@ vi.mock('../_lib/plot-analysis-calibration.js', () => ({
 }));
 
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
+import { PUBLIC_ML_PLOT_NAMES } from '../../src/data/ml-plot-groups.js';
 
 /** One feature group's text: its heading line to the blank line after it. */
 function featureGroup(name: string): string {
@@ -68,37 +69,6 @@ function sourceText(name: string): string {
 function tokens(text: string, pattern: RegExp): string[] {
   return (text.match(pattern) ?? []).sort();
 }
-
-/** The 27 plots of the carousel: the ones the prompt describes. */
-const CAROUSEL_PLOTS = [
-  'correlations',
-  'range_by_regime',
-  'flow_reliability',
-  'flow_by_vix',
-  'gex_vs_range',
-  'timeline',
-  'day_of_week',
-  'stationarity',
-  'dark_pool_vs_range',
-  'cone_consumption',
-  'prev_day_transition',
-  'clusters_pca',
-  'clusters_heatmap',
-  'cluster_transitions',
-  'pin_settlement',
-  'pin_time_decay',
-  'pin_composite',
-  'flow_q1_distributions',
-  'flow_q2_time_of_day',
-  'flow_q3_directional',
-  'flow_q4_returns_by_rule',
-  'flow_q5_premium_vs_return',
-  'nope_direction_by_sign',
-  'nope_mt_agreement',
-  'nope_flips_vs_range',
-  'nope_cumdelta_vs_move',
-  'nope_magnitude_vs_move',
-];
 
 /** The 8 plots built on the review grade, pulled on 2026-12-04. */
 const PULLED_PLOTS = [
@@ -301,15 +271,18 @@ describe('plot-analysis-prompts.ts', () => {
       expect(PLOT_ANALYSIS_SYSTEM_PROMPT).not.toContain('-0.997');
     });
 
-    it('holds a plot_reference block for exactly the 27 carousel plots', () => {
+    // Compared as sorted arrays, not sets, so a duplicated block fails too. The
+    // calibration map is held to the same list in plot-analysis-calibration.test.ts,
+    // which this file can't do because it mocks that module.
+    it('holds a plot_reference block for exactly the plots the carousel lists, each once', () => {
       const names = [
         ...PLOT_ANALYSIS_SYSTEM_PROMPT.matchAll(
           /<plot_reference name="([^"]+)">/g,
         ),
       ].map((m) => m[1]);
 
-      expect([...names].sort()).toEqual([...CAROUSEL_PLOTS].sort());
-      expect(names).toHaveLength(27);
+      expect([...names].sort()).toEqual([...PUBLIC_ML_PLOT_NAMES].sort());
+      expect(names).toHaveLength(PUBLIC_ML_PLOT_NAMES.size);
     });
 
     it.each(PULLED_PLOTS)(
@@ -799,45 +772,18 @@ describe('plot-analysis-prompts.ts', () => {
           expect(code).not.toContain('ncp > 0');
         });
 
-        it('nope_mt_agreement takes mt_bull from flow_leans_up and says the rule beside it', () => {
-          const code = sourceText('nope_mt_agreement');
-
-          expect(code).toContain(
-            'd = d.assign(mt_bull=flow_leans_up(d, "mt", "t1")).dropna(subset=["mt_bull"])',
-          );
-          expect(code).toContain(RULE);
-          expect(code.toLowerCase()).toContain(NO_CALL);
-          expect(code).toContain('MIN_N_FOR_TEST (10)');
-          expect(code).not.toContain('ncp > 0');
-          expect(code).not.toContain('mt_ncp_t1"] > 0');
-        });
-
-        it('says in plain words that flow_reliability and nope_mt_agreement read NCP - NPP', () => {
+        it('says in plain words that flow_reliability reads NCP - NPP', () => {
           const reliability = tagText(
             plotBlock('flow_reliability'),
-            'feature_context',
-          );
-          const agreement = tagText(
-            plotBlock('nope_mt_agreement'),
             'feature_context',
           );
 
           expect(reliability).toContain(RULE);
           expect(reliability).toContain('when call buying beats put buying');
           expect(reliability).toContain('fewer than 5 scored days');
-          expect(agreement).toContain(
-            'Market Tide leans bullish when its NCP - NPP at checkpoint T1 is above zero',
-          );
-          expect(agreement).toContain(
-            'a day where the two are equal or either is missing makes no call',
-          );
-          expect(agreement).not.toContain('(mt_ncp_t1)');
-          expect(
-            tagText(plotBlock('nope_mt_agreement'), 'analysis_guidance'),
-          ).not.toContain('Market Tide > 0');
         });
 
-        it.each(CAROUSEL_PLOTS)(
+        it.each([...PUBLIC_ML_PLOT_NAMES])(
           '%s has no description that says "sign of the NCP"',
           (name) => {
             expect(tagText(plotBlock(name), 'feature_context')).not.toMatch(
@@ -924,7 +870,7 @@ describe('plot-analysis-prompts.ts', () => {
         it('pairs no Market Tide with a 61% figure in any description, guidance or rule of the system prompt, however worded', () => {
           const pairing = /Market Tide.{0,80}61%|61%.{0,80}Market Tide/is;
 
-          for (const name of CAROUSEL_PLOTS) {
+          for (const name of PUBLIC_ML_PLOT_NAMES) {
             const block = plotBlock(name);
 
             for (const tag of ['feature_context', 'analysis_guidance']) {
@@ -969,33 +915,6 @@ describe('plot-analysis-prompts.ts', () => {
           ]) {
             expect(g, old).not.toContain(old);
           }
-        });
-
-        // These plots' findings slice (not eda) holds nope_eda and dataset
-        // only (sectionMap in api/ml/analyze-plots.ts), so the Market Tide
-        // accuracy is not in their data: the guidance says to quote no figure
-        // and to name the comparison as one still to make. nope_mt_agreement
-        // names NOPE-alone by its own stored rate, not the April ~60%.
-        it("says Market Tide accuracy is not in the NOPE plots' data, and quotes no figure for it", () => {
-          const nopeSign = tagText(
-            plotBlock('nope_direction_by_sign'),
-            'analysis_guidance',
-          );
-          const agreement = tagText(
-            plotBlock('nope_mt_agreement'),
-            'analysis_guidance',
-          );
-
-          expect(nopeSign).toContain(
-            "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher, that alone does not justify weighting it higher in the live prompt, since no test in the data checks the difference between the two rates",
-          );
-          expect(nopeSign).not.toContain('~61%');
-          expect(nopeSign).not.toContain('should be weighted higher');
-          expect(agreement).toContain(
-            "exceeds both NOPE-alone (positive_nope_up_rate in this plot's data, NOPE's right-call rate on days it reads bullish) and Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
-          );
-          expect(agreement).not.toContain('~61%');
-          expect(agreement).not.toContain('~60%');
         });
 
         it('flow_by_vix asks whether Market Tide accuracy drops in some VIX regime, with no figure', () => {
@@ -1786,54 +1705,6 @@ describe('plot-analysis-prompts.ts', () => {
           'Any saved entry whose "timing" is "end of day (research)", and any plot titled "(end of day, research)", is built from a column known only after 10:00 CT. Treat it as after-the-fact research, never as a morning predictor.',
         );
       });
-
-      it.each(['nope_flips_vs_range', 'nope_cumdelta_vs_move'])(
-        '%s says its title is end of day, research, over a window that closes after 10:00 CT',
-        (name) => {
-          const context = tagText(plotBlock(name), 'feature_context');
-
-          expect(context).toContain(
-            'The plot title ends "(end of day, research)": the AM window is 09:30-11:30 ET (08:30-10:30 CT), which closes after the 10:00 CT cut, so this sets an aggregate that was not complete at 10:00 CT against how the day ended. It is after-the-fact research, not a morning signal.',
-          );
-          expect(context).not.toContain('pre-11:00 ET');
-          expect(plotBlock(name)).toContain('then " (end of day, research)"');
-        },
-      );
-
-      // The guidance of an end-of-day plot may not turn it into a live rule.
-      it.each([
-        [
-          'nope_flips_vs_range',
-          [
-            'the system could use high-flip mornings as a caution signal for iron condor risk',
-            'This would become a binary rule for the live system',
-            'validates sign flips as a chop/volatility indicator',
-            'This interaction would compound the risk signal',
-          ],
-        ],
-        [
-          'nope_cumdelta_vs_move',
-          [
-            'This translates directly to strike selection offset',
-            'may be the highest-conviction filter available to the system',
-            'validates the signal for directional trading',
-          ],
-        ],
-      ])(
-        '%s guidance opens as end-of-day research and proposes no live rule',
-        (name, livePhrases) => {
-          const g = tagText(plotBlock(name), 'analysis_guidance');
-
-          expect(
-            g.startsWith(
-              'This plot is end-of-day research: state implications as hypotheses to test with data cut at 10:00 CT, and do not propose any of it as a rule for the live 10:00 CT prompt. Focus on:',
-            ),
-          ).toBe(true);
-          for (const phrase of livePhrases) {
-            expect(g).not.toContain(phrase);
-          }
-        },
-      );
     });
 
     describe('clusters_heatmap', () => {
@@ -1953,15 +1824,6 @@ describe('plot-analysis-prompts.ts', () => {
         'say whether the plot supports ranking the sources differently by VIX bucket, without assuming the live prompt ranking is right, (6) if you compare',
       );
       expect(g).not.toContain('signal hierarchy needs conditional branching');
-    });
-
-    it('nope_mt_agreement asks whether the plot supports the conjunction claim', () => {
-      const g = guidance('nope_mt_agreement');
-
-      expect(g).toContain(
-        'the conjunction filter may add real value and would be worth testing as a live-prompt signal; no test in the data checks either gap, so say whether the plot supports that claim given its sample sizes, and call it a hypothesis',
-      );
-      expect(g).not.toContain('should be implemented as a');
     });
   });
 
@@ -2099,8 +1961,10 @@ describe('plot-analysis-prompts.ts', () => {
       next: string;
     }
 
-    // The 22 rows of D2. Where a plot has a test, `next` names it; where it
-    // has none, `next` says to call the pattern a hypothesis.
+    // The 13 rows of D2 that name a plot the carousel lists (nine more, for six
+    // unlisted plots, went with those plots' blocks). Where a plot has a test,
+    // `next` names it; where it has none, `next` says to call the pattern a
+    // hypothesis.
     const D2_ROWS: VerdictRow[] = [
       {
         clause: 'validates the trending day protocol',
@@ -2129,13 +1993,6 @@ describe('plot-analysis-prompts.ts', () => {
         tag: 'analysis_guidance',
         old: '(validating the Rule 3 Friday tier system)',
         next: '(which would fit the Rule 3 Friday tier system; no test in the data checks it, so call it a hypothesis)',
-      },
-      {
-        clause: 'validates NOPE magnitude as a conviction indicator',
-        plot: 'nope_magnitude_vs_move',
-        tag: 'analysis_guidance',
-        old: '— this validates NOPE magnitude as a conviction indicator and the live system could use it for sizing (high |NOPE| = larger position)',
-        next: '— if the Spearman rho in (3) clears chance, this supports NOPE magnitude as a conviction indicator that the live system could use for sizing (high |NOPE| = larger position); otherwise call it a hypothesis',
       },
       {
         clause: 'ellipses indicate genuine day types',
@@ -2181,51 +2038,6 @@ describe('plot-analysis-prompts.ts', () => {
         next: 'that suggests VIX as a regime-change predictor worth monitoring; say whether a test in the data checks it, and if none does, call it a hypothesis.',
       },
       {
-        clause: 'would confirm they are volume-dependent signals',
-        plot: 'flow_q2_time_of_day',
-        tag: 'analysis_guidance',
-        old: 'would confirm they are volume-dependent signals',
-        next: 'would suggest they are volume-dependent signals',
-      },
-      {
-        clause: 'the signal has genuine predictive power',
-        plot: 'nope_direction_by_sign',
-        tag: 'analysis_guidance',
-        old: 'the signal has genuine predictive power and deserves a slot in the live system Rule 8 signal hierarchy',
-        next: 'the signal may have predictive power, and it would deserve a slot in the live system Rule 8 signal hierarchy if the Fisher exact test in (2) clears chance',
-      },
-      {
-        clause:
-          'compare with the Market Tide accuracy the flow_reliability plot shows',
-        plot: 'nope_direction_by_sign',
-        tag: 'analysis_guidance',
-        old: 'compare with the Market Tide accuracy the flow_reliability plot shows; if NOPE exceeds this, it should be weighted higher in the live prompt',
-        next: "Market Tide's accuracy is not in this plot's data, so quote no figure or star for it and name the comparison with the flow_reliability plot as one still to make; if NOPE's rate turns out higher, that alone does not justify weighting it higher in the live prompt, since no test in the data checks the difference between the two rates",
-      },
-      {
-        clause: 'significantly exceeds both NOPE-alone (~60%)',
-        plot: 'nope_mt_agreement',
-        tag: 'analysis_guidance',
-        old: 'significantly exceeds both NOPE-alone (~60%) and',
-        next: "exceeds both NOPE-alone (positive_nope_up_rate in this plot's data, NOPE's right-call rate on days it reads bullish) and",
-      },
-      {
-        clause:
-          'Market Tide-alone accuracy as the flow_reliability plot shows it',
-        plot: 'nope_mt_agreement',
-        tag: 'analysis_guidance',
-        old: 'Market Tide-alone (its accuracy as the flow_reliability plot shows it)',
-        next: "Market Tide-alone (that accuracy is not in this plot's data, so quote no figure for it and name the comparison as one still to make)",
-      },
-      {
-        clause:
-          'say whether the plot supports that claim, given its sample sizes',
-        plot: 'nope_mt_agreement',
-        tag: 'analysis_guidance',
-        old: 'say whether the plot supports that claim, given its sample sizes',
-        next: 'no test in the data checks either gap, so say whether the plot supports that claim given its sample sizes, and call it a hypothesis',
-      },
-      {
         clause: 'a tight cluster means the regime is predictive',
         plot: 'range_by_regime',
         tag: 'analysis_guidance',
@@ -2246,25 +2058,11 @@ describe('plot-analysis-prompts.ts', () => {
         old: "regime persistence is the rule and yesterday's cluster is predictive",
         next: "that suggests regime persistence, with yesterday's cluster carrying over; say whether a test in the data checks it, and if none does, call it a hypothesis",
       },
-      {
-        clause: 'a ratio significantly above 1.0 indicates a structural bias',
-        plot: 'flow_q3_directional',
-        tag: 'analysis_guidance',
-        old: 'a ratio significantly above 1.0 across the full dataset indicates a structural call-buying bias in SPX weekly options (common in trending bull markets)',
-        next: 'a ratio well above 1.0 across the full dataset would suggest a structural call-buying bias in SPX weekly options (common in trending bull markets), a hypothesis since no test in the data checks the ratio',
-      },
-      {
-        clause: 'the flow signals that actually predict near-term direction',
-        plot: 'flow_q4_returns_by_rule',
-        tag: 'analysis_guidance',
-        old: 'these are the flow signals that actually predict near-term direction',
-        next: 'these are candidate flow signals for near-term direction, hypotheses since no test in the data checks the mean returns',
-      },
     ];
 
-    it('lists the 22 rows of D2, 14 plots', () => {
-      expect(D2_ROWS).toHaveLength(22);
-      expect(new Set(D2_ROWS.map((r) => r.plot)).size).toBe(14);
+    it('lists the 13 rows of D2, 8 plots', () => {
+      expect(D2_ROWS).toHaveLength(13);
+      expect(new Set(D2_ROWS.map((r) => r.plot)).size).toBe(8);
     });
 
     /** The new text is in the row's block, under its tag, and the old text is gone from the whole prompt. */
@@ -2286,8 +2084,9 @@ describe('plot-analysis-prompts.ts', () => {
     // T5 (docs/superpowers/specs/2026-12-20-plot-writeup-test-reading-and-
     // pin-charts.md). The 12-20 re-run's five failing write-ups read a test as
     // saying more than it does, or quoted one the data does not hold; these
-    // eight items invited it. The two (context) rows change a block's feature
-    // context; the rest change its guidance.
+    // items invited it (an eighth, for nope_direction_by_sign, went with that
+    // chart's block). The two (context) rows change a block's feature context;
+    // the rest change its guidance.
     const T5_ROWS: VerdictRow[] = [
       {
         clause:
@@ -2342,18 +2141,11 @@ describe('plot-analysis-prompts.ts', () => {
         old: 'whether there is a clear GEX threshold below which range explodes (the system uses -50B as "deep negative" — is that the right cutoff?)',
         next: 'whether the chart suggests a GEX level below which range widens (the system uses -50B as "deep negative"); no test in the data checks -50B or any other cutoff, so treat every cutoff as a hypothesis',
       },
-      {
-        clause: 'whether Wilson CIs overlap 50%',
-        plot: 'nope_direction_by_sign',
-        tag: 'analysis_guidance',
-        old: 'state the counts and whether Wilson CIs overlap 50%.',
-        next: 'state the counts; no interval is stored for these rates, so do not work one out: the stored Fisher p is the test of the sign split.',
-      },
     ];
 
-    it('lists the 8 rows of T5, 5 plots', () => {
-      expect(T5_ROWS).toHaveLength(8);
-      expect(new Set(T5_ROWS.map((r) => r.plot)).size).toBe(5);
+    it('lists the 7 rows of T5, 4 plots', () => {
+      expect(T5_ROWS).toHaveLength(7);
+      expect(new Set(T5_ROWS.map((r) => r.plot)).size).toBe(4);
       expect(T5_ROWS.filter((r) => r.tag === 'feature_context')).toHaveLength(
         2,
       );
@@ -3195,10 +2987,10 @@ describe('plot-analysis-prompts.ts', () => {
   });
 
   // ============================================================
-  // Plot reference blocks — all 27 must be present
+  // Plot reference blocks — one for every plot the carousel lists
   // ============================================================
   describe('plot reference blocks', () => {
-    const allPlots = CAROUSEL_PLOTS;
+    const allPlots = PUBLIC_ML_PLOT_NAMES;
 
     it('contains a plot_reference block for every plot', () => {
       for (const name of allPlots) {
@@ -3409,9 +3201,9 @@ describe('plot-analysis-prompts.ts', () => {
       const matches = PLOT_ANALYSIS_SYSTEM_PROMPT.match(
         /<calibration_example\/>/g,
       );
-      // Should have one per plot (27 total)
+      // Should have one per plot (17 total)
       expect(matches).not.toBeNull();
-      expect(matches!.length).toBe(27);
+      expect(matches!.length).toBe(17);
     });
 
     it('does not contain filled calibration example tags when all empty', () => {
@@ -3464,16 +3256,6 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
         pin_composite: '',
         flow_by_vix: '',
         cluster_transitions: '',
-        flow_q1_distributions: '',
-        flow_q2_time_of_day: '',
-        flow_q3_directional: '',
-        flow_q4_returns_by_rule: '',
-        flow_q5_premium_vs_return: '',
-        nope_direction_by_sign: '',
-        nope_mt_agreement: '',
-        nope_flips_vs_range: '',
-        nope_cumdelta_vs_move: '',
-        nope_magnitude_vs_move: '',
       },
     }));
 
@@ -3486,9 +3268,9 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
     );
 
     // Other plots should still use the self-closing tag
-    // 27 total plots - 1 filled (correlations) = 26 self-closing
+    // 17 total plots - 1 filled (correlations) = 16 self-closing
     const selfClosing = prompt.match(/<calibration_example\/>/g);
     expect(selfClosing).not.toBeNull();
-    expect(selfClosing!.length).toBe(26);
+    expect(selfClosing!.length).toBe(16);
   });
 });

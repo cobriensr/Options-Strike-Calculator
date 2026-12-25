@@ -6,9 +6,16 @@
  * gold-standard examples. Each entry maps a plot name to the ideal
  * analysis text that Claude should have produced, used as a few-shot
  * calibration signal inside the cached system prompt.
+ *
+ * The keys are the charts the carousel lists (`ML_PLOT_GROUPS`), the only
+ * ones `analyze-plots` sends to Claude. The `Record<MLPlotName, string>` type
+ * makes the compiler reject a listed chart with no entry and an entry for a
+ * chart that isn't listed.
  */
 
-export const PLOT_CALIBRATIONS: Record<string, string> = {
+import type { MLPlotName } from '../../src/data/ml-plot-groups.js';
+
+export const PLOT_CALIBRATIONS: Record<MLPlotName, string> = {
   correlations: '',
   range_by_regime: '',
   flow_reliability: '',
@@ -26,18 +33,9 @@ export const PLOT_CALIBRATIONS: Record<string, string> = {
   pin_composite: '',
   flow_by_vix: '',
   cluster_transitions: '',
-  flow_q1_distributions: '',
-  flow_q2_time_of_day: '',
-  flow_q3_directional: '',
-  flow_q4_returns_by_rule: '',
-  flow_q5_premium_vs_return: '',
-  nope_direction_by_sign: '',
-  nope_mt_agreement: '',
-  nope_flips_vs_range: '',
-  nope_cumdelta_vs_move: '',
-  nope_magnitude_vs_move: '',
 };
 
 export function getPlotCalibration(plotName: string): string {
-  return PLOT_CALIBRATIONS[plotName] ?? '';
+  // The narrow record won't take a plain string index.
+  return (PLOT_CALIBRATIONS as Record<string, string>)[plotName] ?? '';
 }
