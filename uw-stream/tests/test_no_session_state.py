@@ -9,9 +9,16 @@ the next acquirer: an advisory lock, a ``LISTEN``, an open cursor, a ``SET`` or
 (``Connection._reset``), which is why ``db.py``'s transaction blocks need no reset.
 
 This test fails when a file under ``src/`` uses one of those. The fix is to scope the
-state to a transaction (``SET LOCAL``, ``pg_advisory_xact_lock``) or to put the default
-reset back in ``init_pool``. Spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md,
-P4 step 2.
+state to a transaction (``SET LOCAL``, ``pg_advisory_xact_lock``, or ``set_config``
+with ``true`` as its third argument) or to put the default reset back in ``init_pool``.
+Spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md, P4 step 2.
+
+``set_config`` is allowed when the call ends in the literal ``true`` (its ``is_local``
+argument): the setting then reverts when the transaction ends, so nothing is left on the
+connection for the reset to clear. ``db.execute_in_transaction`` sends the trade-volume
+rollup's planner settings that way (spec
+docs/superpowers/specs/2026-12-23-trade-volume-ticker-read-design.md). The scan reads the
+text, so ``is_local`` passed as a parameter or ``false`` still fails it.
 """
 
 from __future__ import annotations
@@ -23,6 +30,9 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
+# The name of the ``set_config`` pattern, which the scan and the matcher tests both use.
+_SET_CONFIG_SESSION = "set_config( that is not transaction-local"
+
 # What each pattern stands for. The SQL-literal pattern looks at the opening quote, so
 # ``DO UPDATE SET`` inside a statement and a docstring that says "Set ..." do not match.
 _PATTERNS: dict[str, re.Pattern[str]] = {
@@ -30,7 +40,7 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     "pg_try_advisory_lock(": re.compile(re.escape("pg_try_advisory_lock(")),
     "add_listener(": re.compile(re.escape("add_listener(")),
     ".cursor(": re.compile(re.escape(".cursor(")),
-    "set_config(": re.compile(re.escape("set_config(")),
+    _SET_CONFIG_SESSION: re.compile(r"set_config\((?![^()]*,\s*(?i:true)\s*\))"),
     "a SET / LISTEN / DECLARE string literal": re.compile(r"[\"']\s*(SET|LISTEN|DECLARE)\s"),
 }
 
@@ -84,8 +94,18 @@ def test_the_scan_reads_the_source_tree():
         pytest.param('async for row in conn.cursor("SELECT 1"):', ".cursor(", id="cursor"),
         pytest.param(
             "await conn.execute(\"SELECT set_config('statement_timeout', '0', false)\")",
-            "set_config(",
+            _SET_CONFIG_SESSION,
             id="set-config",
+        ),
+        pytest.param(
+            'await conn.execute("SELECT set_config($1, $2, $3)", name, value, local)',
+            _SET_CONFIG_SESSION,
+            id="set-config-is-local-not-a-literal",
+        ),
+        pytest.param(
+            'await conn.execute("SELECT set_config($1, $2, true) , set_config($3, $4, false)")',
+            _SET_CONFIG_SESSION,
+            id="set-config-one-local-and-one-session-wide",
         ),
         pytest.param(
             'await conn.execute("SET statement_timeout = 0")',
@@ -130,6 +150,10 @@ def test_the_matcher_catches_each_pattern(sample: str, name: str):
         pytest.param(
             '"pg_advisory_xact_lock is released at the end of the transaction"', id="xact-lock"
         ),
+        pytest.param('"SELECT set_config($1, $2, true)"', id="set-config-local"),
+        pytest.param('"SELECT set_config($1, $2, TRUE)"', id="set-config-local-upper-case"),
+        pytest.param("\"SELECT set_config('work_mem', '64MB', true)\"", id="set-config-literals"),
+        pytest.param('"""SELECT set_config(\n    $1, $2, true\n)"""', id="set-config-on-two-lines"),
     ],
 )
 def test_the_matcher_leaves_ordinary_text_alone(sample: str):
