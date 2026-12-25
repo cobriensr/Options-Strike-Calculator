@@ -82,8 +82,8 @@ describe('opening-flow rule library', () => {
     it('aggregates and sorts $1M+ tickets by premium', () => {
       const trades = ticketTrades([
         { strike: 745, side: 'call', premium: 2_520_000, volume: 21_000 },
-        { strike: 746, side: 'call', premium: 1_510_000, volume: 16_421 },
-        { strike: 743, side: 'put', premium: 1_170_000, volume: 11_223 },
+        { strike: 746, side: 'call', premium: 1_961_000, volume: 18_500 },
+        { strike: 743, side: 'put', premium: 1_350_000, volume: 15_000 },
         // Sub-$1M: should be excluded
         { strike: 750, side: 'call', premium: 500_000, volume: 5000 },
       ]);
@@ -276,8 +276,8 @@ describe('opening-flow rule library', () => {
   describe('evaluateRule', () => {
     const winningSlice1 = ticketTrades([
       { strike: 745, side: 'call', premium: 2_520_000, volume: 21_000 },
-      { strike: 744, side: 'call', premium: 2_100_000, volume: 12_000 },
-      { strike: 746, side: 'call', premium: 1_510_000, volume: 16_421 },
+      { strike: 744, side: 'call', premium: 1_920_000, volume: 12_000 },
+      { strike: 746, side: 'call', premium: 1_961_000, volume: 18_500 },
     ]);
     const winningSlice2: RawTrade[] = [
       {
@@ -437,22 +437,22 @@ describe('opening-flow-signal endpoint', () => {
           executed_at: '2026-05-13T13:30:30Z',
           strike: 744,
           option_type: 'C',
-          price: 1.75,
+          price: 1.6,
           size: 12_000,
         },
         {
           executed_at: '2026-05-13T13:31:00Z',
           strike: 746,
           option_type: 'C',
-          price: 0.92,
-          size: 16_421,
+          price: 1.06,
+          size: 18_500,
         },
         {
           executed_at: '2026-05-13T13:31:30Z',
           strike: 743,
           option_type: 'P',
-          price: 1.05,
-          size: 11_223,
+          price: 0.9,
+          size: 15_000,
         },
       ];
     });

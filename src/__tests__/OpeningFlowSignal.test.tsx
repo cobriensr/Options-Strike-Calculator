@@ -123,8 +123,8 @@ describe('OpeningFlowSignal', () => {
                 top3SameSide: true,
               },
               slice2: {
-                totalPremium: 12_000_000,
-                biasPremium: 7_800_000,
+                totalPremium: 11_000_000,
+                biasPremium: 7_150_000,
                 biasShare: 0.65,
                 confirms: true,
               },
@@ -142,11 +142,13 @@ describe('OpeningFlowSignal', () => {
     render(<OpeningFlowSignal />);
     expect(await screen.findByText(/BUY 745C 0DTE/i)).toBeInTheDocument();
     expect(screen.getByText(/21,000 contracts/i)).toBeInTheDocument();
+    // Slice-2 share is printed from the payload's biasShare (0.65).
+    expect(screen.getByText(/Slice-2 65%/)).toBeInTheDocument();
   });
 
   it('shows the blocking reason when rule does not fire', async () => {
     const c1 = makeTicket('call', 745, 2_520_000, 21_000, 1.2);
-    const c2 = makeTicket('put', 743, 1_170_000, 11_223, 1.05);
+    const c2 = makeTicket('put', 743, 1_350_000, 15_000, 0.9);
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () =>
@@ -157,9 +159,9 @@ describe('OpeningFlowSignal', () => {
               slice1: {
                 tickets: [c1, c2],
                 callPremium: 2_520_000,
-                putPremium: 1_170_000,
+                putPremium: 1_350_000,
                 biasSide: 'call',
-                biasRatio: 0.68,
+                biasRatio: 0.65,
                 top3SameSide: false,
               },
               slice2: {
@@ -178,6 +180,8 @@ describe('OpeningFlowSignal', () => {
     expect(
       await screen.findByText(/top-3 tickets split across both sides/i),
     ).toBeInTheDocument();
+    // Bias line prints the slice-1 biasRatio (0.65) next to the bias side.
+    expect(screen.getByText(/\(65%\)/)).toBeInTheDocument();
   });
 
   it('persists last-good payload to localStorage after a successful fetch', async () => {
