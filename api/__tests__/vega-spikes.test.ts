@@ -57,8 +57,8 @@ const stringRow = {
   timestamp: '2026-04-27T17:00:00.000Z',
   dir_vega_flow: '4700000',
   z_score: '20.9',
-  vs_prior_max: '3.9',
-  prior_max: '1205000',
+  vs_prior_max: '3.5',
+  prior_max: '1350000',
   baseline_mad: '198000',
   bars_elapsed: '210',
   confluence: false,
@@ -180,9 +180,9 @@ describe('GET /api/vega-spikes', () => {
     expect(typeof spike.zScore).toBe('number');
     expect(spike.zScore).toBe(20.9);
     expect(typeof spike.vsPriorMax).toBe('number');
-    expect(spike.vsPriorMax).toBe(3.9);
+    expect(spike.vsPriorMax).toBe(3.5);
     expect(typeof spike.priorMax).toBe('number');
-    expect(spike.priorMax).toBe(1205000);
+    expect(spike.priorMax).toBe(1350000);
     expect(typeof spike.baselineMad).toBe('number');
     expect(spike.baselineMad).toBe(198000);
     expect(typeof spike.barsElapsed).toBe('number');

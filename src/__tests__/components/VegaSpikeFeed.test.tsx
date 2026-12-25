@@ -36,8 +36,8 @@ function makeSpike(overrides: Partial<VegaSpike> = {}): VegaSpike {
     timestamp: '2026-04-27T17:00:00.000Z', // 12:00 CT
     dirVegaFlow: 4_700_000,
     zScore: 20.9,
-    vsPriorMax: 3.9,
-    priorMax: 1_205_000,
+    vsPriorMax: 3.5,
+    priorMax: 1_350_000,
     baselineMad: 198_000,
     barsElapsed: 210,
     confluence: false,

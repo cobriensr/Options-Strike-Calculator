@@ -240,7 +240,7 @@ Surface qualifying spikes as a compact table on the dashboard.
 
 | Time  | Tkr | Dir Vega | z     | vs prior max | +5m    | +15m   | +30m   |
 | ----- | --- | -------- | ----- | ------------ | ------ | ------ | ------ |
-| 11:47 | SPY | +4.70M   | 20.9σ | 3.9×         | +0.14% | +0.33% | +0.51% |
+| 11:47 | SPY | +4.70M   | 20.9σ | 3.5×         | +0.14% | +0.33% | +0.51% |
 | 11:23 | QQQ | +0.43M   | 5.9σ  | 2.6×         | -0.06% | +0.12% | +0.27% |
 
 - Rows with `confluence=true` get a highlighted border (the most informative
