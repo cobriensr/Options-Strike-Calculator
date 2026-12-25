@@ -420,6 +420,59 @@ def test_the_tree_fields_are_read_from_the_booster(tiny_parts, tiny_run) -> None
     assert flags.any() and not flags.all()
 
 
+def _xgboost_missing_routes(model, rows: np.ndarray, feature_cols: list[str]):
+    """How often XGBoost itself sends a missing value left, and right.
+
+    It asks the booster which leaf each row lands in, then walks from that leaf
+    up to the root through a parent map built from the booster's own JSON. At each
+    ancestor that splits on a feature that is NaN in the row, it counts the side
+    the path came from. That never reads a threshold, a default direction or a
+    split feature from the bundle's arrays, so it checks both what `_read_trees`
+    copies and the walk over it.
+    """
+    booster = model.get_booster()
+    leaves = booster.predict(
+        xgb.DMatrix(pd.DataFrame(rows, columns=feature_cols)), pred_leaf=True
+    )
+    dump = json.loads(booster.save_raw(raw_format="json"))
+    trees = dump["learner"]["gradient_booster"]["model"]["trees"]
+    sent_left = sent_right = 0
+    for t, tree in enumerate(trees):
+        parent: dict[int, tuple[int, bool]] = {}
+        for node, (left, right) in enumerate(
+            zip(tree["left_children"], tree["right_children"])
+        ):
+            if left != -1:
+                parent[left] = (node, True)
+                parent[right] = (node, False)
+        for i in range(len(rows)):
+            node = int(leaves[i, t])
+            while node in parent:
+                above, came_from_left = parent[node]
+                if np.isnan(rows[i, tree["split_indices"][above]]):
+                    sent_left += came_from_left
+                    sent_right += not came_from_left
+                node = above
+    return sent_left, sent_right
+
+
+def test_the_walk_counts_missing_values_as_xgboost_routes_them(
+    tiny_parts, tiny_run
+) -> None:
+    model, _, _ = tiny_parts
+    bundle, block, _ = tiny_run
+    rows = np.array(
+        [
+            [np.nan if v is None else v for v in row["features"].values()]
+            for row in block["rows"]
+        ]
+    )
+    expected = _xgboost_missing_routes(model, rows, bundle.feature_cols)
+    assert gen._missing_value_routes(bundle, rows) == expected
+    # Both directions are used, so a swap or a constant direction would show.
+    assert min(expected) > 0
+
+
 def test_knots_that_differ_from_the_calibrator_are_refused(tiny_parts) -> None:
     model, calibrator, exported = tiny_parts
     knots = list(exported["isotonic"]["x_thresholds"])

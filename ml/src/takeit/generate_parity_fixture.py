@@ -24,10 +24,11 @@ scorer, not to look like fires:
   clip region). A pool of random rows rarely reaches the ends, so a small
   search steers a row toward any target the pool misses.
 
-Expected values come from the trained objects in the joblib:
-`model.predict_proba`, then `calibrator.transform`. They never come from the
-classifier JSON, which is what the TypeScript scorer reads. The classifier JSON
-supplies only `version`, `categorical_cols` and the knot positions. Seeded and
+Expected values come from the fitted model and calibrator (the joblib, in
+`main`): `model.predict_proba`, then `calibrator.transform`. They never come from
+the classifier JSON, which is what the TypeScript scorer reads. The exported
+classifier dict supplies only `alert_type`, `version`, `feature_cols`,
+`categorical_cols`, `top_tickers` and the knot positions. Seeded and
 deterministic. The training parquet is not read.
 
 One limit on which rows can be picked (`DRIFT_BOUND`): the TypeScript scorer
@@ -719,7 +720,7 @@ def _coverage(bundle: Bundle, raw: np.ndarray, rows: np.ndarray) -> dict[str, in
 
 
 def _coverage_gaps(stats: dict[str, int]) -> list[str]:
-    """What the fixture lacks of the calibrator coverage no test can check.
+    """What the fixture lacks of the coverage no test can check.
 
     These need the bundle, so only the generator sees them. Each is a hard
     miss, not a thin spot: `main` writes the fixture, prints them and exits 1.
