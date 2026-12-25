@@ -15,6 +15,7 @@ import os
 import posixpath
 import re
 from collections.abc import Mapping
+from datetime import date
 from pathlib import Path, PureWindowsPath
 
 import pytest
@@ -549,3 +550,38 @@ def test_each_registered_make_target_exists_and_runs_an_entry_file(slug):
     text = REAL_MAKEFILE.read_text(encoding="utf-8")
 
     assert make_target_problems(registry.STUDIES[slug], text) == []
+
+
+# ── the epoch, set once every study is wired ────────────────────────────────
+
+# Typed out, not read from `STUDIES`: a set derived from the registry would hold
+# whatever the registry holds, and a dropped entry would go unseen. A later wiring
+# adds its entry to `STUDIES` without editing this set, so the check is a superset.
+WIRED_STUDIES = frozenset(
+    {
+        "credit-spread-regime",
+        "pin-analysis",
+        "phase2-early",
+        "eda",
+        "clustering",
+        "nope-eda",
+        "visualize",
+        "lottery-exit-study",
+        "context-feature-lift",
+        "interval-ba-cuts",
+        "interval-ba-confluence",
+        "calendar-context",
+        "lottery-exit-policy-search",
+        "lottery-feature-audit",
+        "flow-inversion-timing",
+        "lottery-outcome-mining",
+        "lottery-score-lineage",
+    }
+)
+
+
+def test_the_epoch_is_set_and_every_study_is_registered():
+    assert type(constants.LEDGER_EPOCH) is date  # a day, not a datetime
+    assert constants.LEDGER_EPOCH >= date(2026, 12, 22)
+    assert len(WIRED_STUDIES) == 17
+    assert set(registry.STUDIES) >= WIRED_STUDIES

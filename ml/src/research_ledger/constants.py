@@ -6,11 +6,17 @@ so a test can patch one with `monkeypatch.setattr`.
 """
 
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Final
 
 # ml/src/research_ledger/constants.py -> research_ledger, src, ml, the repo root.
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# The CT day after the push that set it. A push lands after 15:00 CT, so the push
+# day's session may already have been studied by a script not yet wired; counting
+# from the next day keeps every look from the epoch on recorded.
+LEDGER_EPOCH: Final[date] = date(2026, 12, 26)
 
 LEDGER_PREFIX = "research-ledger/"
 RUNS_PREFIX = "research-ledger/runs/"
