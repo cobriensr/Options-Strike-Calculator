@@ -1444,6 +1444,13 @@ class _TradeVolume:
 # a write lands, so a second outage the same day emails too (owner decision 6, spec
 # 2026-12-24-uw-stream-tier2b-design.md). Neither skips a Neon outage hold (decision 7): the
 # message carries the handler's held rows, so the owner can tell a hold from a shape change.
+#
+# The same two watches also check for empty columns (``column_empty``, owner decision 5). A
+# UW rename of one field leaves the rows landing, since the parsers write NULL for a key that
+# is gone, so the table's clock keeps moving. Each handler names the columns UW always fills
+# (``Handler.watched_columns``) and keeps a clock for each, the time a landed write last had
+# a value there. A column that has none for more than N seconds, while rows are landing, is
+# reported once until a value comes back.
 # ----------------------------------------------------------------------
 
 FLOW_ALERTS_WATCH = "flow_alerts_watch"
@@ -1475,6 +1482,9 @@ _FLOW_ALERTS_SILENT_TEMPLATE = (
 _ROWS_STOPPED_TEMPLATE = (
     "%s has written no row for over %d s "
     "(newest write, or the start: %s; newest frame: %s; held rows: %d)"
+)
+_COLUMN_EMPTY_TEMPLATE = (
+    "%s rows are landing with %s empty on every row for over %d s (newest write: %s)"
 )
 
 
@@ -1524,6 +1534,23 @@ class _RowsWatch:
       once per outage, and it is sent at the first later pass where it is still due and the
       floor has lifted. If rows come back first, nothing is sent.
 
+    The same pass also judges the handler's ``watched_columns``, the empty-column check
+    (``_judge_columns``), and only while rows land (the clock is at most ``n_s`` old): with
+    rows stopped, ``rows_stopped`` says so and the columns stay quiet, so one outage is one
+    email. A column's own clock is the latest of ``column_filled_at[name]`` (the time a landed
+    write last had a value there), the start of this process, and ``_resumed_at``, the first
+    pass that saw rows landing after a pass that saw them stopped. The last two keep a restart
+    or an outage that ended from reading as a column that has been empty. It is due when that
+    clock is more than ``n_s`` old. Its state is one entry a watched column (a fixed list, so
+    a closed set, R1): the clock the event went out on, None while armed.
+
+    - One event a pass names every armed column that is due, with the newest write. It
+      shares the floor above, and moves ``last_event_at`` when it is sent. A column the floor
+      holds back stays due, and is sent at the first later pass where it is still due.
+    - A column fires once. A value that lands later than the clock it fired on arms it again,
+      and a line logs that the column filled again. A new ET session arms every column.
+    - Not covered: a column empty on some rows only. That is a partial loss.
+
     The pass records a success on every run it finishes, a stopped table included: what it
     watches is the table, and its alarm is the event. A failure to read the mark raises,
     and ``rollup_failed`` is its alarm, and ``rollup_stuck`` the escalation.
@@ -1563,6 +1590,18 @@ class _RowsWatch:
         # When this source last sent an event: the floor counts from it. Public so the
         # empty-column check can read and move it too.
         self.last_event_at: datetime | None = None
+        # The empty-column state, one entry per watched column of the handler (a fixed list).
+        # ``_column_fired_on`` is the clock each column's event went out on, None while it is
+        # armed. ``_was_stopped`` says the last pass saw rows stopped, and ``_resumed_at`` is
+        # the first pass that saw them land after that: both floor a column's clock.
+        self._handler = None if rows_source is None else rows_source.handler
+        self._columns: tuple[str, ...] = (
+            () if self._handler is None else tuple(n for n, _i in self._handler.watched_columns)
+        )
+        self._column_fired_on: dict[str, datetime | None] = dict.fromkeys(self._columns)
+        self._column_held_back_logged = False
+        self._was_stopped = False
+        self._resumed_at: datetime | None = None
 
     def is_active(self, now: datetime) -> bool:
         """A trading day, from its open + ``FLOW_ALERTS_WATCH_AFTER_OPEN`` until its close."""
@@ -1594,6 +1633,8 @@ class _RowsWatch:
             self._session = session
             self._fired_on = None
             self._held_back_logged = False
+            self._column_fired_on = dict.fromkeys(self._columns)
+            self._column_held_back_logged = False
         if self._fired_on is not None and last is not None and last > self._fired_on:
             log.info(
                 "rows resumed",
@@ -1603,24 +1644,24 @@ class _RowsWatch:
                 },
             )
             self._fired_on = None
+        self._rearm_filled_columns()
         if now - since <= timedelta(seconds=self._n_s):
             self._held_back_logged = False  # rows are landing: any outage is over
+            if self._was_stopped:
+                # The first pass to see rows land after a pass that saw them stopped.
+                self._was_stopped = False
+                self._resumed_at = now
+            self._judge_columns(now, since)
             return
+        # Rows are stopped: ``rows_stopped`` says so, and the columns are not judged.
+        self._was_stopped = True
         if self._fired_on is not None:
             return  # this outage has had its event
-        since_last_event = None if self.last_event_at is None else now - self.last_event_at
-        floor = timedelta(seconds=ROWS_ALERT_FLOOR_S)
-        if since_last_event is not None and since_last_event < floor:
+        held_for = self._inside_floor(now)
+        if held_for is not None:
             if not self._held_back_logged:
                 self._held_back_logged = True
-                log.warning(
-                    "alarm held back by the alert floor",
-                    extra={
-                        "source": self._source,
-                        "alarm": self._alarm,
-                        "since_last_event_s": int(since_last_event.total_seconds()),
-                    },
-                )
+                self._log_held_back(self._alarm, held_for)
             return
         params = (
             self._source,
@@ -1632,6 +1673,85 @@ class _RowsWatch:
         self._fired_on = since
         self.last_event_at = now
         _send_alarm(self._alarm, self._source, _ROWS_STOPPED_TEMPLATE, *params)
+
+    def _inside_floor(self, now: datetime) -> timedelta | None:
+        """How long ago the last event went out, when that is inside the alert floor.
+
+        None when there has been none, or it went out ``ROWS_ALERT_FLOOR_S`` ago or longer.
+        """
+        if self.last_event_at is None:
+            return None
+        since_last_event = now - self.last_event_at
+        if since_last_event < timedelta(seconds=ROWS_ALERT_FLOOR_S):
+            return since_last_event
+        return None
+
+    def _log_held_back(self, alarm: str, since_last_event: timedelta) -> None:
+        log.warning(
+            "alarm held back by the alert floor",
+            extra={
+                "source": self._source,
+                "alarm": alarm,
+                "since_last_event_s": int(since_last_event.total_seconds()),
+            },
+        )
+
+    def _rearm_filled_columns(self) -> None:
+        """Arm each fired column that a value has landed in since the clock it fired on."""
+        if self._handler is None:
+            return
+        for name in self._columns:
+            fired_on = self._column_fired_on[name]
+            filled = self._handler.column_filled_at[name]
+            if fired_on is not None and filled is not None and filled > fired_on:
+                log.info("column filled again", extra={"source": self._source, "column": name})
+                self._column_fired_on[name] = None
+
+    def _judge_columns(self, now: datetime, since: datetime) -> None:
+        """The empty-column check: send one event naming every armed column that is due.
+
+        Called only while rows land: ``now - since`` is at most ``n_s``. ``since`` is the
+        newest write whenever a column is due, and the message names it as that. A due column
+        has a clock over ``n_s`` old that is no earlier than the start, so the start is over
+        ``n_s`` old too, and ``since``, the later of the start and the mark, is not: it is the
+        mark. A column the floor holds back stays armed and due, and is sent at a later pass
+        where it still is.
+        """
+        if self._handler is None:
+            return
+        n = timedelta(seconds=self._n_s)
+        due: dict[str, datetime] = {}
+        for name in self._columns:
+            if self._column_fired_on[name] is not None:
+                continue
+            clock = max(
+                c
+                for c in (self._handler.column_filled_at[name], self._started, self._resumed_at)
+                if c is not None
+            )
+            if now - clock > n:
+                due[name] = clock
+        if not due:
+            self._column_held_back_logged = False
+            return
+        held_for = self._inside_floor(now)
+        if held_for is not None:
+            if not self._column_held_back_logged:
+                self._column_held_back_logged = True
+                self._log_held_back(COLUMN_EMPTY, held_for)
+            return
+        self._column_held_back_logged = False
+        self._column_fired_on.update(due)
+        self.last_event_at = now
+        _send_alarm(
+            COLUMN_EMPTY,
+            self._source,
+            _COLUMN_EMPTY_TEMPLATE,
+            self._source,
+            ", ".join(due),
+            self._n_s,
+            since.isoformat(),
+        )
 
     def _frame_age(self, now: datetime) -> str:
         """How old the newest frame on the source's channels is, as the alarm message says it.

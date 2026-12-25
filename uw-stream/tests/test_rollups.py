@@ -21,9 +21,10 @@ import heapq
 import itertools
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import asyncpg
@@ -31,6 +32,7 @@ import pytest
 
 import config
 import rollups
+from handlers.flow_alerts import FlowAlertsHandler
 from handlers.gex_strike_expiry import GexStrikeExpiryHandler
 from handlers.off_lit_trades import OffLitTradesHandler
 from logger_setup import RateLimitedLogger
@@ -3881,6 +3883,28 @@ def _held_back_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord
     return [r for r in records if r.getMessage() == _HELD_BACK]
 
 
+def _land(source: rollups.RowsSource, at: datetime, *, empty: Collection[str] = ()) -> None:
+    """One write of one row lands at ``at``, with a value in every watched column but ``empty``.
+
+    It goes through the handler's own ``_mark_written``, so the write clock and the column
+    clocks move as a flush moves them: a value fills a column's clock, a NULL leaves it.
+    """
+    handler = source.handler
+    watched = handler.watched_columns
+    assert set(empty) <= {name for name, _index in watched}, f"{empty} is not a watched column"
+    row: list[object] = [None] * (1 + max(index for _name, index in watched))
+    for name, index in watched:
+        if name not in empty:
+            row[index] = 1
+    with patch("handlers.base.datetime") as module_datetime:
+        module_datetime.now.return_value = at
+        handler._mark_written([tuple(row)])
+
+
+def _alerts(events: list[tuple[str, dict]]) -> list[str]:
+    return [kw["tags"]["alert"] for _template, kw in events]
+
+
 async def test_rows_watch_fires_once_per_outage_and_not_again_while_stopped(
     start_clock, fresh, events
 ):
@@ -3917,13 +3941,13 @@ async def test_rows_watch_rearms_when_a_write_lands(
     await watch.run(_ct(14, 10, 6))  # 10:00 + N: the first event
     assert [kw["params"][2] for _t, kw in events] == [_ct(14, 10).isoformat()]
 
-    source.handler.last_written_at = _ct(14, 10, 20)  # rows are back
+    _land(source, _ct(14, 10, 20))  # rows are back
     await watch.run(_ct(14, 10, 21))
     (resumed,) = [r for r in service_log_records if r.getMessage() == "rows resumed"]
     assert (resumed.source, resumed.stopped_s) == (_DARK_POOL, 20 * 60)
     assert resumed.levelno == logging.INFO
 
-    source.handler.last_written_at = _ct(14, 13)  # the last write before the second stop
+    _land(source, _ct(14, 13))  # the last write before the second stop
     await watch.run(_ct(14, 13, 1))
     await watch.run(_ct(14, 13, 5))
     assert len(events) == 1  # exactly N after it is not over N
@@ -4140,19 +4164,6 @@ async def test_rows_watch_after_a_restart_fires_at_start_plus_n_with_no_write(
     assert [r for r in service_log_records if r.getMessage() == "rows resumed"] == []
 
 
-async def test_rows_watch_after_a_restart_is_quiet_while_rows_land(start_clock, fresh, events):
-    start_clock(_ct(14, 10))
-    source = _dark_pool_source()
-    watch = _rows_pass(source)
-
-    source.handler.last_written_at = _ct(14, 10, 4)  # the first flush after the restart
-    await watch.run(_ct(14, 10, 6))  # start + N
-    source.handler.last_written_at = _ct(14, 10, 8)
-    await watch.run(_ct(14, 10, 11))
-
-    assert events == []
-
-
 @pytest.mark.parametrize(
     ("frame_ages_s", "expected"),
     [
@@ -4366,3 +4377,383 @@ def test_build_passes_without_row_sources_has_no_row_watches():
         "trade_volume_evening",
         "trade_volume_catchup",
     ]
+
+
+# ----------------------------------------------------------------------
+# column_empty: rows keep landing, but a watched column is NULL on every row
+#
+# A UW field rename makes a parser write NULL where the value was, and the rows still land,
+# so ``rows_stopped`` stays quiet. Each watched column has a clock: the time a landed write
+# last carried a value in it (``Handler.column_filled_at``, moved by ``_mark_written``). The
+# watch judges the columns only while rows land. It floors a column's clock at its own start
+# and at the pass that saw rows resume, so a restart or an outage is no reason to alarm. One
+# event per pass names every armed column whose clock is over N old, under the alert floor
+# ``rows_stopped`` shares, and a column fires once until a value lands in it again.
+#
+# ``_land`` puts a write through the handler's own ``_mark_written``, so these tests move
+# the clocks the way a flush does.
+# ----------------------------------------------------------------------
+
+_COLUMN_EMPTY = "%s rows are landing with %s empty on every row for over %d s (newest write: %s)"
+_FILLED_AGAIN = "column filled again"
+_CALL_GAMMA = "call_gamma_oi"
+_PUT_GAMMA = "put_gamma_oi"
+_CALL_CHARM = "call_charm_oi"
+
+
+async def test_column_empty_fires_once_for_a_column_null_on_every_row_for_n(
+    start_clock, fresh, events
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_pass(source)
+
+    for minute in range(1, 6):  # 10:01 to 10:05: rows land, the column has no value
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert events == []  # the column's clock, the start, is exactly five minutes old: not over
+
+    for minute in range(6, 31):  # 10:06: over five minutes. The outage then lasts to 10:30
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+
+    ((template, kwargs),) = events  # one event for the column, however long it stays empty
+    assert template == _COLUMN_EMPTY
+    assert kwargs == {
+        "level": "warning",
+        "tags": {"component": "rollups", "alert": "column_empty", "source": _GEX},
+        "params": (_GEX, _CALL_GAMMA, 300, _ct(14, 10, 6).isoformat()),
+    }
+
+
+async def test_a_value_rearms_the_column_and_a_second_outage_fires_again(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_pass(source)
+    for minute in range(1, 7):
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(events) == 1  # the first outage, at 10:06
+
+    _land(source, _ct(14, 10, 10))  # one row carries a value
+    await watch.run(_ct(14, 10, 10))
+    (filled,) = [r for r in service_log_records if r.getMessage() == _FILLED_AGAIN]
+    assert (filled.source, filled.column) == (_GEX, _CALL_GAMMA)
+    assert filled.levelno == logging.INFO
+
+    for minute in range(11, 16):  # empty again: its clock is the value at 10:10
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(events) == 1  # 10:15 is exactly five minutes after it: not over
+
+    for minute in range(16, 31):
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+
+    assert [kw["params"][1::2] for _t, kw in events] == [
+        (_CALL_GAMMA, _ct(14, 10, 6).isoformat()),
+        (_CALL_GAMMA, _ct(14, 10, 16).isoformat()),
+    ]
+    # The second outage fired once too, and a value that has not moved re-arms nothing.
+    assert len([r for r in service_log_records if r.getMessage() == _FILLED_AGAIN]) == 1
+
+
+async def test_two_columns_empty_at_one_pass_share_an_event_and_a_third_later_gets_its_own(
+    start_clock, fresh, events
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_pass(source)
+
+    for minute in range(1, 8):  # two columns carry no value; the third does until 10:07
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA, _PUT_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert [kw["params"][1] for _t, kw in events] == [f"{_CALL_GAMMA}, {_PUT_GAMMA}"]
+
+    for minute in range(8, 14):  # then the third goes empty too, its clock the 10:07 write
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA, _PUT_GAMMA, _CALL_CHARM])
+        await watch.run(_ct(14, 10, minute))
+
+    # 10:12 is exactly five minutes after its last value: not over. 10:13 is, and the first
+    # event went out at 10:06, so the floor has lifted. The first two are not named again.
+    assert [kw["params"][1:] for _t, kw in events] == [
+        (f"{_CALL_GAMMA}, {_PUT_GAMMA}", 300, _ct(14, 10, 6).isoformat()),
+        (_CALL_CHARM, 300, _ct(14, 10, 13).isoformat()),
+    ]
+
+
+async def test_a_column_held_by_the_floor_stays_due_and_goes_out_once_it_lifts(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_watch(source, n_s=60)  # under the 300 s floor, so a second event can be held
+    for minute in (1, 2):  # the first column carries no value: its event goes out at 10:02
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(events) == 1
+    _land(source, _ct(14, 10, 3), empty=[_CALL_GAMMA])  # the second column's last value
+    await watch.run(_ct(14, 10, 3))
+
+    for minute in (4, 5):  # 10:05: the second column is 120 s empty, 180 s after the event
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA, _PUT_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(events) == 1
+    (held,) = _held_back_lines(service_log_records)
+    assert held.levelno == logging.WARNING
+    assert (held.source, held.alarm, held.since_last_event_s) == (_GEX, "column_empty", 180)
+
+    _land(source, _ct(14, 10, 6), empty=[_CALL_GAMMA, _PUT_GAMMA])
+    await watch.run(_ct(14, 10, 6))  # still held: the line logs once while it is held
+    assert len(events) == 1
+    assert len(_held_back_lines(service_log_records)) == 1
+
+    _land(source, _ct(14, 10, 7), empty=[_CALL_GAMMA, _PUT_GAMMA])
+    await watch.run(_ct(14, 10, 7))  # 300 s after the event: the floor is clear
+
+    assert [kw["params"][1::2] for _t, kw in events] == [
+        (_CALL_GAMMA, _ct(14, 10, 2).isoformat()),
+        (_PUT_GAMMA, _ct(14, 10, 7).isoformat()),  # the held event went out, once
+    ]
+    _land(source, _ct(14, 10, 8), empty=[_CALL_GAMMA, _PUT_GAMMA])
+    await watch.run(_ct(14, 10, 8))
+    assert len(events) == 2
+
+
+async def test_a_held_column_that_fills_before_the_floor_lifts_is_not_sent(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_watch(source, n_s=60)
+    for minute in (1, 2):
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    _land(source, _ct(14, 10, 3), empty=[_CALL_GAMMA])
+    await watch.run(_ct(14, 10, 3))
+    for minute in (4, 5):
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA, _PUT_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(_held_back_lines(service_log_records)) == 1  # the second column is due, held
+
+    for minute in (6, 7):  # a value lands before the floor lifts, at 10:07
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+
+    assert len(events) == 1  # the held event is gone, not sent late
+
+
+async def test_the_held_back_column_line_logs_again_for_the_next_held_stretch(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_watch(source, n_s=30)  # a column is due at the pass after its last value
+    for minute in (1, 2):  # the first column's event goes out at 10:01
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(events) == 1
+
+    _land(source, _ct(14, 10, 3), empty=[_CALL_GAMMA, _PUT_GAMMA])  # due, 120 s after the event
+    await watch.run(_ct(14, 10, 3))
+    assert len(_held_back_lines(service_log_records)) == 1
+
+    _land(source, _ct(14, 10, 4), empty=[_CALL_GAMMA])  # a value lands: nothing is due
+    await watch.run(_ct(14, 10, 4))
+    _land(source, _ct(14, 10, 5), empty=[_CALL_GAMMA, _PUT_GAMMA])  # due again, 240 s after
+    await watch.run(_ct(14, 10, 5))
+    assert len(events) == 1
+    assert len(_held_back_lines(service_log_records)) == 2  # one line a held stretch
+
+    _land(source, _ct(14, 10, 6), empty=[_CALL_GAMMA, _PUT_GAMMA])  # 300 s: the floor lifts
+    await watch.run(_ct(14, 10, 6))
+    assert [kw["params"][1] for _t, kw in events] == [_CALL_GAMMA, _PUT_GAMMA]
+    assert len(_held_back_lines(service_log_records)) == 2
+
+
+async def test_a_rows_stopped_event_holds_back_a_column_event_inside_the_floor(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_watch(source, n_s=60)
+    _land(source, _ct(14, 10))  # the last write before rows stop
+    await watch.run(_ct(14, 10, 2))
+    assert _alerts(events) == ["rows_stopped"]
+
+    for minute in range(3, 6):  # rows resume at 10:03, the column with no value
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert _alerts(events) == ["rows_stopped"]  # due at 10:05, 180 s after the event: held
+    (held,) = _held_back_lines(service_log_records)
+    assert (held.alarm, held.since_last_event_s) == ("column_empty", 180)
+
+    for minute in (6, 7):
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+
+    assert _alerts(events) == ["rows_stopped", "column_empty"]  # sent at 10:07, 300 s on
+
+
+async def test_a_column_event_holds_back_a_rows_stopped_event_inside_the_floor(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_watch(source, n_s=60)
+    for minute in (1, 2):  # the column event goes out at 10:02, and these are the last writes
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert _alerts(events) == ["column_empty"]
+
+    await watch.run(_ct(14, 10, 4))  # no write since 10:02: over 60 s, 120 s after the event
+    assert _alerts(events) == ["column_empty"]
+    (held,) = _held_back_lines(service_log_records)
+    assert (held.alarm, held.since_last_event_s) == ("rows_stopped", 120)
+
+    await watch.run(_ct(14, 10, 7))  # 300 s after the event, and rows are still stopped
+
+    assert _alerts(events) == ["column_empty", "rows_stopped"]
+
+
+async def test_no_column_empty_at_the_first_flush_after_rows_resume(start_clock, fresh, events):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_pass(source)
+    _land(source, _ct(14, 10))  # every watched column has a value at 10:00, then rows stop
+    for minute in (6, 10, 19):
+        await watch.run(_ct(14, 10, minute))
+    assert _alerts(events) == ["rows_stopped"]
+
+    # Rows resume at 10:20, and the column has no value. Its clock is the 10:00 write, twenty
+    # minutes old, but rows had stopped: it is floored at the pass that saw them resume.
+    _land(source, _ct(14, 10, 20), empty=[_CALL_GAMMA])
+    await watch.run(_ct(14, 10, 20))
+    assert _alerts(events) == ["rows_stopped"]
+
+    for minute in range(21, 26):  # 10:25 is exactly five minutes after the resume: not over
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert _alerts(events) == ["rows_stopped"]
+
+    _land(source, _ct(14, 10, 26), empty=[_CALL_GAMMA])
+    await watch.run(_ct(14, 10, 26))  # a column that stays empty is reported after the floor
+
+    assert _alerts(events) == ["rows_stopped", "column_empty"]
+    assert events[1][1]["params"] == (_GEX, _CALL_GAMMA, 300, _ct(14, 10, 26).isoformat())
+
+
+@pytest.mark.parametrize("held_rows", [0, 12_000], ids=["no-hold", "a-hold"])
+async def test_with_rows_stopped_only_rows_stopped_fires(start_clock, fresh, events, held_rows):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_pass(source)
+    # One write with no value anywhere at 10:00, then nothing: no column was ever filled, so
+    # every one would read as empty if the watch judged them while rows were stopped.
+    _land(source, _ct(14, 10), empty=[name for name, _index in source.handler.watched_columns])
+    fresh.handler(_GEX).held_rows = held_rows  # a Neon hold: no write lands, as for a stop
+
+    for minute in range(1, 31):
+        await watch.run(_ct(14, 10, minute))
+
+    ((_template, kwargs),) = events
+    assert kwargs["tags"]["alert"] == "rows_stopped"
+    assert kwargs["params"][4] == held_rows
+
+
+async def test_a_column_not_watched_is_never_judged(monkeypatch, start_clock, fresh, events):
+    # The dark pool, with only ``volume`` on its list: the quote columns it watches today have
+    # no value on any row below, and they are not judged.
+    volume = next(w for w in OffLitTradesHandler.watched_columns if w[0] == "volume")
+    monkeypatch.setattr(OffLitTradesHandler, "watched_columns", (volume,))
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    watch = _rows_pass(source)
+    assert list(source.handler.column_filled_at) == ["volume"]
+
+    for minute in range(1, 31):  # rows with a volume and no quote
+        _land(source, _ct(14, 10, minute))
+        await watch.run(_ct(14, 10, minute))
+    assert events == []
+
+    for minute in range(31, 38):  # the watched column goes empty: only it is named
+        _land(source, _ct(14, 10, minute), empty=["volume"])
+        await watch.run(_ct(14, 10, minute))
+
+    assert [kw["params"][1] for _t, kw in events] == ["volume"]
+
+
+async def test_a_watch_over_a_handler_with_no_watched_columns_judges_none(
+    start_clock, fresh, events
+):
+    start_clock(_ct(14, 10))
+    handler = FlowAlertsHandler()
+    assert handler.column_filled_at == {}
+    watch = _rows_watch(rollups.RowsSource(handler=handler, channels=("flow-alerts",)), n_s=60)
+
+    for minute in range(1, 31):
+        handler.last_written_at = _ct(14, 10, minute)
+        await watch.run(_ct(14, 10, minute))
+
+    assert events == []
+
+
+async def test_a_new_session_rearms_every_column(start_clock, fresh, events):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    watch = _rows_watch(source, n_s=60)
+    for minute in (1, 2):
+        _land(source, _ct(14, 10, minute), empty=[_CALL_GAMMA, _PUT_GAMMA])
+        await watch.run(_ct(14, 10, minute))
+    assert len(events) == 1  # both fired on Monday
+
+    # Tuesday's first pass: rows land, and the two columns still have no value. Nothing was
+    # filled in between, so only the new session arms them again.
+    _land(source, _ct(15, 10), empty=[_CALL_GAMMA, _PUT_GAMMA])
+    await watch.run(_ct(15, 10))
+    _land(source, _ct(15, 10, 1), empty=[_CALL_GAMMA, _PUT_GAMMA])
+    await watch.run(_ct(15, 10, 1))
+
+    assert [kw["params"][1] for _t, kw in events] == [f"{_CALL_GAMMA}, {_PUT_GAMMA}"] * 2
+
+
+async def test_after_a_restart_rows_with_values_trip_no_column_at_start_plus_n(
+    start_clock, fresh, events
+):
+    # A crash-restart mid-session: the new handler has no write clock and no column clock. The
+    # first flush has values. At start + N the columns' clocks are that flush, not the start.
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    watch = _rows_pass(source)
+    assert set(source.handler.column_filled_at.values()) == {None}
+
+    _land(source, _ct(14, 10, 4))
+    await watch.run(_ct(14, 10, 6))  # start + N
+    for minute in range(7, 31):
+        _land(source, _ct(14, 10, minute))
+        await watch.run(_ct(14, 10, minute))
+
+    assert events == []
+
+
+async def test_after_a_restart_a_column_with_no_value_fires_at_start_plus_n(
+    start_clock, fresh, events
+):
+    # The control for the test above: the first flush has no value in one column, and none
+    # follows. Its clock is the start, so it is reported at the first pass over N.
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    watch = _rows_pass(source)
+
+    for minute in range(1, 6):
+        _land(source, _ct(14, 10, minute), empty=["nbbo_bid"])
+        await watch.run(_ct(14, 10, minute))
+    assert events == []
+
+    _land(source, _ct(14, 10, 6), empty=["nbbo_bid"])
+    await watch.run(_ct(14, 10, 6))
+
+    ((_template, kwargs),) = events
+    assert kwargs["params"] == (_DARK_POOL, "nbbo_bid", 300, _ct(14, 10, 6).isoformat())

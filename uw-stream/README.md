@@ -1440,14 +1440,18 @@ They write nothing: each alarms when its table stops getting rows while the
 service is up. They are the flow-alerts watch (one class, `_RowsWatch`) over the
 dark pool table `dark_pool_prints` and gex `ws_gex_strike_expiry`. A UW field
 rename on one of these channels makes the handler reject every row while frames
-keep arriving: no handler error, no row, and nothing else would say so. A watch
-exists only when its handler is joined (`main._row_sources` finds it by type);
-without one, `build_passes` leaves it out. A watch that is off logs nothing.
+keep arriving: no handler error, no row, and nothing else would say so. The same
+watch also alarms when the rows keep landing with a column empty on every row
+(`column_empty`, see Empty columns below). A watch exists only when its handler is
+joined (`main._row_sources` finds it by type); without one, `build_passes` leaves
+it out. A watch that is off logs nothing.
 
 | Alarm          | Source (tag)        | Fires when                                                               | Per               |
 | -------------- | ------------------- | ------------------------------------------------------------------------ | ----------------- |
 | `rows_stopped` | `off_lit_trades`    | the table's write clock is more than `ROWS_STOPPED_S` (300 s) old        | outage, see below |
 | `rows_stopped` | `gex_strike_expiry` | the same, with N = `ROWS_STOPPED_S["gex_strike_expiry"]` (300 s for now) | outage, see below |
+| `column_empty` | `off_lit_trades`    | rows are landing and a watched column has had no value for over N        | column, see below |
+| `column_empty` | `gex_strike_expiry` | the same, with that table's N                                            | column, see below |
 
 - **The clock, the hours and the wakes** are the flow-alerts watch's: the later of
   the handler's `last_written_at` and the start of the process, from the session
@@ -1483,9 +1487,44 @@ without one, `build_passes` leaves it out. A watch that is off logs nothing.
   `held rows` above 0 means the rows are held by a Neon outage, not lost to a
   shape change. Tags `component=rollups`, `alert=rows_stopped` and `source`, so
   workflow 6507899 emails it.
+- **Empty columns (`column_empty`).** The same watch catches the other face of a
+  UW field rename: the rows keep landing, with a column NULL on every row,
+  because the parsers write NULL for a key that is gone. Each handler names the
+  columns UW always fills (`Handler.watched_columns`, each by name and its place
+  in the row tuple, built from the handler's `_COLUMNS`), and `_mark_written` keeps
+  a clock for each (`column_filled_at`): the time a landed write last had a value
+  there. A split moves them from the rows it landed, not the rows it dropped.
+  - Dark pool: `volume`, `nbbo_bid`, `nbbo_ask`, `nbbo_bid_quantity` and
+    `nbbo_ask_quantity`. None was NULL on any row of the 8 sessions from 12-15 to
+    12-24.
+  - Gex: `price` and the 24 Greeks, `call_gamma_oi` to `put_vanna_bid_vol`. None
+    was NULL on any row of 12-24 (a half day; one full session is still to
+    measure).
+- **When a column is empty.** Only while rows land (the write clock at most N
+  old): with rows stopped, `rows_stopped` is the one email. A column's clock is the
+  latest of its last value, the start of the process, and the first pass that saw
+  rows land after a pass that saw them stopped, so a restart, or an outage that
+  has ended, is not read as a column that has been empty. It is empty when that
+  clock is _more than_ N old (the table's N, as above).
+- **Once per column.** One event a pass names every column that is empty at that
+  pass, so two that go empty together share an email, and a column that goes empty
+  later gets its own. A column fires once: a value that lands after the clock it
+  fired on arms it again (`column filled again` logs, with the `column`), and a
+  new ET session arms every column. The event shares the table's alert floor with
+  `rows_stopped`: a column the floor holds back stays due and goes out at the
+  first later pass where it still is, with its own `alarm held back by the alert
+  floor` line (`alarm=column_empty`) once while it is held. If a value lands
+  first, nothing is sent. The column check never runs during an outage, so a Neon
+  hold sends `rows_stopped` and no column alarm.
+- **The column message.** Template `%s rows are landing with %s empty on every
+  row for over %d s (newest write: %s)`, with the table, the column names
+  (comma-separated), N and the time of the newest write. Tags
+  `component=rollups`, `alert=column_empty` and `source`, so workflow 6507899
+  emails it.
 - **Not covered.** A partial loss, such as a field missing on some rows only, or
   one gex socket or one ticker going quiet: rows keep landing, and this watch
-  sees only that they all stopped.
+  sees only that they all stopped. The column check sees only a column with no
+  value on any row: a column empty on some rows only is a partial loss too.
 
 ## Environment
 
@@ -2493,7 +2532,7 @@ alone (`err` is `null`).
     `component=stamp_guard`: these alarms.
   - **6507899**, "uw-stream: rollup alarms (every event)", matches
     `component=rollups`: the alarms `rollups.fire_once` sends, and the
-    `rows_stopped` events the rows watches send themselves. It groups by
+    `rows_stopped` and `column_empty` events the rows watches send themselves. It groups by
     template, so two sources of one alarm share an issue, and a non-zero
     action interval would swallow the second source's email.
   - **6536416**, "uw-stream: unusable values from UW (every event)", matches
