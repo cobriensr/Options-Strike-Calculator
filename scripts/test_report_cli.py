@@ -1455,6 +1455,7 @@ def test_the_shipped_defaults_are_docs_tmp_under_the_repo_root():
 def test_mining_window_is_anchored_to_as_of(
     tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
 ):
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
     run = mining_run(tmp_path, monkeypatch)
     shipped_before = _snapshot(SHIPPED_DOCS_TMP)
 
@@ -1485,11 +1486,11 @@ def test_mining_window_is_anchored_to_as_of(
         'start': (SESSION - timedelta(days=90)).isoformat(),
         'end': SESSION.isoformat(),
     }
-    # The dates of the five fires the query returned, the earliest one 50 days back.
-    assert finish['observed_window'] == {
-        'start': INSIDE_90_NOT_30.isoformat(),
-        'end': SESSION.isoformat(),
-    }
+    # The active weights are read from a table whose rows carry no session date, so the run
+    # declares all history once (owner decision D3, 2026-12-25) and records no window, though the
+    # dates of the five fires the query returned were observed as well.
+    assert declared == [start['run_id']]
+    assert finish['observed_window'] is None
     # The stub scans one combination for each of the two sizes, and the run counts both.
     assert [v['name'] for v in finish['variants']] == ['combo-1', 'combo-2']
     assert finish['metrics']['n_scanned'] == 2
@@ -1500,6 +1501,7 @@ def test_mining_window_is_anchored_to_as_of(
 def test_lineage_window_is_anchored_to_as_of(
     tmp_path, monkeypatch, default_dir, legacy_text_default, ledger_store
 ):
+    declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
     run = lineage_run(tmp_path, monkeypatch)
     shipped_before = _snapshot(SHIPPED_DOCS_TMP)
 
@@ -1529,12 +1531,12 @@ def test_lineage_window_is_anchored_to_as_of(
         'start': (SESSION - timedelta(days=30)).isoformat(),
         'end': SESSION.isoformat(),
     }
-    # The four fires the query returned, dated 11-02 to the session; the one 50 days back is
-    # in mining's window, not this one.
-    assert finish['observed_window'] == {
-        'start': FIRE_DATES[1].isoformat(),
-        'end': SESSION.isoformat(),
-    }
+    # The active weights are read from a table whose rows carry no session date, so the run
+    # declares all history once (owner decision D3, 2026-12-25) and records no window, though the
+    # dates of the four fires the query returned (11-02 to the session; the one 50 days back is
+    # in mining's window, not this one) were observed as well.
+    assert declared == [start['run_id']]
+    assert finish['observed_window'] is None
     assert finish['variants'] == []  # the audit compares nothing: it scores one table
     assert finish['metrics'] == {
         'n_fires': 4,
@@ -1761,7 +1763,7 @@ def assert_report_kept(finish: dict, report: Path) -> None:
 
 
 @pytest.mark.parametrize('name', LEDGER_STUDIES)
-def test_a_failed_read_of_the_fires_ends_the_run_in_error_and_declares_no_load(
+def test_a_failed_read_of_the_fires_ends_the_run_in_error_and_observes_no_date(
     name, tmp_path, monkeypatch, default_dir, ledger_store
 ):
     declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
@@ -1776,10 +1778,14 @@ def test_a_failed_read_of_the_fires_ends_the_run_in_error_and_declares_no_load(
     with pytest.raises(psycopg2.OperationalError):
         run.main(run.argv)
 
-    _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
+    start, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert finish['status'] == 'error'
     assert finish['error'] == {'type': 'OperationalError', 'message': 'connection refused'}
-    assert (declared, observed) == ([], [])  # no fire was read, so no load is declared
+    # No fire was read, so no date is observed. The two reports that read the active weights
+    # first have declared that load, whose table carries no session date; the feature audit
+    # reads no weights and declares its load once it has its fires.
+    weights_load = [start['run_id']] if name in AS_OF_REPORTS else []
+    assert (declared, observed) == (weights_load, [])
     assert finish['metrics'] == {}
     assert finish['attachments'] == []
 
@@ -1908,8 +1914,9 @@ def test_a_report_observes_the_dates_the_query_returned_before_the_bug_filter(
     assert bug_date in fetched
     (analysed,) = run.analysed
     assert 8 not in set(analysed['id'])  # the filter did drop it
+    # The weights load declared all history, so no window is recorded to show the date in.
     _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
-    assert finish['observed_window']['start'] == bug_date.isoformat()
+    assert finish['observed_window'] is None
 
 
 @pytest.mark.parametrize('name', AS_OF_REPORTS)
@@ -1933,9 +1940,12 @@ def test_a_report_declares_a_window_as_wide_as_the_query_reads(
 
     run.main(run.argv)
 
+    # The ledger checks each date against the declared window as it is observed, whatever
+    # `all_history` says, so an ok run shows both ends fit. The weights load declared all
+    # history, so the record holds no window.
     _, finish = ledger_fakes.the_run(ledger_store, LEDGER_STUDIES[name])
     assert finish['status'] == 'ok'
-    assert finish['observed_window'] == {'start': first.isoformat(), 'end': SESSION.isoformat()}
+    assert finish['observed_window'] is None
 
 
 @pytest.mark.parametrize('name', AS_OF_REPORTS)

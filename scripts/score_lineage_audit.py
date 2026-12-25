@@ -18,8 +18,9 @@ store; a failed read ends the run, with no fallback.
 
 Every run is recorded in the research ledger (ml/src/research_ledger, study
 `lottery-score-lineage`), a write-once run log in R2 that fails closed: the
-arguments, the window it read, the figures of the report and the report it wrote.
-A run that ends in error is recorded too; --help and a usage error record
+arguments, the window it asked for (it also reads the active weights, which carry
+no date, so the record shows all history), the figures of the report and the
+report it wrote. A run that ends in error is recorded too; --help and a usage error record
 nothing. Run by the nightly (its run id in the environment) the script is a
 child: it records nothing itself and leaves a summary file for the parent.
 
@@ -486,6 +487,9 @@ def audit(args: argparse.Namespace, as_of: date, run: Run) -> None:
         # The active weights come first: a failed read ends the run
         # (ActiveWeightsError) before any fire is read or any file is written.
         version, weights = load_active_weights(conn, "lineage")
+        # The weights come from a table whose rows carry no session date: this load is undated,
+        # so the run records all history and no window (owner decision D3, 2026-12-25).
+        run.observe_all_history()
         model_version = weights["model_version"]
         print(f"Loaded weights: {version} (model_version {model_version})")
 
