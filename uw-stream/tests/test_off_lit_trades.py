@@ -1026,21 +1026,6 @@ class TestEnqueueShapeGuard:
         assert state.handler("off_lit_trades").shape_rejects == 3
         assert len(self._shape_rejects(service_log_records)) == 1
 
-    @pytest.mark.asyncio
-    async def test_each_handler_warns_in_its_own_window(
-        self, handler, payload, service_log_records
-    ):
-        """The window is keyed by the handler, so one handler's reject does not hide the
-        other's first warning."""
-        from handlers.futures_trades import FuturesTradesHandler
-
-        payload["symbol"] = ["SPY"]
-        await handler.enqueue(payload)
-        await FuturesTradesHandler().enqueue({"product": ["ES"]})
-
-        channels = [r.channel for r in self._shape_rejects(service_log_records)]
-        assert channels == ["off_lit_trades", "futures_trades"]
-
     @pytest.mark.parametrize("symbol", ["AAPL", "spy", "", None], ids=repr)
     @pytest.mark.asyncio
     async def test_off_lit_enqueue_drops_a_missing_or_other_symbol_silently(

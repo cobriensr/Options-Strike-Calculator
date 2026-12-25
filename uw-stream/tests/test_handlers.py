@@ -1599,6 +1599,36 @@ async def test_safe_flush_attempted_increments_even_when_flush_raises():
 
 
 # ----------------------------------------------------------------------
+# Handler._reject_shape: the shared shape-reject count and warning
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_each_handler_warns_in_its_own_window(monkeypatch, service_log_records):
+    """The window is keyed by the handler (``key=self.name`` in ``Handler._reject_shape``), so
+    one handler's reject does not hide the other's first warning."""
+    from handlers.futures_trades import FuturesTradesHandler
+    from handlers.off_lit_trades import OffLitTradesHandler
+    from logger_setup import rate_limited_log
+    from state import state
+
+    state.handlers.clear()
+    # One limiter serves the whole process: a window another test opened would hide a
+    # warning here.
+    monkeypatch.setattr(rate_limited_log, "_state", {})
+    try:
+        await OffLitTradesHandler().enqueue({"symbol": ["SPY"]})
+        await FuturesTradesHandler().enqueue({"product": ["ES"]})
+
+        shape_rejects = [
+            r for r in service_log_records if getattr(r, "kind", None) == "shape_reject"
+        ]
+        assert [r.channel for r in shape_rejects] == ["off_lit_trades", "futures_trades"]
+    finally:
+        state.handlers.clear()
+
+
+# ----------------------------------------------------------------------
 # Handler._on_tick: the idle-tick hook
 # ----------------------------------------------------------------------
 

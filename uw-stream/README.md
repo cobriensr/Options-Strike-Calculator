@@ -387,7 +387,12 @@ Single asyncio process:
      filter's set, is the ordinary firehose drop and counts nothing. Like
      `filtered` it is not backpressure, so it is never part of `drop_count`.
      Each handler logs one `shape_reject` warning a minute (`channel`, `field`
-     and `value_type`, never the value). The counter is cumulative from boot
+     and `value_type`, never the value). When a reject arrives after that
+     minute and the minute suppressed others, the limiter first writes one
+     summary warning, `payload field has the wrong type: N occurrences
+     suppressed in last 60s` (also `kind="shape_reject"`, keyed by the
+     handler), then opens a new window with a fresh line. With no later
+     reject the summary is never written. The counter is cumulative from boot
      and stays 0 on every other handler.
      The shared handlers are named after their channel family
      (`option_trades`, `net_flow`, `gex_strike_expiry`), so one `handlers`
