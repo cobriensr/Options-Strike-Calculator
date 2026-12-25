@@ -1463,6 +1463,13 @@ summary = {
 with open(os.environ[CHILD_SUMMARY_ENV], "w", encoding="utf-8") as handle:
     json.dump(summary, handle)
 """
+# The same file, malformed: not JSON at all.
+WRITE_BAD_SUMMARY = """
+import os
+from pathlib import Path
+
+Path(os.environ[CHILD_SUMMARY_ENV]).write_text("{not json", encoding="utf-8")
+"""
 # Several outputs of different content: FILES maps each name to its text.
 WRITE_FILES = """
 import argparse
@@ -1556,9 +1563,9 @@ def ledger(rig: Rig, registered: None, monkeypatch: pytest.MonkeyPatch) -> Ledge
     moto has no bucket lock rule, so the run's lock check answers no and `lock_verified` is
     false in every start record here.
     """
-    store = LedgerStore(rig.s3, BUCKET)
-    monkeypatch.setattr("research_ledger.store.open_store", lambda: store)
-    return store
+    ledger_store = LedgerStore(rig.s3, BUCKET)
+    monkeypatch.setattr("research_ledger.store.open_store", lambda: ledger_store)
+    return ledger_store
 
 
 def test_a_registered_report_writes_scheduled_start_and_finish_around_the_script(
@@ -1587,6 +1594,25 @@ def test_a_registered_report_writes_scheduled_start_and_finish_around_the_script
     # The report is published as today, and the ledger keeps a copy of it.
     assert rig.body(f"research/feature-audit/{SESSION}/{REPORT_NAME}") == b"# audit\n"
     assert rig.body(f"{run.prefix}files/{REPORT_NAME}") == b"# audit\n"
+
+
+def test_the_ledger_lines_go_to_stdout_so_railway_does_not_label_them_errors(
+    rig: Rig, ledger: LedgerStore, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `research_ledger` prints its notices to stderr, which Railway labels an error. In this
+    # process they follow the job's own log lines to stdout.
+    rig.script("scripts/feature_audit.py", WRITE_OUTPUT, OUTPUTS=[REPORT_NAME], BODY="# audit\n")
+    stderr_before = sys.stderr
+
+    run_report(report_for("feature-audit"), rig.ctx())
+
+    run_id = the_ledger_run(rig).start["run_id"]
+    captured = capsys.readouterr()
+    assert f"research-ledger: run {run_id} started ({LEDGER_STUDY}, scheduled)" in captured.out
+    assert f"research-ledger: run {run_id} finished (ok)" in captured.out
+    assert "WARNING the lock check failed" in captured.out  # moto has no lock, so this one prints
+    assert captured.err == ""
+    assert sys.stderr is stderr_before  # put back when the block ends
 
 
 def test_the_child_env_adds_only_the_two_ledger_variables(
@@ -1702,7 +1728,94 @@ def test_a_failed_child_that_wrote_its_error_records_the_childs_cause(
     assert finish["error"] == child_error  # the first cause wins over `ScriptFailed`
 
 
-def test_an_unregistered_report_writes_no_ledger_record(rig: Rig, ledger: LedgerStore) -> None:
+def test_a_failed_script_is_the_first_cause_even_when_the_log_upload_then_fails(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The script's own failure came first. `mark_error` is called before `publish_log`, so the
+    # first cause wins and the record names the script, not the upload that failed afterwards.
+    rig.script("scripts/feature_audit.py", RAISE)
+
+    def refusing(self: ResearchStore, key: str, path: Path) -> int:
+        raise ClientError({"Error": {"Code": "InternalError", "Message": "no"}}, "PutObject")
+
+    monkeypatch.setattr(ResearchStore, "put_file", refusing)
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "ClientError"  # the step still fails on the upload, as it always did
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "ScriptFailed",
+        "message": "script exited 1 (ValueError)",
+    }
+
+
+def test_known_gap_a_child_that_exits_zero_with_an_error_summary_is_ok_to_the_step(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    """Pins today's behaviour, which is a gap and not a rule.
+
+    A child that exits 0 but wrote a summary with an error (it called `mark_error` and went on
+    to the end) is recorded as an `error` run by `adopt_child_summary`, yet the step sees a clean
+    exit and its outputs, so it ends `ok` and no alert fires. The decision was to leave it. A
+    later change to the `research_ledger` package (an owner read) is meant to close it; when it
+    does, this test is the one to flip, to `failed` with a fixed phrase.
+    """
+    child_error = {"type": "ValueError", "message": "made-up child failure"}
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_OUTPUT + WRITE_SUMMARY,
+        OUTPUTS=[REPORT_NAME],
+        BODY="# audit\n",
+        **summary_names(ERROR=child_error),
+    )
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "ok"
+    assert outcome.error is None
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == child_error
+    assert [item["name"] for item in finish["attachments"]] == [REPORT_NAME]  # still recorded
+    assert rig.keys(f"research/feature-audit/{SESSION}/") == [
+        f"research/feature-audit/{SESSION}/{REPORT_NAME}"
+    ]
+
+
+def test_a_malformed_child_summary_ends_the_run_as_child_summary_invalid(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_OUTPUT + WRITE_BAD_SUMMARY,
+        OUTPUTS=[REPORT_NAME],
+        BODY="# audit\n",
+        CHILD_SUMMARY_ENV=ledger_constants.CHILD_SUMMARY_ENV,
+    )
+
+    outcome = run_as_step(rig)
+
+    # Like the gap above: the record says `error`, the step is still `ok`.
+    assert outcome.status == "ok"
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "ChildSummaryInvalid",
+        "message": "the child summary is not valid JSON",
+    }
+    assert finish["metrics"] == {}  # nothing of the file was merged
+    assert [item["name"] for item in finish["attachments"]] == [REPORT_NAME]  # the run went on
+
+
+def test_an_unregistered_report_writes_no_ledger_record(
+    rig: Rig, ledger: LedgerStore, capsys: pytest.CaptureFixture[str]
+) -> None:
     rig.script("ml/src/whale_plots.py", WRITE_OUTPUT, OUTPUTS=["chart.png"], BODY="png")
 
     result = run_report(report_for("whale-plots"), rig.ctx())
@@ -1712,6 +1825,8 @@ def test_an_unregistered_report_writes_no_ledger_record(rig: Rig, ledger: Ledger
         f"research/whale-plots/{SESSION}/chart.png"
     ]
     assert rig.keys("research-ledger/") == []  # no run, and so no lock check either
+    captured = capsys.readouterr()
+    assert "research-ledger" not in captured.out + captured.err  # and no ledger line
 
 
 def test_a_ledger_outage_fails_the_step_before_the_script_runs(
@@ -1808,17 +1923,22 @@ def test_any_other_ledger_error_while_attaching_stops_before_publishing(
     assert finish["attachments"] == []
 
 
-def test_a_finish_write_failure_fails_the_step_after_publishing(
-    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def refuse_ledger_writes_to(monkeypatch: pytest.MonkeyPatch, suffix: str) -> None:
+    """Make the ledger store reject a write of any key ending in `suffix`, as an R2 error would."""
     real_put_new = LedgerStore.put_new
 
     def failing(self: LedgerStore, key: str, body: bytes, *, content_type: str) -> str:
-        if key.endswith("/finish.json"):
+        if key.endswith(suffix):
             raise LedgerUnavailable(f"R2 write of {key} failed: InternalError, HTTP 500")
         return real_put_new(self, key, body, content_type=content_type)
 
     monkeypatch.setattr(LedgerStore, "put_new", failing)
+
+
+def test_a_finish_write_failure_fails_the_step_after_publishing(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refuse_ledger_writes_to(monkeypatch, "/finish.json")
     rig.script("scripts/feature_audit.py", WRITE_OUTPUT, OUTPUTS=[REPORT_NAME], BODY="# audit\n")
 
     outcome = run_as_step(rig)
@@ -1830,6 +1950,29 @@ def test_a_finish_write_failure_fails_the_step_after_publishing(
     assert rig.keys(family) == [family + REPORT_NAME]
     run = the_ledger_run(rig)
     assert run.finish is None  # the run shows as running, then abandoned
+
+
+def test_a_start_write_failure_fails_the_step_before_the_script_runs(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The store opens (the `ledger` fixture) and takes the lock check; only the start record is
+    # refused. That is a different place from `open_store` failing, so it gets its own test.
+    refuse_ledger_writes_to(monkeypatch, "/start.json")
+    marker = tmp_path / "script-ran"
+    rig.script(
+        "scripts/feature_audit.py",
+        "from pathlib import Path\nPath(MARKER).write_text('ran')\n",
+        MARKER=str(marker),
+    )
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "LedgerUnavailable"
+    assert not marker.exists()  # no start record, so the script never started
+    assert rig.keys("research/") == []  # and so no log and no outputs either
+    assert rig.keys(LEDGER_RUNS) == []  # no start.json, and so no finish.json
+    assert not (rig.work / "reports" / "feature-audit").exists()
 
 
 @pytest.fixture(scope="module")

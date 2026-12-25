@@ -38,8 +38,9 @@ parent reads that summary back right after the script ends. A script that failed
 `ScriptFailed` with the status phrase above, unless its summary named an earlier cause. The outputs
 the globs matched are attached to the run; one the ledger refuses (a secret value in it, or over a
 size cap) stays out of the record, and the step still publishes every output as it did before the
-ledger, then raises the refusal, so the step fails and the owner is told. A script no study names
-(`whale-plots`) runs as before and records nothing.
+ledger, then raises the refusal, so the step fails and the owner is told. The ledger's own
+notices (it prints them to stderr, which Railway labels an error) are sent to stdout while the
+run lasts. A script no study names (`whale-plots`) runs as before and records nothing.
 
 The rollup (`eod-flow-rollup`) runs `_eod_flow.rollup` in-process over every chains day and
 publishes `cumulative-rollup.json` and `cumulative-headlines.txt`: `failed` with no days,
@@ -63,8 +64,8 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -470,6 +471,25 @@ def _attach_outputs(
     return first
 
 
+@contextmanager
+def _scheduled_run_on_stdout(
+    slug: str, *, argv: Sequence[str], params: Mapping[str, str], attach_root: Path
+) -> Iterator[Run]:
+    """`research_ledger.scheduled_run`, with this process's stderr sent to its stdout meanwhile.
+
+    The ledger prints its own notices (`started`, `finished`, the lock WARNING) to stderr, and
+    Railway labels every stderr line of this process an error, though these are plain notices.
+    So they follow the job's own log lines to stdout. Only the Python-level `sys.stderr` moves:
+    the script runs in a child that `run_script` gives its stderr by file descriptor, so what it
+    writes still goes to its log file and nowhere else.
+    """
+    with (
+        redirect_stderr(sys.stdout),
+        scheduled_run(slug, argv=argv, params=params, attach_root=attach_root) as ledger_run,
+    ):
+        yield ledger_run
+
+
 def log_step(logger: logging.Logger, step: str, result: StepResult, started: float) -> None:
     """One line, through the caller's logger: the step, its status, its counts and its seconds.
     Nothing of a script's."""
@@ -506,7 +526,7 @@ def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
         recorded: AbstractContextManager[Run | None] = (
             nullcontext()
             if study is None
-            else scheduled_run(
+            else _scheduled_run_on_stdout(
                 study.slug,
                 argv=[report.script, *args],
                 params={"step": report.step, "session": ctx.last_session.isoformat()},
@@ -532,16 +552,19 @@ def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
                 # Before `mark_error` below: the first cause wins, so a child that named its own
                 # error is recorded with that one, and `ScriptFailed` is for a child that did not.
                 ledger_run.adopt_child_summary(summary)
-            # The log goes first: it is the evidence when anything after it fails.
-            log_uploaded = publish_log(store, work / LOG_NAME, ctx.last_session, report.step)
             detail = failure_detail(run, report.outputs, work / OUT_DIR)
+            if detail and ledger_run is not None:
+                # Before anything is uploaded: the script's failure is the first cause, so an
+                # upload that fails after it cannot take its place in the record.
+                ledger_run.mark_error(_SCRIPT_FAILED, detail)
+            # The log still goes first of the uploads: it is the evidence when anything after it
+            # fails.
+            log_uploaded = publish_log(store, work / LOG_NAME, ctx.last_session, report.step)
             files = size = 0
             if not detail:
                 if ledger_run is not None:
                     refusal = _attach_outputs(ledger_run, work / OUT_DIR, report.outputs)
                 files, size = publish(store, work / OUT_DIR, report.family, ctx.last_session)
-            elif ledger_run is not None:
-                ledger_run.mark_error(_SCRIPT_FAILED, detail)
         # The block has closed, so the finish record is written and says `error`. The files went
         # out as before; the step now fails, so the alert tells the owner to look.
         if refusal is not None:
