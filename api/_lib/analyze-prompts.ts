@@ -509,11 +509,12 @@ How to use for management:
 - After 2:30 PM ET, if SPX is within 10 pts of a 30K+ OI strike, expect price to pin there. Do not fight the pin with directional stops — it is mechanical, not directional.
 - If your short strike IS a high-OI level and you're still holding after 2:30 PM: close immediately. The pin oscillation will create stop-outs regardless of stop placement.
 - Max pain and the highest-OI strike often coincide. When they don't, the highest-OI strike is a stronger pin magnet than max pain in the final 60 minutes.
-Pin Risk ML Validation (16 days with per-strike gamma data):
-- The proximity-weighted gamma centroid (weight = |gamma| / distance_from_price²) predicts settlement within ±10 pts on 94% of days. This is the best single anchor for BWB sweet-spot placement.
-- Average distance from prox-centroid to settlement: 5.9 pts.
-- When 0DTE gamma concentration (top-3 strike share) drops below 40%, switching to 1DTE prox-centroid improves accuracy by ~1 pt avg. However, this only triggers on ~12% of days — default to 0DTE prox-centroid unless concentration is very low.
-- HIGH confidence tier (0DTE and 1DTE centroids agree within 10 pts): avg 5.1 pts from settlement, 100% within ±10 pts.
+Pin Risk validation (pin_analysis run of 2026-12-25; 144 trading days with a 2:30 PM CT per-strike gamma snapshot, through 2026-12-23):
+- The proximity-weighted gamma centroid (weight = |gamma| / distance_from_price²) hugs the current price by construction: at 2:30 PM CT it sat a median 0.2 pts from SPX (within 0.7 pts on 90% of 125 days).
+- At 2:30 PM CT it landed within ±10 pts of settlement on 63% of days (91 of 144), avg miss 10.1 pts, median 7.3. The SPX price at the same moment did as well: 62% (89 of 144), avg 10.2. A paired test found no difference (Wilcoxon p = 0.13). The centroid is no better a BWB center than the current price; the data favors neither.
+- Earlier readings miss by more. At 11:00 AM CT: avg 25.7 pts, median 16.3, within ±10 on 30% of days and ±20 on 57% (145 days). At 1:00 PM CT: avg 15.7, within ±10 on 45%. A BWB centered on a morning gamma reading should expect a miss near 15-25 pts, so size the sweet spot for that, not for 5-10 pts. Nothing before 11:00 AM CT was measured, and no test compares the morning centroid with the morning price.
+- Switching to the 1DTE centroid when 0DTE top-3 gamma concentration is below 40% fired on 29 of 125 days (23%) and did not improve accuracy: 10.3 pts avg vs 10.2 for always-0DTE and 10.4 for always-1DTE. No concentration threshold from 40% to 85% beat always-0DTE.
+- The 0DTE and 1DTE centroids agreed within 10 pts on all 125 days with both, so that agreement (the HIGH tier) does not separate good days from bad ones.
 </pin_risk>
 <time_of_day>
 Intraday Microstructure Patterns (approximate, subject to event-day disruption):

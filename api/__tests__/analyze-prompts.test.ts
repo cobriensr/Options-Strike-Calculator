@@ -1302,6 +1302,47 @@ describe('analyze system prompt — the calibration block states what the 52 lab
   });
 });
 
+// The owner-approved pin-risk validation text, restated from the pin_analysis
+// run of 2026-12-25 (144 trading days with a 2:30 PM CT per-strike gamma
+// snapshot, through 2026-12-23). The owner approved this exact wording at about
+// 16:30 CT on 2026-12-25. It replaces five lines taken from a 16-day run (94%
+// within ±10 pts, "the best single anchor", a 40% switch that "improves
+// accuracy"), none of which the 144-day run reproduced. The system text is
+// cached, so it is pinned word for word.
+const PIN_RISK_VALIDATION_LINES = [
+  'Pin Risk validation (pin_analysis run of 2026-12-25; 144 trading days with a 2:30 PM CT per-strike gamma snapshot, through 2026-12-23):',
+  '- The proximity-weighted gamma centroid (weight = |gamma| / distance_from_price²) hugs the current price by construction: at 2:30 PM CT it sat a median 0.2 pts from SPX (within 0.7 pts on 90% of 125 days).',
+  '- At 2:30 PM CT it landed within ±10 pts of settlement on 63% of days (91 of 144), avg miss 10.1 pts, median 7.3. The SPX price at the same moment did as well: 62% (89 of 144), avg 10.2. A paired test found no difference (Wilcoxon p = 0.13). The centroid is no better a BWB center than the current price; the data favors neither.',
+  '- Earlier readings miss by more. At 11:00 AM CT: avg 25.7 pts, median 16.3, within ±10 on 30% of days and ±20 on 57% (145 days). At 1:00 PM CT: avg 15.7, within ±10 on 45%. A BWB centered on a morning gamma reading should expect a miss near 15-25 pts, so size the sweet spot for that, not for 5-10 pts. Nothing before 11:00 AM CT was measured, and no test compares the morning centroid with the morning price.',
+  '- Switching to the 1DTE centroid when 0DTE top-3 gamma concentration is below 40% fired on 29 of 125 days (23%) and did not improve accuracy: 10.3 pts avg vs 10.2 for always-0DTE and 10.4 for always-1DTE. No concentration threshold from 40% to 85% beat always-0DTE.',
+  '- The 0DTE and 1DTE centroids agreed within 10 pts on all 125 days with both, so that agreement (the HIGH tier) does not separate good days from bad ones.',
+];
+
+describe('analyze system prompt — the pin-risk validation states the 2026-12-25 pin_analysis run', () => {
+  it('ends <pin_risk> with the six owner-approved lines, in order', () => {
+    // The block's last six lines, so each line is inside <pin_risk>, whole and
+    // in the order approved, with nothing after it.
+    const tail = section('pin_risk')!
+      .trimEnd()
+      .split('\n')
+      .slice(-PIN_RISK_VALIDATION_LINES.length);
+
+    expect(tail).toEqual(PIN_RISK_VALIDATION_LINES);
+  });
+
+  it('keeps none of the 16-day figures the 144-day run did not reproduce', () => {
+    const block = section('pin_risk')!;
+
+    // "94% of days" is checked inside <pin_risk> only: <ml_calibration> says
+    // "The review graded 94% of days correct (49/52)", an unrelated figure.
+    expect(block).not.toContain('94% of days');
+    expect(PROMPT).not.toContain('best single anchor');
+    expect(PROMPT).not.toContain('5.9 pts');
+    expect(PROMPT).not.toContain('Pin Risk ML Validation (16 days');
+    expect(PROMPT).not.toContain('100% within ±10 pts');
+  });
+});
+
 describe('analyze system prompt — the UW deltas rules say what window each signal covers', () => {
   // The GEX, whale flow and ETF tide windows start at the cash open (08:30 CT)
   // in every season, and dark pool velocity compares the last 5 minutes with
