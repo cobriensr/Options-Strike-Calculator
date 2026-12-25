@@ -354,6 +354,25 @@ class Handler(ABC):
             if depth > metrics.interval_queue_hwm:
                 metrics.interval_queue_hwm = depth
 
+    def _reject_shape(self, field: str, value: object) -> None:
+        """Count and report a payload dropped before the queue for a field of the wrong type.
+
+        For a handler whose ``enqueue`` filters the firehose on one field (a set lookup
+        raises on a list or dict). Adds 1 to ``shape_rejects``, which is not part of
+        ``drop_count``, and logs one ``shape_reject`` warning a minute per handler. The
+        handler's name is the key because ``enqueue`` is given no channel, and the handlers
+        that call this are named for their channel family. The line carries the value's
+        type, never the value: a frame is not ours to copy into a log.
+        """
+        state.handler(self.name).shape_rejects += 1
+        rate_limited_log.warning(
+            scope="handler",
+            kind="shape_reject",
+            message="payload field has the wrong type",
+            extra={"channel": self.name, "field": field, "value_type": type(value).__name__},
+            key=self.name,
+        )
+
     # ------------------------------------------------------------------
     # Consumer side — runs forever as a background task.
     # ------------------------------------------------------------------

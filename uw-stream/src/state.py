@@ -146,6 +146,13 @@ class HandlerMetrics:
     NULL, not rejected. It is cumulative and stays 0 for a handler that never
     rejects a stamp.
 
+    ``shape_rejects`` counts payloads a handler dropped before its queue because the
+    field its filter reads (``symbol`` on ``off_lit_trades``, ``product`` on
+    ``futures_trades``) was not a string: a list, a dict, a number. A missing field, or
+    a string outside the filter's set, is the ordinary firehose drop and counts
+    nothing. Like ``filtered`` it is not backpressure, so it is never part of
+    ``drop_count``. Cumulative, and 0 for every other handler.
+
     The flush stats separate a slow Neon write, an exhausted pool and a blocked
     event loop when trades land late. ``flushes``, ``flush_rows`` and
     ``flush_seconds`` are cumulative: ``_safe_flush`` times each ``_flush`` call
@@ -178,6 +185,7 @@ class HandlerMetrics:
     single_copy: int = 0
     filtered: int = 0
     bad_stamps: int = 0
+    shape_rejects: int = 0
     flushes: int = 0
     flush_rows: int = 0
     flush_seconds: float = 0.0

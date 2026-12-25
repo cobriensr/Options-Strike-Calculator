@@ -198,9 +198,9 @@ Single asyncio process:
      `last_message_ts`), `handlers` (per handler queue, keyed by
      handler name: `queue_depth`, `drop_count`, `write_attempted`,
      `write_count`, `lost_rows`, `dupes_dropped`, `single_copy`, `filtered`,
-     `bad_stamps`, `flushes`, `flush_rows`, `flush_seconds`, `interval_flush_max_s`,
-     `interval_batch_max`, `interval_queue_hwm`, `held_rows`, `held_since`,
-     `held_retries`; zeroed from boot) and
+     `bad_stamps`, `shape_rejects`, `flushes`, `flush_rows`, `flush_seconds`,
+     `interval_flush_max_s`, `interval_batch_max`, `interval_queue_hwm`,
+     `held_rows`, `held_since`, `held_retries`; zeroed from boot) and
      `sockets` (per shard, `conn0` to `conn8`: `frames`, `trade_frames`,
      `silences` and `twin`), a `memory` object (`rss_bytes`,
      `cgroup_bytes` and `gauges`, read per request) and a `rollups` object
@@ -379,6 +379,16 @@ Single asyncio process:
      rejected. The counter is cumulative from boot and stays 0 for a handler
      that never rejects a stamp. The drop reporter alarms on it (see the
      Rejected timestamps bullet below, after Backpressure).
+     `shape_rejects` counts payloads a handler dropped before its queue
+     because the field its filter reads was not a string: a list, a dict or a
+     number for `symbol` on `off_lit_trades`, or for `product` on
+     `futures_trades`. The check runs before the set lookup, which raises on a
+     list or dict. A frame with no such field, or a string outside the
+     filter's set, is the ordinary firehose drop and counts nothing. Like
+     `filtered` it is not backpressure, so it is never part of `drop_count`.
+     Each handler logs one `shape_reject` warning a minute (`channel`, `field`
+     and `value_type`, never the value). The counter is cumulative from boot
+     and stays 0 on every other handler.
      The shared handlers are named after their channel family
      (`option_trades`, `net_flow`, `gex_strike_expiry`), so one `handlers`
      row covers that family's per-ticker channels. Exception:

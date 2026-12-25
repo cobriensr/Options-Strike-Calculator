@@ -148,8 +148,19 @@ class OffLitTradesHandler(Handler):
         _transform symbol check stays as a defensive double-guard
         in case the WS framing ever delivers a payload without
         a symbol field.
+
+        A ``symbol`` that is not a string (a list or dict would raise
+        ``TypeError: unhashable type`` at the set lookup) is a shape reject:
+        dropped, counted in ``shape_rejects`` and logged once a window. A
+        missing ``symbol`` stays a silent drop.
         """
-        if payload.get("symbol") not in _ALLOWED_SYMBOLS:
+        symbol = payload.get("symbol")
+        if symbol is None:
+            return
+        if not isinstance(symbol, str):
+            self._reject_shape("symbol", symbol)
+            return
+        if symbol not in _ALLOWED_SYMBOLS:
             return
         await super().enqueue(payload)
 

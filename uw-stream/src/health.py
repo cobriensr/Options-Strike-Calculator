@@ -230,6 +230,7 @@ async def metrics(request: web.Request) -> web.Response:
                 "single_copy": h.single_copy,
                 "filtered": h.filtered,
                 "bad_stamps": h.bad_stamps,
+                "shape_rejects": h.shape_rejects,
                 "flushes": h.flushes,
                 "flush_rows": h.flush_rows,
                 "flush_seconds": round(h.flush_seconds, 3),

@@ -743,6 +743,7 @@ async def test_metrics_reports_handler_counters_under_handlers(
             "single_copy": 0,
             "filtered": 0,
             "bad_stamps": 0,
+            "shape_rejects": 0,
             "flushes": 2,  # the successful and the failed flush both count
             "flush_rows": 5,
             "flush_seconds": 1.75,
@@ -840,6 +841,32 @@ async def test_metrics_reports_bad_stamps_per_handler_beside_the_other_counters(
     off_lit = body["handlers"]["off_lit_trades"]
     assert (net_flow["bad_stamps"], net_flow["filtered"], net_flow["drop_count"]) == (12, 5, 0)
     assert (off_lit["bad_stamps"], off_lit["filtered"], off_lit["drop_count"]) == (3, 0, 8)
+
+
+async def test_metrics_reports_shape_rejects_per_handler_beside_the_other_counters(
+    _restore_metrics_token, _isolated_channel_handler_state
+):
+    """``shape_rejects`` is each handler's own count of payloads dropped for a field of the
+    wrong type. Both rows are non-zero and differ, with ``bad_stamps`` and ``drop_count`` set
+    to other numbers, so a row that reads another handler's field, or another counter, fails.
+    """
+    from handlers.futures_trades import FuturesTradesHandler
+    from handlers.off_lit_trades import OffLitTradesHandler
+
+    settings.internal_metrics_token = _TOKEN
+    OffLitTradesHandler()
+    FuturesTradesHandler()
+    state.handler("off_lit_trades").shape_rejects = 4
+    state.handler("off_lit_trades").bad_stamps = 9
+    state.handler("futures_trades").shape_rejects = 6
+    state.handler("futures_trades").drop_count = 2
+
+    body = await _metrics_body()
+
+    off_lit = body["handlers"]["off_lit_trades"]
+    futures = body["handlers"]["futures_trades"]
+    assert (off_lit["shape_rejects"], off_lit["bad_stamps"], off_lit["drop_count"]) == (4, 9, 0)
+    assert (futures["shape_rejects"], futures["bad_stamps"], futures["drop_count"]) == (6, 0, 2)
 
 
 async def test_metrics_reports_the_flush_stats_and_both_queue_high_waters(
@@ -951,6 +978,7 @@ async def test_metrics_lists_constructed_handler_with_zeroed_counters(
             "single_copy": 0,
             "filtered": 0,
             "bad_stamps": 0,
+            "shape_rejects": 0,
             "flushes": 0,
             "flush_rows": 0,
             "flush_seconds": 0.0,

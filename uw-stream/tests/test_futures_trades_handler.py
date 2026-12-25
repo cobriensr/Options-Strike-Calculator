@@ -22,6 +22,7 @@ feed on 2026-09-08 (see the handler module docstring).
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -44,7 +45,7 @@ from handlers.futures_trades import (
     _to_decimal,
     _to_int,
 )
-from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S
+from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S, rate_limited_log
 from state import state
 from utils import timestamps
 
@@ -2959,6 +2960,76 @@ class TestNonTargetProducts:
 
         await handler.enqueue(_print(product="ES", sym="ESU6"))
         assert handler.queue.qsize() == 1
+
+
+@pytest.mark.usefixtures("empty_state")
+class TestEnqueueShapeGuard:
+    """A ``product`` that is not a string used to raise ``TypeError: unhashable type`` out of
+    ``enqueue`` (a list or dict) or be dropped unseen (a number). It is now dropped, counted in
+    ``shape_rejects`` and logged once a window. A missing ``product``, or a string that is not
+    one of the six roots, stays a silent drop and counts nothing."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_limiter(self, monkeypatch):
+        # One limiter serves the whole process: a window another test opened would hide
+        # this test's first warning.
+        monkeypatch.setattr(rate_limited_log, "_state", {})
+
+    @staticmethod
+    def _shape_rejects(records) -> list[logging.LogRecord]:
+        return [r for r in records if getattr(r, "kind", None) == "shape_reject"]
+
+    @pytest.mark.parametrize("value", [["ES"], {"p": "ES"}, 7], ids=["list", "dict", "number"])
+    @pytest.mark.asyncio
+    async def test_futures_enqueue_drops_and_counts_a_product_of_the_wrong_type(
+        self, handler, value, service_log_records
+    ):
+        await handler.enqueue(_print(product=value))
+
+        assert handler.queue.qsize() == 0
+        assert state.handler("futures_trades").shape_rejects == 1
+        # Not a backpressure drop: that counter is for a full queue.
+        assert state.handler("futures_trades").drop_count == 0
+        (record,) = self._shape_rejects(service_log_records)
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == "payload field has the wrong type"
+        assert (record.scope, record.channel, record.field) == (
+            "handler",
+            "futures_trades",
+            "product",
+        )
+        assert record.value_type == type(value).__name__
+        # The type, never the value.
+        assert "'ES'" not in repr(vars(record))
+
+    @pytest.mark.asyncio
+    async def test_futures_shape_rejects_warn_once_a_window(self, handler, service_log_records):
+        for _ in range(3):
+            await handler.enqueue(_print(product=["ES"]))
+
+        assert state.handler("futures_trades").shape_rejects == 3
+        assert len(self._shape_rejects(service_log_records)) == 1
+
+    @pytest.mark.parametrize("product", ["ZS", "MES", "es", "", None], ids=repr)
+    @pytest.mark.asyncio
+    async def test_futures_enqueue_drops_a_missing_or_other_product_silently(
+        self, handler, product, service_log_records
+    ):
+        # None and an absent key read the same through ``payload.get``.
+        payload = _without(_print(), "product") if product is None else _print(product=product)
+
+        await handler.enqueue(payload)
+
+        assert handler.queue.qsize() == 0
+        assert state.handler("futures_trades").shape_rejects == 0
+        assert self._shape_rejects(service_log_records) == []
+
+    @pytest.mark.asyncio
+    async def test_futures_enqueue_still_queues_a_target_product(self, handler):
+        await handler.enqueue(_print(product="ES"))
+
+        assert handler.queue.qsize() == 1
+        assert state.handler("futures_trades").shape_rejects == 0
 
 
 # ----------------------------------------------------------------------

@@ -457,8 +457,19 @@ class FuturesTradesHandler(NightHoldHandler):
         Non-target payloads are not "dropped" — they were never wanted,
         so we do NOT increment drop_count for them. The ``_transform``
         check stays as a defensive double-guard.
+
+        A ``product`` that is not a string (a list or dict would raise
+        ``TypeError: unhashable type`` at the set lookup) is a shape reject:
+        dropped, counted in ``shape_rejects`` and logged once a window. A
+        missing ``product`` stays a silent drop.
         """
-        if payload.get("product") not in _TARGET_PRODUCTS:
+        product = payload.get("product")
+        if product is None:
+            return
+        if not isinstance(product, str):
+            self._reject_shape("product", product)
+            return
+        if product not in _TARGET_PRODUCTS:
             return
         await super().enqueue(payload)
 

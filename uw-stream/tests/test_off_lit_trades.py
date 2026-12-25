@@ -38,6 +38,7 @@ from handlers.off_lit_trades import (
     _parse_date,
     _parse_iso,
 )
+from logger_setup import rate_limited_log
 from state import state
 from utils import timestamps
 from utils.timestamps import MAX_FUTURE_SKEW_MS
@@ -962,3 +963,104 @@ class TestEnqueueShortCircuit:
     async def test_missing_symbol_does_not_enqueue(self, handler):
         await handler.enqueue({})
         assert handler.queue.qsize() == 0
+
+
+# ------------------------------------------------------------------
+# enqueue shape guard — a symbol of the wrong type is dropped and counted
+# ------------------------------------------------------------------
+
+
+class TestEnqueueShapeGuard:
+    """A ``symbol`` that is not a string used to raise ``TypeError: unhashable type`` out of
+    ``enqueue`` (a list or dict) or be dropped unseen (a number). It is now dropped, counted in
+    ``shape_rejects`` and logged once a window. A missing ``symbol``, or a string that is not
+    SPY or QQQ, stays a silent drop and counts nothing."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self, monkeypatch):
+        state.handlers.clear()
+        # One limiter serves the whole process: a window another test opened would hide
+        # this test's first warning.
+        monkeypatch.setattr(rate_limited_log, "_state", {})
+        yield
+        state.handlers.clear()
+
+    @staticmethod
+    def _shape_rejects(records) -> list[logging.LogRecord]:
+        return [r for r in records if getattr(r, "kind", None) == "shape_reject"]
+
+    @pytest.mark.parametrize("value", [["SPY"], {"s": "SPY"}, 7], ids=["list", "dict", "number"])
+    @pytest.mark.asyncio
+    async def test_off_lit_enqueue_drops_and_counts_a_symbol_of_the_wrong_type(
+        self, handler, payload, value, service_log_records
+    ):
+        payload["symbol"] = value
+
+        await handler.enqueue(payload)
+
+        assert handler.queue.qsize() == 0
+        assert state.handler("off_lit_trades").shape_rejects == 1
+        # Not a backpressure drop: that counter is for a full queue.
+        assert state.handler("off_lit_trades").drop_count == 0
+        (record,) = self._shape_rejects(service_log_records)
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == "payload field has the wrong type"
+        assert (record.scope, record.channel, record.field) == (
+            "handler",
+            "off_lit_trades",
+            "symbol",
+        )
+        assert record.value_type == type(value).__name__
+        # The type, never the value.
+        assert "SPY" not in repr(vars(record))
+
+    @pytest.mark.asyncio
+    async def test_off_lit_shape_rejects_warn_once_a_window(
+        self, handler, payload, service_log_records
+    ):
+        payload["symbol"] = ["SPY"]
+
+        for _ in range(3):
+            await handler.enqueue(payload)
+
+        assert state.handler("off_lit_trades").shape_rejects == 3
+        assert len(self._shape_rejects(service_log_records)) == 1
+
+    @pytest.mark.asyncio
+    async def test_each_handler_warns_in_its_own_window(
+        self, handler, payload, service_log_records
+    ):
+        """The window is keyed by the handler, so one handler's reject does not hide the
+        other's first warning."""
+        from handlers.futures_trades import FuturesTradesHandler
+
+        payload["symbol"] = ["SPY"]
+        await handler.enqueue(payload)
+        await FuturesTradesHandler().enqueue({"product": ["ES"]})
+
+        channels = [r.channel for r in self._shape_rejects(service_log_records)]
+        assert channels == ["off_lit_trades", "futures_trades"]
+
+    @pytest.mark.parametrize("symbol", ["AAPL", "spy", "", None], ids=repr)
+    @pytest.mark.asyncio
+    async def test_off_lit_enqueue_drops_a_missing_or_other_symbol_silently(
+        self, handler, payload, symbol, service_log_records
+    ):
+        # None and an absent key read the same through ``payload.get``.
+        if symbol is None:
+            del payload["symbol"]
+        else:
+            payload["symbol"] = symbol
+
+        await handler.enqueue(payload)
+
+        assert handler.queue.qsize() == 0
+        assert state.handler("off_lit_trades").shape_rejects == 0
+        assert self._shape_rejects(service_log_records) == []
+
+    @pytest.mark.asyncio
+    async def test_off_lit_enqueue_still_queues_a_target_symbol(self, handler, payload):
+        await handler.enqueue(payload)
+
+        assert handler.queue.qsize() == 1
+        assert state.handler("off_lit_trades").shape_rejects == 0
