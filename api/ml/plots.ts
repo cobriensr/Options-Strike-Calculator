@@ -3,9 +3,9 @@
  *
  * Returns the ML pipeline plot analyses for the carousel's charts
  * (`ML_PLOT_GROUPS` in `src/data/ml-plot-groups.ts`) and the findings data.
- * Rows for any other chart are dropped here. Public read — no auth required
- * (matches existing data endpoint pattern: only Claude API calls are
- * owner-gated, all data reads are public for guests).
+ * Rows for any other chart are dropped here. Public read — no auth required.
+ * Public by owner decision (2026-10-25, CLAUDE.md "Data-licensing rule"): the
+ * carousel serves aggregate tests and plots, not market data.
  *
  * Response shape:
  *   {

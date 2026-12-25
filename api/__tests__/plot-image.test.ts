@@ -307,6 +307,9 @@ describe('GET /api/ml/plot-image', () => {
         res,
       );
 
+      // The limiter is skipped only for a recognized owner, so this proves the
+      // cookie was accepted: a wrong cookie would have reached the limiter.
+      expect(rejectIfRateLimited).not.toHaveBeenCalled();
       expect(res._status).toBe(404);
       expect(res._json).toEqual({ error: 'Plot not found' });
       expect(mockGet).not.toHaveBeenCalled();

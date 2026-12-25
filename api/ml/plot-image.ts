@@ -11,9 +11,10 @@
  * so an upload under a new name stays private until it is listed.
  *
  * Rate-limited per client address (a valid owner cookie exempt). The carousel
- * lists 17 plots, loads only the active one and the browser caches it for an
- * hour, so flipping through every plot in a minute is 17 requests; 30 covers
- * that with room for revalidations.
+ * loads only the active plot and the browser caches it for an hour, so
+ * flipping through every listed plot in a minute is one request each. The list
+ * stays at or under 30 plots (see `ml-plot-groups.ts`) so that this limit
+ * covers that, with room for revalidations.
  */
 
 import type { VercelRequest, VercelResponse } from '@vercel/node';
