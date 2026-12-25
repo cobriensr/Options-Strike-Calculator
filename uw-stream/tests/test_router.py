@@ -478,3 +478,89 @@ async def test_a_text_reported_again_moves_to_the_newest_end_of_the_cache(
     assert len(router._error_texts) == 100
     assert "e-0" in router._error_texts
     assert not {f"e-{i}" for i in range(1, 5)} & router._error_texts.keys()
+
+
+# ----------------------------------------------------------------------
+# ``ChannelMetrics.last_data_at``: a monotonic stamp of a channel's latest data frame
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stamps_last_data_at_for_a_data_frame(
+    router: Router, fake: FakeHandler, clock
+):
+    assert state.channel("flow-alerts").last_data_at is None
+
+    await router.dispatch(_wire("flow-alerts", {"x": 1}))
+    assert state.channel("flow-alerts").last_data_at == 1000.0
+
+    clock.now += 7.5
+    await router.dispatch(_wire("flow-alerts", {"x": 2}))
+    assert state.channel("flow-alerts").last_data_at == 1007.5
+    assert state.channel("other-channel").last_data_at is None  # one channel's frame, one stamp
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stamps_last_data_at_when_the_handler_raises(clock):
+    """The stamp says data arrived on the wire, not that a handler took it: a handler
+    that fails on every frame must not read as a silent socket."""
+
+    class BadHandler:
+        name = "flow-alerts"
+
+        async def enqueue(self, payload: dict) -> None:
+            raise RuntimeError("boom")
+
+    r = Router({"flow-alerts": BadHandler()})
+    await r.dispatch(_wire("flow-alerts", {"x": 1}))
+    await r.dispatch(_wire("unregistered", {"x": 1}))  # no handler at all
+
+    assert state.channel("flow-alerts").last_data_at == 1000.0
+    assert state.channel("unregistered").last_data_at == 1000.0
+
+
+async def _assert_frame_leaves_last_data_at(router: Router, clock, frame: bytes) -> None:
+    """``frame`` stamps nothing on a fresh channel and moves no earlier stamp."""
+    await router.dispatch(frame)
+    assert state.channel("flow-alerts").last_data_at is None
+
+    await router.dispatch(_wire("flow-alerts", {"x": 1}))
+    assert state.channel("flow-alerts").last_data_at == 1000.0
+    clock.now += 50.0
+    await router.dispatch(frame)
+    assert state.channel("flow-alerts").last_data_at == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_dispatch_leaves_last_data_at_for_a_join_ack(router: Router, clock):
+    ack = _wire("flow-alerts", {"response": {}, "status": "ok"})
+    await _assert_frame_leaves_last_data_at(router, clock, ack)
+    assert state.channel("flow-alerts").subscribed is True  # the ack was handled, not dropped
+
+
+@pytest.mark.asyncio
+async def test_dispatch_leaves_last_data_at_for_an_error_payload(
+    router: Router, fake: FakeHandler, clock
+):
+    """An ``{"error": ...}`` payload is not data: a dead channel that answers a re-join
+    with one must still read as silent. ``last_message_ts`` keeps counting it, and the
+    handler keeps getting it to alert on."""
+    error = _wire("flow-alerts", {"error": "channel unavailable"})
+    await _assert_frame_leaves_last_data_at(router, clock, error)
+    assert state.channel("flow-alerts").last_message_ts is not None
+    assert {"error": "channel unavailable"} in fake.received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pytest.param(b"not-json", id="not-json"),
+        pytest.param(orjson.dumps(["flow-alerts"]), id="not-a-2-element-list"),
+        pytest.param(_wire("flow-alerts", "not-a-dict"), id="non-dict-payload"),
+    ],
+)
+async def test_dispatch_leaves_last_data_at_for_a_malformed_frame(
+    router: Router, clock, frame: bytes
+):
+    await _assert_frame_leaves_last_data_at(router, clock, frame)

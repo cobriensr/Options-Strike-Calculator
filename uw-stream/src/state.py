@@ -41,11 +41,18 @@ class ChannelMetrics:
     ``subscribed = False``, so it reads as the last ack, not as the current state.
     An Interval B/A handler reads it once, at its first tick, as the time it began
     watching: it judges no bucket that began before it. None until the first ack.
+
+    ``last_data_at`` is a ``time.monotonic()`` stamp of the channel's latest data
+    frame: a dict payload that is not a join ack and has no ``error`` key, which the
+    router sets beside ``last_message_ts``. That one also counts an ``error``
+    payload, so only this one says data is flowing; the stuck-sockets shard rule
+    reads it. It is not in ``/metrics``, and None until the first data frame.
     """
 
     subscribed: bool = False
     last_message_ts: datetime | None = None
     subscribed_at: datetime | None = None
+    last_data_at: float | None = None
 
 
 @dataclass

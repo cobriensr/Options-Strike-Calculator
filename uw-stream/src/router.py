@@ -195,6 +195,11 @@ class Router:
             return
 
         state.touch(channel)
+        # ``touch`` also counts an enveloped ``[channel, {"error": ...}]``, which is not
+        # data: the stuck-sockets silent rule reads this clock, so an error must not
+        # keep a dead channel looking alive. ``touch`` has just created the entry.
+        if "error" not in payload:
+            state.channel(channel).last_data_at = time.monotonic()
 
         # Optional sampling for verbose debug, off in prod by default.
         if settings.ws_log_sample_rate > 0 and random.random() < settings.ws_log_sample_rate:
