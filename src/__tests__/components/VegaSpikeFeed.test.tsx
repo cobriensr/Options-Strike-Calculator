@@ -34,16 +34,16 @@ function makeSpike(overrides: Partial<VegaSpike> = {}): VegaSpike {
     ticker: 'SPY',
     date: '2026-04-27',
     timestamp: '2026-04-27T17:00:00.000Z', // 12:00 CT
-    dirVegaFlow: 5_620_000,
-    zScore: 28.4,
-    vsPriorMax: 4.8,
-    priorMax: 1_170_000,
+    dirVegaFlow: 4_700_000,
+    zScore: 20.9,
+    vsPriorMax: 3.9,
+    priorMax: 1_205_000,
     baselineMad: 198_000,
     barsElapsed: 210,
     confluence: false,
-    fwdReturn5m: 0.0018,
-    fwdReturn15m: 0.0041,
-    fwdReturn30m: 0.0062,
+    fwdReturn5m: 0.0014,
+    fwdReturn15m: 0.0033,
+    fwdReturn30m: 0.0051,
     fwdReturnEoD: 0.0085,
     insertedAt: '2026-04-27T17:00:18.412Z',
     ...overrides,
@@ -110,7 +110,7 @@ describe('VegaSpikeFeed: rows', () => {
     setHookState({
       spikes: [
         makeSpike({ id: 1 }),
-        makeSpike({ id: 2, ticker: 'QQQ', dirVegaFlow: 510_000 }),
+        makeSpike({ id: 2, ticker: 'QQQ', dirVegaFlow: 430_000 }),
         makeSpike({ id: 3, ticker: 'SPY', dirVegaFlow: -2_300_000 }),
       ],
     });
@@ -131,26 +131,26 @@ describe('VegaSpikeFeed: rows', () => {
   it('formats Dir Vega values with M/K suffix and forced sign', () => {
     setHookState({
       spikes: [
-        makeSpike({ id: 1, dirVegaFlow: 5_620_000 }),
-        makeSpike({ id: 2, dirVegaFlow: 510_000 }),
+        makeSpike({ id: 1, dirVegaFlow: 4_700_000 }),
+        makeSpike({ id: 2, dirVegaFlow: 430_000 }),
         makeSpike({ id: 3, dirVegaFlow: -2_300_000 }),
       ],
     });
     render(<VegaSpikeFeed marketOpen={true} />);
-    expect(screen.getByText('+5.62M')).toBeInTheDocument();
-    expect(screen.getByText('+510K')).toBeInTheDocument();
+    expect(screen.getByText('+4.70M')).toBeInTheDocument();
+    expect(screen.getByText('+430K')).toBeInTheDocument();
     expect(screen.getByText('-2.30M')).toBeInTheDocument();
   });
 
   it('positive Dir Vega gets text-success class; negative gets text-danger', () => {
     setHookState({
       spikes: [
-        makeSpike({ id: 1, dirVegaFlow: 5_620_000 }),
+        makeSpike({ id: 1, dirVegaFlow: 4_700_000 }),
         makeSpike({ id: 2, dirVegaFlow: -2_300_000 }),
       ],
     });
     render(<VegaSpikeFeed marketOpen={true} />);
-    const positiveCell = screen.getByText('+5.62M');
+    const positiveCell = screen.getByText('+4.70M');
     const negativeCell = screen.getByText('-2.30M');
     expect(positiveCell.className).toContain('text-success');
     expect(negativeCell.className).toContain('text-danger');
@@ -198,14 +198,14 @@ describe('VegaSpikeFeed: rows', () => {
     // fwd_return_eod stays NULL until the spike's session has closed, so
     // during the day a row has +30m but no EoD yet: never 0 or NaN.
     setHookState({
-      spikes: [makeSpike({ id: 1, fwdReturn30m: 0.0062, fwdReturnEoD: null })],
+      spikes: [makeSpike({ id: 1, fwdReturn30m: 0.0051, fwdReturnEoD: null })],
     });
     render(<VegaSpikeFeed marketOpen={true} />);
     const cells = within(screen.getByTestId('vega-spike-row')).getAllByRole(
       'cell',
     );
     expect(cells).toHaveLength(9);
-    expect(cells[7]).toHaveTextContent('+0.62%');
+    expect(cells[7]).toHaveTextContent('+0.51%');
     expect(cells[8]).toHaveTextContent(/^—$/);
     expect(cells[8]!.className).toContain('text-muted');
   });

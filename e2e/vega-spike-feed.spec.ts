@@ -28,16 +28,16 @@ const SPIKE_SPY = {
   ticker: 'SPY',
   date: '2026-04-27',
   timestamp: '2026-04-27T17:00:30.000Z',
-  dirVegaFlow: 5_620_000,
-  zScore: 28.4,
-  vsPriorMax: 4.8,
-  priorMax: 1_170_000,
+  dirVegaFlow: 4_700_000,
+  zScore: 20.9,
+  vsPriorMax: 3.9,
+  priorMax: 1_205_000,
   baselineMad: 198_000,
   barsElapsed: 210,
   confluence: true,
-  fwdReturn5m: 0.0018,
-  fwdReturn15m: 0.0041,
-  fwdReturn30m: 0.0062,
+  fwdReturn5m: 0.0014,
+  fwdReturn15m: 0.0033,
+  fwdReturn30m: 0.0051,
   fwdReturnEoD: 0.0085,
   insertedAt: '2026-04-27T17:00:48.700Z',
 };
@@ -124,7 +124,7 @@ test.describe('VegaSpikeFeed panel', () => {
 
     // Dir Vega magnitudes — formatDirVega: M/K suffix with forced sign.
     // First row is SPY (later timestamp under DESC ordering).
-    await expect(firstRow).toContainText('+5.62M');
+    await expect(firstRow).toContainText('+4.70M');
     await expect(rows.nth(1)).toContainText('-825K');
 
     // Both rows are confluent — the visual marker is data-confluence="true".
@@ -132,9 +132,9 @@ test.describe('VegaSpikeFeed panel', () => {
     await expect(rows.nth(1)).toHaveAttribute('data-confluence', 'true');
 
     // Forward-return cells — first row populated, second em-dash.
-    await expect(firstRow).toContainText('+0.18%');
-    await expect(firstRow).toContainText('+0.41%');
-    await expect(firstRow).toContainText('+0.62%');
+    await expect(firstRow).toContainText('+0.14%');
+    await expect(firstRow).toContainText('+0.33%');
+    await expect(firstRow).toContainText('+0.51%');
     await expect(firstRow).toContainText('+0.85%');
     // Second row's fwd_return_* are null → em-dash. Assert at least 4
     // em-dashes appear in the row text (one per forward-return cell,

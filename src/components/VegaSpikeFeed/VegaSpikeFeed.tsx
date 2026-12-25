@@ -95,7 +95,7 @@ function formatTimestamp(timestamp: string, range: VegaSpikeRange): string {
 
 /**
  * Format a signed magnitude with K/M suffix and forced sign:
- *   +5_620_000 → "+5.62M"
+ *   +4_700_000 → "+4.70M"
  *   -450_000   → "-450K"
  *   +12_345    → "+12K"
  */

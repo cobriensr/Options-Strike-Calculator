@@ -55,10 +55,10 @@ const stringRow = {
   ticker: 'SPY',
   date: '2026-04-27',
   timestamp: '2026-04-27T17:00:00.000Z',
-  dir_vega_flow: '5620000',
-  z_score: '28.4',
-  vs_prior_max: '4.8',
-  prior_max: '1170000',
+  dir_vega_flow: '4700000',
+  z_score: '20.9',
+  vs_prior_max: '3.9',
+  prior_max: '1205000',
   baseline_mad: '198000',
   bars_elapsed: '210',
   confluence: false,
@@ -176,13 +176,13 @@ describe('GET /api/vega-spikes', () => {
     expect(typeof spike.id).toBe('number');
     expect(spike.id).toBe(1);
     expect(typeof spike.dirVegaFlow).toBe('number');
-    expect(spike.dirVegaFlow).toBe(5620000);
+    expect(spike.dirVegaFlow).toBe(4700000);
     expect(typeof spike.zScore).toBe('number');
-    expect(spike.zScore).toBe(28.4);
+    expect(spike.zScore).toBe(20.9);
     expect(typeof spike.vsPriorMax).toBe('number');
-    expect(spike.vsPriorMax).toBe(4.8);
+    expect(spike.vsPriorMax).toBe(3.9);
     expect(typeof spike.priorMax).toBe('number');
-    expect(spike.priorMax).toBe(1170000);
+    expect(spike.priorMax).toBe(1205000);
     expect(typeof spike.baselineMad).toBe('number');
     expect(spike.baselineMad).toBe(198000);
     expect(typeof spike.barsElapsed).toBe('number');
@@ -228,8 +228,8 @@ describe('GET /api/vega-spikes', () => {
       {
         ...stringRow,
         bars_elapsed: 210,
-        z_score: 28.4,
-        dir_vega_flow: 5_620_000,
+        z_score: 20.9,
+        dir_vega_flow: 4_700_000,
       },
     ]);
     const res = mockResponse();
@@ -239,8 +239,8 @@ describe('GET /api/vega-spikes', () => {
     const body = res._json as { spikes: Record<string, unknown>[] };
     const spike = body.spikes[0]!;
     expect(spike.barsElapsed).toBe(210);
-    expect(spike.zScore).toBe(28.4);
-    expect(spike.dirVegaFlow).toBe(5_620_000);
+    expect(spike.zScore).toBe(20.9);
+    expect(spike.dirVegaFlow).toBe(4_700_000);
     expect(typeof spike.barsElapsed).toBe('number');
     expect(typeof spike.zScore).toBe('number');
     expect(typeof spike.dirVegaFlow).toBe('number');
