@@ -2652,12 +2652,62 @@ describe('plot-analysis-prompts.ts', () => {
       );
     });
 
-    it('pin_composite guidance says nothing shows on how many days the rule switched to 1DTE', () => {
+    // 2026-12-24 (D3 and D5 of the pin composite one-rule spec): the composite
+    // bar's inside label now prints "1DTE: k of n", so item (1) points to it for
+    // the count of days the rule switched, in place of the earlier clause that
+    // said no count was shown. A count or share is still never taken from bar
+    // heights or from two bars that print the same value.
+    const ONE_DTE_POINTER =
+      'the composite bar\'s "1DTE: k of n" line gives the days its rule switched to 1DTE: quote that count, and never infer a count or share of days from bar heights, or from two bars that print the same value';
+
+    it('pin_composite guidance points to the "1DTE: k of n" line for the days switched, and has dropped the clause saying no count is shown', () => {
       const g = guidance('pin_composite');
 
       expect(g).toContain(
-        'neither the chart nor anything stored says on how many days the rule switched to 1DTE, so give no count or share of days for it',
+        `and since the chart draws only the 0.40 rule, call any other threshold a hypothesis; ${ONE_DTE_POINTER}, (2) the magnitude of improvement`,
       );
+      expect(g).not.toContain('neither the chart nor anything stored says');
+      expect(g).not.toContain('on how many days the rule switched to 1DTE');
+      expect(g).not.toContain('so give no count or share of days for it');
+    });
+
+    it('the pin_composite description says the composite bar prints "1DTE: k of n" before "Lower bars", and that the threshold is fixed in the code', () => {
+      const description = tagText(
+        plotBlock('pin_composite'),
+        'feature_context',
+      );
+
+      expect(description).toContain(
+        'The composite bar\'s inside label adds a third line, "1DTE: <k> of <n>": the days its rule sent to 1DTE. The threshold is fixed in the code, not picked as the best of several thresholds on these days. Lower bars = better prediction accuracy.',
+      );
+    });
+
+    it('the pin_composite description quotes the label line as pin_analysis.py draws it', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const description = tagText(
+        plotBlock('pin_composite'),
+        'feature_context',
+      );
+      const quoted = /"(1DTE: <k> of <n>)"/.exec(description)?.[1] ?? '';
+      // <k> is n_to_1dte and <n> is n_days in the f-string the code draws; the
+      // Python's own \n is the two characters backslash and n.
+      const asDrawn = quoted
+        .replace('<k>', '{n_to_1dte}')
+        .replace('<n>', '{n_days}');
+
+      expect(asDrawn).toBe('1DTE: {n_to_1dte} of {n_days}');
+      expect(py).toContain(`f"\\n${asDrawn}"`);
+    });
+
+    it('only the pin_composite description names the 1DTE count line', () => {
+      for (const plot of ['pin_settlement', 'pin_time_decay']) {
+        expect(tagText(plotBlock(plot), 'feature_context'), plot).not.toContain(
+          '1DTE: <k> of <n>',
+        );
+      }
     });
 
     it('pin_composite guidance says equal printed values are equal at the printed precision only, in item (2)', () => {
@@ -2687,6 +2737,18 @@ describe('plot-analysis-prompts.ts', () => {
       );
     });
 
+    // 2026-12-24 (D5): the 12-24 re-run called the change between two
+    // checkpoints real. No test in the data compares two checkpoints, so item
+    // (1) asks for the change's size in points and bars the words that claim a
+    // test.
+    it('pin_time_decay guidance says no test checks the change between two checkpoints, in item (1), before item (2)', () => {
+      const g = guidance('pin_time_decay');
+
+      expect(g).toContain(
+        '(1) the slope of improvement — is the biggest jump from T-4hr to T-2hr (early information gain) or from T-1hr to T-30min (late convergence)? No test in the data checks the change between two checkpoints, so give its size in points and do not call it real, significant or proven, (2) the average distance',
+      );
+    });
+
     it('pin_time_decay guidance says an equal n on two points does not show they cover the same days, after item (4)', () => {
       const g = guidance('pin_time_decay');
 
@@ -2706,15 +2768,22 @@ describe('plot-analysis-prompts.ts', () => {
     // (b), then D7c's, in several sentences) follow the day-count sentence in
     // all three pin guidances, so each ending test below reads the reading
     // note between the day-count sentence and what closes the guidance.
-    const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average.`;
+    const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, or a stored rate: never infer one from an average, or from two figures that print the same value.`;
     const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
-    const DIFFERENCE_SIGN = `each the centroid's miss minus the price's, in pts: below 0 means the centroid was closer`;
+    // 2026-12-24 (D5 of the pin composite one-rule spec): the parenthetical
+    // defines mean_diff, ci95 and hl_estimate on the per-day difference d, and
+    // says hl_estimate is not one median minus another.
+    const DIFFERENCE_SIGN = `each a figure of the per-day difference d, the centroid's miss minus the price's miss, in pts: below 0 means the centroid was closer; mean_diff is the mean of d and ci95 its interval, and hl_estimate is the Hodges–Lehmann estimate of d, the median of the averages of every pair of days' d, each day also paired with itself, and not one median minus another`;
+    // The no_better statement: the centroid did no better, so the price alone
+    // did as well, and neither anchor is advised on these figures.
+    const NO_BETTER_STATEMENT =
+      'for no_better, that it did no better than that price on these days, so centering on the price alone did as well, and advise neither keeping the centroid nor switching to the price as the primary anchor on these figures';
     const COUNTS_NOT_RATES = '(day counts, not rates)';
     // The p is quoted only when the test ran: an untested comparison stores
     // wilcoxon_p as null.
     const QUOTE_VERDICT_AND_P = `and quote its verdict and, when the test ran, its wilcoxon_p.`;
     const OTHER_ANCHORS_SENTENCE = `prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates (each with its own n_days, which can differ), says no stored test compares the two, and never takes the prox centroid's verdict for it.`;
-    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (${DIFFERENCE_SIGN}), wilcoxon_p, tied_days, within_10_days ${COUNTS_NOT_RATES}, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, ${QUOTE_VERDICT_AND_P} ${OTHER_ANCHORS_SENTENCE} Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
+    const READING_NOTE_PRICE = `pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (${DIFFERENCE_SIGN}), wilcoxon_p, tied_days, within_10_days ${COUNTS_NOT_RATES}, mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, ${QUOTE_VERDICT_AND_P} ${OTHER_ANCHORS_SENTENCE} Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; ${NO_BETTER_STATEMENT}; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
     const READING_NOTE = `${READING_NOTE_SHARE} ${READING_NOTE_TIERS} ${READING_NOTE_PRICE}`;
     const PIN_PLOTS = ['pin_settlement', 'pin_time_decay', 'pin_composite'];
 
@@ -2750,7 +2819,7 @@ describe('plot-analysis-prompts.ts', () => {
     });
 
     it.each(PIN_PLOTS)(
-      '%s guidance gives a share of days only from a drawn, counted or stored rate, never from an average (D5 (a))',
+      '%s guidance gives a share of days only from a drawn, counted or stored rate, never from an average or from two figures that print the same value (D5 (a))',
       (plot) => {
         expect(guidance(plot)).toContain(READING_NOTE_SHARE);
       },
@@ -2785,10 +2854,7 @@ describe('plot-analysis-prompts.ts', () => {
     // "typically closer" lean must not be written as "no better".
     const VERDICT_STATEMENTS: [verdict: string, statement: string][] = [
       ['beats', 'for beats, that the centroid beat the 2:30 PM CT price'],
-      [
-        'no_better',
-        'for no_better, that it did no better than that price on these days',
-      ],
+      ['no_better', NO_BETTER_STATEMENT],
       ['worse', 'for worse, that it missed by more than that price'],
       [
         'mixed',
@@ -2838,7 +2904,10 @@ describe('plot-analysis-prompts.ts', () => {
     );
 
     it.each([
-      ['the sign of the differences', DIFFERENCE_SIGN],
+      [
+        'the sign of the differences, and that mean_diff, ci95 and hl_estimate are figures of the per-day difference d',
+        DIFFERENCE_SIGN,
+      ],
       ['within_10_days being counts', COUNTS_NOT_RATES],
     ])('every pin guidance says %s', (_what, text) => {
       for (const plot of PIN_PLOTS) {
@@ -2900,6 +2969,15 @@ describe('plot-analysis-prompts.ts', () => {
       // The sign: the difference is the anchor's miss minus the price's, so
       // below 0 means the centroid was closer (DIFFERENCE_SIGN).
       expect(py).toContain('diff = anchor - price');
+      // The three figures DIFFERENCE_SIGN defines: mean_diff is the mean of d,
+      // and hl_estimate is the median of the averages of every pair of days'
+      // d, each day also paired with itself (np.triu_indices(n) keeps the
+      // diagonal), not one median minus another.
+      expect(py).toContain('"mean_diff": float(diff.mean()),');
+      expect(py).toContain('first, second = np.triu_indices(n)');
+      expect(py).toContain(
+        '"hl_estimate": float(np.median((diff[first] + diff[second]) / 2)),',
+      );
       // The "level" reading: a mixed finding takes its lean from the
       // Hodges-Lehmann estimate rounded to 2 places as printed, so a typical
       // difference that prints +0.00 is level.
@@ -2982,7 +3060,14 @@ describe('plot-analysis-prompts.ts', () => {
     // own plot.
     it.each([
       ['a higher threshold than the 0.40 drawn here', 'pin_composite'],
-      ['on how many days the rule switched to 1DTE', 'pin_composite'],
+      [
+        'the composite bar\'s "1DTE: k of n" line gives the days its rule switched to 1DTE',
+        'pin_composite',
+      ],
+      [
+        'No test in the data checks the change between two checkpoints',
+        'pin_time_decay',
+      ],
       ['equal at that precision only', 'pin_composite'],
       ['with no 2:00 PM CT fallback', 'pin_time_decay'],
       ['comparable over the same days', 'pin_time_decay'],
