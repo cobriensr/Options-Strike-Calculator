@@ -21,7 +21,7 @@ bare newest-first glob took them and died on `int('SPXW...@epoch')`.
 
 Every run of main after its arguments parse is one run of the research ledger (study
 `interval-ba-confluence`), read back through ledger_fakes.runs: the tests of each source check what
-the run observed, the two cohorts it compared and the report it kept. The ledger is the conftest's
+the run observed, the three cohorts it compared and the report it kept. The ledger is the conftest's
 in-memory fake.
 
 Run from the repo root with the ml venv:
@@ -66,7 +66,7 @@ N_SPXW = 240
 STEP = 70  # seconds between SPXW alerts: a same-type neighbour is 140 s away, past the window
 EXPORT_KEY = f'research/interval-ba/replay-{DAY_ISO}.parquet'
 SLUG = 'interval-ba-confluence'  # the slug in research_ledger.registry.STUDIES
-COHORTS = ['confluence', 'solo']
+COHORTS = ['3way', '2way', 'solo']  # the cohorts the report's tables compare, in their order
 METRIC_KEYS = {'n_alerts', 'n_spxw_alerts', 'n_joined', 'n_3way', 'n_2way', 'n_solo'}
 TABLE_CSV = 'interval-ba-outcomes-20261126-100000.csv'
 EXPORT_CSV = 'interval-ba-outcomes-export-20261126-110000.csv'
@@ -449,8 +449,8 @@ def test_confluence_table_source_output_is_unchanged(
     assert finish['observed_window'] is None
     [seen] = observed
     assert sorted(seen) == sorted(a['fired_at'] for a in both_sources)
-    # The two cohorts the report compares, each under the window that tagged it, and the figures
-    # the run printed.
+    # The three cohorts the report compares, each under the window that tagged it, and the
+    # figures the run printed.
     assert finish['variants'] == [
         {'name': name, 'params': {'window_sec': 90}} for name in COHORTS
     ]

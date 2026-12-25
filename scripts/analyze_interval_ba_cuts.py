@@ -545,7 +545,7 @@ def cut_sweep_vs_nonsweep(
 
 
 # The five cuts, in the order the report runs them. The run records each as a variant it compared,
-# named by its function without the `cut_` prefix.
+# named by its function without the `cut_` prefix, all declared before the first cut runs.
 CUTS = (
     cut_hit_rate_with_baseline,
     cut_magnitude_conditional,
@@ -684,9 +684,12 @@ def analyse(args: argparse.Namespace, run: Run) -> int:
         f'({joined} of {len(alerts)} alerts joined a path).{source_note}_\n',
     )
 
+    # All five are declared before the first runs, so a cut that raises leaves the record naming
+    # every cut the report compares, not only the ones that got that far.
+    for cut in CUTS:
+        run.variant(cut.__name__.removeprefix('cut_'))
     for cut in CUTS:
         cut(alerts, paths, md)
-        run.variant(cut.__name__.removeprefix('cut_'))
 
     output = '\n'.join(md)
     if not args.dry_run:

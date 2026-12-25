@@ -568,6 +568,27 @@ def test_a_failed_report_write_ends_the_run_in_error_and_keeps_no_report(
     assert finish['metrics'] == {}
 
 
+def test_a_cut_that_fails_leaves_all_five_cuts_declared_in_the_run(
+    run, both_sources, ledger_store, monkeypatch
+):
+    def cut_magnitude_conditional(alerts, paths, md):
+        raise RuntimeError('this cut broke')
+
+    monkeypatch.setattr(
+        cuts, 'CUTS', (cuts.CUTS[0], cut_magnitude_conditional, *cuts.CUTS[2:])
+    )
+
+    with pytest.raises(RuntimeError, match='this cut broke'):
+        cuts.main(['--export-end', DAY_ISO, '--csv', str(run / 'out' / EXPORT_CSV)])
+
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    # The cuts are declared before the first one runs, so the record names all five, the ones that
+    # never ran included.
+    assert [v['name'] for v in finish['variants']] == CUT_NAMES
+    assert finish['attachments'] == []
+
+
 def test_a_table_csv_of_other_alerts_joins_nothing_and_exits(run, monkeypatch, both_sources):
     use_table(monkeypatch, table_rows(both_sources))
     other = [{**a, 'id': a['id'] + 10_000} for a in both_sources]

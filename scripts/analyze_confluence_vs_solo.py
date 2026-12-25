@@ -50,9 +50,9 @@ The report is written to docs/tmp/interval-ba-confluence-vs-solo[-days|-export]-
 
 Every run is recorded in the research ledger (ml/src/research_ledger, study
 `interval-ba-confluence`), a write-once run log in R2 that fails closed: the arguments, the days the
-run read, the two cohorts it compared (confluence and solo, with the window that tagged them), the
-counts of the report's header and the report it wrote. --dry-run keeps no report, and a run that
-fails is recorded too. --help and a usage error record nothing.
+run read, the three cohorts it compared (3way, 2way and solo, with the window that tagged them),
+the counts of the report's header and the report it wrote. --dry-run keeps no report, and a run
+that fails is recorded too. --help and a usage error record nothing.
 
 Note: every alert in interval_ba_alerts is 0DTE for its underlying
 (backfill applies expiry == executed_at::CT date for SPY/SPXW/QQQ —
@@ -368,9 +368,9 @@ def compare(args: argparse.Namespace, run: Run) -> int:
         v_eod = eod(path)
         if v_eod is not None:
             eod_by_cohort[(tag, opt)].append(v_eod)
-    # The two cohorts the report compares, each tagged under the same backward window: a partner
-    # of either other ticker (2way and 3way) against none (solo).
-    for cohort in ('confluence', 'solo'):
+    # The three cohorts the report's tables compare, in their order, each tagged under the same
+    # backward window: partners of both other tickers (3way), of one (2way) and of none (solo).
+    for cohort in ('3way', '2way', 'solo'):
         run.variant(cohort, params={'window_sec': args.window_sec})
 
     # Build markdown
