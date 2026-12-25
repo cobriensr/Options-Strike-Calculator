@@ -1,6 +1,6 @@
 # Review gates take their turn in the order they queued (2026-12-23)
 
-Status: APPROVED by the owner on 2026-12-23 at 21:17 CT: option 1 (Decisions). It is built after gate-tiers Phase 3 and before the small lane. Next: an implementation plan.
+Status: APPROVED by the owner on 2026-12-23 at 21:17 CT: option 1 (Decisions). It is built after gate-tiers Phase 3 and before the small lane. Plan: `docs/superpowers/plans/2026-12-24-gate-first-come.md` (reviewed 12-24).
 
 ## Goal
 
@@ -204,7 +204,7 @@ Option 1. It gives first-come order and a place in line, it adds no idle time to
 1. **The order.**
    - `scripts/_lib/gate-lock.mjs`: Design 1–6 and 9.
    - `scripts/_lib/gate-lock.test.mjs`: the tests below.
-   - `scripts/_lib/review-gate.cli.test.mjs`: its whole-line match allows the place suffix.
+   - `scripts/_lib/review-gate.cli.test.mjs`: its whole-line match allows the place suffix, and its holder-line `toEqual` gains `queue: 1`.
 2. **The docs.** Seven files, all docs, in one commit. That is over the 5-file limit, which is soft (owner, 12-02).
    - `.claude/agents/implementer.md`, `db-migration-specialist.md` and `build-error-resolver.md`: the waiting line shows the place; a stopped gate loses it.
    - `scripts/README.md` (the `review-gate.mjs` entry): "one gate runs at a time, in the order they queued".
@@ -247,6 +247,7 @@ In `gate-lock.test.mjs`, with real pipes and the fake clock as today:
   - In `gate-lock.test.mjs`: 'is taken at once on a free name…', because the holder line gains `queue: 1`.
   - In `gate-lock.test.mjs`: 'tells a queued gate who holds the lock at once, then every minute', because the exact lines carry `; place 1 of 1 in line`.
   - In `review-gate.cli.test.mjs`: the whole-line regex.
+  - In `review-gate.cli.test.mjs`: 'holds the lock for the whole chain, as the worktree it runs in', whose `toEqual` on the holder line gains `queue: 1` (found by the plan's review, 12-24).
 - **Existing tests expected to pass unchanged,** because the first waiting line prints only once the waiter is ranked:
   - 'opens one connection to a holder and never a second' still sees one call.
   - 'stops every timer and connection when it wins' releases a first-place waiter.
