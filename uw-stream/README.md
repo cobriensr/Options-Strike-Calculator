@@ -1343,7 +1343,14 @@ mark, so no `net_flow:` channel is needed.
   ticker's row count with 0e's (within ±25%), and spot-check one strike's minute
   against `ws_option_trades`.
 - **Not covered.** No test runs the SQL against Postgres; the explicit casts, and
-  the first session's compare, stand in for it. A session written while the tape
+  the first session's compare, stand in for it. Nor does any test send the
+  `set_config` call through real asyncpg or show the plan Postgres picks with the
+  two planner settings off; the 2026-12-23 read-only `EXPLAIN` is the evidence for
+  the plan. The first live evening pass on the settings is the check: its
+  `rollups: trade volume rolled` line has an `elapsed_by_label` with no label near
+  the 120 s limit, and there is no `db transaction statement failed` or
+  `db transient error; retrying` for `rollups:trade_volume_insert` that day. A
+  session written while the tape
   was incomplete (uw-stream down for part of it) stays as written: to refill one
   inside the retention window, delete its `strike_trade_volume` rows and restart
   the service, since the done set is in process. The restart drops every socket, so

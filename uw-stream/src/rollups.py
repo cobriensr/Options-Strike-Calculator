@@ -1005,8 +1005,11 @@ TRADE_VOLUME_CATCHUP_END_CT = time(7, 30)
 # A pass that failed tries again in the next slot of this many seconds: its retry cadence.
 TRADE_VOLUME_RETRY_S = 300
 # The limit, in seconds, of each of the 17 insert statements. The pool's is 30 s
-# (``command_timeout``), and the biggest statement sits at that edge: a committed run takes
-# 107 to 161 s for the 17, and the 15:30 CT attempt timed out on 12-17, 12-18 and 12-21.
+# (``command_timeout``), and the biggest statement sat at that edge: before the planner
+# settings below, a committed run took 107 to 161 s for the 17, and the 15:30 CT attempt
+# timed out on 12-17, 12-18 and 12-21 (at 30 s) and 12-22 and 12-23 (at 120 s). The limit
+# stays 120 s, with the retry as the backstop: one first-read bitmap run of SPY's SELECT
+# on 12-23 ran past 170 s, which is unexplained.
 TRADE_VOLUME_STATEMENT_TIMEOUT_S = 120
 
 # Postgres settings of the insert transaction (``db.execute_in_transaction(settings=...)``),
