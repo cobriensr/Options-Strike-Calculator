@@ -38,7 +38,7 @@ from botocore.exceptions import ClientError
 from moto import mock_aws
 from pydantic import SecretStr
 from research_ledger import constants as ledger_constants
-from research_ledger import envfiles, store
+from research_ledger import envfiles, registry, store
 from research_ledger.store import LedgerStore, LedgerUnavailable
 
 import research_derive
@@ -1758,17 +1758,13 @@ def test_a_failed_script_is_the_first_cause_even_when_the_log_upload_then_fails(
     }
 
 
-def test_known_gap_a_child_that_exits_zero_with_an_error_summary_is_ok_to_the_step(
+def test_a_child_that_exits_zero_with_an_error_summary_fails_the_step_after_publishing(
     rig: Rig, ledger: LedgerStore
 ) -> None:
-    """Pins today's behaviour, which is a gap and not a rule.
-
-    A child that exits 0 but wrote a summary with an error (it called `mark_error` and went on
-    to the end) is recorded as an `error` run by `adopt_child_summary`, yet the step sees a clean
-    exit and its outputs, so it ends `ok` and no alert fires. The decision was to leave it. A
-    later change to the `research_ledger` package (an owner read) is meant to close it; when it
-    does, this test is the one to flip, to `failed` with a fixed phrase.
-    """
+    """A child that exits 0 but wrote a summary with an error (it called `mark_error` and went
+    on to the end) is recorded as an `error` run by `adopt_child_summary`. The step sees a clean
+    exit and its outputs, so it publishes them as it always did, and then fails with a fixed
+    phrase: the alert that tells the owner to read the ledger record."""
     child_error = {"type": "ValueError", "message": "made-up child failure"}
     rig.script(
         "scripts/feature_audit.py",
@@ -1780,8 +1776,10 @@ def test_known_gap_a_child_that_exits_zero_with_an_error_summary_is_ok_to_the_st
 
     outcome = run_as_step(rig)
 
-    assert outcome.status == "ok"
-    assert outcome.error is None
+    assert outcome.status == "failed"
+    assert outcome.detail == "ledger run recorded an error"
+    assert outcome.error is None  # no exception: the step returned a failed result
+    assert outcome.counts["files_uploaded"] == 1  # published first
     finish = the_ledger_run(rig).finish
     assert finish is not None
     assert finish["status"] == "error"
@@ -1805,8 +1803,9 @@ def test_a_malformed_child_summary_ends_the_run_as_child_summary_invalid(
 
     outcome = run_as_step(rig)
 
-    # Like the gap above: the record says `error`, the step is still `ok`.
-    assert outcome.status == "ok"
+    # Like a child that names its own error: the record says `error`, so the step fails.
+    assert outcome.status == "failed"
+    assert outcome.detail == "ledger run recorded an error"
     finish = the_ledger_run(rig).finish
     assert finish is not None
     assert finish["status"] == "error"
@@ -1816,6 +1815,134 @@ def test_a_malformed_child_summary_ends_the_run_as_child_summary_invalid(
     }
     assert finish["metrics"] == {}  # nothing of the file was merged
     assert [item["name"] for item in finish["attachments"]] == [REPORT_NAME]  # the run went on
+
+
+def test_a_clean_exit_with_no_output_is_a_scheduled_error_with_the_fixed_phrase(
+    rig: Rig, ledger: LedgerStore
+) -> None:
+    rig.script("scripts/feature_audit.py", "pass\n")  # exits 0 and writes nothing
+
+    result = run_report(report_for("feature-audit"), rig.ctx())
+
+    assert result == StepResult("failed", NO_COUNTS, "no output written")
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "ScriptFailed", "message": "no output written"}
+    assert finish["attachments"] == []
+
+
+def test_a_timeout_is_a_scheduled_error_with_the_fixed_phrase(
+    rig: Rig, ledger: LedgerStore, tmp_path: Path
+) -> None:
+    rig.script("scripts/feature_audit.py", SLEEP, HEARTBEAT=str(tmp_path / "heartbeat"))
+
+    result = run_report(report_for("feature-audit"), rig.ctx(left=3.5))
+
+    assert result == StepResult("failed", {**NO_COUNTS, "timed_out": 1}, "script timed out")
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "ScriptFailed", "message": "script timed out"}
+
+
+def test_a_termination_of_the_parent_mid_run_is_recorded_and_still_propagates(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job's SIGTERM handler exits with 143: the record says so, and the exit goes on."""
+
+    def terminated(*args: Any, **kwargs: Any) -> ScriptRun:
+        raise SystemExit(143)
+
+    monkeypatch.setattr(research_reports, "run_script", terminated)
+    rig.script("scripts/feature_audit.py", "pass\n")
+
+    with pytest.raises(SystemExit) as raised:
+        run_report(report_for("feature-audit"), rig.ctx())
+
+    assert raised.value.code == 143
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "SystemExit", "message": "143"}
+    assert not (rig.work / "reports" / "feature-audit").exists()  # the work folder went too
+
+
+@pytest.mark.parametrize(
+    "report", [r for r in REPORTS if r.step != "whale-plots"], ids=lambda r: r.step
+)
+def test_every_report_but_whale_plots_names_a_study_in_the_registry(report: ScriptReport) -> None:
+    study = registry.study_for_entry(report.script)
+
+    assert study is not None
+    assert report.script in study.entry_files
+
+
+def test_whale_plots_names_no_study() -> None:
+    report = report_for("whale-plots")
+
+    assert registry.study_for_entry(report.script) is None
+
+
+def test_the_parent_redacts_the_childs_own_database_url_and_host(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child gets the direct URL (`-pooler` removed); the job holds only the pooled one."""
+    host = "ep-demo-darkness-123.us-east-2.aws.example.test"
+    pooled = "postgresql://owner:made-up-pw-7q2@ep-demo-darkness-123-pooler.us-east-2.aws.example.test/db"
+    direct = resources.direct_dsn(pooled)
+    assert host in direct
+    rig.settings = rig.settings.model_copy(update={"database_url": SecretStr(pooled)})
+    monkeypatch.setenv("DATABASE_URL", pooled)
+    failure = {
+        "type": "OperationalError",
+        "message": f'could not translate host name "{host}" to address',
+    }
+    rig.script(
+        "scripts/feature_audit.py",
+        WRITE_FILES + WRITE_SUMMARY,
+        FILES={LEAKY_NAME: f"connected to {direct}\n", CLEAN_NAME: "# clean\n"},
+        **summary_names(ERROR=failure, METRICS={"dsn": direct, "fires": 12}),
+    )
+
+    outcome = run_as_step(rig)
+
+    assert outcome.status == "failed"
+    assert outcome.error == "SecretInAttachment"  # the leaky output, as a secret in any other
+    finish = the_ledger_run(rig).finish
+    assert finish is not None
+    assert finish["status"] == "error"
+    # The child's own cause stays, type and text, with the host left out.
+    assert finish["error"] == {
+        "type": "OperationalError",
+        "message": 'could not translate host name "[redacted:DATABASE_URL]" to address',
+    }
+    assert finish["metrics"] == {"dsn": "[redacted:DATABASE_URL]", "fires": 12}
+    assert [item["name"] for item in finish["attachments"]] == [CLEAN_NAME]
+    for key in rig.keys("research-ledger/"):
+        body = rig.body(key)
+        assert host.encode() not in body, key
+        assert b"made-up-pw-7q2" not in body, key
+
+
+def test_the_parent_gives_the_ledger_the_environment_it_gives_the_child(
+    rig: Rig, ledger: LedgerStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.script("scripts/feature_audit.py", WRITE_OUTPUT, OUTPUTS=[REPORT_NAME], BODY="x")
+    seen: dict[str, Any] = {}
+    real = research_reports.scheduled_run
+
+    def spying(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(research_reports, "scheduled_run", spying)
+    before = dict(os.environ)
+
+    run_report(report_for("feature-audit"), rig.ctx())
+
+    assert seen["child_environ"] == script_env(rig.settings, "feature-audit")
+    assert dict(os.environ) == before  # nothing was set on the parent for the child's sake
 
 
 def test_an_unregistered_report_writes_no_ledger_record(

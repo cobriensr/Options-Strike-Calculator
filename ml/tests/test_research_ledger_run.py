@@ -5430,6 +5430,39 @@ def test_a_child_error_never_replaces_an_earlier_cause(fake, tmp_path, parent_ru
     assert finish_of(fake)["error"] == {"type": "ExitCode", "message": "2"}
 
 
+def test_the_cause_a_run_was_marked_with_can_be_read_but_not_set(
+    fake, tmp_path, parent_run
+):
+    failure = {"type": "ChildError", "message": "from the child"}
+    summary = write_summary(
+        tmp_path / "ledger-child.json", valid_summary(error=failure)
+    )
+    invalid = write_summary(tmp_path / "invalid.json", b"{not json")
+
+    with scheduled_block(tmp_path) as run:
+        assert run.failure is None
+        run.adopt_child_summary(summary)
+        assert run.failure == ("ChildError", "from the child")
+        run.mark_error("ExitCode", "2")
+        run.adopt_child_summary(invalid)
+        assert run.failure == ("ChildError", "from the child")  # the first cause stays
+        with pytest.raises(AttributeError):
+            run.failure = ("ExitCode", "2")  # type: ignore[misc]
+
+    assert finish_of(fake)["error"] == failure
+
+
+def test_an_invalid_child_summary_is_a_failure_the_parent_can_read(fake, tmp_path):
+    invalid = write_summary(tmp_path / "invalid.json", b"{not json")
+
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(invalid)
+        assert run.failure == (
+            "ChildSummaryInvalid",
+            "the child summary is not valid JSON",
+        )
+
+
 def test_a_child_error_is_redacted_like_any_other_cause(
     fake, tmp_path, monkeypatch, parent_run
 ):

@@ -20,7 +20,9 @@ Status of a report step:
   published to `research/{family}/{session}/`, and only then.
 - `failed`: `script exited {code}` (plus ` ({class})` when the log names one), `script timed
   out` (the process is killed at the step's deadline) or `no output written` (exit 0 with an
-  output missing or empty, which `exit_policy_search.py`'s "no derived day" path does).
+  output missing or empty, which `exit_policy_search.py`'s "no derived day" path does), or, for
+  a script that a study names, `ledger run recorded an error` (exit 0, but the child's summary
+  named an error of its own or could not be read: the outputs are published, then the step fails).
 - `partial`: the script ran and its outputs are published as on `ok`, but a derived day the
   manifest calls fresh was not in R2 (`derived day missing`; `inputs_missing` counts them). A
   failure above outranks it.
@@ -35,7 +37,9 @@ cannot be opened or written to) propagates like any other, and the step is repor
 its class name. The child gets two more environment names, the parent's run id and the path of the
 summary it writes at exit (`RESEARCH_LEDGER_PARENT_RUN`, `RESEARCH_LEDGER_CHILD_SUMMARY`), and the
 parent reads that summary back right after the script ends. A script that failed is marked
-`ScriptFailed` with the status phrase above, unless its summary named an earlier cause. The outputs
+`ScriptFailed` with the status phrase above, unless its summary named an earlier cause. The ledger
+also knows the secrets of the environment the child gets (`script_env`, built before the run
+opens), so the direct database URL and its host stay out of the record. The outputs
 the globs matched are attached to the run; one the ledger refuses (a secret value in it, or over a
 size cap) stays out of the record, and the step still publishes every output as it did before the
 ledger, then raises the refusal, so the step fails and the owner is told. The ledger's own
@@ -102,6 +106,7 @@ _SCRIPT_FAILED = "ScriptFailed"
 # Fixed phrases: they are part of the `nightly step failed` / `partial` fingerprint.
 _TIMED_OUT_DETAIL = "script timed out"
 _NO_OUTPUT_DETAIL = "no output written"
+_LEDGER_ERROR_DETAIL = "ledger run recorded an error"
 _MISSING_INPUT_DETAIL = "derived day missing"
 _NO_DAYS_DETAIL = "no chains days"
 _NOT_IN_ROLLUP_DETAIL = "latest session not in rollup"
@@ -473,7 +478,12 @@ def _attach_outputs(
 
 @contextmanager
 def _scheduled_run_on_stdout(
-    slug: str, *, argv: Sequence[str], params: Mapping[str, str], attach_root: Path
+    slug: str,
+    *,
+    argv: Sequence[str],
+    params: Mapping[str, str],
+    attach_root: Path,
+    child_environ: Mapping[str, str],
 ) -> Iterator[Run]:
     """`research_ledger.scheduled_run`, with this process's stderr sent to its stdout meanwhile.
 
@@ -481,11 +491,18 @@ def _scheduled_run_on_stdout(
     Railway labels every stderr line of this process an error, though these are plain notices.
     So they follow the job's own log lines to stdout. Only the Python-level `sys.stderr` moves:
     the script runs in a child that `run_script` gives its stderr by file descriptor, so what it
-    writes still goes to its log file and nowhere else.
+    writes still goes to its log file and nowhere else. `child_environ` is the environment the
+    child will get, so the ledger knows its secrets (the direct database URL) as well as ours.
     """
     with (
         redirect_stderr(sys.stdout),
-        scheduled_run(slug, argv=argv, params=params, attach_root=attach_root) as ledger_run,
+        scheduled_run(
+            slug,
+            argv=argv,
+            params=params,
+            attach_root=attach_root,
+            child_environ=child_environ,
+        ) as ledger_run,
     ):
         yield ledger_run
 
@@ -519,10 +536,13 @@ def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
     work = prepare_step_dir(report.step)
     study = registry.study_for_entry(report.script)
     refusal: SecretInAttachment | AttachmentTooLarge | None = None
+    child_recorded_error = False
     try:
         synced, missing = _sync_inputs(report, ctx, store, work / IN_DIR)
         args = report.extra_args(ctx.last_session, work / IN_DIR, work / OUT_DIR)
         summary = work / _CHILD_SUMMARY_NAME
+        # Built before the run opens: the ledger learns the child's own secrets from it.
+        base_env = script_env(ctx.settings, report.step)
         recorded: AbstractContextManager[Run | None] = (
             nullcontext()
             if study is None
@@ -531,10 +551,11 @@ def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
                 argv=[report.script, *args],
                 params={"step": report.step, "session": ctx.last_session.isoformat()},
                 attach_root=work,
+                child_environ=base_env,
             )
         )
         with recorded as ledger_run:
-            env = script_env(ctx.settings, report.step)
+            env = base_env
             if ledger_run is not None:
                 env = {
                     **env,
@@ -552,6 +573,9 @@ def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
                 # Before `mark_error` below: the first cause wins, so a child that named its own
                 # error is recorded with that one, and `ScriptFailed` is for a child that did not.
                 ledger_run.adopt_child_summary(summary)
+                # Nothing else has marked the run yet, so a cause here is the child's: its own
+                # error, or a summary that was missing fields or unreadable (`ChildSummaryInvalid`).
+                child_recorded_error = ledger_run.failure is not None
             detail = failure_detail(run, report.outputs, work / OUT_DIR)
             if detail and ledger_run is not None:
                 # Before anything is uploaded: the script's failure is the first cause, so an
@@ -582,6 +606,8 @@ def run_report(report: ScriptReport, ctx: StepContext) -> StepResult:
     }
     if detail:  # a failure outranks a short input
         result = StepResult("failed", counts, detail)
+    elif child_recorded_error:  # published above, as ever; the record is what to read
+        result = StepResult("failed", counts, _LEDGER_ERROR_DETAIL)
     elif missing:
         result = StepResult("partial", counts, _MISSING_INPUT_DETAIL)
     else:

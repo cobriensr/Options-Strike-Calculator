@@ -1330,6 +1330,14 @@ class Run:
         if adopted.error is not None:
             self.mark_error(*adopted.error)
 
+    @property
+    def failure(self) -> tuple[str, str] | None:
+        """The cause this run has been marked with so far, as `(type, message)`, or
+        None. Read-only: `mark_error` is the one way to set it, and the first
+        cause wins. The nightly parent reads it to see that a child that exited
+        cleanly named an error of its own (or left a summary that was invalid)."""
+        return self._failure
+
     def mark_error(self, error_type: str, message: str) -> None:
         """End the run as `error` with this type and message, without an exception.
 
