@@ -489,6 +489,38 @@ def test_the_decimal_columns_are_price_and_the_24_greeks():
     assert _DECIMAL_COLUMNS[-1] == "put_vanna_bid_vol"
 
 
+class TestWatchedColumns:
+    """The columns the rows watch's empty-column check judges: ``price`` and the 24 Greeks.
+
+    Each is named with its place in the row tuple, which ``_transform`` fixes, so a reorder
+    of ``_COLUMNS`` or of the tuple that leaves a name pointing at another field fails here.
+    """
+
+    def test_the_watched_columns_are_price_and_the_24_greeks_in_table_order(self):
+        names = [name for name, _index in GexStrikeExpiryHandler.watched_columns]
+
+        assert names == _DECIMAL_COLUMNS
+
+    def test_watched_columns_name_real_columns(self):
+        for name, index in GexStrikeExpiryHandler.watched_columns:
+            assert _COLUMNS[index] == name
+
+    def test_a_transformed_row_holds_each_watched_field_at_its_place(self, handler, payload):
+        # A different value in every field, so two columns that swapped places would show.
+        watched = GexStrikeExpiryHandler.watched_columns
+        sent = {name: Decimal(position + 1) for position, (name, _index) in enumerate(watched)}
+
+        row = handler._transform({**payload, **{name: str(value) for name, value in sent.items()}})
+
+        assert row is not None
+        for name, index in watched:
+            assert row[index] == sent[name], name
+
+    def test_the_handler_keeps_a_fill_clock_for_each_watched_column_only(self, handler):
+        assert list(handler.column_filled_at) == _DECIMAL_COLUMNS
+        assert set(handler.column_filled_at.values()) == {None}
+
+
 class TestUnusablePriceAndGreeks:
     """A price or Greek UW sent that is not a usable number is NULL, and reported once a minute.
 

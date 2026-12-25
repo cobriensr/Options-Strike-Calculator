@@ -105,6 +105,14 @@ _COLUMNS: list[str] = [
     "premium",
 ]
 
+# The columns the rows watch's empty-column check judges (``Handler.watched_columns``): the
+# day's volume and the quote, each with its place in the tuple ``_transform`` returns, which is
+# its place in ``_COLUMNS``. None was NULL on any row of the 8 sessions from 12-15 to 12-24.
+_WATCHED_COLUMNS: tuple[tuple[str, int], ...] = tuple(
+    (name, _COLUMNS.index(name))
+    for name in ("volume", "nbbo_bid", "nbbo_ask", "nbbo_bid_quantity", "nbbo_ask_quantity")
+)
+
 # Symbol allowlist — drops every non-SPY/QQQ payload from the firehose
 # at the cheapest possible point in the pipeline.
 _ALLOWED_SYMBOLS: frozenset[str] = frozenset({"SPY", "QQQ"})
@@ -128,6 +136,7 @@ class OffLitTradesHandler(Handler):
     isolate_bad_rows = True
     # A held batch can run again: one DO NOTHING insert, no side effects.
     hold_on_outage = True
+    watched_columns = _WATCHED_COLUMNS
 
     def __init__(self) -> None:
         super().__init__(name="off_lit_trades")

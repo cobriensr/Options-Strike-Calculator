@@ -95,6 +95,16 @@ _COLUMNS: list[str] = [
     "raw_payload",
 ]
 
+# The columns the rows watch's empty-column check judges (``Handler.watched_columns``): ``price``
+# and the 24 Greeks, each with its place in the tuple ``_transform`` returns, which is its place
+# in ``_COLUMNS``. None of the 25 was NULL on any row of 12-24, a half day (1,248,678 rows).
+# test_gex_strike_expiry.py pins the list: a column added or dropped between ``price`` and
+# ``raw_payload`` fails it, so the watch never takes on a column nobody measured.
+_WATCHED_COLUMNS: tuple[tuple[str, int], ...] = tuple(
+    (name, _COLUMNS.index(name))
+    for name in _COLUMNS[_COLUMNS.index("price") : _COLUMNS.index("raw_payload")]
+)
+
 
 class GexStrikeExpiryHandler(Handler):
     """gex_strike_expiry:<TICKER> channels → ws_gex_strike_expiry table.
@@ -109,6 +119,7 @@ class GexStrikeExpiryHandler(Handler):
     isolate_bad_rows = True
     # A held batch can run again: it dedupes into a new list, then a last-write-wins upsert.
     hold_on_outage = True
+    watched_columns = _WATCHED_COLUMNS
 
     def __init__(self) -> None:
         super().__init__(name="gex_strike_expiry")

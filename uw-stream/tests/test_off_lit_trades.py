@@ -137,6 +137,50 @@ class TestTransform:
 
 
 # ------------------------------------------------------------------
+# The columns the rows watch's empty-column check judges
+# ------------------------------------------------------------------
+
+# The spec's five never-empty columns (the 12-15 to 12-24 measurement): the quote and the
+# day's volume, which UW fills on every print.
+_WATCHED = ["volume", "nbbo_bid", "nbbo_ask", "nbbo_bid_quantity", "nbbo_ask_quantity"]
+
+
+class TestWatchedColumns:
+    """Each is named with its place in the row tuple, which ``_transform`` fixes, so a reorder
+    of ``_COLUMNS`` or of the tuple that leaves a name pointing at another field fails here."""
+
+    def test_the_dark_pool_watches_the_five_columns_the_spec_names(self):
+        names = [name for name, _index in OffLitTradesHandler.watched_columns]
+
+        assert names == _WATCHED
+
+    def test_watched_columns_name_real_columns(self):
+        for name, index in OffLitTradesHandler.watched_columns:
+            assert _COLUMNS[index] == name
+
+    def test_a_transformed_row_holds_each_watched_field_at_its_place(self, handler, payload):
+        # A different value in every field, so two columns that swapped places would show.
+        sent = {
+            "volume": 111,
+            "nbbo_bid": "1.5",
+            "nbbo_ask": "2.5",
+            "nbbo_bid_quantity": 33,
+            "nbbo_ask_quantity": 44,
+        }
+        expected = {**sent, "nbbo_bid": Decimal("1.5"), "nbbo_ask": Decimal("2.5")}
+
+        row = handler._transform({**payload, **sent})
+
+        assert row is not None
+        for name, index in OffLitTradesHandler.watched_columns:
+            assert row[index] == expected[name], name
+
+    def test_the_handler_keeps_a_fill_clock_for_each_watched_column_only(self, handler):
+        assert list(handler.column_filled_at) == _WATCHED
+        assert set(handler.column_filled_at.values()) == {None}
+
+
+# ------------------------------------------------------------------
 # Filter drops — every reason a payload should NOT become a row
 # ------------------------------------------------------------------
 
