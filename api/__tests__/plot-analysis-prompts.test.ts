@@ -2710,6 +2710,64 @@ describe('plot-analysis-prompts.ts', () => {
       }
     });
 
+    // 2026-12-25 (As run, step 3 of the pin composite one-rule spec): the 12-24
+    // and 12-25 write-ups both called the -78 pt day (12-09) "centroid above
+    // settlement". It was below: Plot 1 draws error = prox_pred - settlement
+    // as x, so a negative x is a centroid below settlement. The description said only
+    // "signed pts from settlement", so it now says which way the axis runs, and
+    // the excerpt shows the line that computes the plotted value.
+    const PIN_SETTLEMENT_ERROR_LINES = [
+      'prox_pred = prof_0["prox_centroid"]',
+      'error = prox_pred - settlement',
+    ];
+
+    /** Whether some whole line of `text`, indentation aside, is `line`. */
+    const holdsLine = (text: string, line: string): boolean =>
+      text.split('\n').some((l) => l.trim() === line);
+
+    it('the pin_settlement description says the x-axis is the prox centroid minus the settlement, left of 0 below it and right of 0 above it', () => {
+      const description = tagText(
+        plotBlock('pin_settlement'),
+        'feature_context',
+      );
+
+      expect(description).toContain(
+        '(x-axis: the prox centroid minus the settlement, in pts, so a point left of 0 is a day the centroid sat below settlement and a point right of 0 a day it sat above)',
+      );
+      expect(description).not.toContain('signed pts from settlement');
+    });
+
+    it.each(PIN_SETTLEMENT_ERROR_LINES)(
+      'pin_analysis.py computes the plotted x with `%s`, and the pin_settlement excerpt quotes it before the scatter loop',
+      (line) => {
+        const py = readFileSync(
+          resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+          'utf8',
+        );
+        const excerpt = tagText(plotBlock('pin_settlement'), 'source_code');
+
+        expect(holdsLine(py, line), 'pin_analysis.py').toBe(true);
+        expect(holdsLine(excerpt, line), 'excerpt').toBe(true);
+        expect(excerpt.indexOf(line)).toBeLessThan(
+          excerpt.indexOf('ax.scatter('),
+        );
+      },
+    );
+
+    it('pin_analysis.py draws the error it computes as the scatter x, as the pin_settlement description says', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+
+      expect(py).toMatch(
+        /conf_rows\.append\(\s*\{\s*"error": error,\s*"confidence": conf,/,
+      );
+      expect(py).toMatch(
+        /ax\.scatter\(\s*subset\["error"\],\s*subset\["error"\]\.abs\(\),/,
+      );
+    });
+
     it('pin_composite guidance says equal printed values are equal at the printed precision only, in item (2)', () => {
       const g = guidance('pin_composite');
 

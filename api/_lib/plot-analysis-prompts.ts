@@ -135,12 +135,16 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // and verdicts PIN_READING_NOTE names, with the lines that compute and store
 // the anchor-vs-price fields (diff = anchor - price, the mean_diff and
 // hl_estimate lines, the rounded hl, and the line that stores no p for an
-// untested comparison); and how the Plot 2 loop and the stored rates read the
-// 2:30 PM CT snapshot. The other blocks are not checked. When a plot changes there,
-// change its block here too, or the analysis reads code that no longer
-// produced the picture.
-// Last synced for the pin composite's one fixed threshold and the write-up
-// guidance that follows it (2026-12-24, Phase 1 of docs/superpowers/specs/
+// untested comparison); the two lines of SRC_PIN_SETTLEMENT that compute the
+// scatter's x value (prox_pred and error = prox_pred - settlement), whose sign
+// the pin_settlement description states; and how the Plot 2 loop and the stored
+// rates read the 2:30 PM CT snapshot. The other blocks are not checked. When a
+// plot changes there, change its block here too, or the analysis reads code
+// that no longer produced the picture.
+// Last synced for the pin_settlement x-axis sign (2026-12-25, As run, step 3 of
+// docs/superpowers/specs/2026-12-24-pin-composite-one-rule.md), the pin
+// composite's one fixed threshold and the write-up guidance that follows it
+// (2026-12-24, Phase 1 of docs/superpowers/specs/
 // 2026-12-24-pin-composite-one-rule.md), the pin drop-close readings and the
 // test of the pin against the price (2026-12-23, Phase 1 Tasks 1 to 3 of
 // docs/superpowers/specs/2026-12-23-pin-drop-close-readings.md), the pin
@@ -178,6 +182,16 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the pin_settlement description says which way the scatter's x-axis runs
+//     (2026-12-25, As run, step 3 of docs/superpowers/specs/
+//     2026-12-24-pin-composite-one-rule.md): x is the prox centroid minus the
+//     settlement, in pts, so a point left of 0 is a day the centroid sat below
+//     settlement and a point right of 0 a day it sat above. Two write-ups in a
+//     row had called the -78 pt day "centroid above settlement". Before, the
+//     description said only "signed pts from settlement". SRC_PIN_SETTLEMENT now
+//     shows the two lines that compute x (prox_pred = prof_0["prox_centroid"]
+//     and error = prox_pred - settlement) ahead of the scatter loop. A test
+//     reads those lines, and the scatter that draws error, in pin_analysis.py;
 //   - the pin guidance follows the one fixed composite threshold (2026-12-24,
 //     D5 of docs/superpowers/specs/2026-12-24-pin-composite-one-rule.md): the
 //     pin_composite description names the composite bar's third label line,
@@ -614,6 +628,11 @@ const SRC_CLUSTERS_HEATMAP = `def save_plots(X_pca, labels, k, df) -> None:
     ax2.set_title("Cluster Feature Profiles (z-scored)")`;
 
 const SRC_PIN_SETTLEMENT = `# Pin settlement plot generation:
+    # Each day's x value: the prox centroid minus the settlement, so a point
+    # left of 0 is a day the centroid sat below settlement
+    prox_pred = prof_0["prox_centroid"]
+    error = prox_pred - settlement
+
     # Scatter of prox-centroid prediction error vs abs error
     fig, ax = plt.subplots(figsize=(10, 7))
 
@@ -1160,7 +1179,7 @@ ${plotRefBlock(
 ${plotRefBlock(
   'pin_settlement',
   SRC_PIN_SETTLEMENT,
-  'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis, signed pts from settlement) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
+  'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis: the prox centroid minus the settlement, in pts, so a point left of 0 is a day the centroid sat below settlement and a point right of 0 a day it sat above) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
   `Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
