@@ -62,6 +62,8 @@ const mocks = vi.hoisted(() => ({
   failWrite: null as RegExp | null,
   // Called with the path before every write: lets a test move the clock.
   onWrite: null as ((file: string) => void) | null,
+  // Every readdir and readFile, in order: lets a test count the manifest reads.
+  reads: [] as { call: 'readdir' | 'readFile'; path: string }[],
 }));
 
 vi.mock('node:child_process', () => ({ spawnSync: mocks.spawnSync }));
@@ -76,6 +78,20 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    readdir: (async (dir: string, ...rest: unknown[]) => {
+      mocks.reads.push({ call: 'readdir', path: String(dir) });
+      return (actual.readdir as (...args: unknown[]) => Promise<unknown>)(
+        dir,
+        ...rest,
+      );
+    }) as typeof actual.readdir,
+    readFile: (async (file: string, ...rest: unknown[]) => {
+      mocks.reads.push({ call: 'readFile', path: String(file) });
+      return (actual.readFile as (...args: unknown[]) => Promise<unknown>)(
+        file,
+        ...rest,
+      );
+    }) as typeof actual.readFile,
     writeFile: (async (file: string, data: unknown, ...rest: unknown[]) => {
       mocks.onWrite?.(String(file));
       if (mocks.failWrite?.test(String(file))) {
@@ -131,13 +147,8 @@ const DAY = '2026-09-15'; // Tuesday, EDT
 const DAY2 = '2026-09-16';
 const DAY3 = '2026-09-17';
 const FLOOR = '2026-12-09';
-/**
- * What the scale test allows a real-size dry run. Measured on an idle machine:
- * about 1.4 s as written; about 12 s when the day's read cannot use the unique
- * key (a scan of the whole table per day). The limit sits between them, with
- * room for a loaded machine.
- */
-const SCALE_LIMIT_MS = 8_000;
+/** The unique key on (symbol, date, timestamp), migration #112: the index a day's read must use. */
+const DAY_KEY = 'index_candles_1m_symbol_date_timestamp_key';
 
 const at = (iso: string): void => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -160,6 +171,7 @@ beforeEach(async () => {
   });
   mocks.failWrite = null;
   mocks.onWrite = null;
+  mocks.reads.length = 0;
   at(SATURDAY);
 });
 
@@ -356,6 +368,40 @@ function wrapped({
     },
   }) as unknown as Sql;
 }
+
+/**
+ * `sql` that also keeps the text and the params of every tagged-template
+ * statement sent through it, so a test can count them and EXPLAIN one.
+ */
+function recording(): {
+  db: Sql;
+  sent: { text: string; params: unknown[] }[];
+} {
+  const sent: { text: string; params: unknown[] }[] = [];
+  const tag = (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const query = (
+      sql as unknown as (...a: unknown[]) => { text: string; params: unknown[] }
+    )(strings, ...params);
+    sent.push({ text: query.text, params: query.params });
+    return query;
+  };
+  return { db: Object.assign(tag, sql) as unknown as Sql, sent };
+}
+
+/** One node of an `EXPLAIN (FORMAT JSON)` plan, with the fields this file reads. */
+interface PlanNode {
+  'Node Type': string;
+  'Index Name'?: string;
+  'Relation Name'?: string;
+  'Actual Rows': number;
+  'Rows Removed by Filter'?: number;
+  Plans?: PlanNode[];
+}
+
+const planNodes = (node: PlanNode): PlanNode[] => [
+  node,
+  ...(node.Plans ?? []).flatMap(planNodes),
+];
 
 /** The statements that label rows: one per batch. */
 const isLabel = (statement: string): boolean =>
@@ -693,7 +739,16 @@ describe('runClassify, what it labels', () => {
     expect(manifests()).toEqual([]);
   });
 
-  it('classifies 137,280 stored rows over a day per query: a dry run stays fast at real size', async () => {
+  it('classifies 137,280 stored rows over a day per query: a dry run reads each day through the unique key, and the manifests once, at real size', async () => {
+    // Not timed. A day's read that cannot use the unique key (a cast or a
+    // function on a column, a dropped constraint) scans the whole table per day:
+    // about 12 s here, against about 1.4 s as written. A busy machine takes
+    // 10.5 s over the code as written, so no limit separates the two. The plan
+    // and the counts of what was read do not move with the load. The table has
+    // no statistics here and the plan is still an Index Scan on the key: if a
+    // change ever makes it a seq scan on this fixture, `ANALYZE index_candles_1m`
+    // after the insert is the fix, never `SET enable_seqscan = off`, which would
+    // hide the very regression this guards.
     const DAYS = 352;
     // 352 days from 2025-12-20: the last is 2026-12-06, before the floor.
     await pg.query(
@@ -718,16 +773,75 @@ describe('runClassify, what it labels', () => {
       insertedIds: [...known, ...others],
     });
 
-    const started = performance.now();
-    const out = await runClassify(sql, run({ apply: false }));
-    const elapsedMs = performance.now() - started;
+    const { db, sent } = recording();
+    const out = await runClassify(db, run({ apply: false }));
 
     expect(out.exitCode).toBe(0);
     expect(text(out)).toContain(`${DAYS} day(s): ${DAYS} would label`);
     expect(text(out)).toContain(
       'SPX 2025-12-20: would label 390 row(s): etf_fit 390',
     );
-    expect(elapsedMs).toBeLessThan(SCALE_LIMIT_MS);
+
+    // One read per day. The match is the one the other tests use, which leaves
+    // out the list of days (`classifyDays`). The count also fails on a read sent
+    // once per row, and on a recorder that caught nothing.
+    const dayReads = sent.filter(
+      (q) =>
+        q.text.includes('source IS NULL') &&
+        q.text.includes('ORDER BY timestamp'),
+    );
+    expect(dayReads).toHaveLength(DAYS);
+
+    // The plan of one of them, run for real at this size.
+    const { text: readText, params } = dayReads[0] as {
+      text: string;
+      params: unknown[];
+    };
+    const { rows } = await pg.query<{ 'QUERY PLAN': { Plan: PlanNode }[] }>(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${readText}`,
+      params,
+    );
+    const nodes = planNodes(
+      (rows[0]?.['QUERY PLAN'] ?? [])[0]?.Plan as PlanNode,
+    );
+    // It goes through the unique key: an Index Scan, or the Bitmap Index Scan
+    // under a Bitmap Heap Scan (which names the index but not the table).
+    expect(nodes.map((n) => n['Index Name'])).toContain(DAY_KEY);
+    // No Seq Scan of the table.
+    expect(
+      nodes.filter(
+        (n) =>
+          n['Node Type'] === 'Seq Scan' &&
+          n['Relation Name'] === 'index_candles_1m',
+      ),
+    ).toEqual([]);
+    // It reads about one day, not the table: a day holds 390 rows, the table
+    // 137,280. The node that names the table is the one that reads its rows.
+    const [tableScan, ...otherScans] = nodes.filter(
+      (n) => n['Relation Name'] === 'index_candles_1m',
+    );
+    expect(otherScans).toEqual([]);
+    expect(
+      (tableScan?.['Actual Rows'] ?? Infinity) +
+        (tableScan?.['Rows Removed by Filter'] ?? 0),
+    ).toBeLessThanOrEqual(400);
+
+    // The manifests are read once for the whole run, not once per day: the
+    // folder once, and its one manifest (137,330 ids) once.
+    // (The history folder under it is read too, for the stranded runs: not one
+    // of these.)
+    const manifestReads = mocks.reads.filter((r) =>
+      r.call === 'readdir'
+        ? r.path === repairDir()
+        : path.dirname(r.path) === repairDir(),
+    );
+    expect(manifestReads).toEqual([
+      { call: 'readdir', path: repairDir() },
+      {
+        call: 'readFile',
+        path: path.join(repairDir(), 'big-refit.manifest.json'),
+      },
+    ]);
   }, 300_000);
 });
 

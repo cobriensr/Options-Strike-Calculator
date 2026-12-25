@@ -113,7 +113,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
 
-import { LIVE_WRITER } from '../../api/_lib/index-candles-write.js';
+import {
+  INDEX_DB_ATTEMPT_TIMEOUT_MS,
+  LIVE_WRITER,
+} from '../../api/_lib/index-candles-write.js';
 import { H1_FIRST_DAY } from './index-candle-h1.js';
 import { runUndo, undoHistory } from './index-candle-history.js';
 import { h2Days, runH2, runH2Days } from './index-candle-h2.js';
@@ -152,8 +155,15 @@ const SETTINGS = [
 const savedEnv: Partial<Record<(typeof SETTINGS)[number], string>> = {};
 
 const MIN = 60_000;
-/** What the scale test allows `h2Days` over 137,330 manifest ids: a tenth of the 10-second cap. */
-const SCALE_LIMIT_MS = 1_000;
+/**
+ * What the scale test allows `h2Days` over 137,330 manifest ids: half the
+ * 10-second cap on one database attempt. It takes about 70 ms idle, and 1.5 s
+ * was the slowest a busy machine made it (21 times slower than idle, 2026-12-25);
+ * the id scan takes 18.7 s. The plan test pins that bug by its cause, so this
+ * limit is only the backstop for slowness a plan cannot see, and it breaks at a
+ * 70-fold slowdown, not a 14-fold one.
+ */
+const SCALE_LIMIT_MS = INDEX_DB_ATTEMPT_TIMEOUT_MS / 2;
 const DAY = '2026-09-15'; // Tuesday, EDT
 const DAY2 = '2026-09-16'; // Wednesday
 const DAY3 = '2026-09-17'; // Thursday
@@ -676,6 +686,25 @@ function wrapped({
   }) as unknown as Sql;
 }
 
+/**
+ * `sql` that also keeps the text and the params of every tagged-template
+ * statement sent through it, so a test can EXPLAIN what the code sent.
+ */
+function recording(): {
+  db: Sql;
+  sent: { text: string; params: unknown[] }[];
+} {
+  const sent: { text: string; params: unknown[] }[] = [];
+  const tag = (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const query = (
+      sql as unknown as (...a: unknown[]) => { text: string; params: unknown[] }
+    )(strings, ...params);
+    sent.push({ text: query.text, params: query.params });
+    return query;
+  };
+  return { db: Object.assign(tag, sql) as unknown as Sql, sent };
+}
+
 // ── h2Days ─────────────────────────────────────────────────
 
 describe('h2Days', () => {
@@ -857,13 +886,56 @@ describe('h2Days', () => {
     ]);
   });
 
-  it('lists the days at the size of the real manifests: 137,330 inserted ids over 23,400 live rows, without the id scan that outran the 10-second cap', async () => {
+  it("compares the manifest ids with an array of the id column's own type: a bigint[] against the int4 id is the scan that outran the 10-second cap", async () => {
+    // Postgres hashes an `id = ANY(array)` test only when both sides share a
+    // hash function. An int4 `id` against a bigint[] does not, so every stored
+    // row is checked against every manifest id (137,330 of them, 18.7 seconds
+    // at full size). EXPLAIN has no "hashed" marker, so the plan is read for
+    // the array's type. 20 ids are enough to make the array eligible for
+    // hashing (Postgres hashes from 9 elements) and keep the plan short: at
+    // full size EXPLAIN prints every id.
+    await seedLive(DAY);
+    writeOldManifest('refit', {
+      kind: 'refit',
+      insertedIds: Array.from({ length: 20 }, (_, i) => 100_000_000 + i),
+    });
+    const { db, sent } = recording();
+
+    const days = await h2Days(db, ASK());
+
+    expect(days).toEqual([{ date: DAY, liveRows: 390, hasSpots: false }]);
+    // The one statement h2Days sends: nothing captured would pass vacuously.
+    expect(sent).toHaveLength(1);
+    const { text, params } = sent[0] as { text: string; params: unknown[] };
+    const { rows: typed } = await pg.query<{ type: string }>(
+      `SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute
+       WHERE attrelid = 'index_candles_1m'::regclass AND attname = 'id'`,
+    );
+    const idType = typed[0]?.type as string;
+    const { rows: planned } = await pg.query<{ 'QUERY PLAN': string }>(
+      `EXPLAIN (COSTS OFF) ${text}`,
+      params,
+    );
+    const plan = planned.map((r) => r['QUERY PLAN']).join('\n');
+
+    // Postgres prints the test as `id <> ALL ('{...}'::integer[])`.
+    expect(plan).toMatch(/\bid <> ALL \('\{[\d,]+\}'::[a-z ]+\[\]\)/);
+    // The array's type is the column's, read from the catalog so that a later
+    // move of `id` to bigint turns neither check upside down. A bigint[] against
+    // an integer id is the bug.
+    const arrayTypes = [...plan.matchAll(/'::([a-z ]+)\[\]/g)].map((m) => m[1]);
+    expect(arrayTypes).toEqual([idType]);
+  });
+
+  it('lists the days at the size of the real manifests: 137,330 inserted ids over 23,400 live rows, within the limit that backstops what a plan cannot show', async () => {
     // The committed manifests hold 137,330 NDX ids and 99,892 SPX ids. Almost
-    // none of them is a row of this table, so every stored row is checked
-    // against every id when the array is a different integer type from `id`
-    // (an int4 column, a bigint[] array: Postgres cannot hash that
-    // comparison). With `::bigint[]` this fixture took about 18 seconds here,
-    // 18 times the limit below; with `::int[]` it takes under 0.1 second.
+    // none of them is a row of this table. The test above pins the cause of the
+    // one slowness a plan shows: an array of another integer type than `id`,
+    // which Postgres cannot hash, so every stored row is checked against every
+    // id (about 18 seconds here with `::bigint[]`, under 0.1 second with
+    // `::int[]`). This one still covers what a plan cannot show: reading and
+    // parsing the manifests, sending a 137,330-element parameter, and the
+    // `readSpots` loop over the days.
     const DAYS = 60;
     await pg.query(
       `INSERT INTO index_candles_1m

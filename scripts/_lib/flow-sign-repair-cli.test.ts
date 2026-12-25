@@ -4,16 +4,20 @@
  * The thin CLI, scripts/repair-flow-sign.ts: it runs `main()` on import, so
  * each case sets argv, imports it fresh and waits for the exit code it sets on
  * `process.exitCode`. The CLI never calls `process.exit`, so stdout is flushed
- * before the process ends, which a pipe on Windows needs. The module boundaries
- * are mocked with `vi.mock` (dotenv, the env-file lookup, `runRepair` and
- * `runUndo`, and the DB client the library imports), so no env file is read and
- * no database is reached. The real `parseArgs`, `USAGE`, the reports and the
- * exit codes run. The pure and SQL behaviour is in flow-sign-repair.test.ts and
+ * before the process ends, which a pipe on Windows needs. The first import
+ * transforms the CLI's whole module graph, which takes 15 s or more on a busy
+ * machine, so `beforeAll` pays that once (`warmCliImport`) and each case then
+ * imports in milliseconds. The module boundaries are mocked with `vi.mock`
+ * (dotenv, the env-file lookup, `runRepair` and `runUndo`, and the DB client
+ * the library imports), so no env file is read and no database is reached. The
+ * real `parseArgs`, `USAGE`, the reports and the exit codes run. The pure and
+ * SQL behaviour is in flow-sign-repair.test.ts and
  * flow-sign-repair-pglite.test.ts.
  */
 
 import {
   afterEach,
+  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -21,6 +25,8 @@ import {
   vi,
   type MockInstance,
 } from 'vitest';
+
+import { warmCliImport } from './cli-warm-import.js';
 
 const { config, resolveEnvFile, runRepair, runUndo } = vi.hoisted(() => ({
   config: vi.fn(),
@@ -114,6 +120,10 @@ let log: MockInstance<typeof console.log>;
 let error: MockInstance<typeof console.error>;
 let exit: MockInstance<typeof process.exit>;
 
+// The first import of the CLI transforms its module graph (15 to 19 s under
+// load); pay that here, under this hook's timeout, not in the first test's 15 s.
+beforeAll(() => warmCliImport(() => import('../repair-flow-sign.js')), 120_000);
+
 beforeEach(() => {
   config.mockReset();
   resolveEnvFile.mockReset().mockReturnValue('/resolved/.env.local');
@@ -152,8 +162,10 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('repair-flow-sign CLI', () => {
-  // Each case imports the CLI afresh. Keep this file to 10 CLI imports or fewer:
-  // past 10 fresh imports in one file Node warns about a listener leak.
+  // Each case imports the CLI afresh, and the warm-up in `beforeAll` imports it
+  // once more. Keep this file to 10 CLI imports or fewer in all (now 9 `runCli`
+  // calls in 8 cases, and the warm-up): past 10 fresh imports in one file Node
+  // warns about a listener leak.
 
   it('is a dry run with only --until: prints the database name and the report, never a credential', async () => {
     expect(await runCli('--until', '2026-12-11')).toBe(0);
@@ -291,31 +303,16 @@ describe('repair-flow-sign CLI', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
-  it('restores from a backup instead of repairing; exits 1 when it restored fewer rows than the file holds', async () => {
+  it('restores from a backup instead of repairing, forwarding --allow-night (the owner-approved overnight run of a restore); exits 1 when it restored fewer rows than the file holds', async () => {
     runUndo.mockResolvedValue({
       ...UNDO_RESULT,
       restored: 3,
       changedSince: [{ table: 'day_labels', date: '2026-12-01' }],
     });
 
-    expect(await runCli('--undo-file', BACKUP_FILE, '--apply')).toBe(1);
-
-    expect(runUndo).toHaveBeenCalledWith({
-      file: BACKUP_FILE,
-      apply: true,
-      allowNight: false,
-    });
-    expect(runRepair).not.toHaveBeenCalled();
-    const out = printed(log);
-    expect(out).toContain('Restored 3 of 4 rows.');
-    expect(out).toContain('day_labels 2026-12-01');
-    expect(out).toContain(`Database: ${DATABASE}`);
-  });
-
-  it('forwards --allow-night to an undo, which is the owner-approved overnight run of a restore', async () => {
     expect(
       await runCli('--undo-file', BACKUP_FILE, '--apply', '--allow-night'),
-    ).toBe(0);
+    ).toBe(1);
 
     expect(runUndo).toHaveBeenCalledWith({
       file: BACKUP_FILE,
@@ -323,6 +320,10 @@ describe('repair-flow-sign CLI', () => {
       allowNight: true,
     });
     expect(runRepair).not.toHaveBeenCalled();
+    const out = printed(log);
+    expect(out).toContain('Restored 3 of 4 rows.');
+    expect(out).toContain('day_labels 2026-12-01');
+    expect(out).toContain(`Database: ${DATABASE}`);
   });
 
   it('prints the usage for --help, and exits 0 without loading env or running', async () => {
