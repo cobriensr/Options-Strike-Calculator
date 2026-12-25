@@ -1,5 +1,7 @@
 # SPX and NDX 1-minute placeholder candle repair — 2026-11-24
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Replace the placeholder SPX and NDX one-minute bars in `index_candles_1m` with correctly scaled bars, fill the days that have none, and rebuild the stored values computed from them.
@@ -352,8 +354,8 @@ Phases 2, 2a and 3 don't depend on Phase 1. Phase 3b depends on 2c, 2d, 2e and 2
 - **Runbook C (11-28), each step after a backup in the main checkout's `docs/tmp/spx-candle-repair/rebuild/`:**
   - **Features:** `build-features?date=` ran for all 29 dates. Every answer was `success`, with empty `dpKept` and `dpReadFailed`.
     - The no-pick dates were exactly the 10 expected ones. Their Sentry warnings form one issue, resolved with a note.
-    - The dark-pool values are hand-checked on 03-26: they equal the current prints and repaired candles exactly. The old 03-26 total, 16.97 B, came from a larger print set; today's prints sum to 7.20 B, in line with the days around it.
-    - 09-21's old total was short of today's prints (2.41 B against 5.67 B) because of the hole. The 13 gap days had NULL dp values.
+    - The dark-pool values are hand-checked on 03-26: they equal the current prints and repaired candles exactly. The old 03-26 total, 14.20 B, came from a larger print set; today's prints sum to 6.10 B, in line with the days around it.
+    - 09-21's old total was short of today's prints (1.90 B against 4.80 B) because of the hole. The 13 gap days had NULL dp values.
   - **Gamma:**
     - 193 fires from 02-26 → 04-17, detected 05-23 on placeholder bars 12–26 pt low, were replaced by 181 re-detected fires. The owner saw the counts first. The control week 04-13 → 04-17, whose candles were not repaired, came out identical.
     - The returns of 09-21 (12 fires) and 07-22 (1 fire) were refilled. 09-21's `ret_eod` rose 20.04 pt on every fire, because the old close was the last bar before the hole.

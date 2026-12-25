@@ -39,8 +39,8 @@ trailing-stop return AND hold-to-EOD, not peak.
 4. **The cluster IS the signature.** Counting distinct cheap-OTM-ask 0DTE
    strikes co-firing per ticker+side per day: ≥3 strikes = 584 events / 99 days
    (~5.9/day, avg best peak 555%); strike-count and best-peak rise monotonically.
-   META 5/27 = 3 clustered call strikes (+2788%); also surfaces e.g. SPY 5/21
-   (3 strikes, +2567%). Rare enough to mean something, matches what was observed.
+   META 5/27 = 3 clustered call strikes (+2,200%); also surfaces e.g. SPY 5/21
+   (4 strikes, +1,900%). Rare enough to mean something, matches what was observed.
 5. **TAKE-IT ranks the moonshots monotonically** (peak ≥100% rate: 0% → 13% →
    24% → 45% across buckets) and is independent of the gate. **Floor knee =
    0.70** — realized return stops being negative at ≥0.70; clearly positive at

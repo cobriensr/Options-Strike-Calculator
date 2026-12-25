@@ -5,6 +5,8 @@ date: 2026-05-07
 
 # UW Full Tape Parquet Archive (parallel to bot-eod-report)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Date:** 2026-05-07
 **Author:** charlesobrien (drafted with Claude)
 
@@ -88,7 +90,7 @@ These three are kept in the schema (future-proofing if UW starts populating) but
 - `report_flags` uses bare keys (`{intermarket_sweep}`, `{extended_hours}`) — note no `_trade` suffix unlike bot-eod-report's `extended_hours_trade`.
 - `canceled` rate: 0.0045% (496 of 11M) — matches bot-eod cancel-noise floor.
 - `tags` is the genuinely new enrichment: `{ask_side,bullish}`, `{bid_side,bearish,etf}`, `{ask_side,bullish,etf,earnings_this_week}`, etc.
-- **Important** — `ask_vol` / `bid_vol` / `mid_vol` / `no_side_vol` / `multi_vol` / `stock_multi_vol` are **CUMULATIVE running totals at the strike level**, not per-trade values. By end-of-day they reach hundreds of thousands of contracts on liquid strikes (e.g., NVDA 205C had `ask_vol=232,316` on its last row). Per-trade attribution requires a delta computation: sort by `option_chain_id` + `executed_at`, then diff consecutive rows. See `docs/tmp/fulltape-bot-eod-join-sanity-2026-05-07.md` for the empirical verification.
+- **Important** — `ask_vol` / `bid_vol` / `mid_vol` / `no_side_vol` / `multi_vol` / `stock_multi_vol` are **CUMULATIVE running totals at the strike level**, not per-trade values. By end-of-day they reach hundreds of thousands of contracts on liquid strikes (e.g., NVDA 205C had `ask_vol=187,400` on its last row). Per-trade attribution requires a delta computation: sort by `option_chain_id` + `executed_at`, then diff consecutive rows. See `docs/tmp/fulltape-bot-eod-join-sanity-2026-05-07.md` for the empirical verification.
 - 11.07M raw rows vs ~10.6M filtered bot-eod — tiny difference, dominated by ETH and cancellations the Full Tape preserves.
 
 ### Phase 2 — Build `scripts/ingest-fulltape.py`

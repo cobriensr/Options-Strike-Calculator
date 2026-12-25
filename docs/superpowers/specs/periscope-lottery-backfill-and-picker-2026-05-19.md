@@ -1,5 +1,7 @@
 # Periscope Lottery — Historical Backfill + Date Picker (Phases 6–7)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 **Status**: in progress
 **Created**: 2026-05-19
 **Spec for**: Phases 6 and 7 of the parent feature documented in
@@ -102,7 +104,7 @@ Bulk-update via psycopg2; ~500 fires expected → fast.
 Run the Node detection backfill, then the Python outcomes backfill.
 Sanity-check the row counts against the in-sample / OOS numbers from
 the research scripts. Spot-check one known fire (5/18 7430C, peak
-$25, EOD $0.05).
+$19, EOD $0.08).
 
 ### Phase 7 — Date picker
 

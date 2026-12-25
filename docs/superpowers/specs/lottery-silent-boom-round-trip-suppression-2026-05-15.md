@@ -5,13 +5,15 @@ date: 2026-05-15
 
 # Lottery + Silent Boom Round-Trip Suppression — 2026-05-15
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Suppress Lottery Finder + Silent Boom alerts whose underlying position has been round-tripped (opened and closed intraday), so the dashboard surfaces only contracts where the informed bet is still alive. Validation is evidence-driven against the 92-day fulltape archive **before** any production rule ships.
 
 ## Motivation
 
-Real-world recurring noise: an alert fires when a large opening print hits the ask, then a similar-size closing print hits the bid 15-60 minutes later. The position is already gone but the alert keeps cluttering the UI with no actionable read. Example: MU 702.5P 05/22 on 2026-05-15 — 100c ask sweep ~14:05, 100c bid hit ~14:30, alert remained "fresh" in the panel.
+Real-world recurring noise: an alert fires when a large opening print hits the ask, then a similar-size closing print hits the bid 15-60 minutes later. The position is already gone but the alert keeps cluttering the UI with no actionable read. Example: a single-name put expiring 05/22 on 2026-05-15 — 140c ask sweep ~13:52, 140c bid hit ~14:21, alert remained "fresh" in the panel.
 
 This sits **on top of** the gating that already exists:
 

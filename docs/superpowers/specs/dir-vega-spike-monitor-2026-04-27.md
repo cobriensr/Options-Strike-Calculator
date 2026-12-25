@@ -5,23 +5,25 @@ date: 2026-04-27
 
 # Dir Vega Spike Monitor (SPY + QQQ)
 
+Raw market readings in this document are illustrative; aggregate statistics are real.
+
 ## Goal
 
 Detect and alert on massive intraday `dir_vega_flow` outliers in SPY and QQQ
 — the kind of single-minute spikes that dwarf the day's noise floor (e.g.
-SPY +5.6M while baseline is ±200k) and frequently lead price by minutes.
+SPY +4.7M while baseline is ±225k) and frequently lead price by minutes.
 Persist all minute-bar greek-flow data for backfill + EDA + future ML, and
 surface qualifying spikes in the frontend with forward-return context.
 
 ## Motivation
 
-The 2026-04-27 session's UW dashboard observation: a single +5.6M `dir_vega_flow`
-print on SPY at 12:00 PM CT preceded a sustained ramp; concurrent +500k QQQ
+The 2026-04-27 session's UW dashboard observation: a single +4.7M `dir_vega_flow`
+print on SPY at 11:47 AM CT preceded a sustained ramp; concurrent +430k QQQ
 spikes did the same. These are dealer-net-short-vega events — when traders
 buy that much directional vega in 60 seconds, dealers must dynamically hedge
 by buying delta (futures/shares), and price tends to follow.
 
-UW's chart shows the noise; the _signal_ is the ~28× outlier. UW does not
+UW's chart shows the noise; the _signal_ is the ~21× outlier. UW does not
 expose `dir_vega_flow` as an alert primitive (`/api/alerts/configuration`
 covers Market Tide, GEX/VEX/CEX, flow alerts, etc. — not vega flow). So we
 build it ourselves and earn three benefits UW can't provide:
@@ -238,8 +240,8 @@ Surface qualifying spikes as a compact table on the dashboard.
 
 | Time  | Tkr | Dir Vega | z     | vs prior max | +5m    | +15m   | +30m   |
 | ----- | --- | -------- | ----- | ------------ | ------ | ------ | ------ |
-| 12:00 | SPY | +5.62M   | 28.4σ | 4.8×         | +0.18% | +0.41% | +0.62% |
-| 11:32 | QQQ | +0.51M   | 6.7σ  | 2.1×         | -0.04% | +0.09% | +0.21% |
+| 11:47 | SPY | +4.70M   | 20.9σ | 3.9×         | +0.14% | +0.33% | +0.51% |
+| 11:23 | QQQ | +0.43M   | 5.9σ  | 2.6×         | -0.06% | +0.12% | +0.27% |
 
 - Rows with `confluence=true` get a highlighted border (the most informative
   case — concurrent SPY+QQQ vega buys = market-wide thesis).
