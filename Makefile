@@ -275,8 +275,9 @@ update: enrich refit
 	$(PYTHON) scripts/daily_tracker.py
 	@# Outcome-mining + score-lineage feedback loop (spec: lottery-
 	@# outcome-mining-and-lineage-2026-05-22). Surfaces interaction
-	@# composites and per-component DOW attribution. Read-only: writes
-	@# only to docs/tmp/, never touches the score column. Adds ~2 min.
+	@# composites and per-component DOW attribution. Writes docs/tmp/ and
+	@# its research-ledger run record (R2), never touches the score
+	@# column. Adds ~2 min.
 	$(PYTHON) scripts/mine_outcome_patterns.py
 	$(PYTHON) scripts/score_lineage_audit.py
 	@# TAKE-IT drift monitor — scores freshly-promoted bundle against the

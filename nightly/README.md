@@ -1393,7 +1393,8 @@ line means `lock_verified` is false in that run's start record: the step goes on
 `python -m research_ledger verify-lock` (see `ml/src/research_ledger/README.md`) checks the
 bucket's lock again. **Which scripts record.** Only a script the registry names, so the
 registry says which do, not this file. A report script gets its entry in the commit that
-wires it into the ledger. `whale-plots.py` is no study and never records. A script no study
+wires it into the ledger. The `whale-plots` step (`ml/src/whale_plots.py`) is no study and
+never records. A script no study
 names runs and publishes as it always did. The alerts in "Research step alerts" that come
 from the ledger (`LedgerUnavailable`, `SecretInAttachment`, `AttachmentTooLarge`) come only
 from a script the registry names.
