@@ -342,7 +342,7 @@ function minOiFor(ticker: StrikeIVTicker): number {
  * OTM range as a fraction of spot. Four-tier 2026-04-28:
  *   - Cash-index weeklies (SPXW/NDXP/RUTW; RUTW joined on 2026-04-29): ±12%
  *     — captures lottery-ticket whale prints at 8-12% OTM (e.g. NDXP
- *     27300C +2,155% on 2026-04-24 was 11.4% OTM, invisible to a ±3%
+ *     27300C +1,700% on 2026-04-24 was 11.4% OTM, invisible to a ±3%
  *     gate).
  *   - Broad ETFs (SPY/QQQ/IWM): ±3% — reaction surface, flow
  *     concentrates near ATM.

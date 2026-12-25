@@ -857,45 +857,45 @@ describe('decideRepair', () => {
 
   it('each column has its own floor (QQQ 2026-12-07)', () => {
     const repaired: [string, LabelValue][] = [
-      ['10:00:00', val(usd(26_700_000), 0)],
-      ['10:05:00', val(100, usd(70_700_000))],
+      ['10:00:00', val(usd(32_000_000), 0)],
+      ['10:05:00', val(100, usd(60_000_000))],
     ];
-    // ncp off by 476,000.00: past 1% of 26.7M, though under 1% of 70.7M.
+    // ncp off by 410,000.00: past 1% of 32M, though under 1% of 60M.
     const ncpOff = decide({
       repaired,
       stored: [
-        stored('10:00:00', usd(26_700_000) - usd(476_000), 0),
-        stored('10:05:00', 100, usd(70_700_000)),
+        stored('10:00:00', usd(32_000_000) - usd(410_000), 0),
+        stored('10:05:00', 100, usd(60_000_000)),
       ],
     });
     expect(ncpOff.tripped).toBe(true);
     expect(ncpOff.largestNcp).toEqual({
       label: labelAt('10:00:00'),
-      cents: usd(476_000),
+      cents: usd(410_000),
     });
     expect(ncpOff.largestNpp).toBeNull();
-    // The same 476,000.00 in npp stays under npp's own floor of 707,000.00.
+    // The same 410,000.00 in npp stays under npp's own floor of 600,000.00.
     const nppOff = decide({
       repaired,
       stored: [
-        stored('10:00:00', usd(26_700_000), 0),
-        stored('10:05:00', 100, usd(70_700_000) - usd(476_000)),
+        stored('10:00:00', usd(32_000_000), 0),
+        stored('10:05:00', 100, usd(60_000_000) - usd(410_000)),
       ],
     });
     expect(nppOff.tripped).toBe(false);
     expect(nppOff.largestNpp).toEqual({
       label: labelAt('10:05:00'),
-      cents: usd(476_000),
+      cents: usd(410_000),
     });
     // And the other way round: a small npp day is not held to a large ncp day's floor.
     const nppSmall = decide({
       repaired: [
-        ['10:00:00', val(usd(70_700_000), 0)],
-        ['10:05:00', val(100, usd(26_700_000))],
+        ['10:00:00', val(usd(60_000_000), 0)],
+        ['10:05:00', val(100, usd(32_000_000))],
       ],
       stored: [
-        stored('10:00:00', usd(70_700_000), 0),
-        stored('10:05:00', 100, usd(26_700_000) - usd(476_000)),
+        stored('10:00:00', usd(60_000_000), 0),
+        stored('10:05:00', 100, usd(32_000_000) - usd(410_000)),
       ],
     });
     expect(nppSmall.tripped).toBe(true);
@@ -1179,7 +1179,7 @@ describe('repairAlertText', () => {
     missing: 1,
     inserts: [],
     updates: [],
-    largestNcp: { label: labelAt('10:35:00'), cents: usd(476_000) },
+    largestNcp: { label: labelAt('10:35:00'), cents: usd(410_000) },
     largestNpp: { label: labelAt('11:05:00'), cents: -1250 },
     changedWithoutShort: false,
     ...over,
@@ -1203,7 +1203,7 @@ describe('repairAlertText', () => {
     ).toBe(
       'net-flow repair would write spy_flow 2026-12-15 (next-day re-check): ' +
         '1 inserted, 2 updated; 3 short minutes (09:16–09:18 CT); ' +
-        'largest ncp change +476000.00 at 09:35 CT; ' +
+        'largest ncp change +410000.00 at 09:35 CT; ' +
         'largest npp change -12.50 at 10:05 CT; ' +
         'some changes came without a short minute (a rollup bug, not a feed gap); ' +
         'report only; nothing written',

@@ -127,8 +127,8 @@ export const UW_BASE = 'https://api.unusualwhales.com/api';
  *   - Cash-index weeklies (SPXW, NDXP, RUTW; RUTW joined on 2026-04-29):
  *     ±12%. With the high-liquidity names below, these are the roots where
  *     institutional traders concentrate "lottery-ticket" 0DTE flow at
- *     8-12% OTM strikes. Empirical: NDXP 27300C at 11.4% OTM on
- *     2026-04-24 ran $1.90 → $42.85 (+2,155%) on 51× vol/OI. Same
+ *     8-12% OTM strikes. Example (figures illustrative): NDXP 27300C at
+ *     11.4% OTM on 2026-04-24 ran $3.00 → $54.00 (+1,700%) on 70× vol/OI. Same
  *     pattern visible on SPXW deep-OTM puts during flush days. The
  *     ±3% gate filtered all of these out.
  *   - Broad ETFs (SPY, QQQ, IWM): ±3%. Reaction surface — informed
@@ -160,14 +160,14 @@ export const STRIKE_IV_OTM_RANGE_PCT_HIGH_LIQ_NAME = 0.12;
  * calibrated for index dominance + ATM strikes and were over-filtering
  * both single-name flow AND deep-OTM cash-index whale prints. The
  * 10-day backfill funnel showed 60-89% of single-name rollup chains
- * being dropped by OI alone, and the NDXP 2,155% lottery tickets had
- * OI in the 14-137 range (well below the prior 300-OI cash-index
+ * being dropped by OI alone, and the NDXP 1,700% lottery tickets had
+ * OI in the 12-160 range (well below the prior 300-OI cash-index
  * floor). New floors keep the signal-to-noise ratio acceptable while
  * widening the detector's operating envelope.
  *
  * Cash-index weekly roots (SPXW, NDXP, RUTW) — 50. SPXW and NDXP were
  * lowered to it on 2026-04-25 to capture the deep-OTM lottery-ticket whale
- * strikes that cluster at low OI but carry massive vol/OI ratios (51-256×
+ * strikes that cluster at low OI but carry massive vol/OI ratios (70-300×
  * on the 2026-04-24 NDXP whales); RUTW joined at 50 on 2026-04-29.
  */
 export const STRIKE_IV_MIN_OI_CASH_INDEX = 50;

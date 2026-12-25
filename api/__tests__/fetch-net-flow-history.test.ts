@@ -2408,10 +2408,10 @@ describe('fetch-net-flow-history', () => {
 
     it('a day that trips emails net_flow_repair_would_write naming the date and the re-check', async () => {
       setUpDay(TODAY, AFTER_CLOSE);
-      // QQQ's previous day: a 26,700,000.00 net call premium, one label
-      // stored 476,000.00 short of it.
+      // QQQ's previous day: a 32,000,000.00 net call premium, one label
+      // stored 410,000.00 short of it.
       const big = { ...restTick(PREVIOUS, healthyIso(PREVIOUS)) };
-      big.net_call_premium = '26700000.00';
+      big.net_call_premium = '32000000.00';
       answerByTicker(PREVIOUS, { QQQ: [big] }, [
         restTick(PREVIOUS, healthyIso(PREVIOUS)),
       ]);
@@ -2419,15 +2419,15 @@ describe('fetch-net-flow-history', () => {
         async (tickers: readonly string[], startIso: string) =>
           tickers.join() === 'QQQ' &&
           startIso === netFlowSessionStartIso(PREVIOUS)
-            ? healthyWs(PREVIOUS, 2_670_000_000)
+            ? healthyWs(PREVIOUS, 3_200_000_000)
             : primedWsRead(tickers, startIso),
       );
-      const stored = healthyStored(PREVIOUS, 2_670_000_000);
+      const stored = healthyStored(PREVIOUS, 3_200_000_000);
       const first = stored[0];
       if (first == null) throw new Error('test: no stored labels');
       stored[0] = {
         ...first,
-        ncp: first.ncp == null ? 0 : first.ncp - 47_600_000,
+        ncp: first.ncp == null ? 0 : first.ncp - 41_000_000,
       };
       mockReadStored.mockImplementation(async (date: string, source: string) =>
         date === PREVIOUS && source === 'qqq_flow'
@@ -2443,7 +2443,7 @@ describe('fetch-net-flow-history', () => {
         tripped: true,
         wouldInsert: 0,
         wouldUpdate: 1,
-        largestNcp: { label: expect.any(String), cents: 47_600_000 },
+        largestNcp: { label: expect.any(String), cents: 41_000_000 },
         shortMinutes: 0,
       });
       expect(json.netFlowRepair.spy_flow.previous.tripped).toBe(false);
@@ -2457,7 +2457,7 @@ describe('fetch-net-flow-history', () => {
       expect(text).toContain(PREVIOUS);
       expect(text).toContain('next-day re-check');
       expect(text).toContain('report only; nothing written');
-      expect(text).toContain('+476000.00');
+      expect(text).toContain('+410000.00');
       // A report-only trip is not a problem: the run stays a success.
       expect(json.status).toBe('success');
       expect(json).not.toHaveProperty('message');
