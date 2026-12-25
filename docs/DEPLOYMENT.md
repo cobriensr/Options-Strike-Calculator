@@ -190,7 +190,8 @@ make -C ml test-cov   # same, failing under 70% coverage
 | `npm run test:scripts`                                   | Vitest for the `scripts/_lib` tests under `vitest.scripts.config.ts`; one file: `npm run test:scripts -- <file>`             |
 | `npm run type-check`                                     | tsc for src, api and scripts                                                                                                 |
 | `npm run lint`                                           | Type-check + ESLint                                                                                                          |
-| `npm run review`                                         | Type-check + ESLint + Prettier (write) + vite build + build-output check + Vitest coverage + coverage floors + scripts tests |
+| `npm run review`                                         | Checks the areas a change touches: type-check, ESLint, Prettier (write), build, Vitest, coverage floors, scripts tests       |
+| `npm run review -- --full`                               | The whole-repo health check: every one of those checks over the whole repo, as CI runs them                                  |
 | `npm run audit`                                          | audit-ci gate (`audit-ci.jsonc`; CI runs it in its own Security Audit job)                                                   |
 | `npm run test:e2e`                                       | Playwright E2E tests (Chromium, Firefox, WebKit)                                                                             |
 | `npm run test:e2e:ui`                                    | Playwright interactive UI mode                                                                                               |

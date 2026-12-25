@@ -99,7 +99,7 @@ New tables, columns and indexes go in `MIGRATIONS` in that file, never in `initD
 - `npm run test:run` — vitest unit tests of `src/` and `api/`. **Runs without env vars** (Neon and Schwab are mocked).
 - `npm run test:scripts` — vitest unit tests of `scripts/_lib/`, under their own config (`vitest.scripts.config.ts`). One file: `npm run test:scripts -- <file>`.
 - `npm run test:e2e` — Playwright. Auto-manages the dev server. Includes a11y suites via `@axe-core/playwright`.
-- `npm run review` — full pipeline: type-check (src, api, scripts) + eslint + `prettier --write` + `vite build` + build-output check + vitest with coverage + coverage floors + the scripts tests. Run before any commit.
+- `npm run review` — the gate for the areas a change touches: type-check (src, api, scripts) + eslint + `prettier --write` + `vite build` + build-output check + vitest with coverage + coverage floors + the scripts tests, each as far as those areas need. `npm run review -- --full` runs every check over the whole repo. Run it before a commit of code or config. A commit of only Python, docs or `.github` files needs no seal; the `guarded` files (`.github/workflows/ci.yml`, `scripts/README.md` and a few more) are the exception.
 
 ## Pitfalls
 

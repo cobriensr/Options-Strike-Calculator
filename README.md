@@ -52,7 +52,8 @@ An owner-only AI analyze endpoint reads up to 2 Periscope screenshots (gamma and
 ## Tests
 
 ```bash
-npm run review        # type-check + eslint + prettier --write + build + build-output check + vitest --coverage + coverage floors + scripts tests
+npm run review        # the checks for the areas a change touches: type-check, eslint, prettier --write, build, vitest, coverage floors, scripts tests
+npm run review -- --full  # every check over the whole repo
 npm run test:run      # vitest unit tests for src/ and api/ (no env vars required)
 npm run test:scripts  # vitest unit tests for scripts/_lib (vitest.scripts.config.ts)
 npm run test:e2e      # Playwright e2e + a11y across chromium/firefox/webkit
