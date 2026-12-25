@@ -867,6 +867,11 @@ def _add_notes(target: BaseException, headline: str, failure: BaseException) -> 
         target.add_note(str(failure))
 
 
+def _is_clean_exit(error: BaseException) -> bool:
+    """Whether `error` is `sys.exit()`, `sys.exit(None)` or `sys.exit(0)`."""
+    return isinstance(error, SystemExit) and (error.code is None or error.code == 0)
+
+
 def _report(error: BaseException | None, problems: list[tuple[str, Exception]]) -> None:
     """Surface what went wrong after the study's own work.
 
@@ -874,12 +879,24 @@ def _report(error: BaseException | None, problems: list[tuple[str, Exception]]) 
     carries a note for each problem. With none, the first problem is raised,
     carrying notes for the rest. Each problem is a note's first line and the
     failure behind it.
+
+    A clean exit (`SystemExit` with code 0 or None) is a body that did not fail,
+    so it counts as no exception here: Python prints no note of a `SystemExit`,
+    so a problem that stayed a note on one would be seen by nobody and the
+    process would exit 0. A `SystemExit` with any other code stays the exception
+    that propagates, because its status is the study's, and each headline is also
+    printed to stderr (Python prints no note of a `SystemExit` either). The
+    headlines already start with `research-ledger: `, so they are not passed
+    through `_say`. A stderr that fails does not replace the exit.
     """
     if not problems:
         return
-    if error is not None:
+    if error is not None and not _is_clean_exit(error):
         for headline, failure in problems:
             _add_notes(error, headline, failure)
+            if isinstance(error, SystemExit):
+                with suppress(OSError):
+                    print(headline, file=sys.stderr)
         return
     (_, raised), *rest = problems
     for headline, failure in rest:
@@ -1218,7 +1235,7 @@ class Run:
         if error is None:
             return "ok", None
         if isinstance(error, SystemExit):
-            if error.code is None or error.code == 0:
+            if _is_clean_exit(error):
                 return "ok", None
             return "error", ("SystemExit", str(error.code))
         if isinstance(error, KeyboardInterrupt):
@@ -1345,9 +1362,10 @@ class Run:
         A file that fails to upload stops the uploads and ends the run `error`;
         finish.json is still written and lists the files that landed. A finish.json
         write that fails leaves the run `running`, then `abandoned`. Each problem
-        is raised if the body returned (the first one, with notes for the others),
-        and is a note on the body's exception if the body raised, with a second
-        note carrying the reason when the helper itself refused. An `OSError`
+        is raised if the body returned or ended in a clean `sys.exit(0)` (the
+        first one, with notes for the others), and is a note on the body's
+        exception if the body raised, with a second note carrying the reason when
+        the helper itself refused (see `_report`). An `OSError`
         from the finished line, printed after the record is complete, is one more
         such problem.
 
@@ -1632,8 +1650,8 @@ def research_run(
     `lock_verified: false` and a warning goes to stderr. When the body ends, in
     whatever way, the run's files are uploaded and `finish.json` is written, and
     then the body's exception, if any, is raised again. If that write fails the
-    body's exception still propagates, with a note; a clean body raises the
-    failure instead.
+    body's exception still propagates, with a note; a clean body, a
+    `sys.exit(0)` included, raises the failure instead.
 
     Inside the nightly parent's child process (`PARENT_RUN_ENV` holds the
     parent's run id) nothing is recorded: see `_child_run`. Only the nightly

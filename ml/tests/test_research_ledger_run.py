@@ -3915,19 +3915,113 @@ def test_an_upload_failure_keeps_the_study_exception_with_notes(
     assert [item["name"] for item in finish["attachments"]] == ["a.md"]
 
 
-def test_an_upload_failure_after_a_clean_exit_zero_names_the_upload(fake, roots):
+@pytest.mark.parametrize("code", [0, None], ids=["SystemExit(0)", "SystemExit(None)"])
+def test_an_upload_failure_after_a_clean_exit_raises_the_upload_failure(
+    fake, roots, code
+):
+    """A body that ended with `sys.exit(0)` did not fail, so a record that went
+    wrong is raised, as for a body that returned: Python prints no note of a
+    `SystemExit`, so the notes of the old behaviour were seen by nobody."""
     first, second, _ = three_reports(roots)
     fail_upload(fake, "b.md")
+
+    with pytest.raises(LedgerUnavailable, match=UPLOAD_ERROR) as raised:
+        with run_block() as run:
+            run.attach(first)
+            run.attach(second)
+            raise SystemExit(code)
+
+    assert getattr(raised.value, "__notes__", []) == []
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "LedgerUnavailable"
+    assert current_mode() is None
+
+
+@pytest.mark.parametrize("code", [0, None], ids=["SystemExit(0)", "SystemExit(None)"])
+def test_a_finish_write_failure_after_a_clean_exit_raises_unavailable(
+    fake, capsys, code
+):
+    """`finish.json` failing after `sys.exit(0)` must not leave the process exit 0."""
+    fake.fail_next(
+        "put_object", client_error(500, "InternalError", "PutObject"), key=FINISH_KEY
+    )
+
+    with pytest.raises(LedgerUnavailable, match="finish.json"):
+        with run_block():
+            raise SystemExit(code)
+
+    assert set(sole_run(fake)[1]) == {"start"}
+    assert "finished" not in capsys.readouterr().err
+    assert current_mode() is None
+
+
+def test_a_finish_write_failure_after_a_clean_exit_keeps_the_other_problems_as_notes(
+    fake, roots
+):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+    fake.fail_next(
+        "put_object", client_error(500, "InternalError", "PutObject"), key=FINISH_KEY
+    )
+
+    with pytest.raises(LedgerUnavailable, match="finish.json") as raised:
+        with run_block() as run:
+            run.attach(first)
+            run.attach(second)
+            raise SystemExit(0)
+
+    assert raised.value.__notes__[0] == UPLOAD_NOTE.format(name="LedgerUnavailable")
+    assert re.fullmatch(UPLOAD_ERROR, raised.value.__notes__[1])
+
+
+def test_a_finish_write_failure_after_a_failing_exit_prints_its_headline(fake, capsys):
+    """Python prints nothing for a `SystemExit`, so a failing exit's notes would be
+    invisible: the headline goes to stderr, and the exit status stays the study's."""
+    fake.fail_next(
+        "put_object", client_error(500, "InternalError", "PutObject"), key=FINISH_KEY
+    )
+
+    with pytest.raises(SystemExit) as raised, run_block():
+        raise SystemExit(1)
+
+    assert raised.value.code == 1
+    headline = FINISH_NOTE.format(name="LedgerUnavailable")
+    assert headline in capsys.readouterr().err.splitlines()
+    assert raised.value.__notes__[0] == headline  # a caller that reads notes
+    assert current_mode() is None
+
+
+def test_every_headline_of_a_failing_exit_is_printed_and_a_failing_stderr_is_ignored(
+    fake, roots, monkeypatch
+):
+    first, second, _ = three_reports(roots)
+    fail_upload(fake, "b.md")
+    monkeypatch.setattr(
+        sys, "stderr", _StderrFailingOn("not stored", OSError("stderr is closed"))
+    )
 
     with pytest.raises(SystemExit) as raised, run_block() as run:
         run.attach(first)
         run.attach(second)
-        raise SystemExit(0)
+        raise SystemExit(3)
 
-    assert re.fullmatch(UPLOAD_ERROR, raised.value.__notes__[1])
-    finish = finish_of(fake)
-    assert finish["status"] == "error"
-    assert finish["error"]["type"] == "LedgerUnavailable"
+    assert raised.value.code == 3  # the exit is not replaced by the print's OSError
+    assert raised.value.__notes__[0] == UPLOAD_NOTE.format(name="LedgerUnavailable")
+
+
+def test_a_study_error_other_than_an_exit_gets_its_headlines_as_notes_only(
+    fake, capsys
+):
+    """Only a `SystemExit` is silent in Python; another exception prints its own notes."""
+    fake.fail_next(
+        "put_object", client_error(500, "InternalError", "PutObject"), key=FINISH_KEY
+    )
+
+    with pytest.raises(ValueError), run_block():
+        raise ValueError("boom")
+
+    assert "finish.json was not written" not in capsys.readouterr().err
 
 
 def test_an_upload_failure_never_replaces_a_cause_marked_earlier(fake, roots):
@@ -4382,6 +4476,35 @@ def test_a_summary_that_cannot_be_written_is_raised_after_a_clean_body(
 
     assert getattr(raised.value, "__notes__", []) == []
     assert current_mode() is None
+
+
+def test_a_summary_that_cannot_be_written_is_raised_after_a_clean_exit(
+    monkeypatch, tmp_path
+):
+    """`sys.exit(0)` is a clean body: the parent must not see an exit 0 with no summary."""
+    child_env(monkeypatch, tmp_path / "no-such-folder" / "ledger-child.json")
+
+    with pytest.raises(FileNotFoundError), run_block():
+        raise SystemExit(0)
+
+    assert current_mode() is None
+
+
+def test_a_summary_that_cannot_be_written_after_a_failing_exit_keeps_the_exit(
+    monkeypatch, tmp_path, capsys
+):
+    child_env(monkeypatch, tmp_path / "no-such-folder" / "ledger-child.json")
+
+    with pytest.raises(SystemExit) as raised, run_block():
+        raise SystemExit(2)
+
+    assert raised.value.code == 2
+    headline = (
+        "research-ledger: the child summary could not be written "
+        "(FileNotFoundError); the parent will not see this run's variants"
+    )
+    assert raised.value.__notes__ == [headline]
+    assert headline in capsys.readouterr().err.splitlines()
 
 
 def test_a_summary_that_cannot_be_written_is_noted_on_the_study_exception(
