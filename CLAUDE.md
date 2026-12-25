@@ -141,7 +141,7 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 - A commit of only Python, docs or `.github` files needs no seal. The exceptions are the `guarded` files a test reads: `.github/workflows/ci.yml`, `scripts/README.md` and a few more (`AREA_PATTERNS` in `gate-plan.mjs`).
 - CI runs the full gate on every push to `main`, and Vercel holds a build off production until CI's Deploy Gate passes.
 - Hooks need `git config core.hooksPath .githooks` once per clone. The push scan needs three more `git config` lines and a `git hook list pre-push` check, also once per clone: `scripts/README.md`, "Push scan setup". Pre-commit warns while they're missing. Every push runs the push scan as `origin/main` holds it: change it only through a pushed commit.
-- One gate runs at a time across every worktree and session, so yours may wait its turn. If it gives up after 120 min, tell the owner; never stop another session's process.
+- One gate runs at a time across every worktree and session, in the order they queued, so yours may wait its turn. If it gives up after 120 min, tell the owner; never stop another session's process.
 
 **CPU load (owner rule).** The owner works on this machine while sessions and subagents run.
 

@@ -128,7 +128,7 @@ npm run review
 
 Its last stage, `node scripts/review-gate.mjs seal`, records the working tree the review passed on. `.githooks/pre-commit` then blocks a Claude Code commit whose staged files differ from that tree. So any edit after the run, even a one-line fix, needs another `npm run review` before the work can be committed.
 
-The gate can wait its turn behind another session's gate. If it runs in the background, bound your poll at about 200 min, which is the 120-min wait cap plus the 75-min hold cap. While its log's last line starts with `review-gate: waiting for the gate`, poll every 3 min. A run that ends with `review-gate: gave up after waiting` or `review-gate: the chain hit the` hit a cap; it isn't a code failure, so report it to the owner as it is.
+The gate can wait its turn behind another session's gate, and the gates take their turns in the order they queued. Its waiting line ends `; place k of n in line` once the holder has ranked it. If it runs in the background, bound your poll at about 200 min, which is the 120-min wait cap plus the 75-min hold cap. While its log's last line starts with `review-gate: waiting for the gate`, poll every 3 min. Don't stop a queued gate and start it again: a stopped gate loses its place, and the new one queues at the back. A run that ends with `review-gate: gave up after waiting` or `review-gate: the chain hit the` hit a cap; it isn't a code failure, so report it to the owner as it is.
 
 ## Output format
 

@@ -91,7 +91,7 @@ EOF
 ## Long commands
 
 - The harness moves any command past about 180 s into the background. Poll its output file every 30 s in a bounded loop. Why: a completion notice may not come.
-- Bound a gate's poll loop at about 200 min. `npm run review` can wait its turn behind another session's gate, for up to the 120-min wait cap, and then run for up to the 75-min hold cap. While the log's last line starts with `review-gate: waiting for the gate`, poll every 3 min instead of 30 s (owner decision, 2026-11-22). Bound any other command at about 20 min.
+- Bound a gate's poll loop at about 200 min. `npm run review` can wait its turn behind another session's gate, for up to the 120-min wait cap, and then run for up to the 75-min hold cap. The gates take their turns in the order they queued, and the waiting line ends `; place k of n in line` once the holder has ranked yours. While the log's last line starts with `review-gate: waiting for the gate`, poll every 3 min instead of 30 s (owner decision, 2026-11-22). Don't stop a queued gate and start it again: a stopped gate loses its place, and the new one queues at the back. Bound any other command at about 20 min.
 - Never end a turn while a command still runs. The main session can't see unfinished work.
 
 ## CPU load

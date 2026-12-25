@@ -2,6 +2,8 @@
 
 **Status:** APPROVED by the owner on 2026-12-23 at 19:07 CT: option 1, with every open question at its default (see "Decisions"). After two spec reviews, the most allowed. Not built.
 
+**First-come order:** the lane pipe gets the order that `2026-12-23-gate-first-come-design.md` builds, through `acquireGateLock`, which serves the main and lane pipes alike. The holder's `holdCapMin` (Design 5) joins `queue` in the holder line. "Facts" below (code read 12-23) describes the race that order replaces.
+
 ## Goal
 
 Let a review gate whose plan is tiny run at once, beside a full gate, without bringing back the CPU overload that the machine-wide lock was built to stop.
