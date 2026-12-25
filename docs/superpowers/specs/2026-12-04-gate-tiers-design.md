@@ -207,7 +207,7 @@ A new builtin-only module, `scripts/_lib/gate-plan.mjs`, turns the changed paths
 | coverage floor | whole repo | the changed coverage-included files (section 3) | — | — | — |
 | seal | yes, `full` | yes, areas listed | yes, areas listed | yes, areas listed | none needed (section 4) |
 
-- **`scripts` runs every `scripts/_lib` test, all 115 files including the 29 spawn tests among them, with no graph.** Their spawned-entry edges are exactly what a graph misses. The test-speed spec measured the spawn project at about 2 minutes.
+- **`scripts` runs every `scripts/_lib` test, the spawn tests among them, with no graph.** The files are the ones `SCRIPTS_TEST_INCLUDE` matches, and the spawn tests are the entries of `SCRIPTS_SPAWN_TEST_FILES`, both in `vitest.scripts.config.ts`. On 2026-12-24 that was 168 files, 39 of them spawn tests; the lists grow with the tests, so count them there. Their spawned-entry edges are exactly what a graph misses. The test-speed spec measured the spawn project at about 2 minutes.
 - **`app` also runs tsc on `tsconfig.scripts.json`,** because scripts import `api/` code. Its selection includes the `scripts/_lib` tests that import or read `app` files (section 3).
 - **`guarded`** runs only the tests that read the files that changed: `api/__tests__/fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-score.parity`, `cron-schedules` (for the docs file), and `scripts/_lib/nightly-push-window`. It runs locally (owner decision 1).
 - **Lint and Prettier run over the whole repo, cached.** A warm cache makes unchanged files nearly free, and one command is simpler than per-area globs.
