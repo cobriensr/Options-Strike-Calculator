@@ -16,6 +16,11 @@
  * so the gates take their turns in the order they queued. Spec:
  * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 1–5.
  *
+ * Each worktree has a pipe of its own as well (takeWorktreeLock), which a gate
+ * takes before it plans or queues: a second gate in that worktree is refused
+ * at once, never queued. Spec:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 6.
+ *
  * Node builtins only: .githooks/pre-commit loads scripts/review-gate.mjs in
  * worktrees that have no node_modules.
  */
@@ -112,37 +117,81 @@ const MINUTE_MS = 60_000;
  *   print, with `; place k of n in line` at its end while a place is known.
  */
 
+/** The worktree lock's name starts with this (worktreePipeName). */
+export const WORKTREE_PIPE_PREFIX = 'strike-calc-review-gate-wt-';
+
 /**
- * The lock's name. `rawCommonDir` is what `git rev-parse --git-common-dir`
- * printed in `cwd`: `.git` in the main checkout, `../.git` in a subfolder of
- * it, an absolute path in a linked worktree. All three resolve to one real
- * directory, so every worktree of the repo gets the same name. Throws (ENOENT)
- * when that directory does not exist.
+ * The first words of the refusal a gate gets in a worktree whose pipe another
+ * gate holds (takeWorktreeLock).
+ */
+export const WORKTREE_BUSY = 'review-gate: another gate holds this worktree';
+
+/**
+ * A pipe name: `prefix` and the first 12 hex of the sha1 of the real path of
+ * `rawDir` (resolved from `cwd`), as the platform spells a pipe. Throws
+ * (ENOENT) when that directory does not exist.
  *
  * A pipe path on Windows, a Linux abstract socket (the leading NUL): neither
  * leaves a file behind to go stale. Any other platform throws, so a gate there
  * fails at once and says why, not after two hours of listens that cannot work.
  *
- * @param {string} rawCommonDir
+ * @param {string} prefix
+ * @param {string} rawDir
  * @param {string} cwd
  * @returns {string}
  */
-export function gatePipeName(rawCommonDir, cwd) {
+function pipeNameFor(prefix, rawDir, cwd) {
   const windows = process.platform === 'win32';
   if (!windows && process.platform !== 'linux') {
     throw new Error(
       `review-gate: the gate lock supports Windows and Linux, not ${process.platform}`,
     );
   }
-  const real = realpathSync.native(path.resolve(cwd, rawCommonDir));
+  const real = realpathSync.native(path.resolve(cwd, rawDir));
   // realpath already returns the on-disk case on Windows, which does not tell
   // `C:` from `c:`; lowercasing too keeps the name from depending on that.
   const key = windows ? real.toLowerCase() : real;
   // A name, not a secret: sha1 is only a short stable spelling of the path.
   // eslint-disable-next-line sonarjs/hashing
   const id = createHash('sha1').update(key).digest('hex').slice(0, 12);
-  const name = `strike-calc-review-gate-${id}`;
+  const name = `${prefix}${id}`;
   return windows ? `\\\\.\\pipe\\${name}` : `\0${name}`;
+}
+
+/**
+ * The lock's name. `rawCommonDir` is what `git rev-parse --git-common-dir`
+ * printed in `cwd`: `.git` in the main checkout, `../.git` in a subfolder of
+ * it, an absolute path in a linked worktree. All three resolve to one real
+ * directory, so every worktree of the repo gets the same name. Throws (ENOENT)
+ * when that directory does not exist, and on a platform with no pipe name
+ * (pipeNameFor).
+ *
+ * @param {string} rawCommonDir
+ * @param {string} cwd
+ * @returns {string}
+ */
+export function gatePipeName(rawCommonDir, cwd) {
+  return pipeNameFor('strike-calc-review-gate-', rawCommonDir, cwd);
+}
+
+/**
+ * The worktree lock's name. `rawGitDir` is what `git rev-parse
+ * --absolute-git-dir` printed in `cwd`: the worktree's own admin directory,
+ * the same from any folder of that worktree and different in every other one.
+ * It is made as gatePipeName makes its own, so a gate started from `f:` and
+ * one from `F:` get one name.
+ *
+ * The prefix is its own. In a main checkout (or any lone clone) the git dir
+ * and the common dir are one folder, and on gatePipeName's prefix this would
+ * be the main lock's name: the gate would hold it as its worktree pipe, then
+ * wait on itself for the main lock.
+ *
+ * @param {string} rawGitDir
+ * @param {string} cwd
+ * @returns {string}
+ */
+export function worktreePipeName(rawGitDir, cwd) {
+  return pipeNameFor(WORKTREE_PIPE_PREFIX, rawGitDir, cwd);
 }
 
 /** The pipe name as a log line can show it (the abstract form starts with NUL). */
@@ -679,6 +728,161 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
 
     fallbackTimer = setInterval(tryListen, FALLBACK_MS);
     capTimer = setTimeout(onCap, WAIT_CAP_MS);
+    tryListen();
+  });
+}
+
+/** `HH:MM` on a 24-hour clock in Chicago, as the refusal names a start. */
+const CENTRAL_CLOCK = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Chicago',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+/**
+ * `pid 7, since 15:07 CT`, or `an unknown holder` for a holder that did not
+ * say who it is or whose start no clock can show (JSON lets a line say
+ * `1e16`, past the last date there is).
+ *
+ * @param {GateHolder | null} holder
+ * @returns {string}
+ */
+function describeWorktreeHolder(holder) {
+  if (holder === null || Number.isNaN(new Date(holder.startedAt).getTime())) {
+    return 'an unknown holder';
+  }
+  return `pid ${holder.pid}, since ${CENTRAL_CLOCK.format(holder.startedAt)} CT`;
+}
+
+/**
+ * The refusal for a worktree whose pipe `holder` holds.
+ *
+ * @param {GateHolder | null} holder
+ * @returns {string}
+ */
+function worktreeBusy(holder) {
+  return (
+    `${WORKTREE_BUSY} (${describeWorktreeHolder(holder)}, queued or running); ` +
+    'let it finish, then run npm run review again'
+  );
+}
+
+/**
+ * Take this worktree's lock, or be refused at once: a second gate in a
+ * worktree whose pipe another gate holds, running or still queued, does not
+ * wait. Spec: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md,
+ * Design 6. The gate takes it before it plans or queues for a lane, so a
+ * refused gate has touched nothing of the running gate's: no marker, plan
+ * record, `coverage/` or `.cache/`.
+ *
+ * Resolves to `{ release }` once this process listens on `pipeName`, which
+ * then serves the same holder line as the main lock (`hold`). On EADDRINUSE it
+ * connects and reads the holder's first line as acquireGateLock does (utf8,
+ * joined until `\n`, no longer than MAX_LINE_LENGTH), and rejects with the
+ * refusal, `WORKTREE_BUSY (pid <pid>, since <HH:MM> CT, queued or running)`
+ * and what to do. A line that is not a holder's, runs past MAX_LINE_LENGTH or
+ * does not come within HANDSHAKE_MS names an unknown holder.
+ *
+ * The blip: after EADDRINUSE, a connect that is refused (ENOENT,
+ * ECONNREFUSED), or a holder that hangs up before its line, is the moment a
+ * name is still listed after its holder went. The `listen` is tried again
+ * after RETRY_MS. The REFUSALS_BEFORE_ANNOUNCING-th blip in a row (the
+ * third) refuses, naming an unknown holder, so the `listen` runs at most that
+ * many times.
+ *
+ * The lock rules (R6):
+ *
+ * - No renew and no TTL. The OS ties the name to this process: it is held for
+ *   as long as the process lives and has not released, and a process that dies
+ *   in any way frees it at once. The caller releases it when its run ends, not
+ *   at process exit, so a process that lingers does not refuse the next gate.
+ * - It never waits for the holder. The longest it takes is the blips' two
+ *   RETRY_MS pauses plus a HANDSHAKE_MS per connect, a few seconds at most.
+ * - It fails closed. It resolves only after a successful `listen`. A listen
+ *   error other than EADDRINUSE, or a connect error other than a refusal,
+ *   rejects at once with `cannot take the worktree lock <name>: <code>`;
+ *   nothing is ever read as "free" without a `listen` that said so.
+ * - The caller must exit non-zero on a rejection and must never run its chain
+ *   without the lock.
+ *
+ * @param {{ pipeName: string, holder: { worktree: string } }} options
+ *   `holder.worktree` is what this process tells a gate it refuses.
+ * @returns {Promise<{ release: () => Promise<void> }>}
+ */
+export function takeWorktreeLock({ pipeName, holder }) {
+  return new Promise((resolve, reject) => {
+    /** Blips in a row; any other outcome settles the call. */
+    let blips = 0;
+
+    const refuse = (message) => reject(new Error(message));
+    const cannot = (err) =>
+      refuse(
+        `review-gate: cannot take the worktree lock ${shown(pipeName)}: ${codeOf(err)}`,
+      );
+
+    function blip() {
+      blips += 1;
+      if (blips >= REFUSALS_BEFORE_ANNOUNCING) refuse(worktreeBusy(null));
+      else setTimeout(tryListen, RETRY_MS);
+    }
+
+    function tryListen() {
+      const server = net.createServer();
+      const onError = (err) => {
+        if (err?.code === 'EADDRINUSE') readHolder();
+        else cannot(err);
+      };
+      server.once('error', onError);
+      server.listen(pipeName, () => {
+        server.removeListener('error', onError);
+        resolve(hold(server, pipeName, holder));
+      });
+    }
+
+    /** Connect to the holder and settle on what it says, or a blip. */
+    function readHolder() {
+      let connected = false;
+      let finished = false;
+      let text = '';
+      const socket = net.connect(pipeName);
+      socket.setEncoding('utf8');
+      /** Settle this connection once: stop it, then do `then`. */
+      const finish = (then) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(handshakeTimer);
+        socket.destroy();
+        then();
+      };
+      // From the connect, as acquireGateLock counts it: a connect that hangs
+      // is bounded too.
+      const handshakeTimer = setTimeout(
+        () => finish(() => refuse(worktreeBusy(null))),
+        HANDSHAKE_MS,
+      );
+      socket.once('connect', () => {
+        connected = true;
+      });
+      socket.on('data', (chunk) => {
+        text += chunk;
+        const end = text.indexOf('\n');
+        if (end === -1 && text.length <= MAX_LINE_LENGTH) return;
+        // A line, or text longer than any line of ours: not ours.
+        const parsed = end === -1 ? null : parseHolder(text.slice(0, end));
+        finish(() => refuse(worktreeBusy(parsed?.holder ?? null)));
+      });
+      socket.on('error', (err) => {
+        // Connected, then failed: a hang-up, which the close below settles.
+        if (connected) return;
+        const code = codeOf(err);
+        if (code === 'ENOENT' || code === 'ECONNREFUSED') finish(blip);
+        else finish(() => cannot(err));
+      });
+      // Gone before its line: the holder hung up.
+      socket.on('close', () => finish(blip));
+    }
+
     tryListen();
   });
 }

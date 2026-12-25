@@ -3,9 +3,11 @@
 /**
  * Tests for the machine-wide review-gate lock (gate-lock.mjs): one named pipe
  * the OS holds, so only one `npm run review` runs at a time across every
- * worktree of this repo, given to waiting gates in the order they queued.
- * Specs: docs/superpowers/specs/gate-lock-2026-11-21.md and
- * docs/superpowers/specs/2026-12-23-gate-first-come-design.md.
+ * worktree of this repo, given to waiting gates in the order they queued. And
+ * for the worktree lock beside it, a pipe per worktree that a second gate there
+ * is refused on at once. Specs: docs/superpowers/specs/gate-lock-2026-11-21.md,
+ * docs/superpowers/specs/2026-12-23-gate-first-come-design.md and
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 6).
  *
  * Every lock test takes its own pipe name (a fresh scratch directory), so the
  * tests never meet and never touch the real gate's pipe. Real pipes and real
@@ -32,8 +34,12 @@ import {
   REFUSALS_BEFORE_ANNOUNCING,
   RETRY_MS,
   WAIT_CAP_MS,
+  WORKTREE_BUSY,
+  WORKTREE_PIPE_PREFIX,
   acquireGateLock,
   gatePipeName,
+  takeWorktreeLock,
+  worktreePipeName,
 } from './gate-lock.mjs';
 import { holderArgv } from './gate-lock.fixtures.mjs';
 import {
@@ -748,6 +754,82 @@ describe('gatePipeName', { timeout: TEST_TIMEOUT }, () => {
     pretendPlatform('darwin');
     expect(() => gatePipeName('.git', repo)).toThrow(
       /supports Windows and Linux, not darwin/,
+    );
+  });
+});
+
+describe('worktreePipeName', { timeout: TEST_TIMEOUT }, () => {
+  /** The worktree pipe for `cwd`, from what git prints there, as `run` asks. */
+  const nameIn = (cwd) =>
+    worktreePipeName(git(cwd, 'rev-parse', '--absolute-git-dir'), cwd);
+
+  // Real git, several spawns: the git fixtures' ceiling, as gatePipeName's.
+  it(
+    'is the same from the worktree root and from a subfolder, and differs in another worktree',
+    { timeout: FIXTURE_TIMEOUT },
+    () => {
+      const main = makeTempDir('gate-lock-wt-main-');
+      git(main, 'init', '-q', '-b', 'main');
+      git(main, 'commit', '-q', '--allow-empty', '-m', 'base');
+      const linked = path.join(makeTempDir('gate-lock-wt-linked-'), 'wt');
+      git(main, 'worktree', 'add', '-q', linked, '-b', 'feature');
+      for (const root of [main, linked]) mkdirSync(path.join(root, 'sub'));
+
+      expect(nameIn(path.join(main, 'sub'))).toBe(nameIn(main));
+      expect(nameIn(path.join(linked, 'sub'))).toBe(nameIn(linked));
+      expect(nameIn(linked)).not.toBe(nameIn(main));
+    },
+  );
+
+  it(
+    'differs from gatePipeName in a lone checkout, where the git dir and the common dir are one folder',
+    { timeout: FIXTURE_TIMEOUT },
+    () => {
+      const lone = makeTempDir('gate-lock-wt-lone-');
+      git(lone, 'init', '-q', '-b', 'main');
+      const gitDir = git(lone, 'rev-parse', '--absolute-git-dir');
+      const commonDir = git(lone, 'rev-parse', '--git-common-dir');
+      const real = (raw) => realpathSync.native(path.resolve(lone, raw));
+      expect(real(gitDir)).toBe(real(commonDir));
+
+      const worktreeName = worktreePipeName(gitDir, lone);
+      const mainName = gatePipeName(commonDir, lone);
+
+      // Only the prefix keeps them apart: on one name, this gate would hold
+      // the worktree pipe and then wait on itself for the main lock.
+      expect(worktreeName).not.toBe(mainName);
+      expect(worktreeName.slice(-12)).toBe(mainName.slice(-12));
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
+    'is the same from f: and F: working directories',
+    () => {
+      const repo = makeTempDir('gate-lock-wt-drive-');
+      const gitDir = path.join(repo, '.git');
+      mkdirSync(gitDir);
+      const lower = (p) => p[0].toLowerCase() + p.slice(1);
+      const upper = (p) => p[0].toUpperCase() + p.slice(1);
+
+      expect(lower(repo)).not.toBe(upper(repo));
+      expect(worktreePipeName(lower(gitDir), lower(repo))).toBe(
+        worktreePipeName(upper(gitDir), upper(repo)),
+      );
+    },
+  );
+
+  it('starts with strike-calc-review-gate-wt- and has the platform form', () => {
+    const repo = makeTempDir('gate-lock-wt-form-');
+    mkdirSync(path.join(repo, '.git'));
+
+    expect(WORKTREE_PIPE_PREFIX).toBe('strike-calc-review-gate-wt-');
+    pretendPlatform('win32');
+    expect(worktreePipeName('.git', repo)).toMatch(
+      /^\\\\\.\\pipe\\strike-calc-review-gate-wt-[0-9a-f]{12}$/,
+    );
+    pretendPlatform('linux');
+    expect(worktreePipeName('.git', repo)).toMatch(
+      /^\0strike-calc-review-gate-wt-[0-9a-f]{12}$/,
     );
   });
 });
@@ -2637,5 +2719,240 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
     // The listen succeeded after the caller was told "no": it must not keep
     // the name, or every later gate would queue behind a lock nobody has.
     expect(server.listening).toBe(false);
+  });
+});
+
+describe('takeWorktreeLock', { timeout: TEST_TIMEOUT }, () => {
+  /** A holder's start, 21:07 UTC: 15:07 in Chicago, which is on CST then. */
+  const STARTED = Date.UTC(2026, 11, 25, 21, 7);
+
+  /** The refusal, for the holder as `who` names it. */
+  const busy = (who) =>
+    `${WORKTREE_BUSY} (${who}, queued or running); let it finish, then run npm run review again`;
+
+  /**
+   * takeWorktreeLock for `worktree` on `pipeName`, its lock released after the
+   * test, and the promise marked for isSettled.
+   */
+  function takeWorktree(pipeName, worktree) {
+    let lock = null;
+    const taking = takeWorktreeLock({ pipeName, holder: { worktree } });
+    taking.then(
+      (won) => {
+        lock = won;
+        settled.add(taking);
+      },
+      () => settled.add(taking),
+    );
+    cleanups.push(async () => {
+      if (lock !== null) await release(lock);
+    });
+    return taking;
+  }
+
+  /** The message `taking` rejects with; fails, naming it, if it never does. */
+  async function refusal(taking) {
+    const outcome = await soon(
+      taking.then(
+        () => null,
+        (error) => error,
+      ),
+      'the worktree lock to refuse',
+    );
+    expect(outcome).toBeInstanceOf(Error);
+    return outcome.message;
+  }
+
+  it('resolves on a free name and serves the holder line, then frees the name on release', async () => {
+    const pipe = uniquePipe();
+
+    const lock = await soon(takeWorktree(pipe, 'wt-A'), 'the worktree lock');
+
+    expect(await readHolderLine(pipe)).toEqual({
+      pid: process.pid,
+      worktree: 'wt-A',
+      startedAt: T0,
+      queue: 1,
+    });
+    await release(lock);
+    // The next gate in this worktree takes it.
+    await handover(takeWorktree(pipe, 'wt-A'));
+    expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
+  });
+
+  it('refuses at once when another process holds the name, naming its pid and since when', async () => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe, (socket) =>
+      socket.write(holderLine({ startedAt: STARTED, queue: 1 })),
+    );
+    const listens = spyOnListens();
+
+    const message = await refusal(takeWorktree(pipe, 'wt-B'));
+
+    expect(message).toBe(busy('pid 4321, since 15:07 CT'));
+    // No wait and no retry: one listen, the clock never moved, and nothing is
+    // left to fire.
+    expect(listens).toEqual([T0]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('reads a holder line that arrives in two writes', async () => {
+    const pipe = uniquePipe();
+    const line = holderLine({ startedAt: STARTED, queue: 1 });
+    const cut = line.indexOf('"worktree"');
+    await fakeHolder(pipe, (socket) => {
+      socket.write(line.slice(0, cut));
+      realSetTimeout(() => socket.write(line.slice(cut)), 50);
+    });
+
+    const message = await refusal(takeWorktree(pipe, 'wt-B'));
+
+    expect(message).toBe(busy('pid 4321, since 15:07 CT'));
+  });
+
+  it.each([
+    ['is not a holder line', 'hello\n'],
+    [
+      'has a start time no clock can show',
+      holderLine({ startedAt: 1e16, queue: 1 }),
+    ],
+    ['runs past MAX_LINE_LENGTH', 'x'.repeat(MAX_LINE_LENGTH + 1)],
+  ])(
+    'refuses, naming an unknown holder, for a line that %s',
+    async (_what, payload) => {
+      const pipe = uniquePipe();
+      await fakeHolder(pipe, (socket) => socket.write(payload));
+
+      // At once: the clock never moves, so the handshake wait cannot be what
+      // ends it.
+      const message = await refusal(takeWorktree(pipe, 'wt-B'));
+
+      expect(message).toBe(busy('an unknown holder'));
+    },
+  );
+
+  it('refuses, naming an unknown holder, when the holder says nothing for HANDSHAKE_MS', async () => {
+    const pipe = uniquePipe();
+    const squatter = await fakeHolder(pipe);
+    const taking = takeWorktree(pipe, 'wt-B');
+    await squatter.connections.reach(1);
+
+    vi.advanceTimersByTime(HANDSHAKE_MS - 1);
+    await realSleep(100);
+    expect(isSettled(taking)).toBe(false);
+    vi.advanceTimersByTime(1);
+
+    expect(await refusal(taking)).toBe(busy('an unknown holder'));
+  });
+
+  it('tries the listen again after a refused connect, and takes the name when it frees', async () => {
+    const connects = spyOnConnect();
+    // The name is listed as taken, but nothing is there to answer: the holder
+    // has just gone.
+    const listen = vi
+      .spyOn(net.Server.prototype, 'listen')
+      .mockImplementationOnce(inUse);
+    const pipe = uniquePipe();
+
+    const taking = takeWorktree(pipe, 'wt-A');
+    await connects.made.reach(1);
+    await closed(connects.sockets[0]);
+
+    // The retry waits RETRY_MS, to the millisecond.
+    vi.advanceTimersByTime(RETRY_MS - 1);
+    await realSleep(100);
+    expect(isSettled(taking)).toBe(false);
+    vi.advanceTimersByTime(1);
+    await soon(taking, 'the retry to take the name');
+
+    expect(listen).toHaveBeenCalledTimes(2);
+    expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
+  });
+
+  it('tries the listen again when the holder hangs up before its line', async () => {
+    const pipe = uniquePipe();
+    const squatter = await fakeHolder(pipe, (socket) => socket.end());
+    const listens = spyOnListens();
+
+    const taking = takeWorktree(pipe, 'wt-A');
+    await squatter.connections.reach(1);
+    await turn();
+    expect(isSettled(taking)).toBe(false);
+    // The name frees, and the retry takes it.
+    await squatter.close();
+    await handover(taking);
+
+    expect(listens.length).toBeGreaterThanOrEqual(2);
+    expect(squatter.connections.count).toBe(1);
+    expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
+  });
+
+  it('refuses, naming an unknown holder, on the third blip in a row', async () => {
+    const connects = spyOnConnect();
+    // Every listen finds the name taken, and every connect finds nothing.
+    const listen = vi
+      .spyOn(net.Server.prototype, 'listen')
+      .mockImplementation(inUse);
+    const pipe = uniquePipe();
+
+    const taking = takeWorktree(pipe, 'wt-A');
+    for (let blip = 1; blip <= REFUSALS_BEFORE_ANNOUNCING; blip += 1) {
+      await connects.made.reach(blip);
+      await closed(connects.sockets[blip - 1]);
+      expect(listen).toHaveBeenCalledTimes(blip);
+      if (blip < REFUSALS_BEFORE_ANNOUNCING) {
+        expect(isSettled(taking)).toBe(false);
+        vi.advanceTimersByTime(RETRY_MS);
+      }
+    }
+
+    expect(await refusal(taking)).toBe(busy('an unknown holder'));
+    // And no fourth try, however long the clock runs.
+    vi.advanceTimersByTime(10 * RETRY_MS);
+    await turn();
+    expect(listen).toHaveBeenCalledTimes(REFUSALS_BEFORE_ANNOUNCING);
+    expect(connects.sockets).toHaveLength(REFUSALS_BEFORE_ANNOUNCING);
+  });
+
+  it('fails closed on a listen error other than EADDRINUSE', async () => {
+    const connects = spyOnConnect();
+    vi.spyOn(net.Server.prototype, 'listen').mockImplementationOnce(
+      function () {
+        process.nextTick(() =>
+          this.emit('error', codeError('listen EACCES', 'EACCES')),
+        );
+        return this;
+      },
+    );
+    const pipe = uniquePipe();
+
+    const message = await refusal(takeWorktree(pipe, 'wt-A'));
+
+    expect(message).toBe(
+      `review-gate: cannot take the worktree lock ${pipe.replaceAll('\0', '@')}: EACCES`,
+    );
+    await turn();
+    expect(connects.sockets).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('fails closed on a connect error other than a refused one', async () => {
+    const pipe = uniquePipe();
+    const squatter = await fakeHolder(pipe);
+    vi.spyOn(net, 'connect').mockImplementationOnce(() => {
+      const socket = new net.Socket();
+      process.nextTick(() =>
+        socket.destroy(codeError('connect EACCES', 'EACCES')),
+      );
+      return socket;
+    });
+
+    const message = await refusal(takeWorktree(pipe, 'wt-B'));
+
+    expect(message).toBe(
+      `review-gate: cannot take the worktree lock ${pipe.replaceAll('\0', '@')}: EACCES`,
+    );
+    expect(squatter.connections.count).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

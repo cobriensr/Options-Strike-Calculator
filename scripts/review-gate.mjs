@@ -2,13 +2,15 @@
 /**
  * Commit gate CLI. Logic lives in scripts/_lib/review-gate.mjs.
  *
- *   run    `npm run review` is this: plan the checks from the files that
- *          changed (gate-plan.mjs), take the machine-wide gate lock (waiting
- *          its turn behind any other gate on this machine), plan again now
- *          that the lock is held, run the plan's chain, and give the lock
- *          back. Exits with the chain's code. A full plan's chain is the
- *          `review:steps` script, which is the chain below. A plan with
- *          nothing to check needs no lock: it seals at once.
+ *   run    `npm run review` is this: take this worktree's pipe, which refuses
+ *          the run at once when another gate in the worktree already runs or
+ *          waits; plan the checks from the files that changed (gate-plan.mjs),
+ *          take the machine-wide gate lock (waiting its turn behind any other
+ *          gate on this machine), plan again now that the lock is held, run
+ *          the plan's chain, and give both back. Exits with the chain's code.
+ *          A full plan's chain is the `review:steps` script, which is the
+ *          chain below. A plan with nothing to check needs no gate lock: it
+ *          seals at once, under the worktree pipe.
  *          `--full` (`npm run review -- --full`), `npm run review --full`
  *          (npm hands that on as `npm_config_full=true`, not as an
  *          argument), or `CI=true` in the environment makes the plan full.
@@ -39,8 +41,9 @@
  * Exit codes: 0 ok, 1 blocked or failed (check fails closed on any error; run
  * never runs the chain without the lock), 2 usage or a missing `review:steps`.
  * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md,
- * docs/superpowers/specs/gate-lock-2026-11-21.md and
- * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
+ * docs/superpowers/specs/gate-lock-2026-11-21.md,
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md and
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 6).
  *
  * Node builtins and this repo's own scripts/_lib modules only: the hook runs
  * this file in worktrees that have no node_modules.
@@ -48,7 +51,12 @@
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { changedPaths } from './_lib/gate-changes.mjs';
-import { acquireGateLock, gatePipeName } from './_lib/gate-lock.mjs';
+import {
+  acquireGateLock,
+  gatePipeName,
+  takeWorktreeLock,
+  worktreePipeName,
+} from './_lib/gate-lock.mjs';
 import {
   NOTHING_TO_CHECK,
   buildPlan,
@@ -179,13 +187,20 @@ function sealWithoutChain({ plan, line }) {
 }
 
 /**
- * Plan the checks, take the gate lock for the ones that need a chain, run the
- * chain under it, and return its exit code. Any failure before the chain
- * starts, the lock's own (the 120 min wait cap among them) included, throws,
- * so the chain never runs without the lock.
+ * Take the worktree pipe, plan the checks, take the gate lock for the ones
+ * that need a chain, run the chain under it, and return its exit code. Any
+ * failure before the chain starts, either lock's own (a refused worktree and
+ * the 120 min wait cap among them) included, throws, so the chain never runs
+ * without both.
  *
- * 1. The plan is made first, with no lock: a plan with nothing to check seals
- *    at once and never waits behind another gate.
+ * 0. The worktree pipe is taken first, before anything is planned, read or
+ *    written. When another gate in this worktree holds it, running or still
+ *    queued, the run is refused at once (`takeWorktreeLock`), having touched
+ *    none of that gate's marker, plan record, `coverage/` or `.cache/`. The
+ *    order is the worktree pipe, then the gate lock, never the other way, so
+ *    two gates cannot each hold one and wait for the other.
+ * 1. The plan is made next, with no gate lock: a plan with nothing to check
+ *    seals at once and never waits behind another gate.
  * 2. Otherwise the lock is taken, and the plan is made again, since a wait of
  *    up to 120 min can leave the first one stale. If the changes now leave
  *    nothing to check, the run seals and gives the lock back.
@@ -200,7 +215,8 @@ function sealWithoutChain({ plan, line }) {
  * by this function on every other way out after the lock was taken, a throw
  * from any of the steps above and the seal of a plan with nothing to check
  * alike. Without that, a failed run would hold the lock until its process had
- * flushed its output and exited.
+ * flushed its output and exited. The worktree pipe follows the same rules,
+ * and this function gives it back last, however the run ended.
  *
  * @param {string[]} flags The arguments after `run`.
  * @returns {Promise<number>}
@@ -210,33 +226,44 @@ async function runPlan(flags) {
   // after a turn in the queue.
   const scripts = readScripts();
   const commonDir = git(['rev-parse', '--git-common-dir'], process.env).trim();
+  const gitDir = git(['rev-parse', '--absolute-git-dir'], process.env).trim();
   const worktree = git(['rev-parse', '--show-toplevel'], process.env).trim();
 
-  const early = currentPlan(flags);
-  if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
-
-  const lock = await acquireGateLock({
-    pipeName: gatePipeName(commonDir, process.cwd()),
+  const worktreeLock = await takeWorktreeLock({
+    pipeName: worktreePipeName(gitDir, process.cwd()),
     holder: { worktree },
-    onWait: ({ line }) => console.error(line),
   });
-  let handedOver = false;
   try {
-    const { plan, line } = currentPlan(flags);
-    if (isNothingToCheck(plan)) return sealWithoutChain({ plan, line });
-    console.log(line);
-    const stepsCmd = chainFor(plan, scripts);
-    if (shouldClearCaches(plan)) clearCaches(worktree);
-    rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
-    writePlanRecord({ plan });
-    handedOver = true;
-    return await runGate({
-      stepsCmd,
-      shell: process.env.npm_config_script_shell || true,
-      lock,
+    const early = currentPlan(flags);
+    if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
+
+    const lock = await acquireGateLock({
+      pipeName: gatePipeName(commonDir, process.cwd()),
+      holder: { worktree },
+      onWait: ({ line }) => console.error(line),
     });
+    let handedOver = false;
+    try {
+      const { plan, line } = currentPlan(flags);
+      if (isNothingToCheck(plan)) return sealWithoutChain({ plan, line });
+      console.log(line);
+      const stepsCmd = chainFor(plan, scripts);
+      if (shouldClearCaches(plan)) clearCaches(worktree);
+      rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
+      writePlanRecord({ plan });
+      handedOver = true;
+      return await runGate({
+        stepsCmd,
+        shell: process.env.npm_config_script_shell || true,
+        lock,
+      });
+    } finally {
+      if (!handedOver) await releaseLock(lock);
+    }
   } finally {
-    if (!handedOver) await releaseLock(lock);
+    // Here, not at process exit: a process that lingers after its run must
+    // not refuse the next gate in this worktree.
+    await releaseLock(worktreeLock);
   }
 }
 

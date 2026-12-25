@@ -31,8 +31,13 @@ import {
   it,
   vi,
 } from 'vitest';
-import { QUEUE_VERSION, WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
-import { buildPlan } from './gate-plan.mjs';
+import {
+  QUEUE_VERSION,
+  WAIT_CAP_MS,
+  gatePipeName,
+  worktreePipeName,
+} from './gate-lock.mjs';
+import { NOTHING_TO_CHECK, buildPlan } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
 import {
   CLI,
@@ -53,6 +58,7 @@ import {
   initRepo,
   levelWithOrigin,
   markerFile,
+  planFile,
   planLine,
   recordPlan,
   review,
@@ -591,6 +597,11 @@ function readHolderLine(pipeName) {
   });
 }
 
+/** The worktree pipe of the worktree `cwd` is in, as `run` there names it. */
+function worktreePipe(cwd) {
+  return worktreePipeName(git(cwd, 'rev-parse', '--absolute-git-dir'), cwd);
+}
+
 // No timeout of its own: these tests start children, so they take the file's
 // FIXTURE_TIMEOUT, which sits above SLOW_CHILD_TIMEOUT (spawn-timeout.fixtures.mjs).
 describe('review-gate run', () => {
@@ -681,7 +692,7 @@ describe('review-gate run', () => {
     expect(result.status).toBe(0);
   });
 
-  it('holds the lock for the whole chain, as the worktree it runs in', async () => {
+  it('holds the lock for the whole chain, as the worktree it runs in, and the worktree pipe with it', async () => {
     write(
       repo,
       'hold.cjs',
@@ -708,14 +719,23 @@ describe('review-gate run', () => {
     );
 
     // Who a waiter would be told: this process, in this worktree.
-    expect(
-      await soon(readHolderLine(gatePipeName('.git', repo)), 'the line'),
-    ).toEqual({
+    const thisGate = {
       pid: gateRun.child.pid,
       worktree: git(repo, 'rev-parse', '--show-toplevel'),
       startedAt: expect.any(Number),
       queue: QUEUE_VERSION,
-    });
+    };
+    expect(
+      await soon(readHolderLine(gatePipeName('.git', repo)), 'the line'),
+    ).toEqual(thisGate);
+    // And who a second gate in this worktree would be refused for: the same
+    // process, which took the worktree pipe first and keeps it as long.
+    expect(
+      await soon(
+        readHolderLine(worktreePipe(repo)),
+        "the worktree pipe's line",
+      ),
+    ).toEqual(thisGate);
 
     write(repo, 'trigger', 'go');
     const { code } = await soon(gateRun.exited, 'the run to end');
@@ -850,6 +870,99 @@ describe('review-gate run', () => {
 
     expect(code).toBe(0);
     expect(waiter.out.stdout).toContain(`chain ran in ${linked}`);
+  });
+
+  describe('the worktree lock', () => {
+    /** The refusal as `run` prints it, for the holder with `pid`. */
+    const refusedBy = (pid) =>
+      new RegExp(
+        `review-gate run failed: another gate holds this worktree \\(pid ${pid}, since \\d\\d:\\d\\d CT, queued or running\\); let it finish, then run npm run review again\\n`,
+      );
+
+    it('refuses a second gate in a worktree whose pipe another gate holds, at once, with the gate lock free', async () => {
+      writePackage(repo, RAN_MARKER_CHAIN);
+      const holder = await startHolder(repo, 'holder-wt', worktreePipe(repo));
+
+      const result = runCli(repo);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `review-gate run failed: another gate holds this worktree (pid ${holder.child.pid}, since `,
+      );
+      expect(result.stderr).toMatch(refusedBy(holder.child.pid));
+      // Refused, not queued: the gate lock was free, and no chain ran.
+      expect(result.stderr).not.toContain('waiting for the gate');
+      expect(result.stdout).not.toContain('review-gate: plan ');
+      expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+    });
+
+    it('refuses a nothing-to-check run there too, and leaves the marker and plan record as they were', async () => {
+      writePackage(repo, RAN_MARKER_CHAIN);
+      levelWithOrigin(repo);
+      review(repo);
+      write(repo, 'docs/x.md', 'a doc\n');
+      const files = [markerFile(repo), planFile(repo)];
+      const before = files.map((file) => readFileSync(file));
+      const holder = await startHolder(repo, 'holder-wt', worktreePipe(repo));
+
+      const result = runCli(repo, { npm_lifecycle_event: 'review' });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(refusedBy(holder.child.pid));
+      expect(result.stdout).not.toContain(NOTHING_TO_CHECK);
+      // The running gate's seal reads these: not a byte of them changed.
+      expect(files.map((file) => readFileSync(file))).toEqual(before);
+    });
+
+    it('does not refuse a gate in another worktree of the same repository', async () => {
+      const linked = path.join(path.dirname(repo), 'linked');
+      git(repo, 'worktree', 'add', '-q', '-b', 'linked', linked, 'HEAD');
+      writePackage(linked, `node "${forBash(CLI)}" seal`);
+      await startHolder(repo, 'holder-wt', worktreePipe(repo));
+
+      const result = runCli(linked, { npm_lifecycle_event: 'review' });
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('review-gate: sealed tree');
+      expect(existsSync(markerFile(linked))).toBe(true);
+    });
+
+    it('fails closed when the worktree pipe cannot be taken', () => {
+      // Test only: in the child, a listen on a worktree pipe (its name holds
+      // `-wt-`) fails as one the OS will not allow does. Nothing else changes.
+      const dir = makeTempDir('review-gate-wt-preload-');
+      write(
+        dir,
+        'failing-listen.cjs',
+        [
+          "const net = require('node:net');",
+          'const realListen = net.Server.prototype.listen;',
+          'net.Server.prototype.listen = function (...args) {',
+          "  if (String(args[0]).includes('-wt-')) {",
+          "    const error = new Error('listen EACCES: permission denied ' + args[0]);",
+          "    process.nextTick(() => this.emit('error', Object.assign(error, { code: 'EACCES' })));",
+          '    return this;',
+          '  }',
+          '  return realListen.apply(this, args);',
+          '};',
+        ].join('\n'),
+      );
+      writePackage(repo, RAN_MARKER_CHAIN);
+
+      const result = run(
+        repo,
+        process.execPath,
+        ['--require', path.join(dir, 'failing-listen.cjs'), CLI, 'run'],
+        { npm_config_script_shell: chainShell() },
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(
+        /review-gate run failed: cannot take the worktree lock \S+-wt-[0-9a-f]{12}: EACCES\n/,
+      );
+      expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+    });
   });
 
   describe('--full and the cache clear', () => {
