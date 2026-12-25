@@ -18,10 +18,10 @@ Outputs:
   - docs/tmp/forensic-multi-day/aggregate_framework_trades_tagged.csv (the trades with their tags)
 
 Every run is recorded in the research ledger (ml/src/research_ledger, study `calendar-context`), a
-write-once run log in R2 that fails closed: the run's trade counts and the two files it wrote. The
-trades are an input file and the tags read FRED's whole release history, so no date window is
-declared and the run records all history. A run that finds no trades file, or fails, is recorded
-as an error.
+write-once run log in R2 that fails closed: the flag cells it scored (trade type, horizon, flag),
+the run's trade counts and the two files it wrote. The trades are an input file and the tags read
+FRED's whole release history, so no date window is declared and the run records all history. A run
+that finds no trades file, or fails, is recorded as an error.
 """
 
 from __future__ import annotations
@@ -245,6 +245,9 @@ SIGNED_EDGE = {
     'pcs_monday': signed_edge_pcs,
 }
 
+# The horizons the flag tables score, in the order they print.
+HORIZONS = ('15m', '30m', '60m')
+
 
 def cohort_stats(df: pd.DataFrame, flag_col: str, horizon: str, fn) -> dict[str, object]:
     """Compute n / mean edge / hit-rate inside vs outside a boolean flag column."""
@@ -369,13 +372,25 @@ def analyse(run: Run) -> None:
         ('is_eoq', 'EoQ (2026-03-31)'),
     ]
 
+    # Every flag cell the tables below score (a trade type the file holds, a horizon, a flag) is
+    # a candidate for "amplifier" or "anti-filter": declared before the first is scored.
+    for trade_type in SIGNED_EDGE:
+        if not (trades['trade_type'] == trade_type).any():
+            continue
+        for horizon in HORIZONS:
+            for col, _label in flags:
+                run.variant(
+                    f'{trade_type}-{horizon}-{col}',
+                    params={'trade_type': trade_type, 'horizon': horizon, 'flag': col},
+                )
+
     for trade_type, fn in SIGNED_EDGE.items():
         sub = trades[trades['trade_type'] == trade_type].copy()
         if sub.empty:
             continue
         lines.append(f'## {trade_type}  (n={len(sub)})')
         lines.append('')
-        for horizon in ('15m', '30m', '60m'):
+        for horizon in HORIZONS:
             lines.append(f'### Horizon: ret_{horizon}')
             lines.append('')
             lines.append('| Flag | n_in | n_out | edge_in (pts) | edge_out (pts) | Δ-of-Δ | hit_in | hit_out |')

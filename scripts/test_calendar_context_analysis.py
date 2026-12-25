@@ -407,6 +407,26 @@ TRADES_TEXT = (
     '2026-10-28T14:00:00Z,long_call_e1,1.5,0.5,1.5,0.5,1.5,0.5\n'
 )
 
+# The flag cells of the findings for TRADES_TEXT: its two trade types, three horizons and seven
+# flags, as each table lists them.
+EXPECTED_CELLS = [
+    {
+        'name': f'{trade_type}-{horizon}-{flag}',
+        'params': {'trade_type': trade_type, 'horizon': horizon, 'flag': flag},
+    }
+    for trade_type in ('long_call_e1', 'long_put_e5')
+    for horizon in ('15m', '30m', '60m')
+    for flag in (
+        'is_opex_week',
+        'is_opex_day',
+        'is_fomc_day',
+        'is_cpi_day',
+        'is_nfp_day',
+        'is_eom',
+        'is_eoq',
+    )
+]
+
 
 @pytest.fixture
 def outputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -467,9 +487,10 @@ def test_main_lists_only_the_calendar_days_inside_the_sample_window(
     assert start['seeds'] is None
     assert declared == [start['run_id']]
     assert finish['observed_window'] is None
-    # No candidates are compared. The figures are the trade counts the findings print, and both
-    # files the script wrote are kept as they are on disk.
-    assert finish['variants'] == []
+    # Every flag cell the findings scan: each trade type the file holds (no pcs_monday here) at
+    # each horizon under each flag, in the order of the tables. The figures are the trade counts
+    # the findings print, and both files the script wrote are kept as they are on disk.
+    assert finish['variants'] == EXPECTED_CELLS
     assert set(finish['metrics']) == METRIC_KEYS
     assert_kept(finish, findings, outputs / TAGGED_NAME)
 
@@ -516,6 +537,25 @@ def test_a_missing_trades_csv_ends_the_run_in_error_and_reads_nothing(
     assert finish['attachments'] == []
     assert finish['metrics'] == {}
     assert not (outputs / 'findings.md').exists()
+
+
+def test_a_scan_that_fails_leaves_every_cell_declared_in_the_run(
+    fred: FredStub, outputs: Path, ledger_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: object, **kwargs: object) -> dict[str, object]:
+        raise RuntimeError('the scan broke')
+
+    monkeypatch.setattr(cca, 'cohort_stats', broken)
+
+    with pytest.raises(RuntimeError, match='the scan broke'):
+        cca.main()
+
+    # The cells are declared before the first one is scored, so the record names all of them.
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['variants'] == EXPECTED_CELLS
+    assert finish['attachments'] == []
+    assert finish['metrics'] == {}
 
 
 def test_a_failed_findings_write_ends_the_run_in_error_and_keeps_nothing(
