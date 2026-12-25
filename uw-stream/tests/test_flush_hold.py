@@ -45,6 +45,10 @@ _HANDLER = "flush-hold-test"
 _FLUSH_TAGS = {"component": "handler", "channel": _HANDLER, "stage": "flush"}
 _HOLD_TAGS = {"component": "handler", "channel": _HANDLER, "stage": "hold"}
 _T0 = datetime(2026, 12, 21, 15, 0, tzinfo=UTC)
+# What the ``wall`` script gives to a clock read that is not a hold's start: a landed write
+# reads the clock too (``Handler._mark_written``), and a test that scripts a hold's start
+# times scripts those reads, in order, beside them. Its value is not asserted.
+_LANDED = datetime(2026, 12, 21, 16, 0, tzinfo=UTC)
 
 _DEFAULT_POLICY = (False, False, False)  # (refusal, connection_only, single)
 _SINGLE_ATTEMPT = (False, False, True)
@@ -106,8 +110,9 @@ def clock(monkeypatch):
 def wall(monkeypatch):
     """``handlers.base``'s ``datetime``, whose ``now(tz)`` gives the next of ``wall.times``.
 
-    ``wall.tz`` records the zone each call asked for. An empty script raises, so a call
-    the test did not expect fails loudly.
+    A hold's start reads it, and so does each landed write (the write clock, ``_LANDED``),
+    in the order they happen. ``wall.tz`` records the zone each call asked for. An empty
+    script raises, so a call the test did not expect fails loudly.
     """
     script = SimpleNamespace(times=[], tz=[])
 
@@ -304,7 +309,7 @@ async def test_the_first_write_keeps_the_default_retry_and_each_retry_is_one_att
 
 
 async def test_the_gauges_show_the_hold_while_it_waits(reports, pauses, wall):
-    wall.times = [_T0]
+    wall.times = [_T0, _LANDED]  # the hold's start, then the retry that lands
     h = _Held(_outage(), _outage(), _outage(), "ok")
     m = state.handler(h.name)
     seen: list[tuple[int, str | None, int]] = []
@@ -319,7 +324,7 @@ async def test_the_gauges_show_the_hold_while_it_waits(reports, pauses, wall):
     held = (5, _T0.isoformat())
     assert seen == [(0, None, 0), (*held, 0), (*held, 1), (*held, 2)]
     assert (m.held_rows, m.held_since, m.held_retries) == (0, None, 2)
-    assert wall.tz == [UTC]
+    assert wall.tz == [UTC, UTC]  # the start and the landing, each asking for UTC
 
 
 async def test_the_gauges_stay_up_while_the_wait_lasts(reports, pauses, wall):
@@ -1119,7 +1124,7 @@ async def test_two_holds_keep_the_older_start_until_both_end(reports, pauses, wa
     """``held_since`` is the oldest running hold's start: A's t0 while both run, B's t1
     once A has landed, None once B has too."""
     t1 = _T0 + timedelta(minutes=1)
-    wall.times = [_T0, t1]  # one clock read per hold, A's first
+    wall.times = [_T0, t1, _LANDED, _LANDED]  # a read per hold start, A's first, then per landing
     h = _Held2(_outage(), _outage())  # the first writes of A and B
     m = state.handler(h.name)
     a_rows, b_rows = _rows(3), [(10,), (11,)]
@@ -1200,6 +1205,118 @@ async def test_a_drain_while_both_hold_starts_no_new_flush_task(reports, pauses,
     assert (m.lost_rows, m.write_count, m.held_rows, m.held_since) == (0, 6, 0, None)
     assert (h._handed_back, h._batch) == ([], [])
     assert consumer.done()
+
+
+# ----------------------------------------------------------------------
+# The write clock (``Handler.last_written_at``): a held batch moves it when a retry lands,
+# not while it waits and not when it is handed back.
+# ----------------------------------------------------------------------
+
+
+def _spy_mark_written(h: Handler, monkeypatch) -> list[list[tuple]]:
+    """Record the rows of each ``h._mark_written`` call (a copy of the list, the same row objects)."""
+    calls: list[list[tuple]] = []
+    real = h._mark_written
+
+    def spy(rows) -> None:
+        calls.append(list(rows))
+        real(rows)
+
+    monkeypatch.setattr(h, "_mark_written", spy)
+    return calls
+
+
+def _assert_the_same_rows(got: list[tuple], expected: list[tuple]) -> None:
+    """The same row objects, in the same order: compared by identity, not equality."""
+    assert len(got) == len(expected)
+    assert all(g is e for g, e in zip(got, expected, strict=True))
+
+
+@pytest.mark.parametrize("inserted", [None, 0], ids=["rows-written", "every-row-hit-do-nothing"])
+async def test_write_clock_moves_on_a_landed_held_retry(
+    reports, pauses, wall, monkeypatch, inserted
+):
+    wall.times = [_T0, _T0 + timedelta(minutes=1)]  # the hold's start, then the landing
+    h = _Held(_outage(), _outage(), "ok")
+    h.inserted = inserted  # 0: the retry's rows all hit DO NOTHING, and they landed
+    calls = _spy_mark_written(h, monkeypatch)
+    rows = _rows(5)
+    clock_at_each_write: list[datetime | None] = []
+
+    async def read_the_clock(_seqs: list[int]) -> None:
+        clock_at_each_write.append(h.last_written_at)
+
+    h.on_call = read_the_clock
+
+    await h._safe_flush(rows)
+
+    # Before each of the three writes (the first and two retries) the clock had not moved.
+    assert clock_at_each_write == [None, None, None]
+    assert h.last_written_at == _T0 + timedelta(minutes=1)  # then the retry that landed
+    assert wall.tz == [UTC, UTC]
+    assert len(calls) == 1
+    _assert_the_same_rows(calls[0], rows)
+
+
+async def test_write_clock_stays_on_a_batch_handed_back_to_the_drain(reports, pauses, wall):
+    h = _Held(_outage())
+    h._stopping = True  # shutdown has begun: the held batch goes to the drain, unwritten
+
+    await h._safe_flush(_rows(3))
+
+    assert h._handed_back == _rows(3)
+    assert h.last_written_at is None
+
+
+async def test_write_clock_moves_for_the_rows_a_split_landed_then_for_the_rows_it_held(
+    reports, pauses, wall, monkeypatch
+):
+    """Row 3 is bad and dropped; rows 0 to 2 land in the split; the right half meets an
+    outage and is held, and its retry lands. Two marks, in that order, for exactly the rows
+    each landed, and the clock is the split's until the retry has landed."""
+    wall.times = [_T0, _T0 + timedelta(minutes=1), _T0 + timedelta(minutes=2)]
+    #             the split's landing    the hold's start        the retry's landing
+    h = _Held()
+    h.bad = {3}
+    calls = _spy_mark_written(h, monkeypatch)
+    rows = _rows(8)
+    clock_at_the_retry: list[datetime | None] = []
+
+    async def outage_on_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            if h.calls.count(seqs) == 1:
+                raise _outage()
+            clock_at_the_retry.append(h.last_written_at)
+
+    h.on_call = outage_on_the_right_half
+
+    await h._safe_flush(rows)
+
+    assert clock_at_the_retry == [_T0]  # the split's landing; the retry had not landed yet
+    assert h.last_written_at == _T0 + timedelta(minutes=2)
+    assert len(calls) == 2
+    _assert_the_same_rows(calls[0], rows[:3])  # not row 3, dropped, nor rows 4 to 7, unresolved
+    _assert_the_same_rows(calls[1], rows[4:])
+
+
+async def test_write_clock_stays_on_a_split_whose_unresolved_rows_are_handed_back(
+    reports, pauses, wall
+):
+    """The split stops on shutdown with every row unresolved: handed back, none landed."""
+    h = _Held()
+    h.bad = {0}  # the first write, and the split's first sub-call, fail on row data
+
+    async def shutdown_begins(seqs: list[int]) -> None:
+        if seqs == [0, 1]:  # the split's first sub-call: it fails, then the split sees shutdown
+            h._stopping = True
+
+    h.on_call = shutdown_begins
+
+    await h._safe_flush(_rows(4))
+
+    assert h._handed_back == _rows(4)
+    assert h.written == []
+    assert h.last_written_at is None
 
 
 # ----------------------------------------------------------------------
@@ -1309,7 +1426,9 @@ async def test_a_hold_that_fails_on_a_bad_row_and_meets_an_outage_in_its_split_h
     (2 s), not the first (1 s) again. The gauges still drop to 0 while the split runs (the
     first hold ends in ``_hold_batch``'s ``finally`` before it) and come back with the
     second hold's own start."""
-    wall.times = [_T0, _T0 + timedelta(minutes=1)]  # one clock read per hold
+    # The reads, in order: the first hold starts, the split lands rows 0 to 2, the second hold
+    # starts, its retry lands.
+    wall.times = [_T0, _LANDED, _T0 + timedelta(minutes=1), _LANDED]
     h = _Held(_outage())  # the first write
     h.bad = {3}
     m = state.handler(h.name)
@@ -1354,7 +1473,9 @@ async def test_a_chain_goes_on_from_the_step_after_the_hold_before_it_left_off(
     """The first hold has waited 1 s and 2 s (two outage retries) when its third retry
     fails on a bad row; the split meets the outage; the second hold's first wait is the
     step after, 4 s: not the first step (1 s), not the second again (2 s). One message."""
-    wall.times = [_T0, _T0 + timedelta(minutes=1)]  # one clock read per hold
+    # The reads, in order: the first hold starts, the split lands rows 0 to 2, the second hold
+    # starts, its retry lands.
+    wall.times = [_T0, _LANDED, _T0 + timedelta(minutes=1), _LANDED]
     h = _Held(_outage(), _outage())  # the first write, then the first hold's first retry
     h.bad = {3}
 
@@ -1390,7 +1511,16 @@ async def test_a_chain_of_three_holds_steps_on_through_each_round(reports, pause
     """Two rounds of hold, split and hold again, each with an outage retry before its bad
     row: the waits run 1, 2 | 4, 8 | 15 s, so a round continues from where the one before
     it stopped, however many retries each made. Still one message."""
-    wall.times = [_T0 + timedelta(minutes=n) for n in range(3)]  # one clock read per hold
+    # The reads, in order: hold 1 starts, split 1 lands rows 0 to 2, hold 2 starts, split 2
+    # lands rows 4 and 5, hold 3 starts, its retry lands.
+    wall.times = [
+        _T0,
+        _LANDED,
+        _T0 + timedelta(minutes=1),
+        _LANDED,
+        _T0 + timedelta(minutes=2),
+        _LANDED,
+    ]
     h = _Held(_outage(), _outage())  # the first write, then the first hold's first retry
     h.bad = {3, 6}
 

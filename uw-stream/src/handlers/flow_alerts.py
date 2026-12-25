@@ -19,7 +19,6 @@ Side-channel work this handler does NOT do (and shouldn't):
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 from uuid import UUID
@@ -97,16 +96,12 @@ class FlowAlertsHandler(Handler):
     # A held batch can run again: a DO NOTHING insert; last_written_at moves only on success.
     hold_on_outage = True
 
+    # ``last_written_at`` (``Handler``) is this channel's clock for the rollups'
+    # ``flow_alerts_silent`` alarm: one value, rows of every ticker count. The alarm starts its
+    # own clock at the process start, so a None after a restart is fine.
+
     def __init__(self) -> None:
         super().__init__(name="flow-alerts")
-        # The wall-clock time of the last flush that finished: the flow-alerts channel's
-        # clock for the rollups' ``flow_alerts_silent`` alarm. One value, rows of every
-        # ticker count. It moves only after the insert returns, so a flush that raises
-        # leaves it where it was, and a flush whose rows were all duplicates (ON CONFLICT
-        # skipped them) counts: the channel delivered them. No flush is ever empty
-        # (``Handler`` flushes only a non-empty batch). None until the first flush, and
-        # again after a restart: the alarm starts its own clock at the process start.
-        self.last_written_at: datetime | None = None
 
     def _transform(self, payload: dict) -> tuple | None:
         symbol = payload.get("option_chain")
@@ -229,15 +224,12 @@ class FlowAlertsHandler(Handler):
         )
 
     async def _flush(self, rows: list[tuple]) -> int:
-        written = await db.bulk_insert_ignore_conflict(
+        return await db.bulk_insert_ignore_conflict(
             table=_TABLE,
             columns=_COLUMNS,
             rows=rows,
             conflict_cols=_CONFLICT_COLS,
         )
-        # Only after the insert has returned: a flush that raises never gets here.
-        self.last_written_at = datetime.now(UTC)
-        return written
 
 
 # ----------------------------------------------------------------------

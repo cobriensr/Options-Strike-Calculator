@@ -1192,6 +1192,178 @@ async def test_the_helper_does_no_accounting_and_starts_no_cooldown(reports):
     assert await _calls_for_one_flush(h, 4) > 1  # _safe_flush still splits
 
 
+# ----------------------------------------------------------------------
+# The write clock (``Handler.last_written_at``, moved by ``_mark_written``): the time a
+# write last landed. ``_safe_flush`` moves it when ``_flush`` returns and ``_flush_split``
+# moves it for the rows the split landed. Never the helper: Interval B/A's alert split and
+# the night hold's held-write split share it, and neither is a ``_safe_flush`` write.
+# ----------------------------------------------------------------------
+
+_WRITTEN_AT = datetime(2026, 12, 24, 15, 0, 5, tzinfo=UTC)
+
+
+@pytest.fixture
+def wall(monkeypatch) -> SimpleNamespace:
+    """``handlers.base``'s ``datetime``, whose ``now(tz)`` gives ``wall.at``.
+
+    ``wall.zones`` records the zone each call asked for. A test moves the clock by
+    reassigning ``wall.at``.
+    """
+    pinned = SimpleNamespace(at=_WRITTEN_AT, zones=[])
+
+    def now(tz=None) -> datetime:
+        pinned.zones.append(tz)
+        return pinned.at
+
+    monkeypatch.setattr(base_mod, "datetime", SimpleNamespace(now=now))
+    return pinned
+
+
+def _spy_mark_written(h: Handler, monkeypatch) -> list[list[tuple]]:
+    """Record the rows of each ``h._mark_written`` call (a copy of the list, the same row objects)."""
+    calls: list[list[tuple]] = []
+    real = h._mark_written
+
+    def spy(rows) -> None:
+        calls.append(list(rows))
+        real(rows)
+
+    monkeypatch.setattr(h, "_mark_written", spy)
+    return calls
+
+
+def _assert_the_same_rows(got: list[tuple], expected: list[tuple]) -> None:
+    """The same row objects, in the same order: compared by identity, not equality."""
+    assert len(got) == len(expected)
+    assert all(g is e for g, e in zip(got, expected, strict=True))
+
+
+@pytest.mark.parametrize(
+    "returns_zero", [False, True], ids=["rows-written", "every-row-hit-do-nothing"]
+)
+async def test_write_clock_moves_on_a_landed_flush(reports, wall, monkeypatch, returns_zero):
+    h = _Recording()  # not opted in to the split or the hold: the plain path
+    h.returns_zero = returns_zero  # DO NOTHING: the insert returns 0, the rows still landed
+    calls = _spy_mark_written(h, monkeypatch)
+    rows = _rows(3)
+    assert h.last_written_at is None
+
+    await h._safe_flush(rows)
+
+    assert h.last_written_at == _WRITTEN_AT
+    assert wall.zones == [UTC]
+    assert len(calls) == 1
+    _assert_the_same_rows(calls[0], rows)
+
+
+async def test_write_clock_moves_on_a_later_landed_flush(reports, wall):
+    h = _Recording()
+    await h._safe_flush(_rows(2))
+    wall.at = _WRITTEN_AT + timedelta(minutes=2)
+
+    await h._safe_flush(_rows(2))
+
+    assert h.last_written_at == wall.at
+
+
+@pytest.mark.parametrize("earlier", [False, True], ids=["no-clock-yet", "a-clock-already"])
+@pytest.mark.parametrize("make_error", _NOT_ROW_DATA)
+async def test_write_clock_stays_on_a_failed_flush(reports, wall, make_error, earlier):
+    h = _Recording()
+    if earlier:
+        await h._safe_flush(_rows(2))
+    before = h.last_written_at
+    assert (before is not None) is earlier
+    wall.at = _WRITTEN_AT + timedelta(minutes=9)
+
+    async def fail(_seqs: list[int]) -> None:
+        raise make_error()
+
+    h.on_call = fail
+
+    await h._safe_flush(_rows(2))
+
+    assert state.handler(h.name).lost_rows == 2  # the flush really was lost
+    assert h.last_written_at == before
+
+
+@pytest.mark.parametrize(
+    ("bad", "returns_zero", "stop_the_right_half", "landed"),
+    [
+        pytest.param({5}, False, False, [0, 1, 2, 3, 4, 6, 7], id="one-bad-row-dropped"),
+        # The landed rows all hit DO NOTHING (``SplitOutcome.written == 0``): they landed.
+        pytest.param({5}, True, False, [0, 1, 2, 3, 4, 6, 7], id="landed-rows-all-do-nothing"),
+        # Row 0 dropped, the right half unresolved: neither is a landed row.
+        pytest.param({0}, False, True, [1, 2, 3], id="a-row-dropped-and-rows-unresolved"),
+        pytest.param(set(), False, False, list(range(8)), id="whole-batch-by-halves"),
+    ],
+)
+async def test_write_clock_moves_on_a_split_that_landed_rows(
+    reports, wall, monkeypatch, bad, returns_zero, stop_the_right_half, landed
+):
+    h = _Rows()
+    h.bad = bad
+    h.returns_zero = returns_zero
+    h.fail_from = None if bad else 8  # no bad row: only the whole batch fails
+    calls = _spy_mark_written(h, monkeypatch)
+    rows = _rows(8)
+
+    async def stop_on_the_right_half(seqs: list[int]) -> None:
+        if seqs == [4, 5, 6, 7]:
+            raise TimeoutError("command_timeout")  # not row data: the split stops here
+
+    if stop_the_right_half:
+        h.on_call = stop_on_the_right_half
+
+    await h._safe_flush(rows)
+
+    assert h.last_written_at == _WRITTEN_AT
+    assert len(calls) == 1  # one mark for the split, none for the failed first call
+    _assert_the_same_rows(calls[0], [rows[seq] for seq in landed])
+
+
+@pytest.mark.parametrize("stop", ["all-dropped", "all-unresolved"])
+async def test_write_clock_stays_on_a_split_that_landed_nothing(reports, wall, monkeypatch, stop):
+    h = _Rows()
+    if stop == "all-dropped":
+        h.bad = set(range(4))
+    else:
+        h.fail_from = 4  # only the whole batch fails
+
+        async def the_left_half_meets_a_timeout(seqs: list[int]) -> None:
+            if seqs == [0, 1]:
+                raise TimeoutError("command_timeout")  # the first sub-call: nothing written
+
+        h.on_call = the_left_half_meets_a_timeout
+    calls = _spy_mark_written(h, monkeypatch)
+
+    await h._safe_flush(_rows(4))
+
+    metrics = state.handler(h.name)
+    assert (metrics.write_count, metrics.lost_rows) == (0, 4)
+    assert h.written == []
+    assert calls == []
+    assert h.last_written_at is None
+
+
+async def test_write_clock_is_left_alone_by_the_split_helper(reports, monkeypatch):
+    """Its other callers, Interval B/A's alert write and the night hold's held write, are
+    not ``_safe_flush`` flushes: a sub-call that lands must not move the clock."""
+    h = _Rows()
+    calls = _spy_mark_written(h, monkeypatch)
+
+    async def write(part: list[tuple]) -> int:
+        if len(part) > 1:
+            raise _exc.DataError("invalid input")
+        return 1
+
+    outcome = await h._isolate_bad_rows(_rows(4), write)
+
+    assert (outcome.written, outcome.stop_reason) == (4, "done")  # four rows landed
+    assert calls == []
+    assert h.last_written_at is None
+
+
 async def test_a_split_holds_one_writer_slot_while_the_other_slot_writes(monkeypatch, reports):
     class _TwoWriters(_Rows):
         flush_concurrency = 2

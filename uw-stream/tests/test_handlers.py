@@ -1,7 +1,9 @@
-"""Unit tests for FlowAlertsHandler._transform, and the ``last_written_at`` stamp of its _flush.
+"""Unit tests for FlowAlertsHandler._transform, and the ``last_written_at`` write clock it has.
 
-DB writes are not exercised here, except that the stamp tests mock the insert at the
-module boundary. The writes themselves are covered by the soak
+DB writes are not exercised here, except that the clock tests mock the insert at the
+module boundary and run it through ``Handler._safe_flush``, which moves the clock (the base
+class's own mechanics are in ``test_flush_isolation.py`` and ``test_flush_hold.py``). The
+writes themselves are covered by the soak
 window described in
 docs/superpowers/specs/uw-cron-to-websocket-migration-2026-05-02.md
 where daemon and cron co-write the same data and a parity report is
@@ -659,8 +661,9 @@ class TestTypeCoercion:
 
 
 # ----------------------------------------------------------------------
-# last_written_at: the wall-clock time the handler last finished a write. The rollups'
-# flow-alerts silence alarm reads it as the channel's clock.
+# last_written_at: the wall-clock time the handler last landed a write, the clock every
+# ``Handler`` has. The rollups' flow-alerts silence alarm reads this handler's as the
+# channel's clock. ``Handler._safe_flush`` moves it, not ``_flush``.
 # ----------------------------------------------------------------------
 
 _WRITTEN_AT = datetime(2026, 12, 16, 15, 0, 5, tzinfo=UTC)
@@ -676,11 +679,11 @@ def insert(monkeypatch) -> AsyncMock:
 
 @pytest.fixture
 def wall_clock():
-    """``datetime.now(UTC)`` as ``handlers.flow_alerts`` reads it, pinned at ``_WRITTEN_AT``.
+    """``datetime.now(UTC)`` as ``handlers.base`` reads it, pinned at ``_WRITTEN_AT``.
 
     The mock's ``now.return_value`` can be reassigned to move the clock.
     """
-    with patch("handlers.flow_alerts.datetime") as module_datetime:
+    with patch("handlers.base.datetime") as module_datetime:
         module_datetime.now.return_value = _WRITTEN_AT
         yield module_datetime
 
@@ -690,12 +693,16 @@ def test_last_written_at_is_none_before_any_flush(handler):
 
 
 async def test_a_successful_flush_stamps_the_wall_clock(handler, payload, insert, wall_clock):
-    rows = [handler._transform(payload)]
+    from state import state
 
-    written = await handler._flush(rows)
+    rows = [handler._transform(payload)]
+    counted = state.handler(handler.name).write_count
+
+    await handler._safe_flush(rows)
 
     assert handler.last_written_at == _WRITTEN_AT
-    assert written == 1  # what the insert returned still goes back to _safe_flush
+    # What the insert returned still counts as written.
+    assert state.handler(handler.name).write_count == counted + 1
     insert.assert_awaited_once()
     assert insert.await_args.kwargs["table"] == "ws_flow_alerts"
     assert insert.await_args.kwargs["rows"] is rows
@@ -707,17 +714,17 @@ async def test_a_flush_of_rows_the_table_already_had_still_counts(
     # ON CONFLICT DO NOTHING wrote 0 rows, but the channel delivered them: it is alive.
     monkeypatch.setattr(db, "bulk_insert_ignore_conflict", AsyncMock(return_value=0))
 
-    await handler._flush([handler._transform(payload)])
+    await handler._safe_flush([handler._transform(payload)])
 
     assert handler.last_written_at == _WRITTEN_AT
 
 
 async def test_a_later_flush_moves_the_stamp_forward(handler, payload, insert, wall_clock):
-    await handler._flush([handler._transform(payload)])
+    await handler._safe_flush([handler._transform(payload)])
     later = _WRITTEN_AT + timedelta(minutes=2)
     wall_clock.now.return_value = later
 
-    await handler._flush([handler._transform(payload)])
+    await handler._safe_flush([handler._transform(payload)])
 
     assert handler.last_written_at == later
 
@@ -727,18 +734,21 @@ async def test_a_flush_that_raises_leaves_the_stamp_alone(
     handler, payload, insert, monkeypatch, wall_clock, earlier
 ):
     if earlier:
-        await handler._flush([handler._transform(payload)])
+        await handler._safe_flush([handler._transform(payload)])
     before = handler.last_written_at
     assert (before is not None) is earlier
+    # A RuntimeError is neither an outage (this handler holds those and would wait) nor row
+    # data (it would split): the flush is lost, which is what the stamp must not follow.
     monkeypatch.setattr(
-        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=TimeoutError("command_timeout"))
+        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=RuntimeError("insert failed"))
     )
     wall_clock.now.return_value = _WRITTEN_AT + timedelta(minutes=9)
 
-    # _flush lets the error out; Handler._safe_flush is what reports it and carries on.
-    with pytest.raises(TimeoutError, match="command_timeout"):
-        await handler._flush([handler._transform(payload)])
+    # _safe_flush reports the error and carries on.
+    with patch("sentry_setup.capture_exception") as capture:
+        await handler._safe_flush([handler._transform(payload)])
 
+    capture.assert_called_once()
     assert handler.last_written_at == before
 
 

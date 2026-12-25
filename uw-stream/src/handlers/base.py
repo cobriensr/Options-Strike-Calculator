@@ -52,7 +52,7 @@ import contextlib
 import itertools
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final, Literal
@@ -291,6 +291,18 @@ class Handler(ABC):
         self._hand_back_closed: bool = False
         self._active_holds: dict[int, tuple[int, datetime]] = {}
         self._hold_ids = itertools.count()
+        # The write clock: the wall-clock time (UTC) a write of this handler last landed. None
+        # until the first one, and again after a restart. ``_mark_written`` moves it, and only
+        # once the database has taken the rows: a flush that raises leaves it where it was, and
+        # one whose rows were all duplicates (ON CONFLICT skipped them) counts, since the
+        # channel delivered them. No flush is empty (the consumer flushes only a non-empty
+        # batch). Moved by ``_safe_flush`` (a ``_flush`` that returns), ``_hold_batch`` (a
+        # retry that lands) and ``_flush_split`` (the rows a split landed), never by
+        # ``_isolate_bad_rows``: Interval B/A's alert write and the night hold's held-write split
+        # share that helper and are not this clock's writes. A ``NightHoldHandler`` whose
+        # ``_flush`` holds its rows in memory returns 0 and moves the clock on that return, so
+        # for it the clock is not a database write; no night-hold handler is watched.
+        self.last_written_at: datetime | None = None
 
     # ------------------------------------------------------------------
     # Producer side — called by the router on every payload.
@@ -769,6 +781,10 @@ class Handler(ABC):
         the failure bookkeeping below does not. They are recorded on success and
         on failure, and on neither when the task is being cancelled.
 
+        The write clock (``last_written_at``) moves when ``_flush`` returns, whatever it
+        returned (a count of 0 is a write of rows the table already had), and never when it
+        raises. The hold and the split below move it for what they land themselves.
+
         The split (``isolate_bad_rows``; spec
         2026-12-16-uw-stream-flush-bad-row-isolation, D4): when ``_may_split``
         holds (an opted-in handler, more than one row, a row-data error, no
@@ -811,6 +827,9 @@ class Handler(ABC):
                 inserted = await self._flush(rows)
             finally:
                 flush_s = time.monotonic() - started
+            # Only here, once ``_flush`` has returned: a raise or a cancel never reaches it,
+            # and a flush whose rows all hit DO NOTHING (``inserted`` 0) still counts.
+            self._mark_written(rows)
             written = inserted if isinstance(inserted, int) else len(rows)
             state.handler(self.name).write_count += written
             self._record_flush(len(rows), flush_s)
@@ -936,6 +955,9 @@ class Handler(ABC):
         and passes up; the deadline event counts the rows, which are still in
         ``_batch`` or the flush task's batch.
 
+        A retry that lands moves the write clock (``_mark_written``) with the rows it wrote,
+        after the wait: a batch that is held or handed back leaves it where it was.
+
         The order of the statements is deliberate. The ``_stopping`` check and
         ``_hand_back`` have no ``await`` between them and the return, so the batch
         moves from the consumer's or the task's batch to ``_handed_back`` in one step,
@@ -991,6 +1013,7 @@ class Handler(ABC):
                         key=self.name,
                     )
                     continue
+                self._mark_written(rows)  # the retry landed
                 self._record_flush(len(rows), time.monotonic() - attempt_started)
                 state.handler(self.name).write_count += (
                     inserted if isinstance(inserted, int) else len(rows)
@@ -1184,6 +1207,11 @@ class Handler(ABC):
         second start message (``_hold_batch``'s ``retry_from`` and ``report``), so the
         chain's backoff does not start over each round. ``_safe_flush`` leaves it unset.
 
+        The write clock (``_mark_written``) moves for the rows that landed, the batch less
+        the rows dropped or left unresolved, and not at all when none did. A row that all
+        hit DO NOTHING landed, so the clock does not follow ``outcome.written``. The rows
+        a hold takes move it on their own landing (``_hold_batch``).
+
         The split may start the cooldown (D3; the rule is in
         ``_start_split_cooldown_after``). One that does adds ``cooldown_s`` to its
         report, so an operator can tell why later batches are lost whole.
@@ -1207,6 +1235,14 @@ class Handler(ABC):
         metrics = state.handler(self.name)
         metrics.write_count += outcome.written
         metrics.lost_rows += lost
+        # The write clock moves for the rows that landed: every row but those the split dropped
+        # or left unresolved (taken by the hold or lost; the hold marks its own when they land).
+        # Not on ``outcome.written``: rows that all hit DO NOTHING landed and count 0. The set is
+        # built once; one built inside the comprehension would be rebuilt per row.
+        excluded = {id(row) for row in (*outcome.dropped, *outcome.unresolved)}
+        landed = [row for row in rows if id(row) not in excluded]
+        if landed:
+            self._mark_written(landed)
         self._record_flush(len(rows), ended - started)
         cooldown = self._start_split_cooldown_after(outcome, len(rows), ended)
         if lost > 0:
@@ -1422,6 +1458,16 @@ class Handler(ABC):
             metrics.interval_flush_max_s = seconds
         if n_rows > metrics.interval_batch_max:
             metrics.interval_batch_max = n_rows
+
+    def _mark_written(self, rows: Sequence[tuple]) -> None:
+        """Move the write clock: a write of ``rows`` has landed (``last_written_at``).
+
+        Call it only once the database has taken the rows. ``rows`` are the rows that write
+        landed, not the batch: after a split, the batch minus the rows it dropped or left
+        unresolved. The clock itself does not read them; an override that keeps more than
+        the time can.
+        """
+        self.last_written_at = datetime.now(UTC)
 
     # ------------------------------------------------------------------
     # Subclass hooks.
