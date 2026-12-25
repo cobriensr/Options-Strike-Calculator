@@ -21,6 +21,10 @@ real records (owner decision 10, 2026-12-22; the spec,
    `argv` and module paths. A relative value is looked up from the current
    folder, so whether it is left depends on the folder the process runs from.
 
+The host of a URL-shaped secret is secret too (owner decision D4, 2026-12-25):
+a driver's error text names the host, not the URL, and the database host must
+never reach a record. `_host_of` says which names count.
+
 A value that the rule wrongly calls secret is refused by name, never silently
 written: `SecretInAttachment` names the variable, so the owner can add its name
 to `ALLOWED_NAMES`. Adding one is an owner read.
@@ -36,9 +40,10 @@ placeholder goes into a permanent record, so any other name (one with `:`, `@`,
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import constants, envfiles
@@ -120,6 +125,62 @@ def _is_non_secret(name: str) -> bool:
     )
 
 
+_URL_START_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _host_of(value: str) -> str | None:
+    """The host name in a URL-shaped `value`, or None.
+
+    A host is shown by a driver's own error text (`could not translate host name
+    "..."`), where the URL it came from is not, so it is redacted wherever it
+    occurs. Only a name qualifies: no IP address (a literal says nothing a record
+    must hide), no port, no user or password, and no name without a dot, since
+    `postgres` or `db` would blank every `postgresql` and `db` of a record. The
+    value is read by hand, not with `urlsplit`: it raises on a bracket and quotes
+    the URL in its message.
+    """
+    start = _URL_START_RE.match(value)
+    if start is None:
+        return None
+    authority = re.split(r"[/?#]", value[start.end() :], maxsplit=1)[0]
+    host = authority.rpartition("@")[2]  # the last `@`: a password may hold one
+    if host.startswith("["):  # an IPv6 literal
+        return None
+    host = host.partition(":")[0]
+    if "." not in host or len(host) < constants.REDACTION_MIN_LENGTH:
+        return None
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return None
+
+
+def _secrets_of(pairs: Sequence[tuple[str, str]]) -> dict[str, str]:
+    """The secret values among `(name, value)` pairs, each mapped to its variable's
+    name; for each URL-shaped one, its host too (`_host_of`), under the same name.
+    A host that a non-secret value holds, as `APP_URL` holds the app's, is left."""
+    non_secret_values = {value for name, value in pairs if _is_non_secret(name)}
+    named: dict[str, str] = {}
+
+    def hold(text: str, name: str) -> None:
+        holder = named.get(text)
+        if holder is None or name < holder:
+            named[text] = name
+
+    for name, value in pairs:
+        if len(value) < constants.REDACTION_MIN_LENGTH:
+            continue
+        if _is_non_secret(name) or value in non_secret_values:
+            continue
+        hold(value, name)
+        host = _host_of(value)
+        if host is not None and not any(host in public for public in non_secret_values):
+            for spelling in {host, host.lower()}:
+                hold(spelling, name)
+    return {value: name for value, name in named.items() if not os.path.exists(value)}
+
+
 def secret_values() -> dict[str, str]:
     """Every secret value, mapped to the name of the variable that holds it.
 
@@ -128,23 +189,23 @@ def secret_values() -> dict[str, str]:
     disagree on a name. The module's docstring gives the three exceptions; the
     third, `os.path.exists`, resolves a relative value against the current
     folder, so the answer for one depends on where the process runs. When two
-    secret names share a value, the alphabetically first one names it.
+    secret names share a value, the alphabetically first one names it. The host
+    of a URL-shaped value is a secret too, under the same name (`_host_of`).
 
     A failure to read the env files propagates: with a secret unknown, a record
     could leak it.
     """
-    pairs = [*os.environ.items(), *envfiles.read_env_files()]
-    non_secret_values = {value for name, value in pairs if _is_non_secret(name)}
-    named: dict[str, str] = {}
-    for name, value in pairs:
-        if len(value) < constants.REDACTION_MIN_LENGTH:
-            continue
-        if _is_non_secret(name) or value in non_secret_values:
-            continue
-        holder = named.get(value)
-        if holder is None or name < holder:
-            named[value] = name
-    return {value: name for value, name in named.items() if not os.path.exists(value)}
+    return _secrets_of([*os.environ.items(), *envfiles.read_env_files()])
+
+
+def environ_secret_values(environ: Mapping[str, str]) -> dict[str, str]:
+    """The secret values of `environ` alone, as `secret_values` finds them.
+
+    For the environment of a child process, whose own variables (the direct
+    database URL the nightly job builds for it) this process does not hold. It
+    reads neither `os.environ` nor the env files.
+    """
+    return _secrets_of(list(environ.items()))
 
 
 def _longest_first(secrets: Mapping[str, str]) -> list[str]:

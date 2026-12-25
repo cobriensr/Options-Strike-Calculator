@@ -5466,6 +5466,149 @@ def test_adopt_child_summary_outside_a_scheduled_run_raises(
     assert finish["variants"] == []
 
 
+# ── the secrets of the nightly child (owner decision D4, 2026-12-25) ─────────
+
+DIRECT_HOST = "ep-demo-darkness-123.us-east-2.aws.example.test"
+POOLED_HOST = "ep-demo-darkness-123-pooler.us-east-2.aws.example.test"
+DIRECT_URL = f"postgresql://owner:made-up-pw-7q2@{DIRECT_HOST}/db?sslmode=require"
+POOLED_URL = f"postgresql://owner:made-up-pw-7q2@{POOLED_HOST}/db?sslmode=require"
+# What the nightly job gives a child: the direct database URL, which the job's own
+# environment (the pooled one) does not hold.
+CHILD_ENVIRONMENT = {
+    "DATABASE_URL": DIRECT_URL,
+    "DATABASE_URL_UNPOOLED": DIRECT_URL,
+    "PATH": "/usr/local/bin:/usr/bin",
+    "TZ": "UTC",
+}
+PARENT_SECRETS = {POOLED_URL: "DATABASE_URL", POOLED_HOST: "DATABASE_URL"}
+
+
+def test_a_scheduled_run_knows_the_secrets_its_child_is_given(
+    fake, monkeypatch, tmp_path, parent_run
+):
+    use_secrets(monkeypatch, PARENT_SECRETS)  # the parent holds the pooled URL only
+    failure = {
+        "type": "OperationalError",
+        "message": f'could not translate host name "{DIRECT_HOST}" to address',
+    }
+    summary = write_summary(
+        tmp_path / "ledger-child.json",
+        valid_summary(error=failure, metrics={"dsn": DIRECT_URL}),
+    )
+    leaky_url = put(tmp_path / "url.md", f"connect to {DIRECT_URL}\n".encode())
+    leaky_host = put(tmp_path / "host.md", f"refused by {DIRECT_HOST}\n".encode())
+    clean = put(tmp_path / "clean.md", b"# clean\n")
+
+    with scheduled_block(tmp_path, child_environ=CHILD_ENVIRONMENT) as run:
+        run.adopt_child_summary(summary)
+        run.metrics({"parent note": f"host {DIRECT_HOST}"})
+        for report in (leaky_url, leaky_host):
+            with pytest.raises(SecretInAttachment, match="DATABASE_URL") as raised:
+                run.attach(report)
+            assert DIRECT_HOST not in str(raised.value)
+        run.attach(clean)
+
+    finish = finish_of(fake)
+    # The type and the rest of the message stay; the host does not.
+    assert finish["error"] == {
+        "type": "OperationalError",
+        "message": 'could not translate host name "[redacted:DATABASE_URL]" to address',
+    }
+    assert finish["metrics"] == {
+        "dsn": "[redacted:DATABASE_URL]",
+        "parent note": "host [redacted:DATABASE_URL]",
+    }
+    assert [item["name"] for item in finish["attachments"]] == ["clean.md"]
+    for key, stored in fake.objects.items():
+        for leak in (DIRECT_HOST, "made-up-pw-7q2"):
+            assert leak.encode() not in stored.body, key
+
+
+def test_a_scheduled_run_told_nothing_of_its_child_keeps_only_the_parents_secrets(
+    fake, monkeypatch, tmp_path
+):
+    use_secrets(monkeypatch, PARENT_SECRETS)
+
+    with scheduled_block(tmp_path) as run:
+        run.metrics({"pooled": POOLED_URL, "direct": DIRECT_HOST})
+
+    assert finish_of(fake)["metrics"] == {
+        "pooled": "[redacted:DATABASE_URL]",
+        "direct": DIRECT_HOST,  # nothing told this run the child holds it
+    }
+
+
+def test_a_scheduled_run_leaves_the_parents_environment_alone(
+    fake, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
+    use_secrets(monkeypatch, PARENT_SECRETS)
+
+    with scheduled_block(tmp_path, child_environ=CHILD_ENVIRONMENT):
+        assert dict(os.environ) == {"PATH": "/usr/bin"}
+
+    assert dict(os.environ) == {"PATH": "/usr/bin"}
+
+
+def test_a_childs_summary_is_redacted_with_the_childs_own_secrets(
+    monkeypatch, tmp_path
+):
+    use_secrets(monkeypatch, {DIRECT_URL: "DATABASE_URL", DIRECT_HOST: "DATABASE_URL"})
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+
+    with run_block() as run:
+        run.metrics({"dsn": DIRECT_URL, "n": 3})
+        run.mark_error(
+            "OperationalError",
+            f'could not translate host name "{DIRECT_HOST}" to address',
+        )
+
+    left = read_summary(summary)
+    assert left["metrics"] == {"dsn": "[redacted:DATABASE_URL]", "n": 3}
+    assert left["error"] == {
+        "type": "OperationalError",
+        "message": 'could not translate host name "[redacted:DATABASE_URL]" to address',
+    }
+    assert DIRECT_HOST.encode() not in summary.read_bytes()
+
+
+def test_a_childs_summary_is_redacted_with_a_secret_that_arrived_during_the_run(
+    monkeypatch, tmp_path
+):
+    current: dict[str, str] = {}
+    monkeypatch.setattr("research_ledger.redact.secret_values", lambda: dict(current))
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+
+    with run_block() as run:
+        run.metrics({"dsn": DIRECT_URL})
+        current[DIRECT_URL] = "DATABASE_URL"  # set after the run began
+
+    assert read_summary(summary)["metrics"] == {"dsn": "[redacted:DATABASE_URL]"}
+
+
+def test_a_childs_summary_that_cannot_check_for_secrets_is_not_written(
+    monkeypatch, tmp_path
+):
+    calls: list[int] = []
+
+    def scan() -> dict[str, str]:
+        calls.append(1)
+        if len(calls) > 1:  # the one at the start answers; the one at exit fails
+            raise LedgerUnavailable("the env files could not be read")
+        return {}
+
+    monkeypatch.setattr("research_ledger.redact.secret_values", scan)
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+
+    with pytest.raises(LedgerUnavailable, match="env files"), run_block() as run:
+        run.metrics({"dsn": DIRECT_URL})
+
+    assert list(tmp_path.iterdir()) == []  # an unchecked summary is not left behind
+
+
 # ── scheduled_run ───────────────────────────────────────────────────────────
 
 

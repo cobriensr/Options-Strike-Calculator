@@ -556,15 +556,12 @@ def _strings_of(value: Any) -> Iterator[str]:
         yield str(value)
 
 
-def put_record(
-    ledger_store: store.LedgerStore,
-    key: str,
-    record: Mapping[str, JsonValue],
-    known_secrets: Mapping[str, str],
-) -> Literal["written", "already"]:
-    """Write one record, once, as canonical JSON that holds no secret.
+def _clean_body(
+    record: Mapping[str, JsonValue], key: str, known_secrets: Mapping[str, str]
+) -> bytes:
+    """`record` as canonical JSON that holds no secret, ready to be written as `key`.
 
-    The one place a record is written, so every record passes the same two
+    Every record the helper writes, and the child's summary, passes the same two
     steps. `record` is plain JSON values already (`_normalise`). First every
     secret value in it is replaced (`redact.redact`). Then the bytes are read back
     and every dict key, every string and `str()` of every number, and the object
@@ -581,6 +578,18 @@ def put_record(
         raise LedgerError(
             f"{key.rsplit('/', 1)[-1]} holds the value of {found}; refusing to write it"
         )
+    return body
+
+
+def put_record(
+    ledger_store: store.LedgerStore,
+    key: str,
+    record: Mapping[str, JsonValue],
+    known_secrets: Mapping[str, str],
+) -> Literal["written", "already"]:
+    """Write one record, once, as canonical JSON that holds no secret
+    (`_clean_body`). The one place a record is written to the ledger."""
+    body = _clean_body(record, key, known_secrets)
     return ledger_store.put_new(key, body, content_type="application/json")
 
 
@@ -1561,9 +1570,15 @@ class Run:
         """Write `{schema, parent_id, observed_window, all_history, variants,
         metrics, error}` as canonical JSON, through a temp file in the target's
         folder and a rename, so the parent never reads half a file. `error` is the
-        run's own cause as
-        `_outcome` gives it for the body's `error`: a marked failure first, else the
-        body's exception, else null. A write that fails removes its temp file."""
+        run's own cause as `_outcome` gives it for the body's `error`: a marked
+        failure first, else the body's exception, else null. A write that fails
+        removes its temp file.
+
+        The summary is a file on disk that another process reads, and its metrics
+        and error hold what the child's study and its libraries printed, so it is
+        redacted like a record, with the secrets the child's environment holds
+        now (`_clean_body`)."""
+        self._learn_secrets(force=True)
         cause = self._outcome(error)[1]
         summary: dict[str, JsonValue] = {
             "schema": constants.SCHEMA_VERSION,
@@ -1577,9 +1592,10 @@ class Run:
             "metrics": self._metrics,
             "error": None if cause is None else {"type": cause[0], "message": cause[1]},
         }
+        body = _clean_body(summary, path.name, self._secrets)
         temp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
         try:
-            temp.write_bytes(_canonical_json(summary))
+            temp.write_bytes(body)
             os.replace(temp, path)
         except BaseException:
             with suppress(OSError):  # the failure that matters is the one raised
@@ -1631,13 +1647,18 @@ def _recorded_run(
     window: tuple[date | None, date | None],
     seeds: list[int] | None,
     attach_root: Path | None,
+    child_environ: Mapping[str, str] | None = None,
 ) -> Iterator[Run]:
     """The recorded half of `research_run` and `scheduled_run`, once the input is
     checked: open the store, check the lock, put `start.json`, run the body, put
-    `finish.json`."""
+    `finish.json`. `child_environ` is the environment of the child process that
+    this run records: its secrets are known to the run, with this process's own
+    winning where both name a value."""
     global _active
     environ = dict(os.environ)  # what `known` was read from, for `_learn_secrets`
     known = redact.secret_values()
+    if child_environ is not None:
+        known = {**redact.environ_secret_values(child_environ), **known}
     ledger_store = store.open_store()
     lock_verified = store.check_lock(ledger_store)
     if not lock_verified:
@@ -1796,13 +1817,18 @@ def scheduled_run(
     argv: Sequence[str],
     params: Mapping[str, Any],
     attach_root: Path,
+    child_environ: Mapping[str, str] | None = None,
 ) -> Iterator[Run]:
     """Record a nightly step the parent runs as a child process, in mode `scheduled`.
 
     `argv` is the child's command line, recorded as given. No window is declared
     and there are no seeds, so both record null; the parent adopts what the child
     observed with `Run.adopt_child_summary`. Attachments must lie under
-    `attach_root`, resolved once here. Everything else is as in `research_run`.
+    `attach_root`, resolved once here. `child_environ` is the environment the
+    parent gives the child: the secrets it holds that the parent's own does not
+    (a direct database URL beside the parent's pooled one) are redacted from the
+    record and refused in an attachment, as the parent's are, and the parent's
+    `os.environ` is not changed. Everything else is as in `research_run`.
     """
     _refuse_nested()
     slug = _checked_slug(study)
@@ -1811,6 +1837,13 @@ def scheduled_run(
     arguments = _argv_texts(argv)
     root = Path(attach_root).resolve()
     with _recorded_run(
-        slug, "scheduled", arguments, recorded_params, (None, None), None, root
+        slug,
+        "scheduled",
+        arguments,
+        recorded_params,
+        (None, None),
+        None,
+        root,
+        child_environ,
     ) as run:
         yield run

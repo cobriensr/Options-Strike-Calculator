@@ -80,7 +80,12 @@ def test_a_value_is_redacted_from_every_string_and_key_whatever_its_name(monkeyp
 
     secrets = redact.secret_values()
 
-    assert secrets == {redis: "REDIS_URL", kv: "KV_URL", code: "RECOVERY_TWILIO_CODE"}
+    assert secrets == {
+        redis: "REDIS_URL",
+        "cache.example.test": "REDIS_URL",  # a URL's host is secret too
+        kv: "KV_URL",
+        code: "RECOVERY_TWILIO_CODE",
+    }
     record = {
         "argv": ["run.py", f"--url={redis}"],
         "params": {"note": f"code {code} and {kv}", f"key-{kv}": 1},
@@ -169,7 +174,7 @@ def test_a_name_the_owner_ruled_public_is_left_wherever_it_is_set(
     # The control: the same value under a name that is not allowed is secret. Without
     # it, the checks above would pass for any name, however the rule read.
     use_environment(monkeypatch, {f"DEMO_{name}": value})
-    assert redact.secret_values() == {value: f"DEMO_{name}"}
+    assert redact.secret_values()[value] == f"DEMO_{name}"
 
 
 def test_a_public_app_value_stays_in_a_record_beside_a_redacted_secret(monkeypatch):
@@ -198,7 +203,11 @@ def test_the_other_names_the_owner_weighed_stay_secret(monkeypatch):
     sidecar = "https://sidecar.demo-host.example.test"
     use_environment(monkeypatch, {"PGUSER": pguser, "SIDECAR_URL": sidecar})
 
-    assert redact.secret_values() == {pguser: "PGUSER", sidecar: "SIDECAR_URL"}
+    assert redact.secret_values() == {
+        pguser: "PGUSER",
+        sidecar: "SIDECAR_URL",
+        "sidecar.demo-host.example.test": "SIDECAR_URL",  # its host goes with it
+    }
 
 
 def test_a_value_held_by_a_non_secret_name_is_left(monkeypatch):
@@ -457,6 +466,9 @@ def test_env_file_values_count_when_os_environ_lacks_them(monkeypatch):
         "redis://environment.example.test": "REDIS_URL",
         "redis://main-checkout.example.test": "REDIS_URL",
         "redis://this-checkout.example.test": "REDIS_URL",
+        "environment.example.test": "REDIS_URL",
+        "main-checkout.example.test": "REDIS_URL",
+        "this-checkout.example.test": "REDIS_URL",
     }
 
 
@@ -466,7 +478,12 @@ def test_two_keys_that_redact_to_the_same_text_raise_naming_the_variable(monkeyp
     # The two checkouts' files disagree on one name: two values, one variable.
     use_environment(monkeypatch, {}, files=[("REDIS_URL", main), ("REDIS_URL", this)])
     secrets = redact.secret_values()
-    assert secrets == {main: "REDIS_URL", this: "REDIS_URL"}
+    assert secrets == {
+        main: "REDIS_URL",
+        this: "REDIS_URL",
+        "main-checkout.example.test": "REDIS_URL",
+        "this-checkout.example.test": "REDIS_URL",
+    }
 
     with pytest.raises(LedgerError) as raised:
         redact.redact({"keep": 1, "nested": [{main: 1, this: 2}]}, secrets)
@@ -773,3 +790,112 @@ def test_redaction_prints_nothing(monkeypatch, capsys):
 
 def test_secret_in_attachment_is_a_ledger_error():
     assert issubclass(redact.SecretInAttachment, LedgerError)
+
+
+# ── the host of a URL-shaped secret (owner decision D4, 2026-12-25) ─────────
+
+DB_HOST = "ep-demo-darkness-123.us-east-2.aws.example.test"
+DB_URL = f"postgresql://owner:made-up-pw-7q2@{DB_HOST}:5432/db?sslmode=require"
+
+
+def test_the_host_of_a_url_secret_is_redacted_beside_the_url(monkeypatch):
+    use_environment(monkeypatch, {"DATABASE_URL": DB_URL})
+
+    secrets = redact.secret_values()
+
+    assert secrets == {DB_URL: "DATABASE_URL", DB_HOST: "DATABASE_URL"}
+    # What a driver prints when it cannot connect names the host, not the URL.
+    error = f'could not translate host name "{DB_HOST}" to address'
+    assert (
+        redact.redact(error, secrets)
+        == 'could not translate host name "[redacted:DATABASE_URL]" to address'
+    )
+    assert redact.find_secret(f"host={DB_HOST} port=5432", secrets) == "DATABASE_URL"
+    assert "owner" not in secrets  # the user and password are not split off
+
+
+def test_a_hosts_other_case_is_redacted_too(monkeypatch):
+    shouty = DB_HOST.upper()
+    use_environment(
+        monkeypatch, {"DATABASE_URL": f"postgresql://owner:made-up-pw-7q2@{shouty}/db"}
+    )
+
+    secrets = redact.secret_values()
+
+    assert secrets[shouty] == secrets[DB_HOST] == "DATABASE_URL"
+
+
+def test_a_password_with_an_at_sign_does_not_move_the_host(monkeypatch):
+    url = f"postgresql://owner:made-up@pw-7q2@{DB_HOST}/db"
+    use_environment(monkeypatch, {"DATABASE_URL": url})
+
+    assert redact.secret_values() == {url: "DATABASE_URL", DB_HOST: "DATABASE_URL"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("postgresql://owner:made-up-pw-1@10.20.30.40:5432/db", id="IPv4"),
+        pytest.param(
+            "postgresql://owner:made-up-pw-1@[2001:db8::1]:5432/db", id="IPv6"
+        ),
+        pytest.param(
+            "postgresql://owner:made-up-pw-1@postgres-db:5432/db", id="no dot"
+        ),
+        pytest.param("postgresql://owner:made-up-pw-1@a.io:5432/db", id="too short"),
+        pytest.param(f"owner:made-up-pw-1@{DB_HOST}", id="no scheme"),
+        pytest.param("postgresql:///db?host=/var/run/postgresql", id="no host"),
+    ],
+)
+def test_only_a_dotted_name_of_eight_characters_or_more_counts_as_a_host(
+    monkeypatch, value
+):
+    use_environment(monkeypatch, {"DATABASE_URL": value})
+
+    assert redact.secret_values() == {value: "DATABASE_URL"}
+
+
+def test_a_host_that_a_public_value_holds_is_left(monkeypatch):
+    # APP_URL is public (owner read, 2026-12-23): a secret URL on the same site
+    # must not make the site's name vanish from every record.
+    app = "https://app.demo-host.example.test"
+    link = f"{app}/reports?token=made-up-9f3b2c71"
+    use_environment(monkeypatch, {"APP_URL": app, "REPORT_LINK": link})
+
+    assert redact.secret_values() == {link: "REPORT_LINK"}
+
+
+def test_two_variables_on_one_host_name_it_by_the_first(monkeypatch):
+    use_environment(
+        monkeypatch,
+        {
+            "B_DATABASE_URL": f"postgresql://b-user:made-up-pw-2@{DB_HOST}/db",
+            "A_DATABASE_URL": f"postgresql://a-user:made-up-pw-1@{DB_HOST}/db",
+        },
+    )
+
+    assert redact.secret_values()[DB_HOST] == "A_DATABASE_URL"
+
+
+def test_the_secrets_of_a_given_environment_follow_the_same_rules(monkeypatch):
+    # The environment a child process gets: its own URL and host count, but neither
+    # this process's environment nor the env files are read.
+    use_environment(
+        monkeypatch,
+        {"PARENT_ONLY_TOKEN": "parent-only-value-1"},
+        files=[("FILE_ONLY_KEY", "file-only-value-22")],
+    )
+    child = {
+        "DATABASE_URL": DB_URL,
+        "DATABASE_URL_UNPOOLED": DB_URL,
+        "PATH": "/usr/local/bin:/usr/bin",
+        "TZ": "UTC",
+        "SHORT_PIN": "abc",
+        "PGAPPNAME": "nightly-demo-step",
+    }
+
+    assert redact.environ_secret_values(child) == {
+        DB_URL: "DATABASE_URL",
+        DB_HOST: "DATABASE_URL",
+    }
+    assert redact.environ_secret_values({}) == {}
