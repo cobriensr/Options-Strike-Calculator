@@ -37,7 +37,7 @@ import pytest
 import db
 import handlers.base as base_mod
 from db import is_row_data_error
-from handlers.base import Handler
+from handlers.base import Handler, SplitOutcome
 from handlers.flow_alerts import _COLUMNS as _FLOW_ALERT_COLUMNS
 from handlers.flow_alerts import FlowAlertsHandler
 from handlers.gex_strike_expiry import _COLUMNS as _GEX_COLUMNS
@@ -48,6 +48,7 @@ from handlers.night_hold import NightHoldHandler
 from sentry_setup import CAPTURE_THROTTLE_S
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
+from tests.write_clock import assert_the_same_rows, spy_mark_written
 
 _exc = asyncpg.exceptions
 
@@ -1219,32 +1220,13 @@ def wall(monkeypatch) -> SimpleNamespace:
     return pinned
 
 
-def _spy_mark_written(h: Handler, monkeypatch) -> list[list[tuple]]:
-    """Record the rows of each ``h._mark_written`` call (a copy of the list, the same row objects)."""
-    calls: list[list[tuple]] = []
-    real = h._mark_written
-
-    def spy(rows) -> None:
-        calls.append(list(rows))
-        real(rows)
-
-    monkeypatch.setattr(h, "_mark_written", spy)
-    return calls
-
-
-def _assert_the_same_rows(got: list[tuple], expected: list[tuple]) -> None:
-    """The same row objects, in the same order: compared by identity, not equality."""
-    assert len(got) == len(expected)
-    assert all(g is e for g, e in zip(got, expected, strict=True))
-
-
 @pytest.mark.parametrize(
     "returns_zero", [False, True], ids=["rows-written", "every-row-hit-do-nothing"]
 )
 async def test_write_clock_moves_on_a_landed_flush(reports, wall, monkeypatch, returns_zero):
     h = _Recording()  # not opted in to the split or the hold: the plain path
     h.returns_zero = returns_zero  # DO NOTHING: the insert returns 0, the rows still landed
-    calls = _spy_mark_written(h, monkeypatch)
+    calls = spy_mark_written(h, monkeypatch)
     rows = _rows(3)
     assert h.last_written_at is None
 
@@ -1253,7 +1235,7 @@ async def test_write_clock_moves_on_a_landed_flush(reports, wall, monkeypatch, r
     assert h.last_written_at == _WRITTEN_AT
     assert wall.zones == [UTC]
     assert len(calls) == 1
-    _assert_the_same_rows(calls[0], rows)
+    assert_the_same_rows(calls[0], rows)
 
 
 async def test_write_clock_moves_on_a_later_landed_flush(reports, wall):
@@ -1305,7 +1287,7 @@ async def test_write_clock_moves_on_a_split_that_landed_rows(
     h.bad = bad
     h.returns_zero = returns_zero
     h.fail_from = None if bad else 8  # no bad row: only the whole batch fails
-    calls = _spy_mark_written(h, monkeypatch)
+    calls = spy_mark_written(h, monkeypatch)
     rows = _rows(8)
 
     async def stop_on_the_right_half(seqs: list[int]) -> None:
@@ -1319,7 +1301,7 @@ async def test_write_clock_moves_on_a_split_that_landed_rows(
 
     assert h.last_written_at == _WRITTEN_AT
     assert len(calls) == 1  # one mark for the split, none for the failed first call
-    _assert_the_same_rows(calls[0], [rows[seq] for seq in landed])
+    assert_the_same_rows(calls[0], [rows[seq] for seq in landed])
 
 
 @pytest.mark.parametrize("stop", ["all-dropped", "all-unresolved"])
@@ -1335,7 +1317,7 @@ async def test_write_clock_stays_on_a_split_that_landed_nothing(reports, wall, m
                 raise TimeoutError("command_timeout")  # the first sub-call: nothing written
 
         h.on_call = the_left_half_meets_a_timeout
-    calls = _spy_mark_written(h, monkeypatch)
+    calls = spy_mark_written(h, monkeypatch)
 
     await h._safe_flush(_rows(4))
 
@@ -1346,11 +1328,94 @@ async def test_write_clock_stays_on_a_split_that_landed_nothing(reports, wall, m
     assert h.last_written_at is None
 
 
+@pytest.mark.parametrize("as_error", [False, True], ids=["CancelledError", "InterfaceError"])
+@pytest.mark.parametrize(
+    ("blocked_write", "landed_before_the_cancel"),
+    [
+        pytest.param([0, 1, 2, 3], [], id="the-first-write"),
+        pytest.param([2, 3], [0, 1], id="mid-split-after-the-left-half-landed"),
+    ],
+)
+async def test_write_clock_stays_on_a_cancelled_flush(
+    reports, as_error, blocked_write, landed_before_the_cancel
+):
+    """A cancel passes up before anything is counted, as in
+    ``test_a_cancel_mid_split_is_reraised_and_counts_nothing``, so it marks nothing: not even
+    the left half a split had already landed."""
+    h = _Rows()
+    h.bad = {3}
+    entered = asyncio.Event()
+
+    async def block_the_write(seqs: list[int]) -> None:
+        if seqs == blocked_write:
+            entered.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                if as_error:
+                    raise _exc.InterfaceError("connection is closed") from None
+                raise
+
+    h.on_call = block_the_write
+    task = asyncio.create_task(h._safe_flush(_rows(4)))
+    await _until(lambda: entered.is_set() or task.done())
+    assert entered.is_set(), "the flush never reached the write the test blocks"
+    assert h.written == landed_before_the_cancel
+
+    task.cancel()
+    with pytest.raises(_exc.InterfaceError if as_error else asyncio.CancelledError):
+        await task
+
+    assert h.last_written_at is None
+
+
+class _IterationCounted(list):
+    """A list that counts how often it is iterated."""
+
+    iterations = 0
+
+    def __iter__(self):
+        self.iterations += 1
+        return super().__iter__()
+
+
+async def test_write_clock_collects_the_dropped_and_unresolved_rows_once_each(reports, monkeypatch):
+    """The landed rows are the batch less two lists, whose row ids ``_flush_split`` collects
+    into a set once. A set built inside the filter would walk both lists again for each row
+    of the batch: 2.3 s measured for a 5,000-row backlog batch. The split's outcome is
+    stubbed, with lists that count their iterations, so the cost is read, not timed."""
+    h = _Rows()
+    batch = _rows(3000)
+    dropped = _IterationCounted([batch[7]])
+    unresolved = _IterationCounted(batch[2000:])
+    outcome = SplitOutcome(
+        written=1999,
+        dropped=dropped,
+        first_dropped_error=_exc.DataError("invalid input"),
+        unresolved=unresolved,
+        calls=12,
+        stop_reason="error",
+        stop_error=TimeoutError("command_timeout"),
+    )
+
+    async def the_stubbed_split(_part: list[tuple], _write) -> SplitOutcome:
+        return outcome
+
+    monkeypatch.setattr(h, "_isolate_bad_rows", the_stubbed_split)
+    calls = spy_mark_written(h, monkeypatch)
+
+    await h._flush_split(batch, _exc.DataError("invalid input"), base_mod.time.monotonic())
+
+    assert (dropped.iterations, unresolved.iterations) == (1, 1)
+    assert len(calls) == 1
+    assert_the_same_rows(calls[0], [*batch[:7], *batch[8:2000]])
+
+
 async def test_write_clock_is_left_alone_by_the_split_helper(reports, monkeypatch):
     """Its other callers, Interval B/A's alert write and the night hold's held write, are
     not ``_safe_flush`` flushes: a sub-call that lands must not move the clock."""
     h = _Rows()
-    calls = _spy_mark_written(h, monkeypatch)
+    calls = spy_mark_written(h, monkeypatch)
 
     async def write(part: list[tuple]) -> int:
         if len(part) > 1:

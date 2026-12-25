@@ -729,19 +729,30 @@ async def test_a_later_flush_moves_the_stamp_forward(handler, payload, insert, w
     assert handler.last_written_at == later
 
 
+# Neither error is an outage (this handler holds those and would wait, so nothing would fail)
+# nor row data (it would split): the flush is lost, which is what the stamp must not follow.
+# A statement timeout is 57014, not a ``TimeoutError``, which is an outage.
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        pytest.param(lambda: RuntimeError("insert failed"), id="RuntimeError"),
+        pytest.param(
+            lambda: asyncpg.exceptions.QueryCanceledError(
+                "canceling statement due to statement timeout"
+            ),
+            id="QueryCanceledError-57014",
+        ),
+    ],
+)
 @pytest.mark.parametrize("earlier", [False, True], ids=["no-stamp-yet", "a-stamp-already"])
 async def test_a_flush_that_raises_leaves_the_stamp_alone(
-    handler, payload, insert, monkeypatch, wall_clock, earlier
+    handler, payload, insert, monkeypatch, wall_clock, earlier, make_error
 ):
     if earlier:
         await handler._safe_flush([handler._transform(payload)])
     before = handler.last_written_at
     assert (before is not None) is earlier
-    # A RuntimeError is neither an outage (this handler holds those and would wait) nor row
-    # data (it would split): the flush is lost, which is what the stamp must not follow.
-    monkeypatch.setattr(
-        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=RuntimeError("insert failed"))
-    )
+    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=make_error()))
     wall_clock.now.return_value = _WRITTEN_AT + timedelta(minutes=9)
 
     # _safe_flush reports the error and carries on.
@@ -750,28 +761,6 @@ async def test_a_flush_that_raises_leaves_the_stamp_alone(
 
     capture.assert_called_once()
     assert handler.last_written_at == before
-
-
-async def test_a_failed_write_through_safe_flush_leaves_the_stamp_alone(
-    handler, payload, monkeypatch, wall_clock
-):
-    # A statement timeout (57014), not a TimeoutError: an outage error starts the flush hold on
-    # this handler, which keeps the batch and retries it, so nothing would fail here.
-    monkeypatch.setattr(
-        db,
-        "bulk_insert_ignore_conflict",
-        AsyncMock(
-            side_effect=asyncpg.exceptions.QueryCanceledError(
-                "canceling statement due to statement timeout"
-            )
-        ),
-    )
-
-    with patch("sentry_setup.capture_exception") as capture:
-        await handler._safe_flush([handler._transform(payload)])
-
-    capture.assert_called_once()
-    assert handler.last_written_at is None
 
 
 # ----------------------------------------------------------------------

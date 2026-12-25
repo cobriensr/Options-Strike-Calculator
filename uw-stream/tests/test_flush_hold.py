@@ -37,6 +37,7 @@ from handlers.interval_ba import IntervalBAHandler, SPXWIntervalBAHandler
 from handlers.option_trades import OptionTradesHandler
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
+from tests.write_clock import assert_the_same_rows, spy_mark_written
 from utils import timestamps
 
 _exc = asyncpg.exceptions
@@ -1213,25 +1214,6 @@ async def test_a_drain_while_both_hold_starts_no_new_flush_task(reports, pauses,
 # ----------------------------------------------------------------------
 
 
-def _spy_mark_written(h: Handler, monkeypatch) -> list[list[tuple]]:
-    """Record the rows of each ``h._mark_written`` call (a copy of the list, the same row objects)."""
-    calls: list[list[tuple]] = []
-    real = h._mark_written
-
-    def spy(rows) -> None:
-        calls.append(list(rows))
-        real(rows)
-
-    monkeypatch.setattr(h, "_mark_written", spy)
-    return calls
-
-
-def _assert_the_same_rows(got: list[tuple], expected: list[tuple]) -> None:
-    """The same row objects, in the same order: compared by identity, not equality."""
-    assert len(got) == len(expected)
-    assert all(g is e for g, e in zip(got, expected, strict=True))
-
-
 @pytest.mark.parametrize("inserted", [None, 0], ids=["rows-written", "every-row-hit-do-nothing"])
 async def test_write_clock_moves_on_a_landed_held_retry(
     reports, pauses, wall, monkeypatch, inserted
@@ -1239,7 +1221,7 @@ async def test_write_clock_moves_on_a_landed_held_retry(
     wall.times = [_T0, _T0 + timedelta(minutes=1)]  # the hold's start, then the landing
     h = _Held(_outage(), _outage(), "ok")
     h.inserted = inserted  # 0: the retry's rows all hit DO NOTHING, and they landed
-    calls = _spy_mark_written(h, monkeypatch)
+    calls = spy_mark_written(h, monkeypatch)
     rows = _rows(5)
     clock_at_each_write: list[datetime | None] = []
 
@@ -1255,7 +1237,7 @@ async def test_write_clock_moves_on_a_landed_held_retry(
     assert h.last_written_at == _T0 + timedelta(minutes=1)  # then the retry that landed
     assert wall.tz == [UTC, UTC]
     assert len(calls) == 1
-    _assert_the_same_rows(calls[0], rows)
+    assert_the_same_rows(calls[0], rows)
 
 
 async def test_write_clock_stays_on_a_batch_handed_back_to_the_drain(reports, pauses, wall):
@@ -1278,7 +1260,7 @@ async def test_write_clock_moves_for_the_rows_a_split_landed_then_for_the_rows_i
     #             the split's landing    the hold's start        the retry's landing
     h = _Held()
     h.bad = {3}
-    calls = _spy_mark_written(h, monkeypatch)
+    calls = spy_mark_written(h, monkeypatch)
     rows = _rows(8)
     clock_at_the_retry: list[datetime | None] = []
 
@@ -1295,8 +1277,8 @@ async def test_write_clock_moves_for_the_rows_a_split_landed_then_for_the_rows_i
     assert clock_at_the_retry == [_T0]  # the split's landing; the retry had not landed yet
     assert h.last_written_at == _T0 + timedelta(minutes=2)
     assert len(calls) == 2
-    _assert_the_same_rows(calls[0], rows[:3])  # not row 3, dropped, nor rows 4 to 7, unresolved
-    _assert_the_same_rows(calls[1], rows[4:])
+    assert_the_same_rows(calls[0], rows[:3])  # not row 3, dropped, nor rows 4 to 7, unresolved
+    assert_the_same_rows(calls[1], rows[4:])
 
 
 async def test_write_clock_stays_on_a_split_whose_unresolved_rows_are_handed_back(
@@ -2133,9 +2115,11 @@ async def test_an_opted_in_flush_leaves_its_rows_unchanged_when_run_again(
     assert writes[0]  # it did write something
 
 
-# The stamp, where a handler has one, that its ``_flush`` sets only after the insert returns.
-# Net-flow's ``flushed_through`` gates when the rollup labels freeze, so a hold that moved it
-# early would freeze them short.
+# The stamp, where a handler has one, that moves only once a write has landed.
+# ``NetFlowHandler._flush`` sets ``flushed_through`` after its insert returns; the base class
+# sets ``last_written_at`` (``_mark_written``, called by ``_safe_flush`` and ``_hold_batch``)
+# once a write lands. Net-flow's ``flushed_through`` gates when the rollup labels freeze, so
+# a hold that moved it early would freeze them short.
 _STAMP_ATTRS = {
     "handlers.flow_alerts.FlowAlertsHandler": "last_written_at",
     "handlers.net_flow.NetFlowHandler": "flushed_through",
