@@ -3,8 +3,9 @@
 ``run_rollups`` runs a scheduler loop and a heartbeat watch over one list of
 ``RollupPass`` objects, built once at start by ``build_passes``. A pass that is off
 is in neither loop, so the heartbeat cannot alarm on it. The list holds the flow-alerts
-watch (see "Flow-alerts watch" at the end of this module), only when a ``flow-alerts``
-channel is joined; the net-flow pass (see "Net flow into flow_data" below), only when a
+watch (see "Rows watches" at the end of this module), only when a ``flow-alerts`` channel
+is joined; then one rows watch per joined table, the dark pool and gex ones (same
+section); the net-flow pass (see "Net flow into flow_data" below), only when a
 ``net_flow:`` channel is joined; then the two trade-volume passes (see "Trade volume into
 strike_trade_volume" at the end of this module), which are always there.
 
@@ -49,10 +50,10 @@ from __future__ import annotations
 
 import asyncio
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
 
 import db
@@ -60,6 +61,10 @@ from logger_setup import log, rate_limited_log
 from market_calendar import session_bounds
 from sentry_setup import capture_message
 from state import state
+
+if TYPE_CHECKING:
+    # Only the dataclass annotation below names it, so nothing here imports the handlers.
+    from handlers.base import Handler
 
 # A pass that is active, and has gone longer than this without a success, is stuck.
 ROLLUP_STUCK_S = 900
@@ -110,25 +115,54 @@ class RollupPass:
 def build_passes(
     net_flow_mark: Callable[[], datetime | None] | None,
     flow_alerts_mark: Callable[[], datetime | None] | None = None,
+    *,
+    row_sources: Sequence[RowsSource] = (),
 ) -> list[RollupPass]:
-    """The passes this process runs: the flow-alerts watch and the net-flow pass when their
-    marks are given, then the two trade-volume passes.
+    """The passes this process runs: the flow-alerts watch, a rows watch for each source
+    given, and the net-flow pass when their marks are given, then the two trade-volume passes.
 
     The flow-alerts watch reads ``flow_alerts_mark`` (the time the flow-alerts handler last
     wrote a row; None means no ``flow-alerts`` channel is joined, and then it is left out).
-    The net-flow pass reads ``net_flow_mark`` (None means no ``net_flow:`` channel is
-    joined, and then it is left out). The trade-volume passes read the tape in
-    ``ws_option_trades``, not a mark, so they are always built. ``run_rollups`` calls this
-    once, and the watch counts its five minutes from the moment it is built.
+    Each of ``row_sources`` (a joined table's handler and channels, in the order given) gets
+    a watch named ``<handler name>_watch``, which reads that handler's ``last_written_at``
+    live; a table that is not joined has no source and no watch. The net-flow pass reads
+    ``net_flow_mark`` (None means no ``net_flow:`` channel is joined, and then it is left
+    out). The trade-volume passes read the tape in ``ws_option_trades``, not a mark, so
+    they are always built. ``run_rollups`` calls this once, and each watch counts its N from
+    the moment it is built.
     """
     passes: list[RollupPass] = []
     if flow_alerts_mark is not None:
-        watch = _FlowAlertsWatch(flow_alerts_mark)
+        watch = _RowsWatch(
+            source="flow-alerts",
+            alarm="flow_alerts_silent",
+            n_s=FLOW_ALERTS_SILENT_S,
+            mark=flow_alerts_mark,
+            per_outage=False,
+        )
         passes.append(
             RollupPass(
                 name=FLOW_ALERTS_WATCH,
                 is_active=watch.is_active,
                 run=watch.run,
+                next_wake=_no_early_wake,
+            )
+        )
+    for rows_source in row_sources:
+        handler = rows_source.handler
+        rows_watch = _RowsWatch(
+            source=handler.name,
+            alarm=ROWS_STOPPED,
+            n_s=ROWS_STOPPED_S[handler.name],
+            mark=_write_clock_of(handler),
+            per_outage=True,
+            rows_source=rows_source,
+        )
+        passes.append(
+            RollupPass(
+                name=f"{handler.name}_watch",
+                is_active=rows_watch.is_active,
+                run=rows_watch.run,
                 next_wake=_no_early_wake,
             )
         )
@@ -400,6 +434,8 @@ async def _heartbeat_watch(passes: list[RollupPass]) -> None:
 async def run_rollups(
     net_flow_mark: Callable[[], datetime | None] | None,
     flow_alerts_mark: Callable[[], datetime | None] | None = None,
+    *,
+    row_sources: Sequence[RowsSource] = (),
 ) -> None:
     """Run the scheduler and the heartbeat until cancelled. Never returns.
 
@@ -408,8 +444,9 @@ async def run_rollups(
     joined: then the net-flow pass has nothing to read, ``build_passes`` leaves it out,
     and this logs that once. ``flow_alerts_mark`` reads when the flow-alerts handler last
     wrote a row (``FlowAlertsHandler.last_written_at``), or is None when no ``flow-alerts``
-    channel is joined: the watch is then left out and this logs that once. The trade-volume
-    passes still run.
+    channel is joined: the watch is then left out and this logs that once. ``row_sources``
+    are the joined dark pool and gex tables, one rows watch each (empty when neither is
+    joined). The trade-volume passes still run.
 
     A TaskGroup, so a cancel stops both loops. Neither loop raises (see the module
     docstring), so the group never has an exception to propagate.
@@ -418,7 +455,7 @@ async def run_rollups(
         log.info("rollups: no net_flow channel is joined, so the net-flow pass is off")
     if flow_alerts_mark is None:
         log.info("rollups: no flow-alerts channel is joined, so the flow-alerts watch is off")
-    passes = build_passes(net_flow_mark, flow_alerts_mark)
+    passes = build_passes(net_flow_mark, flow_alerts_mark, row_sources=row_sources)
     async with asyncio.TaskGroup() as group:
         group.create_task(_scheduler_loop(passes), name="rollups:scheduler")
         group.create_task(_heartbeat_watch(passes), name="rollups:heartbeat")
@@ -1374,7 +1411,7 @@ class _TradeVolume:
 
 
 # ----------------------------------------------------------------------
-# Flow-alerts watch
+# Rows watches
 #
 # ``ws_flow_alerts`` is the only source of whale flow (``computeWhaleFlowPositioning`` in
 # api/_lib/uw-deltas.ts reads it, and so does the analyze prompt). The ``flow-alerts``
@@ -1387,6 +1424,14 @@ class _TradeVolume:
 # quiet for up to five minutes), so a filter by ticker would be noisy. Production, 12-14 to
 # 12-16, 08:45 to 15:00 CT: the worst gap between rows of any ticker was 16 to 18 s
 # (p99.9 8 s), so five minutes is more than 17 times it.
+#
+# The dark pool (``off_lit_trades``) and gex (``gex_strike_expiry``) tables get the same
+# watch, one each, because a UW field rename on a firehose channel makes the handler reject
+# every row while its frames keep arriving: no handler error, no rows. They differ from
+# flow-alerts in one way: a flow-alerts outage emails once per session, and these re-arm once
+# a write lands, so a second outage the same day emails too (owner decision 6, spec
+# 2026-12-24-uw-stream-tier2b-design.md). Neither skips a Neon outage hold (decision 7): the
+# message carries the handler's held rows, so the owner can tell a hold from a shape change.
 # ----------------------------------------------------------------------
 
 FLOW_ALERTS_WATCH = "flow_alerts_watch"
@@ -1399,25 +1444,108 @@ FLOW_ALERTS_SILENT_S = 300
 # close, the early one on a half day.
 FLOW_ALERTS_WATCH_AFTER_OPEN = timedelta(minutes=15)
 
+ROWS_STOPPED = "rows_stopped"
+# The empty-column alarm that shares ``rows_stopped``'s alert floor.
+COLUMN_EMPTY = "column_empty"
+# Per table, a newest write more than this many seconds old is a stopped table: N = max(300 s,
+# 3 x the worst gap seen). Dark pool: worst gap 34 s over the 8 sessions 12-15 to 12-24. Gex:
+# worst gap 15 s on 12-24, a half day (the first full session is still to measure). The keys
+# are the handlers' names, and the closed set of sources.
+ROWS_STOPPED_S: Mapping[str, int] = {"off_lit_trades": 300, "gex_strike_expiry": 300}
+# At most one event per table in this many seconds, shared by ``rows_stopped`` and
+# ``column_empty``: a Neon slowdown that stops one table must not send an email a minute.
+ROWS_ALERT_FLOOR_S = 300
 
-class _FlowAlertsWatch:
-    """The flow-alerts watch: one ``RollupPass`` that alarms when no row has been written.
+_FLOW_ALERTS_SILENT_TEMPLATE = (
+    "flow-alerts has written no row for over %d s (newest write, or the start: %s)"
+)
+_ROWS_STOPPED_TEMPLATE = (
+    "%s has written no row for over %d s "
+    "(newest write, or the start: %s; newest frame: %s; held rows: %d)"
+)
 
-    ``mark`` reads ``FlowAlertsHandler.last_written_at`` (None until its first flush). The
-    clock is the later of that and the start of this process: a deploy in mid-session starts
-    a fresh clock, and a write left from yesterday (or last Friday) is not a reason to alarm
-    at once. The pass runs on each UTC minute while the window is open, and alarms through
-    ``fire_once``, so at most once per session however long the channel stays silent. It
-    holds one datetime, so it has no state to evict (R1).
 
-    The pass records a success on every run it finishes, a silent channel included: what it
-    watches is the channel, and ``flow_alerts_silent`` is its alarm. A failure to read the
-    mark raises, and ``rollup_failed`` is its alarm, and ``rollup_stuck`` the escalation.
+@dataclass(frozen=True)
+class RowsSource:
+    """A table a rows watch covers: the handler that writes it, and the channels it serves.
+
+    Both are read live: ``handler.last_written_at`` and the handler's held rows when the
+    watch runs, ``ChannelMetrics.last_message_ts`` of each channel when it fires. ``channels``
+    is every channel that maps to this handler (``main._row_sources`` sorts them).
     """
 
-    def __init__(self, mark: Callable[[], datetime | None]) -> None:
+    handler: Handler
+    channels: tuple[str, ...]
+
+
+def _write_clock_of(handler: Handler) -> Callable[[], datetime | None]:
+    """A mark that reads ``handler.last_written_at`` on each call, not the value it has now."""
+    return lambda: handler.last_written_at
+
+
+class _RowsWatch:
+    """A rows-stopped watch: one ``RollupPass`` that alarms when a table has no new row.
+
+    ``mark`` reads the handler's ``last_written_at`` (None until its first flush). The clock
+    is the later of that and the start of this process: a deploy in mid-session starts a
+    fresh clock, and a write left from yesterday (or last Friday) is not a reason to alarm
+    at once. The alarm is due when the clock is more than ``n_s`` old (``>``: exactly N is
+    not over N). The pass runs on each UTC minute while the window is open. Nothing here
+    skips a hold: a Neon outage that stops the writes is a stopped table.
+
+    ``per_outage=False`` is flow-alerts: the alarm goes through ``fire_once``, so it is sent at
+    most once per session however long the channel stays silent, and it keeps no state.
+
+    ``per_outage=True`` (the dark pool and gex tables, which need a ``rows_source``) sends
+    ``capture_message`` itself, since ``fire_once`` allows one per session, and keeps its own
+    state: armed or fired, the clock it fired on, the session, whether the held-back line was
+    logged, and the time of its last event. It is one set per source, and a source is one of
+    a closed set (R1), so nothing grows or needs evicting.
+
+    - It fires once while the source is armed and the clock is over N old.
+    - A write later than the clock it fired on ends the outage: the source is armed again and
+      a line logs that rows resumed. A new ET session arms it as well.
+    - At most one event goes out per ``ROWS_ALERT_FLOOR_S`` (``last_event_at``, which the
+      empty-column check shares). An event the floor holds back stays due: a line logs it
+      once per outage, and it is sent at the first later pass where it is still due and the
+      floor has lifted. If rows come back first, nothing is sent.
+
+    The pass records a success on every run it finishes, a stopped table included: what it
+    watches is the table, and its alarm is the event. A failure to read the mark raises,
+    and ``rollup_failed`` is its alarm, and ``rollup_stuck`` the escalation.
+    """
+
+    def __init__(
+        self,
+        *,
+        source: str,
+        alarm: str,
+        n_s: int,
+        mark: Callable[[], datetime | None],
+        per_outage: bool,
+        rows_source: RowsSource | None = None,
+    ) -> None:
+        if per_outage and rows_source is None:
+            raise ValueError(
+                "a per-outage rows watch needs a rows_source (its handler and channels)"
+            )
+        self._source = source
+        self._alarm = alarm
+        self._n_s = n_s
         self._mark = mark
+        self._per_outage = per_outage
         self._started = datetime.now(UTC)
+        self.rows_source = rows_source
+        self._handler_name = source if rows_source is None else rows_source.handler.name
+        self._channels = () if rows_source is None else rows_source.channels
+        # The per-outage state. ``_fired_on`` is the clock the event went out on: None while
+        # the source is armed, and a write later than it ends the outage.
+        self._fired_on: datetime | None = None
+        self._session: date | None = None
+        self._held_back_logged = False
+        # When this source last sent an event: the floor counts from it. Public so the
+        # empty-column check can read and move it too.
+        self.last_event_at: datetime | None = None
 
     def is_active(self, now: datetime) -> bool:
         """A trading day, from its open + ``FLOW_ALERTS_WATCH_AFTER_OPEN`` until its close."""
@@ -1430,12 +1558,80 @@ class _FlowAlertsWatch:
     async def run(self, now: datetime) -> None:
         last = self._mark()
         since = self._started if last is None else max(last, self._started)
-        if now - since > timedelta(seconds=FLOW_ALERTS_SILENT_S):
+        if self._per_outage:
+            self._judge(now, last, since)
+        elif now - since > timedelta(seconds=self._n_s):
             fire_once(
-                "flow_alerts_silent",
-                "flow-alerts",
+                self._alarm,
+                self._source,
                 _today_et(now),
-                "flow-alerts has written no row for over %d s (newest write, or the start: %s)",
-                FLOW_ALERTS_SILENT_S,
+                _FLOW_ALERTS_SILENT_TEMPLATE,
+                self._n_s,
                 since.isoformat(),
             )
+
+    def _judge(self, now: datetime, last: datetime | None, since: datetime) -> None:
+        """One per-outage pass: re-arm, then send the event or hold it back."""
+        session = _today_et(now)
+        if session != self._session:
+            self._session = session
+            self._fired_on = None
+            self._held_back_logged = False
+        if self._fired_on is not None and last is not None and last > self._fired_on:
+            log.info(
+                "rows resumed",
+                extra={
+                    "source": self._source,
+                    "stopped_s": int((last - self._fired_on).total_seconds()),
+                },
+            )
+            self._fired_on = None
+        if now - since <= timedelta(seconds=self._n_s):
+            self._held_back_logged = False  # rows are landing: any outage is over
+            return
+        if self._fired_on is not None:
+            return  # this outage has had its event
+        since_last_event = None if self.last_event_at is None else now - self.last_event_at
+        floor = timedelta(seconds=ROWS_ALERT_FLOOR_S)
+        if since_last_event is not None and since_last_event < floor:
+            if not self._held_back_logged:
+                self._held_back_logged = True
+                log.warning(
+                    "alarm held back by the alert floor",
+                    extra={
+                        "source": self._source,
+                        "alarm": self._alarm,
+                        "since_last_event_s": int(since_last_event.total_seconds()),
+                    },
+                )
+            return
+        params = (
+            self._source,
+            self._n_s,
+            since.isoformat(),
+            self._frame_age(now),
+            state.handler(self._handler_name).held_rows,
+        )
+        self._fired_on = since
+        self.last_event_at = now
+        capture_message(
+            _ROWS_STOPPED_TEMPLATE,
+            level="warning",
+            tags={"component": "rollups", "alert": self._alarm, "source": self._source},
+            params=params,
+        )
+
+    def _frame_age(self, now: datetime) -> str:
+        """How old the newest frame on the source's channels is, as the alarm message says it.
+
+        That age is how the owner tells a renamed field (frames fresh, rows stopped) from a
+        silent channel (both stale). A frame stamped after ``now`` was read counts as 0 s.
+        """
+        stamps = [
+            stamp
+            for channel in self._channels
+            if (stamp := state.channel(channel).last_message_ts) is not None
+        ]
+        if not stamps:
+            return "none since the start"
+        return f"{max(0, int((now - max(stamps)).total_seconds()))} s ago"

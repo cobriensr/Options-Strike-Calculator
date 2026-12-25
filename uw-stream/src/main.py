@@ -35,12 +35,14 @@ from db import close_pool, init_pool
 from drop_reporter import run_drop_reporter
 from handlers.base import DRAIN_DEADLINE_S, Handler
 from handlers.flow_alerts import FlowAlertsHandler
+from handlers.gex_strike_expiry import GexStrikeExpiryHandler
 from handlers.net_flow import NetFlowHandler
+from handlers.off_lit_trades import OffLitTradesHandler
 from handlers.periscope import PeriscopeHandler
 from health import run_server
 from logger_setup import log
 from pipeline_stats import run_pipeline_stats
-from rollups import run_rollups
+from rollups import RowsSource, run_rollups
 from router import Router
 from sentry_setup import capture_exception, capture_message, init_sentry
 from state import state
@@ -186,6 +188,25 @@ def _flow_alerts_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | N
     if flow_alerts is None:
         return None
     return lambda: flow_alerts.last_written_at
+
+
+def _row_sources(handlers: dict[str, Handler]) -> list[RowsSource]:
+    """The tables the rollups rows watches cover: dark pool, then gex, each one if joined.
+
+    The handler is found by type, as in ``_net_flow_mark``, and carries every channel that
+    maps to it (sorted, whatever the order ``handlers`` was built in): the watch reads the
+    newest frame over them. A table whose handler is not joined has no source, and so no
+    watch. The watch reads ``last_written_at`` live from the handler, not a value taken at
+    boot.
+    """
+    sources: list[RowsSource] = []
+    for handler_type in (OffLitTradesHandler, GexStrikeExpiryHandler):
+        joined = {ch: h for ch, h in handlers.items() if isinstance(h, handler_type)}
+        if joined:
+            sources.append(
+                RowsSource(handler=next(iter(joined.values())), channels=tuple(sorted(joined)))
+            )
+    return sources
 
 
 def _bind_periscope_reconnect(
@@ -505,7 +526,11 @@ async def _run() -> None:
             asyncio.create_task(run_drop_reporter(), name="drop_reporter"),
             asyncio.create_task(run_pipeline_stats(), name="pipeline_stats"),
             asyncio.create_task(
-                run_rollups(_net_flow_mark(handlers), _flow_alerts_mark(handlers)),
+                run_rollups(
+                    _net_flow_mark(handlers),
+                    _flow_alerts_mark(handlers),
+                    row_sources=_row_sources(handlers),
+                ),
                 name="rollups",
             ),
             stuck_watchdog,

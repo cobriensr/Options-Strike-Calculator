@@ -23,12 +23,15 @@ import bounded
 import main
 import memory_stats
 import notify
+import rollups
 import socket_stats
 import ws_lease
 from archive import ArchiveConfig
 from handlers.base import Handler
 from handlers.flow_alerts import FlowAlertsHandler
+from handlers.gex_strike_expiry import GexStrikeExpiryHandler
 from handlers.net_flow import NetFlowHandler
+from handlers.off_lit_trades import OffLitTradesHandler
 from handlers.periscope import PeriscopeHandler
 
 # The longest a test lets ``main._run`` take. A run ends when the test sends SIGTERM and
@@ -272,9 +275,9 @@ def _pipeline_leak_guard(monkeypatch):
         stats_started.append("run_pipeline_stats")
         await real_stats()
 
-    async def _tracking_rollups(net_flow_mark, flow_alerts_mark) -> None:
+    async def _tracking_rollups(net_flow_mark, flow_alerts_mark, *, row_sources=()) -> None:
         rollups_started.append("run_rollups")
-        await real_rollups(net_flow_mark, flow_alerts_mark)
+        await real_rollups(net_flow_mark, flow_alerts_mark, row_sources=row_sources)
 
     async def _tracking_watchdog(connectors) -> None:
         watchdog_started.append("run_stuck_socket_watchdog")
@@ -1729,7 +1732,7 @@ async def test_run_starts_rollups_and_shutdown_cancels_it(_reset_notify_state, m
     _stub_pipeline(monkeypatch)
     events: list[str] = []
 
-    async def _recording_rollups(_net_flow_mark, _flow_alerts_mark) -> None:
+    async def _recording_rollups(_net_flow_mark, _flow_alerts_mark, *, row_sources=()) -> None:
         events.append("started")
         try:
             await asyncio.sleep(3600)
@@ -1753,7 +1756,7 @@ async def test_rollups_task_crash_exits_like_other_background_tasks(
     # name, then exit 1, so Railway restarts a container whose rollups have died.
     _stub_pipeline(monkeypatch)
 
-    async def _crashing_rollups(_net_flow_mark, _flow_alerts_mark) -> None:
+    async def _crashing_rollups(_net_flow_mark, _flow_alerts_mark, *, row_sources=()) -> None:
         raise RuntimeError("rollups boom")
 
     monkeypatch.setattr(main, "run_rollups", _crashing_rollups)
@@ -1782,7 +1785,7 @@ async def test_rollups_gets_the_net_flow_mark_when_net_flow_is_joined(
     monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
     received: list = []
 
-    async def _recording_rollups(mark, _flow_alerts_mark) -> None:
+    async def _recording_rollups(mark, _flow_alerts_mark, *, row_sources=()) -> None:
         received.append(mark)
         await asyncio.sleep(3600)
 
@@ -1807,7 +1810,7 @@ async def test_rollups_gets_no_net_flow_mark_when_net_flow_is_not_joined(
     monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
     received: list = []
 
-    async def _recording_rollups(mark, _flow_alerts_mark) -> None:
+    async def _recording_rollups(mark, _flow_alerts_mark, *, row_sources=()) -> None:
         received.append(mark)
         await asyncio.sleep(3600)
 
@@ -1830,7 +1833,7 @@ async def test_rollups_gets_the_flow_alerts_mark_when_flow_alerts_is_joined(
     monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
     received: list = []
 
-    async def _recording_rollups(_net_flow_mark, mark) -> None:
+    async def _recording_rollups(_net_flow_mark, mark, *, row_sources=()) -> None:
         received.append(mark)
         await asyncio.sleep(3600)
 
@@ -1856,7 +1859,7 @@ async def test_rollups_gets_no_flow_alerts_mark_when_flow_alerts_is_not_joined(
     monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
     received: list = []
 
-    async def _recording_rollups(_net_flow_mark, mark) -> None:
+    async def _recording_rollups(_net_flow_mark, mark, *, row_sources=()) -> None:
         received.append(mark)
         await asyncio.sleep(3600)
 
@@ -1866,6 +1869,87 @@ async def test_rollups_gets_no_flow_alerts_mark_when_flow_alerts_is_not_joined(
     await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
 
     assert received == [None]
+
+
+@pytest.mark.asyncio
+async def test_rollups_gets_a_row_source_per_joined_table(
+    _reset_notify_state, _isolated_channel_handler_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    dark_pool = OffLitTradesHandler()
+    gex = GexStrikeExpiryHandler()
+    # Handlers are keyed by channel, and every gex_strike_expiry:<TICKER> shares one instance.
+    handlers = {
+        "gex_strike_expiry:SPY": gex,
+        "flow-alerts": _QuietHandler(name="other"),
+        "off_lit_trades": dark_pool,
+        "gex_strike_expiry:QQQ": gex,
+    }
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(_net_flow_mark, _flow_alerts_mark, *, row_sources=()) -> None:
+        received.append(row_sources)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    # Dark pool first, then gex; each with its sorted channels, whatever the dict order.
+    assert received == [
+        [
+            rollups.RowsSource(handler=dark_pool, channels=("off_lit_trades",)),
+            rollups.RowsSource(
+                handler=gex, channels=("gex_strike_expiry:QQQ", "gex_strike_expiry:SPY")
+            ),
+        ]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rollups_leaves_out_a_row_source_whose_table_is_not_joined(
+    _reset_notify_state, _isolated_channel_handler_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    gex = GexStrikeExpiryHandler()
+    # A handler under the "off_lit_trades" key that is not an OffLitTradesHandler does not count.
+    handlers = {"off_lit_trades": _QuietHandler(name="other"), "gex_strike_expiry:SPY": gex}
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(_net_flow_mark, _flow_alerts_mark, *, row_sources=()) -> None:
+        received.append(row_sources)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert received == [[rollups.RowsSource(handler=gex, channels=("gex_strike_expiry:SPY",))]]
+
+
+@pytest.mark.asyncio
+async def test_rollups_gets_no_row_sources_when_neither_table_is_joined(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)
+    handlers = {"flow-alerts": _QuietHandler(name="other")}
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    received: list = []
+
+    async def _recording_rollups(_net_flow_mark, _flow_alerts_mark, *, row_sources=()) -> None:
+        received.append(row_sources)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "run_rollups", _recording_rollups)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert received == [[]]
 
 
 # --- shutdown order: drop reporter, lease renewal, lease release in _run -----

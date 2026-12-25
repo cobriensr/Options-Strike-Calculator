@@ -467,8 +467,9 @@ Single asyncio process:
     unless the four `R2_*` variables are set. See Periscope R2 archive.
 11. **Rollups** (`src/rollups.py`): a scheduler loop and a heartbeat watch over
     one list of passes, each a SQL rollup from a `ws_*` table into a legacy
-    table, bar one that only watches. The list holds the flow-alerts watch (see
-    Rollups, below) when a `flow-alerts` channel is joined, the net-flow pass
+    table, bar the ones that only watch. The list holds the flow-alerts watch (see
+    Rollups, below) when a `flow-alerts` channel is joined, a rows watch for the
+    dark pool and one for gex when their channels are joined, the net-flow pass
     when a `net_flow:` channel is joined, then the two trade-volume passes, which
     are always there. The
     scheduler wakes on each UTC minute boundary, or earlier (never sooner than
@@ -1085,7 +1086,8 @@ run a pass at once, and the second writes nothing. A pass runs only inside its
 own hours, so Neon is not woken between 18:00 and 05:00 CT. Spec:
 `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. The
 scheduler, the heartbeat and the three generic alarms are described in
-Architecture, item 11. Today there are four passes: `flow_alerts_watch`, then
+Architecture, item 11. Today there are up to six passes: `flow_alerts_watch`, then
+the two rows watches (`off_lit_trades_watch` and `gex_strike_expiry_watch`), then
 `net_flow`, `trade_volume_evening` and `trade_volume_catchup`.
 
 **Net flow into `flow_data` (pass `net_flow`, SPY, QQQ and SPX).** It writes the
@@ -1405,7 +1407,8 @@ the stuck-socket watchdog stays quiet when only flow-alerts stops, and
 service logs `rollups: no flow-alerts channel is joined, so the flow-alerts watch is
 off` once.
 
-- **The clock.** The time `FlowAlertsHandler.last_written_at` was set: the wall
+- **The clock.** The time the handler's `last_written_at` was set (every handler
+  has one, set by the base `Handler`): the wall
   clock after a flush returns. Rows of every ticker count, and a flush whose rows
   the table already had (`ON CONFLICT DO NOTHING`) counts too: the channel delivered
   them. A flush that raises leaves it alone. It is None until the first flush and
@@ -1431,6 +1434,57 @@ off` once.
 - **Why a pass, not the heartbeat.** The framework already wakes each active pass
   once a UTC minute, which is the cadence the watch needs. The heartbeat only
   watches for passes with no success, so it would have needed a second clock.
+
+**Rows-stopped watches (passes `off_lit_trades_watch` and `gex_strike_expiry_watch`).**
+They write nothing: each alarms when its table stops getting rows while the
+service is up. They are the flow-alerts watch (one class, `_RowsWatch`) over the
+dark pool table `dark_pool_prints` and gex `ws_gex_strike_expiry`. A UW field
+rename on one of these channels makes the handler reject every row while frames
+keep arriving: no handler error, no row, and nothing else would say so. A watch
+exists only when its handler is joined (`main._row_sources` finds it by type);
+without one, `build_passes` leaves it out. A watch that is off logs nothing.
+
+| Alarm          | Source (tag)        | Fires when                                                               | Per               |
+| -------------- | ------------------- | ------------------------------------------------------------------------ | ----------------- |
+| `rows_stopped` | `off_lit_trades`    | the table's write clock is more than `ROWS_STOPPED_S` (300 s) old        | outage, see below |
+| `rows_stopped` | `gex_strike_expiry` | the same, with N = `ROWS_STOPPED_S["gex_strike_expiry"]` (300 s for now) | outage, see below |
+
+- **The clock, the hours and the wakes** are the flow-alerts watch's: the later of
+  the handler's `last_written_at` and the start of the process, from the session
+  open + 15 minutes until its close, a pass on each UTC minute. The alarm is due
+  when the clock is _more than_ N old, as for flow-alerts. N is `max(300 s, 3 x the
+  worst gap seen)`: the dark pool's worst gap was 34 s over the 8 sessions from
+  12-15 to 12-24, and gex's 15 s on 12-24 (a half day; one full session is still
+  to measure).
+- **Once per outage, not once per session.** The watch keeps its own state, one
+  set a table: armed or fired, the clock it fired on, the session, whether the
+  held-back line was logged, and the time of its last event. It sends
+  `capture_message` itself, not through `fire_once`, which allows one event per
+  session. A write later than the clock it fired on ends the outage: the table
+  is armed again, and `rows resumed` logs with `stopped_s` (seconds from the last
+  write before the outage to the one that ended it). A new ET session arms it as
+  well. So a Neon slowdown at 10:00 does not use up the day's email and hide a
+  field rename at 13:00. `flow_alerts_silent` stays once per session.
+- **The alert floor.** At most one event per table in `ROWS_ALERT_FLOOR_S`
+  (300 s). An event the floor holds back stays due: `alarm held back by the alert
+  floor` logs once per outage, and the event goes out at the first later pass
+  where it is still due and the floor has lifted. If rows come back first,
+  nothing is sent. One table's floor never holds back the other's event.
+- **A hold does not skip it.** During a Neon outage hold no write lands, so the
+  watch fires N after the last write, about when the hold began, and its message
+  says how many rows are held. The held retry that lands moves the write clock
+  and arms the table again, so a second hold the same day sends again. A long
+  Neon outage can send three emails: flow-alerts, dark pool and gex.
+- **The message.** Template `%s has written no row for over %d s (newest write,
+  or the start: %s; newest frame: %s; held rows: %d)`, with the table, N, the
+  clock, the age of the newest frame on the table's channels (`N s ago`, or
+  `none since the start`) and the handler's `held_rows`. The frame age tells a
+  rename (frames fresh, rows stopped) from a silent channel (both stale); a
+  `held rows` above 0 means the rows are held by a Neon outage, not lost to a
+  shape change. Tags `component=rollups`, `alert=rows_stopped` and `source`, so
+  workflow 6507899 emails it.
+- **Not covered.** A partial loss, such as a field missing on some rows only:
+  rows keep landing, and this watch sees only that they stopped.
 
 ## Environment
 
@@ -2273,7 +2327,12 @@ comment in `marketHours.ts` says so.
   when no snapshot has closed for 5 minutes. One exception on `conn2` to `conn5`:
   the rollups net-flow pass alarms when the `net_flow` ticks of SPY, QQQ, SPX or
   SPXW go stale during the session (`net_flow_stale`, see Rollups). No other
-  ticker is watched.
+  ticker is watched. A second exception covers the tables, not the sockets: the
+  rows watches alarm when `ws_gex_strike_expiry` (on `conn2` and `conn3`) or
+  `dark_pool_prints` (on `conn1`) stops getting rows during the session
+  (`rows_stopped`, see Rollups). A socket that goes quiet stops those rows too, so
+  it is caught as a stopped table, once N has passed, without telling which
+  socket.
 - A feed that stops outside the trade window.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with
@@ -2430,7 +2489,8 @@ alone (`err` is `null`).
   - **6507898**, "uw-stream: rejected timestamps (every event)", matches
     `component=stamp_guard`: these alarms.
   - **6507899**, "uw-stream: rollup alarms (every event)", matches
-    `component=rollups`: the alarms `rollups.fire_once` sends. It groups by
+    `component=rollups`: the alarms `rollups.fire_once` sends, and the
+    `rows_stopped` events the rows watches send themselves. It groups by
     template, so two sources of one alarm share an issue, and a non-zero
     action interval would swallow the second source's email.
   - **6536416**, "uw-stream: unusable values from UW (every event)", matches

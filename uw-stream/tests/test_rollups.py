@@ -31,6 +31,8 @@ import pytest
 
 import config
 import rollups
+from handlers.gex_strike_expiry import GexStrikeExpiryHandler
+from handlers.off_lit_trades import OffLitTradesHandler
 from logger_setup import RateLimitedLogger
 from market_calendar import in_trade_window, session_bounds
 from rollups import ROLLUP_STUCK_S, RollupPass, build_passes, fire_once, run_rollups
@@ -359,7 +361,7 @@ async def test_run_rollups_runs_active_pass_and_records_success(
     clock = start_clock(_MONDAY_10_CT)
     active, idle = _Probe("active"), _Probe("idle", active=lambda _now: False)
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [active.rollup_pass, idle.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [active.rollup_pass, idle.rollup_pass]
     )
     start = clock.now
 
@@ -384,7 +386,7 @@ async def test_scheduler_wakes_at_the_earliest_next_wake_else_the_minute(
 ):
     clock = start_clock(_MONDAY_10_CT)
     early = _Probe("early", next_wake=lambda now: now + timedelta(seconds=20))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [early.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [early.rollup_pass])
     start = clock.now
 
     spawn(run_rollups(None))
@@ -403,7 +405,7 @@ async def test_an_inactive_pass_does_not_bring_the_scheduler_forward(
         "inactive", active=lambda _now: False, next_wake=lambda now: now + timedelta(seconds=20)
     )
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [day_away.rollup_pass, asks_soon.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [day_away.rollup_pass, asks_soon.rollup_pass]
     )
     start = clock.now
 
@@ -432,7 +434,7 @@ async def test_a_next_wake_that_is_not_in_the_future_is_floored_at_one_second(
         return now - timedelta(seconds=1)
 
     stale = _Probe("stale", next_wake=_in_the_past)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [stale.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [stale.rollup_pass])
     start = clock.now
 
     spawn(run_rollups(None))
@@ -542,7 +544,7 @@ async def test_an_early_wake_sleeps_the_remainder_instead_of_running_the_pass_ea
     # sleep can end a hair before it. Running then would run the minute twice.
     clock = start_clock(_MONDAY_10_CT, early_by=0.0004)
     probe = _Probe()
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
     start = clock.now
 
     spawn(run_rollups(None))
@@ -559,7 +561,7 @@ async def test_failed_pass_alarms_once_per_session_and_loop_continues(
     failing = _Probe("failing", fail=RuntimeError("boom"))
     after = _Probe("after")
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [failing.rollup_pass, after.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [failing.rollup_pass, after.rollup_pass]
     )
 
     task = spawn(run_rollups(None))
@@ -585,7 +587,7 @@ async def test_a_pass_with_its_own_failure_alarm_does_not_also_send_rollup_faile
     own = _Probe("own", fail=RuntimeError("boom own"), own_failure_alarm=True)
     plain = _Probe("plain", fail=RuntimeError("boom plain"))
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [own.rollup_pass, plain.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [own.rollup_pass, plain.rollup_pass]
     )
 
     spawn(run_rollups(None))
@@ -648,7 +650,7 @@ async def test_a_pass_with_its_own_failure_alarm_still_escalates_to_rollup_stuck
     # escalates once the pass has been active for ROLLUP_STUCK_S without one.
     clock = start_clock(_MONDAY_10_CT)
     own = _Probe("own", fail=RuntimeError("boom own"), own_failure_alarm=True)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [own.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [own.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(ROLLUP_STUCK_S)  # 15 minutes in: not yet over the limit
@@ -666,7 +668,7 @@ async def test_failed_pass_alarms_again_on_the_next_session(
     # 23:58 ET on Monday 12-14: three minutes later it is Tuesday's session.
     clock = start_clock(datetime(2026, 12, 14, 23, 58, tzinfo=_ET))
     failing = _Probe("failing", fail=RuntimeError("boom"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [failing.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [failing.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(3 * _MINUTE)
@@ -683,7 +685,7 @@ async def test_a_failing_pass_logs_one_line_a_window_with_its_traceback(
     clock = start_clock(_MONDAY_10_CT)
     a = _Probe("a", fail=RuntimeError("boom a"))
     b = _Probe("b", fail=ValueError("boom b"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [a.rollup_pass, b.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [a.rollup_pass, b.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(5 * _MINUTE)
@@ -707,7 +709,7 @@ async def test_scheduler_survives_a_raising_next_wake(
 ):
     clock = start_clock(_MONDAY_10_CT)
     broken = _Probe("broken", next_wake=_raises_value_error)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [broken.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [broken.rollup_pass])
     start = clock.now
 
     task = spawn(run_rollups(None))
@@ -761,7 +763,7 @@ async def test_one_raising_is_active_does_not_stop_the_passes_after_it(
     broken = _Probe("broken", active=_raises_value_error)
     healthy = _Probe("healthy", fail=RuntimeError("never lands"))
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [broken.rollup_pass, healthy.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [broken.rollup_pass, healthy.rollup_pass]
     )
     start = clock.now
 
@@ -787,7 +789,7 @@ async def test_one_raising_next_wake_does_not_stop_the_passes_after_it(
     broken = _Probe("broken", next_wake=_raises_value_error)
     early = _Probe("early", next_wake=lambda now: now + timedelta(seconds=20))
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [broken.rollup_pass, early.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [broken.rollup_pass, early.rollup_pass]
     )
     start = clock.now
 
@@ -806,7 +808,7 @@ async def test_one_raising_is_active_does_not_lose_the_wake_another_pass_asks_fo
     broken = _Probe("broken", active=_raises_value_error)
     early = _Probe("early", next_wake=lambda now: now + timedelta(seconds=20))
     monkeypatch.setattr(
-        rollups, "build_passes", lambda *_marks: [broken.rollup_pass, early.rollup_pass]
+        rollups, "build_passes", lambda *_a, **_k: [broken.rollup_pass, early.rollup_pass]
     )
     start = clock.now
 
@@ -823,7 +825,7 @@ async def test_each_pass_that_raises_is_logged_by_name(
     clock = start_clock(_MONDAY_10_CT)
     a = _Probe("a", active=_raises_value_error)
     b = _Probe("b", next_wake=_raises_value_error)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [a.rollup_pass, b.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [a.rollup_pass, b.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(2 * _MINUTE)
@@ -847,7 +849,7 @@ async def test_two_passes_that_raise_in_one_loop_each_send_an_alarm(
     clock = start_clock(_MONDAY_10_CT)
     a = _Probe("a", active=_raises_value_error)
     b = _Probe("b", active=_raises_value_error)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [a.rollup_pass, b.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [a.rollup_pass, b.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(3 * _MINUTE)  # four iterations of each loop, all failing
@@ -862,7 +864,7 @@ async def test_a_pass_whose_next_wake_raises_still_runs_each_minute_and_is_watch
 ):
     clock = start_clock(_MONDAY_10_CT)
     broken = _Probe("broken", next_wake=_raises_value_error, fail=RuntimeError("never lands"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [broken.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [broken.rollup_pass])
     start = clock.now
 
     spawn(run_rollups(None))
@@ -893,7 +895,7 @@ async def test_a_pass_that_raises_in_is_active_loses_its_window_start(
 
 async def test_run_rollups_unwinds_on_cancel(monkeypatch, start_clock, fresh, events):
     clock = start_clock(_MONDAY_10_CT)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [_Probe().rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [_Probe().rollup_pass])
     before = asyncio.all_tasks()
 
     task = asyncio.create_task(run_rollups(None))
@@ -920,8 +922,8 @@ async def test_scheduler_and_heartbeat_read_one_pass_list(
     seen: list[tuple[object, ...]] = []
     probe = _Probe("only", fail=RuntimeError("never lands"))
 
-    def _build(*marks):
-        seen.append(marks)
+    def _build(*marks, **keywords):
+        seen.append((marks, keywords))
         return [probe.rollup_pass]
 
     def net_flow_mark() -> None:
@@ -930,12 +932,14 @@ async def test_scheduler_and_heartbeat_read_one_pass_list(
     def flow_alerts_mark() -> None:
         return None
 
+    row_sources = (_dark_pool_source(),)
     monkeypatch.setattr(rollups, "build_passes", _build)
 
-    spawn(run_rollups(net_flow_mark, flow_alerts_mark))
+    spawn(run_rollups(net_flow_mark, flow_alerts_mark, row_sources=row_sources))
     await clock.run_for(ROLLUP_STUCK_S + 2 * _MINUTE)
 
-    assert seen == [(net_flow_mark, flow_alerts_mark)]  # called once, with both marks
+    # called once, with both marks and the row sources
+    assert seen == [((net_flow_mark, flow_alerts_mark), {"row_sources": row_sources})]
     assert probe.runs  # the scheduler runs it ...
     ((_template, kwargs),) = _only(events, _STUCK)  # ... and the heartbeat watches it
     assert kwargs["params"] == ("only", ROLLUP_STUCK_S)
@@ -974,7 +978,7 @@ async def test_run_rollups_is_silent_about_the_net_flow_pass_when_a_mark_is_give
 async def test_heartbeat_warns_after_rollup_stuck_s(monkeypatch, start_clock, fresh, events, spawn):
     clock = start_clock(_MONDAY_10_CT)
     probe = _Probe("stuck", fail=RuntimeError("never lands"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(ROLLUP_STUCK_S)  # 15 minutes in: not yet over the limit
@@ -994,7 +998,7 @@ async def test_heartbeat_counts_from_the_last_success(
 ):
     clock = start_clock(_MONDAY_10_CT)
     probe = _Probe("stalls")
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(3 * _MINUTE)  # succeeds at 10:00 through 10:03
@@ -1017,7 +1021,7 @@ async def test_heartbeat_quiet_after_a_mid_window_start(
     clock = start_clock(_ct(14, 15, 10))
     window_open = _ct(14, 8, 30)
     probe = _Probe("late", active=lambda now: now >= window_open, fail=RuntimeError("down"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(15 * _MINUTE)  # up to 15:25
@@ -1037,7 +1041,7 @@ async def test_a_success_left_from_yesterday_does_not_alarm_at_the_windows_start
     fresh.rollup_last_success["daily"] = _ct(14, 15, 0)
     window_open = _ct(15, 8, 30)
     probe = _Probe("daily", active=lambda now: now >= window_open, fail=RuntimeError("down"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
 
     spawn(run_rollups(None))
     await clock.run_for(30 * _MINUTE + ROLLUP_STUCK_S)  # 08:45, 15 minutes into the window
@@ -1057,7 +1061,7 @@ async def test_a_break_in_the_window_starts_the_count_again(
         active=lambda now: now < first_end or now >= second_start,
         fail=RuntimeError("down"),
     )
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
 
     spawn(run_rollups(None))
     # 08:30 to 08:40 is ten minutes of window, the break to 08:50 resets the count,
@@ -1080,7 +1084,7 @@ async def test_heartbeat_silent_when_no_pass_active(
 ):
     clock = start_clock(start)
     probe = _Probe("market", active=in_trade_window, fail=RuntimeError("would be stuck"))
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [probe.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [probe.rollup_pass])
 
     task = spawn(run_rollups(None))
     await clock.run_for(2 * ROLLUP_STUCK_S)
@@ -1153,7 +1157,7 @@ async def test_run_rollups_survives_a_raising_is_active_in_both_loops(
 
     clock = start_clock(_MONDAY_10_CT)
     broken = _Probe("broken", active=_raises)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [broken.rollup_pass])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [broken.rollup_pass])
 
     task = spawn(run_rollups(None))
     await clock.run_for(3 * _MINUTE)
@@ -3547,7 +3551,7 @@ def _only_the_watch(monkeypatch, mark: Callable[[], datetime | None]) -> None:
     """Make the watch the whole pass list, so a run across 07:00 or 15:30 CT does not wake
     the trade-volume passes, which read the database."""
     watch = _watch(mark)
-    monkeypatch.setattr(rollups, "build_passes", lambda *_marks: [watch])
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: [watch])
 
 
 async def test_the_flow_alerts_watch_fires_once_after_more_than_five_minutes_of_no_writes(
@@ -3782,3 +3786,556 @@ async def test_run_rollups_is_silent_about_the_flow_alerts_watch_when_a_mark_is_
     await clock.run_for(_MINUTE)
 
     assert not [r for r in service_log_records if "flow-alerts watch is off" in r.getMessage()]
+
+
+async def test_the_flow_alerts_watch_still_fires_once_per_session_through_a_rearm(
+    start_clock, events
+):
+    # The rows watches re-arm when a write lands. The flow-alerts watch does not: a second
+    # outage in the same session sends nothing more, as the owner chose (decision 6).
+    start_clock(_ct(14, 10))
+    mark = _Mark()
+    watch = _watch(mark)
+
+    await watch.run(_ct(14, 10, 6))
+    assert len(events) == 1
+
+    mark.at = _ct(14, 10, 20)  # a write lands
+    await watch.run(_ct(14, 10, 21))
+    mark.at = _ct(14, 13)  # and the last write of the second outage
+    await watch.run(_ct(14, 13, 1))
+    await watch.run(_ct(14, 13, 6))  # more than five minutes after it
+
+    assert len(events) == 1
+
+
+async def test_the_flow_alerts_watch_still_fires_during_a_hold(start_clock, fresh, events):
+    # Decision 7 drops the hold skip for the new watches only. The flow-alerts watch never
+    # skipped a hold, and its message carries no held rows.
+    start_clock(_ct(14, 10))
+    fresh.handler("flow-alerts").held_rows = 40
+    watch = _watch(_Mark())
+
+    await watch.run(_ct(14, 10, 6))
+
+    ((template, kwargs),) = events
+    assert template == _SILENT
+    assert kwargs["params"] == (_SILENT_S, _ct(14, 10).isoformat())
+
+
+# ----------------------------------------------------------------------
+# rows_stopped: the dark pool and gex tables stop getting rows while frames may still arrive
+#
+# One watch per table, built from a ``RowsSource`` (the handler and the channels it serves).
+# It reads the handler's write clock through a mark, as the flow-alerts watch does, and the
+# newest frame time over the table's channels and the handler's held rows for the message.
+# Unlike flow-alerts it re-arms: a write that lands after the event ends the outage, so the
+# next stop sends again, with at most one event per table per ``ROWS_ALERT_FLOOR_S``.
+# ----------------------------------------------------------------------
+
+_ROWS_STOPPED = (
+    "%s has written no row for over %d s "
+    "(newest write, or the start: %s; newest frame: %s; held rows: %d)"
+)
+_HELD_BACK = "alarm held back by the alert floor"
+_DARK_POOL = "off_lit_trades"
+_GEX = "gex_strike_expiry"
+_GEX_CHANNELS = ("gex_strike_expiry:QQQ", "gex_strike_expiry:SPY")
+
+
+def _dark_pool_source() -> rollups.RowsSource:
+    return rollups.RowsSource(handler=OffLitTradesHandler(), channels=(_DARK_POOL,))
+
+
+def _gex_source() -> rollups.RowsSource:
+    return rollups.RowsSource(handler=GexStrikeExpiryHandler(), channels=_GEX_CHANNELS)
+
+
+def _rows_pass(source: rollups.RowsSource) -> RollupPass:
+    """The source's watch pass out of the real list, with N from ``ROWS_STOPPED_S``. Build it
+    after the clock starts: it keeps the start time."""
+    name = f"{source.handler.name}_watch"
+    (watch,) = [p for p in build_passes(None, None, row_sources=[source]) if p.name == name]
+    return watch
+
+
+def _rows_watch(source: rollups.RowsSource, n_s: int) -> rollups._RowsWatch:
+    """A per-outage watch with its own N, for the floor tests: N under the 300 s floor."""
+    return rollups._RowsWatch(
+        source=source.handler.name,
+        alarm=rollups.ROWS_STOPPED,
+        n_s=n_s,
+        mark=lambda: source.handler.last_written_at,
+        per_outage=True,
+        rows_source=source,
+    )
+
+
+def _only_these(monkeypatch, *passes: RollupPass) -> None:
+    """Make these passes the whole pass list, so a run across 07:00 or 15:30 CT does not wake
+    the trade-volume passes, which read the database."""
+    monkeypatch.setattr(rollups, "build_passes", lambda *_a, **_k: list(passes))
+
+
+def _held_back_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.getMessage() == _HELD_BACK]
+
+
+async def test_rows_watch_fires_once_per_outage_and_not_again_while_stopped(
+    start_clock, fresh, events
+):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)  # the last write, then nothing
+    watch = _rows_pass(source)
+
+    for minute in range(6):  # 10:00 through 10:05: at most five minutes old
+        await watch.run(_ct(14, 10, minute))
+    assert events == []  # exactly five minutes is not over five minutes
+
+    for minute in (6, 7, 30):
+        await watch.run(_ct(14, 10, minute))
+
+    ((template, kwargs),) = events  # one event for the outage, however long it lasts
+    assert template == _ROWS_STOPPED
+    assert kwargs == {
+        "level": "warning",
+        # component=rollups is what routes it to the owner's email (Sentry workflow 6507899)
+        "tags": {"component": "rollups", "alert": "rows_stopped", "source": _DARK_POOL},
+        "params": (_DARK_POOL, 300, "2026-12-14T16:00:00+00:00", "none since the start", 0),
+    }
+
+
+async def test_rows_watch_rearms_when_a_write_lands(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)  # the last write before the first stop
+    watch = _rows_pass(source)
+
+    await watch.run(_ct(14, 10, 6))  # 10:00 + N: the first event
+    assert [kw["params"][2] for _t, kw in events] == [_ct(14, 10).isoformat()]
+
+    source.handler.last_written_at = _ct(14, 10, 20)  # rows are back
+    await watch.run(_ct(14, 10, 21))
+    (resumed,) = [r for r in service_log_records if r.getMessage() == "rows resumed"]
+    assert (resumed.source, resumed.stopped_s) == (_DARK_POOL, 20 * 60)
+    assert resumed.levelno == logging.INFO
+
+    source.handler.last_written_at = _ct(14, 13)  # the last write before the second stop
+    await watch.run(_ct(14, 13, 1))
+    await watch.run(_ct(14, 13, 5))
+    assert len(events) == 1  # exactly N after it is not over N
+
+    await watch.run(_ct(14, 13, 6))  # 13:00 + N
+
+    assert [kw["params"][2] for _t, kw in events] == [
+        _ct(14, 10).isoformat(),
+        _ct(14, 13).isoformat(),
+    ]
+
+
+async def test_rows_watch_does_not_rearm_on_a_mark_that_has_not_moved(
+    start_clock, fresh, events, service_log_records
+):
+    # A write at the very clock it fired on is not a new write: only a later one ends the outage.
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)
+    watch = _rows_pass(source)
+
+    for minute in (6, 7, 8):
+        await watch.run(_ct(14, 10, minute))
+
+    assert len(events) == 1
+    # Not re-armed: no "rows resumed" line, and no second event for the floor to hold back.
+    assert [r.getMessage() for r in service_log_records] == []
+
+
+async def test_rows_watch_holds_an_event_under_the_floor_and_sends_it_when_due(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)
+    watch = _rows_watch(source, n_s=60)  # under the 300 s floor, so a second stop can be held
+
+    await watch.run(_ct(14, 10, 1))  # exactly 60 s old: not over
+    assert events == []
+    await watch.run(_ct(14, 10, 2))  # the first event
+    assert len(events) == 1
+
+    source.handler.last_written_at = _ct(14, 10, 3)  # rows come back and stop again
+    await watch.run(_ct(14, 10, 4))
+    assert len(events) == 1  # 60 s old: not over
+    await watch.run(_ct(14, 10, 5))  # 120 s old, but only 180 s after the last event
+    assert len(events) == 1
+    (held,) = _held_back_lines(service_log_records)
+    assert held.levelno == logging.WARNING
+    assert (held.source, held.alarm, held.since_last_event_s) == (_DARK_POOL, "rows_stopped", 180)
+
+    await watch.run(_ct(14, 10, 6))  # still held: the line logs once per outage
+    assert len(events) == 1
+    assert len(_held_back_lines(service_log_records)) == 1
+
+    await watch.run(_ct(14, 10, 7))  # 300 s after the last event: the floor is clear
+
+    assert len(events) == 2  # the held event went out, once
+    assert events[1][1]["params"][2] == _ct(14, 10, 3).isoformat()
+    await watch.run(_ct(14, 10, 8))
+    assert len(events) == 2
+
+
+async def test_rows_watch_sends_nothing_if_rows_came_back_before_the_floor_lifted(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)
+    watch = _rows_watch(source, n_s=60)
+
+    await watch.run(_ct(14, 10, 2))  # the first event
+    source.handler.last_written_at = _ct(14, 10, 3)
+    await watch.run(_ct(14, 10, 5))  # due again, held by the floor
+    assert len(_held_back_lines(service_log_records)) == 1
+
+    source.handler.last_written_at = _ct(14, 10, 6)  # rows come back first
+    await watch.run(_ct(14, 10, 6))
+    await watch.run(_ct(14, 10, 7))  # the floor lifts with the clock 60 s old: not over
+
+    assert len(events) == 1  # the held event is gone, not sent late
+
+
+async def test_the_held_back_line_logs_again_for_the_next_outage(
+    start_clock, fresh, events, service_log_records
+):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)
+    watch = _rows_watch(source, n_s=60)
+    second = _ct(14, 10, 2) + timedelta(seconds=30)
+    third = _ct(14, 10, 3) + timedelta(seconds=40)
+
+    await watch.run(_ct(14, 10, 2))  # the first event; the floor runs to 10:07
+    source.handler.last_written_at = second
+    await watch.run(_ct(14, 10, 3) + timedelta(seconds=31))  # 61 s old: held, line one
+    await watch.run(_ct(14, 10, 3) + timedelta(seconds=35))  # held again: no second line
+    assert len(_held_back_lines(service_log_records)) == 1
+
+    source.handler.last_written_at = third  # rows come back for a moment
+    await watch.run(_ct(14, 10, 3) + timedelta(seconds=45))
+    await watch.run(_ct(14, 10, 4) + timedelta(seconds=41))  # stopped again: 61 s old, held
+
+    assert len(_held_back_lines(service_log_records)) == 2  # one a stop
+    assert len(events) == 1  # and still nothing sent through the floor
+
+
+async def test_rows_watch_rearms_on_a_new_session(start_clock, fresh, events):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    source.handler.last_written_at = _ct(14, 10)
+    watch = _rows_watch(source, n_s=60)
+
+    await watch.run(_ct(14, 10, 2))
+    await watch.run(_ct(14, 10, 30))
+    assert len(events) == 1  # fired, and quiet for the rest of the outage
+
+    # No write in between: only the session changed. Tuesday's first pass is a new session.
+    await watch.run(_ct(15, 10))
+
+    assert len(events) == 2
+
+
+async def test_rows_watch_fires_during_a_hold_with_held_rows_in_the_message(
+    start_clock, fresh, events
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    source.handler.last_written_at = _ct(14, 10)
+    fresh.handler(_GEX).held_rows = 12_000  # a Neon outage holds the batch
+    watch = _rows_pass(source)
+
+    await watch.run(_ct(14, 10, 6))
+
+    ((template, kwargs),) = events
+    assert template == _ROWS_STOPPED
+    assert kwargs["tags"]["source"] == _GEX
+    assert kwargs["params"] == (_GEX, 300, _ct(14, 10).isoformat(), "none since the start", 12_000)
+
+
+async def test_a_second_hold_the_same_day_fires_again(start_clock, fresh, events):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    source.handler.last_written_at = _ct(14, 10)
+    fresh.handler(_GEX).held_rows = 5_000
+    watch = _rows_pass(source)
+
+    await watch.run(_ct(14, 10, 6))  # the first hold lasts N
+
+    source.handler.last_written_at = _ct(14, 10, 20)  # the held retry lands
+    fresh.handler(_GEX).held_rows = 0
+    await watch.run(_ct(14, 10, 21))
+    fresh.handler(_GEX).held_rows = 9_000  # a second hold begins
+    await watch.run(_ct(14, 10, 26))  # 10:20 + N
+
+    assert [kw["params"][2:] for _t, kw in events] == [
+        (_ct(14, 10).isoformat(), "none since the start", 5_000),
+        (_ct(14, 10, 20).isoformat(), "none since the start", 9_000),
+    ]
+
+
+async def test_two_tables_stopped_by_one_outage_each_get_an_event(start_clock, fresh, events):
+    start_clock(_ct(14, 10))
+    dark_pool, gex = _dark_pool_source(), _gex_source()
+    dark_pool.handler.last_written_at = _ct(14, 10)
+    gex.handler.last_written_at = _ct(14, 10)
+    fresh.handler(_DARK_POOL).held_rows = 3
+    fresh.handler(_GEX).held_rows = 8
+    passes = build_passes(None, None, row_sources=[dark_pool, gex])
+    watches = [p for p in passes if p.name.endswith("_watch")]
+
+    for watch in watches:  # the scheduler runs both in one round, at one ``now``
+        await watch.run(_ct(14, 10, 6))
+
+    # Each table's own held rows, and neither held back by the other's event.
+    assert [(kw["params"][0], kw["params"][4]) for _t, kw in events] == [
+        (_DARK_POOL, 3),
+        (_GEX, 8),
+    ]
+
+
+async def test_rows_watch_after_a_restart_fires_at_start_plus_n_with_no_write(
+    start_clock, fresh, events
+):
+    # A crash-restart mid-session: the new handler has no write clock. A write from before the
+    # restart does not count, and one that never comes fires at start + N.
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    assert source.handler.last_written_at is None
+    watch = _rows_pass(source)
+
+    await watch.run(_ct(14, 10))
+    await watch.run(_ct(14, 10, 5))
+    assert events == []
+
+    await watch.run(_ct(14, 10, 6))
+
+    ((_template, kwargs),) = events
+    assert kwargs["params"][2] == _ct(14, 10).isoformat()  # the start
+
+
+async def test_rows_watch_after_a_restart_is_quiet_while_rows_land(start_clock, fresh, events):
+    start_clock(_ct(14, 10))
+    source = _dark_pool_source()
+    watch = _rows_pass(source)
+
+    source.handler.last_written_at = _ct(14, 10, 4)  # the first flush after the restart
+    await watch.run(_ct(14, 10, 6))  # start + N
+    source.handler.last_written_at = _ct(14, 10, 8)
+    await watch.run(_ct(14, 10, 11))
+
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    ("frame_ages_s", "expected"),
+    [
+        # The newest frame over the table's channels, not the oldest or the sum.
+        ({"gex_strike_expiry:SPY": 20, "gex_strike_expiry:QQQ": 100}, "20 s ago"),
+        # A frame on a channel this table does not serve is not its frame.
+        ({"gex_strike_expiry:QQQ": 100, "gex_strike_expiry:IWM": 1}, "100 s ago"),
+        # A frame stamped after the pass read its clock is no negative age.
+        ({"gex_strike_expiry:SPY": -5}, "0 s ago"),
+        ({}, "none since the start"),
+    ],
+    ids=["newest-of-two", "other-channel-ignored", "stamped-after-now", "none"],
+)
+async def test_rows_watch_message_carries_the_newest_frame_age(
+    start_clock, fresh, events, frame_ages_s, expected
+):
+    start_clock(_ct(14, 10))
+    source = _gex_source()
+    source.handler.last_written_at = _ct(14, 10)
+    now = _ct(14, 10, 6)
+    for channel, age in frame_ages_s.items():
+        fresh.channel(channel).last_message_ts = now - timedelta(seconds=age)
+    watch = _rows_pass(source)
+
+    await watch.run(now)
+
+    ((_template, kwargs),) = events
+    assert kwargs["params"][3] == expected
+
+
+@pytest.mark.parametrize(
+    ("start", "minutes"),
+    [
+        (datetime(2026, 12, 14, 7, 0, tzinfo=_CT), 104),  # to 08:44 CT: before open + 15
+        (datetime(2026, 12, 14, 14, 57, tzinfo=_CT), 32),  # to 15:29 CT: after the close
+        (datetime(2026, 12, 12, 10, 0, tzinfo=_CT), 120),  # a Saturday
+        (datetime(2026, 12, 25, 10, 0, tzinfo=_CT), 120),  # a holiday
+        (datetime(2026, 12, 24, 12, 10, tzinfo=_CT), 60),  # after a half day's early close
+    ],
+    ids=["before-open-plus-15", "after-the-close", "saturday", "holiday", "after-early-close"],
+)
+async def test_rows_watch_never_fires_before_open_plus_fifteen_after_the_close_or_on_a_holiday(
+    monkeypatch, start_clock, fresh, events, spawn, start, minutes
+):
+    clock = start_clock(start)
+    source = _dark_pool_source()
+    _only_these(monkeypatch, _rows_pass(source))  # no write, ever: stopped the whole time
+
+    spawn(run_rollups(None, None, row_sources=[source]))
+    await clock.run_for(minutes * _MINUTE)
+
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    ("when", "active"),
+    [
+        (datetime(2026, 12, 14, 8, 44, 59, tzinfo=_CT), False),  # open 08:30 CT, +15 min not yet
+        (datetime(2026, 12, 14, 8, 45, tzinfo=_CT), True),  # open + 15 minutes
+        (datetime(2026, 12, 14, 14, 59, 59, tzinfo=_CT), True),
+        (datetime(2026, 12, 14, 15, 0, tzinfo=_CT), False),  # the 16:00 ET close
+        (datetime(2026, 12, 12, 10, 0, tzinfo=_CT), False),  # Saturday
+        (datetime(2026, 12, 25, 10, 0, tzinfo=_CT), False),  # Christmas
+    ],
+    ids=lambda v: v.isoformat() if isinstance(v, datetime) else str(v),
+)
+def test_rows_watch_is_active_from_open_plus_fifteen_to_the_close(when, active):
+    assert _rows_pass(_gex_source()).is_active(when.astimezone(UTC)) is active
+
+
+async def test_rows_watch_window_ends_at_the_early_close_on_a_half_day(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    # 12-24 closes at 13:00 ET, 12:00 CT. A table with no write since 11:56 CT would be over N
+    # at 12:02 CT, after the close.
+    clock = start_clock(datetime(2026, 12, 24, 11, 56, tzinfo=_CT))
+    source = _gex_source()
+    watch = _rows_pass(source)
+    assert watch.is_active(_ct(24, 11, 59)) is True
+    assert watch.is_active(_ct(24, 12, 0)) is False
+    _only_these(monkeypatch, watch)
+
+    spawn(run_rollups(None, None, row_sources=[source]))
+    await clock.run_for(30 * _MINUTE)
+
+    assert events == []
+
+
+async def test_rows_watch_fires_at_the_same_hour_on_an_ordinary_day(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    # The control for the half day above: Wednesday 12-23 closes at 15:00 CT, so the same
+    # 11:56 CT start is inside its window and the stopped table is reported.
+    clock = start_clock(datetime(2026, 12, 23, 11, 56, tzinfo=_CT))
+    source = _gex_source()
+    _only_these(monkeypatch, _rows_pass(source))
+
+    spawn(run_rollups(None, None, row_sources=[source]))
+    await clock.run_for(30 * _MINUTE)
+
+    assert len(_only(events, _ROWS_STOPPED)) == 1
+
+
+async def test_rows_watch_fires_the_minute_the_window_opens_on_a_table_that_never_wrote(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    clock = start_clock(datetime(2026, 12, 14, 7, 0, tzinfo=_CT))  # the process is up since 07:00
+    source = _dark_pool_source()
+    _only_these(monkeypatch, _rows_pass(source))
+
+    spawn(run_rollups(None, None, row_sources=[source]))
+    await clock.run_for(104 * _MINUTE)  # to 08:44 CT
+    assert events == []
+
+    await clock.run_for(_MINUTE)  # 08:45 CT, open + 15 minutes
+
+    assert len(_only(events, _ROWS_STOPPED)) == 1
+
+
+async def test_a_rows_watch_mark_read_that_raises_sends_rollup_failed(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    clock = start_clock(_MONDAY_10_CT)
+
+    def _broken() -> datetime | None:
+        raise RuntimeError("mark broke")
+
+    source = _dark_pool_source()
+    watch = rollups._RowsWatch(
+        source=_DARK_POOL,
+        alarm=rollups.ROWS_STOPPED,
+        n_s=300,
+        mark=_broken,
+        per_outage=True,
+        rows_source=source,
+    )
+    broken = RollupPass(
+        name=f"{_DARK_POOL}_watch",
+        is_active=watch.is_active,
+        run=watch.run,
+        next_wake=lambda now: now + timedelta(days=1),
+    )
+    _only_these(monkeypatch, broken)
+
+    task = spawn(run_rollups(None, None, row_sources=[source]))
+    await clock.run_for(3 * _MINUTE)
+
+    ((_template, kwargs),) = _only(events, _FAILED)
+    assert kwargs["params"] == (f"{_DARK_POOL}_watch", "RuntimeError: mark broke")
+    assert f"{_DARK_POOL}_watch" not in fresh.rollup_last_success
+    assert not task.done()
+
+
+def test_a_per_outage_rows_watch_needs_a_rows_source():
+    with pytest.raises(ValueError, match="rows_source"):
+        rollups._RowsWatch(
+            source=_DARK_POOL,
+            alarm=rollups.ROWS_STOPPED,
+            n_s=300,
+            mark=lambda: None,
+            per_outage=True,
+        )
+
+
+async def test_the_row_watches_run_every_minute_through_the_scheduler(
+    monkeypatch, start_clock, fresh, events, spawn
+):
+    clock = start_clock(_MONDAY_10_CT)
+    dark_pool, gex = _dark_pool_source(), _gex_source()
+    _only_these(monkeypatch, _rows_pass(dark_pool), _rows_pass(gex))
+
+    spawn(run_rollups(None, None, row_sources=[dark_pool, gex]))
+    await clock.run_for(6 * _MINUTE)  # 10:06: the first wake over five minutes
+
+    assert fresh.rollup_last_success.keys() == {"off_lit_trades_watch", "gex_strike_expiry_watch"}
+    assert sorted(kw["params"][0] for _t, kw in _only(events, _ROWS_STOPPED)) == [_GEX, _DARK_POOL]
+
+
+def test_build_passes_puts_the_row_watches_after_flow_alerts_and_before_net_flow():
+    gex, dark_pool = _gex_source(), _dark_pool_source()
+
+    passes = build_passes(lambda: None, lambda: None, row_sources=[gex, dark_pool])
+
+    assert [p.name for p in passes] == [
+        _WATCH,
+        "gex_strike_expiry_watch",  # the order row_sources came in
+        "off_lit_trades_watch",
+        "net_flow",
+        "trade_volume_evening",
+        "trade_volume_catchup",
+    ]
+    assert [p.own_failure_alarm for p in passes[:3]] == [False, False, False]
+
+
+def test_build_passes_without_row_sources_has_no_row_watches():
+    assert [p.name for p in build_passes(lambda: None, lambda: None)] == [
+        _WATCH,
+        "net_flow",
+        "trade_volume_evening",
+        "trade_volume_catchup",
+    ]
