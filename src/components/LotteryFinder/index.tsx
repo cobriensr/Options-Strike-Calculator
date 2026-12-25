@@ -771,7 +771,7 @@ export function LotteryFinderSection({
     [date, minPremiumK],
   );
   // Hot Right Now stays floor-blind by owner decision (cheap re-igniting
-  // movers — the SNDK +1974% rationale): DATE ONLY, no premium clause.
+  // movers — the SNDK +1,650% rationale): DATE ONLY, no premium clause.
   const reignitedRetain = useCallback(
     (f: LotteryFire) => String(f.date).slice(0, 10) === date,
     [date],

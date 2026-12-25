@@ -1262,7 +1262,7 @@ describe('lottery-finder endpoint', () => {
     // the quality floors (TAKE-IT / score / premium / Q1-Q2 quintile) so
     // it surfaces the day's most re-ignited chains by cadence even when
     // the model scored them below the floor (the case that hid SNDK
-    // 1670C +1974%). It still respects structural scoping
+    // 1670C +1,650%). It still respects structural scoping
     // (ticker/type/mode/tod). This pins that the quality GATES are absent
     // from the reignited query while remaining on the main feed.
     mockSql

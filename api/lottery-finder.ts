@@ -1130,7 +1130,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           -- gates are absent from the outer WHERE) so the section surfaces
           -- the day's most re-ignited chains by cadence even when the model
           -- scored them below the floor —
-          -- the case that hid SNDK 1670C (+1974%, chain_max_takeit 0.685).
+          -- the case that hid SNDK 1670C (+1,650%, chain_max_takeit 0.58).
           WHERE f.date = ${targetDate}::date
             AND f.trigger_time_ct < ${reignitionWindowEnd}::timestamptz
             AND (${ticker ?? null}::text IS NULL OR f.underlying_symbol = ${ticker ?? ''})
