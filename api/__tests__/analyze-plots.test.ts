@@ -142,6 +142,11 @@ describe('POST /api/ml/analyze-plots', () => {
     mockBlobGet.mockReset();
     mockStream.mockReset();
     mockReportSecretMismatch.mockReset();
+    // The module mocks below are not reset by restoreAllMocks; clear them so a
+    // count or an argument checked in a test is that test's own.
+    vi.mocked(Sentry.captureException).mockClear();
+    vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.error).mockClear();
 
     savedEnv = {
       CRON_SECRET: process.env.CRON_SECRET,
@@ -699,11 +704,6 @@ describe('POST /api/ml/analyze-plots', () => {
       ],
     };
 
-    beforeEach(() => {
-      // Not reset by restoreAllMocks; clear it so a check below is this test's own.
-      vi.mocked(logger.info).mockClear();
-    });
-
     /** Every plot name a Claude call was made for. */
     function plotsSentToClaude(): string[] {
       return mockStream.mock.calls.map(
@@ -977,8 +977,13 @@ describe('POST /api/ml/analyze-plots', () => {
       .filter((c) => !c.includes('"ping"'))
       .map((c) => JSON.parse(c));
     const finalChunk = chunks.at(-1);
-    expect(finalChunk.failed.length).toBeGreaterThan(0);
-    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalled();
+    const reason = 'Blob not found: ml-plots/latest/cone_consumption.png';
+    expect(finalChunk.analyzed).toBe(0);
+    expect(finalChunk.failed).toEqual([reason]);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: reason }),
+    );
   });
 
   // ── Concurrent plot fails ─────────────────────────────────
@@ -1000,7 +1005,8 @@ describe('POST /api/ml/analyze-plots', () => {
     mockDbFn.mockResolvedValueOnce([]); // upsert
 
     // Second plot: blob get fails
-    mockBlobGet.mockRejectedValueOnce(new Error('blob network error'));
+    const blobError = new Error('blob network error');
+    mockBlobGet.mockRejectedValueOnce(blobError);
 
     const req = makeAuthRequest();
     const res = mockResponse();
@@ -1011,13 +1017,15 @@ describe('POST /api/ml/analyze-plots', () => {
       .map((c) => JSON.parse(c));
     const finalChunk = chunks.at(-1);
     expect(finalChunk.analyzed).toBe(1);
-    expect(finalChunk.failed.length).toBe(1);
-    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalled();
+    expect(finalChunk.failed).toEqual(['blob network error']);
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(blobError);
   });
 
   // ── Top-level try/catch ───────────────────────────────────
   it('returns error via NDJSON when list() throws', async () => {
-    mockList.mockRejectedValueOnce(new Error('Blob store offline'));
+    const listError = new Error('Blob store offline');
+    mockList.mockRejectedValueOnce(listError);
 
     const req = makeAuthRequest();
     const res = mockResponse();
@@ -1029,8 +1037,13 @@ describe('POST /api/ml/analyze-plots', () => {
     const errorChunk = chunks.at(-1);
     expect(errorChunk.error).toBe('Plot analysis failed');
     expect(errorChunk.message).toBe('Blob store offline');
-    expect(vi.mocked(logger.error)).toHaveBeenCalled();
-    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: listError },
+      'Plot analysis endpoint error',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(listError);
   });
 
   // ── NDJSON headers ────────────────────────────────────────
@@ -1338,14 +1351,6 @@ describe('POST /api/ml/analyze-plots', () => {
       };
       return request.messages[0]!.content[0]!.text;
     }
-
-    beforeEach(() => {
-      // These mocks are not reset by restoreAllMocks; clear them so a count
-      // below is this test's own.
-      vi.mocked(Sentry.captureException).mockClear();
-      vi.mocked(logger.info).mockClear();
-      vi.mocked(logger.error).mockClear();
-    });
 
     it.each([
       [
