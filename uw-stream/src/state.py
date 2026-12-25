@@ -44,9 +44,10 @@ class ChannelMetrics:
 
     ``last_data_at`` is a ``time.monotonic()`` stamp of the channel's latest data
     frame: a dict payload that is not a join ack and has no ``error`` key, which the
-    router sets beside ``last_message_ts``. That one also counts an ``error``
-    payload, so only this one says data is flowing; the stuck-sockets shard rule
-    reads it. It is not in ``/metrics``, and None until the first data frame.
+    router sets beside ``last_message_ts``. ``last_message_ts`` also counts an
+    ``error`` payload, so only ``last_data_at`` says data is flowing; the
+    stuck-sockets shard rule reads it. It is not in ``/metrics``, and None until
+    the first data frame.
     """
 
     subscribed: bool = False
