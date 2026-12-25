@@ -171,6 +171,14 @@ calendar (the window treats it as a trading day, so the alert fires once per tra
 group, and the trade sockets are reconnected every 5 min all day), and one channel
 of a non-trade socket going quiet while the socket's other channels keep sending.
 
+That holiday also reaches the non-trade sockets. With no frames on them, the shard rule
+judges each of ``conn2`` to ``conn5`` silent at its first check inside its window, 09:45
+ET, or 360 s after its last connect if that came after 09:39 ET. The shards due at one
+check share one ``socket_silent`` event, once per outage, and each is forced to
+reconnect once. The rollups' rows watches send ``rows_stopped`` for ``dark_pool_prints``
+and ``ws_gex_strike_expiry``, once each, at their first pass in the window, 09:45 ET
+(later if the process started in the 5 minutes before).
+
 Per-shard and per-group state lives in dicts keyed by shard or group name, a
 closed set the shard layout fixes at boot. The loop never dies of a failed pass:
 ``main`` treats the death of any background task as fatal (it restarts the container

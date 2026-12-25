@@ -1490,6 +1490,12 @@ class Handler(ABC):
         there (not None: zero is a value). The look stops at the first such row, so on
         healthy rows it costs one read a column. A later write with no value leaves the
         column's clock where it was.
+
+        For gex, ``rows`` is the batch (or slice) before ``_flush``'s per-key dedupe, which
+        keeps the last row per key: ``_safe_flush``, ``_hold_batch`` and ``_flush_split`` all
+        pass the rows that way. So a superseded row's value counts, even if the table kept a
+        NULL for that key. That is harmless for the every-row check, which is about a column
+        empty on every row.
         """
         now = datetime.now(UTC)
         self.last_written_at = now

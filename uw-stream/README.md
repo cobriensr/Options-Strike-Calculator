@@ -256,8 +256,10 @@ Single asyncio process:
      runs two flush tasks, both can split before either starts the cooldown.
 
      **Throttled reports.** A payload or database shape change can fail every
-     frame or every batch, which sent about 1,800 Sentry events an hour from one
-     handler. Four reports now go through one throttle (`ThrottledCapture` in
+     frame or every batch. That sent about 1,800 Sentry events an hour per
+     handler from a per-batch report, and up to about 290,000 an hour from a
+     per-frame one (the router on `futures_trades`, about 72 to 80 frames a
+     second). Four reports now go through one throttle (`ThrottledCapture` in
      `src/sentry_setup.py`), each key at most `CAPTURE_THROTTLE_SENDS`, 10, in a
      window of `CAPTURE_THROTTLE_S`, 60 s: `Router.dispatch`'s failed `enqueue`
      (`component=router`), `Handler._add_row`'s failed `_transform`, Interval B/A's
@@ -1470,10 +1472,12 @@ it out. A watch that is off logs nothing.
   held-back line was logged, and the time of its last event. It sends
   `capture_message` itself, not through `fire_once`, which allows one event per
   session. A write later than the clock it fired on ends the outage: the table
-  is armed again, and `rows resumed` logs with `stopped_s` (seconds from the last
-  write before the outage to the one that ended it). A new ET session arms it as
-  well. So a Neon slowdown at 10:00 does not use up the day's email and hide a
-  field rename at 13:00. `flow_alerts_silent` stays once per session.
+  is armed again, and `rows resumed` logs with `stopped_s` (seconds from the
+  clock it fired on, the later of the last write before the outage and the
+  process start, to the newest write when the pass saw rows land again). A new
+  ET session arms it as well. So a Neon slowdown at 10:00 does not use up the
+  day's email and hide a field rename at 13:00. `flow_alerts_silent` stays once
+  per session.
 - **The alert floor.** At most one event per table in `ROWS_ALERT_FLOOR_S`
   (300 s). An event the floor holds back stays due: `alarm held back by the alert
   floor` logs once per outage, and the event goes out at the first later pass
@@ -2464,7 +2468,14 @@ heals it (see Not covered).
   so the alert fires once per trade group (two events with twins), with
   `connected` true on both sockets, and then the escalation, and the trade
   sockets are reconnected every 5 minutes all day: 48 forced reconnects an hour, as
-  in a full outage. The calendar runs through 2028. The TypeScript
+  in a full outage. With no frames on the non-trade sockets, the shard rule
+  also judges each of `conn2` to `conn5` silent at its first check inside its
+  window (09:45 ET, or 360 s after its last connect if that came after 09:39
+  ET): one `socket_silent` event for the sockets due at a check, once per
+  outage, and one forced reconnect for each. The rows watches send
+  `rows_stopped` for `dark_pool_prints` and `ws_gex_strike_expiry`, once each, at
+  their first pass in the window (09:45 ET, or later if the process started in
+  the 5 minutes before). The calendar runs through 2028. The TypeScript
   file's own test fails once its last listed holiday is under 60 days out, and
   the parity test then carries the update across.
 

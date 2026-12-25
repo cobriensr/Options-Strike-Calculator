@@ -100,6 +100,10 @@ _COLUMNS: list[str] = [
 # in ``_COLUMNS``. None of the 25 was NULL on any row of 12-24, a half day (1,248,678 rows).
 # test_gex_strike_expiry.py pins the list: a column added or dropped between ``price`` and
 # ``raw_payload`` fails it, so the watch never takes on a column nobody measured.
+# The column clocks read the rows before ``_flush``'s per-key dedupe (``_safe_flush``,
+# ``_hold_batch`` and ``_flush_split`` pass them that way), so a superseded row's value moves a
+# clock even if the table kept a NULL for that key. That is harmless for the every-row check,
+# which is about a column empty on every row.
 _WATCHED_COLUMNS: tuple[tuple[str, int], ...] = tuple(
     (name, _COLUMNS.index(name))
     for name in _COLUMNS[_COLUMNS.index("price") : _COLUMNS.index("raw_payload")]
