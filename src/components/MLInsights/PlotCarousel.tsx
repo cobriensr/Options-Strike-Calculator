@@ -15,38 +15,8 @@ import { createPortal } from 'react-dom';
 import type { MLPlot } from '../../hooks/useMLInsights';
 import { theme } from '../../themes';
 import { tint } from '../../utils/ui-utils';
+import { ML_PLOT_GROUPS } from '../../data/ml-plot-groups';
 import PlotAnalysis from './PlotAnalysis';
-
-interface PlotGroup {
-  label: string;
-  plots: string[];
-}
-
-// api/ml/plot-image.ts limits each address to 30 requests a minute; keep the
-// total number of plots here (17 now) under that.
-const PLOT_GROUPS: PlotGroup[] = [
-  { label: 'Overview', plots: ['timeline', 'stationarity', 'correlations'] },
-  {
-    label: 'Regime',
-    plots: ['range_by_regime', 'gex_vs_range', 'day_of_week'],
-  },
-  {
-    label: 'Flow & Pool',
-    plots: ['flow_reliability', 'dark_pool_vs_range', 'flow_by_vix'],
-  },
-  {
-    label: 'Clustering',
-    plots: ['clusters_pca', 'clusters_heatmap', 'cluster_transitions'],
-  },
-  {
-    label: 'Pin Risk',
-    plots: ['pin_settlement', 'pin_time_decay', 'pin_composite'],
-  },
-  {
-    label: 'Transitions',
-    plots: ['prev_day_transition', 'cone_consumption'],
-  },
-];
 
 /** Format plot name for display: snake_case -> Title Case */
 function formatPlotName(name: string): string {
@@ -69,7 +39,7 @@ const PlotCarousel = memo(function PlotCarousel({ plots }: Props) {
   const plotMap = new Map(plots.map((p) => [p.name, p]));
 
   // Filter groups to only those with available plots.
-  const availableGroups = PLOT_GROUPS.map((group) => ({
+  const availableGroups = ML_PLOT_GROUPS.map((group) => ({
     ...group,
     plots: group.plots.filter((name) => plotMap.has(name)),
   })).filter((group) => group.plots.length > 0);
