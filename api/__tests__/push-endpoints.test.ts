@@ -54,8 +54,8 @@ const VALID_SUBSCRIBE_BODY = {
 };
 
 const VALID_NOTIFY_BODY = {
-  title: 'SPXW 7360C 71% ASK',
-  body: '$1.33M premium / 5 trades',
+  title: 'SPXW 7360C 79% ASK',
+  body: '$1.55M premium / 5 trades',
   tag: 'interval-ba-42',
   requireInteraction: true,
 };

@@ -60,14 +60,14 @@ const RAW_ROW = {
   expiry: new Date('2026-05-12T00:00:00Z'),
   bucket_start: new Date('2026-05-12T17:05:00Z'),
   bucket_end: new Date('2026-05-12T17:10:00Z'),
-  fired_at: new Date('2026-05-12T17:06:24Z'),
-  ratio_pct: '71.23',
-  ask_premium: '950000.00',
-  total_premium: '1330000.00',
+  fired_at: new Date('2026-05-12T17:08:42Z'),
+  ratio_pct: '79.03',
+  ask_premium: '1225000.00',
+  total_premium: '1550000.00',
   trade_count: 5,
-  top_trade_premium: '408480.00',
-  top_trade_size: 888,
-  top_trade_executed_at: new Date('2026-05-12T17:06:23Z'),
+  top_trade_premium: '560040.00',
+  top_trade_size: 780,
+  top_trade_executed_at: new Date('2026-05-12T17:08:41Z'),
   top_trade_is_sweep: true,
   top_trade_is_floor: false,
   underlying_price: '7355.00',
@@ -130,10 +130,10 @@ describe('GET /api/interval-ba-alerts', () => {
     expect(alert.id).toBe(42);
     // NUMERIC columns coerced to JS numbers.
     expect(alert.strike).toBe(7360);
-    expect(alert.ratio_pct).toBe(71.23);
-    expect(alert.ask_premium).toBe(950000);
-    expect(alert.total_premium).toBe(1330000);
-    expect(alert.top_trade_premium).toBe(408480);
+    expect(alert.ratio_pct).toBe(79.03);
+    expect(alert.ask_premium).toBe(1225000);
+    expect(alert.total_premium).toBe(1550000);
+    expect(alert.top_trade_premium).toBe(560040);
     expect(alert.underlying_price).toBe(7355);
     // Date columns ISO-stringified.
     expect(alert.bucket_start).toBe('2026-05-12T17:05:00.000Z');
@@ -320,16 +320,16 @@ describe('GET /api/interval-ba-alerts', () => {
         ...RAW_ROW,
         id: 42,
         strike: 7360,
-        ratio_pct: 71.23,
-        ask_premium: 950000,
-        total_premium: 1330000,
-        top_trade_premium: 408480,
+        ratio_pct: 79.03,
+        ask_premium: 1225000,
+        total_premium: 1550000,
+        top_trade_premium: 560040,
         underlying_price: 7355,
         expiry: '2026-05-12T00:00:00.000Z',
         bucket_start: '2026-05-12T17:05:00.000Z',
         bucket_end: '2026-05-12T17:10:00.000Z',
-        fired_at: '2026-05-12T17:06:24Z',
-        top_trade_executed_at: '2026-05-12T17:06:23Z',
+        fired_at: '2026-05-12T17:08:42Z',
+        top_trade_executed_at: '2026-05-12T17:08:41Z',
       },
     ]);
     const res = mockResponse();
@@ -340,18 +340,18 @@ describe('GET /api/interval-ba-alerts', () => {
     const alert = body.alerts[0]!;
     expect(alert.id).toBe(42);
     expect(alert.strike).toBe(7360);
-    expect(alert.ratio_pct).toBe(71.23);
-    expect(alert.ask_premium).toBe(950000);
-    expect(alert.total_premium).toBe(1330000);
-    expect(alert.top_trade_premium).toBe(408480);
+    expect(alert.ratio_pct).toBe(79.03);
+    expect(alert.ask_premium).toBe(1225000);
+    expect(alert.total_premium).toBe(1550000);
+    expect(alert.top_trade_premium).toBe(560040);
     expect(alert.underlying_price).toBe(7355);
     expect(alert.severity).toBe('extreme');
     // An ISO expiry string is cut to its date; the other strings pass through.
     expect(alert.expiry).toBe('2026-05-12');
     expect(alert.bucket_start).toBe('2026-05-12T17:05:00.000Z');
     expect(alert.bucket_end).toBe('2026-05-12T17:10:00.000Z');
-    expect(alert.fired_at).toBe('2026-05-12T17:06:24Z');
-    expect(alert.top_trade_executed_at).toBe('2026-05-12T17:06:23Z');
+    expect(alert.fired_at).toBe('2026-05-12T17:08:42Z');
+    expect(alert.top_trade_executed_at).toBe('2026-05-12T17:08:41Z');
   });
 
   it('falls back to 0, an empty string and null for values of no known shape', async () => {
