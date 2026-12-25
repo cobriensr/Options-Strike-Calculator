@@ -278,7 +278,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // Checked after auth, and before the NDJSON headers and the keepalive, so a
   // bad body is a plain JSON 400 with no timer to clear. An absent body
   // (undefined, null or '') reads as `{}`: the workflow sends none and the UI
-  // trigger sends none, and both mean every plot.
+  // trigger sends none, and both mean every listed plot.
   const rawBody: unknown =
     req.body == null || req.body === '' ? {} : (req.body as unknown);
   const parsedBody = analyzePlotsBodySchema.safeParse(rawBody);

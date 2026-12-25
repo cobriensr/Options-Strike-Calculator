@@ -92,7 +92,7 @@ describe('analyzePlotsBodySchema', () => {
     if (result.success) expect(result.data.plots).toEqual(['flow_by_vix']);
   });
 
-  it('parses an object with no plots key, which means every plot', () => {
+  it('parses an object with no plots key, which means every listed plot', () => {
     const result = analyzePlotsBodySchema.safeParse({});
     expect(result.success).toBe(true);
     if (result.success) expect(result.data.plots).toBeUndefined();
