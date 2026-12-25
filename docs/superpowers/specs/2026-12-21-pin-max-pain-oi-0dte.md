@@ -240,6 +240,7 @@ Phase 2 runs as five phases, in order. Runs that need `.env`, `ml/.venv` or the 
 - The script's run is a production UPDATE: batched, with a dry run the owner sees before `--apply`.
 - The P2 labels then go back to 0DTE wording.
 - It changes what `clustering.py` and `phase2_early.py` see (`MAX_PAIN_FEATURES`).
+- **Held (owner, 2026-12-22 ~18:10 CT, "Hold it"):** the 0DTE max pain showed no directional pull (the pull check, `docs/tmp/pin-max-pain-pull-check-2026-12-22.md`, local), so `training_features.max_pain_0dte` stays on the monthly value with its honest label. Nothing in this phase was built.
 
 ### Phase 4 (owner decision): the live analyze prompt
 
@@ -249,6 +250,7 @@ Phase 2 runs as five phases, in order. Runs that need `.env`, `ml/.venv` or the 
 - The heading and guidance text stay as the owner wrote them. The "UW API returns monthly expirations only" comment is corrected.
 - As approved: the list shows the next 3 dailies. `fetchMaxPain` takes a required ticker, so `addMaxPainFeatures` keeps SPX until Phase 3. The formatter's fallback label "nearest monthly (date)" becomes "nearest expiry (date)", because with SPXW the fallback is a daily. The `max-pain.ts` header is rewritten here instead of in Phase 1b.
 - It is an owner read before it ships.
+- **Built, then held (owner, 2026-12-22 ~15:30 CT):** the Strict review passed, and it waits at `bb723a68c` on branch `hold/pin-phase4-spxw`. It ships with the owner's rework of the analyze `<max_pain>` rules and the formatter's pull lines, in one push. That push needs a fresh gate, and a fresh owner read if Phase 4's files change.
 
 ## Data dependencies
 
@@ -278,3 +280,4 @@ Phase 2 runs as five phases, in order. Runs that need `.env`, `ml/.venv` or the 
    - That is 52 trading days of the data range: 02-11 to 03-06, and 11-02 to 12-21.
    - The verifier confirmed this from the code on 12-21. The 06-11 codebase audit first listed it, and it was never fixed.
    - Fixing it changes every pin method's figures, so it is a separate change. _Default:_ leave it out of this spec, and have the owner decide whether to fix it next.
+   - **Resolved (2026-12-22):** the owner approved `2026-12-22-pin-checkpoints-central-clock.md`. Each checkpoint now reads day D at HH:MM America/Chicago, and the labels are in CT. Its Phase 1 was pushed through `2fac30095`, Phase 2 through `5c07a7e27`. The fallback list was then cut to 2:30 PM, else 2:00 PM CT, by `2026-12-22-pin-fallback-before-close.md`.

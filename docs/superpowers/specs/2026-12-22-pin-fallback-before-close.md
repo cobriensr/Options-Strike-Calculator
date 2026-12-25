@@ -131,6 +131,11 @@ Evidence: `docs/tmp/pin-cascade-post-close-bias-2026-12-22.md` (verifier report,
 - **Push:** 1a–1c push together.
   - The prompt change deploys Vercel.
   - No Railway watch path changes. `pin_analysis.py` is not a nightly watch path.
+- **As built (2026-12-23):**
+  - 1a: `1a192cc53`. 1b: `842019f58`. A fix round on Plot 2's labels and section 6's read times: `3bf37ecc1`, goldens re-captured in `dc6400508`.
+  - 1c: `9aa6233e8`, with its review fix `82c716aa3` (the pin_composite write-up points at the `n=` on the bars).
+  - Provenance re-pointed after the rebase in `71f26563e`. All of it pushed together, ending at `71f26563e`.
+  - CI's ML Quality Gate then failed on a Plot 2 end label. Fixed in `2770470f2` and `0b1d5df77`, before the re-run (Phase 2's "As run").
 
 ### Phase 2: the re-run (the checkpoint spec's Phase 3)
 
@@ -234,6 +239,8 @@ No migration, env var or new API.
   - section 5's per-day table, which reads 3:00 PM first.
 
   **Out of scope here. Record it as a follow-up for the owner.**
+
+  - **Taken up (2026-12-23):** the owner approved `2026-12-23-pin-drop-close-readings.md`. It drops the 3:00 PM "Final snapshot" checkpoint, which removes section 2's row and Plot 2's last point, and section 5 now reads 2:30 PM, else 2:00 PM. Its Phase 1 went live on 2026-12-24 (pushed through `5246e39bd`).
 
 - **Q3.** Sections 6 and 8 might add the price-free `gamma_centroid` and `pos_peak_strike` to the comparison. **No: section 6 already prints both.**
 - **Q4 (owner, answered 2026-12-22 23:10 CT).** Section 2's takeaway compares T-4hr with T-30min (2:30 PM), the last checkpoint before the close.
