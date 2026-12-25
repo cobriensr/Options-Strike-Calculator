@@ -1391,12 +1391,14 @@ and never publishes. The ledger's own lines (`research-ledger: run {id} started`
 stderr, which Railway labels an error. A `research-ledger: WARNING the lock check failed`
 line means `lock_verified` is false in that run's start record: the step goes on, and
 `python -m research_ledger verify-lock` (see `ml/src/research_ledger/README.md`) checks the
-bucket's lock again. **No script is registered yet.** Each gets its entry with the commit
-that wires it into the ledger (Task 14 of
-`docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`), so no step writes a record
-today. A script no study names runs and publishes as it always did. The alerts in "Research
-step alerts" that come from the ledger (`LedgerUnavailable`, `SecretInAttachment`,
-`AttachmentTooLarge`) can only appear once a script is registered.
+bucket's lock again. **Which scripts record.** Only a script the registry names, so the
+registry says which do, not this file. A report script gets its entry in the commit that
+wires it into the ledger, as `exit_policy_search.py`, `flow_inversion_timing.py`,
+`feature_audit.py`, `mine_outcome_patterns.py` and `score_lineage_audit.py` each do.
+`whale-plots.py` is no study and never records. A script no study names runs and publishes
+as it always did. The alerts in "Research step alerts" that come from the ledger
+(`LedgerUnavailable`, `SecretInAttachment`, `AttachmentTooLarge`) come only from a script
+the registry names.
 
 ### The derive manifest
 
@@ -1707,8 +1709,8 @@ A research step that raises instead (R2, Neon, an import error) is the exception
 of the table above. The three ledger rows at the end of this table are exceptions too:
 the step is `failed` with no `detail`, and the alert is that exception, tagged `step`.
 `quality-sim` and `takeit-drift` publish their log before they re-raise, and a report
-step publishes its log before its outputs. No script is registered in the ledger yet, so
-none of the three can come from it today (see "The research ledger").
+step publishes its log before its outputs. The three ledger rows come only from a script the
+registry names (see "The research ledger").
 
 **`research-derive`'s failure cap, and what it remembers.** The step stops after
 `RESEARCH_MAX_DAY_FAILURES` (3) failed days in a night, and a failed retry of a

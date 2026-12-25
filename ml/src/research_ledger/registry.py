@@ -107,6 +107,12 @@ STUDIES: Mapping[str, Study] = {
         modules=(),
         make_targets=(),
     ),
+    "lottery-exit-policy-search": Study(
+        slug="lottery-exit-policy-search",
+        entry_files=("scripts/exit_policy_search.py",),
+        modules=(),
+        make_targets=(),
+    ),
 }
 
 

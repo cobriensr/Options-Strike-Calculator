@@ -5,8 +5,8 @@ subprocesses, through the module's own env, working directory and log capture. R
 real ResearchStore and R2Store list, sync and publish. The database connection and `targets`
 (the fingerprint each family should hold) are patched at research_reports' boundary; the
 manifest, the tape listing and `fresh_days` are the real ones. The research ledger section runs
-the real `research_ledger` over the same moto bucket: its store is patched at `open_store`, and a
-registry entry for `scripts/feature_audit.py` is added with `monkeypatch.setitem`.
+the real `research_ledger` over the same moto bucket: the rig patches `open_store` to a store over
+it, and a registry entry for `scripts/feature_audit.py` is added with `monkeypatch.setitem`.
 """
 
 from __future__ import annotations
@@ -131,6 +131,7 @@ class Rig:
     connect: MagicMock
     targets: MagicMock
     wanted: dict[str, dict[date, str]]
+    ledger: LedgerStore
 
     # scripts
     def script(self, relative: str, body: str, **names: object) -> str:
@@ -203,7 +204,14 @@ def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settings: Settings) -> 
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket=BUCKET)
-        yield Rig(s3, settings, app, work, flag, events, connect, targets, wanted)
+        # A report step whose script the registry names starts a ledger run, and the run opens
+        # the store. Every report step in this file runs a stand-in under its real script path,
+        # so each one that is registered gets a store over the same moto bucket, in place of the
+        # conftest's refusing one. moto has no bucket lock rule, so `lock_verified` is false in
+        # every start record here.
+        ledger_store = LedgerStore(s3, BUCKET)
+        monkeypatch.setattr("research_ledger.store.open_store", lambda: ledger_store)
+        yield Rig(s3, settings, app, work, flag, events, connect, targets, wanted, ledger_store)
 
 
 def report_for(step: str) -> ScriptReport:
@@ -1542,8 +1550,8 @@ def run_as_step(rig: Rig, name: str = "feature-audit") -> steps.StepOutcome:
 
 @pytest.fixture
 def registered(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`scripts/feature_audit.py` as a registered study. No entry is wired yet (each wiring
-    commit adds its own), so a test that needs one adds it here."""
+    """`scripts/feature_audit.py` as a registered study. Its real entry comes with the commit
+    that wires the script (Task 14), so until then a test that needs one adds it here."""
     monkeypatch.setitem(
         registry.STUDIES,
         LEDGER_STUDY,
@@ -1557,15 +1565,9 @@ def registered(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def ledger(rig: Rig, registered: None, monkeypatch: pytest.MonkeyPatch) -> LedgerStore:
-    """A ledger store over the rig's moto bucket, in place of the conftest's refusing one.
-
-    moto has no bucket lock rule, so the run's lock check answers no and `lock_verified` is
-    false in every start record here.
-    """
-    ledger_store = LedgerStore(rig.s3, BUCKET)
-    monkeypatch.setattr("research_ledger.store.open_store", lambda: ledger_store)
-    return ledger_store
+def ledger(rig: Rig, registered: None) -> LedgerStore:
+    """The rig's ledger store, with `scripts/feature_audit.py` registered as a study."""
+    return rig.ledger
 
 
 def test_a_registered_report_writes_scheduled_start_and_finish_around_the_script(
@@ -1830,9 +1832,12 @@ def test_an_unregistered_report_writes_no_ledger_record(
 
 
 def test_a_ledger_outage_fails_the_step_before_the_script_runs(
-    rig: Rig, registered: None, tmp_path: Path
+    rig: Rig, registered: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # No `ledger`: the conftest's `open_store` stays in place and raises.
+    def unreachable() -> None:
+        raise LedgerUnavailable("the ledger bucket did not answer")
+
+    monkeypatch.setattr("research_ledger.store.open_store", unreachable)
     marker = tmp_path / "script-ran"
     rig.script(
         "scripts/feature_audit.py",
@@ -1840,7 +1845,7 @@ def test_a_ledger_outage_fails_the_step_before_the_script_runs(
         MARKER=str(marker),
     )
 
-    with pytest.raises(LedgerUnavailable, match="this test has no ledger store"):
+    with pytest.raises(LedgerUnavailable, match="the ledger bucket did not answer"):
         run_report(report_for("feature-audit"), rig.ctx())
     outcome = run_as_step(rig)
 

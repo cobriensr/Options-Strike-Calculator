@@ -31,6 +31,13 @@ fixes its tier at the fire, so the deduct is not in the qas.)
 
 Read-only — does not modify the DB.
 
+Every run is recorded in the research ledger (ml/src/research_ledger, study
+`lottery-exit-policy-search`), a write-once run log in R2 that fails closed: the
+arguments, the policies it ranked as the variants it compared, the figures of the
+report and the report it wrote. A run that ends in error is recorded too; --help and a
+usage error record nothing. Run by the nightly (its run id in the environment) the
+script is a child: it records nothing itself and leaves a summary file for the parent.
+
 The per-day numbers come from `derive_day`, which turns one tape day into one
 small frame (`DERIVED_COLUMNS`). Two ways to run, one of which is required:
 
@@ -81,6 +88,13 @@ from _report_weights import (  # noqa: E402
     tier_header,
     tier_labels,
 )
+
+# `_report_weights` has put ml/src on sys.path, so the run log (ml/src/research_ledger),
+# which records every run of this script, imports here.
+from research_ledger import research_run  # noqa: E402
+from research_ledger.ledger import Run  # noqa: E402
+
+STUDY = 'lottery-exit-policy-search'  # the slug in research_ledger.registry.STUDIES
 
 # Bump when derive_day's numbers change: the nightly re-derives every day.
 DERIVE_VERSION = 2
@@ -373,6 +387,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    # What was typed: the arguments of the command, a folder as its text.
+    params = {
+        name: str(value) if isinstance(value, Path) else value
+        for name, value in vars(args).items()
+    }
+    # The run opens after the arguments parse, so --help and a usage error write nothing, and
+    # before the env file and the first read, so a failure in either ends the run in error. No
+    # window is declared: the query bounds no date.
+    with research_run(
+        STUDY, params=params, declared_window=(None, None), seed=None
+    ) as run:
+        run.require_attachable_dir(args.out_dir)
+        search(args, run)
+
+
+def search(args: argparse.Namespace, run: Run) -> None:
+    """What `main` does inside the open run: read the fires and their derived policy values,
+    rank the policies, and write the report."""
     load_env_file(ENV_FILE)
     db_url = os.environ.get('DATABASE_URL_UNPOOLED') or os.environ['DATABASE_URL']
     conn = psycopg2.connect(db_url)
@@ -381,6 +413,10 @@ def main(argv: list[str] | None = None) -> None:
     out_path = args.out_dir / f'lottery-exit-policy-search-{latest_fire_date(conn)}.md'
     print('[search] loading fires…')
     fires = pd.read_sql(FIRES_SQL + ' ORDER BY f.date, f.id', conn)
+    # Every enriched fire, with each ticker's current stats joined on: the query bounds no date
+    # and the join is an aggregate over all history, with no session date of its own, so this
+    # load declares all history.
+    run.observe_all_history()
     print(f'[search] {len(fires):,} enriched fires across '
           f'{fires["date"].nunique()} dates')
 
@@ -414,6 +450,10 @@ def main(argv: list[str] | None = None) -> None:
         skipped_summary = f'{len(missing)} day(s) skipped for a missing archive'
         no_day_note = 'no archive day to read — no report written'
         values_source = 'parquet-derived'
+    # The policy values of those fires, from the day files or derived from the tapes: a row a
+    # fire with its id and the values, and no session date, so this load declares all history
+    # too.
+    run.observe_all_history()
     print(f'[search] derived in {time.time() - t0:.1f}s; rows={len(derived):,}')
     print(f'[search] {days_read} day(s) read, {skipped_summary}')
     if missing:
@@ -467,10 +507,12 @@ def main(argv: list[str] | None = None) -> None:
     lines: list[str] = []
     lines.append('# Lottery exit-policy search (parquet-derived candidates)\n')
     lines.append(tier_header(version, cutoffs))
+    n_days = df['date'].nunique()
+    n_tickers = df['underlying_symbol'].nunique()
     lines.append(f'Dataset: {len(df):,} enriched fires across '
-                 f'{df["date"].nunique()} trading days '
+                 f'{n_days} trading days '
                  f'({df["date"].min()} → {df["date"].max()}), '
-                 f'{df["underlying_symbol"].nunique()} tickers.\n')
+                 f'{n_tickers} tickers.\n')
     if missing:
         lines.append(
             f'{len(missing)} day(s) skipped ({skipped_why}): '
@@ -486,6 +528,12 @@ def main(argv: list[str] | None = None) -> None:
             continue
         n, mean, med, win, sh = stats(df[col])
         rows.append((label, col, n, mean, med, win, sh))
+        # Each policy this ranking compares is a variant. `peak` is the look-ahead ceiling the
+        # ranking leaves out, no policy anyone could run.
+        if col != 'peak':
+            run.variant(col, params={'label': label})
+    # The mean of each row of this table, for the run's record; `rows` is reused below.
+    mean_pct = {col: mean for _label, col, _n, mean, *_ in rows}
     # Sort by mean (excluding peak which is look-ahead)
     rows_sortable = [r for r in rows if r[1] != 'peak']
     rows_sortable.sort(key=lambda r: -r[3])
@@ -543,8 +591,20 @@ def main(argv: list[str] | None = None) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text('\n'.join(lines), encoding='utf-8')
+    run.attach(out_path)
     print('\n'.join(lines))
     print(f'\n[search] report written to {out_path}')
+    # The figures of the report's dataset line and its first table, recorded once the report is
+    # out.
+    run.metrics(
+        {
+            'n_fires': len(df),
+            'n_days': n_days,
+            'n_tickers': n_tickers,
+            'n_days_skipped': len(missing),
+            'mean_pct': mean_pct,
+        }
+    )
 
 
 if __name__ == '__main__':
