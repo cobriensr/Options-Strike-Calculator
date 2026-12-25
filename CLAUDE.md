@@ -55,7 +55,8 @@ npm run dev          # Vite dev server (frontend only)
 npm run dev:full     # Full stack via vercel dev with pino-pretty
 npm run build        # build-info + tsc (src, api) + vite build
 npm run lint         # type-check (src, api, scripts) && eslint
-npm run review       # full gate (see "The Loop" below)
+npm run review       # gate for the areas a change touches ("Commit gate" below)
+npm run review -- --full  # whole-repo health check: every check, as CI runs them
 npm run test         # vitest watch mode (src/ and api/)
 npm run test:run     # vitest single run (src/ and api/)
 npm run test:scripts # vitest for scripts/_lib; add `-- <file>` for one
@@ -111,7 +112,7 @@ Every new feature, endpoint, hook, component, cron or pure utility ships with te
 ### The Loop
 
 1. **Implement.** Investigate and learn the existing patterns, write the failing test, then the code.
-2. **Verify.** Run `npm run review` and fix what fails before you report any task finished. Running tests on the files you touched is not enough: type and lint errors from a change often surface in other files. If it still fails after 2 fix attempts, go on to step 3 with the failure details.
+2. **Verify.** Run `npm run review` (it checks the areas your change touches) and fix what fails before you report any task finished. Running tests on the files you touched is not enough: type and lint errors from a change often surface in other files. If it still fails after 2 fix attempts, go on to step 3 with the failure details.
 3. **Review.** Launch a `code-reviewer` subagent for fresh eyes. It returns `pass`, `continue` or `refactor`, and marks each issue `important` or `minor`. What the change touches sets the tier:
    - **None:** single-line config changes, typos, comment edits, and changes that only touch `.md` files, `.json` config or `ml/` scripts.
    - **Light:** only tests, or at most three other code files that are all frontend. Frontend means under `src/`, except `src/main.tsx`, the service worker and files `api/` compiles (`API_COMPILED_SRC` in `eslint.config.ts`). Run it on Sonnet.
@@ -136,6 +137,9 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 
 **Commit gate.** `.githooks/pre-commit` blocks a Claude commit that the last passing `npm run review` didn't cover, and says why. Re-run the review and commit again. Specs: `docs/superpowers/specs/commit-gate-2026-10-28.md`, `gate-lock-2026-11-21.md` and `2026-12-04-gate-tiers-design.md` in the same folder.
 
+- `npm run review` plans its checks from the files that differ from `origin/main`, by area (`scripts/_lib/gate-plan.mjs`), and runs only the areas they touch. `npm run review -- --full` runs everything: it is the whole-repo health check, so an agent asked for one runs it.
+- A commit of only Python, docs or `.github` files needs no seal. The exceptions are the `guarded` files a test reads: `.github/workflows/ci.yml`, `scripts/README.md` and a few more (`AREA_PATTERNS` in `gate-plan.mjs`).
+- CI runs the full gate on every push to `main`, and Vercel holds a build off production until CI's Deploy Gate passes.
 - Hooks need `git config core.hooksPath .githooks` once per clone. The push scan needs three more `git config` lines and a `git hook list pre-push` check, also once per clone: `scripts/README.md`, "Push scan setup". Pre-commit warns while they're missing. Every push runs the push scan as `origin/main` holds it: change it only through a pushed commit.
 - One gate runs at a time across every worktree and session, so yours may wait its turn. If it gives up after 120 min, tell the owner; never stop another session's process.
 

@@ -50,7 +50,7 @@ Owner decisions from 2026-10-28 are marked ★.
   - ★ **Binding: per-file.** Block when any staged path is in `drifted`. Reviewed changes left unstaged, such as another session's work in the same checkout, don't block.
   - `decideCommit({ staged, drifted })` in `scripts/_lib/review-gate.mjs` holds the rule. It returns `null` to allow or a reason string to block.
   - The block message lists every staged-and-drifted path, one per line with no cap, and says to re-run `npm run review`. A cap would hide paths Claude has to fix, and pathspec commits keep the list short. Git prints hook stderr into the tool result, so Claude sees it.
-- **No exemptions.** The `commit` skill says review runs before every commit, docs included.
+- **Exemptions: none at first, since changed.** The `commit` skill said review runs before every commit, docs included. The tiered gate (`2026-12-04-gate-tiers-design.md`, Design 4) replaced that: a commit of only `docs`, `python` and `none` paths needs no seal, and any other commit needs a seal whose plan covers its areas. `needsMarker` and `decidePlanCoverage` in `scripts/_lib/review-gate.mjs` decide. That spec is the source for what a seal covers; the rest of this section still describes the marker and the per-file check.
 - **Fails closed:** any error in `check` exits non-zero, so the commit fails with the error. Examples: bad marker JSON, a git failure.
 - **Claude-side `--no-verify` guard:** a PreToolUse `Bash|PowerShell` hook, `.claude/hooks/no-verify-guard.sh`.
   - Bash-only fast exit unless the payload contains `--no-verify`. The match isn't bare `no-verify`, because the hook's own file name contains that.
@@ -119,5 +119,5 @@ None.
 ## Open questions (defaults in bold)
 
 1. Gate the owner's own commits too? **No: Claude only** (owner, 2026-10-28).
-2. Exempt docs-only commits? **No**, to match the `commit` skill. Revisit if docs commits become the main friction.
+2. Exempt docs-only commits? **No**, to match the `commit` skill. Revisit if docs commits become the main friction. (Revisited: the tiered gate exempts `docs`, `python` and `none` paths; see "Exemptions" under Design.)
 3. Catch more than the literal flag? **No, accepted gap.** A looser match has false positives inside commit messages. The known gaps are in the owner's local notes (see "Accepted gaps").
