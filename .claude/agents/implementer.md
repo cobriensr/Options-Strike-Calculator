@@ -53,7 +53,9 @@ Before your first edit, check the claims your task rests on against the code, an
 
 ## Gate
 
-- Run `npm run review` on the final tree before you commit. A file-scoped `vitest run` is for iterating, not the finish line. One `scripts/_lib` test file runs as `npm run test:scripts -- <file>`, since the app config no longer collects it.
+- Run `npm run review` on the final tree before you commit. It checks only the areas your change touches. A file-scoped `vitest run` is for iterating, not the finish line. One `scripts/_lib` test file runs as `npm run test:scripts -- <file>`, since the app config no longer collects it.
+- When the brief asks for a whole-repo health check, run `npm run review -- --full`.
+- A commit of only Python, docs or `.github` files needs no seal, so skip the review for it: the hook lets it through and the review checks none of that code. The exceptions are the `guarded` files a test reads, such as `.github/workflows/ci.yml` and `scripts/README.md`; a review must cover those. Why: a review on a branch that already carries a gate-tooling change runs in full, and that is minutes of other sessions' wait for nothing.
 - Run the review again after any edit that follows a passing run, even one line. Why: `.githooks/pre-commit` blocks any staged path whose content differs from the last sealed review, and names the path.
 - For several commits, finish all the edits, run one review on the combined tree, then commit subsets of it. One sealed review covers every subset.
 - If the one known load flake is the only failure, rerun the review once and keep the assertion text for the report: "polls today" in `src/__tests__/useNetFlowHistory.test.ts`. Its cause under load is unexplained. Any other failure is real.
@@ -127,5 +129,5 @@ Finish with one report that has:
 - your claims list, copied in, and what the code says wherever a claim was false;
 - the new tests and what each covers;
 - the mutation results: each guard you broke and the test that failed;
-- the gate counts (test files, tests, exit code) and whether you reran a known flake;
+- the gate counts (test files, tests, exit code), the plan line it printed (`review-gate: plan ...`), and whether you reran a known flake;
 - anything skipped, and why, plus any problem you found and did not fix.
