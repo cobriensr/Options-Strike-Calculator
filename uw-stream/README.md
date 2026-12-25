@@ -1502,7 +1502,10 @@ it out. A watch that is off logs nothing.
   columns UW always fills (`Handler.watched_columns`, each by name and its place
   in the row tuple, built from the handler's `_COLUMNS`), and `_mark_written` keeps
   a clock for each (`column_filled_at`): the time a landed write last had a value
-  there. A split moves them from the rows it landed, not the rows it dropped.
+  there. A split moves them from the rows it landed, not the rows it dropped. For
+  gex the rows are the batch (or slice) before `_flush`'s per-key dedupe, so a
+  superseded row's value counts, even if the table kept a NULL for that key; that
+  is harmless for the every-row check, which is about a column empty on every row.
   - Dark pool: `volume`, `nbbo_bid`, `nbbo_ask`, `nbbo_bid_quantity` and
     `nbbo_ask_quantity`. None was NULL on any row of the 8 sessions from 12-15 to
     12-24.
@@ -1511,9 +1514,10 @@ it out. A watch that is off logs nothing.
     measure).
 - **When a column is empty.** Only while rows land (the write clock at most N
   old): with rows stopped, `rows_stopped` is the one email. A column's clock is the
-  latest of its last value, the start of the process, and the first pass that saw
-  rows land after a pass that saw them stopped, so a restart, or an outage that
-  has ended, is not read as a column that has been empty. It is empty when that
+  latest of its last value (`column_filled_at`, with the gex caveat above), the
+  start of the process, and the first pass that saw rows land after a pass that
+  saw them stopped, so a restart, or an outage that has ended, is not read as a
+  column that has been empty. It is empty when that
   clock is _more than_ N old (the table's N, as above). A new ET session clears
   the pass-based floor, so a column with no value since the previous session is
   reported at the session's first pass (08:45 CT), as the flow-alerts watch
