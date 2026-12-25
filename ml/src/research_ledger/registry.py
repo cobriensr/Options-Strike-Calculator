@@ -47,6 +47,12 @@ STUDIES: Mapping[str, Study] = {
         modules=("src.spread_regime.report",),
         make_targets=(),
     ),
+    "pin-analysis": Study(
+        slug="pin-analysis",
+        entry_files=("ml/src/pin_analysis.py",),
+        modules=(),
+        make_targets=("pin",),
+    ),
     "phase2-early": Study(
         slug="phase2-early",
         entry_files=("ml/src/phase2_early.py",),

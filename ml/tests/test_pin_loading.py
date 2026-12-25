@@ -7,6 +7,9 @@ find_nearest_snapshot can return for the times the analyses look up
 once and lets the combined rows go after section 6. The DB read is the fake in
 pin_fixtures, patched in for pandas.read_sql_query; no database is reached.
 test_pin_golden.py shows the analyses print, save and plot the same as before.
+main() records each run in the research ledger (study pin-analysis), an
+in-memory one here: the run assertions are in TestMainReads and
+TestMainRecordsItsRun.
 """
 
 from __future__ import annotations
@@ -14,11 +17,13 @@ from __future__ import annotations
 import datetime as dt
 import gc
 import re
+import sys
 import weakref
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import ledger_fakes
 import pandas as pd
 import pytest
 from pin_fixtures import Day, FakeStrikeDb, golden_days, run_main
@@ -34,6 +39,7 @@ from pin_analysis import (
     load_strike_data,
     reduce_strike_chunks,
 )
+from research_ledger.ledger import Run
 
 #: The date of the golden day with snapshots only before 10:30 AM CT.
 MORNING_ONLY_DATE = pd.Timestamp("2026-03-12")
@@ -469,14 +475,37 @@ class TestStrikeDataByMode:
         assert loads == ["combined", "combined"]
 
 
+#: The plots main keeps with its run when it saves all three, as a golden day set
+#: with 1DTE rows does.
+PNGS = {"pin_settlement.png", "pin_time_decay.png", "pin_composite.png"}
+
+
 class TestMainReads:
     @pytest.mark.parametrize("plot", [False, True])
-    def test_reads_each_dte_mode_once(self, plot, tmp_path):
+    def test_reads_each_dte_mode_once(self, plot, tmp_path, monkeypatch, ledger_store):
         db = FakeStrikeDb(golden_days(), chunk_rows=500)
+        declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
 
-        run_main(pin_analysis, db, plot=plot, plot_dir=tmp_path)
+        result = run_main(pin_analysis, db, plot=plot, plot_dir=tmp_path)
 
         assert [read.mode for read in db.calls] == ["0dte", "1dte", "combined"]
+        # The run it is recorded as: one `ok` run that observed no dates, with no
+        # variants, the saved findings as metrics and, with --plot, the three plots.
+        assert len(declared) == 1
+        start, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert start["mode"] == "exploratory"
+        assert start["params"] == {"plot": plot}
+        assert start["seeds"] == [42, 20261223]
+        assert start["declared_window"] == {"start": None, "end": None}
+        assert finish["status"] == "ok"
+        assert finish["error"] is None
+        assert finish["observed_window"] is None
+        assert finish["variants"] == []
+        [(_, saved)] = result["findings"]
+        assert set(finish["metrics"]) == set(saved)
+        assert {kept["name"] for kept in finish["attachments"]} == (
+            PNGS if plot else set()
+        )
 
     def test_lets_the_combined_rows_go_before_section_7(self, tmp_path):
         """Only section 6 reads the combined mode, the largest of the three."""
@@ -504,3 +533,117 @@ class TestMainReads:
             )
 
         assert alive_at_section_7 == [False]
+
+
+class TestMainRecordsItsRun:
+    """What the research ledger holds for a run of main, beyond the clean run that
+    test_reads_each_dte_mode_once checks."""
+
+    def test_says_it_read_all_history_once_before_its_first_read(
+        self, tmp_path, monkeypatch
+    ):
+        """Every load is undated, so the one call comes before the first of them."""
+        events: list[str] = []
+        real_observe = Run.observe_all_history
+        real_load = pin_analysis.load_strike_data
+
+        def observe(self):
+            events.append("observe_all_history")
+            real_observe(self)
+
+        def load(mode):
+            events.append(f"load {mode}")
+            return real_load(mode)
+
+        monkeypatch.setattr(Run, "observe_all_history", observe)
+        with patch.object(pin_analysis, "load_strike_data", side_effect=load):
+            run_main(
+                pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
+            )
+
+        assert events == [
+            "observe_all_history",
+            "load 0dte",
+            "load 1dte",
+            "load combined",
+        ]
+
+    def test_keeps_only_the_plots_this_run_saved(self, tmp_path, ledger_store):
+        """With no 1DTE rows Plot 3 is skipped: a pin_composite.png left in the
+        folder by an earlier run is not this run's, and the ledger must not keep it."""
+        stale = tmp_path / "pin_composite.png"
+        stale.write_bytes(b"left by an earlier run")
+        db = FakeStrikeDb(golden_days("none"), chunk_rows=500)
+
+        result = run_main(pin_analysis, db, plot=True, plot_dir=tmp_path)
+
+        assert "Skipped pin_composite.png" in result["stdout"]
+        _, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert {kept["name"] for kept in finish["attachments"]} == {
+            "pin_settlement.png",
+            "pin_time_decay.png",
+        }
+        assert stale.read_bytes() == b"left by an earlier run"
+
+    def test_a_run_with_too_few_days_ends_in_an_error(self, tmp_path, ledger_store):
+        db = FakeStrikeDb(golden_days()[:2], chunk_rows=500)
+
+        with pytest.raises(SystemExit) as raised:
+            run_main(pin_analysis, db, plot=True, plot_dir=tmp_path)
+
+        assert raised.value.code == 1
+        _, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert finish["status"] == "error"
+        assert finish["error"] == {"type": "SystemExit", "message": "1"}
+        assert finish["metrics"] == {}
+        assert finish["attachments"] == []
+
+    def test_a_read_that_fails_is_recorded_with_its_error(self, tmp_path, ledger_store):
+        with (
+            patch.object(
+                pin_analysis,
+                "load_strike_data",
+                side_effect=ConnectionError("the database is unreachable"),
+            ),
+            pytest.raises(ConnectionError, match="unreachable"),
+        ):
+            run_main(
+                pin_analysis, FakeStrikeDb(golden_days()), plot=True, plot_dir=tmp_path
+            )
+
+        _, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert finish["status"] == "error"
+        assert finish["error"] == {
+            "type": "ConnectionError",
+            "message": "the database is unreachable",
+        }
+        assert finish["metrics"] == {}
+        assert finish["attachments"] == []
+
+    def test_plots_that_fail_to_draw_are_recorded_and_attach_nothing(
+        self, tmp_path, ledger_store
+    ):
+        with (
+            patch.object(
+                pin_analysis, "generate_plots", side_effect=RuntimeError("no display")
+            ),
+            pytest.raises(RuntimeError, match="no display"),
+        ):
+            run_main(
+                pin_analysis, FakeStrikeDb(golden_days()), plot=True, plot_dir=tmp_path
+            )
+
+        _, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert finish["status"] == "error"
+        assert finish["error"] == {"type": "RuntimeError", "message": "no display"}
+        assert finish["attachments"] == []
+
+    def test_a_usage_error_records_nothing(self, monkeypatch, capsys, ledger_store):
+        monkeypatch.setattr(sys, "argv", ["pin_analysis.py", "--no-such-flag"])
+
+        with pytest.raises(SystemExit) as raised:
+            pin_analysis.main()
+
+        assert raised.value.code == 2
+        assert "--no-such-flag" in capsys.readouterr().err
+        assert ledger_fakes.runs(ledger_store.client, "pin-analysis") == []

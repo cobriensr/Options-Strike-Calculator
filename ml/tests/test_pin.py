@@ -25,6 +25,7 @@ Run:
 """
 
 import datetime
+import inspect
 import json
 import re
 from decimal import Decimal
@@ -3303,6 +3304,20 @@ class TestTheDaySetIsReadBeforeTheClose:
             "+/-10: 100%\nn=6\n1DTE: 0 of 6",
         ]
 
+    def test_the_plots_return_the_names_of_the_files_they_saved(
+        self, strike_data, drawn, tmp_path, capsys
+    ):
+        """main keeps these with its research ledger run, so each is a file the
+        call wrote just now, in the order it printed "Saved". These days leave
+        Plot 2 out ("Skipped pin_time_decay.png"), and it is not named."""
+        saved = generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        assert saved == ["pin_settlement.png", "pin_composite.png"]
+        assert saved == re.findall(
+            r"Saved: ml/plots/(\S+\.png)", capsys.readouterr().out
+        )
+        assert all((tmp_path / name).is_file() for name in saved)
+
     def test_plot_1_gives_a_day_with_no_1dte_snapshot_before_the_close_medium(
         self, strike_data, drawn
     ):
@@ -3377,6 +3392,24 @@ class TestASetTooSmallAfterTheLeftOutDays:
 
         assert "Skipped pin_composite.png (< 5 common dates)" in capsys.readouterr().out
         assert drawn["bar"] == []
+
+    def test_when_every_plot_is_skipped_no_name_is_returned(
+        self, monkeypatch, capsys, drawn, tmp_path
+    ):
+        """Two days draw none of the three, and a file an earlier run left in
+        the folder is not named."""
+        (tmp_path / "pin_settlement.png").write_bytes(b"left by an earlier run")
+        strike_data = _serve_modes(monkeypatch, self.DAYS)
+
+        saved = generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        out = capsys.readouterr().out
+        assert re.findall(r"Skipped (\S+\.png)", out) == [
+            "pin_settlement.png",
+            "pin_time_decay.png",
+            "pin_composite.png",
+        ]
+        assert saved == []
 
 
 class TestADayReadAt2PmIsScored:
@@ -5690,3 +5723,29 @@ class TestSection8PrintsTheCentroidGaps:
             # 6 7 8 9 10: median 8; 9 + 0.6 x (10 - 9) = 9.6 at 4 x 0.9 = 3.6 places up
             "    0 DTE to 1 DTE centroid: 8.0 / 9.6 / 10.0",
         ]
+
+
+class TestTheSeedsTheRunRecords:
+    """main records `seed=(42, 20261223)` with its research ledger run. Each is
+    a seed the run really uses; test_pin_loading.py checks the record holds both."""
+
+    def test_the_bootstrap_of_the_price_comparison_seeds_from_20261223(self):
+        assert inspect.signature(compare_to_price).parameters["seed"].default == (
+            20261223
+        )
+
+    def test_the_regime_tree_is_seeded_with_42(self, monkeypatch):
+        seen: dict = {}
+        real = pin_analysis.DecisionTreeClassifier
+
+        def spy(**kwargs):
+            seen.update(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(pin_analysis, "DecisionTreeClassifier", spy)
+
+        pin_analysis._sklearn_regime_model(
+            _CV_RESULTS, 1.0, price_comparison=_comparison("beats")
+        )
+
+        assert seen["random_state"] == 42

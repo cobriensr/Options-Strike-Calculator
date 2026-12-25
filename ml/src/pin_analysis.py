@@ -44,6 +44,8 @@ except ImportError:
     sys.exit(1)
 
 from pin_0dte_cache import load_day
+from research_ledger import research_run
+from research_ledger.ledger import Run
 from utils import (
     MIN_FEATURE_COMPLETENESS,
     ML_ROOT,
@@ -97,6 +99,11 @@ SNAPSHOT_TIMES = tuple(sorted({*CHECKPOINTS.values(), *SNAP_CASCADE}))
 # api/bwb-anchor.ts used and the analyze prompt gave until 2026-12-25, so the
 # composite tests the rule that was in use (owner decision 2026-12-24).
 COMPOSITE_CONC_THRESHOLD = 0.40
+
+# The two seeds of a run, which main records with its research ledger run: the
+# regime tree's random_state (section 7) and the bootstrap of compare_to_price.
+REGIME_TREE_SEED = 42
+PRICE_COMPARISON_SEED = 20261223
 
 
 # ── Data Loading ─────────────────────────────────────────────
@@ -693,7 +700,11 @@ class PriceComparison:
 
 
 def compare_to_price(
-    anchor_miss, price_miss, *, resamples: int = 10_000, seed: int = 20261223
+    anchor_miss,
+    price_miss,
+    *,
+    resamples: int = 10_000,
+    seed: int = PRICE_COMPARISON_SEED,
 ) -> PriceComparison:
     """Test an anchor against the snapshot price over the same days (D7a).
 
@@ -2230,7 +2241,7 @@ def _sklearn_regime_model(
         StandardScaler(),
         DecisionTreeClassifier(
             max_depth=1,
-            random_state=42,
+            random_state=REGIME_TREE_SEED,
             class_weight="balanced",
         ),
         memory=None,
@@ -2685,10 +2696,13 @@ def _move_labels_off_the_line(fig, ax, line, notes) -> None:
             put(note, _LABEL_SPOTS[0])
 
 
-def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
+def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> list[str]:
     """Generate visualization plots from the 0DTE strike data.
 
-    `df` is the 0 DTE rows; the 1 DTE rows come from `strike_data`.
+    `df` is the 0 DTE rows; the 1 DTE rows come from `strike_data`. Returns the
+    file names, in PLOT_DIR, of the plots this call saved, in the order it saved
+    them: a plot it skips ("Skipped ..." in its output) is not among them, and a
+    file an earlier run left in PLOT_DIR is not either.
     """
     import matplotlib
 
@@ -2725,6 +2739,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
     }
 
     PLOT_DIR.mkdir(exist_ok=True)
+    saved: list[str] = []
     dates = sorted(df["date"].unique())
 
     # ── Plot 1: Prox-Centroid vs Settlement Scatter ──────────
@@ -2849,6 +2864,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             bbox_inches="tight",
         )
         plt.close(fig)
+        saved.append("pin_settlement.png")
         print("  Saved: ml/plots/pin_settlement.png")
     else:
         print("  Skipped pin_settlement.png (insufficient data)")
@@ -2941,6 +2957,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
             bbox_inches="tight",
         )
         plt.close(fig)
+        saved.append("pin_time_decay.png")
         print("  Saved: ml/plots/pin_time_decay.png")
     else:
         print("  Skipped pin_time_decay.png (insufficient data)")
@@ -3071,6 +3088,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
                     bbox_inches="tight",
                 )
                 plt.close(fig)
+                saved.append("pin_composite.png")
                 print("  Saved: ml/plots/pin_composite.png")
             else:
                 print("  Skipped pin_composite.png (insufficient common data)")
@@ -3080,6 +3098,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> None:
         print("  Skipped pin_composite.png (insufficient 1DTE data)")
 
     plt.close("all")
+    return saved
 
 
 # ── Main ─────────────────────────────────────────────────────
@@ -3095,6 +3114,23 @@ def main() -> None:
         help="Save plots to ml/plots/",
     )
     args = parser.parse_args()
+    # Every run is recorded in the research ledger; see research_ledger/README.md.
+    with research_run(
+        "pin-analysis",
+        params=vars(args),
+        declared_window=(None, None),
+        seed=(REGIME_TREE_SEED, PRICE_COMPARISON_SEED),
+    ) as run:
+        run_analysis(args.plot, run)
+
+
+def run_analysis(with_plots: bool, run: Run) -> None:
+    """The analysis `main` records as one ledger run: `with_plots` is --plot."""
+    # No load gives the study dates to observe: the strike read is cut to the
+    # snapshots as it streams, the regime context only decorates those days, and
+    # the open-interest cache is one file a day. The call is sticky, so one
+    # covers every load.
+    run.observe_all_history()
 
     # Each DTE mode is read once, here and in section 6, and kept only while a
     # later step reads it. The 0 DTE rows serve every step to the findings.
@@ -3128,24 +3164,24 @@ def main() -> None:
     analyze_dte_regime(strike_data, price_comparison=price_comparison)
     backtest_composite_strategy(strike_data, price_comparison=price_comparison)
 
-    if args.plot:
+    if with_plots:
         section("GENERATING PLOTS")
-        generate_plots(df, strike_data)
+        for name in generate_plots(df, strike_data):
+            run.attach(PLOT_DIR / name)
     strike_data.release("1dte")  # nothing below reads it
 
-    save_section_findings(
-        "pin_analysis",
-        {
-            "pin_accuracy_by_method": pin_accuracy,
-            "snapshot_price_baseline": price_baseline,
-            "prox_centroid_vs_snapshot_price": price_comparison.as_findings(),
-            # Never computed: the block that would have filled it ran only when
-            # the strike rows had a settlement_direction column, which the
-            # query never selects. The key stays for the section's readers.
-            "asymmetry_correlation": None,
-            "n_days": n_days,
-        },
-    )
+    findings = {
+        "pin_accuracy_by_method": pin_accuracy,
+        "snapshot_price_baseline": price_baseline,
+        "prox_centroid_vs_snapshot_price": price_comparison.as_findings(),
+        # Never computed: the block that would have filled it ran only when
+        # the strike rows had a settlement_direction column, which the
+        # query never selects. The key stays for the section's readers.
+        "asymmetry_correlation": None,
+        "n_days": n_days,
+    }
+    save_section_findings("pin_analysis", findings)
+    run.metrics(findings)
 
     print()
 
