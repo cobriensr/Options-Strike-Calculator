@@ -471,9 +471,9 @@ function parseTicket(text) {
  * valid one puts it in the line, oldest `queuedAt` first (a tie goes by
  * arrival), and every change to the line sends each waiter whose place or the
  * line's length changed `{"place":k,"of":n}`. A connection that sends no
- * ticket is never ranked, and
- * a ranked one that closes leaves the line. Nothing a waiter sends can throw
- * here: a bad ticket is warned about once and ignored, and the lock goes on.
+ * ticket is never ranked, and a ranked one that closes leaves the line.
+ * Nothing a waiter sends can throw here: a bad ticket is warned about once and
+ * ignored, and the lock goes on.
  *
  * @param {import('node:net').Server} server
  * @param {string} pipeName

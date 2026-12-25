@@ -896,25 +896,40 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       const pipe = uniquePipe();
       await acquire(pipe, 'wt-A');
       const held = [];
-      servers()[0].on('connection', (socket) => held.push(socket));
+      let endedState;
+      servers()[0].on('connection', (socket) => {
+        held.push(socket);
+        // The second connection is C's. Just before the holder reads C's
+        // ticket (this listener goes first), B's holder-side socket is ended:
+        // it can no longer be written to, but its 'close' cannot have come,
+        // because no event runs between this listener and the holder's. That
+        // is the state of a gate that has hung up and whose close is still on
+        // its way. It rests on no socket's teardown beating another's, so it
+        // holds on a Windows pipe and on a Linux socket alike. A write to B
+        // here would end in a spurious error in the holder's log.
+        if (held.length === 2) {
+          socket.prependListener('data', () => {
+            held[0].end();
+            endedState = {
+              writable: held[0].writable,
+              destroyed: held[0].destroyed,
+            };
+          });
+        }
+      });
       const b = rawWaiter(pipe);
       await b.reach(1);
       b.send(ticket(T0 + MINUTE, 43));
       await b.reach(2);
 
-      // B's end of the connection has gone, as far as the holder can tell: its
-      // write side is finished, but the 'close' has not come yet. (B is
-      // paused, so it never answers the holder's FIN and the socket stays half
-      // open.) A write to it would end in an EPIPE in the holder's log.
-      b.socket.pause();
-      held[0].end();
-      expect(held[0].writable).toBe(false);
-      expect(held[0].destroyed).toBe(false);
-
       const c = rawWaiter(pipe);
       await c.reach(1);
       c.send(ticket(T0 + 2 * MINUTE, 44));
       await c.reach(2);
+
+      expect(endedState).toEqual({ writable: false, destroyed: false });
+      // B was still in the line when C joined, so C's first place line is
+      // second of two. (B's close, when it comes, moves C up after that.)
       expect(c.lines[1]).toEqual({ place: 2, of: 2 });
       expect(warn).not.toHaveBeenCalled();
     });
