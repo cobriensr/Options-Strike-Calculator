@@ -424,7 +424,7 @@ This processes every review-mode analysis in the database. One-time operation â€
 
 ## ML Insights
 
-A carousel of research plots from the ML pipeline, on Pipeline and Vega tabs, shown to owner and guest sessions. Each plot comes with a Claude-written (Sonnet 4.6) "what the data means / how to apply it" explanation, and a findings summary sits above. The owner can re-run the explanations from the UI. The scheduled GitHub Actions pipeline has been paused since its last run on 2026-04-17, so the carousel shows the last published plots.
+A carousel of research plots from the ML pipeline, shown to owner and guest sessions. Each plot comes with a Claude-written (Sonnet 4.6) "what the data means / how to apply it" explanation, and a findings summary sits above. The owner can re-run the explanations from the UI. The scheduled GitHub Actions pipeline has been paused since its last run on 2026-04-17, so the carousel shows the last published plots.
 
 ---
 

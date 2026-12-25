@@ -5,6 +5,7 @@ import {
   fireEvent,
   waitFor,
   act,
+  within,
 } from '@testing-library/react';
 import type { MLInsightsState, MLPlot } from '../../hooks/useMLInsights';
 
@@ -430,101 +431,53 @@ describe('MLInsights: analyze button', () => {
 });
 
 // ============================================================
-// TABS
+// NO TAB BAR (the Vega tab went with the allow-list: /api/ml/plots serves
+// only the carousel's charts, so no vega-spike row can arrive to feed it)
 // ============================================================
 
-describe('MLInsights: tabs', () => {
-  function pipelinePlot(name: string): MLPlot {
-    return makePlot({ name });
-  }
-  function vegaPlot(name: string): MLPlot {
-    return makePlot({ name: `vega-spike-${name}` });
-  }
-
-  it('hides all tabs when only pipeline plots exist (no point in one tab)', () => {
-    hookReturn = {
-      ...defaultState,
-      plots: [pipelinePlot('timeline'), pipelinePlot('clusters')],
-    };
-    render(<MLInsights />);
-    expect(
-      screen.queryByTestId('ml-plot-tab-pipeline'),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByTestId('ml-plot-tab-vega')).not.toBeInTheDocument();
-  });
-
-  it('shows both tabs when both pipeline and vega plots exist', () => {
-    hookReturn = {
-      ...defaultState,
-      plots: [pipelinePlot('timeline'), vegaPlot('directionality')],
-    };
-    render(<MLInsights />);
-    expect(screen.getByTestId('ml-plot-tab-pipeline')).toBeInTheDocument();
-    expect(screen.getByTestId('ml-plot-tab-vega')).toBeInTheDocument();
-  });
-
-  it('renders tab counts in the labels', () => {
+describe('MLInsights: plot rows', () => {
+  it('draws the carousel over every row it gets, with no category tab bar above it', () => {
     hookReturn = {
       ...defaultState,
       plots: [
-        pipelinePlot('a'),
-        pipelinePlot('b'),
-        pipelinePlot('c'),
-        vegaPlot('directionality'),
-        vegaPlot('time-to-peak'),
+        makePlot({ name: 'timeline' }),
+        makePlot({ name: 'clusters_pca' }),
       ],
     };
     render(<MLInsights />);
-    expect(screen.getByTestId('ml-plot-tab-pipeline')).toHaveTextContent(
-      'Pipeline (n=3)',
-    );
-    expect(screen.getByTestId('ml-plot-tab-vega')).toHaveTextContent(
-      'Vega (n=2)',
-    );
+
+    expect(
+      screen.getByRole('toolbar', { name: /ml plot carousel/i }),
+    ).toBeInTheDocument();
+    // Both rows reach the carousel: each one's group has a tab.
+    expect(screen.getByRole('tab', { name: 'Overview' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Clustering' })).toBeInTheDocument();
+    // The Pipeline / Vega switch that sat above it is gone.
+    expect(
+      screen.queryByRole('group', { name: /ml plot category/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('ml-plot-tab-pipeline'),
+    ).not.toBeInTheDocument();
   });
 
-  it('Pipeline tab is the default active tab', () => {
+  it('gives a vega-spike row no tab of its own', () => {
     hookReturn = {
       ...defaultState,
-      plots: [pipelinePlot('timeline'), vegaPlot('directionality')],
+      plots: [
+        makePlot({ name: 'timeline' }),
+        makePlot({ name: 'vega-spike-directionality' }),
+      ],
     };
     render(<MLInsights />);
-    expect(screen.getByTestId('ml-plot-tab-pipeline')).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    expect(screen.getByTestId('ml-plot-tab-vega')).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-  });
 
-  it('updates aria-pressed when switching tabs', () => {
-    hookReturn = {
-      ...defaultState,
-      plots: [pipelinePlot('timeline'), vegaPlot('directionality')],
-    };
-    render(<MLInsights />);
-    fireEvent.click(screen.getByTestId('ml-plot-tab-vega'));
-    expect(screen.getByTestId('ml-plot-tab-vega')).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    expect(screen.getByTestId('ml-plot-tab-pipeline')).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-  });
-
-  it('shows empty-state copy when Vega tab is selected with 0 vega plots (defensive)', () => {
-    // The Vega tab is hidden when 0 vega plots, but the empty-state copy
-    // is a defensive guard — verify by checking it does NOT render in the
-    // pipeline-only steady state.
-    hookReturn = {
-      ...defaultState,
-      plots: [pipelinePlot('timeline')],
-    };
-    render(<MLInsights />);
+    expect(screen.queryByTestId('ml-plot-tab-vega')).not.toBeInTheDocument();
+    expect(screen.queryByText(/vega \(n=/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/no vega plots yet/i)).not.toBeInTheDocument();
+    // The carousel draws only what it lists: the timeline's group, no other.
+    const groupTabs = within(
+      screen.getByRole('tablist', { name: 'Plot groups' }),
+    ).getAllByRole('tab');
+    expect(groupTabs.map((tab) => tab.textContent)).toEqual(['Overview']);
   });
 });
