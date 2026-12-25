@@ -2486,7 +2486,7 @@ def test_tune_with_one_day_has_no_spread_and_so_no_choice(tuning, capsys, ledger
     assert finish['attachments'] == []
 
 
-def test_tune_names_a_day_it_cannot_read_by_its_class_only(tuning, capsys):
+def test_tune_names_a_day_it_cannot_read_by_its_class_only(tuning, capsys, ledger_store):
     add_all(tuning)
     study.fires_path(tuning.out_dir, '2026-05-20').write_bytes(b'not parquet: SECRET-TEXT')
 
@@ -2497,6 +2497,14 @@ def test_tune_names_a_day_it_cannot_read_by_its_class_only(tuning, capsys):
     assert 'SECRET-TEXT' not in captured.out + captured.err
     assert not (tuning.out_dir / 'tune.csv').exists()
     assert not (tuning.out_dir / 'choice.json').exists()
+    # The 96 settings are declared before the first day is priced, so a day that cannot be read
+    # leaves them all named in the record, and no figure or file.
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
+    assert [v['name'] for v in finish['variants']] == [
+        f'setting-{ordinal}' for ordinal in range(1, len(study.GRID) + 1)
+    ]
+    assert finish['metrics'] == {}
+    assert finish['attachments'] == []
 
 
 def test_tune_goes_on_without_the_fires_it_cannot_price(tuning, capsys):
@@ -4984,7 +4992,9 @@ def test_report_records_its_run(reporting, ledger_store, monkeypatch):
         'command': 'report',
     }
     assert finish['observed_window'] is None
-    assert finish['variants'] == []
+    # The eight methods its numbers compare, the six every entry has and the two ask-priced
+    # ones, in the order the numbers take them.
+    assert [v['name'] for v in finish['variants']] == list(ALL_METHODS)
     # The list and the report are kept as written; the per-day files never are.
     assert [kept['name'] for kept in finish['attachments']] == ['list.csv', 'report.md']
     for kept in finish['attachments']:
@@ -5052,8 +5062,10 @@ def test_a_day_it_cannot_read_stops_the_report_and_names_every_such_day(
     # No new report: a report missing a day would mislead.
     assert reporting.text() == 'the report of an earlier run'
     assert not (reporting.out_dir / 'list.csv').exists()
-    # So the run keeps no file, the earlier run's report.md included, and records no figure.
+    # So the run keeps no file, the earlier run's report.md included, and records no figure. The
+    # methods are declared before the first day is priced, so the record names all eight.
     _, finish = ledger_fakes.the_run(ledger_store, SLUG)
+    assert [v['name'] for v in finish['variants']] == list(ALL_METHODS)
     assert finish['attachments'] == []
     assert finish['metrics'] == {}
 

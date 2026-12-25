@@ -782,6 +782,12 @@ def run_tune(out_dir: Path, run: Run) -> int:
         )
         return 1
 
+    # Every setting of GRID is scored below, so each is declared before the first day is
+    # priced. A setting's own label is no variant name, so each is named by its place in
+    # GRID, the defaults first.
+    for ordinal, settings in enumerate(GRID, start=1):
+        run.variant(f'setting-{ordinal}', params=dataclasses.asdict(settings))
+
     pct_of: list[list[np.ndarray]] = [[] for _ in GRID]
     day_of: list[np.ndarray] = []
     price_of: list[np.ndarray] = []
@@ -805,10 +811,6 @@ def run_tune(out_dir: Path, run: Run) -> int:
 
     days_of_entries = pd.Series(np.concatenate(day_of), dtype='str')
     table = _grid_table(pct_of, days_of_entries, None)
-    # Every setting of GRID was scored. A setting's own label is no variant name,
-    # so each is named by its place in GRID, the defaults first.
-    for ordinal, settings in enumerate(GRID, start=1):
-        run.variant(f'setting-{ordinal}', params=dataclasses.asdict(settings))
 
     priced = int(table.loc[0, 'entries'])
     notes = dict(left_out)
@@ -2578,6 +2580,11 @@ def run_report(out_dir: Path, run: Run) -> int:
     if not days:
         print(f'no fires file from {STUDY_FROM} to {STUDY_TO}: run neon first', file=sys.stderr)
         return 1
+
+    # The methods the numbers compare, declared before the first day is priced: the six every
+    # entry has, then the two ask-priced ones, in the order `_numbers_section` takes them.
+    for method in (*_METHODS, *_ASK_METHODS):
+        run.variant(method)
 
     feed_days = set(days[-FEED_SESSIONS:])
     parts: list[DayPart] = []
