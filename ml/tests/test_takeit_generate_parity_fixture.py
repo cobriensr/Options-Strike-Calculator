@@ -16,6 +16,7 @@ tests never touch them. What they cover instead:
 """
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import joblib
@@ -612,6 +613,22 @@ def test_main_exits_0_and_writes_the_fixture_when_there_are_no_gaps(
     written = json.loads((tmp_path / "takeit_parity_fixture.json").read_text())
     assert set(written) == {"lottery", "silentboom"}
     assert "coverage gap" not in capsys.readouterr().err
+
+
+def test_main_prints_only_what_a_cp1252_console_can_show(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # Under `python -I` on Windows, stdout is cp1252. An arrow in the last print
+    # raised UnicodeEncodeError after the fixture was written, so a good write
+    # exited non-zero. The path is relative so that the run's own folder name,
+    # which can hold any character, is not what this checks.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(gen, "FIXTURE_DIR", Path("out"))
+    _stub_generation(monkeypatch, {})
+    assert gen.main() == 0
+    out = capsys.readouterr().out
+    assert "bundle_version=v-test" in out
+    out.encode("cp1252")
 
 
 def test_main_gives_each_alert_type_its_own_null_groups_and_seed(

@@ -838,7 +838,7 @@ def main() -> int:
     for at, payload in out.items():
         print(
             f"[parity-fixture] {at}: n={payload['n_rows']} rows, "
-            f"bundle_version={payload['bundle_version']} → {fixture_path}"
+            f"bundle_version={payload['bundle_version']} -> {fixture_path}"
         )
     gaps = [gap for _, found in results.values() for gap in found]
     if gaps:
