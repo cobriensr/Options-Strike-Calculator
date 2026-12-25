@@ -3822,6 +3822,33 @@ def test_require_attachable_dir_refuses_a_folder_outside_the_roots_and_accepts_o
     }
 
 
+def test_a_scheduled_run_names_its_own_folder_when_it_refuses_a_directory(
+    fake, tmp_path
+):
+    attach_root = tmp_path / "scheduled-out"
+    attach_root.mkdir()
+    outside = tmp_path / "elsewhere" / "reports"
+
+    with scheduled_block(attach_root) as run:
+        run.require_attachable_dir(attach_root / "inside" / "deeper")  # accepted
+        with pytest.raises(LedgerError) as raised:
+            run.require_attachable_dir(outside)
+
+    message = str(raised.value)
+    assert type(raised.value) is LedgerError
+    assert message == (
+        f"{outside} is outside this scheduled run's attachment folder: "
+        "the ledger could not keep this run's reports"
+    )
+    # The three fixed roots are not the ones this run was given; neither they nor
+    # the folder it was given are named.
+    assert "docs/tmp" not in message
+    assert str(attach_root) not in message
+    finish = finish_of(fake)
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "LedgerError", "message": message}
+
+
 def test_require_attachable_dir_accepts_a_folder_inside_a_root_in_any_drive_case(
     fake, roots
 ):
@@ -4131,6 +4158,122 @@ def test_an_upload_failure_and_an_unprintable_finished_line_note_each_other(
     assert headline == UPLOAD_NOTE.format(name="LedgerUnavailable")
     assert re.fullmatch(UPLOAD_ERROR, cause)
     assert printing == FINISHED_LINE_NOTE
+
+
+# ── messages that quote what a study passed in ─────────────────────────────
+
+# A made-up secret that is longer than every cut a message makes and holds a quote
+# and a backslash, which `repr` escapes: neither a cut nor an escape may leave a
+# piece of it in a record. (A file name cannot hold a backslash on Windows, so the
+# name tests use the quote-only form.)
+LEAKY = "k'3f9\\a1b2c3d4e5f6-" * 4
+LEAKY_NAME = "n'a1b2c3d4e5f6-" * 6
+LEAKY_WINDOW = 6
+
+
+def assert_no_piece_of(fake: FakeS3, secret: str) -> None:
+    """No six characters of `secret` are in any string of the finish record."""
+    text = "\0".join(ledger._strings_of(finish_of(fake)))
+    for index in range(len(secret) - LEAKY_WINDOW + 1):
+        assert secret[index : index + LEAKY_WINDOW] not in text
+
+
+def test_a_date_that_holds_a_secret_is_left_out_of_the_message(fake, monkeypatch):
+    use_secrets(monkeypatch, {LEAKY: "DEMO_LEAKY_KEY"})
+
+    with run_block() as run:
+        with pytest.raises(ValueError, match="not an ISO date") as raised:
+            run.observe_dates(["z" * 20 + LEAKY])
+
+    assert "DEMO_LEAKY_KEY" in str(raised.value)  # the name, as `variant` gives it
+    assert_no_piece_of(fake, LEAKY)
+    assert finish_of(fake)["status"] == "error"
+
+
+def test_a_date_that_is_not_a_secret_is_still_quoted_cut_at_40(fake):
+    with run_block() as run:
+        with pytest.raises(ValueError, match="not an ISO date") as raised:
+            run.observe_dates(["March " + "9" * 60])
+
+    assert "'March " + "9" * 34 + "'" in str(raised.value)
+
+
+def test_a_file_name_that_holds_a_secret_is_left_out_of_the_pattern_message(
+    fake, roots, monkeypatch
+):
+    use_secrets(monkeypatch, {LEAKY_NAME: "DEMO_LEAKY_NAME"})
+    report = put(roots.docs_tmp / ("x " + LEAKY_NAME + ".md"))  # a space: no match
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match="must match") as raised:
+            run.attach(report)
+
+    assert "DEMO_LEAKY_NAME" in str(raised.value)
+    assert_no_piece_of(fake, LEAKY_NAME)
+
+
+def test_a_path_that_holds_a_secret_is_left_out_of_the_resolve_message(
+    fake, roots, monkeypatch
+):
+    use_secrets(monkeypatch, {LEAKY_NAME: "DEMO_LEAKY_NAME"})
+    # Padded so the 200-character cut falls inside the secret: nine of its characters
+    # are shown to a message that cuts first.
+    padding = "d" * (190 - len(str(roots.docs_tmp)))
+    missing = roots.docs_tmp / padding / (LEAKY_NAME + ".md")
+    assert str(missing).index(LEAKY_NAME) < 200 < len(str(missing))
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match="cannot be resolved") as raised:
+            run.attach(missing)
+
+    assert "DEMO_LEAKY_NAME" in str(raised.value)
+    assert_no_piece_of(fake, LEAKY_NAME)
+
+
+def test_a_path_that_is_not_a_secret_is_still_shown_cut_at_200(fake, roots):
+    missing = roots.docs_tmp / ("d" * 190) / "missing.md"
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match="cannot be resolved") as raised:
+            run.attach(missing)
+
+    assert str(missing)[:200] in str(raised.value)
+    assert str(missing)[:201] not in str(raised.value)
+
+
+def test_a_variant_name_that_holds_a_secret_is_left_out_of_the_daily_message(
+    fake, monkeypatch
+):
+    use_secrets(monkeypatch, {LEAKY: "DEMO_LEAKY_KEY"})
+
+    with run_block() as run:
+        with pytest.raises(LedgerError, match="needs a variant declared") as raised:
+            run.add_daily("z" * 10 + LEAKY, rows(GOOD_ROW))
+
+    assert "DEMO_LEAKY_KEY" in str(raised.value)
+    assert_no_piece_of(fake, LEAKY)
+
+
+def test_a_metrics_key_that_holds_a_secret_is_left_out_of_the_place(fake, monkeypatch):
+    use_secrets(monkeypatch, {LEAKY: "DEMO_LEAKY_KEY"})
+
+    with run_block() as run:
+        with pytest.raises(TypeError, match="bytes") as raised:
+            run.metrics({"outer": {LEAKY: b"not a record value"}})
+
+    assert LEAKY not in str(raised.value)
+    assert_no_piece_of(fake, LEAKY)
+    assert finish_of(fake)["error"]["type"] == "TypeError"
+
+
+def test_a_metrics_key_with_a_quote_or_a_long_text_is_named_by_position(fake):
+    """Not a secret, but `repr` would escape it or the message would be long."""
+    with run_block() as run:
+        with pytest.raises(TypeError, match=r"metrics\[key 2\].*bytes"):
+            run.metrics({"a": 1, "b": 2, "it's": b"x"})
+        with pytest.raises(TypeError, match=r"metrics\[key 1\].*bytes"):
+            run.metrics({"a": 1, "k" * 200: b"x"})
+    assert finish_of(fake)["status"] == "error"
 
 
 # ── child mode ──────────────────────────────────────────────────────────────

@@ -81,6 +81,9 @@ Mode = Literal["exploratory", "scheduled"]
 DateLike = date | datetime | str
 
 _MESSAGE_LIMIT = 2000  # characters of an error message kept in finish.json
+# A metrics or params key that a message may name as it is: short, printable and
+# free of the characters `repr` escapes. Any other key is named by its position.
+_PLAIN_KEY_LIMIT = 60
 _GIT_TIMEOUT_SECONDS = 10
 _UNKNOWN = "unknown"
 _EXCLUDED_MODULE_FOLDERS = frozenset({".venv", "site-packages"})
@@ -178,14 +181,32 @@ def _numpy_datetime(value: Any) -> date | datetime | None:
     return item
 
 
-def _session_date(value: Any) -> date | None:
+def _quoted(text: str, limit: int, secrets: Mapping[str, str]) -> str:
+    """`text` as a message quotes it: the `repr` of its first `limit` characters.
+
+    The whole text is checked for a secret value first, because a message ends
+    in a permanent record: a cut or an escape (`repr` doubles a backslash and
+    escapes a quote) would leave a secret in a form that finish can no longer
+    find. A text that holds one is left out, and only the variable's name is
+    given, as `variant` does.
+    """
+    found = redact.find_secret(text, secrets)
+    if found is not None:
+        return f"<text holding the value of {found}>"
+    return repr(text[:limit])
+
+
+def _session_date(value: Any, secrets: Mapping[str, str] | None = None) -> date | None:
     """The session date of one value: its America/New_York date when it carries a
     time zone, its own date when it does not, and None for a null.
 
     A string is read as ISO 8601. Anything that is not a date raises `TypeError`
     (`ValueError` for a string that is not ISO, and for a `numpy.datetime64`
     outside the years 1 to 9999 or with a unit multiplier): a number is never
-    taken for an epoch time.
+    taken for an epoch time. A string that is not ISO is quoted in the message
+    unless it holds one of `secrets` (see `_quoted`); the declared window, which
+    is checked before any secret is read, passes none, and its message goes to
+    the caller and into no record.
     """
     if _is_null(value):
         return None
@@ -202,7 +223,9 @@ def _session_date(value: Any) -> date | None:
         try:
             parsed = datetime.fromisoformat(value)
         except ValueError:
-            raise ValueError(f"{value[:40]!r} is not an ISO date") from None
+            raise ValueError(
+                f"{_quoted(value, 40, secrets or {})} is not an ISO date"
+            ) from None
         return _session_date(parsed)
     raise TypeError(f"cannot read a date from a {type(value).__name__}")
 
@@ -246,12 +269,14 @@ def _date_candidates(values: Any) -> Iterable[Any]:
         ) from None
 
 
-def _observed_bounds(values: Any) -> tuple[date, date] | None:
+def _observed_bounds(
+    values: Any, secrets: Mapping[str, str]
+) -> tuple[date, date] | None:
     """The earliest and latest session date in `values`; None when it holds none."""
     days = [
         day
         for candidate in _date_candidates(values)
-        if (day := _session_date(candidate)) is not None
+        if (day := _session_date(candidate, secrets)) is not None
     ]
     return (min(days), max(days)) if days else None
 
@@ -296,6 +321,24 @@ def _normalise_key(key: Any, where: str) -> str:
     )
 
 
+def _place(key: str, index: int) -> str:
+    """How a message names one entry of a dict: its key as `repr` writes it, or
+    `key {index}` for a key that is long or that `repr` would change (a quote, a
+    backslash, a control character).
+
+    A message ends in a record, where a key cut or escaped by the message would
+    leave any secret it held in a form that finish can no longer find, and
+    `_normalise` has no secrets to check against, because the params are
+    checked before any is read. A key shown whole is found by finish.
+    """
+    plain = (
+        len(key) <= _PLAIN_KEY_LIMIT
+        and key.isprintable()
+        and not any(char in key for char in "'\"\\")
+    )
+    return repr(key) if plain else f"key {index}"
+
+
 def _normalise(value: Any, where: str) -> JsonValue:
     """`value` as plain JSON values: str, int, float, bool, None, list, dict.
 
@@ -303,7 +346,7 @@ def _normalise(value: Any, where: str) -> JsonValue:
     or datetime becomes its ISO string, a Path its posix string, a tuple a list.
     A dict key must be text or a whole number (a number becomes its text), and two
     keys that end as the same text are refused. Anything else raises `TypeError`
-    naming the place (`where`) and the type, never the value.
+    naming the place (`where`, see `_place`) and the type, never the value.
 
     This runs before redaction: `redact.redact` leaves a Path, a datetime or a
     numpy scalar as it found it, secret and all.
@@ -341,11 +384,11 @@ def _normalise(value: Any, where: str) -> JsonValue:
         return value.as_posix()
     if isinstance(value, Mapping):
         entries: dict[str, JsonValue] = {}
-        for key, entry in value.items():
+        for index, (key, entry) in enumerate(value.items()):
             text = _normalise_key(key, where)
             if text in entries:
                 raise TypeError(f"{where} has two keys that are the same text")
-            entries[text] = _normalise(entry, f"{where}[{key!r}]")
+            entries[text] = _normalise(entry, f"{where}[{_place(text, index)}]")
         return entries
     if isinstance(value, (list, tuple)):
         return [
@@ -696,21 +739,27 @@ class _Attachment:
     text: bool  # a suffix in `constants.TEXT_SUFFIXES`: scanned for secrets
 
 
-def _shown(path: str | Path) -> str:
-    return str(path)[:200]
+def _shown(path: str | Path, secrets: Mapping[str, str]) -> str:
+    """The first 200 characters of `path` for a message, or, when the whole path
+    holds a secret value, the variable's name alone (see `_quoted`)."""
+    text = str(path)
+    found = redact.find_secret(text, secrets)
+    if found is not None:
+        return f"<text holding the value of {found}>"
+    return text[:200]
 
 
-def _resolve_file(path: str | Path) -> Path:
+def _resolve_file(path: str | Path, secrets: Mapping[str, str]) -> Path:
     """`path` resolved to the file it names; anything else raises `LedgerError`."""
     try:
         target = Path(path).resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as error:
         raise LedgerError(
-            f"cannot attach {_shown(path)}: the path cannot be resolved "
+            f"cannot attach {_shown(path, secrets)}: the path cannot be resolved "
             f"({type(error).__name__})"
         ) from None
     if not target.is_file():
-        raise LedgerError(f"cannot attach {_shown(path)}: it is not a file")
+        raise LedgerError(f"cannot attach {_shown(path, secrets)}: it is not a file")
     return target
 
 
@@ -982,7 +1031,8 @@ class Run:
         `LedgerWindowError` and fails the run. The window records the date first,
         because the study did read it.
         """
-        bounds = _observed_bounds(values)
+        self._learn_secrets(force=False)  # a bad date's message must not quote one
+        bounds = _observed_bounds(values, self._secrets)
         if bounds is None:
             return
         low, high = bounds
@@ -1062,9 +1112,10 @@ class Run:
         sorted by variant, then date.
         """
         if not isinstance(variant, str) or variant not in self._variants:
+            self._learn_secrets(force=False)
             raise LedgerError(
                 "add_daily needs a variant declared with variant(); "
-                f"{str(variant)[:60]!r} is not one"
+                f"{_quoted(str(variant), 60, self._secrets)} is not one"
             )
         added = _daily_table(variant, frame, self._window)
         if added is None:
@@ -1099,19 +1150,21 @@ class Run:
         In a child run the parent attaches from its own root: this only checks
         that the file exists.
         """
-        target = _resolve_file(path)
+        # First, so that no message below quotes a path or a name that holds a secret.
+        self._learn_secrets(force=False)
+        target = _resolve_file(path, self._secrets)
         if self._store is None:
             return
         if not _inside_a_root(target, self._attach_roots()):
             raise LedgerError(
-                f"cannot attach {_shown(path)}: it resolves outside the folders "
-                "this run may attach from"
+                f"cannot attach {_shown(path, self._secrets)}: it resolves outside "
+                "the folders this run may attach from"
             )
         name = target.name
         if not constants.ATTACHMENT_NAME_RE.fullmatch(name):
             raise LedgerError(
-                f"cannot attach {name[:60]!r}: a name must match "
-                f"{constants.ATTACHMENT_NAME_RE.pattern}"
+                f"cannot attach {_quoted(name, 60, self._secrets)}: a name must "
+                f"match {constants.ATTACHMENT_NAME_RE.pattern}"
             )
         if name == constants.DAILY_NAME:
             raise LedgerError(
@@ -1122,7 +1175,6 @@ class Run:
             raise LedgerError(
                 f"cannot attach {name!r}: this run already has a file of that name"
             )
-        self._learn_secrets(force=False)
         found = redact.find_secret(name, self._secrets)
         if found is not None:
             raise redact.SecretInAttachment(
@@ -1165,8 +1217,15 @@ class Run:
         if self._store is None:
             return
         if not _inside_a_root(Path(path).resolve(), self._attach_roots()):
+            # A scheduled run has one root of its own: the three fixed folders
+            # are not where its reports may go, so they are not named.
+            where = (
+                "docs/tmp/, ml/experiments/ and ml/plots/"
+                if self._attach_root is None
+                else "this scheduled run's attachment folder"
+            )
             raise LedgerError(
-                f"{path} is outside docs/tmp/, ml/experiments/ and ml/plots/: "
+                f"{path} is outside {where}: "
                 "the ledger could not keep this run's reports"
             )
 

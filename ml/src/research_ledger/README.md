@@ -8,7 +8,7 @@ The design, the owner's decisions and the later phases (plans, confirmatory runs
 
 ## Rules that hold everywhere
 
-- **Fail closed.** If `start.json` cannot be written, `research_run` raises before the study body runs. There is no offline mode and no flag that skips recording.
+- **Fail closed.** If `start.json` cannot be written, `research_run` raises before the study body runs. There is no offline mode and no flag or variable that skips recording other than the nightly child variable (see [Child mode](#child-mode-the-nightly-parent)).
 - **Import it as `research_ledger`, nowhere else.** `src.research_ledger` raises `ImportError`: two copies of the package would each hold their own active run.
 - **Records are write-once.** A mistake in a record is corrected by a [`note`](#the-command-line), never by an edit. A note is a record of its own.
 - **No secret reaches a record.** Every string passes through `redact.redact` first, then the bytes are scanned again and a record that still holds a secret value is refused, naming the variable. Errors name keys, variable names and error codes, never a value.
