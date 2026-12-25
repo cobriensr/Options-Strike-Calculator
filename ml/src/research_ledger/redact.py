@@ -11,7 +11,8 @@ real records (owner decision 10, 2026-12-22; the spec,
 1. The name is non-secret: an OS, shell or tool-setting name in `ALLOWED_NAMES`
    (or an app name there that the owner ruled public: `APP_URL` and `SENTRY_ORG`),
    or a tool family (`ALLOWED_PREFIXES`) name with none of `SECRET_NAME_WORDS` in
-   it. Without this, `GITHUB_SHA` would blank `git.head` in CI.
+   it. Without this, `GITHUB_SHA` would blank `git.head` in CI. The ledger's own
+   two child-run variables (`_LEDGER_NAMES`) are non-secret too.
 2. A non-secret name holds the same value. The hostname sits in `COMPUTERNAME`
    and in `USERDOMAIN_ROAMINGPROFILE`; `production` sits in
    `RAILWAY_ENVIRONMENT_NAME`. Another variable that happens to hold it is not
@@ -116,9 +117,18 @@ def _shown_name(name: str) -> str:
     return name if _SHOWN_NAME_RE.fullmatch(name) else "UNNAMED"
 
 
+# The two variables the nightly hands a child run: its parent's run id and the path of the summary
+# file it writes back. Neither is a secret, and the child writes the run id into its summary as
+# `parent_id`, so a value the scan took for a secret would blank that field and the parent would
+# refuse the summary. Not in `ALLOWED_NAMES`, the owner-approved set of outside names.
+_LEDGER_NAMES: frozenset[str] = frozenset(
+    (constants.PARENT_RUN_ENV, constants.CHILD_SUMMARY_ENV)
+)
+
+
 def _is_non_secret(name: str) -> bool:
     upper = name.upper()
-    if upper in ALLOWED_NAMES:
+    if upper in ALLOWED_NAMES or upper in _LEDGER_NAMES:
         return True
     return upper.startswith(ALLOWED_PREFIXES) and not any(
         word in upper for word in SECRET_NAME_WORDS

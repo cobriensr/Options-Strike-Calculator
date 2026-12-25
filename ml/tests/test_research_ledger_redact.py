@@ -177,6 +177,38 @@ def test_a_name_the_owner_ruled_public_is_left_wherever_it_is_set(
     assert redact.secret_values()[value] == f"DEMO_{name}"
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        pytest.param(
+            constants.PARENT_RUN_ENV, "20261224T031500123Z-1a2b3c4d", id="parent-run"
+        ),
+        pytest.param(
+            constants.CHILD_SUMMARY_ENV,
+            "made-up-folder/not-yet-there/ledger-child.json",
+            id="child-summary",
+        ),
+    ],
+)
+def test_the_two_variables_the_nightly_hands_a_child_run_are_no_secret(
+    monkeypatch, name, value
+):
+    """A run id and the path of a file not yet written. The child writes the run id back as
+    its summary's `parent_id`, so a value that read as secret would blank it."""
+    token = "demo-token-9f3b2c71"
+    use_environment(monkeypatch, {name: value, "DEMO_API_TOKEN": token})
+    assert redact.secret_values() == {token: "DEMO_API_TOKEN"}
+    assert redact.environ_secret_values({name: value}) == {}
+
+    use_environment(monkeypatch, {"DEMO_API_TOKEN": token}, files=[(name, value)])
+    assert redact.secret_values() == {token: "DEMO_API_TOKEN"}
+
+    # The control: the same value under another name is secret, so the checks above do not
+    # pass for any value.
+    use_environment(monkeypatch, {f"DEMO_{name}": value})
+    assert redact.secret_values() == {value: f"DEMO_{name}"}
+
+
 def test_a_public_app_value_stays_in_a_record_beside_a_redacted_secret(monkeypatch):
     app_url = "https://app.demo-host.example.test"
     org = "demo-research-org"

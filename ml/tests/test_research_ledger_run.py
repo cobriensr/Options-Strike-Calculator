@@ -5683,6 +5683,26 @@ def test_a_childs_summary_is_redacted_with_a_secret_that_arrived_during_the_run(
     assert read_summary(summary)["metrics"] == {"dsn": "[redacted:DATABASE_URL]"}
 
 
+@pytest.mark.usefixtures("fixed_environment")
+def test_a_childs_summary_keeps_its_parents_run_id_under_the_real_secret_scan(
+    monkeypatch, tmp_path
+):
+    """The nightly puts the run id in the child's environment, and the child writes it back as
+    `parent_id`. The scan knows no name for that variable, so a value it took for a secret
+    would blank the field, and the parent would refuse every summary."""
+    monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    monkeypatch.setattr("research_ledger.envfiles.read_env_files", list)
+    summary = tmp_path / "ledger-child.json"
+    child_env(monkeypatch, summary)
+
+    with run_block() as run:
+        run.metrics({"n": 3})
+
+    left = read_summary(summary)
+    assert left["parent_id"] == RUN_ID
+    assert left["metrics"] == {"n": 3}
+
+
 def test_a_childs_summary_that_cannot_check_for_secrets_is_not_written(
     monkeypatch, tmp_path
 ):
