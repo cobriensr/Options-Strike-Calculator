@@ -1261,23 +1261,42 @@ mark, so no `net_flow:` channel is needed.
   date is marked done, for both passes. A done date makes no more db calls, so a
   normal evening costs one probe and one write at 15:30 CT and nothing after, and
   the next morning's catch-up finds the date done. The done set drops dates older
-  than today ET − 2. (4) The transaction returns each statement's command tag, so
-  the row count of every label is known. A label whose tape was empty writes 0
-  rows and its insert still succeeds, so the labels at 0 are looked up once more
+  than today ET − 2. (4) The transaction returns each statement's command tag and
+  elapsed time, so the row count and the seconds of every label are known. A label
+  whose tape was empty writes 0 rows and its insert still succeeds, so the labels
+  at 0 are looked up once more
   (`TRADE_VOLUME_LABELS_WITH_ROWS_SQL`, one query for all of them): one that has
   rows in the session after all (another writer's, which landed between the first
   probe and the transaction) is only logged, and the labels still without rows are
   one `trade_volume_empty_labels` alarm. That is the one extra query, and only on
   a session with an empty label.
-- **Cost.** One statement per label ticker. Phase 0e (2026-12-14, 496,242 rows
-  for the regular session) measured SPXW, SPY and QQQ each running a parallel
-  sequential scan of the table at about 2.6 to 2.9 s; the smaller labels use
-  `ws_option_trades_ticker_executed_idx`. The live runs have been slower: a
-  committed run of the 17 takes 107 to 161 s (12-17 to 12-21), and the first
-  attempt at 15:30 CT timed out at the pool's 30 s on 12-17, 12-18 and 12-21. The
-  statements run one after another inside the transaction, and each gets
-  `TRADE_VOLUME_STATEMENT_TIMEOUT_S` (120 s), not the pool's `command_timeout`
-  (30 s). The scheduler runs the passes in turn, so a write delays the net-flow
+- **Cost.** One statement per label ticker, and each reads only its own label's
+  rows of `ws_option_trades`: a bitmap scan through
+  `ws_option_trades_ticker_executed_idx` (`ticker`, `executed_at`), each heap
+  page once, in physical order. The transaction sets that up with two planner
+  settings, `enable_indexscan` and `enable_seqscan` off
+  (`TRADE_VOLUME_PLANNER_SETTINGS`), which `db.execute_in_transaction` sends as
+  `set_config(name, value, true)` after `BEGIN`: they end with the transaction
+  and leave nothing on the pooled connection. Why: with the planner's own choice,
+  every statement walks `ws_option_trades_executed_idx` over the whole session
+  and applies `ticker = ANY(...)` as a filter, so the 17 statements read every
+  ticker's rows 17 times over (about 12 GB a session against a 6 GB file cache),
+  and an `INSERT ... SELECT` gets no parallel workers. (Phase 0e's 2.6 to 2.9 s
+  for SPXW, SPY and QQQ was a parallel `SELECT`, not the insert.) That is why a
+  committed run of the 17 took 107 to 161 s, and the first attempt at 15:30 CT
+  timed out on 12-17, 12-18 and 12-21 at the pool's 30 s and on 12-22 and 12-23
+  at 120 s, on SPY, the first statement. Measured 12-21 to 12-23 on SPY's
+  `SELECT` with no parallel workers: the bitmap plan took 19.0 s cold and 10.8 s
+  warm, the walk 37.7 s warm and over 110 s cold. Sequential scans are off as
+  well because SPY's bitmap plan costs within about 15% of a full scan of the
+  heap, and a busy day could tip the planner into a serial scan of 32 GB;
+  `enable_indexscan` off also rules out index-only scans. Only the access path
+  changes, not the rows written. The statements run one after another inside
+  the transaction, and each gets `TRADE_VOLUME_STATEMENT_TIMEOUT_S` (120 s), not
+  the pool's `command_timeout` (30 s). If the first try still times out, the
+  retry still commits, and the `db transaction statement failed` warning names
+  the statement (see Logs). The scheduler runs the passes in turn, so a write
+  delays the net-flow
   pass's next run by its length; the net-flow labels are written by about 15:05
   CT, before the evening window opens, unless a feed outage holds them to the
   17:00 CT sweep. The 07:00 CT catch-up delays nothing: the net-flow pass is not
@@ -1305,8 +1324,16 @@ mark, so no `net_flow:` channel is needed.
     labels. The pass still succeeds and the date is done, so this alarm is the
     only signal.
 - **Logs.** `rollups: trade volume rolled` per written session (the pass, the
-  date, the label count, the total rows, the rows of each label in `rows_by_label`
-  and the seconds the transaction took), `rollups: trade volume labels present`
+  date, the label count, the total rows, the rows of each label in `rows_by_label`,
+  the seconds each label's statement took in `elapsed_by_label` (one decimal, in
+  label order, SPY first) and the seconds the transaction took),
+  `db transaction statement failed` (a warning, once for each attempt in which a
+  statement of the transaction raised: the `label` `rollups:trade_volume_insert`,
+  the `statement` index, which is the label's place in `STRIKE_TRADE_VOLUME_ROOTS`
+  counting from 0 (SPY is 0) or `"settings"` for a planner setting, the
+  `elapsed_s` that statement ran and the `err_type`; a `TimeoutError` at about 120
+  s names the statement that hit the limit, which the committed attempt's
+  `elapsed_by_label` cannot), `rollups: trade volume labels present`
   when a label that wrote 0 was found full all the same (it lists them), and
   `rollups: trade volume already present` per session found with rows.
 - **First session after the push.** The REST cron wrote that day's rows, so the

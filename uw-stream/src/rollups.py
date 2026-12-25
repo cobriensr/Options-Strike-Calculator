@@ -1009,6 +1009,35 @@ TRADE_VOLUME_RETRY_S = 300
 # 107 to 161 s for the 17, and the 15:30 CT attempt timed out on 12-17, 12-18 and 12-21.
 TRADE_VOLUME_STATEMENT_TIMEOUT_S = 120
 
+# Postgres settings of the insert transaction (``db.execute_in_transaction(settings=...)``),
+# which end with it: plain index scans and sequential scans off, so each of the 17 inserts
+# reads only its own label's rows of ``ws_option_trades`` through
+# ``ws_option_trades_ticker_executed_idx`` (a bitmap scan on ``ticker`` and ``executed_at``),
+# each heap page once, in physical order.
+#
+# Why. Without them the planner walks ``ws_option_trades_executed_idx`` over the whole
+# session and applies ``ticker = ANY(...)`` as a filter, the custom plan for SPY, SPXW and
+# NVDA and the generic plan alike (plain ``EXPLAIN``, read-only, 2026-12-23). An
+# ``INSERT ... SELECT`` gets no parallel workers, so each statement read every ticker's rows
+# of the session, 17 times over: about 12 GB a session against a 6 GB file cache and 909 MB
+# of ``shared_buffers``. The 15:30 CT attempt hit the 120 s limit on its first statement
+# (SPY) on 12-22 and 12-23. SPY's rows sit on about 19 to 21% of a session's heap pages.
+# SPY's SELECT body, ``EXPLAIN (ANALYZE, BUFFERS)`` with no parallel workers, on the
+# 12-21 to 12-23 sessions: the bitmap plan took 19.0 s cold and 10.8 s warm; the walk took
+# 37.7 s warm and was past the statement timeout (110 s) cold.
+#
+# Both are needed. With only ``enable_indexscan`` off, a full sequential scan of the heap is
+# within about 15% of the bitmap plan's cost for SPY (about 3.9M), and a busy day could tip
+# the planner to a serial scan of 32 GB. ``enable_indexscan = off`` turns off index-only
+# scans too; bitmap scans stay. Only the access path changes: the rows written, and the
+# ``ON CONFLICT`` check on ``strike_trade_volume``, are the same. Spec:
+# docs/superpowers/specs/2026-12-23-trade-volume-ticker-read-design.md.
+#
+# Statement ``i`` of the transaction is the ``i``-th label of ``STRIKE_TRADE_VOLUME_ROOTS``
+# (SPY is 0), which is how the ``db transaction statement failed`` warning and
+# ``elapsed_by_label`` name a statement.
+TRADE_VOLUME_PLANNER_SETTINGS = {"enable_indexscan": "off", "enable_seqscan": "off"}
+
 TRADE_VOLUME_EVENING = "trade_volume_evening"
 TRADE_VOLUME_CATCHUP = "trade_volume_catchup"
 
@@ -1130,9 +1159,12 @@ class _TradeVolume:
     a rerun harmless.
 
     A label whose tape is empty writes 0 rows and its insert still succeeds. The row
-    count of each label is read from the transaction's command tags and logged; the
-    labels with 0 are looked up once more, and those still without rows are alarmed as one
+    count of each label is read from the transaction's command tags and logged, with the
+    seconds each statement took (``elapsed_by_label``); the labels with 0 are looked up
+    once more, and those still without rows are alarmed as one
     ``trade_volume_empty_labels`` event for the pass and session (``_alarm_empty_labels``).
+    The transaction sets ``TRADE_VOLUME_PLANNER_SETTINGS``, so each statement reads its own
+    label's rows through the ticker index and not the whole session.
 
     In-process state, keyed by session date and bounded (R1):
 
@@ -1263,15 +1295,18 @@ class _TradeVolume:
             statements.append(
                 (TRADE_VOLUME_INSERT_SQL, (label, members, open_utc, close_utc, members))
             )
-        statuses = await db.execute_in_transaction(
+        # One (command tag, seconds) per statement, in label order: statement ``i`` is the
+        # ``i``-th label of ``STRIKE_TRADE_VOLUME_ROOTS``.
+        results = await db.execute_in_transaction(
             "rollups:trade_volume_insert",
             statements,
             timeout=TRADE_VOLUME_STATEMENT_TIMEOUT_S,
+            settings=TRADE_VOLUME_PLANNER_SETTINGS,
         )
         self._done.add((name, day))
+        by_label = dict(zip(STRIKE_TRADE_VOLUME_ROOTS, results, strict=True))
         rows_by_label = {
-            label: db.parse_insert_status(status)
-            for label, status in zip(STRIKE_TRADE_VOLUME_ROOTS, statuses, strict=True)
+            label: db.parse_insert_status(tag) for label, (tag, _s) in by_label.items()
         }
         log.info(
             "rollups: trade volume rolled",
@@ -1281,6 +1316,9 @@ class _TradeVolume:
                 "labels": len(statements),
                 "rows": sum(rows_by_label.values()),
                 "rows_by_label": rows_by_label,
+                "elapsed_by_label": {
+                    label: round(seconds, 1) for label, (_tag, seconds) in by_label.items()
+                },
                 "elapsed_s": round(asyncio.get_running_loop().time() - started, 1),
             },
         )

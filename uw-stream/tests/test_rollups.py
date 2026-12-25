@@ -21,11 +21,12 @@ import heapq
 import itertools
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import asyncpg
 import pytest
 
 import config
@@ -2476,13 +2477,19 @@ class _TradeVolumeDb:
     ``fail_probe`` makes the first (is the session written) probe raise, and
     ``fail_labels_probe`` the follow-up one (which labels have rows). ``timeouts`` is the
     ``timeout`` of each ``execute_in_transaction`` call: None when it asked for none, which
-    leaves the statements the pool's ``command_timeout``.
+    leaves the statements the pool's ``command_timeout``. ``settings`` is the ``settings``
+    of each call, copied: None when it asked for none. The call returns one (command tag,
+    seconds) per statement, as the real one does: ``seconds`` is what each label took
+    (default 0.5), and a raise from the call, a failed ``set_config`` among them, writes
+    nothing.
     """
 
     def __init__(self) -> None:
         self.rows: list[tuple[str, datetime]] = []
         self.calls: list[tuple] = []
         self.timeouts: list[float | None] = []
+        self.settings: list[dict[str, str] | None] = []
+        self.seconds: dict[str, float] = {}
         self.transactions: list[list[tuple[str, tuple]]] = []
         self.transaction_at: list[datetime] = []
         self.failures: list[Exception] = []
@@ -2508,30 +2515,37 @@ class _TradeVolumeDb:
         return [{"label": t} for t in tickers if t in in_session]
 
     async def execute_in_transaction(
-        self, label: str, statements, *, timeout: float | None = None
-    ) -> list[str]:
+        self,
+        label: str,
+        statements,
+        *,
+        timeout: float | None = None,
+        settings: Mapping[str, str] | None = None,
+    ) -> list[tuple[str, float]]:
         statements = [(sql, tuple(params)) for sql, params in statements]
         self.calls.append(("transaction", label, statements))
         self.transactions.append(statements)
         self.timeouts.append(timeout)
+        self.settings.append(None if settings is None else dict(settings))
         if self.clock is not None:
             self.transaction_at.append(self.clock())
         if self.fail_always is not None:
             raise self.fail_always
         if self.failures:
             raise self.failures.pop(0)
-        statuses = []
+        results: list[tuple[str, float]] = []
         for sql, params in statements:
             assert sql == rollups.TRADE_VOLUME_INSERT_SQL, f"an unexpected write: {sql!r}"
             label_ticker, _underlyings, open_utc, _close, _roots = params
+            seconds = self.seconds.get(label_ticker, 0.5)
             if label_ticker in self.zero_labels:
-                statuses.append("INSERT 0 0")
+                results.append(("INSERT 0 0", seconds))
                 if label_ticker in self.raced_labels:
                     self.rows.append((label_ticker, open_utc))
                 continue
             self.rows.append((label_ticker, open_utc))
-            statuses.append(f"INSERT 0 {self.counts.get(label_ticker, 1)}")
-        return statuses
+            results.append((f"INSERT 0 {self.counts.get(label_ticker, 1)}", seconds))
+        return results
 
     @property
     def fetches(self) -> list[tuple]:
@@ -2889,6 +2903,38 @@ async def test_the_catchup_pass_gives_each_session_the_same_statement_timeout(st
     assert tv_db.timeouts == [rollups.TRADE_VOLUME_STATEMENT_TIMEOUT_S] * 2
 
 
+# The planner settings of the insert transaction. With plain index scans and sequential scans
+# off, each of the 17 statements reads only its own ticker's rows, through
+# ``ws_option_trades_ticker_executed_idx``, instead of walking the whole session by
+# ``executed_at`` 17 times over (spec 2026-12-23-trade-volume-ticker-read-design.md). The
+# values are written out here, not read from the constant: a changed value is a changed query.
+_PLANNER_SETTINGS = {"enable_indexscan": "off", "enable_seqscan": "off"}
+
+
+async def test_the_planner_settings_are_the_two_the_spec_names():
+    assert rollups.TRADE_VOLUME_PLANNER_SETTINGS == _PLANNER_SETTINGS
+
+
+async def test_the_insert_transaction_turns_off_plain_index_and_sequential_scans(
+    start_clock, tv_db
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+
+    await _tv_passes()[_EVENING].run(now)
+
+    assert tv_db.settings == [_PLANNER_SETTINGS]
+
+
+async def test_the_catchup_pass_sets_the_same_planner_settings_for_each_session(start_clock, tv_db):
+    now = _ct(12, 7)  # Saturday: Thursday and Friday, one transaction each
+    start_clock(now)
+
+    await _tv_passes()[_CATCHUP].run(now)
+
+    assert tv_db.settings == [_PLANNER_SETTINGS] * 2
+
+
 async def test_the_probe_names_every_label_ticker_and_the_regular_session(start_clock, tv_db):
     now = _ct(14, 15, 30)
     start_clock(now)
@@ -3140,6 +3186,35 @@ async def test_a_statement_timeout_is_alarmed_by_name_and_writes_nothing(
     assert fresh.rollup_last_success == {}
 
 
+async def test_a_refused_planner_setting_is_alarmed_by_name_and_writes_nothing(
+    start_clock, fresh, events, spawn, tv_db
+):
+    # What a role that may not change ``enable_indexscan`` raises, from the first ``set_config``
+    # of the transaction: no insert ran, so nothing was written. The pass must alarm by the
+    # error's name, not read as a success or retry silently (R4).
+    clock = start_clock(_ct(14, 15, 30))
+    tv_db.fail_always = asyncpg.exceptions.InsufficientPrivilegeError(
+        'permission denied to set parameter "enable_indexscan"'
+    )
+
+    spawn(run_rollups(None))
+    await clock.run_for(2 * _MINUTE)
+
+    (session_failed,) = _only(events, _TV_FAILED)
+    assert session_failed[1]["tags"] == {
+        "component": "rollups",
+        "alert": "trade_volume_failed",
+        "source": _EVENING,
+    }
+    assert session_failed[1]["params"][:2] == (_EVENING, "2026-12-14")
+    assert session_failed[1]["params"][2] == (
+        'InsufficientPrivilegeError: permission denied to set parameter "enable_indexscan"'
+    )
+    assert _only(events, _FAILED) == []
+    assert tv_db.rows == []
+    assert fresh.rollup_last_success == {}
+
+
 async def test_the_alarm_is_filed_under_the_session_being_written(start_clock, events, tv_db):
     tv_db.fail_always = RuntimeError("insert broke")
     passes = _tv_passes()
@@ -3256,6 +3331,23 @@ async def test_the_rolled_line_carries_the_row_count_of_every_label_and_the_tota
     # Every label wrote: nothing to look up, and nothing to alarm.
     assert [c[0] for c in tv_db.calls] == ["fetch", "transaction"]
     assert events == []
+
+
+async def test_the_rolled_line_carries_the_seconds_of_every_label_in_label_order(
+    start_clock, tv_db, service_log_records
+):
+    now = _ct(14, 15, 30)
+    start_clock(now)
+    # The biggest label first, as in production; seconds are rounded to one decimal.
+    tv_db.seconds = {"SPY": 120.04, "SPXW": 12.34, "MU": 0.06}
+
+    await _tv_passes()[_EVENING].run(now)
+
+    line = _rolled_line(service_log_records)
+    assert len(line.elapsed_by_label) == 17
+    assert list(line.elapsed_by_label) == list(rollups.STRIKE_TRADE_VOLUME_ROOTS)
+    expected = dict.fromkeys(rollups.STRIKE_TRADE_VOLUME_ROOTS, 0.5)
+    assert line.elapsed_by_label == expected | {"SPY": 120.0, "SPXW": 12.3, "MU": 0.1}
 
 
 async def test_one_empty_label_that_the_probe_confirms_alarms_once_naming_it(

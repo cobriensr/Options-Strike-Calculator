@@ -12,7 +12,7 @@ import asyncio
 import re
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Final
@@ -884,18 +884,68 @@ async def execute(label: str, sql: str, *args: Any) -> str:
     return await _with_db_retry(label, _attempt)
 
 
+# One planner setting of ``execute_in_transaction``: the name and the value are
+# parameters, and the literal ``true`` (``is_local``) ends the setting with the
+# transaction, at commit and at rollback alike, so nothing is left on the pooled
+# connection (the pool's reset is a no-op; ``tests/test_no_session_state.py`` holds
+# the line: this call is the one ``set_config`` form it lets through).
+_SET_LOCAL_SQL = "SELECT set_config($1, $2, true)"
+
+
+async def _run_timed(
+    conn: asyncpg.Connection,
+    label: str,
+    position: int | str,
+    sql: str,
+    params: Sequence[object],
+    timeout: float | None,
+) -> tuple[str, float]:
+    """Run one statement of ``execute_in_transaction``; return its tag and seconds.
+
+    A statement that raises is logged once, before the error leaves the attempt: the
+    retry layer, and the caller after it, name the error, but not the statement that
+    raised it or how long it ran, which a committed attempt's timings cannot say
+    about an attempt that failed. A cancel unwinding through the call is not a
+    statement that failed, and is not logged.
+    """
+    started = time.monotonic()
+    try:
+        tag = await conn.execute(sql, *params, timeout=timeout)
+    except Exception as exc:
+        log.warning(
+            "db transaction statement failed",
+            extra={
+                "label": label,
+                "statement": position,
+                "elapsed_s": round(time.monotonic() - started, 1),
+                "err_type": type(exc).__name__,
+            },
+        )
+        raise
+    return tag, time.monotonic() - started
+
+
 async def execute_in_transaction(
     label: str,
     statements: Sequence[tuple[str, Sequence[object]]],
     *,
     timeout: float | None = None,
-) -> list[str]:
+    settings: Mapping[str, str] | None = None,
+) -> list[tuple[str, float]]:
     """Run every ``(sql, params)`` pair on one connection, in one transaction.
 
-    Returns the command tag of each statement, in statement order (``"INSERT 0 n"``
-    for an insert), from the attempt that committed: a caller that must know a
-    statement wrote nothing reads its row count there. A retried transaction
-    returns the retry's tags, never the rolled-back attempt's.
+    Returns one ``(command tag, elapsed seconds)`` per statement, in statement order
+    (the tag is ``"INSERT 0 n"`` for an insert), from the attempt that committed: a
+    caller that must know a statement wrote nothing reads its row count there, and
+    one that wants to know which statement was slow reads its seconds, timed around
+    its own ``conn.execute``. A retried transaction returns the retry's, never the
+    rolled-back attempt's.
+
+    ``settings`` are Postgres settings (a planner switch, say) for the transaction
+    alone. Each pair is sent as ``set_config(name, value, true)`` after ``BEGIN`` and
+    before the first statement, inside the attempt, so a retry on a new connection
+    sets them again, and they end at commit or rollback whichever it is. They are no
+    entry in the result. Name and value travel as parameters.
 
     The statements commit together or not at all: the first one that raises rolls
     back the ones before it, and the rest do not run. A transient failure retries
@@ -909,15 +959,25 @@ async def execute_in_transaction(
     Each statement gets its own limit, so a long transaction is bounded per
     statement, not as a whole: ``timeout`` seconds when given, which replaces the
     pool's ``command_timeout`` (30 s) for these statements, else the pool's, which
-    is what asyncpg's ``timeout=None`` means. A statement that outruns it raises
-    ``TimeoutError``, a transient error: the transaction rolls back and is retried
-    whole, like any other. ``sql`` is a constant of the caller's; values only ever
-    travel as ``params``.
+    is what asyncpg's ``timeout=None`` means. The settings get the same limit. A
+    statement that outruns it raises ``TimeoutError``, a transient error: the
+    transaction rolls back and is retried whole, like any other. ``sql`` is a
+    constant of the caller's; values only ever travel as ``params``.
+
+    A statement that raises logs ``db transaction statement failed`` with the
+    ``label``, its 0-based ``statement`` index (``"settings"`` for a setting),
+    ``elapsed_s`` and ``err_type``, once for each attempt it fails, and the error
+    then takes the path above.
     """
 
-    async def _attempt() -> list[str]:
+    async def _attempt() -> list[tuple[str, float]]:
         async with get_pool().acquire() as conn, conn.transaction():
-            return [await conn.execute(sql, *params, timeout=timeout) for sql, params in statements]
+            for name, value in (settings or {}).items():
+                await _run_timed(conn, label, "settings", _SET_LOCAL_SQL, (name, value), timeout)
+            return [
+                await _run_timed(conn, label, index, sql, params, timeout)
+                for index, (sql, params) in enumerate(statements)
+            ]
 
     return await _with_db_retry(label, _attempt)
 

@@ -21,8 +21,10 @@ import asyncio
 import errno
 import gc
 import itertools
+import logging
 import socket
 import ssl
+from collections.abc import Sequence
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -871,12 +873,25 @@ class _TxnPool:
     executes (1 for the first, across attempts), so a status shows which call produced it.
     ``execute_kwargs`` holds the keyword arguments of each ``execute`` call, in order, so a
     test can tell ``timeout=None`` (the pool's default) from no ``timeout`` passed at all.
+
+    A ``set_config`` call is an ``execute`` like any other: it uses up a queued failure and
+    a place in the ``INSERT 0 n`` numbering (its own answer is ``SELECT 1``). With ``clock``
+    (the fake ``db.time``, see ``txn_clock``) and ``seconds``, each ``execute`` call, one
+    that raises included, moves the clock on by the next of ``seconds``: how long the
+    statement took, as ``execute_in_transaction`` times it.
     """
 
-    def __init__(self, *failures: BaseException | None) -> None:
+    def __init__(
+        self,
+        *failures: BaseException | None,
+        clock: SimpleNamespace | None = None,
+        seconds: Sequence[float] = (),
+    ) -> None:
         self.log: list[tuple] = []
         self.execute_kwargs: list[dict[str, object]] = []
         self._failures = list(failures)
+        self._clock = clock
+        self._seconds = list(seconds)
 
     @asynccontextmanager
     async def acquire(self):
@@ -899,9 +914,13 @@ class _TxnPool:
     async def _execute(self, sql: str, *params, **kwargs: object) -> str:
         self.log.append(("execute", sql, params))
         self.execute_kwargs.append(kwargs)
+        if self._clock is not None and self._seconds:
+            self._clock.t += self._seconds.pop(0)
         failure = self._failures.pop(0) if self._failures else None
         if failure is not None:
             raise failure
+        if sql == _SET_CONFIG:
+            return "SELECT 1"
         return f"INSERT 0 {len(self.executed())}"
 
     def executed(self) -> list[tuple]:
@@ -910,16 +929,34 @@ class _TxnPool:
 
 _THREE = [("INSERT a", ("x", 1)), ("INSERT b", ("y",)), ("INSERT c", ())]
 
+# The one statement that sends a planner setting, as the spec gives it: the name and the
+# value travel as parameters, and ``true`` (is_local) keeps the setting to the transaction.
+_SET_CONFIG = "SELECT set_config($1, $2, true)"
+_SETTINGS = {"enable_indexscan": "off", "enable_seqscan": "off"}
+_STATEMENT_FAILED = "db transaction statement failed"
+
+
+@pytest.fixture
+def txn_clock(monkeypatch) -> SimpleNamespace:
+    """``db.time`` reads a clock that only the test moves: ``_TxnPool(clock=..., seconds=...)``."""
+    clock = SimpleNamespace(t=500.0)
+    monkeypatch.setattr(db, "time", SimpleNamespace(monotonic=lambda: clock.t))
+    return clock
+
+
+def _failed_statements(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if r.getMessage() == _STATEMENT_FAILED]
+
 
 @pytest.mark.asyncio
 async def test_execute_in_transaction_runs_every_statement_in_one_transaction():
     pool = _TxnPool()
     db._pool = pool
 
-    statuses = await db.execute_in_transaction("label", _THREE)
+    results = await db.execute_in_transaction("label", _THREE)
 
     # Each statement's command tag, in statement order: the caller reads its row counts.
-    assert statuses == ["INSERT 0 1", "INSERT 0 2", "INSERT 0 3"]
+    assert [tag for tag, _seconds in results] == ["INSERT 0 1", "INSERT 0 2", "INSERT 0 3"]
     assert pool.log == [
         ("acquire",),
         ("begin",),
@@ -957,15 +994,15 @@ async def test_execute_in_transaction_rolls_back_on_error():
 async def test_execute_in_transaction_retries_the_whole_transaction(instant_retries):
     """A connection torn down between the statements rolls the transaction back, and the
     retry starts over on a fresh connection from the first statement, not from the one
-    that failed: the statements before it were rolled back with it. The statuses are the
+    that failed: the statements before it were rolled back with it. The tags are the
     committed attempt's alone (executes 3 to 5), not the rolled-back one's (execute 1).
     """
     pool = _TxnPool(None, asyncpg.InterfaceError("connection is closed"))
     db._pool = pool
 
-    statuses = await db.execute_in_transaction("label", _THREE)
+    results = await db.execute_in_transaction("label", _THREE)
 
-    assert statuses == ["INSERT 0 3", "INSERT 0 4", "INSERT 0 5"]
+    assert [tag for tag, _seconds in results] == ["INSERT 0 3", "INSERT 0 4", "INSERT 0 5"]
     assert pool.log == [
         ("acquire",),
         ("begin",),
@@ -1059,3 +1096,193 @@ async def test_execute_in_transaction_raises_a_statement_timeout_after_the_retri
     assert [entry for entry in pool.log if entry[0] == "rollback"] == [("rollback",)] * 3
     assert [entry for entry in pool.log if entry[0] == "commit"] == []
     assert pool.execute_kwargs == [{"timeout": 120}] * 3
+
+
+# ``settings`` are planner settings for the transaction (the trade-volume rollup turns off
+# plain index scans and sequential scans, so each insert reads its own ticker's rows
+# through the ticker index). Each pair goes out as ``set_config(name, value, true)`` on
+# the transaction's connection, after BEGIN and before the first statement.
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_sets_each_setting_inside_the_transaction_first():
+    pool = _TxnPool()
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE, settings=_SETTINGS)
+
+    assert pool.log == [
+        ("acquire",),
+        ("begin",),
+        ("execute", _SET_CONFIG, ("enable_indexscan", "off")),
+        ("execute", _SET_CONFIG, ("enable_seqscan", "off")),
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("execute", "INSERT c", ()),
+        ("commit",),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [None, {}], ids=["none", "empty"])
+async def test_execute_in_transaction_without_settings_sends_no_set_config(settings):
+    pool = _TxnPool()
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE, settings=settings)
+
+    assert [entry for entry in pool.executed() if entry[1] == _SET_CONFIG] == []
+    assert len(pool.executed()) == 3
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_gives_each_setting_the_given_timeout_too():
+    pool = _TxnPool()
+    db._pool = pool
+
+    await db.execute_in_transaction("label", _THREE, timeout=120, settings=_SETTINGS)
+
+    assert pool.execute_kwargs == [{"timeout": 120}] * 5
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_returns_each_statements_tag_and_seconds(txn_clock):
+    """One (tag, seconds) per statement, in statement order, timed around its own execute.
+    The two settings take 9 s each and are no entry: the 3 results are the statements'.
+    """
+    pool = _TxnPool(clock=txn_clock, seconds=[9.0, 9.0, 0.5, 1.5, 2.5])
+    db._pool = pool
+
+    results = await db.execute_in_transaction("label", _THREE, settings=_SETTINGS)
+
+    # The tags are numbered by the whole log of executes: the settings are the first two.
+    assert results == [("INSERT 0 3", 0.5), ("INSERT 0 4", 1.5), ("INSERT 0 5", 2.5)]
+
+
+@pytest.mark.asyncio
+async def test_execute_in_transaction_retry_sends_the_settings_again_and_times_the_commit_only(
+    instant_retries, txn_clock
+):
+    """The connection is torn down at the second statement of the first attempt. The retry
+    opens a new connection, so its transaction sets the planner settings again, and the
+    results are the committed attempt's: 3 of them, at its own timings, with nothing
+    from the first attempt's 2 s and 8 s.
+    """
+    pool = _TxnPool(
+        None,
+        None,
+        None,
+        asyncpg.InterfaceError("connection is closed"),
+        clock=txn_clock,
+        seconds=[1.0, 1.0, 2.0, 8.0, 1.0, 1.0, 0.5, 1.5, 2.5],
+    )
+    db._pool = pool
+
+    results = await db.execute_in_transaction("label", _THREE, settings=_SETTINGS)
+
+    set_both = [
+        ("execute", _SET_CONFIG, ("enable_indexscan", "off")),
+        ("execute", _SET_CONFIG, ("enable_seqscan", "off")),
+    ]
+    assert pool.log == [
+        ("acquire",),
+        ("begin",),
+        *set_both,
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("rollback",),
+        ("acquire",),
+        ("begin",),
+        *set_both,
+        ("execute", "INSERT a", ("x", 1)),
+        ("execute", "INSERT b", ("y",)),
+        ("execute", "INSERT c", ()),
+        ("commit",),
+    ]
+    assert results == [("INSERT 0 7", 0.5), ("INSERT 0 8", 1.5), ("INSERT 0 9", 2.5)]
+
+
+# A statement that raises is logged before the error leaves the attempt: the committed
+# attempt's timings cannot say which statement hit the limit on an attempt that failed.
+
+
+@pytest.mark.asyncio
+async def test_a_statement_that_times_out_logs_its_index_error_and_seconds(
+    instant_retries, txn_clock, service_log_records
+):
+    pool = _TxnPool(None, TimeoutError(), clock=txn_clock, seconds=[0.5, 120.5])
+    db._pool = pool
+
+    results = await db.execute_in_transaction("rollups:trade_volume_insert", _THREE, timeout=120)
+
+    # The attempt failed as it always did: rolled back, then retried and committed.
+    assert [tag for tag, _seconds in results] == ["INSERT 0 3", "INSERT 0 4", "INSERT 0 5"]
+    assert [entry for entry in pool.log if entry[0] == "rollback"] == [("rollback",)]
+    (failed,) = _failed_statements(service_log_records)
+    assert failed.levelno == logging.WARNING
+    assert failed.label == "rollups:trade_volume_insert"
+    assert failed.statement == 1  # the second statement, counting from 0
+    assert failed.elapsed_s == 120.5
+    assert failed.err_type == "TimeoutError"
+    # The warning comes first; the retry layer's own line follows it.
+    messages = [r.getMessage() for r in service_log_records]
+    assert messages.index(_STATEMENT_FAILED) < messages.index("db transient error; retrying")
+
+
+@pytest.mark.asyncio
+async def test_every_failed_attempt_logs_its_own_statement_failure(
+    instant_retries, service_log_records
+):
+    pool = _TxnPool(*[TimeoutError() for _ in range(3)])
+    db._pool = pool
+
+    with pytest.raises(TimeoutError):
+        await db.execute_in_transaction("label", _THREE, timeout=120)
+
+    assert [(r.statement, r.err_type) for r in _failed_statements(service_log_records)] == [
+        (0, "TimeoutError")
+    ] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_setting_that_raises_rolls_back_before_any_statement_and_is_named_settings(
+    txn_clock, service_log_records
+):
+    failure = asyncpg.exceptions.InsufficientPrivilegeError(
+        'permission denied to set parameter "enable_seqscan"'
+    )
+    pool = _TxnPool(None, failure, clock=txn_clock, seconds=[0.5, 1.5])
+    db._pool = pool
+
+    with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError) as caught:
+        await db.execute_in_transaction("label", _THREE, settings=_SETTINGS)
+
+    # Not transient, so one attempt; no insert ran, and nothing was committed.
+    assert caught.value is failure
+    assert pool.log == [
+        ("acquire",),
+        ("begin",),
+        ("execute", _SET_CONFIG, ("enable_indexscan", "off")),
+        ("execute", _SET_CONFIG, ("enable_seqscan", "off")),
+        ("rollback",),
+    ]
+    (failed,) = _failed_statements(service_log_records)
+    assert failed.label == "label"
+    assert failed.statement == "settings"
+    assert failed.elapsed_s == 1.5
+    assert failed.err_type == "InsufficientPrivilegeError"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_statement_is_not_logged_as_a_failed_one(service_log_records):
+    """A cancel unwinding through the attempt is the drain deadline, not a statement that
+    failed: the warning is for ``Exception``s.
+    """
+    pool = _TxnPool(None, asyncio.CancelledError())
+    db._pool = pool
+
+    with pytest.raises(asyncio.CancelledError):
+        await db.execute_in_transaction("label", _THREE)
+
+    assert _failed_statements(service_log_records) == []
+    assert [entry for entry in pool.log if entry[0] == "rollback"] == [("rollback",)]
