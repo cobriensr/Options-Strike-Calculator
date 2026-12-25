@@ -39,11 +39,17 @@ the calibrator, or if the two sums agree exactly on it.
 
 Needs the bundle in `ml/data/takeit/` (gitignored), run from the repo root.
 
+The row builder takes any `Bundle`, so another model can use it. `main` loads the
+two production bundles with `_load_bundle`. `bundle_from_parts` builds a `Bundle`
+in memory from a fitted model, a fitted calibrator and the exported classifier
+dict, and `generate_one(bundle, null_groups, seed_index)` gives its fixture block.
+
 Output: ml/tests/fixtures/takeit_parity_fixture.json
 
 Exit status: 0, or 1 when the written fixture lacks a row near either end knot,
 a row on either side of the knot range, rows near at least half of the knots
-that got a target, or rows inside at least half of the risers that got a target
+that got a target, rows inside at least half of the risers that got a target, or
+a row that sends a missing value left at a split, or one that sends it right
 (`_coverage_gaps`). The file is written either way; the gaps print as WARNING
 lines and on stderr.
 
@@ -168,11 +174,32 @@ class Bundle:
     cover: dict[str, dict[float, float]]
     leaf_values: list[np.ndarray]
     base_score: float
+    # The shape of each tree, for walking it as the scorer does (one array per
+    # tree, one entry per node): the child nodes (-1 on a leaf), whether a
+    # missing value goes left, the feature index a node splits on, and its
+    # float32 threshold.
+    left_children: list[np.ndarray]
+    right_children: list[np.ndarray]
+    default_left: list[np.ndarray]
+    split_indices: list[np.ndarray]
+    split_thresholds: list[np.ndarray]
 
 
-def _read_trees(
-    model: Any, feature_cols: list[str]
-) -> tuple[dict[str, dict[float, float]], list[np.ndarray], float]:
+@dataclass(frozen=True)
+class _Trees:
+    """What `_read_trees` takes from a booster; `Bundle` carries every field."""
+
+    cover: dict[str, dict[float, float]]
+    leaf_values: list[np.ndarray]
+    base_score: float
+    left_children: list[np.ndarray]
+    right_children: list[np.ndarray]
+    default_left: list[np.ndarray]
+    split_indices: list[np.ndarray]
+    split_thresholds: list[np.ndarray]
+
+
+def _read_trees(model: Any, feature_cols: list[str]) -> _Trees:
     booster = model.get_booster()
     if list(booster.feature_names or []) != feature_cols:
         raise ValueError("booster feature names differ from feature_cols")
@@ -180,9 +207,19 @@ def _read_trees(
     trees = dump["learner"]["gradient_booster"]["model"]["trees"]
     cover: dict[str, dict[float, float]] = {}
     leaf_values: list[np.ndarray] = []
+    left_children: list[np.ndarray] = []
+    right_children: list[np.ndarray] = []
+    default_left: list[np.ndarray] = []
+    split_indices: list[np.ndarray] = []
+    split_thresholds: list[np.ndarray] = []
     for tree in trees:
         # XGBoost keeps a leaf's value in `split_conditions`, as the scorer reads it.
         leaf_values.append(np.asarray(tree["split_conditions"], dtype=np.float64))
+        left_children.append(np.asarray(tree["left_children"], dtype=np.int64))
+        right_children.append(np.asarray(tree["right_children"], dtype=np.int64))
+        default_left.append(np.asarray(tree["default_left"], dtype=bool))
+        split_indices.append(np.asarray(tree["split_indices"], dtype=np.int64))
+        split_thresholds.append(np.asarray(tree["split_conditions"], dtype=np.float32))
         for node, left in enumerate(tree["left_children"]):
             if left == -1:
                 continue
@@ -193,23 +230,35 @@ def _read_trees(
                 by_threshold.get(threshold, 0.0) + tree["sum_hessian"][node]
             )
     base_score = float(dump["learner"]["learner_model_param"]["base_score"].strip("[]"))
-    return cover, leaf_values, base_score
+    return _Trees(
+        cover=cover,
+        leaf_values=leaf_values,
+        base_score=base_score,
+        left_children=left_children,
+        right_children=right_children,
+        default_left=default_left,
+        split_indices=split_indices,
+        split_thresholds=split_thresholds,
+    )
 
 
-def _load_bundle(alert_type: str) -> Bundle:
-    trained = joblib.load(DATA_DIR / f"{alert_type}_classifier.joblib")
-    with open(DATA_DIR / f"{alert_type}_classifier.json") as f:
-        exported = json.load(f)
+def bundle_from_parts(model: Any, calibrator: Any, exported: dict) -> Bundle:
+    """A `Bundle` from a fitted XGBClassifier, a fitted IsotonicRegression and
+    the exported classifier dict (the shape `export_model.build_bundle` gives).
 
-    feature_cols = list(trained["feature_cols"])
-    if exported["feature_cols"] != feature_cols:
-        raise ValueError(f"{alert_type}: joblib and JSON disagree on feature_cols")
-    calibrator = trained["calibrator"]
+    Reads `alert_type`, `version`, `feature_cols`, `categorical_cols`,
+    `top_tickers` and `isotonic.x_thresholds` from the dict. Refuses a calibrator
+    whose knots differ from the dict's, `ticker_bucket_*` columns that do not
+    match `top_tickers`, and a booster whose feature names differ from
+    `feature_cols`.
+    """
+    alert_type = exported["alert_type"]
+    feature_cols = list(exported["feature_cols"])
     knots = np.asarray(exported["isotonic"]["x_thresholds"], dtype=np.float64)
     if not np.allclose(knots, calibrator.X_thresholds_, rtol=1e-6, atol=0):
-        raise ValueError(f"{alert_type}: joblib and JSON disagree on the knots")
+        raise ValueError(f"{alert_type}: the calibrator and the JSON disagree on knots")
     buckets = {c for c in feature_cols if c.startswith("ticker_bucket_")}
-    wanted = {f"ticker_bucket_{t}" for t in trained["top_tickers"]}
+    wanted = {f"ticker_bucket_{t}" for t in exported["top_tickers"]}
     if buckets != wanted | {"ticker_bucket_OTHER"}:
         raise ValueError(
             f"{alert_type}: ticker_bucket columns do not match top_tickers"
@@ -219,11 +268,11 @@ def _load_bundle(alert_type: str) -> Bundle:
     cal_y = np.asarray(calibrator.y_thresholds_, dtype=np.float64)
     with np.errstate(divide="ignore"):
         slopes = np.diff(cal_y) / np.diff(cal_x)
-    cover, leaf_values, base_score = _read_trees(trained["model"], feature_cols)
+    trees = _read_trees(model, feature_cols)
     return Bundle(
         alert_type=alert_type,
         version=exported["version"],
-        model=trained["model"],
+        model=model,
         calibrator=calibrator,
         feature_cols=feature_cols,
         categorical_cols=list(exported["categorical_cols"]),
@@ -231,10 +280,26 @@ def _load_bundle(alert_type: str) -> Bundle:
         seg_left=cal_x[:-1],
         seg_right=cal_x[1:],
         slopes=slopes,
-        cover=cover,
-        leaf_values=leaf_values,
-        base_score=base_score,
+        cover=trees.cover,
+        leaf_values=trees.leaf_values,
+        base_score=trees.base_score,
+        left_children=trees.left_children,
+        right_children=trees.right_children,
+        default_left=trees.default_left,
+        split_indices=trees.split_indices,
+        split_thresholds=trees.split_thresholds,
     )
+
+
+def _load_bundle(alert_type: str) -> Bundle:
+    trained = joblib.load(DATA_DIR / f"{alert_type}_classifier.joblib")
+    with open(DATA_DIR / f"{alert_type}_classifier.json") as f:
+        exported = json.load(f)
+    if exported["alert_type"] != alert_type:
+        raise ValueError(f"{alert_type}: the JSON is for {exported['alert_type']}")
+    if exported["feature_cols"] != list(trained["feature_cols"]):
+        raise ValueError(f"{alert_type}: joblib and JSON disagree on feature_cols")
+    return bundle_from_parts(trained["model"], trained["calibrator"], exported)
 
 
 def _one_hot_groups(bundle: Bundle) -> dict[str, list[str]]:
@@ -593,7 +658,43 @@ def _coerce(value: float) -> float | None:
     return None if not np.isfinite(value) else float(value)
 
 
-def _coverage(bundle: Bundle, raw: np.ndarray) -> dict[str, int]:
+def _missing_value_routes(bundle: Bundle, rows: np.ndarray) -> tuple[int, int]:
+    """How often a missing value goes left, and right, at a split a row reaches.
+
+    Each row walks every tree as `walkTree` in the TypeScript scorer does: it goes
+    left when float32(value) < float32(threshold), and a NaN follows the node's
+    `default_left`. Every (row, node) pair where the row reaches a node whose
+    split feature is NaN in that row counts once, on the side the row goes.
+    """
+    values = rows.astype(np.float32)
+    sent_left = sent_right = 0
+    for left, right, default_left, feature, threshold in zip(
+        bundle.left_children,
+        bundle.right_children,
+        bundle.default_left,
+        bundle.split_indices,
+        bundle.split_thresholds,
+    ):
+        at = np.zeros(len(values), dtype=np.int64)
+        walking = np.flatnonzero(left[at] != -1)
+        while len(walking):
+            node = at[walking]
+            value = values[walking, feature[node]]
+            missing = np.isnan(value)
+            go_left = np.where(missing, default_left[node], value < threshold[node])
+            sent_left += int((missing & go_left).sum())
+            sent_right += int((missing & ~go_left).sum())
+            at[walking] = np.where(go_left, left[node], right[node])
+            walking = walking[left[at[walking]] != -1]
+    return sent_left, sent_right
+
+
+def _coverage(bundle: Bundle, raw: np.ndarray, rows: np.ndarray) -> dict[str, int]:
+    """Coverage counts for the picked rows.
+
+    `raw` is each row's prob_raw and `rows` the picked feature matrix, NaN where
+    a value is missing.
+    """
     knots = bundle.knots.astype(np.float32)
     raw = raw.astype(np.float32)
     risers = bundle.slopes > 0
@@ -602,6 +703,7 @@ def _coverage(bundle: Bundle, raw: np.ndarray) -> dict[str, int]:
         for lo, hi in zip(bundle.seg_left[risers], bundle.seg_right[risers])
     ]
     near = [bool(np.abs(raw - k).min() <= NEAR_TOL) for k in knots]
+    missing_left, missing_right = _missing_value_routes(bundle, rows)
     return {
         "knots": len(knots),
         "knots_near": sum(near),
@@ -611,6 +713,8 @@ def _coverage(bundle: Bundle, raw: np.ndarray) -> dict[str, int]:
         "risers_hit": sum(in_riser),
         "clip_below": int((raw < knots[0]).sum()),
         "clip_above": int((raw > knots[-1]).sum()),
+        "missing_left": missing_left,
+        "missing_right": missing_right,
     }
 
 
@@ -640,16 +744,30 @@ def _coverage_gaps(stats: dict[str, int]) -> list[str]:
         gaps.append(
             f"only {stats['risers_hit']} of {stats['risers']} risers have a row"
         )
+    # A scorer that always sends a missing value one way would pass otherwise.
+    if stats["missing_left"] == 0:
+        gaps.append("no row sends a missing value left at a split")
+    if stats["missing_right"] == 0:
+        gaps.append("no row sends a missing value right at a split")
     return gaps
 
 
-def generate_one(alert_type: str, seed_index: int) -> tuple[dict, list[str]]:
-    """One alert type's fixture block and the coverage gaps it has."""
-    bundle = _load_bundle(alert_type)
+def generate_one(
+    bundle: Bundle,
+    null_groups: tuple[NullGroup, ...],
+    seed_index: int,
+    pool_size: int = POOL_SIZE,
+) -> tuple[dict, list[str]]:
+    """One bundle's fixture block and the coverage gaps it has.
+
+    `null_groups` says which numeric columns are missing together, and how often.
+    `seed_index` seeds the draw: the same bundle and arguments give the same rows.
+    """
+    alert_type = bundle.alert_type
     groups = _one_hot_groups(bundle)
     rng = np.random.default_rng([SEED, seed_index])
-    space = _Space(bundle, groups, NULL_GROUPS[alert_type])
-    chosen = _select(bundle, space, space.sample(POOL_SIZE, rng), rng)
+    space = _Space(bundle, groups, null_groups)
+    chosen = _select(bundle, space, space.sample(pool_size, rng), rng)
 
     # The expected values: the trained model, then the trained calibrator.
     X = pd.DataFrame(chosen, columns=bundle.feature_cols)
@@ -667,12 +785,13 @@ def generate_one(alert_type: str, seed_index: int) -> tuple[dict, list[str]]:
         }
         for i in order
     ]
-    stats = _coverage(bundle, raw)
+    stats = _coverage(bundle, raw, chosen)
     print(
         f"[parity-fixture] {alert_type}: {len(rows)} rows, knots with a row within "
         f"{NEAR_TOL}: {stats['knots_near']}/{stats['knots']}, risers with a row "
         f"inside: {stats['risers_hit']}/{stats['risers']}, clip rows below/above "
-        f"the knots: {stats['clip_below']}/{stats['clip_above']}"
+        f"the knots: {stats['clip_below']}/{stats['clip_above']}, missing values "
+        f"sent left/right: {stats['missing_left']}/{stats['missing_right']}"
     )
     gaps = _coverage_gaps(stats)
     for gap in gaps:
@@ -693,7 +812,10 @@ def main() -> int:
     status stops a script or a person from committing it unread.
     """
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
-    results = {at: generate_one(at, i) for i, at in enumerate(ALERT_TYPES)}
+    results = {
+        at: generate_one(_load_bundle(at), NULL_GROUPS[at], i)
+        for i, at in enumerate(ALERT_TYPES)
+    }
     out = {at: block for at, (block, _) in results.items()}
     fixture_path = FIXTURE_DIR / "takeit_parity_fixture.json"
     # LF on every platform, as .gitattributes stores *.json.
