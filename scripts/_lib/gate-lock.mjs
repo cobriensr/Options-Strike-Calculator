@@ -469,8 +469,9 @@ function parseTicket(text) {
  * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 3). A
  * connection may send one ticket line, `{"queuedAt":<ms>,"pid":<int>}`; a
  * valid one puts it in the line, oldest `queuedAt` first (a tie goes by
- * arrival), and every change to the line sends each waiter whose place moved
- * `{"place":k,"of":n}`. A connection that sends no ticket is never ranked, and
+ * arrival), and every change to the line sends each waiter whose place or the
+ * line's length changed `{"place":k,"of":n}`. A connection that sends no
+ * ticket is never ranked, and
  * a ranked one that closes leaves the line. Nothing a waiter sends can throw
  * here: a bad ticket is warned about once and ignored, and the lock goes on.
  *
@@ -489,34 +490,36 @@ function hold(server, pipeName, holder) {
   const sockets = new Set();
   /**
    * The line of waiting gates, first place first. `seq` is taken when the
-   * ticket is accepted and breaks a tie on `queuedAt`; `sent` is the last
-   * place written to the socket, or null.
+   * ticket is accepted and breaks a tie on `queuedAt`.
    *
    * @type {{ socket: import('node:net').Socket, queuedAt: number,
-   *   seq: number, sent: { k: number, n: number } | null }[]}
+   *   seq: number }[]}
    */
   const waiting = [];
   let nextSeq = 0;
   let releasing = false;
 
-  /** Tell each waiter whose place changed. */
+  /**
+   * Tell every ranked waiter its place. Every join and every leave moves the
+   * line's length, so each waiter's `{place, of}` is new after each change and
+   * all of them are written.
+   */
   function tellPlaces() {
     // release() is closing every socket: each close re-ranks the line, and
     // there is nobody left to tell.
     if (releasing) return;
-    const n = waiting.length;
+    const of = waiting.length;
     for (const [index, entry] of waiting.entries()) {
-      const k = index + 1;
-      if (entry.sent?.k === k && entry.sent.n === n) continue;
-      if (entry.socket.destroyed) continue;
-      entry.sent = { k, n };
+      // A gate that has hung up but whose 'close' has not come is no longer
+      // writable (nor is a destroyed socket): writing would only log an EPIPE.
+      if (!entry.socket.writable) continue;
       // A failed write reaches the socket's 'error' handler, which logs it.
-      entry.socket.write(`${JSON.stringify({ place: k, of: n })}\n`);
+      entry.socket.write(`${JSON.stringify({ place: index + 1, of })}\n`);
     }
   }
 
   function rank(socket, queuedAt) {
-    waiting.push({ socket, queuedAt, seq: nextSeq, sent: null });
+    waiting.push({ socket, queuedAt, seq: nextSeq });
     nextSeq += 1;
     waiting.sort((a, b) => a.queuedAt - b.queuedAt || a.seq - b.seq);
     tellPlaces();

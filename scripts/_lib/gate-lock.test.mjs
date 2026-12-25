@@ -851,8 +851,15 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
     });
 
     it('never ranks a connection that sends no ticket', async () => {
+      const servers = spyOnServers();
       const pipe = uniquePipe();
       await acquire(pipe, 'wt-A');
+      // The holder's own close listener on each socket was added first, so
+      // when this one runs the holder has seen the close too.
+      const serverClosed = counter('a holder-side socket to close');
+      servers()[0].on('connection', (socket) =>
+        socket.on('close', () => serverClosed.hit()),
+      );
       const silent = rawWaiter(pipe);
       await silent.reach(1);
 
@@ -863,11 +870,53 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       // Alone in the line: the silent connection took no place.
       expect(b.lines[1]).toEqual({ place: 1, of: 1 });
 
+      // The silent connection closes and the holder sees it. Nobody was in
+      // line under it, so the line must be as it was: B still first, and
+      // nobody told anything.
       silent.socket.destroy();
-      await closed(silent.socket);
-      await turn();
-      await turn();
-      expect(b.lines).toHaveLength(2);
+      await serverClosed.reach(1);
+
+      // The proof is the next arrival: C is second behind B (had the close
+      // evicted B, C would be first), and B is told only that, with no line
+      // between the two.
+      const c = rawWaiter(pipe);
+      await c.reach(1);
+      c.send(ticket(T0 + 2 * MINUTE, 42));
+      await Promise.all([c.reach(2), b.reach(3)]);
+      expect(b.lines.slice(1)).toEqual([
+        { place: 1, of: 1 },
+        { place: 1, of: 2 },
+      ]);
+      expect(c.lines[1]).toEqual({ place: 2, of: 2 });
+    });
+
+    it('does not write a place to a waiter that can no longer be written to', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const servers = spyOnServers();
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const held = [];
+      servers()[0].on('connection', (socket) => held.push(socket));
+      const b = rawWaiter(pipe);
+      await b.reach(1);
+      b.send(ticket(T0 + MINUTE, 43));
+      await b.reach(2);
+
+      // B's end of the connection has gone, as far as the holder can tell: its
+      // write side is finished, but the 'close' has not come yet. (B is
+      // paused, so it never answers the holder's FIN and the socket stays half
+      // open.) A write to it would end in an EPIPE in the holder's log.
+      b.socket.pause();
+      held[0].end();
+      expect(held[0].writable).toBe(false);
+      expect(held[0].destroyed).toBe(false);
+
+      const c = rawWaiter(pipe);
+      await c.reach(1);
+      c.send(ticket(T0 + 2 * MINUTE, 44));
+      await c.reach(2);
+      expect(c.lines[1]).toEqual({ place: 2, of: 2 });
+      expect(warn).not.toHaveBeenCalled();
     });
 
     it.each([
