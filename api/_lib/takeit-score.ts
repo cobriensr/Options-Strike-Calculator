@@ -23,9 +23,10 @@
  *   prob_calibrated = interp_isotonic(prob_raw)
  *
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
- * every TS prediction must match the Python prediction within 1e-6 on 50
- * production rows. Any divergence fails the local parity run; it skips on
- * CI, where the gitignored bundles are absent.
+ * every TS prediction must match the Python prediction on the fixture's
+ * synthetic rows: raw probability within 1e-6, calibrated within 1e-5. Any
+ * divergence fails the local parity run; it skips on CI, where the
+ * gitignored bundles are absent.
  */
 
 import { BundleSchemaError, validateBundle } from './takeit-bundle-schema.js';

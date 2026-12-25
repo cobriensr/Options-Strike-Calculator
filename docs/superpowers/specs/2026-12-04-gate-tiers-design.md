@@ -133,7 +133,8 @@ Of 961 test files, about 66 (7%) read repo files at run time or spawn repo scrip
 | `ml/src/options_features/calendar.py`, `ml/src/setups_backtest/econ_calendar.csv` | `fomc-schedule` |
 | `ml/src/utils/__init__.py` | `ml-findings-merge-pglite` |
 | `uw-stream/src/futures_front_month.py` | `api/__tests__/futures-front-month-python-sql-pglite` |
-| `ml/tests/fixtures/takeit_parity_fixture.json`, `ml/data/takeit/*` | `takeit-score.parity` |
+| `ml/tests/fixtures/takeit_parity_fixture.json` | `takeit-parity-fixture-shape`, `takeit-score.parity` |
+| `ml/data/takeit/*` | `takeit-score.parity` |
 | `nightly/Dockerfile`, `nightly/src/main.py`, `nightly/src/constants.py`, `.githooks/pre-push` | `scripts/_lib/nightly-push-window` |
 | `docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md` (existence only) | `cron-schedules` |
 | `scripts/<entry>.mjs` run by a `*.cli` or spawn test | that test, which imports only fixtures; e.g. `watch-deploy.cli` → `_lib/watch-deploy.mjs`. An `app` file the entry imports needs a rule of its own for that test, unless the test imports the file itself: `api/_lib/bulk-upsert.ts` → `greek-nope-backfill.cli`, through three backfill scripts. The guard enforces it (Design 3, Guard test) |
@@ -209,7 +210,7 @@ A new builtin-only module, `scripts/_lib/gate-plan.mjs`, turns the changed paths
 
 - **`scripts` runs every `scripts/_lib` test, the spawn tests among them, with no graph.** The files are the ones `SCRIPTS_TEST_INCLUDE` matches, and the spawn tests are the entries of `SCRIPTS_SPAWN_TEST_FILES`, both in `vitest.scripts.config.ts`. On 2026-12-24 that was 168 files, 39 of them spawn tests; the lists grow with the tests, so count them there. Their spawned-entry edges are exactly what a graph misses. The test-speed spec measured the spawn project at about 2 minutes.
 - **`app` also runs tsc on `tsconfig.scripts.json`,** because scripts import `api/` code. Its selection includes the `scripts/_lib` tests that import or read `app` files (section 3).
-- **`guarded`** runs only the tests that read the files that changed: `api/__tests__/fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-score.parity`, `cron-schedules` (for the docs file), and `scripts/_lib/nightly-push-window`. It runs locally (owner decision 1).
+- **`guarded`** runs only the tests that read the files that changed: `api/__tests__/fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-parity-fixture-shape` and `takeit-score.parity` (the first for the parity fixture only), `cron-schedules` (for the docs file), and `scripts/_lib/nightly-push-window`. It runs locally (owner decision 1).
 - **Lint and Prettier run over the whole repo, cached.** A warm cache makes unchanged files nearly free, and one command is simpler than per-area globs.
 
 **Caches.**
@@ -410,7 +411,7 @@ Every open question is settled. The owner approved the spec with these answers.
 
 1. **Commits that touch a file outside the JS tree that a JS test reads: run the matching test locally (owner).**
    - These are the ten files of the `guarded` area in Design 1, nine of them Python or data; `nightly/src/constants.py` alone changed 15 times since 11-04.
-   - Six Vitest files read them: `fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-score.parity`, `cron-schedules` and `nightly-push-window`.
+   - Six Vitest files read them: `fomc-schedule`, `ml-findings-merge-pglite`, `futures-front-month-python-sql-pglite`, `takeit-score.parity`, `cron-schedules` and `nightly-push-window`. (As of 2026-12-24 a seventh, `takeit-parity-fixture-shape`, reads the parity fixture.)
    - The run takes seconds, and the commit needs a seal. Rejected: leaving these to CI.
 2. **The Deploy Gate waits for E2E (owner).** That is about 7 more minutes, only on pushes that change what the browser loads. A flaky E2E run holds a deploy until it's re-run or force-promoted. Rejected: the app gate only.
 3. **CI runs the app job on every push to `main`, docs and Python pushes included (owner, Design 5).** Rejected: keeping the path filter, with a fail-safe filter and inherited verdicts.

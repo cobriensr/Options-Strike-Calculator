@@ -521,7 +521,10 @@ describe('rulesFor', () => {
     ],
     [
       ['ml/tests/fixtures/takeit_parity_fixture.json'],
-      ['api/__tests__/takeit-score.parity.test.ts'],
+      [
+        'api/__tests__/takeit-parity-fixture-shape.test.ts',
+        'api/__tests__/takeit-score.parity.test.ts',
+      ],
     ],
     [
       ['ml/data/takeit/model.json'],

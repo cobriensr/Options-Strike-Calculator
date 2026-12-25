@@ -1,14 +1,56 @@
-"""Phase 3b — produce the TS↔Python parity fixture.
+"""Phase 3b — produce the TS↔Python parity fixture from synthetic rows.
 
-50 random labeled rows from the lottery training parquet → prepared features →
-Python model's raw + calibrated predictions. The TS scorer must reproduce
-both predictions to 1e-6 on these exact rows; if it doesn't, the tree
-traversal or isotonic interpolation is wrong.
+The TypeScript scorer (`api/_lib/takeit-score.ts`) must reproduce the Python
+model's raw and calibrated predictions on every fixture row, to 1e-6 raw and
+1e-5 calibrated (`api/__tests__/takeit-score.parity.test.ts`). The rows are
+made up, so the fixture holds no real alert. They are built to stress the
+scorer, not to look like fires:
+
+* the exact `feature_cols` of the bundle, every key present;
+* the one-hot groups come from the bundle's `categorical_cols` plus
+  `ticker_bucket`. A group has at most one active column, and some rows have
+  none (what a NULL category gives, and what the live scorer sees). Each row
+  has exactly one `ticker_bucket_*` column, since a row with none would be
+  rebuilt as `OTHER`;
+* missing values follow the correlated null groups of the old fixture
+  (`NULL_GROUPS`), and silent-boom has nulls too, so every missing-value
+  branch is scored;
+* numeric values sit on and next to the model's split thresholds: the
+  threshold itself, one float32 step each side, and float64 values that round
+  to the threshold in float32 (a `<` against `<=` and a float32 rounding test);
+* the rows are picked from a large scored pool so that `prob_raw` lands near
+  an even spread of the isotonic knots, at both knot ends, inside the steep
+  risers between the calibrator's plateaus, and outside the knot range (the
+  clip region). A pool of random rows rarely reaches the ends, so a small
+  search steers a row toward any target the pool misses.
+
+Expected values come from the trained objects in the joblib:
+`model.predict_proba`, then `calibrator.transform`. They never come from the
+classifier JSON, which is what the TypeScript scorer reads. The classifier JSON
+supplies only `version`, `categorical_cols` and the knot positions. Seeded and
+deterministic. The training parquet is not read.
+
+One limit on which rows can be picked (`DRIFT_BOUND`): the TypeScript scorer
+sums leaf values in float64 and XGBoost in float32, so their `prob_raw` can
+differ by a few float32 steps (about 4e-7 at most, measured over 400,000 rows).
+A calibrator riser is so steep that this turns into an error far over the
+calibrated tolerance. A row is therefore kept only if it sits on a flat part of
+the calibrator, or if the two sums agree exactly on it.
+
+Needs the bundle in `ml/data/takeit/` (gitignored), run from the repo root.
 
 Output: ml/tests/fixtures/takeit_parity_fixture.json
 
-Decision per spec resolved-decisions item 5: real-data sample (50 random labeled
-fires, regenerated only when feature set changes).
+Exit status: 0, or 1 when the written fixture lacks a row near either end knot,
+a row on either side of the knot range, rows near at least half of the knots
+that got a target, or rows inside at least half of the risers that got a target
+(`_coverage_gaps`). The file is written either way; the gaps print as WARNING
+lines and on stderr.
+
+Decision per spec resolved-decisions item 5, superseded 2026-12-24 by synthetic
+rows (docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md, Phase 4).
+The row rules are checked from the tracked file by
+`api/__tests__/takeit-parity-fixture-shape.test.ts`.
 
 CLI:
     ml/.venv/Scripts/python -m ml.src.takeit.generate_parity_fixture
@@ -17,104 +59,662 @@ CLI:
 from __future__ import annotations
 
 import json
+import math
+import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Final
 
 import joblib
 import numpy as np
 import pandas as pd
 
-from .train import prepare_features
-
 DATA_DIR = Path("ml/data/takeit")
 FIXTURE_DIR = Path("ml/tests/fixtures")
-N_ROWS = 50
+ALERT_TYPES: Final = ("lottery", "silentboom")
 SEED = 20260516
 
+MIN_ROWS: Final = 50
+POOL_SIZE: Final = 200_000
+# Targets for prob_raw: knots evenly by index (both ends included), extra points
+# evenly across the probability range (the high end has few knots), and risers
+# (the steep steps between plateaus) evenly by index.
+KNOT_TARGETS: Final = 50
+VALUE_TARGETS: Final = 10
+RISER_TARGETS: Final = 16
+# Clip-region rows per side, as fractions of the end knot's distance from 0 or 1.
+CLIP_FRACTIONS: Final = (0.9, 0.7, 0.5)
+# A row is "near" a knot within this distance in prob_raw. Both end knots need
+# a near row (`_coverage_gaps`); the other knots are reported.
+NEAR_TOL: Final = 1e-3
+# The search stops when a row lands within this of its target.
+STEER_TOL: Final = 2e-4
+STEER_ITERS: Final = 80
+STEER_BATCH: Final = 200
+# The most the float64 and float32 leaf sums can differ in prob_raw, with margin
+# over the 4e-7 measured. Where the calibrator's slope is steep that drift grows:
+# a slope of 6000 turns it into 2e-3, against the parity test's 1e-5 calibrated
+# tolerance, and no scorer change removes it. A row is kept only where
+# `DRIFT_BOUND` of drift moves the calibrated value by at most `CAL_BUDGET`
+# (half that tolerance), or where the two sums agree exactly.
+DRIFT_BOUND: Final = 1e-6
+CAL_BUDGET: Final = 5e-6
 
-def _coerce(value: object) -> object:
-    if value is None:
-        return None
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        v = float(value)
-        return None if not np.isfinite(v) else v
-    if isinstance(value, (np.bool_,)):
-        return bool(value)
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
-    return value
+
+@dataclass(frozen=True)
+class NullGroup:
+    """Columns that are null together, and how often (rate = share of rows)."""
+
+    columns: tuple[str, ...]
+    rate: float
 
 
-def generate_one(alert_type: str, rng: np.random.Generator) -> dict:
-    df = pd.read_parquet(DATA_DIR / f"{alert_type}_training.parquet")
-    if len(df) > N_ROWS:
-        df = df.sample(
-            n=N_ROWS, random_state=int(rng.integers(0, 2**31 - 1))
-        ).reset_index(drop=True)
+# Derived once from the old fixture (which columns were null together in the
+# 50-row sample, and how often), then fixed here so the generator needs no
+# training data. The lottery strike-GEX columns are mostly null. Silent-boom's
+# old fixture had no null: it takes the lottery groups whose columns it has,
+# at the lottery rates.
+NULL_GROUPS: Final[dict[str, tuple[NullGroup, ...]]] = {
+    "lottery": (
+        NullGroup(
+            (
+                "gex_strike_call_minus_put",
+                "gex_strike_call_ask_minus_bid",
+                "gex_strike_put_ask_minus_bid",
+            ),
+            0.98,
+        ),
+        NullGroup(("zero_dte_diff",), 0.44),
+        NullGroup(("spy_etf_diff", "qqq_etf_diff"), 0.38),
+        NullGroup(
+            (
+                "mkt_tide_ncp",
+                "mkt_tide_npp",
+                "spx_flow_diff",
+                "spx_spot_gamma_oi",
+                "spx_spot_gamma_vol",
+                "spx_spot_charm_oi",
+                "spx_spot_vanna_oi",
+                "dealer_gamma_sign",
+            ),
+            0.36,
+        ),
+        NullGroup(("mkt_tide_diff", "mkt_tide_otm_diff"), 0.28),
+        NullGroup(("burst_ratio_vs_prev", "entry_drop_pct_vs_prev"), 0.24),
+    ),
+    "silentboom": (
+        NullGroup(("mkt_tide_diff", "mkt_tide_otm_diff"), 0.28),
+        NullGroup(("zero_dte_diff",), 0.44),
+        NullGroup(("spx_spot_gamma_oi", "dealer_gamma_sign"), 0.36),
+    ),
+}
 
-    bundle = joblib.load(DATA_DIR / f"{alert_type}_classifier.joblib")
-    feature_cols: list[str] = bundle["feature_cols"]
 
-    X, _, prepared_cols, _ = prepare_features(
-        df, alert_type, top_tickers=bundle["top_tickers"]
-    )
-    # Ensure the columns line up with the trained model exactly.
-    missing = set(feature_cols) - set(prepared_cols)
-    if missing:
-        # If new categoricals appeared in the sampled rows that the model never
-        # saw, add zero columns so the matrix matches the model's expected shape.
-        for c in missing:
-            X[c] = 0.0
-    X = X[feature_cols].astype(float)
+@dataclass(frozen=True)
+class Bundle:
+    alert_type: str
+    version: str
+    model: Any
+    calibrator: Any
+    feature_cols: list[str]
+    categorical_cols: list[str]
+    knots: np.ndarray
+    # The calibrator's segments between knots: ends, and slope (0 on a plateau).
+    seg_left: np.ndarray
+    seg_right: np.ndarray
+    slopes: np.ndarray
+    # What the trees hold: per feature, each split threshold with the cover
+    # (hessian) that reaches it; the leaf value of every node; the base score.
+    cover: dict[str, dict[float, float]]
+    leaf_values: list[np.ndarray]
+    base_score: float
 
-    raw = bundle["model"].predict_proba(X)[:, 1]
-    cal = bundle["calibrator"].transform(raw)
 
-    rows = []
-    for i in range(len(X)):
-        row_features = {col: _coerce(X.iloc[i][col]) for col in feature_cols}
-        rows.append(
-            {
-                "features": row_features,
-                "expected_prob_raw": float(raw[i]),
-                "expected_prob_calibrated": float(cal[i]),
-            }
+def _read_trees(
+    model: Any, feature_cols: list[str]
+) -> tuple[dict[str, dict[float, float]], list[np.ndarray], float]:
+    booster = model.get_booster()
+    if list(booster.feature_names or []) != feature_cols:
+        raise ValueError("booster feature names differ from feature_cols")
+    dump = json.loads(booster.save_raw(raw_format="json"))
+    trees = dump["learner"]["gradient_booster"]["model"]["trees"]
+    cover: dict[str, dict[float, float]] = {}
+    leaf_values: list[np.ndarray] = []
+    for tree in trees:
+        # XGBoost keeps a leaf's value in `split_conditions`, as the scorer reads it.
+        leaf_values.append(np.asarray(tree["split_conditions"], dtype=np.float64))
+        for node, left in enumerate(tree["left_children"]):
+            if left == -1:
+                continue
+            feature = feature_cols[tree["split_indices"][node]]
+            threshold = float(np.float32(tree["split_conditions"][node]))
+            by_threshold = cover.setdefault(feature, {})
+            by_threshold[threshold] = (
+                by_threshold.get(threshold, 0.0) + tree["sum_hessian"][node]
+            )
+    base_score = float(dump["learner"]["learner_model_param"]["base_score"].strip("[]"))
+    return cover, leaf_values, base_score
+
+
+def _load_bundle(alert_type: str) -> Bundle:
+    trained = joblib.load(DATA_DIR / f"{alert_type}_classifier.joblib")
+    with open(DATA_DIR / f"{alert_type}_classifier.json") as f:
+        exported = json.load(f)
+
+    feature_cols = list(trained["feature_cols"])
+    if exported["feature_cols"] != feature_cols:
+        raise ValueError(f"{alert_type}: joblib and JSON disagree on feature_cols")
+    calibrator = trained["calibrator"]
+    knots = np.asarray(exported["isotonic"]["x_thresholds"], dtype=np.float64)
+    if not np.allclose(knots, calibrator.X_thresholds_, rtol=1e-6, atol=0):
+        raise ValueError(f"{alert_type}: joblib and JSON disagree on the knots")
+    buckets = {c for c in feature_cols if c.startswith("ticker_bucket_")}
+    wanted = {f"ticker_bucket_{t}" for t in trained["top_tickers"]}
+    if buckets != wanted | {"ticker_bucket_OTHER"}:
+        raise ValueError(
+            f"{alert_type}: ticker_bucket columns do not match top_tickers"
         )
 
+    cal_x = np.asarray(calibrator.X_thresholds_, dtype=np.float64)
+    cal_y = np.asarray(calibrator.y_thresholds_, dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        slopes = np.diff(cal_y) / np.diff(cal_x)
+    cover, leaf_values, base_score = _read_trees(trained["model"], feature_cols)
+    return Bundle(
+        alert_type=alert_type,
+        version=exported["version"],
+        model=trained["model"],
+        calibrator=calibrator,
+        feature_cols=feature_cols,
+        categorical_cols=list(exported["categorical_cols"]),
+        knots=knots,
+        seg_left=cal_x[:-1],
+        seg_right=cal_x[1:],
+        slopes=slopes,
+        cover=cover,
+        leaf_values=leaf_values,
+        base_score=base_score,
+    )
+
+
+def _one_hot_groups(bundle: Bundle) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {}
+    for name in [*bundle.categorical_cols, "ticker_bucket"]:
+        members = [c for c in bundle.feature_cols if c.startswith(f"{name}_")]
+        if not members:
+            raise ValueError(f"{bundle.alert_type}: no one-hot columns for {name}")
+        groups[name] = members
+    return groups
+
+
+def _value_catalog(cover: dict[float, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Values worth testing for one feature, with sampling weights.
+
+    A tree sends `value < threshold` left in float32. A whole-number feature
+    (a count, a flag, a minute) gets `threshold - 1` and `threshold`, both real
+    values. Any other feature gets the threshold, one float32 step each side,
+    float64 values that round to the threshold in float32, and the midpoint of
+    each gap between thresholds. Together they reach every region the trees can
+    tell apart, so no wider range would reach a new leaf.
+    """
+    thresholds = np.array(sorted(cover), dtype=np.float32)
+    weights = np.sqrt([cover[float(t)] for t in thresholds])
+    whole = bool(
+        np.all(thresholds == np.floor(thresholds))
+        and np.all(np.abs(thresholds) < 2**23)
+    )
+    values: list[float] = []
+    wts: list[float] = []
+    for t, w in zip(thresholds, weights):
+        if whole:
+            values += [float(t) - 1.0, float(t)]
+            wts += [w, w]
+            continue
+        values += [
+            float(t),
+            float(np.nextafter(t, np.float32(-np.inf))),
+            float(np.nextafter(t, np.float32(np.inf))),
+        ]
+        wts += [w, w, w]
+        for scale in (1 - 1e-9, 1 + 1e-9):
+            near = float(t) * scale
+            if np.float32(near) == t and near != float(t):
+                values.append(near)
+                wts.append(w)
+    if not whole:
+        for lo, hi, w_lo, w_hi in zip(
+            thresholds[:-1], thresholds[1:], weights[:-1], weights[1:]
+        ):
+            values.append((float(lo) + float(hi)) / 2)
+            wts.append((w_lo + w_hi) / 4)
+    probs = np.array(wts) / np.sum(wts)
+    return np.array(values), probs
+
+
+class _Space:
+    """The rows a bundle can be fed: how to draw one, and how to change one."""
+
+    def __init__(
+        self,
+        bundle: Bundle,
+        groups: dict[str, list[str]],
+        null_groups: tuple[NullGroup, ...],
+    ) -> None:
+        cols = bundle.feature_cols
+        index = {c: i for i, c in enumerate(cols)}
+        self.n_features = len(cols)
+        one_hot = {c for members in groups.values() for c in members}
+
+        self.catalog: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        # Columns the model never splits on take 0 or 1: any value scores the same.
+        self.unused: list[int] = []
+        for name in cols:
+            if name in one_hot:
+                continue
+            if name in bundle.cover:
+                self.catalog[index[name]] = _value_catalog(bundle.cover[name])
+            else:
+                self.unused.append(index[name])
+        # (member column indexes, whether "no column active" is allowed)
+        self.categorical = [
+            ([index[c] for c in members], name != "ticker_bucket")
+            for name, members in groups.items()
+        ]
+        self.null_groups = []
+        for group in null_groups:
+            for c in group.columns:
+                if c not in index or c in one_hot:
+                    raise ValueError(
+                        f"null group column {c!r} is not a numeric feature"
+                    )
+            self.null_groups.append(([index[c] for c in group.columns], group.rate))
+        self._slots = (
+            [("numeric", c) for c in self.catalog]
+            + [("categorical", i) for i in range(len(self.categorical))]
+            + [("null", i) for i in range(len(self.null_groups))]
+        )
+
+    def _draw(self, col: int, rng: np.random.Generator) -> float:
+        if col in self.catalog:
+            values, probs = self.catalog[col]
+            return float(rng.choice(values, p=probs))
+        return float(rng.integers(0, 2))
+
+    def sample(self, n: int, rng: np.random.Generator) -> np.ndarray:
+        rows = np.zeros((n, self.n_features))
+        for col, (values, probs) in self.catalog.items():
+            rows[:, col] = rng.choice(values, size=n, p=probs)
+        for col in self.unused:
+            rows[:, col] = rng.integers(0, 2, size=n)
+        for members, can_be_none in self.categorical:
+            picks = rng.integers(-1 if can_be_none else 0, len(members), size=n)
+            active = np.flatnonzero(picks >= 0)
+            rows[active, np.asarray(members)[picks[active]]] = 1.0
+        for cols, rate in self.null_groups:
+            is_null = rng.random(n) < rate
+            rows[np.ix_(is_null, cols)] = np.nan
+        return rows
+
+    def mutate(self, row: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Change one to three slots of a row, keeping every group rule."""
+        out = row.copy()
+        for _ in range(int(rng.integers(1, 4))):
+            kind, which = self._slots[int(rng.integers(0, len(self._slots)))]
+            if kind == "numeric":
+                if not np.isnan(out[which]):
+                    out[which] = self._draw(which, rng)
+            elif kind == "categorical":
+                members, can_be_none = self.categorical[which]
+                pick = int(rng.integers(-1 if can_be_none else 0, len(members)))
+                out[members] = 0.0
+                if pick >= 0:
+                    out[members[pick]] = 1.0
+            else:
+                cols, _ = self.null_groups[which]
+                if np.isnan(out[cols[0]]):
+                    for c in cols:
+                        out[c] = self._draw(c, rng)
+                else:
+                    out[cols] = np.nan
+        return out
+
+
+def _steady(bundle: Bundle, probs: np.ndarray) -> np.ndarray:
+    """True where DRIFT_BOUND of prob_raw drift cannot reach a steep segment."""
+    probs = np.asarray(probs, dtype=np.float64)
+    steep = bundle.slopes * DRIFT_BOUND > CAL_BUDGET
+    left, right = bundle.seg_left[steep], bundle.seg_right[steep]
+    if len(right) == 0:
+        return np.ones(len(probs), dtype=bool)
+    first = np.searchsorted(right, probs - DRIFT_BOUND, side="left")
+    reachable = first < len(right)
+    return ~(
+        reachable & (left[np.minimum(first, len(left) - 1)] <= probs + DRIFT_BOUND)
+    )
+
+
+def _ts_style_raw(bundle: Bundle, frame: pd.DataFrame) -> np.ndarray:
+    """prob_raw as `predictTakeitScore` sums it: float64 logit, sigmoid, float32."""
+    leaves = bundle.model.apply(frame).astype(np.int64)
+    base = math.log(bundle.base_score / (1 - bundle.base_score))
+    logit = np.full(len(frame), base)
+    for tree, values in enumerate(bundle.leaf_values):
+        logit += values[leaves[:, tree]]
+    decay = np.exp(-np.abs(logit))
+    sigmoid = np.where(logit >= 0, 1 / (1 + decay), decay / (1 + decay))
+    return sigmoid.astype(np.float32)
+
+
+def _score(bundle: Bundle, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's prob_raw, and whether the row may go in the fixture (DRIFT_BOUND)."""
+    frame = pd.DataFrame(rows, columns=bundle.feature_cols)
+    raw = bundle.model.predict_proba(frame)[:, 1]
+    agree = _ts_style_raw(bundle, frame) == raw
+    return raw.astype(np.float64), _steady(bundle, raw) | agree
+
+
+def _steer(
+    bundle: Bundle,
+    space: _Space,
+    start: np.ndarray,
+    target: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, float, bool]:
+    """Mutate a row toward a `prob_raw` target and keep the closest usable one.
+
+    Stops within STEER_TOL of the target, or after STEER_ITERS rounds of
+    STEER_BATCH mutations. A row that fails DRIFT_BOUND ranks after every usable
+    one. Returns the row, its prob_raw and whether it is usable.
+    """
+
+    def cost(probs: np.ndarray, usable: np.ndarray) -> np.ndarray:
+        return np.abs(probs - target) + np.where(usable, 0.0, 1.0)
+
+    best = start
+    probs, usable = _score(bundle, start[None, :])
+    best_p, best_ok = float(probs[0]), bool(usable[0])
+    best_cost = float(cost(probs, usable)[0])
+    for _ in range(STEER_ITERS):
+        if best_cost <= STEER_TOL:
+            break
+        batch = np.stack([space.mutate(best, rng) for _ in range(STEER_BATCH)])
+        probs, usable = _score(bundle, batch)
+        costs = cost(probs, usable)
+        j = int(np.argmin(costs))
+        if costs[j] < best_cost:
+            best, best_p = batch[j], float(probs[j])
+            best_ok, best_cost = bool(usable[j]), float(costs[j])
+    return best, best_p, best_ok
+
+
+class _Pool:
+    """Candidate rows with their prob_raw. Only usable, untaken rows can be picked.
+
+    The sampled rows sit in one array. Steered rows go in a side list and are
+    joined to it once, by `matrix`, so that adding one does not copy the pool.
+    """
+
+    def __init__(self, bundle: Bundle, rows: np.ndarray) -> None:
+        self._sampled = rows
+        self._steered: list[np.ndarray] = []
+        self._matrix: np.ndarray | None = rows
+        self.probs, self.usable = _score(bundle, rows)
+        self.taken = np.zeros(len(rows), dtype=bool)
+        self.picks: list[int] = []
+
+    def row(self, i: int) -> np.ndarray:
+        n = len(self._sampled)
+        return self._sampled[i] if i < n else self._steered[i - n]
+
+    def matrix(self) -> np.ndarray:
+        """Every pool row, sampled then steered, in index order."""
+        if self._matrix is None:
+            self._matrix = np.vstack([self._sampled, *self._steered])
+        return self._matrix
+
+    def free(self) -> np.ndarray:
+        return self.usable & ~self.taken
+
+    def nearest(self, target: float) -> int:
+        gap = np.where(self.free(), np.abs(self.probs - target), np.inf)
+        return int(np.argmin(gap))
+
+    def add(self, row: np.ndarray, p: float, usable: bool, fallback: int) -> int:
+        """Add a steered row. Returns its index, or `fallback` if it is not usable."""
+        repeat = any(
+            np.array_equal(self.row(k), row, equal_nan=True) for k in self.picks
+        )
+        if not usable or repeat:
+            return fallback
+        self._steered.append(row)
+        self._matrix = None
+        self.probs = np.append(self.probs, p)
+        self.usable = np.append(self.usable, True)
+        self.taken = np.append(self.taken, False)
+        return len(self.probs) - 1
+
+    def take(self, i: int) -> None:
+        self.taken[i] = True
+        self.picks.append(i)
+
+
+def _evenly(items: list, count: int) -> list:
+    if len(items) <= count:
+        return items
+    return [
+        items[i]
+        for i in np.unique(np.linspace(0, len(items) - 1, count).round().astype(int))
+    ]
+
+
+def _targets(knots: np.ndarray) -> list[float]:
+    """prob_raw targets: an even spread of knots, then points across the range."""
+    by_value = np.linspace(knots[0], knots[-1], VALUE_TARGETS + 2)[1:-1]
+    return [float(k) for k in _evenly(list(knots), KNOT_TARGETS)] + [
+        float(v) for v in by_value
+    ]
+
+
+def _clip_targets(knots: np.ndarray) -> list[float]:
+    below = [float(knots[0] * f) for f in CLIP_FRACTIONS]
+    above = [float(1 - (1 - knots[-1]) * f) for f in CLIP_FRACTIONS]
+    return below + above
+
+
+def _riser_picks(bundle: Bundle, pool: _Pool) -> list[int]:
+    """One usable pool row inside each of RISER_TARGETS risers, spread evenly.
+
+    A riser is a segment with a positive slope. Only the risers that have a
+    usable row inside are candidates, since a row there is rare.
+    """
+    found = []
+    for left, right in zip(
+        bundle.seg_left[bundle.slopes > 0], bundle.seg_right[bundle.slopes > 0]
+    ):
+        inside = np.flatnonzero(
+            pool.free() & (pool.probs > left) & (pool.probs < right)
+        )
+        if len(inside):
+            middle = (left + right) / 2
+            found.append(int(inside[np.argmin(np.abs(pool.probs[inside] - middle))]))
+    return _evenly(found, RISER_TARGETS)
+
+
+def _requirements(rows: np.ndarray, space: _Space) -> list[np.ndarray]:
+    """Row masks that the picked rows must each include at least one of."""
+    masks: list[np.ndarray] = []
+    for members, can_be_none in space.categorical:
+        masks += [rows[:, c] == 1.0 for c in members]
+        if can_be_none:
+            masks.append(np.all(rows[:, members] == 0.0, axis=1))
+    for cols, _ in space.null_groups:
+        masks += [np.isnan(rows[:, cols[0]]), ~np.isnan(rows[:, cols[0]])]
+    return masks
+
+
+def _select(
+    bundle: Bundle,
+    space: _Space,
+    rows: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Pick the rows to keep from the pool, steering toward targets it misses.
+
+    First one row per target: an even spread of knots, extra points across the
+    probability range, and a few rows past each end of the knots. Then rows
+    inside the calibrator's risers. Then any row needed so every one-hot column
+    is active somewhere, every group has an all-zero row, and every null group
+    is both null and present somewhere.
+    """
+    pool = _Pool(bundle, rows)
+    for target in _targets(bundle.knots) + _clip_targets(bundle.knots):
+        i = pool.nearest(target)
+        if abs(pool.probs[i] - target) > STEER_TOL:
+            row, p, usable = _steer(bundle, space, pool.row(i), target, rng)
+            if abs(p - target) < abs(pool.probs[i] - target):
+                i = pool.add(row, p, usable, i)
+        pool.take(i)
+    for i in _riser_picks(bundle, pool):
+        pool.take(i)
+
+    for mask in _requirements(pool.matrix(), space):
+        if mask[pool.picks].any():
+            continue
+        free = np.flatnonzero(mask & pool.free())
+        if len(free) == 0:
+            raise ValueError(f"{bundle.alert_type}: no pool row meets a requirement")
+        pool.take(int(rng.choice(free)))
+    while len(pool.picks) < MIN_ROWS:
+        pool.take(int(rng.choice(np.flatnonzero(pool.free()))))
+    return pool.matrix()[pool.picks]
+
+
+def _coerce(value: float) -> float | None:
+    return None if not np.isfinite(value) else float(value)
+
+
+def _coverage(bundle: Bundle, raw: np.ndarray) -> dict[str, int]:
+    knots = bundle.knots.astype(np.float32)
+    raw = raw.astype(np.float32)
+    risers = bundle.slopes > 0
+    in_riser = [
+        bool(((raw > lo) & (raw < hi)).any())
+        for lo, hi in zip(bundle.seg_left[risers], bundle.seg_right[risers])
+    ]
+    near = [bool(np.abs(raw - k).min() <= NEAR_TOL) for k in knots]
     return {
+        "knots": len(knots),
+        "knots_near": sum(near),
+        "first_knot_near": int(near[0]),
+        "last_knot_near": int(near[-1]),
+        "risers": int(risers.sum()),
+        "risers_hit": sum(in_riser),
+        "clip_below": int((raw < knots[0]).sum()),
+        "clip_above": int((raw > knots[-1]).sum()),
+    }
+
+
+def _coverage_gaps(stats: dict[str, int]) -> list[str]:
+    """What the fixture lacks of the calibrator coverage no test can check.
+
+    These need the bundle, so only the generator sees them. Each is a hard
+    miss, not a thin spot: `main` writes the fixture, prints them and exits 1.
+    """
+    gaps = []
+    if not stats["first_knot_near"]:
+        gaps.append(f"no row within {NEAR_TOL} of the first knot")
+    if not stats["last_knot_near"]:
+        gaps.append(f"no row within {NEAR_TOL} of the last knot")
+    # KNOT_TARGETS knots get a target, so fewer than half of them near a row
+    # means the spread did not work.
+    if stats["knots_near"] < min(KNOT_TARGETS, stats["knots"]) // 2:
+        gaps.append(
+            f"only {stats['knots_near']} of {stats['knots']} knots have a row "
+            f"within {NEAR_TOL}"
+        )
+    if stats["clip_below"] == 0:
+        gaps.append("no row below the first knot")
+    if stats["clip_above"] == 0:
+        gaps.append("no row above the last knot")
+    if stats["risers_hit"] < min(RISER_TARGETS, stats["risers"]) // 2:
+        gaps.append(
+            f"only {stats['risers_hit']} of {stats['risers']} risers have a row"
+        )
+    return gaps
+
+
+def generate_one(alert_type: str, seed_index: int) -> tuple[dict, list[str]]:
+    """One alert type's fixture block and the coverage gaps it has."""
+    bundle = _load_bundle(alert_type)
+    groups = _one_hot_groups(bundle)
+    rng = np.random.default_rng([SEED, seed_index])
+    space = _Space(bundle, groups, NULL_GROUPS[alert_type])
+    chosen = _select(bundle, space, space.sample(POOL_SIZE, rng), rng)
+
+    # The expected values: the trained model, then the trained calibrator.
+    X = pd.DataFrame(chosen, columns=bundle.feature_cols)
+    raw = bundle.model.predict_proba(X)[:, 1]
+    cal = bundle.calibrator.transform(raw)
+
+    order = np.argsort(raw, kind="stable")
+    rows = [
+        {
+            "features": {
+                col: _coerce(chosen[i, j]) for j, col in enumerate(bundle.feature_cols)
+            },
+            "expected_prob_raw": float(raw[i]),
+            "expected_prob_calibrated": float(cal[i]),
+        }
+        for i in order
+    ]
+    stats = _coverage(bundle, raw)
+    print(
+        f"[parity-fixture] {alert_type}: {len(rows)} rows, knots with a row within "
+        f"{NEAR_TOL}: {stats['knots_near']}/{stats['knots']}, risers with a row "
+        f"inside: {stats['risers_hit']}/{stats['risers']}, clip rows below/above "
+        f"the knots: {stats['clip_below']}/{stats['clip_above']}"
+    )
+    gaps = _coverage_gaps(stats)
+    for gap in gaps:
+        print(f"[parity-fixture] WARNING {alert_type}: {gap}")
+    block = {
         "alert_type": alert_type,
-        "bundle_version": _bundle_version(alert_type),
+        "bundle_version": bundle.version,
         "n_rows": len(rows),
         "rows": rows,
     }
+    return block, [f"{alert_type}: {gap}" for gap in gaps]
 
 
-def _bundle_version(alert_type: str) -> str:
-    path = DATA_DIR / f"{alert_type}_classifier.json"
-    with open(path) as f:
-        return json.load(f)["version"]
+def main() -> int:
+    """Write the fixture. Returns 1 if it has a coverage gap, else 0.
 
-
-def main() -> None:
+    A gap still writes the fixture, so the file can be looked at, but the exit
+    status stops a script or a person from committing it unread.
+    """
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(SEED)
-    out = {
-        "lottery": generate_one("lottery", rng),
-        "silentboom": generate_one("silentboom", rng),
-    }
+    results = {at: generate_one(at, i) for i, at in enumerate(ALERT_TYPES)}
+    out = {at: block for at, (block, _) in results.items()}
     fixture_path = FIXTURE_DIR / "takeit_parity_fixture.json"
-    with open(fixture_path, "w") as f:
+    # LF on every platform, as .gitattributes stores *.json.
+    with open(fixture_path, "w", newline="\n") as f:
         json.dump(out, f, indent=2)
+        f.write("\n")
     for at, payload in out.items():
         print(
             f"[parity-fixture] {at}: n={payload['n_rows']} rows, "
             f"bundle_version={payload['bundle_version']} → {fixture_path}"
         )
+    gaps = [gap for _, found in results.values() for gap in found]
+    if gaps:
+        print(
+            f"[parity-fixture] {len(gaps)} coverage gap(s), fixture written anyway: "
+            + "; ".join(gaps),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -269,8 +269,11 @@ export const RULES = Object.freeze(
     },
     {
       pattern: 'ml/tests/fixtures/takeit_parity_fixture.json',
-      tests: ['api/__tests__/takeit-score.parity.test.ts'],
-      why: 'takeit-score.parity.test.ts scores its rows',
+      tests: [
+        'api/__tests__/takeit-parity-fixture-shape.test.ts',
+        'api/__tests__/takeit-score.parity.test.ts',
+      ],
+      why: 'takeit-score.parity.test.ts scores its rows, and takeit-parity-fixture-shape.test.ts checks their shape',
     },
     {
       pattern: 'ml/data/takeit/*',

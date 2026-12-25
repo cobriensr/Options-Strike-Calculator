@@ -4,11 +4,14 @@
  *
  * Spec: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
  *
- * Fixture: `ml/tests/fixtures/takeit_parity_fixture.json` — 50 real production
- * feature rows per alert type plus the Python model's raw + calibrated
- * predictions. Regenerate with
+ * Fixture: `ml/tests/fixtures/takeit_parity_fixture.json` — synthetic feature
+ * rows per alert type (made up, not real alerts) plus the Python model's raw +
+ * calibrated predictions. The rows sit on the model's split thresholds and near
+ * the calibrator's knots, and `takeit-parity-fixture-shape.test.ts` holds their
+ * row rules (it needs no bundle, so it runs in CI). Regenerate with
  * `ml/.venv/bin/python -m ml.src.takeit.generate_parity_fixture`
- * (`ml/.venv/Scripts/python` on Windows).
+ * (`ml/.venv/Scripts/python` on Windows), from the repo root, with the bundle in
+ * `ml/data/takeit/`.
  *
  * This is the gate that any future bundle-format change must survive.
  * If parity slips, suspect (in order): isotonic interpolation drift, NaN
@@ -28,12 +31,15 @@ import {
   predictTakeitScore,
 } from '../_lib/takeit-score.js';
 
-// Raw-prob parity is exact-fround-match across our 100 fixture rows.
+// Raw-prob parity is held to 1e-6. This scorer sums leaf values in float64 and
+// XGBoost sums them in float32, so prob_raw differs by a few float32 steps
+// (under 2e-7 on these rows).
 // Calibrated parity is gated looser because the isotonic slope can amplify
-// a single 1-ULP drift in the float32 prob_raw input (which depends on the
-// platform's float64-vs-float32 sigmoid rounding) into a ~3e-6 output diff.
-// 1e-5 still flags any meaningful algorithmic divergence; a 0.001% probability
-// drift is well below any trading-decision threshold.
+// that drift into a larger output diff: a riser with a slope of 6000 turns
+// 2e-7 into 1e-3. The generator keeps a row only where the drift cannot reach
+// a steep riser or the two sums agree exactly, so 1e-5 holds here and still
+// flags any meaningful algorithmic divergence; a 0.001% probability drift is
+// well below any trading-decision threshold.
 const PARITY_TOLERANCE_RAW = 1e-6;
 const PARITY_TOLERANCE_CAL = 1e-5;
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -137,6 +143,18 @@ describe('takeit-score TS↔Python parity', () => {
 
       it('bundle version matches fixture version', () => {
         expect(block.bundle_version).toBe(bundle.version);
+      });
+
+      // featuresFromRow reads an absent key as null, and the model routes a
+      // null down its default branch, so a row that lost a column would still
+      // score without an error. Hold every row to the bundle's exact columns.
+      it('every fixture row carries exactly the bundle feature_cols, in order', () => {
+        for (let i = 0; i < block.rows.length; i++) {
+          expect(
+            Object.keys(block.rows[i]!.features),
+            `row ${i} feature keys`,
+          ).toEqual(bundle.feature_cols);
+        }
       });
 
       it(`raw prob matches Python within ${PARITY_TOLERANCE_RAW} for all ${block.n_rows} rows`, () => {
