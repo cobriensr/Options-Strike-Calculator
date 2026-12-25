@@ -23,7 +23,7 @@ from spread_regime_report_fixtures import (
     write_study,
 )
 
-from research_ledger import constants
+from research_ledger import constants, ledger
 from research_ledger.store import LedgerError
 from src.spread_regime import (
     features,
@@ -239,6 +239,32 @@ def test_a_failure_inside_the_study_is_recorded_and_still_raised(
         "message": "the analysis broke",
     }
     assert finish["attachments"] == []
+
+
+def test_an_attachment_the_ledger_refuses_leaves_the_run_with_no_metrics(
+    tmp_path, monkeypatch, ledger_store
+):
+    data = tmp_path / "data"
+    write_study(data)
+    monkeypatch.setattr(report_plots, "PLOT_DIR", tmp_path / "plots")
+    kept: list[Path] = []
+
+    def keep_two_then_refuse(self, path, *args, **kwargs):
+        if len(kept) == 2:
+            raise LedgerError("attachment refused")
+        kept.append(path)
+
+    monkeypatch.setattr(ledger.Run, "attach", keep_two_then_refuse)
+    out = tmp_path / "out"
+    with pytest.raises(LedgerError, match="attachment refused"):
+        report.main(["run", "--data-dir", str(data), "--out-dir", str(out)])
+    # The run got as far as attaching, so the headline figures are not recorded before
+    # the files they describe are all kept.
+    assert len(kept) == 2
+    [(_, finish)] = recorded_runs(ledger_store)
+    assert finish["status"] == "error"
+    assert finish["error"] == {"type": "LedgerError", "message": "attachment refused"}
+    assert finish["metrics"] == {}
 
 
 @pytest.mark.parametrize(

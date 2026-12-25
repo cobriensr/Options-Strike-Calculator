@@ -347,11 +347,11 @@ def run(data_dir: Path, out_dir: Path, record: Run) -> int:
     plots = write_plots(analysis)
     write_day_curve(analysis, curve)
     _log(f"wrote {curve} (local only: never add it to git)")
-    # The summary figures are what the report prints, so a run that refused above
-    # records none.
-    record.metrics(summary_metrics(analysis))
     for written in (tracked, companion, curve, *plots):
         record.attach(written)
+    # The summary figures are what the report prints, recorded once every file is kept, so
+    # a run that refused above, or failed to keep one, records none.
+    record.metrics(summary_metrics(analysis))
     for line in summary_lines(analysis):
         _log(line)
     return 0
