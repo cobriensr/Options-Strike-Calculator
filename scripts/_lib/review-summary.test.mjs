@@ -37,15 +37,19 @@
  * fail-app-plan-scripts-test are logs of an `app [vitest+scripts-vitest]` plan,
  * whose chain runs `gate-select` for each Vitest config. They were made by
  * hand, in the shape of the real logs and of a `gate-select` run measured over
- * the repo, and then checked against two timed app gates of 2026-12-24.
- * pass-app-plan takes the plan line, both count lines and both totals of the
- * first (one `api/_lib` module and its test changed), and so does the app run
- * of fail-app-plan-scripts-test. pass-app-plan-floor-skipped-tests-ran takes
- * those of the second (only `src/App.tsx` changed): tests were selected and ran,
- * the coverage set was empty, so no coverage report was printed and the floor
- * was skipped. pass-app-plan-floor-skipped is the case where nothing was
- * selected. The stderr-first one is fail-app-plan-unreached with its last two
- * lines swapped, as a log that merges the two streams may print them.
+ * the repo. Two timed app gates of 2026-12-24 then gave two of them real
+ * numbers. pass-app-plan takes the plan line, both count lines and both totals
+ * of the first (one `api/_lib` module and its test changed); the app run of
+ * fail-app-plan-scripts-test takes only that gate's app count line and app
+ * totals, and keeps its own plan line and scripts run.
+ * pass-app-plan-floor-skipped-tests-ran takes the plan line, both count lines
+ * and both totals of the second (only `src/App.tsx` changed): tests were
+ * selected and ran, the coverage set was empty, so no coverage report was
+ * printed and the floor was skipped. pass-app-plan-floor-skipped is the case
+ * where nothing was selected, and stays hand-made, like the unreached and
+ * rule-unmatched ones. The stderr-first one is fail-app-plan-unreached with
+ * its last two lines swapped, as a log that merges the two streams may print
+ * them.
  *
  * The vitest sections of those logs are full of pino JSON lines
  * (`{"level":"error",...}`) from tests that exercise error paths on purpose.
@@ -1529,7 +1533,7 @@ describe('a plan that leaves stages out', () => {
   });
 });
 
-describe('an app plan (hand-made logs, one gate-select run per Vitest config)', () => {
+describe('an app plan (two logs carry the counts of real gates, the rest are hand-made; one gate-select run per Vitest config)', () => {
   // Zones only move forward, so the count line `gate-select` prints at the top
   // of its run opens the `vitest` zone, and the second one, after the scripts
   // marker, stays in the scripts zone. Each is the note of its zone's stage.
