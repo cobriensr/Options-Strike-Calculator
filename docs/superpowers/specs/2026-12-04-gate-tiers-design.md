@@ -456,7 +456,7 @@ Every open question is settled. The owner approved the spec with these answers.
   - Deploy Gate 14:43:57–14:44:09 (12 s), `deploy-gate: pass (app success, e2e success)`.
   - Vercel, before the Deployment Check was set, built 14:17:31 and finished at 14:27:36.
   - So from push to gate pass took about 27 min, against about 10 min from push to Vercel ready. While E2E stays in the gate, the hold adds about 17 min to each deploy.
-- **Vercel Deployment Check:** on, confirmed by the owner on 2026-12-23 (the date it was set wasn't recorded). The first push Vercel builds after that is timed below (pending).
+- **Vercel Deployment Check:** on, confirmed by the owner on 2026-12-23 (the date it was set wasn't recorded). The first push Vercel builds after that is timed under Phase 3 below: the Deploy Gate passed before the build finished, so the hold is still unobserved.
 
 ### Phase 1 (pushed 2026-12-04 16:07 CT, `708065aee..35beec5d2`)
 
@@ -499,3 +499,39 @@ The worktree was at HEAD `3d82daeb9` (origin/main `e497ebf82` plus the revised p
 - **Box: not quiet, by the owner's choice** (2026-12-23, "Measure under load now"). CPU read 76% before the app walk and 94% before the scripts walk. Other sessions' gates and `ml` pytest runs were going (5, then 7, such processes), along with the owner's game client and the VS Code TypeScript servers. Load can only slow a walk, so both are under 60 s on an idle box too.
 - The scripts walk's 15 files match the static import scan from pre-flight, which found 15 scripts tests reaching `max-pain.ts`.
 - The two walks together came to about 21 s, the cost an `app` gate pays for selection before any test runs.
+
+### Phase 3 (pushed 2026-12-24 15:41 CT, `df9d649ca..08d8dca21`)
+
+- **Before the push.** The branch was rebased onto `origin/main` (89 commits newer, no conflicts). The first full gate on the rebased branch failed under load: four timing-bound tests in three files this branch doesn't touch (two scale tests over their limits, a 15 s CLI timeout and the case after it). Its scripts stage took 1,415 s against 560 s before the rebase, while another session's `ml` pytest held about 5 cores. The re-run, started when that pytest exited, passed (app 913 files, 32,893 tests; scripts 168 files, 10,619 tests). The four upstream commits that landed during it touched only Python research-ledger files, so the branch was rebased over them and pushed without a third gate (owner rule: a disjoint rebase after a green gate may push).
+- **First CI run (`51671933792`, `08d8dca21`, all green).** Times are CT.
+  - Push 15:41:23.
+  - App test shards done by 15:45:47, Scripts Tests 15:46:54, App Checks 15:47:01.
+  - App Quality Gate 15:47:07–15:48:36; Deploy Gate 15:48:42–15:48:55.
+  - E2E, Sidecar, uw-stream and nightly skipped (their paths unchanged). Railway: all three services "No deployment needed".
+- **Vercel with the Deployment Check on (the record Task 0.2, Step 3 never made).** Deployment `dpl_4zndjh1a9vehJcmGxJPpotERiJvL`: created 15:41:24, build completed 15:54:00 (Vercel logs "Build Completed … [12m]"), production ready and aliased 15:54:19.
+  - The Deploy Gate passed about 5 min before the build finished, so the hold had nothing to hold. The push before it (`35e93a18d`) ran the same way: Deploy Gate 06:19:21, build done 06:23:57.
+  - With E2E skipped on a push that changes no E2E path, CI (about 7.5 min to the Deploy Gate) now beats Vercel's build (about 12 min). A green push never shows the hold.
+  - The last red CI run on `main` (`71f26563e`, 2026-12-23) failed outside the Deploy Gate. So the hold is still unobserved: only a push whose Deploy Gate fails, or outlasts the build, will show it.
+- **Probes (Task 3.4, 2026-12-24).** One comment line each, edited back afterward, tree clean. Every log line was time-stamped, so the time below runs from the plan line (the lock taken) to `sealed`. Each probe first waited 20 to 30 min for the lock behind other sessions' gates; that wait is left out.
+
+  | Probe | Plan line | Wall | Target | Result |
+  | --- | --- | --- | --- | --- |
+  | `api/_lib/max-pain.ts` and its test (16:31:08 CT) | `plan app [vitest+scripts-vitest], 2 changed files since origin/main` | 89 s | 5 min or less | Met |
+  | `src/App.tsx` only (16:54:14 CT) | `plan app [vitest+scripts-vitest], 1 changed files since origin/main` | 66 s | none set | — |
+
+  - **`max-pain.ts`.** Type-check, ESLint, Prettier, vite build and the build-output check took 31 s on warm caches. App: `gate-select: 13 of 914 test files selected (11 by import graph, 2 by rule); coverage on 1 changed files`, 1,356 tests, floor OK, 17 s. Scripts: `24 of 168 test files selected (15 by import graph, 9 by rule)`, 2,462 tests, 39 s, the largest stage.
+  - **`App.tsx`.** App: `9 of 914 test files selected (1 by import graph, 8 by rule); coverage on 0 changed files`, 374 tests, then `coverage floor: skipped (no changed coverage-included files)`. Scripts: `5 of 168 test files selected (0 by import graph, 5 by rule)`, 265 tests, 18 s.
+  - **Box.** Not quiet, by the same choice as Task 3.0. Load read 60% before and 50% after the first probe, 62% and 46% for the second. The gate lock kept other gates from running beside either probe; the load was the owner's game client and other sessions' own test runs.
+- **Fixtures against the real logs.** `summarizeReviewLog` on both real logs, with the time stamps stripped, gives the same ten summary lines and verdicts as the hand-made fixtures; only the counts differed. `b7cebff7a` gave `pass-app-plan.txt` the `max-pain.ts` gate's counts and added `pass-app-plan-floor-skipped-tests-ran.txt` for the `App.tsx` case (tests ran, then the floor was skipped), which no fixture covered. `pass-app-plan-floor-skipped.txt` stays as the case where nothing is selected.
+- **The reader guard's findings (Task 3.1).** It walked 1,076 test files and found 71 that read repo files: 48 covered by `RULES`, 4 by `READS_ONLY_TEMP` and 19 by `READS_ONLY_COVERED`. Six were missing from this spec's table and got rows:
+  - `api/__tests__/cron-jobs.test.ts` and `crontab.test.ts`, which read `vercel.json`;
+  - `api/__tests__/net-flow-labels.test.ts`, which reads `net-flow-label-grid.json`;
+  - `scripts/_lib/import-cycles.test.mjs`, which reads every non-test `.ts` and `.tsx` file under `api/` and `src/`;
+  - `scripts/_lib/test-environment-lines.test.mjs`, which reads every `api/` test file;
+  - `scripts/_lib/eslint-xlsx-guard.test.mjs`, which lints three real export files.
+- **gate-select (Task 3.2).** It loads picomatch and tinyglobby through Vitest's own dependency tree and adds no direct dependency. tinyglobby supplies `escapePath`, so a changed path with `(` or `{` in it matches the glob coverage-v8 runs; Vitest declares `^0.2.15`, resolved 0.2.17. Measured:
+  - the real scripts config, one changed `coverage-floor.mjs`: 2 of 164 files, 133 tests, 5.4 s;
+  - from the last output to exit, 0.06 s (scripts) and 0.11 s (app: `max-pain.ts`, 11 of 914, 17.2 s), so no open handle keeps the process alive;
+  - `gate-select.cli.test.mjs` runs 92 s in the spawn project, 7th of the 37 spawn tests then listed, so it was not split.
+- **Spawned scripts (final review).** A script that a spawn test runs can reach app code the test never imports: `greek-nope-backfill.cli.test.mjs` runs three backfill scripts that import `api/_lib/bulk-upsert.ts`. A `RULES` row now maps that file to the test. `scripts/_lib/spawn-closure-guard.test.mjs`, which the `src/**` and `api/**` rows select, follows every spawn test's scripts and fails on an app file reached that way that no row names. This was the only such case among the 39 spawn tests at the time (2 in `SPAWN_TEST_FILES`, 37 in `SCRIPTS_SPAWN_TEST_FILES`; the lists have grown since).
+- **Flaky under load.** Three scripts tests fail when the box is busy, as in the first rebased gate above: the scale tests in `index-candle-classify.test.ts` and `index-candle-h2.test.ts`, and the first case of `flow-sign-repair-cli.test.ts`, whose timeout leaves the next case reading a cleared `process.exitCode` (that mechanism unverified). They are outside this spec; a fix was suggested as its own session.
