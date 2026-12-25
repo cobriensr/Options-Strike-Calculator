@@ -1521,78 +1521,79 @@ describe('POST /api/ml/analyze-plots', () => {
       expect(Sentry.captureException).toHaveBeenCalledTimes(1);
       expect(Sentry.captureException).toHaveBeenCalledWith('blob exploded');
     });
+  });
 
-    // Two listed plots: the first is analyzed and stored, the second fails at
-    // its own step. The run goes on, the failure is named in `failed`, the
-    // failed plot is left out of `analyzed` and the done lines, and the error
-    // reaches Sentry and the log.
-    describe('a second plot that fails after the first was stored', () => {
-      const TWO_PLOTS = {
-        blobs: [
-          makeBlobEntry('ml-plots/latest/correlations.png'),
-          makeBlobEntry('ml-plots/latest/timeline.png'),
-        ],
-      };
+  // ── Two plots: the second fails after the first was stored ─
+  // Two listed plots: the first is analyzed and stored, the second fails at
+  // its own step. The run goes on, the failure is named in `failed`, the
+  // failed plot is left out of `analyzed` and the done lines, and the error
+  // reaches Sentry and the log.
+  describe('a second plot that fails after the first was stored', () => {
+    const TWO_PLOTS = {
+      blobs: [
+        makeBlobEntry('ml-plots/latest/correlations.png'),
+        makeBlobEntry('ml-plots/latest/timeline.png'),
+      ],
+    };
 
-      function expectSecondPlotFailed(
-        res: ReturnType<typeof mockResponse>,
-        error: Error,
-      ) {
-        const chunks = ndjson(res);
-        expect(chunks.at(-1)).toMatchObject({
-          analyzed: 1,
-          failed: [error.message],
+    function expectSecondPlotFailed(
+      res: ReturnType<typeof mockResponse>,
+      error: Error,
+    ) {
+      const chunks = ndjson(res);
+      expect(chunks.at(-1)).toMatchObject({
+        analyzed: 1,
+        failed: [error.message],
+      });
+      expect(
+        chunks.filter((c) => c.status === 'done').map((c) => c.plot),
+      ).toEqual(['correlations']);
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureException).toHaveBeenCalledWith(error);
+      expect(logger.error).toHaveBeenCalledWith(
+        { err: error },
+        'Plot analysis failed',
+      );
+    }
+
+    it('records a rejected upsert as a failed plot, and reports it', async () => {
+      const dbError = new Error('connection lost');
+      mockList.mockResolvedValueOnce(TWO_PLOTS);
+      mockDbFn
+        .mockResolvedValueOnce([]) // the findings read
+        .mockResolvedValueOnce([]) // correlations' upsert
+        .mockRejectedValueOnce(dbError); // timeline's upsert
+      mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      mockStream.mockImplementation(() =>
+        mockStreamReturn(makeFinalMessage('{"a":1}')),
+      );
+      const res = mockResponse();
+
+      await handler(makeAuthRequest(), res);
+
+      // Both plots reached the upsert; only one of them was stored.
+      expect(mockDbFn).toHaveBeenCalledTimes(3);
+      expectSecondPlotFailed(res, dbError);
+    });
+
+    it('records a rejected Claude call as a failed plot, writes nothing for it and reports it', async () => {
+      const claudeError = new Error('upstream 529');
+      mockList.mockResolvedValueOnce(TWO_PLOTS);
+      mockDbFn.mockResolvedValueOnce([]).mockResolvedValue([]);
+      mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      mockStream
+        .mockReturnValueOnce(mockStreamReturn(makeFinalMessage('{"a":1}')))
+        .mockReturnValueOnce({
+          finalMessage: vi.fn().mockRejectedValue(claudeError),
         });
-        expect(
-          chunks.filter((c) => c.status === 'done').map((c) => c.plot),
-        ).toEqual(['correlations']);
-        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-        expect(Sentry.captureException).toHaveBeenCalledWith(error);
-        expect(logger.error).toHaveBeenCalledWith(
-          { err: error },
-          'Plot analysis failed',
-        );
-      }
+      const res = mockResponse();
 
-      it('records a rejected upsert as a failed plot, and reports it', async () => {
-        const dbError = new Error('connection lost');
-        mockList.mockResolvedValueOnce(TWO_PLOTS);
-        mockDbFn
-          .mockResolvedValueOnce([]) // the findings read
-          .mockResolvedValueOnce([]) // correlations' upsert
-          .mockRejectedValueOnce(dbError); // timeline's upsert
-        mockBlobGet.mockImplementation(async () => makeBlobGetResult());
-        mockStream.mockImplementation(() =>
-          mockStreamReturn(makeFinalMessage('{"a":1}')),
-        );
-        const res = mockResponse();
+      await handler(makeAuthRequest(), res);
 
-        await handler(makeAuthRequest(), res);
-
-        // Both plots reached the upsert; only one of them was stored.
-        expect(mockDbFn).toHaveBeenCalledTimes(3);
-        expectSecondPlotFailed(res, dbError);
-      });
-
-      it('records a rejected Claude call as a failed plot, writes nothing for it and reports it', async () => {
-        const claudeError = new Error('upstream 529');
-        mockList.mockResolvedValueOnce(TWO_PLOTS);
-        mockDbFn.mockResolvedValueOnce([]).mockResolvedValue([]);
-        mockBlobGet.mockImplementation(async () => makeBlobGetResult());
-        mockStream
-          .mockReturnValueOnce(mockStreamReturn(makeFinalMessage('{"a":1}')))
-          .mockReturnValueOnce({
-            finalMessage: vi.fn().mockRejectedValue(claudeError),
-          });
-        const res = mockResponse();
-
-        await handler(makeAuthRequest(), res);
-
-        expect(mockStream).toHaveBeenCalledTimes(2);
-        // The findings read and the first plot's upsert; nothing for the second.
-        expect(mockDbFn).toHaveBeenCalledTimes(2);
-        expectSecondPlotFailed(res, claudeError);
-      });
+      expect(mockStream).toHaveBeenCalledTimes(2);
+      // The findings read and the first plot's upsert; nothing for the second.
+      expect(mockDbFn).toHaveBeenCalledTimes(2);
+      expectSecondPlotFailed(res, claudeError);
     });
   });
 
