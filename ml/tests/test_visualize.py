@@ -244,6 +244,27 @@ class TestPlotStationarity:
         # window = min(10, 5 // 3) = 1, which is < 3, so it returns early
         assert not (tmp_path / "stationarity.png").exists()
 
+    def test_leaves_no_figure_open_when_it_skips_for_too_few_rows(self):
+        """The early return must not strand the figure it would have drawn on."""
+        from visualize import plot_stationarity
+
+        plt.close("all")
+        before = len(plt.get_fignums())
+
+        assert plot_stationarity(_make_viz_df(5)) is None
+
+        assert len(plt.get_fignums()) == before
+
+    def test_leaves_no_figure_open_when_it_skips_for_too_few_features(self):
+        from visualize import plot_stationarity
+
+        plt.close("all")
+        before = len(plt.get_fignums())
+
+        assert plot_stationarity(_make_viz_df(20)[["vix"]]) is None
+
+        assert len(plt.get_fignums()) == before
+
 
 # ── End-of-day labels ─────────────────────────────────────────
 

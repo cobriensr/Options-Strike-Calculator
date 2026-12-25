@@ -868,14 +868,16 @@ def plot_stationarity(df: pd.DataFrame) -> Path | None:
     if len(available) < 2:
         return None
 
+    # Decided before the figure exists: a window too short to plot returns here with
+    # nothing open to close.
+    window = min(10, len(df) // 3)
+    if window < 3:
+        return None
+
     n_panels = len(available)
     fig, axes = plt.subplots(n_panels, 1, figsize=(14, 3 * n_panels), sharex=True)
     if n_panels == 1:
         axes = [axes]
-
-    window = min(10, len(df) // 3)
-    if window < 3:
-        return None
 
     for ax, (col, (label, color)) in zip(axes, available.items()):
         vals = df[col].dropna().astype(float)
