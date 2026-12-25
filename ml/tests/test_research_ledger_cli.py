@@ -498,8 +498,10 @@ def seed_run(
         body = finish if isinstance(finish, bytes) else canonical(finish)
         fake.seed(run_key(study, run_id, "finish.json"), body)
     for number in range(notes):
+        # A note's name is a run id's shape: what `note` writes (`mint_run_id`).
+        note_id = run_id_at(at + timedelta(seconds=number + 1), "aaaaaaaa")
         fake.seed(
-            run_key(study, run_id, f"notes/{number:02d}-aaaaaaaa.json"),
+            run_key(study, run_id, f"notes/{note_id}.json"),
             canonical({"schema": constants.SCHEMA_VERSION, "text": "made up"}),
         )
     return run_id
@@ -900,6 +902,18 @@ LOOSE = f"{constants.RUNS_PREFIX}loose.json"
 STRAY_AT = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
 
 
+def stray_line(count: int, prefix: str = constants.RUNS_PREFIX) -> str:
+    """The one stderr line `list` prints for objects that belong to no run: the
+    count and what it can and cannot see, and never a key."""
+    return (
+        f"research-ledger: {count} object(s) under {prefix} belong to no run: a run "
+        "folder with no start.json, or a key the helper never writes. That is "
+        "tampering or a bug; look in the bucket (the keys are not shown). list "
+        "checks key names only: a forgery under a name the helper does write is for "
+        "the later audit, and a key outside runs/ is out of scope until plans/ exists"
+    )
+
+
 def orphan_keys(study: str = STUDY) -> list[str]:
     """Three objects of one run folder that has no start.json."""
     folder = f"{constants.RUNS_PREFIX}{study}/{run_id_at(STRAY_AT)}/"
@@ -938,11 +952,7 @@ def test_list_counts_the_objects_that_belong_to_no_run_and_exits_1(
     # Every run line first, then one line that gives the count and no key text.
     assert code == 1
     assert lines == [REAL_LINE.format(run_id=real)]
-    assert err.splitlines() == [
-        f"research-ledger: 6 object(s) under {constants.RUNS_PREFIX} belong to no "
-        "run: a run folder with no start.json, or a key the helper never writes. "
-        "That is tampering or a bug; look in the bucket (the keys are not shown)"
-    ]
+    assert err.splitlines() == [stray_line(6)]
     for hidden in ("loose", "Bad_Study", "not-a-run-id", run_id_at(STRAY_AT)):
         assert hidden not in err
 
@@ -997,11 +1007,115 @@ def test_list_counts_a_key_with_an_underscore_segment_that_is_not_a_canary(
     code, lines, err = run(capsys, "list")
 
     assert (code, lines) == (1, [])
-    assert err.splitlines() == [
-        f"research-ledger: 1 object(s) under {constants.RUNS_PREFIX} belong to no "
-        "run: a run folder with no start.json, or a key the helper never writes. "
-        "That is tampering or a bug; look in the bucket (the keys are not shown)"
-    ]
+    assert err.splitlines() == [stray_line(1)]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "finish.json.bak",
+        "forged-report.md",
+        "start.json2",
+        "files2/x.md",
+        "files/a/b.md",
+        "files/.hidden",
+        "files/two words.md",
+        "files/",
+        "notes/not-a-run-id.json",
+        "notes/00-aaaaaaaa.json",
+        "notes/{note_id}.txt",
+        "notes/{note_id}.json.bak",
+        "notes/sub/{note_id}.json",
+        "notes2/{note_id}.json",
+    ],
+)
+def test_list_counts_a_name_the_helper_never_writes_beside_a_real_start(
+    fake, monkeypatch, capsys, name
+):
+    """A run folder with a start.json still holds only the helper's own names."""
+    real = seed_run(fake, STUDY, SEEN, status="ok", notes=1)
+    note_id = run_id_at(STRAY_AT, "bbbbbbbb")
+    fake.seed(run_key(STUDY, real, name.format(note_id=note_id)), b"{}")
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert code == 1
+    assert lines == [REAL_LINE.format(run_id=real).replace("notes=0", "notes=1")]
+    assert err.splitlines() == [stray_line(1)]
+    assert name.split("/")[0] not in err  # no key text
+
+
+def test_list_counts_every_name_the_helper_never_writes_in_one_run_folder(
+    fake, monkeypatch, capsys
+):
+    real = seed_run(fake, STUDY, SEEN, status="ok")
+    for name in ("finish.json.bak", "files2/x.md", "notes/bad.json"):
+        fake.seed(run_key(STUDY, real, name), b"{}")
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert code == 1
+    assert len(lines) == 1
+    assert err.splitlines() == [stray_line(3)]
+
+
+def test_list_does_not_count_the_helpers_own_names(fake, monkeypatch, capsys):
+    """A real run has a start, a finish, files under a plain name and notes under a
+    run id's shape: `daily.parquet` is a file name like any other."""
+    real = seed_run(fake, STUDY, SEEN, status="ok", notes=2)
+    for name in ("daily.parquet", "report.md", "a=1+b-2_c.csv", "R2.final.txt"):
+        fake.seed(run_key(STUDY, real, f"files/{name}"), b"x")
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert (code, err) == (0, "")
+    assert lines == [REAL_LINE.format(run_id=real).replace("notes=0", "notes=2")]
+
+
+def test_list_does_not_count_twice_a_name_in_a_folder_with_no_start(
+    fake, monkeypatch, capsys
+):
+    """A folder without start.json already counts all its objects, valid names too."""
+    seed_objects(fake, *orphan_keys())
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, _, err = run(capsys, "list")
+
+    assert (code, err.splitlines()) == (1, [stray_line(3)])
+
+
+def test_list_counts_a_stray_name_whatever_since_hides(fake, monkeypatch, capsys):
+    """`--since` hides a run's line, never an object that does not belong."""
+    real = seed_run(fake, STUDY, SEEN, status="ok")
+    fake.seed(run_key(STUDY, real, "finish.json.bak"), b"{}")
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list", "--since", "2030-01-01")
+
+    assert (code, lines) == (1, [])
+    assert err.splitlines() == [stray_line(1)]
+
+
+def test_list_does_not_forge_check_a_name_that_fits_the_grammar(
+    fake, monkeypatch, capsys
+):
+    """Ruled out of scope: `list` reads key names only. A `files/<plain name>` that
+    finish.json does not list, and a `notes/<run id>.json` the CLI never wrote, are
+    for the later audit."""
+    real = seed_run(fake, STUDY, SEEN, status="ok")
+    fake.seed(run_key(STUDY, real, "files/forged.md"), b"{}")
+    fake.seed(
+        run_key(STUDY, real, f"notes/{run_id_at(STRAY_AT, 'cccccccc')}.json"), b"{}"
+    )
+    set_clock(monkeypatch, STRAY_AT)
+
+    code, lines, err = run(capsys, "list")
+
+    assert (code, err) == (0, "")
+    assert lines == [REAL_LINE.format(run_id=real).replace("notes=0", "notes=1")]
 
 
 def test_list_counts_only_the_objects_under_the_study_it_was_given(

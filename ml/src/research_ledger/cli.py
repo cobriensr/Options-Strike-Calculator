@@ -25,6 +25,15 @@ no other run. The message about stray objects gives their count and never a key,
 since a forged key could hold anything. Only the three lock canaries are left out
 of the listing, so a forged key, even one that looks like a canary, is counted.
 
+What the helper writes inside `runs/{study}/{run_id}/` is `start.json`,
+`finish.json`, `files/{name}` (a name `attach` takes, or `daily.parquet`) and
+`notes/{run id shaped}.json`; any other key there is counted, a run folder with a
+start.json included. That is a check of key names only. A forgery that fits a
+name the helper writes (a `files/` name finish.json does not list, a note the
+CLI did not write) is not flagged: the spec leaves it to Plan 3's audit, which
+detects it and does not prevent it. A key outside `runs/` is out of scope until
+Plan 2 adds `plans/`.
+
 Every argument is checked before the store is opened, so a usage error (exit 2)
 reads and writes nothing. `list` reads the clock only through `_now`, so a test
 can set it. Times shown are America/Chicago; records store UTC. The one record
@@ -229,6 +238,32 @@ class _Seen:
     finished: bool = False
     notes: int = 0
     objects: int = 0  # every object of the run folder, whatever its name
+    strays: int = 0  # the objects whose name the helper never writes
+
+
+def _helpers_own(name: str) -> bool:
+    """Whether `name`, under `runs/{study}/{run_id}/`, is one the helper writes.
+
+    `start.json`, `finish.json`, `files/{name}` with a name `attach` takes (or
+    the daily file's) and `notes/{id}.json` with an id of a run id's shape. It is
+    the key's grammar only: a forgery that fits it (a `files/` name finish.json
+    does not list, a note the CLI did not write) passes here, and is for the
+    later audit to find.
+    """
+    if name in ("start.json", "finish.json"):
+        return True
+    folder, _, leaf = name.partition("/")
+    if folder == "files":
+        return (
+            leaf == constants.DAILY_NAME
+            or constants.ATTACHMENT_NAME_RE.fullmatch(leaf) is not None
+        )
+    if folder == "notes":
+        return (
+            leaf.endswith(".json")
+            and constants.RUN_ID_RE.fullmatch(leaf.removesuffix(".json")) is not None
+        )
+    return False
 
 
 def _run_parts(key: str) -> tuple[str, str, str] | None:
@@ -269,7 +304,9 @@ def _seen_runs(
         run_study, run_id, name = parts
         seen = found.setdefault((run_study, run_id), _Seen(run_study, run_id))
         seen.objects += 1
-        if name == "start.json":
+        if not _helpers_own(name):
+            seen.strays += 1  # not a note, whatever its folder says
+        elif name == "start.json":
             seen.started = info.last_modified
         elif name == "finish.json":
             seen.finished = True
@@ -360,9 +397,10 @@ def _list(args: argparse.Namespace) -> int:
     reads up to two records per run, and `--study` and `--since` bound the reads.
 
     An object that belongs to no run (a loose key, a folder that is not a study
-    and a run id, a run folder with no start.json) is counted, in the listed
-    prefix only; `--since` cannot place it, so it never hides one. After every
-    line, one stderr line gives the count, and the exit is 1.
+    and a run id, a run folder with no start.json, or a name in a run folder that
+    the helper never writes: `_helpers_own`) is counted, in the listed prefix
+    only; `--since` never hides one. After every line, one stderr line gives the
+    count, and the exit is 1.
     """
     ledger_store = store.open_store()
     now = _now()
@@ -373,7 +411,11 @@ def _list(args: argparse.Namespace) -> int:
         else f"{constants.RUNS_PREFIX}{args.study}/"
     )
     found, loose = _seen_runs(ledger_store, prefix)
-    stray = loose + sum(seen.objects for seen in found.values() if seen.started is None)
+    # A folder with no start.json counts every object it holds; one with a start
+    # counts only the names the helper never writes, so nothing is counted twice.
+    stray = loose + sum(
+        seen.objects if seen.started is None else seen.strays for seen in found.values()
+    )
     shown: list[tuple[datetime, _Seen]] = []
     for seen in found.values():
         if seen.started is None:
@@ -423,7 +465,10 @@ def _list(args: argparse.Namespace) -> int:
         print(
             f"research-ledger: {stray} object(s) under {prefix} belong to no run: "
             "a run folder with no start.json, or a key the helper never writes. "
-            "That is tampering or a bug; look in the bucket (the keys are not shown)",
+            "That is tampering or a bug; look in the bucket (the keys are not shown). "
+            "list checks key names only: a forgery under a name the helper does "
+            "write is for the later audit, and a key outside runs/ is out of scope "
+            "until plans/ exists",
             file=sys.stderr,
         )
     return 1 if unreadable or stray else 0
