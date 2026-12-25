@@ -402,29 +402,29 @@ function failStoredRead(source: string, date: string, err: unknown): void {
 const blip = () => new TransientDbError(new Error('fetch failed'));
 
 /**
- * `source`'s check on `date` trips: a 26,700,000.00 net call premium in REST
- * and the websocket, and its first stored label 476,000.00 short of it, so the
+ * `source`'s check on `date` trips: a 32,000,000.00 net call premium in REST
+ * and the websocket, and its first stored label 410,000.00 short of it, so the
  * decision is no inserts and one update. Returns that stored label, the row the
  * write must be given. Layers over whatever reads are already set.
  */
 function primeTrip(source: Source, date: string): StoredLabel {
   const ticker = TICKER_OF[source];
   const big = { ...restTick(date, healthyIso(date)) };
-  big.net_call_premium = '26700000.00';
+  big.net_call_premium = '32000000.00';
   answerByTicker(date, { [ticker]: [big] }, [restTick(date, healthyIso(date))]);
   const baseWs = mockReadWs.getMockImplementation() ?? primedWsRead;
   mockReadWs.mockImplementation(
     async (list: readonly string[], startIso: string, endIso: string) =>
       list.join() === ticker && startIso === netFlowSessionStartIso(date)
-        ? healthyWs(date, 2_670_000_000)
+        ? healthyWs(date, 3_200_000_000)
         : baseWs(list, startIso, endIso),
   );
-  const stored = healthyStored(date, 2_670_000_000);
+  const stored = healthyStored(date, 3_200_000_000);
   const first = stored[0];
   if (first == null) throw new Error('test: no stored labels');
   stored[0] = {
     ...first,
-    ncp: first.ncp == null ? 0 : first.ncp - 47_600_000,
+    ncp: first.ncp == null ? 0 : first.ncp - 41_000_000,
   };
   const baseStored = mockReadStored.getMockImplementation() ?? primedStoredRead;
   mockReadStored.mockImplementation(async (d: string, s: string) =>
@@ -3019,7 +3019,7 @@ describe('fetch-net-flow-history', () => {
         {
           label: new Date(first.labelMs).toISOString(),
           cutoffS: expect.any(Number),
-          ncp: 2_670_000_000,
+          ncp: 3_200_000_000,
           npp: HEALTHY_NPP,
           netVolume: HEALTHY_CALL_VOL + HEALTHY_PUT_VOL,
         },
@@ -3031,7 +3031,7 @@ describe('fetch-net-flow-history', () => {
         wouldUpdate: 1,
         inserted: 1,
         updated: 2,
-        largestNcp: { label: expect.any(String), cents: 47_600_000 },
+        largestNcp: { label: expect.any(String), cents: 41_000_000 },
         shortMinutes: 0,
       });
       expect(reportOf(json, 'spy_flow', 1)).toMatchObject({
@@ -3047,7 +3047,7 @@ describe('fetch-net-flow-history', () => {
         `wrote qqq_flow ${PREVIOUS} (re-check, look 1 of 3)`,
       );
       expect(text).toContain('1 inserted, 2 updated');
-      expect(text).toContain('+476000.00');
+      expect(text).toContain('+410000.00');
       expect(text).not.toContain('report only');
       expect(text).not.toContain('shadow');
       // A written trip is not a problem: the run stays a success.
