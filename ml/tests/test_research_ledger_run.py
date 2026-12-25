@@ -4312,6 +4312,7 @@ def study_body(run: ledger.Run) -> None:
 
 STUDY_SUMMARY = {
     "schema": 1,
+    "parent_id": RUN_ID,
     "observed_window": {"start": "2026-03-01", "end": "2026-03-05"},
     "all_history": False,
     "variants": [{"name": "rule-1", "params": {"k": 5}}],
@@ -4497,7 +4498,7 @@ def test_a_child_writes_its_summary_where_the_parent_said_even_on_error(
 
 
 def test_a_child_that_catches_its_own_window_error_still_tells_the_parent(
-    fake, monkeypatch, tmp_path
+    fake, monkeypatch, tmp_path, parent_run
 ):
     """The same run recorded directly ends `error`: `observe_dates` marks it."""
     summary = tmp_path / "ledger-child.json"
@@ -4536,6 +4537,7 @@ def test_a_childs_summary_says_so_when_nothing_was_observed_and_when_all_history
 
     assert read_summary(first) == {
         "schema": 1,
+        "parent_id": RUN_ID,
         "observed_window": None,
         "all_history": False,
         "variants": [],
@@ -4544,6 +4546,7 @@ def test_a_childs_summary_says_so_when_nothing_was_observed_and_when_all_history
     }
     assert read_summary(second) == {
         "schema": 1,
+        "parent_id": RUN_ID,
         "observed_window": {"start": "2026-03-01", "end": "2026-03-01"},
         "all_history": True,
         "variants": [],
@@ -4798,6 +4801,7 @@ def scheduled_block(root: Path, **overrides: Any):
 def valid_summary(**changes: Any) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "schema": 1,
+        "parent_id": RUN_ID,
         "observed_window": {"start": "2026-02-01", "end": "2026-02-20"},
         "all_history": False,
         "variants": [{"name": "rule-1", "params": {"k": 1}}],
@@ -4806,6 +4810,17 @@ def valid_summary(**changes: Any) -> dict[str, Any]:
     }
     summary.update(changes)
     return summary
+
+
+OTHER_RUN_ID = "20261222T231500124Z-1a2b3c4d"  # a run that is not `RUN_ID`
+
+
+@pytest.fixture
+def parent_run(monkeypatch: pytest.MonkeyPatch) -> str:
+    """The id the next recorded run gets: `RUN_ID`, the one a summary names, which
+    a test writes before the parent's run opens. One run a test."""
+    monkeypatch.setattr(ledger, "mint_run_id", lambda moment: RUN_ID)
+    return RUN_ID
 
 
 def dropped(summary: dict[str, Any], field: str) -> dict[str, Any]:
@@ -4818,7 +4833,7 @@ def write_summary(path: Path, content: Any) -> Path:
     )
 
 
-def test_the_parent_adopts_a_child_summary(fake, tmp_path):
+def test_the_parent_adopts_a_child_summary(fake, tmp_path, parent_run):
     summary = write_summary(
         tmp_path / "ledger-child.json",
         valid_summary(
@@ -4885,7 +4900,7 @@ WINDOW_MERGES = [
 
 @pytest.mark.parametrize(("parent_dates", "child_all", "expected"), WINDOW_MERGES)
 def test_adopting_merges_the_window_and_ors_the_all_history_flag(
-    fake, tmp_path, parent_dates, child_all, expected
+    fake, tmp_path, parent_run, parent_dates, child_all, expected
 ):
     summary = write_summary(
         tmp_path / "ledger-child.json", valid_summary(all_history=child_all)
@@ -4899,7 +4914,9 @@ def test_adopting_merges_the_window_and_ors_the_all_history_flag(
     assert window_of(fake) == expected
 
 
-def test_a_child_that_read_nothing_dated_leaves_the_parents_window(fake, tmp_path):
+def test_a_child_that_read_nothing_dated_leaves_the_parents_window(
+    fake, tmp_path, parent_run
+):
     summary = write_summary(
         tmp_path / "ledger-child.json", valid_summary(observed_window=None)
     )
@@ -4912,7 +4929,7 @@ def test_a_child_that_read_nothing_dated_leaves_the_parents_window(fake, tmp_pat
     assert window_of(fake) == {"start": "2026-02-05", "end": "2026-02-05"}
 
 
-def test_a_parent_that_read_all_history_stays_all_history(fake, tmp_path):
+def test_a_parent_that_read_all_history_stays_all_history(fake, tmp_path, parent_run):
     summary = write_summary(tmp_path / "ledger-child.json", valid_summary())
 
     with scheduled_block(tmp_path) as run:
@@ -4923,7 +4940,7 @@ def test_a_parent_that_read_all_history_stays_all_history(fake, tmp_path):
 
 
 def test_a_real_childs_summary_goes_into_the_parents_finish_record(
-    fake, monkeypatch, tmp_path
+    fake, monkeypatch, tmp_path, parent_run
 ):
     summary = tmp_path / "ledger-child.json"
     child_env(monkeypatch, summary)
@@ -5000,6 +5017,31 @@ INVALID_SUMMARIES = [
     ),
     pytest.param(
         raw(valid_summary(note="x")), "must hold exactly", id="an extra field"
+    ),
+    pytest.param(
+        raw(dropped(valid_summary(), "parent_id")),
+        "must hold exactly",
+        id="no parent id",
+    ),
+    pytest.param(
+        raw(valid_summary(parent_id=5)),
+        "parent_id that is not a run id",
+        id="parent id number",
+    ),
+    pytest.param(
+        raw(valid_summary(parent_id="not-a-run-id")),
+        "parent_id that is not a run id",
+        id="parent id text",
+    ),
+    pytest.param(
+        raw(valid_summary(parent_id=OTHER_RUN_ID)),
+        "parent_id that is not this run's",
+        id="another run's summary",
+    ),
+    pytest.param(
+        raw(valid_summary(error={"type": "E" * 201, "message": "m"})),
+        "error type longer than 200 characters",
+        id="an error type that is too long",
     ),
     pytest.param(
         raw(valid_summary(observed_window="x")), "observed_window", id="window text"
@@ -5147,7 +5189,7 @@ INVALID_SUMMARIES = [
 
 @pytest.mark.parametrize(("content", "match"), INVALID_SUMMARIES)
 def test_a_malformed_child_summary_ends_the_parent_in_error_and_keeps_attachments(
-    fake, tmp_path, content, match
+    fake, tmp_path, parent_run, content, match
 ):
     summary = write_summary(tmp_path / "ledger-child.json", content)
     before = put(tmp_path / "before.md", b"written before the summary\n")
@@ -5170,18 +5212,139 @@ def test_a_malformed_child_summary_ends_the_parent_in_error_and_keeps_attachment
     assert finish["metrics"] == {}
 
 
-def test_a_summary_that_cannot_be_read_is_invalid_but_a_missing_one_is_not(
+def adopt_error(fake, tmp_path, summary):
+    """The error a parent records after adopting `summary` (a path), from a run that
+    was given nothing else to do."""
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(summary)
+    return finish_of(fake)["error"]
+
+
+def test_a_summary_that_is_a_folder_is_invalid_but_a_missing_one_is_not(fake, tmp_path):
+    # Windows will not open a folder (an OSError); POSIX opens it, and the check
+    # that it is a regular file refuses it. Either way it is no "missing" file.
+    error = adopt_error(fake, tmp_path, tmp_path)
+
+    assert error["type"] == "ChildSummaryInvalid"
+    assert re.fullmatch(
+        r"the child summary (could not be read \(\w+\)|is not a regular file)",
+        error["message"],
+    )
+    assert tmp_path.name not in error["message"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe needs POSIX")
+def test_a_summary_that_is_a_named_pipe_is_refused_without_waiting_for_a_writer(
     fake, tmp_path
 ):
+    pipe = tmp_path / "ledger-child.json"
+    os.mkfifo(pipe)  # nothing ever writes to it: a blocking open would hang
+
+    error = adopt_error(fake, tmp_path, pipe)
+
+    assert error == {
+        "type": "ChildSummaryInvalid",
+        "message": "the child summary is not a regular file",
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a link needs privilege on Windows")
+def test_a_summary_that_is_a_link_is_not_followed(fake, tmp_path):
+    real = write_summary(tmp_path / "real.json", valid_summary())
+    link = tmp_path / "ledger-child.json"
+    link.symlink_to(real)
+
+    error = adopt_error(fake, tmp_path, link)
+
+    assert error["type"] == "ChildSummaryInvalid"
+    assert error["message"].startswith("the child summary could not be read (")
+    assert finish_of(fake)["variants"] == []  # nothing of the real file was merged
+
+
+def test_a_summary_of_exactly_the_cap_is_read_and_one_byte_more_is_refused(
+    fake, tmp_path, parent_run, monkeypatch
+):
+    content = json.dumps(valid_summary()).encode()
+    summary = write_summary(tmp_path / "ledger-child.json", content)
+    monkeypatch.setattr(constants, "SUMMARY_MAX_BYTES", len(content))
+
     with scheduled_block(tmp_path) as run:
-        run.adopt_child_summary(tmp_path)  # a folder: an OSError that is no "missing"
+        run.adopt_child_summary(summary)
+    assert finish_of(fake)["status"] == "ok"
+    assert finish_of(fake)["variants"] == [{"name": "rule-1", "params": {"k": 1}}]
+
+
+def test_a_summary_over_the_cap_is_refused_whole_and_merges_nothing(
+    fake, tmp_path, parent_run, monkeypatch
+):
+    content = json.dumps(valid_summary()).encode()
+    summary = write_summary(tmp_path / "ledger-child.json", content)
+    monkeypatch.setattr(constants, "SUMMARY_MAX_BYTES", len(content) - 1)
+
+    error = adopt_error(fake, tmp_path, summary)
+
+    assert error == {
+        "type": "ChildSummaryInvalid",
+        "message": f"the child summary is larger than {len(content) - 1} bytes",
+    }
+    assert finish_of(fake)["variants"] == []
+
+
+def test_a_summary_is_read_no_further_than_one_byte_past_the_cap(
+    fake, tmp_path, parent_run, monkeypatch
+):
+    """A file of any length costs the helper at most `cap + 1` bytes of memory."""
+    summary = put(tmp_path / "ledger-child.json", b"x" * 5000)
+    monkeypatch.setattr(constants, "SUMMARY_MAX_BYTES", 100)
+    asked: list[int] = []
+
+    class Counting(io.BufferedReader):
+        def read(self, size=-1):
+            asked.append(size)
+            return super().read(size)
+
+    def spy(descriptor, mode, *args, **kwargs):
+        return Counting(io.FileIO(descriptor, "rb"))
+
+    monkeypatch.setattr("research_ledger.ledger.os.fdopen", spy)
+
+    error = adopt_error(fake, tmp_path, summary)
+
+    assert error["message"] == "the child summary is larger than 100 bytes"
+    assert asked == [101]
+
+
+def test_a_summary_of_another_run_is_refused_and_merges_nothing(
+    fake, tmp_path, parent_run
+):
+    """A stale file left in a reused folder, or another run's: its numbers are not
+    this run's, whatever else in it is valid."""
+    summary = write_summary(
+        tmp_path / "ledger-child.json", valid_summary(parent_id=OTHER_RUN_ID)
+    )
+
+    with scheduled_block(tmp_path) as run:
+        run.adopt_child_summary(summary)
 
     finish = finish_of(fake)
-    assert finish["error"]["type"] == "ChildSummaryInvalid"
-    assert finish["error"]["message"].startswith(
-        "the child summary could not be read ("
+    assert finish["error"] == {
+        "type": "ChildSummaryInvalid",
+        "message": "the child summary has a parent_id that is not this run's",
+    }
+    assert (finish["observed_window"], finish["variants"], finish["metrics"]) == (
+        None,
+        [],
+        {},
     )
-    assert tmp_path.name not in finish["error"]["message"]
+
+
+def test_an_error_type_of_exactly_the_limit_is_adopted(fake, tmp_path, parent_run):
+    failure = {"type": "E" * 200, "message": "from the child"}
+    summary = write_summary(
+        tmp_path / "ledger-child.json", valid_summary(error=failure)
+    )
+
+    assert adopt_error(fake, tmp_path, summary) == failure
 
 
 def test_only_the_first_problem_of_a_malformed_summary_is_reported(fake, tmp_path):
@@ -5200,7 +5363,7 @@ def test_only_the_first_problem_of_a_malformed_summary_is_reported(fake, tmp_pat
 
 
 def test_a_child_variant_that_clashes_with_the_parents_is_invalid_and_merges_nothing(
-    fake, tmp_path
+    fake, tmp_path, parent_run
 ):
     summary = write_summary(
         tmp_path / "ledger-child.json",
@@ -5236,7 +5399,7 @@ def test_an_invalid_child_summary_never_replaces_an_earlier_cause(fake, tmp_path
 
 
 def test_a_child_error_ends_the_parent_in_error_and_the_rest_is_still_adopted(
-    fake, tmp_path
+    fake, tmp_path, parent_run
 ):
     failure = {"type": "LedgerWindowError", "message": "observed date 2026-04-01"}
     summary = write_summary(
@@ -5254,7 +5417,7 @@ def test_a_child_error_ends_the_parent_in_error_and_the_rest_is_still_adopted(
     assert finish["metrics"] == {"n": 3}
 
 
-def test_a_child_error_never_replaces_an_earlier_cause(fake, tmp_path):
+def test_a_child_error_never_replaces_an_earlier_cause(fake, tmp_path, parent_run):
     summary = write_summary(
         tmp_path / "ledger-child.json",
         valid_summary(error={"type": "ChildError", "message": "from the child"}),
@@ -5267,7 +5430,9 @@ def test_a_child_error_never_replaces_an_earlier_cause(fake, tmp_path):
     assert finish_of(fake)["error"] == {"type": "ExitCode", "message": "2"}
 
 
-def test_a_child_error_is_redacted_like_any_other_cause(fake, tmp_path, monkeypatch):
+def test_a_child_error_is_redacted_like_any_other_cause(
+    fake, tmp_path, monkeypatch, parent_run
+):
     use_secrets(monkeypatch, SECRETS)
     summary = write_summary(
         tmp_path / "ledger-child.json",

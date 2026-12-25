@@ -1466,14 +1466,16 @@ CLEAN_NAME = "lottery-feature-audit-b-clean.md"
 # A made-up value for a variable the ledger must treat as secret, whatever its name.
 SECRET_VALUE = "made-up-report-secret-4f9a1c"
 
-# What a registered report's child writes at exit, as `research_ledger` writes it: the six-field
-# summary, to the path the parent names in the child's environment.
+# What a registered report's child writes at exit, as `research_ledger` writes it: the seven-field
+# summary (it names the parent run it was told it belongs to), to the path the parent names in the
+# child's environment.
 WRITE_SUMMARY = """
 import json
 import os
 
 summary = {
     "schema": SCHEMA,
+    "parent_id": os.environ[PARENT_RUN_ENV],
     "observed_window": WINDOW,
     "all_history": False,
     "variants": VARIANTS,
@@ -1508,6 +1510,7 @@ def summary_names(**overrides: object) -> dict[str, object]:
     """The constants WRITE_SUMMARY reads: a window, two variants, a metric and no error."""
     names: dict[str, object] = {
         "SCHEMA": ledger_constants.SCHEMA_VERSION,
+        "PARENT_RUN_ENV": ledger_constants.PARENT_RUN_ENV,
         "CHILD_SUMMARY_ENV": ledger_constants.CHILD_SUMMARY_ENV,
         "WINDOW": {"start": "2026-01-02", "end": "2026-11-10"},
         "VARIANTS": [

@@ -63,6 +63,7 @@ import os
 import platform
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -89,8 +90,17 @@ _UNKNOWN = "unknown"
 _EXCLUDED_MODULE_FOLDERS = frozenset({".venv", "site-packages"})
 _DAILY_COLUMNS = ("date", "n_trades", "sum_return_pct", "n_wins")
 _SUMMARY_FIELDS = frozenset(
-    {"schema", "observed_window", "all_history", "variants", "metrics", "error"}
+    {
+        "schema",
+        "parent_id",
+        "observed_window",
+        "all_history",
+        "variants",
+        "metrics",
+        "error",
+    }
 )
+_SUMMARY_ERROR_TYPE_LIMIT = 200  # characters of a child's error type; a class name
 _TEXT_TYPE = "text/plain; charset=utf-8"
 _BINARY_TYPE = "application/octet-stream"
 _FINISHED_LINE_NOTE = "research-ledger: the finished line could not be printed ({name})"
@@ -181,7 +191,7 @@ def _numpy_datetime(value: Any) -> date | datetime | None:
     return item
 
 
-def _quoted(text: str, limit: int, secrets: Mapping[str, str]) -> str:
+def _quoted(text: str, limit: int, known: Mapping[str, str]) -> str:
     """`text` as a message quotes it: the `repr` of its first `limit` characters.
 
     The whole text is checked for a secret value first, because a message ends
@@ -190,13 +200,13 @@ def _quoted(text: str, limit: int, secrets: Mapping[str, str]) -> str:
     find. A text that holds one is left out, and only the variable's name is
     given, as `variant` does.
     """
-    found = redact.find_secret(text, secrets)
+    found = redact.find_secret(text, known)
     if found is not None:
         return f"<text holding the value of {found}>"
     return repr(text[:limit])
 
 
-def _session_date(value: Any, secrets: Mapping[str, str] | None = None) -> date | None:
+def _session_date(value: Any, known: Mapping[str, str] | None = None) -> date | None:
     """The session date of one value: its America/New_York date when it carries a
     time zone, its own date when it does not, and None for a null.
 
@@ -204,7 +214,7 @@ def _session_date(value: Any, secrets: Mapping[str, str] | None = None) -> date 
     (`ValueError` for a string that is not ISO, and for a `numpy.datetime64`
     outside the years 1 to 9999 or with a unit multiplier): a number is never
     taken for an epoch time. A string that is not ISO is quoted in the message
-    unless it holds one of `secrets` (see `_quoted`); the declared window, which
+    unless it holds one of the `known` secrets (see `_quoted`); the declared window, which
     is checked before any secret is read, passes none, and its message goes to
     the caller and into no record.
     """
@@ -224,7 +234,7 @@ def _session_date(value: Any, secrets: Mapping[str, str] | None = None) -> date 
             parsed = datetime.fromisoformat(value)
         except ValueError:
             raise ValueError(
-                f"{_quoted(value, 40, secrets or {})} is not an ISO date"
+                f"{_quoted(value, 40, known or {})} is not an ISO date"
             ) from None
         return _session_date(parsed)
     raise TypeError(f"cannot read a date from a {type(value).__name__}")
@@ -269,14 +279,12 @@ def _date_candidates(values: Any) -> Iterable[Any]:
         ) from None
 
 
-def _observed_bounds(
-    values: Any, secrets: Mapping[str, str]
-) -> tuple[date, date] | None:
+def _observed_bounds(values: Any, known: Mapping[str, str]) -> tuple[date, date] | None:
     """The earliest and latest session date in `values`; None when it holds none."""
     days = [
         day
         for candidate in _date_candidates(values)
-        if (day := _session_date(candidate, secrets)) is not None
+        if (day := _session_date(candidate, known)) is not None
     ]
     return (min(days), max(days)) if days else None
 
@@ -739,27 +747,27 @@ class _Attachment:
     text: bool  # a suffix in `constants.TEXT_SUFFIXES`: scanned for secrets
 
 
-def _shown(path: str | Path, secrets: Mapping[str, str]) -> str:
+def _shown(path: str | Path, known: Mapping[str, str]) -> str:
     """The first 200 characters of `path` for a message, or, when the whole path
     holds a secret value, the variable's name alone (see `_quoted`)."""
     text = str(path)
-    found = redact.find_secret(text, secrets)
+    found = redact.find_secret(text, known)
     if found is not None:
         return f"<text holding the value of {found}>"
     return text[:200]
 
 
-def _resolve_file(path: str | Path, secrets: Mapping[str, str]) -> Path:
+def _resolve_file(path: str | Path, known: Mapping[str, str]) -> Path:
     """`path` resolved to the file it names; anything else raises `LedgerError`."""
     try:
         target = Path(path).resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as error:
         raise LedgerError(
-            f"cannot attach {_shown(path, secrets)}: the path cannot be resolved "
+            f"cannot attach {_shown(path, known)}: the path cannot be resolved "
             f"({type(error).__name__})"
         ) from None
     if not target.is_file():
-        raise LedgerError(f"cannot attach {_shown(path, secrets)}: it is not a file")
+        raise LedgerError(f"cannot attach {_shown(path, known)}: it is not a file")
     return target
 
 
@@ -775,6 +783,7 @@ def _inside_a_root(path: Path, roots: Iterable[Path]) -> bool:
 
 @dataclass(frozen=True)
 class _ChildSummary:
+    parent_id: str  # the run the child was told it belongs to
     window: tuple[date, date] | None
     all_history: bool
     variants: list[tuple[str, dict[str, JsonValue]]]
@@ -792,6 +801,10 @@ def _summary_error(value: Any) -> tuple[str, str] | None:
         or not isinstance(value["message"], str)
     ):
         raise ValueError("has an error that is not null or {type, message} text")
+    if len(value["type"]) > _SUMMARY_ERROR_TYPE_LIMIT:
+        raise ValueError(
+            f"has an error type longer than {_SUMMARY_ERROR_TYPE_LIMIT} characters"
+        )
     return value["type"], value["message"]
 
 
@@ -857,6 +870,9 @@ def _parse_child_summary(raw: bytes) -> _ChildSummary:
         raise ValueError(
             f"must hold exactly the fields {', '.join(sorted(_SUMMARY_FIELDS))}"
         )
+    parent_id = data["parent_id"]
+    if not (isinstance(parent_id, str) and constants.RUN_ID_RE.fullmatch(parent_id)):
+        raise ValueError("has a parent_id that is not a run id")
     window = _summary_window(data["observed_window"])
     all_history = data["all_history"]
     if not isinstance(all_history, bool):
@@ -867,8 +883,32 @@ def _parse_child_summary(raw: bytes) -> _ChildSummary:
         raise ValueError("has metrics that are not an object")
     kept = _summary_mapping(metrics, "metrics")
     return _ChildSummary(
-        window, all_history, variants, kept, _summary_error(data["error"])
+        parent_id, window, all_history, variants, kept, _summary_error(data["error"])
     )
+
+
+def _read_summary(path: Path) -> bytes:
+    """The bytes of a child's summary file, at most `constants.SUMMARY_MAX_BYTES`.
+
+    The child writes the file, so the parent does not trust it to be small or to
+    be a file: a link is not followed (`O_NOFOLLOW`), the open does not wait for
+    a writer on a named pipe (`O_NONBLOCK`), anything that is not a regular file
+    is refused, and no more than the cap and one byte is read. A problem that
+    is the file's own is a `ValueError` worded to follow "the child summary"; a
+    file that is not there is `FileNotFoundError`, and any other failure to open it
+    an `OSError`.
+    """
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):  # not on every platform
+        flags |= getattr(os, name, 0)
+    cap = constants.SUMMARY_MAX_BYTES
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("is not a regular file")
+        raw = handle.read(cap + 1)
+    if len(raw) > cap:
+        raise ValueError(f"is larger than {cap} bytes")
+    return raw
 
 
 # ── the run ─────────────────────────────────────────────────────────────────
@@ -1246,7 +1286,7 @@ class Run:
         if self.mode != "scheduled":
             raise LedgerError("adopt_child_summary works in a scheduled run only")
         try:
-            raw = Path(path).read_bytes()
+            raw = _read_summary(Path(path))
         except FileNotFoundError:
             return
         except OSError as error:
@@ -1255,8 +1295,13 @@ class Run:
                 f"the child summary could not be read ({type(error).__name__})",
             )
             return
+        except ValueError as problem:  # not a regular file, or over the cap
+            self.mark_error("ChildSummaryInvalid", f"the child summary {problem}")
+            return
         try:
             adopted = _parse_child_summary(raw)
+            if adopted.parent_id != self.run_id:
+                raise ValueError("has a parent_id that is not this run's")
             variants = dict(self._variants)
             for name, params in adopted.variants:
                 if variants.setdefault(name, params) != params:
@@ -1513,14 +1558,16 @@ class Run:
             )
 
     def _write_summary(self, path: Path, error: BaseException | None) -> None:
-        """Write `{schema, observed_window, all_history, variants, metrics, error}`
-        as canonical JSON, through a temp file in the target's folder and a rename,
-        so the parent never reads half a file. `error` is the run's own cause as
+        """Write `{schema, parent_id, observed_window, all_history, variants,
+        metrics, error}` as canonical JSON, through a temp file in the target's
+        folder and a rename, so the parent never reads half a file. `error` is the
+        run's own cause as
         `_outcome` gives it for the body's `error`: a marked failure first, else the
         body's exception, else null. A write that fails removes its temp file."""
         cause = self._outcome(error)[1]
         summary: dict[str, JsonValue] = {
             "schema": constants.SCHEMA_VERSION,
+            "parent_id": self.run_id,  # a child's run id is its parent's
             "observed_window": self._bounds(),
             "all_history": self._all_history,
             "variants": [

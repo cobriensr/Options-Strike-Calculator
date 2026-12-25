@@ -63,6 +63,9 @@ CANARY_BACKOFF_SECONDS = (1.0, 2.0)
 # Internal to the nightly parent and its child process; see the package README.
 PARENT_RUN_ENV = "RESEARCH_LEDGER_PARENT_RUN"
 CHILD_SUMMARY_ENV = "RESEARCH_LEDGER_CHILD_SUMMARY"
+# The most the parent reads of a child's summary file, which is the child's to
+# write. A summary holds a study's variants and metrics, far under this.
+SUMMARY_MAX_BYTES = 64 * 1024 * 1024
 
 # Redaction treats a value of at least this many characters as a secret; a
 # shorter one would blank ordinary text.

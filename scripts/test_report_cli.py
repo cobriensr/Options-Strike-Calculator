@@ -1865,8 +1865,9 @@ def test_a_child_run_of_a_report_script_writes_nothing_and_leaves_the_parent_a_s
     left = json.loads(summary.read_text(encoding='utf-8'))
     assert left['error'] is None
     assert set(left) == {
-        'schema', 'observed_window', 'all_history', 'variants', 'metrics', 'error'
+        'schema', 'parent_id', 'observed_window', 'all_history', 'variants', 'metrics', 'error'
     }  # fmt: skip
+    assert left['parent_id'] == PARENT_RUN_ID
     assert left['metrics']
 
 
