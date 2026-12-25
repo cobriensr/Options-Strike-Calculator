@@ -254,10 +254,20 @@ jobs:
               - 'ml/tests/test_takeit_drift_monitor.py'
               - 'ml/tests/test_score_components.py'
               - 'ml/tests/test_lottery_ticker_quality.py'
-              # The research ledger's six test files and the in-memory fake they
-              # and ml/conftest.py load, which the "ml module tests" step runs.
+              # The research ledger's six test files, which the "ml module tests"
+              # step runs, and every other repo file that run imports or starts under
+              # the job's Python 3.12: the in-memory fake, the path helper, the two
+              # empty package markers, and cli.py and __main__.py, which the image
+              # leaves out (one test imports cli and another starts the package with
+              # `python -m research_ledger --help`). An edit to one must run this job,
+              # because the ml job's Python 3.13 would pass what 3.12 refuses.
               - 'ml/tests/ledger_fakes.py'
+              - 'ml/tests/study_paths.py'
               - 'ml/tests/test_research_ledger_*.py'
+              - 'ml/tests/__init__.py'
+              - 'ml/src/__init__.py'
+              - 'ml/src/research_ledger/cli.py'
+              - 'ml/src/research_ledger/__main__.py'
               - 'ml/conftest.py'
               - 'ml/pyproject.toml'
               # The api files those tests read: the score-parity fixtures
