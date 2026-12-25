@@ -6,8 +6,15 @@ import path from 'node:path';
  * of each file, for the two gate-plan guards that follow imports: the one that
  * checks every script the gate runs is `global`, and the spawned-script guard
  * (spawn-closure-guard.test.mjs). Builtin-only, no TypeScript parser: the
- * walks run over the whole api/ and src/ tree, and a text read is far cheaper
- * than a parse of each file.
+ * spawned-script guard walks a closure for every spawn test, and a text read is
+ * far cheaper than a parse of each file.
+ *
+ * A walk follows the static imports of the entry files it is given, and
+ * nothing else. The `global` guard starts from the gate's top-level scripts.
+ * The spawned-script guard starts from each spawn test (`SPAWN_TEST_FILES` in
+ * vite.config.ts, `SCRIPTS_SPAWN_TEST_FILES` in vitest.scripts.config.ts) and
+ * from each script such a test runs. So it reads the `src/` and `api/` files
+ * those entries reach, not the whole of either tree.
  *
  * It is not value-imports.mjs, which the two api/ and src/ tests use: that one
  * parses with TypeScript and resolves to `.ts` and `.tsx` files only, so it
