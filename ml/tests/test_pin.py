@@ -3295,8 +3295,8 @@ class TestTheDaySetIsReadBeforeTheClose:
         [(bars, _)] = drawn["bar"]
         assert list(bars[1]) == pytest.approx([10.0, 15.0, 10.0])
         hit_rates = [a[2] for a, _ in drawn["text"] if a[2].startswith("+/-10")]
-        # No day has gamma spread wide enough to go to 1 DTE: the composite
-        # bar's third line counts none of the six
+        # Every day puts all its gamma on one strike, a concentration of 100%,
+        # not below 40%: the composite bar's third line counts none of the six
         assert hit_rates == [
             "+/-10: 100%\nn=6",
             "+/-10: 50%\nn=6",

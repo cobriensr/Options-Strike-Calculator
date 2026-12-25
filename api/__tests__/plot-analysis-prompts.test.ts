@@ -2648,7 +2648,7 @@ describe('plot-analysis-prompts.ts', () => {
       const g = guidance('pin_composite');
 
       expect(g).toContain(
-        'the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.40 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.65 rule, call any other threshold a hypothesis',
+        'the rule uses 0DTE gamma when concentration is at or above the threshold and 1DTE gamma below it, so a higher threshold than the 0.40 drawn here switches more days to 1DTE and a lower one keeps more days on 0DTE; never recommend a threshold change that works the other way (such as raising it to let 0DTE dominate), and since the chart draws only the 0.40 rule, call any other threshold a hypothesis',
       );
     });
 
