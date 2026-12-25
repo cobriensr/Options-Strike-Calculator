@@ -24,6 +24,7 @@ import {
   FALLBACK_MS,
   HANDSHAKE_MS,
   HOLD_CAP_MS,
+  MAX_LINE_LENGTH,
   PROGRESS_MS,
   REFUSALS_BEFORE_ANNOUNCING,
   RETRY_MS,
@@ -332,6 +333,44 @@ async function fakeHolder(pipeName, onConnection = () => {}) {
   return holder;
 }
 
+/** A waiter's ticket line: when it queued, and its pid. */
+function ticket(queuedAt, pid) {
+  return `${JSON.stringify({ queuedAt, pid })}\n`;
+}
+
+/**
+ * A client that stands in for a gate, with none of a real waiter's logic: it
+ * reads whole lines from the holder and sends exactly what the test hands it,
+ * so a test can send a bad ticket, a split one, or none, and can make a gate
+ * "die" by destroying the socket. `lines` is every complete line received so
+ * far, parsed: the holder's own line first, then each place line.
+ */
+function rawWaiter(pipeName) {
+  const socket = net.createConnection(pipeName);
+  const lines = [];
+  const arrived = counter('a line to a raw waiter');
+  let text = '';
+  socket.setEncoding('utf8');
+  socket.on('error', () => {});
+  socket.on('data', (chunk) => {
+    text += chunk;
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n')) {
+      lines.push(JSON.parse(text.slice(0, end)));
+      text = text.slice(end + 1);
+      arrived.hit();
+    }
+  });
+  cleanups.push(() => socket.destroy());
+  return {
+    socket,
+    lines,
+    /** Resolves once `count` lines have arrived. */
+    reach: (count) => arrived.reach(count),
+    /** Writes `data` as given: no newline is added. */
+    send: (data) => socket.write(data),
+  };
+}
+
 /**
  * Connect to `squatter` `times` times, each a round trip through its server:
  * the next starts when the last has arrived. The server takes connections in
@@ -586,6 +625,7 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       pid: process.pid,
       worktree: 'wt-A',
       startedAt: T0,
+      queue: 1,
     });
     expect(wait.calls).toEqual([]);
   });
@@ -748,6 +788,261 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
     acquire(pipe, 'wt-B', wait.onWait);
     await wait.reach(1);
     expect(wait.calls[0].holder).toMatchObject({ worktree: 'wt-A' });
+  });
+
+  describe('the holder keeps a line of waiting gates', () => {
+    it('ranks waiting gates oldest first and tells each its place', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const a = rawWaiter(pipe);
+      const b = rawWaiter(pipe);
+      await Promise.all([a.reach(1), b.reach(1)]);
+
+      a.send(ticket(T0 + 2 * MINUTE, 11));
+      await a.reach(2);
+      expect(a.lines[1]).toEqual({ place: 1, of: 1 });
+
+      // B queued earlier, so it goes in front of A.
+      b.send(ticket(T0 + MINUTE, 12));
+      await Promise.all([b.reach(2), a.reach(3)]);
+      expect(b.lines.slice(1)).toEqual([{ place: 1, of: 2 }]);
+      expect(a.lines.slice(1)).toEqual([
+        { place: 1, of: 1 },
+        { place: 2, of: 2 },
+      ]);
+    });
+
+    it('moves the line up when a ranked waiter goes', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const waiters = [rawWaiter(pipe), rawWaiter(pipe), rawWaiter(pipe)];
+      await Promise.all(waiters.map((waiter) => waiter.reach(1)));
+      const [first, second, third] = waiters;
+      // One at a time, so each ticket is ranked before the next is sent.
+      first.send(ticket(T0 + MINUTE, 21));
+      await first.reach(2);
+      second.send(ticket(T0 + 2 * MINUTE, 22));
+      await second.reach(2);
+      third.send(ticket(T0 + 3 * MINUTE, 23));
+      await third.reach(2);
+      await second.reach(3);
+
+      first.socket.destroy();
+      // The second had {2,2}, then {2,3} when the third joined; now {1,2}.
+      await Promise.all([second.reach(4), third.reach(3)]);
+      expect(second.lines.at(-1)).toEqual({ place: 1, of: 2 });
+      expect(third.lines.at(-1)).toEqual({ place: 2, of: 2 });
+    });
+
+    it('ranks a tie in the order the tickets came', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const first = rawWaiter(pipe);
+      const second = rawWaiter(pipe);
+      await Promise.all([first.reach(1), second.reach(1)]);
+
+      first.send(ticket(T0 + MINUTE, 31));
+      await first.reach(2);
+      second.send(ticket(T0 + MINUTE, 32));
+      await Promise.all([second.reach(2), first.reach(3)]);
+
+      expect(first.lines.at(-1)).toEqual({ place: 1, of: 2 });
+      expect(second.lines.at(-1)).toEqual({ place: 2, of: 2 });
+    });
+
+    it('never ranks a connection that sends no ticket', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const silent = rawWaiter(pipe);
+      await silent.reach(1);
+
+      const b = rawWaiter(pipe);
+      await b.reach(1);
+      b.send(ticket(T0 + MINUTE, 41));
+      await b.reach(2);
+      // Alone in the line: the silent connection took no place.
+      expect(b.lines[1]).toEqual({ place: 1, of: 1 });
+
+      silent.socket.destroy();
+      await closed(silent.socket);
+      await turn();
+      await turn();
+      expect(b.lines).toHaveLength(2);
+    });
+
+    it.each([
+      ['not JSON', 'not json\n', 'not JSON'],
+      [
+        'a line past the limit with no newline',
+        'x'.repeat(MAX_LINE_LENGTH + 1),
+        'longer than 4096 characters',
+      ],
+      [
+        'a queuedAt that is not a number',
+        '{"queuedAt":"soon","pid":1}\n',
+        'wrong fields',
+      ],
+      [
+        'a queuedAt that is not finite',
+        '{"queuedAt":1e400,"pid":1}\n',
+        'wrong fields',
+      ],
+      [
+        'a pid that is not an integer',
+        '{"queuedAt":1,"pid":1.5}\n',
+        'wrong fields',
+      ],
+      ['a missing pid', '{"queuedAt":1}\n', 'wrong fields'],
+      ['null', 'null\n', 'wrong fields'],
+      ['an array', '[1]\n', 'wrong fields'],
+    ])(
+      'ignores a bad ticket with one warning and keeps holding: %s',
+      async (_what, text, reason) => {
+        const warned = counter('a holder warning');
+        const warn = vi
+          .spyOn(console, 'warn')
+          .mockImplementation(() => warned.hit());
+        const pipe = uniquePipe();
+        await acquire(pipe, 'wt-A');
+        const bad = rawWaiter(pipe);
+        await bad.reach(1);
+
+        bad.send(text);
+        await warned.reach(1);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(
+          `review-gate: gate lock ${pipe.replaceAll('\0', '@')}: ignored a waiting gate's ticket (${reason})`,
+        );
+
+        // Still holding: a good ticket is ranked first in the line, and a
+        // client still reads the holder's line.
+        const good = rawWaiter(pipe);
+        await good.reach(1);
+        good.send(ticket(T0 + MINUTE, 51));
+        await good.reach(2);
+        expect(good.lines[1]).toEqual({ place: 1, of: 1 });
+        expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
+        expect(warn).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('reads one ticket per connection', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const a = rawWaiter(pipe);
+      await a.reach(1);
+
+      // Two valid tickets in one write, then a third in a later write.
+      a.send(ticket(T0 + MINUTE, 61) + ticket(T0 + 2 * MINUTE, 62));
+      await a.reach(2);
+      await turn();
+      a.send(ticket(T0, 63));
+      await turn();
+      await turn();
+
+      const b = rawWaiter(pipe);
+      await b.reach(1);
+      b.send(ticket(T0 + 3 * MINUTE, 64));
+      await Promise.all([b.reach(2), a.reach(3)]);
+      expect(b.lines[1]).toEqual({ place: 2, of: 2 });
+      expect(a.lines.slice(1)).toEqual([
+        { place: 1, of: 1 },
+        { place: 1, of: 2 },
+      ]);
+    });
+
+    it('reads a ticket that arrives in two writes', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const a = rawWaiter(pipe);
+      await a.reach(1);
+
+      a.send('{"queuedAt":');
+      await turn();
+      await realSleep(20);
+      a.send(`${T0 + MINUTE},"pid":71}\n`);
+      await a.reach(2);
+
+      expect(a.lines[1]).toEqual({ place: 1, of: 1 });
+    });
+
+    it('logs and drops a failed place write, and keeps serving', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+
+      // The holder's first place line fails with EPIPE, as a write to a gate
+      // that has just died does. Any other write goes through.
+      const realWrite = net.Socket.prototype.write;
+      let failed = false;
+      vi.spyOn(net.Socket.prototype, 'write').mockImplementation(function (
+        data,
+        ...rest
+      ) {
+        if (
+          failed ||
+          typeof data !== 'string' ||
+          !data.startsWith('{"place"')
+        ) {
+          return realWrite.call(this, data, ...rest);
+        }
+        failed = true;
+        process.nextTick(() => this.destroy(codeError('write EPIPE', 'EPIPE')));
+        return false;
+      });
+      const doomed = rawWaiter(pipe);
+      await doomed.reach(1);
+      doomed.send(ticket(T0 + MINUTE, 81));
+      await closed(doomed.socket);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('EPIPE'));
+
+      // The dropped gate is out of the line, and the next one is ranked.
+      const next = rawWaiter(pipe);
+      await next.reach(1);
+      next.send(ticket(T0 + 2 * MINUTE, 82));
+      await next.reach(2);
+      expect(next.lines[1]).toEqual({ place: 1, of: 1 });
+    });
+
+    it('writes no place to the waiters it is closing at release', async () => {
+      const placeWrites = [];
+      const realWrite = net.Socket.prototype.write;
+      vi.spyOn(net.Socket.prototype, 'write').mockImplementation(function (
+        data,
+        ...rest
+      ) {
+        if (typeof data === 'string' && data.startsWith('{"place"')) {
+          placeWrites.push(data);
+        }
+        return realWrite.call(this, data, ...rest);
+      });
+      const servers = spyOnServers();
+      const pipe = uniquePipe();
+      const holder = await acquire(pipe, 'wt-A');
+      const serverClosed = counter('a holder-side socket to close');
+      servers()[0].on('connection', (socket) =>
+        socket.on('close', () => serverClosed.hit()),
+      );
+      const a = rawWaiter(pipe);
+      const b = rawWaiter(pipe);
+      await Promise.all([a.reach(1), b.reach(1)]);
+      a.send(ticket(T0 + MINUTE, 91));
+      await a.reach(2);
+      b.send(ticket(T0 + 2 * MINUTE, 92));
+      await Promise.all([b.reach(2), a.reach(3)]);
+      // A: {1,1} then {1,2}; B: {2,2}. Three in all.
+      expect(placeWrites).toHaveLength(3);
+
+      await release(holder);
+      // The server reports itself closed before its sockets' own close events
+      // run, so wait for those: the holder's listener on each was added first,
+      // so by the time this one runs the holder has re-ranked the line.
+      await serverClosed.reach(2);
+
+      // Closing the two ranked sockets re-ranked the line twice over; it told
+      // nobody, and the release finished.
+      expect(placeWrites).toHaveLength(3);
+    });
   });
 
   describe('a holder that does not identify itself', () => {

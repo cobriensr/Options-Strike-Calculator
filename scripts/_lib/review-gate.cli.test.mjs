@@ -31,7 +31,7 @@ import {
   it,
   vi,
 } from 'vitest';
-import { WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
+import { QUEUE_VERSION, WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
 import { buildPlan } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
 import {
@@ -714,6 +714,7 @@ describe('review-gate run', () => {
       pid: gateRun.child.pid,
       worktree: git(repo, 'rev-parse', '--show-toplevel'),
       startedAt: expect.any(Number),
+      queue: QUEUE_VERSION,
     });
 
     write(repo, 'trigger', 'go');

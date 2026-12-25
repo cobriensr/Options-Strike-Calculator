@@ -9,6 +9,11 @@
  * to the holder, reads one JSON line saying who it is, and waits for the
  * holder's socket to close.
  *
+ * The holder also keeps the line of waiting gates, oldest first: a gate that
+ * sends it a ticket (when it queued, its pid) is told its place, and told
+ * again whenever the line moves. Spec:
+ * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 1 and 3.
+ *
  * Node builtins only: .githooks/pre-commit loads scripts/review-gate.mjs in
  * worktrees that have no node_modules.
  */
@@ -62,8 +67,14 @@ export const WAIT_CAP_MS = 120 * 60_000;
  */
 export const HOLD_CAP_MS = 75 * 60_000;
 
-/** A holder's line longer than this is not one of ours. */
-const MAX_LINE_LENGTH = 4_096;
+/**
+ * The version of the line protocol, written as the holder line's `queue` field,
+ * so a waiter can tell a holder that keeps a line from one that does not.
+ */
+export const QUEUE_VERSION = 1;
+
+/** A line longer than this, from a holder or from a waiter, is not one of ours. */
+export const MAX_LINE_LENGTH = 4_096;
 
 const MINUTE_MS = 60_000;
 
@@ -420,12 +431,48 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
 }
 
 /**
+ * A waiter's first line, checked. It comes from another process, so nothing in
+ * it is trusted until it has the shape: an object with a finite `queuedAt` and
+ * an integer `pid`. Anything else (`null`, an array, JSON's `1e400`) is
+ * refused, and `reason` is the text the holder's warning gives.
+ *
+ * @param {string} text
+ * @returns {{ queuedAt: number } | { reason: string }}
+ */
+function parseTicket(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { reason: 'not JSON' };
+  }
+  if (
+    data === null ||
+    typeof data !== 'object' ||
+    !Number.isFinite(data.queuedAt) ||
+    !Number.isInteger(data.pid)
+  ) {
+    return { reason: 'wrong fields' };
+  }
+  return { queuedAt: data.queuedAt };
+}
+
+/**
  * The holding side: tell every connection who holds the lock, and keep each
  * one open until release. A connection can fail at any moment (a waiter
  * killed between connect and read gives EPIPE or ECONNRESET), and an
  * unhandled 'error' on one would crash this process and free the lock under
  * the chain it is running. So the server and every socket get a handler that
  * logs the error and drops it.
+ *
+ * The holder also keeps the line of waiting gates (spec:
+ * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 3). A
+ * connection may send one ticket line, `{"queuedAt":<ms>,"pid":<int>}`; a
+ * valid one puts it in the line, oldest `queuedAt` first (a tie goes by
+ * arrival), and every change to the line sends each waiter whose place moved
+ * `{"place":k,"of":n}`. A connection that sends no ticket is never ranked, and
+ * a ranked one that closes leaves the line. Nothing a waiter sends can throw
+ * here: a bad ticket is warned about once and ignored, and the lock goes on.
  *
  * @param {import('node:net').Server} server
  * @param {string} pipeName
@@ -437,21 +484,99 @@ function hold(server, pipeName, holder) {
     pid: process.pid,
     worktree: holder.worktree,
     startedAt: Date.now(),
+    queue: QUEUE_VERSION,
   })}\n`;
   const sockets = new Set();
+  /**
+   * The line of waiting gates, first place first. `seq` is taken when the
+   * ticket is accepted and breaks a tie on `queuedAt`; `sent` is the last
+   * place written to the socket, or null.
+   *
+   * @type {{ socket: import('node:net').Socket, queuedAt: number,
+   *   seq: number, sent: { k: number, n: number } | null }[]}
+   */
+  const waiting = [];
+  let nextSeq = 0;
+  let releasing = false;
+
+  /** Tell each waiter whose place changed. */
+  function tellPlaces() {
+    // release() is closing every socket: each close re-ranks the line, and
+    // there is nobody left to tell.
+    if (releasing) return;
+    const n = waiting.length;
+    for (const [index, entry] of waiting.entries()) {
+      const k = index + 1;
+      if (entry.sent?.k === k && entry.sent.n === n) continue;
+      if (entry.socket.destroyed) continue;
+      entry.sent = { k, n };
+      // A failed write reaches the socket's 'error' handler, which logs it.
+      entry.socket.write(`${JSON.stringify({ place: k, of: n })}\n`);
+    }
+  }
+
+  function rank(socket, queuedAt) {
+    waiting.push({ socket, queuedAt, seq: nextSeq, sent: null });
+    nextSeq += 1;
+    waiting.sort((a, b) => a.queuedAt - b.queuedAt || a.seq - b.seq);
+    tellPlaces();
+  }
+
+  function leave(socket) {
+    const index = waiting.findIndex((entry) => entry.socket === socket);
+    if (index === -1) return;
+    waiting.splice(index, 1);
+    tellPlaces();
+  }
+
+  function ignored(reason) {
+    warn(
+      `gate lock ${shown(pipeName)}: ignored a waiting gate's ticket (${reason})`,
+    );
+  }
+
+  /**
+   * Read the first line a connection sends and nothing after it, whether the
+   * line is a good ticket or not. Data is joined in utf8 until the first `\n`,
+   * so a ticket split across writes (or inside a multi-byte character) is
+   * read whole.
+   */
+  function readTicket(socket) {
+    let text = '';
+    let reading = true;
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      if (!reading) return;
+      text += chunk;
+      const end = text.indexOf('\n');
+      if (end === -1 && text.length <= MAX_LINE_LENGTH) return;
+      reading = false;
+      if (end === -1) {
+        ignored(`longer than ${MAX_LINE_LENGTH} characters`);
+        return;
+      }
+      const ticket = parseTicket(text.slice(0, end));
+      if ('reason' in ticket) ignored(ticket.reason);
+      else rank(socket, ticket.queuedAt);
+    });
+  }
 
   server.on('error', (err) => {
     warn(`gate lock ${shown(pipeName)}: server error ${codeOf(err)} ignored`);
   });
   server.on('connection', (socket) => {
     sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
+    socket.on('close', () => {
+      sockets.delete(socket);
+      leave(socket);
+    });
     socket.on('error', (err) => {
       warn(
         `gate lock ${shown(pipeName)}: a waiting gate's connection failed ` +
           `(${codeOf(err)}); ignored`,
       );
     });
+    readTicket(socket);
     socket.write(line);
   });
 
@@ -459,6 +584,7 @@ function hold(server, pipeName, holder) {
   return {
     release() {
       released ??= new Promise((resolve) => {
+        releasing = true;
         // ERR_SERVER_NOT_RUNNING means it is already closed, which is the goal.
         server.close(() => resolve());
         for (const socket of sockets) socket.destroy();
