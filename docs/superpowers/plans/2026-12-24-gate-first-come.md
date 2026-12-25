@@ -152,7 +152,7 @@ The spec's test list leaves these five cases open. Each line gets a test in the 
 **The waiter's state (Design 2, 4, 5, 6, 9),** event by event, because the code paths cross.
 
 - **Per connection,** keep the holder that connection's line named (`lineHolder`, null until it arrives) and whether that line had `queue`. Do not set the shared `known` from the line until the line is shown: `announce`'s dedupe, and `lastRetried` in `gone`, compare against `known`.
-- **A connection's first waiting line prints when it says something new:** a holder or a place that differs from the last line printed. `announce` dedupes on holder and place together, never on holder alone, so a held line that brings a new place always prints. A reconnect at an unchanged holder and place prints nothing, and its progress lines restart. (As built, Task 2: the earlier wording, "always prints", would print four lines a second for a holder that names itself and hangs up, and break the existing 'does not spin on a holder that names itself and hangs up, again and again'.)
+- **A connection's first waiting line prints when it says something new:** a holder or a place that differs from the last line printed. `announce` dedupes on holder and place together, never on holder alone, so a held line that brings a new place always prints. A reconnect at an unchanged holder and place prints nothing, and its progress lines keep their minute. (As built, Task 2: the earlier wording, "always prints", would print four lines a second for a holder that names itself and hangs up, and break the existing 'does not spin on a holder that names itself and hangs up, again and again'.)
 - **`acquireGateLock` is called:** `queuedAt = Date.now()`, kept for this call.
 - **A holder line arrives in time** (before `HANDSHAKE_MS`):
   - Set `lineHolder`, `handshaken` and `phase` idle, as today, and clear the go-ahead.
@@ -167,7 +167,7 @@ The spec's test list leaves these five cases open. Each line gets a test in the 
   - Any other line after the holder line is ignored.
 - **`HANDSHAKE_MS` runs out with no place:** announce `lineHolder` if its line arrived, otherwise "held by an unknown holder". Today's `finish(null)` always said unknown.
 - **The connection closes after its holder was known:**
-  - Drop the place, and clear `progressTimer`: nothing prints until the next connection's first line.
+  - Drop the place, and hold the progress lines: nothing prints until the next connection's first line. (As built, final-review fix wave `5184db846`: the interval is held, not cleared. A line that falls due during the hold prints at a reconnect to the same holder, and a new holder's line drops it, so a holder that names itself and hangs up again and again still gets a line a minute.)
   - Go-ahead if the place was `k === 1`, the holder line had no `queue`, or no line came. Otherwise hold back: start `HANDOVER_GRACE_MS` from now.
   - Then today's `lastRetried` pause decides between `retrySoon()` and at once.
 - **`tryListen` runs during a hold-back** (any caller): connect instead of listening. The fallback tick lands here too, so it never listens during a hold-back.

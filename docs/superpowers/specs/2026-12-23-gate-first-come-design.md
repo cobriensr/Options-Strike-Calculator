@@ -1,6 +1,6 @@
 # Review gates take their turn in the order they queued (2026-12-23)
 
-Status: APPROVED by the owner on 2026-12-23 at 21:17 CT: option 1 (Decisions). It is built after gate-tiers Phase 3 and before the small lane. Plan: `docs/superpowers/plans/2026-12-24-gate-first-come.md` (reviewed 12-24).
+Status: APPROVED by the owner on 2026-12-23 at 21:17 CT: option 1 (Decisions). It is built after gate-tiers Phase 3 and before the small lane. Plan: `docs/superpowers/plans/2026-12-24-gate-first-come.md` (reviewed 12-24). Built 2026-12-25: see "As built".
 
 ## Goal
 
@@ -277,6 +277,36 @@ None: no tables, migrations, environment variables or outside services. Node bui
 - **The `app` tier:** gate-tiers Phase 3, built before this.
 - **Caps and poll cadence:** the wait cap, the hold cap and the agents' 3-minute poll stay as they are.
 - **Keeping a place across a restart.** A gate started again queues at the back.
+
+## As built (2026-12-25)
+
+Built on `feat/gate-first-come`, off `e68fb9989`, by subagent-driven execution of the plan.
+
+- **Commits:**
+  - Holder (Phase 1): `1bdf7cc10`, plus fix rounds `9f88d78d3` and `eabee4de8`.
+  - Waiter (Phase 1): `6872d0cb4`, plus fix round `070b27cbc` and the final-review fix `5184db846`.
+  - Docs (Phase 2): `0bbf7ea1a`.
+  - Plan: `de0d397ad`, with its as-built edits `aed69c9c7` and `4c7cc3709`.
+- **Where the code goes past this spec's wording:**
+  - The holder writes every ranked, still-writable waiter its place after each join or leave. Every change moves `of`, so a skip-if-unchanged check could never skip. A socket whose peer has hung up, but whose `close` hasn't run yet, is skipped, not only a destroyed one.
+  - A connection's first waiting line prints when it says something new: a holder or a place that differs from the last line printed. Design 4 never asks for the same line twice. Printing it always would show four lines a second for a holder that names itself and hangs up.
+  - An open connection starts the count of refused connects again. With the go-ahead, the line that three refusals print names an unknown holder, never the one that left.
+  - A close holds the minute's progress lines rather than stopping them. Nothing prints in a hold-back. A line that falls due during the hold prints at the next reconnect to the same holder, and a new holder's line drops it. So a holder that names itself and hangs up again and again still gets a line a minute, as before this change.
+- **Existing tests that changed:** the four this spec's Tests list names, plus one wait the plan added. No other assertion moved.
+  - In `gate-lock.test.mjs`: 'is taken at once on a free name…' gains `queue: 1`, and 'tells a queued gate who holds the lock at once, then every minute' gains the place suffix.
+  - In `review-gate.cli.test.mjs`: the holder line's `toEqual` gains `queue: 1`, and the whole-line regex allows the place suffix.
+  - The plan's addition: 'lets exactly one of three waiters take each release' waits for the line to settle under each new holder before it reads its counts.
+- **Gates:**
+  - Every code commit passed a full gate (`plan full`, because `gate-lock.mjs` is `global`).
+  - App: 913 files, 32,936 tests. Scripts: 10,642 tests at the first commit, 10,679 at the last.
+  - No flake, no rerun. Waits behind other sessions' gates ran from 0 to about 28 min.
+  - `gate-lock.test.mjs` has 96 tests and takes about 8.7 s on an idle box.
+- **Accepted, with the reviews' agreement:**
+  - A holder with `queue` that names itself and hangs up before any place arrives leaves the waiter printing nothing. A real gate can't do that.
+  - A give-up message during a hold-back names the holder that just left, as before this change.
+  - The handshake timer's `if (!handshaken)` guard has no test that pins it.
+  - The ordering tests stop the fake clock short of the grace (`inGrace`). A handover that never comes fails by name at 10 s, rather than letting another gate win out of turn.
+- **Still to do:** on the first evening with a queue, read two waiting gates' logs side by side (Rollout).
 
 ## Review status
 
