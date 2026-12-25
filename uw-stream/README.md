@@ -1190,10 +1190,10 @@ without one, `build_passes` leaves it out and the service logs
   metadata). A check that ran and failed (a read or the save rejected, an
   unreadable or empty REST answer, another day's ticks) emails on every look, as
   `net_flow_repair_failed` or `net_flow_repair_skipped`, and its text says
-  whether a later look comes ("The next run re-checks <date>." or "This was the
-  last re-check of <date>; no later run looks at it."). A check that could not
-  run (Neon unavailable, out of time, REST fetch failed) is silent while a later
-  look covers the day; on its last look it is named in one
+  whether a later look comes (`The next run re-checks <date>.` or
+  `This was the last re-check of <date>; no later run looks at it.`). A check
+  that could not run (Neon unavailable, out of time, REST fetch failed) is
+  silent while a later look covers the day; on its last look it is named in one
   `net_flow_repair_unchecked` message for the run. A save Neon did not answer,
   the 60 s abort included, may have landed: it sends one warning on every look,
   `net_flow_repair_write_uncertain`, with the same ending, and stops the later
@@ -1336,14 +1336,16 @@ mark, so no `net_flow:` channel is needed.
   `elapsed_by_label` cannot), `rollups: trade volume labels present`
   when a label that wrote 0 was found full all the same (it lists them), and
   `rollups: trade volume already present` per session found with rows.
-- **First session after the push.** The REST cron wrote that day's rows, so the
-  evening pass finds them, skips the date and still succeeds: that is when
-  `trade_volume_evening` first appears in `rollup_last_success` on the minute
-  line. The first session the rollup writes is the next one: compare each label
-  ticker's row count with 0e's (within ±25%), and spot-check one strike's minute
-  against `ws_option_trades`.
+- **The cutover (2026-12-16).** The passes went live at 17:07 CT, after the REST
+  cron had written that session's rows, so the evening pass found them, skipped
+  the date and still succeeded: that is when `trade_volume_evening` first
+  appeared in `rollup_last_success` on the minute line. The cron was retired at
+  17:10 CT. The first session the rollup wrote was 2026-12-17: every label
+  ticker's row count was within ±25% of 0e's (511,652 rows in all against
+  496,242), and one strike's minute, SPY's 716 call at 11:42 CT, matched
+  `ws_option_trades` exactly.
 - **Not covered.** No test runs the SQL against Postgres; the explicit casts, and
-  the first session's compare, stand in for it. Nor does any test send the
+  the 2026-12-17 compare, stand in for it. Nor does any test send the
   `set_config` call through real asyncpg or show the plan Postgres picks with the
   two planner settings off; the 2026-12-23 read-only `EXPLAIN` is the evidence for
   the plan. The first live evening pass on the settings is the check: its
