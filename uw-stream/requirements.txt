@@ -12,9 +12,9 @@ asyncpg==0.32.0
     # via -r requirements.in
 attrs==26.1.0
     # via aiohttp
-boto3==1.44.23
+boto3==1.45.5
     # via -r requirements.in
-botocore==1.44.23
+botocore==1.45.8
     # via
     #   boto3
     #   s3transfer
