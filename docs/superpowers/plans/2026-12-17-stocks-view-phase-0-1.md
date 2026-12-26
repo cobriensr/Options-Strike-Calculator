@@ -93,6 +93,7 @@ Every task's requirements include these.
 | Lease carry-forward             | any period carries the newest earlier EDGAR lease fact, at most 380 days older (annual-only taggers such as AAPL); a 0 needs no lease fact within 380 days either side; a gap longer than the carry shows `missing`, never an older figure (owner, 2026-12-21)                                                                                                                                                                 |
 | EDGAR lag                       | the newest period of a set may run at most 200 days ahead of EDGAR's newest balance sheet                                                                                                                                                                                                                                                                                                                                      |
 | EDGAR point-in-time shares      | Redis `stocks:edgar:shares:v1:{cik}` and `stocks:edgar:cover:v1:{cik}`, fresh for 24 h (sooner after a new filing), kept 7 days; 3 `companyconcept` requests, subject only; the balance-sheet count first, else the cover-page count of the filing that first reported the balance sheet, dated at most 100 days after it (owner, 2026-12-21); a count is used only within 0.75–1.33× of its period's diluted weighted average |
+| EDGAR REIT gains and impairments | Redis `stocks:edgar:reit:v1:{cik}:{scope}`, the lease facts' freshness and stale-copy rules; 10 `companyconcept` requests for a REIT subject (8 gain tags, 2 impairment tags) and 7 for each kept peer of a REIT subject (5 gain tags, 2 impairment tags), none for any other type: about 150 for a REIT with 20 peers, about 19 s at 8 a second on a cold lookup. Each period's own filing comes from the lease facts' `Assets` (Task 13b), at no extra request (spec decision 42; Task 13d) |
 
 **Coverage floors** (`vite.config.ts`, do not lower): `api/_lib/**` 95/98, endpoints 96/96, `src/utils/**` 96/98, `src/hooks/**` 94/97, `src/components/**` 87/94.
 
@@ -157,6 +158,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 | `api/_lib/stocks/security.ts`                                                                                                           | Gathers the rule's facts and applies it                                                                                     | 11              |
 | `api/_lib/stocks/statements.ts`, `statement-fields.ts`, `splits.ts`, `src/utils/stocks/share-classes.json`                              | Normalization                                                                                                               | 12, 13          |
 | `api/_lib/stocks/finance-leases.ts`                                                                                                     | EDGAR's finance-lease liability for each statement period                                                                   | 13b             |
+| `api/_lib/stocks/reit-ffo.ts` | A REIT's property-sale gains and real-estate impairments for each statement period (spec decision 42) | 13d |
 | `api/_lib/stocks/point-in-time-shares.ts`                                                                                               | EDGAR's share count at each statement period's end                                                                          | 13c             |
 | `src/utils/stocks/catalog.json`, `catalog.ts`, `compute.ts`, `metrics/index.ts`, `metrics/row-def.ts`                                   | Row registry, the computer registry and `computeAll`                                                                        | 15              |
 | `src/utils/stocks/metrics/*.ts`                                                                                                         | Building blocks and the Phase 1 rows                                                                                        | 14, 16–20       |
@@ -886,9 +888,9 @@ export interface FiledValue extends FilingRef {
   value: number; // as the filing gives it in ConceptFact.versions (Task 13b); in a RefiledFigure, a share count is after
   //   B2's split rule by this value's own filed date (Task 13c)
 }
-export type RefiledField = 'financeLeaseLiability' | 'sharesOutstandingPit'; // P1's EDGAR figures; P2 widens it to the Appendix A lines
+export type RefiledField = 'financeLeaseLiability' | 'sharesOutstandingPit' | 'propertySaleGains' | 'realEstateImpairments'; // P1's EDGAR figures (the last two a REIT's, Task 13d); P2 widens it to the Appendix A lines
 export interface RefiledFigure {
-  key: string; // one fact: '{tag}:{end}', e.g. 'FinanceLeaseLiabilityNoncurrent:2025-09-27'; P2 adds the start for a flow
+  key: string; // one fact: '{tag}:{end}', e.g. 'FinanceLeaseLiabilityNoncurrent:2025-09-27'; a flow adds its start, '{tag}:{start}:{end}' (a REIT's gains and impairments from P1, Task 13d; the rest from P2)
   label: string; // "finance-lease liability, non-current, at 2025-09-27", for the row and the Data tab
   picked: FiledValue; // the fact the statements read
   others: FiledValue[]; // one per filing whose value differs from picked by the parity tolerance, oldest filed first
@@ -897,7 +899,9 @@ export interface RefiledSubstitute {
   field: RefiledField;
   set: 'annual' | 'quarterly';
   date: string; // the StatementPeriod's date
-  value: number; // the period's figure with every fact this filing gives another value at that value, the rest as picked
+  value: NormValue; // the period's figure with every fact this filing gives another value at that value, the rest as picked.
+  //   Tasks 13b and 13c always give { kind: 'value' }; a REIT's gain (Task 13d) can be { kind: 'missing' } with a
+  //   "disputed: …" reason on that filing's values, so Task 15's rerun puts the substitute into values[field] as it is
   source: string; // the period's sources entry for it, naming the filing
   keys: string[]; // the RefiledFigure keys whose other value this substitute carries (Task 24 trims by them)
 }
@@ -961,7 +965,7 @@ export interface StatementPeriod {
   acceptedDate: string;
   filingDate: string;
   reportedCurrency: string;
-  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13); a CF name that IS or BS also uses gets a cf prefix (Task 12); plus financeLeaseLiability (Task 13b) and sharesOutstandingPit (Task 13c)
+  values: Record<string, NormValue>; // FMP field names after normalization (Tasks 12–13); a CF name that IS or BS also uses gets a cf prefix (Task 12); plus financeLeaseLiability (Task 13b), sharesOutstandingPit (Task 13c) and, for a REIT, propertySaleGains and realEstateImpairments (Task 13d)
   sources?: Record<string, string>; // a field that doesn't come from FMP names its source, e.g. financeLeaseLiability → "EDGAR FinanceLeaseLiability, 2026-10-31"
 }
 export interface StockSettings {
@@ -1044,7 +1048,7 @@ export function missing(
   id: string,
   reason: string,
   inputs?: MetricInput[],
-): MetricResult; // a reason that starts "unavailable: " gives state 'unavailable': an input whose source failed (Task 13b's EDGAR leases) stays unavailable through every row it reaches
+): MetricResult; // a reason that starts "unavailable: " gives state 'unavailable': an input whose source failed (Task 13b's EDGAR leases) stays unavailable through every row it reaches; one that starts "disputed: " gives state 'disputed' (amended 2026-12-26: Task 13d's two gain tags of opposite sign)
 export function unavailable(
   id: string,
   source: string,
@@ -1074,7 +1078,7 @@ export function apiCompiledFiles(root)                            // api/**/*.ts
     - `notBuilt('2.6', 'P3').reason === 'arrives in P3'`, and the `'Later'`, `'deferred'` and `'paper'` wordings;
     - `unavailable('7.1', 'FMP dividends', 'timed out').reason === 'unavailable: FMP dividends timed out'`;
     - `safeDivide` turns a zero denominator into `{ kind: 'na', reason }`, and a missing input into `missing`;
-    - `missing('B4', 'unavailable: EDGAR finance leases EDGAR 503').state === 'unavailable'`, and any other reason gives `missing`.
+    - `missing('B4', 'unavailable: EDGAR finance leases EDGAR 503').state === 'unavailable'`, `missing('10.19', 'disputed: GainLossOnSaleOfProperties 973.5M vs GainLossOnDispositionOfAssets −1,109.7M').state === 'disputed'`, and any other reason gives `missing`.
   - `json-import-attributes.test.mjs` (in the `// @vitest-environment node` style of `eslint-api-src-scope.test.mjs`):
     - fixtures that flag `import a from './a.json'`, `export { default } from './a.json'` and `import('./a.json')`;
     - fixtures that pass `import a from './a.json' with { type: 'json' }` and `import type`;
@@ -1734,7 +1738,7 @@ for each split (oldest first):
 
 **Files:**
 
-- Create `api/_lib/stocks/finance-leases.ts` and `src/utils/stocks/refiled.ts` (B18's tolerance, below)
+- Create `api/_lib/stocks/finance-leases.ts` and `src/utils/stocks/refiled.ts` (B18's tolerance and EDGAR's two matching limits, below)
 - Modify `api/_lib/stocks/edgar-client.ts` (the combined line, `AssetsCurrent` and every filing's value, below) and `src/utils/stocks/types.ts` (`NormalizedStatements` gains `currentAssetsReported`, under Task 7's shared-types rule), set in `api/_lib/stocks/statements.ts`
 - Test: `api/__tests__/stocks-finance-leases.test.ts` and `src/__tests__/stocks/refiled.test.ts`; modify `api/__tests__/stocks-edgar-leases.test.ts`
 
@@ -1758,9 +1762,17 @@ export const COMBINED_DEBT_LEASE_TAG = 'LongTermDebtAndCapitalLeaseObligations';
 //   The fact kept is still the one filed last. The client applies no tolerance: a share count compares only after Task 13c's
 //   split rule. SharesOutstandingFacts' facts carry both fields, so the share cache becomes stocks:edgar:shares:v2:{cik}; the
 //   lease cache's v2 above covers the lease facts
+// (amended 2026-12-26, spec decision 42) FinanceLeaseFacts gains balanceSheetFilings: (FilingRef & { end: string })[];
+//   for each Assets end, the first-filed fact's filing among the original 10-K, 10-KT and 10-Q forms (no /A): that period's
+//   own filing, which Task 13d reads. Ascending by end, both scopes; an end whose only facts are amendments has none. The
+//   lease cache's v2 covers it too, since Task 13b isn't live
 
 // refiled.ts (B18)
 export const FILING_TOLERANCE = { pct: 0.01, usd: 1_000_000 } as const; // the spec's parity tolerance; edgar-check.ts (P2) imports it
+export const LEASE_MATCH_DAYS = 7;
+export const EDGAR_LAG_DAYS = 200; // how far the newest period may run ahead of EDGAR's newest balance sheet
+// (amended 2026-12-26) The two limits live here, not in finance-leases.ts: Task 14's building-blocks.ts, which runs in the
+//   browser, reads EDGAR_LAG_DAYS, and src/ can't import from api/. finance-leases.ts, Task 13c and Task 13d import them
 export function filedValuesDiffer(
   a: number,
   b: number,
@@ -1778,10 +1790,8 @@ export function addRefiled(
 //   already holds is kept once, with both keys lists joined: the caller computes each with every fact that filing gives
 //   another value
 
-// finance-leases.ts
-export const LEASE_MATCH_DAYS = 7;
+// finance-leases.ts (LEASE_MATCH_DAYS and EDGAR_LAG_DAYS come from refiled.ts, above)
 export const LEASE_FACT_CARRY_DAYS = 380; // a fiscal year plus two weeks: a 53-week year is 371 days, and AAPL's Q3 is 273 days after its year-end lease fact
-export const EDGAR_LAG_DAYS = 200; // how far the newest period may run ahead of EDGAR's newest balance sheet
 export function applyFinanceLeases(
   s: NormalizedStatements,
   leases: FinanceLeaseFacts | { unavailable: string }, // the reason, e.g. "EDGAR 503"
@@ -1827,7 +1837,7 @@ export function applyFinanceLeases(
   - `KO-shaped: no lease facts, Assets and a combined-line fact at P → 0, "reported inside the debt line", never "no finance-lease liability"`.
   - `CMCSA-shaped: one lease fact 2,829 days before P, the combined line 90 days before P → 0, inside the debt line`.
   - `COST-shaped: lease facts 735 days before and 364 days after P, Assets at P → missing, never 0 and never the older figure`.
-  - In `stocks-edgar-leases.test.ts`: `full fetches the six lease tags, Assets, the combined line and AssetsCurrent (9 requests); recent fetches the three ASC 842 tags, Assets and AssetsCurrent (5) and gives combinedLineEnds []`, `a 404 on AssetsCurrent gives currentAssetsEnds []`, `a 404 on the combined line gives []`, and `caches under stocks:edgar:lease:v2:{cik}:{scope}`.
+  - In `stocks-edgar-leases.test.ts`: `full fetches the six lease tags, Assets, the combined line and AssetsCurrent (9 requests); recent fetches the three ASC 842 tags, Assets and AssetsCurrent (5) and gives combinedLineEnds []`, `a 404 on AssetsCurrent gives currentAssetsEnds []`, `a 404 on the combined line gives []`, and `caches under stocks:edgar:lease:v2:{cik}:{scope}`; `balanceSheetFilings: an end first reported by its 10-Q and again as a comparative in the 10-K → the 10-Q, with its dashed accn, form and filed date; an end with only a 10-K/A fact → no entry; both scopes carry it; an Assets 404 → []`.
   - `WMT-shaped newest quarter missing from EDGAR, last lease fact 92 days earlier → carried, labeled as of its date`.
   - `newest quarter missing from EDGAR, no lease facts, newest Assets 92 days earlier → 0, labeled with that balance sheet's date; 250 days earlier → missing`.
   - `AAPL-shaped EDGAR lag: newest lease fact 2025-09-27, newest Assets 2026-06-27, P 2026-12-27 → 1,230 as of 2025-09-27 (E's carry), never 0`.
@@ -1933,7 +1943,150 @@ export function applyPointInTimeShares(
 - [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-point-in-time-shares.test.ts api/__tests__/stocks-edgar-cover-shares.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's share counts to each statement period`. Then land 1b on `main` and push.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's share counts to each statement period`. (1b lands after Task 13d.)
+
+### Task 13d: A REIT's property-sale gains and real-estate impairments for each period
+
+**Why.** Spec decision 42 (owner, 2026-12-26; rules revised after the spec review the same day): a REIT's FFO (catalog 7.20) shows from Phase 1, for the REIT and its peers. FFO takes property-sale gains out of net income and adds real-estate impairments back. FMP has no field for either, so they come from EDGAR and are fitted to each FMP period on the server, as the finance leases are (Task 13b). They are flows, not balances: a fact has a `start` as well as an `end`, and a fourth quarter is seldom tagged on its own. The rules below are the spec's "How decision 42 works"; their evidence is the spec's As found, "REIT gains and impairments".
+
+**Files:**
+
+- Create `api/_lib/stocks/reit-ffo.ts`
+- Modify `api/_lib/stocks/edgar-client.ts` (`getReitFlowFacts`) and `src/utils/stocks/types.ts` (`RefiledField` gains two names and `NormalizedStatements` gains `reitPostedThrough`, under Task 7's shared-types rule)
+- Test: `api/__tests__/stocks-reit-ffo.test.ts` and `api/__tests__/stocks-edgar-reit-flows.test.ts`
+
+**Interfaces:**
+
+- **Consumes:** `FACT_FORMS`, `normalizeAccession`, `acquireEdgarSlot` and the lease facts' cache rules (Task 4b); `FinanceLeaseFacts` with its `balanceSheetFilings`, `FiledValue`, `filedValuesDiffer`, `addRefiled`, `LEASE_MATCH_DAYS` and `EDGAR_LAG_DAYS` (Task 13b); `NormalizedStatements` (Tasks 7 and 12).
+- **Produces:**
+
+```ts
+// edgar-client.ts
+export const REIT_GAIN_TAGS = [
+  'GainLossOnSaleOfProperties',
+  'GainLossOnSaleOfPropertiesNetOfApplicableIncomeTaxes',
+  'GainLossOnSaleOfPropertiesBeforeApplicableIncomeTaxes',
+  'GainsLossesOnSalesOfInvestmentRealEstate',
+  'GainLossOnDispositionOfAssets',
+  'GainLossOnDispositionOfAssets1',
+  'GainLossOnSaleOfPropertyPlantEquipment',
+  'DisposalGroupNotDiscontinuedOperationGainLossOnDisposal',
+] as const; // spec decision 42's order, for scope 'full' (the REIT itself)
+export const REIT_GAIN_TAGS_RECENT = [
+  'GainLossOnSaleOfProperties',
+  'GainsLossesOnSalesOfInvestmentRealEstate',
+  'GainLossOnDispositionOfAssets',
+  'GainLossOnDispositionOfAssets1',
+  'GainLossOnSaleOfPropertyPlantEquipment',
+] as const; // scope 'recent' (a peer): the 25 REITs last used the other three for 2019 to 2021
+export const REIT_IMPAIRMENT_TAGS = ['ImpairmentOfRealEstate', 'AssetImpairmentCharges'] as const;
+export interface FlowFact {
+  start: string;
+  end: string;
+  value: number; // the first filing's value, its sign as filed: a gain positive, a loss negative
+  form: string;
+  filed: string;
+  accn: string; // dashed (normalizeAccession)
+  versions: FiledValue[]; // the later filings' values for the same start and end, in Task 13b's shape; here the fact kept is the first filed
+  accns: string[]; // every accession that gave this start and end a fact, whatever its value, oldest filed first
+}
+export interface ReitFlowFacts {
+  cik: string;
+  scope: 'full' | 'recent';
+  byTag: Record<string, FlowFact[]>; // one fact per (start, end), ascending by end, then start; a tag the CIK never reported is []
+  fetchedAt: string;
+}
+export async function getReitFlowFacts(
+  cik: string,
+  scope: 'full' | 'recent', // 'full' for a REIT subject (Task 24), 'recent' for each REIT peer of a REIT subject (Task 23)
+  freshness: {
+    newestFilingDate?: string; // as getFinanceLeaseFacts; a peer passes none
+    notBefore: string; // the same lookup's lease facts' fetchedAt: a cached gains copy fetched before it is fetched again
+  },
+): Promise<ReitFlowFacts>;
+
+// types.ts: NormalizedStatements (Task 12) gains reitPostedThrough: string | null; normalizeStatements sets null
+
+// reit-ffo.ts
+export const FLOW_LENGTH_DAYS = { quarter: [80, 100], half: [170, 195], nine: [260, 285], year: [350, 380] } as const; // a 13- or 14-week quarter and a 52- or 53-week year fit
+export function applyReitFlows(
+  s: NormalizedStatements,
+  facts: ReitFlowFacts | { unavailable: string }, // the reason, e.g. "EDGAR 503"
+  leases: FinanceLeaseFacts | { unavailable: string }, // the same lookup's lease facts (Task 4b): each period's own filing
+): NormalizedStatements; // sets values.propertySaleGains and values.realEstateImpairments, with their sources, on every
+// period of both sets, and reitPostedThrough: the date of the newest quarterly period whose own filing EDGAR has posted;
+// null when either argument is unavailable or EDGAR has posted none
+```
+
+**The client.** One request per tag through `acquireEdgarSlot`, from `units.USD`, kept to `FACT_FORMS` and to facts with a `start` (the lease projection drops those): 10 for `full` (`REIT_GAIN_TAGS` and `REIT_IMPAIRMENT_TAGS`), 7 for `recent` (`REIT_GAIN_TAGS_RECENT` and the impairment tags). One fact per `(start, end)`: the one filed first wins, with that filing's `form`, `filed` and `accn`, and `versions` hold the later filings' values, built as Task 13b builds them (spec decision 42, after its second review: a later 10-Q's comparative can restate a year to date or flip its sign, CPT's nine months of 2025 +132.9M and then −132.9M, and a quarter worked out from two to-date facts must not mix the two; B18 reruns on the later values). `accns` keeps every accession that gave that start and end any value, a comparative included, since the blank rule below asks whether a filing carried the line. A 404 gives `[]` for that tag, not an error. Redis `stocks:edgar:reit:v1:{cik}:{scope}`, with the lease facts' freshness, refetch-after-a-new-filing, stale-copy, Zod-on-read and error rules (Task 4b): a malformed body, or a failure with no copy to serve, throws. A cached copy whose `fetchedAt` is before `freshness.notBefore` is fetched again, as one older than a new filing is, and when that refetch fails the older copy is served, as a stale copy is.
+
+**A period's own filing.** For a period P, the `leases.balanceSheetFilings` entry whose `end` is within `LEASE_MATCH_DAYS` of P's `date` (Task 13b: the first original 10-K, 10-KT or 10-Q with an `Assets` fact there). P is unposted when it has no own filing and its `date` is after the newest `balanceSheetFilings` end, or when its own filing was filed on or after the gains copy's `fetchedAt` date (an older copy served after a failed refetch can't hold it). An unposted P gets both values `missing` ("EDGAR hasn't posted the {form} for {P date} yet", or for the second case "EDGAR's REIT gains are from {fetchedAt date}, before the {form} for {P date}"; `form` 10-K for a fiscal year or a fourth quarter, 10-Q otherwise) and no rule below runs. `reitPostedThrough` is the newest quarterly period's `date` that has an own filing and isn't unposted.
+
+**One tag's value for P.** A fact "ends at P" when its `end` is within `LEASE_MATCH_DAYS` of P's `date`. Its length is `end − start` in days, read against `FLOW_LENGTH_DAYS`. Two facts share a start when their starts are within `LEASE_MATCH_DAYS`. For one tag, P's value is the first rule that gives one:
+
+| Rule | P | Value | `sources` entry |
+| --- | --- | --- | --- |
+| Its own fact | a fiscal year or a quarter | the tag's year-long or quarter-long fact that ends at P | `"EDGAR {tag}, {start} to {end}"` |
+| To date less to date | a second, third or fourth quarter | the tag's six-, nine- or twelve-month fact ending at P, less the same tag's three-, six- or nine-month fact from the same start ending at the quarter before. That earlier figure counts as 0 only when every quarter from the fiscal year's start to the quarter before reads 0: for a gain, by the blank rule; for an impairment, because neither tag has a fact of any length ending at it. Otherwise this tag gives P nothing | `"EDGAR {tag}, {n} months to {end} less {m} months to {end'}"`, or `"…less nothing tagged to {end'}"` |
+
+So one tag's year is never reduced by another tag's nine months (CPT's 2024 impairment: the year under both tags in its 10-K, the nine months under the second only; its four quarters sum to $41.0M, not $82.0M).
+
+**The gain for P.** Each tag of the scope's list gives P its value or nothing. Tags are never added together.
+
+- **One value, or several within the parity tolerance** (`filedValuesDiffer(…, 'usd')` false against the first): the first tag's.
+- **Two non-zero values that differ by the tolerance and in sign:** `missing` with the reason `"disputed: {tag} {value} vs {tag} {value}"`, which Task 7's `missing` turns into state `disputed` (CPT's third quarter of 2026: 973.5M and −1,109.7M).
+- **Otherwise** (they differ, with one sign, or one is 0): the highest value, the bigger gain or the smaller loss (a 0 beside a loss is 0). FFO subtracts it, so the choice never makes FFO read high. It is sourced with its rule and `"; {other tag} gives {value}: the higher is taken out"` for each other (ESS's 2016: 14.0M under the first tag and 154.6M under the fourth → 154.6M; AVB's 2025: 340M and 336M → 340M, never 676M; −10M and −50M → −10M).
+- **No tag gives P a value, but a gain fact of some length ends at P:** `missing` ("the gain for {P date} can't be split out of {n} months to date"). A to-date figure holds a gain that may fall in P, so 0 would be wrong.
+- **The blank rule.** No gain fact of the scope ends at P, and all of these hold:
+  1. P has an own filing O;
+  2. some tag of the scope has a fact whose `accns` hold O's `accn`, ending within `LEASE_MATCH_DAYS` of P's `date` a year earlier, year-long for a fiscal year, and quarter-, half- or nine-month for a quarter;
+  3. no tag of the scope has a fact starting on or after P's fiscal-year start and ending at an earlier quarter of that year (for a fiscal year, its first three quarters) whose `value` or a `versions` value is non-zero. A REIT that sold something earlier in the year still shows its to-date total, so a blank at the year or at a later quarter isn't a 0; with such a fact, P is `missing`.
+
+  Then `0`, sourced `"no gain tagged for {P date}; its {O.form} filed {O.filed} tags {tag} for {year-ago end}: read as 0"`. HST's 2024 reads 0 this way; VTR's 2022 doesn't, since its 10-K tags the line only for 2020, two years back.
+- **Anything else:** `missing` ("no property-sale gain tagged for {P date}: FFO can't take it out"). PLD's recent periods tag none of the tags, so they are `missing`.
+
+**The impairment for P.** The first tag of `REIT_IMPAIRMENT_TAGS` that gives P a value; the second tag's source adds `"; may include assets other than real estate"`. The two aren't nested (DLR's 2017: 29.0M and 3.1M), so the second is never added to the first. A negative value reads `0`, sourced `"EDGAR's {tag} for {P date} is negative ({value}), so nothing is added back"`. No value: `0`, sourced `"no real-estate impairment that can be worked out for {P date}: read as 0"`. A missing add-back makes FFO read low, never high.
+
+**When EDGAR fails.** With `facts` or `leases` `{ unavailable }`, both values are `missing` on every period ("unavailable: EDGAR REIT gains {reason}", or "unavailable: EDGAR balance sheets {reason}" for the lease facts), `reitPostedThrough` is null, and `notes` gains `"EDGAR REIT gains and impairments unavailable ({reason}); FFO is unavailable"`. Without the lease facts no period's own filing is known, so neither the blank rule nor Task 14's lag rule can run.
+
+**Filings that disagree (B18, spec decision 41).** Each fact a rule read whose `versions` hold a value that `filedValuesDiffer(…, 'usd')` from the kept one becomes one `RefiledFigure`, keyed `{tag}:{start}:{end}`, `picked` the fact kept and `others` those versions. Each filing in `others` gives a substitute for every period that read the fact (a fourth quarter reads the twelve-month fact and the nine-month one), worked out by the same rules, the comparison of tags included, with that filing's value for every fact it gives another value and the rest as kept. `addRefiled` merges them with Task 13b's and 13c's, so one filing is one rerun. `{ unavailable }` adds `"REIT gains and impairments: unavailable: {reason}"` to `notChecked`.
+
+`applyReitFlows` doesn't read the company type: Task 24 calls it for a REIT only, and Task 23 for a REIT subject's REIT-industry peers. For every other company the two values stay absent, `reitPostedThrough` stays null (`normalizeStatements` sets it), and Task 14's `ffo` is `na`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `O-shaped: a year-long GainLossOnSaleOfProperties fact at the fiscal year end → that value, with its source`.
+  - `two tags within the tolerance (340M and 339M) → the first tag's, with no second name in the source`.
+  - `AVB-shaped: 340M under the first tag and 336M under the fourth → 340M, the higher, its source naming both; never 676M`.
+  - `ESS-shaped 2016: 14.0M under the first tag and 154.6M under the fourth → 154.6M, the higher, its source naming both`.
+  - `two losses, −10M under the first tag and −50M under the fourth → −10M, never −50M`; `0 under one tag and −12M under another → 0`.
+  - `CPT-shaped: 973.5M under one tag and −1,109.7M under another → missing "disputed: …", and Task 7's missing gives state disputed`.
+  - `0 under one tag and 12M under another → 12M`.
+  - `DLR-shaped: no first to fourth tag, the fifth and seventh with the same value → the fifth's`.
+  - `a quarter with its own three-month fact → that fact`.
+  - `Q3 with only nine- and six-month facts from the same start → their difference, sourced so`.
+  - `Q4: the year 1,000 less nine months 700 → 300`; `Q4 with a year fact, and Q1 to Q3 each 0 by the blank rule → the year's value, "less nothing tagged"`; `an impairment: Q1 41M under the second tag, nothing tagged at Q2, nine months 41M → Q3 gets nothing from that tag (Q1 doesn't read 0), so Q1 is never counted twice`.
+  - `CPT-shaped impairments: the year 41.0M under both tags, the quarters to nine months 41.0M under AssetImpairmentCharges only → Q4 gets nothing from the first tag and 0 from the second, and the four quarters sum to 41.0M, not 82.0M`.
+  - `CPT-shaped first-filed: the nine months filed as 132.9M, then −132.9M in a later 10-Q, the year 260.9M → Q4 128.0M, never 393.8M; the later value is in versions, and B18's entry for that filing has substitutes for Q3 and Q4`.
+  - `a six-month fact from another start isn't subtracted`; `a 120-day fact fits no rule`.
+  - `an EDGAR end 3 days off FMP's date ends at P; 10 days off doesn't`.
+  - `a nine-month gain ending at Q3 with no six-month fact → missing "can't be split out of 9 months to date", never 0`.
+  - `HST-shaped: no gain fact ends at 2024, and the 2024 10-K tags the line for 2023 → 0, sourced with the 10-K and the tag`.
+  - `VTR-shaped: no gain fact ends at 2022, and the 2022 10-K tags the line only for 2020 → missing "no property-sale gain tagged for 2022-12-31: FFO can't take it out", never 0`.
+  - `a blank Q2 whose own 10-Q tags the year-ago six months, with any tag's three months at Q1 12M → missing, never 0; with it 0 or absent → 0`; `a blank fiscal year whose 10-K tags the year-ago line, with a nine-month gain of 12M under another tag → missing, never 0`.
+  - `a blank quarter with no own filing → missing, never 0`.
+  - `PLD-shaped: none of the tags → every period missing`.
+  - `scope recent: a peer's facts hold no GainLossOnSaleOfPropertiesNetOfApplicableIncomeTaxes, and its periods read the five tags only`.
+  - `no impairment fact → 0, labeled`; `only AssetImpairmentCharges → its value, with "may include assets other than real estate"`; `DLR-shaped 2017: 29.0M and 3.1M → 29.0M, never 32.1M`; `an ImpairmentOfRealEstate fact of −41.0M → 0, sourced "is negative (−41.0M), so nothing is added back"`.
+  - `a loss on sale stays negative`.
+  - `PLD-shaped lag: balanceSheetFilings through 2026-03-31, FMP quarters through 2026-09-30 → the two later quarters missing "EDGAR hasn't posted the 10-Q for {date} yet", and reitPostedThrough 2026-03-31`; `an unposted fiscal year → "the 10-K for {date}"`; `every quarter posted → reitPostedThrough is the newest quarter's date`.
+  - `a gains copy fetched 2026-11-01 beside lease facts whose own filing for 2026-09-30 was filed 2026-11-06 → that quarter missing "EDGAR's REIT gains are from 2026-11-01, before the 10-Q for 2026-09-30", never "no property-sale gain tagged", and reitPostedThrough 2026-06-30`.
+  - `facts unavailable → both values missing on every period, the note, notChecked and reitPostedThrough null`; `leases unavailable → the same, "unavailable: EDGAR balance sheets EDGAR 503"`.
+  - B18: `a year-long gain filed as 120M, then 95M in a later 10-K → one figure keyed {tag}:{start}:{end} and a substitute for that year; the fourth quarter worked out from it gets one too, in the same filing entry`; `120M and 120.5M → no figure`; `a filing whose other value makes two tags differ in sign → its substitute for that period is missing "disputed: …"`; `with Task 13b's output, a filing that changes a gain and a lease figure → one filing entry with both`.
+  - In `stocks-edgar-reit-flows.test.ts`: `full makes ten requests and recent seven, each through acquireEdgarSlot`; `keeps duration facts from the periodic forms and drops instants, 8-Ks and non-USD units`; `two facts for one start and end keep the one filed first, with the later in versions`; `a cached copy fetched before notBefore is fetched again, and when that refetch gets a 503 the older copy is served`; `accns lists each accession that gave a start and end a fact once, oldest filed first, a comparative's included, whatever its value`; `a 404 tag → []`; `caches under stocks:edgar:reit:v1:{cik}:{scope}, serves a copy under 24 h old, refetches after a newer filing, and serves the old copy when the refetch gets a 503`; `a 503 with no copy throws EdgarHttpError 503`; `a malformed body throws`; `an invalid cached value fetches fresh; a Redis read error fetches; a write error logs and continues`; `throws EdgarNotConfiguredError before fetching`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-reit-ffo.test.ts api/__tests__/stocks-edgar-reit-flows.test.ts`. Expected: FAIL.
+- [ ] **Step 3: Implement it.**
+- [ ] **Step 4: Run it again.** Expected: PASS.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Fit a REIT's EDGAR gains and impairments to each period`. Then land 1b on `main` and push.
 
 ## Phase 1c: the engine
 
@@ -1992,6 +2145,7 @@ export interface RowDef {
 | 1.13 | `ey` (EPS ÷ price), `ebitEv`                                      |
 | 1.20 | `ebitEv`, `roc` (EBIT ÷ (net working capital + net fixed assets)) |
 | 3.12 | `rdToSales`, alongside its other figures                          |
+| 10.19 | `ffo`, `ffoPerShare`, `pffo`, `ffoYield` (P1, a REIT only); `pAffo`, `affoYield` (`not_built` until P2) |
 | 15.3 | `fcf` (FCF yield − DFII10), `earnings` (earnings yield − DFII10)  |
 
 ### Task 14: Building blocks B1–B18
@@ -2013,6 +2167,12 @@ export interface BuildingBlocks {
   epsDiluted(period?: StatementPeriod): NormValue; // (netIncome − preferredDividendsPaid) ÷ weightedAverageShsOutDil
   bookValuePerShare(period?: StatementPeriod): NormValue; // totalStockholdersEquity ÷ sharesPointInTime(period)
   dividendsPerShare(period?: StatementPeriod): NormValue; // commonDividendsPaid ÷ weightedAverageShsOut
+  ffo(period?: StatementPeriod): NormValue & { basis?: string }; // a REIT's FFO (catalog 7.20, spec decision 42): netIncome
+  //   + cfDepreciationAndAmortization − propertySaleGains + realEstateImpairments (Task 13d). A term missing → missing with
+  //   that term's reason (Task 13d's "no property-sale gain tagged…", "disputed: …"); na "n/a: a REIT's figure" for every
+  //   other type. With no period, the trailing figure ("A REIT's trailing FFO" below), with its basis
+  ffoPerShare(period?: StatementPeriod): NormValue & { basis?: string }; // (ffo − preferredDividendsPaid) ÷
+  //   weightedAverageShsOutDil, as epsDiluted; with no period, every term over ffo()'s window or fiscal year, and its basis
   marketCap: NormValue;
   totalDebt: NormValue & { noDebt?: boolean }; // B4 = shortTermDebt + longTermDebt + financeLeaseLiability (Task 13b) of the latest quarter
   netDebt: NormValue;
@@ -2045,7 +2205,9 @@ export function buildTraits(
 ): CompanyTraits;
 // unprofitable: TTM net income to common ≤ 0 AND the latest fiscal year's ≤ 0 (for a REIT, FFO instead: net income +
 //   cfDepreciationAndAmortization, 7.20's approximation, since §18 rules out its GAAP earnings). Both must agree, so one
-//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead
+//   loss quarter in a cyclical doesn't switch on §18's unprofitable rules; it shows Task 17's "earnings are negative" instead.
+//   (Amended 2026-12-26, spec decision 42: a REIT's trait stays on this approximation, not on ffo(), since ffo() was missing
+//   for 10 of the 24 large REITs still listed on 2026-12-26 and the trait must be decided for every one.)
 // recentIpo: security.labels holds the recent-IPO label
 // unclassifiedBalanceSheet: the statements' currentAssetsReported is false (Task 13b: EDGAR has no AssetsCurrent
 //   fact at the newest Assets end); true or null (EDGAR unavailable) reads as classified
@@ -2053,7 +2215,13 @@ export function buildTraits(
 
 The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled "on restated figures".
 
-**B18 (amended 2026-12-25, spec decision 41).** The row lists `inputs.statements.refiled`. `value` is the number of marked figures. `text` is "None: the filings agree" when nothing is marked and `notChecked` is empty, "None among the figures checked; not checked: {notChecked, joined by '; '}" when nothing is marked and a part wasn't compared, and otherwise "{n} figures the filings disagree on, from {m} filings" ("1 filing" for one), with "; not checked: …" added when a part wasn't compared. `inputs` holds, for each figure, one `MetricInput` for `picked`, labeled "{label}, used", and one for each `others` entry, labeled with the figure's `label`: value the value, source `"{form} filed {filed}, {accn}"`. Its state is `ok` when at least one of P1's two parts (finance leases, share counts) was compared: a marked figure isn't an error. When neither was, it is `unavailable` if a reason starts "unavailable:", else `missing`, with the reasons joined.
+**B18 (amended 2026-12-25, spec decision 41).** The row lists `inputs.statements.refiled`. `value` is the number of marked figures. `text` is "None: the filings agree" when nothing is marked and `notChecked` is empty, "None among the figures checked; not checked: {notChecked, joined by '; '}" when nothing is marked and a part wasn't compared, and otherwise "{n} figures the filings disagree on, from {m} filings" ("1 filing" for one), with "; not checked: …" added when a part wasn't compared. `inputs` holds, for each figure, one `MetricInput` for `picked`, labeled "{label}, used", and one for each `others` entry, labeled with the figure's `label`: value the value, source `"{form} filed {filed}, {accn}"`. Its state is `ok` when at least one of P1's parts (finance leases, share counts and, for a REIT, its gains and impairments) was compared: a marked figure isn't an error. When neither was, it is `unavailable` if a reason starts "unavailable:", else `missing`, with the reasons joined.
+
+**A REIT's trailing FFO (amended 2026-12-26, spec decision 42).** `ffo()` with no period finds a window of four quarters, then takes every term over it: net income, depreciation, the gains and the impairments, and for `ffoPerShare()` the preferred dividends and the shares as `epsDiluted()` takes them. So FMP's quarters always match EDGAR's.
+
+- **The window.** With `reitPostedThrough` null or on or after the newest quarter's `date`, the newest four quarters, as `ttm()` takes them, with no `basis`. With it earlier by at most `EDGAR_LAG_DAYS` (Task 13b), the four quarters ending at it, with `basis` "through {date}: EDGAR hasn't posted {list} yet", where the list names each later quarter as "the {form} for {date}" joined by " or " (10-K for a fourth quarter, 10-Q otherwise). Earlier by more: `missing` ("EDGAR's newest filing is for {date}, more than 200 days before {newest quarter date}").
+- **A quarter that can't be worked out.** When a quarter of the window has an `ffo(quarter)` that isn't a value, the trailing figure is the newest fiscal year's `ffo(period)` when that is a value, with `basis` "fiscal {year}: the quarter to {date} can't be worked out ({reason})". Otherwise `missing` with the first such quarter's reason, so a `disputed: ` or `unavailable: ` prefix carries its state.
+- A past day's inputs (Task 19) keep the same `reitPostedThrough`, so a day whose newest quarter EDGAR hasn't posted runs through the same quarter as today.
 
 **Total debt (B4).** The sum of the period's `shortTermDebt`, `longTermDebt` and `financeLeaseLiability`. Its inputs list all three, the last with its `sources` entry, so the drawer shows the EDGAR tag and date.
 
@@ -2092,6 +2260,10 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `traits: a TTM loss with a profitable last fiscal year → not unprofitable; both losses → unprofitable; the IPO label → recentIpo`.
   - `traits: currentAssetsReported false → unclassifiedBalanceSheet; true or null → not`.
   - `traits: a REIT with a GAAP loss and positive FFO in both periods → not unprofitable`.
+  - `a REIT's ffo(): TTM net income 400 + D&A 600 − gains 150 + impairments 50 → 900, no basis; ffoPerShare: (900 − 20 preferred) ÷ 220 diluted → 4.00`; `a loss on sale of −30 adds 30`; `a general company's ffo → na`; `a REIT whose ffo is missing keeps its unprofitable trait from net income + D&A`.
+  - `PLD-shaped lag: reitPostedThrough 2026-03-31, newest quarter 2026-09-30 → ffo() sums the four quarters to 2026-03-31, FMP's net income and D&A included, with basis "through 2026-03-31: EDGAR hasn't posted the 10-Q for 2026-06-30 or the 10-Q for 2026-09-30 yet"; ffoPerShare() takes its preferred dividends and shares over the same quarters`; `reitPostedThrough 250 days before the newest quarter → missing "EDGAR's newest filing is for …"`.
+  - `HST-shaped: the newest quarter's gain missing, the newest fiscal year's FFO 700 → 700, basis "fiscal 2025: the quarter to 2026-09-30 can't be worked out (…)"`; `that year missing too → missing with the quarter's reason`; `CPT-shaped: a disputed quarter and a disputed year → missing with the "disputed: " reason`; `facts unavailable → missing "unavailable: EDGAR REIT gains EDGAR 503"`.
+  - `B18: a REIT whose gains are unavailable, its leases and share counts compared → ok, "…not checked: REIT gains and impairments: unavailable: EDGAR REIT gains EDGAR 503"`.
   - `a REIT's EBITDA is EBITDAre: net income + interest + taxes + cfDepreciationAndAmortization, and reads no operatingIncome` (catalog B8; owner, 2026-12-22).
   - `B18 with no refiled figures → ok, value 0, text "None: the filings agree"`; `leases not checked, share counts compared → ok, "None among the figures checked; not checked: finance leases: unavailable: EDGAR finance leases EDGAR 503"`; `both parts not checked, one unavailable → unavailable with both reasons`; `BRK-B-shaped share counts with no lease facts → ok, "None among the figures checked; not checked: share counts: EDGAR's count mixes share classes"`; `B18 with two figures from one filing → value 2, "2 figures the filings disagree on, from 1 filing", inputs list each figure's picked (", used") then its other, each with "{form} filed {filed}, {accn}"`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
@@ -2197,6 +2369,7 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
       - Expect 471 numbered ids plus B1–B18, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, the owner added 7.49 on 2026-12-22, 7.50 on 2026-12-23, 2.29 and 2.30 on 2026-12-24 and B18 on 2026-12-25, so the same reading gives 471 and B1–B18. Checked on 2026-12-25 with this reading, before B18 was added: 471 and B1–B17.)
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
+    - `10.19's phase is P1 and 7.20's P2`: group 10's Phase line names 10.19 whole (spec decision 42), and group 7's says only that 7.20's FFO is computed from P1, so 7.20 keeps its group's phase.
     - `every row has a tab from Groups by tab`.
     - `every P1 row has a computer` (`it.todo` until Task 20).
   - In `compute.test.ts`, which mocks the registry with `vi.mock('../../utils/stocks/metrics/index.js', …)`. The factory gives fake `1.1` (needs `quote`, value = price ÷ 10), `1.16` (needs `priceHistory`) and `3.5` (needs nothing). This is a mock at the module boundary (R3), and the module exists from this task on:
@@ -2234,9 +2407,9 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
     - `every row's reads cover what its catalog cells cite`:
       - Every catalog id in its Inputs cell's `D (…)` lists and every parenthesized catalog id in its Formula cell (`(3.16)`, `(B11)`; a number that isn't an id, such as `(0.8)`, is skipped), less its own, is in `reads.rows`, `reads.legRows` or `reads.definitions`. An `X: as N.N` entry reads row N.N's Inputs cell in its place.
       - Every field its Inputs cell names that the test's own map ties to a figure is in `reads.figures` or `reads.legFigures`. The map: `netIncome`, `cfNetIncome`, `eps`, `epsDiluted` and "EPS rebuilt" to `gaapEarnings`; `operatingIncome` and `ebitda` to `operatingIncome`; `freeCashFlow` to `fcf` (no code reads it: FCF is B11, CFO − capex, which the block check covers); `totalCurrentAssets` and `totalCurrentLiabilities` to `currentAccounts`.
-      - A list in the test exempts a figure a row's own text keeps for the types it applies to, each with its reason, starting with 7.20's `gaapEarnings` (FFO starts from net income, and §18 keeps it). The runtime check below reads the same list. A REIT's B8 needs no entry: `blockFigures('B8', 'reit')` is `[]`.
+      - A list in the test exempts a figure a row's own text keeps for the types it applies to, each with its reason, starting with 7.20's and 10.19's `gaapEarnings` (FFO starts from net income, and §18 keeps it). The runtime check below reads the same list. A REIT's B8 needs no entry: `blockFigures('B8', 'reit')` is `[]`.
       - If the reading gets a cell wrong, fix the reading, never the catalog.
-    - `the reads graph has no cycle` (over `rows`, `legRows` and `definitions`).
+    - `the reads graph has no cycle` (over `rows`, `legRows` and `definitions`). 5.1 cites 7.20, not 10.19, for a REIT's FFO per share for this reason (Task 20).
     - `a row's span matches what it reads` (B18; owner, 2026-12-25):
       - A row that reads a `'several'` row in `reads.rows` or `reads.legRows` declares `'several'`.
       - In the Proxy run below, a `'one'` row fails when it read one field from two periods more than 375 days apart. A TTM's quarters and a year's begin and end balance sheets sit inside that; `buildBlocks`' own reads, B9's 5-year median among them, count as the blocks'.
@@ -2295,6 +2468,10 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
 **Rows:**
 
 - Computed: 1.1, 1.4 (labeled "on history"), 1.5 to 1.13, 1.14 (real EPS deflated with `CPIAUCSL` from `inputs.macro`), 1.18, 1.23, 1.24 (from 3.16's range), 1.25, 1.26, 1.27, 1.28 and 1.29.
+- **10.19's Phase 1 part** (spec decision 42, a REIT only; amended 2026-12-26). Figures `ffo` (Task 14's `ffo()`, TTM dollars), `ffoPerShare`, `pffo` = price ÷ `ffoPerShare` and `ffoYield` = `ffoPerShare` ÷ price; `value` is `pffo`. FFO per share at or below 0 makes `pffo` `na` ("undefined: FFO is negative; see the FFO yield"), as 1.1 does, and `ffoYield` stays. A missing `ffo` makes all four missing with its reason. `pAffo` and `affoYield` are `not_built` ("arrives in P2"), and the base value `not_built` ("arrives in P3"). For every other type the row is `na` ("n/a: a REIT's row"). It sits here, not in a group 10 module, because it is a plain multiple; P2's REIT pack takes it over.
+  - Its `RowDef`: `span: 'one'`, `needs: ['quote']`, `reads: { definitions: ['2.1', '2.7', '5.1', '7.20', '10.21'] }`. Those are the base value's citations, which P3 moves to `rows`; Task 15's exemption list holds its `gaapEarnings`, as it does 7.20's.
+  - Each P1 figure's label adds `ffo()`'s `basis` when it has one ("through 2026-03-31: EDGAR hasn't posted …", "fiscal 2025: …").
+  - 7.20 itself stays `not_built` ("arrives in P2", Task 15): its FFO part is Task 14's `ffo()`, shown here.
 - Elsewhere: 1.16, 1.17 and 1.20 are Task 19's.
 - `not_built`: 1.2 (P5), 1.15 (P3), 1.19 (P3), 1.21 (P5), 1.22 (P2), 1.30 (P3), 1.31 (P2), 1.32 (P2), 1.33 (P2), 1.34 (P2) and 1.35 (P2).
 - 1.3 is a tombstone and is skipped.
@@ -2306,6 +2483,7 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
   - `1.6 shows P/B and P/TBV as figures pb and ptbv; negative equity → na`.
   - `1.7's figures pfcf, fcfYield, pfcfAfterSbc and fcfYieldAfterSbc`.
   - `1.13's figures ey and ebitEv; a bank's ebitEv is na, and so is a REIT's`.
+  - `10.19 for a REIT: price 60, ffoPerShare 4.00 → pffo 15 and ffoYield 6.67%; pAffo not_built "arrives in P2"`; `FFO per share −0.50 → pffo na "undefined: FFO is negative; see the FFO yield", ffoYield computes`; `ffo missing (no gain tagged) → every figure missing with that reason`; `ffo disputed → every figure disputed`; `ffo through EDGAR's lag → each figure's label carries the basis`; `10.19 for a bank → na "n/a: a REIT's row"`; `7.20 for a REIT → not_built "arrives in P2"`.
   - `a bank's ey computes and its ebitEv is na; a REIT's ey is na "n/a for REITs: reads GAAP earnings", so its whole 1.13 is na` (1.13 declares `rows: ['B6']`, `legRows: ['B7']`, `legFigures: ['gaapEarnings']`, `definitions: ['1.1']`).
   - `a REIT's 1.14 and 1.24 are na, each reason naming what it reads`.
   - `1.8 EV ÷ TTM EBITDA`.
@@ -2375,6 +2553,7 @@ export const HISTORY_FIGURES: readonly FigureKey[] = [
   '1.8',
   '1.9',
   '1.10',
+  '10.19:pffo', // a REIT only (spec decision 42): na for every other type, so left out
   '15.3:fcf',
   '15.3:earnings',
 ]; // ranked on the yield form, so loss years stay in the sample
@@ -2399,6 +2578,7 @@ export const PEER_FIGURES: readonly FigureKey[] = [
   '1.8',
   '1.9',
   '1.10',
+  '10.19:pffo', // a REIT and its REIT peers (spec decision 42; Task 23 fits the peers' gains)
   '1.13:ey',
   '1.13:ebitEv',
   '1.20:roc',
@@ -2434,7 +2614,7 @@ export function computePeerFigures(
 
 **The rank rows.** Each carries its ranks in `ranks` (Task 7), keyed by figure:
 
-- **1.16** (needs `priceHistory`): one entry per `HISTORY_FIGURES` key that applies to the company type, with `own` from `ownHistory`. A key whose row is `na` for the type is left out, so a bank ranks `1.6:ptbv` and `15.3:earnings`, never `1.9`. A `15.3` key with `macro` unavailable gets `own: null` and the reason, and the other keys still rank. Its `value` is the years of history the series spans.
+- **1.16** (needs `priceHistory`): one entry per `HISTORY_FIGURES` key that applies to the company type, with `own` from `ownHistory`. A key whose row has a type reason (Task 15's reads rule) is left out, so a bank ranks `1.6:ptbv` and `15.3:earnings`, never `1.9`. So is `10.19:pffo` for every type but a REIT (amended 2026-12-26): its `na` there comes from 10.19's own computer ("n/a: a REIT's row", Task 17), not from the reads rule. A row that is `na` for another reason, such as a P/E on negative earnings, keeps its key and ranks on the yield form. A `15.3` key with `macro` unavailable gets `own: null` and the reason, and the other keys still rank. Its `value` is the years of history the series spans.
 - **1.17** (needs `peers`): the same keys, with `peers`. The subject's figure comes from `figureValue`, and each peer's from `values[key]`. A `15.3` key ranks through `PEER_RANK_BASIS`, and its label adds "ranked on FCF yield (the real 10-year is the same for every peer)", or "earnings yield" for `15.3:earnings`. Its `value` is N, the peer count.
 - **1.20** (needs `quote`): its figures `ebitEv` and `roc` compute for any company whose type supplies EBIT and current assets (not a bank, insurer, lender or broker, or REIT: Task 15's reads rule), a peer included. With the peers block ok, `ranks` holds their ranks. Without it, the figures stay and `ranks` gives the reason. Its `value` is `ebitEv`. The catalog marks 1.20 `unverified`, so the Phase 1c intro's check applies, and a 1.20 that ships as `notBuilt(id, 'paper')` leaves `1.20:roc` null for peers.
 - **3.14** (needs `peers`): the ranks of 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10 against the peers, as a table. Its `value` is the count of legs ranked.
@@ -2449,6 +2629,7 @@ export function computePeerFigures(
   - **The share count on a past day.** `thoseInputs.sharesOutstanding` is the period in force's `sharesPointInTime` (EDGAR's count, Task 13c, else that period's diluted weighted average), so a past market cap uses the count at that balance-sheet date.
   - **Today's point uses the same basis.** It takes today's count (Task 14) only when the newest period's `sharesOutstandingPit` is `ok`. Otherwise it takes the latest quarter's diluted weighted average, as the past points do, so one series never mixes the two bases: a multi-class filer's history stays on the weighted average throughout.
   - A day whose blocks give a figure `missing` or `unavailable` has no point for that figure. The series skips it; it never stands in a value without the missing term.
+  - **No point today** (amended 2026-12-26). When today's yield-form value for a key has no value (`missing`, `unavailable` or `disputed`: a REIT whose trailing FFO is `missing`), that key's `own` is null with today's reason: there is nothing to rank, and an older day's value never stands in. A key whose multiple is `na` today (a P/E on negative earnings) still has its yield-form point, and ranks.
 - The series is labeled "on restated figures".
 - 15.3's point subtracts that week's `DFII10` from `inputs.macro`.
 - **The series don't depend on the quote.** `ownHistory` memoizes the per-day blocks and each key's series per `inputs` object in a module-level `WeakMap`, so a 60 s quote tick recomputes only today's point and the percentiles. An entry goes when its inputs object does (R1).
@@ -2464,7 +2645,7 @@ export function computePeerFigures(
     - `acceptedDate 15:59:59 joins the same day's close`.
     - `a 14:00 filing on a half day in EARLY_CLOSE_DATES joins the next session's close`.
     - `the daily series steps to a statement's figures on its session date, not before`.
-    - `10 years of daily history call buildBlocks once per trading day, shared by all 11 keys` (a spy counts the calls).
+    - `10 years of daily history call buildBlocks once per trading day, shared by all 12 keys` (a spy counts the calls).
     - `a past day's 1.6:pb divides by the period in force's EDGAR count; today's point uses shares-float when the newest period's EDGAR count is ok, and the diluted weighted average when it is missing`.
     - `a past day's 1.8 uses that period's B4: on a WMT-shaped history, EV includes the period's EDGAR finance lease, and a period whose finance lease is missing leaves those days without a 1.8 point`.
     - `a Saturday acceptance joins Monday's close` (the first close on or after).
@@ -2472,6 +2653,7 @@ export function computePeerFigures(
     - `fewer than 8 quarters → null and the row shows missing`.
     - `1.16 ranks 1.7:pfcfAfterSbc on FCF after SBC, not plain FCF`.
     - `a bank's 1.16 ranks 1.6:ptbv and 15.3:earnings, and leaves out 1.9 and 15.3:fcf`.
+    - `a REIT's 1.16 ranks 10.19:pffo on the FFO yield; a day whose statements in force have a missing gain has no point; a general company's 1.16 leaves 10.19:pffo out`; `a REIT whose trailing FFO is missing today → 10.19:pffo's own is null with that reason, though past days have points`; `a general company with a negative TTM EPS → 1.1 is na today, and its own still ranks on the earnings yield`.
     - `15.3's keys with macro unavailable → own null with the reason naming FRED; the other keys still rank`.
     - `a new quote on the same inputs reuses the cached series`.
   - In `peer-rank.test.ts`:
@@ -2480,6 +2662,7 @@ export function computePeerFigures(
     - `every PEER_FIGURES key's row needs nothing beyond the quote` (the real registry).
     - `1.17 ranks 15.3:fcf through 1.7:fcfYield, with the basis label`.
     - `a bank's 1.17 ranks 1.6:ptbv, not P/B`.
+    - `a REIT's 1.17 ranks 10.19:pffo against the peers that have one, and n leaves out a peer whose FFO is missing`.
     - `1.20 keeps ebitEv and roc when peers are unavailable, and its ranks give the reason`.
     - `3.14 ranks 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10`.
     - `3.26 outside the peers' top third by rdToSales → na; inside it → its slopes`.
@@ -2503,10 +2686,10 @@ export function computePeerFigures(
 
 **Rows:**
 
-- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS and BVPS rebuilt per B2 (the DPS series is `not_built`, "arrives in P2": catalog 5.1 and 5.2 read the payment record), plus `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
+- Computed: 5.1 (n = 3, 5 and 10, on every series the catalog lists, with EPS and BVPS rebuilt per B2 (the DPS series is `not_built`, "arrives in P2": catalog 5.1 and 5.2 read the payment record), plus `5.1:revenuePerShare` = revenue ÷ diluted weighted-average shares and `5.1:fcfPerShare` = FCF ÷ diluted weighted-average shares, which §19 item 7 shows and the catalog row doesn't list; revenue per share computes for every type), 5.2, 5.3, 5.4, 5.5 (the code proxy flag only; the stated figure is P5), 5.6, 5.7 and 5.8.
   - 5.8 uses its payout inline (`commonDividendsPaid ÷ netIncome`), since 7.8 is P2.
   - 5.1's FCF-per-share series is `na` for a bank, lender_broker or insurer (§19 item 7; Task 8).
-  - For a REIT, 5.1's and 5.2's EPS series is `not_built`, "FFO per share arrives in P2", since the catalog swaps in FFO per share (7.20, P2); their EBIT, FCF and FCF-per-share series are `na` (`legFigures` and `legRows: ['B11']`).
+  - For a REIT, 5.1's and 5.2's EPS series is FFO per share (Task 14's `ffoPerShare(period)` for each fiscal year; amended 2026-12-26, spec decision 42), since the catalog swaps it in. A rate whose start or end year has no FFO takes that year's state and reason, with the year named in its label ("FFO for FY2019"), so a `disputed` or `unavailable` year keeps its state: Task 7's `missing()` reads the reason's prefix, and a "needs FFO…" prefix would turn both into `missing`. 5.2's fit takes the state of the first year in its window that has none. 5.1 declares `definitions: ['7.20']` (amended 2026-12-26): its catalog D list cites 7.20 for a REIT's FFO per share, which it reads through Task 14's `ffoPerShare`. Citing 10.19, whose definitions cite 5.1, made a cycle in the reads graph (Task 15), and a real one from P3, when 10.19's citations move to `rows`. Their EBIT, FCF and FCF-per-share series are `na` (`legFigures` and `legRows: ['B11']`).
   - 5.3's and 5.4's FCF legs are `na` for a REIT, a bank, a lender_broker and an insurer, and 5.6's and 5.7's EPS legs for a REIT (`legRows: ['B11']`, `legFigures: ['gaapEarnings']`); their revenue and SBC legs compute.
   - 5.8 declares `legRows: ['3.3', '6.6']` and `definitions: ['7.8']` (its payout is inline).
 - `not_built`: 5.10 and 5.11 (P5), and 5.12 to 5.17 (P2).
@@ -2520,7 +2703,8 @@ export function computePeerFigures(
   - `5.5 flags years with acquisitions above 5% of revenue`.
   - `5.7 compares the same quarter a year earlier; semi-annual compares halves`.
   - `5.1 for a bank: the FCF-per-share series is na, EPS and BVPS compute`.
-  - `5.1 for a REIT: EPS is not_built "FFO per share arrives in P2", EBIT, FCF and FCF per share are na, revenue and BVPS compute`.
+  - `5.1:revenuePerShare: revenue 1,000 on 100 diluted shares, then 1,610.51 on 100 five years later → 10%; it computes for a bank and a REIT too`.
+  - `5.1 for a REIT: the EPS series is FFO per share (2.00 → 2.4333 over 5 years = 4%), EBIT, FCF and FCF per share are na, revenue and BVPS compute`; `a REIT with FFO missing for its start year → that rate missing with that year's reason and "FFO for FY{year}" in its label, and the other rates compute; a disputed start year → that rate disputed; an unavailable one → unavailable`; `5.2 for a REIT with one missing year in its 5-year window → missing`.
   - `a REIT's 5.3, 5.4, 5.6 and 5.7: the revenue and SBC legs compute; the FCF and EPS legs are na`, and `a bank's 5.3 and 5.4: the FCF legs are na`.
 - [ ] **Step 2:** Turn the todo into `it('every P1 row has a computer', …)` in `catalog.test.ts`.
 - [ ] **Step 3: Run them.** `npx vitest run src/__tests__/stocks`. Expected: FAIL.
@@ -2714,6 +2898,9 @@ export async function selectPeers(
   - The peer's CIK comes from its screener row when As found 1a shows the row carries one, else from Task 11's `ciksForTickers`, called once per lookup for every kept peer that lacks one, so `company_tickers.json` is read and parsed once, not once per peer.
   - With no CIK, or when the fetch throws, the peer is kept: `applyFinanceLeases(…, { unavailable })` makes its debt-based figures null, so it drops out of those ranks only (`figureValue` is null unless the figure is ok). The labels gain `"{N} peers without EDGAR finance leases: left out of the debt and EV ranks"` when N > 0.
   - These requests run through the shared EDGAR limiter: at most 5 per peer, 140 for 28 peers, about 17.5 s at 8 a second on a cold lookup. Every type requests `AssetsCurrent`: from P2, catalog 10.0's statement test reads it for every company (no `AssetsCurrent` and a `Deposits` tag means bank), and a cached copy then serves whatever type the company reads as. Task 33 measures it.
+- **Peers' REIT gains (amended 2026-12-26, spec decision 42).** When the subject is a REIT, each kept peer from a round that screened on the subject's industry (before the sector widening) also gets `getReitFlowFacts(cik, 'recent', { notBefore })` once its lease facts resolve, `notBefore` being their `fetchedAt` (no `newestFilingDate`: a peer has no projection), and `applyReitFlows` with those lease facts (Task 13d), so its `10.19:pffo` is worked out as the subject's is. A peer from the sector round or from `stock-peers` may not be a REIT, though it is normalized under the subject's type ("Peers' statements"): it makes no gains request, and its `10.19:pffo` is null. No other subject's peers make these requests: 7 per peer, about 140 more for 20 peers, about 18 s at 8 a second on a cold lookup.
+  - With no CIK, or when its gains fetch or its lease fetch throws, the peer is kept, with that argument `{ unavailable }` to `applyReitFlows`: its FFO is null, so it drops out of the P/FFO rank only. A peer whose FFO is missing because a gain isn't tagged drops out the same way (PLD, SPG and WELL are peers of many REITs).
+  - The labels gain `"{N} peers have no FFO (a gain not tagged, EDGAR unavailable, or outside the REIT's industry): left out of the P/FFO rank"` when N > 0.
 - **Peers' splits.** Each peer's `/splits` comes through the raw cache (12 h). `detectSplitAdjustment` runs on each series with `todayShares = { count: marketCap ÷ price, asOf: null }`, then `applyShareAdjustments`. A peer that split within its 8 quarters gets the same correction as a subject, so its per-share figures aren't off by the split factor.
 - **A peer that fails is dropped.** It is left out, and the next nearest candidate takes its place, counting toward the 28, when:
   - its statements or splits fetch throws an `FmpError`;
@@ -2740,6 +2927,8 @@ export async function selectPeers(
   - `a peer whose split nothing has been filed since is dropped and replaced`.
   - `a peer's EV figures count its EDGAR finance leases`.
   - `a peer whose lease fetch throws, or that has no CIK, keeps its other figures, has null debt and EV figures, and the label counts it`.
+  - `a REIT subject's industry peers each get getReitFlowFacts(cik, 'recent', { notBefore: their lease facts' fetchedAt }) with no newestFilingDate and carry 10.19:pffo; a general subject's peers make no such request`; `a REIT subject's peer from the sector round makes no gains request, has a null 10.19:pffo, and the label counts it`.
+  - `a REIT peer whose gains fetch or lease fetch throws, or that tags no gain, keeps its other figures, has a null 10.19:pffo, and the label counts it`.
   - `the block carries PeerFigures and no statements`.
   - `screener 500 → falls back to stock-peers`.
   - `both fail → unavailable block`.
@@ -2795,7 +2984,7 @@ export async function buildLookup(
 2. Fetch in parallel:
    - **Fresh every time:** splits (with `limit: 1000`), dividends, `earnings` (keeping `date` only) and `shares-float`. Dividends are fetched with `limit: 1000`, so the record reaches back to its start, and go through `partitionRecords`. The block is `unavailable` when every record fails, or when a failed record's `date` is unreadable or within the 24 months before today (the statements' rule, scaled to a payment record). Otherwise the good records go on to step 4, the failed records' dates go in `leftOut`, and a data-quality note gives their count and dates. Update the header comment of `api/_lib/stocks/fmp-schemas.ts`, which names the statements and the screener as the only `partitionRecords` callers. In the same file, `FMP_RECORD_SCHEMAS.dividends` drops `yield` and `adjDividend`, which nothing reads, so a wrong type in either can't drop a record. An empty `/dividends` answer makes the block `unavailable` unless the latest four quarters' `commonDividendsPaid` sum to zero, when it is `ok` with no payments.
    - **Through the raw cache:** annual and quarterly statements (the annual `limit` is 30, the quarterly 120), and the long history.
-   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` and `getSharesOutstandingFacts(security.cik, newestFilingDate)` (Task 4b), and `getCoverShareFacts(security.cik, newestFilingDate)` (Task 13c), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When the share facts or the cover facts throw, or there's no CIK, step 4 passes that one as `{ unavailable }` to `applyPointInTimeShares`, past periods fall back to the weighted average, and the lookup still succeeds. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds.
+   - **From EDGAR:** `getFinanceLeaseFacts(security.cik, 'full', newestFilingDate)` and `getSharesOutstandingFacts(security.cik, newestFilingDate)` (Task 4b), and `getCoverShareFacts(security.cik, newestFilingDate)` (Task 13c), when `security.cik` isn't null, with the projection's newest 10-Q, 10-K or 10-KT `filingDate`. When the share facts or the cover facts throw, or there's no CIK, step 4 passes that one as `{ unavailable }` to `applyPointInTimeShares`, past periods fall back to the weighted average, and the lookup still succeeds. When it throws, step 4 passes `{ unavailable: '{error message}' }`, and the lookup still succeeds. For a REIT (Task 8's company type, known from step 1), also `getReitFlowFacts(security.cik, 'full', { newestFilingDate, notBefore })` once the lease facts resolve, `notBefore` being their `fetchedAt` (Task 13d; amended 2026-12-26, spec decision 42). The shared limiter runs EDGAR's requests one at a time, so the wait costs nothing. When the lease facts throw, it isn't made, and step 4 passes `{ unavailable }` for both. When it throws, or there's no CIK, step 4 passes `{ unavailable }` to `applyReitFlows`, FFO and the rows that read it show `unavailable` with the reason, and the lookup still succeeds.
    - **The rest:** `getQuote`, `getCurve`, `getMacroHistory`, `selectPeers`, and `historical-employee-count` as the `employees` block.
    - A quote failure leaves `quote: null`, and the page waits for the 60 s refresh. The lookup still succeeds.
    - A `shares-float` failure leaves `sharesOutstanding: null`, which falls back as Task 14 says, with a note naming the source.
@@ -2820,7 +3009,7 @@ export async function buildLookup(
    - While a statement lags, its key is refetched at most once every 5 minutes, using that key's own `refetched-at`. A cold fetch (no cached copy) made while the statement already lags writes `refetched-at` too, equal to its `fetched-at`. Without it the throttle has no timestamp to read, and every lookup in the next 12 h would refetch.
    - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
-4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments` on the dividend block's good records, with today's date.
+4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then, for a REIT, `applyReitFlows` (Task 13d) with the step 2 gain facts and lease facts, each or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments` on the dividend block's good records, with today's date.
 5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11. The trim takes `statements.refiled` with it (B18, amended 2026-12-25): each substitute for a quarter trimmed away goes, then each filing entry left with none; an entry's `keys` become those its remaining substitutes carry, and `figures` keeps only the keys some entry still names. `notChecked` stays. So B18 counts no figure the page never reads, and no rerun changes nothing.
 6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 5 replaces it with a hash of the `StockInputs` the lookup returns, without the option chain, and writes that object to R2 (design spec, "Claude pipeline", 2026-12-23); the chain stays in Redis, and its as-of time travels beside it.
 
@@ -2873,6 +3062,7 @@ export async function buildLookup(
     - `NVDA two days after a 10-for-1, no filing since: FMP's count equals the cover count → × 10, labeled; equals cover × 10 → used as is; matches neither → sharesOutstanding { missing } and B3 missing, never the weighted average`;
     - `a split after the source filing with EDGAR 503 on the dei request → sharesOutstanding { missing } with the reason`;
     - `cik null → finance leases unavailable ("no CIK"), and the lookup succeeds`;
+    - `a REIT: getReitFlowFacts is called after the lease facts, with their fetchedAt as notBefore, and applyReitFlows runs after applyFinanceLeases; a REIT whose lease facts throw: no gains request; a general company: no such request, applyReitFlows doesn't run, and neither value is set`; `a REIT whose gains fetch throws → FFO unavailable with the reason, and the lookup succeeds`; `a REIT whose lease fetch throws → FFO unavailable too, naming EDGAR's balance sheets`;
     - `the response carries 30 annual periods and the latest 48 quarters out of 120`;
     - `a marked lease fact read only by a quarter older than the latest 48 → refiled holds no figure, filing or substitute for it; a filing that also marks a kept period keeps that substitute and only its key`;
     - `a full-size synthetic response is under 2 MB serialized`: 30 annual and 48 quarterly periods of 114 fields each, 20 peers' figures, 30 years of daily closes, 20 years of the weekly macro series and 1,000 dividend records. This measures the body before Task 33 does it for real;
@@ -3647,18 +3837,24 @@ export interface SummaryItem {
   rankKeys?: FigureKey[]; // item 3 only: the figures its bars rank
   bankRankKeys?: FigureKey[];
   insurerRankKeys?: FigureKey[];
+  reitRowIds?: string[]; // a REIT (spec decision 42)
+  reitRankKeys?: FigureKey[];
 }
 export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10, with the bank and insurer substitutions in §19's table
 // item 3: rankKeys ['1.9', '1.7:pfcfAfterSbc', '15.3:fcf']; bankRankKeys ['1.1', '1.6:ptbv', '15.3:earnings'];
-// insurerRankKeys ['1.1', '1.6:pb', '15.3:earnings']
+// insurerRankKeys ['1.1', '1.6:pb', '15.3:earnings']; reitRankKeys ['10.19:pffo'] (catalog §19: P/FFO from P1, P/AFFO from P2);
+// item 7's rowIds read 5.1's revenue-per-share, EPS and FCF-per-share series; its reitRowIds 5.1's FFO-per-share and
+//   revenue-per-share series
 ```
 
 **Behaviour:**
 
 - **`SummaryTab`** renders the 10 items in order.
   - Items 3, 4, 6 and 7 compute in Phase 1, as does 1.24 inside item 1.
+  - Item 7 shows revenue, EPS and FCF per share growth over 3, 5 and 10 years (`5.1:revenuePerShare`, 5.1's EPS series and `5.1:fcfPerShare`, Task 20), as catalog §19 lists them.
   - Every other item, and every later-phase part, shows `not built yet` naming its phase.
   - A bank, lender_broker or insurer uses §19's Phase 1 substitutions: P/E and P/TBV or P/B in item 3, ROE with DuPont in item 4, and EPS and book value per share in item 7. Other items show `n/a` with their reasons.
+  - A REIT (amended 2026-12-26, spec decision 42): P/FFO against its own history and its peers in item 3, with "P/AFFO arrives in P2" beside it; FFO per share and revenue per share in item 7, with EPS and FCF per share `n/a` (§18). A missing FFO shows its reason in the bar's place, never a blank bar.
   - Item 3 draws one pair of `PercentileBar`s per rank key: own history from `results['1.16'].ranks[key].own`, peers from `results['1.17'].ranks[key].peers`. A null rank shows its `reason`, never a blank bar.
   - **B18 (amended 2026-12-25).** A Summary item drawn from a row with a `refiled` entry (for item 3, a `changed` entry on 1.16 or 1.17 whose `moved` names that rank key, or any `guard` entry) adds "Another filing's figures change this: see {row id}" under it, linking to the row, whose lines carry the other answer.
 - **`GroupTab`** renders the catalog rows for its tab with `MetricRow`. It serves Value, Business, Safety, Dividend, Options, Owners, Filings, Context and Models. Plan call: the spec's 1f names only the Summary and Data tabs, but the P1 rows in groups 1, 3, 4 and 5 live on Value, Business and Safety. One generic tab shows them, and every later row there reads `not built yet`.
@@ -3673,6 +3869,8 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `summary shows items 3, 4, 6, 7 computed and 1, 2, 5, 8, 9, 10 not built with phases`.
   - `a bank's item 3 shows P/E and P/TBV, and item 4 ROE with DuPont`.
   - `a lender_broker (SIC 6211) gets the bank's item 3, and item 6 shows n/a for interest coverage`.
+  - `a REIT's item 3 shows P/FFO bars from 1.16 and 1.17 with "P/AFFO arrives in P2"; with FFO missing, the reason "no property-sale gain tagged…" in their place`; `a REIT's item 7 shows FFO per share and revenue per share growth`.
+  - `a general company's item 7 shows revenue, EPS and FCF per share growth over 3, 5 and 10 years`.
   - `a general company's item 3 bar for P/FCF after SBC reads 1.16's and 1.17's ranks for 1.7:pfcfAfterSbc`.
   - `item 3's 15.3 peer bar says "vs 12 peers" with the FCF-yield basis label`.
   - `GroupTab Value lists 1.1 ok and 2.6 "arrives in P3"`.
@@ -3746,7 +3944,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
 - Create `scripts/_probe-stocks-lookup-size.ts`, and list it in `tsconfig.scripts.json`: `buildLookup` writes the raw cache, so `scripts/_lib/unchecked-writers.test.mjs` counts the probe as a production writer
 - Modify the design spec's As found section
 
-- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, the count of FMP calls, and the count and total time of EDGAR requests (Tasks 4, 4b and 23). Also, for each, the number of B18 marked figures and of reruns (Tasks 13b, 13c and 15), and `computeAll`'s time, timed in the probe under Node as a stand-in for the browser's main thread, cold and on a second quote, once with `refiled` emptied and once with one forced rerun: a filing entry whose substitute moves the newest `financeLeaseLiability` 5% (when that is 0 or missing, as KO's is, the newest `sharesOutstandingPit`). P1's figures marked none of the ten companies the spec's 2026-12-25 scan read, so the forced rerun is what times the recheck.
+- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, the count of FMP calls, and the count and total time of EDGAR requests (Tasks 4, 4b and 23). Also, for each, the number of B18 marked figures and of reruns (Tasks 13b, 13c and 15), and `computeAll`'s time, timed in the probe under Node as a stand-in for the browser's main thread, cold and on a second quote, once with `refiled` emptied and once with one forced rerun: a filing entry whose substitute moves the newest `financeLeaseLiability` 5% (when that is 0 or missing, as KO's is, the newest `sharesOutstandingPit`). P1's figures marked none of the ten companies the spec's 2026-12-25 scan read, so the forced rerun is what times the recheck. For O, also the count and time of the REIT gain and impairment requests, the subject's and the peers' (Tasks 13d and 23), and how many of its peers have a P/FFO (spec decision 42).
   - Expected: under 2 MB, and a cached time under 1 s.
   - Past 3 MB is a stop. Bring it to the owner before splitting the long history out.
   - For the recheck, expected: one rerun adds about one `computeAll` cold, and little on a quote tick.
@@ -3809,5 +4007,5 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **Whether a fee business has a classified balance sheet comes from EDGAR** (`AssetsCurrent` at the newest `Assets` end, Task 13b), since FMP fills `totalCurrentAssets` for filers that have none. With EDGAR's facts unavailable, the business reads as classified.
 - **When Phase 3 builds 2.6, B13 goes under its `legRows`**, since §18 gives fee businesses the FCFF DCF: a fee business without current assets divides its sales-to-capital by B14, invested capital from the financing side (owner, 2026-12-22).
 - **Capex alone isn't a ruled figure.** FCF in any form is (B11, B12, `freeCashFlow`), so a bank's capex rows still compute.
-- **A REIT's 5.1 and 5.2 EPS series wait for FFO per share** (P2) rather than show GAAP EPS, as the catalog swaps them.
+- **A REIT's 5.1 and 5.2 EPS series are FFO per share from Phase 1** (spec decision 42, owner, 2026-12-26), not GAAP EPS, as the catalog swaps them. FFO reads its gains and impairments from EDGAR (Task 13d). On 2026-12-26, 10 of the 24 large REITs still listed had no FFO for their latest year, since they tag their gains under names of their own or none (spec decision 42, "What it can't cover"), so theirs is `missing`, never net income plus depreciation.
 - **Task 24b touches 9 files and Task 24c 8** (code, config and tests), past CLAUDE.md's 5-file guide for a phase. Each lands whole: its store, endpoint, schema and `protect` entries are tested together, and the owner treats the guide as soft for a change that only works whole.
