@@ -3,11 +3,13 @@
  * Unit tests for the Take-It scorer (api/_lib/takeit-score.ts) on small,
  * hand-built bundles.
  *
- * takeit-score.parity.test.ts needs the trained bundles in ml/data/takeit/,
- * which is gitignored, so it skips wherever the bundle is absent (CI, fresh
- * clones and worktrees). Nothing here reads a file: every
- * tree, spline and bundle is built inline and every expected value is derived
- * by hand in the comment beside it, so these run identically on CI.
+ * takeit-score.parity.test.ts scores the committed CI model on every run, CI
+ * included; only its real-model block needs the trained bundles in
+ * ml/data/takeit/, which are gitignored, so that block skips wherever they
+ * are absent (CI, fresh clones and worktrees). Nothing here reads a file:
+ * every tree, spline and bundle is built inline and every expected value is
+ * derived by hand in the comment beside it, or comes from an independent
+ * oracle the comment names, so these run identically on CI.
  *
  * Numbers are picked to be exact in float32 where possible (0.25, 0.75,
  * ln 3 -> sigmoid 0.75, ...), because the scorer rounds to float32 at each
@@ -576,6 +578,37 @@ describe('applyIsotonic', () => {
     };
     expect(applyIsotonic(offGrid, -1)).toBe(Math.fround(0.2));
     expect(applyIsotonic(offGrid, 0.1)).toBe(Math.fround(0.1));
+  });
+
+  // Every spline above uses dyadic knots, so each step of the interpolation is
+  // exact and a dropped rounding step changes nothing. These knots are not
+  // dyadic (neither is any input), so each step of dx, range, t, dy, inc and
+  // y0 + inc rounds to float32 and the result depends on that chain bit for
+  // bit. The expected values come from a numpy float32 oracle that applies the
+  // same operations in the same order, never from this scorer. Drop the
+  // per-step Math.fround and 0.16 gives 0.27000001072883606; drop them all and
+  // the result is a float64 value that is no float32 at all.
+  describe('matches a numpy float32 oracle bit for bit on non-dyadic knots', () => {
+    const wide: IsotonicSpline = {
+      x_thresholds: [0.1, 0.7],
+      y_thresholds: [0.2, 0.9],
+    };
+    const shifted: IsotonicSpline = {
+      x_thresholds: [0.3, 0.8],
+      y_thresholds: [0.15, 0.65],
+    };
+
+    it.each([
+      // x, expected. Inputs 0.16, 0.3 and 0.45 also tell apart a chain that
+      // rounds only its last step; the other two sit next to a knot.
+      ['wide, near the low knot, x = 0.16', wide, 0.16, 0.26999998092651367],
+      ['wide, one step off the low knot', wide, 0.100001, 0.20000116527080536],
+      ['wide, one step off the top knot', wide, 0.699999, 0.8999987840652466],
+      ['wide, x = 0.3', wide, 0.3, 0.4333333671092987],
+      ['shifted, x = 0.45', shifted, 0.45, 0.2999999523162842],
+    ])('%s', (_label, spline, x, expected) => {
+      expect(applyIsotonic(spline, x)).toBe(expected);
+    });
   });
 
   describe('NaN in gives NaN out, never a clipped or knot value', () => {
