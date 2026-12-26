@@ -91,10 +91,11 @@ jobs:
               # api/__tests__/takeit-score.parity.test.ts scores this fixture
               # with the trained bundles under ml/data/takeit/.
               - 'ml/tests/fixtures/takeit_parity_fixture.json'
-              # The committed CI model and its fixture, which the parity test's CI block scores.
+              - 'ml/data/takeit/**'
+              # The committed CI model and its fixture, which the parity
+              # test's CI block scores.
               - 'ml/tests/fixtures/takeit_ci_parity_fixture.json'
               - 'ml/tests/fixtures/takeit_ci_model.json'
-              - 'ml/data/takeit/**'
               # api/__tests__/takeit-model-sync.test.ts reads the supported
               # classifier-JSON schemas from export_model.py and
               # takeit_bundles.py (api/_lib/takeit-score.ts is under api/**),

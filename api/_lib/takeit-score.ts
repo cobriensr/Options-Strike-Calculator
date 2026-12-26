@@ -282,8 +282,10 @@ export function applyIsotonic(spline: IsotonicSpline, x: number): number {
   }
   // sklearn IsotonicRegression stores X_thresholds_/y_thresholds_ as float32
   // and its transform() returns float32. Cast input + knots + output to single
-  // precision and round each step, so this is the same float32 op-by-op chain.
-  // It can still differ from sklearn's result by about one float32 ulp.
+  // precision and round every step. scipy's interp1d, which sklearn's
+  // transform() calls, computes slope = dy / range, then slope * dx + y0. This
+  // computes (dx / range) * dy + y0, so a result can differ from sklearn's by
+  // one float32 ulp.
   const xf = Math.fround(x);
   // NaN in, NaN out, as sklearn's transform() gives. Without this, NaN fails
   // both clip checks and the search below, and lands on segment 0.
@@ -314,7 +316,8 @@ export function applyIsotonic(spline: IsotonicSpline, x: number): number {
   // could reach it, returns above. Kept as a cheap guard against a
   // divide-by-zero if the clip checks or the search ever change.
   if (x1 === x0) return y0;
-  // Op-by-op fround so each intermediate matches sklearn's float32 chain.
+  // Op-by-op fround: a float32 chain like scipy's, in a different order (see
+  // above).
   const dx = Math.fround(xf - x0);
   const range = Math.fround(x1 - x0);
   const t = Math.fround(dx / range);

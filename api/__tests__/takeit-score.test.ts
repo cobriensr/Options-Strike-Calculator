@@ -584,10 +584,18 @@ describe('applyIsotonic', () => {
   // exact and a dropped rounding step changes nothing. These knots are not
   // dyadic (neither is any input), so each step of dx, range, t, dy, inc and
   // y0 + inc rounds to float32 and the result depends on that chain bit for
-  // bit. The expected values come from a numpy float32 oracle that applies the
-  // same operations in the same order, never from this scorer. Drop the
-  // per-step Math.fround and 0.16 gives 0.27000001072883606; drop them all and
-  // the result is a float64 value that is no float32 at all.
+  // bit. The expected values come from a numpy float32 oracle, never from this
+  // scorer. To regenerate them: cast the input and the four knots to
+  // np.float32, then compute dx = xf - x0, range = x1 - x0, t = dx / range,
+  // dy = y1 - y0, inc = t * dy and y0 + inc, every operation on np.float32
+  // scalars so each result rounds to float32.
+  //
+  // This pins the chain this scorer runs, not sklearn's result. scipy's
+  // interp1d computes slope = dy / range, then slope * dx + y0, so at
+  // x = 0.16 sklearn gives 0.27000001072883606, one float32 ulp from the
+  // pinned value; the other four cases agree with sklearn. Drop the per-step
+  // Math.fround and the scorer gives that same 0.27000001072883606 at 0.16;
+  // drop them all and the result is a float64 value that is no float32 at all.
   describe('matches a numpy float32 oracle bit for bit on non-dyadic knots', () => {
     const wide: IsotonicSpline = {
       x_thresholds: [0.1, 0.7],
