@@ -523,11 +523,14 @@ def test_steady_uses_the_new_drift_bound() -> None:
     assert steady.tolist() == [False, True, True, False, True]
 
 
-def _score_with_one_raw_step_off(bundle, rows, monkeypatch) -> tuple:
+def _score_with_one_raw_step_off(
+    bundle, rows, monkeypatch
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """`_score` on rows where the emulated raw is one float32 step off for row 1.
 
-    Returns `_score`'s two arrays, XGBoost's raw as `_score` sees it, and the emulated
-    raw as `_score` saw it. Row 1 is the only row made to differ on purpose.
+    Returns three arrays, in this order: XGBoost's raw (`_score`'s first result),
+    the usable mask (its second), and the emulated raw that `_score` compared
+    with XGBoost's. Row 1 is the only row made to differ on purpose.
     """
     real = gen._ts_style_raw
     seen: list[np.ndarray] = []
