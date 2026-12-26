@@ -896,6 +896,152 @@ def test_a_password_with_an_at_sign_does_not_move_the_host(monkeypatch):
     assert redact.secret_values() == {url: "DATABASE_URL", DB_HOST: "DATABASE_URL"}
 
 
+HOST_A = "h1.example.test"
+HOST_B = "h2.example.test"
+IPV6 = "[2001:db8::1]"
+
+# (url, the host libpq reads from it, the hosts that count). libpq's reading is what
+# `psycopg2.extensions.parse_dsn` returns (the oracle test below); a password that
+# holds an `@` or a URL that ends in a `#` leaves the redacted host inside libpq's.
+LIBPQ_URLS = [
+    pytest.param(
+        f"postgresql://owner:made-up?pw-7q2@{DB_HOST}/db",
+        DB_HOST,
+        [DB_HOST],
+        id="? in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up#pw-7q2@{DB_HOST}/db",
+        DB_HOST,
+        [DB_HOST],
+        id="# in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up?pw#7q2@{DB_HOST}/db",
+        DB_HOST,
+        [DB_HOST],
+        id="? and # in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up/pw-7q2@{DB_HOST}/db",
+        "owner",
+        [],
+        id="/ in the password (libpq ends the host at it)",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up@pw-7q2@{DB_HOST}/db",
+        f"pw-7q2@{DB_HOST}",
+        [DB_HOST],
+        id="@ in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HOST_A}:5432,{HOST_B}:5433/db",
+        f"{HOST_A},{HOST_B}",
+        [HOST_A, HOST_B],
+        id="two hosts with ports",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HOST_A},{HOST_B}/db",
+        f"{HOST_A},{HOST_B}",
+        [HOST_A, HOST_B],
+        id="two hosts without ports",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@10.20.30.40:5432,{HOST_B}/db",
+        f"10.20.30.40,{HOST_B}",
+        [HOST_B],
+        id="an IPv4 address and a name",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{IPV6}:5432/db",
+        "2001:db8::1",
+        [],
+        id="an IPv6 literal with a port",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{IPV6}:5432,{HOST_B}/db",
+        f"2001:db8::1,{HOST_B}",
+        [HOST_B],
+        id="an IPv6 literal and a name",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{DB_HOST}:5432/db",
+        DB_HOST,
+        [DB_HOST],
+        id="a port",
+    ),
+    pytest.param(
+        f"postgresql://{DB_HOST}:5432/db",
+        DB_HOST,
+        [DB_HOST],
+        id="no user",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{DB_HOST}?sslmode=require",
+        DB_HOST,
+        [DB_HOST],
+        id="a query and no path",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{DB_HOST}#frag",
+        f"{DB_HOST}#frag",
+        [DB_HOST],
+        id="a fragment and no path",
+    ),
+]
+
+
+def hosts_of(url):
+    """The host names a URL-shaped secret adds to the secrets, sorted."""
+    secrets = redact.environ_secret_values({"DATABASE_URL": url})
+    return sorted(value for value in secrets if value != url)
+
+
+@pytest.mark.parametrize(("url", "libpq_host", "expected"), LIBPQ_URLS)
+def test_the_hosts_of_a_url_secret_follow_libpqs_uri_rules(url, libpq_host, expected):
+    assert hosts_of(url) == expected
+
+
+@pytest.mark.parametrize(("url", "libpq_host", "expected"), LIBPQ_URLS)
+def test_every_host_that_counts_is_one_libpq_reads_from_the_url(
+    url, libpq_host, expected
+):
+    # The oracle: libpq itself, through psycopg2. It is in ml/requirements.txt and
+    # nightly's, so a missing one skips the test and nothing else.
+    parse_dsn = pytest.importorskip("psycopg2.extensions").parse_dsn
+
+    assert parse_dsn(url)["host"] == libpq_host
+    assert all(host in libpq_host for host in hosts_of(url))
+
+
+def test_an_at_sign_in_the_query_does_not_hide_the_host_before_it():
+    # With no path, the whole query is part of the text before the first `/`: only
+    # the list after the first `@` holds the host. (The name after the second `@`
+    # is read as a host too; redacting more than libpq reads is harmless.)
+    url = f"postgresql://owner:made-up-pw@{DB_HOST}?application_name=ops@team.example.test"
+
+    assert DB_HOST in hosts_of(url)
+
+
+def test_the_host_of_a_password_with_a_question_mark_is_redacted_from_an_error(
+    monkeypatch,
+):
+    # The case the round 2 docstring ruled out: libpq connects with this URL, and
+    # its error text names the host.
+    use_environment(
+        monkeypatch,
+        {"DATABASE_URL": f"postgresql://owner:made-up?pw-7q2@{DB_HOST}/db"},
+    )
+
+    error = f'connection to server at "{DB_HOST}", port 5432 failed: timeout expired'
+
+    assert (
+        redact.redact(error, redact.secret_values())
+        == 'connection to server at "[redacted:DATABASE_URL]", port 5432 failed: '
+        "timeout expired"
+    )
+
+
 @pytest.mark.parametrize(
     "value",
     [
