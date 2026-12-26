@@ -829,7 +829,7 @@ Owner, 2026-12-26 (AskUserQuestion "Add counts to the email (Recommended)"). A s
 - A lost last look whose reason is `REST incomplete` carries check 5's `shortMinutes`, `restMissingMinutes` and `restFirstMissing` to `sendUncheckedAlert`. The types tie them to that reason: a `REST incomplete` loss always has all three, and the other three reasons have none. So there is no fallback text for missing counts, and no branch that can't be reached. One way: make `RepairResult.lost` a union keyed on `reason`. The implementer picks the shape.
 - That email item reads `<source> <date> (REST incomplete: <shortMinutes> short minutes, <restMissingMinutes> without REST flow, first <HH:MM> CT)`. Example: `spy_flow 2026-12-22 (REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT)`.
   - `HH:MM` is `restFirstMissing` in America/Chicago, 24-hour, two digits each: `08:10`, `00:05`, `14:51`.
-  - "short minutes" is always plural. A minute with no REST flow joins the short set only next to a short minute that has REST flow, so `shortMinutes` is at least 2 whenever this reason is set.
+  - "short minutes" is always plural. A minute with no REST flow can never start a short run (`classifyShortMinutes`), so the set also holds a short minute that has REST flow, and `shortMinutes` is at least 2 whenever this reason is set.
   - A shadow item keeps its mark: `spx_flow (shadow) 2026-12-24 (REST incomplete: …)`.
 - Unchanged: the items for the other three reasons, the run's problem item (`<source> <date> look <n>: not re-checked (REST incomplete)`), the report fields, the alert's level, tags and fingerprint, and the rest of the text.
 
