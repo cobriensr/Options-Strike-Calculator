@@ -20,9 +20,9 @@ Outputs:
 Every run is recorded in the research ledger (ml/src/research_ledger, study `calendar-context`), a
 write-once run log in R2 that fails closed: the cells it scored (trade type, horizon, and a flag, a
 day-of-month bucket or a days-to-OPEX bucket), the run's trade counts and the two files it wrote.
-The trades are an input file and the tags read
-FRED's whole release history, so no date window is declared and the run records all history. A run
-that finds no trades file, or fails, is recorded as an error.
+The trades are an input file and the tags read FRED's whole release history, so no date window is
+declared and the run records all history. A run that finds no trades file, or fails, is recorded as
+an error.
 """
 
 from __future__ import annotations
