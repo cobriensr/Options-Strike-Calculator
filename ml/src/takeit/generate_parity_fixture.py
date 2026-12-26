@@ -40,15 +40,16 @@ runtime rounds a float32 step the other way (about 1 in 700). `generate_one`
 checks it on every pool row and every row it writes, and reports a difference
 as a gap, the first one in its list.
 
-If nearly every row differs, that base score is the cause: the scorer's `logf`
-and the C runtime's round it differently, so no row can match. A row on a steep
-riser is kept only where the scorer's `prob_raw` equals XGBoost's (`DRIFT_BOUND`
-below), which a wrong margin rarely allows, so riser coverage gaps print after
-the margin gap. The fix is for `export_model.py` to write the margin-scale base
-into the bundle, so that the scorer reads it and stops deriving it from
-`base_score` with a `logf` of its own. That is a bundle format change: the
-exporter, the bundle schema and the scorer change together. Do not loosen the
-margin check or a parity tolerance to get past it.
+If many rows differ, that base score is the likely cause: the scorer's `logf`
+and the C runtime's round it differently, so the base starts a float32 step
+apart and every row that keeps that error differs. A row on a steep riser is
+kept only where the scorer's `prob_raw` equals XGBoost's (`DRIFT_BOUND` below),
+so a wrong margin can also leave riser coverage gaps, which print after the
+margin gap. The fix is for `export_model.py` to write the margin-scale base into
+the bundle, so that the scorer reads it and stops deriving it from `base_score`
+with a `logf` of its own. That is a bundle format change: the exporter, the
+bundle schema and the scorer change together. Do not loosen the margin check or
+a parity tolerance to get past it.
 
 A calibrator whose thresholds are not float32 is refused
 (`bundle_from_parts`): scipy takes another path for it, which the scorer does
@@ -907,14 +908,16 @@ def generate_one(
     )
     gaps = _coverage_gaps(stats)
     if margin_misses:
-        # First: if nearly every margin differs, the coverage gaps that follow
-        # are a symptom, because `_score`'s `agree` rule turns away every row
-        # whose emulated raw probability is off.
+        # First: a base score rounded the other way moves many margins, and
+        # `_score`'s `agree` rule keeps a row on a steep riser only where the
+        # emulated raw probability equals XGBoost's (a row off every steep riser
+        # is kept either way), so the coverage gaps that follow can be a symptom
+        # of it.
         gaps.insert(
             0,
             f"{margin_misses} of {checked} rows checked (pool and fixture): "
-            "the scorer's margin differs from XGBoost's; if nearly every row "
-            "differs, the base score's logf rounding is the likely cause (see "
+            "the scorer's margin differs from XGBoost's; if many rows "
+            "differ, the base score's logf rounding is the likely cause (see "
             "this module's docstring)",
         )
     for gap in gaps:

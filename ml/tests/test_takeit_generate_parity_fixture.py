@@ -604,8 +604,8 @@ def _make_one_margin_a_step_off(monkeypatch) -> None:
 # What a margin gap says. The leading text is fixed; the hint after it names the
 # likely cause, which the module docstring explains how to fix.
 _MARGIN_HINT = (
-    "; if nearly every row differs, the base score's logf rounding is the "
-    "likely cause (see this module's docstring)"
+    "; if many rows differ, the base score's logf rounding is the likely "
+    "cause (see this module's docstring)"
 )
 
 
@@ -622,9 +622,10 @@ def test_a_margin_mismatch_is_reported_as_one_gap(tiny_run, monkeypatch) -> None
 
 
 def test_the_margin_gap_comes_before_the_coverage_gaps(tiny_run, monkeypatch) -> None:
-    # A refit whose base score rounds the other way moves nearly every margin, and
-    # the `agree` rule then turns many riser rows away, so coverage gaps follow
-    # the margin gap. The cause has to be the first line a reader sees.
+    # A refit whose base score rounds the other way moves many margins, and the
+    # `agree` rule keeps a row on a steep riser only where the raw probabilities
+    # match, so coverage gaps can follow the margin gap. The cause has to be the
+    # first line a reader sees.
     bundle = tiny_run[0]
     _make_one_margin_a_step_off(monkeypatch)
     monkeypatch.setattr(

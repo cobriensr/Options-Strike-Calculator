@@ -269,7 +269,7 @@ def test_main_exits_1_and_writes_nothing_on_a_coverage_gap(
     gaps = [
         # A margin gap is counted with the coverage gaps, and comes first.
         "lottery: 3 of 200082 rows checked (pool and fixture): the scorer's margin "
-        "differs from XGBoost's; if nearly every row differs, the base score's logf "
+        "differs from XGBoost's; if many rows differ, the base score's logf "
         "rounding is the likely cause (see this module's docstring)",
         "lottery: no row sends a missing value right at a split",
         "lottery: only 3 of 40 risers have a row",
