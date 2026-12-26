@@ -13,7 +13,6 @@
  * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  */
 
-import net from 'node:net';
 import {
   existsSync,
   mkdirSync,
@@ -32,6 +31,7 @@ import {
   vi,
 } from 'vitest';
 import {
+  HOLD_CAP_MS,
   QUEUE_VERSION,
   WAIT_CAP_MS,
   gatePipeName,
@@ -50,6 +50,7 @@ import {
   chainShell,
   claudeCommit,
   cleanups,
+  fastWaitCapPreload,
   forBash,
   gate,
   gateEnv,
@@ -60,6 +61,7 @@ import {
   markerFile,
   planFile,
   planLine,
+  readHolderLine,
   recordPlan,
   review,
   run,
@@ -558,16 +560,6 @@ describe('review-gate stage <id>, the marker review-summary reads', () => {
 });
 
 /**
- * What the wait cap is shortened to in the fail-closed test. The cap clock
- * starts when the waiter calls acquire, and the holder's line has to arrive
- * and be read before it fires for the message to name the holder. A starved
- * waiter (the whole gate runs on a machine other sessions are loading) can
- * take seconds to read that line, so this is generous, and the test still
- * costs only this long.
- */
-const FAST_CAP_MS = 5_000;
-
-/**
  * A chain that prints `cache:yes` or `cache:no` by whether `.cache/` exists in
  * the working directory when it runs; writes the package.json, and puts a
  * `.cache/eslint/entry` file (a folder with something inside) in `dir`.
@@ -578,23 +570,6 @@ function writeCacheProbe(dir) {
     "node -e \"console.log(require('fs').existsSync('.cache') ? 'cache:yes' : 'cache:no')\"",
   );
   write(dir, path.join('.cache', 'eslint', 'entry'), 'cached\n');
-}
-
-/** The first line a holder of the lock sends a client, parsed. */
-function readHolderLine(pipeName) {
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection(pipeName);
-    let text = '';
-    socket.setEncoding('utf8');
-    socket.on('data', (chunk) => {
-      text += chunk;
-      const end = text.indexOf('\n');
-      if (end === -1) return;
-      socket.destroy();
-      resolve(JSON.parse(text.slice(0, end)));
-    });
-    socket.on('error', reject);
-  });
 }
 
 /** The worktree pipe of the worktree `cwd` is in, as `run` there names it. */
@@ -718,7 +693,8 @@ describe('review-gate run', () => {
       'the chain to start',
     );
 
-    // Who a waiter would be told: this process, in this worktree.
+    // Who a waiter would be told: this process, in this worktree, and on the
+    // gate lock the hold cap its chain runs under.
     const thisGate = {
       pid: gateRun.child.pid,
       worktree: git(repo, 'rev-parse', '--show-toplevel'),
@@ -727,9 +703,10 @@ describe('review-gate run', () => {
     };
     expect(
       await soon(readHolderLine(gatePipeName('.git', repo)), 'the line'),
-    ).toEqual(thisGate);
+    ).toEqual({ ...thisGate, holdCapMin: HOLD_CAP_MS / 60_000 });
     // And who a second gate in this worktree would be refused for: the same
-    // process, which took the worktree pipe first and keeps it as long.
+    // process, which took the worktree pipe first and keeps it as long. That
+    // pipe names no cap: nobody waits on it.
     expect(
       await soon(
         readHolderLine(worktreePipe(repo)),
@@ -805,22 +782,12 @@ describe('review-gate run', () => {
 
   it('fails closed: a gate that waits out the wait cap exits 1 and never runs the chain', async () => {
     // Test only: the wait cap (WAIT_CAP_MS, 120 min) becomes FAST_CAP_MS in
-    // the child. The preload changes nothing else, and only setTimeout calls
-    // of exactly the cap's length.
-    write(
-      repo,
-      'fast-wait-cap.cjs',
-      [
-        'const realSetTimeout = globalThis.setTimeout;',
-        'globalThis.setTimeout = (fn, ms, ...rest) =>',
-        `  realSetTimeout(fn, ms === ${WAIT_CAP_MS} ? ${FAST_CAP_MS} : ms, ...rest);`,
-      ].join('\n'),
-    );
+    // the child (fastWaitCapPreload).
     writePackage(repo, RAN_MARKER_CHAIN);
     await startHolder(repo, 'holder-wt');
 
     const waiter = spawnCollected(
-      ['--require', path.join(repo, 'fast-wait-cap.cjs'), CLI, 'run'],
+      ['--require', fastWaitCapPreload(), CLI, 'run'],
       repo,
       { npm_config_script_shell: chainShell() },
     );
@@ -1081,6 +1048,16 @@ describe('review-gate run', () => {
 
         expect(names).not.toContain('CI');
         expect(names).not.toContain('NPM_CONFIG_FULL');
+      });
+
+      it('leaves out an inherited VITEST_MAX_WORKERS, so a test run or shell that sets it does not cap a spawned gate', () => {
+        // A lane gate's chain sets it for the tests it runs; a spawned gate
+        // that kept it would run its own main-lock chain under that cap.
+        vi.stubEnv('VITEST_MAX_WORKERS', '1');
+
+        const names = Object.keys(gateEnv()).map((name) => name.toUpperCase());
+
+        expect(names).not.toContain('VITEST_MAX_WORKERS');
       });
 
       it('still passes a CI the test sets itself', () => {

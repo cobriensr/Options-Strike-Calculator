@@ -4,13 +4,21 @@
  *
  *   run    `npm run review` is this: take this worktree's pipe, which refuses
  *          the run at once when another gate in the worktree already runs or
- *          waits; plan the checks from the files that changed (gate-plan.mjs),
- *          take the machine-wide gate lock (waiting its turn behind any other
- *          gate on this machine), plan again now that the lock is held, run
- *          the plan's chain, and give both back. Exits with the chain's code.
+ *          waits; plan the checks from the files that changed (gate-plan.mjs);
+ *          take a lock, waiting its turn behind any other gate on it; plan
+ *          again now that the lock is held; run the plan's chain; and give
+ *          both back. Exits with the chain's code. The lock is the small lane
+ *          for a small plan (isSmallPlan: a few test files and nothing else),
+ *          so it runs beside a gate that holds the machine-wide gate lock, the
+ *          lock every other plan takes. A lane chain runs Vitest on one worker
+ *          under a 5 min hold cap. A lane gate whose plan is no longer small
+ *          once it holds the lane gives the lane back, and only then queues
+ *          for the gate lock (spec: 2026-12-23-gate-small-lane-design.md,
+ *          Design 3 and 7). The plan line prints once, under the lock the
+ *          chain runs under.
  *          A full plan's chain is the `review:steps` script, which is the
- *          chain below. A plan with nothing to check needs no gate lock: it
- *          seals at once, under the worktree pipe.
+ *          chain below. A plan with nothing to check needs no lock: it seals
+ *          at once, under the worktree pipe.
  *          `--full` (`npm run review -- --full`), `npm run review --full`
  *          (npm hands that on as `npm_config_full=true`, not as an
  *          argument), or `CI=true` in the environment makes the plan full.
@@ -39,11 +47,12 @@
  *          path is in (a `global` or unknown path needs a full plan).
  *
  * Exit codes: 0 ok, 1 blocked or failed (check fails closed on any error; run
- * never runs the chain without the lock), 2 usage or a missing `review:steps`.
+ * never runs the chain without a lock), 2 usage or a missing `review:steps`.
  * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md,
  * docs/superpowers/specs/gate-lock-2026-11-21.md,
  * docs/superpowers/specs/2026-12-04-gate-tiers-design.md and
- * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 6).
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 3, 6
+ * and 7).
  *
  * Node builtins and this repo's own scripts/_lib modules only: the hook runs
  * this file in worktrees that have no node_modules.
@@ -52,9 +61,9 @@ import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { changedPaths } from './_lib/gate-changes.mjs';
 import {
-  HOLD_CAP_MS,
   acquireGateLock,
   gatePipeName,
+  lanePipeName,
   takeWorktreeLock,
   worktreePipeName,
 } from './_lib/gate-lock.mjs';
@@ -64,6 +73,8 @@ import {
   chainFor,
   formatPlanLine,
   isNothingToCheck,
+  isSmallPlan,
+  laneOf,
   shouldClearCaches,
 } from './_lib/gate-plan.mjs';
 import { releaseLock, runGate } from './_lib/gate-runner.mjs';
@@ -188,37 +199,75 @@ function sealWithoutChain({ plan, line }) {
 }
 
 /**
- * Take the worktree pipe, plan the checks, take the gate lock for the ones
- * that need a chain, run the chain under it, and return its exit code. Any
- * failure before the chain starts, either lock's own (a refused worktree and
- * the 120 min wait cap among them) included, throws, so the chain never runs
- * without both.
+ * Queue for the lock named `pipeName`, the small lane or the gate lock, as
+ * that lock's lane says (laneOf): its name in the waiting lines and the
+ * give-up message, and the hold cap this gate tells its own waiters once it
+ * holds the lock.
+ *
+ * @param {string} pipeName
+ * @param {string} worktree
+ * @returns {Promise<{ release: () => Promise<void> }>}
+ */
+function queueFor(pipeName, worktree) {
+  const { label, holdCapMs } = laneOf(pipeName);
+  return acquireGateLock({
+    pipeName,
+    holder: { worktree, holdCapMin: holdCapMs / 60_000 },
+    onWait: ({ line }) => console.error(line),
+    label,
+  });
+}
+
+/**
+ * Take the worktree pipe, plan the checks, take a lock for the ones that need
+ * a chain (the small lane for a small plan, the gate lock for any other), run
+ * the chain under it, and return its exit code. Any failure before the chain
+ * starts, the locks' own (a refused worktree and the 120 min wait cap among
+ * them) included, throws, so the chain never runs without the worktree pipe
+ * and a lock. Spec for the lane:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3 and 7.
  *
  * 0. The worktree pipe is taken first, before anything is planned or
  *    written; only the `review:steps` read and the three `git rev-parse`
  *    calls come first. When another gate in this worktree holds it, running
  *    or still queued, the run is refused at once (`takeWorktreeLock`), having
  *    touched none of that gate's marker, plan record, `coverage/` or
- *    `.cache/`. The order is the worktree pipe, then the gate lock, never the
- *    other way, so two gates cannot each hold one and wait for the other.
- * 1. The plan is made next, with no gate lock: a plan with nothing to check
- *    seals at once and never waits behind another gate.
- * 2. Otherwise the lock is taken, and the plan is made again, since a wait of
- *    up to 120 min can leave the first one stale. If the changes now leave
- *    nothing to check, the run seals and gives the lock back.
- * 3. Under the lock, the chain is built (a bad `review:steps` fails before
- *    anything is deleted), the caches go when the plan says so (a gate ahead
- *    may have been using them until now), `coverage/` goes (every chain starts
- *    without the last run's), and the plan is recorded for `seal`.
+ *    `.cache/`. The order is the worktree pipe, then a lock, never the other
+ *    way, so two gates cannot each hold one and wait for the other.
+ * 1. The plan is made next, with no lock: a plan with nothing to check seals
+ *    at once and never waits behind another gate.
+ * 2. Otherwise the gate queues: for the small lane when the plan is small
+ *    (isSmallPlan), for the gate lock when it is not. Once it holds the lock
+ *    the plan is made again, since a wait of up to 120 min can leave the
+ *    first one stale. If the changes now leave nothing to check, the run
+ *    seals and gives the lock back.
+ * 3. The move. A gate in the lane whose new plan is no longer small gives the
+ *    lane back first, and only then queues for the gate lock, where it plans
+ *    a third time (and seals there, should nothing be left to check). The
+ *    lane is never held while the gate waits for the gate lock: sync-deps
+ *    holds the gate lock while it waits for the lane, so the other order
+ *    could leave each waiting for the other. A gate that holds the gate lock
+ *    stays there, whatever its plan becomes. The second wait has its own
+ *    120 min cap, so a gate that moves can wait a few minutes past one cap in
+ *    all: its wait for the lane takes seconds, or one `npm ci` at worst.
+ * 4. Under the lock, the plan line prints, once a run, and for the lane the
+ *    lane's line after it: the lane is the lock held (laneOf), never the plan.
+ *    Then the chain is built (a bad `review:steps` fails before anything is
+ *    deleted), the caches go when the plan says so (a gate ahead may have
+ *    been using them until now), `coverage/` goes (every chain starts without
+ *    the last run's), and the plan is recorded for `seal`. The chain runs
+ *    under that lane's hold cap, environment (the lane's one Vitest worker)
+ *    and cap-line hint.
  *
- * The lock rules (R6): the lock is the OS's, tied to this process, so it is
- * freed however the process ends. Even so, it is given back as soon as the run
- * can no longer use it: by `runGate` once the chain has been handed over, and
- * by this function on every other way out after the lock was taken, a throw
+ * The lock rules (R6): each lock is the OS's, tied to this process, so it is
+ * freed however the process ends. Even so, a lock is given back as soon as the
+ * run can no longer use it: by `runGate` once the chain has been handed over,
+ * and by this function on every other way out after a lock was taken (a throw
  * from any of the steps above and the seal of a plan with nothing to check
- * alike. Without that, a failed run would hold the lock until its process had
- * flushed its output and exited. The worktree pipe follows the same rules,
- * and this function gives it back last, however the run ended.
+ * alike), the lane on a move included. Without that, a failed run would hold
+ * the lock until its process had flushed its output and exited. The worktree
+ * pipe follows the same rules, and this function gives it back last, however
+ * the run ended.
  *
  * @param {string[]} flags The arguments after `run`.
  * @returns {Promise<number>}
@@ -239,16 +288,30 @@ async function runPlan(flags) {
     const early = currentPlan(flags);
     if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
 
-    const lock = await acquireGateLock({
-      pipeName: gatePipeName(commonDir, process.cwd()),
-      holder: { worktree },
-      onWait: ({ line }) => console.error(line),
-    });
+    // Both names before either lock, so a name that cannot be made fails
+    // with nothing but the worktree pipe held.
+    const mainPipe = gatePipeName(commonDir, process.cwd());
+    const lanePipe = lanePipeName(commonDir, process.cwd());
+    let pipe = isSmallPlan(early.plan) ? lanePipe : mainPipe;
+    /** The lock held; null between the lane's release and the gate lock. */
+    let lock = await queueFor(pipe, worktree);
     let handedOver = false;
     try {
-      const { plan, line } = currentPlan(flags);
-      if (isNothingToCheck(plan)) return sealWithoutChain({ plan, line });
+      let planned = currentPlan(flags);
+      if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+      if (laneOf(pipe).lane === 'small' && !isSmallPlan(planned.plan)) {
+        // The lane goes back before the gate queues for the gate lock.
+        await releaseLock(lock);
+        lock = null;
+        pipe = mainPipe;
+        lock = await queueFor(pipe, worktree);
+        planned = currentPlan(flags);
+        if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+      }
+      const lane = laneOf(pipe);
+      const { plan, line } = planned;
       console.log(line);
+      if (lane.line !== '') console.log(lane.line);
       const stepsCmd = chainFor(plan, scripts);
       if (shouldClearCaches(plan)) clearCaches(worktree);
       rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
@@ -258,10 +321,12 @@ async function runPlan(flags) {
         stepsCmd,
         shell: process.env.npm_config_script_shell || true,
         lock,
-        holdCapMs: HOLD_CAP_MS,
+        holdCapMs: lane.holdCapMs,
+        env: lane.env,
+        capHint: lane.capHint,
       });
     } finally {
-      if (!handedOver) await releaseLock(lock);
+      if (!handedOver && lock !== null) await releaseLock(lock);
     }
   } finally {
     // Here, not at process exit: a process that lingers after its run must

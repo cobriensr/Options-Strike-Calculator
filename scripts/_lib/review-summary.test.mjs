@@ -63,6 +63,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { LANE_PIPE_PREFIX } from './gate-lock.mjs';
+import { laneOf } from './gate-plan.mjs';
 import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 import {
   decodeLog,
@@ -2566,6 +2568,47 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
         'gate lock           pass  waited for the gate in F:/work/repo-b (pid 7312, running 0 min); place 2 of 3 in line',
       );
     });
+  });
+
+  it("passes a small-lane gate's log and names the lane in the gate lock note", () => {
+    // Made up, in the shape `run` prints for a small plan that waited for the
+    // lane: its waiting line, the plan line and the lane's own line (as the
+    // gate prints it, for a lane pipe of any id), then the plan's one Vitest
+    // run and the seal.
+    const laneLine = laneOf(`\0${LANE_PIPE_PREFIX}0123456789ab`).line;
+    const log = [
+      '',
+      '> 0dte-strike-calculator@1.0.0 review',
+      '> node scripts/review-gate.mjs run',
+      '',
+      'review-gate: waiting for the gate (small lane) in F:/work/repo-b (pid 7312, running 0 min); place 1 of 1 in line',
+      'review-gate: plan guarded [vitest], 1 changed files since origin/main (merge-base 0123abcde); --full runs everything',
+      laneLine,
+      '',
+      ' RUN  v4.1.12 /repo',
+      '',
+      ' Test Files  1 passed (1)',
+      '      Tests  8 passed (8)',
+      '   Start at  10:00:00',
+      '   Duration  3.10s (transform 90ms, setup 120ms, import 410ms, tests 1.20s, environment 0ms)',
+      '',
+      'review-gate: sealed tree 0123456789abcdef0123456789abcdef01234567 (HEAD 89abcdef0123456789abcdef0123456789abcdef)',
+      '',
+    ].join('\n');
+    expect(laneLine).toMatch(/^review-gate: running in the small lane: /);
+
+    expect(statusesOf(log)).toEqual(
+      planStatuses({ vitest: 'pass', seal: 'pass' }),
+    );
+    const summary = summarizeReviewLog(log);
+    expect(summary.ok).toBe(true);
+    expect(summary.lines[0]).toBe(
+      'gate lock           pass  waited for the gate (small lane) in F:/work/repo-b (pid 7312, running 0 min); place 1 of 1 in line',
+    );
+    // The gate lock and the nine stages: the lane line adds none, and no
+    // stage line says fail.
+    expect(stageLines(log)).toHaveLength(10);
+    expect(stageLines(log).some((l) => /\sfail\b/.test(l))).toBe(false);
   });
 
   describe('a run still waiting when the log ends', () => {

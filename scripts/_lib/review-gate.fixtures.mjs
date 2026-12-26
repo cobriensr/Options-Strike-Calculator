@@ -4,18 +4,20 @@
  * CLI run the way a Claude commit runs them, against throwaway repos wired to
  * this repo's real .githooks/ through an absolute core.hooksPath. The generic
  * temp-repo helpers are in scratch-git.fixtures.mjs, and each test file calls
- * setupScratchGit() itself. Not itself a test file; vitest only collects
- * *.test.mjs.
+ * setupScratchGit() itself. sync-deps.test.mjs takes the two lock preloads
+ * from here too (fastWaitCapPreload, lingerPreload). Not itself a test file;
+ * vitest only collects *.test.mjs.
  */
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { afterEach, expect } from 'vitest';
 import { holderArgv } from './gate-lock.fixtures.mjs';
-import { gatePipeName } from './gate-lock.mjs';
+import { WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
 import { buildPlan } from './gate-plan.mjs';
 import { PLAN_FILE } from './review-gate.mjs';
-import { adminDir, cleanEnv } from './scratch-git.fixtures.mjs';
+import { adminDir, cleanEnv, makeTempDir } from './scratch-git.fixtures.mjs';
 import {
   CHILD_TIMEOUT,
   SLOW_CHILD_TIMEOUT,
@@ -44,10 +46,13 @@ export const DRIFTED =
  * npm_lifecycle_event (set to "review" when `npm run review` runs these
  * tests) and npm_package_json (the path of this repo's package.json then: the
  * `run` subcommand would read the real `review:steps` from it, not the
- * scratch repo's), and CI and npm_config_full (set to "true" on a CI runner,
+ * scratch repo's), CI and npm_config_full (set to "true" on a CI runner,
  * and by `npm run review --full`, where either would make every spawned `run`
- * a full one; a test that wants that passes them itself). cleanEnv matches
- * names upper-cased.
+ * a full one; a test that wants that passes them itself), and
+ * VITEST_MAX_WORKERS (a small-lane gate's chain sets it for the tests it runs,
+ * and so can a shell: a spawned gate that kept it would run a chain under the
+ * gate lock with a worker cap it never set). cleanEnv matches names
+ * upper-cased.
  */
 const DROPPED_ENV = new Set([
   'CI',
@@ -55,6 +60,7 @@ const DROPPED_ENV = new Set([
   'NPM_CONFIG_FULL',
   'NPM_LIFECYCLE_EVENT',
   'NPM_PACKAGE_JSON',
+  'VITEST_MAX_WORKERS',
 ]);
 
 /**
@@ -352,4 +358,88 @@ export async function startHolder(
   );
   await soon(holder.reaches('stdout', /held/), 'the holder to take the lock');
   return holder;
+}
+
+/** The first line a holder of the lock named `pipeName` sends a client, parsed. */
+export function readHolderLine(pipeName) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(pipeName);
+    let text = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      text += chunk;
+      const end = text.indexOf('\n');
+      if (end === -1) return;
+      socket.destroy();
+      resolve(JSON.parse(text.slice(0, end)));
+    });
+    socket.on('error', reject);
+  });
+}
+
+/**
+ * What the lock wait cap (WAIT_CAP_MS, 120 min) is cut to in a child that a
+ * test makes give up (fastWaitCapPreload). The cap clock starts when the child
+ * queues, and the holder's line has to arrive and be read before it fires for
+ * the message to name the holder. A starved child (the whole gate runs on a
+ * machine other sessions are loading) can take seconds to read that line, so
+ * this is generous, and the test still costs only this long.
+ */
+export const FAST_CAP_MS = 5_000;
+
+/**
+ * A `--require` preload, in a temp dir of its own (so it is never a changed
+ * file of the plan under test), that cuts the lock wait cap to FAST_CAP_MS in
+ * the child; given `capMs`, it cuts that cap instead (the small lane's hold
+ * cap, say). It changes nothing else, and only setTimeout calls of exactly
+ * that length. Returns its path.
+ */
+export function fastWaitCapPreload(capMs = WAIT_CAP_MS) {
+  const preload = path.join(
+    makeTempDir('review-gate-fast-cap-'),
+    'fast-wait-cap.cjs',
+  );
+  writeFileSync(
+    preload,
+    [
+      'const realSetTimeout = globalThis.setTimeout;',
+      'globalThis.setTimeout = (fn, ms, ...rest) =>',
+      `  realSetTimeout(fn, ms === ${capMs} ? ${FAST_CAP_MS} : ms, ...rest);`,
+    ].join('\n'),
+  );
+  return preload;
+}
+
+/**
+ * A `--require` preload that keeps the child up after its work is done, until
+ * `release()`: it turns `process.exit` into setting the exit code, so the
+ * child's exit code is what its own exit asked for, and an interval holds the
+ * event loop open. So while it lingers, a lock it still holds is one its code
+ * never gave back: the OS frees a lock only at the exit. `release` also goes
+ * onto `afterTest`, a list of functions the caller's afterEach runs, so the
+ * child leaves however the test ends.
+ *
+ * @param {(() => void)[]} afterTest
+ * @returns {{ preload: string, release: () => void }}
+ */
+export function lingerPreload(afterTest) {
+  const dir = makeTempDir('review-gate-linger-');
+  const go = path.join(dir, 'go');
+  const preload = path.join(dir, 'linger.cjs');
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('node:fs');",
+      `const go = ${JSON.stringify(go)};`,
+      'process.exit = (code) => {',
+      '  process.exitCode = code;',
+      '};',
+      'const waiting = setInterval(() => {',
+      '  if (fs.existsSync(go)) clearInterval(waiting);',
+      '}, 50);',
+    ].join('\n'),
+  );
+  const release = () => writeFileSync(go, 'go');
+  afterTest.push(release);
+  return { preload, release };
 }

@@ -4,30 +4,44 @@
  * Commit-gate tests, third part: `npm run review`'s plan, run through the
  * CLI. What a plan with nothing to check seals without the lock, which chain
  * a plan builds, the `coverage/` delete, planning again once the lock is
- * held, and the lock given back on every way out. review-gate.cli.test.mjs
- * has the hook and the rest of `run`; the two are split so vitest runs them
- * on separate workers. Shared helpers are in review-gate.fixtures.mjs.
- * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md and
- * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
+ * held, the lock given back on every way out, and the small lane: which lock a
+ * plan runs under, the move to the gate lock of a lane gate whose plan grew,
+ * and the worker cap. review-gate.cli.test.mjs has the hook and the rest of
+ * `run`; the two are split so vitest runs them on separate workers. Shared
+ * helpers are in review-gate.fixtures.mjs.
+ * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md,
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md and
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 3 and
+ * 7).
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { NOTHING_TO_CHECK } from './gate-plan.mjs';
+import {
+  QUEUE_VERSION,
+  SMALL_HOLD_CAP_MS,
+  WAIT_CAP_MS,
+  gatePipeName,
+  lanePipeName,
+} from './gate-lock.mjs';
+import { NOTHING_TO_CHECK, laneOf } from './gate-plan.mjs';
 import {
   CLI,
   MARKER,
   RAN_MARKER_CHAIN,
   chainShell,
   cleanups,
+  fastWaitCapPreload,
   forBash,
   git,
   initRepo,
   levelWithOrigin,
+  lingerPreload,
   markerFile,
   planLine,
+  readHolderLine,
   review,
   run,
   runCli,
@@ -50,15 +64,10 @@ setupGateChildren();
  * changed file of the plan under test. It makes the child fail the way a file
  * another process holds open does on Windows (EBUSY): a delete
  * (`PRELOAD_FAIL_RM`) or a write (`PRELOAD_FAIL_WRITE`) of a path that ends as
- * the variable says. And with `PRELOAD_LINGER_UNTIL` set to a file, the child
- * stays up after its run is over until that file exists, its own exit becoming
- * its exit code: so only giving the lock back (and not the process ending) can
- * free the lock for the next gate. `until` is that file, made on the test's way
- * out so the child always leaves.
+ * the variable says. Returns its path.
  */
 function gatePreload() {
   const dir = makeTempDir('review-gate-preload-');
-  const until = path.join(dir, 'go');
   write(
     dir,
     'preload.cjs',
@@ -81,20 +90,99 @@ function gatePreload() {
       '  return realWriteFileSync(target, ...rest);',
       '};',
       "require('node:module').syncBuiltinESMExports();",
-      'const until = process.env.PRELOAD_LINGER_UNTIL;',
-      'if (until) {',
-      '  process.exit = (code) => {',
-      '    process.exitCode = code;',
-      '  };',
-      '  const waiting = setInterval(() => {',
-      '    if (fs.existsSync(until)) clearInterval(waiting);',
-      '  }, 50);',
-      '}',
     ].join('\n'),
   );
-  cleanups.push(() => write(dir, 'go', 'go'));
-  return { preload: path.join(dir, 'preload.cjs'), until };
+  return path.join(dir, 'preload.cjs');
 }
+
+/**
+ * A preload that keeps a gate child up after its run is over (lingerPreload),
+ * so only giving a lock back, and not the process ending, can free it for the
+ * next gate. The child is let go after the test, however it ends.
+ */
+const lingering = () => lingerPreload(cleanups).preload;
+
+/**
+ * Set `repo` up to run a partial chain for real. Its `scripts/review-gate.mjs`
+ * hands on to this repo's own CLI (the chain's `clear`, marker and `seal`
+ * steps run it), and `vitest` is a stand-in first on the PATH that writes down
+ * each run it is asked for as `$VITEST_MAX_WORKERS|<its arguments>`: a line
+ * starts `1|` under the small lane's worker cap, and `|` with none. With
+ * STANDIN_HOLD set to a path, the stand-in then prints `stand-in vitest is
+ * holding` and waits until that file exists (60 s at most), so a test can read
+ * the lock while the chain runs; `letGo()` makes the file.
+ *
+ * Returns the merge-base (`repo` is level with origin/main, so a test adds the
+ * files whose plan it is after), the env a run needs (as `npm run review`, on
+ * its shell, with the stand-in on the PATH), the hold file, `letGo` and
+ * `calls()`, the stand-in's runs so far.
+ */
+function partialChain(repo) {
+  const bin = makeTempDir('review-gate-bin-');
+  const trace = path.join(bin, 'vitest-calls.txt');
+  const hold = path.join(bin, 'go');
+  write(
+    bin,
+    'hold.cjs',
+    [
+      "const fs = require('node:fs');",
+      'const until = process.argv[2];',
+      'const giveUp = setTimeout(() => process.exit(1), 60_000);',
+      'const waiting = setInterval(() => {',
+      '  if (!fs.existsSync(until)) return;',
+      '  clearInterval(waiting);',
+      '  clearTimeout(giveUp);',
+      '}, 50);',
+    ].join('\n'),
+  );
+  writeFileSync(
+    path.join(bin, 'vitest'),
+    [
+      '#!/usr/bin/env bash',
+      `echo "$VITEST_MAX_WORKERS|$@" >> "${forBash(trace)}"`,
+      'if [ -n "$STANDIN_HOLD" ]; then',
+      "  echo 'stand-in vitest is holding'",
+      `  exec node "${forBash(path.join(bin, 'hold.cjs'))}" "$STANDIN_HOLD"`,
+      'fi',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const letGo = () => writeFileSync(hold, 'go');
+  cleanups.push(letGo);
+  write(
+    repo,
+    'scripts/review-gate.mjs',
+    `await import(${JSON.stringify(pathToFileURL(CLI).href)});\n`,
+  );
+  writePackage(repo, RAN_MARKER_CHAIN);
+  const mergeBase = levelWithOrigin(repo);
+  const pathName =
+    Object.keys(process.env).find((name) => name.toUpperCase() === 'PATH') ??
+    'PATH';
+  return {
+    mergeBase,
+    env: {
+      npm_config_script_shell: chainShell(),
+      npm_lifecycle_event: 'review',
+      [pathName]: `${bin}${path.delimiter}${process.env[pathName]}`,
+    },
+    hold,
+    letGo,
+    calls: () =>
+      existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [],
+  };
+}
+
+/** A change whose plan is small: `guarded [vitest]`, one app test. */
+const SMALL_CHANGE = ['ml/src/pin_analysis.py', 'CHECKPOINTS = ()\n'];
+/** The run its chain makes of the stand-in, worker cap aside. */
+const SMALL_RUN = 'run api/__tests__/plot-analysis-prompts.test.ts';
+/** A change whose plan names a spawn test, so it is never small. */
+const SPAWN_CHANGE = ['nightly/src/constants.py', 'RUN_SECONDS = 1\n'];
+/** The run its chain makes of the stand-in, worker cap aside. */
+const SPAWN_RUN =
+  'run --config vitest.scripts.config.ts scripts/_lib/nightly-push-window.test.mjs';
 
 // No timeout of its own: these tests start children, so they take the file's
 // FIXTURE_TIMEOUT, which sits above SLOW_CHILD_TIMEOUT (spawn-timeout.fixtures.mjs).
@@ -159,13 +247,12 @@ describe('review-gate run', () => {
       review(repo);
       expect(existsSync(markerFile(repo))).toBe(true);
       write(repo, 'docs/x.md', 'a doc\n');
-      const { preload } = gatePreload();
 
       // Writing the marker is the last thing `seal` does, and here it fails.
       const result = run(
         repo,
         process.execPath,
-        ['--require', preload, CLI, 'run'],
+        ['--require', gatePreload(), CLI, 'run'],
         { ...asReview(), PRELOAD_FAIL_WRITE: MARKER },
       );
 
@@ -193,45 +280,21 @@ describe('review-gate run', () => {
 
     it('runs the chain its plan builds, not review:steps, and the seal in it reads the plan the run recorded', () => {
       // A guarded plan's chain is `clear`, the scripts Vitest run on the tests
-      // its rules name, behind the stage marker, and `seal`. Here
-      // `scripts/review-gate.mjs` hands on to this repo's own CLI (the marker
-      // step runs it too), and `vitest` is a stand-in on the PATH that writes
-      // down what it was asked to run.
-      const bin = makeTempDir('review-gate-bin-');
-      const trace = path.join(bin, 'vitest-args.txt');
-      writeFileSync(
-        path.join(bin, 'vitest'),
-        `#!/usr/bin/env bash\necho "$@" > "${forBash(trace)}"\n`,
-        { mode: 0o755 },
-      );
-      write(
-        repo,
-        'scripts/review-gate.mjs',
-        `await import(${JSON.stringify(pathToFileURL(CLI).href)});\n`,
-      );
-      writePackage(repo, RAN_MARKER_CHAIN);
-      const mergeBase = levelWithOrigin(repo);
-      write(repo, 'nightly/src/constants.py', 'RUN_SECONDS = 1\n');
-      const pathName =
-        Object.keys(process.env).find(
-          (name) => name.toUpperCase() === 'PATH',
-        ) ?? 'PATH';
+      // its rules name, behind the stage marker, and `seal` (partialChain).
+      const { mergeBase, env, calls } = partialChain(repo);
+      write(repo, ...SPAWN_CHANGE);
 
-      const result = runCli(repo, {
-        npm_lifecycle_event: 'review',
-        [pathName]: `${bin}${path.delimiter}${process.env[pathName]}`,
-      });
+      const result = runCli(repo, env);
 
       expect(result.stderr).toBe('');
       expect(result.status).toBe(0);
       expect(result.stdout).toContain(
         `${planLine('guarded', 1, mergeBase, ['scripts-vitest'])}\n`,
       );
-      // The marker step ran the real CLI, ahead of the stand-in's run.
+      // The marker step ran the real CLI, ahead of the stand-in's run, which
+      // the gate lock put under no worker cap.
       expect(result.stdout).toContain('review-gate: stage scripts-vitest\n');
-      expect(readFileSync(trace, 'utf8').trim()).toBe(
-        'run --config vitest.scripts.config.ts scripts/_lib/nightly-push-window.test.mjs',
-      );
+      expect(calls()).toEqual([`|${SPAWN_RUN}`]);
       // review:steps never ran, and the chain's seal found the plan's record.
       expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
       expect(sealed().plan).toEqual({ full: false, areas: ['guarded'] });
@@ -312,12 +375,12 @@ describe('review-gate run', () => {
       write(repo, 'scripts/a.mjs', 'export {};\n');
       write(repo, 'docs/d.md', 'a doc\n');
       const holder = await startHolder(repo, 'holder-wt');
-      const { preload, until } = gatePreload();
 
-      const waiter = spawnCollected(['--require', preload, CLI, 'run'], repo, {
-        ...asReview(),
-        PRELOAD_LINGER_UNTIL: until,
-      });
+      const waiter = spawnCollected(
+        ['--require', lingering(), CLI, 'run'],
+        repo,
+        asReview(),
+      );
       await soon(
         waiter.reaches('stderr', /review-gate: waiting for the gate in/),
         'the waiting line',
@@ -373,12 +436,19 @@ describe('review-gate run', () => {
       'gives the lock back when %s fails, before the error ends the run',
       async (_label, env, message) => {
         writePackage(repo, 'node chain.cjs');
-        const { preload, until } = gatePreload();
 
         const failing = spawnCollected(
-          ['--require', preload, CLI, 'run', '--full'],
+          [
+            '--require',
+            gatePreload(),
+            '--require',
+            lingering(),
+            CLI,
+            'run',
+            '--full',
+          ],
           repo,
-          { ...asReview(), ...env, PRELOAD_LINGER_UNTIL: until },
+          { ...asReview(), ...env },
         );
         await soon(
           failing.reaches('stderr', /review-gate run failed: (.*)\n/),
@@ -399,12 +469,12 @@ describe('review-gate run', () => {
       writePackage(repo, 'node chain.cjs');
       levelWithOrigin(repo);
       write(repo, 'scripts/x.mjs', 'export {};\n');
-      const { preload, until } = gatePreload();
 
-      const failing = spawnCollected(['--require', preload, CLI, 'run'], repo, {
-        ...asReview(),
-        PRELOAD_LINGER_UNTIL: until,
-      });
+      const failing = spawnCollected(
+        ['--require', lingering(), CLI, 'run'],
+        repo,
+        asReview(),
+      );
       await soon(
         failing.reaches('stderr', /review-gate run failed: (.*)\n/),
         'the run to fail',
@@ -415,6 +485,250 @@ describe('review-gate run', () => {
       );
       await expectLockFree();
       expect(failing.child.exitCode).toBeNull();
+    });
+  });
+
+  describe('the small lane', () => {
+    /** The small lane's name in the scratch repo. */
+    const lanePipe = () => lanePipeName('.git', repo);
+
+    /** A waiting line `run` prints, whole, for the lock named `gate`. */
+    const waitingLine = (gate, worktree, pid = '\\d+') =>
+      new RegExp(
+        `^review-gate: waiting for ${gate} in ${worktree} \\(pid ${pid}, running \\d+ min\\)(?:; place \\d+ of \\d+ in line)?\\n$`,
+      );
+
+    it('runs a small plan in the small lane while another gate holds the gate lock, with Vitest on one worker', async () => {
+      const { mergeBase, env, hold, letGo, calls } = partialChain(repo);
+      write(repo, ...SMALL_CHANGE);
+      const holder = await startHolder(repo, 'holder-wt');
+
+      const gateRun = spawnCollected([CLI, 'run'], repo, {
+        ...env,
+        STANDIN_HOLD: hold,
+      });
+      await soon(
+        gateRun.reaches('stdout', /stand-in vitest is holding/),
+        'the chain to reach Vitest',
+      );
+
+      // While the chain runs, the lane names this gate and the lane's cap,
+      // and the gate lock is still the other gate's.
+      expect(await soon(readHolderLine(lanePipe()), "the lane's line")).toEqual(
+        {
+          pid: gateRun.child.pid,
+          worktree: git(repo, 'rev-parse', '--show-toplevel'),
+          startedAt: expect.any(Number),
+          queue: QUEUE_VERSION,
+          holdCapMin: SMALL_HOLD_CAP_MS / 60_000,
+        },
+      );
+      expect(
+        await soon(
+          readHolderLine(gatePipeName('.git', repo)),
+          "the gate lock's line",
+        ),
+      ).toMatchObject({ pid: holder.child.pid, worktree: 'holder-wt' });
+      letGo();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+
+      expect(code).toBe(0);
+      // It never waited.
+      expect(gateRun.out.stderr).toBe('');
+      expect(gateRun.out.stdout).toContain(
+        `${planLine('guarded', 1, mergeBase, ['vitest'])}\n${laneOf(lanePipe()).line}\n`,
+      );
+      expect(calls()).toEqual([`1|${SMALL_RUN}`]);
+      expect(holder.child.exitCode).toBeNull();
+    });
+
+    it("kills a lane chain at the lane's hold cap, and the cap line says what a lane gate should take", async () => {
+      const { env, hold } = partialChain(repo);
+      write(repo, ...SMALL_CHANGE);
+
+      // The lane's cap (SMALL_HOLD_CAP_MS) is FAST_CAP_MS in the gate, and
+      // the stand-in holds the chain past it.
+      const gateRun = spawnCollected(
+        ['--require', fastWaitCapPreload(SMALL_HOLD_CAP_MS), CLI, 'run'],
+        repo,
+        { ...env, STANDIN_HOLD: hold },
+      );
+      const { code } = await soon(gateRun.exited, 'the capped run to end');
+
+      expect(code).toBe(1);
+      const capLine = gateRun.out.stderr
+        .split('\n')
+        .find((line) => line.startsWith('review-gate: the chain hit the'));
+      expect(capLine).toMatch(
+        /^review-gate: the chain hit the 5 min hold cap and is being killed\. /,
+      );
+      expect(capLine?.endsWith(` ${laneOf(lanePipe()).capHint}`)).toBe(true);
+    });
+
+    it('sends a guarded plan that names a spawn test to the gate lock, with the lane free', async () => {
+      const { env, calls } = partialChain(repo);
+      write(repo, ...SPAWN_CHANGE);
+      const holder = await startHolder(repo, 'holder-wt');
+
+      const waiter = spawnCollected([CLI, 'run'], repo, env);
+      const line = await soon(
+        waiter.reaches('stderr', /review-gate: waiting for the gate .*\n/),
+        'the waiting line',
+      );
+
+      expect(line[0]).toMatch(
+        waitingLine('the gate', 'holder-wt', holder.child.pid),
+      );
+      holder.child.kill();
+      const { code } = await soon(waiter.exited, 'the waiter to run and exit');
+
+      expect(code).toBe(0);
+      expect(waiter.out.stderr).not.toContain('(small lane)');
+      expect(waiter.out.stdout).not.toContain('running in the small lane');
+      expect(calls()).toEqual([`|${SPAWN_RUN}`]);
+    });
+
+    it('waits for the lane behind another lane gate', async () => {
+      const { env, calls } = partialChain(repo);
+      write(repo, ...SMALL_CHANGE);
+      const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
+
+      const waiter = spawnCollected([CLI, 'run'], repo, env);
+      const line = await soon(
+        waiter.reaches('stderr', /review-gate: waiting for the gate .*\n/),
+        'the waiting line',
+      );
+
+      expect(line[0]).toMatch(
+        waitingLine(
+          'the gate \\(small lane\\)',
+          'holder-lane',
+          laneHolder.child.pid,
+        ),
+      );
+      expect(calls()).toEqual([]);
+      laneHolder.child.kill();
+      const { code } = await soon(waiter.exited, 'the waiter to run and exit');
+
+      expect(code).toBe(0);
+      expect(calls()).toEqual([`1|${SMALL_RUN}`]);
+    });
+
+    /**
+     * A gate on SMALL_CHANGE that waits for the lane behind one child while
+     * another child holds the gate lock; its plan grows past small
+     * (SPAWN_CHANGE) while it waits, and then the lane's holder goes.
+     * Resolves once the gate waits for the gate lock, with the gate, the
+     * gate lock's holder and what partialChain gave.
+     */
+    async function startMove() {
+      const chain = partialChain(repo);
+      write(repo, ...SMALL_CHANGE);
+      const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
+      const mainHolder = await startHolder(repo, 'holder-main');
+
+      const gateRun = spawnCollected([CLI, 'run'], repo, chain.env);
+      await soon(
+        gateRun.reaches(
+          'stderr',
+          /review-gate: waiting for the gate \(small lane\) in holder-lane/,
+        ),
+        'the lane waiting line',
+      );
+      write(repo, ...SPAWN_CHANGE);
+      laneHolder.child.kill();
+      await soon(
+        gateRun.reaches(
+          'stderr',
+          /review-gate: waiting for the gate in holder-main/,
+        ),
+        'the gate lock waiting line',
+      );
+      return { ...chain, gateRun, mainHolder };
+    }
+
+    it('moves a lane gate whose plan grew while it waited to the gate lock, prints one plan line, and leaves the lane free while it waits there', async () => {
+      const { mergeBase, calls, gateRun, mainHolder } = await startMove();
+      // It gave the lane back before it queued for the gate lock, so another
+      // lane gate takes the lane now. Holding the lane while it waited for
+      // the gate lock is the deadlock order (spec, Design 3).
+      const nextLane = await startHolder(repo, 'holder-lane-next', lanePipe());
+      expect(gateRun.child.exitCode).toBeNull();
+      mainHolder.child.kill();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+
+      expect(code).toBe(0);
+      // One plan line, printed under the gate lock, for both files.
+      expect(gateRun.out.stdout.split('review-gate: plan ')).toHaveLength(2);
+      expect(gateRun.out.stdout).toContain(
+        `${planLine('guarded', 2, mergeBase, ['vitest', 'scripts-vitest'])}\n`,
+      );
+      expect(gateRun.out.stdout).not.toContain('running in the small lane');
+      expect(calls()).toEqual([`|${SMALL_RUN}`, `|${SPAWN_RUN}`]);
+      expect(nextLane.child.exitCode).toBeNull();
+    });
+
+    it('plans again once it holds the gate lock after the move: a file created while it waits there is in the count', async () => {
+      const { mergeBase, calls, gateRun, mainHolder } = await startMove();
+      // Another file the same scripts test reads.
+      write(repo, 'nightly/src/main.py', 'RUN_AT = "07:15"\n');
+      mainHolder.child.kill();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout.split('review-gate: plan ')).toHaveLength(2);
+      expect(gateRun.out.stdout).toContain(
+        `${planLine('guarded', 3, mergeBase, ['vitest', 'scripts-vitest'])}\n`,
+      );
+      expect(calls()).toEqual([`|${SMALL_RUN}`, `|${SPAWN_RUN}`]);
+    });
+
+    it('gives up on the lane at the wait cap, exits 1, runs no chain, and frees its worktree', async () => {
+      const { env, calls } = partialChain(repo);
+      write(repo, ...SMALL_CHANGE);
+      const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
+
+      // The wait cap is FAST_CAP_MS (fastWaitCapPreload), and the gate stays
+      // up after its run, so only a release in code frees its worktree.
+      const linger = lingerPreload(cleanups);
+      const waiter = spawnCollected(
+        [
+          '--require',
+          fastWaitCapPreload(),
+          '--require',
+          linger.preload,
+          CLI,
+          'run',
+        ],
+        repo,
+        env,
+      );
+      const failed = await soon(
+        waiter.reaches('stderr', /review-gate run failed: .*\n/),
+        'the gate to give up',
+      );
+
+      expect(failed[0]).toMatch(
+        new RegExp(
+          `^review-gate run failed: gave up after waiting ${WAIT_CAP_MS / 60_000} min for the gate \\(small lane\\) in holder-lane \\(pid ${laneHolder.child.pid}, running \\d+ min\\)`,
+        ),
+      );
+      expect(waiter.out.stdout).not.toContain('review-gate: plan ');
+      expect(calls()).toEqual([]);
+      expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+      // A second gate in this worktree is not refused, though the first is
+      // still up: it runs the same plan in the lane once the lane is free.
+      laneHolder.child.kill();
+      const next = spawnCollected([CLI, 'run'], repo, env);
+      const { code } = await soon(next.exited, 'the second gate to run');
+
+      expect(code).toBe(0);
+      expect(next.out.stderr).not.toContain('another gate holds this worktree');
+      expect(calls()).toEqual([`1|${SMALL_RUN}`]);
+      expect(waiter.child.exitCode).toBeNull();
+      linger.release();
+      const gaveUp = await soon(waiter.exited, 'the first gate to exit');
+      expect(gaveUp.code).toBe(1);
     });
   });
 });
