@@ -513,7 +513,7 @@ Follows specific option contracts with entry price and size. A market-hours job 
 
 ### Settlement Pin Calculator (BWB + Iron Fly)
 
-A trade-entry tool for pin plays (owner and guest; nav label "BWB Calculator"). Enter a sweet-spot strike and wing widths (default 20/40), or type the three strikes. Then enter your actual fill as a credit or debit to see max profit, max loss on each side, breakevens and a settlement P&L ladder in 5-point steps for a BWB (calls or puts) and an Iron Fly side by side. A gamma anchor, the proximity-weighted 0DTE/1DTE gamma centroid from Unusual Whales per-strike exposures, can fill the sweet spot in one click, optionally charm-adjusted, with HIGH/MEDIUM/LOW confidence. A VIX regime banner sits on top.
+A trade-entry tool for pin plays (owner and guest; nav label "BWB Calculator"). Enter a sweet-spot strike and wing widths (default 20/40), or type the three strikes. Then enter your actual fill as a credit or debit to see max profit, max loss on each side, breakevens and a settlement P&L ladder in 5-point steps for a BWB (calls or puts) and an Iron Fly side by side. A gamma anchor, the proximity-weighted 0DTE gamma centroid from Unusual Whales per-strike exposures, can fill the sweet spot in one click, optionally charm-adjusted, with no confidence tier. A VIX regime banner sits on top.
 
 ---
 

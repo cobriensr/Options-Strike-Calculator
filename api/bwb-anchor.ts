@@ -1,20 +1,17 @@
 /**
  * GET /api/bwb-anchor
  *
- * Computes proximity-weighted gamma centroids from both 0 DTE and
- * 1 DTE per-strike exposure snapshots. Uses concentration-based
- * regime switching to pick the best anchor strike.
+ * Computes the proximity-weighted gamma centroid of the 0 DTE per-strike
+ * exposure snapshot and returns it, rounded to the nearest 5 pts, as the
+ * BWB anchor strike. It uses the 0 DTE centroid alone: no 1 DTE fetch, no
+ * regime switch and no confidence tier.
  *
  * Method: weight = |netGamma| / distance_from_price^2
  *         centroid = sum(strike * weight) / sum(weight)
  *
- * Regime: If 0 DTE gamma is concentrated (top-3 share >= 0.40),
- *         use 0 DTE centroid. Otherwise fall back to 1 DTE centroid
- *         which is less noisy.
- *
- * Confidence:  HIGH (disagreement <= 10 pts)
- *              MEDIUM (disagreement <= 20 pts)
- *              LOW (disagreement > 20 pts)
+ * Why 0 DTE alone: in the 2026-12-25 pin_analysis run, switching to the
+ * 1 DTE centroid when the top-3 strikes held under 40% of 0 DTE gamma
+ * averaged a 10.3 pt miss against 10.2 for always using 0 DTE.
  *
  * Owner-or-guest: strike_exposures is Unusual Whales data (data-licensing
  * rule in CLAUDE.md).
@@ -30,24 +27,13 @@ import { getETDateStr } from '../src/utils/timezone.js';
 // ── Helpers ────────────────────────────────────────────────────
 
 /**
- * Compute proximity-weighted centroid and top-3 gamma concentration.
+ * Compute the proximity-weighted gamma centroid: each strike's |gamma|
+ * divided by its squared distance from price (at least 1 pt).
  */
-export function computeProxCentroid(strikes: StrikeExposureRow[]): {
-  centroid: number;
-  concentration: number;
-} {
+export function computeProxCentroid(strikes: StrikeExposureRow[]): number {
   const price = strikes[0]!.price;
   let weightedSum = 0;
   let totalWeight = 0;
-
-  // Concentration: top-3 |gamma| share
-  const absGammas = strikes.map((s) => Math.abs(s.netGamma));
-  const totalAbsGamma = absGammas.reduce((a, b) => a + b, 0);
-  const top3 = [...absGammas]
-    .sort((a, b) => b - a)
-    .slice(0, 3)
-    .reduce((a, b) => a + b, 0);
-  const concentration = totalAbsGamma > 0 ? top3 / totalAbsGamma : 0;
 
   for (const s of strikes) {
     const dist = Math.max(Math.abs(s.strike - price), 1);
@@ -57,8 +43,7 @@ export function computeProxCentroid(strikes: StrikeExposureRow[]): {
     totalWeight += proxWeight;
   }
 
-  const centroid = totalWeight > 0 ? weightedSum / totalWeight : price;
-  return { centroid, concentration };
+  return totalWeight > 0 ? weightedSum / totalWeight : price;
 }
 
 /**
@@ -113,11 +98,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ? dateParam
         : getETDateStr(new Date());
 
-      // Fetch 0 DTE and 1 DTE in parallel
-      const [strikes0dte, strikes1dte] = await Promise.all([
-        getStrikeExposuresByExpiry(date, '0dte'),
-        getStrikeExposuresByExpiry(date, '1dte'),
-      ]);
+      const strikes0dte = await getStrikeExposuresByExpiry(date, '0dte');
 
       // Browser-only caching on both 200s: a shared-cache directive would let
       // the CDN serve this guarded UW response to anonymous visitors.
@@ -132,62 +113,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const price = strikes0dte[0]!.price;
 
-      // Compute 0 DTE centroid + concentration
-      const { centroid: centroid0dte, concentration } =
-        computeProxCentroid(strikes0dte);
-
-      // Compute 1 DTE centroid (null if no data)
-      const has1dte = strikes1dte.length > 0;
-      const centroid1dte = has1dte
-        ? computeProxCentroid(strikes1dte).centroid
-        : null;
-
-      // Regime switching: if 0 DTE concentration < 0.40, prefer
-      // 1 DTE centroid (less noisy). Fall back to 0 DTE if no
-      // 1 DTE data.
-      const regime: '0dte' | '1dte' =
-        concentration < 0.4 && has1dte ? '1dte' : '0dte';
-      const selectedCentroid = regime === '1dte' ? centroid1dte! : centroid0dte;
-
-      // Disagreement between centroids (0 if only one available)
-      const disagreement =
-        centroid1dte !== null ? Math.abs(centroid0dte - centroid1dte) : 0;
-
-      // Confidence based on disagreement
-      const confidence: 'HIGH' | 'MEDIUM' | 'LOW' =
-        disagreement <= 10 ? 'HIGH' : disagreement <= 20 ? 'MEDIUM' : 'LOW';
-
       // Round to nearest 5-pt SPX strike
-      const anchor = Math.round(selectedCentroid / 5) * 5;
+      const anchor = Math.round(computeProxCentroid(strikes0dte) / 5) * 5;
 
-      // Charm-adjusted centroid (stays on 0 DTE data)
-      const charmCentroid = computeCharmCentroid(strikes0dte);
-      const charmAdjusted = Math.round(charmCentroid / 5) * 5;
+      // Charm-adjusted centroid
+      const charmAdjusted =
+        Math.round(computeCharmCentroid(strikes0dte) / 5) * 5;
 
       res.setHeader('Cache-Control', 'private, max-age=60');
       done({ status: 200 });
       return res.status(200).json({
-        // Primary recommendation
         anchor,
-
-        // Both centroids (rounded to 5-pt)
-        centroid0dte: Math.round(centroid0dte / 5) * 5,
-        centroid1dte:
-          centroid1dte !== null ? Math.round(centroid1dte / 5) * 5 : null,
-
-        // Composite strategy signals
-        concentration: Math.round(concentration * 1000) / 1000,
-        disagreement: Math.round(disagreement * 10) / 10,
-        confidence,
-        regime,
-
-        // Existing fields
         charmAdjusted,
         price: Math.round(price * 10) / 10,
         distFromPrice: Math.round((anchor - price) * 10) / 10,
         strikesUsed: strikes0dte.length,
         timestamp: strikes0dte[0]!.timestamp,
-        method: 'prox_weighted_gamma_centroid_dual_dte',
+        method: 'prox_weighted_gamma_centroid_0dte',
       });
     } catch (error) {
       done({ status: 500, error: 'unhandled' });

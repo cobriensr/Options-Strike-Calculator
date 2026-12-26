@@ -82,7 +82,7 @@ describe('computeProxCentroid', () => {
       strike(5690, price, 1000), // 10 pts away
       strike(5750, price, 1000), // 50 pts away
     ];
-    const { centroid } = computeProxCentroid(strikes);
+    const centroid = computeProxCentroid(strikes);
     // Closer strike should pull centroid toward it
     expect(centroid).toBeLessThan(price);
   });
@@ -90,23 +90,18 @@ describe('computeProxCentroid', () => {
   it('returns price when all gamma is zero', () => {
     const price = 5700;
     const strikes = [strike(5690, price, 0), strike(5710, price, 0)];
-    const { centroid } = computeProxCentroid(strikes);
-    expect(centroid).toBe(price);
+    expect(computeProxCentroid(strikes)).toBe(price);
   });
 
-  it('computes top-3 concentration correctly', () => {
+  it('weights by |gamma| over distance squared, so a negative-gamma strike pulls like a positive one', () => {
     const price = 5700;
+    // γ = 10·d² gives each strike a weight of exactly 10, so the centroid is
+    // the plain midpoint of the two strikes (5690 + 5720) / 2 = 5705.
     const strikes = [
-      strike(5690, price, 100),
-      strike(5695, price, 200),
-      strike(5700, price, 300),
-      strike(5705, price, 50),
-      strike(5710, price, -350), // negative gamma, abs = 350
+      strike(5690, price, -1000), // d = 10, |γ| = 10 · 10²
+      strike(5720, price, 4000), // d = 20, γ = 10 · 20²
     ];
-    // Total |gamma| = 100 + 200 + 300 + 50 + 350 = 1000
-    // Top 3: 350 + 300 + 200 = 850
-    const { concentration } = computeProxCentroid(strikes);
-    expect(concentration).toBeCloseTo(0.85, 2);
+    expect(computeProxCentroid(strikes)).toBeCloseTo(5705, 6);
   });
 });
 
@@ -203,8 +198,8 @@ const OWNER_SECRET = 'test-owner-secret';
 const GUEST_KEY = 'test-guest-key-1234';
 
 /**
- * Symmetric book around spot: every centroid lands on 5700, top-3 share is
- * 1.0, so the expected response is exact.
+ * Symmetric book around spot: the centroid lands on 5700, so the expected
+ * response is exact.
  */
 function symmetricBook(): StrikeExposureRow[] {
   return [
@@ -215,19 +210,21 @@ function symmetricBook(): StrikeExposureRow[] {
 }
 
 /**
- * Spread-out 0DTE book: ten strikes at equal |γ| (short γ below spot, long
- * above), so the top-3 share is 3000 / 10000 = 0.3, under the 0.40 regime
- * cutoff. Mirror-image distances put the centroid on spot (5700).
+ * Spread-out 0DTE book: ten strikes 5 pts apart, 5 to 50 pts above spot, all
+ * at equal |γ|. The top-3 share is 3000 / 10000 = 0.3, under the old 0.40
+ * cutoff that switched the anchor to the 1DTE centroid. The proximity-weighted
+ * centroid is 5709.45 (1/d² weights, d = 5, 10 … 50), which rounds to 5710.
  */
 function flatBook(): StrikeExposureRow[] {
-  return [5675, 5680, 5685, 5690, 5695, 5705, 5710, 5715, 5720, 5725].map((s) =>
-    strike(s, 5700, s < 5700 ? -1000 : 1000),
+  return [5705, 5710, 5715, 5720, 5725, 5730, 5735, 5740, 5745, 5750].map((s) =>
+    strike(s, 5700, 1000),
   );
 }
 
 /**
  * 1DTE wall pair above spot. γ = 10·d² gives each strike a proximity weight
- * of exactly γ / d² = 10, so the centroid is the midpoint of the two strikes.
+ * of exactly γ / d² = 10, so the centroid is the midpoint of the two strikes
+ * (5750 for 5740 and 5760).
  */
 function wallPair(near: number, far: number): StrikeExposureRow[] {
   return [near, far].map((s) => strike(s, 5700, 10 * (s - 5700) ** 2));
@@ -245,18 +242,12 @@ function mockBooks(
 
 const EXPECTED_ANCHOR_BODY = {
   anchor: 5700,
-  centroid0dte: 5700,
-  centroid1dte: 5700,
-  concentration: 1,
-  disagreement: 0,
-  confidence: 'HIGH',
-  regime: '0dte',
   charmAdjusted: 5700,
   price: 5700,
   distFromPrice: 0,
   strikesUsed: 3,
   timestamp: '2026-04-06T18:00:00Z',
-  method: 'prox_weighted_gamma_centroid_dual_dte',
+  method: 'prox_weighted_gamma_centroid_0dte',
 };
 
 describe('GET /api/bwb-anchor handler', () => {
@@ -339,7 +330,7 @@ describe('GET /api/bwb-anchor handler', () => {
     expect(getStrikeExposuresByExpiry).not.toHaveBeenCalled();
   });
 
-  it('serves the anchor to the owner with the existing response shape', async () => {
+  it('serves the anchor to the owner with the 0DTE-only response shape', async () => {
     const req = mockRequest({
       method: 'GET',
       headers: { cookie: `sc-owner=${OWNER_SECRET}` },
@@ -359,13 +350,9 @@ describe('GET /api/bwb-anchor handler', () => {
       '2026-04-06',
       '0dte',
     );
-    expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
-      '2026-04-06',
-      '1dte',
-    );
   });
 
-  it('serves the anchor to a guest with the existing response shape', async () => {
+  it('serves the anchor to a guest with the 0DTE-only response shape', async () => {
     const res = mockResponse();
     await handler(
       mockRequest({
@@ -424,81 +411,67 @@ describe('GET /api/bwb-anchor handler', () => {
     },
   );
 
-  // ── Regime switching ──
+  // ── 0DTE centroid only ──
+  // The 2026-12-25 pin_analysis run: switching to the 1DTE centroid when the
+  // top-3 strikes held under 40% of 0DTE gamma averaged a 10.3 pt miss against
+  // 10.2 for always using 0DTE, so the anchor is the 0DTE centroid alone.
 
-  it('anchors on the 1DTE centroid when 0DTE gamma is spread out', async () => {
-    // 0DTE concentration 0.3 < 0.40 and 1DTE data exists → 1DTE regime.
-    // 1DTE midpoint of 5710/5720 = 5715; |5700 − 5715| = 15 → MEDIUM.
-    mockBooks(flatBook(), wallPair(5710, 5720));
+  it('anchors on the 0DTE centroid when 0DTE gamma is spread out, ignoring a 1DTE book', async () => {
+    // Top-3 share is 0.3, under the old 0.40 cutoff, and a 1DTE book exists
+    // (its centroid is 5750). The 0DTE centroid 5709.45 rounds to 5710.
+    mockBooks(flatBook(), wallPair(5740, 5760));
     const res = await getAnchor({ date: '2026-04-06' });
 
     expect(res._status).toBe(200);
     expect(res._json).toEqual({
-      anchor: 5715,
-      centroid0dte: 5700,
-      centroid1dte: 5715,
-      concentration: 0.3,
-      disagreement: 15,
-      confidence: 'MEDIUM',
-      regime: '1dte',
-      charmAdjusted: 5700, // charm stays on the 0DTE book
+      anchor: 5710,
+      charmAdjusted: 5710,
       price: 5700,
-      distFromPrice: 15,
+      distFromPrice: 10,
       strikesUsed: 10,
       timestamp: '2026-04-06T18:00:00Z',
-      method: 'prox_weighted_gamma_centroid_dual_dte',
+      method: 'prox_weighted_gamma_centroid_0dte',
     });
   });
 
-  it('keeps the 0DTE anchor when gamma is spread out but there is no 1DTE data', async () => {
-    // Low concentration alone doesn't switch: the 1DTE fallback needs data.
-    mockBooks(flatBook(), []);
+  it('reads only the 0DTE strike exposures, once', async () => {
     const res = await getAnchor({ date: '2026-04-06' });
 
     expect(res._status).toBe(200);
-    expect(res._json).toEqual({
-      anchor: 5700,
-      centroid0dte: 5700,
-      centroid1dte: null,
-      concentration: 0.3,
-      disagreement: 0,
-      confidence: 'HIGH',
-      regime: '0dte',
-      charmAdjusted: 5700,
-      price: 5700,
-      distFromPrice: 0,
-      strikesUsed: 10,
-      timestamp: '2026-04-06T18:00:00Z',
-      method: 'prox_weighted_gamma_centroid_dual_dte',
-    });
+    expect(getStrikeExposuresByExpiry).toHaveBeenCalledTimes(1);
+    expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
+      '2026-04-06',
+      '0dte',
+    );
   });
 
-  // ── Confidence from 0DTE/1DTE disagreement ──
+  it('returns exactly the seven response keys, with none of the removed signals', async () => {
+    const res = await getAnchor({ date: '2026-04-06' });
 
-  it.each([
-    // [label, confidence, 1DTE near, 1DTE far, 1DTE centroid, disagreement]
-    ['10 pts (HIGH boundary)', 'HIGH', 5705, 5715, 5710, 10],
-    ['15 pts', 'MEDIUM', 5710, 5720, 5715, 15],
-    ['20 pts (MEDIUM boundary)', 'MEDIUM', 5715, 5725, 5720, 20],
-    ['30 pts', 'LOW', 5720, 5740, 5730, 30],
-  ] as const)(
-    'rates a %s disagreement as %s',
-    async (_label, confidence, near, far, centroid1dte, disagreement) => {
-      // Concentrated 0DTE book (share 1.0) keeps the 0DTE regime at 5700.
-      mockBooks(symmetricBook(), wallPair(near, far));
-      const res = await getAnchor({ date: '2026-04-06' });
-
-      expect(res._status).toBe(200);
-      expect(res._json).toMatchObject({
-        anchor: 5700,
-        regime: '0dte',
-        centroid0dte: 5700,
-        centroid1dte,
-        disagreement,
-        confidence,
-      });
-    },
-  );
+    expect(res._status).toBe(200);
+    expect(Object.keys(res._json as object).sort()).toEqual([
+      'anchor',
+      'charmAdjusted',
+      'distFromPrice',
+      'method',
+      'price',
+      'strikesUsed',
+      'timestamp',
+    ]);
+    for (const removed of [
+      'centroid0dte',
+      'centroid1dte',
+      'concentration',
+      'disagreement',
+      'confidence',
+      'regime',
+    ]) {
+      expect(res._json).not.toHaveProperty(removed);
+    }
+    expect(res._json).toMatchObject({
+      method: 'prox_weighted_gamma_centroid_0dte',
+    });
+  });
 
   // ── Date parameter ──
 
@@ -514,14 +487,10 @@ describe('GET /api/bwb-anchor handler', () => {
       const res = await getAnchor(query);
 
       expect(res._status).toBe(200);
-      expect(getStrikeExposuresByExpiry).toHaveBeenCalledTimes(2);
+      expect(getStrikeExposuresByExpiry).toHaveBeenCalledTimes(1);
       expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
         '2026-04-07',
         '0dte',
-      );
-      expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
-        '2026-04-07',
-        '1dte',
       );
     },
   );
