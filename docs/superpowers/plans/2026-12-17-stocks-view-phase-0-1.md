@@ -1947,7 +1947,7 @@ export function applyPointInTimeShares(
 
 ### Task 13d: A REIT's property-sale gains and real-estate impairments for each period
 
-**Why.** Spec decision 42 (owner, 2026-12-26; rules revised after the spec review the same day): a REIT's FFO (catalog 7.20) shows from Phase 1, for the REIT and its peers. FFO takes property-sale gains out of net income and adds real-estate impairments back. FMP has no field for either, so they come from EDGAR and are fitted to each FMP period on the server, as the finance leases are (Task 13b). They are flows, not balances: a fact has a `start` as well as an `end`, and a fourth quarter is seldom tagged on its own. The rules below are the spec's "How decision 42 works"; their evidence is the spec's As found, "REIT gains and impairments".
+**Why.** Spec decision 42 (owner, 2026-12-26; rules revised after the spec review the same day): a REIT's FFO (catalog 7.20) shows from Phase 1, for the REIT and its peers. FFO takes property-sale gains out of net income and adds real-estate impairments back. FMP has no field for either, so they come from EDGAR and are fitted to each FMP period on the server, as the finance leases are (Task 13b). They are flows, not balances: a fact has a `start` as well as an `end`, and a fourth quarter is seldom tagged on its own. The rules below are the spec's "How decision 42 works"; their evidence is the spec's As found, "REIT gains and impairments". The owner took the defaults of the spec's open questions 9 to 13 (2026-12-26). From Phase 3, `reit-ffo.ts` and Task 14's FFO part are owner reads (open question 13); in Phase 1 they ship without a hold, since no trade number reads them.
 
 **Files:**
 
