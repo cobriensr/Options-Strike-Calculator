@@ -171,7 +171,10 @@ const silent = (r, what) => {
 const fakeNode = () => {
   const dir = temp('readonly-agent-guard-fakenode-');
   const marker = join(dir, 'started.txt').replaceAll('\\', '/');
-  writeFileSync(join(dir, 'node'), '#!/bin/bash\ncat > "$FAKE_NODE_MARKER"\n');
+  // 0o755: Linux runs the stand-in only with an executable bit (Windows ignores it).
+  writeFileSync(join(dir, 'node'), '#!/bin/bash\ncat > "$FAKE_NODE_MARKER"\n', {
+    mode: 0o755,
+  });
   const pathKey =
     Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
   return {

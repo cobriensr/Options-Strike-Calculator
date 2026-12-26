@@ -1396,6 +1396,10 @@ function monitorCall(text) {
   const timeout = text.match(/^\s*timeout_ms: (\d+)$/m)?.[1];
   return { command, description, timeout };
 }
+// An absolute path: a drive letter on Windows. On Linux the temp roots the gate tests lay out start with a
+// slash, and the fixtures' transcript paths stay drive-letter ones.
+const ABSOLUTE_PATH =
+  process.platform === 'win32' ? /^[A-Za-z]:\// : /^([A-Za-z]:)?\//;
 function assertRunnable(command) {
   assert.ok(command, 'a command line');
   assert.ok(!command.includes('$'), `no $ in the command: ${command}`);
@@ -1407,7 +1411,7 @@ function assertRunnable(command) {
     `the watcher, the transcript and the root are quoted: ${command}`,
   );
   for (const p of quoted)
-    assert.match(p, /^[A-Za-z]:\//, `an absolute path: ${p}`);
+    assert.match(p, ABSOLUTE_PATH, `an absolute path: ${p}`);
 }
 
 describe('reminder', () => {
