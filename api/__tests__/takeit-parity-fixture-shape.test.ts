@@ -7,7 +7,10 @@
  * fresh clone. (The test's other block, on the small CI model, runs
  * everywhere.) This file needs no bundle: it holds the fixture to the rules the
  * parity test relies on, so a regenerated fixture that breaks one fails in the
- * gate and in CI.
+ * gate and in CI. The margin checks also read the CI model's tracked fixture,
+ * `takeit_ci_parity_fixture.json`: every row of every block that the parity
+ * test scores holds a finite `expected_margin`, and an `expected_prob_raw` that
+ * is the float32 sigmoid of it, to two float32 steps.
  *
  * The rules come from `ml/src/takeit/generate_parity_fixture.py`, which builds
  * the rows (made-up values, scored by the real local model), and from
@@ -27,13 +30,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const FIXTURE_PATH = path.join(
-  REPO_ROOT,
-  'ml',
-  'tests',
-  'fixtures',
-  'takeit_parity_fixture.json',
-);
+const FIXTURE_DIR = path.join(REPO_ROOT, 'ml', 'tests', 'fixtures');
+const FIXTURE_PATH = path.join(FIXTURE_DIR, 'takeit_parity_fixture.json');
+const CI_FIXTURE_PATH = path.join(FIXTURE_DIR, 'takeit_ci_parity_fixture.json');
 
 const MIN_ROWS = 50;
 const TICKER_PREFIX = 'ticker_bucket_';
@@ -54,6 +53,7 @@ const ONE_HOT_STEMS = [
 
 interface ParityRow {
   features: Record<string, number | null>;
+  expected_margin: number;
   expected_prob_raw: number;
   expected_prob_calibrated: number;
 }
@@ -113,6 +113,20 @@ const fixture = JSON.parse(fs.readFileSync(FIXTURE_PATH, 'utf8')) as Record<
   string,
   ParityBlock
 >;
+const ciBlock = JSON.parse(
+  fs.readFileSync(CI_FIXTURE_PATH, 'utf8'),
+) as ParityBlock;
+
+// XGBoost's sigmoid on a float32 margin, 1 / (expf(min(-m, 88.7f)) + 1), each
+// step rounded to float32. Written out here as this test's own oracle, not
+// imported from the scorer: the scorer's version would make the check circular.
+function float32Sigmoid(margin: number): number {
+  const e = Math.fround(Math.exp(Math.min(-margin, Math.fround(88.7))));
+  return Math.fround(1 / Math.fround(e + 1));
+}
+
+// Two float32 steps at the top of [0.5, 1): 2 * 2**-24.
+const SIGMOID_SLACK = 1.2e-7;
 
 function columnsOf(block: ParityBlock): string[] {
   return Object.keys(block.rows[0]!.features);
@@ -121,6 +135,45 @@ function columnsOf(block: ParityBlock): string[] {
 function membersOf(columns: string[], stem: string): string[] {
   return columns.filter((c) => c.startsWith(`${stem}_`));
 }
+
+// Every block that `takeit-score.parity.test.ts` scores: the two production
+// blocks and the CI model's, from the two tracked files.
+const BLOCKS: ReadonlyArray<readonly [string, ParityBlock]> = [
+  ['production lottery', fixture.lottery!],
+  ['production silentboom', fixture.silentboom!],
+  ['CI model', ciBlock],
+];
+
+describe.each(BLOCKS)('takeit parity fixture margins: %s', (_label, block) => {
+  it('gives every row a finite expected_margin', () => {
+    const bad: number[] = [];
+    block.rows.forEach((row, i) => {
+      if (
+        typeof row.expected_margin !== 'number' ||
+        !Number.isFinite(row.expected_margin)
+      ) {
+        bad.push(i);
+      }
+    });
+    expect(bad).toEqual([]);
+  });
+
+  // A fixture whose two columns disagree is a broken generator, whatever the
+  // scorer does.
+  it('holds expected_prob_raw within two float32 steps of the sigmoid of expected_margin', () => {
+    const bad: string[] = [];
+    block.rows.forEach((row, i) => {
+      const diff = Math.abs(
+        float32Sigmoid(row.expected_margin) - row.expected_prob_raw,
+      );
+      // A missing or NaN margin gives a NaN diff, which `>` alone would pass.
+      if (!Number.isFinite(diff) || diff > SIGMOID_SLACK) {
+        bad.push(`row ${i}: Δ=${diff}`);
+      }
+    });
+    expect(bad).toEqual([]);
+  });
+});
 
 describe.each(['lottery', 'silentboom'] as const)(
   'takeit parity fixture shape: %s',

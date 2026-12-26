@@ -1,6 +1,7 @@
 // @vitest-environment node
 /**
- * Take-It scorer parity test — TS predictions must match Python's to 1e-6.
+ * Take-It scorer parity test — the TS margin must match XGBoost's exactly, and
+ * the raw and calibrated predictions Python's to 1.2e-7 and 1e-5.
  *
  * Spec: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
  *
@@ -19,8 +20,8 @@
  *   `xgboost==` pin in `ml/requirements.txt`.
  * - The real models: `ml/tests/fixtures/takeit_parity_fixture.json` holds
  *   synthetic feature rows per alert type (made up, not real alerts) plus the
- *   Python model's raw + calibrated predictions. The rows sit on the model's
- *   split thresholds and near the calibrator's knots, and
+ *   Python model's margin, raw and calibrated predictions. The rows sit on
+ *   the model's split thresholds and near the calibrator's knots, and
  *   `takeit-parity-fixture-shape.test.ts` holds their row rules (it needs no
  *   bundle, so it runs in CI). Scoring them needs the trained bundles in the
  *   gitignored `ml/data/takeit/`, so this block skips wherever they are absent
@@ -44,19 +45,24 @@ import {
   type TakeitBundle,
   assertBundleCompat,
   featuresFromRow,
+  predictTakeitMargin,
   predictTakeitScore,
 } from '../_lib/takeit-score.js';
 
-// Raw-prob parity is held to 1e-6. This scorer sums leaf values in float64 and
-// XGBoost sums them in float32, so prob_raw differs by a few float32 steps
-// (under 2e-7 on these rows).
+// The margin is held exactly, with no tolerance: this scorer adds in float32 as
+// XGBoost does, and the generator checks the same recipe against XGBoost's
+// margin on every row it picks.
+// Raw-prob parity is held to 1.2e-7, two float32 steps at the top of [0.5, 1).
+// The margin is exact, so prob_raw differs only where XGBoost's C-runtime expf
+// differs from Math.exp rounded to float32, a float32 step or two on a small
+// share of inputs.
 // Calibrated parity is gated looser because the isotonic slope can amplify
-// that drift into a larger output diff: a riser with a slope of 6000 turns
-// 2e-7 into 1e-3. The generator keeps a row only where the drift cannot reach
-// a steep riser or the two sums agree exactly, so 1e-5 holds here and still
-// flags any meaningful algorithmic divergence; a 0.001% probability drift is
-// well below any trading-decision threshold.
-const PARITY_TOLERANCE_RAW = 1e-6;
+// that step into a larger output diff: a riser with a slope of 6000 turns
+// 1.2e-7 into 7e-4. The generator keeps a row on a steep riser only where its
+// prob_raw equals XGBoost's exactly, so 1e-5 holds here and still flags any
+// meaningful algorithmic divergence; a 0.001% probability drift is well below
+// any trading-decision threshold.
+const PARITY_TOLERANCE_RAW = 1.2e-7;
 const PARITY_TOLERANCE_CAL = 1e-5;
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const FIXTURE_DIR = path.join(REPO_ROOT, 'ml', 'tests', 'fixtures');
@@ -90,6 +96,7 @@ const CI_FIX =
 
 interface ParityRow {
   features: Record<string, number | null>;
+  expected_margin: number;
   expected_prob_raw: number;
   expected_prob_calibrated: number;
 }
@@ -166,6 +173,30 @@ function registerParityTests(
         Object.keys(block.rows[i]!.features),
         `${label} row ${i} feature keys`,
       ).toEqual(bundle.feature_cols);
+    }
+  });
+
+  it(`margin matches XGBoost exactly for all ${block.n_rows} rows`, () => {
+    const diffs: { idx: number; ts: number; py: number }[] = [];
+    for (let i = 0; i < block.rows.length; i++) {
+      const row = block.rows[i]!;
+      const features = featuresFromRow(bundle, row.features);
+      const margin = predictTakeitMargin(bundle, features);
+      if (margin !== row.expected_margin) {
+        diffs.push({ idx: i, ts: margin, py: row.expected_margin });
+      }
+    }
+    if (diffs.length > 0) {
+      const summary = diffs
+        .slice(0, 5)
+        .map(
+          (d) =>
+            `  row ${d.idx}: ts=${d.ts} py=${d.py} Δ=${Math.abs(d.ts - d.py).toExponential(3)}`,
+        )
+        .join('\n');
+      throw new Error(
+        `${label}: ${diffs.length}/${block.rows.length} rows differ in margin:\n${summary}`,
+      );
     }
   });
 
@@ -269,7 +300,9 @@ function registerParityTests(
         if (!isOneHot(name)) live[name] = v;
       }
       Object.assign(live, expandOneHotCategoricals(bundle, raw, ticker));
-      const result = predictTakeitScore(bundle, featuresFromRow(bundle, live));
+      const rebuilt = featuresFromRow(bundle, live);
+      expect(predictTakeitMargin(bundle, rebuilt)).toBe(row.expected_margin);
+      const result = predictTakeitScore(bundle, rebuilt);
       expect(
         Math.abs(result.prob_raw - row.expected_prob_raw),
       ).toBeLessThanOrEqual(PARITY_TOLERANCE_RAW);
