@@ -12,8 +12,9 @@ files. The parity test scores them on every run.
 * `ml/tests/fixtures/takeit_ci_parity_fixture.json`: the rows and their expected
   values, in the shape of one block of `takeit_parity_fixture.json`. The rows
   come from `generate_parity_fixture.generate_one`, so they follow the same row
-  rules. The expected values come from `model.predict_proba`, then
-  `calibrator.transform`, in the run that trained the model. No joblib is kept.
+  rules. The expected values come from `model.predict(output_margin=True)`,
+  `model.predict_proba`, then `calibrator.transform`, in the run that trained the
+  model. No joblib is kept.
 
 Nothing here is real. The features are `num_00` to `num_11`, two categorical
 groups `cat_a` and `cat_b`, and a `ticker` with four top tickers plus `OTHER`;
@@ -32,10 +33,11 @@ Exit status: 0, or 1 when the fixture rows fail one of `_coverage_gaps`' checks:
 no row near the first knot, none near the last, rows near fewer than half of the
 knots that got a target, no row below the first knot, none above the last, rows
 inside fewer than half of the risers that got a target, no row that sends a
-missing value left at a split, or none that sends it right. Unlike the
-production generator, a gap writes NEITHER file: the model and the fixture are
-a pair made in one run, and a model without an accepted fixture must not reach
-the tree. The gaps print on stderr.
+missing value left at a split, or none that sends it right; or when the scorer's
+margin differs from XGBoost's on any row of the pool or the fixture
+(`generate_one` checks it). Unlike the production generator, a gap writes
+NEITHER file: the model and the fixture are a pair made in one run, and a model
+without an accepted fixture must not reach the tree. The gaps print on stderr.
 
 The row generator's printed lines and gap strings name this model by its
 `alert_type`, "lottery" (for example "[parity-fixture] lottery: 82 rows"), so

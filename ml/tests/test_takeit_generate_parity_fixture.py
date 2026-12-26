@@ -7,6 +7,9 @@ tests never touch them. What they cover instead:
   (the missing-value counts walk those trees the way the TypeScript scorer does);
 * the row path, `bundle_from_parts` then `generate_one`, on a tiny XGBoost model
   trained here on seeded random numbers;
+* the scorer's float32 recipe (`_ts_style_margin`, `_ts_style_sigmoid`,
+  `_ts_style_raw`) against XGBoost's margin and `predict_proba` on that model,
+  the margin check `generate_one` reports as a gap, and `_steady`'s drift bound;
 * the tree walk and the tree fields `_read_trees` copies, on that same model and
   the rows `generate_one` picked, against XGBoost itself: the missing values it
   sends left and right (found by walking up from each row's leaf), and the leaf
@@ -15,7 +18,9 @@ tests never touch them. What they cover instead:
 * the exit status of `main`.
 """
 
+import copy
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -301,6 +306,12 @@ def tiny_run(tiny_parts) -> tuple[gen.Bundle, dict, list[str]]:
     return bundle, block, gaps
 
 
+@pytest.fixture(scope="module")
+def tiny_X() -> pd.DataFrame:
+    """The 3,000 rows the tiny model was trained and calibrated on."""
+    return _tiny_frame(3000, seed=7)[0]
+
+
 def test_the_tiny_model_fixture_meets_every_coverage_check(tiny_run) -> None:
     _, block, gaps = tiny_run
     assert gaps == []
@@ -364,6 +375,28 @@ def test_rows_are_sorted_and_their_expected_values_come_from_the_trained_objects
     assert list(raw) == sorted(raw)
 
 
+def test_every_row_carries_xgboosts_margin(tiny_run) -> None:
+    bundle, block, _ = tiny_run
+    frame = pd.DataFrame(_block_rows(block), columns=bundle.feature_cols)
+    # Each row has the margin XGBoost gives for its features, written after them
+    # and before the probabilities that come from it.
+    assert [r["expected_margin"] for r in block["rows"]] == gen._xgb_margin(
+        bundle, frame
+    ).tolist()
+    assert list(block["rows"][0]) == [
+        "features",
+        "expected_margin",
+        "expected_prob_raw",
+        "expected_prob_calibrated",
+    ]
+    # The margin is real: it varies, and it is the logit of a raw probability the
+    # row also holds (to float32 rounding), not a copy of one.
+    margins = np.array([r["expected_margin"] for r in block["rows"]])
+    assert len(np.unique(margins)) > 10
+    raw = np.array([r["expected_prob_raw"] for r in block["rows"]])
+    assert np.allclose(1 / (1 + np.exp(-margins)), raw, rtol=0, atol=1e-6)
+
+
 def test_generate_one_is_deterministic_for_a_seed(tiny_run) -> None:
     bundle, block, _ = tiny_run
     again, _ = gen.generate_one(bundle, _NULL_GROUPS, 0, pool_size=_POOL)
@@ -392,6 +425,118 @@ def test_the_pool_size_sets_how_many_candidate_rows_are_drawn(
         gen.generate_one(bundle, _NULL_GROUPS, 0)
     # `main` passes no pool size, so the default is what the fixture is built from.
     assert seen == [123, gen.POOL_SIZE]
+
+
+# ── The scorer's float32 recipe against XGBoost ─────────────────────────────
+
+
+def test_the_scorer_margin_matches_xgboost_on_every_row(tiny_run, tiny_X) -> None:
+    bundle = tiny_run[0]
+    ours = gen._ts_style_margin(bundle, tiny_X)
+    theirs = gen._xgb_margin(bundle, tiny_X)
+    assert ours.dtype == theirs.dtype == np.float32
+    # Not a constant: the check says something only if the margins differ by row.
+    assert len(np.unique(theirs)) > 100
+    assert np.array_equal(ours, theirs)
+
+
+def test_the_scorer_raw_is_within_two_float32_steps_of_xgboost(
+    tiny_run, tiny_X
+) -> None:
+    bundle = tiny_run[0]
+    ours = gen._ts_style_raw(bundle, tiny_X)
+    theirs = bundle.model.predict_proba(tiny_X)[:, 1]
+    assert ours.dtype == np.float32
+    diff = ours.astype(np.float64) - theirs.astype(np.float64)
+    # The margin is exact, so a row differs only where the C runtime's expf does.
+    # glibc's expf on CI's Linux differs from the emulation (a double exp rounded
+    # to float32) on about 0.06% of inputs, measured 2026-12-26 in WSL Ubuntu
+    # (glibc 2.39), against about 0.01% for Windows' expf. 0.5% leaves room.
+    assert (diff != 0).mean() <= 0.005
+    assert np.abs(diff).max() <= 1.2e-7
+
+
+def test_the_sigmoid_emulation_clamps_as_xgboost_does() -> None:
+    # XGBoost 3.4.1 gives these raw probabilities for margins of -1000 and 1000
+    # (measured 2026-12-26 on a zero-tree booster): the input of expf is clamped at
+    # 88.7f, so the low end is a float32 subnormal, not 0.
+    out = gen._ts_style_sigmoid(np.array([-1000.0, 1000.0], dtype=np.float32))
+    assert out.dtype == np.float32
+    assert out.tolist() == [3.006635794144578e-39, 1.0]
+
+
+@pytest.mark.parametrize("base_score", [0.237, 0.254, 0.277])
+def test_the_base_margin_is_the_one_xgboost_starts_from(base_score: float) -> None:
+    # The oracle is XGBoost itself: a booster with no trees gives the base margin
+    # of its base_score. These base scores were found by scanning 0.001 to 0.999
+    # for ones where the float64 logit rounded once to float32 is a step off
+    # XGBoost's, and where the double `log` sits within 0.1 float32 steps of a
+    # float32 value, so that any C runtime's `logf` rounds it the same way.
+    data = xgb.DMatrix(np.zeros((1, 1), dtype=np.float32), label=[0])
+    booster = xgb.train(
+        {
+            "objective": "binary:logistic",
+            "base_score": base_score,
+            "tree_method": "hist",
+        },
+        data,
+        num_boost_round=0,
+    )
+    theirs = booster.predict(data, output_margin=True)
+    no_trees = SimpleNamespace(
+        model=SimpleNamespace(
+            apply=lambda frame: np.zeros((len(frame), 0), dtype=np.int32)
+        ),
+        leaf_values=[],
+        base_score=base_score,
+    )
+    ours = gen._ts_style_margin(no_trees, pd.DataFrame({"f0": [0.0]}))
+    assert ours.tolist() == theirs.tolist()
+    # The case has bite: the float64 logit, rounded once, is another float32.
+    float64_logit = np.float32(math.log(base_score / (1 - base_score)))
+    assert float64_logit != theirs[0]
+
+
+def test_steady_uses_the_new_drift_bound() -> None:
+    # A segment is steep when the drift bound moves the calibrated value by more
+    # than the budget: 1.2e-7 * slope > 5e-6, so above a slope of about 42.
+    # Slope 50 gives 6e-6 (steep) and slope 30 gives 3.6e-6 (not). At the old
+    # bound, 1e-6, both were steep.
+    bundle = SimpleNamespace(
+        slopes=np.array([50.0, 30.0]),
+        seg_left=np.array([0.2, 0.6]),
+        seg_right=np.array([0.4, 0.8]),
+    )
+    inside_steep, inside_gentle, outside = 0.3, 0.7, 0.5
+    near_edge, just_clear = 0.4 + 0.5e-7, 0.4 + 2e-7
+    steady = gen._steady(
+        bundle, np.array([inside_steep, inside_gentle, outside, near_edge, just_clear])
+    )
+    # Within 1.2e-7 of a steep segment is not steady; 2e-7 past its top edge is.
+    assert steady.tolist() == [False, True, True, False, True]
+
+
+def test_a_margin_mismatch_is_reported_as_one_gap(tiny_run, monkeypatch) -> None:
+    bundle = tiny_run[0]
+    real = gen._xgb_margin
+
+    def one_step_off(bundle, frame):
+        margin = real(bundle, frame)
+        if len(frame) > _POOL:
+            # Only the call that holds the pool and the written rows: row 0 is a
+            # pool row. This leaves predict_proba, and so the rows picked, alone.
+            margin = margin.copy()
+            margin[0] = np.nextafter(margin[0], np.float32(np.inf))
+        return margin
+
+    monkeypatch.setattr(gen, "_xgb_margin", one_step_off)
+    block, gaps = gen.generate_one(bundle, _NULL_GROUPS, 0, pool_size=_POOL)
+    assert len(gaps) == 1
+    # The count is out of the pool and the written rows together.
+    assert gaps[0].startswith(
+        f"silentboom: 1 of {_POOL + block['n_rows']} rows checked"
+    )
+    assert "the scorer's margin differs from XGBoost's" in gaps[0]
 
 
 # ── The guards of bundle_from_parts and _load_bundle ────────────────────────
@@ -509,6 +654,42 @@ def test_knots_that_differ_from_the_calibrator_are_refused(tiny_parts) -> None:
     bad = _changed(exported, isotonic={**exported["isotonic"], "x_thresholds": knots})
     with pytest.raises(ValueError, match="knots"):
         gen.bundle_from_parts(model, calibrator, bad)
+
+
+def _calibrator_with(
+    calibrator: IsotonicRegression, **thresholds
+) -> IsotonicRegression:
+    """A copy of a fitted calibrator with some threshold arrays replaced."""
+    copied = copy.deepcopy(calibrator)
+    for name, values in thresholds.items():
+        setattr(copied, name, values)
+    return copied
+
+
+def test_a_float64_calibrator_is_refused(tiny_parts, tiny_X) -> None:
+    # A calibrator fitted on float64 input takes scipy's np.interp path, which the
+    # scorer does not follow. This one is fitted on other rows, so its knots differ
+    # from the dict's too: the dtype check has to come before the knot check, or
+    # the knot message would be the one raised.
+    model, _, exported = tiny_parts
+    raw = model.predict_proba(tiny_X.iloc[:500])[:, 1].astype(np.float64)
+    labels = (raw > np.median(raw)).astype(int)
+    wide = IsotonicRegression(out_of_bounds="clip").fit(raw, labels)
+    assert wide.X_thresholds_.dtype == np.float64
+    with pytest.raises(ValueError, match="float32"):
+        gen.bundle_from_parts(model, wide, exported)
+
+
+@pytest.mark.parametrize("name", ["X_thresholds_", "y_thresholds_"])
+def test_either_calibrator_threshold_array_must_be_float32(
+    tiny_parts, name: str
+) -> None:
+    model, calibrator, exported = tiny_parts
+    changed = _calibrator_with(
+        calibrator, **{name: getattr(calibrator, name).astype(np.float64)}
+    )
+    with pytest.raises(ValueError, match=f"{name}.*float32"):
+        gen.bundle_from_parts(model, changed, exported)
 
 
 def test_ticker_buckets_that_differ_from_top_tickers_are_refused(tiny_parts) -> None:

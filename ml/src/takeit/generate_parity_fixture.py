@@ -1,10 +1,11 @@
 """Phase 3b — produce the TS↔Python parity fixture from synthetic rows.
 
 The TypeScript scorer (`api/_lib/takeit-score.ts`) must reproduce the Python
-model's raw and calibrated predictions on every fixture row, to 1e-6 raw and
-1e-5 calibrated (`api/__tests__/takeit-score.parity.test.ts`). The rows are
-made up, so the fixture holds no real alert. They are built to stress the
-scorer, not to look like fires:
+model's margin exactly on every fixture row, and its raw and calibrated
+predictions to 1.2e-7 raw and 1e-5 calibrated
+(`api/__tests__/takeit-score.parity.test.ts`). The rows are made up, so the
+fixture holds no real alert. They are built to stress the scorer, not to look
+like fires:
 
 * the exact `feature_cols` of the bundle, every key present;
 * the one-hot groups come from the bundle's `categorical_cols` plus
@@ -25,18 +26,30 @@ scorer, not to look like fires:
   search steers a row toward any target the pool misses.
 
 Expected values come from the fitted model and calibrator (the joblib, in
-`main`): `model.predict_proba`, then `calibrator.transform`. They never come from
-the classifier JSON, which is what the TypeScript scorer reads. The exported
+`main`): `model.predict(output_margin=True)` for `expected_margin`,
+`model.predict_proba`, then `calibrator.transform`. They never come from the
+classifier JSON, which is what the TypeScript scorer reads. The exported
 classifier dict supplies only `alert_type`, `version`, `feature_cols`,
 `categorical_cols`, `top_tickers` and the knot positions. Seeded and
 deterministic. The training parquet is not read.
 
-One limit on which rows can be picked (`DRIFT_BOUND`): the TypeScript scorer
-sums leaf values in float64 and XGBoost in float32, so their `prob_raw` can
-differ by a few float32 steps (about 4e-7 at most, measured over 400,000 rows).
-A calibrator riser is so steep that this turns into an error far over the
-calibrated tolerance. A row is therefore kept only if it sits on a flat part of
-the calibrator, or if the two sums agree exactly on it.
+The scorer computes in float32 the way XGBoost does, and `_ts_style_margin`,
+`_ts_style_sigmoid` and `_ts_style_raw` are that recipe in numpy. The margin
+matches XGBoost's exactly, unless the base score is one whose `logf` the C
+runtime rounds a float32 step the other way (about 1 in 700). `generate_one`
+checks it on every pool row and every row it writes, and reports a difference
+as a gap. A calibrator whose thresholds are not float32 is refused
+(`bundle_from_parts`): scipy takes another path for it, which the scorer does
+not follow.
+
+One limit on which rows can be picked (`DRIFT_BOUND`): the margin is exact, but
+XGBoost's raw probability uses the C runtime's `expf`, and the scorer's `exp` in
+double, rounded to float32, differs from it on a small share of inputs (about
+0.01% on Windows, 0.06% on glibc, measured 2026-12-26). Each such input is a
+float32 step or two off in `prob_raw`. A calibrator riser is so steep that one
+step turns into an error far over the calibrated tolerance. A row is therefore
+kept only if it sits on a flat part of the calibrator, or if the scorer's
+`prob_raw` equals XGBoost's exactly on it.
 
 Needs the bundle in `ml/data/takeit/` (gitignored), run from the repo root.
 
@@ -51,8 +64,9 @@ Exit status: 0, or 1 when the written fixture lacks a row near either end knot,
 a row on either side of the knot range, rows near at least half of the knots
 that got a target, rows inside at least half of the risers that got a target, or
 a row that sends a missing value left at a split, or one that sends it right
-(`_coverage_gaps`). The file is written either way; the gaps print as WARNING
-lines and on stderr.
+(`_coverage_gaps`), or when the scorer's margin differs from XGBoost's on any
+row of the pool or the fixture (`generate_one`). The file is written either way;
+the gaps print as WARNING lines and on stderr.
 
 Decision per spec resolved-decisions item 5, superseded 2026-12-24 by synthetic
 rows (docs/superpowers/specs/2026-12-23-remove-raw-uw-data-design.md, Phase 4).
@@ -98,14 +112,19 @@ NEAR_TOL: Final = 1e-3
 STEER_TOL: Final = 2e-4
 STEER_ITERS: Final = 80
 STEER_BATCH: Final = 200
-# The most the float64 and float32 leaf sums can differ in prob_raw, with margin
-# over the 4e-7 measured. Where the calibrator's slope is steep that drift grows:
-# a slope of 6000 turns it into 2e-3, against the parity test's 1e-5 calibrated
-# tolerance, and no scorer change removes it. A row is kept only where
+# The most the scorer's prob_raw can differ from XGBoost's: two float32 steps at
+# the top of [0.5, 1), 2 * 2**-24 = 1.19e-7, twice the 5.96e-8 measured. The
+# margins are exactly equal, so what is left is `expf`: the C runtime's in
+# XGBoost, a double exp rounded to float32 in the scorer. Where the calibrator's
+# slope is steep that drift grows: a slope of 6000 turns it into 7e-4, against
+# the parity test's 1e-5 calibrated tolerance. A row is kept only where
 # `DRIFT_BOUND` of drift moves the calibrated value by at most `CAL_BUDGET`
-# (half that tolerance), or where the two sums agree exactly.
-DRIFT_BOUND: Final = 1e-6
+# (half that tolerance), or where the scorer's prob_raw equals XGBoost's. A
+# riser counts as steep above a slope of CAL_BUDGET / DRIFT_BOUND, about 42.
+DRIFT_BOUND: Final = 1.2e-7
 CAL_BUDGET: Final = 5e-6
+# XGBoost's sigmoid clamps the input of `expf` at 88.7f, so that it stays finite.
+_SIGMOID_INPUT_MAX: Final = np.float32(88.7)
 
 
 @dataclass(frozen=True)
@@ -249,12 +268,20 @@ def bundle_from_parts(model: Any, calibrator: Any, exported: dict) -> Bundle:
 
     Reads `alert_type`, `version`, `feature_cols`, `categorical_cols`,
     `top_tickers` and `isotonic.x_thresholds` from the dict. Refuses a calibrator
-    whose knots differ from the dict's, `ticker_bucket_*` columns that do not
-    match `top_tickers`, and a booster whose feature names differ from
-    `feature_cols`.
+    whose thresholds are not float32 (one fitted on float64 input takes scipy's
+    `np.interp` path, which the scorer does not follow), one whose knots differ
+    from the dict's, `ticker_bucket_*` columns that do not match `top_tickers`,
+    and a booster whose feature names differ from `feature_cols`.
     """
     alert_type = exported["alert_type"]
     feature_cols = list(exported["feature_cols"])
+    for name in ("X_thresholds_", "y_thresholds_"):
+        dtype = getattr(calibrator, name).dtype
+        if dtype != np.float32:
+            raise ValueError(
+                f"{alert_type}: the calibrator's {name} is {dtype}, not float32 "
+                "(the scorer follows scipy's float32 interpolation, not np.interp)"
+            )
     knots = np.asarray(exported["isotonic"]["x_thresholds"], dtype=np.float64)
     if not np.allclose(knots, calibrator.X_thresholds_, rtol=1e-6, atol=0):
         raise ValueError(f"{alert_type}: the calibrator and the JSON disagree on knots")
@@ -459,16 +486,48 @@ def _steady(bundle: Bundle, probs: np.ndarray) -> np.ndarray:
     )
 
 
-def _ts_style_raw(bundle: Bundle, frame: pd.DataFrame) -> np.ndarray:
-    """prob_raw as `predictTakeitScore` sums it: float64 logit, sigmoid, float32."""
+def _xgb_margin(bundle: Bundle, frame: pd.DataFrame) -> np.ndarray:
+    """XGBoost's own margin for each row, float32: `predict(output_margin=True)`."""
+    margin = bundle.model.predict(frame, output_margin=True)
+    return np.asarray(margin, dtype=np.float32)
+
+
+def _ts_style_margin(bundle: Bundle, frame: pd.DataFrame) -> np.ndarray:
+    """The margin as `predictTakeitMargin` computes it, in float32.
+
+    The base is XGBoost's `-logf(1 / p - 1)` with `p` the base score rounded to
+    float32: the float32 operations in float32 and the `logf` in double, rounded
+    once. The sum starts from the base and adds one tree's leaf at a time in
+    tree order, each leaf rounded to float32 first and each sum rounded. Float32
+    addition is not associative, so another order, or float64 leaves, gives a
+    different float32 on many rows.
+    """
     leaves = bundle.model.apply(frame).astype(np.int64)
-    base = math.log(bundle.base_score / (1 - bundle.base_score))
-    logit = np.full(len(frame), base)
+    one = np.float32(1)
+    base = -np.float32(math.log(one / np.float32(bundle.base_score) - one))
+    margin = np.full(len(frame), base, dtype=np.float32)
     for tree, values in enumerate(bundle.leaf_values):
-        logit += values[leaves[:, tree]]
-    decay = np.exp(-np.abs(logit))
-    sigmoid = np.where(logit >= 0, 1 / (1 + decay), decay / (1 + decay))
-    return sigmoid.astype(np.float32)
+        margin += values[leaves[:, tree]].astype(np.float32)
+    return margin
+
+
+def _ts_style_sigmoid(margin: np.ndarray) -> np.ndarray:
+    """XGBoost's sigmoid on float32 margins: `1 / (expf(min(-m, 88.7f)) + 1)`.
+
+    `expf` is `math.exp` rounded to float32, as the scorer does it: numpy's own
+    float32 `exp` matches XGBoost on far fewer rows. XGBoost's `+ 1e-16f` is left
+    out: added to a float32 at or above 1 it always rounds away. The clamp is why
+    a margin at or below about -88.7 gives the float32 subnormal 3.0066e-39, not 0.
+    """
+    x = np.minimum(-np.asarray(margin, dtype=np.float32), _SIGMOID_INPUT_MAX)
+    e = np.array([math.exp(v) for v in x.tolist()], dtype=np.float32)
+    return np.float32(1) / (e + np.float32(1))
+
+
+def _ts_style_raw(bundle: Bundle, frame: pd.DataFrame) -> np.ndarray:
+    """prob_raw as `predictTakeitScore` computes it: the float32 margin, then the
+    float32 sigmoid."""
+    return _ts_style_sigmoid(_ts_style_margin(bundle, frame))
 
 
 def _score(bundle: Bundle, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -767,27 +826,46 @@ def _coverage_gaps(stats: dict[str, int]) -> list[str]:
     return gaps
 
 
+def _check_margins(
+    bundle: Bundle, pool: np.ndarray, chosen: np.ndarray
+) -> tuple[np.ndarray, int]:
+    """XGBoost's margin for each picked row, and how many rows the scorer's differs on.
+
+    One XGBoost call covers the whole pool and the picked rows, so a row the
+    search never picked still counts. The picked rows' margins are the tail.
+    """
+    rows = np.vstack([pool, chosen])
+    frame = pd.DataFrame(rows, columns=bundle.feature_cols)
+    theirs = _xgb_margin(bundle, frame)
+    differing = int((_ts_style_margin(bundle, frame) != theirs).sum())
+    return theirs[len(pool) :], differing
+
+
 def generate_one(
     bundle: Bundle,
     null_groups: tuple[NullGroup, ...],
     seed_index: int,
     pool_size: int = POOL_SIZE,
 ) -> tuple[dict, list[str]]:
-    """One bundle's fixture block and the coverage gaps it has.
+    """One bundle's fixture block and the gaps it has.
 
     `null_groups` says which numeric columns are missing together, and how often.
     `seed_index` seeds the draw: the same bundle and arguments give the same rows.
+    A gap is a coverage miss (`_coverage_gaps`), or rows where the scorer's margin
+    differs from XGBoost's, over the pool and the rows written.
     """
     alert_type = bundle.alert_type
     groups = _one_hot_groups(bundle)
     rng = np.random.default_rng([SEED, seed_index])
     space = _Space(bundle, groups, null_groups)
-    chosen = _select(bundle, space, space.sample(pool_size, rng), rng)
+    pool = space.sample(pool_size, rng)
+    chosen = _select(bundle, space, pool, rng)
 
     # The expected values: the trained model, then the trained calibrator.
     X = pd.DataFrame(chosen, columns=bundle.feature_cols)
     raw = bundle.model.predict_proba(X)[:, 1]
     cal = bundle.calibrator.transform(raw)
+    margin, margin_misses = _check_margins(bundle, pool, chosen)
 
     order = np.argsort(raw, kind="stable")
     rows = [
@@ -795,20 +873,28 @@ def generate_one(
             "features": {
                 col: _coerce(chosen[i, j]) for j, col in enumerate(bundle.feature_cols)
             },
+            "expected_margin": float(margin[i]),
             "expected_prob_raw": float(raw[i]),
             "expected_prob_calibrated": float(cal[i]),
         }
         for i in order
     ]
     stats = _coverage(bundle, raw, chosen)
+    checked = len(pool) + len(chosen)
     print(
         f"[parity-fixture] {alert_type}: {len(rows)} rows, knots with a row within "
         f"{NEAR_TOL}: {stats['knots_near']}/{stats['knots']}, risers with a row "
         f"inside: {stats['risers_hit']}/{stats['risers']}, clip rows below/above "
         f"the knots: {stats['clip_below']}/{stats['clip_above']}, missing values "
-        f"sent left/right: {stats['missing_left']}/{stats['missing_right']}"
+        f"sent left/right: {stats['missing_left']}/{stats['missing_right']}, "
+        f"scorer margin differs from XGBoost's on {margin_misses}/{checked} rows"
     )
     gaps = _coverage_gaps(stats)
+    if margin_misses:
+        gaps.append(
+            f"{margin_misses} of {checked} rows checked (pool and fixture): "
+            "the scorer's margin differs from XGBoost's"
+        )
     for gap in gaps:
         print(f"[parity-fixture] WARNING {alert_type}: {gap}")
     block = {
@@ -821,7 +907,7 @@ def generate_one(
 
 
 def main() -> int:
-    """Write the fixture. Returns 1 if it has a coverage gap, else 0.
+    """Write the fixture. Returns 1 if it has a gap (coverage, or margin), else 0.
 
     A gap still writes the fixture, so the file can be looked at, but the exit
     status stops a script or a person from committing it unread.
