@@ -248,8 +248,9 @@ function queueFor(pipeName, worktree) {
  *    holds the gate lock while it waits for the lane, so the other order
  *    could leave each waiting for the other. A gate that holds the gate lock
  *    stays there, whatever its plan becomes. The second wait has its own
- *    120 min cap, so a gate that moves can wait a few minutes past one cap in
- *    all: its wait for the lane takes seconds, or one `npm ci` at worst.
+ *    120 min cap. Before it, the lane wait is usually seconds; at worst one
+ *    `npm ci` (up to its 75 min hold cap) plus up to 5 min for each small
+ *    gate queued ahead.
  * 4. Under the lock, the plan line prints, once a run, and for the lane the
  *    lane's line after it: the lane is the lock held (laneOf), never the plan.
  *    Then the chain is built (a bad `review:steps` fails before anything is

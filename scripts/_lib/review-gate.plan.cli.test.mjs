@@ -33,7 +33,7 @@ import {
   RAN_MARKER_CHAIN,
   chainShell,
   cleanups,
-  fastWaitCapPreload,
+  fastCapPreload,
   forBash,
   git,
   initRepo,
@@ -549,7 +549,7 @@ describe('review-gate run', () => {
       // The lane's cap (SMALL_HOLD_CAP_MS) is FAST_CAP_MS in the gate, and
       // the stand-in holds the chain past it.
       const gateRun = spawnCollected(
-        ['--require', fastWaitCapPreload(SMALL_HOLD_CAP_MS), CLI, 'run'],
+        ['--require', fastCapPreload(SMALL_HOLD_CAP_MS), CLI, 'run'],
         repo,
         { ...env, STANDIN_HOLD: hold },
       );
@@ -619,15 +619,22 @@ describe('review-gate run', () => {
      * another child holds the gate lock; its plan grows past small
      * (SPAWN_CHANGE) while it waits, and then the lane's holder goes.
      * Resolves once the gate waits for the gate lock, with the gate, the
-     * gate lock's holder and what partialChain gave.
+     * gate lock's holder and what partialChain gave. `nodeArgs` go on the
+     * gate's own command line, before the CLI.
+     *
+     * @param {string[]} [nodeArgs]
      */
-    async function startMove() {
+    async function startMove(nodeArgs = []) {
       const chain = partialChain(repo);
       write(repo, ...SMALL_CHANGE);
       const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
       const mainHolder = await startHolder(repo, 'holder-main');
 
-      const gateRun = spawnCollected([CLI, 'run'], repo, chain.env);
+      const gateRun = spawnCollected(
+        [...nodeArgs, CLI, 'run'],
+        repo,
+        chain.env,
+      );
       await soon(
         gateRun.reaches(
           'stderr',
@@ -683,18 +690,43 @@ describe('review-gate run', () => {
       expect(calls()).toEqual([`|${SMALL_RUN}`, `|${SPAWN_RUN}`]);
     });
 
+    it('gives up on the gate lock after the move at the wait cap, exits 1, and has no lock left to release', async () => {
+      // Both waits' cap is FAST_CAP_MS (fastCapPreload). The lane wait ends
+      // well inside it, when startMove's lane holder goes; the wait for the
+      // gate lock, which the other child keeps, does not.
+      const { calls, gateRun, mainHolder } = await startMove([
+        '--require',
+        fastCapPreload(),
+      ]);
+      const { code } = await soon(gateRun.exited, 'the gate to give up');
+
+      expect(code).toBe(1);
+      expect(gateRun.out.stderr).toMatch(
+        new RegExp(
+          `^review-gate run failed: gave up after waiting ${WAIT_CAP_MS / 60_000} min for the gate in holder-main \\(pid ${mainHolder.child.pid}, running \\d+ min\\)`,
+          'm',
+        ),
+      );
+      // The lane went back before the gate queued for the gate lock, and the
+      // gate lock was never taken, so nothing is held when the run ends.
+      expect(gateRun.out.stderr).not.toContain('could not release');
+      expect(gateRun.out.stdout).not.toContain('review-gate: plan ');
+      expect(calls()).toEqual([]);
+      expect(mainHolder.child.exitCode).toBeNull();
+    });
+
     it('gives up on the lane at the wait cap, exits 1, runs no chain, and frees its worktree', async () => {
       const { env, calls } = partialChain(repo);
       write(repo, ...SMALL_CHANGE);
       const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
 
-      // The wait cap is FAST_CAP_MS (fastWaitCapPreload), and the gate stays
+      // The wait cap is FAST_CAP_MS (fastCapPreload), and the gate stays
       // up after its run, so only a release in code frees its worktree.
       const linger = lingerPreload(cleanups);
       const waiter = spawnCollected(
         [
           '--require',
-          fastWaitCapPreload(),
+          fastCapPreload(),
           '--require',
           linger.preload,
           CLI,

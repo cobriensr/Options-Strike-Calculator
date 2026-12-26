@@ -50,7 +50,7 @@ import {
   chainShell,
   claudeCommit,
   cleanups,
-  fastWaitCapPreload,
+  fastCapPreload,
   forBash,
   gate,
   gateEnv,
@@ -782,12 +782,12 @@ describe('review-gate run', () => {
 
   it('fails closed: a gate that waits out the wait cap exits 1 and never runs the chain', async () => {
     // Test only: the wait cap (WAIT_CAP_MS, 120 min) becomes FAST_CAP_MS in
-    // the child (fastWaitCapPreload).
+    // the child (fastCapPreload).
     writePackage(repo, RAN_MARKER_CHAIN);
     await startHolder(repo, 'holder-wt');
 
     const waiter = spawnCollected(
-      ['--require', fastWaitCapPreload(), CLI, 'run'],
+      ['--require', fastCapPreload(), CLI, 'run'],
       repo,
       { npm_config_script_shell: chainShell() },
     );

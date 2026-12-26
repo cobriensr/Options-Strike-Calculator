@@ -56,7 +56,7 @@ import {
   gatePipeName,
   lanePipeName,
 } from './gate-lock.mjs';
-import { fastWaitCapPreload, lingerPreload } from './review-gate.fixtures.mjs';
+import { fastCapPreload, lingerPreload } from './review-gate.fixtures.mjs';
 import {
   cleanEnv,
   git,
@@ -511,9 +511,10 @@ async function expectLockFree(fx, pipeName = fx.pipe) {
 
 /**
  * The holder line of the lock named `pipeName`, parsed, as a waiting gate
- * reads it; null when nobody answers within a few seconds.
+ * reads it; null on an error, or when nobody answers within a few seconds
+ * (review-gate.fixtures.mjs' readHolderLine rejects instead).
  */
-function readHolderLine(pipeName) {
+function readHolderLineOrNull(pipeName) {
   return new Promise((resolve) => {
     const socket = net.connect(pipeName);
     let text = '';
@@ -831,7 +832,7 @@ describe('the small lane', () => {
     // It took the gate lock first and keeps it while it waits: a gate that
     // queues for the main lock now waits behind the sync, not behind the
     // lane's holder.
-    expect(await readHolderLine(fx.pipe)).toMatchObject({
+    expect(await readHolderLineOrNull(fx.pipe)).toMatchObject({
       worktree: HOLDER(fx.root),
       holdCapMin: MAIN_CAP_MIN,
     });
@@ -851,12 +852,7 @@ describe('the small lane', () => {
     const linger = lingerPreload(lingerReleases);
 
     const run = startSync(fx, [], {
-      nodeArgs: [
-        '--require',
-        fastWaitCapPreload(),
-        '--require',
-        linger.preload,
-      ],
+      nodeArgs: ['--require', fastCapPreload(), '--require', linger.preload],
     });
     // Read below; caught here too, so a failure before that line leaves no
     // unhandled rejection when the run times out still lingering.

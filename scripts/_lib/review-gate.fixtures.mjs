@@ -5,7 +5,7 @@
  * this repo's real .githooks/ through an absolute core.hooksPath. The generic
  * temp-repo helpers are in scratch-git.fixtures.mjs, and each test file calls
  * setupScratchGit() itself. sync-deps.test.mjs takes the two lock preloads
- * from here too (fastWaitCapPreload, lingerPreload). Not itself a test file;
+ * from here too (fastCapPreload, lingerPreload). Not itself a test file;
  * vitest only collects *.test.mjs.
  */
 import { spawn } from 'node:child_process';
@@ -378,8 +378,9 @@ export function readHolderLine(pipeName) {
 }
 
 /**
- * What the lock wait cap (WAIT_CAP_MS, 120 min) is cut to in a child that a
- * test makes give up (fastWaitCapPreload). The cap clock starts when the child
+ * What fastCapPreload cuts a cap to in a child: the lock wait cap
+ * (WAIT_CAP_MS, 120 min) by default, for a test that makes the child give up,
+ * or another cap the test names. The wait cap's clock starts when the child
  * queues, and the holder's line has to arrive and be read before it fires for
  * the message to name the holder. A starved child (the whole gate runs on a
  * machine other sessions are loading) can take seconds to read that line, so
@@ -394,10 +395,10 @@ export const FAST_CAP_MS = 5_000;
  * cap, say). It changes nothing else, and only setTimeout calls of exactly
  * that length. Returns its path.
  */
-export function fastWaitCapPreload(capMs = WAIT_CAP_MS) {
+export function fastCapPreload(capMs = WAIT_CAP_MS) {
   const preload = path.join(
     makeTempDir('review-gate-fast-cap-'),
-    'fast-wait-cap.cjs',
+    'fast-cap.cjs',
   );
   writeFileSync(
     preload,
