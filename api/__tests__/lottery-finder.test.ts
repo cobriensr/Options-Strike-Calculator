@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildFlowQuad,
@@ -165,6 +167,74 @@ describe('classifyMode', () => {
   });
   it('rejects Mode B when spot is 0 (cannot compute moneyness)', () => {
     expect(classifyMode('META', 2, 0.8, 500, 0)).toBe('OUT_OF_UNIVERSE');
+  });
+});
+
+// ============================================================
+// What keeps detect-lottery-fires' strike lookup safe
+// ============================================================
+
+/**
+ * The tickers detect-lottery-fires looks a strike up for. The cron's
+ * TICKERS_WITH_GEX_STRIKE is module-private, so it is read from the source
+ * text instead of being exported for this test.
+ */
+function tickersWithGexStrike(): string[] {
+  const src = readFileSync(
+    resolve(process.cwd(), 'api/cron/detect-lottery-fires.ts'),
+    'utf8',
+  );
+  const literal =
+    /const TICKERS_WITH_GEX_STRIKE = new Set\(\[([^\]]*)\]\)/.exec(src);
+  return (literal?.[1] ?? '')
+    .split(',')
+    .map((entry) => entry.trim().replaceAll("'", ''))
+    .filter((entry) => entry !== '');
+}
+
+describe('classifyMode — the tickers that get a strike lookup', () => {
+  // fetchMacroSnapshot's strike_exposures query has no expiry filter. That is
+  // safe because classifyMode gives SPX and NDX no mode at any DTE, and gives
+  // SPXW, NDXP, QQQ and SPY a mode only at DTE 0, where the rows stored for
+  // them are 0DTE rows. SPX is the ticker that also holds 1DTE and
+  // all-expiry rows, and it never fires. This pins the classifyMode half, so
+  // a change to either ticker list, to classifyMode or to the cron's set
+  // fails loudly.
+  const tickers = tickersWithGexStrike();
+  const askAtFloor = LOTTERY_SPEC_V4.askPctMin;
+  const needsExpiryFilter = (ticker: string, dte: number, got: string) =>
+    `${ticker} at DTE ${dte} classified as ${got}. The strike lookup in fetchMacroSnapshot (api/cron/detect-lottery-fires.ts) has no expiry filter and needs one before any of these tickers can fire on a non-0DTE expiry.`;
+
+  it('reads exactly the six tickers out of the cron source', () => {
+    expect([...tickers].sort()).toEqual([
+      'NDX',
+      'NDXP',
+      'QQQ',
+      'SPX',
+      'SPXW',
+      'SPY',
+    ]);
+  });
+
+  it('gives Mode B a chance to fire with these arguments (control)', () => {
+    // At the ask-side floor with strike = spot, a Mode B ticker classifies. So
+    // an OUT_OF_UNIVERSE below comes from the ticker lists and the DTE rule,
+    // not from the ask gate or the in-play gate.
+    expect(classifyMode('META', 2, askAtFloor, 500, 500)).toBe(
+      'B_multi_day_DTE1_3',
+    );
+  });
+
+  it.each(tickers)('gives %s no mode at DTE 1, 2 or 3', (ticker) => {
+    for (const dte of [1, 2, 3]) {
+      const got = classifyMode(ticker, dte, askAtFloor, 500, 500);
+      expect(got, needsExpiryFilter(ticker, dte, got)).toBe('OUT_OF_UNIVERSE');
+    }
+  });
+
+  it.each(['SPX', 'NDX'])('gives %s no mode at DTE 0 either', (ticker) => {
+    const got = classifyMode(ticker, 0, askAtFloor, 500, 500);
+    expect(got, needsExpiryFilter(ticker, 0, got)).toBe('OUT_OF_UNIVERSE');
   });
 });
 

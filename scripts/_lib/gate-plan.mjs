@@ -460,6 +460,11 @@ export const RULES = Object.freeze(
       why: 'cron-schedules.test.ts reads api/cron/<job>.ts for each SCHEDULE_MAP job, to check the check-in wrapper and the time gate',
     },
     {
+      pattern: 'api/cron/detect-lottery-fires.ts',
+      tests: ['api/__tests__/lottery-finder.test.ts'],
+      why: "lottery-finder.test.ts parses the cron's TICKERS_WITH_GEX_STRIKE Set literal and checks that classifyMode gives none of those tickers a mode its expiry-less strike lookup could misread",
+    },
+    {
       pattern: 'api/_lib/db-migrations.ts',
       tests: ['scripts/_lib/flow-data-backfill.test.mjs', NO_SESSION_SET_TEST],
       why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it)",
