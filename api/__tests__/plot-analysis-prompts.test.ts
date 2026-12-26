@@ -2370,7 +2370,7 @@ describe('plot-analysis-prompts.ts', () => {
     // say. One sentence in item (2), on this write-up alone (the owner asked
     // for one line), rules the points-band reading out.
     const MEDIUM_TIER_SENTENCE =
-      'never describe the MEDIUM tier by a points band alone (such as "disagreement 10-20 pts"): a MEDIUM day is either one whose 0DTE-1DTE centroid gap is above 10 pts, the HIGH cutoff, and at most 20 pts, or one with no 1DTE snapshot at 2:30 or 2:00 PM CT, and how many MEDIUM days fall under each rule may be said only from a figure the chart prints or the data stores, otherwise say that nothing printed splits the MEDIUM count between the two';
+      'never describe the MEDIUM tier by a points band alone (such as "disagreement 10-20 pts"): a MEDIUM day is either one whose 0DTE-1DTE centroid gap is above 10 pts, the HIGH cutoff, and at most 20 pts, or one with no usable 1DTE snapshot at 2:30 or 2:00 PM CT, and how many MEDIUM days fall under each rule may be said only from a figure the chart prints or the data stores, otherwise say that nothing printed or stored splits the MEDIUM count between the two';
 
     it('pin_settlement guidance says the MEDIUM tier is never a points band alone, once, at the end of item (2), before item (3)', () => {
       const g = tagText(plotBlock('pin_settlement'), 'analysis_guidance');
@@ -2404,11 +2404,27 @@ describe('plot-analysis-prompts.ts', () => {
       },
     );
 
+    /**
+     * One definition in pin_analysis.py, from its `def` header to the next
+     * unindented def, class, decorator or comment. These two build the values
+     * main stores under pin_accuracy_by_method and
+     * prox_centroid_vs_snapshot_price.
+     */
+    const pyDefinition = (py: string, header: string): string => {
+      const start = py.indexOf(header);
+      expect(start, header).toBeGreaterThan(-1);
+      const rest = py.slice(start + header.length);
+      const end = rest.search(/\n(?:def |class |@|# )/);
+      return end === -1 ? rest : rest.slice(0, end);
+    };
+
     // The sentence's cutoffs and its two ways into MEDIUM are what the chart
-    // code does, and its "nothing printed splits the count" clause holds only
-    // while the legend prints a per-tier count and pin_analysis stores no tier
-    // figure. A change to either needs the sentence to name the new figure.
-    it('pin_analysis.py tiers the scatter at 10 and 20 pts, makes a day with no 1DTE snapshot MEDIUM, prints only per-tier counts and stores no tier split', () => {
+    // code does, and its "nothing printed or stored splits the count" clause
+    // holds only while the legend prints a per-tier count and pin_analysis
+    // stores no tier figure, in the save call or in the two functions that
+    // build what it saves. A change to either needs the sentence to name the
+    // new figure.
+    it('pin_analysis.py tiers the scatter at 10 and 20 pts, makes a day with no 1DTE snapshot MEDIUM, prints per-tier counts and stores no tier split', () => {
       const py = readFileSync(
         resolve(process.cwd(), 'ml/src/pin_analysis.py'),
         'utf8',
@@ -2425,6 +2441,15 @@ describe('plot-analysis-prompts.ts', () => {
       )?.[0];
       expect(stored).toContain('"pin_accuracy_by_method"');
       expect(stored).not.toMatch(/confidence|tier|medium|disagree/i);
+
+      for (const header of [
+        'def compute_pin_findings(',
+        'def as_findings(self) -> dict:',
+      ]) {
+        const body = pyDefinition(py, header);
+        expect(body.length, header).toBeGreaterThan(200);
+        expect(body, header).not.toMatch(/confidence|tier|disagree/i);
+      }
     });
 
     // P6, Phase 2e (docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md):
@@ -2679,11 +2704,31 @@ describe('plot-analysis-prompts.ts', () => {
       }
     });
 
-    it('the pin_settlement excerpt says MEDIUM is a 10-20 pt gap or no 1DTE snapshot at 2:30 or 2:00 PM CT, and no longer says "MEDIUM: disagreement <= 20 pts"', () => {
+    // The excerpt computes disagree on the line before the tier run, as
+    // pin_analysis.py does (there the call wraps over three lines).
+    it('the pin_settlement excerpt computes disagree from the two prox centroids on the line before the tier lines', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const excerpt = tagText(plotBlock('pin_settlement'), 'source_code');
+      const disagreeLine =
+        'disagree = abs(prof_0["prox_centroid"] - prof_1["prox_centroid"])';
+
+      expect(py.replace(/\s+/g, '')).toContain(
+        disagreeLine.replace(/\s+/g, ''),
+      );
+      expect(excerpt.split('\n').map((l) => l.trim())).toContain(disagreeLine);
+      expect(runAt(excerpt, [disagreeLine, ...PIN_SETTLEMENT_TIER_LINES])).toBe(
+        runAt(excerpt, PIN_SETTLEMENT_TIER_LINES) - 1,
+      );
+    });
+
+    it('the pin_settlement excerpt says MEDIUM is a 10-20 pt gap or no usable 1DTE snapshot at 2:30 or 2:00 PM CT, and no longer says "MEDIUM: disagreement <= 20 pts"', () => {
       const excerpt = sourceText('pin_settlement');
 
       expect(excerpt).toContain(
-        'So MEDIUM is 10 < disagreement <= 20 pts, or a day with no 1DTE snapshot at 2:30 or 2:00 PM CT (the default)',
+        'So MEDIUM is 10 < disagreement <= 20 pts, or a day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT (the default)',
       );
       expect(excerpt).not.toContain('MEDIUM: disagreement <= 20 pts');
     });
