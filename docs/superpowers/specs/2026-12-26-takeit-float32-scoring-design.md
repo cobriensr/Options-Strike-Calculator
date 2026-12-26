@@ -1,7 +1,8 @@
 # Take-It scorer: float32 arithmetic that matches XGBoost — design
 
-**Status:** draft, 2026-12-26; adversarial spec review done the same day (verdict revise,
-nothing blocking; its fixes are in). Trade math: the owner reads the diff before it ships.
+**Status:** approved by the owner 2026-12-26 ("Approve as written"; Phase 2 kept as one
+phase). Adversarial spec review done the same day (verdict revise, nothing blocking; its
+fixes are in). Trade math: the owner reads the diff before it ships.
 
 **Goal:** make the live TypeScript Take-It scorer compute the same probability XGBoost and
 sklearn compute for the same model and row, by doing its arithmetic in float32 in the same
@@ -249,8 +250,10 @@ float32 `exp` matched XGBoost on only 319,231 and 299,883 rows.
   `_xgb_margin(bundle, frame)` (`predict(output_margin=True)`), which also fills
   `expected_margin`. `generate_one` compares `_ts_style_margin` with `_xgb_margin` on every
   pool row and every row it writes, and on any mismatch adds one entry to the gaps list it
-  already returns from `_coverage_gaps`, naming the count, for example
-  `3 of 200000 pool rows: the scorer's margin differs from XGBoost's`. Both scripts then
+  already returns from `_coverage_gaps`, naming the count over the pool plus the written
+  rows, for example
+  `3 of 200082 rows checked (pool and fixture): the scorer's margin differs from XGBoost's`.
+  Both scripts then
   handle it as they handle a gap today: `generate_parity_fixture.main` writes the file,
   prints the gap and exits 1; `generate_ci_parity_model.main` writes nothing and exits 1.
   Add the new gap to the exit-status lists in both modules' docstrings. A mismatch means the
@@ -406,16 +409,21 @@ ML Quality Gate passes in CI; Strict review passes.
    the fixture can't be generated cleanly. **Default: handle it when it happens**, by adding
    the margin-scale base to the bundle in `export_model.py` (a bundle format change), not
    now.
-2. **XGBoost on Linux.** If the Python tests' tiny-model margin checks fail only in CI, the
-   cause is glibc's `logf` giving the base a different last bit than Windows' does. The ML
-   Quality Gate is not part of the Deploy Gate (it needs only changes, app and e2e), so that
-   would show as a red ML job on `main` after the push, not hold the deploy. **Default: fix
-   forward the same evening, by comparing the base term within one float32 step in those
-   Python tests only, and note it here.** The TypeScript parity test is unaffected: its
-   expected margins were computed on Windows and stored, and V8 computes `Math.log` and
-   `Math.exp` itself. That last point is checked where it matters: App Tests run the parity
-   file on Linux inside the Deploy Gate, so a V8 difference on Linux would keep the build
-   off production.
+2. **XGBoost on Linux.** Measured 2026-12-26 in WSL Ubuntu with glibc 2.39 (the glibc of
+   CI's Ubuntu 24.04 runners): glibc's `logf` gives the same base as the scorer's formula
+   for both models the Python tests use (the tiny test model and the CI model), so their
+   exact margin checks hold on Linux. glibc's `expf` differs from a double exp rounded to
+   float32 on about 0.06% of inputs (Windows' on about 0.01%), which the Python raw-
+   probability test's bound allows for. A future test model could still get a base that
+   glibc rounds differently. The ML Quality Gate is not part of the Deploy Gate (it needs
+   only changes, app and e2e), so that would show as a red ML job on `main` after the
+   push, not hold the deploy. **Default: fix it then.** The fix touches the margin check in
+   `generate_one` as well as the tests, so it is an owner read again. The TypeScript parity
+   test is unaffected: its expected margins were computed on Windows and stored, and V8
+   computes `Math.log` and `Math.exp` itself (the plan review found V8's `Math.exp` and
+   Python's `math.exp`, rounded to float32, differ on 0 of 2,000,000 inputs). That last
+   point is checked where it matters: App Tests run the parity file on Linux inside the
+   Deploy Gate, so a V8 difference on Linux would keep the build off production.
 3. **Marking which scorer computed a row.** **Default: no marker**; the change is under
    0.001, and the As-built note records the cut-over. (R7: no new constant or column for
    one use.)
