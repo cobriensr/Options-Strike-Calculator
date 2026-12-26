@@ -303,10 +303,10 @@ Built on `feat/gate-first-come`, off `e68fb9989`, by subagent-driven execution o
   - `gate-lock.test.mjs` has 96 tests and takes about 8.7 s on an idle box.
 - **Accepted, with the reviews' agreement:**
   - A holder with `queue` that names itself and hangs up before any place arrives leaves the waiter printing nothing. A real gate can't do that.
-  - A give-up message during a hold-back names the holder that just left, as before this change.
+  - A give-up message during a hold-back names the holder that just left, as before this change. (Changed 12-25 by the small lane's build: it now names an unknown holder and both hold caps.)
   - The handshake timer's `if (!handshaken)` guard has no test that pins it.
   - The ordering tests stop the fake clock short of the grace (`inGrace`). A handover that never comes fails by name at 10 s, rather than letting another gate win out of turn.
-- **Still to do:** on the first evening with a queue, read two waiting gates' logs side by side (Rollout).
+- **Checked on the first evening with a queue (12-25, about 18:03 to 18:20 CT), done:** one waiting gate's log (the small-lane build's Task 2 gate, a full plan) showed `place 2 of 2 in line` behind `takeit-ci-parity`'s run, then `place 1 of 1 in line` behind `pin-checkpoints-central`'s, then its plan line and the run. So the gate in place 1 took the lock at the release, and ours moved up and ran next: ticket order held with three gates. Caveat: this is one gate's log, not two read side by side as the Rollout asked, so it shows the order from one waiter's side only.
 
 ## Review status
 

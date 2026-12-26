@@ -1,6 +1,6 @@
 # Small gates beside a full one (2026-12-23)
 
-**Status:** APPROVED by the owner on 2026-12-23 at 19:07 CT: option 1, with every open question at its default (see "Decisions"). After two spec reviews, the most allowed. Not built.
+**Status:** APPROVED by the owner on 2026-12-23 at 19:07 CT: option 1, with every open question at its default (see "Decisions"). After two spec reviews, the most allowed. Built 2026-12-25: see "As built".
 
 **First-come order:** the lane pipe gets the order that `2026-12-23-gate-first-come-design.md` builds, through `acquireGateLock`, which serves the main and lane pipes alike. The holder's `holdCapMin` (Design 5) joins `queue` in the holder line. "Facts" below (code read 12-23) describes the race that order replaces.
 
@@ -376,6 +376,61 @@ None: no tables, migrations, env vars or services. `VITEST_MAX_WORKERS` is set b
 - The `app` tier (gate-tiers Phase 3). Once it lands, many `src/`/`api/` changes may become small, and `SMALL_MAX_TEST_FILES` and open question 3 should be looked at again.
 - The agents' 3-minute poll while queued.
 - Vitest's shared results cache under `node_modules/.vite/vitest/`. A torn read only loses the run's duration ordering (Facts), and concurrent runs already happen today, through agents' one-file runs beside gates.
+
+## As built (2026-12-25)
+
+Built on `feat/gate-small-lane`, off `2f3892ff5`, by subagent-driven execution of `docs/superpowers/plans/2026-12-25-gate-small-lane.md` (plan commit `16923ed47`). Phase 1 went out alone, the lane a few hours later.
+
+- **Commits** (this plan's own, by push):
+  - **Phase 1, the worktree lock:** pushed 16:31 CT as `b4f96b74c..92bfdb7a7`; CI run 51857853819 was green.
+    - `5dc1e9983` feat(gate): Refuse a second gate in a worktree that already has one
+    - `57c986628` test(gate): Pin the summary of a gate refused for a busy worktree
+    - `92bfdb7a7` docs(claude): Say a gate refused for a busy worktree is no code failure
+  - **The timing-test fix:** pushed 17:45 CT as `86c14d850..9aeeaafd3`. Phase 1's fix-round gate had gone red twice on three load-sensitive tests outside its diff (`index-candle-h2`, `index-candle-classify`, `flow-sign-repair-cli`), and the owner chose to make them load-proof before the lane. Spec `2a9e71a87` (`2026-12-25-load-proof-timing-tests.md`); code `9aeeaafd3` test(scripts): Make three timing tests fail on their bug, not on machine load.
+  - **Phase 2, the lane:** pushed 22:49 CT as `a0269c7c1..e8af15cd7`, 9 commits; CI run 51898853099 was green.
+    - `15fd3a52c` fix(gate): Say runPlan takes the worktree pipe after the review:steps read and the git calls
+    - `91b8dd0b4` test(scripts): Type-check the warm-import helper's test
+    - `f4ffcd015` feat(gate): Say which plans are small and name the small lane's pipe and caps
+    - `522e5e3d1` feat(gate): Give the gate runner a cap and environment per call, and take the small lane around npm ci
+    - `80e64a0ee` feat(gate): Say the npm ci fix queues on both gate locks
+    - `44355bab0` docs(gate): Say why the give-up message names both caps, and which gates hold the main lock
+    - `833829095` fix(gate): Refuse a hold cap past Node's longest timer, and fix the lane wording
+    - `5b97d2b4a` feat(gate): Run small plans in a one-slot lane beside the full gate
+    - `e8af15cd7` test(scripts): Take the sync tests' preloads from the gate fixtures
+    - The lane went live in `5b97d2b4a`, after `522e5e3d1` made sync-deps take it, as Phase 2's ordering rule asks.
+  - **Two test-only follow-ups:** pushed 23:46 CT as `e8af15cd7..7642f7497`. `a4493082d` test(scripts): Pin the gate lock give-up after a lane move, and name the cap helpers by what they do. `7642f7497` test(scripts): Time only the gate lock wait in the lane-move give-up test. The re-review of the first found its new test load-sensitive (both waits ran under one cut cap), and the second fixed that.
+  - **Docs (Phase 3):** the commit that adds this section.
+- **Where the build goes past this spec's wording:**
+  - **Seven `RULES` tests are spawn tests, not two.** `SPAWN_RULE_TESTS` lists `nightly-push-window`, `pre-push`, `private-content.hook`, `flow-data-backfill`, `greek-nope-backfill.cli` and `vercel-build-file-set` (all under `scripts/_lib/`), and `api/__tests__/vercel-ignore-command.test.ts`. Design 1 named the first two. So a gate for `scripts/README.md` (`guarded`, with `private-content.hook.test.mjs`) or for `nightly/src/constants.py` (which names `nightly-push-window`) is not small and takes the main lock.
+  - **The `app` tier exists.** Facts said it "was never built"; it shipped on 12-24. An `app` plan gets every stage from `stagesFor`, so `isSmallPlan` rejects it, and decision 4 holds as it was written. The owner revisited it on 12-25 ("Decisions", 4): lint stages stay out of the lane until its real hold times are known.
+  - **First-come order was built first** (pushed 12-25, `828853cee`), so the lane's waiters get `; place k of n in line` from `acquireGateLock`. `holdCapMin` joins `queue` in the holder line as the spec says: a lane gate names 5 min, a main-lock gate and sync-deps (on both pipes) name 75, and the worktree pipe names none, because nobody waits on it.
+  - **The worktree pipe refuses on the third blip in a row** (`REFUSALS_BEFORE_ANNOUNCING`), so the `listen` runs at most 3 times with two pauses between. Design 6 and its test list say "retried up to 3 times".
+  - **`laneOf` takes the pipe name and returns six fields:** `{ lane, label, holdCapMs, env, capHint, line }`. It throws for any other name, the worktree pipe's included. It lives in `gate-plan.mjs` as Design 7 says, and imports the caps and prefixes from `gate-lock.mjs`.
+  - **The give-up message no longer names a holder that left.** In a first-come hold-back it used to (accepted in `2026-12-23-gate-first-come-design.md`, "As built"). Its text was being rewritten for the caps anyway, so it now names an unknown holder and both caps, `75 min, or 5 min in the small lane`.
+  - **`runGate` also refuses a hold cap Node can't time.** A cap above `2 ** 31 - 1` ms fires after 1 ms and would kill the chain at once. No caller passes one (`833829095`).
+  - **Wording the spec left to the builder:** the line after the plan line is `review-gate: running in the small lane: Vitest on 1 worker, 5 min hold cap`. A lane cap kill ends with `A small-lane gate should take seconds: a test hung, or isSmallPlan let through a plan that is not small. Report to the owner.`
+  - **The CLI fixtures:** the spec said no existing CLI test runs a partial chain, but `review-gate.plan.cli.test.mjs` already did, so the lane tests copy that fixture (`partialChain`). The fixtures drop `VITEST_MAX_WORKERS` from a child gate's environment, and the wait-cap and lingering-process preloads moved into `review-gate.fixtures.mjs`.
+  - **The `unverified` item under "Found along the way"** (a nothing-to-check run overwriting a running gate's plan record) is closed by Design 6 either way: such a run takes the worktree pipe first, and a test pins that a refused one leaves the marker and plan record as they were.
+- **Existing tests that changed:**
+  - In `review-gate.cli.test.mjs`, 'holds the lock for the whole chain, as the worktree it runs in' is now '... and the worktree pipe with it'. It reads the worktree pipe's line as well, and the main holder line gains `holdCapMin: 75`.
+  - In `gate-lock.test.mjs`, 'stops its hold-back too when the wait cap fires in one' now expects the unknown-holder message with both caps, and no `wt-A` in it.
+  - In `gate-runner.test.mjs`, the spawn-options case now expects `env: { ...process.env }`, and every `runGate` call passes `holdCapMs`.
+  - In `deps-sync.test.mjs`, the `syncFix` text says sync-deps "queues on both gate locks, the main lock and the small lane".
+  - In `sync-deps.test.mjs`, the fake npm records the holders of both pipes, and the tests take their preloads from `review-gate.fixtures.mjs`.
+- **Task 5's check (Design 4), on a real lane run:**
+  - The plan was `guarded [vitest]`: three changed files, 341 tests. It ran three files, not the spec's one: with `isolate` on, Vitest starts a fork per file, and a one-file run starts one worker either way. A `NODE_OPTIONS` preload logged each Node process's start and, from a 100 ms heartbeat, its end.
+  - **With the lane, at most 1 worker was alive at once.** The three forks ran one after another, for 3.70 s, then 1.03 s, then 0.31 s.
+  - **The control, `npx vitest run` on the same three files with no `VITEST_MAX_WORKERS`, peaked at 3.** All three forks started within 54 ms.
+  - **Caveat:** the gaps between the lane's forks (125 ms and 360 ms) are near the heartbeat's 100 ms, so the times alone can't rule out an overlap under 100 ms. Vitest's pool, at one worker, doesn't start a runner before the last one is released.
+  - The probe also saw one 70 ms bare `node` child of Vitest's main process before the first fork. It is not a test worker and moves neither peak.
+- **The first lane holds:** two `npm run review` runs of that plan took 21 s and 17 s wall time, with Vitest's own Duration 4.36 s. That is the whole command, npm's start and the install check included, not lock to seal. Both are far inside the 5 min cap.
+- **Gates:**
+  - Every code commit passed a full gate (`plan full`, because the gate's own tooling is `global`). Scripts: 10,784 tests at Task 4's.
+  - By-hand mutation checks killed 23 of 23, 17 of 17 and 16 of 16 mutants in Tasks 2, 3 and 4.
+  - The one flake class was the three timing tests above.
+- **Still to do:**
+  - Read the lane's hold times from real lane gates beside a running full gate. The 5 min cap and `SMALL_MAX_TEST_FILES` rest on estimates (Thresholds), and Task 5's runs were two. Decision 4's revisit, whether the lane may run lint stages for `app` plans, waits on those numbers.
+  - The `fail-install-check.txt` fixture (`scripts/_lib/review-summary-fixtures/`) still carries `syncFix`'s old text, "it queues on the gate lock".
 
 ## Review status
 
