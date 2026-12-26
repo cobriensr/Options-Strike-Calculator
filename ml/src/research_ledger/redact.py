@@ -175,47 +175,70 @@ def _hosts_of(value: str) -> list[str]:
     `host=` value of the query, each cut twice, at its first `/`, `?` or `#` (the
     `urlsplit` reading) and at its first `/` or `?` (the one libpq and SQLAlchemy
     share, which keeps a `#` in the name), and split at commas, each entry without
-    its `:port`. An entry holding an `@` is user information, which the list after
-    that `@` reads again. A name qualifies only if it is no IP address (a literal
-    says nothing a record must hide, and an IPv6 literal in brackets is one), has a
-    dot once `%XX` escapes are decoded, and is `constants.REDACTION_MIN_LENGTH`
+    its `:port`. An entry of the start of the URL that holds an `@` is user
+    information, which the list after that `@` reads again. An entry of any other
+    list that holds one is what a driver reads when a password holds an `@`
+    (`pw@host`): part of a secret, so it is held whole, with no filter but the
+    length. Any other name qualifies only if it is no IP address (a literal says
+    nothing a record must hide, and an IPv6 literal in brackets is one), has a dot
+    once `%XX` escapes are decoded, and is `constants.REDACTION_MIN_LENGTH`
     characters or more: `postgres` or `db` would blank every `postgresql` and `db`
-    of a record. A name that has escapes comes back both as written and decoded.
+    of a record. A name that has escapes comes back both as written and decoded,
+    and a decoded list (`%2C` is the comma libpq splits at) part by part too. The
+    value is read by hand, not with `urlsplit`: it raises on a bracket and quotes
+    the URL in its message.
 
-    So the set holds every host that either driver reads and that passes those
-    filters. One case holds it inside the driver's reading: a password with an `@`
-    makes the driver read `pw@host`, and the set holds `host`. The value is read by
-    hand, not with `urlsplit`: it raises on a bracket and quotes the URL in its
-    message.
+    Over the shapes `test_every_host_a_driver_reads_over_the_grid_is_held`
+    generates (user information, host and ending shapes, each URL parsed by the real
+    drivers), the set holds every host either driver reads that passes the filters,
+    and the whole host a driver reads after a password's `@`. Two limits stay: a
+    `pw@host` shorter than `REDACTION_MIN_LENGTH` is not held, so a short password
+    fragment stays visible in a driver's error, and a keyword-form DSN
+    (`host=... password=...`, no `://`) has only its whole value held, not its host.
     """
     start = _URL_START_RE.match(value)
     if start is None:
         return []
     rest = value[start.end() :]
+    # (the text of a host list, whether it starts at the URL's own authority)
     lists = [
-        rest,
-        *(rest[i + 1 :] for i, char in enumerate(rest) if char == "@"),
-        *_QUERY_HOST_RE.findall(rest),
+        (rest, True),
+        *((rest[i + 1 :], False) for i, char in enumerate(rest) if char == "@"),
+        *((host, False) for host in _QUERY_HOST_RE.findall(rest)),
     ]
     entries = (
-        entry
-        for text in lists
+        (entry, authority)
+        for text, authority in lists
         for end in _HOST_LIST_ENDS
         for entry in end.split(text, maxsplit=1)[0].split(",")
     )
     hosts: dict[str, None] = {}
-    for entry in entries:
+    for entry, authority in entries:
+        if authority and "@" in entry:
+            continue  # user information, which the list after its `@` reads again
         name = entry.partition(":")[0]
         decoded = unquote(name)
-        if (
-            "@" not in entry  # user information, read by the list after its `@`
-            and "." in decoded  # also drops an IPv6 literal: `[2001` has none
-            and len(decoded) >= constants.REDACTION_MIN_LENGTH
-            and not _is_ip(decoded)
-        ):
+        if _is_worth_redacting(decoded):
             hosts[name] = None
             hosts[decoded] = None
+            # libpq splits a list at a comma it has just decoded from a `%2C`.
+            for part in decoded.split(","):
+                if _is_worth_redacting(part):
+                    hosts[part] = None
     return list(hosts)
+
+
+def _is_worth_redacting(text: str) -> bool:
+    """Whether a name that a driver reads as a host is worth redacting by itself.
+
+    It must be `constants.REDACTION_MIN_LENGTH` characters or more. Then either it
+    holds an `@`, which makes it part of a secret (the driver read `pw@host` because
+    the password held an `@`), whatever else it looks like; or it has a dot (an IPv6
+    literal in brackets has none in its first colon-part, `[2001`) and is no IP
+    address."""
+    return len(text) >= constants.REDACTION_MIN_LENGTH and (
+        "@" in text or ("." in text and not _is_ip(text))
+    )
 
 
 def _is_ip(text: str) -> bool:

@@ -7,10 +7,13 @@ Each test builds its own environment and env-file pairs, so none reads the real
 
 from __future__ import annotations
 
+import ipaddress
+import itertools
 import os
 import types
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -893,7 +896,12 @@ def test_a_password_with_an_at_sign_does_not_move_the_host(monkeypatch):
     url = f"postgresql://owner:made-up@pw-7q2@{DB_HOST}/db"
     use_environment(monkeypatch, {"DATABASE_URL": url})
 
-    assert redact.secret_values() == {url: "DATABASE_URL", DB_HOST: "DATABASE_URL"}
+    # The host both drivers read is `pw-7q2@host`: held whole, beside the host itself.
+    assert redact.secret_values() == {
+        url: "DATABASE_URL",
+        f"pw-7q2@{DB_HOST}": "DATABASE_URL",
+        DB_HOST: "DATABASE_URL",
+    }
 
 
 HOST_A = "h1.example.test"
@@ -1219,6 +1227,216 @@ def test_the_host_of_either_reading_is_redacted_from_an_error(monkeypatch, passw
         == 'connection to server at "[redacted:DATABASE_URL]", port 5432 failed: '
         "timeout expired"
     )
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        pytest.param("10.20.30.40", id="an IPv4 address"),
+        pytest.param(DB_HOST, id="a name"),
+    ],
+)
+def test_the_whole_host_a_driver_reads_after_an_at_sign_is_redacted(monkeypatch, host):
+    # A password with an `@` ends at the first one for both drivers, so they read
+    # `pw-7q2@host`; an error text names that, and no part of it may be left. The dot
+    # and no-IP filters do not apply: it is part of a secret.
+    use_environment(
+        monkeypatch,
+        {"DATABASE_URL": f"postgresql://owner:made-up@pw-7q2@{host}/db"},
+    )
+
+    error = f'could not translate host name "pw-7q2@{host}" to address'
+
+    shown = redact.redact(error, redact.secret_values())
+
+    assert shown == 'could not translate host name "[redacted:DATABASE_URL]" to address'
+    assert "pw-7q2" not in shown
+
+
+def test_the_user_information_of_the_authority_is_not_taken_for_a_host(monkeypatch):
+    # `ops.team-account` has a dot and is long enough, and it is followed by a colon
+    # and an `@`: user information, not a host name.
+    url = f"postgresql://ops.team-account:made-up-pw@{DB_HOST}/db"
+    use_environment(monkeypatch, {"DATABASE_URL": url})
+
+    assert redact.secret_values() == {url: "DATABASE_URL", DB_HOST: "DATABASE_URL"}
+
+
+def test_a_short_host_with_an_at_sign_is_left_by_the_length_rule(monkeypatch):
+    # The one limit: `a@b` is shorter than `constants.REDACTION_MIN_LENGTH`, and a
+    # shorter value would blank ordinary words.
+    use_environment(monkeypatch, {"DATABASE_URL": "postgresql://owner:made-up@a@b/db"})
+
+    assert redact.secret_values() == {
+        "postgresql://owner:made-up@a@b/db": "DATABASE_URL"
+    }
+
+
+COMMA_URLS = [
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HOST_A}%2C{HOST_B}/db",
+        f"{HOST_A},{HOST_B}",
+        [HOST_A, HOST_B],
+        id="%2C in the host",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{DB_HOST}/db?host={HOST_A}%2C{HOST_B}",
+        f"{HOST_A},{HOST_B}",
+        [HOST_A, HOST_B],
+        id="%2C in the host of the query",
+    ),
+]
+
+
+@pytest.mark.parametrize(("url", "host_read", "counted"), COMMA_URLS)
+def test_each_part_of_a_host_list_with_an_encoded_comma_is_redacted(
+    url, host_read, counted
+):
+    # libpq decodes `%2C` and then splits the list at the comma, trying each host,
+    # so an error may name one part alone.
+    assert set(counted) <= set(hosts_of(url))
+
+
+@pytest.mark.parametrize(("url", "host_read", "counted"), COMMA_URLS)
+def test_libpq_reads_an_encoded_comma_as_a_list_of_hosts(url, host_read, counted):
+    parse_dsn = pytest.importorskip("psycopg2.extensions").parse_dsn
+
+    assert parse_dsn(url)["host"] == host_read
+    assert host_read.split(",") == counted
+
+
+# ── the claim, proved over a generated grid ─────────────────────────────────
+# `_hosts_of` says its set holds every host either driver reads that passes the
+# filters. This crosses user information, host and ending shapes into URLs, parses
+# each with the real drivers (`parse_dsn` and `make_url` only parse: no connection,
+# no DNS lookup) and checks every host they read against the set. The names are
+# made up, under `.example.test`.
+GRID_TAIL = "tail-7q2"  # what follows the first `@` of a password that holds one
+GRID_USERS = [
+    "",
+    "owner@",
+    "owner:made-up-pw@",
+    "owner:made-up?pw@",
+    "owner:made-up#pw@",
+    "owner:made-up/pw@",
+    f"owner:made-up@{GRID_TAIL}@",
+    "owner:made-up%23pw@",
+    "owner:made-up%40pw@",
+    "owner:made-up%2Cpw@",
+]
+GRID_HOSTS = [
+    "db.example.test",
+    "h1.example.test,h2.example.test",
+    "h1.example.test:5432,h2.example.test:5433",
+    "db.example.test:5432",
+    "10.20.30.40",
+    "10.20.30.40,db.example.test",
+    "[2001:db8::1]",
+    "db%2Eexample%2Etest",
+    "h1.example.test%2Ch2.example.test",
+    "db.example.test.",
+    "db#x.example.test",
+    "DB.EXAMPLE.TEST",
+]
+GRID_ENDINGS = [
+    "",
+    "/db",
+    "/db?sslmode=require",
+    "/db?host=other#x.example.test",
+    "/db?host=h3.example.test%2Ch4.example.test",
+    "#frag",
+]
+
+
+def grid_urls() -> list[str]:
+    return [
+        f"postgresql://{user}{host}{ending}"
+        for user, host, ending in itertools.product(
+            GRID_USERS, GRID_HOSTS, GRID_ENDINGS
+        )
+    ]
+
+
+def is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def reads_of_libpq(url: str) -> list[str]:
+    psycopg2 = pytest.importorskip("psycopg2")
+    pytest.importorskip("psycopg2.extensions")
+    try:
+        host = psycopg2.extensions.parse_dsn(url).get("host")
+    except psycopg2.ProgrammingError:  # a URL it rejects reads no host
+        return []
+    return [host] if host else []
+
+
+def reads_of_sqlalchemy(url: str) -> list[str]:
+    pytest.importorskip("sqlalchemy")
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, ValueError):  # a URL it rejects reads no host
+        return []
+    query_host = parsed.query.get("host", ())  # a str, or a tuple when repeated
+    if isinstance(query_host, str):
+        query_host = (query_host,)
+    return [host for host in (parsed.host, *query_host) if host]
+
+
+def grid_misses(reads_of) -> tuple[list[str], int]:
+    """What the set lacks of the hosts a driver reads over the grid, and how many
+    hosts were checked: `(url, host)` lines for the first, a count for the second."""
+    misses = []
+    checked = 0
+    for url in grid_urls():
+        secrets = redact.environ_secret_values({"DATABASE_URL": url})
+        for read in reads_of(url):
+            # libpq splits a list at the comma, and decodes a name before it does.
+            for host in {*read.split(","), *unquote(read).split(",")}:
+                if len(host) < constants.REDACTION_MIN_LENGTH:
+                    continue  # the one limit: a shorter text would blank real words
+                if "@" in host:
+                    # A password with an `@`: the driver reads `tail@host`, and an
+                    # error that names it must show none of it.
+                    checked += 1
+                    error = f'could not translate host name "{host}" to address'
+                    shown = redact.redact(error, secrets)
+                    if shown != error.replace(host, "[redacted:DATABASE_URL]"):
+                        misses.append(f"{url} -> {host} shown as {shown}")
+                elif "." in host and not is_ip(host):
+                    checked += 1
+                    if host not in secrets and unquote(host) not in secrets:
+                        misses.append(f"{url} -> {host}")
+    return misses, checked
+
+
+def test_the_grid_is_made_of_distinct_urls_and_is_small_enough():
+    urls = grid_urls()
+
+    assert len(urls) == len(GRID_USERS) * len(GRID_HOSTS) * len(GRID_ENDINGS) < 2000
+    assert len(set(urls)) == len(urls)
+
+
+@pytest.mark.parametrize(
+    ("reads_of", "least_checked"),
+    [
+        pytest.param(reads_of_libpq, 700, id="libpq"),
+        pytest.param(reads_of_sqlalchemy, 900, id="SQLAlchemy"),
+    ],
+)
+def test_every_host_a_driver_reads_over_the_grid_is_held(reads_of, least_checked):
+    misses, checked = grid_misses(reads_of)
+
+    assert misses == []
+    # Not vacuous: the drivers accept most of the grid, and the hosts they read pass.
+    assert checked >= least_checked
 
 
 @pytest.mark.parametrize(
