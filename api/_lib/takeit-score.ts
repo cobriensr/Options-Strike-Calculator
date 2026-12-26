@@ -4,8 +4,8 @@
  * Spec: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
  *
  * The bundle JSON is produced by `ml/src/takeit/export_model.py` and contains:
- *   - learner.learner_model_param.base_score (probability, must be inverse-
- *     sigmoid'd to a logit before adding tree outputs).
+ *   - learner.learner_model_param.base_score (probability, turned into a
+ *     margin the way XGBoost does before the tree outputs are added).
  *   - learner.gradient_booster.model.trees[] — for each tree:
  *       left_children, right_children (-1, -1 means leaf)
  *       split_indices (feature index at a split node)
@@ -17,14 +17,25 @@
  *         leaf of a tree that never split, whatever gamma is)
  *   - isotonic.x_thresholds, isotonic.y_thresholds (piecewise-linear knots)
  *
- * Prediction:
- *   logit = inv_sigmoid(base_score) + Σ tree.predict(features)
- *   prob_raw = sigmoid(logit)
- *   prob_calibrated = interp_isotonic(prob_raw)
+ * Prediction, in float32 the way XGBoost and sklearn compute it. Every step
+ * is a double operation rounded with Math.fround, which for + - * / gives the
+ * float32 result exactly:
+ *   margin = base + Σ fround(tree.predict(features)), starting from the
+ *     base and adding one tree at a time in tree order, rounding each sum.
+ *     base = -logf(1 / p - 1) with p = fround(base_score) (XGBoost's
+ *     ProbToMargin), the logf done in double and rounded once.
+ *   prob_raw = 1 / (expf(min(-margin, 88.7f)) + 1), XGBoost's sigmoid.
+ *   prob_calibrated = sklearn's isotonic transform of prob_raw: clip to the
+ *     first and last knot, then scipy interp1d's linear step.
+ * The margin is bit-identical to XGBoost's predict(output_margin=True). The
+ * raw probability can differ from predict_proba in the last float32 bit,
+ * because XGBoost calls the C runtime's expf and Math.exp, rounded to float32,
+ * does not match it on a small share of inputs.
  *
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
  * every TS prediction must match the Python prediction on the fixture's
- * synthetic rows: raw probability within 1e-6, calibrated within 1e-5. Any
+ * synthetic rows, the raw probability within PARITY_TOLERANCE_RAW and the
+ * calibrated one within PARITY_TOLERANCE_CAL (both defined in that file). Any
  * divergence fails the parity run. CI runs it on a small made-up model
  * committed to git (ml/tests/fixtures/takeit_ci_model.json); the run against
  * the real bundles needs the gitignored ml/data/takeit/ and stays local.
@@ -128,23 +139,39 @@ export function assertBundleCompat(bundle: TakeitBundle): void {
 
 /* ────────────────────────── Math helpers ────────────────────────── */
 
-function sigmoid(x: number): number {
-  // Numerically stable form for large |x|.
-  if (x >= 0) {
-    const e = Math.exp(-x);
-    return 1 / (1 + e);
-  }
-  const e = Math.exp(x);
-  return e / (1 + e);
+// XGBoost's sigmoid clamps its input at 88.7f (just under ln of the float32
+// maximum) so expf stays finite.
+const SIGMOID_INPUT_MAX = Math.fround(88.7);
+
+/**
+ * XGBoost's sigmoid on a float32 margin: 1 / (expf(min(-x, 88.7f)) + 1). Its
+ * `+ 1e-16f` is left out: added to a float32 at or above 1 it always rounds
+ * away. The clamp is why every margin at or below about -88.7 gives the
+ * float32 subnormal 3.006635794144578e-39 instead of 0.
+ */
+function float32Sigmoid(margin: number): number {
+  const e = Math.fround(Math.exp(Math.min(-margin, SIGMOID_INPUT_MAX)));
+  return Math.fround(1 / Math.fround(e + 1));
 }
 
-function inverseSigmoid(p: number): number {
-  // logit(p) = ln(p / (1 - p)). p must be in (0, 1) — base_score is fitted
-  // from class balance so this holds for the trained bundles.
-  if (p <= 0 || p >= 1) {
+/**
+ * The margin XGBoost starts a binary:logistic model from: the base_score
+ * probability p as -logf(1.0f / p - 1.0f), with the float32 operations done as
+ * double operations rounded with Math.fround and the logf done in double and
+ * rounded once. A base_score that float32 rounds to 0 or 1, or whose logit is
+ * not finite, is refused: base_score is fitted from class balance, so no real
+ * export hits either.
+ */
+function baseMargin(p: number): number {
+  const p32 = Math.fround(p);
+  if (p32 <= 0 || p32 >= 1) {
     throw new BundleSchemaError(`base_score ${p} out of (0, 1)`);
   }
-  return Math.log(p / (1 - p));
+  const base = -Math.fround(Math.log(Math.fround(Math.fround(1 / p32) - 1)));
+  if (!Number.isFinite(base)) {
+    throw new BundleSchemaError(`base_score ${p} gives no finite logit`);
+  }
+  return base;
 }
 
 /**
@@ -227,6 +254,43 @@ export function walkTree(
 }
 
 /**
+ * The tree sum (margin) for one feature vector, bit-identical to XGBoost's
+ * predict(output_margin=True): the base first, then each tree's leaf in tree
+ * order, with every leaf and every running sum rounded to float32. XGBoost
+ * adds in that order and float32 addition is not associative, so a different
+ * order, or float64 leaves, lands on a different float32 on many rows.
+ *
+ * `features` is in `bundle.feature_cols` order. Missing or NaN entries are
+ * routed via each tree's default_left bit.
+ */
+export function predictTakeitMargin(
+  bundle: TakeitBundle,
+  features: ReadonlyArray<number | null>,
+): number {
+  if (features.length !== bundle.feature_cols.length) {
+    throw new Error(
+      `feature vector length ${features.length} != bundle.feature_cols.length ${bundle.feature_cols.length}`,
+    );
+  }
+  const baseProb = parseBaseScore(
+    bundle.xgb_model.learner.learner_model_param.base_score,
+  );
+  let margin = baseMargin(baseProb);
+  const trees = bundle.xgb_model.learner.gradient_booster.model.trees;
+  for (const tree of trees) {
+    margin = Math.fround(margin + Math.fround(walkTree(tree, features)));
+  }
+  // A NaN or infinite margin means a malformed tree (e.g. a missing leaf
+  // value) or an overflowing sum. Neither can come from a real export (leaf
+  // magnitudes are ~0.1); throw rather than return a NaN or saturated
+  // probability.
+  if (!Number.isFinite(margin)) {
+    throw new BundleSchemaError(`logit not finite: ${margin}`);
+  }
+  return margin;
+}
+
+/**
  * Predict the calibrated probability for one feature vector.
  *
  * `features` is in `bundle.feature_cols` order. Missing or NaN entries are
@@ -236,29 +300,8 @@ export function predictTakeitScore(
   bundle: TakeitBundle,
   features: ReadonlyArray<number | null>,
 ): ScoreResult {
-  if (features.length !== bundle.feature_cols.length) {
-    throw new Error(
-      `feature vector length ${features.length} != bundle.feature_cols.length ${bundle.feature_cols.length}`,
-    );
-  }
-  const baseProb = parseBaseScore(
-    bundle.xgb_model.learner.learner_model_param.base_score,
-  );
-  let logit = inverseSigmoid(baseProb);
-  const trees = bundle.xgb_model.learner.gradient_booster.model.trees;
-  for (const tree of trees) {
-    logit += walkTree(tree, features);
-  }
-  // A NaN or infinite logit means a malformed tree (e.g. a missing leaf
-  // value) or an overflowing sum. Neither can come from a real export (leaf
-  // magnitudes are ~0.1); throw rather than return a NaN or saturated
-  // probability.
-  if (!Number.isFinite(logit)) {
-    throw new BundleSchemaError(`logit not finite: ${logit}`);
-  }
+  const probRaw = float32Sigmoid(predictTakeitMargin(bundle, features));
   // sklearn isotonic gets a float32 input (XGBoost.predict_proba returns f32).
-  // Fround so the parity gate against Python's value is tight.
-  const probRaw = Math.fround(sigmoid(logit));
   const probCalibrated = applyIsotonic(bundle.isotonic, probRaw);
   return { prob_raw: probRaw, prob_calibrated: probCalibrated };
 }
@@ -266,10 +309,29 @@ export function predictTakeitScore(
 /* ─────────────────────────── Isotonic ───────────────────────────── */
 
 /**
- * Linear interpolation on the (x_thresholds, y_thresholds) knot pairs that
- * sklearn's IsotonicRegression(out_of_bounds='clip') produces. The Python
- * test_isotonic_knots_round_trip test confirms np.interp on these knots
- * matches sklearn's transform() to 1e-9, so this is the same semantics.
+ * sklearn's IsotonicRegression(out_of_bounds='clip').transform on the
+ * (x_thresholds, y_thresholds) knots it produced, bit for bit.
+ *
+ * sklearn stores the knots as float32, casts the input to float32, clips it to
+ * the first and last knot, calls scipy's interp1d(kind='linear') and returns
+ * float32. With float32 knots interp1d runs its own float32 arithmetic (not
+ * np.interp, which is only for float64 knots):
+ *   i = first index with x[i] >= input, clamped to 1..n-1 (searchsorted, side
+ *     left), then the segment is knots i-1..i;
+ *   slope = (y[i] - y[i-1]) / (x[i] - x[i-1]);
+ *   result = slope * (input - x[i-1]) + y[i-1].
+ * Each operation is a double operation rounded with Math.fround. Two
+ * consequences differ from "return the knot's y": an input exactly on an
+ * interior knot is interpolated from the segment below it, and an input at or
+ * above the last knot is interpolated on the last segment at the last knot, so
+ * either can come out a float32 step from the knot's own y.
+ *
+ * Two cases differ from scipy on purpose. A one-knot spline returns
+ * fround(y[0]) for any input, as sklearn's _build_f does (the clamp range
+ * 1..n-1 would be empty). A segment whose two knots share an x returns that
+ * segment's y[0]; scipy would divide by zero and return NaN, but sklearn
+ * never writes two knots with one x, so this only matters for a hand-built
+ * spline. NaN in gives NaN out. With no knots the input comes back unchanged.
  */
 export function applyIsotonic(spline: IsotonicSpline, x: number): number {
   const xs = spline.x_thresholds;
@@ -280,50 +342,42 @@ export function applyIsotonic(spline: IsotonicSpline, x: number): number {
       `isotonic knot mismatch: x.length=${xs.length} y.length=${ys.length}`,
     );
   }
-  // sklearn IsotonicRegression stores X_thresholds_/y_thresholds_ as float32
-  // and its transform() returns float32. Cast input + knots + output to single
-  // precision and round every step. scipy's interp1d, which sklearn's
-  // transform() calls, computes slope = dy / range, then slope * dx + y0. This
-  // computes (dx / range) * dy + y0, so a result can differ from sklearn's by
-  // a float32 ulp or two.
   const xf = Math.fround(x);
   // NaN in, NaN out, as sklearn's transform() gives. Without this, NaN fails
-  // both clip checks and the search below, and lands on segment 0.
+  // the clip below and the search after it, and lands on segment 0.
   if (Number.isNaN(xf)) return Number.NaN;
-  const x0f = Math.fround(xs[0]!);
-  const xnf = Math.fround(xs.at(-1)!);
-  // Clip to range — matches `out_of_bounds='clip'`, the only mode
-  // assertBundleCompat accepts (sklearn's own default is 'nan').
-  if (xf <= x0f) return Math.fround(ys[0]!);
-  if (xf >= xnf) return Math.fround(ys.at(-1)!);
-  // Binary search for the right segment.
+  if (xs.length === 1) return Math.fround(ys[0]!);
+  // Clip to the knot range — matches `out_of_bounds='clip'`, the only mode
+  // assertBundleCompat accepts (sklearn's own default is 'nan'). Clip, then
+  // interpolate: the clipped input is not short-circuited to a knot's y.
+  const xc = Math.min(
+    Math.max(xf, Math.fround(xs[0]!)),
+    Math.fround(xs.at(-1)!),
+  );
+  // First index whose knot is >= xc. The last knot is >= xc after the clip,
+  // so the search ends within the array; index 0 is raised to 1 so every
+  // input has a segment below it.
   let lo = 0;
   let hi = xs.length - 1;
-  while (hi - lo > 1) {
+  while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (Math.fround(xs[mid]!) <= xf) {
-      lo = mid;
-    } else {
+    if (Math.fround(xs[mid]!) >= xc) {
       hi = mid;
+    } else {
+      lo = mid + 1;
     }
   }
-  const x0 = Math.fround(xs[lo]!);
-  const x1 = Math.fround(xs[hi]!);
-  const y0 = Math.fround(ys[lo]!);
-  const y1 = Math.fround(ys[hi]!);
-  // Unreachable: the clip checks leave xs[0] < xf < xs.at(-1), and the
-  // search keeps xs[lo] <= xf < xs[hi], so x1 > x0. NaN, the only input that
-  // could reach it, returns above. Kept as a cheap guard against a
-  // divide-by-zero if the clip checks or the search ever change.
-  if (x1 === x0) return y0;
-  // Op-by-op fround: a float32 chain like scipy's, in a different order (see
-  // above).
-  const dx = Math.fround(xf - x0);
+  const i = Math.max(lo, 1);
+  const x0 = Math.fround(xs[i - 1]!);
+  const x1 = Math.fround(xs[i]!);
+  const y0 = Math.fround(ys[i - 1]!);
+  const y1 = Math.fround(ys[i]!);
   const range = Math.fround(x1 - x0);
-  const t = Math.fround(dx / range);
-  const dy = Math.fround(y1 - y0);
-  const inc = Math.fround(t * dy);
-  return Math.fround(y0 + inc);
+  // Two knots with one x (a hand-built spline; see above).
+  if (range === 0) return y0;
+  const slope = Math.fround(Math.fround(y1 - y0) / range);
+  const dx = Math.fround(xc - x0);
+  return Math.fround(Math.fround(slope * dx) + y0);
 }
 
 /* ───────────────────── Feature-vector helpers ───────────────────── */

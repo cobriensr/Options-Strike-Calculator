@@ -11,9 +11,14 @@
  * derived by hand in the comment beside it, or comes from an independent
  * oracle the comment names, so these run identically on CI.
  *
- * Numbers are picked to be exact in float32 where possible (0.25, 0.75,
- * ln 3 -> sigmoid 0.75, ...), because the scorer rounds to float32 at each
- * step to match XGBoost and sklearn.
+ * Numbers are picked to be exact in float32 where possible (0.25, 0.75, ...),
+ * because the scorer rounds to float32 at each step to match XGBoost and
+ * sklearn. Where a value is not exact, it is pinned bit for bit from an
+ * oracle the comment beside it names: a numpy float32 chain for the margin,
+ * XGBoost 3.4.1 itself for the sigmoid, sklearn 1.8.0's
+ * IsotonicRegression.transform for the calibration. ln 3 is one such value:
+ * its float32 is a hair above ln 3, so a margin of ln 3 gives 0.75000006, not
+ * 0.75.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -25,6 +30,7 @@ import {
   assertBundleCompat,
   featuresFromRow,
   parseBaseScore,
+  predictTakeitMargin,
   predictTakeitScore,
   walkTree,
 } from '../_lib/takeit-score.js';
@@ -36,7 +42,11 @@ import type {
 
 /* ───────────────────────────── Fixtures ──────────────────────────── */
 
-// sigmoid(ln 3) = 1 / (1 + 1/3) = 3/4, so a logit of ±ln 3 lands on 0.75 / 0.25.
+// sigmoid(ln 3) = 1 / (1 + 1/3) = 3/4, so a margin of ±ln 3 lands next to
+// 0.75 / 0.25. The scorer rounds each leaf to float32 first, and float32(ln 3)
+// is 1.0986123085021973, a hair above ln 3: sigmoid(+ln 3) is then
+// 0.7500000596046448 (the next float32 above 0.75), sigmoid(-ln 3) is exactly
+// 0.25, and two of them give 0.8999999761581421, which is float32(0.9).
 const LN3 = Math.log(3);
 
 /**
@@ -319,7 +329,7 @@ describe('parseBaseScore', () => {
     // Each bracket is stripped on its own, so a lone one is fine.
     ['[0.5', 0.5],
     ['0.5]', 0.5],
-    // No range check here: inverseSigmoid rejects these in predictTakeitScore.
+    // No range check here: predictTakeitMargin rejects these.
     ['-0.5', -0.5],
     // Number('') is 0, so empty brackets parse as 0 (and are then rejected
     // by predictTakeitScore as out of (0, 1); see below).
@@ -582,22 +592,24 @@ describe('applyIsotonic', () => {
 
   // Every spline above uses dyadic knots, so each step of the interpolation is
   // exact and a dropped rounding step changes nothing. These knots are not
-  // dyadic (neither is any input), so each step of dx, range, t, dy, inc and
-  // y0 + inc rounds to float32 and the result depends on that chain bit for
-  // bit. The expected values come from a numpy float32 oracle, never from this
-  // scorer. To regenerate them: cast the input and the four knots to
-  // np.float32, then compute dx = xf - x0, range = x1 - x0, t = dx / range,
-  // dy = y1 - y0, inc = t * dy and y0 + inc, every operation on np.float32
-  // scalars so each result rounds to float32.
+  // dyadic (neither is any input), so each step of slope, dx and
+  // slope * dx + y0 rounds to float32 and the result depends on that chain bit
+  // for bit. The expected values come from sklearn 1.8.0's
+  // IsotonicRegression.transform (which calls scipy 1.17.1's interp1d), never
+  // from this scorer. To regenerate them: build an IsotonicRegression with
+  // out_of_bounds='clip', set X_thresholds_ and y_thresholds_ to the knots as
+  // np.float32 arrays, X_min_ and X_max_ to the first and last knot,
+  // increasing_ = True, call _build_f(X_thresholds_, y_thresholds_), then
+  // transform(np.array([x], dtype=np.float32)).
   //
-  // This pins the chain this scorer runs, not sklearn's result. scipy's
-  // interp1d computes slope = dy / range, then slope * dx + y0, so at
-  // x = 0.16 sklearn gives 0.27000001072883606, one float32 ulp from the
-  // pinned value; the other four cases agree with sklearn. Drop the
-  // Math.fround on dx, range, t, dy and inc (keeping the last) and the scorer
-  // gives that same 0.27000001072883606 at 0.16; drop every one and the result
-  // is a float64 value that is no float32 at all.
-  describe('matches a numpy float32 oracle bit for bit on non-dyadic knots', () => {
+  // scipy computes slope = dy / range, then slope * dx + y0, every operation
+  // on float32. At x = 0.16 that gives 0.27000001072883606; a chain that
+  // computes (dx / range) * dy + y0 instead, as this scorer did before, gives
+  // 0.26999998092651367, one float32 step lower. The other four cases agree
+  // either way. Dropping the Math.fround on the slope, dx and slope * dx
+  // (keeping the outer one) fails the one-step-off-the-top-knot and
+  // x = 0.45 cases; x = 0.16 alone does not tell that chain apart.
+  describe("matches sklearn's transform bit for bit on non-dyadic knots", () => {
     const wide: IsotonicSpline = {
       x_thresholds: [0.1, 0.7],
       y_thresholds: [0.2, 0.9],
@@ -610,13 +622,81 @@ describe('applyIsotonic', () => {
     it.each([
       // x, expected. Inputs 0.16, 0.3 and 0.45 also tell apart a chain that
       // rounds only its last step; the other two sit next to a knot.
-      ['wide, near the low knot, x = 0.16', wide, 0.16, 0.26999998092651367],
+      ['wide, near the low knot, x = 0.16', wide, 0.16, 0.27000001072883606],
       ['wide, one step off the low knot', wide, 0.100001, 0.20000116527080536],
       ['wide, one step off the top knot', wide, 0.699999, 0.8999987840652466],
       ['wide, x = 0.3', wide, 0.3, 0.4333333671092987],
       ['shifted, x = 0.45', shifted, 0.45, 0.2999999523162842],
     ])('%s', (_label, spline, x, expected) => {
       expect(applyIsotonic(spline, x)).toBe(expected);
+    });
+  });
+
+  // sklearn clips the input to the first and last knot, then interpolates; it
+  // never returns a knot's own y. Where float32 rounding makes the
+  // interpolation miss that y, the result is the interpolated value. Expected
+  // values from the same sklearn oracle as the block above.
+  describe("clips, then interpolates, as scipy's interp1d does", () => {
+    // scipy takes the segment below an input that sits exactly on an
+    // interior knot (it searches for the first knot >= x), so on x = 0.5 it
+    // interpolates from knot 0 and gets 0.3500000238418579, one float32 step
+    // above float32(0.35) = 0.3499999940395355. A search that picked the
+    // segment above instead would land on the knot and return its own y.
+    const interior: IsotonicSpline = {
+      x_thresholds: [0.2, 0.5, 0.55],
+      y_thresholds: [0.15, 0.35, 0.85],
+    };
+    it.each([
+      // Below and on the first knot: float32(0.15).
+      [0.1, 0.15000000596046448],
+      [0.2, 0.15000000596046448],
+      [0.3, 0.21666666865348816],
+      [0.5, 0.3500000238418579],
+      // On and above the top knot: float32(0.85), which the last segment
+      // happens to hit here.
+      [0.55, 0.8500000238418579],
+      [1.5, 0.8500000238418579],
+    ])('interior knot: %d -> %d', (x, expected) => {
+      expect(applyIsotonic(interior, x)).toBe(expected);
+    });
+
+    // The last segment is a riser (slope 16). An input on or above the top
+    // knot is clipped to it and interpolated on that segment, which gives
+    // 0.9000000357627869; float32(0.9) is 0.8999999761581421, so returning
+    // ys.at(-1) for it, as the scorer did before, is one float32 step low.
+    const riser: IsotonicSpline = {
+      x_thresholds: [0.25, 0.6, 0.65],
+      y_thresholds: [0.05, 0.1, 0.9],
+    };
+    it.each([
+      [0.1, 0.05000000074505806],
+      [0.25, 0.05000000074505806],
+      [0.4, 0.0714285671710968],
+      [0.6, 0.10000000149011612],
+      [0.65, 0.9000000357627869],
+      [0.7, 0.9000000357627869],
+      [1.5, 0.9000000357627869],
+    ])('top riser: %d -> %d', (x, expected) => {
+      expect(applyIsotonic(riser, x)).toBe(expected);
+    });
+
+    it.each([0, 0.3, 0.9, 1e30, -1e30])(
+      'a one-knot spline returns float32(y) for input %d',
+      (x) => {
+        // sklearn's _build_f returns y.repeat(...) when there is one knot;
+        // float32(0.2) = 0.20000000298023224.
+        const single: IsotonicSpline = {
+          x_thresholds: [0.3],
+          y_thresholds: [0.2],
+        };
+        expect(applyIsotonic(single, x)).toBe(0.20000000298023224);
+      },
+    );
+
+    it('still returns NaN for NaN on a one-knot spline', () => {
+      expect(
+        applyIsotonic({ x_thresholds: [0.3], y_thresholds: [0.2] }, Number.NaN),
+      ).toBeNaN();
     });
   });
 
@@ -636,10 +716,14 @@ describe('applyIsotonic', () => {
     });
 
     it.each([
-      // On or below the shared x: clipped to y[0].
+      // On or below the shared x the segment is the zero-width one (knots 0
+      // and 1). The scorer returns y[0] there; scipy would give NaN
+      // (Infinity * 0), but sklearn never writes two knots with one x.
+      [0.1, 0.125],
       [0.25, 0.125],
       // The search lands on knots 1 and 2 (x 0.25 -> 1), never the
-      // zero-width segment: t = 0.375 / 0.75 = 0.5, y = 0.5 + 0.5 * 0.25.
+      // zero-width segment: slope = 0.25 / 0.75, dx = 0.375, so
+      // slope * dx + 0.5 = 0.625 in float32.
       [0.625, 0.625],
     ])(
       'still interpolates finite input on the shared-x spline: %d -> %d',
@@ -719,27 +803,106 @@ describe('featuresFromRow', () => {
   });
 });
 
+/* ──────────────────────────── predictTakeitMargin ────────────────── */
+
+describe('predictTakeitMargin', () => {
+  // The margin is XGBoost's predict(output_margin=True): the base, then each
+  // tree's leaf in tree order, every leaf rounded to float32 and every sum
+  // rounded to float32. Expected values come from a numpy float32 chain
+  // written from the spec, never from this scorer. To regenerate them:
+  //   p32 = np.float32(p)                       # p = the base_score number
+  //   base = -np.float32(math.log(float(np.float32(np.float32(1) / p32)
+  //                                     - np.float32(1))))
+  //   m = base; for each leaf: m = np.float32(m + np.float32(leaf))
+  // (math.log on a Python float, rounded once, not numpy's float32 log). Each
+  // case was also run through XGBoost 3.4.1: a trained model with one depth-1
+  // tree per leaf, both leaves of each tree and base_score edited to these
+  // values, predict(output_margin=True) gave the same bits.
+  //
+  // The cases are chosen so that each of these gives a different margin on
+  // every one of them: a float64 sum (the scorer's old arithmetic); a float32
+  // sum that skips rounding each leaf; the base added after the trees; the
+  // old base, Math.log(p / (1 - p)) in float64 (rounded or not).
+  it.each([
+    ['[7E-1]', [-0.1, 0.2, -0.4], 0.5472977161407471],
+    ['0.85', [0.1, -0.2, -0.3], 1.3346014022827148],
+    ['[9E-1]', [0.1, -0.4, -0.3], 1.5972239971160889],
+    ['[7E-1]', [0.7, -0.7, -0.1], 0.7472977042198181],
+  ])(
+    'base_score %s with leaves %j gives margin %d bit for bit',
+    (baseScore, leaves, expected) => {
+      const bundle = bundleWithModel(baseScore, leaves.map(leaf));
+      expect(predictTakeitMargin(bundle, [1, 1])).toBe(expected);
+    },
+  );
+
+  it('starts at -0 for base_score 0.5 and returns exactly the leaf', () => {
+    // base = -logf(1 / 0.5 - 1) = -log(1) = -0, and -0 + x is x. A leaf of 0
+    // comes back as +0 (-0 + +0), and the raw probability is sigmoid(0).
+    const zero = bundleWithModel('[5E-1]', [leaf(0)]);
+    expect(predictTakeitMargin(zero, [1, 1])).toBe(0);
+    expect(predictTakeitScore(zero, [1, 1]).prob_raw).toBe(0.5);
+    // 0.1 is not a float32; the leaf is rounded to its float32 first.
+    const tenth = bundleWithModel('[5E-1]', [leaf(0.1)]);
+    expect(predictTakeitMargin(tenth, [1, 1])).toBe(Math.fround(0.1));
+  });
+
+  it('walks each tree with the features, in tree order', () => {
+    // a = 5 < 10 -> +ln 3; b = 1 >= 0 -> 0. The margin is float32(ln 3).
+    expect(predictTakeitMargin(makeBundle(), [5, 1])).toBe(Math.fround(LN3));
+  });
+
+  it('throws the feature-length Error before it reads the base score', () => {
+    const err = caught(() =>
+      predictTakeitMargin(bundleWithModel('garbage', [leaf(0)]), [1]),
+    );
+    expect(err.name).toBe('Error');
+    expect(err.message).toBe(
+      'feature vector length 1 != bundle.feature_cols.length 2',
+    );
+  });
+
+  it('throws BundleSchemaError itself when the float32 sum overflows', () => {
+    // predictTakeitScore's table below covers the other overflow and NaN
+    // cases; this one pins that the margin function owns the check.
+    expectBundleSchemaError(
+      () =>
+        predictTakeitMargin(
+          bundleWithModel('0.5', [leaf(3e38), leaf(3e38)]),
+          [1, 1],
+        ),
+      'logit not finite: Infinity',
+    );
+  });
+});
+
 /* ───────────────────────────── predictTakeitScore ────────────────── */
 
 describe('predictTakeitScore', () => {
   // makeBundle() itself passes assertBundleCompat (tested above), so these
-  // run on a bundle the loader would accept.
+  // run on a bundle the loader would accept. Each expected value is the
+  // float32 chain's: the margin in float32, XGBoost's sigmoid (checked
+  // against XGBoost 3.4.1 on these margins), then sklearn's transform of
+  // SPLINE (sklearn 1.8.0, as in the applyIsotonic tests).
   it.each([
-    // logit = 0 (base 0.5) + tree1 + tree2.
-    // a < 10 (+ln 3), b >= 0 (0): sigmoid(ln 3) = 0.75.
-    // Calibrated: t = (0.75 - 0.5) / 0.5 = 0.5 -> 0.5 + 0.5 * 0.25 = 0.625.
-    [5, 1, 0.75, 0.625],
+    // margin = 0 (base 0.5, which is -0) + tree1 + tree2.
+    // a < 10 (+ln 3), b >= 0 (0): margin float32(ln 3), raw 0.75000006, the
+    // float32 above 0.75. Calibrated: slope 0.5, dx 0.2500000596, slope * dx
+    // = 0.1250000298, and 0.5 + that is a tie between 0.625 and the float32
+    // above it, which rounds to the even one, 0.625.
+    [5, 1, 0.7500000596046448, 0.625],
     // a >= 10 (-ln 3), b >= 0 (0): sigmoid(-ln 3) = 0.25, on the first knot.
     [20, 1, 0.25, 0.125],
-    // a >= 10 (-ln 3), b < 0 (+ln 3): logit 0, sigmoid 0.5, on the middle knot.
+    // a >= 10 (-ln 3), b < 0 (+ln 3): margin 0, sigmoid 0.5, on the middle
+    // knot.
     [20, -1, 0.5, 0.5],
-    // a < 10 (+ln 3), b < 0 (+ln 3): logit ln 9, sigmoid 9/10 = 0.9,
-    // float32 0.8999999761581421. Calibrated: t = 0.39999998 / 0.5 =
-    // 0.79999995, y = 0.5 + 0.79999995 * 0.25 = 0.69999999 = float32(0.7).
+    // a < 10 (+ln 3), b < 0 (+ln 3): margin 2 * float32(ln 3), sigmoid
+    // 9/10 = float32 0.8999999761581421. Calibrated: 0.69999999 =
+    // float32(0.7).
     [5, -1, Math.fround(0.9), Math.fround(0.7)],
     // Missing a -> default left (+ln 3); missing b -> default right (0).
-    [null, null, 0.75, 0.625],
-    [Number.NaN, Number.NaN, 0.75, 0.625],
+    [null, null, 0.7500000596046448, 0.625],
+    [Number.NaN, Number.NaN, 0.7500000596046448, 0.625],
   ])(
     'a=%s b=%s -> prob_raw %d, prob_calibrated %d',
     (a, b, raw, calibrated) => {
@@ -752,30 +915,80 @@ describe('predictTakeitScore', () => {
 
   it('scores non-numeric row values from untyped JSON as missing', () => {
     // Coerced, a = '20' would go right (-ln 3) and b = '-1' left (+ln 3):
-    // logit 0, prob 0.5. As missing, a goes left (+ln 3) and b right (0),
-    // the same 0.75 / 0.625 as an all-null row.
+    // margin 0, prob 0.5. As missing, a goes left (+ln 3) and b right (0),
+    // the same 0.7500000596046448 / 0.625 as an all-null row (see the table
+    // above).
     const bundle = makeBundle();
     const row = JSON.parse('{"a":"20","b":"-1"}') as Record<
       string,
       number | null | undefined
     >;
     const allNull = predictTakeitScore(bundle, [null, null]);
-    expect(allNull).toEqual({ prob_raw: 0.75, prob_calibrated: 0.625 });
+    expect(allNull).toEqual({
+      prob_raw: 0.7500000596046448,
+      prob_calibrated: 0.625,
+    });
     expect(predictTakeitScore(bundle, featuresFromRow(bundle, row))).toEqual(
       allNull,
     );
   });
 
   it('treats base_score as a probability and converts it to a logit', () => {
-    // logit(0.75) = ln 3, plus a 0-weight tree, gives sigmoid(ln 3) = 0.75.
-    // Adding 0.75 as a raw logit would give sigmoid(0.75) = 0.679 instead.
+    // base = -logf(1 / 0.75 - 1) = 1.0986121892929077 in float32 (XGBoost
+    // 3.4.1 gives the same margin for a model whose only leaf is 0), and
+    // sigmoid of it is 0.75. Adding 0.75 as a raw logit would give
+    // sigmoid(0.75) = 0.679 instead.
     const bundle = bundleWithModel('[7.5E-1]', [leaf(0)]);
+    expect(predictTakeitMargin(bundle, [1, 1])).toBe(1.0986121892929077);
     expect(predictTakeitScore(bundle, [1, 1]).prob_raw).toBe(0.75);
   });
 
-  it('saturates to exactly 0 or 1 for huge logits, never NaN', () => {
-    // sigmoid(1000) = 1 / (1 + e^-1000) = 1. sigmoid(-1000) uses the stable
-    // form e^-1000 / (1 + e^-1000) = 0. Calibration clips to the spline ends.
+  // XGBoost 3.4.1's sigmoid clamps its input at 88.7f, so every margin at or
+  // below about -88.7 gives the same subnormal, not the 0 a plain 1 / (1 + e^x)
+  // gives once e^x overflows float32. To regenerate these: load a trained
+  // model with one tree, set base_score to 0.5 (a base margin of 0) and both
+  // leaves of the tree to the margin, then predict_proba. Each margin below is
+  // a float32, so the margin equals the leaf; -88.7f is Math.fround(88.7).
+  it.each([
+    [-1000, 3.006635794144578e-39],
+    [-88.92089080810547, 3.006635794144578e-39],
+    [-Math.fround(88.7), 3.006635794144578e-39],
+    [-88.22089385986328, 4.8545911374806087e-39],
+    [-50.22089385986328, 1.546474966877347e-22],
+    // 999.77911376953125 is the float32 the spec writes as 999.7791137695312.
+    [999.77911376953125, 1],
+  ])('margin %d gives raw probability %d, as XGBoost does', (m, expected) => {
+    const bundle = bundleWithModel('0.5', [leaf(m)]);
+    expect(predictTakeitScore(bundle, [0, 0]).prob_raw).toBe(expected);
+  });
+
+  // Ordinary margins, where a float64 sigmoid rounded once to float32
+  // differs from XGBoost's float32 chain (exp rounded to float32, e + 1
+  // rounded, 1 / that rounded): raw 0.7685248255729675 against
+  // 0.7685247659683228 at 1.2, for instance. XGBoost 3.4.1 gives the first
+  // value on each (same one-tree model as above, base_score 0.5). The
+  // calibrated value is sklearn's transform of SPLINE at that raw value. A
+  // tenth is not a float32; the leaf is rounded to float32 first, as
+  // XGBoost's JSON loader does.
+  it.each([
+    [-0.6, 0.3543437123298645, 0.28151556849479675],
+    [0.7, 0.6681877374649048, 0.5840938687324524],
+    [1.2, 0.7685248255729675, 0.6342624425888062],
+    [2, 0.8807970285415649, 0.6903985142707825],
+  ])(
+    'margin %d gives raw %d and calibrated %d bit for bit',
+    (m, raw, calibrated) => {
+      expect(
+        predictTakeitScore(bundleWithModel('0.5', [leaf(m)]), [0, 0]),
+      ).toEqual({ prob_raw: raw, prob_calibrated: calibrated });
+    },
+  );
+
+  it('saturates the way XGBoost does, never NaN', () => {
+    // At +1000, e = exp(-1000) = 0 and the probability is 1 / (0 + 1) = 1. At
+    // -1000 the clamp keeps e finite (exp(88.7f), about 3.3e38), so the
+    // probability is 1 / 3.3e38, a float32 subnormal, not 0. Calibration clips
+    // to the spline ends.
     const high = predictTakeitScore(
       bundleWithModel('0.5', [leaf(1000)]),
       [0, 0],
@@ -785,7 +998,10 @@ describe('predictTakeitScore', () => {
       bundleWithModel('0.5', [leaf(-1000)]),
       [0, 0],
     );
-    expect(low).toEqual({ prob_raw: 0, prob_calibrated: 0.125 });
+    expect(low).toEqual({
+      prob_raw: 3.006635794144578e-39,
+      prob_calibrated: 0.125,
+    });
   });
 
   it('keeps both probabilities in [0, 1] across a grid of inputs', () => {
@@ -823,10 +1039,26 @@ describe('predictTakeitScore', () => {
     ['-0.25', 'base_score -0.25 out of (0, 1)'],
     // parseBaseScore reads empty brackets as 0; the range check catches it.
     ['[]', 'base_score 0 out of (0, 1)'],
+    // The range check runs on the float32 value: 0.99999999 is below 1 in
+    // float64 but float32 rounds it to 1, where the base would be infinite.
+    ['[0.99999999]', 'base_score 0.99999999 out of (0, 1)'],
+    // 1e-46 is below half the smallest float32 subnormal (about 1.4e-45), so
+    // float32 rounds it to 0.
+    ['1e-46', 'base_score 1e-46 out of (0, 1)'],
   ])('throws BundleSchemaError for base_score %j', (baseScore, message) => {
     expectBundleSchemaError(
       () => predictTakeitScore(bundleWithModel(baseScore, [leaf(0)]), [1, 1]),
       message,
+    );
+  });
+
+  it('throws BundleSchemaError when base_score gives no finite logit', () => {
+    // 1e-40 is a float32 subnormal, so it is in (0, 1), but 1 / 1e-40 is past
+    // the float32 maximum: the base comes out infinite. No real export can
+    // write this; it fails closed.
+    expectBundleSchemaError(
+      () => predictTakeitScore(bundleWithModel('1e-40', [leaf(0)]), [1, 1]),
+      'base_score 1e-40 gives no finite logit',
     );
   });
 
@@ -847,11 +1079,13 @@ describe('predictTakeitScore', () => {
       [{ ...leaf(0), split_conditions: [] }],
       'NaN',
     ],
-    // Finite leaves whose sum overflows float64.
-    ['leaves summing past +MAX_VALUE', [leaf(1e308), leaf(1e308)], 'Infinity'],
+    // Finite float32 leaves whose float32 sum overflows: 3e38 is below the
+    // float32 maximum (3.4028e38), 6e38 is above it. The float64 sum of the
+    // same leaves is finite, so a float64 sum would not throw.
+    ['leaves summing past +float32 max', [leaf(3e38), leaf(3e38)], 'Infinity'],
     [
-      'leaves summing past -MAX_VALUE',
-      [leaf(-1e308), leaf(-1e308)],
+      'leaves summing past -float32 max',
+      [leaf(-3e38), leaf(-3e38)],
       '-Infinity',
     ],
   ])(
