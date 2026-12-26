@@ -28,11 +28,12 @@
  *   prob_calibrated = sklearn's isotonic transform of prob_raw: clip to the
  *     first and last knot, then scipy interp1d's linear step.
  * The margin matches XGBoost's predict(output_margin=True) bit for bit on
- * every model checked (the parity test's fixtures assert it); a base score
- * whose logf XGBoost's runtime rounds differently can land one float32 step
- * off. The raw probability can differ from predict_proba by a float32 step or
- * two, because XGBoost calls the C runtime's expf and Math.exp, rounded to
- * float32, does not match it on a small share of inputs.
+ * every model checked (the margin cases in api/__tests__/takeit-score.test.ts
+ * were checked against XGBoost 3.4.1); a base score whose logf XGBoost's
+ * runtime rounds differently can land one float32 step off. The raw
+ * probability can differ from predict_proba by a float32 step or two, because
+ * XGBoost calls the C runtime's expf and Math.exp, rounded to float32, does
+ * not match it on a small share of inputs.
  *
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
  * every TS prediction must match the Python prediction on the fixture's

@@ -627,8 +627,11 @@ describe('applyIsotonic', () => {
     };
 
     it.each([
-      // x, expected. Inputs 0.16, 0.3 and 0.45 also tell apart a chain that
-      // rounds only its last step; the other two sit next to a knot.
+      // x, expected. A chain that rounds only its last step (everything else
+      // in float64) gives the same value as sklearn at x = 0.16 and at the two
+      // inputs next to a knot, and a different one at x = 0.3, 0.45 and 0.3778
+      // (0.4333333373069763, 0.29999998211860657 and 0.8249726891517639; the
+      // sklearn values are the ones pinned below).
       ['wide, near the low knot, x = 0.16', wide, 0.16, 0.27000001072883606],
       ['wide, one step off the low knot', wide, 0.100001, 0.20000116527080536],
       ['wide, one step off the top knot', wide, 0.699999, 0.8999987840652466],
@@ -709,8 +712,9 @@ describe('applyIsotonic', () => {
   });
 
   describe('NaN in gives NaN out, never a clipped or knot value', () => {
-    // The first two knots share an x. NaN used to fall through the clip
-    // checks and the search to that zero-width segment and return y[0].
+    // The first two knots share an x, so the first segment has zero width.
+    // NaN in gives NaN out on it too (this case passes without the NaN guard:
+    // the guard is pinned by the one-knot case and the shared-last-pair case).
     const sharedFirstX: IsotonicSpline = {
       x_thresholds: [0.25, 0.25, 1],
       y_thresholds: [0.125, 0.5, 0.75],
