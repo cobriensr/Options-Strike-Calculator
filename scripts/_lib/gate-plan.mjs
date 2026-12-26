@@ -155,6 +155,8 @@ export const AREA_PATTERNS = Object.freeze({
     'ml/src/pin_analysis.py',
     'uw-stream/src/futures_front_month.py',
     'ml/tests/fixtures/takeit_parity_fixture.json',
+    'ml/tests/fixtures/takeit_ci_parity_fixture.json',
+    'ml/tests/fixtures/takeit_ci_model.json',
     'ml/data/takeit/*',
     'ml/src/takeit/export_model.py',
     'ml/requirements.txt',
@@ -276,6 +278,19 @@ export const RULES = Object.freeze(
       why: 'takeit-score.parity.test.ts scores its rows, and takeit-parity-fixture-shape.test.ts checks their shape',
     },
     {
+      pattern: 'ml/tests/fixtures/takeit_ci_parity_fixture.json',
+      tests: ['api/__tests__/takeit-score.parity.test.ts'],
+      why: 'takeit-score.parity.test.ts scores its rows on the CI model',
+    },
+    {
+      pattern: 'ml/tests/fixtures/takeit_ci_model.json',
+      tests: [
+        'api/__tests__/takeit-model-sync.test.ts',
+        'api/__tests__/takeit-score.parity.test.ts',
+      ],
+      why: 'takeit-score.parity.test.ts scores this model, and takeit-model-sync.test.ts holds its xgboost release to the pin',
+    },
+    {
       pattern: 'ml/data/takeit/*',
       tests: ['api/__tests__/takeit-score.parity.test.ts'],
       why: 'takeit-score.parity.test.ts loads the bundle from this folder',
@@ -287,8 +302,11 @@ export const RULES = Object.freeze(
     },
     {
       pattern: 'ml/requirements.txt',
-      tests: ['api/__tests__/takeit-model-sync.test.ts'],
-      why: 'takeit-model-sync.test.ts reads the trainer xgboost pin from it',
+      tests: [
+        'api/__tests__/takeit-model-sync.test.ts',
+        'api/__tests__/takeit-score.parity.test.ts',
+      ],
+      why: 'takeit-model-sync.test.ts reads the trainer xgboost pin from it, and holds the CI model scored by takeit-score.parity.test.ts to that release',
     },
     {
       pattern: 'sidecar/src/takeit_bundles.py',

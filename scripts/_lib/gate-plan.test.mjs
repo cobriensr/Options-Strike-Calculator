@@ -56,6 +56,7 @@ const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
 const FOMC_TEST = 'api/__tests__/fomc-schedule.test.ts';
 const CALENDAR_PY = 'ml/src/options_features/calendar.py';
 const TAKEIT_SYNC_TEST = 'api/__tests__/takeit-model-sync.test.ts';
+const TAKEIT_PARITY_TEST = 'api/__tests__/takeit-score.parity.test.ts';
 const PLOT_PROMPTS_TEST = 'api/__tests__/plot-analysis-prompts.test.ts';
 const PIN_ANALYSIS_PY = 'ml/src/pin_analysis.py';
 const TAKEIT_FIXTURES = 'sidecar/tests/fixtures/takeit';
@@ -276,6 +277,8 @@ describe('classifyPath', () => {
     [PIN_ANALYSIS_PY, 'guarded'],
     ['uw-stream/src/futures_front_month.py', 'guarded'],
     ['ml/tests/fixtures/takeit_parity_fixture.json', 'guarded'],
+    ['ml/tests/fixtures/takeit_ci_parity_fixture.json', 'guarded'],
+    ['ml/tests/fixtures/takeit_ci_model.json', 'guarded'],
     ['ml/data/takeit/model.json', 'guarded'],
     ['ml/src/takeit/export_model.py', 'guarded'],
     ['ml/requirements.txt', 'guarded'],
@@ -526,12 +529,19 @@ describe('rulesFor', () => {
         'api/__tests__/takeit-score.parity.test.ts',
       ],
     ],
+    [['ml/tests/fixtures/takeit_ci_parity_fixture.json'], [TAKEIT_PARITY_TEST]],
+    [
+      ['ml/tests/fixtures/takeit_ci_model.json'],
+      [TAKEIT_SYNC_TEST, TAKEIT_PARITY_TEST],
+    ],
     [
       ['ml/data/takeit/model.json'],
       ['api/__tests__/takeit-score.parity.test.ts'],
     ],
     [['ml/src/takeit/export_model.py'], [TAKEIT_SYNC_TEST]],
-    [['ml/requirements.txt'], [TAKEIT_SYNC_TEST]],
+    // the sync test reads the pin, and the parity test scores the CI model that
+    // the pin's release wrote
+    [['ml/requirements.txt'], [TAKEIT_SYNC_TEST, TAKEIT_PARITY_TEST]],
     [['sidecar/src/takeit_bundles.py'], [TAKEIT_SYNC_TEST]],
     [['sidecar/requirements.txt'], [TAKEIT_SYNC_TEST]],
     [[`${TAKEIT_FIXTURES}/xgb-3.4.1_classifier.json`], [TAKEIT_SYNC_TEST]],
@@ -913,11 +923,31 @@ describe('buildPlan', () => {
     });
   });
 
-  it('plans a change to only ml/requirements.txt as guarded, not full, with the model-sync test', () => {
+  it('plans a change to only ml/requirements.txt as guarded, not full, with the model-sync and parity tests', () => {
     expect(planFor(['ml/requirements.txt'])).toMatchObject({
       full: false,
       areas: ['guarded'],
-      extraTests: [TAKEIT_SYNC_TEST],
+      extraTests: [TAKEIT_SYNC_TEST, TAKEIT_PARITY_TEST],
+      vitest: ['vitest'],
+    });
+  });
+
+  it('plans a change to only the CI parity model as guarded, with the sync and parity tests', () => {
+    expect(planFor(['ml/tests/fixtures/takeit_ci_model.json'])).toMatchObject({
+      full: false,
+      areas: ['guarded'],
+      extraTests: [TAKEIT_SYNC_TEST, TAKEIT_PARITY_TEST],
+      vitest: ['vitest'],
+    });
+  });
+
+  it('plans a change to only the CI parity fixture as guarded, with the parity test', () => {
+    expect(
+      planFor(['ml/tests/fixtures/takeit_ci_parity_fixture.json']),
+    ).toMatchObject({
+      full: false,
+      areas: ['guarded'],
+      extraTests: [TAKEIT_PARITY_TEST],
       vitest: ['vitest'],
     });
   });
