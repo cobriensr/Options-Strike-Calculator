@@ -187,7 +187,10 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //     10-20 pts" where every MEDIUM day was one with no 1DTE snapshot. A test
 //     reads the tier cutoffs, the no-snapshot default and the legend and stored
 //     keys in pin_analysis.py, since the sentence says nothing printed or stored
-//     splits the MEDIUM count;
+//     splits the MEDIUM count. SRC_PIN_SETTLEMENT also shows the line that makes
+//     MEDIUM the default for a day with no 1DTE snapshot and the three tier
+//     lines, as pin_analysis.py has them, in place of a comment that said only
+//     "MEDIUM: disagreement <= 20 pts"; a test reads those lines in both;
 //   - the pin_settlement description says which way the scatter's x-axis runs
 //     (2026-12-25, As run, step 3 of docs/superpowers/specs/
 //     2026-12-24-pin-composite-one-rule.md): x is the prox centroid minus the
@@ -660,10 +663,17 @@ const SRC_PIN_SETTLEMENT = `# Pin settlement plot generation:
                 label="Within +/-20 pts")
     ax.axvline(0, color="#666", linewidth=0.8, linestyle="--")
 
-    # Confidence tiers based on 0DTE-1DTE centroid disagreement:
-    #   HIGH: disagreement <= 10 pts
-    #   MEDIUM: disagreement <= 20 pts
-    #   LOW: disagreement > 20 pts
+    # Each day's confidence tier: MEDIUM unless the day has a 1DTE snapshot,
+    # then by the 0DTE-1DTE centroid disagreement:
+    conf = "MEDIUM"  # default when no 1DTE snapshot before the close
+    if disagree <= 10:
+        conf = "HIGH"
+    elif disagree <= 20:
+        conf = "MEDIUM"
+    else:
+        conf = "LOW"
+    # So MEDIUM is 10 < disagreement <= 20 pts, or a day with no 1DTE snapshot
+    # at 2:30 or 2:00 PM CT (the default)
 
     # Prox-weighted centroid formula:
     #   weight = |gamma| / distance_from_price^2

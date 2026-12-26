@@ -2630,6 +2630,64 @@ describe('plot-analysis-prompts.ts', () => {
       );
     });
 
+    // 2026-12-25: the excerpt's tier comment said "MEDIUM: disagreement <= 20
+    // pts" and left out the line that makes MEDIUM the default for a day with no
+    // 1DTE snapshot, so the 12-25 write-up read every MEDIUM day as a 10-20 pt
+    // gap. The excerpt now quotes that default and the three tier lines of the
+    // scatter's tier loop, as pin_analysis.py has them.
+    const PIN_SETTLEMENT_DEFAULT_LINE =
+      'conf = "MEDIUM"  # default when no 1DTE snapshot before the close';
+    const PIN_SETTLEMENT_TIER_LINES = [
+      'if disagree <= 10:',
+      'conf = "HIGH"',
+      'elif disagree <= 20:',
+      'conf = "MEDIUM"',
+      'else:',
+      'conf = "LOW"',
+    ];
+
+    /** The index of the first line of `text` that starts a run of `lines`, indentation aside; -1 when none. */
+    const runAt = (text: string, lines: string[]): number => {
+      const all = text.split('\n').map((l) => l.trim());
+      return all.findIndex((_, i) =>
+        lines.every((line, k) => all[i + k] === line),
+      );
+    };
+
+    it('the pin_settlement excerpt quotes the no-1DTE MEDIUM default, then the three tier lines, as pin_analysis.py has them', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const excerpt = tagText(plotBlock('pin_settlement'), 'source_code');
+
+      for (const [name, text] of [
+        ['pin_analysis.py', py],
+        ['excerpt', excerpt],
+      ] as const) {
+        expect(
+          runAt(text, [PIN_SETTLEMENT_DEFAULT_LINE]),
+          `${name}: default`,
+        ).toBeGreaterThan(-1);
+        expect(
+          runAt(text, PIN_SETTLEMENT_TIER_LINES),
+          `${name}: tier lines`,
+        ).toBeGreaterThan(-1);
+        expect(runAt(text, [PIN_SETTLEMENT_DEFAULT_LINE]), name).toBeLessThan(
+          runAt(text, PIN_SETTLEMENT_TIER_LINES),
+        );
+      }
+    });
+
+    it('the pin_settlement excerpt says MEDIUM is a 10-20 pt gap or no 1DTE snapshot at 2:30 or 2:00 PM CT, and no longer says "MEDIUM: disagreement <= 20 pts"', () => {
+      const excerpt = sourceText('pin_settlement');
+
+      expect(excerpt).toContain(
+        'So MEDIUM is 10 < disagreement <= 20 pts, or a day with no 1DTE snapshot at 2:30 or 2:00 PM CT (the default)',
+      );
+      expect(excerpt).not.toContain('MEDIUM: disagreement <= 20 pts');
+    });
+
     it('pin_composite guidance says equal printed values are equal at the printed precision only, in item (2)', () => {
       const g = guidance('pin_composite');
 
