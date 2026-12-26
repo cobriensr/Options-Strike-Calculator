@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 /**
  * Bring this checkout's node_modules in step with its package-lock.json, under
- * the machine-wide gate lock. After a push fast-forwards the main folder, the
- * post-push hook runs it there, so the shared install every worktree resolves
- * packages from never lags the lock. Design:
- * docs/superpowers/specs/deps-sync-2026-12-02.md ("Phase 2: sync the main
- * folder after a push"); the check it starts from is scripts/_lib/deps-sync.mjs.
+ * both machine-wide gate locks, the main lock and the small lane. After a push
+ * fast-forwards the main folder, the post-push hook runs it there, so the
+ * shared install every worktree resolves packages from never lags the lock.
+ * Design: docs/superpowers/specs/deps-sync-2026-12-02.md ("Phase 2: sync the
+ * main folder after a push"); the small lane:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3; the
+ * check it starts from is scripts/_lib/deps-sync.mjs.
  *
  *   node scripts/sync-deps.mjs                      check, and sync if stale
  *   node scripts/sync-deps.mjs --detach --log FILE  the same, in the background
  *   node scripts/sync-deps.mjs --install            internal: runGate's step
  *
  * `--install` is not for people and is not in the usage line. It runs the
- * install step alone and assumes the caller holds the gate lock, which a
+ * install step alone and assumes the caller holds both gate locks, which a
  * direct run does not: it would replace node_modules under a running gate.
  *
  * Never `npm run`: npm exports the user npmrc's `allow-scripts` into the
@@ -26,12 +28,20 @@
  *    shared folder. An absent one, or a real folder of tool caches, is not a
  *    link: `npm ci` creates or replaces it.
  * 2. Quick check (about 8 ms, no lock). In step: log `deps in sync`, exit 0.
- * 3. Take the gate lock, as holder `<root> (npm ci after a lockfile change)`.
- *    Gates in every worktree share the install, so none may run while it is
- *    replaced; they queue behind the holder and print its name.
- * 4. Run `--install` through the gate runner (gate-runner.mjs), so its 75 min
- *    hold cap, its hold-cap kill and the lock's release are the gate's
- *    own, and what waiting gates are told stays true. `--install`:
+ * 3. Take the main gate lock, then the small lane, each as holder `<root> (npm
+ *    ci after a lockfile change)` with the 75 min hold cap. Gates in every
+ *    worktree share the install, a small-lane gate's Vitest included, so none
+ *    may run while it is replaced; they queue behind the holder and print its
+ *    name. The order is the main lock, then the lane, and they go back the
+ *    other way round, the lane first. That cannot deadlock: a lane gate holds
+ *    only the lane while it runs, and gives the lane back before it ever
+ *    queues for the main lock, so nothing holds the lane while it waits for
+ *    the main lock. A lane that cannot be taken (the wait cap) gives the main
+ *    lock back before the failure is logged.
+ * 4. Run `--install` through the gate runner (gate-runner.mjs), holding both
+ *    as one lock, so its 75 min hold cap, its hold-cap kill and the release of
+ *    both are the gate's own, and what waiting gates are told stays true.
+ *    `--install`:
  *    - checks again (another sync may have run while this one waited);
  *    - removes the `.npm-ci-moved/` folders earlier syncs left (not when
  *      `.npm-ci-moved` is a link: it is logged and left alone);
@@ -67,8 +77,13 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDepsSync } from './_lib/deps-sync.mjs';
-import { acquireGateLock, gatePipeName } from './_lib/gate-lock.mjs';
-import { runGate } from './_lib/gate-runner.mjs';
+import {
+  HOLD_CAP_MS,
+  acquireGateLock,
+  gatePipeName,
+  lanePipeName,
+} from './_lib/gate-lock.mjs';
+import { jointLock, releaseLock, runGate } from './_lib/gate-runner.mjs';
 import { git, gitEnv } from './_lib/git-run.mjs';
 import { removeOldMoved, sweepInstall } from './_lib/npm-sweep.mjs';
 import { npmEnv, runShell, startDetached } from './_lib/sync-spawn.mjs';
@@ -338,7 +353,7 @@ async function sync(root) {
     return 0;
   }
   log(
-    'node_modules is out of step with package-lock.json; waiting for the gate lock, then running npm ci',
+    'node_modules is out of step with package-lock.json; waiting for the gate lock and the small lane, then running npm ci',
   );
   logLines(check.lines, { dropFix: true });
 
@@ -347,18 +362,50 @@ async function sync(root) {
     ['-C', root, 'rev-parse', '--git-common-dir'],
     gitEnv(),
   ).trim();
+  // Both names before either lock, so a name that cannot be made fails with
+  // nothing held.
+  const mainPipe = gatePipeName(commonDir, root);
+  const lanePipe = lanePipeName(commonDir, root);
+  // One holder on both pipes, with the cap the install runs under (runGate
+  // below), so a gate waiting on either is told who holds it and how long
+  // that can last.
+  const holder = {
+    worktree: `${root} (npm ci after a lockfile change)`,
+    holdCapMin: HOLD_CAP_MS / 60_000,
+  };
+  const onWait = ({ line }) => log(line);
   // Fails closed: a wait that hits the 120 min cap rejects, which `main` logs
-  // and turns into exit 1, and no npm runs without the lock.
-  const lock = await acquireGateLock({
-    pipeName: gatePipeName(commonDir, root),
-    holder: { worktree: `${root} (npm ci after a lockfile change)` },
-    onWait: ({ line }) => log(line),
-  });
-  // runGate releases the lock in a `finally`, whatever the install does.
+  // and turns into exit 1, and no npm runs without both locks.
+  //
+  // The main lock first, then the lane (spec, Design 3:
+  // docs/superpowers/specs/2026-12-23-gate-small-lane-design.md). No
+  // deadlock: a lane gate holds only the lane while it runs and gives it back
+  // before it ever queues for the main lock, so nothing holds the lane while
+  // it waits for the main lock. While this sync waits for the lane, every gate
+  // that needs the main lock queues behind it, which is the point: none may
+  // start on an install about to be replaced.
+  const main = await acquireGateLock({ pipeName: mainPipe, holder, onWait });
+  let lane;
+  try {
+    lane = await acquireGateLock({
+      pipeName: lanePipe,
+      holder,
+      onWait,
+      label: 'small lane',
+    });
+  } catch (err) {
+    // Given back here, not at the exit: the main lock must not stay held
+    // while the failure is logged and the process winds down.
+    await releaseLock(main);
+    throw err;
+  }
+  // runGate releases both in a `finally`, whatever the install does: the lane
+  // first, then the main lock, the reverse of the order they were taken in.
   const code = await runGate({
     stepsCmd: `${quote(process.execPath)} ${quote(SELF)} --install`,
     shell: true,
-    lock,
+    lock: jointLock([lane, main]),
+    holdCapMs: HOLD_CAP_MS,
   });
   if (code !== 0) log(`failed: the install step exited with code ${code}`);
   return code;

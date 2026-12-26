@@ -2,18 +2,21 @@
 
 /**
  * Tests for scripts/sync-deps.mjs: after a push fast-forwards the main folder,
- * bring its node_modules in step with package-lock.json under the machine-wide
- * gate lock. Design: docs/superpowers/specs/deps-sync-2026-12-02.md ("Phase 2:
- * sync the main folder after a push").
+ * bring its node_modules in step with package-lock.json under both of the
+ * machine-wide gate locks, the main lock and the small lane. Design:
+ * docs/superpowers/specs/deps-sync-2026-12-02.md ("Phase 2: sync the main
+ * folder after a push"); the small lane:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3.
  *
  * The script takes its root from its own path, so each case copies it and the
  * modules it imports into a fixture checkout under the OS temp dir (a real
- * `git init`, so the lock name comes from the fixture's git directory and is
- * not the real gate's: the gate running this test holds that one). The
+ * `git init`, so the lock names come from the fixture's git directory and are
+ * not the real gate's: the gate running this test holds one of those). The
  * fixture's `npm` is a fake first on PATH (`npm.cmd` on Windows, `npm` on
- * Linux) that records how it was called, who held the gate lock at the time,
- * and either writes the install the lock asks for, fails with EPERM while a
- * named file is still in node_modules, or fails some other way.
+ * Linux) that records how it was called, who held the gate lock and the small
+ * lane at the time, and either writes the install the lock asks for, fails
+ * with EPERM while a named file is still in node_modules, or fails some other
+ * way.
  *
  * What a test box cannot do is hold a file open so that it cannot be
  * deleted: Node on Windows opens files so they can still be deleted, and
@@ -41,11 +44,18 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkDepsSync } from './deps-sync.mjs';
-import { acquireGateLock, gatePipeName } from './gate-lock.mjs';
+import {
+  HOLD_CAP_MS,
+  WAIT_CAP_MS,
+  acquireGateLock,
+  gatePipeName,
+  lanePipeName,
+} from './gate-lock.mjs';
 import {
   cleanEnv,
   git,
@@ -83,6 +93,18 @@ const RUN_TIMEOUT = 30_000;
  * so without the full RUN_TIMEOUT.
  */
 const NO_WAIT_TIMEOUT = 15_000;
+
+/**
+ * What the wait cap is shortened to where a test makes the sync give up on the
+ * small lane. The cap clock starts when the sync queues for the lane, and the
+ * holder's line has to arrive and be read before it fires for the message to
+ * name the holder; on a machine other sessions are loading that can take
+ * seconds, so this is generous (as FAST_CAP_MS in review-gate.cli.test.mjs).
+ */
+const FAST_CAP_MS = 5_000;
+
+/** The main lock's hold cap in minutes: what sync-deps runs under on both pipes. */
+const MAIN_CAP_MIN = HOLD_CAP_MS / 60_000;
 
 const pkg = (version) => ({ version });
 
@@ -157,7 +179,8 @@ function copyWithImports(file, root, seen = new Set()) {
 // is read as an interpolation. Behaviour comes from the config file named in
 // FAKE_NPM_CONFIG:
 //   pipe     the gate lock's name: the fake reads who holds it, as a waiting
-//            gate would, and records it
+//            gate would, and records it (`holder`)
+//   lanePipe the small lane's name: the same (`laneHolder`)
 //   waitFor  a file the fake waits for (up to 30 s) before it acts
 //   fail     { code, text }: print text on stderr and exit with code
 //   held     paths below node_modules that npm cannot delete while they exist
@@ -183,10 +206,10 @@ const FAKE_NPM_SOURCE = [
   '  process.exit(99);',
   '}',
   "const modules = path.join(cwd, 'node_modules');",
-  'function readHolder() {',
+  'function readHolder(pipe) {',
   '  return new Promise((resolve) => {',
-  '    if (!config.pipe) { resolve(null); return; }',
-  '    const socket = net.connect(config.pipe);',
+  '    if (!pipe) { resolve(null); return; }',
+  '    const socket = net.connect(pipe);',
   "    let text = '';",
   '    const finish = (value) => { clearTimeout(timer); socket.destroy(); resolve(value); };',
   '    const timer = setTimeout(() => finish(null), 5000);',
@@ -198,8 +221,9 @@ const FAKE_NPM_SOURCE = [
   "    socket.on('error', () => finish(null));",
   '  });',
   '}',
-  'const holder = await readHolder();',
-  "appendFileSync(config.calls, JSON.stringify({ args: process.argv.slice(2), cwd, allowScripts: process.env.npm_config_allow_scripts ?? null, holder }) + '\\n');",
+  'const holder = await readHolder(config.pipe);',
+  'const laneHolder = await readHolder(config.lanePipe);',
+  "appendFileSync(config.calls, JSON.stringify({ args: process.argv.slice(2), cwd, allowScripts: process.env.npm_config_allow_scripts ?? null, holder, laneHolder }) + '\\n');",
   'if (config.waitFor) {',
   '  const until = Date.now() + 30000;',
   '  while (!existsSync(config.waitFor) && Date.now() < until) await new Promise((r) => setTimeout(r, 25));',
@@ -343,11 +367,11 @@ function fixture({
   writeLock(root, lock);
   if (installed) writeRecord(root, installed);
   copyWithImports(SCRIPT, root);
-  const pipe = repo
-    ? gatePipeName(git(root, 'rev-parse', '--git-common-dir'), root)
-    : '';
-  const npm = installFakeNpm({ pipe, record, ...fake });
-  return { root, pipe, ...npm };
+  const commonDir = repo ? git(root, 'rev-parse', '--git-common-dir') : '';
+  const pipe = repo ? gatePipeName(commonDir, root) : '';
+  const lanePipe = repo ? lanePipeName(commonDir, root) : '';
+  const npm = installFakeNpm({ pipe, lanePipe, record, ...fake });
+  return { root, pipe, lanePipe, ...npm };
 }
 
 const pathKey =
@@ -356,20 +380,29 @@ const pathKey =
 
 /**
  * Start the fixture's script in `cwd`. Resolves (`done`) with the exit code and
- * what it printed; `output()` is what it has printed so far. Killed, and
- * rejected, after `timeoutMs`. `faults` ({ unlink, rm, readdir }, see
- * FS_FAULTS_SOURCE) makes the install step's `unlinkSync`, `rmSync` and
- * `readdirSync` fail for the paths named. `env` is added to the script's
- * environment, and so to the fake npm's.
+ * what it printed; `output()` is what it has printed so far, and `child` is the
+ * script's process. Killed, and rejected, after `timeoutMs`. `faults` ({
+ * unlink, rm, readdir }, see FS_FAULTS_SOURCE) makes the install step's
+ * `unlinkSync`, `rmSync` and `readdirSync` fail for the paths named. `env` is
+ * added to the script's environment, and so to the fake npm's. `nodeArgs` (a
+ * `--require` preload) go before the script on its own command line, so the
+ * `--install` child it starts does not get them, as it would through
+ * NODE_OPTIONS.
  */
 function startSync(
   fx,
   args = [],
-  { cwd = fx.root, timeoutMs = RUN_TIMEOUT, faults = null, env = {} } = {},
+  {
+    cwd = fx.root,
+    timeoutMs = RUN_TIMEOUT,
+    faults = null,
+    env = {},
+    nodeArgs = [],
+  } = {},
 ) {
   const child = realSpawn(
     process.execPath,
-    [path.join(fx.root, 'scripts', 'sync-deps.mjs'), ...args],
+    [...nodeArgs, path.join(fx.root, 'scripts', 'sync-deps.mjs'), ...args],
     {
       cwd,
       env: cleanEnv({
@@ -413,7 +446,7 @@ function startSync(
       resolve({ code, stdout: out, stderr: err });
     });
   });
-  return { done, output: () => out + err };
+  return { child, done, output: () => out + err };
 }
 
 /** Run the fixture's script to the end. */
@@ -433,15 +466,25 @@ async function until(predicate, what, ms = 60_000) {
 /** The gate locks this file's tests hold, released after each test. */
 const heldLocks = [];
 
+/**
+ * What lets a lingering sync (`lingerPreload`) leave, run after each test
+ * whether it passed or failed, so no sync outlives its test.
+ */
+const lingerReleases = [];
+
 afterEach(async () => {
+  for (const release of lingerReleases.splice(0)) release();
   for (const lock of heldLocks.splice(0)) await lock.release();
   vi.mocked(spawn).mockClear();
 });
 
-/** Hold the fixture's gate lock from this process, as another gate would. */
-async function holdLock(fx) {
+/**
+ * Hold one of the fixture's locks from this process, as another gate would:
+ * the gate lock, or the small lane when `pipeName` is `fx.lanePipe`.
+ */
+async function holdLock(fx, pipeName = fx.pipe) {
   const lock = await acquireGateLock({
-    pipeName: fx.pipe,
+    pipeName,
     holder: { worktree: 'the test' },
     onWait: () => {},
   });
@@ -449,25 +492,104 @@ async function holdLock(fx) {
   return lock;
 }
 
-/** Fails unless the fixture's gate lock can be taken within a few seconds. */
-async function expectLockFree(fx) {
+/**
+ * Fails unless one of the fixture's locks (the gate lock unless `pipeName`
+ * says otherwise) can be taken within a few seconds.
+ */
+async function expectLockFree(fx, pipeName = fx.pipe) {
+  const what = pipeName === fx.lanePipe ? 'the small lane' : 'the gate lock';
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(
-      () =>
-        reject(new Error('the gate lock was still held 10 s after the run')),
+      () => reject(new Error(`${what} was still held 10 s after the run`)),
       10_000,
     );
   });
   const lock = await Promise.race([
     acquireGateLock({
-      pipeName: fx.pipe,
+      pipeName,
       holder: { worktree: 'the probe' },
       onWait: () => {},
     }),
     timeout,
   ]).finally(() => clearTimeout(timer));
   await lock.release();
+}
+
+/**
+ * The holder line of the lock named `pipeName`, parsed, as a waiting gate
+ * reads it; null when nobody answers within a few seconds.
+ */
+function readHolderLine(pipeName) {
+  return new Promise((resolve) => {
+    const socket = net.connect(pipeName);
+    let text = '';
+    const finish = (value) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), 5_000);
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      text += chunk;
+      const end = text.indexOf('\n');
+      if (end !== -1) finish(JSON.parse(text.slice(0, end)));
+    });
+    socket.on('error', () => finish(null));
+  });
+}
+
+/**
+ * A `--require` preload for the sync's own command line that keeps its process
+ * up after its work is done, until `release()` (or the end of the test): it
+ * turns `process.exit` into setting the exit code, and an interval holds the
+ * event loop open. So while it lingers, a lock it still holds is one its code
+ * never gave back; the OS would free it only at the exit. The same idea as
+ * `gatePreload`'s PRELOAD_LINGER_UNTIL in review-gate.plan.cli.test.mjs.
+ */
+function lingerPreload() {
+  const dir = makeTempDir('sync-deps-linger-');
+  const go = path.join(dir, 'go');
+  const preload = path.join(dir, 'linger.cjs');
+  writeFileSync(
+    preload,
+    [
+      "const fs = require('node:fs');",
+      `const go = ${JSON.stringify(go)};`,
+      'process.exit = (code) => {',
+      '  process.exitCode = code;',
+      '};',
+      'const waiting = setInterval(() => {',
+      '  if (fs.existsSync(go)) clearInterval(waiting);',
+      '}, 50);',
+    ].join('\n'),
+  );
+  const release = () => writeFileSync(go, 'go');
+  lingerReleases.push(release);
+  return { preload, release };
+}
+
+/**
+ * A `--require` preload for the sync's own command line that cuts the lock
+ * wait cap (WAIT_CAP_MS, 120 min) to FAST_CAP_MS, as the fail-closed test in
+ * review-gate.cli.test.mjs does. It changes nothing else, and only setTimeout
+ * calls of exactly the cap's length.
+ */
+function fastWaitCapPreload() {
+  const preload = path.join(
+    makeTempDir('sync-deps-fast-cap-'),
+    'fast-wait-cap.cjs',
+  );
+  writeFileSync(
+    preload,
+    [
+      'const realSetTimeout = globalThis.setTimeout;',
+      'globalThis.setTimeout = (fn, ms, ...rest) =>',
+      `  realSetTimeout(fn, ms === ${WAIT_CAP_MS} ? ${FAST_CAP_MS} : ms, ...rest);`,
+    ].join('\n'),
+  );
+  return preload;
 }
 
 /** A line the script logged: timestamped and prefixed, as the hook's are. */
@@ -723,6 +845,137 @@ describe('when node_modules is stale', () => {
     expect(fx.calls()).toHaveLength(1);
     expect(stdout).toMatch(logged('synced'));
   });
+});
+
+// Spec: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3.
+// A gate in the small lane loads Vitest from the same shared install, so the
+// sync holds the lane too: the main lock first, then the lane.
+describe('the small lane', () => {
+  it('runs npm ci with both the gate lock and the small lane held, under the same holder name', async () => {
+    const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
+
+    const { code, stdout } = await runSync(fx);
+
+    expect(code).toBe(0);
+    expect(stdout).toMatch(
+      logged(
+        'node_modules is out of step with package-lock.json; waiting for the gate lock and the small lane, then running npm ci',
+      ),
+    );
+    const [call] = fx.calls();
+    // One holder for both, under the main lock's 75 min cap: a gate waiting
+    // on either is told who it is and the cap that bounds its wait.
+    const holder = { worktree: HOLDER(fx.root), holdCapMin: MAIN_CAP_MIN };
+    expect(call.holder).toMatchObject(holder);
+    expect(call.laneHolder).toMatchObject(holder);
+    expect(Number.isInteger(call.holder.pid)).toBe(true);
+    expect(call.laneHolder.pid).toBe(call.holder.pid);
+  });
+
+  it('waits while another gate holds the small lane, saying so, and runs npm ci once it is released', async () => {
+    const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
+    const other = await holdLock(fx, fx.lanePipe);
+
+    const run = startSync(fx);
+    await until(
+      () =>
+        run
+          .output()
+          .includes(
+            'review-gate: waiting for the gate (small lane) in the test',
+          ),
+      'the sync to say it is waiting for the small lane',
+    );
+    expect(fx.calls()).toEqual([]);
+    // It took the gate lock first and keeps it while it waits: a full gate
+    // that queues now waits behind the sync, not behind the lane's holder.
+    expect(await readHolderLine(fx.pipe)).toMatchObject({
+      worktree: HOLDER(fx.root),
+      holdCapMin: MAIN_CAP_MIN,
+    });
+    await other.release();
+    const { code, stdout } = await run.done;
+
+    expect(code).toBe(0);
+    expect(stdout).toMatch(
+      logged('review-gate: waiting for the gate \\(small lane\\) in the test'),
+    );
+    expect(fx.calls()).toHaveLength(1);
+  });
+
+  it('gives up on the small lane after the wait cap, exits 1 and runs no npm', async () => {
+    const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
+    await holdLock(fx, fx.lanePipe);
+    const linger = lingerPreload();
+
+    const run = startSync(fx, [], {
+      nodeArgs: [
+        '--require',
+        fastWaitCapPreload(),
+        '--require',
+        linger.preload,
+      ],
+    });
+    // Read below; caught here too, so a failure before that line leaves no
+    // unhandled rejection when the run times out still lingering.
+    run.done.catch(() => {});
+    await until(
+      () => run.output().includes('failed: review-gate: gave up after waiting'),
+      'the sync to give up on the small lane',
+    );
+
+    expect(run.output()).toMatch(
+      logged(
+        `failed: review-gate: gave up after waiting ${WAIT_CAP_MS / 60_000} min for the gate \\(small lane\\) in the test`,
+      ),
+    );
+    // The gate lock it took first went back in code when the lane gave up:
+    // the sync is still up, so the OS has not freed it.
+    await expectLockFree(fx);
+    expect(run.child.exitCode).toBeNull();
+    linger.release();
+    const { code } = await run.done;
+
+    expect(code).toBe(1);
+    expect(fx.calls()).toEqual([]);
+  });
+
+  it.each([
+    ['passes', {}, 0, 'synced, 2 packages changed'],
+    [
+      'fails',
+      { fail: { code: 1, text: 'npm error code E404' } },
+      1,
+      'failed: the install step exited with code 1',
+    ],
+  ])(
+    'gives back both the gate lock and the small lane when the install %s, while its process is still up',
+    async (_what, fake, expected, last) => {
+      const fx = fixture({ lock: LOCK_B, installed: LOCK_A, fake });
+      const linger = lingerPreload();
+
+      const run = startSync(fx, [], {
+        nodeArgs: ['--require', linger.preload],
+      });
+      // Read below; caught here too, as in the wait-cap case above.
+      run.done.catch(() => {});
+      await until(() => logged(last).test(run.output()), 'the install to end');
+
+      // Both were held while npm ran, and both are free now, while the sync
+      // lingers: only a release in code does that.
+      expect(fx.calls()).toHaveLength(1);
+      expect(fx.calls()[0].laneHolder).toMatchObject({
+        worktree: HOLDER(fx.root),
+      });
+      await expectLockFree(fx);
+      await expectLockFree(fx, fx.lanePipe);
+      expect(run.child.exitCode).toBeNull();
+      linger.release();
+      const { code } = await run.done;
+
+      expect(code).toBe(expected);
+    },
+  );
 });
 
 describe('when npm ci fails on files that are held open', () => {

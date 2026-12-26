@@ -2,11 +2,15 @@
 
 /**
  * Tests for the gate runner (gate-runner.mjs): it runs the review chain while
- * holding the machine-wide gate lock, passes the chain's exit code through,
- * kills the chain's own processes at the hold cap, and always releases the
- * lock. Spec: docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and
- * 7, and docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md (the
- * Windows kill: only processes whose start time fits the chain).
+ * holding a gate lock, passes the chain's exit code through, kills the chain's
+ * own processes at the hold cap its caller gives, hands the chain the
+ * environment its caller adds, and always releases the lock; and `jointLock`,
+ * one lock that frees several in order. Spec:
+ * docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and 7,
+ * docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md (the Windows kill:
+ * only processes whose start time fits the chain), and
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3 to 5
+ * (the cap and environment per call, and the joint lock sync-deps hands over).
  *
  * Two kinds of test. The ones with a real chain (a real shell running real
  * node children) show what the runner does on this machine: exit codes, the
@@ -26,11 +30,12 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HOLD_CAP_MS } from './gate-lock.mjs';
+import { HOLD_CAP_MS, SMALL_HOLD_CAP_MS } from './gate-lock.mjs';
 import {
   KILL_WAIT_MS,
   chainProcesses,
   deepestCommand,
+  jointLock,
   runGate,
 } from './gate-runner.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
@@ -54,6 +59,9 @@ const WAIT_DEADLINE_MS = 15_000;
 
 /** What a real chain's own script does at the latest, whatever the test did. */
 const CHAIN_BACKSTOP_MS = 120_000;
+
+/** A hint the cap line ends with, as a lane's runGate call gives one. */
+const CAP_HINT = 'A test hint: report to the owner.';
 
 const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
@@ -193,12 +201,15 @@ const winLine = (pid, ppid, created, cmd) =>
 
 /**
  * Run the fake chain on Windows to the hold cap and through the kill, with
- * the given listing and `process.kill`. Resolves with what the test looks at.
+ * the given listing and `process.kill`, under the cap and hint given (the main
+ * lock's cap and no hint by default). Resolves with what the test looks at.
  */
 async function hitWindowsCap({
   list = '',
   listFails = false,
   kill: killImplementation = () => true,
+  holdCapMs = HOLD_CAP_MS,
+  capHint,
 }) {
   pretendPlatform('win32');
   vi.useFakeTimers(FAKE_TIMERS);
@@ -211,8 +222,10 @@ async function hitWindowsCap({
     stepsCmd: 'x',
     shell: 'C:\\bash.exe',
     lock: fakeLock(),
+    holdCapMs,
+    capHint,
   });
-  vi.advanceTimersByTime(HOLD_CAP_MS);
+  vi.advanceTimersByTime(holdCapMs);
   await waitFor(
     () => kill.mock.calls.length + child.kill.mock.calls.length > 0,
     'the kill',
@@ -290,7 +303,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const { child } = fakeChain();
     const lock = fakeLock();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: HOLD_CAP_MS,
+    });
     child.emit('exit', null, 'SIGKILL');
 
     expect(await run).toBe(1);
@@ -311,20 +329,148 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
         stepsCmd: 'echo hi',
         shell: '/bin/sh',
         lock: fakeLock(),
+        holdCapMs: HOLD_CAP_MS,
       });
       child.emit('exit', 0, null);
       await run;
 
-      // Exactly these options: no env (so process.env is inherited), the
-      // group leader only where the chain is killed as a group, and no console
-      // window: started from a detached process (the post-push sync), a shell
-      // child would otherwise open a visible one for the whole run.
+      // Exactly these options: the runner's own environment with nothing
+      // added (no `env` was given), the group leader only where the chain is
+      // killed as a group, and no console window: started from a detached
+      // process (the post-push sync), a shell child would otherwise open a
+      // visible one for the whole run.
       expect(spawn).toHaveBeenCalledWith('echo hi', {
         shell: '/bin/sh',
         stdio: 'inherit',
         detached,
         windowsHide: true,
+        env: { ...process.env },
       });
+    },
+  );
+
+  it('kills at the cap it is given', async () => {
+    pretendPlatform('linux');
+    vi.useFakeTimers(FAKE_TIMERS);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const tools = fakeTools({
+      list: [' 4242     1 bash -c x', ' 4243  4242 node hung-test.js'].join(
+        '\n',
+      ),
+    });
+    const { child } = fakeChain(4242);
+    const lock = fakeLock();
+
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: SMALL_HOLD_CAP_MS,
+      capHint: CAP_HINT,
+    });
+    // One millisecond short of the cap given, and a real tenth of a second for
+    // the cap's own (asynchronous) work to show if it had started: nothing.
+    vi.advanceTimersByTime(SMALL_HOLD_CAP_MS - 1);
+    await realSleep(100);
+    expect(kill).not.toHaveBeenCalled();
+    expect(tools.listings).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
+    child.emit('exit', 0, null);
+
+    expect(await run).toBe(1);
+    expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
+    const capLine = error.mock.calls
+      .map((call) => String(call[0]))
+      .find((text) => text.includes('hold cap'));
+    expect(
+      capLine.startsWith('review-gate: the chain hit the 5 min hold cap'),
+    ).toBe(true);
+    expect(capLine).toContain('Running at that moment: node hung-test.js.');
+    expect(capLine.endsWith(` ${CAP_HINT}`)).toBe(true);
+    expect(lock.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the chain the env it was given, on top of its own', async () => {
+    // Set in the runner's own environment too (a shell or a test run can
+    // leave it there): the value given wins.
+    vi.stubEnv('VITEST_MAX_WORKERS', '6');
+    const { child, spawn } = fakeChain();
+
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+      env: { VITEST_MAX_WORKERS: '1' },
+    });
+    child.emit('exit', 0, null);
+    await run;
+
+    const { env } = spawn.mock.calls[0][1];
+    expect(env.VITEST_MAX_WORKERS).toBe('1');
+    // The runner's own environment is still all there: PATH under whichever
+    // case the platform gives it (`Path` on Windows), and the rest too.
+    const pathKey = Object.keys(process.env).find(
+      (name) => name.toUpperCase() === 'PATH',
+    );
+    expect(pathKey).toBeDefined();
+    expect(env[pathKey]).toBe(process.env[pathKey]);
+    expect(env).toEqual({ ...process.env, VITEST_MAX_WORKERS: '1' });
+    // Given to the chain only: the runner's own environment is unchanged.
+    expect(process.env.VITEST_MAX_WORKERS).toBe('6');
+  });
+
+  it('runs as today with sync-deps arguments', async () => {
+    pretendPlatform('linux');
+    vi.useFakeTimers(FAKE_TIMERS);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process, 'kill').mockImplementation(() => true);
+    fakeTools({
+      list: [' 4242     1 bash -c x', ' 4243  4242 node install.js'].join('\n'),
+    });
+    const { child, spawn } = fakeChain(4242);
+
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: true,
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
+    vi.advanceTimersByTime(HOLD_CAP_MS);
+    await waitFor(() => error.mock.calls.length > 0, 'the cap line');
+    child.emit('exit', null, 'SIGKILL');
+
+    expect(await run).toBe(1);
+    expect(spawn.mock.calls[0][1].env).toEqual({ ...process.env });
+    // The 75 min cap, and nothing after what was running: no hint.
+    expect(error).toHaveBeenCalledWith(
+      'review-gate: the chain hit the 75 min hold cap and is being killed. Running at that moment: node install.js.',
+    );
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['zero', 0],
+    ['negative', -1],
+    ['NaN', Number.NaN],
+    ['infinite', Number.POSITIVE_INFINITY],
+    ['a string', String(HOLD_CAP_MS)],
+  ])(
+    'rejects a missing or bad holdCapMs before it spawns, and releases the lock: %s',
+    async (_what, holdCapMs) => {
+      const { spawn } = fakeChain();
+      const lock = fakeLock();
+      const before = signalListeners();
+
+      await expect(
+        runGate({ stepsCmd: 'x', shell: '/bin/sh', lock, holdCapMs }),
+      ).rejects.toThrow('runGate: holdCapMs must be a positive number of ms');
+
+      expect(spawn).not.toHaveBeenCalled();
+      expect(lock.release).toHaveBeenCalledTimes(1);
+      expectSignalListenersRestored(before);
     },
   );
 
@@ -335,7 +481,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const lock = fakeLock();
     const before = signalListeners();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: HOLD_CAP_MS,
+    });
     for (const signal of ['SIGINT', 'SIGTERM']) {
       ownListener(signal, before[signal])(signal);
       expect(kill).toHaveBeenLastCalledWith(-4242, signal);
@@ -359,7 +510,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const lock = fakeLock();
     const before = signalListeners();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: HOLD_CAP_MS,
+    });
     ownListener('SIGINT', before.SIGINT)('SIGINT');
     ownListener('SIGTERM', before.SIGTERM)('SIGTERM');
     await realSleep(20);
@@ -379,7 +535,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const { child } = fakeChain();
     const before = signalListeners();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     expect(() =>
       ownListener('SIGTERM', before.SIGTERM)('SIGTERM'),
     ).not.toThrow();
@@ -394,7 +555,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const lock = fakeLock();
     const before = signalListeners();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: HOLD_CAP_MS,
+    });
     child.emit(
       'error',
       Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }),
@@ -425,7 +591,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const { child } = fakeChain(4242);
     const lock = fakeLock();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: HOLD_CAP_MS,
+    });
     // One millisecond short of the cap, and a real tenth of a second for the
     // cap's own (asynchronous) work to show if it had started: nothing.
     vi.advanceTimersByTime(HOLD_CAP_MS - 1);
@@ -641,6 +812,28 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       },
     );
 
+    it('ends the cap line with the hint it is given, after what the kill left running', async () => {
+      const list = [
+        winLine(4242, 1, startedAt(10), 'bash.exe -c x'),
+        winLine(4243, 4242, startedAt(11), 'node.exe hung-test.js'),
+        winLine(4250, 4242, null, 'node.exe no-start-time'),
+      ].join('\n');
+
+      const { kill, capLine } = await hitWindowsCap({
+        list,
+        holdCapMs: SMALL_HOLD_CAP_MS,
+        capHint: CAP_HINT,
+      });
+
+      expect(killedPids(kill)).toEqual([4243, 4242]);
+      expect(capLine).toBe(
+        'review-gate: the chain hit the 5 min hold cap and is being killed. ' +
+          'Running at that moment: node.exe hung-test.js. ' +
+          '1 process under the chain had no start time and was left running. ' +
+          CAP_HINT,
+      );
+    });
+
     it('kills the shell, and says nothing is left over, when it has no children', async () => {
       const list = [
         winLine(4242, 1, startedAt(10), 'bash.exe -c x'),
@@ -700,7 +893,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     fakeTools({ listFails: true });
     const { child } = fakeChain(4242);
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     vi.advanceTimersByTime(HOLD_CAP_MS);
     await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
     child.emit('exit', null, 'SIGKILL');
@@ -732,11 +930,14 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       const lock = fakeLock();
 
       let settled = false;
-      const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock }).finally(
-        () => {
-          settled = true;
-        },
-      );
+      const run = runGate({
+        stepsCmd: 'x',
+        shell: '/bin/sh',
+        lock,
+        holdCapMs: HOLD_CAP_MS,
+      }).finally(() => {
+        settled = true;
+      });
       vi.advanceTimersByTime(HOLD_CAP_MS);
       await waitFor(
         () => kill.mock.calls.length + child.kill.mock.calls.length > 0,
@@ -768,7 +969,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     fakeTools({ list: '' });
     const { child } = fakeChain(4242);
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     vi.advanceTimersByTime(HOLD_CAP_MS);
     await waitFor(() => child.kill.mock.calls.length > 0, 'the fallback kill');
     child.emit('exit', null, 'SIGKILL');
@@ -786,7 +992,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const tools = fakeTools({ list: '' });
     const { child } = fakeChain(4242);
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     vi.advanceTimersByTime(HOLD_CAP_MS);
     await waitFor(() => child.kill.mock.calls.length > 0, 'the shell kill');
     child.emit('exit', null, 'SIGKILL');
@@ -805,11 +1016,14 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const before = signalListeners();
 
     let settled = false;
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock }).finally(
-      () => {
-        settled = true;
-      },
-    );
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock,
+      holdCapMs: HOLD_CAP_MS,
+    }).finally(() => {
+      settled = true;
+    });
     // A failed kill or a failed send: the chain is still running. Twice, so a
     // listener that only takes the first one shows (an unhandled 'error' on
     // an emitter with no listener throws).
@@ -834,7 +1048,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     fakeTools({ list: ' 4242     1 bash -c x\n 9999     1 unrelated' });
     const { child } = fakeChain(4242);
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     vi.advanceTimersByTime(HOLD_CAP_MS);
     await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
     child.emit('exit', null, 'SIGKILL');
@@ -853,7 +1072,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const tools = fakeTools();
     const { child } = fakeChain();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     child.emit('exit', 0, null);
     expect(await run).toBe(0);
     vi.advanceTimersByTime(2 * HOLD_CAP_MS);
@@ -871,7 +1095,12 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     fakeTools();
     const { child } = fakeChain();
 
-    const run = runGate({ stepsCmd: 'x', shell: '/bin/sh', lock: fakeLock() });
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
     vi.advanceTimersByTime(HOLD_CAP_MS);
     // The cap has fired and is looking at the process list; the chain finishes.
     child.emit('exit', 0, null);
@@ -895,7 +1124,12 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     async (code, stepsCmd) => {
       const lock = fakeLock();
 
-      const result = await runGate({ stepsCmd, shell: chainShell(), lock });
+      const result = await runGate({
+        stepsCmd,
+        shell: chainShell(),
+        lock,
+        holdCapMs: HOLD_CAP_MS,
+      });
 
       expect(result).toBe(code);
       expect(lock.release).toHaveBeenCalledTimes(1);
@@ -910,6 +1144,22 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       stepsCmd: 'test "$GATE_RUNNER_PROBE" = yes',
       shell: chainShell(),
       lock,
+      holdCapMs: HOLD_CAP_MS,
+    });
+
+    expect(result).toBe(0);
+  });
+
+  it('runs the chain with the env it was given on top of the one it was started with', async () => {
+    vi.stubEnv('GATE_RUNNER_PROBE', 'yes');
+
+    const result = await runGate({
+      stepsCmd:
+        'test "$GATE_RUNNER_PROBE" = yes && test "$GATE_RUNNER_GIVEN" = given',
+      shell: chainShell(),
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+      env: { GATE_RUNNER_GIVEN: 'given' },
     });
 
     expect(result).toBe(0);
@@ -922,7 +1172,12 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
 
     await soon(
       expect(
-        runGate({ stepsCmd: 'exit 0', shell: missing, lock }),
+        runGate({
+          stepsCmd: 'exit 0',
+          shell: missing,
+          lock,
+          holdCapMs: HOLD_CAP_MS,
+        }),
       ).rejects.toMatchObject({ code: 'ENOENT' }),
       'the spawn failure to reject the run',
       CHILD_TIMEOUT,
@@ -942,6 +1197,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       stepsCmd: 'exit 3',
       shell: chainShell(),
       lock,
+      holdCapMs: HOLD_CAP_MS,
     });
 
     expect(result).toBe(3);
@@ -996,6 +1252,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       stepsCmd: `node "${forBash(waiter)}" && echo never`,
       shell: chainShell(),
       lock,
+      holdCapMs: HOLD_CAP_MS,
     }).finally(() => {
       settled = true;
     });
@@ -1128,6 +1385,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       stepsCmd: `node "${forBash(outer)}" && echo never`,
       shell: chainShell(),
       lock,
+      holdCapMs: HOLD_CAP_MS,
     });
     await waitFor(
       () => {
@@ -1215,6 +1473,64 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       expect(lines.some((line) => line.startsWith('99999\t'))).toBe(false);
       // The System process has no command line: its line stays, the field empty.
       expect(lines).toContainEqual(expect.stringMatching(/^4\t0\t\d+\t$/));
+    },
+  );
+});
+
+describe('jointLock', () => {
+  /**
+   * A lock whose release records when it starts and when it is done, and is
+   * done only a real moment later, so a release that did not wait for the one
+   * before it shows in the order.
+   */
+  function recordingLock(name, events, fail = null) {
+    return {
+      release: vi.fn(() => {
+        events.push(`${name} start`);
+        if (fail === 'throw') throw new Error(`${name} pipe gone`);
+        return realSleep(20).then(() => {
+          events.push(`${name} done`);
+          if (fail === 'reject') throw new Error(`${name} pipe gone`);
+        });
+      }),
+    };
+  }
+
+  it('releases in the order given, each after the one before it is done', async () => {
+    const events = [];
+    const lane = recordingLock('lane', events);
+    const main = recordingLock('main', events);
+
+    await jointLock([lane, main]).release();
+
+    expect(events).toEqual([
+      'lane start',
+      'lane done',
+      'main start',
+      'main done',
+    ]);
+    expect(lane.release).toHaveBeenCalledTimes(1);
+    expect(main.release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['throws', 'throw'],
+    ['rejects', 'reject'],
+  ])(
+    'prints a first release that %s, still runs the second, and resolves',
+    async (_what, fail) => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const events = [];
+      const lane = recordingLock('lane', events, fail);
+      const main = recordingLock('main', events);
+
+      await expect(jointLock([lane, main]).release()).resolves.toBeUndefined();
+
+      expect(events.slice(-2)).toEqual(['main start', 'main done']);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error).toHaveBeenCalledWith(
+        'review-gate: could not release the gate lock: lane pipe gone',
+      );
     },
   );
 });

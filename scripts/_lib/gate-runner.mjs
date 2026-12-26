@@ -1,16 +1,18 @@
 /**
- * The gate runner: runs the review chain (the `review:steps` script) while
- * holding the machine-wide gate lock from gate-lock.mjs, and gives the lock
- * back however the chain ends. Spec: docs/superpowers/specs/gate-lock-2026-11-21.md,
- * Design 1, 6 and 7; the Windows kill: docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md.
+ * The gate runner: runs the review chain (the `review:steps` script, or the
+ * chain a plan builds) while holding a gate lock from gate-lock.mjs, and gives
+ * the lock back however the chain ends. Each caller gives the hold cap its lock
+ * runs under and any environment its chain needs on top of the runner's own.
+ * Spec: docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and 7; the
+ * Windows kill: docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md; the
+ * cap and environment per call, and `jointLock`:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3 to 5.
  *
- * Node builtins only (and gate-lock.mjs, which has none either):
- * .githooks/pre-commit loads scripts/review-gate.mjs in worktrees that have no
- * node_modules.
+ * Node builtins only: .githooks/pre-commit loads scripts/review-gate.mjs in
+ * worktrees that have no node_modules.
  */
 import childProcess from 'node:child_process';
 import path from 'node:path';
-import { HOLD_CAP_MS } from './gate-lock.mjs';
 
 const MINUTE_MS = 60_000;
 
@@ -254,11 +256,13 @@ const hasCheckedSet = (stage) =>
   stage.listed && stage.walk.rootProblem === null;
 
 /**
- * The cap line: what was running, and what the kill could not reach. The same
- * line on every platform except where Windows can only stop the shell, or left
- * processes with no start time running; the rules are in the spec, Design 5.
+ * The cap line: the cap that was hit (`holdCapMs`), what was running, and what
+ * the kill could not reach, then the caller's `capHint`, if any, as the last
+ * words. The same line on every platform except where Windows can only stop
+ * the shell, or left processes with no start time running; the rules are in
+ * the spec, Design 5.
  */
-function capMessage(stage, platform) {
+function capMessage(stage, platform, holdCapMs, capHint) {
   const windows = platform === 'win32';
   let running;
   if (!stage.listed) {
@@ -270,7 +274,7 @@ function capMessage(stage, platform) {
     running = deepestCommand(stage.walk.descendants) ?? 'not known';
   }
   let line =
-    `review-gate: the chain hit the ${HOLD_CAP_MS / MINUTE_MS} min hold cap and is being killed. ` +
+    `review-gate: the chain hit the ${holdCapMs / MINUTE_MS} min hold cap and is being killed. ` +
     `Running at that moment: ${running}.`;
   const unchecked = stage.walk?.noStartTime ?? 0;
   if (unchecked === 1) {
@@ -279,6 +283,7 @@ function capMessage(stage, platform) {
   } else if (unchecked > 1) {
     line += ` ${unchecked} processes under the chain had no start time and were left running.`;
   }
+  if (capHint !== '') line += ` ${capHint}`;
   return line;
 }
 
@@ -353,12 +358,40 @@ export async function releaseLock(lock) {
 }
 
 /**
- * Spawn the chain and resolve with its exit code. The hold cap (HOLD_CAP_MS)
- * stops a hung chain: the runner names what was running, kills the chain's own
- * processes (killChain) and resolves 1. Rejects when the chain cannot be
- * spawned.
+ * One lock made of several, for a caller that holds more than one and hands
+ * `runGate` a single `{ release }`: sync-deps holds the small lane and the main
+ * lock while it replaces the shared install (spec:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3). Its
+ * `release` frees `locks` in the order given, each through `releaseLock` and
+ * each only after the one before it is done, so a release that fails is
+ * printed and the rest still run. It never rejects.
+ *
+ * @param {{ release: () => Promise<void> }[]} locks
+ * @returns {{ release: () => Promise<void> }}
  */
-function runChain({ stepsCmd, shell, platform, onSpawn }) {
+export function jointLock(locks) {
+  return {
+    async release() {
+      for (const lock of locks) await releaseLock(lock);
+    },
+  };
+}
+
+/**
+ * Spawn the chain, with the runner's environment plus `env`, and resolve with
+ * its exit code. The hold cap (`holdCapMs`) stops a hung chain: the runner
+ * names what was running, kills the chain's own processes (killChain) and
+ * resolves 1. Rejects when the chain cannot be spawned.
+ */
+function runChain({
+  stepsCmd,
+  shell,
+  platform,
+  holdCapMs,
+  env,
+  capHint,
+  onSpawn,
+}) {
   return new Promise((resolve, reject) => {
     // The command is this repo's own `review:steps` script, run through the
     // shell npm itself would use, exactly as `npm run` runs it. On Linux the
@@ -368,11 +401,14 @@ function runChain({ stepsCmd, shell, platform, onSpawn }) {
     // nothing changes there; one started from a detached process (the sync
     // after a push, scripts/sync-deps.mjs) has none, and a shell child would
     // open a visible cmd.exe window for the whole run, which could be closed.
+    // env: the runner's own, so `npm_lifecycle_event` and PATH reach the
+    // chain, with what the caller adds on top (the small lane's worker cap).
     const child = childProcess.spawn(stepsCmd, {
       shell,
       stdio: 'inherit',
       detached: platform === 'linux',
       windowsHide: true,
+      env: { ...process.env, ...env },
     });
     onSpawn(child);
     let exited = false;
@@ -397,13 +433,13 @@ function runChain({ stepsCmd, shell, platform, onSpawn }) {
       // Armed before the kill, not after it: a chain that does not report its
       // exit must not keep the runner waiting.
       giveUpTimer = setTimeout(() => finish(1), KILL_WAIT_MS);
-      console.error(capMessage(stage, platform));
+      console.error(capMessage(stage, platform, holdCapMs, capHint));
       killChain(child, platform, stage);
     };
 
     capTimer = setTimeout(() => {
       void onCap();
-    }, HOLD_CAP_MS);
+    }, holdCapMs);
     child.on('error', (error) => {
       if (child.pid !== undefined) {
         // Raised after the chain started (a kill or a signal that failed): the
@@ -429,25 +465,34 @@ function runChain({ stepsCmd, shell, platform, onSpawn }) {
 }
 
 /**
- * Run the review chain `stepsCmd` under `shell` while holding the gate lock,
- * and resolve with the chain's exit code (1 when it died of a signal, or was
- * killed at the hold cap). The chain inherits stdio and the environment, so
- * `npm_lifecycle_event` stays `review` and `seal` keeps working.
+ * Run the review chain `stepsCmd` under `shell` while holding a gate lock, and
+ * resolve with the chain's exit code (1 when it died of a signal, or was
+ * killed at the hold cap). The chain inherits stdio and the runner's
+ * environment, so `npm_lifecycle_event` stays `review` and `seal` keeps
+ * working; `env` is added on top of it (the small lane's `VITEST_MAX_WORKERS`),
+ * for the chain only.
  *
  * `lock` is the `{ release }` handle `acquireGateLock` (gate-lock.mjs)
- * resolved to. The lock rules from there hold here, restated (R6): there is no
- * renew or TTL, because the OS ties the lock to the process, so a runner that
- * dies in any way frees it. The runner is called only with the lock already
- * held, and releases it in a `finally`: on pass, on fail, on a spawn failure
- * (which rejects) and at the hold cap. The hold cap (75 min) is what keeps a
- * hung chain from holding every other session's gate for ever. The worst case
- * of one hold is the cap plus about 20 s: up to 10 s to read the process list
- * (which feeds the cap message and, on Windows, the kill), then the kill,
- * which takes no time worth counting (each process is stopped by a direct
- * call), and the wait for the chain's exit, up to 10 s (KILL_WAIT_MS). That
- * is still well under the wait cap (120 min) a queued gate gives up at. A
- * chain that outlives the runner (a hard kill of the runner) is not stopped:
- * that is the known gap in the spec.
+ * resolved to, or a `jointLock` of several. The lock rules from there hold
+ * here, restated (R6): there is no renew or TTL, because the OS ties the lock
+ * to the process, so a runner that dies in any way frees it. The runner is
+ * called only with the lock already held, and releases it in a `finally`: on
+ * pass, on fail, on a spawn failure (which rejects), at the hold cap, and on a
+ * bad `holdCapMs` (which rejects before anything is spawned).
+ *
+ * `holdCapMs` is the hold cap of the lock the caller holds, and it is
+ * required: HOLD_CAP_MS (75 min) for the main lock and for sync-deps,
+ * SMALL_HOLD_CAP_MS (5 min) for the small lane. It is what keeps a hung chain
+ * from holding every other session's gate for ever, so anything but a
+ * positive finite number of ms rejects. The worst case of one hold is the cap
+ * plus about 20 s: up to 10 s to read the process list (which feeds the cap
+ * message and, on Windows, the kill), then the kill, which takes no time worth
+ * counting (each process is stopped by a direct call), and the wait for the
+ * chain's exit, up to 10 s (KILL_WAIT_MS). Even at the main lock's 75 min that
+ * is well under the wait cap (120 min) a queued gate gives up at. A chain that
+ * outlives the runner (a hard kill of the runner) is not stopped: that is the
+ * known gap in the spec. `capHint` is what the cap line ends with, when the
+ * caller has something to add to it.
  *
  * While the chain runs, SIGINT and SIGTERM do not end the runner. On Linux the
  * chain is a process group of its own, so the signal is forwarded to the group;
@@ -459,10 +504,20 @@ function runChain({ stepsCmd, shell, platform, onSpawn }) {
  *   stepsCmd: string,
  *   shell: string | true,
  *   lock: { release: () => Promise<void> },
+ *   holdCapMs: number,
+ *   env?: Record<string, string>,
+ *   capHint?: string,
  * }} options
  * @returns {Promise<number>}
  */
-export async function runGate({ stepsCmd, shell, lock }) {
+export async function runGate({
+  stepsCmd,
+  shell,
+  lock,
+  holdCapMs,
+  env = {},
+  capHint = '',
+}) {
   const { platform } = process;
   let chain = null;
   const forwarders = ['SIGINT', 'SIGTERM'].map((signal) => {
@@ -479,10 +534,20 @@ export async function runGate({ stepsCmd, shell, lock }) {
     return { signal, listener };
   });
   try {
+    // Inside the `try`, so a caller that passed no cap still gets its lock
+    // back: a chain with no cap could hold it for ever, so none is started.
+    if (!Number.isFinite(holdCapMs) || holdCapMs <= 0) {
+      throw new TypeError(
+        `runGate: holdCapMs must be a positive number of ms, not ${String(holdCapMs)}`,
+      );
+    }
     return await runChain({
       stepsCmd,
       shell,
       platform,
+      holdCapMs,
+      env,
+      capHint,
       onSpawn: (child) => {
         chain = child;
       },

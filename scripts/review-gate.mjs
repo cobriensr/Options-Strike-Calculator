@@ -52,6 +52,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { changedPaths } from './_lib/gate-changes.mjs';
 import {
+  HOLD_CAP_MS,
   acquireGateLock,
   gatePipeName,
   takeWorktreeLock,
@@ -257,6 +258,7 @@ async function runPlan(flags) {
         stepsCmd,
         shell: process.env.npm_config_script_shell || true,
         lock,
+        holdCapMs: HOLD_CAP_MS,
       });
     } finally {
       if (!handedOver) await releaseLock(lock);
