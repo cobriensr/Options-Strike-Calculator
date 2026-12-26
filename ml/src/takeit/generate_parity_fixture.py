@@ -283,7 +283,11 @@ def bundle_from_parts(model: Any, calibrator: Any, exported: dict) -> Bundle:
                 "(the scorer follows scipy's float32 interpolation, not np.interp)"
             )
     knots = np.asarray(exported["isotonic"]["x_thresholds"], dtype=np.float64)
-    if not np.allclose(knots, calibrator.X_thresholds_, rtol=1e-6, atol=0):
+    # The shapes first: `np.allclose` raises numpy's own error for two lists of
+    # different lengths, and broadcasts a one-element list against any length.
+    if knots.shape != calibrator.X_thresholds_.shape or not np.allclose(
+        knots, calibrator.X_thresholds_, rtol=1e-6, atol=0
+    ):
         raise ValueError(f"{alert_type}: the calibrator and the JSON disagree on knots")
     buckets = {c for c in feature_cols if c.startswith("ticker_bucket_")}
     wanted = {f"ticker_bucket_{t}" for t in exported["top_tickers"]}
@@ -931,7 +935,7 @@ def main() -> int:
     gaps = [gap for _, found in results.values() for gap in found]
     if gaps:
         print(
-            f"[parity-fixture] {len(gaps)} coverage gap(s), fixture written anyway: "
+            f"[parity-fixture] {len(gaps)} gap(s), fixture written anyway: "
             + "; ".join(gaps),
             file=sys.stderr,
         )

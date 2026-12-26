@@ -269,12 +269,15 @@ def test_main_exits_1_and_writes_nothing_on_a_coverage_gap(
     gaps = [
         "lottery: no row sends a missing value right at a split",
         "lottery: only 3 of 40 risers have a row",
+        # A margin gap is counted with the coverage gaps.
+        "lottery: 3 of 200082 rows checked (pool and fixture): the scorer's margin "
+        "differs from XGBoost's",
     ]
     _stub_generate(monkeypatch, gaps)
     assert ci.main() == 1
     assert not out.exists()
     err = capsys.readouterr().err
-    assert "2 coverage gap(s)" in err
+    assert "3 gap(s)" in err
     assert "nothing written" in err
     for gap in gaps:
         assert gap in err

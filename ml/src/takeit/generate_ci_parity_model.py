@@ -220,7 +220,7 @@ def main() -> int:
     exported, block, gaps = generate()
     if gaps:
         print(
-            f"[ci-parity-model] {len(gaps)} coverage gap(s), nothing written: "
+            f"[ci-parity-model] {len(gaps)} gap(s), nothing written: "
             + "; ".join(gaps),
             file=sys.stderr,
         )

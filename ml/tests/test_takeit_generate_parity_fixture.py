@@ -19,6 +19,7 @@ tests never touch them. What they cover instead:
 """
 
 import copy
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -457,9 +458,15 @@ def test_the_scorer_raw_is_within_two_float32_steps_of_xgboost(
 
 
 def test_the_sigmoid_emulation_clamps_as_xgboost_does() -> None:
-    # XGBoost 3.4.1 gives these raw probabilities for margins of -1000 and 1000
-    # (measured 2026-12-26 on a zero-tree booster): the input of expf is clamped at
-    # 88.7f, so the low end is a float32 subnormal, not 0.
+    # XGBoost 3.4.1 gives these raw probabilities for margins of -1000 and 1000:
+    # the input of expf is clamped at 88.7f, so the low end is a float32 subnormal,
+    # not 0. Measured 2026-12-26 with
+    #   data = xgb.DMatrix(np.zeros((2, 1), dtype=np.float32), label=[0, 1],
+    #                      base_margin=np.array([-1000.0, 1000.0], dtype=np.float32))
+    #   booster = xgb.train({"objective": "binary:logistic", "tree_method": "hist"},
+    #                       data, num_boost_round=0)
+    #   booster.predict(data)   # float32: [3.006635794144578e-39, 1.0]
+    # A booster with no trees returns the sigmoid of the base margin as given.
     out = gen._ts_style_sigmoid(np.array([-1000.0, 1000.0], dtype=np.float32))
     assert out.dtype == np.float32
     assert out.tolist() == [3.006635794144578e-39, 1.0]
@@ -514,6 +521,65 @@ def test_steady_uses_the_new_drift_bound() -> None:
     )
     # Within 1.2e-7 of a steep segment is not steady; 2e-7 past its top edge is.
     assert steady.tolist() == [False, True, True, False, True]
+
+
+def _score_with_one_raw_step_off(bundle, rows, monkeypatch) -> tuple:
+    """`_score` on rows where the emulated raw is one float32 step off for row 1.
+
+    Returns `_score`'s two arrays, XGBoost's raw as `_score` sees it, and the emulated
+    raw as `_score` saw it. Row 1 is the only row made to differ on purpose.
+    """
+    real = gen._ts_style_raw
+    seen: list[np.ndarray] = []
+
+    def one_step_off(bundle, frame):
+        raw = real(bundle, frame).copy()
+        raw[1] = np.nextafter(raw[1], np.float32(np.inf))
+        seen.append(raw)
+        return raw
+
+    monkeypatch.setattr(gen, "_ts_style_raw", one_step_off)
+    raw, usable = gen._score(bundle, rows)
+    return raw, usable, seen[0]
+
+
+def test_a_row_on_a_steep_riser_is_usable_only_where_the_emulated_raw_matches(
+    tiny_run, tiny_X, monkeypatch
+) -> None:
+    # One segment over the whole probability range with a slope of 1000: 1000 * the
+    # drift bound is over the budget, so no row is steady and `agree` alone decides.
+    bundle = dataclasses.replace(
+        tiny_run[0],
+        slopes=np.array([1000.0]),
+        seg_left=np.array([0.0]),
+        seg_right=np.array([1.0]),
+    )
+    rows = tiny_X.to_numpy()[:50]
+    raw, usable, emulated = _score_with_one_raw_step_off(bundle, rows, monkeypatch)
+    xgb_raw = bundle.model.predict_proba(pd.DataFrame(rows, columns=tiny_X.columns))
+    assert raw.tolist() == xgb_raw[:, 1].astype(np.float64).tolist()
+    agree = emulated == xgb_raw[:, 1]
+    # The row made to differ is unusable, and most of the others agree.
+    assert not agree[1]
+    assert agree.sum() >= len(rows) - 2
+    assert usable.tolist() == agree.tolist()
+
+
+def test_a_row_off_every_steep_riser_is_usable_even_where_the_emulated_raw_differs(
+    tiny_run, tiny_X, monkeypatch
+) -> None:
+    # No segment is steep, so every row is steady whether the two raws agree or not.
+    bundle = dataclasses.replace(
+        tiny_run[0],
+        slopes=np.array([0.0]),
+        seg_left=np.array([0.0]),
+        seg_right=np.array([1.0]),
+    )
+    rows = tiny_X.to_numpy()[:50]
+    _, usable, emulated = _score_with_one_raw_step_off(bundle, rows, monkeypatch)
+    xgb_raw = bundle.model.predict_proba(pd.DataFrame(rows, columns=tiny_X.columns))
+    assert emulated[1] != xgb_raw[1, 1]
+    assert usable.all()
 
 
 def test_a_margin_mismatch_is_reported_as_one_gap(tiny_run, monkeypatch) -> None:
@@ -656,6 +722,42 @@ def test_knots_that_differ_from_the_calibrator_are_refused(tiny_parts) -> None:
         gen.bundle_from_parts(model, calibrator, bad)
 
 
+def _json_with_knots(exported: dict, knots: list[float]) -> dict:
+    return _changed(exported, isotonic={**exported["isotonic"], "x_thresholds": knots})
+
+
+@pytest.mark.parametrize("more", [True, False], ids=["one knot more", "one knot fewer"])
+def test_a_knot_list_of_another_length_is_refused_as_a_knot_mismatch(
+    tiny_parts, more: bool
+) -> None:
+    # `np.allclose` raises numpy's own broadcast error for two lists that differ in
+    # length, so the length is compared first and gives the function's message.
+    model, calibrator, exported = tiny_parts
+    knots = list(exported["isotonic"]["x_thresholds"])
+    changed = [*knots, knots[-1] + 0.01] if more else knots[:-1]
+    assert len(changed) != len(calibrator.X_thresholds_)
+    with pytest.raises(
+        ValueError, match="the calibrator and the JSON disagree on knots"
+    ):
+        gen.bundle_from_parts(model, calibrator, _json_with_knots(exported, changed))
+
+
+def test_one_knot_is_not_broadcast_against_a_calibrator_of_equal_knots(
+    tiny_parts,
+) -> None:
+    # `np.allclose` broadcasts a one-element list against any length, so a single
+    # knot would pass for a calibrator whose knots are all the same value.
+    model, _, exported = tiny_parts
+    same = SimpleNamespace(
+        X_thresholds_=np.full(4, 0.5, dtype=np.float32),
+        y_thresholds_=np.linspace(0.0, 1.0, 4, dtype=np.float32),
+    )
+    with pytest.raises(
+        ValueError, match="the calibrator and the JSON disagree on knots"
+    ):
+        gen.bundle_from_parts(model, same, _json_with_knots(exported, [0.5]))
+
+
 def _calibrator_with(
     calibrator: IsotonicRegression, **thresholds
 ) -> IsotonicRegression:
@@ -793,7 +895,7 @@ def test_main_exits_0_and_writes_the_fixture_when_there_are_no_gaps(
     assert gen.main() == 0
     written = json.loads((tmp_path / "takeit_parity_fixture.json").read_text())
     assert set(written) == {"lottery", "silentboom"}
-    assert "coverage gap" not in capsys.readouterr().err
+    assert "gap(s)" not in capsys.readouterr().err
 
 
 def test_main_prints_only_what_a_cp1252_console_can_show(
@@ -824,14 +926,24 @@ def test_main_gives_each_alert_type_its_own_null_groups_and_seed(
     ]
 
 
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "silentboom: no row below",
+        # A margin gap is a gap too, though it is not a coverage miss.
+        "silentboom: 3 of 200082 rows checked (pool and fixture): the scorer's "
+        "margin differs from XGBoost's",
+    ],
+    ids=["coverage", "margin"],
+)
 def test_main_still_writes_the_fixture_but_exits_1_on_a_gap(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, gap: str
 ) -> None:
     monkeypatch.setattr(gen, "FIXTURE_DIR", tmp_path)
-    _stub_generation(monkeypatch, {"silentboom": ["silentboom: no row below"]})
+    _stub_generation(monkeypatch, {"silentboom": [gap]})
     assert gen.main() == 1
     assert (tmp_path / "takeit_parity_fixture.json").exists()
     err = capsys.readouterr().err
-    assert "1 coverage gap(s)" in err
-    assert "silentboom: no row below" in err
+    assert "1 gap(s)" in err
+    assert gap in err
     assert "lottery:" not in err
