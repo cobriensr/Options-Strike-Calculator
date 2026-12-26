@@ -698,16 +698,30 @@ describe('analyze system prompt — Periscope rules run on UW data only (D1 revi
     // missed settlement by 10.4 pts on average against 10.2 for the 0DTE one
     // (125 days). The 1DTE profile reads structure beyond 15 pts from ATM; it
     // is not a settlement anchor and does not move the BWB sweet spot.
+    const TRANSITION_HEAD = 'LATE-SESSION 1DTE TRANSITION:';
+    const TRANSITION_PARAGRAPH =
+      "LATE-SESSION 1DTE TRANSITION: After 2:00 PM ET (1:00 PM CT), the trader switches Periscope to show 1DTE (next-day) expiry instead of 0DTE. By this time, 0DTE gamma has collapsed to within 10-15 pts of ATM and no longer governs structural walls further out; the 1DTE profile, with time value across the full strike range, is the better read of structural support/resistance beyond 15 pts from ATM. It is not a better settlement anchor: in the last snapshot before the close (2:30 PM CT, or 2:00 PM CT on a day without one), the 1DTE prox centroid missed settlement by 10.4 pts on average against 10.2 for the 0DTE one over 125 days, so the BWB sweet spot stays on the 0DTE centroid. When afternoon Periscope images are provided, treat them as 1DTE data — the walls shown are tomorrow's expiry, not today's.";
+
     it('states the approved paragraph word for word, as one line', () => {
-      expect(lineStartingWith('LATE-SESSION 1DTE TRANSITION:')).toBe(
-        "LATE-SESSION 1DTE TRANSITION: After 2:00 PM ET (1:00 PM CT), the trader switches Periscope to show 1DTE (next-day) expiry instead of 0DTE. By this time, 0DTE gamma has collapsed to within 10-15 pts of ATM and no longer governs structural walls further out; the 1DTE profile, with time value across the full strike range, is the better read of structural support/resistance beyond 15 pts from ATM. It is not a better settlement anchor: in the last snapshot before the close (2:30 PM CT, or 2:00 PM CT on a day without one), the 1DTE prox centroid missed settlement by 10.4 pts on average against 10.2 for the 0DTE one over 125 days, so the BWB sweet spot stays on the 0DTE centroid. When afternoon Periscope images are provided, treat them as 1DTE data — the walls shown are tomorrow's expiry, not today's.",
+      expect(lineStartingWith(TRANSITION_HEAD)).toBe(TRANSITION_PARAGRAPH);
+    });
+
+    // lineStartingWith finds the first such line, so a second one (an old
+    // paragraph left beside the new, or the paragraph pasted twice) would go
+    // unseen without this count.
+    it('has exactly one prompt line that starts with the transition heading', () => {
+      const lines = PROMPT.split('\n').filter((l) =>
+        l.startsWith(TRANSITION_HEAD),
       );
+
+      expect(lines).toHaveLength(1);
     });
 
     it.each(MODES)(
-      'keeps the old "dominant force" claim out of the cached %s system text',
+      'keeps the approved paragraph in, and the old "dominant force" claim out of, the cached %s system text',
       (mode) => {
         const text = stableSystemText(mode);
+        expect(text).toContain(TRANSITION_PARAGRAPH);
         expect(text).not.toContain('dominant force for settlement mechanics');
         expect(text).not.toContain('broken wing butterfly targeting');
       },
