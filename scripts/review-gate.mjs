@@ -193,12 +193,13 @@ function sealWithoutChain({ plan, line }) {
  * the 120 min wait cap among them) included, throws, so the chain never runs
  * without both.
  *
- * 0. The worktree pipe is taken first, before anything is planned, read or
- *    written. When another gate in this worktree holds it, running or still
- *    queued, the run is refused at once (`takeWorktreeLock`), having touched
- *    none of that gate's marker, plan record, `coverage/` or `.cache/`. The
- *    order is the worktree pipe, then the gate lock, never the other way, so
- *    two gates cannot each hold one and wait for the other.
+ * 0. The worktree pipe is taken first, before anything is planned or
+ *    written; only the `review:steps` read and the three `git rev-parse`
+ *    calls come first. When another gate in this worktree holds it, running
+ *    or still queued, the run is refused at once (`takeWorktreeLock`), having
+ *    touched none of that gate's marker, plan record, `coverage/` or
+ *    `.cache/`. The order is the worktree pipe, then the gate lock, never the
+ *    other way, so two gates cannot each hold one and wait for the other.
  * 1. The plan is made next, with no gate lock: a plan with nothing to check
  *    seals at once and never waits behind another gate.
  * 2. Otherwise the lock is taken, and the plan is made again, since a wait of
