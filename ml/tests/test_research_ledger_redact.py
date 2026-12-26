@@ -899,11 +899,13 @@ def test_a_password_with_an_at_sign_does_not_move_the_host(monkeypatch):
 HOST_A = "h1.example.test"
 HOST_B = "h2.example.test"
 IPV6 = "[2001:db8::1]"
+# Neither libpq nor SQLAlchemy ends a host at a `#`: it is part of the name they read.
+HASH_HOST = "db#x.example.test"
 
 # (url, the host libpq reads from it, the hosts of that which count: a name with a dot,
 # no IP address, 8 characters or more). libpq's reading is what
 # `psycopg2.extensions.parse_dsn` returns (the oracle test below); a password that
-# holds an `@` or a URL that ends in a `#` leaves the host counted inside libpq's.
+# holds an `@` leaves the host counted inside libpq's (`pw-7q2@host`).
 LIBPQ_URLS = [
     pytest.param(
         f"postgresql://owner:made-up?pw-7q2@{DB_HOST}/db",
@@ -986,8 +988,50 @@ LIBPQ_URLS = [
     pytest.param(
         f"postgresql://owner:made-up-pw@{DB_HOST}#frag",
         f"{DB_HOST}#frag",
-        [DB_HOST],
+        [f"{DB_HOST}#frag"],
         id="a fragment and no path",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HASH_HOST}/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the host",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HASH_HOST}:5432/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the host, with a port",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HASH_HOST}?sslmode=require",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the host, a query and no path",
+    ),
+    pytest.param(
+        f"postgresql://{HASH_HOST}/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the host, no user",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up#pw-7q2@{HASH_HOST}/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the password and in the host",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HOST_A}#x,{HOST_B}/db",
+        f"{HOST_A}#x,{HOST_B}",
+        [f"{HOST_A}#x", HOST_B],
+        id="# in the first of two hosts",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{DB_HOST}/db?host=other#x.example.test",
+        "other#x.example.test",
+        ["other#x.example.test"],
+        id="# in the host of the query",
     ),
 ]
 
@@ -1043,6 +1087,24 @@ SQLALCHEMY_URLS = [
         [DB_HOST],
         id="@ in the password",
     ),
+    pytest.param(
+        f"postgresql://owner:made-up-pw@{HASH_HOST}/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the host",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up/pw-7q2@{HASH_HOST}/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="/ in the password and # in the host",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up#pw-7q2@{HASH_HOST}/db",
+        HASH_HOST,
+        [HASH_HOST],
+        id="# in the password and in the host",
+    ),
 ]
 
 
@@ -1067,6 +1129,30 @@ def test_a_host_in_the_query_is_redacted_beside_the_one_before_it():
     url = f"postgresql://owner:made-up-pw@{DB_HOST}/db?host={HOST_A},{HOST_B}"
 
     assert hosts_of(url) == sorted([DB_HOST, HOST_A, HOST_B])
+
+
+def test_a_host_with_a_hash_is_redacted_whole_from_an_error(monkeypatch):
+    # Both drivers read `db#x.example.test` as the host (the two tables above), so
+    # an error names it whole; the part before the `#` alone is too short to count.
+    use_environment(
+        monkeypatch,
+        {"DATABASE_URL": f"postgresql://owner:made-up-pw@{HASH_HOST}/db"},
+    )
+
+    error = f'could not translate host name "{HASH_HOST}" to address'
+
+    assert (
+        redact.redact(error, redact.secret_values())
+        == 'could not translate host name "[redacted:DATABASE_URL]" to address'
+    )
+
+
+def test_a_host_before_a_hash_is_held_cut_there_and_whole():
+    # `urlsplit` ends the authority at the `#`; the drivers read it on. Redaction is by
+    # substring, so a name held both ways covers whichever one an error prints.
+    url = f"postgresql://owner:made-up-pw@{DB_HOST}#frag"
+
+    assert hosts_of(url) == sorted([DB_HOST, f"{DB_HOST}#frag"])
 
 
 def test_the_query_host_is_the_one_libpq_reads():
