@@ -31,15 +31,17 @@
  * every model checked: every fixture row's expected_margin in
  * ml/tests/fixtures/ is XGBoost's own, and the margin cases in
  * api/__tests__/takeit-score.test.ts were checked against XGBoost 3.4.1. A base
- * score whose logf XGBoost's runtime rounds differently starts the sum about
- * one float32 step of the base (about 6e-8) off. The float32 sum can carry that
- * error on, at up to a step of the largest partial sum, which on a margin that
- * ends near zero is many steps of the margin. Each base step of margin error
- * moves prob_raw by a float32 step or two (dp/dm = p(1 - p) is at most 0.25,
- * and the sigmoid's own float32 roundings add a step). The raw probability can
- * also differ from predict_proba by a float32 step or two with the margin
- * exact, because XGBoost calls the C runtime's expf and Math.exp, rounded to
- * float32, does not match it on a small share of inputs.
+ * score whose logf XGBoost's runtime rounds differently starts the sum one
+ * float32 step of the base off: about 6e-8 for a base between 0.5 and 1 in
+ * size, less for a smaller one, more for a larger. The float32 sum can carry
+ * that error on, at up to a step or two of the largest partial sum (a rounding
+ * tie can send the two sums in opposite directions), which on a margin that
+ * ends near zero is many steps of the margin. Each 6e-8 of margin error moves
+ * prob_raw by a float32 step or two (dp/dm = p(1 - p) is at most 0.25, and the
+ * sigmoid's own float32 roundings add a step). The raw probability can also
+ * differ from predict_proba by a float32 step or two with the margin exact,
+ * because XGBoost calls the C runtime's expf and Math.exp, rounded to float32,
+ * does not match it on a small share of inputs.
  *
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
  * on the fixture's synthetic rows every TS prediction must match the Python
@@ -271,8 +273,8 @@ export function walkTree(
  * different order, or float64 leaves, lands on a different float32 on many
  * rows. The result matches XGBoost's bit for bit on every model checked; a
  * base score whose logf XGBoost's runtime rounds differently starts the sum
- * about one float32 step of the base (about 6e-8) off, and the sum can carry
- * that on (see the file header).
+ * one float32 step of the base off (about 6e-8 for a base between 0.5 and 1 in
+ * size), and the sum can carry that on (see the file header).
  *
  * `features` is in `bundle.feature_cols` order. Missing or NaN entries are
  * routed via each tree's default_left bit.

@@ -50,7 +50,7 @@ import type {
   LotteryAlertRow,
   SilentBoomAlertRow,
 } from '../_lib/takeit-features.js';
-import { BundleSchemaError } from '../_lib/takeit-score.js';
+import { BundleSchemaError, assertBundleCompat } from '../_lib/takeit-score.js';
 import type { TakeitBundle } from '../_lib/takeit-score.js';
 
 const MANIFEST_URL = 'https://blob.example/latest.json';
@@ -280,9 +280,16 @@ describe('a bundle with split_conditions: [] that skipped load-time validation',
 });
 
 describe('a bundle whose calibration overflows float32', () => {
-  // The bundle passes the schema, so it loads; the scorer's own guard on the
-  // calibrated probability throws inside the per-row try/catch, which captures
-  // it and returns a null probability instead of a NaN takeit_prob.
+  // The bundle passes the schema, so it loads (the first test: the loader runs
+  // assertBundleCompat); the scorer's own guard on the calibrated probability
+  // throws inside the per-row try/catch, which captures it and returns a null
+  // probability instead of a NaN takeit_prob.
+  it('is a bundle the loader accepts', () => {
+    expect(() =>
+      assertBundleCompat(overflowingCalibrationBundle()),
+    ).not.toThrow();
+  });
+
   it.each([
     [
       'scoreLottery',
