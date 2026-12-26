@@ -2441,6 +2441,14 @@ describe('plot-analysis-prompts.ts', () => {
      * study was wired to the research ledger, which reads the same dict.
      * A call that passes anything else, or a name never assigned a dict
      * literal in that function, finds nothing and fails the expect.
+     *
+     * A named dict is the stored one only if nothing changes the name between
+     * the literal and the call, so a subscript or augmented assignment, a
+     * rebinding, `.update(` or `.setdefault(` there fails the expect and names
+     * the change. It does not read a change made inside another call that is
+     * handed the name. It fails instead of scanning the change's text for a
+     * tier figure, since a change like `findings.update(extra)` hides what it
+     * adds.
      */
     const storedPinFindings = (py: string): string => {
       const inline = /save_section_findings\(\s*"pin_analysis",\s*\{/.exec(py);
@@ -2464,11 +2472,20 @@ describe('plot-analysis-prompts.ts', () => {
           assignment != null &&
           !/\n(?:async def |def |class )/.test(before.slice(assignment.index))
         ) {
-          const dict = pyDictFrom(
-            py,
-            assignment.index + assignment[0].length - 1,
-          );
-          if (dict != null) return dict;
+          const open = assignment.index + assignment[0].length - 1;
+          const dict = pyDictFrom(py, open);
+          if (dict != null) {
+            const changed = new RegExp(
+              String.raw`^[ \t]*${named[1]}\s*(?:\[[^\n]*?\]\s*)?(?:<<|>>|\*\*|//|[-+*/%&|^@])?=(?!=)|(?<![\w.])${named[1]}\.(?:update|setdefault)\(`,
+              'm',
+            ).exec(py.slice(open + dict.length, named.index));
+            if (changed != null) {
+              return expect.unreachable(
+                `${named[1]} is changed between its dict literal and the "pin_analysis" save (${changed[0].trim()}), so the literal is not what is stored`,
+              );
+            }
+            return dict;
+          }
         }
       }
 
@@ -2558,6 +2575,58 @@ def main() -> None:
         "pin_accuracy_by_method": acc,
     }`,
       },
+      {
+        shape: 'a name one function assigns twice: the later dict, the nearest',
+        py: `
+def main() -> None:
+    findings = {
+        "stale_key": 1,
+    }
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    save_section_findings("pin_analysis", findings)
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+    }`,
+      },
+      {
+        shape: 'a different name changed between the dict and the call',
+        py: `
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    extra["k"] = 1
+    extra.update(more)
+    extra |= more
+    save_section_findings("pin_analysis", findings)
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+    }`,
+      },
+      {
+        shape:
+          'reads, longer names and attributes of the name, not changes to it',
+        py: `
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    assert (
+        findings["pin_accuracy_by_method"] == acc
+    )
+    my_findings["k"] = 1
+    self.findings.update(more)
+    log(findings=findings)
+    save_section_findings("pin_analysis", findings)
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+    }`,
+      },
     ])('storedPinFindings reads $shape', ({ py, dict }) => {
       expect(storedPinFindings(py)).toBe(dict);
     });
@@ -2608,6 +2677,58 @@ def main() -> None:
         'no dict saved under "pin_analysis"',
       );
     });
+
+    // A named dict is what is stored only if nothing changes it before the
+    // call: a figure added after the literal would pass the tier scan unseen.
+    // Each row changes `findings` one way and the failure names that change.
+    it.each([
+      {
+        shape: 'a subscript assignment',
+        line: 'findings["tier_split"] = tier_counts',
+        mutation: 'findings["tier_split"] =',
+      },
+      {
+        shape: 'an augmented subscript assignment',
+        line: 'findings["n_days"] += 1',
+        mutation: 'findings["n_days"] +=',
+      },
+      {
+        shape: 'an update call',
+        line: 'findings.update(tier_counts)',
+        mutation: 'findings.update(',
+      },
+      {
+        shape: 'a setdefault call',
+        line: 'findings.setdefault("tier_split", tier_counts)',
+        mutation: 'findings.setdefault(',
+      },
+      {
+        shape: 'a merge assignment',
+        line: 'findings |= tier_counts',
+        mutation: 'findings |=',
+      },
+      {
+        shape: 'a rebinding to another value',
+        line: 'findings = with_tiers(findings)',
+        mutation: 'findings =',
+      },
+    ])(
+      'storedPinFindings fails the expect for $shape between the dict and the call',
+      ({ line, mutation }) => {
+        const py = `
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    ${line}
+    save_section_findings("pin_analysis", findings)
+`;
+
+        expect(() => storedPinFindings(py)).toThrow(
+          `findings is changed between its dict literal and the "pin_analysis" save (${mutation})`,
+        );
+      },
+    );
 
     // The sentence's cutoffs and its two ways into MEDIUM are what the chart
     // code does, and its "nothing printed or stored splits the count" clause
