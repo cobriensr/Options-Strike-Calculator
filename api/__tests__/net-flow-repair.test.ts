@@ -496,6 +496,21 @@ describe('classifyShortMinutes', () => {
     ).toEqual([at('10:03:00'), at('10:04:00'), at('10:05:00')]);
   });
 
+  it.each<[string, MinuteSums]>([
+    ['ncp', sums(usd(5), 0, 0, 0)],
+    ['npp', sums(0, usd(5), 0, 0)],
+    ['callVol', sums(0, 0, 1, 0)],
+    ['putVol', sums(0, 0, 0, 1)],
+  ])('a minute whose only REST flow is %s can seed a short run', (_n, flow) => {
+    expect(
+      classify({
+        rest: rest([['10:03:00', flow]]),
+        buckets: [bucket('10:03:00', usd(300))],
+        gaps: [stretch('10:03:12', '10:03:45')],
+      }),
+    ).toEqual([at('10:03:00')]);
+  });
+
   it('a minute REST shows as zero is never a seed', () => {
     expect(
       classify({

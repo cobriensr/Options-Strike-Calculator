@@ -29,8 +29,8 @@
  *     differs is taken in too, so a tick REST stamped in one minute and the
  *     websocket in the next is replaced once, not twice.
  *  4. `zeroFilledMinutes`: which of those short minutes REST has no flow for.
- *     The cron skips the check when there is one, because step 5 would
- *     replace such a minute with zeros (check 5 in the spec).
+ *     The cron skips the check when there is one, because `repairedValues`
+ *     would replace such a minute with zeros (the spec's check 5).
  *  5. `repairedValues`: each label's repaired value R. The websocket's ticks,
  *     except that a short minute is replaced by REST's total for it, once the
  *     label's cutoff is at or after the end of that minute. A label never takes in
