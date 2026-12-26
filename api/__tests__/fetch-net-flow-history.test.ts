@@ -2887,6 +2887,11 @@ describe('fetch-net-flow-history', () => {
       const RUN = new Date('2026-12-28T22:00:00Z'); // 16:00 CT
       const SKIP_MESSAGE =
         'fetch-net-flow-history: REST has no flow in a short minute; net-flow repair check skipped';
+      // What the email item says in its parentheses on the probe's case on a
+      // full day: 12 short minutes, 11 of them without REST flow, the first at
+      // 14:51 CT.
+      const PROBE_COUNTS =
+        'REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT';
 
       /** A Central wall-clock time of a December `date`, as epoch ms. */
       const ct = (date: string, clock: string): number =>
@@ -3012,20 +3017,25 @@ describe('fetch-net-flow-history', () => {
       /**
        * The probe's case for `ticker` on `date`: REST agrees with the websocket
        * until a half-size minute at `endClock` and has nothing after it, and
-       * the websocket was silent for 12 s inside that minute.
+       * the websocket was silent for 12 s inside that minute. `others` answers
+       * for the other tickers of `date`, which are healthy otherwise.
        */
       function primeEndsEarly(
         ticker: 'SPY' | 'SPX',
         date: string,
         shape: { endClock: string; closeClock: string },
+        others: Partial<Record<string, RestAnswer>> = {},
       ): void {
         const end = ct(date, shape.endClock);
-        setRest(
-          ticker,
+        answerByTicker(
           date,
-          minutesTo(date, shape.endClock).map((t) =>
-            tickOf(date, t, t === end ? HALF : FULL),
-          ),
+          {
+            ...others,
+            [ticker]: minutesTo(date, shape.endClock).map((t) =>
+              tickOf(date, t, t === end ? HALF : FULL),
+            ),
+          },
+          [restTick(date, healthyIso(date))],
         );
         setWs(
           ticker === 'SPX' ? 'SPX,SPXW' : ticker,
@@ -3138,16 +3148,23 @@ describe('fetch-net-flow-history', () => {
           shortMinutes: 12,
           restMissingMinutes: 11,
         });
+        // The email item carries check 5's counts: 12 short minutes, 11 of them
+        // without REST flow, the first at 14:51 CT (20:51Z on CST).
         expect(repairAlerts()).toEqual([
           uncheckedAlert([
-            { source: 'spy_flow', date: TUESDAY, reason: 'REST incomplete' },
+            {
+              source: 'spy_flow',
+              date: TUESDAY,
+              reason: PROBE_COUNTS,
+            },
           ]),
         ]);
         expect(repairAlerts()[0]?.[0]).toContain(
-          'spy_flow 2026-12-22 (REST incomplete)',
+          'spy_flow 2026-12-22 (REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT)',
         );
         expect(json.status).toBe('partial');
-        // The problem item, and no `stopped early`: check 5 never stops the run.
+        // The run message's problem item keeps the bare reason, and there is no
+        // `stopped early`: check 5 never stops the run.
         expect(json.message).toBe(
           `net-flow repair: ${notReChecked('spy_flow', TUESDAY, 3, 'REST incomplete')}`,
         );
@@ -3180,14 +3197,20 @@ describe('fetch-net-flow-history', () => {
           restMissingMinutes: 11,
           restFirstMissing: '2026-12-24T17:51:00.000Z',
         });
+        // The counts are the report's own (12, 11, 17:51Z), here at 11:51 CT.
         const alerts = repairAlerts();
         expect(alerts).toEqual([
           uncheckedAlert([
-            { source: 'spx_flow', date: HALF_DAY, reason: 'REST incomplete' },
+            {
+              source: 'spx_flow',
+              date: HALF_DAY,
+              reason:
+                'REST incomplete: 12 short minutes, 11 without REST flow, first 11:51 CT',
+            },
           ]),
         ]);
         expect(alerts[0]?.[0]).toContain(
-          'spx_flow (shadow) 2026-12-24 (REST incomplete)',
+          'spx_flow (shadow) 2026-12-24 (REST incomplete: 12 short minutes, 11 without REST flow, first 11:51 CT)',
         );
         expect(alerts[0]?.[0]).toContain(
           'A shadow check reads and writes no flow_data, so for spx_flow only the report is missing.',
@@ -3227,6 +3250,88 @@ describe('fetch-net-flow-history', () => {
         expect(mockWrite).not.toHaveBeenCalled();
         expect(repairAlerts()).toHaveLength(0);
         expect(json.status).toBe('success');
+      });
+
+      it.each([
+        // The pre-open shape on look 3: the first minute without REST flow is
+        // 08:10 CT, which pins a two-digit hour.
+        ['08:09:00', '08:10'],
+        // The first minute of the Central day: two digits for the hour, and 00,
+        // not 24 or 0.
+        ['00:04:00', '00:05'],
+      ])(
+        'a look-3 missing minute after the %s tick is named in the email as first %s CT',
+        async (lastTick, first) => {
+          setUpDay(MONDAY, RUN);
+          // REST has a half-size tick at `lastTick` and none a minute later,
+          // where the websocket has flow; the websocket was silent for 12 s
+          // inside the first minute. The first is short, the second differs and
+          // joins it, and REST has nothing for it.
+          const next = new Date(ct(TUESDAY, lastTick) + 60_000);
+          setRest('SPY', TUESDAY, [
+            tickOf(TUESDAY, ct(TUESDAY, lastTick), HALF),
+          ]);
+          setWs('SPY', TUESDAY, {
+            buckets: [
+              { startMs: ct(TUESDAY, lastTick), ...FULL },
+              { startMs: next.getTime(), ...FULL },
+            ],
+            gaps: [gapIn(TUESDAY, lastTick)],
+          });
+
+          const res = await runCron();
+          const json = res._json as RunJson;
+
+          expect(reportOf(json, 'spy_flow', 3)).toMatchObject({
+            outcome: 'rest_incomplete',
+            lastLook: true,
+            shortMinutes: 2,
+            restMissingMinutes: 1,
+            restFirstMissing: next.toISOString(),
+          });
+          expect(repairAlerts()).toEqual([
+            uncheckedAlert([
+              {
+                source: 'spy_flow',
+                date: TUESDAY,
+                reason: `REST incomplete: 2 short minutes, 1 without REST flow, first ${first} CT`,
+              },
+            ]),
+          ]);
+          expect(repairAlerts()[0]?.[0]).toContain(
+            `spy_flow 2026-12-22 (REST incomplete: 2 short minutes, 1 without REST flow, first ${first} CT)`,
+          );
+        },
+      );
+
+      it('only the REST incomplete item gains counts when it shares the message with another lost look: SPY look 3 incomplete, QQQ look 3 fetch failed', async () => {
+        setUpDay(MONDAY, RUN);
+        primeEndsEarly('SPY', TUESDAY, FULL_DAY, {
+          QQQ: new Error('UW API 502: bad gateway'),
+        });
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(reportOf(json, 'spy_flow', 3).outcome).toBe('rest_incomplete');
+        expect(reportOf(json, 'qqq_flow', 3).outcome).toBe('fetch_failed');
+        // One message, in plan order. The counts follow the first item only;
+        // the REST fetch failed item reads as it did.
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert([
+            { source: 'spy_flow', date: TUESDAY, reason: PROBE_COUNTS },
+            { source: 'qqq_flow', date: TUESDAY, reason: 'REST fetch failed' },
+          ]),
+        ]);
+        expect(repairAlerts()[0]?.[0]).toContain(
+          'the last re-check did not run for spy_flow 2026-12-22 (REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT), qqq_flow 2026-12-22 (REST fetch failed).',
+        );
+        // The run message's problem items are unchanged: no counts in them.
+        expect(json.status).toBe('partial');
+        expect(json.message).toBe(
+          `net-flow repair: ${notReChecked('spy_flow', TUESDAY, 3, 'REST incomplete')}, ${notReChecked('qqq_flow', TUESDAY, 3, 'REST fetch failed')}`,
+        );
+        expect(mockWrite).not.toHaveBeenCalled();
       });
 
       it('REST rows of all zeros from 14:51 CT end the check, beside a half-size 14:50 minute and its gap', async () => {

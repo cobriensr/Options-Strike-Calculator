@@ -51,12 +51,13 @@
  * minute REST has no flow for, which the repair would fill with zeros, so check
  * 5 skips the check and writes nothing) is silent and no problem unless
  * it is a last look, and the run then sends one `net_flow_repair_unchecked`
- * message for all the last looks it lost. A check that ran and failed for a
- * reason that does not pass by itself (a read rejected with anything but a
- * `TransientDbError`, an unreadable answer, no REST ticks, another day's
- * ticks, a write rejected outright) is `failed` or skipped, with its own alert
- * on every look and the run `partial`; its text says whether a later look
- * comes. The write has no retry. One that Neon did not answer (an error
+ * message for all the last looks it lost (a REST incomplete one gives check
+ * 5's counts, so the email shows whether a real outage went unrepaired). A
+ * check that ran and failed for a reason that does not pass by itself (a read
+ * rejected with anything but a `TransientDbError`, an unreadable answer, no REST
+ * ticks, another day's ticks, a write rejected outright) is `failed` or
+ * skipped, with its own alert on every look and the run `partial`; its text
+ * says whether a later look comes. The write has no retry. One that Neon did not answer (an error
  * `isRetryableDbError` accepts, the 60 s abort included) may still have
  * landed: it is `write_uncertain`, with one warning, and stops the later
  * checks as a read's `TransientDbError` does.
@@ -525,9 +526,20 @@ interface RepairAlert {
   text: string;
 }
 
-/** Why a last look did not run, as the run message and `net_flow_repair_unchecked` word it. */
-type LostReason =
-  'Neon unavailable' | 'out of time' | 'REST fetch failed' | 'REST incomplete';
+/**
+ * Why a last look did not run, as the run message and `net_flow_repair_unchecked`
+ * word it. A `REST incomplete` always carries check 5's counts (the same
+ * values the report holds) and no other reason carries any, so the email can
+ * give the counts with no fallback for a missing one.
+ */
+type LostCause =
+  | { reason: 'Neon unavailable' | 'out of time' | 'REST fetch failed' }
+  | ({ reason: 'REST incomplete' } & Required<
+      Pick<
+        RepairReport,
+        'shortMinutes' | 'restMissingMinutes' | 'restFirstMissing'
+      >
+    >);
 
 interface RepairResult {
   report: RepairReport;
@@ -537,11 +549,13 @@ interface RepairResult {
   problem: string | null;
   /**
    * Set only when this check is a last look that could not run (Neon
-   * unavailable, out of time, REST fetch failed, REST incomplete): the reason.
-   * It has no alert of its own; `runRepair` names every such check in one
-   * `net_flow_repair_unchecked` message. `problem` is set with it.
+   * unavailable, out of time, REST fetch failed, REST incomplete): why. A
+   * `REST incomplete` carries check 5's counts (`LostCause`). It has no alert
+   * of its own; `runRepair` names every such check in one
+   * `net_flow_repair_unchecked` message. `problem` is set with it, and names
+   * the reason only.
    */
-  lost: LostReason | null;
+  lost: LostCause | null;
   /**
    * One of this check's own reads was rejected with a `TransientDbError`, or
    * its write was not answered (`write_uncertain`): Neon is unwell, so the run
@@ -729,22 +743,22 @@ async function evaluateRepair(
   });
   /**
    * A check that could not run. Silent and no problem, unless it is a last
-   * look: then it is a problem, and `lost` names it for the run's one
-   * `net_flow_repair_unchecked` message. `extra` adds report fields (check 5's
-   * counts).
+   * look: then it is a problem (naming `lost.reason` only), and `lost` carries
+   * the cause for the run's one `net_flow_repair_unchecked` message. `extra`
+   * adds report fields (check 5's counts).
    */
   const notChecked = (
     outcome:
       'neon_unavailable' | 'out_of_time' | 'fetch_failed' | 'rest_incomplete',
-    reason: LostReason,
+    lost: LostCause,
     extra: Partial<RepairReport> = {},
   ): RepairResult => {
     const result = done(outcome, extra);
     if (!a.lastLook) return result;
     return {
       ...result,
-      problem: `not re-checked (${reason})`,
-      lost: reason,
+      problem: `not re-checked (${lost.reason})`,
+      lost,
     };
   };
   const failed = (err: unknown): RepairResult => {
@@ -763,9 +777,11 @@ async function evaluateRepair(
   try {
     // The time budget first: it ends every check after it, even one that needs
     // no database. The Neon stop is next.
-    if (skip === 'out_of_time') return notChecked('out_of_time', 'out of time');
+    if (skip === 'out_of_time') {
+      return notChecked('out_of_time', { reason: 'out of time' });
+    }
     if (skip === 'neon_unavailable') {
-      return notChecked('neon_unavailable', 'Neon unavailable');
+      return notChecked('neon_unavailable', { reason: 'Neon unavailable' });
     }
 
     const grid = netFlowLabelGrid(date);
@@ -785,7 +801,7 @@ async function evaluateRepair(
       // by the history part, and a later look retries it; only on its last
       // look is it lost for good (logged by `fetchEarlierDay`).
       if (day === 'today') return done('fetch_failed');
-      return notChecked('fetch_failed', 'REST fetch failed');
+      return notChecked('fetch_failed', { reason: 'REST fetch failed' });
     }
     if (summary.minutes.size === 0) {
       const reason = 'no REST ticks';
@@ -835,7 +851,11 @@ async function evaluateRepair(
         { source, date, day, ...skipped },
         'fetch-net-flow-history: REST has no flow in a short minute; net-flow repair check skipped',
       );
-      return notChecked('rest_incomplete', 'REST incomplete', skipped);
+      return notChecked(
+        'rest_incomplete',
+        { reason: 'REST incomplete', ...skipped },
+        skipped,
+      );
     }
     const repaired = repairedValues(grid, ws.buckets, summary.minutes, short);
     const plain = repairedValues(grid, ws.buckets, summary.minutes, []);
@@ -948,7 +968,7 @@ async function evaluateRepair(
         'fetch-net-flow-history: net-flow repair read hit a Neon outage',
       );
       return {
-        ...notChecked('neon_unavailable', 'Neon unavailable'),
+        ...notChecked('neon_unavailable', { reason: 'Neon unavailable' }),
         stop: true,
       };
     }
@@ -1003,12 +1023,36 @@ function sendRepairAlert(
   });
 }
 
-/** A last look the run could not make, as `sendUncheckedAlert` names it. */
-interface LostLook {
-  source: string;
-  date: string;
-  shadow: boolean;
-  reason: LostReason;
+/**
+ * A last look the run could not make, as `sendUncheckedAlert` names it: the
+ * cause (a `REST incomplete` with check 5's counts) on the check's source and
+ * day.
+ */
+type LostLook = LostCause & { source: string; date: string; shadow: boolean };
+
+const CENTRAL_CLOCK = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Chicago',
+  hour: '2-digit',
+  minute: '2-digit',
+  // `h23`, not `hour12: false`: that can print `24:05` just after midnight.
+  hourCycle: 'h23',
+});
+
+/** `HH:MM` of an ISO instant on the Central clock: two digits each, 24-hour (`08:10`, `00:05`, `14:51`). */
+function centralClockOf(iso: string): string {
+  return CENTRAL_CLOCK.format(new Date(iso));
+}
+
+/**
+ * What an email item says in its parentheses: the reason, and on a `REST
+ * incomplete` check 5's counts and the Central time of the first minute REST
+ * has no flow for. "Short minutes" is always plural: a minute with no REST flow
+ * joins the short set only beside a short minute that has REST flow, so there
+ * are at least two.
+ */
+function lostCauseText(cause: LostCause): string {
+  if (cause.reason !== 'REST incomplete') return cause.reason;
+  return `REST incomplete: ${cause.shortMinutes} short minutes, ${cause.restMissingMinutes} without REST flow, first ${centralClockOf(cause.restFirstMissing)} CT`;
 }
 
 /**
@@ -1022,6 +1066,12 @@ interface LostLook {
  * skipped has its own alert and is not here. The text names no manual step:
  * nothing is asked of anyone.
  *
+ * A `REST incomplete` item carries check 5's counts: how many minutes the
+ * repair would have fixed, how many of them REST has no flow for, and the
+ * first of those in Central time. The reader sees from the email alone
+ * whether a real outage went unrepaired (many more short minutes than minutes
+ * without REST flow) or only an edge of one, with no log to open.
+ *
  * A lost shadow check is marked `(shadow)` in the text. "Stay as their last
  * check left them" is true of a real check's `flow_data` rows only: a shadow
  * check reads and writes none, so the text says that only its report is
@@ -1032,7 +1082,7 @@ function sendUncheckedAlert(lost: readonly LostLook[]): void {
   const items = lost
     .map((l) => {
       const name = l.shadow ? `${l.source} (shadow)` : l.source;
-      return `${name} ${l.date} (${l.reason})`;
+      return `${name} ${l.date} (${lostCauseText(l)})`;
     })
     .join(', ');
   const realDates = [
@@ -1214,7 +1264,7 @@ async function runRepair(a: {
         source: check.source,
         date: check.date,
         shadow,
-        reason: result.lost,
+        ...result.lost,
       });
     }
     if (check.day === 'today') {
