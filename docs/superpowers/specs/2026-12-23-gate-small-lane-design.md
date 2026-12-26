@@ -399,10 +399,13 @@ Built on `feat/gate-small-lane`, off `2f3892ff5`, by subagent-driven execution o
     - `e8af15cd7` test(scripts): Take the sync tests' preloads from the gate fixtures
     - The lane went live in `5b97d2b4a`, after `522e5e3d1` made sync-deps take it, as Phase 2's ordering rule asks.
   - **Two test-only follow-ups:** pushed 23:46 CT as `e8af15cd7..7642f7497`. `a4493082d` test(scripts): Pin the gate lock give-up after a lane move, and name the cap helpers by what they do. `7642f7497` test(scripts): Time only the gate lock wait in the lane-move give-up test. The re-review of the first found its new test load-sensitive (both waits ran under one cut cap), and the second fixed that.
-  - **Docs (Phase 3):** the commit that adds this section.
+  - **Docs (Phase 3), three commits:**
+    - `e7adec2b8` docs(gate): Say how the small lane and the worktree lock change the gate's turns
+    - `f6a45006e` docs(claude): Tell the agents how the small lane changes a gate's wait
+    - `187a6bf9f` docs(spec): Record how the small lane was built, and mark first-come's evening check done
 - **Where the build goes past this spec's wording:**
   - **Seven `RULES` tests are spawn tests, not two.** `SPAWN_RULE_TESTS` lists `nightly-push-window`, `pre-push`, `private-content.hook`, `flow-data-backfill`, `greek-nope-backfill.cli` and `vercel-build-file-set` (all under `scripts/_lib/`), and `api/__tests__/vercel-ignore-command.test.ts`. Design 1 named the first two. So a gate for `scripts/README.md` (`guarded`, with `private-content.hook.test.mjs`) or for `nightly/src/constants.py` (which names `nightly-push-window`) is not small and takes the main lock.
-  - **The `app` tier exists.** Facts said it "was never built"; it shipped on 12-24. An `app` plan gets every stage from `stagesFor`, so `isSmallPlan` rejects it, and decision 4 holds as it was written. The owner revisited it on 12-25 ("Decisions", 4): lint stages stay out of the lane until its real hold times are known.
+  - **The `app` tier exists.** Facts said it "was never built"; it shipped on 12-24. An `app` plan gets every stage from `stagesFor`, so `isSmallPlan` rejects it, and decision 4's ban stands, by the owner's 12-25 revisit ("Decisions", 4): lint stages stay out of the lane until its real hold times are known.
   - **First-come order was built first** (pushed 12-25, `828853cee`), so the lane's waiters get `; place k of n in line` from `acquireGateLock`. `holdCapMin` joins `queue` in the holder line as the spec says: a lane gate names 5 min, a main-lock gate and sync-deps (on both pipes) name 75, and the worktree pipe names none, because nobody waits on it.
   - **The worktree pipe refuses on the third blip in a row** (`REFUSALS_BEFORE_ANNOUNCING`), so the `listen` runs at most 3 times with two pauses between. Design 6 and its test list say "retried up to 3 times".
   - **`laneOf` takes the pipe name and returns six fields:** `{ lane, label, holdCapMs, env, capHint, line }`. It throws for any other name, the worktree pipe's included. It lives in `gate-plan.mjs` as Design 7 says, and imports the caps and prefixes from `gate-lock.mjs`.
@@ -430,7 +433,6 @@ Built on `feat/gate-small-lane`, off `2f3892ff5`, by subagent-driven execution o
   - The one flake class was the three timing tests above.
 - **Still to do:**
   - Read the lane's hold times from real lane gates beside a running full gate. The 5 min cap and `SMALL_MAX_TEST_FILES` rest on estimates (Thresholds), and Task 5's runs were two. Decision 4's revisit, whether the lane may run lint stages for `app` plans, waits on those numbers.
-  - The `fail-install-check.txt` fixture (`scripts/_lib/review-summary-fixtures/`) still carries `syncFix`'s old text, "it queues on the gate lock".
 
 ## Review status
 
