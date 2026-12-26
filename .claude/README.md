@@ -17,7 +17,7 @@ Run every command below from the repo root.
 
 ## What it needs
 
-- Windows with Git Bash. The hooks are bash and Node scripts, and the tests assume Windows paths and Git Bash. CI doesn't run them, and they haven't been made portable to macOS or Linux.
+- Windows with Git Bash. The hooks are bash and Node scripts, and the tests assume Windows paths and Git Bash. CI runs the files in `hooks/tests/` on Linux (see "Running the tests"). It runs no other test from this folder, and nothing here has been made portable to macOS.
 - bash 4.3 or later. The review-log library uses `local -n` and `${var,,}`.
 - Node 24 (`engines` in `package.json` says `24.x`).
 - `python3` on the PATH. Several hooks run it: `market-hours.sh` on every prompt, `env-shell-guard.sh` (with `env-shell-guard.py`), `botid-check.sh`, `cron-registration-check.sh`, the helpers in `_hook-lib.sh` and `readonly-agent-guard.mjs`. On Windows `market-hours.sh` also needs Python's `tzdata` package, since it keeps site-packages.
@@ -29,7 +29,9 @@ Run `mkdir .claude/state` first, from your own terminal: the spec-review guard d
 
 ## Running the tests
 
-Nothing in `package.json` or CI runs these. Run one command at a time. Several spawn many shells, and two have timing budgets.
+CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/workflows/ci.yml` runs every `*.test.mjs` there, one file at a time with plain `node`. That job is outside the Deploy Gate, so a failure shows on the commit and holds no deploy. Nothing else below runs in CI, and `package.json` runs none of it. Locally, run one command at a time. Several spawn many shells, and two have timing budgets.
+
+Three cases check Windows-only path rules and run only on Windows, so CI never runs them and they run only when someone runs the hook tests by hand on Windows: in `readonly-agent-guard.test.mjs`, a `..` climb from the Git Bash `/tmp` mount (the Git Bash root, not Temp's parent) and an upper-case temp path (Windows compares paths without case; on Linux the same file asserts the hook denies it), and in `spec-review-gate.test.mjs`, a path written with backslashes (only Windows reads a backslash as a separator).
 
 Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).
 

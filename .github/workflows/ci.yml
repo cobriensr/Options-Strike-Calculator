@@ -34,6 +34,7 @@ jobs:
       uw_stream: ${{ steps.filter.outputs.uw_stream }}
       nightly: ${{ steps.filter.outputs.nightly }}
       e2e: ${{ steps.filter.outputs.e2e }}
+      hooks: ${{ steps.filter.outputs.hooks }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -315,6 +316,22 @@ jobs:
               - 'package-lock.json'
               - '.github/workflows/ci.yml'
               - '.github/workflows/e2e-nightly.yml'
+            # The hook tests (.claude/hooks/tests/) and what they read or start
+            # outside .claude/hooks/: settings.json (four test files read the
+            # hook wiring from it), .claude/scripts/watch-agent.mjs (the agent
+            # watch tests run it), .claude/scripts/weekly-review/lib/
+            # (pipe-exit-guard.mjs imports its matchers, and its test copies the
+            # folder), scripts/_lib/sync-spawn.mjs (the main-ff-after-push test
+            # starts it) and src/data/marketHours.ts (market-hours.sh reads the
+            # holiday lists from it).
+            hooks:
+              - '.claude/hooks/**'
+              - '.claude/settings.json'
+              - '.claude/scripts/watch-agent.mjs'
+              - '.claude/scripts/weekly-review/lib/**'
+              - 'scripts/_lib/sync-spawn.mjs'
+              - 'src/data/marketHours.ts'
+              - '.github/workflows/ci.yml'
 
   # The static half of the old single app job, which ran `npm run review` as
   # one serial chain. These are the review:steps stages before Vitest, one step
@@ -976,3 +993,66 @@ jobs:
               "/app/${script}" --help > /dev/null || status=1
           done
           exit "$status"
+
+  # The tests of the Claude Code hooks (.claude/hooks/tests/), run on Linux so
+  # a reviewer can see the hooks are tested. Not part of the Deploy Gate: its
+  # `needs` stay app and e2e, because hook tooling never ships to production.
+  # A red run here shows on the commit and holds no deploy.
+  # Every .test.mjs file found in that folder runs, one file at a time with
+  # plain `node` and not in parallel: some files have 5 s and 8 s timing
+  # budgets that a second file's load would squeeze. A node:test file and a
+  # plain-script file both exit 1 on a failed case. The run goes on after a
+  # failure, so one run names every file that fails, and it fails when the
+  # folder holds no test file at all. No `npm ci`: the tests import nothing
+  # from node_modules. They need bash, git, python3 and Node, all on the runner.
+  hooks:
+    name: Hook Tests
+    needs: [changes]
+    # Every push to main, like the app jobs; a pull request runs it when the
+    # hooks filter above matches.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.hooks == 'true'
+    runs-on: ubuntu-latest
+    # Expected about 3 min (the eleven files run in about 2.5 min, in a Linux
+    # container); the limit is about 3x that.
+    timeout-minutes: 10
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      # persist-credentials: false, since no step runs git against the origin.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Hook tests
+        run: |
+          shopt -s nullglob
+          files=(.claude/hooks/tests/*.test.mjs)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::error::no test file matches .claude/hooks/tests/*.test.mjs"
+            exit 1
+          fi
+          failed=()
+          results=()
+          for file in "${files[@]}"; do
+            echo "::group::${file}"
+            started="${SECONDS}"
+            if node "${file}"; then
+              outcome=passed
+            else
+              outcome=FAILED
+              failed+=("${file}")
+            fi
+            results+=("${outcome} $((SECONDS - started)) s ${file}")
+            echo "::endgroup::"
+          done
+          printf '%s\n' "${results[@]}"
+          for file in "${failed[@]}"; do
+            echo "::error file=${file}::hook test file failed, see its group in the log"
+          done
+          echo "${#files[@]} files, ${#failed[@]} failed"
+          [[ "${#failed[@]}" -eq 0 ]]
