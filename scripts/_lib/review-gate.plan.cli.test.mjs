@@ -30,9 +30,9 @@ import {
 import { NOTHING_TO_CHECK, laneOf } from './gate-plan.mjs';
 import {
   CLI,
+  FAST_CAP_MS,
   MARKER,
   RAN_MARKER_CHAIN,
-  FAST_CAP_MS,
   chainShell,
   cleanups,
   fastCapPreload,
@@ -773,9 +773,11 @@ describe('review-gate run', () => {
 describe('fastCapPreload', () => {
   /**
    * The delays a child's setTimeout calls reach the real one with, under
-   * `preload`, for calls of WAIT_CAP_MS, WAIT_CAP_MS, SMALL_HOLD_CAP_MS and
-   * 1 s, in that order. A recorder loaded first stands in for the real
-   * setTimeout, so the preload wraps it.
+   * `preload`, for calls of 1 s, WAIT_CAP_MS, SMALL_HOLD_CAP_MS and
+   * WAIT_CAP_MS, in that order. The 1 s call comes first so that a preload
+   * which counted every timer, not just the ones of the cap's length, would
+   * skip a different WAIT_CAP_MS call and show in the `skip` row. A recorder
+   * loaded first stands in for the real setTimeout, so the preload wraps it.
    */
   function delaysUnder(preload) {
     const dir = makeTempDir('review-gate-delays-');
@@ -793,7 +795,7 @@ describe('fastCapPreload', () => {
     );
     const script = [
       'globalThis.delays.length = 0;',
-      `for (const ms of [${WAIT_CAP_MS}, ${WAIT_CAP_MS}, ${SMALL_HOLD_CAP_MS}, 1000])`,
+      `for (const ms of [1000, ${WAIT_CAP_MS}, ${SMALL_HOLD_CAP_MS}, ${WAIT_CAP_MS}])`,
       '  clearTimeout(setTimeout(() => {}, ms));',
       'console.log(JSON.stringify(globalThis.delays));',
     ].join('\n');
@@ -818,17 +820,17 @@ describe('fastCapPreload', () => {
     [
       'cuts every wait cap timer, given no cap',
       [],
-      [FAST_CAP_MS, FAST_CAP_MS, SMALL_HOLD_CAP_MS, 1000],
+      [1000, FAST_CAP_MS, SMALL_HOLD_CAP_MS, FAST_CAP_MS],
     ],
     [
       'cuts only the cap it is given',
       [SMALL_HOLD_CAP_MS],
-      [WAIT_CAP_MS, WAIT_CAP_MS, FAST_CAP_MS, 1000],
+      [1000, WAIT_CAP_MS, FAST_CAP_MS, WAIT_CAP_MS],
     ],
     [
       'leaves the first `skip` timers of that cap alone, and cuts the rest',
       [WAIT_CAP_MS, 1],
-      [WAIT_CAP_MS, FAST_CAP_MS, SMALL_HOLD_CAP_MS, 1000],
+      [1000, WAIT_CAP_MS, SMALL_HOLD_CAP_MS, FAST_CAP_MS],
     ],
   ])('%s', (_what, args, delays) => {
     expect(delaysUnder(fastCapPreload(...args))).toEqual(delays);
