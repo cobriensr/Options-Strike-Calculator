@@ -68,6 +68,7 @@ omit = [
   "src/setups_backtest/evaluators/setup_0_smoke.py",
   "src/setups_backtest/evaluators/setup_1a_nq_ofi_extreme_daily.py",
   "src/takeit/generate_parity_fixture.py",
+  "src/takeit/generate_ci_parity_model.py",
   # `make visualize` plotting + `make pin` EDA scripts — all-matplotlib /
   # sklearn-experiment / orchestration, never imported by production. The pure
   # gamma/pin math in pin_analysis.py stays guarded by test_pin.py's 48 tests
