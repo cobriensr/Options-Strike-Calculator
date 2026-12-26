@@ -54,13 +54,13 @@
  * message for all the last looks it lost (a REST incomplete one gives check
  * 5's counts, so the email shows whether a real outage went unrepaired). A
  * check that ran and failed for a reason that does not pass by itself (a read
- * rejected with anything but a `TransientDbError`, an unreadable answer, no REST
- * ticks, another day's ticks, a write rejected outright) is `failed` or
+ * rejected with anything but a `TransientDbError`, an unreadable answer, no
+ * REST ticks, another day's ticks, a write rejected outright) is `failed` or
  * skipped, with its own alert on every look and the run `partial`; its text
- * says whether a later look comes. The write has no retry. One that Neon did not answer (an error
- * `isRetryableDbError` accepts, the 60 s abort included) may still have
- * landed: it is `write_uncertain`, with one warning, and stops the later
- * checks as a read's `TransientDbError` does.
+ * says whether a later look comes. The write has no retry. One that Neon did
+ * not answer (an error `isRetryableDbError` accepts, the 60 s abort included)
+ * may still have landed: it is `write_uncertain`, with one warning, and stops
+ * the later checks as a read's `TransientDbError` does.
  *
  * `spx_flow` is the sum of websocket SPX and SPXW, read against REST's SPX
  * (both chains). A source is checked against its stored rows, and written,
@@ -1047,8 +1047,8 @@ function centralClockOf(iso: string): string {
  * What an email item says in its parentheses: the reason, and on a `REST
  * incomplete` check 5's counts and the Central time of the first minute REST
  * has no flow for. "Short minutes" is always plural: a minute with no REST flow
- * joins the short set only beside a short minute that has REST flow, so there
- * are at least two.
+ * can never start a short run (`classifyShortMinutes`), so the set also holds a
+ * short minute that has REST flow: at least two.
  */
 function lostCauseText(cause: LostCause): string {
   if (cause.reason !== 'REST incomplete') return cause.reason;
