@@ -47,7 +47,9 @@
  * last look is a real check on look 3, or a shadow check on look 1, on a run
  * that is at or after today's close cutoff plus `REPAIR_START_DELAY_MS` on a
  * trading day (`lastLook` in the report). A check that could not run (Neon
- * unavailable, out of time, REST fetch failed) is silent and no problem unless
+ * unavailable, out of time, REST fetch failed, or REST incomplete: a short
+ * minute REST has no flow for, which the repair would fill with zeros, so check
+ * 5 skips the check and writes nothing) is silent and no problem unless
  * it is a last look, and the run then sends one `net_flow_repair_unchecked`
  * message for all the last looks it lost. A check that ran and failed for a
  * reason that does not pass by itself (a read rejected with anything but a
@@ -128,6 +130,7 @@ import {
   shortMinuteCounts,
   summarizeRest,
   valuesAsStored,
+  zeroFilledMinutes,
 } from '../_lib/net-flow-repair.js';
 import type {
   RepairAlertKind,
@@ -439,6 +442,7 @@ type RepairOutcome =
   | 'other_day'
   | 'neon_unavailable'
   | 'out_of_time'
+  | 'rest_incomplete'
   | 'failed'
   | 'write_uncertain'
   | 'evaluated';
@@ -451,7 +455,9 @@ type RepairOutcome =
  * failed, or when reading the answer threw). `restOtherDay` is the first tick
  * `date` that is not the requested day, or null. The fields from
  * `shortMinutes` through `changedWithoutShort` (`shortMinutesWithoutRest`
- * among them) are present only on `evaluated` and `write_uncertain`;
+ * among them) are present only on `evaluated` and `write_uncertain`, except
+ * that `shortMinutes` is also set on `rest_incomplete`, which sets
+ * `restMissingMinutes` and `restFirstMissing` and no other;
  * `inserted` and `updated` only on an `evaluated` check that is not a shadow
  * check; `error` only on `failed` and `write_uncertain`; `shadow` only on a
  * shadow check, whatever its outcome; `look` only on an earlier day;
@@ -484,8 +490,12 @@ interface RepairReport {
   restLast: string | null;
   restOtherDay: string | null;
   shortMinutes?: number;
-  /** Short minutes whose minute has no row in REST's answer: the neighbors rule fills them with zeros. */
+  /** Always 0 on `evaluated`: check 5 ends the check first (`rest_incomplete`) when a short minute has no REST flow. */
   shortMinutesWithoutRest?: number;
+  /** On `rest_incomplete` only: how many short minutes REST has no flow for. */
+  restMissingMinutes?: number;
+  /** On `rest_incomplete` only: the first of them, as an ISO instant. */
+  restFirstMissing?: string;
   preOpenShortMinutes?: number;
   closeMinuteShort?: boolean;
   tripped?: boolean;
@@ -516,7 +526,8 @@ interface RepairAlert {
 }
 
 /** Why a last look did not run, as the run message and `net_flow_repair_unchecked` word it. */
-type LostReason = 'Neon unavailable' | 'out of time' | 'REST fetch failed';
+type LostReason =
+  'Neon unavailable' | 'out of time' | 'REST fetch failed' | 'REST incomplete';
 
 interface RepairResult {
   report: RepairReport;
@@ -526,8 +537,8 @@ interface RepairResult {
   problem: string | null;
   /**
    * Set only when this check is a last look that could not run (Neon
-   * unavailable, out of time, REST fetch failed): the reason. It has no alert
-   * of its own; `runRepair` names every such check in one
+   * unavailable, out of time, REST fetch failed, REST incomplete): the reason.
+   * It has no alert of its own; `runRepair` names every such check in one
    * `net_flow_repair_unchecked` message. `problem` is set with it.
    */
   lost: LostReason | null;
@@ -621,10 +632,13 @@ function writeUncertainAlert(a: Check, message: string): RepairAlert {
 /**
  * One source's check on one day, in the spec's order: out of time, Neon down,
  * holiday, too early, REST fetch failed, no REST ticks, a tick dated another
- * day, then the reads and the decision. A real check that trips then WRITES the
- * decision's inserts and updates (`writeNetFlowRepair`, one statement) and
- * alerts `net_flow_repaired` only when the statement's `RETURNING` rows hold
- * one. A day that does not trip calls no write.
+ * day, then the websocket read and the short minutes, check 5 (a short minute
+ * REST has no flow for ends the check as `rest_incomplete`, before the stored
+ * read and with no write), then the stored read and the decision. A real check
+ * that trips then WRITES the decision's inserts and updates
+ * (`writeNetFlowRepair`, one statement) and alerts `net_flow_repaired` only
+ * when the statement's `RETURNING` rows hold one. A day that does not trip
+ * calls no write.
  *
  * A day before the source's `checkFrom` is a SHADOW check: the same checks and
  * the same decision, but the stored side is not `flow_data` (those rows are
@@ -652,10 +666,13 @@ function writeUncertainAlert(a: Check, message: string): RepairAlert {
  * `neon_unavailable` or, past the time budget, `out_of_time`; the budget is
  * tested before everything else, the Neon stop next.
  *
- * `neon_unavailable`, `out_of_time` and a failed REST fetch on an earlier day
- * are silent, and no problem, while a later look covers the day. On a last
- * look (`a.lastLook`) they are a problem and the run names them in its one
- * `net_flow_repair_unchecked` message (`lost`).
+ * `neon_unavailable`, `out_of_time`, a failed REST fetch on an earlier day and
+ * `rest_incomplete` are silent, and no problem, while a later look covers the
+ * day. On a last look (`a.lastLook`) they are a problem and the run names them
+ * in its one `net_flow_repair_unchecked` message (`lost`). `rest_incomplete`
+ * never sets `stop`, so the run's later checks go on, and it applies to a
+ * shadow check as to a real one. Today is never a last look, so today's is
+ * silent: the next run re-checks the day as look 1, on a fresh REST answer.
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the silent checks (out of time, Neon down, holiday, too early) come
@@ -713,13 +730,16 @@ async function evaluateRepair(
   /**
    * A check that could not run. Silent and no problem, unless it is a last
    * look: then it is a problem, and `lost` names it for the run's one
-   * `net_flow_repair_unchecked` message.
+   * `net_flow_repair_unchecked` message. `extra` adds report fields (check 5's
+   * counts).
    */
   const notChecked = (
-    outcome: 'neon_unavailable' | 'out_of_time' | 'fetch_failed',
+    outcome:
+      'neon_unavailable' | 'out_of_time' | 'fetch_failed' | 'rest_incomplete',
     reason: LostReason,
+    extra: Partial<RepairReport> = {},
   ): RepairResult => {
-    const result = done(outcome);
+    const result = done(outcome, extra);
     if (!a.lastLook) return result;
     return {
       ...result,
@@ -798,6 +818,25 @@ async function evaluateRepair(
       startMs: Date.parse(window.startIso),
       closeCutoffMs: window.closeCutoffMs,
     });
+    // Check 5. A short minute REST has no flow for would be replaced with
+    // zeros (the close minute is listed too: it is never written, but a missing
+    // one shows REST's answer ended inside the minute before). Write nothing:
+    // end the check here, before the stored read, on real and shadow checks
+    // alike. It never sets `stop`, so the run's later checks go on.
+    const missing = zeroFilledMinutes(summary.minutes, short);
+    const firstMissing = missing[0];
+    if (firstMissing != null) {
+      const skipped = {
+        shortMinutes: short.length,
+        restMissingMinutes: missing.length,
+        restFirstMissing: new Date(firstMissing).toISOString(),
+      };
+      logger.warn(
+        { source, date, day, ...skipped },
+        'fetch-net-flow-history: REST has no flow in a short minute; net-flow repair check skipped',
+      );
+      return notChecked('rest_incomplete', 'REST incomplete', skipped);
+    }
     const repaired = repairedValues(grid, ws.buckets, summary.minutes, short);
     const plain = repairedValues(grid, ws.buckets, summary.minutes, []);
     // A shadow day's stored side is the rollup's own rebuild: `flow_data` still
@@ -975,12 +1014,13 @@ interface LostLook {
 /**
  * The one message per run for last looks the run could not make. It is the only
  * alert that is not per source and day: `lost` is every source whose last-look
- * check ended `neon_unavailable`, `out_of_time` or `fetch_failed`, in plan
- * order, and the fingerprint carries no source, so the run's lost looks are one
- * issue. A last look is the check no later run repeats, which is why this one
- * emails while the same outcome on an earlier look stays silent. A last look
- * that ended `failed`, `write_uncertain` or skipped has its own alert and is not
- * here. The text names no manual step: nothing is asked of anyone.
+ * check ended `neon_unavailable`, `out_of_time`, `fetch_failed` or
+ * `rest_incomplete`, in plan order, and the fingerprint carries no source, so
+ * the run's lost looks are one issue. A last look is the check no later run
+ * repeats, which is why this one emails while the same outcome on an earlier
+ * look stays silent. A last look that ended `failed`, `write_uncertain` or
+ * skipped has its own alert and is not here. The text names no manual step:
+ * nothing is asked of anyone.
  *
  * A lost shadow check is marked `(shadow)` in the text. "Stay as their last
  * check left them" is true of a real check's `flow_data` rows only: a shadow
@@ -1097,13 +1137,14 @@ function planChecks(today: string, nowMs: number): Check[] {
  * once spent stays spent. Both stops are per-run locals. The first to happen
  * gives the run message its `stopped early` item.
  *
- * So a `neon_unavailable`, `out_of_time` or `fetch_failed` check is silent and
- * no problem while a later look covers it, and the run's status comes from the
- * problems alone. Each last look lost that way, whatever caused it (its own
- * read, an earlier check's stop, the time budget, the REST fetch, or the
- * history store's skip), is a problem, and one `net_flow_repair_unchecked`
- * message names them all. This runs before the handler's `reportStoreFailures`,
- * so a rethrow cannot cost the message.
+ * So a `neon_unavailable`, `out_of_time`, `fetch_failed` or `rest_incomplete`
+ * check is silent and no problem while a later look covers it, and the run's
+ * status comes from the problems alone. Each last look lost that way, whatever
+ * caused it (its own read, an earlier check's stop, the time budget, the REST
+ * fetch, REST's answer lacking flow in a short minute, or the history store's
+ * skip), is a problem, and one `net_flow_repair_unchecked` message names them
+ * all. This runs before the handler's `reportStoreFailures`, so a rethrow
+ * cannot cost the message.
  *
  * `nowMs` is one reading of the clock, taken before the earlier-day fetches, for
  * both "too early for today" and "is this run a last look".

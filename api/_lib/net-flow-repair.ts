@@ -28,16 +28,19 @@
  *     pair of minutes is not a gap. A minute next to a short one that also
  *     differs is taken in too, so a tick REST stamped in one minute and the
  *     websocket in the next is replaced once, not twice.
- *  4. `repairedValues`: each label's repaired value R. The websocket's ticks,
+ *  4. `zeroFilledMinutes`: which of those short minutes REST has no flow for.
+ *     The cron skips the check when there is one, because step 5 would
+ *     replace such a minute with zeros (check 5 in the spec).
+ *  5. `repairedValues`: each label's repaired value R. The websocket's ticks,
  *     except that a short minute is replaced by REST's total for it, once the
  *     label's cutoff is at or after the end of that minute. A label never takes in
  *     flow from after its own cutoff.
- *  5. `decideRepair`: compare R with what is stored. Nothing is written unless
+ *  6. `decideRepair`: compare R with what is stored. Nothing is written unless
  *     the day "trips": a label has an R but no stored row, or some label is off
  *     by at least 1% of the day's largest value in `ncp` or in `npp`. That
  *     floor keeps rounding-size differences from rewriting a day. When the day
  *     trips, every differing label is rewritten, small ones included.
- *  6. `repairAlertText`, `shortMinuteCounts`: the words for the alert email and
+ *  7. `repairAlertText`, `shortMinuteCounts`: the words for the alert email and
  *     the counts for the cron's metadata.
  *
  * Money is integer cents everywhere here, so sums and comparisons are exact.
@@ -318,12 +321,24 @@ export function repairWindow(
   };
 }
 
+/** Whether a REST minute holds flow: an entry with at least one of its four fields not 0. */
+function hasFlow(sums: MinuteSums | undefined): boolean {
+  return (
+    sums != null &&
+    (sums.ncp !== 0 ||
+      sums.npp !== 0 ||
+      sums.callVol !== 0 ||
+      sums.putVol !== 0)
+  );
+}
+
 /**
  * The minutes the websocket under-counted, as sorted minute starts. Only
  * minutes from `startMs` up to (not including) `closeCutoffMs` are looked at.
  * A minute REST has no flow for counts as all zeros. It can never start a
  * short run, because REST has nothing to put in its place, but it can join one
- * through the neighbors rule below, and is then replaced with zeros.
+ * through the neighbors rule below. The cron's check 5 then skips the check
+ * (`zeroFilledMinutes`), so the repair never fills such a minute with zeros.
  *
  * Short means all three: REST has flow in it, the websocket's total differs
  * from REST's in any of the four fields, and a silent stretch of
@@ -370,13 +385,7 @@ export function classifyShortMinutes(a: {
       w.putVol !== r.putVol
     );
   };
-  const restHasFlow = (m: number): boolean => {
-    const r = a.rest.get(m);
-    return (
-      r != null &&
-      (r.ncp !== 0 || r.npp !== 0 || r.callVol !== 0 || r.putVol !== 0)
-    );
-  };
+  const restHasFlow = (m: number): boolean => hasFlow(a.rest.get(m));
   const silentIn = (m: number): boolean =>
     silences.some((g) => g.startMs < m + MINUTE_MS && g.endMs > m);
 
@@ -397,14 +406,38 @@ export function classifyShortMinutes(a: {
 }
 
 /**
+ * Check 5's test: the minutes of `short`, sorted, where REST has no flow. That
+ * is a minute `summarizeRest`'s `minutes` (the `rest` argument) holds no entry
+ * for, or an entry whose `ncp`, `npp`, `callVol` and `putVol` are all 0.
+ *
+ * Such a minute can be short only through the neighbors rule, and
+ * `repairedValues` would replace it with zeros. It applies no time window: a
+ * minute before the open counts as any other, since a zeroed early minute lowers
+ * every later label of the day.
+ *
+ * The minute holding the close cutoff stays in the list. `repairedValues`
+ * replaces only minutes that end by the cutoff, so it never writes that one,
+ * but a missing close minute is the sign that REST's answer ended inside the
+ * minute before it, and the owner's rule names any short minute without REST
+ * flow (ruling, 2026-12-25). Don't drop it without asking the owner.
+ */
+export function zeroFilledMinutes(
+  rest: ReadonlyMap<number, MinuteSums>,
+  short: readonly number[],
+): number[] {
+  return short.filter((m) => !hasFlow(rest.get(m))).sort((x, y) => x - y);
+}
+
+/**
  * Each label's repaired value R, keyed by the label's ISO string. A label with
  * no R is absent from the map.
  *
  * For a label whose cutoff is `cutoffMs`: a short minute that ends by the
- * cutoff is REST's (zeros if REST has no row); every other websocket bucket
- * that starts before the cutoff is the websocket's. The one short minute that
- * holds the cutoff keeps the buckets before the cutoff, so a label never
- * takes in flow from after its own cutoff.
+ * cutoff is REST's (zeros if REST has no row; the cron skips a day with such a
+ * minute, `zeroFilledMinutes`); every other websocket bucket that starts
+ * before the cutoff is the websocket's. The one short minute that holds the
+ * cutoff keeps the buckets before the cutoff, so a label never takes in flow
+ * from after its own cutoff.
  *
  * A label has an R when at least one websocket bucket or one replaced short
  * minute falls in its window. The live rollup also writes no label with no

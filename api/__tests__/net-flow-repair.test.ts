@@ -17,6 +17,7 @@ import {
   summarizeRest,
   toCents,
   valuesAsStored,
+  zeroFilledMinutes,
 } from '../_lib/net-flow-repair.js';
 import type {
   LabelValue,
@@ -560,6 +561,142 @@ describe('classifyShortMinutes', () => {
         gaps: [stretch('00:00:00', '06:31:40')],
       }),
     ).toEqual([at('06:31:00')]);
+  });
+});
+
+describe('zeroFilledMinutes', () => {
+  const m = (et: string): number => at(et);
+
+  it('no short minutes gives none, whatever REST holds', () => {
+    expect(zeroFilledMinutes(new Map(), [])).toEqual([]);
+    expect(zeroFilledMinutes(rest([['10:03:00', usd(100)]]), [])).toEqual([]);
+  });
+
+  it('short minutes that all have REST flow give none', () => {
+    expect(
+      zeroFilledMinutes(
+        rest([
+          ['10:03:00', usd(100)],
+          ['10:04:00', usd(200)],
+        ]),
+        [m('10:03:00'), m('10:04:00')],
+      ),
+    ).toEqual([]);
+  });
+
+  it('a short minute with no REST entry is listed', () => {
+    expect(
+      zeroFilledMinutes(rest([['10:03:00', usd(100)]]), [
+        m('10:03:00'),
+        m('10:04:00'),
+      ]),
+    ).toEqual([m('10:04:00')]);
+    expect(zeroFilledMinutes(new Map(), [m('10:04:00')])).toEqual([
+      m('10:04:00'),
+    ]);
+  });
+
+  it('a short minute whose REST entry is all zeros is listed', () => {
+    expect(
+      zeroFilledMinutes(rest([['10:04:00', sums(0, 0, 0, 0)]]), [
+        m('10:04:00'),
+      ]),
+    ).toEqual([m('10:04:00')]);
+  });
+
+  it.each<[string, MinuteSums]>([
+    ['ncp', sums(usd(5), 0, 0, 0)],
+    ['a negative ncp', sums(-usd(5), 0, 0, 0)],
+    ['npp', sums(0, usd(5), 0, 0)],
+    ['callVol', sums(0, 0, 1, 0)],
+    ['putVol', sums(0, 0, 0, -1)],
+  ])(
+    'one field of %s alone is flow, so the minute is not listed',
+    (_n, entry) => {
+      expect(
+        zeroFilledMinutes(new Map([[m('10:04:00'), entry]]), [m('10:04:00')]),
+      ).toEqual([]);
+    },
+  );
+
+  it('a mix lists only the minutes without flow, sorted', () => {
+    const entries = rest([
+      ['10:01:00', usd(100)],
+      ['10:03:00', sums(0)],
+      ['10:05:00', usd(50)],
+    ]);
+    // Out of order on purpose: the answer is sorted, not in the input's order.
+    expect(
+      zeroFilledMinutes(entries, [
+        m('10:07:00'),
+        m('10:03:00'),
+        m('10:01:00'),
+        m('10:05:00'),
+        m('10:02:00'),
+      ]),
+    ).toEqual([m('10:02:00'), m('10:03:00'), m('10:07:00')]);
+  });
+
+  it('applies no time window: a minute before the open is listed as any other', () => {
+    // 08:09 CT is 09:09 ET, before the 09:30 ET open; 06:31 ET is earlier still.
+    expect(
+      zeroFilledMinutes(new Map(), [m('06:31:00'), m('09:09:00')]),
+    ).toEqual([m('06:31:00'), m('09:09:00')]);
+  });
+
+  describe("on the probe's case: REST ends inside a minute", () => {
+    // Tuesday 2026-12-23. The websocket has flow every minute from 08:30 to
+    // 15:01 CT. REST agrees until a half-size 14:50 CT minute and has nothing
+    // after it, and the websocket was silent for 12 s inside 14:50.
+    const date = '2026-12-23';
+    const grid = netFlowLabelGrid(date);
+    const window = repairWindow(grid, date);
+    /** A Central wall-clock time on the probe's day (CST, UTC-6) as epoch ms. */
+    const ct = (clock: string): number => Date.parse(`${date}T${clock}-06:00`);
+    const FULL = sums(1_000_000, -500_000, 10, 5);
+    const HALF = sums(500_000, -250_000, 5, 2);
+    const buckets: WsBucket[] = [];
+    const restMinutes = new Map<number, MinuteSums>();
+    for (let t = ct('08:30:00'); t <= ct('15:01:00'); t += 60_000) {
+      buckets.push({ startMs: t, ...FULL });
+      if (t < ct('14:50:00')) restMinutes.set(t, { ...FULL });
+    }
+    restMinutes.set(ct('14:50:00'), { ...HALF });
+    const gaps = [{ startMs: ct('14:50:20'), endMs: ct('14:50:32') }];
+    const short = classifyShortMinutes({
+      rest: restMinutes,
+      buckets,
+      gaps,
+      startMs: Date.parse(window.startIso),
+      closeCutoffMs: window.closeCutoffMs,
+    });
+
+    it('the websocket-side classification is 14:50 to 15:01 CT, 12 minutes', () => {
+      expect(window.closeCutoffMs).toBe(ct('15:01:30'));
+      expect(short).toHaveLength(12);
+      expect(short[0]).toBe(ct('14:50:00'));
+      expect(short.at(-1)).toBe(ct('15:01:00'));
+    });
+
+    it('lists 14:51 to 15:01 CT: 11 minutes, the close minute included', () => {
+      const listed = zeroFilledMinutes(restMinutes, short);
+      expect(listed).toHaveLength(11);
+      expect(listed[0]).toBe(ct('14:51:00'));
+      expect(listed.at(-1)).toBe(ct('15:01:00'));
+      expect(listed).toEqual(short.slice(1));
+    });
+
+    it('10 of the 11 would be zeroed: the close minute is listed but never written', () => {
+      // The close label (16:00 ET, cutoff 15:01:30 CT) replaces the short
+      // minutes that end by its cutoff, 14:50 to 15:00. 14:50 takes REST's half,
+      // 14:51 to 15:00 take zeros, and the 15:01 minute keeps the websocket's flow.
+      const closeLabel = grid.at(-1)?.label ?? '';
+      const repaired = repairedValues(grid, buckets, restMinutes, short);
+      // 08:30 to 14:49 is 380 minutes, then the half minute, then the 15:01 minute.
+      expect(repaired.get(closeLabel)?.ncp).toBe(
+        380 * 1_000_000 + 500_000 + 1_000_000,
+      );
+    });
   });
 });
 
