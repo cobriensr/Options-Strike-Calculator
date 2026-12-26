@@ -117,7 +117,8 @@
 # Stays silent: a command that only NAMES the variable, such as a grep, a cat of a
 # file, or a `git commit -m "..."` whose text holds it mid-line or opens with it
 # (`-m "VAR=1 skips ..."`). A payload that holds no `_PUSH_WINDOW_OK` at all
-# leaves the hook right there, before any pattern runs.
+# leaves the hook right there, before any pattern runs, and a variable's patterns
+# run only on a payload that holds that variable's name.
 # Accepted false prompts, like rule 1's: the hook reads the whole payload and does
 # not parse the shell, so a multi-line message with a line that starts with the
 # assignment (a heredoc commit body) asks, and so does a message or a description
@@ -199,8 +200,12 @@ shopt -s nocasematch
 #   END   the end of a name: not a name character, or the end of the text
 # The matcher is linear in the payload, whatever the shape (probed with long runs
 # of assignment, env and export words, of lines that are assignments, of
-# separators and of whitespace: about 15 microseconds a word), and only a payload
-# that holds one of the names pays for it.
+# separators and of whitespace: about 15 microseconds a word on a development
+# machine; a CI runner is several times slower). Only a payload that holds one of the
+# names pays for it, and only for the patterns of the names it holds: sets_override
+# leaves at once for a variable whose name is not in the payload, so a payload that
+# sets one variable does not also pay for the other's scan (250 KB of tabs after a
+# `;` took 8.9 s on the runner before that check).
 LEAD='("command"[[:space:]]*:[[:space:]]*"|[;&|]|\\[nr])'
 SP='([[:space:]]|\\[tf]|\\u000[bB])'
 WORD='[[:alnum:]_]+=([^[:space:]\\]|\\["\\])*'
@@ -211,6 +216,9 @@ END='([^[:alnum:]_]|$)'
 # with no value, or PowerShell `$env:NAME =` (also `${env:NAME} =`).
 sets_override() {
   local re
+  # Each pattern below holds the name, so a payload without it cannot match; skip the
+  # scans. nocasematch (set above) folds case here as it does in the patterns.
+  [[ "$INPUT" == *"$1"* ]] || return 1
   re="${LEAD}${SP}*${PRE}$1="
   [[ "$INPUT" =~ $re ]] && return 0
   re="${LEAD}${SP}*${PRE}export${SP}+$1${END}"

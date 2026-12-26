@@ -392,9 +392,11 @@ function pushWindowCases(v) {
 }
 
 // Rule 3 on a large payload, for one variable (the patterns are the same for both, so one is enough). The hook
-// must stay fast whatever shape the payload has: the matcher is linear (about 15 microseconds a word), so each
-// case is about 250 KB and takes about 1 s, which leaves room under the 5 s limit on a loaded machine. The name
-// in each case makes the hook run its patterns; a payload without a name leaves at once.
+// must stay fast whatever shape the payload has: the matcher is linear (about 15 microseconds a word on a
+// development machine), so each case is about 250 KB and takes about 1 s there. A CI runner is several times
+// slower (before the hook skipped the patterns of a variable the payload does not name, one case took 8.9 s on
+// it), which the 5 s limit has to cover. The name in each case makes the hook run that variable's patterns, and
+// only those; a payload without a name leaves at once.
 function pushWindowSizeCases(v) {
   const ask = asks(v);
   return [
@@ -1373,6 +1375,42 @@ for (const v of OVERRIDE_VARS) {
       reason.includes("the owner's go for this one push"),
   );
 }
+// Rule 3 runs a variable's patterns only on a payload that holds its name, so a payload that sets one variable does
+// not pay for the other's scan: on 250 KB of tabs the CI runner spent most of 8.9 s in the other variable's
+// patterns. A timing check can't pin that on a quick machine, so this reads `bash -x`, which prints every `[[ =~ ]]`
+// the hook runs: the payload, then ` =~ `, then the pattern, and a variable's patterns hold its name. Two payload
+// forms: one that sets the variable, and one that only names it. The hook checks NIGHTLY first and leaves at once
+// when it finds that one set, so only the UW_STREAM setter and the two names-only payloads (where NIGHTLY's scan
+// runs and finds nothing, then UW_STREAM's would) can tell a hook that skips from one that does not.
+for (const [own, other] of [
+  [NIGHTLY, UW_STREAM],
+  [UW_STREAM, NIGHTLY],
+]) {
+  for (const [form, command] of [
+    ['sets', `echo hi; ${own}=1 git push`],
+    ['only names', `echo ${own}`],
+  ]) {
+    const trace = spawnSync('bash', ['-x', hook], {
+      input: payload('Bash', command),
+      encoding: 'utf8',
+      env: spawnEnv,
+    }).stderr;
+    const patterns = trace
+      .split('\n')
+      .filter((line) => line.includes(' =~ '))
+      .map((line) => line.slice(line.indexOf(' =~ ')));
+    check(
+      `rule 3 runs ${own}'s patterns on a payload that ${form} ${own}`,
+      true,
+      patterns.some((pattern) => pattern.includes(own)),
+    );
+    check(
+      `rule 3 skips ${other}'s patterns on a payload that ${form} ${own}`,
+      false,
+      patterns.some((pattern) => pattern.includes(other)),
+    );
+  }
+}
 // Garbage in, silence out: the guard fails open.
 check(
   'payload that is not JSON',
@@ -1385,6 +1423,7 @@ check(
   decide(hook, JSON.stringify({ tool_name: 'Bash', tool_input: {} })),
 );
 
-const total = cases.length + 3 + OVERRIDE_VARS.length;
+// Per variable: the reason check, then runs-own and skips-other for each of the two payload forms.
+const total = cases.length + 3 + 5 * OVERRIDE_VARS.length;
 console.log(failed ? `${failed} of ${total} failed` : `all ${total} passed`);
 process.exit(failed ? 1 : 0);
