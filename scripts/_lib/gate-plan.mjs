@@ -8,7 +8,9 @@
  * and 2.
  *
  * Node builtins and this repo's builtin scripts/_lib modules only (it reads
- * the stage ids from gate-stages.mjs): never node_modules, so no picomatch.
+ * the stage ids from gate-stages.mjs, and the pipe prefixes and hold caps of
+ * the small lane and the main lock from gate-lock.mjs, for laneOf): never
+ * node_modules, so no picomatch.
  * Paths are matched with `path.posix.matchesGlob`, which skips dot segments
  * (`uw-stream/.gitignore` doesn't match `uw-stream/**`, and
  * `.claude/skills/x/SKILL.md` doesn't match `**\/*.md`), so `matchesPath`
@@ -26,8 +28,20 @@
  * `app` plan names both, whatever its extra tests hold: what each walk selects
  * is known only when it runs.
  * Spec: docs/superpowers/specs/2026-12-05-scripts-test-split-design.md.
+ *
+ * A plan of a few test files and nothing else (isSmallPlan) can run in the
+ * small lane, a one-slot lock beside the main one, and laneOf says which of
+ * the two a held pipe is, with the hold cap and environment its chain runs
+ * under. Spec: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md,
+ * Design 1 and 7.
  */
 import path from 'node:path';
+import {
+  HOLD_CAP_MS,
+  LANE_PIPE_PREFIX,
+  MAIN_PIPE_PREFIX,
+  SMALL_HOLD_CAP_MS,
+} from './gate-lock.mjs';
 import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 
 /** @typedef {'global' | 'guarded' | 'app' | 'scripts' | 'docs' | 'python' | 'none'} Area */
@@ -50,6 +64,19 @@ import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
  * @property {string} reason Why the plan is full when the changed paths
  *   aren't the cause: `--full`, `CI` or `git could not list the changes`.
  *   Empty otherwise.
+ */
+/**
+ * @typedef {object} Lane Which lock a gate holds, and what its chain runs
+ *   under there (laneOf).
+ * @property {'main' | 'small'} lane The main lock, or the small lane.
+ * @property {string} label The lock's name in a waiting line and a give-up
+ *   message (acquireGateLock's `label`): '' for the main lock.
+ * @property {number} holdCapMs The hold cap its chain runs under.
+ * @property {Record<string, string>} env What the chain's environment gains.
+ * @property {string} capHint What a hold-cap line adds at its end; '' for
+ *   nothing.
+ * @property {string} line The line the gate prints after the plan line; ''
+ *   for none.
  */
 
 /**
@@ -617,6 +644,28 @@ export const READS_ONLY_COVERED = Object.freeze([
   'scripts/_lib/watch-deploy.test.mjs',
 ]);
 
+/**
+ * The RULES tests that start child processes: those that SPAWN_TEST_FILES
+ * (vite.config.ts) or SCRIPTS_SPAWN_TEST_FILES (vitest.scripts.config.ts)
+ * list. A plan that names one is never small (isSmallPlan): beside a full
+ * gate, a child process starts about ten times slower than on an idle box
+ * (spec: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design
+ * 1). This file can't import those TS configs (no node_modules), so it keeps
+ * its own list, sorted, and gate-plan.test.mjs fails when the list and the two
+ * configs disagree about any RULES test.
+ *
+ * @type {readonly string[]}
+ */
+export const SPAWN_RULE_TESTS = Object.freeze([
+  'api/__tests__/vercel-ignore-command.test.ts',
+  'scripts/_lib/flow-data-backfill.test.mjs',
+  'scripts/_lib/greek-nope-backfill.cli.test.mjs',
+  'scripts/_lib/nightly-push-window.test.mjs',
+  'scripts/_lib/pre-push.test.mjs',
+  'scripts/_lib/private-content.hook.test.mjs',
+  BUILD_FILE_SET_TEST,
+]);
+
 /** What the `scripts` area adds to the vitest filters: every scripts/_lib test. */
 const SCRIPTS_TESTS = 'scripts/_lib/';
 
@@ -903,6 +952,117 @@ export function stagesFor(plan) {
  */
 export function isNothingToCheck(plan) {
   return !plan.full && !plan.areas.some((area) => SEALED_AREAS.includes(area));
+}
+
+/** The most test files a small plan names (isSmallPlan). */
+export const SMALL_MAX_TEST_FILES = 3;
+
+/**
+ * Whether the plan is small, so its gate can run in the small lane beside a
+ * full gate (spec: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md,
+ * Design 1). It is when all of these hold:
+ *
+ * - it is not full;
+ * - `stagesFor(plan)` holds only Vitest stages and the seal: no tsc, ESLint,
+ *   Prettier, build, build-output check or coverage floor;
+ * - `extraTests` names at most SMALL_MAX_TEST_FILES files;
+ * - none of them is a folder filter (ends in `/`, as the scripts tier's
+ *   `scripts/_lib/` does);
+ * - none of them is a spawn test (SPAWN_RULE_TESTS).
+ *
+ * The first is checked through the second: stagesFor gives a full plan every
+ * stage, so no full plan gets past it.
+ *
+ * A plan with nothing to check is small as well (not full, only the seal, no
+ * files). That is harmless: `run` seals such a plan before it asks (Design 7).
+ *
+ * @param {Plan} plan
+ * @returns {boolean}
+ */
+export function isSmallPlan(plan) {
+  const onlyTests = stagesFor(plan).every(
+    (id) => id === 'seal' || VITEST_STAGES.includes(id),
+  );
+  if (!onlyTests) return false;
+  if (plan.extraTests.length > SMALL_MAX_TEST_FILES) return false;
+  return plan.extraTests.every(
+    (test) => !test.endsWith('/') && !SPAWN_RULE_TESTS.includes(test),
+  );
+}
+
+/**
+ * The forms a pipe name takes (gate-lock.mjs, pipeNameFor): a Windows pipe
+ * path, or a Linux abstract socket, which starts with NUL.
+ */
+const PIPE_FORMS = Object.freeze(['\\\\.\\pipe\\', '\0']);
+
+/** A pipe name's id: the first 12 hex of a sha1 (gate-lock.mjs, pipeNameFor). */
+const PIPE_ID = /^[0-9a-f]{12}$/;
+
+/** Vitest's workers in the small lane (spec, "Thresholds and constants"). */
+const LANE_VITEST_WORKERS = 1;
+
+/**
+ * Whether `name`, out of its platform form, is `prefix` and a pipe id.
+ *
+ * @param {string} name
+ * @param {string} prefix
+ * @returns {boolean}
+ */
+function isPipeOf(name, prefix) {
+  return name.startsWith(prefix) && PIPE_ID.test(name.slice(prefix.length));
+}
+
+/**
+ * The lane of the pipe a gate holds, and what its chain runs under there:
+ *
+ * - the small lane (gate-lock.mjs lanePipeName): Vitest on one worker, through
+ *   `VITEST_MAX_WORKERS` in the chain's environment (it reaches every Vitest
+ *   project, `spawn` included), and SMALL_HOLD_CAP_MS;
+ * - the main lock (gatePipeName): no worker cap and HOLD_CAP_MS.
+ *
+ * It reads the lock held, never the plan. A gate that holds the main lock
+ * runs as main whatever its plan is now, a plan that shrank to small while it
+ * waited included: holding the main lock is always safe (spec,
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 7). Any
+ * other name throws, the worktree pipe's included, so a chain never runs under
+ * a lane that was guessed. Each call gives a new Lane.
+ *
+ * @param {string} pipeName A name gatePipeName or lanePipeName made, in
+ *   either platform's form.
+ * @returns {Lane}
+ */
+export function laneOf(pipeName) {
+  const form = PIPE_FORMS.find((prefix) => pipeName.startsWith(prefix));
+  const name = form === undefined ? '' : pipeName.slice(form.length);
+  if (isPipeOf(name, LANE_PIPE_PREFIX)) {
+    return {
+      lane: 'small',
+      label: 'small lane',
+      holdCapMs: SMALL_HOLD_CAP_MS,
+      env: { VITEST_MAX_WORKERS: String(LANE_VITEST_WORKERS) },
+      capHint:
+        'A small-lane gate should take seconds: a test hung, or isSmallPlan ' +
+        'let through a plan that is not small. Report to the owner.',
+      line:
+        `review-gate: running in the small lane: Vitest on ` +
+        `${LANE_VITEST_WORKERS} worker, ${SMALL_HOLD_CAP_MS / 60_000} min hold cap`,
+    };
+  }
+  if (isPipeOf(name, MAIN_PIPE_PREFIX)) {
+    return {
+      lane: 'main',
+      label: '',
+      holdCapMs: HOLD_CAP_MS,
+      env: {},
+      capHint: '',
+      line: '',
+    };
+  }
+  throw new Error(
+    `gate-plan: ${pipeName.replaceAll('\0', '@')} is not the gate lock's ` +
+      "pipe or the small lane's",
+  );
 }
 
 /**

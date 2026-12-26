@@ -2,12 +2,15 @@
 
 /**
  * Tests for the machine-wide review-gate lock (gate-lock.mjs): one named pipe
- * the OS holds, so only one `npm run review` runs at a time across every
+ * the OS holds, so only one full `npm run review` runs at a time across every
  * worktree of this repo, given to waiting gates in the order they queued. And
- * for the worktree lock beside it, a pipe per worktree that a second gate there
- * is refused on at once. Specs: docs/superpowers/specs/gate-lock-2026-11-21.md,
+ * for the pipes beside it: the small lane, which one small gate holds at a time
+ * and whose waiters name it and the holder's own hold cap, and the worktree
+ * lock, a pipe per worktree that a second gate there is refused on at once.
+ * Specs: docs/superpowers/specs/gate-lock-2026-11-21.md,
  * docs/superpowers/specs/2026-12-23-gate-first-come-design.md and
- * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 6).
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 2, 5
+ * and 6).
  *
  * Every lock test takes its own pipe name (a fresh scratch directory), so the
  * tests never meet and never touch the real gate's pipe. Real pipes and real
@@ -29,19 +32,24 @@ import {
   HANDOVER_GRACE_MS,
   HANDSHAKE_MS,
   HOLD_CAP_MS,
+  LANE_PIPE_PREFIX,
+  MAIN_PIPE_PREFIX,
   MAX_LINE_LENGTH,
   PROGRESS_MS,
   REFUSALS_BEFORE_ANNOUNCING,
   RETRY_MS,
+  SMALL_HOLD_CAP_MS,
   WAIT_CAP_MS,
   WORKTREE_BUSY,
   WORKTREE_PIPE_PREFIX,
   acquireGateLock,
   gatePipeName,
+  lanePipeName,
   takeWorktreeLock,
   worktreePipeName,
 } from './gate-lock.mjs';
 import { holderArgv } from './gate-lock.fixtures.mjs';
+import { laneOf } from './gate-plan.mjs';
 import {
   FIXTURE_TIMEOUT,
   git,
@@ -80,6 +88,26 @@ function uniquePipe() {
   mkdirSync(path.join(repo, '.git'));
   return gatePipeName('.git', repo);
 }
+
+/**
+ * A scratch repo dir with an empty `.git` (a lone checkout, where the git dir
+ * and the common dir are one folder), and its three pipe names: the gate lock,
+ * the small lane and the worktree pipe.
+ */
+function uniqueNames() {
+  const repo = makeTempDir('gate-lock-names-');
+  const gitDir = path.join(repo, '.git');
+  mkdirSync(gitDir);
+  return {
+    repo,
+    main: gatePipeName('.git', repo),
+    lane: lanePipeName('.git', repo),
+    worktree: worktreePipeName(gitDir, repo),
+  };
+}
+
+/** The label a small-lane gate queues under. */
+const SMALL_LANE = 'small lane';
 
 /** One event-loop turn of real I/O. setImmediate is not faked here. */
 function turn() {
@@ -227,10 +255,18 @@ const cleanups = [];
 const tracked = [];
 const settled = new WeakSet();
 
-/** acquireGateLock, remembered so afterEach can release or drain it. */
-function acquire(pipeName, worktree, onWait = () => {}) {
+/**
+ * acquireGateLock, remembered so afterEach can release or drain it. `label`
+ * and `holdCapMin` go to it as given, and are left out when not.
+ */
+function acquire(pipeName, worktree, onWait = () => {}, options = {}) {
   const entry = { lock: null, released: false, settled: false };
-  entry.promise = acquireGateLock({ pipeName, holder: { worktree }, onWait });
+  entry.promise = acquireGateLock({
+    pipeName,
+    holder: { worktree, holdCapMin: options.holdCapMin },
+    onWait,
+    label: options.label,
+  });
   entry.promise.then(
     (lock) => {
       entry.lock = lock;
@@ -831,6 +867,272 @@ describe('worktreePipeName', { timeout: TEST_TIMEOUT }, () => {
     expect(worktreePipeName('.git', repo)).toMatch(
       /^\0strike-calc-review-gate-wt-[0-9a-f]{12}$/,
     );
+  });
+});
+
+describe('lanePipeName', { timeout: TEST_TIMEOUT }, () => {
+  it("starts with LANE_PIPE_PREFIX and carries the gate lock's id, under a name of its own", () => {
+    const { main, lane } = uniqueNames();
+    const id = main.slice(-12);
+
+    expect(MAIN_PIPE_PREFIX).toBe('strike-calc-review-gate-');
+    expect(LANE_PIPE_PREFIX).toBe('strike-calc-review-gate-small-');
+    expect(id).toMatch(/^[0-9a-f]{12}$/);
+    expect(main.endsWith(`${MAIN_PIPE_PREFIX}${id}`)).toBe(true);
+    expect(lane.endsWith(`${LANE_PIPE_PREFIX}${id}`)).toBe(true);
+    expect(lane).not.toBe(main);
+  });
+
+  it('is a pipe name on Windows and an abstract socket name on Linux', () => {
+    const { repo } = uniqueNames();
+
+    pretendPlatform('win32');
+    expect(lanePipeName('.git', repo)).toMatch(
+      /^\\\\\.\\pipe\\strike-calc-review-gate-small-[0-9a-f]{12}$/,
+    );
+    pretendPlatform('linux');
+    expect(lanePipeName('.git', repo)).toMatch(
+      /^\0strike-calc-review-gate-small-[0-9a-f]{12}$/,
+    );
+  });
+
+  it('throws when the common git dir does not exist', () => {
+    const repo = makeTempDir('gate-lock-lane-missing-');
+    expect(() => lanePipeName('.git', repo)).toThrow(/ENOENT/);
+  });
+
+  it('reads back through laneOf: the gate lock is main, the lane small, and the worktree pipe neither', () => {
+    const { main, lane, worktree } = uniqueNames();
+
+    expect(laneOf(main)).toMatchObject({
+      lane: 'main',
+      holdCapMs: HOLD_CAP_MS,
+    });
+    expect(laneOf(lane)).toMatchObject({
+      lane: 'small',
+      holdCapMs: SMALL_HOLD_CAP_MS,
+    });
+    expect(() => laneOf(worktree)).toThrow(
+      /is not the gate lock's pipe or the small lane's/,
+    );
+  });
+});
+
+describe('the small lane', { timeout: TEST_TIMEOUT }, () => {
+  it(
+    'can be held while another process holds the gate lock',
+    { timeout: CHILD_TEST_TIMEOUT },
+    async () => {
+      const { main, lane } = uniqueNames();
+      const child = await spawnHolder(main, 'child-wt');
+      const wait = recorder();
+
+      await soon(
+        acquire(lane, 'wt-lane', wait.onWait, {
+          label: SMALL_LANE,
+          holdCapMin: 5,
+        }),
+        'the small lane, with the gate lock held',
+      );
+
+      // Taken at once: it never waited on the gate lock's holder.
+      expect(wait.calls).toEqual([]);
+      expect(await readHolderLine(main)).toMatchObject({
+        pid: child.pid,
+        worktree: 'child-wt',
+      });
+      expect(await readHolderLine(lane)).toMatchObject({
+        pid: process.pid,
+        worktree: 'wt-lane',
+        holdCapMin: 5,
+      });
+    },
+  );
+
+  it('gives the lane to one of two lane waiters per release', async () => {
+    const { lane: pipe } = uniqueNames();
+    const options = { label: SMALL_LANE, holdCapMin: 5 };
+    const first = await acquire(pipe, 'wt-0', undefined, options);
+    const waits = [recorder(), recorder()];
+    const waiters = waits.map((wait, i) =>
+      acquire(pipe, `wt-${i + 1}`, wait.onWait, options),
+    );
+    const winners = [];
+    waiters.forEach((promise, i) => promise.then(() => winners.push(i)));
+    // Both ranked in a line of two, so no late place line from wt-0 can pass
+    // for the next holder's.
+    await handover(
+      Promise.all(
+        waits.map((wait, i) =>
+          wait.until(
+            lastLineIn('wt-0', 2),
+            `wt-${i + 1} ranked in a line of 2 under wt-0`,
+          ),
+        ),
+      ),
+    );
+    for (const wait of waits) {
+      expect(wait.calls.at(-1).line).toMatch(
+        /^review-gate: waiting for the gate \(small lane\) in wt-0 \(pid \d+, running 0 min\); place [12] of 2 in line$/,
+      );
+    }
+
+    const releasedAt = Date.now();
+    await release(first);
+    await inGrace(
+      Promise.race(waiters),
+      releasedAt,
+      'a lane waiter to take the lane',
+    );
+    await turn();
+    expect(winners).toHaveLength(1);
+    const [winner] = winners;
+    const other = 1 - winner;
+    // The other one sees the winner take the lane, and still waits.
+    await inGrace(
+      waits[other].until(
+        lastLineIn(`wt-${winner + 1}`, 1),
+        `wt-${other + 1} waiting on wt-${winner + 1}`,
+      ),
+      releasedAt,
+      `wt-${other + 1} to see wt-${winner + 1} take the lane`,
+    );
+    expect(isSettled(waiters[other])).toBe(false);
+
+    await release(await waiters[winner]);
+    await handover(waiters[other]);
+    expect(winners).toEqual([winner, other]);
+    expect(await readHolderLine(pipe)).toMatchObject({
+      worktree: `wt-${other + 1}`,
+      holdCapMin: 5,
+    });
+  });
+
+  it('writes holdCapMin in the holder line when the holder names one, and leaves it out when not', async () => {
+    const withCap = uniquePipe();
+    const without = uniquePipe();
+    await acquire(withCap, 'wt-A', undefined, { holdCapMin: 5 });
+    await acquire(without, 'wt-B');
+
+    expect(await readHolderLine(withCap)).toEqual({
+      pid: process.pid,
+      worktree: 'wt-A',
+      startedAt: T0,
+      queue: 1,
+      holdCapMin: 5,
+    });
+    const line = await readHolderLine(without);
+    expect(line).toEqual({
+      pid: process.pid,
+      worktree: 'wt-B',
+      startedAt: T0,
+      queue: 1,
+    });
+    expect(line).not.toHaveProperty('holdCapMin');
+  });
+
+  describe("the waiting line and the give-up message: the lane, and the holder's own hold cap", () => {
+    /**
+     * A gate waiting on a stand-in holder that writes `holderText` on each
+     * connection: its first waiting line, then the message it gives up with
+     * at the wait cap.
+     */
+    async function giveUpOn(holderText, options) {
+      const pipe = uniquePipe();
+      await fakeHolder(pipe, (socket) => socket.write(holderText));
+      const wait = recorder();
+      const waiter = acquire(pipe, 'wt-B', wait.onWait, options);
+      await wait.reach(1);
+
+      vi.advanceTimersByTime(WAIT_CAP_MS);
+      const error = await soon(
+        waiter.catch((caught) => caught),
+        'the wait cap to reject',
+      );
+      expect(error).toBeInstanceOf(Error);
+      return { first: wait.calls[0], message: error.message };
+    }
+
+    it('names the small lane in the waiting line and in the give-up message', async () => {
+      const { first, message } = await giveUpOn(holderLine(), {
+        label: SMALL_LANE,
+      });
+
+      expect(first.line).toBe(
+        'review-gate: waiting for the gate (small lane) in fake-wt (pid 4321, running 0 min)',
+      );
+      expect(message).toContain(
+        `gave up after waiting ${WAIT_CAP_MS / MINUTE} min for the gate (small lane) in fake-wt (pid 4321, running ${WAIT_CAP_MS / MINUTE} min). `,
+      );
+    });
+
+    it('names the small lane for an unknown holder too', async () => {
+      const { first, message } = await giveUpOn('hello\n', {
+        label: SMALL_LANE,
+      });
+
+      expect(first.line).toBe(
+        'review-gate: waiting for the gate (small lane) held by an unknown holder',
+      );
+      expect(message).toContain(
+        'for the gate (small lane) held by an unknown holder. ',
+      );
+    });
+
+    it('quotes the hold cap the holder line names', async () => {
+      const { first, message } = await giveUpOn(holderLine({ holdCapMin: 5 }));
+
+      // onWait's holder keeps its three fields: the cap is not one of them.
+      expect(first.holder).toEqual({
+        pid: 4321,
+        worktree: 'fake-wt',
+        startedAt: T0,
+      });
+      expect(message).toContain(
+        'The hold cap ends a hung holder at 5 min, so a long wait is queue, not a hang. ',
+      );
+    });
+
+    it('quotes 75 min for a holder line with no holdCapMin, as older code wrote it', async () => {
+      const { message } = await giveUpOn(holderLine());
+
+      expect(message).toContain(
+        'in fake-wt (pid 4321, running 120 min). The hold cap ends a hung holder at 75 min, so a long wait is queue, not a hang. ',
+      );
+    });
+
+    it.each([
+      ['0', '0'],
+      ['negative', '-5'],
+      ['a fraction', '2.5'],
+      ['a string', '"5"'],
+      ['null', 'null'],
+      ['past the largest number JSON can hold', '1e400'],
+    ])(
+      'quotes 75 min, never another number, for a holdCapMin that is %s',
+      async (_what, raw) => {
+        const text = `{"pid":4321,"worktree":"fake-wt","startedAt":${T0},"holdCapMin":${raw}}\n`;
+        const { first, message } = await giveUpOn(text);
+
+        // Still a holder: only the cap is ignored.
+        expect(first.holder).toEqual({
+          pid: 4321,
+          worktree: 'fake-wt',
+          startedAt: T0,
+        });
+        expect(message).toContain(
+          'The hold cap ends a hung holder at 75 min, so a long wait is queue, not a hang. ',
+        );
+      },
+    );
+
+    it('names both caps for an unknown holder', async () => {
+      const { message } = await giveUpOn('hello\n');
+
+      expect(message).toContain(
+        'for the gate held by an unknown holder. The hold cap ends a hung holder at 75 min, or 5 min in the small lane, so a long wait is queue, not a hang. ',
+      );
+    });
   });
 });
 
@@ -1872,7 +2174,7 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
       );
     });
 
-    it('stops its hold-back too when the wait cap fires in one', async () => {
+    it('stops its hold-back too when the wait cap fires in one, naming an unknown holder and not the gate that left', async () => {
       const connects = spyOnConnect();
       const pipe = uniquePipe();
       const holder = await acquire(pipe, 'wt-A');
@@ -1892,10 +2194,13 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
         'the wait cap to reject',
       );
 
-      // Between holders it has no place, so the message gives none.
-      expect(error.message).toMatch(
-        /for the gate in wt-A \(pid \d+, running \d+ min\)\. The hold cap/,
+      // Between holders it has no place, so the message gives none. And wt-A
+      // has gone: whoever takes the name is not known yet, so neither is its
+      // cap, and both caps are named.
+      expect(error.message).toContain(
+        'for the gate held by an unknown holder. The hold cap ends a hung holder at 75 min, or 5 min in the small lane, so a long wait is queue, not a hang. ',
       );
+      expect(error.message).not.toContain('wt-A');
       expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -2884,6 +3189,43 @@ describe('takeWorktreeLock', { timeout: TEST_TIMEOUT }, () => {
 
     expect(listens.length).toBeGreaterThanOrEqual(2);
     expect(squatter.connections.count).toBe(1);
+    expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
+  });
+
+  it('tries the listen again when the connection opens and then fails before the line', async () => {
+    const pipe = uniquePipe();
+    const squatter = await fakeHolder(pipe);
+    // The lock's one connect opens, then resets at once: before the holder
+    // could send a line, as a holder dying mid-handshake looks.
+    const realConnect = net.connect;
+    let gone;
+    vi.spyOn(net, 'connect').mockImplementationOnce((...args) => {
+      const socket = realConnect(...args);
+      gone = new Promise((resolve) => socket.once('close', resolve));
+      socket.prependListener('connect', () =>
+        socket.destroy(codeError('read ECONNRESET', 'ECONNRESET')),
+      );
+      return socket;
+    });
+    const listens = spyOnListens();
+
+    const taking = takeWorktree(pipe, 'wt-A');
+    await squatter.connections.reach(1);
+    await soon(gone, 'the reset connection to close');
+    await turn();
+
+    // A blip, not a connect error: nothing settled, and no listen yet.
+    expect(isSettled(taking)).toBe(false);
+    expect(listens).toEqual([T0]);
+    // The name frees; the retry comes RETRY_MS after the reset, and takes it.
+    await squatter.close();
+    vi.advanceTimersByTime(RETRY_MS - 1);
+    await realSleep(100);
+    expect(listens).toEqual([T0]);
+    vi.advanceTimersByTime(1);
+    await handover(taking);
+
+    expect(listens.slice(0, 2)).toEqual([T0, T0 + RETRY_MS]);
     expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
   });
 

@@ -1,13 +1,25 @@
 /**
- * The machine-wide review-gate lock: one named pipe the OS holds, so only one
- * `npm run review` runs at a time across every worktree and session of this
- * repo on the workstation. Spec: docs/superpowers/specs/gate-lock-2026-11-21.md.
+ * The review gate's locks, each one named pipe the OS holds, across every
+ * worktree and session of this repo on the workstation:
  *
- * Holding the lock means listening on the pipe. The OS frees the name the
+ * - the main lock (gatePipeName), which one full gate holds at a time. Spec:
+ *   docs/superpowers/specs/gate-lock-2026-11-21.md;
+ * - the small lane beside it (lanePipeName), a one-slot lock that a small
+ *   plan's gate holds instead of the main lock, so a gate of a few test files
+ *   runs beside a full one and not behind it;
+ * - a pipe per worktree (worktreePipeName, takeWorktreeLock), which a gate
+ *   takes before it plans or queues for either of the other two: a second
+ *   gate in that worktree is refused at once, never queued.
+ *
+ * Spec for the last two:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 2, 5
+ * and 6.
+ *
+ * Holding a lock means listening on its pipe. The OS frees the name the
  * moment the holding process exits, however it exits, so no stale lock file
- * or heartbeat exists to go wrong. A gate that finds the name taken connects
- * to the holder, reads one JSON line saying who it is, and waits for the
- * holder's socket to close.
+ * or heartbeat exists to go wrong. A gate that finds the main lock or the lane
+ * taken connects to the holder, reads one JSON line saying who it is, and
+ * waits for the holder's socket to close (acquireGateLock).
  *
  * The holder also keeps the line of waiting gates, oldest first: a gate that
  * sends it a ticket (when it queued, its pid) is told its place, and told
@@ -15,11 +27,6 @@
  * place takes the lock at once and the others hold back for a few seconds,
  * so the gates take their turns in the order they queued. Spec:
  * docs/superpowers/specs/2026-12-23-gate-first-come-design.md, Design 1–5.
- *
- * Each worktree has a pipe of its own as well (takeWorktreeLock), which a gate
- * takes before it plans or queues: a second gate in that worktree is refused
- * at once, never queued. Spec:
- * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 6.
  *
  * Node builtins only: .githooks/pre-commit loads scripts/review-gate.mjs in
  * worktrees that have no node_modules.
@@ -79,11 +86,19 @@ export const REFUSALS_BEFORE_ANNOUNCING = 3;
 export const WAIT_CAP_MS = 120 * 60_000;
 
 /**
- * How long a holder may run its chain before the runner kills it. Owned by
- * the runner (gate-runner.mjs); it lives here because the wait-cap message
- * tells the reader about it.
+ * How long a holder of the main lock may run its chain before the runner kills
+ * it. Owned by the runner (gate-runner.mjs); it lives here because the
+ * wait-cap message tells the reader about it.
  */
 export const HOLD_CAP_MS = 75 * 60_000;
+
+/**
+ * The same for a gate in the small lane, whose holds take seconds: a lane
+ * chain still running at this is a hung test, or a plan that is not small.
+ * Here for the same reason as HOLD_CAP_MS. Spec:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 5.
+ */
+export const SMALL_HOLD_CAP_MS = 5 * 60_000;
 
 /**
  * The version of the line protocol, written as the holder line's `queue` field,
@@ -116,6 +131,12 @@ const MINUTE_MS = 60_000;
  *   ranked the gate yet, or the gate is between holders. `line` is the text to
  *   print, with `; place k of n in line` at its end while a place is known.
  */
+
+/** The main lock's name starts with this (gatePipeName). */
+export const MAIN_PIPE_PREFIX = 'strike-calc-review-gate-';
+
+/** The small lane's name starts with this (lanePipeName). */
+export const LANE_PIPE_PREFIX = 'strike-calc-review-gate-small-';
 
 /** The worktree lock's name starts with this (worktreePipeName). */
 export const WORKTREE_PIPE_PREFIX = 'strike-calc-review-gate-wt-';
@@ -171,7 +192,21 @@ function pipeNameFor(prefix, rawDir, cwd) {
  * @returns {string}
  */
 export function gatePipeName(rawCommonDir, cwd) {
-  return pipeNameFor('strike-calc-review-gate-', rawCommonDir, cwd);
+  return pipeNameFor(MAIN_PIPE_PREFIX, rawCommonDir, cwd);
+}
+
+/**
+ * The small lane's name: gatePipeName's, with the lane's prefix in place of the
+ * main one and the same id, so every worktree of the repo gets one lane as it
+ * gets one main lock. Throws as gatePipeName does.
+ *
+ * @param {string} rawCommonDir What `git rev-parse --git-common-dir` printed
+ *   in `cwd`.
+ * @param {string} cwd
+ * @returns {string}
+ */
+export function lanePipeName(rawCommonDir, cwd) {
+  return pipeNameFor(LANE_PIPE_PREFIX, rawCommonDir, cwd);
 }
 
 /**
@@ -212,9 +247,12 @@ function warn(message) {
  * the wrong fields. The line comes from another process, so nothing in it is
  * trusted until it has the shape. `queue` is whether the holder keeps a line
  * of waiting gates: its line's `queue` is this protocol's QUEUE_VERSION.
+ * `holdCapMin` is the hold cap the holder runs under, when its line gives one
+ * as a whole number of minutes above 0, and null otherwise: older code wrote
+ * none. It stays out of `holder`, so what `onWait` gets keeps its shape.
  *
  * @param {string} text
- * @returns {{ holder: GateHolder, queue: boolean } | null}
+ * @returns {{ holder: GateHolder, queue: boolean, holdCapMin: number | null } | null}
  */
 function parseHolder(text) {
   let data;
@@ -224,13 +262,15 @@ function parseHolder(text) {
     return null;
   }
   if (data === null || typeof data !== 'object') return null;
-  const { pid, worktree, startedAt } = data;
+  const { pid, worktree, startedAt, holdCapMin } = data;
   if (!Number.isInteger(pid)) return null;
   if (typeof worktree !== 'string') return null;
   if (!Number.isFinite(startedAt)) return null;
   return {
     holder: { pid, worktree, startedAt },
     queue: data.queue === QUEUE_VERSION,
+    holdCapMin:
+      Number.isInteger(holdCapMin) && holdCapMin > 0 ? holdCapMin : null,
   };
 }
 
@@ -267,6 +307,25 @@ function describeHolder(holder) {
   return `in ${holder.worktree} (pid ${holder.pid}, running ${minutesRunning(holder)} min)`;
 }
 
+/**
+ * The hold cap a give-up message quotes for `holder`: the one its line named
+ * (`holdCapMin`), or the main lock's when it named none, since only the main
+ * lock ever had such a holder (code from before the small lane). An unknown
+ * holder may be in either, so both caps are named: `75 min, or 5 min in the
+ * small lane`.
+ *
+ * @param {GateHolder | null} holder
+ * @param {number | null} holdCapMin
+ * @returns {string}
+ */
+function describeHoldCap(holder, holdCapMin) {
+  const main = HOLD_CAP_MS / MINUTE_MS;
+  if (holder === null) {
+    return `${main} min, or ${SMALL_HOLD_CAP_MS / MINUTE_MS} min in the small lane`;
+  }
+  return `${holdCapMin ?? main} min`;
+}
+
 /** Whether `a` and `b` name the same holder. */
 function sameHolder(a, b) {
   if (a === null || b === null) return a === b;
@@ -288,7 +347,8 @@ function samePlace(a, b) {
 
 /**
  * Take the lock, waiting for it if another gate holds it, in the order the
- * gates queued.
+ * gates queued. It serves the main lock and the small lane alike: the pipe
+ * name says which.
  *
  * Resolves to `{ release }` once this process listens on the pipe. Rejects
  * after WAIT_CAP_MS of waiting. A waiter is always in one of three states, and
@@ -323,13 +383,21 @@ function samePlace(a, b) {
  *   since a place from one holder never counts for the next, and holds its
  *   progress lines until the next connection's first line. With the go-ahead
  *   (it was first in line, or its holder kept no line or never said who it
- *   was) it tries `listen` at once. Any other waiter
- *   holds back for HANDOVER_GRACE_MS: every attempt connects and none
- *   listens, the fallback tick's included, so the first in line takes the
- *   name. A connection that opens ends the hold-back, because someone holds
- *   the name, and the waiter waits on it. The grace running out means the
- *   first in line is gone, and the waiters left race for the name.
+ *   was) it tries `listen` at once. Any other waiter holds back for
+ *   HANDOVER_GRACE_MS: every attempt connects and none listens, the fallback
+ *   tick's included, so the first in line takes the name. A connection that
+ *   opens ends the hold-back, because someone holds the name, and the waiter
+ *   waits on it. The grace running out means the first in line is gone, and
+ *   the waiters left race for the name.
  * - A gate that stops loses its place: its ticket goes with its process.
+ *
+ * The give-up message (spec:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 5)
+ * names the holder as last shown, and the hold cap that holder's line gave
+ * (`holdCapMin`), or the main lock's for a line that gave none. Between a
+ * close and the next line shown, the holder last shown has gone, so the
+ * message names an unknown holder, as it does a holder that never said who it
+ * was, and gives both caps: either lane's gate may take the name next.
  *
  * The lock rules (R6):
  *
@@ -347,15 +415,21 @@ function samePlace(a, b) {
  *
  * @param {{
  *   pipeName: string,
- *   holder: { worktree: string },
+ *   holder: { worktree: string, holdCapMin?: number },
  *   onWait: (wait: GateWait) => void,
+ *   label?: string,
  * }} options `onWait` is called when the holder is first known (or found to be
  *   unknown) and every PROGRESS_MS after, and again when this gate's place
- *   moves or a different gate takes over. `holder.worktree` is what this
- *   process tells its own waiters.
+ *   moves or a different gate takes over. `holder` is what this process tells
+ *   its own waiters once it holds: its worktree, and the hold cap its chain
+ *   runs under, in minutes, when it gives one. `label` names the lock in the
+ *   waiting line and the give-up message, `the gate (small lane)`; with none,
+ *   it is `the gate`.
  * @returns {Promise<{ release: () => Promise<void> }>}
  */
-export function acquireGateLock({ pipeName, holder, onWait }) {
+export function acquireGateLock({ pipeName, holder, onWait, label = '' }) {
+  /** The lock as the waiting line and the give-up message name it. */
+  const gate = label === '' ? 'the gate' : `the gate (${label})`;
   return new Promise((resolve, reject) => {
     /** When this gate queued: its ticket, the same for every holder. */
     const queuedAt = Date.now();
@@ -368,6 +442,8 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
     let handshaken = false;
     /** The holder as last shown; null while unknown. */
     let known = null;
+    /** The hold cap `known`'s line gave, in minutes; null when it gave none. */
+    let knownCapMin = null;
     /**
      * This gate's place in the line of the holder it is connected to, as last
      * told; null while it has none.
@@ -426,7 +502,7 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
         holder: known,
         runningMin: known === null ? null : minutesRunning(known),
         place,
-        line: `review-gate: waiting for the gate ${describeHolder(known)}${where}`,
+        line: `review-gate: waiting for ${gate} ${describeHolder(known)}${where}`,
       });
     }
 
@@ -462,12 +538,14 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
      * would say what the last one said is not printed again, or a holder that
      * hangs up and is connected to again, four times a second, would fill the
      * log. It only lets progress lines that a close held go on, in the minute
-     * they kept, so such a holder is still named once a minute.
+     * they kept, so such a holder is still named once a minute. `holdCapMin`
+     * is the cap `next`'s line gave, kept for the give-up message.
      */
-    function announce(next) {
+    function announce(next, holdCapMin = null) {
       const changed =
         !announced || !sameHolder(known, next) || !samePlace(shownPlace, place);
       known = next;
+      knownCapMin = holdCapMin;
       announced = true;
       if (changed) {
         printWait();
@@ -505,14 +583,19 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
     function onCap() {
       done = true;
       const waited = WAIT_CAP_MS / MINUTE_MS;
+      // Progress lines held: the holder last shown has gone, and nobody has
+      // been shown since. Whoever takes the name next is unknown, and so is
+      // its cap.
+      const holderNow = progressHeld ? null : known;
       const where = place === null ? '' : ` (${describePlace(place)})`;
       teardown();
       reject(
         new Error(
-          `review-gate: gave up after waiting ${waited} min for the gate ` +
-            `${describeHolder(known)}${where}. The hold cap ends a hung holder at ` +
-            `${HOLD_CAP_MS / MINUTE_MS} min, so a long wait is queue, not a hang. ` +
-            `Do not stop another session's process; report to the owner.`,
+          `review-gate: gave up after waiting ${waited} min for ${gate} ` +
+            `${describeHolder(holderNow)}${where}. The hold cap ends a hung ` +
+            `holder at ${describeHoldCap(holderNow, knownCapMin)}, so a long ` +
+            `wait is queue, not a hang. Do not stop another session's ` +
+            `process; report to the owner.`,
         ),
       );
     }
@@ -571,6 +654,8 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
       let reading = true;
       /** The holder this connection's line named; null until it did. */
       let lineHolder = null;
+      /** The hold cap that line gave, in minutes; null when it gave none. */
+      let lineCapMin = null;
       /** Whether that line said the holder keeps a line of waiting gates. */
       let keepsLine = false;
       /** Whether this connection has shown its first waiting line. */
@@ -586,7 +671,7 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
       const showFirst = () => {
         firstShown = true;
         clearTimeout(handshakeTimer);
-        announce(lineHolder);
+        announce(lineHolder, lineCapMin);
       };
       handshakeTimer = setTimeout(() => {
         if (!current() || firstShown) return;
@@ -603,12 +688,13 @@ export function acquireGateLock({ pipeName, holder, onWait }) {
         lineSeen = true;
         const parsed = lineText === null ? null : parseHolder(lineText);
         lineHolder = parsed === null ? null : parsed.holder;
+        lineCapMin = parsed === null ? null : parsed.holdCapMin;
         keepsLine = parsed !== null && parsed.queue;
         // Only a holder that keeps a line has more to say: places.
         if (!keepsLine) reading = false;
         if (handshaken) {
           // Late: the wait for the line ran out and it was shown as unknown.
-          if (lineHolder !== null) announce(lineHolder);
+          if (lineHolder !== null) announce(lineHolder, lineCapMin);
         } else {
           handshaken = true;
           phase = 'idle';
@@ -786,10 +872,11 @@ function worktreeBusy(holder) {
  *
  * The blip: after EADDRINUSE, a connect that is refused (ENOENT,
  * ECONNREFUSED), or a holder that hangs up before its line, is the moment a
- * name is still listed after its holder went. The `listen` is tried again
- * after RETRY_MS. The REFUSALS_BEFORE_ANNOUNCING-th blip in a row (the
- * third) refuses, naming an unknown holder, so the `listen` runs at most that
- * many times.
+ * name is still listed after its holder went. A connection that opens and
+ * then fails before the line (an ECONNRESET, say) is such a hang-up too: a
+ * blip, not a connect error. The `listen` is tried again after RETRY_MS. The
+ * REFUSALS_BEFORE_ANNOUNCING-th blip in a row (the third) refuses, naming an
+ * unknown holder, so the `listen` runs at most that many times.
  *
  * The lock rules (R6):
  *
@@ -800,9 +887,10 @@ function worktreeBusy(holder) {
  * - It never waits for the holder. The longest it takes is the blips' two
  *   RETRY_MS pauses plus a HANDSHAKE_MS per connect, a few seconds at most.
  * - It fails closed. It resolves only after a successful `listen`. A listen
- *   error other than EADDRINUSE, or a connect error other than a refusal,
- *   rejects at once with `cannot take the worktree lock <name>: <code>`;
- *   nothing is ever read as "free" without a `listen` that said so.
+ *   error other than EADDRINUSE, or an error before the connection opens
+ *   other than a refusal, rejects at once with `cannot take the worktree lock
+ *   <name>: <code>`; nothing is ever read as "free" without a `listen` that
+ *   said so.
  * - The caller must exit non-zero on a rejection and must never run its chain
  *   without the lock.
  *
@@ -932,9 +1020,12 @@ function parseTicket(text) {
  * Nothing a waiter sends can throw here: a bad ticket is warned about once and
  * ignored, and the lock goes on.
  *
+ * The holder line carries `holdCapMin` only when `holder` gives one, so a
+ * waiter's give-up message can quote the cap this holder's chain runs under.
+ *
  * @param {import('node:net').Server} server
  * @param {string} pipeName
- * @param {{ worktree: string }} holder
+ * @param {{ worktree: string, holdCapMin?: number }} holder
  * @returns {{ release: () => Promise<void> }}
  */
 function hold(server, pipeName, holder) {
@@ -943,6 +1034,7 @@ function hold(server, pipeName, holder) {
     worktree: holder.worktree,
     startedAt: Date.now(),
     queue: QUEUE_VERSION,
+    ...(holder.holdCapMin == null ? {} : { holdCapMin: holder.holdCapMin }),
   })}\n`;
   const sockets = new Set();
   /**

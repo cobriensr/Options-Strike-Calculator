@@ -15,8 +15,11 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
-import config, { TEST_INCLUDE } from '../../vite.config.ts';
-import { SCRIPTS_TEST_INCLUDE } from '../../vitest.scripts.config.ts';
+import config, { SPAWN_TEST_FILES, TEST_INCLUDE } from '../../vite.config.ts';
+import {
+  SCRIPTS_SPAWN_TEST_FILES,
+  SCRIPTS_TEST_INCLUDE,
+} from '../../vitest.scripts.config.ts';
 import {
   AREAS,
   AREA_PATTERNS,
@@ -25,11 +28,15 @@ import {
   READS_ONLY_TEMP,
   RULES,
   SEALED_AREAS,
+  SMALL_MAX_TEST_FILES,
+  SPAWN_RULE_TESTS,
   buildPlan,
   chainFor,
   classifyPath,
   formatPlanLine,
   isNothingToCheck,
+  isSmallPlan,
+  laneOf,
   matchesPath,
   normalizePath,
   parsePlanLine,
@@ -1452,6 +1459,247 @@ describe('isNothingToCheck', () => {
     ['no areas', []],
   ])('is true for %s with no tests', (_what, areas) => {
     expect(isNothingToCheck({ full: false, areas, vitest: [] })).toBe(true);
+  });
+});
+
+// The small lane: which plans it takes, and which lane a held pipe is. Spec:
+// docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 1 and 7.
+describe('isSmallPlan', () => {
+  const UTILS_PY = 'ml/src/utils/__init__.py';
+  const CONSTANTS_PY = 'nightly/src/constants.py';
+
+  // Each row first checks the plan's areas and its count of extra tests, so a
+  // later change to RULES or the areas shows there, not as a wrong verdict. A
+  // null count is a plan whose tests don't decide it.
+  it.each([
+    ['is small with one guarded test', [PIN_ANALYSIS_PY], ['guarded'], 1, true],
+    [
+      'is small with two guarded tests in the scripts run',
+      ['.github/workflows/ci.yml'],
+      ['guarded'],
+      2,
+      true,
+    ],
+    [
+      'is small with SMALL_MAX_TEST_FILES guarded tests, beside docs and python',
+      [
+        PIN_ANALYSIS_PY,
+        UTILS_PY,
+        CALENDAR_PY,
+        'docs/notes.md',
+        'ml/src/other.py',
+      ],
+      ['guarded', 'docs', 'python'],
+      SMALL_MAX_TEST_FILES,
+      true,
+    ],
+    [
+      'is not small with one test past SMALL_MAX_TEST_FILES',
+      [PIN_ANALYSIS_PY, UTILS_PY, CALENDAR_PY, 'ml/src/takeit/export_model.py'],
+      ['guarded'],
+      SMALL_MAX_TEST_FILES + 1,
+      false,
+    ],
+    ['is not small with a spawn test', [CONSTANTS_PY], ['guarded'], 1, false],
+    [
+      'is not small with a spawn test beside one that is not',
+      [PIN_ANALYSIS_PY, CONSTANTS_PY],
+      ['guarded'],
+      2,
+      false,
+    ],
+    [
+      'is not small for scripts: lint stages and a folder filter',
+      ['scripts/foo.mjs'],
+      ['scripts'],
+      1,
+      false,
+    ],
+    [
+      'is not small for app: all nine stages',
+      ['src/App.tsx'],
+      ['app'],
+      null,
+      false,
+    ],
+    [
+      'is not small for app with no tests at all: its stages alone keep it out',
+      ['public/icon.png'],
+      ['app'],
+      0,
+      false,
+    ],
+    ['is not small for a full plan', ['package.json'], ['global'], null, false],
+    // Harmless: `run` seals a plan with nothing to check before it asks (spec,
+    // Design 7).
+    ['is small with nothing to check', ['docs/notes.md'], ['docs'], 0, true],
+  ])('%s', (_what, paths, areas, count, small) => {
+    const plan = planFor(paths);
+
+    expect(plan.areas).toEqual(areas);
+    if (count !== null) expect(plan.extraTests).toHaveLength(count);
+    expect(isSmallPlan(plan)).toBe(small);
+  });
+
+  it('is not small with a folder filter, even one test in a guarded plan', () => {
+    const plan = {
+      full: false,
+      areas: ['guarded'],
+      extraTests: ['scripts/_lib/'],
+      vitest: ['scripts-vitest'],
+      paths: [PIN_ANALYSIS_PY],
+      reason: '',
+    };
+
+    expect(stagesFor(plan)).toEqual(['scripts-vitest', 'seal']);
+    expect(isSmallPlan(plan)).toBe(false);
+  });
+
+  it('is not small for a full plan, whatever its tests: a full plan runs every stage', () => {
+    const plan = { ...planFor([PIN_ANALYSIS_PY]), full: true };
+
+    expect(plan.extraTests).toHaveLength(1);
+    expect(isSmallPlan(plan)).toBe(false);
+  });
+
+  it('allows three test files', () => {
+    expect(SMALL_MAX_TEST_FILES).toBe(3);
+  });
+});
+
+describe('SPAWN_RULE_TESTS', () => {
+  it('holds exactly the RULES tests that SPAWN_TEST_FILES or SCRIPTS_SPAWN_TEST_FILES list', () => {
+    const spawnTests = new Set([
+      ...SPAWN_TEST_FILES,
+      ...SCRIPTS_SPAWN_TEST_FILES,
+    ]);
+    const ruleTests = new Set(RULES.flatMap((rule) => rule.tests));
+
+    // Every entry is a RULES test, and a spawn test.
+    for (const test of SPAWN_RULE_TESTS) {
+      expect(ruleTests.has(test), `${test} is in no RULES row`).toBe(true);
+      expect(spawnTests.has(test), `${test} is on no spawn list`).toBe(true);
+    }
+    // Every RULES test on either list is an entry.
+    expect(SPAWN_RULE_TESTS).toEqual(
+      sorted([...ruleTests].filter((test) => spawnTests.has(test))),
+    );
+  });
+
+  it('is frozen and sorted, with no repeats', () => {
+    expect(Object.isFrozen(SPAWN_RULE_TESTS)).toBe(true);
+    expect(SPAWN_RULE_TESTS).toEqual(sorted(new Set(SPAWN_RULE_TESTS)));
+  });
+});
+
+describe('laneOf', () => {
+  const ID = '0123456789ab';
+  const onWindows = (name) => `\\\\.\\pipe\\${name}`;
+  const onLinux = (name) => `\0${name}`;
+  const SMALL_LANE = {
+    lane: 'small',
+    label: 'small lane',
+    holdCapMs: 5 * 60_000,
+    env: { VITEST_MAX_WORKERS: '1' },
+    capHint:
+      'A small-lane gate should take seconds: a test hung, or isSmallPlan let through a plan that is not small. Report to the owner.',
+    line: 'review-gate: running in the small lane: Vitest on 1 worker, 5 min hold cap',
+  };
+  const MAIN_LANE = {
+    lane: 'main',
+    label: '',
+    holdCapMs: 75 * 60_000,
+    env: {},
+    capHint: '',
+    line: '',
+  };
+
+  it.each([
+    [
+      'the small lane, as Linux names it',
+      onLinux,
+      'strike-calc-review-gate-small-',
+      SMALL_LANE,
+    ],
+    [
+      'the small lane, as Windows names it',
+      onWindows,
+      'strike-calc-review-gate-small-',
+      SMALL_LANE,
+    ],
+    [
+      'the gate lock, as Linux names it',
+      onLinux,
+      'strike-calc-review-gate-',
+      MAIN_LANE,
+    ],
+    [
+      'the gate lock, as Windows names it',
+      onWindows,
+      'strike-calc-review-gate-',
+      MAIN_LANE,
+    ],
+  ])('gives %s its lane', (_what, form, prefix, lane) => {
+    expect(laneOf(form(`${prefix}${ID}`))).toEqual(lane);
+  });
+
+  it.each([
+    ['the worktree pipe', onWindows(`strike-calc-review-gate-wt-${ID}`)],
+    [
+      'the worktree pipe, as Linux names it',
+      onLinux(`strike-calc-review-gate-wt-${ID}`),
+    ],
+    ['some other pipe', onWindows('something-else')],
+    [
+      'an id of 12 characters that is not hex',
+      onWindows('strike-calc-review-gate-0123456789xy'),
+    ],
+    [
+      'an id in capitals',
+      onWindows('strike-calc-review-gate-small-0123456789AB'),
+    ],
+    [
+      'an id one character short',
+      onWindows('strike-calc-review-gate-0123456789a'),
+    ],
+    [
+      'an id one character long',
+      onWindows('strike-calc-review-gate-0123456789abc'),
+    ],
+    ['a name with no platform form', `strike-calc-review-gate-${ID}`],
+  ])(
+    'throws for %s, so no chain runs under a lane that was guessed',
+    (_what, name) => {
+      expect(() => laneOf(name)).toThrow(
+        /is not the gate lock's pipe or the small lane's/,
+      );
+    },
+  );
+
+  it('shows a Linux name in its error without the NUL', () => {
+    expect(() => laneOf(onLinux(`strike-calc-review-gate-wt-${ID}`))).toThrow(
+      `gate-plan: @strike-calc-review-gate-wt-${ID} is not the gate lock's pipe or the small lane's`,
+    );
+  });
+
+  it('keeps the gate lock main whatever plan the gate now has, a plan that shrank to small under it included: it reads the lock held, not the plan', () => {
+    // A gate that queued for the gate lock with a full plan, and planned again
+    // under it to find only one guarded test left.
+    expect(isSmallPlan(planFor([PIN_ANALYSIS_PY]))).toBe(true);
+
+    // The pipe is its one argument: there is no plan to hand it.
+    expect(laneOf).toHaveLength(1);
+    expect(laneOf(onWindows(`strike-calc-review-gate-${ID}`))).toEqual(
+      MAIN_LANE,
+    );
+  });
+
+  it('gives a lane of its own on every call, so a caller that changes one changes no other', () => {
+    const name = onWindows(`strike-calc-review-gate-small-${ID}`);
+    const first = laneOf(name);
+    first.env.EXTRA = 'x';
+
+    expect(laneOf(name)).toEqual(SMALL_LANE);
   });
 });
 
