@@ -27,10 +27,12 @@
  *   prob_raw = 1 / (expf(min(-margin, 88.7f)) + 1), XGBoost's sigmoid.
  *   prob_calibrated = sklearn's isotonic transform of prob_raw: clip to the
  *     first and last knot, then scipy interp1d's linear step.
- * The margin is bit-identical to XGBoost's predict(output_margin=True). The
- * raw probability can differ from predict_proba in the last float32 bit,
- * because XGBoost calls the C runtime's expf and Math.exp, rounded to float32,
- * does not match it on a small share of inputs.
+ * The margin matches XGBoost's predict(output_margin=True) bit for bit on
+ * every model checked (the parity test's fixtures assert it); a base score
+ * whose logf XGBoost's runtime rounds differently can land one float32 step
+ * off. The raw probability can differ from predict_proba by a float32 step or
+ * two, because XGBoost calls the C runtime's expf and Math.exp, rounded to
+ * float32, does not match it on a small share of inputs.
  *
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
  * every TS prediction must match the Python prediction on the fixture's
@@ -254,11 +256,14 @@ export function walkTree(
 }
 
 /**
- * The tree sum (margin) for one feature vector, bit-identical to XGBoost's
- * predict(output_margin=True): the base first, then each tree's leaf in tree
- * order, with every leaf and every running sum rounded to float32. XGBoost
- * adds in that order and float32 addition is not associative, so a different
- * order, or float64 leaves, lands on a different float32 on many rows.
+ * The tree sum (margin) for one feature vector, computed the way XGBoost's
+ * predict(output_margin=True) does: the base first, then each tree's leaf in
+ * tree order, with every leaf and every running sum rounded to float32.
+ * XGBoost adds in that order and float32 addition is not associative, so a
+ * different order, or float64 leaves, lands on a different float32 on many
+ * rows. The result matches XGBoost's bit for bit on every model checked; a
+ * base score whose logf XGBoost's runtime rounds differently can land one
+ * float32 step off.
  *
  * `features` is in `bundle.feature_cols` order. Missing or NaN entries are
  * routed via each tree's default_left bit.
@@ -343,8 +348,9 @@ export function applyIsotonic(spline: IsotonicSpline, x: number): number {
     );
   }
   const xf = Math.fround(x);
-  // NaN in, NaN out, as sklearn's transform() gives. Without this, NaN fails
-  // the clip below and the search after it, and lands on segment 0.
+  // NaN in, NaN out, as sklearn's transform() gives. Without this the one-knot
+  // branch below would return y[0], and a spline whose last two knots share an
+  // x would return that segment's y[0].
   if (Number.isNaN(xf)) return Number.NaN;
   if (xs.length === 1) return Math.fround(ys[0]!);
   // Clip to the knot range — matches `out_of_bounds='clip'`, the only mode

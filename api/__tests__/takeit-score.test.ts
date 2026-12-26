@@ -608,7 +608,10 @@ describe('applyIsotonic', () => {
   // 0.26999998092651367, one float32 step lower. The other four cases agree
   // either way. Dropping the Math.fround on the slope, dx and slope * dx
   // (keeping the outer one) fails the one-step-off-the-top-knot and
-  // x = 0.45 cases; x = 0.16 alone does not tell that chain apart.
+  // x = 0.45 cases; x = 0.16 alone does not tell that chain apart. Dropping
+  // the Math.fround on dy = y1 - y0 alone passes all of those: only the
+  // 'rounded dy' case, found by searching knot pairs, catches it (the
+  // unrounded dy gives 0.8249726295471191 there).
   describe("matches sklearn's transform bit for bit on non-dyadic knots", () => {
     const wide: IsotonicSpline = {
       x_thresholds: [0.1, 0.7],
@@ -617,6 +620,10 @@ describe('applyIsotonic', () => {
     const shifted: IsotonicSpline = {
       x_thresholds: [0.3, 0.8],
       y_thresholds: [0.15, 0.65],
+    };
+    const roundedDy: IsotonicSpline = {
+      x_thresholds: [0.077, 0.443],
+      y_thresholds: [0.262, 0.947],
     };
 
     it.each([
@@ -627,6 +634,7 @@ describe('applyIsotonic', () => {
       ['wide, one step off the top knot', wide, 0.699999, 0.8999987840652466],
       ['wide, x = 0.3', wide, 0.3, 0.4333333671092987],
       ['shifted, x = 0.45', shifted, 0.45, 0.2999999523162842],
+      ['rounded dy, x = 0.3778', roundedDy, 0.3778, 0.8249727487564087],
     ])('%s', (_label, spline, x, expected) => {
       expect(applyIsotonic(spline, x)).toBe(expected);
     });
@@ -707,10 +715,18 @@ describe('applyIsotonic', () => {
       x_thresholds: [0.25, 0.25, 1],
       y_thresholds: [0.125, 0.5, 0.75],
     };
+    // The last two knots share an x. The search ends on the last segment for
+    // a NaN, so without the NaN guard this spline would return that
+    // segment's y[0], 0.5, instead of NaN.
+    const sharedLastX: IsotonicSpline = {
+      x_thresholds: [0.25, 1, 1],
+      y_thresholds: [0.125, 0.5, 0.75],
+    };
 
     it.each([
       ['distinct knots', SPLINE],
       ['first two knots sharing an x', sharedFirstX],
+      ['last two knots sharing an x', sharedLastX],
     ])('on %s', (_label, spline) => {
       expect(applyIsotonic(spline, Number.NaN)).toBeNaN();
     });
@@ -836,19 +852,22 @@ describe('predictTakeitMargin', () => {
     },
   );
 
-  it('starts at -0 for base_score 0.5 and returns exactly the leaf', () => {
-    // base = -logf(1 / 0.5 - 1) = -log(1) = -0, and -0 + x is x. A leaf of 0
-    // comes back as +0 (-0 + +0), and the raw probability is sigmoid(0).
+  it('returns exactly the leaf for base_score 0.5', () => {
+    // base = -logf(1 / 0.5 - 1) = -log(1), a zero, so the base adds nothing
+    // and one leaf comes back unchanged. The sign of a zero margin changes no
+    // probability, so it is not pinned: only that the margin is zero and the
+    // raw probability is sigmoid(0).
     const zero = bundleWithModel('[5E-1]', [leaf(0)]);
-    expect(predictTakeitMargin(zero, [1, 1])).toBe(0);
+    expect(Math.abs(predictTakeitMargin(zero, [1, 1]))).toBe(0);
     expect(predictTakeitScore(zero, [1, 1]).prob_raw).toBe(0.5);
     // 0.1 is not a float32; the leaf is rounded to its float32 first.
     const tenth = bundleWithModel('[5E-1]', [leaf(0.1)]);
     expect(predictTakeitMargin(tenth, [1, 1])).toBe(Math.fround(0.1));
   });
 
-  it('walks each tree with the features, in tree order', () => {
-    // a = 5 < 10 -> +ln 3; b = 1 >= 0 -> 0. The margin is float32(ln 3).
+  it("scores a bundle's stumps against the feature vector", () => {
+    // a = 5 < 10 -> +ln 3; b = 1 >= 0 -> 0. The margin is float32(ln 3). The
+    // order the trees are added in is covered by the margin table above.
     expect(predictTakeitMargin(makeBundle(), [5, 1])).toBe(Math.fround(LN3));
   });
 
