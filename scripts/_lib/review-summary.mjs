@@ -42,15 +42,19 @@
  * output after it, fails the same line, as a log that ends inside a stage does,
  * with the first error line of the stack under it.
  *
- * Before the chain starts, `npm run review` takes the machine-wide gate lock
- * (scripts/review-gate.mjs `run`) and may wait for it. What it prints then,
- * and nothing printed after the type-check banner, is a zone of its own in
- * front of type-check: waiting lines, and a failure of `run` itself (the wait
- * cap among them). It is shown as a `gate lock` line ahead of the stages, and
- * only for a log that has such lines. A hold-cap kill, which the runner prints
- * while the chain runs, fails the stage the log was in (the plan's first stage
- * when no stage has printed yet). A `review-gate clear failed:` line counts
- * only before any stage has printed, since `clear` is the chain's first step.
+ * Before the chain starts, `npm run review` takes its worktree's own pipe, then
+ * the small lane or the main gate lock (scripts/review-gate.mjs `runPlan`), and
+ * may wait for the lane or the lock. What it prints then, and nothing printed
+ * after the type-check banner, is a zone of its own in front of type-check:
+ * waiting lines, and a failure of `run` itself (the wait cap among them, and
+ * the refusal for a worktree whose pipe another gate holds). That refusal is
+ * gate-lock output, not a code failure: it fails the `gate lock` line, and the
+ * run ends before any stage. The zone is shown as a `gate lock` line ahead of
+ * the stages, and only for a log that has such lines. A hold-cap kill, which
+ * the runner prints while the chain runs, fails the stage the log was in (the
+ * plan's first stage when no stage has printed yet). A `review-gate clear
+ * failed:` line counts only before any stage has printed, since `clear` is the
+ * chain's first step.
  *
  * The chain runs Vitest twice: the app run (`vitest`) and the scripts run
  * (`scripts-vitest`). Both print the same `RUN` banner and totals, and an app

@@ -23,10 +23,13 @@
  * script (node_modules out of step with package-lock.json, or the check
  * crashed), with every `deps-sync:` line under it, uncut, or, for a crash, the
  * first error line of its stack. A `gate lock` line comes next when the log
- * has output from the machine-wide gate lock (a wait for it, or a failure of
- * `run` before the chain), and a hold-cap kill fails the stage the log was in.
- * When the log shows no output from any stage yet, the kill fails the plan's
- * first stage instead.
+ * has output from the gate's locks (the gate takes its worktree's pipe, then
+ * the small lane or the main gate lock): a wait for the lane or the main lock,
+ * or a failure of `run` before the chain. A refusal for a worktree another gate
+ * holds is such a failure. It is gate-lock output, not a code failure: it
+ * fails the `gate lock` line, and the run ends before any stage. A hold-cap
+ * kill fails the stage the log was in. When the log shows no output from any
+ * stage yet, the kill fails the plan's first stage instead.
  *
  * Exit codes: 0 every stage that ran passed (a skipped one is no failure),
  * 1 a stage failed or was not reached, 2 the input could not be read or holds
