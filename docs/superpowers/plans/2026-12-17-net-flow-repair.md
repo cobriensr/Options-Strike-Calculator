@@ -815,6 +815,35 @@ It closes the 2026-12-17 review's recommendation 1, which was deferred to the Ph
 - [ ] **Step 5: Commit** 11a `fix(net-flow): Skip a repair check that would write zeros for lack of REST flow`. **Do not push.**
 - [ ] **Step 6: Docs**, then commit 11b `docs(uw-stream): Name a short minute REST has no flow for among the checks that could not run`. **Do not push.**
 
+### Task 12: Give check 5's counts in the lost-last-look email (Phase 3c follow-up, owner read)
+
+Owner, 2026-12-26 (AskUserQuestion "Add counts to the email (Recommended)"). A side note pointed out that one minute with no REST flow at the edge of a websocket outage skips that whole outage's repair: the neighbors rule in `classifyShortMinutes` pulls the minute into the outage's run, and check 5 (`zeroFilledMinutes`) then skips the check. The owner kept the rule. What changes is the email: its reader should see whether a real outage went unrepaired without opening a log. Task 11 already put the three counts on the report; this carries them into `net_flow_repair_unchecked`. Spec: "A lost last look emails once" and the `net_flow_repair_unchecked` bullet, both marked 2026-12-26.
+
+**Files:**
+- Modify: `api/cron/fetch-net-flow-history.ts` (`RepairResult.lost` and `LostReason`, `notChecked`, `LostLook`, the `lost.push` in `runRepair`, `sendUncheckedAlert` and its doc comment), `api/__tests__/fetch-net-flow-history.test.ts`
+- Docs, by the main session in a separate commit: the spec lines above and Task 9's readout below.
+
+**Review tier:** Strict (owner read), Sonnet, re-reviewed until `pass`. **Owner read: HOLD on `fix/net-flow-unchecked-counts`** until the owner says yes to this diff. **Commit:** one, the cron and its test. **Push timing:** no uw-stream file and no nightly watch path, so any time after the yes. To be live for the Mon 12-28 15:25 CT run, push by about 15:10 CT.
+
+**Interfaces:**
+- A lost last look whose reason is `REST incomplete` carries check 5's `shortMinutes`, `restMissingMinutes` and `restFirstMissing` to `sendUncheckedAlert`. The types tie them to that reason: a `REST incomplete` loss always has all three, and the other three reasons have none. So there is no fallback text for missing counts, and no branch that can't be reached. One way: make `RepairResult.lost` a union keyed on `reason`. The implementer picks the shape.
+- That email item reads `<source> <date> (REST incomplete: <shortMinutes> short minutes, <restMissingMinutes> without REST flow, first <HH:MM> CT)`. Example: `spy_flow 2026-12-22 (REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT)`.
+  - `HH:MM` is `restFirstMissing` in America/Chicago, 24-hour, two digits each: `08:10`, `00:05`, `14:51`.
+  - "short minutes" is always plural. A minute with no REST flow joins the short set only next to a short minute that has REST flow, so `shortMinutes` is at least 2 whenever this reason is set.
+  - A shadow item keeps its mark: `spx_flow (shadow) 2026-12-24 (REST incomplete: …)`.
+- Unchanged: the items for the other three reasons, the run's problem item (`<source> <date> look <n>: not re-checked (REST incomplete)`), the report fields, the alert's level, tags and fingerprint, and the rest of the text.
+
+- [ ] **Step 1: Write the failing tests** in `fetch-net-flow-history.test.ts` (2026-12-28 run unless named):
+  - Task 11's (c) (SPY look 3, 2026-12-22, the probe's case): the `net_flow_repair_unchecked` text contains `spy_flow 2026-12-22 (REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT)`. The problem item is still `spy_flow 2026-12-22 look 3: not re-checked (REST incomplete)`.
+  - Task 11's (d) (`spx_flow` look 1, shadow, the 12-24 half-day case): the item reads `spx_flow (shadow) 2026-12-24 (REST incomplete: 12 short minutes, 11 without REST flow, first 11:51 CT)`, with the shadow note. The counts must equal that check's report fields; if the case's numbers differ, assert the report's and say so in the report.
+  - (k) A mixed run: SPY look 3 is `rest_incomplete` on the probe's case, and QQQ look 3's REST fetch fails. The one message lists `spy_flow 2026-12-22 (REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT), qqq_flow 2026-12-22 (REST fetch failed)` in that order. Only the REST incomplete item gains counts.
+  - (l) SPY look 3 on Task 11's (e) pre-open shape: REST has no tick at 08:10 CT where the websocket has flow, and 08:09 CT has a 12 s gap with REST half-size. The item ends `first 08:10 CT)`. This pins the two-digit 24-hour hour.
+  - The existing `Neon unavailable` texts stay as they are, byte for byte.
+- [ ] **Step 2: Run** the test file. Expected: FAIL.
+- [ ] **Step 3: Implement** the interfaces above.
+- [ ] **Step 4: Run** the file (PASS), then `npm run review` (PASS).
+- [ ] **Step 5: Commit** `fix(net-flow): Give check 5's counts in the lost-last-look email`. **Do not push.**
+
 ### Task 9: Phase 4, first live week with writes (main session, read-only)
 
 - [ ] Each run's metadata (Axiom `cron-runs`, `parse_json(meta).netFlowRepair`) shows all ten evaluations (Task 10: SPY and QQQ today and looks 1-3, SPX today and look 1).
@@ -823,7 +852,7 @@ It closes the 2026-12-17 review's recommendation 1, which was deferred to the Ph
 - [ ] After the first build-features run following a later-look repair, `repairedDaysRebuilt` lists the day (Task 10).
 - [ ] Once Task 11 is live, a `rest_incomplete` check:
   - On today or looks 1–2 it is silent. Record it in the ledger with `shortMinutes`, `restMissingMinutes` and `restFirstMissing`. It passes if a later look of the same day ends `evaluated`.
-  - On a last look it sends `net_flow_repair_unchecked`. Tell the owner the same day: with those three fields, the day stays as stored.
+  - On a last look it sends `net_flow_repair_unchecked`, whose item gives the three counts once Task 12 is live. Tell the owner the same day: with those three fields, the day stays as stored.
   - If `shortMinutes` is well above `restMissingMinutes`, a real outage went unrepaired. Look at REST for that day (outside 08:15–15:30 CT) to see whether UW's answer is still short.
 
 ---
