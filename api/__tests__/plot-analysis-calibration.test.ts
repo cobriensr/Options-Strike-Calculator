@@ -29,11 +29,11 @@ describe('plot-analysis-calibration.ts', () => {
     // for a chart the carousel doesn't list. The same pairing is checked for
     // the prompt's blocks in plot-analysis-prompts.test.ts, which mocks this
     // module, so this half lives here.
-    it('holds an entry for exactly the 17 carousel plots', () => {
+    it('holds an entry for exactly the carousel plots', () => {
       const keys = Object.keys(PLOT_CALIBRATIONS);
 
       expect([...keys].sort()).toEqual([...PUBLIC_ML_PLOT_NAMES].sort());
-      expect(keys).toHaveLength(17);
+      expect(keys).toHaveLength(PUBLIC_ML_PLOT_NAMES.size);
     });
 
     it.each([

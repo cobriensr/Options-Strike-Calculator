@@ -22,11 +22,16 @@ vi.mock('../_lib/plot-analysis-calibration.js', () => ({
     pin_settlement: '',
     pin_time_decay: '',
     pin_composite: '',
-  },
+    flow_by_vix: '',
+    cluster_transitions: '',
+  } satisfies Record<MLPlotName, string>,
 }));
 
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
-import { PUBLIC_ML_PLOT_NAMES } from '../../src/data/ml-plot-groups.js';
+import {
+  PUBLIC_ML_PLOT_NAMES,
+  type MLPlotName,
+} from '../../src/data/ml-plot-groups.js';
 
 /** One feature group's text: its heading line to the blank line after it. */
 function featureGroup(name: string): string {
@@ -3201,9 +3206,9 @@ describe('plot-analysis-prompts.ts', () => {
       const matches = PLOT_ANALYSIS_SYSTEM_PROMPT.match(
         /<calibration_example\/>/g,
       );
-      // Should have one per plot (17 total)
+      // Should have one per listed plot
       expect(matches).not.toBeNull();
-      expect(matches!.length).toBe(17);
+      expect(matches!.length).toBe(PUBLIC_ML_PLOT_NAMES.size);
     });
 
     it('does not contain filled calibration example tags when all empty', () => {
@@ -3256,7 +3261,7 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
         pin_composite: '',
         flow_by_vix: '',
         cluster_transitions: '',
-      },
+      } satisfies Record<MLPlotName, string>,
     }));
 
     const { PLOT_ANALYSIS_SYSTEM_PROMPT: prompt } =
@@ -3268,9 +3273,9 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
     );
 
     // Other plots should still use the self-closing tag
-    // 17 total plots - 1 filled (correlations) = 16 self-closing
+    // Every listed plot but the one filled (correlations) is self-closing
     const selfClosing = prompt.match(/<calibration_example\/>/g);
     expect(selfClosing).not.toBeNull();
-    expect(selfClosing!.length).toBe(16);
+    expect(selfClosing!.length).toBe(PUBLIC_ML_PLOT_NAMES.size - 1);
   });
 });

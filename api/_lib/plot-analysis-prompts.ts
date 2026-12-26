@@ -125,12 +125,11 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 //
 // DRIFT RISK: these blocks are hand-abridged copies of functions in
 // ml/src/visualize.py and ml/src/clustering.py (mostly; also pin_analysis.py),
-// and nothing checks them
-// against those files, except for the pin blocks and the pin guidance, which
-// api/__tests__/plot-analysis-prompts.test.ts compares with
-// ml/src/pin_analysis.py: SRC_PIN_TIME_DECAY's copy of CHECKPOINTS; the label
-// and layout lines that SRC_PIN_TIME_DECAY and SRC_PIN_COMPOSITE quote (the
-// test finds each one in that file, the composite bar's "1DTE: <k> of <n>"
+// and nothing checks them against those files, except for the pin blocks and
+// the pin guidance, which api/__tests__/plot-analysis-prompts.test.ts compares
+// with ml/src/pin_analysis.py: SRC_PIN_TIME_DECAY's copy of CHECKPOINTS; the
+// label and layout lines that SRC_PIN_TIME_DECAY and SRC_PIN_COMPOSITE quote
+// (the test finds each one in that file, the composite bar's "1DTE: <k> of <n>"
 // line among them); COMPOSITE_CONC_THRESHOLD's value, the direction of its rule
 // and the percent the pin_composite description gives for it; the keys, fields
 // and verdicts PIN_READING_NOTE names, with the lines that compute and store

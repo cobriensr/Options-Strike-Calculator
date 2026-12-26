@@ -1242,9 +1242,9 @@ describe('POST /api/ml/analyze-plots', () => {
 
     it('sends each plot exactly the sections it maps to, never a removed top-level key', async () => {
       const plots = Object.keys(EXPECTED_SECTIONS);
-      // The table covers the 17 listed charts and nothing else; slicesSentFor
+      // The table covers the listed charts and nothing else; slicesSentFor
       // then checks that all of them were analyzed.
-      expect(plots).toHaveLength(17);
+      expect(plots).toHaveLength(PUBLIC_ML_PLOT_NAMES.size);
       expect([...plots].sort()).toEqual([...PUBLIC_ML_PLOT_NAMES].sort());
       const sent = await slicesSentFor(plots, everySectionFindings());
 
