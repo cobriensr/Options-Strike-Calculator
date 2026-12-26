@@ -285,7 +285,7 @@ export function applyIsotonic(spline: IsotonicSpline, x: number): number {
   // precision and round every step. scipy's interp1d, which sklearn's
   // transform() calls, computes slope = dy / range, then slope * dx + y0. This
   // computes (dx / range) * dy + y0, so a result can differ from sklearn's by
-  // one float32 ulp.
+  // a float32 ulp or two.
   const xf = Math.fround(x);
   // NaN in, NaN out, as sklearn's transform() gives. Without this, NaN fails
   // both clip checks and the search below, and lands on segment 0.

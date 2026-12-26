@@ -593,9 +593,10 @@ describe('applyIsotonic', () => {
   // This pins the chain this scorer runs, not sklearn's result. scipy's
   // interp1d computes slope = dy / range, then slope * dx + y0, so at
   // x = 0.16 sklearn gives 0.27000001072883606, one float32 ulp from the
-  // pinned value; the other four cases agree with sklearn. Drop the per-step
-  // Math.fround and the scorer gives that same 0.27000001072883606 at 0.16;
-  // drop them all and the result is a float64 value that is no float32 at all.
+  // pinned value; the other four cases agree with sklearn. Drop the
+  // Math.fround on dx, range, t, dy and inc (keeping the last) and the scorer
+  // gives that same 0.27000001072883606 at 0.16; drop every one and the result
+  // is a float64 value that is no float32 at all.
   describe('matches a numpy float32 oracle bit for bit on non-dyadic knots', () => {
     const wide: IsotonicSpline = {
       x_thresholds: [0.1, 0.7],
