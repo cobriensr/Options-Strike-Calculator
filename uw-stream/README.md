@@ -1196,8 +1196,8 @@ without one, `build_passes` leaves it out and the service logs
   incomplete: a short minute REST has no flow for, which the repair would fill
   with zeros, so the check writes nothing) is silent while a later look covers
   the day; on its last look it is named in one `net_flow_repair_unchecked`
-  message for the run. A save Neon did not answer,
-  the 60 s abort included, may have landed: it sends one warning on every look,
+  message for the run. A save Neon did not answer, the 60 s abort included, may
+  have landed: it sends one warning on every look,
   `net_flow_repair_write_uncertain`, with the same ending, and stops the later
   checks. A check starts only within 150 s of the run's start.
   `spx_flow` is checked in shadow (against the websocket-only rebuild, writing
