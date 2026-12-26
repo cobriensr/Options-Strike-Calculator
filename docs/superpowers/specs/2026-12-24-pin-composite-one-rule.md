@@ -137,6 +137,7 @@ Commits: Task 1 `9743b6e88` (`pin_analysis.py`, byte-identical to the owner-appr
 - **D5, rule (a):** a share of days may also come from "a count the chart labels ("k of n")", so the `1DTE: k of n` line is a lawful source.
 - **Drift tests:** Task 2 added one pinning `pin_analysis.py`'s `mean_diff` and `hl_estimate` lines and `np.triu_indices(n)`; the DRIFT RISK header lists the seven pin drift checks.
 - **`api/bwb-anchor.ts`** uses the same rule (`concentration < 0.4 && has1dte`). No test ties it to `COMPOSITE_CONC_THRESHOLD`: that couples a live trade-math constant, so it is the owner's call.
+  - **Status 2026-12-25:** the owner chose "0DTE centroid only (Recommended)". "fix(api): Anchor the BWB sweet spot on the 0DTE centroid alone" drops the 0.4 switch, the 1DTE fetch and the HIGH / MEDIUM / LOW fields, which nothing on screen showed. That change is an owner read.
 
 ### As run (2026-12-25)
 
@@ -182,6 +183,6 @@ Commits: Task 1 `9743b6e88` (`pin_analysis.py`, byte-identical to the owner-appr
 ## Not in this spec
 
 - **The analyze prompt's pin figures.** `api/_lib/analyze-prompts.ts`'s pin-risk block quotes a 16-day run: 94% within ±10, 5.9 pts average, a 40% switch threshold, and the centroid as "the best single anchor". The 12-24 run reads 63%, 10.1 pts, no threshold that beats always-0DTE, and `no_better` against the price. The owner reworks that prompt (memory `analyze-prompt-owner-rework`), so this spec only flags it. `pin_time_decay`'s advice to edit "the live prompt" probably points at this block.
-  - **Status 2026-12-25:** restated from the 12-25 run in `a895bd414`, in six lines the owner approved word for word ("Approve this wording (Recommended)", after "lets update that"). Tests pin those lines and check the old figures are gone; the tests were tightened in `2081dd7eb`. Still unchanged and the owner's call: `api/bwb-anchor.ts` switches at 0.4 and grades HIGH / MEDIUM / LOW, which the new lines say didn't help. Same for the confidence claim in `docs/FEATURES.md` and the prompt's "LATE-SESSION 1DTE TRANSITION" line, which pairs 1DTE with butterfly targeting.
+  - **Status 2026-12-25:** restated from the 12-25 run in `a895bd414`, in six lines the owner approved word for word ("Approve this wording (Recommended)", after "lets update that"). Tests pin those lines and check the old figures are gone; the tests were tightened in `2081dd7eb`. `api/bwb-anchor.ts` and the `docs/FEATURES.md` confidence claim follow the owner's 0DTE-only choice (see the `api/bwb-anchor.ts` bullet under "As built"). Still unchanged and the owner's call: the prompt's "LATE-SESSION 1DTE TRANSITION" line, which pairs 1DTE with butterfly targeting.
 - Two earlier offers stay parked: relabeling the RECOMMENDATION's "Best BWB anchor" unless the verdict is `beats`, and a printed "too few days to reach 0.05" line when n ≤ 5.
 - Max-pain Phases 3 and 4 stay held.
