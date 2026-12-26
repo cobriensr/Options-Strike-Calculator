@@ -795,16 +795,26 @@ class TestMainRecordsItsRun:
         assert reads == [name, name]
 
     @pytest.mark.parametrize(
-        "name",
-        ["GRAVITY_PREDICTORS", "DTE_COMPARISON_MODES", "DTE_COMPARISON_PREDICTORS"],
+        ("name", "by_declaration", "by_sections"),
+        [
+            # one read for each of the four checkpoints, there and in section 1
+            ("GRAVITY_PREDICTORS", 4, 4),
+            # one for each of the three predictors there; in section 6 the loop that
+            # loads the modes, and the two lists of their keys and labels
+            ("DTE_COMPARISON_MODES", 3, 3),
+            # one there; in section 6 one for each of the three modes' result lists,
+            # one for each of the three modes of the 11 days it scores (33), and
+            # the loop of its tables
+            ("DTE_COMPARISON_PREDICTORS", 1, 37),
+        ],
     )
     def test_the_sections_that_loop_again_and_again_score_the_lists_too(
-        self, name, tmp_path, monkeypatch, ledger_store
+        self, name, by_declaration, by_sections, tmp_path, monkeypatch, ledger_store
     ):
-        """A section reads these once per checkpoint, mode or day, so the number of
-        reads says nothing. The declaration reads each list, and a section reads it
-        after the declaration is done: a loop that went back to a list of its own
-        would read it never."""
+        """The lists the declaration and a section read more than once each. For the
+        golden day set the declaration reads each `by_declaration` times, then the
+        sections `by_sections` times: a site that went back to a list of its own
+        reads one time less."""
         reads: list[str] = []
         read_by_declaration: list[int] = []
         real_declare = pin_analysis.declare_variants
@@ -825,8 +835,8 @@ class TestMainRecordsItsRun:
             pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
         )
 
-        assert read_by_declaration[0] > 0
-        assert len(reads) > read_by_declaration[0]
+        assert read_by_declaration == [by_declaration]
+        assert len(reads) - read_by_declaration[0] == by_sections
 
     def test_section_3_reads_the_checkpoint_its_variant_names(
         self, tmp_path, monkeypatch, ledger_store

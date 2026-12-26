@@ -3180,10 +3180,12 @@ def declare_variants(run: Run) -> None:
     no variant name, so each is named `<kind>-<ordinal>`, with the label in its
     params.
 
-    What no variant names is a breakdown of one rule's own results, with no rank,
-    verdict or rival: section 2 (peak gamma by checkpoint, the `gravity-<time>-3`
-    rule), section 5's day list, section 7's splits of the winner by net-gamma sign,
-    regime zone, Friday and OPEX, section 8's confidence tiers, and plots 1 and 2.
+    What no variant names is a breakdown of one rule's own results, with no rank
+    or rival: section 2 (peak gamma by checkpoint, the `gravity-<time>-3` rule; its
+    takeaway compares two cells already named, `gravity-1100-3` and
+    `gravity-1430-3`), section 5's day list, section 7's splits of the winner by
+    net-gamma sign, regime zone, Friday and OPEX, section 8's confidence tiers, and
+    plots 1 and 2.
     The key findings' "Best BWB anchor" and plot 3's bars rank candidates named
     above (`gravity-1430-4`, `-6` and `-7`; `always-0dte`, `always-1dte` and
     `composite`)."""
