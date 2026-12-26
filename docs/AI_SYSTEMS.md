@@ -112,7 +112,7 @@ The repo is built with Claude Code. Hooks enforce some of its rules; the rest, s
 
   Changes to trade math, login, database migrations or the research ledger wait for the owner to read them.
 
-- **Tests.** The hooks have their own tests in [.claude/hooks/tests/](../.claude/hooks/tests/). [.claude/README.md](../.claude/README.md) lists how to run them.
+- **Tests.** The hooks have their own tests in [.claude/hooks/tests/](../.claude/hooks/tests/). CI runs them on Linux in their own Hook Tests job, which doesn't hold back a deploy. Three cases test Windows path rules: two run only on Windows, and the third checks the Linux answer on Linux. [.claude/README.md](../.claude/README.md) lists how to run them.
 
 ## Known gaps
 
@@ -139,4 +139,3 @@ What a reviewer should discount, most serious first.
 - Token counts are logged per call, but nothing turns them into cost.
 - The pre-check's four tools are defined in-process; they aren't exposed as an MCP server.
 - The Periscope grader scores archived playbooks only, and is run by hand.
-- The hook tests don't run in CI yet.
