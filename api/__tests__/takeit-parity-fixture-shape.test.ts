@@ -10,7 +10,7 @@
  * gate and in CI. The margin checks also read the CI model's tracked fixture,
  * `takeit_ci_parity_fixture.json`: every row of every block that the parity
  * test scores holds a finite `expected_margin`, and an `expected_prob_raw` that
- * is the float32 sigmoid of it, to two float32 steps.
+ * is the float32 sigmoid of it, to 1.2e-7.
  *
  * The rules come from `ml/src/takeit/generate_parity_fixture.py`, which builds
  * the rows (made-up values, scored by the real local model), and from
@@ -125,7 +125,10 @@ function float32Sigmoid(margin: number): number {
   return Math.fround(1 / Math.fround(e + 1));
 }
 
-// Two float32 steps at the top of [0.5, 1): 2 * 2**-24.
+// The most `expected_prob_raw` may differ from the sigmoid of `expected_margin`:
+// two float32 steps at the top of [0.5, 1), 2 * 2**-24, which is the same
+// bound as the generator's DRIFT_BOUND. Below 0.5 a float32 step is smaller, so
+// there it is more than two steps.
 const SIGMOID_SLACK = 1.2e-7;
 
 function columnsOf(block: ParityBlock): string[] {
@@ -160,7 +163,7 @@ describe.each(BLOCKS)('takeit parity fixture margins: %s', (_label, block) => {
 
   // A fixture whose two columns disagree is a broken generator, whatever the
   // scorer does.
-  it('holds expected_prob_raw within two float32 steps of the sigmoid of expected_margin', () => {
+  it(`holds expected_prob_raw within ${SIGMOID_SLACK} of the sigmoid of expected_margin`, () => {
     const bad: string[] = [];
     block.rows.forEach((row, i) => {
       const diff = Math.abs(

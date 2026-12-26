@@ -301,7 +301,10 @@ function registerParityTests(
       }
       Object.assign(live, expandOneHotCategoricals(bundle, raw, ticker));
       const rebuilt = featuresFromRow(bundle, live);
-      expect(predictTakeitMargin(bundle, rebuilt)).toBe(row.expected_margin);
+      // The difference, not the two margins, so a failure prints no model value.
+      expect(
+        Math.abs(predictTakeitMargin(bundle, rebuilt) - row.expected_margin),
+      ).toBe(0);
       const result = predictTakeitScore(bundle, rebuilt);
       expect(
         Math.abs(result.prob_raw - row.expected_prob_raw),
