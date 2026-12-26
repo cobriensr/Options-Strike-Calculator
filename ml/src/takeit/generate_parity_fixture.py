@@ -38,7 +38,19 @@ The scorer computes in float32 the way XGBoost does, and `_ts_style_margin`,
 matches XGBoost's exactly, unless the base score is one whose `logf` the C
 runtime rounds a float32 step the other way (about 1 in 700). `generate_one`
 checks it on every pool row and every row it writes, and reports a difference
-as a gap. A calibrator whose thresholds are not float32 is refused
+as a gap, the first one in its list.
+
+If nearly every row differs, that base score is the cause: the scorer's `logf`
+and the C runtime's round it differently, so no row can match. A row on a steep
+riser is kept only where the scorer's `prob_raw` equals XGBoost's (`DRIFT_BOUND`
+below), which a wrong margin rarely allows, so riser coverage gaps print after
+the margin gap. The fix is for `export_model.py` to write the margin-scale base
+into the bundle, so that the scorer reads it and stops deriving it from
+`base_score` with a `logf` of its own. That is a bundle format change: the
+exporter, the bundle schema and the scorer change together. Do not loosen the
+margin check or a parity tolerance to get past it.
+
+A calibrator whose thresholds are not float32 is refused
 (`bundle_from_parts`): scipy takes another path for it, which the scorer does
 not follow.
 
@@ -895,9 +907,15 @@ def generate_one(
     )
     gaps = _coverage_gaps(stats)
     if margin_misses:
-        gaps.append(
+        # First: if nearly every margin differs, the coverage gaps that follow
+        # are a symptom, because `_score`'s `agree` rule turns away every row
+        # whose emulated raw probability is off.
+        gaps.insert(
+            0,
             f"{margin_misses} of {checked} rows checked (pool and fixture): "
-            "the scorer's margin differs from XGBoost's"
+            "the scorer's margin differs from XGBoost's; if nearly every row "
+            "differs, the base score's logf rounding is the likely cause (see "
+            "this module's docstring)",
         )
     for gap in gaps:
         print(f"[parity-fixture] WARNING {alert_type}: {gap}")

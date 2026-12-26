@@ -585,8 +585,8 @@ def test_a_row_off_every_steep_riser_is_usable_even_where_the_emulated_raw_diffe
     assert usable.all()
 
 
-def test_a_margin_mismatch_is_reported_as_one_gap(tiny_run, monkeypatch) -> None:
-    bundle = tiny_run[0]
+def _make_one_margin_a_step_off(monkeypatch) -> None:
+    """Patch `_xgb_margin` so that XGBoost's margin for pool row 0 is a float32 step up."""
     real = gen._xgb_margin
 
     def one_step_off(bundle, frame):
@@ -599,13 +599,58 @@ def test_a_margin_mismatch_is_reported_as_one_gap(tiny_run, monkeypatch) -> None
         return margin
 
     monkeypatch.setattr(gen, "_xgb_margin", one_step_off)
+
+
+# What a margin gap says. The leading text is fixed; the hint after it names the
+# likely cause, which the module docstring explains how to fix.
+_MARGIN_HINT = (
+    "; if nearly every row differs, the base score's logf rounding is the "
+    "likely cause (see this module's docstring)"
+)
+
+
+def test_a_margin_mismatch_is_reported_as_one_gap(tiny_run, monkeypatch) -> None:
+    bundle = tiny_run[0]
+    _make_one_margin_a_step_off(monkeypatch)
     block, gaps = gen.generate_one(bundle, _NULL_GROUPS, 0, pool_size=_POOL)
     assert len(gaps) == 1
     # The count is out of the pool and the written rows together.
-    assert gaps[0].startswith(
-        f"silentboom: 1 of {_POOL + block['n_rows']} rows checked"
+    assert gaps[0] == (
+        f"silentboom: 1 of {_POOL + block['n_rows']} rows checked (pool and "
+        "fixture): the scorer's margin differs from XGBoost's" + _MARGIN_HINT
     )
-    assert "the scorer's margin differs from XGBoost's" in gaps[0]
+
+
+def test_the_margin_gap_comes_before_the_coverage_gaps(tiny_run, monkeypatch) -> None:
+    # A refit whose base score rounds the other way moves nearly every margin, and
+    # the `agree` rule then turns many riser rows away, so coverage gaps follow
+    # the margin gap. The cause has to be the first line a reader sees.
+    bundle = tiny_run[0]
+    _make_one_margin_a_step_off(monkeypatch)
+    monkeypatch.setattr(
+        gen,
+        "_coverage_gaps",
+        lambda stats: ["no row below the first knot", "only 3 of 40 risers have a row"],
+    )
+    block, gaps = gen.generate_one(bundle, _NULL_GROUPS, 0, pool_size=_POOL)
+    assert len(gaps) == 3
+    assert gaps[0].startswith(
+        f"silentboom: 1 of {_POOL + block['n_rows']} rows checked (pool and "
+        "fixture): the scorer's margin differs from XGBoost's"
+    )
+    assert gaps[1:] == [
+        "silentboom: no row below the first knot",
+        "silentboom: only 3 of 40 risers have a row",
+    ]
+
+
+def test_the_docstring_the_margin_gap_points_at_says_what_to_do() -> None:
+    # The hint sends a reader to this module's docstring, so the docstring has to
+    # name the cure: the margin-scale base written into the bundle by the exporter.
+    doc = " ".join(gen.__doc__.split())
+    assert "export_model.py" in doc
+    assert "margin-scale base" in doc
+    assert "bundle format" in doc
 
 
 # ── The guards of bundle_from_parts and _load_bundle ────────────────────────
@@ -935,7 +980,7 @@ def test_main_gives_each_alert_type_its_own_null_groups_and_seed(
         "silentboom: no row below",
         # A margin gap is a gap too, though it is not a coverage miss.
         "silentboom: 3 of 200082 rows checked (pool and fixture): the scorer's "
-        "margin differs from XGBoost's",
+        "margin differs from XGBoost's" + _MARGIN_HINT,
     ],
     ids=["coverage", "margin"],
 )
