@@ -25,8 +25,9 @@
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
  * every TS prediction must match the Python prediction on the fixture's
  * synthetic rows: raw probability within 1e-6, calibrated within 1e-5. Any
- * divergence fails the local parity run; it skips on CI, where the
- * gitignored bundles are absent.
+ * divergence fails the parity run. CI runs it on a small made-up model
+ * committed to git (ml/tests/fixtures/takeit_ci_model.json); the run against
+ * the real bundles needs the gitignored ml/data/takeit/ and stays local.
  */
 
 import { BundleSchemaError, validateBundle } from './takeit-bundle-schema.js';

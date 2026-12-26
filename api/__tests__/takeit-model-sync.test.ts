@@ -16,7 +16,10 @@
  * for one written by a newer release, so the sidecar may run a newer XGBoost
  * than the trainer, never an older one. A fixture model written by the
  * trainer's XGBoost must also be in sidecar/tests/fixtures/takeit, where the
- * sidecar's test_takeit_real_model.py loads it with the installed one.
+ * sidecar's test_takeit_real_model.py loads it with the installed one. The CI
+ * parity model (ml/tests/fixtures/takeit_ci_model.json, which
+ * takeit-score.parity.test.ts scores on every run) must be written by that
+ * release too, so a pin bump regenerates it in the same commit.
  *
  * These ran as sidecar pytest files, which the local gate never runs. Here the
  * gate runs them whenever one of the files below changes (the `guarded` area
@@ -34,6 +37,7 @@ const SIDECAR_FILE = 'sidecar/src/takeit_bundles.py';
 const ML_REQUIREMENTS = 'ml/requirements.txt';
 const SIDECAR_REQUIREMENTS = 'sidecar/requirements.txt';
 const FIXTURE_DIR = 'sidecar/tests/fixtures/takeit';
+const CI_MODEL = 'ml/tests/fixtures/takeit_ci_model.json';
 
 /*
  * The checks are plain functions of each file's text (and the fixture folder's
@@ -196,6 +200,47 @@ function checkFixtureExists(
   }
 }
 
+/** The release in the classifier JSON's `xgb_model.version`, a list of integers
+ * such as `[3, 4, 1]`, as a dotted string. */
+function modelRelease(modelText: string): string {
+  let version: unknown;
+  try {
+    version = (JSON.parse(modelText) as { xgb_model?: { version?: unknown } })
+      .xgb_model?.version;
+  } catch {
+    throw new Error(`${CI_MODEL}: not JSON`);
+  }
+  if (
+    !Array.isArray(version) ||
+    version.length === 0 ||
+    !version.every((part) => Number.isInteger(part))
+  ) {
+    throw new Error(
+      `${CI_MODEL}: no \`xgb_model.version\` list of integers found`,
+    );
+  }
+  return version.join('.');
+}
+
+/** The CI parity model was written by the release `ml/requirements.txt` pins.
+ * Without this, a pin bump leaves the model on the old release and nothing
+ * notices: the layout test compares key names, and a release can change a
+ * value's format without adding a key. */
+function checkCiModelRelease(modelText: string, mlRequirements: string): void {
+  const pin = xgboostPin(mlRequirements, ML_REQUIREMENTS);
+  const written = modelRelease(modelText);
+  if (
+    compareReleases(
+      releaseParts(written, CI_MODEL),
+      releaseParts(pin, ML_REQUIREMENTS),
+    ) !== 0
+  ) {
+    throw new Error(
+      `${CI_MODEL} was written by xgboost ${written}, but ${ML_REQUIREMENTS} pins xgboost==${pin}: rerun ml.src.takeit.generate_ci_parity_model in the same commit as the pin`,
+    );
+  }
+}
+
 /** A repo file's text. Vitest runs from the repo root. */
 function readRepoFile(relative: string): string {
   return readFileSync(resolve(process.cwd(), relative), 'utf8');
@@ -230,6 +275,15 @@ describe('takeit model guard: the xgboost version rule', () => {
       checkFixtureExists(
         readRepoFile(ML_REQUIREMENTS),
         readdirSync(resolve(process.cwd(), FIXTURE_DIR)),
+      ),
+    ).not.toThrow();
+  });
+
+  it("holds a CI parity model written by the trainer's xgboost", () => {
+    expect(() =>
+      checkCiModelRelease(
+        readRepoFile(CI_MODEL),
+        readRepoFile(ML_REQUIREMENTS),
       ),
     ).not.toThrow();
   });
@@ -274,6 +328,11 @@ describe('self-test: the parsers', () => {
       'the fixture check',
       ML_REQUIREMENTS,
       (v: string) => checkFixtureExists(v, []),
+    ],
+    [
+      'the CI model check',
+      ML_REQUIREMENTS,
+      (v: string) => checkCiModelRelease(ciModel([3, 4, 1]), v),
     ],
   ])(
     '%s fails naming its file when no xgboost pin is there',
@@ -403,6 +462,56 @@ describe('self-test: the schema checks', () => {
       checkWriterSchema('SUPPORTED_XGB_JSON_SCHEMA = "2.2"\n', SIDECAR_21),
     ).toThrow(
       /export_model\.py stamps "2\.2".*takeit_bundles\.py does not accept \(it accepts \["2\.1"\]\)/,
+    );
+  });
+});
+
+/** A CI parity model's text: the classifier JSON, cut down to the field the
+ * check reads. */
+function ciModel(version: unknown): string {
+  return JSON.stringify({ xgb_model: { version } });
+}
+
+describe('self-test: the CI model version', () => {
+  it.each([
+    ['3.4.1', [3, 4, 1]],
+    ['3.4', [3, 4, 0]],
+    ['3.4.0', [3, 4]],
+    ['3.10.0', [3, 10, 0]],
+  ])('passes pin %s against a model written by %j', (pin, written) => {
+    expect(() =>
+      checkCiModelRelease(ciModel(written), requirements(pin)),
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['3.4.1', [3, 4, 0], '3.4.0'],
+    ['3.4.1', [3, 5, 1], '3.5.1'],
+    ['3.4.1', [2, 9, 9], '2.9.9'],
+    ['3.10.0', [3, 9, 9], '3.9.9'],
+  ])(
+    'fails pin %s against a model written by %j, naming both releases and the fix',
+    (pin, written, shown) => {
+      expect(() =>
+        checkCiModelRelease(ciModel(written), requirements(pin)),
+      ).toThrow(
+        new RegExp(
+          `ml/tests/fixtures/takeit_ci_model\\.json was written by xgboost ${shown.replaceAll('.', '\\.')}, but ml/requirements\\.txt pins xgboost==${pin.replaceAll('.', '\\.')}: .*generate_ci_parity_model`,
+        ),
+      );
+    },
+  );
+
+  it.each([
+    ['no xgb_model', '{}'],
+    ['no version', JSON.stringify({ xgb_model: {} })],
+    ['an empty version', ciModel([])],
+    ['a version that is not a list', ciModel('3.4.1')],
+    ['a version of text', ciModel(['3', '4', '1'])],
+    ['text that is not JSON', 'not json'],
+  ])('fails naming the model file when it has %s', (_what, text) => {
+    expect(() => checkCiModelRelease(text, requirements('3.4.1'))).toThrow(
+      /ml\/tests\/fixtures\/takeit_ci_model\.json: /,
     );
   });
 });
