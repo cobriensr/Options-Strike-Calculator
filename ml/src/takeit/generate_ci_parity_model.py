@@ -98,8 +98,9 @@ NULL_GROUPS: Final = (
     gen.NullGroup(("num_03",), 0.2),
 )
 
-# The trainer's pinned release, `binary:logistic` and `hist` as in `XGB_PARAMS`,
-# and a smaller model: 60 trees, depth 4. Without `n_jobs=1` a rerun can differ.
+# The trainer's pinned release, `binary:logistic` and `hist` as in
+# `XGB_PARAMS` in `takeit/config.py`, and a smaller model: 60 trees, depth 4.
+# Without `n_jobs=1` a rerun can differ.
 XGB_PARAMS: Final = {
     "n_estimators": 60,
     "max_depth": 4,

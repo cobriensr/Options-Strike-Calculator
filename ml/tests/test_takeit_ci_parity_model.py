@@ -242,7 +242,12 @@ def test_main_writes_both_files_compact_with_lf_and_one_trailing_newline(
     stdout.encode("cp1252")
 
 
-def test_main_gives_the_same_bytes_on_a_second_run(tmp_path, monkeypatch) -> None:
+def test_main_write_path_is_idempotent_with_generation_stubbed(
+    tmp_path, monkeypatch
+) -> None:
+    # Generation is stubbed, so this shows only that writing the same payloads
+    # twice gives the same bytes. It says nothing about training reproducing
+    # the same model.
     monkeypatch.setattr(ci, "OUT_DIR", tmp_path)
     _stub_generate(monkeypatch, [])
     ci.main()
