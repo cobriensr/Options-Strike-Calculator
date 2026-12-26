@@ -1,6 +1,31 @@
 # Serve only the carousel's ML charts from the public endpoints
 
-Status: APPROVED by the owner 2026-12-24 ~22:20 CT ("Approve as written"), after two adversarial reviews (revise, then ready). Briefs come from each phase's section here; there is no separate plan doc. Queue: Task 8b of the raw-UW removal, then its Phase 4 (an owner read), then Phases 1–3 of this spec.
+Status: BUILT and live 2026-12-25. APPROVED by the owner 2026-12-24 ~22:20 CT ("Approve as written"), after two adversarial reviews (revise, then ready). Briefs come from each phase's section here; there is no separate plan doc.
+
+As built:
+
+- **Phase 1:** `e1edd6439` moved the list to `src/data/ml-plot-groups.ts`, `2d889cd59` filtered the endpoints, and fix round `607bdc936` corrected comments and pinned the owner path in the plot-image test. Pushed 2026-12-25; CI and Vercel passed. Live check after the deploy:
+  - `plot-image?name=flow_q1_distributions` returns 404;
+  - `plot-image?name=timeline` returns 200 `image/png`;
+  - `/api/ml/plots` returns 17 names, all in `ML_PLOT_GROUPS` (it returned 26 before);
+  - `x-vercel-cache` was MISS with age 0 on both.
+
+  Check 4 was not run live: it needs sign-in to see the carousel render. Phase 3 has also changed `src/components/MLInsights/index.tsx` since then, and only its unit tests cover that change. The owner can look at the next sign-in.
+
+- **Phase 2:** `e8dfee19f` makes `analyze-plots` analyze only listed charts, and `b6c39f8b0` and `c6f6990f1` test a rejected upsert and a rejected Claude call and pin their error reports. The subject of `b6c39f8b0` says "Three" for four edits; the body of `c6f6990f1` corrects it. CI and Vercel passed.
+- **Phase 3:**
+  - `d4ee0216b` moved a misplaced test describe;
+  - `2fe4eaf8d` removed the 10 unlisted charts' prompt blocks, source constants and calibration keys;
+  - `86c14d850` removed the Vega tab.
+
+  CI passed, E2E included, and Vercel passed. `getPlotCalibration` stays: it was already dead before this change, with only its own test calling it.
+
+- **Final whole-branch review:** 0 critical, 0 important. Its minors were fixed in `2414f98de`:
+  - the chart counts in three test files now come from `PUBLIC_ML_PLOT_NAMES.size`;
+  - the prompts test's calibration mock gained the 2 names it lacked, plus `satisfies Record<MLPlotName, string>`;
+  - the DRIFT RISK comment was rewrapped.
+
+  That commit's subject says both mocks gained the keys. Only the top-level mock did; the second already had them and gained only `satisfies`.
 
 Owner decisions:
 
