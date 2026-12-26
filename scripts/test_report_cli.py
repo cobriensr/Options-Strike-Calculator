@@ -1988,6 +1988,7 @@ def test_a_report_declares_a_window_as_wide_as_the_query_reads(
 ):
     """Fires on both ends of the window, the first and the last day the query returns, are
     inside the declared one: a window a day short would fail the run on the first of them."""
+    observed = ledger_fakes.spy_on_observe_dates(monkeypatch)
     run = BUILDERS[name](tmp_path, monkeypatch)
     first = SESSION - timedelta(days=WINDOW_DAYS[name])
     ends = pd.DataFrame(
@@ -2003,6 +2004,11 @@ def test_a_report_declares_a_window_as_wide_as_the_query_reads(
 
     run.main(run.argv)
 
+    # Both ends of the query's window reached `observe_dates`, as one call: the first and the
+    # last day it returns.
+    (fetched,) = observed
+    assert first in fetched
+    assert SESSION in fetched
     # The ledger checks each date against the declared window as it is observed, whatever
     # `all_history` says, so an ok run shows both ends fit. The weights load declared all
     # history, so the record holds no window.
