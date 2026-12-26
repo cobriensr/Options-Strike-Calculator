@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Run Phase 0's probes, then ship Phase 1. Phase 1 is an owner-only `#stocks` view. The owner types a ticker and gets the universe verdict and the core numbers, each with its state, formula, inputs and percentiles. The core numbers are the building blocks B1–B17, the valuation multiples, quality and profitability, growth and the basics of financial strength.
+**Goal:** Run Phase 0's probes, then ship Phase 1. Phase 1 is an owner-only `#stocks` view. The owner types a ticker and gets the universe verdict and the core numbers, each with its state, formula, inputs and percentiles. The core numbers are the building blocks B1–B18, the valuation multiples, quality and profitability, growth and the basics of financial strength.
 
 **Architecture:**
 
@@ -178,7 +178,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 ## Phase 0: probes (no product code)
 
-**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33. On 2026-12-20 Task 6 was split at the owner's request: 6a (SEC only, before G1) and 6b (FMP, after G1).
+**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33. On 2026-12-20 Task 6 was split at the owner's request: 6a (SEC only, before G1) and 6b (FMP, after G1). On 2026-12-25 it was amended for the spec's decision 41 (catalog B18, a figure the filings disagree on): Tasks 7, 12, 13b, 13c, 14, 15, 19, 23, 24, 27, 29, 30 and 33 and the Phase 1c intro's `RowDef` (each row of Tasks 16 to 20 declares its `span`), then revised the same day after its three spec reviews, with the owner's answers that the recheck runs one filing at a time and covers one-period rows only. The same pass moved Task 15's expected row count from 469 to 471, for 2.29 and 2.30 (added 2026-12-24).
 
 Each probe:
 
@@ -873,11 +873,63 @@ export interface MetricResult {
   figures?: MetricFigure[]; // rows that show several figures (3.1 with/without goodwill, 1.6 P/B and P/TBV): value = the headline
   ranks?: Record<FigureKey, FigureRank>; // only on the rank rows: 1.16 (own history), 1.17, 1.20, 3.14 and 3.26 (peers); Task 19
   evidence?: string;
+  guardHeld?: boolean; // set only by a row with a "shown only when" guard (7.27 in P2): whether the guard held (Task 15's recheck)
+  refiled?: RefiledAnswer[]; // B18: this row's answer on another filing's values, one entry per rerun that changed it (Task 15)
 }
+// B18 (spec decision 41): figures the filings disagree on. Set by Tasks 13b and 13c, read by Tasks 14, 15, 29 and 30.
+export interface FilingRef {
+  accn: string; // the accession number, dashed
+  form: string;
+  filed: string;
+}
+export interface FiledValue extends FilingRef {
+  value: number; // as the filing gives it in ConceptFact.versions (Task 13b); in a RefiledFigure, a share count is after
+  //   B2's split rule by this value's own filed date (Task 13c)
+}
+export type RefiledField = 'financeLeaseLiability' | 'sharesOutstandingPit'; // P1's EDGAR figures; P2 widens it to the Appendix A lines
+export interface RefiledFigure {
+  key: string; // one fact: '{tag}:{end}', e.g. 'FinanceLeaseLiabilityNoncurrent:2025-09-27'; P2 adds the start for a flow
+  label: string; // "finance-lease liability, non-current, at 2025-09-27", for the row and the Data tab
+  picked: FiledValue; // the fact the statements read
+  others: FiledValue[]; // one per filing whose value differs from picked by the parity tolerance, oldest filed first
+}
+export interface RefiledSubstitute {
+  field: RefiledField;
+  set: 'annual' | 'quarterly';
+  date: string; // the StatementPeriod's date
+  value: number; // the period's figure with every fact this filing gives another value at that value, the rest as picked
+  source: string; // the period's sources entry for it, naming the filing
+  keys: string[]; // the RefiledFigure keys whose other value this substitute carries (Task 24 trims by them)
+}
+export interface RefiledFiling {
+  filing: FilingRef;
+  keys: string[]; // the RefiledFigure keys this filing gives another value
+  substitutes: RefiledSubstitute[]; // one per period whose figure changes: a fact read by a fiscal year and its Q4, or
+  //   carried to later quarters, has one per period
+}
+export interface RefiledSet {
+  figures: RefiledFigure[];
+  filings: RefiledFiling[]; // one per filing, oldest filed first; Task 15 reruns them one filing at a time (owner, 2026-12-25)
+  notChecked: string[]; // "{part}: {reason}" for each P1 part not compared, e.g. "share counts: EDGAR's count mixes share classes"
+}
+export type RefiledAnswer =
+  | {
+      kind: 'changed'; // the row's answer moved on those filings' values (Task 15)
+      filings: FilingRef[];
+      figures: string[]; // the labels of the marked figures they give another value
+      moved: string[]; // answerChanges' list (Task 15)
+      result: MetricResult; // the row on those filings' values, without its own refiled
+    }
+  | {
+      kind: 'guard'; // the guard held on one side only: no fit is shown (Tasks 15 and 29)
+      filings: FilingRef[];
+      figures: string[];
+      heldOn: 'picked' | 'other'; // where it held: the first run ('picked') or this rerun ('other')
+    };
 export type FigureKey = string; // a row id (that row's value) or '{rowId}:{figure key}' (one of its figures); Phase 1c intro
 export interface OwnHistory {
   series: { date: string; value: number }[];
-  pct5y: number | null;
+  pct5y: number | null; // 0–100, as PeerRank's percentile
   pct10y: number | null;
   min: number;
   median: number;
@@ -1494,6 +1546,7 @@ export interface NormalizedStatements {
   quarterly: StatementPeriod[];
   semiAnnual: boolean;
   notes: string[];
+  refiled: RefiledSet; // B18 (Task 7's type): normalizeStatements sets { figures: [], filings: [], notChecked: [] }; Tasks 13b and 13c add to it
 }
 export function normalizeStatements(
   annual: RawStatementSet,
@@ -1681,9 +1734,9 @@ for each split (oldest first):
 
 **Files:**
 
-- Create `api/_lib/stocks/finance-leases.ts`
-- Modify `api/_lib/stocks/edgar-client.ts` (the combined line and `AssetsCurrent`, below) and `src/utils/stocks/types.ts` (`NormalizedStatements` gains `currentAssetsReported`, under Task 7's shared-types rule), set in `api/_lib/stocks/statements.ts`
-- Test: `api/__tests__/stocks-finance-leases.test.ts`; modify `api/__tests__/stocks-edgar-leases.test.ts`
+- Create `api/_lib/stocks/finance-leases.ts` and `src/utils/stocks/refiled.ts` (B18's tolerance, below)
+- Modify `api/_lib/stocks/edgar-client.ts` (the combined line, `AssetsCurrent` and every filing's value, below) and `src/utils/stocks/types.ts` (`NormalizedStatements` gains `currentAssetsReported`, under Task 7's shared-types rule), set in `api/_lib/stocks/statements.ts`
+- Test: `api/__tests__/stocks-finance-leases.test.ts` and `src/__tests__/stocks/refiled.test.ts`; modify `api/__tests__/stocks-edgar-leases.test.ts`
 
 **Interfaces:**
 
@@ -1697,6 +1750,33 @@ export const COMBINED_DEBT_LEASE_TAG = 'LongTermDebtAndCapitalLeaseObligations';
 // and (amended 2026-12-22) currentAssetsEnds: string[]; // the end dates of the CIK's AssetsCurrent facts, ascending, both scopes
 // NormalizedStatements (Task 12) gains currentAssetsReported: boolean | null; normalizeStatements sets null
 // the cache key becomes stocks:edgar:lease:v2:{cik}:{scope}, so a v1 copy without the field is never read as "no combined line"
+// (amended 2026-12-25, spec decision 41) ConceptFact gains accn: string; // the kept fact's accession number, dashed
+//   (normalizeAccession), in ConceptFactSchema too (projectFacts drops row.accn today); and versions: FiledValue[]; // one per
+//   other filing (by accession) whose value for that end isn't exactly the kept one, oldest filed first; [] when every filing
+//   agrees. Two filings that give the same other value are two versions: Task 15 merges equal reruns. An accession that gives
+//   two values for one end gives no version for it, as getCoverShares treats two cover values; the fact kept is chosen as today.
+//   The fact kept is still the one filed last. The client applies no tolerance: a share count compares only after Task 13c's
+//   split rule. SharesOutstandingFacts' facts carry both fields, so the share cache becomes stocks:edgar:shares:v2:{cik}; the
+//   lease cache's v2 above covers the lease facts
+
+// refiled.ts (B18)
+export const FILING_TOLERANCE = { pct: 0.01, usd: 1_000_000 } as const; // the spec's parity tolerance; edgar-check.ts (P2) imports it
+export function filedValuesDiffer(
+  a: number,
+  b: number,
+  kind: 'usd' | 'other',
+): boolean;
+// true when |a − b| is above 1% of the larger |value| and, for 'usd' (a dollar total), above $1M. 'other' is a share
+//   count or a per-share figure: 1% alone. Two zeros never differ
+export function addRefiled(
+  set: RefiledSet,
+  figure: RefiledFigure,
+  substitutes: { filing: FilingRef; substitute: RefiledSubstitute }[],
+): RefiledSet;
+// a new set: the figure appended unless its key is there, and each substitute put in its filing's entry (one per accession,
+//   kept oldest filed first), with the figure's key in that entry's figures. A substitute for a field, set and date the entry
+//   already holds is kept once, with both keys lists joined: the caller computes each with every fact that filing gives
+//   another value
 
 // finance-leases.ts
 export const LEASE_MATCH_DAYS = 7;
@@ -1731,6 +1811,7 @@ export function applyFinanceLeases(
 - **Current assets (amended 2026-12-22, catalog §18's fee-business rule).** Both scopes also request `us-gaap/AssetsCurrent` (9 requests for `full`, 5 for `recent`), projected as the other tags, into `currentAssetsEnds`; a 404 gives `[]`. FMP fills `totalCurrentAssets` with figures of its own for filers with no classified balance sheet (spec As found, JPM), so EDGAR decides whether a fee business has one (Task 14's `unclassifiedBalanceSheet`).
 - **Already inside FMP's debt.** If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. 12 of the 16 filers that tag finance leases separately also tag the combined line (As found, Phase 1a: SEC), so adding the lease figure could count it twice where FMP's debt is the combined line. Task 6b also checks that KO's and CMCSA's FMP debt holds the combined line.
 - The rule reads no FMP lease field. A WMT-shaped period whose `capitalLeaseObligations*` (finance plus operating) differ from EDGAR's finance figure takes EDGAR's.
+- **Filings that disagree (B18, amended 2026-12-25, spec decision 41).** Each lease fact the rule reads, at P or carried, whose `versions` hold a value that `filedValuesDiffer(…, 'usd')` from the fact kept becomes one `RefiledFigure`, keyed `{tag}:{end}`: `picked` the fact kept, `others` those versions. For each filing in `others`, every period that reads the fact (the period at its end, and each period carrying it) gets a substitute: that period's figure by the rule above with every lease fact this filing gives another value at that value, and the rest as kept. `addRefiled` puts them in `s.refiled`, so a filing that changes both the current and the non-current tag at one end gives one substitute per period, not two. Each such period's `sources` entry adds `"; the filings disagree (B18)"`. A 0 row reads no fact, so it has nothing to compare, and no lease facts at all adds no `notChecked` line (KO): unlike a share count, which the page reads from elsewhere when EDGAR has none (Task 13c), a lease line of 0 reads no figure. With `{ unavailable }`, `s.refiled.notChecked` gains `"finance leases: unavailable: EDGAR finance leases {reason}"`, so B18 never reads an unchecked part as agreeing (Task 14).
 
 - [ ] **Step 1: Write the failing tests:**
   - `WMT 2026-01-31: 856 current + 5,905 non-current → 6,761, whatever FMP's lease fields say` (FMP's were 2,487 and 19,846).
@@ -1754,7 +1835,10 @@ export function applyFinanceLeases(
   - `an older quarter before a new CIK's first filing (pre-XBRL, or XOM's new CIK) → missing "EDGAR has no finance-lease figure for {date}"`.
   - `leases unavailable → every period missing "unavailable: EDGAR finance leases EDGAR 503", with the note`.
   - `currentAssetsReported: an AssetsCurrent fact at the newest Assets end → true; none → false; leases unavailable or no Assets end → null`.
-- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-finance-leases.test.ts`. Expected: FAIL.
+  - B18: `a lease fact at P filed as 1,300M, then corrected to 1,230M (5.4%, $70M) → one figure keyed {tag}:{end}, picked 1,230M with its filing, one other; one filing entry whose substitute for P is 1,300M; the source ends "the filings disagree (B18)"`; `1,230M and 1,235M (0.4%) → refiled unchanged`; `a current + noncurrent pair whose noncurrent tag has a second version → the figure is the noncurrent fact, and the substitute is current as kept plus that version`; `one filing that gives both the current and the noncurrent tag other values → two figures, one filing entry, one substitute for P carrying both`; `a carried figure whose fact has a second version → substitutes for the fact's own period and each period carrying it, in one filing entry`; `no lease facts → refiled unchanged`; `leases unavailable → notChecked gains "finance leases: unavailable: EDGAR finance leases EDGAR 503", and no figures`.
+  - In `refiled.test.ts`, `filedValuesDiffer`: `(2.70, 3.00, 'other')` true; `(2.79, 2.786, 'other')` false; `(1.0e9, 1.005e9, 'usd')` false; `(1.0e8, 1.05e8, 'usd')` true; `(1.0e7, 1.15e7, 'usd')` true (13%, $1.5M); `(5.0e6, 5.5e6, 'usd')` false (9% but only $0.5M); `(0, 0, 'usd')` false; `(−1.2e8, −1.3e8, 'usd')` true. `addRefiled`: `two figures from one filing → one filing entry listing both keys`; `the same figure added twice → listed once`; `filings stay oldest filed first whatever the order added`; `a second substitute for the same field, set and date from one filing → kept once, with both substitutes' keys`; `the input set is not changed`.
+  - In `stocks-edgar-leases.test.ts`: `a fact filed 3.00 then corrected to 2.786 keeps 2.786 with versions [3.00, with its filing's form, filed date and dashed accession]` (the last filed wins, as before); `the same value in three filings → versions []`; `an other value given in two filings → two versions, one per filing, oldest first`; `an older accession giving two values for one end → no version from it`; `the kept fact carries its dashed accn, and an undashed accn is normalized`; `share facts carry versions and cache under stocks:edgar:shares:v2:{cik}`.
+- [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-finance-leases.test.ts src/__tests__/stocks/refiled.test.ts api/__tests__/stocks-edgar-leases.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Fit EDGAR's finance leases to each statement period`.
@@ -1826,6 +1910,7 @@ export function applyPointInTimeShares(
 - **The band check.** An `ok` count outside `PIT_SHARES_BAND` × P's `weightedAverageShsOutDil` becomes `missing` ("EDGAR's count differs from the weighted average by {x}%"), and `notes` gains one line naming those periods. It catches a one-class count, a unit error, and a split the row above missed. When P's weighted average is itself missing, the count stands, and its source ends `"; unchecked: no weighted average"`.
 - The band check covers cover counts too: WMT's 12 cover counts sit in the band once the split rule is applied (As found, Phase 1a: SEC).
 - **No carry.** A period with no fact of its own falls back to its weighted average (Task 14), never an older count: unlike a lease balance, a share count moves every quarter with buybacks. A cover count isn't a carry: it comes from the filing that reported P's own balance sheet.
+- **Filings that disagree (B18, amended 2026-12-25).** A balance-sheet fact at P compares each of its `versions`, multiplied by the factor of every split dated after that version's own `filed` date (the rule above), with the kept count. Each version that `filedValuesDiffer(…, 'other')` from it and sits inside `PIT_SHARES_BAND` is an `others` entry of one `RefiledFigure` for the fact, keyed `CommonStockSharesOutstanding:{end}`, with `picked` the kept count as computed. Its filing's substitutes cover every period that reads the fact: a fiscal year and its Q4 share one balance-sheet end, so each gets one. `addRefiled` (Task 13b) merges them with Task 13b's, so a filing that changes a lease figure and a share count is one filing entry, and one rerun. A version outside the band isn't an `others` entry: `notes` gains a line naming it, as the band check does for a kept count. When the kept count itself fails the band, the period is `missing` as before, and its versions aren't read. A cover count has no versions: it's read from one filing. `s.refiled.notChecked` gains `"share counts: {reason}"` when the facts are `{ unavailable }` (`"unavailable: EDGAR share counts {reason}"`), when `classRatio` is set and isn't 1 (`"EDGAR's count mixes share classes"`), or when the facts are `[]` (`"EDGAR has no CommonStockSharesOutstanding facts"`).
 
 - [ ] **Step 1: Write the failing tests:**
   - `AAPL 2026-09-26: a fact of 14,532.3M at P → 14,532.3M, with the EDGAR source`.
@@ -1843,6 +1928,7 @@ export function applyPointInTimeShares(
   - `a cover fact dated 181 days after its periodEnd (XOM-shaped) → not used: missing "EDGAR has no share count for {date}"`.
   - `a cover count at 0.5× the diluted weighted average → missing with the gap, and the note`.
   - `facts unavailable, a cover fact for P → the cover count; facts unavailable, no cover fact for P → missing "unavailable: …"`.
+  - B18: `NVDA-shaped: 2,464M filed before the 10-for-1 split and 24,643M filed after → split-adjusted 24,640M, within 1%: no refiled entry`; `a count filed as 3,700M, then 3,741M in a later 10-K (1.1%) → an entry for sharesOutstandingPit at P with picked 3,741M and one other`; `a version at 10× the weighted average → no others entry, a note names it`; `a kept count outside the band → missing, versions not read, no entry`; `a cover count → never an entry`; `a fiscal year-end count with a differing version → substitutes for the FY period and its Q4, in one filing entry`; `statements from applyFinanceLeases whose refiled holds a lease figure from filing F, and a differing share count from F → one filing entry for F with both figures`; `BRK-B → notChecked gains "share counts: EDGAR's count mixes share classes"`; `facts unavailable → "share counts: unavailable: EDGAR share counts EDGAR 503"`; `facts [] → "share counts: EDGAR has no CommonStockSharesOutstanding facts"`.
   - In `stocks-edgar-cover-shares.test.ts`: `maps each cover row to the Assets end its accession first reported, matching dashed and undashed accessions`; `a cover row from a later filing of the same end (a 10-K comparative or an amendment) is not that end's`; `two values under one accession → no fact for that end`; `drops 8-K and S-1 rows`; `a 404 on either tag → facts []`; `caches under stocks:edgar:cover:v1:{cik} and serves a copy under 24 h old`; `refetches after a newer filing, and serves the old copy when the refetch gets a 503`; `a 503 with no cached copy throws EdgarHttpError 503`; `throws EdgarNotConfiguredError before fetching`; `both requests go through acquireEdgarSlot`.
 - [ ] **Step 2: Run it.** `npx vitest run api/__tests__/stocks-point-in-time-shares.test.ts api/__tests__/stocks-edgar-cover-shares.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
@@ -1886,6 +1972,10 @@ export interface RowDef {
   compute: (ctx: RowContext) => MetricResult;
   needs: Need[]; // the statements are always present, so they aren't a need
   reads: RowReads;
+  span: 'one' | 'several'; // B18 (owner, 2026-12-25: one-year rows only). 'one': one period's level or ratio: one balance
+  //   sheet, fiscal year or trailing twelve months, a year's begin-and-end average included, and a block's multi-year default
+  //   (B9's 5-year median tax rate) too. 'several': it compares or combines years: growth, a CAGR, a trend, a streak, a
+  //   year-on-year score, an own-history rank, or a row that reads a 'several' row. Task 15's recheck compares only 'one' rows
 }
 ```
 
@@ -1904,7 +1994,7 @@ export interface RowDef {
 | 3.12 | `rdToSales`, alongside its other figures                          |
 | 15.3 | `fcf` (FCF yield − DFII10), `earnings` (earnings yield − DFII10)  |
 
-### Task 14: Building blocks B1–B17
+### Task 14: Building blocks B1–B18
 
 **Files:**
 
@@ -1948,7 +2038,7 @@ export function buildBlocks(
 export function blockResults(
   b: BuildingBlocks,
   inputs: StockInputs,
-): Record<string, MetricResult>; // B1–B17 rows for the Data tab; computeAll (Task 15) merges them into its map
+): Record<string, MetricResult>; // B1–B18 rows for the Data tab; computeAll (Task 15) merges them into its map
 export function buildTraits(
   inputs: StockInputs,
   b: BuildingBlocks,
@@ -1962,6 +2052,8 @@ export function buildTraits(
 ```
 
 The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled "on restated figures".
+
+**B18 (amended 2026-12-25, spec decision 41).** The row lists `inputs.statements.refiled`. `value` is the number of marked figures. `text` is "None: the filings agree" when nothing is marked and `notChecked` is empty, "None among the figures checked; not checked: {notChecked, joined by '; '}" when nothing is marked and a part wasn't compared, and otherwise "{n} figures the filings disagree on, from {m} filings" ("1 filing" for one), with "; not checked: …" added when a part wasn't compared. `inputs` holds, for each figure, one `MetricInput` for `picked`, labeled "{label}, used", and one for each `others` entry, labeled with the figure's `label`: value the value, source `"{form} filed {filed}, {accn}"`. Its state is `ok` when at least one of P1's two parts (finance leases, share counts) was compared: a marked figure isn't an error. When neither was, it is `unavailable` if a reason starts "unavailable:", else `missing`, with the reasons joined.
 
 **Total debt (B4).** The sum of the period's `shortTermDebt`, `longTermDebt` and `financeLeaseLiability`. Its inputs list all three, the last with its `sources` entry, so the drawer shows the EDGAR tag and date.
 
@@ -2001,10 +2093,11 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `traits: currentAssetsReported false → unclassifiedBalanceSheet; true or null → not`.
   - `traits: a REIT with a GAAP loss and positive FFO in both periods → not unprofitable`.
   - `a REIT's EBITDA is EBITDAre: net income + interest + taxes + cfDepreciationAndAmortization, and reads no operatingIncome` (catalog B8; owner, 2026-12-22).
+  - `B18 with no refiled figures → ok, value 0, text "None: the filings agree"`; `leases not checked, share counts compared → ok, "None among the figures checked; not checked: finance leases: unavailable: EDGAR finance leases EDGAR 503"`; `both parts not checked, one unavailable → unavailable with both reasons`; `BRK-B-shaped share counts with no lease facts → ok, "None among the figures checked; not checked: share counts: EDGAR's count mixes share classes"`; `B18 with two figures from one filing → value 2, "2 figures the filings disagree on, from 1 filing", inputs list each figure's picked (", used") then its other, each with "{form} filed {filed}, {accn}"`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
-- [ ] **Step 5: Gate and commit:** `feat(stocks): Add building blocks B1 to B17`.
+- [ ] **Step 5: Gate and commit:** `feat(stocks): Add building blocks B1 to B18`.
 
 ### Task 15: The catalog registry and `computeAll`
 
@@ -2046,11 +2139,13 @@ export function computeAll(
   quote: Quote | null,
   settings: StockSettings,
 ): MetricMap;
+export const RANK_CHANGE_POINTS = 5; // B18's recheck: percentile points (spec, "How decision 41 works")
+export function answerChanges(a: MetricResult, b: MetricResult): string[]; // computeAll's order, step 5: what moved, [] for none
 ```
 
 **`catalog.json`:**
 
-- One entry per id in the metrics doc: 469 numbered rows plus B1–B17.
+- One entry per id in the metrics doc: 471 numbered rows plus B1–B18.
 - `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series") keeps the row's phase.
 - `tab` comes from "Groups by tab".
 - `formula` is the Formula cell as plain text.
@@ -2063,6 +2158,26 @@ export function computeAll(
 2. For each catalog row that isn't dropped: apply `notApplicableReason`, then the reads rule, then the row's `needs`, then its computer. `10.0` is computed here: its `text` is the security's company type, with the label when SIC and FMP's sector disagree.
 3. A row whose phase is later than P1 returns `notBuilt(phase)`.
 4. Deferred rows return `notBuilt('deferred')`.
+5. **The recheck (B18; amended 2026-12-25, spec decision 41: one filing at a time, owner).** Entries of `inputs.statements.refiled.filings` whose substitutes are the same (each one's field, set, date and value; never its source, which names its filing) are merged into one rerun, their filings oldest first, and the merged substitute's source names each of them, oldest first. For each rerun: a copy of `inputs` whose statements carry its substitutes (`values[field]` and `sources[field]` of each period it names) and an empty `refiled`, and steps 1 to 4 again on it with the same `quote` and `settings`. Every row whose `RowDef.span` is `'one'`, and B1 to B17, each one period's figure, is compared with its first-run result by `answerChanges` (below). B18 describes the marks themselves, which a copy doesn't carry, so it isn't compared. A `'several'` row isn't compared either (owner, 2026-12-25: one-year rows only): one filing's years beside later filings' would mix two bases. J&J's 2022 revenue growth is +1.6% on the figures used and would read −14.7% with the February 2022 10-K's 2021 ($93,775M, before the Kenvue recast) beside the restated 2022 ($79,990M), a figure no filing reported. Its guard, if it has one, still goes through the rules below: 7.27 reads ten years.
+   - **The copies are built once per `inputs` object**, in a module-level `WeakMap` keyed on it (R1: an entry goes with its inputs). A 60 s quote tick reuses them, so 1.16's per-inputs memo (Task 19) holds for each copy as it does for `inputs`, and a tick recomputes only today's points.
+   - A row whose answer moved gains `{ kind: 'changed', filings, figures, moved, result }`: the rerun's filings, the labels of the figures they give another value, what moved, and the rerun's result. The row shows its first-run result.
+   - **A guarded row** (one whose first run or a rerun sets `guardHeld`) is treated as any other row of its span when `guardHeld` is the same on every run. When the guard holds on some runs and fails on others, a fit is never shown (decision 41: only when it holds on every filing's values):
+     - the row shows the first run if its guard failed there, else the first rerun in filed order where it failed;
+     - each rerun whose `guardHeld` differs from the first run's gains only `{ kind: 'guard', filings, figures, heldOn }`, `heldOn` `'picked'` when the guard held on the first run and `'other'` when it held on the rerun, and never a `changed` entry;
+     - each rerun whose `guardHeld` matches the first run's is compared with it by `answerChanges` when the guard failed on both (neither carries a fit) and the row's span is `'one'`. It gains no entry when the guard held on both, since its fit isn't shown, or when the row's span is `'several'`, as 7.27's is.
+   - Only the subject's statements change between runs: the quote, the settings, the rates and the peers' figures stay as they are. A peer is never rerun (Task 19).
+   - With `refiled.filings` empty, steps 1 to 4 run once.
+   - A substitute naming a period the statements don't hold is skipped, and a rerun left with none isn't run. Task 24 trims them with the periods, so this only guards an inconsistent response.
+
+**`answerChanges(a, b)`** (in `compute.ts`) returns what moved, in this order, and `[]` when nothing did. A number moves when one side is null and the other isn't, the signs are opposite, or the gap is above `FILING_TOLERANCE.pct` of the larger.
+
+- `'state'` and `'guard'`, when the state or `guardHeld` differ;
+- `'text'`, when `text` with its numbers masked differs (a run of digits with its sign, commas and decimal point reads as one number), holds a different count of numbers, or one of its numbers moves;
+- `'value'`, when `value` moves;
+- `'figure:{key}'`, for each figure matched by `key` that moves;
+- `'rank:{key}:{part}'`, for each rank in `ranks` matched by key: `part` is `own` or `peers` when one side is null, `pct5y`, `pct10y` or `percentile` when they are more than `RANK_CHANGE_POINTS` apart, and `own.median` or `peers.median` when a median moves.
+
+A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 years" against "about 3.12 years".
 
 **Needs.** For each of a row's `needs`: with `quote` null, the row is `unavailable('quote', 'no price yet')`; with a block marked `unavailable`, the row is `unavailable` with that block's `source` and `reason`. The first need that fails decides.
 
@@ -2079,7 +2194,7 @@ export function computeAll(
       - Take only lines under `## Shared building blocks` and under the group headings `## 1.` to `## 24.`.
       - Read only tables whose header row's first cell is `Id`. That leaves out Damodaran's rating-band tables in 4g, whose first cells include `4.25` (checked: reading every table there counts 4.25 twice), and the shapes under the score and pack tables.
       - Keep a row when its first cell is `B<n>` (in the building-blocks section) or `<g>.<n>`, where `<g>` is that section's group number.
-      - Expect 469 numbered ids plus B1–B17, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, the owner added 7.49 on 2026-12-22 and 7.50 on 2026-12-23, so the same reading gives 469.)
+      - Expect 471 numbered ids plus B1–B18, with no id twice. (This reading gave 441 on 2026-12-17; the dividend pass of 2026-12-21 added 7.29 to 7.48, the value pass the same day added 1.34, 1.35, 2.27, 2.28, 3.30 and 5.17, the owner added 7.49 on 2026-12-22, 7.50 on 2026-12-23, 2.29 and 2.30 on 2026-12-24 and B18 on 2026-12-25, so the same reading gives 471 and B1–B18. Checked on 2026-12-25 with this reading, before B18 was added: 471 and B1–B17.)
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
     - `every row has a tab from Groups by tab`.
@@ -2098,6 +2213,23 @@ export function computeAll(
       - `a bank's 5.4 → na "n/a for banks: reads free cash flow (B11)"`;
       - `a bank's 1.13 computes, and its ctx.typeReason('B7') is "n/a for banks: reads operating income (EBIT)"`;
       - `a recent IPO's fake row reading a row §18 turns off for a recent IPO → "n/a for recent IPOs: reads …"`.
+    - The recheck (B18): the factory adds a fake `'one'` row reading a period's `financeLeaseLiability` and `sharesOutstandingPit`, a fake `'several'` row reading two years' `financeLeaseLiability`, and a fake guarded row that sets `guardHeld` (`'several'`, as 7.27 is, unless a test says `'one'`):
+      - `refiled.filings [] → each computer runs once`;
+      - `one filing's lease substitute moves the fake row 5% → a changed entry naming that filing and the figure, with the rerun's result; the row's own value is the first run's`;
+      - `a 0.5% move → no entry`;
+      - `the 'several' row moves 5% on a rerun → no entry, and its value is the first run's` (owner: one-year rows only);
+      - `one filing giving the lease figure and the share count other values → one rerun with both substitutes, and one entry naming both figures` (the J&J shape: a recast's lines move together);
+      - `two filings → two reruns, an entry for each that changes the row, in filed order`;
+      - `two filings giving the same values, with sources that name each → one rerun, one entry naming both, and the copy's sources name both, oldest first` (P&G's FY2017 and FY2018 10-Ks);
+      - `with one marked figure, B18 gains no refiled entry` (B18 is real here: `blockResults` isn't mocked);
+      - `the guarded row holds on the first run and fails on a filing's → it shows that rerun's result, with a guard entry heldOn 'picked' and no changed entry`;
+      - `the guarded row fails on the first run and holds on a filing's → it shows the first run's result, with a guard entry heldOn 'other' and no changed entry`;
+      - `the guarded row holds on the first run, fails on filing A's and holds on filing B's with another c → it shows A's result; A has a guard entry heldOn 'picked'; B has no entry`;
+      - `the guarded row fails on every run and a rerun's median moves 3% → no entry; the same with a 'one' guarded row → a changed entry, which carries no fit`;
+      - `every rerun gets the same quote and settings`;
+      - `a substitute for a quarter the statements don't hold → skipped; a filing with only such substitutes → no rerun, and each computer runs once`;
+      - `a new quote on the same inputs reruns on the same copy objects` (the fake row records the inputs it is given).
+    - `answerChanges`: `value 58 vs 59 → ['value'] (1.7%)`; `21.3 vs 21.35 → []`; `ok vs missing → starts with 'state'`; `text "Fair" vs "Good deal" → ['text']`; `text "about 3.1 years" vs "about 3.12 years" → []`; `text "3 of 5 years" vs "4 of 5 years" → ['text']`; `guardHeld true vs false → includes 'guard'`; `both null, same state → []`; `−0.1 vs 0.1 → ['value'] (sign)`; `a figure moving 2% under an unchanged headline → ['figure:{key}']`; `pct5y 40 vs 44 → []; 40 vs 46 → ['rank:1.6:pb:pct5y']`; `peers null on one side → ['rank:{key}:peers']`; `a rank's own median moving 2% → ['rank:{key}:own.median']`.
   - In `reads.test.ts`, on the real registry, over every id in `ROW_DEFS` (none until Task 16, so these pass empty here and bite from Task 16):
     - `every row's reads cover what its catalog cells cite`:
       - Every catalog id in its Inputs cell's `D (…)` lists and every parenthesized catalog id in its Formula cell (`(3.16)`, `(B11)`; a number that isn't an id, such as `(0.8)`, is skipped), less its own, is in `reads.rows`, `reads.legRows` or `reads.definitions`. An `X: as N.N` entry reads row N.N's Inputs cell in its place.
@@ -2105,6 +2237,10 @@ export function computeAll(
       - A list in the test exempts a figure a row's own text keeps for the types it applies to, each with its reason, starting with 7.20's `gaapEarnings` (FFO starts from net income, and §18 keeps it). The runtime check below reads the same list. A REIT's B8 needs no entry: `blockFigures('B8', 'reit')` is `[]`.
       - If the reading gets a cell wrong, fix the reading, never the catalog.
     - `the reads graph has no cycle` (over `rows`, `legRows` and `definitions`).
+    - `a row's span matches what it reads` (B18; owner, 2026-12-25):
+      - A row that reads a `'several'` row in `reads.rows` or `reads.legRows` declares `'several'`.
+      - In the Proxy run below, a `'one'` row fails when it read one field from two periods more than 375 days apart. A TTM's quarters and a year's begin and end balance sheets sit inside that; `buildBlocks`' own reads, B9's 5-year median among them, count as the blocks'.
+      - Year-on-year rows sit inside 375 days too, so a list in the test names rows that must declare `'several'` whatever they read: 5.1, 5.2, 5.6, 5.12 and 1.16; and 5.8, 1.6 and 1.13 must declare `'one'`. Each counts once P1 has its `RowDef`.
     - `no row computes on a field its type can't supply`:
       - One made-up company per type, with `companyType` set to it and its statements as Task 12 leaves them (`FINANCIAL_NA_FIELDS` `na` for `NO_CLASSIFIED_BALANCE_SHEET`'s types), plus an unprofitable general company, a recent IPO and a fee business whose `currentAssetsReported` is false.
       - Each period's `values` and the `BuildingBlocks` object are wrapped in Proxies that record what is read, and each `ROW_DEFS[id].compute` is spied on to note which row is running. `buildBlocks` runs with recording paused, step 1's call and 1.16's daily ones alike, so a block's own reads count as the block's, not the row's.
@@ -2291,7 +2427,8 @@ export function computePeerFigures(
   companyType: CompanyType,
 ): Record<FigureKey, number | null>;
 // Runs on the server (Task 23). It builds the peer's StockInputs from its statements, its price as the quote,
-// sharesOutstanding = marketCap ÷ price and every block unavailable ("not fetched for peers"), runs computeAll,
+// sharesOutstanding = marketCap ÷ price, every block unavailable ("not fetched for peers") and statements.refiled
+// emptied, so a peer is never rechecked (B18 reruns the subject only: spec decision 41), runs computeAll,
 // and reads each PEER_FIGURES key with figureValue
 ```
 
@@ -2350,6 +2487,7 @@ export function computePeerFigures(
   - In `peer-figures.test.ts`:
     - `computePeerFigures returns every PEER_FIGURES key, and null for one whose row isn't ok`.
     - `a peer's figures use its price as the quote and marketCap ÷ price as its shares`.
+    - `a peer whose statements carry refiled filings → computeAll runs once for it` (a spy on a fake row's computer).
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/history.test.ts src/__tests__/stocks/peer-rank.test.ts src/__tests__/stocks/peer-figures.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
 - [ ] **Step 4: Run them again.** Expected: PASS. The gate's import-cycle test must pass too.
@@ -2572,7 +2710,7 @@ export async function selectPeers(
   - **The cap.** At most 28 companies are touched in one lookup: the 20 nearest plus 8 replacements, each costing up to 9 FMP calls (a profile, a `sec-profile` for layer 1's SIC check, the split list and six statements). With the subject's 22 or so, the worst case is about 274 calls, so 10 lookups a minute (2,740) stay under FMP's 3,000 (the spec budgets about 224).
 - **Widening.** With fewer than 8 peers, widen to 0.1–10×, then use the sector in place of the industry, then FMP `stock-peers` (`basis: 'same exchange only'`). The cap covers every round.
 - **Peers' statements.** 11 fiscal years and 8 quarters, through the raw cache. The limit is in the key (Task 10), so these never stand in for a lookup of the peer itself. Normalize them with `normalizeStatements` under the subject's company type, with `filesTenQ: true`. Plan call: peers share the subject's industry.
-- **Peers' finance leases.** Each kept peer's `getFinanceLeaseFacts(cik, 'recent')` (Task 4b), then `applyFinanceLeases` (Task 13b), so its B4, net debt and EV count finance leases the way the subject's do.
+- **Peers' finance leases.** Each kept peer's `getFinanceLeaseFacts(cik, 'recent')` (Task 4b), then `applyFinanceLeases` (Task 13b), so its B4, net debt and EV count finance leases the way the subject's do. A peer's figures use the values picked: `computePeerFigures` empties its `refiled` (Task 19).
   - The peer's CIK comes from its screener row when As found 1a shows the row carries one, else from Task 11's `ciksForTickers`, called once per lookup for every kept peer that lacks one, so `company_tickers.json` is read and parsed once, not once per peer.
   - With no CIK, or when the fetch throws, the peer is kept: `applyFinanceLeases(…, { unavailable })` makes its debt-based figures null, so it drops out of those ranks only (`figureValue` is null unless the figure is ok). The labels gain `"{N} peers without EDGAR finance leases: left out of the debt and EV ranks"` when N > 0.
   - These requests run through the shared EDGAR limiter: at most 5 per peer, 140 for 28 peers, about 17.5 s at 8 a second on a cold lookup. Every type requests `AssetsCurrent`: from P2, catalog 10.0's statement test reads it for every company (no `AssetsCurrent` and a `Deposits` tag means bank), and a cached copy then serves whatever type the company reads as. Task 33 measures it.
@@ -2683,7 +2821,7 @@ export async function buildLookup(
    - While the two still differ, the note reads `"New {form} for the period ended {reportDate}; FMP hasn't posted it yet"`.
    - They are also refetched when a split in the fresh list is dated after `fetched-at` and on or before `today`. A future-dated split is ignored.
 4. **Normalize.** Run `normalizeStatements` (with `filesTenQ` from the projection's `latestByForm['10-Q']`, true when the projection is null), then `applyFinanceLeases` (Task 13b) with the step 2 facts or `{ unavailable }`, then `detectSplitAdjustment` on each series (with `todayShares` from `sharesOutstanding`: its count divided back by the class ratio, since detection runs before class conversion, and its `asOf`; or null), then `applyShareAdjustments` with `share-classes.json`, then `applyPointInTimeShares` (Task 13c) with step 2's share facts and cover facts (each, or `{ unavailable }`), the split list and the class ratio, then `adjustDividendPayments` on the dividend block's good records, with today's date.
-5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11.
+5. **Trim.** The response carries all the annual periods and the latest 48 quarters (Global Constraints). Nothing in Phase 1 reads quarters older than 12 years: the 10-year daily history needs the TTM figures in force 10 years ago, which reach back 11. The trim takes `statements.refiled` with it (B18, amended 2026-12-25): each substitute for a quarter trimmed away goes, then each filing entry left with none; an entry's `keys` become those its remaining substitutes carry, and `figures` keeps only the keys some entry still names. `notChecked` stays. So B18 counts no figure the page never reads, and no rerun changes nothing.
 6. **Return.** `inputsVersion` is the first 16 hex characters of the sha256, using `node:crypto`, over the sorted `fetched-at` values. Phase 5 replaces it with a hash of the `StockInputs` the lookup returns, without the option chain, and writes that object to R2 (design spec, "Claude pipeline", 2026-12-23); the chain stays in Redis, and its as-of time travels beside it.
 
 **The failure split** (spec "When a source fails"):
@@ -2736,6 +2874,7 @@ export async function buildLookup(
     - `a split after the source filing with EDGAR 503 on the dei request → sharesOutstanding { missing } with the reason`;
     - `cik null → finance leases unavailable ("no CIK"), and the lookup succeeds`;
     - `the response carries 30 annual periods and the latest 48 quarters out of 120`;
+    - `a marked lease fact read only by a quarter older than the latest 48 → refiled holds no figure, filing or substitute for it; a filing that also marks a kept period keeps that substitute and only its key`;
     - `a full-size synthetic response is under 2 MB serialized`: 30 annual and 48 quarterly periods of 114 fields each, 20 peers' figures, 30 years of daily closes, 20 years of the weekly macro series and 1,000 dividend records. This measures the body before Task 33 does it for real;
     - `raw-cache puts go to waitUntil, and buildLookup resolves while they are pending` (`vi.mock('@vercel/functions')`);
     - `dividends 500 → dividends block unavailable, the rest ok`;
@@ -3122,6 +3261,8 @@ export const lookupResponseSchema = z.discriminatedUnion('status', [
 // built without a type annotation, so z.infer keeps its shape; a type test checks
 // expectTypeOf<z.infer<typeof lookupResponseSchema>>().toExtend<LookupResult>()
 // (toExtend, not toMatchTypeOf, which expect-type 1.2 deprecated; 1.4.0 is installed)
+// (amended 2026-12-25, B18) the ok branch's statements carry refiled (RefiledSet, Task 7): figures, filings and notChecked,
+//   each FilingRef with accn, form and filed, each substitute with its keys; the toExtend test fails without it
 export function useStockLookup(symbol: string | null): {
   status: 'idle' | 'loading' | 'ok' | 'refused' | 'error';
   data: LookupResponse | null;
@@ -3161,6 +3302,7 @@ export function useStockMetrics(
   - `refused → refusal message`.
   - `502 → error naming the source, retry refetches`.
   - `schema failure → error and one Sentry capture`.
+  - `a response whose refiled set holds a figure and a filing entry parses; one whose filing has no accn fails the schema`.
   - `a symbol change aborts the first fetch and drops its late response`.
   - `quote: polls every 60 s only while marketOpen; no poll when closed; cleans up on unmount`.
   - `metrics recompute when the quote changes and when settings change`.
@@ -3441,6 +3583,12 @@ export function HistoryPanel(props: {
 **Behaviour:**
 
 - **`MetricRow`** shows the value formatted by its `unit`, or a state badge with its reason: `n/a`, `stale`, `missing`, `disputed`, `unavailable` with Retry, or `not built yet` with "arrives in P3". It is a button, and Enter or Space opens the drawer.
+  - **B18 (amended 2026-12-25, spec decision 41).** A row with `refiled` entries shows one line under its value for each, naming every filing in the entry as "the {form} filed {filed}":
+    - `changed`: "On the {form} filed {filed}'s figures ({the figure labels}): {each item of moved}". `'state'`, `'text'` and `'value'` read as the entry's result, formatted as the row (once, however many of the three moved); `'figure:{key}'` as "{that figure's label} {its value}"; `'rank:{key}:{part}'` as "{the key's label}: {5-year | 10-year | peer} percentile {n}", "… median {value}", or "… {own history | peer} rank unavailable" for a null side.
+    - `guard` with `heldOn: 'picked'`: "The fit holds on the figures used and fails on the {form} filed {filed}'s ({the figure labels})".
+    - `guard` with `heldOn: 'other'`: "The fit fails on the figures used and holds on the {form} filed {filed}'s ({the figure labels})".
+    - When an entry is `guard` with `heldOn: 'picked'`, the row shows the first such rerun's result (Task 15), so its value line ends "on the {form} filed {filed}'s figures", naming that entry's filings: 7.27's median payout is that rerun's, and can differ from 7.8's.
+    - A guard line never shows the fit's numbers. The drawer lists the same lines, each figure with its value used and its other value (B18's inputs).
 - **`MetricDrawer`** is a dialog built on `useFocusTrap`. It shows:
   - the formula (`catalogRow(id).formula`);
   - each input with its source and as-of date;
@@ -3460,6 +3608,11 @@ export function HistoryPanel(props: {
   - `not_built reads "arrives in P3"`.
   - `Enter opens the drawer; Escape closes it and returns focus`.
   - `drawer lists inputs with sources and dates`.
+  - `a changed entry shows the other answer under the row's value, naming the filing and its figures`.
+  - `a changed entry whose only move is a figure names that figure and its other value, never the row's unchanged headline`.
+  - `a changed entry on 1.16 with a rank move reads "{label}: 5-year percentile 46"`.
+  - `a guard entry heldOn 'picked' reads "The fit holds on the figures used and fails on the {form} filed {filed}'s …", and the row shows its own result, the run where the guard failed, its value line ending "on the {form} filed {filed}'s figures"`.
+  - `a guard entry heldOn 'other' reads "The fit fails on the figures used and holds on the {form} filed {filed}'s …", and no fitted c or target appears anywhere in the row or drawer`.
   - `percentile bar text says "vs 12 peers"`.
   - `the drawer lists the 12 peers' values for the figure, sorted, with the subject's place marked`.
   - `typing 12 in the hurdle and pressing Enter calls save({ field: 'hurdleRate', value: 0.12 }) once`.
@@ -3507,9 +3660,10 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - Every other item, and every later-phase part, shows `not built yet` naming its phase.
   - A bank, lender_broker or insurer uses §19's Phase 1 substitutions: P/E and P/TBV or P/B in item 3, ROE with DuPont in item 4, and EPS and book value per share in item 7. Other items show `n/a` with their reasons.
   - Item 3 draws one pair of `PercentileBar`s per rank key: own history from `results['1.16'].ranks[key].own`, peers from `results['1.17'].ranks[key].peers`. A null rank shows its `reason`, never a blank bar.
+  - **B18 (amended 2026-12-25).** A Summary item drawn from a row with a `refiled` entry (for item 3, a `changed` entry on 1.16 or 1.17 whose `moved` names that rank key, or any `guard` entry) adds "Another filing's figures change this: see {row id}" under it, linking to the row, whose lines carry the other answer.
 - **`GroupTab`** renders the catalog rows for its tab with `MetricRow`. It serves Value, Business, Safety, Dividend, Options, Owners, Filings, Context and Models. Plan call: the spec's 1f names only the Summary and Data tabs, but the P1 rows in groups 1, 3, 4 and 5 live on Value, Business and Safety. One generic tab shows them, and every later row there reads `not built yet`.
 - **`DataTab`** shows:
-  - B1–B17;
+  - B1–B18, with each of B18's figures listing the value used and each value that differs, each with its form, filed date and accession number, and each part not checked with its reason;
   - the universe verdict's labels;
   - each block's source and as-of date, with `unavailable` blocks named;
   - the notes;
@@ -3524,6 +3678,8 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `GroupTab Value lists 1.1 ok and 2.6 "arrives in P3"`.
   - `Data tab names an unavailable block's source`.
   - `Data tab shows "on restated figures"`.
+  - `Data tab lists a marked figure under B18 with the value used and the one that differs, each with its form, filed date and accession; with none, "None: the filings agree"; with leases unavailable, the not-checked reason`.
+  - `item 3 for a key whose 1.16 has a changed entry moving that key's pct5y shows "Another filing's figures change this: see 1.16"; a move on another key doesn't`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/stocks-tabs.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
 - [ ] **Step 4: Run it again.** Expected: PASS.
@@ -3590,9 +3746,11 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
 - Create `scripts/_probe-stocks-lookup-size.ts`, and list it in `tsconfig.scripts.json`: `buildLookup` writes the raw cache, so `scripts/_lib/unchecked-writers.test.mjs` counts the probe as a production writer
 - Modify the design spec's As found section
 
-- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, the count of FMP calls, and the count and total time of EDGAR requests (Tasks 4, 4b and 23).
+- [ ] **Step 1: Measure.** Write the probe. It calls `buildLookup` locally (with `.env.local`) for KO, AAPL, JPM, O and BRK-B, and prints for each: the uncompressed JSON size, the time cold, the time cached, the count of FMP calls, and the count and total time of EDGAR requests (Tasks 4, 4b and 23). Also, for each, the number of B18 marked figures and of reruns (Tasks 13b, 13c and 15), and `computeAll`'s time, timed in the probe under Node as a stand-in for the browser's main thread, cold and on a second quote, once with `refiled` emptied and once with one forced rerun: a filing entry whose substitute moves the newest `financeLeaseLiability` 5% (when that is 0 or missing, as KO's is, the newest `sharesOutstandingPit`). P1's figures marked none of the ten companies the spec's 2026-12-25 scan read, so the forced rerun is what times the recheck.
   - Expected: under 2 MB, and a cached time under 1 s.
   - Past 3 MB is a stop. Bring it to the owner before splitting the long history out.
+  - For the recheck, expected: one rerun adds about one `computeAll` cold, and little on a quote tick.
+  - A stop: 36 reruns, the most the spec's Appendix A scan found over the full history (JPM's, "How decision 41 works"), would put a cold `computeAll` above 3 s or a quote tick above 200 ms at one rerun's measured added cost. Bring the owner the times and a cap on reruns to choose.
 - [ ] **Step 2: Check the production FRED path.** Run `vercel env ls production` (read-only) and look for `FRED_API_KEY`. Record which path production uses.
 - [ ] **Step 3: Check Vercel's response limit.** Re-read the 4.5 MB limit on Vercel's limits page with `search_vercel_documentation`, and record it.
 - [ ] **Step 4: Record "As found, Phase 1"** with Edit: the sizes and times, the FRED path, the Vercel limit, and any deviation from this plan.
