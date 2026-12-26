@@ -2,11 +2,13 @@
  * The review gate's locks, each one named pipe the OS holds, across every
  * worktree and session of this repo on the workstation:
  *
- * - the main lock (gatePipeName), which one full gate holds at a time. Spec:
+ * - the main lock (gatePipeName), which one gate whose plan is not small (and
+ *   sync-deps) holds at a time. Spec:
  *   docs/superpowers/specs/gate-lock-2026-11-21.md;
  * - the small lane beside it (lanePipeName), a one-slot lock that a small
  *   plan's gate holds instead of the main lock, so a gate of a few test files
- *   runs beside a full one and not behind it;
+ *   runs beside a full one and not behind it (sync-deps holds it too, with
+ *   the main lock, while it replaces the shared install);
  * - a pipe per worktree (worktreePipeName, takeWorktreeLock), which a gate
  *   takes before it plans or queues for either of the other two: a second
  *   gate in that worktree is refused at once, never queued.
@@ -310,9 +312,12 @@ function describeHolder(holder) {
 /**
  * The hold cap a give-up message quotes for `holder`: the one its line named
  * (`holdCapMin`), or the main lock's when it named none, since only the main
- * lock ever had such a holder (code from before the small lane). An unknown
- * holder may be in either, so both caps are named: `75 min, or 5 min in the
- * small lane`.
+ * lock ever had such a holder (code from before the small lane). For an
+ * unknown holder both caps are named, `75 min, or 5 min in the small lane`,
+ * because acquireGateLock does not know which lane its pipe serves: it serves
+ * the main lock and the lane alike, by name. (A pipe's holder is always a gate
+ * of that pipe's own lane, or sync-deps, which holds both pipes at 75 min, so
+ * on the main pipe the cap is always 75 min.)
  *
  * @param {GateHolder | null} holder
  * @param {number | null} holdCapMin
@@ -397,7 +402,8 @@ function samePlace(a, b) {
  * (`holdCapMin`), or the main lock's for a line that gave none. Between a
  * close and the next line shown, the holder last shown has gone, so the
  * message names an unknown holder, as it does a holder that never said who it
- * was, and gives both caps: either lane's gate may take the name next.
+ * was, and gives both caps, since this function does not know which lane its
+ * pipe serves.
  *
  * The lock rules (R6):
  *
@@ -584,8 +590,9 @@ export function acquireGateLock({ pipeName, holder, onWait, label = '' }) {
       done = true;
       const waited = WAIT_CAP_MS / MINUTE_MS;
       // Progress lines held: the holder last shown has gone, and nobody has
-      // been shown since. Whoever takes the name next is unknown, and so is
-      // its cap.
+      // been shown since. Whoever takes the name next is unknown, and the
+      // message gives both caps, since this function does not know which
+      // lane its pipe serves.
       const holderNow = progressHeld ? null : known;
       const where = place === null ? '' : ` (${describePlace(place)})`;
       teardown();

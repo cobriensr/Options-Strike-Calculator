@@ -2,11 +2,12 @@
 
 /**
  * Tests for the machine-wide review-gate lock (gate-lock.mjs): one named pipe
- * the OS holds, so only one full `npm run review` runs at a time across every
- * worktree of this repo, given to waiting gates in the order they queued. And
- * for the pipes beside it: the small lane, which one small gate holds at a time
- * and whose waiters name it and the holder's own hold cap, and the worktree
- * lock, a pipe per worktree that a second gate there is refused on at once.
+ * the OS holds, so only one gate whose plan is not small (and sync-deps) runs
+ * at a time across every worktree of this repo, given to waiting gates in the
+ * order they queued. And for the pipes beside it: the small lane, which one
+ * small gate (or sync-deps) holds at a time and whose waiters name it and the
+ * holder's own hold cap, and the worktree lock, a pipe per worktree that a
+ * second gate there is refused on at once.
  * Specs: docs/superpowers/specs/gate-lock-2026-11-21.md,
  * docs/superpowers/specs/2026-12-23-gate-first-come-design.md and
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 2, 5
