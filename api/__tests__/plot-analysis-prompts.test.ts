@@ -2362,6 +2362,71 @@ describe('plot-analysis-prompts.ts', () => {
       );
     });
 
+    // 2026-12-25: that day's pin_settlement write-up described the MEDIUM tier
+    // as "19 MEDIUM-confidence days (disagreement 10-20 pts)". The largest
+    // 0DTE-1DTE centroid gap on any day was under the 10 pt HIGH cutoff, so no
+    // day sat in a 10-20 pt band: every MEDIUM day was one with no 1DTE snapshot
+    // at 2:30 or 2:00 PM CT, which the description and the reading note already
+    // say. One sentence in item (2), on this write-up alone (the owner asked
+    // for one line), rules the points-band reading out.
+    const MEDIUM_TIER_SENTENCE =
+      'never describe the MEDIUM tier by a points band alone (such as "disagreement 10-20 pts"): a MEDIUM day is either one whose 0DTE-1DTE centroid gap is above 10 pts, the HIGH cutoff, and at most 20 pts, or one with no 1DTE snapshot at 2:30 or 2:00 PM CT, and how many MEDIUM days fall under each rule may be said only from a figure the chart prints or the data stores, otherwise say that nothing printed splits the MEDIUM count between the two';
+
+    it('pin_settlement guidance says the MEDIUM tier is never a points band alone, once, at the end of item (2), before item (3)', () => {
+      const g = tagText(plotBlock('pin_settlement'), 'analysis_guidance');
+
+      expect(g).toContain(
+        `whether a test in the data checks it, and if none does, call it a hypothesis; ${MEDIUM_TIER_SENTENCE}, (3) the directional bias`,
+      );
+      expect(g.split(MEDIUM_TIER_SENTENCE)).toHaveLength(2);
+    });
+
+    // The one example of the phrasing the sentence bans is the only points
+    // band the guidance names: nothing else in it may read a tier as 10-20 pts.
+    it('pin_settlement guidance names no 10-20 pt band outside the one example the MEDIUM sentence bans', () => {
+      const g = tagText(plotBlock('pin_settlement'), 'analysis_guidance');
+      const band = /\b10\s*(?:-|–|—|to)\s*20\b/g;
+
+      expect(g.match(band) ?? []).toHaveLength(1);
+      expect(g.replace(MEDIUM_TIER_SENTENCE, '').match(band) ?? []).toEqual([]);
+    });
+
+    // The owner asked for one line on this write-up only: the other two pin
+    // guidances stay as they were, and the reading note all three carry is
+    // pinned byte for byte further down.
+    it.each(['pin_time_decay', 'pin_composite'])(
+      '%s guidance does not carry the MEDIUM points-band sentence',
+      (plot) => {
+        const g = tagText(plotBlock(plot), 'analysis_guidance');
+
+        expect(g).not.toContain('never describe the MEDIUM tier');
+        expect(g).not.toContain('disagreement 10-20 pts');
+      },
+    );
+
+    // The sentence's cutoffs and its two ways into MEDIUM are what the chart
+    // code does, and its "nothing printed splits the count" clause holds only
+    // while the legend prints a per-tier count and pin_analysis stores no tier
+    // figure. A change to either needs the sentence to name the new figure.
+    it('pin_analysis.py tiers the scatter at 10 and 20 pts, makes a day with no 1DTE snapshot MEDIUM, prints only per-tier counts and stores no tier split', () => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+
+      expect(py).toMatch(/conf = "MEDIUM"[^\n]*no 1DTE snapshot[^\n]*close/);
+      expect(py).toMatch(
+        /if disagree <= 10:\s+conf = "HIGH"\s+elif disagree <= 20:\s+conf = "MEDIUM"\s+else:\s+conf = "LOW"/,
+      );
+      expect(py).toContain('label=f"{tier} ({len(subset)})"');
+
+      const stored = py.match(
+        /save_section_findings\(\s*"pin_analysis",\s*\{[\s\S]*?\n\s*\},?\s*\)/,
+      )?.[0];
+      expect(stored).toContain('"pin_accuracy_by_method"');
+      expect(stored).not.toMatch(/confidence|tier|medium|disagree/i);
+    });
+
     // P6, Phase 2e (docs/superpowers/specs/2026-12-21-pin-max-pain-oi-0dte.md):
     // pin_analysis.py stores spxw_max_pain, spxw_oi_pin and spxw_oi_centroid in
     // pin_accuracy_by_method beside the gamma methods. Both pin write-ups name
