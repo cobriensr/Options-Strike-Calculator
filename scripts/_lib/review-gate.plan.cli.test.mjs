@@ -15,6 +15,7 @@
  * 7).
  */
 
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -31,6 +32,7 @@ import {
   CLI,
   MARKER,
   RAN_MARKER_CHAIN,
+  FAST_CAP_MS,
   chainShell,
   cleanups,
   fastCapPreload,
@@ -691,12 +693,15 @@ describe('review-gate run', () => {
     });
 
     it('gives up on the gate lock after the move at the wait cap, exits 1, and has no lock left to release', async () => {
-      // Both waits' cap is FAST_CAP_MS (fastCapPreload). The lane wait ends
-      // well inside it, when startMove's lane holder goes; the wait for the
-      // gate lock, which the other child keeps, does not.
+      // Only the second wait, for the gate lock the other child keeps, is
+      // cut to FAST_CAP_MS (fastCapPreload with `skip` 1). The lane's wait
+      // keeps its 120 min cap on purpose: it ends when startMove's lane
+      // holder goes, and a cut cap could fire first on a busy machine (a
+      // waiter that holds back waits HANDOVER_GRACE_MS, as long as the cut
+      // cap), giving up on the lane instead.
       const { calls, gateRun, mainHolder } = await startMove([
         '--require',
-        fastCapPreload(),
+        fastCapPreload(WAIT_CAP_MS, 1),
       ]);
       const { code } = await soon(gateRun.exited, 'the gate to give up');
 
@@ -762,5 +767,70 @@ describe('review-gate run', () => {
       const gaveUp = await soon(waiter.exited, 'the first gate to exit');
       expect(gaveUp.code).toBe(1);
     });
+  });
+});
+
+describe('fastCapPreload', () => {
+  /**
+   * The delays a child's setTimeout calls reach the real one with, under
+   * `preload`, for calls of WAIT_CAP_MS, WAIT_CAP_MS, SMALL_HOLD_CAP_MS and
+   * 1 s, in that order. A recorder loaded first stands in for the real
+   * setTimeout, so the preload wraps it.
+   */
+  function delaysUnder(preload) {
+    const dir = makeTempDir('review-gate-delays-');
+    write(
+      dir,
+      'record.cjs',
+      [
+        'const realSetTimeout = globalThis.setTimeout;',
+        'globalThis.delays = [];',
+        'globalThis.setTimeout = (fn, ms, ...rest) => {',
+        '  globalThis.delays.push(ms);',
+        '  return realSetTimeout(fn, ms, ...rest);',
+        '};',
+      ].join('\n'),
+    );
+    const script = [
+      'globalThis.delays.length = 0;',
+      `for (const ms of [${WAIT_CAP_MS}, ${WAIT_CAP_MS}, ${SMALL_HOLD_CAP_MS}, 1000])`,
+      '  clearTimeout(setTimeout(() => {}, ms));',
+      'console.log(JSON.stringify(globalThis.delays));',
+    ].join('\n');
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--require',
+        path.join(dir, 'record.cjs'),
+        '--require',
+        preload,
+        '-e',
+        script,
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(child.stderr).toBe('');
+    expect(child.status).toBe(0);
+    return JSON.parse(child.stdout);
+  }
+
+  it.each([
+    [
+      'cuts every wait cap timer, given no cap',
+      [],
+      [FAST_CAP_MS, FAST_CAP_MS, SMALL_HOLD_CAP_MS, 1000],
+    ],
+    [
+      'cuts only the cap it is given',
+      [SMALL_HOLD_CAP_MS],
+      [WAIT_CAP_MS, WAIT_CAP_MS, FAST_CAP_MS, 1000],
+    ],
+    [
+      'leaves the first `skip` timers of that cap alone, and cuts the rest',
+      [WAIT_CAP_MS, 1],
+      [WAIT_CAP_MS, FAST_CAP_MS, SMALL_HOLD_CAP_MS, 1000],
+    ],
+  ])('%s', (_what, args, delays) => {
+    expect(delaysUnder(fastCapPreload(...args))).toEqual(delays);
   });
 });

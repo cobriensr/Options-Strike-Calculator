@@ -384,7 +384,10 @@ export function readHolderLine(pipeName) {
  * queues, and the holder's line has to arrive and be read before it fires for
  * the message to name the holder. A starved child (the whole gate runs on a
  * machine other sessions are loading) can take seconds to read that line, so
- * this is generous, and the test still costs only this long.
+ * this is generous, and the test still costs only this long. It equals
+ * HANDOVER_GRACE_MS (5 s), so a waiter that holds back loses the race to a
+ * fast wait cap: a test that needs a wait to end cuts only the wait it means
+ * to end (`skip`).
  */
 export const FAST_CAP_MS = 5_000;
 
@@ -392,10 +395,13 @@ export const FAST_CAP_MS = 5_000;
  * A `--require` preload, in a temp dir of its own (so it is never a changed
  * file of the plan under test), that cuts the lock wait cap to FAST_CAP_MS in
  * the child; given `capMs`, it cuts that cap instead (the small lane's hold
- * cap, say). It changes nothing else, and only setTimeout calls of exactly
- * that length. Returns its path.
+ * cap, say). The first `skip` setTimeout calls of that length keep it, and
+ * each later one is cut: each acquire of a lock arms one wait cap timer, so
+ * `skip` 1 leaves a gate's first wait (the lane's) at 120 min and cuts the
+ * next. It changes nothing else, and only setTimeout calls of exactly that
+ * length. Returns its path.
  */
-export function fastCapPreload(capMs = WAIT_CAP_MS) {
+export function fastCapPreload(capMs = WAIT_CAP_MS, skip = 0) {
   const preload = path.join(
     makeTempDir('review-gate-fast-cap-'),
     'fast-cap.cjs',
@@ -404,8 +410,14 @@ export function fastCapPreload(capMs = WAIT_CAP_MS) {
     preload,
     [
       'const realSetTimeout = globalThis.setTimeout;',
+      // Counted only for a call of the cap's length.
+      'let seen = 0;',
       'globalThis.setTimeout = (fn, ms, ...rest) =>',
-      `  realSetTimeout(fn, ms === ${capMs} ? ${FAST_CAP_MS} : ms, ...rest);`,
+      '  realSetTimeout(',
+      '    fn,',
+      `    ms === ${capMs} && seen++ >= ${skip} ? ${FAST_CAP_MS} : ms,`,
+      '    ...rest,',
+      '  );',
     ].join('\n'),
   );
   return preload;
