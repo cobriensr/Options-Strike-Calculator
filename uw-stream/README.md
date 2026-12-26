@@ -1192,9 +1192,11 @@ without one, `build_passes` leaves it out and the service logs
   `net_flow_repair_failed` or `net_flow_repair_skipped`, and its text says
   whether a later look comes (`The next run re-checks <date>.` or
   `This was the last re-check of <date>; no later run looks at it.`). A check
-  that could not run (Neon unavailable, out of time, REST fetch failed) is
-  silent while a later look covers the day; on its last look it is named in one
-  `net_flow_repair_unchecked` message for the run. A save Neon did not answer,
+  that could not run (Neon unavailable, out of time, REST fetch failed, or REST
+  incomplete: a short minute REST has no flow for, which the repair would fill
+  with zeros, so the check writes nothing) is silent while a later look covers
+  the day; on its last look it is named in one `net_flow_repair_unchecked`
+  message for the run. A save Neon did not answer,
   the 60 s abort included, may have landed: it sends one warning on every look,
   `net_flow_repair_write_uncertain`, with the same ending, and stops the later
   checks. A check starts only within 150 s of the run's start.
