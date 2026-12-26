@@ -114,14 +114,15 @@ const text = (result) => result.lines.join('\n');
 
 /**
  * The fix for an install that is stale for the folder that holds it: the sync
- * script, which queues on the gate lock, not `npm ci` run by hand, and started
- * detached: a foreground run that a tool's timeout cuts off mid-install leaves
- * the shared install half-written. The wait names the failure line too: a
- * failed sync logs `sync-deps: failed: ...` and neither success line, so a
- * reader that waited only for those would wait forever.
+ * script, which queues on both gate locks (the main lock and the small lane),
+ * not `npm ci` run by hand, and started detached: a foreground run that a
+ * tool's timeout cuts off mid-install leaves the shared install half-written.
+ * The wait names the failure line too: a failed sync logs `sync-deps: failed:
+ * ...` and neither success line, so a reader that waited only for those would
+ * wait forever.
  */
 const syncFix = (owner) =>
-  `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on the gate lock, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there, or \`sync-deps: failed\` and the lines after it)`;
+  `run \`node scripts/sync-deps.mjs --detach --log .claude/main-ff.log\` in ${owner} (it queues on both gate locks, the main lock and the small lane, so it waits for a running gate or sync instead of racing it, returns at once, and logs to that file: wait for \`sync-deps: synced\` or \`sync-deps: deps in sync\` there, or \`sync-deps: failed\` and the lines after it)`;
 
 /**
  * Lockfile bodies whose `packages` map holds a value that is not an object.
