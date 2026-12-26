@@ -28,7 +28,7 @@ vi.mock('../_lib/api-helpers.js', async (importOriginal) => {
 });
 
 vi.mock('../_lib/db-strike-helpers.js', () => ({
-  getStrikeExposuresByExpiry: vi.fn(),
+  getStrikeExposures: vi.fn(),
 }));
 
 vi.mock('../_lib/sentry.js', () => ({
@@ -49,7 +49,7 @@ import handler, {
   computeCharmCentroid,
 } from '../bwb-anchor.js';
 import { guardOwnerOrGuestEndpoint } from '../_lib/api-helpers.js';
-import { getStrikeExposuresByExpiry } from '../_lib/db-strike-helpers.js';
+import { getStrikeExposures } from '../_lib/db-strike-helpers.js';
 import { Sentry } from '../_lib/sentry.js';
 
 /** Build a minimal StrikeExposureRow for testing. */
@@ -221,25 +221,6 @@ function flatBook(): StrikeExposureRow[] {
   );
 }
 
-/**
- * 1DTE wall pair above spot. γ = 10·d² gives each strike a proximity weight
- * of exactly γ / d² = 10, so the centroid is the midpoint of the two strikes
- * (5750 for 5740 and 5760).
- */
-function wallPair(near: number, far: number): StrikeExposureRow[] {
-  return [near, far].map((s) => strike(s, 5700, 10 * (s - 5700) ** 2));
-}
-
-/** Serve a different book per expiry mode. */
-function mockBooks(
-  book0dte: StrikeExposureRow[],
-  book1dte: StrikeExposureRow[],
-) {
-  vi.mocked(getStrikeExposuresByExpiry).mockImplementation(
-    async (_date, expiryMode) => (expiryMode === '0dte' ? book0dte : book1dte),
-  );
-}
-
 const EXPECTED_ANCHOR_BODY = {
   anchor: 5700,
   charmAdjusted: 5700,
@@ -261,7 +242,7 @@ describe('GET /api/bwb-anchor handler', () => {
     delete process.env.VERCEL;
     process.env.OWNER_SECRET = OWNER_SECRET;
     process.env.GUEST_ACCESS_KEYS = GUEST_KEY;
-    vi.mocked(getStrikeExposuresByExpiry).mockResolvedValue(symmetricBook());
+    vi.mocked(getStrikeExposures).mockResolvedValue(symmetricBook());
   });
 
   afterEach(() => {
@@ -293,7 +274,7 @@ describe('GET /api/bwb-anchor handler', () => {
     expect(res._status).toBe(401);
     expect(res._json).toEqual({ error: 'Not authenticated' });
     expect(res._headers['Cache-Control']).toBe('no-store');
-    expect(getStrikeExposuresByExpiry).not.toHaveBeenCalled();
+    expect(getStrikeExposures).not.toHaveBeenCalled();
   });
 
   it('rejects a forged guest cookie with 401 and never queries strike exposures', async () => {
@@ -308,7 +289,7 @@ describe('GET /api/bwb-anchor handler', () => {
     );
 
     expect(res._status).toBe(401);
-    expect(getStrikeExposuresByExpiry).not.toHaveBeenCalled();
+    expect(getStrikeExposures).not.toHaveBeenCalled();
   });
 
   it('rejects a cookieless bot with 403 before the auth check, never querying strike exposures', async () => {
@@ -327,7 +308,7 @@ describe('GET /api/bwb-anchor handler', () => {
     expect(res._json).toEqual({ error: 'Access denied' });
     // Set by the shared guard (committed separately, before this test).
     expect(res._headers['Cache-Control']).toBe('no-store');
-    expect(getStrikeExposuresByExpiry).not.toHaveBeenCalled();
+    expect(getStrikeExposures).not.toHaveBeenCalled();
   });
 
   it('serves the anchor to the owner with the 0DTE-only response shape', async () => {
@@ -346,10 +327,7 @@ describe('GET /api/bwb-anchor handler', () => {
     );
     expect(res._status).toBe(200);
     expect(res._json).toEqual(EXPECTED_ANCHOR_BODY);
-    expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
-      '2026-04-06',
-      '0dte',
-    );
+    expect(getStrikeExposures).toHaveBeenCalledWith('2026-04-06');
   });
 
   it('serves the anchor to a guest with the 0DTE-only response shape', async () => {
@@ -368,7 +346,7 @@ describe('GET /api/bwb-anchor handler', () => {
   });
 
   it('returns anchor: null when there is no 0DTE exposure for the date', async () => {
-    vi.mocked(getStrikeExposuresByExpiry).mockResolvedValue([]);
+    vi.mocked(getStrikeExposures).mockResolvedValue([]);
     const res = mockResponse();
     await handler(
       mockRequest({
@@ -394,7 +372,7 @@ describe('GET /api/bwb-anchor handler', () => {
   ])(
     'caches a 200 with %s in the browser only (%s)',
     async (_label, cacheControl, book) => {
-      vi.mocked(getStrikeExposuresByExpiry).mockResolvedValue(book);
+      vi.mocked(getStrikeExposures).mockResolvedValue(book);
       const res = mockResponse();
       await handler(
         mockRequest({
@@ -416,10 +394,10 @@ describe('GET /api/bwb-anchor handler', () => {
   // top-3 strikes held under 40% of 0DTE gamma averaged a 10.3 pt miss against
   // 10.2 for always using 0DTE, so the anchor is the 0DTE centroid alone.
 
-  it('anchors on the 0DTE centroid when 0DTE gamma is spread out, ignoring a 1DTE book', async () => {
-    // Top-3 share is 0.3, under the old 0.40 cutoff, and a 1DTE book exists
-    // (its centroid is 5750). The 0DTE centroid 5709.45 rounds to 5710.
-    mockBooks(flatBook(), wallPair(5740, 5760));
+  it('anchors on the 0DTE centroid when 0DTE gamma is spread out', async () => {
+    // Top-3 share is 0.3, under the old 0.40 cutoff that switched to the
+    // 1DTE centroid. The 0DTE centroid 5709.45 rounds to 5710.
+    vi.mocked(getStrikeExposures).mockResolvedValue(flatBook());
     const res = await getAnchor({ date: '2026-04-06' });
 
     expect(res._status).toBe(200);
@@ -434,15 +412,32 @@ describe('GET /api/bwb-anchor handler', () => {
     });
   });
 
-  it('reads only the 0DTE strike exposures, once', async () => {
+  it('computes charmAdjusted from the charm-weighted centroid, apart from the anchor', async () => {
+    // Equal gamma at equal distance: the proximity weights are both 10, so
+    // the anchor is the midpoint 5700. The +γ +charm strike at 5680 gets the
+    // 1.5× boost: charm weights 15 and 10 give (5680·15 + 5720·10) / 25 =
+    // 5696, which rounds to 5695. The γ / γ+C toggle shows only when the two
+    // differ.
+    vi.mocked(getStrikeExposures).mockResolvedValue([
+      strike(5680, 5700, 4000, 1),
+      strike(5720, 5700, 4000, 0),
+    ]);
     const res = await getAnchor({ date: '2026-04-06' });
 
     expect(res._status).toBe(200);
-    expect(getStrikeExposuresByExpiry).toHaveBeenCalledTimes(1);
-    expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
-      '2026-04-06',
-      '0dte',
-    );
+    expect(res._json).toMatchObject({
+      anchor: 5700,
+      charmAdjusted: 5695,
+      distFromPrice: 0,
+    });
+  });
+
+  it('reads the 0DTE strike exposures once, for the date', async () => {
+    const res = await getAnchor({ date: '2026-04-06' });
+
+    expect(res._status).toBe(200);
+    expect(getStrikeExposures).toHaveBeenCalledTimes(1);
+    expect(getStrikeExposures).toHaveBeenCalledWith('2026-04-06');
   });
 
   it('returns exactly the seven response keys, with none of the removed signals', async () => {
@@ -487,17 +482,14 @@ describe('GET /api/bwb-anchor handler', () => {
       const res = await getAnchor(query);
 
       expect(res._status).toBe(200);
-      expect(getStrikeExposuresByExpiry).toHaveBeenCalledTimes(1);
-      expect(getStrikeExposuresByExpiry).toHaveBeenCalledWith(
-        '2026-04-07',
-        '0dte',
-      );
+      expect(getStrikeExposures).toHaveBeenCalledTimes(1);
+      expect(getStrikeExposures).toHaveBeenCalledWith('2026-04-07');
     },
   );
 
   it('returns 500 and reports to Sentry when the strike-exposure query rejects', async () => {
     const dbError = new Error('db attempt timeout');
-    vi.mocked(getStrikeExposuresByExpiry).mockRejectedValue(dbError);
+    vi.mocked(getStrikeExposures).mockRejectedValue(dbError);
     const res = mockResponse();
     await handler(
       mockRequest({

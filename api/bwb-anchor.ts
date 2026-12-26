@@ -20,7 +20,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Sentry, metrics } from './_lib/sentry.js';
 import { guardOwnerOrGuestEndpoint, sendError } from './_lib/api-helpers.js';
-import { getStrikeExposuresByExpiry } from './_lib/db-strike-helpers.js';
+import { getStrikeExposures } from './_lib/db-strike-helpers.js';
 import type { StrikeExposureRow } from './_lib/db-strike-helpers.js';
 import { getETDateStr } from '../src/utils/timezone.js';
 
@@ -98,7 +98,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ? dateParam
         : getETDateStr(new Date());
 
-      const strikes0dte = await getStrikeExposuresByExpiry(date, '0dte');
+      const strikes0dte = await getStrikeExposures(date);
 
       // Browser-only caching on both 200s: a shared-cache directive would let
       // the CDN serve this guarded UW response to anonymous visitors.

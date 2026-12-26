@@ -12,7 +12,6 @@ vi.mock('../_lib/db.js', () => ({
 
 import {
   getStrikeExposures,
-  getStrikeExposuresByExpiry,
   formatStrikeExposuresForClaude,
   getAllExpiryStrikeExposures,
   formatAllExpiryStrikesForClaude,
@@ -210,6 +209,26 @@ describe('db-strike-helpers', () => {
 
       const callArgs = mockSql.mock.calls[0]!;
       expect(callArgs[2]).toBe('QQQ');
+    });
+
+    it('binds expiry to the date in both queries (0DTE rows only)', async () => {
+      mockSql.mockResolvedValueOnce([{ latest_ts: '2026-03-24T15:00:00Z' }]);
+      mockSql.mockResolvedValueOnce([]);
+
+      await getStrikeExposures('2026-03-24');
+
+      // Latest-timestamp query values: date, ticker, expiry (= date, not a
+      // sentinel or a later expiry).
+      const tsArgs = mockSql.mock.calls[0]!;
+      expect(tsArgs.slice(1)).toEqual(['2026-03-24', 'SPX', '2026-03-24']);
+      // Rows query values: date, ticker, latest timestamp, expiry (= date).
+      const rowArgs = mockSql.mock.calls[1]!;
+      expect(rowArgs.slice(1)).toEqual([
+        '2026-03-24',
+        'SPX',
+        '2026-03-24T15:00:00Z',
+        '2026-03-24',
+      ]);
     });
 
     it('handles null/undefined DB values gracefully (Number(null) || 0 → 0)', async () => {
@@ -1249,144 +1268,6 @@ describe('db-strike-helpers', () => {
       // Time series rows should include the OTM segment
       expect(result).toMatch(/OTM Δ: \+[0-9.]+[KM]/);
     });
-  });
-});
-
-// ================================================================
-// getStrikeExposuresByExpiry
-// ================================================================
-describe('getStrikeExposuresByExpiry', () => {
-  beforeEach(() => {
-    vi.resetAllMocks();
-  });
-
-  it('returns empty array when no timestamp found for 0dte', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
-
-    const result = await getStrikeExposuresByExpiry('2026-04-10', '0dte');
-
-    expect(result).toEqual([]);
-    expect(mockSql).toHaveBeenCalledTimes(1);
-  });
-
-  it('returns empty array when no timestamp found for 1dte', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
-
-    const result = await getStrikeExposuresByExpiry('2026-04-10', '1dte');
-
-    expect(result).toEqual([]);
-    expect(mockSql).toHaveBeenCalledTimes(1);
-  });
-
-  it('returns mapped rows for 0dte expiry mode', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: '2026-04-10T15:00:00Z' }]);
-    mockSql.mockResolvedValueOnce([
-      makeDbRow({
-        strike: 5300,
-        price: 5300,
-        call_gamma_oi: 400000,
-        put_gamma_oi: 200000,
-        call_charm_oi: 20000,
-        put_charm_oi: 10000,
-        call_delta_oi: 100000,
-        put_delta_oi: 60000,
-        call_gamma_ask: 150000,
-        call_gamma_bid: 100000,
-        put_gamma_ask: 80000,
-        put_gamma_bid: 40000,
-        call_charm_ask: 8000,
-        call_charm_bid: 6000,
-        put_charm_ask: 4000,
-        put_charm_bid: 3000,
-      }),
-    ]);
-
-    const result = await getStrikeExposuresByExpiry('2026-04-10', '0dte');
-
-    expect(result).toHaveLength(1);
-    const row = result[0]!;
-    expect(row.strike).toBe(5300);
-    expect(row.netGamma).toBe(400000 + 200000);
-    expect(row.netCharm).toBe(20000 + 10000);
-    expect(row.netDelta).toBe(100000 + 60000);
-    expect(row.dirGamma).toBe(150000 + 100000 + 80000 + 40000);
-    expect(row.dirCharm).toBe(8000 + 6000 + 4000 + 3000);
-    expect(mockSql).toHaveBeenCalledTimes(2);
-  });
-
-  it('returns mapped rows for 1dte expiry mode', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: '2026-04-10T15:00:00Z' }]);
-    mockSql.mockResolvedValueOnce([makeDbRow()]);
-
-    const result = await getStrikeExposuresByExpiry('2026-04-10', '1dte');
-
-    expect(result).toHaveLength(1);
-    expect(result[0]!.netGamma).toBe(600000 + 400000);
-    expect(mockSql).toHaveBeenCalledTimes(2);
-  });
-
-  it('uses default ticker SPX', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
-
-    await getStrikeExposuresByExpiry('2026-04-10', '0dte');
-
-    const callArgs = mockSql.mock.calls[0]!;
-    expect(callArgs[1]).toBe('2026-04-10');
-    expect(callArgs[2]).toBe('SPX');
-  });
-
-  it('passes custom ticker when specified', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: null }]);
-
-    await getStrikeExposuresByExpiry('2026-04-10', '0dte', 'QQQ');
-
-    const callArgs = mockSql.mock.calls[0]!;
-    expect(callArgs[2]).toBe('QQQ');
-  });
-
-  it('0dte mode: first query filters expiry = date', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: '2026-04-10T15:00:00Z' }]);
-    mockSql.mockResolvedValueOnce([]);
-
-    await getStrikeExposuresByExpiry('2026-04-10', '0dte');
-
-    // The 0dte timestamp query uses expiry = date (not a sentinel)
-    const firstCallArgs = mockSql.mock.calls[0]!;
-    // interpolated values: date, ticker, date (expiry = date)
-    expect(firstCallArgs[1]).toBe('2026-04-10');
-    expect(firstCallArgs[2]).toBe('SPX');
-    expect(firstCallArgs[3]).toBe('2026-04-10');
-  });
-
-  it('handles null DB values gracefully', async () => {
-    mockSql.mockResolvedValueOnce([{ latest_ts: '2026-04-10T15:00:00Z' }]);
-    mockSql.mockResolvedValueOnce([
-      makeDbRow({
-        call_gamma_oi: null,
-        put_gamma_oi: null,
-        call_charm_oi: null,
-        put_charm_oi: null,
-        call_delta_oi: null,
-        put_delta_oi: null,
-        call_gamma_ask: null,
-        call_gamma_bid: null,
-        put_gamma_ask: null,
-        put_gamma_bid: null,
-        call_charm_ask: null,
-        call_charm_bid: null,
-        put_charm_ask: null,
-        put_charm_bid: null,
-      }),
-    ]);
-
-    const result = await getStrikeExposuresByExpiry('2026-04-10', '0dte');
-    const row = result[0]!;
-
-    expect(row.netGamma).toBe(0);
-    expect(row.netCharm).toBe(0);
-    expect(row.netDelta).toBe(0);
-    expect(row.dirGamma).toBe(0);
-    expect(row.dirCharm).toBe(0);
   });
 });
 
