@@ -138,6 +138,7 @@ Commits: Task 1 `9743b6e88` (`pin_analysis.py`, byte-identical to the owner-appr
 - **Drift tests:** Task 2 added one pinning `pin_analysis.py`'s `mean_diff` and `hl_estimate` lines and `np.triu_indices(n)`; the DRIFT RISK header lists the seven pin drift checks.
 - **`api/bwb-anchor.ts`** uses the same rule (`concentration < 0.4 && has1dte`). No test ties it to `COMPOSITE_CONC_THRESHOLD`: that couples a live trade-math constant, so it is the owner's call.
   - **Status 2026-12-25:** the owner chose "0DTE centroid only (Recommended)". "fix(api): Anchor the BWB sweet spot on the 0DTE centroid alone" drops the 0.4 switch, the 1DTE fetch and the HIGH / MEDIUM / LOW fields, which nothing on screen showed. That change is an owner read.
+  - **Status 2026-12-25 ~21:00 CT:** the owner asked for a morning test first. A read-only probe found the switch moves the 5-pt BWB strike on at most 8 days of about 110 at any of 9, 10, 11 AM and 1 PM CT, counting days whose 0DTE and 1DTE prices agree. The record is `2026-12-25-pin-anchor-by-time-of-day.md`, "Outcome". The owner then approved the change ("Approve and push (Recommended)").
 
 ### As run (2026-12-25)
 
