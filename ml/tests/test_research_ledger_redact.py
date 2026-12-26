@@ -900,9 +900,10 @@ HOST_A = "h1.example.test"
 HOST_B = "h2.example.test"
 IPV6 = "[2001:db8::1]"
 
-# (url, the host libpq reads from it, the hosts that count). libpq's reading is what
+# (url, the host libpq reads from it, the hosts of that which count: a name with a dot,
+# no IP address, 8 characters or more). libpq's reading is what
 # `psycopg2.extensions.parse_dsn` returns (the oracle test below); a password that
-# holds an `@` or a URL that ends in a `#` leaves the redacted host inside libpq's.
+# holds an `@` or a URL that ends in a `#` leaves the host counted inside libpq's.
 LIBPQ_URLS = [
     pytest.param(
         f"postgresql://owner:made-up?pw-7q2@{DB_HOST}/db",
@@ -997,40 +998,132 @@ def hosts_of(url):
     return sorted(value for value in secrets if value != url)
 
 
-@pytest.mark.parametrize(("url", "libpq_host", "expected"), LIBPQ_URLS)
-def test_the_hosts_of_a_url_secret_follow_libpqs_uri_rules(url, libpq_host, expected):
-    assert hosts_of(url) == expected
+@pytest.mark.parametrize(("url", "libpq_host", "counted"), LIBPQ_URLS)
+def test_every_host_libpq_reads_from_a_url_secret_is_redacted(url, libpq_host, counted):
+    # The set also holds what other readers find (below), so it may hold more.
+    assert set(counted) <= set(hosts_of(url))
 
 
-@pytest.mark.parametrize(("url", "libpq_host", "expected"), LIBPQ_URLS)
-def test_every_host_that_counts_is_one_libpq_reads_from_the_url(
-    url, libpq_host, expected
-):
+@pytest.mark.parametrize(("url", "libpq_host", "counted"), LIBPQ_URLS)
+def test_libpq_reads_the_hosts_the_table_says(url, libpq_host, counted):
     # The oracle: libpq itself, through psycopg2. It is in ml/requirements.txt and
     # nightly's, so a missing one skips the test and nothing else.
     parse_dsn = pytest.importorskip("psycopg2.extensions").parse_dsn
 
     assert parse_dsn(url)["host"] == libpq_host
-    assert all(host in libpq_host for host in hosts_of(url))
+    assert all(host in libpq_host for host in counted)
+
+
+# The same for SQLAlchemy, which `make_engine` builds the database engine with: it
+# ends the user information at the first `@` wherever it falls, so a password may hold
+# a `/`, `?` or `#`, and it reads the host from what follows. (url, the host
+# `sqlalchemy.engine.make_url` reads, the hosts of that which count.)
+SQLALCHEMY_URLS = [
+    pytest.param(
+        f"postgresql://owner:made-up/pw-7q2@{DB_HOST}/db",
+        DB_HOST,
+        [DB_HOST],
+        id="/ in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up/pw?7q2@{DB_HOST}/db",
+        DB_HOST,
+        [DB_HOST],
+        id="/ and ? in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up/pw#7q2@{DB_HOST}/db",
+        DB_HOST,
+        [DB_HOST],
+        id="/ and # in the password",
+    ),
+    pytest.param(
+        f"postgresql://owner:made-up@pw-7q2@{DB_HOST}/db",
+        f"pw-7q2@{DB_HOST}",
+        [DB_HOST],
+        id="@ in the password",
+    ),
+]
+
+
+@pytest.mark.parametrize(("url", "sqlalchemy_host", "counted"), SQLALCHEMY_URLS)
+def test_every_host_sqlalchemy_reads_from_a_url_secret_is_redacted(
+    url, sqlalchemy_host, counted
+):
+    assert set(counted) <= set(hosts_of(url))
+
+
+@pytest.mark.parametrize(("url", "sqlalchemy_host", "counted"), SQLALCHEMY_URLS)
+def test_sqlalchemy_reads_the_hosts_the_table_says(url, sqlalchemy_host, counted):
+    make_url = pytest.importorskip("sqlalchemy.engine").make_url
+
+    assert make_url(url).host == sqlalchemy_host
+    assert all(host in sqlalchemy_host for host in counted)
+
+
+def test_a_host_in_the_query_is_redacted_beside_the_one_before_it():
+    # libpq connects to the `host=` of the query, not the one before it, and
+    # SQLAlchemy hands the value to the driver.
+    url = f"postgresql://owner:made-up-pw@{DB_HOST}/db?host={HOST_A},{HOST_B}"
+
+    assert hosts_of(url) == sorted([DB_HOST, HOST_A, HOST_B])
+
+
+def test_the_query_host_is_the_one_libpq_reads():
+    parse_dsn = pytest.importorskip("psycopg2.extensions").parse_dsn
+    url = f"postgresql://owner:made-up-pw@{DB_HOST}/db?host={HOST_A},{HOST_B}"
+
+    assert parse_dsn(url)["host"] == f"{HOST_A},{HOST_B}"
+
+
+def test_a_percent_encoded_host_is_redacted_in_both_spellings():
+    # libpq decodes the host before it resolves it; SQLAlchemy passes it on as it
+    # is, so a driver error may name either spelling.
+    encoded = DB_HOST.replace(".", "%2E")
+    url = f"postgresql://owner:made-up-pw@{encoded}/db"
+
+    # `_secrets_of` adds each spelling in lower case too; `%2e` is the same escape.
+    assert hosts_of(url) == sorted([DB_HOST, encoded, encoded.lower()])
+
+
+def test_the_two_spellings_of_a_percent_encoded_host_are_the_ones_the_readers_use():
+    parse_dsn = pytest.importorskip("psycopg2.extensions").parse_dsn
+    make_url = pytest.importorskip("sqlalchemy.engine").make_url
+    encoded = DB_HOST.replace(".", "%2E")
+    url = f"postgresql://owner:made-up-pw@{encoded}/db"
+
+    assert parse_dsn(url)["host"] == DB_HOST
+    assert make_url(url).host == encoded
+
+
+def test_the_host_before_a_query_that_holds_an_at_sign_is_still_redacted():
+    # `urllib.parse.urlsplit` reads this host from the authority, which ends at the
+    # `?`; SQLAlchemy reads the name after the `@`. The set holds both.
+    url = "https://api.example.test?email=a@b.example.test"
+
+    assert hosts_of(url) == ["api.example.test", "b.example.test"]
 
 
 def test_an_at_sign_in_the_query_does_not_hide_the_host_before_it():
-    # With no path, the whole query is part of the text before the first `/`: only
-    # the list after the first `@` holds the host. (The name after the second `@`
-    # is read as a host too; redacting more than libpq reads is harmless.)
     url = f"postgresql://owner:made-up-pw@{DB_HOST}?application_name=ops@team.example.test"
 
     assert DB_HOST in hosts_of(url)
 
 
-def test_the_host_of_a_password_with_a_question_mark_is_redacted_from_an_error(
-    monkeypatch,
-):
-    # The case the round 2 docstring ruled out: libpq connects with this URL, and
-    # its error text names the host.
+@pytest.mark.parametrize(
+    "password",
+    [
+        pytest.param("made-up?pw-7q2", id="? in the password: libpq's host"),
+        pytest.param("made-up/pw-7q2", id="/ in the password: SQLAlchemy's host"),
+    ],
+)
+def test_the_host_of_either_reading_is_redacted_from_an_error(monkeypatch, password):
+    # Round 2 ruled out the first: libpq connects with that URL, and its error text
+    # names the host. The second URL reaches the driver through `make_engine`, where
+    # SQLAlchemy reads the host libpq would not.
     use_environment(
         monkeypatch,
-        {"DATABASE_URL": f"postgresql://owner:made-up?pw-7q2@{DB_HOST}/db"},
+        {"DATABASE_URL": f"postgresql://owner:{password}@{DB_HOST}/db"},
     )
 
     error = f'connection to server at "{DB_HOST}", port 5432 failed: timeout expired'

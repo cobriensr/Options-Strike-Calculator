@@ -47,6 +47,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import unquote
 
 from . import constants, envfiles
 from .store import LedgerError
@@ -139,6 +140,8 @@ def _is_non_secret(name: str, value: str) -> bool:
 
 
 _URL_START_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+# A `host=` parameter of the query, up to the next parameter or the fragment.
+_QUERY_HOST_RE = re.compile(r"[?&]host=([^&#]*)")
 
 
 def _hosts_of(value: str) -> list[str]:
@@ -146,39 +149,56 @@ def _hosts_of(value: str) -> list[str]:
 
     A host is shown by a driver's own error text (`could not translate host name
     "..."`), where the URL it came from is not, so it is redacted wherever it
-    occurs. The URL is read as libpq reads it (`scheme://[user[:password]@]hosts`,
-    then `/`, `?` or `#`), so a name counts whenever libpq would connect to it:
+    occurs. The readers of a URL disagree, so the set is the union of what each
+    reads: redacting a name too many is harmless, and missing the one a driver
+    connects to is not (probed with psycopg2's `parse_dsn`, SQLAlchemy's `make_url`
+    and `urllib.parse.urlsplit`):
 
-    - The authority ends at the first `/`: a password holding one makes libpq read
-      the text before it as the host (`user`) and a port, so nothing counts.
-    - The host list follows an `@` and ends at the first `/`, `?` or `#`: a password
-      may hold a `?` or a `#`, and libpq connects to the host that follows it. libpq
-      ends the user information at the first `@`, other parsers at the last, so the
-      list after each `@` is read, and a name that is in the URL counts either way.
-    - The hosts are separated by commas, each with an optional `:port`.
+    - libpq ends the user information at the first `@` before the first `/`, and the
+      host list at the next `/` or `?`. It does not end it at a `#`
+      (`user@host#frag` gives the host `host#frag`); ending it there here is a
+      superset. A `host=` parameter of the query replaces the host, and `%XX`
+      escapes in a host are decoded. A password may hold a `?` or a `#`; one that
+      holds a `/` makes it read the text before it as the host and a port.
+    - SQLAlchemy, which `make_engine` builds the engine with, ends the user
+      information at the first `@` wherever it falls, so a password may hold a
+      `/`, `?` or `#` and it still reads the host after it. It does not decode the
+      host, and hands the query's `host=` to the driver.
+    - `urlsplit` reads the authority up to the first `/`, `?` or `#`.
 
-    A name qualifies only if it is no IP address (a literal says nothing a record
-    must hide, and an IPv6 literal in brackets is one), has a dot, and is
+    So the lists read are the start of the URL, the text after every `@` and each
+    `host=` value of the query, each cut at its first `/`, `?` or `#` and split at
+    commas, each entry without its `:port`. An entry holding an `@` is user
+    information, which the list after that `@` reads again. A name qualifies only
+    if it is no IP address (a literal says nothing a record must hide, and an IPv6
+    literal in brackets is one), has a dot once `%XX` escapes are decoded, and is
     `constants.REDACTION_MIN_LENGTH` characters or more: `postgres` or `db` would
-    blank every `postgresql` and `db` of a record. The value is read by hand, not
-    with `urlsplit`: it raises on a bracket and quotes the URL in its message.
+    blank every `postgresql` and `db` of a record. A name that has escapes comes
+    back both as written and decoded. The value is read by hand, not with
+    `urlsplit`: it raises on a bracket and quotes the URL in its message.
     """
     start = _URL_START_RE.match(value)
     if start is None:
         return []
-    authority = value[start.end() :].partition("/")[0]
-    after_at = [authority[i + 1 :] for i, char in enumerate(authority) if char == "@"]
+    rest = value[start.end() :]
+    lists = [
+        rest,
+        *(rest[i + 1 :] for i, char in enumerate(rest) if char == "@"),
+        *_QUERY_HOST_RE.findall(rest),
+    ]
     hosts: dict[str, None] = {}
-    for hosts_text in after_at or [authority]:
-        for entry in re.split(r"[?#]", hosts_text, maxsplit=1)[0].split(","):
-            host = entry.partition(":")[0]
+    for text in lists:
+        for entry in re.split(r"[/?#]", text, maxsplit=1)[0].split(","):
+            name = entry.partition(":")[0]
+            decoded = unquote(name)
             if (
-                "." in host  # also drops an IPv6 literal: `[2001` has none
-                and "@" not in host  # a password's `@`, read by the next list
-                and len(host) >= constants.REDACTION_MIN_LENGTH
-                and not _is_ip(host)
+                "@" not in entry  # user information, read by the list after its `@`
+                and "." in decoded  # also drops an IPv6 literal: `[2001` has none
+                and len(decoded) >= constants.REDACTION_MIN_LENGTH
+                and not _is_ip(decoded)
             ):
-                hosts[host] = None
+                hosts[name] = None
+                hosts[decoded] = None
     return list(hosts)
 
 
