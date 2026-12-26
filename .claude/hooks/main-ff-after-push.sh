@@ -31,16 +31,17 @@
 # - After a successful fast-forward only (not after a skip, and not when main
 #   was already current): start the sync, `node "$ROOT/scripts/sync-deps.mjs"
 #   --detach --log "$LOG"`. It checks node_modules against package-lock.json
-#   (about 8 ms when in step) and, when stale, queues on the gate lock and runs
-#   `npm ci` (about 4 minutes). `--detach` makes it start itself in the
-#   background, output appended to this log, and return at once: the hook is
-#   async with a 60 s timeout, so it must not wait, and a later kill of its
-#   process tree must not reach the sync. The script is always $ROOT's, by
-#   absolute path. The hook runs in the session's folder, often a worktree, and
-#   a relative scripts/sync-deps.mjs would start the worktree's copy, which
-#   would sync the worktree, refuse its junction and never touch the main
-#   folder. A missing script or a launch that fails adds one `sync not started`
-#   line; the exit stays 0 and the lines above stay as they are.
+#   (about 8 ms when in step) and, when stale, queues on both gate locks, the
+#   main lock and then the small lane, and runs `npm ci` (about 4 minutes).
+#   `--detach` makes it start itself in the background, output appended to this
+#   log, and return at once: the hook is async with a 60 s timeout, so it must
+#   not wait, and a later kill of its process tree must not reach the sync.
+#   The script is always $ROOT's, by absolute path. The hook runs in the
+#   session's folder, often a worktree, and a relative scripts/sync-deps.mjs
+#   would start the worktree's copy, which would sync the worktree, refuse its
+#   junction and never touch the main folder. A missing script or a launch that
+#   fails adds one `sync not started` line; the exit stays 0 and the lines
+#   above stay as they are.
 # - Async, so a push never waits on it. Each run that updates, or that skips
 #   for a reason other than "already current", appends one line to
 #   .claude/main-ff.log. A run that updates adds more to the same file: the
