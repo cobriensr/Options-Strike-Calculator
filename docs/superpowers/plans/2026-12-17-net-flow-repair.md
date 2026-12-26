@@ -14,7 +14,7 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 
 ## Global Constraints
 
-- **Worktree and branch.** All work in `F:/dev/strike-calculator/.worktrees/net-flow-repair`, branch `net-flow-repair`. Commits stay on the branch; the main session moves a task group's commits onto `main` only inside that group's push window, then pushes at once.
+- **Worktree and branch.** All work in `F:/dev/strike-calculator/.worktrees/net-flow-repair`, branch `net-flow-repair`; Task 11 (2026-12-25) on branch `fix/net-flow-rest-incomplete`, cut from `origin/main` in the same worktree once Tasks 0–8 and 10 were on `main`. Commits stay on the branch; the main session moves a task group's commits onto `main` only inside that group's push window, then pushes at once.
 - **Push windows.** Every group pushes after 15:00 CT (spec Phases 1 to 3; CLAUDE.md "Deployment" for `uw-stream/`). A group that redeploys uw-stream (Tasks 1–2 and 6–8, and Task 10 with them) pushes inside CLAUDE.md's uw-stream window (16:00–16:45 CT on a weekday, or Friday 16:00 to Sunday 16:45 CT; owner rule 2026-12-22, enforced by a pre-push hook, which supersedes the older bound here) and never before 15:06 CT: the pass writes the close label once a tick lands 5 s past its 15:01:30 CT cutoff (`ready` in `uw-stream/src/rollups.py`), and a redeploy before that can leave it short with no repair yet in place (the parent plan's Tasks 9 and 11 use the same bound). The uw-stream Railway service's watch path (`/uw-stream/**`) covers `uw-stream/`, so Task 2's pytest and Task 8's README redeploy uw-stream. No file in this plan is a `nightly` watch path (checked against the list of twenty-five in `nightly/README.md`), so the 07:15–12:30 UTC rule does not apply.
 - **Time windows for prod reads (Task 0, Task 3's replay, Task 9).** UW REST fetches: one call at a time, outside 08:15–15:30 CT on weekdays (`marketHoursRefusal` in `scripts/_lib/backfill-cli.mjs`), and never between 20:55 and 21:55 UTC. Neon SQL: only 05:00–18:00 CT. A script checks its window before every call and stops outside it (memory `feedback_timed_runs_absolute_window`).
 - **No migration, no env var, no `vercel.json` change.** One filter line in `.github/workflows/ci.yml`.
@@ -25,7 +25,7 @@ Raw market readings in this document are illustrative; aggregate statistics are 
 - **Tests never touch a real database or host.** api tests use `vi.mock` or pglite; uw-stream's `conftest.py` blocks asyncpg and sockets.
 - **Gate.** `npm run review` before every commit. For Task 2 also, from `uw-stream/`: `ruff check src/ tests/ conftest.py`, `ruff format --check src/ tests/ conftest.py` and `pytest`, using the main checkout's venv (`F:/dev/strike-calculator/uw-stream/.venv/Scripts/python -m pytest`; the worktree has no `.venv`). The worktree has no `node_modules` either: before dispatching Task 1 the main session runs `npm ci` in it, as one heavy command with no gate running (memory `project_npm_ci_locked_native`: an EPERM there means VS Code holds a `.node` file).
 - **One implementer at a time, in task order.** Tasks 0 and 9, the replay step of Task 3, the Railway and Sentry checks and the memory edit are the main session's.
-- **Owner read.** Tasks 6, 7 and 10 (Phases 3 and 3b) are an owner read (CLAUDE.md "Owner reads"; spec Phase 3): review tier Strict, re-reviewed until `pass`, held on the branch until the owner says yes. The owner reads the rule that computes the written values too: `api/_lib/net-flow-repair.ts` (Task 3) ships in Phase 2 under a Full review, and its whole text goes into the Phase 3 owner message (Task 8). If any of those files change after the yes, ask again.
+- **Owner read.** Tasks 6, 7, 10 and 11 (Phases 3, 3b and 3c) are an owner read (CLAUDE.md "Owner reads"; spec Phase 3): review tier Strict, re-reviewed until `pass`, held on the branch until the owner says yes. The owner reads the rule that computes the written values too: `api/_lib/net-flow-repair.ts` (Task 3) ships in Phase 2 under a Full review, and its whole text goes into the Phase 3 owner message (Task 8). If any of those files change after the yes, ask again.
 - **Gates stop the plan.** Task 0's gate failing stops everything after Task 2 (Phase 1 may be built meanwhile but is not pushed until the gate passes). Fewer than 5 clean Phase 2 sessions, or no owner yes, stops Tasks 6 to 8. A clean session is one where all four evaluations ran (`evaluated`) and none tripped on a healthy day; a day the repair was skipped (Neon unavailable, a fetch failure) does not count. A near miss goes back to the owner with the numbers, never a quiet threshold change.
 
 ### Where the plan departs from the spec's text, and why
@@ -759,12 +759,72 @@ Owner, 2026-12-24 ~13:55 CT: "make sure this is automated and not manual", then 
 - [ ] **Step 5: Commit** on the branch, as 10a `feat(net-flow): List the days a net-flow repair rewrote since look 3`, 10b `feat(build-features): Rebuild every day a recent net-flow repair rewrote` (and drop the previous-day check), 10c `feat(net-flow): Re-check three earlier days so a failed repair retries itself` (each after its own green `npm run review`). **Do not push.**
 - [ ] **Step 6: Docs**, then `npm run review`, then commit `docs(net-flow): Describe the three-day re-check`. **Do not push** (the README edit is under `uw-stream/`: the push goes in its window).
 
+### Task 11: Skip a check that would write zeros for lack of REST flow (Phase 3c, owner read)
+
+Owner, 2026-12-25: 22:31 CT "Skip incomplete REST (Recommended)", refined at 23:05 CT after spec review 2026-12-25 to "Skip only when it would zero (Recommended)". The spec sections marked 2026-12-25 are:
+- check 5 in "Order of the checks", and the line it adds to "Short minutes";
+- "A lost last look emails once";
+- Alerting (`net_flow_repair_unchecked`);
+- Status and the metadata list;
+- Phase 3c and open question 9.
+
+It closes the 2026-12-17 review's recommendation 1, which was deferred to the Phase 3 gate and not asked there.
+
+**Files:**
+- Modify: `api/_lib/net-flow-repair.ts` (add `zeroFilledMinutes`), `api/__tests__/net-flow-repair.test.ts`
+- Modify: `api/cron/fetch-net-flow-history.ts` (`evaluateRepair` check 5, `RepairOutcome`, `LostReason`, `RepairReport`, `notChecked`, the header), `api/__tests__/fetch-net-flow-history.test.ts`
+- Modify: `docs/ARCHITECTURE.md`, the `fetch-net-flow-history` row's "a check that could not run (Neon, out of time, REST fetch)", which gains "REST incomplete"
+- Comments that name the three old reasons or say the neighbors rule writes zeros, all in 11a: in the cron, the doc comments on `evaluateRepair`, `RepairResult.lost`, `sendUncheckedAlert` and `runRepair`, and the `shortMinutesWithoutRest` field comment (now: always 0 on `evaluated`, since check 5 skips first); in the module, `classifyShortMinutes`' docstring ("and is then replaced with zeros" becomes "and check 5 then skips the check").
+- Docs (separate commit, pushed in the uw-stream window): `uw-stream/README.md`, the repair paragraph's "A check that could not run" sentence
+
+**Review tier:** Strict (owner read), Sonnet, re-reviewed until `pass`. **Owner read: HOLD on `fix/net-flow-rest-incomplete`** until the owner says yes to this diff. **Commits:** 11a, the module and the cron with their tests plus `docs/ARCHITECTURE.md` (5 files); 11b, the README.
+
+**Push timing.** 11a touches no uw-stream file and no nightly watch path, so it can push any time after the owner's yes. On Monday 12-28 it must be pushed by about 15:10 CT so CI's Deploy Gate (about 7–8 minutes) clears before the 15:25 CT run. Missing that run does no lasting harm. If the old code zero-fills a day, the next look on the new code with a complete REST answer trips and writes REST's values back (heal probe, `docs/tmp/net-flow-repair/probe-rest-ends-early-heal.ts`). So a late yes waits for the next run rather than rushing a push. 11b redeploys uw-stream: it goes alone in a uw-stream window (the Friday 16:00 to Sunday 16:45 CT window, or a weekday 16:00–16:45 CT). It never rides on another session's push.
+
+**Interfaces:**
+- Produces `zeroFilledMinutes(rest: ReadonlyMap<number, MinuteSums>, short: readonly number[]): number[]` in `api/_lib/net-flow-repair.ts`. It returns, sorted, the minutes of `short` where `rest` has no entry or an entry with `ncp`, `npp`, `callVol` and `putVol` all 0. It applies no time window. These are the short minutes `repairedValues` would fill with zeros, except the minute holding the close cutoff (15:01 CT on a full day, 12:01 CT on a half day). `repairedValues` replaces only minutes that end by the cutoff, so it never writes that minute, but `zeroFilledMinutes` still lists it.
+  - Ruling, 2026-12-25 second spec review: the close minute stays in the list. It matches the owner's 23:05 CT wording ("a short minute has no REST flow"). It is also the sign that REST's answer ended inside the minute before.
+  - Cost if wrong: a day whose REST lacks only the close minute, with a short 15:00 CT, is skipped instead of repaired. It heals on a later look if UW fills the minute, and otherwise its last look emails.
+  - Test (a)'s count of 11 pins this; 10 of those 11 minutes would be zeroed. Don't "fix" the function to drop the close minute without asking the owner.
+- `RepairOutcome` gains `'rest_incomplete'`, and `LostReason` gains `'REST incomplete'`. `RepairReport` gains `restMissingMinutes?: number` and `restFirstMissing?: string` (ISO), both set on `rest_incomplete` only. That outcome also carries the existing `shortMinutes`. Then a skipped day shows whether a real outage was lost (a large `shortMinutes`) or only an edge (a `shortMinutes` near `restMissingMinutes`). `notChecked` takes the new outcome and its three fields.
+- Check 5 runs in `evaluateRepair` after `classifyShortMinutes` and before `readStoredLabels`, on real and shadow checks alike. When `zeroFilledMinutes(summary.minutes, short)` is non-empty, it first logs one `logger.warn` with `{ source, date, day, shortMinutes, restMissingMinutes, restFirstMissing }` and the message `fetch-net-flow-history: REST has no flow in a short minute; net-flow repair check skipped`. Then it returns `notChecked('rest_incomplete', 'REST incomplete')` with the three fields. It never sets `stop`: the run's later checks go on. `readStoredLabels` and `writeNetFlowRepair` are not called.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `net-flow-repair.test.ts`, `zeroFilledMinutes`, as an input/output table:
+    - no short minutes gives `[]`;
+    - short minutes that all have REST flow give `[]`;
+    - a short minute with no REST entry is listed;
+    - a short minute whose REST entry is all zeros is listed;
+    - a mix lists only those, sorted;
+    - a short minute at 08:09 CT with no REST entry is listed, since there is no time window.
+  - The same file, on the probe's case: 2026-12-23, buckets every minute 08:30–15:01 CT, REST full until a half-size 14:50 CT minute and nothing after, and a 12 s gap inside 14:50. `classifyShortMinutes` gives 14:50–15:01 CT. `zeroFilledMinutes` of that gives 14:51–15:01 CT, 11 minutes: the cutoff is 15:01:30 CT, so 15:01 is the minute that holds it (listed, though `repairedValues` never writes it; see the ruling above).
+  - `fetch-net-flow-history.test.ts` (2026-12-28 run unless named):
+    - (a) SPY today on the probe's case ends `rest_incomplete`, with `shortMinutes` 12, `restMissingMinutes` 11 and `restFirstMissing` 14:51 CT. There is no stored read, no write call and no Sentry message for SPY today. `logger.warn` is called once with the source and the count. The status is `success`.
+    - (b) SPY look 1, 2026-12-24, a half day with close cutoff 12:01:30 CT: REST is full until a half-size 11:50 CT minute and has nothing after, with a 12 s gap inside 11:50. It asserts `outcome: 'rest_incomplete'`, silent, no problem.
+    - (c) SPY look 3 (2026-12-22) on the probe's case: the status is `partial`. There is one `net_flow_repair_unchecked`, whose text contains `spy_flow 2026-12-22 (REST incomplete)`, and the problem item reads `spy_flow 2026-12-22 look 3: not re-checked (REST incomplete)`. The run's later checks still run: QQQ look 3 (complete REST) and SPX look 1 end `evaluated`, and the run message has no `stopped early`.
+    - (d) `spx_flow` look 1 (shadow), on (b)'s 12-24 case, is named `spx_flow (shadow) 2026-12-24 (REST incomplete)`, with the shadow note.
+    - (e) SPY today before the open: REST has no tick at 08:10 CT where the websocket has flow, and 08:09 CT has a 12 s gap with REST half-size. It ends `rest_incomplete`.
+    - (f) SPY today with REST rows of all zeros from 14:51 CT, plus (a)'s half-size 14:50 CT minute and its 12 s gap, ends `rest_incomplete`. The half-size minute matters: if REST's 14:50 equals the websocket's, no minute is short and the check ends `evaluated` (probe case A2).
+    - (g) a complete REST answer with (a)'s gap is `evaluated`, so check 5 does not fire on a gap alone.
+    - (h) SPY today with a websocket outage at 09:00 CT (a 12 s gap, REST full there and larger) and REST lacking 13:00 CT, where the websocket has flow and no gap is near: `evaluated`, it trips, and the write's rows carry REST's 09:00 value and the websocket's 13:00 flow.
+    - (i) On a holiday's run (2026-12-25), a look-3 `rest_incomplete` is silent.
+    - (j) The existing test "counts the short minutes REST has no row for, and nothing else changes" changes. Its case (REST stamps the flow at 10:03 ET, the websocket at 10:04 ET, and REST has no row for 10:04) now asserts `outcome: 'rest_incomplete'` with `restMissingMinutes` 1, and no write.
+- [ ] **Step 2: Run** the two test files. Expected: FAIL.
+- [ ] **Step 3: Implement** the interfaces above. Update the cron's header list of checks that could not run.
+- [ ] **Step 4: Run** the two files (PASS), then `npm run review` (PASS).
+- [ ] **Step 5: Commit** 11a `fix(net-flow): Skip a repair check that would write zeros for lack of REST flow`. **Do not push.**
+- [ ] **Step 6: Docs**, then commit 11b `docs(uw-stream): Name a short minute REST has no flow for among the checks that could not run`. **Do not push.**
+
 ### Task 9: Phase 4, first live week with writes (main session, read-only)
 
 - [ ] Each run's metadata (Axiom `cron-runs`, `parse_json(meta).netFlowRepair`) shows all ten evaluations (Task 10: SPY and QQQ today and looks 1-3, SPX today and look 1).
 - [ ] On a healthy day: 0 rows written, no alert.
 - [ ] The first run that trips: hand-check one label against the websocket ticks and the REST minutes (memory `feedback_spot_check_backfill_output`), Neon reads in 05:00–18:00 CT.
 - [ ] After the first build-features run following a later-look repair, `repairedDaysRebuilt` lists the day (Task 10).
+- [ ] Once Task 11 is live, a `rest_incomplete` check:
+  - On today or looks 1–2 it is silent. Record it in the ledger with `shortMinutes`, `restMissingMinutes` and `restFirstMissing`. It passes if a later look of the same day ends `evaluated`.
+  - On a last look it sends `net_flow_repair_unchecked`. Tell the owner the same day: with those three fields, the day stays as stored.
+  - If `shortMinutes` is well above `restMissingMinutes`, a real outage went unrepaired. Look at REST for that day (outside 08:15–15:30 CT) to see whether UW's answer is still short.
 
 ---
 
