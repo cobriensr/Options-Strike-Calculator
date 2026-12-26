@@ -868,17 +868,26 @@ test('deny: a literal shell write target outside the OS temp folder', async () =
       command,
     );
   }
+  // The hook folds case only on Windows (foldCase in readonly-agent-guard.mjs): elsewhere /TMP is not /tmp.
+  if (process.platform !== 'win32') {
+    denied(bash(`echo x > ${TMP.toUpperCase()}/a.txt`), 'upper-case temp path');
+  }
   // A target outside temp that is absolute needs no such advice.
   assert.doesNotMatch(
     denied(bash('cd /tmp && echo x > /c/a.txt'), 'absolute target after cd'),
     /use an absolute path/,
   );
   // /tmp is the Git Bash mount, so .. from it is the Git Bash root and not Temp's parent: five levels up and back down is not Temp.
-  const parts = TMP.split('/').slice(1);
-  denied(
-    bash(`echo x > /tmp/${'../'.repeat(parts.length)}${parts.join('/')}/x.txt`),
-    'climbs to the Git Bash root and back down',
-  );
+  // Windows only: on Linux TMP is /tmp itself, so the same climb ends inside it (the silent case below).
+  if (process.platform === 'win32') {
+    const parts = TMP.split('/').slice(1);
+    denied(
+      bash(
+        `echo x > /tmp/${'../'.repeat(parts.length)}${parts.join('/')}/x.txt`,
+      ),
+      'climbs to the Git Bash root and back down',
+    );
+  }
 });
 
 test('deny: sed -i and perl -pi -e on a file outside temp name the file, not the script', async () => {
@@ -1112,7 +1121,10 @@ test('silent: writes that land inside the OS temp folder or on /dev/null', async
     `git diff > ${TMP}/d.txt 2>/dev/null`,
     `echo x > ${TMP}/a/b/c.txt`,
     `echo x > ${TMP.replace(/^(\w):/, (_, d) => `/${d.toLowerCase()}`)}/a.txt`, // MSYS /c/... form
-    `echo x > ${TMP.toUpperCase()}/a.txt`, // compared case-insensitively on Windows
+    // compared case-insensitively on Windows only; on Linux the upper-case path is another folder (the deny test)
+    ...(process.platform === 'win32'
+      ? [`echo x > ${TMP.toUpperCase()}/a.txt`]
+      : []),
     'echo x > /tmp/./a/../b.txt',
     'echo x > /tmp/../tmp/b.txt', // .. from /tmp is the Git Bash root, and /tmp is again /tmp below it
     'rm -f /tmp/a.txt',

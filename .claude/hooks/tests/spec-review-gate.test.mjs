@@ -5238,7 +5238,8 @@ for (const [name, rowsOf, opts] of blockTable) {
 
 // A path with backslashes (a hand edit, or a recorder that kept the payload's form) still
 // names its file, and goes into the JSON reason with each backslash escaped.
-{
+// Windows only: the hook tests the path with `[[ -f ]]`, and only Windows reads a backslash as a separator.
+if (process.platform === 'win32') {
   const lay = layout();
   const p = mkdoc(lay, 'specs', 'a.md');
   const bsPath = winPath(p);
