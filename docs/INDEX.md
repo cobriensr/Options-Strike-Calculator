@@ -17,6 +17,7 @@ New to the repo? Read [README.md](../README.md) → [ONBOARDING.md](ONBOARDING.m
 | [LOCAL_DEV.md](LOCAL_DEV.md)               | Running it from a clean clone                                                                        |
 | [ARCHITECTURE.md](ARCHITECTURE.md)         | System design, project structure, data flow, security, math, data pipeline                           |
 | [FEATURES.md](FEATURES.md)                 | Full feature surface                                                                                 |
+| [AI_SYSTEMS.md](AI_SYSTEMS.md)             | The Claude pipeline, retrieval and memory, LLM evaluation and the agent workflow, mapped to code     |
 | [DEPLOYMENT.md](DEPLOYMENT.md)             | Vercel + Railway deploy, test suites, CI                                                             |
 | [ENVIRONMENT.md](ENVIRONMENT.md)           | The environment variables and where each comes from                                                  |
 | [TRADING_WORKFLOW.md](TRADING_WORKFLOW.md) | The 5-phase intraday workflow and the structure-selection and management rules in the analyze prompt |
@@ -80,7 +81,7 @@ By rough domain (look for filenames matching the prefix, ignoring a leading date
 | `flow-*`, `ws-*`, `net-flow-*`, `interval-ba-*`, `opening-flow-*`                                        | Flow alerts, net flow, interval B/A, websocket tables                                            | 14      |
 | `uw-*` (incl. `uw-stream-*`)                                                                             | Unusual Whales REST limits and the websocket daemon                                              | 13      |
 | `futures-*`                                                                                              | Futures data and playbook (UW-sourced since 2026-09-29)                                          | 12      |
-| `multileg-*`, `classifier-*`                                                                             | Multi-leg classifier (retired 2026-10-28)                                                       | 5       |
+| `multileg-*`, `classifier-*`                                                                             | Multi-leg classifier (retired 2026-10-28)                                                        | 5       |
 | `sidecar-*`, `theta-*`, `databento-*`, `archive-*`                                                       | Railway sidecar; Theta and Databento specs are history (removed 2026-10-02 and 2026-09-29)       | 5       |
 | `analyze-*`, `es-options-*`, `phase5a-*`                                                                 | Anthropic analyze endpoint and its context                                                       | 4       |
 | `frontend-*`, `panel-*`, `ui-*`, `filter-toolbar-*`, `loose-tsx-*`, `*never-vanish*`, `options-alerts-*` | Frontend structure, panels, feed UX                                                              | 18      |

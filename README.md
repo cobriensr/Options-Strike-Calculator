@@ -2,6 +2,8 @@
 
 Production-grade 0DTE SPX options analysis platform: Black-Scholes pricing, AI-powered chart analysis (Claude Opus 4.7), live market data (Schwab, Unusual Whales, GEXBot), dealer-positioning dashboards, intraday unusual-options alerts, position tracking, and an ML research pipeline. Single-owner tool with optional guest read access. Live at [theta-options.com](https://theta-options.com).
 
+**AI systems:** [docs/AI_SYSTEMS.md](docs/AI_SYSTEMS.md) maps the production Claude pipeline, retrieval and memory, LLM evaluation and the agent-built workflow to the code.
+
 ## What's where
 
 | Topic                                                        | Doc                                                                                                                                                                                      |
