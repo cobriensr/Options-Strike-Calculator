@@ -226,7 +226,11 @@ def _stub_generate(monkeypatch, gaps: list[str]) -> tuple[dict, dict]:
 def test_main_writes_both_files_compact_with_lf_and_one_trailing_newline(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    out = tmp_path / "fixtures"
+    # Under `python -I` on Windows, stdout is cp1252. The path is relative so that
+    # the run's own folder name, which can hold any character, is not what the
+    # cp1252 check at the end looks at.
+    monkeypatch.chdir(tmp_path)
+    out = Path("fixtures")
     monkeypatch.setattr(ci, "OUT_DIR", out)
     exported, block = _stub_generate(monkeypatch, [])
     assert ci.main() == 0
