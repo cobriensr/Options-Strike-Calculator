@@ -28,20 +28,27 @@
  *   prob_calibrated = sklearn's isotonic transform of prob_raw: clip to the
  *     first and last knot, then scipy interp1d's linear step.
  * The margin matches XGBoost's predict(output_margin=True) bit for bit on
- * every model checked (the margin cases in api/__tests__/takeit-score.test.ts
- * were checked against XGBoost 3.4.1); a base score whose logf XGBoost's
- * runtime rounds differently can land one float32 step off. The raw
- * probability can differ from predict_proba by a float32 step or two, because
- * XGBoost calls the C runtime's expf and Math.exp, rounded to float32, does
- * not match it on a small share of inputs.
+ * every model checked: every fixture row's expected_margin in
+ * ml/tests/fixtures/ is XGBoost's own, and the margin cases in
+ * api/__tests__/takeit-score.test.ts were checked against XGBoost 3.4.1. A base
+ * score whose logf XGBoost's runtime rounds differently starts the sum about
+ * one float32 step of the base (about 6e-8) off. The float32 sum can carry that
+ * error on, at up to a step of the largest partial sum, which on a margin that
+ * ends near zero is many steps of the margin. Each base step of margin error
+ * moves prob_raw by a float32 step or two (dp/dm = p(1 - p) is at most 0.25,
+ * and the sigmoid's own float32 roundings add a step). The raw probability can
+ * also differ from predict_proba by a float32 step or two with the margin
+ * exact, because XGBoost calls the C runtime's expf and Math.exp, rounded to
+ * float32, does not match it on a small share of inputs.
  *
  * The parity test in api/__tests__/takeit-score.parity.test.ts gates this:
- * every TS prediction must match the Python prediction on the fixture's
- * synthetic rows, the raw probability within PARITY_TOLERANCE_RAW and the
- * calibrated one within PARITY_TOLERANCE_CAL (both defined in that file). Any
- * divergence fails the parity run. CI runs it on a small made-up model
- * committed to git (ml/tests/fixtures/takeit_ci_model.json); the run against
- * the real bundles needs the gitignored ml/data/takeit/ and stays local.
+ * on the fixture's synthetic rows every TS prediction must match the Python
+ * one, the margin exactly (no tolerance), the raw probability within
+ * PARITY_TOLERANCE_RAW and the calibrated one within PARITY_TOLERANCE_CAL
+ * (both defined in that file). Any divergence fails the parity run. CI runs it
+ * on a small made-up model committed to git
+ * (ml/tests/fixtures/takeit_ci_model.json); the run against the real bundles
+ * needs the gitignored ml/data/takeit/ and stays local.
  */
 
 import { BundleSchemaError, validateBundle } from './takeit-bundle-schema.js';
@@ -263,8 +270,9 @@ export function walkTree(
  * XGBoost adds in that order and float32 addition is not associative, so a
  * different order, or float64 leaves, lands on a different float32 on many
  * rows. The result matches XGBoost's bit for bit on every model checked; a
- * base score whose logf XGBoost's runtime rounds differently can land one
- * float32 step off.
+ * base score whose logf XGBoost's runtime rounds differently starts the sum
+ * about one float32 step of the base (about 6e-8) off, and the sum can carry
+ * that on (see the file header).
  *
  * `features` is in `bundle.feature_cols` order. Missing or NaN entries are
  * routed via each tree's default_left bit.
@@ -301,6 +309,13 @@ export function predictTakeitMargin(
  *
  * `features` is in `bundle.feature_cols` order. Missing or NaN entries are
  * routed via each tree's default_left bit.
+ *
+ * Throws BundleSchemaError when the calibrated probability is not finite. The
+ * bundle schema accepts two knots a float32 subnormal apart, whose float32
+ * slope overflows to Infinity; the transform then gives NaN at the first knot
+ * and Infinity above it, as sklearn's does. No real calibrator has such a gap.
+ * Failing here, like the other guards in this file, gives the caller a Sentry
+ * event and a null score, not a NaN or Infinity takeit_prob.
  */
 export function predictTakeitScore(
   bundle: TakeitBundle,
@@ -309,6 +324,11 @@ export function predictTakeitScore(
   const probRaw = float32Sigmoid(predictTakeitMargin(bundle, features));
   // sklearn isotonic gets a float32 input (XGBoost.predict_proba returns f32).
   const probCalibrated = applyIsotonic(bundle.isotonic, probRaw);
+  if (!Number.isFinite(probCalibrated)) {
+    throw new BundleSchemaError(
+      `prob_calibrated not finite: ${probCalibrated}`,
+    );
+  }
   return { prob_raw: probRaw, prob_calibrated: probCalibrated };
 }
 

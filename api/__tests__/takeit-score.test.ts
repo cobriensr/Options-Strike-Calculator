@@ -711,6 +711,43 @@ describe('applyIsotonic', () => {
     });
   });
 
+  // Two knots a subnormal distance apart overflow the float32 slope: the first
+  // knot gap is float32(1e-45) = 1.401298464324817e-45, the smallest float32
+  // subnormal, so dy / range = 0.5 / 1.4e-45 is past the float32 maximum and
+  // the slope is Infinity. At the bottom clip, or on the first knot, dx is 0
+  // and Infinity * 0 is NaN; on the segment above, Infinity * dx is Infinity.
+  // sklearn 1.8.0's transform gives the same NaN and Infinity, so the scorer
+  // matches sklearn here; predictTakeitScore is what refuses the result (its
+  // tests below). The bundle schema accepts these knots. Expected values come
+  // from sklearn 1.8.0 (scipy 1.17.1). To regenerate them: the recipe in the
+  // block above, with X_thresholds_ = np.array([0, 1e-45, 1], dtype=np.float32)
+  // and y_thresholds_ = np.array([0, 0.5, 1], dtype=np.float32), then
+  // transform(np.array([-1, 0, 1e-45, 1e-30, 1e-6, 0.5, 1], dtype=np.float32))
+  // gives nan, nan, inf, 0.5, 0.5000004768371582, 0.75, 1.0 (numpy warns about
+  // the overflow and the invalid product; that is the point).
+  describe('a knot gap too small for a float32 slope gives what sklearn gives', () => {
+    const subnormalGap: IsotonicSpline = {
+      x_thresholds: [0, 1e-45, 1],
+      y_thresholds: [0, 0.5, 1],
+      out_of_bounds: 'clip',
+    };
+    it.each([
+      // Clipped to the first knot, then Infinity * 0.
+      [-1, Number.NaN],
+      // On the first knot: dx = 0 again.
+      [0, Number.NaN],
+      // On the second knot: segment 1, Infinity * 1.4e-45.
+      [1e-45, Infinity],
+      // Above it the segments are ordinary.
+      [1e-30, 0.5],
+      [1e-6, 0.5000004768371582],
+      [0.5, 0.75],
+      [1, 1],
+    ])('maps %d to %d', (x, expected) => {
+      expect(applyIsotonic(subnormalGap, x)).toBe(expected);
+    });
+  });
+
   describe('NaN in gives NaN out, never a clipped or knot value', () => {
     // The first two knots share an x, so the first segment has zero width.
     // NaN in gives NaN out on it too (this case passes without the NaN guard:
@@ -1120,6 +1157,84 @@ describe('predictTakeitScore', () => {
       );
     },
   );
+
+  // A calibration that overflows float32 (applyIsotonic returns NaN or
+  // Infinity, as sklearn does; see its tests above) must not become a stored
+  // takeit_prob: the scorer throws, and takeit-detect.ts turns a throw into a
+  // Sentry event and a null score. The bundle schema accepts such knots, and no
+  // real calibrator has one.
+  //
+  // The knots in the applyIsotonic test above sit at x <= 1e-45, which no
+  // margin reaches: the clamped sigmoid never gives a raw probability below
+  // 3.006635794144578e-39. So this spline puts its first two knots where two
+  // margins do reach, 16 float32 subnormal steps apart (2.2e-44, so the float32
+  // slope 0.5 / 2.2e-44 overflows):
+  //   first knot  3.006635794144578e-39 = raw at every margin <= float32(-88.7)
+  //   second knot 3.006658214920007e-39 = raw at the next float32 margin up
+  // Raw probabilities are XGBoost 3.4.1's, from a zero-tree booster given the
+  // margin as base_margin: xgb.train({'objective': 'binary:logistic',
+  // 'tree_method': 'hist'}, xgb.DMatrix(zeros, label=zeros, base_margin=m),
+  // num_boost_round=0).predict(data). Calibrated values are sklearn 1.8.0's
+  // transform of those raw values on this spline (recipe as in the applyIsotonic
+  // block: X_thresholds_ and y_thresholds_ as float32 arrays, X_min_, X_max_,
+  // increasing_ = True, _build_f). Each margin is a float32, so the margin
+  // equals the leaf (base_score 0.5).
+  describe('a calibration that overflows float32', () => {
+    const FIRST_KNOT = 3.006635794144578e-39;
+    const SECOND_KNOT = 3.006658214920007e-39;
+    const overflowing: IsotonicSpline = {
+      x_thresholds: [FIRST_KNOT, SECOND_KNOT, 1],
+      y_thresholds: [0, 0.5, 1],
+      out_of_bounds: 'clip',
+    };
+    const withOverflowingSpline = (margin: number): TakeitBundle => ({
+      ...bundleWithModel('0.5', [leaf(margin)]),
+      isotonic: overflowing,
+    });
+
+    it('is a bundle the loader accepts', () => {
+      expect(() => assertBundleCompat(withOverflowingSpline(0))).not.toThrow();
+    });
+
+    it.each([
+      // Clipped onto the first knot: dx = 0, Infinity * 0.
+      [-1000, FIRST_KNOT, 'NaN'],
+      [-88.69999694824219, FIRST_KNOT, 'NaN'],
+      // On the second knot: segment 1, Infinity * 2.2e-44.
+      [-88.69998931884766, SECOND_KNOT, 'Infinity'],
+    ])(
+      'margin %d reaches raw %d and throws a BundleSchemaError, not a calibrated %s',
+      (margin, raw, calibrated) => {
+        // The same margin on the ordinary spline gives the raw value that sits
+        // on the knot, so the margin does reach the overflow.
+        expect(
+          predictTakeitScore(bundleWithModel('0.5', [leaf(margin)]), [0, 0])
+            .prob_raw,
+        ).toBe(raw);
+        expect(applyIsotonic(overflowing, raw)).toBe(Number(calibrated));
+        expectBundleSchemaError(
+          () => predictTakeitScore(withOverflowingSpline(margin), [0, 0]),
+          `prob_calibrated not finite: ${calibrated}`,
+        );
+      },
+    );
+
+    it.each([
+      // Past the second knot the segments are ordinary again.
+      // (-88.699981689453125 is the float32 two steps above float32(-88.7),
+      // written out in full: a shorter literal loses precision for ESLint.)
+      [-88.699981689453125, 3.006680635695436e-39, 0.5],
+      [-88, 6.054601485195952e-39, 0.5],
+      [0, 0.5, 0.75],
+    ])(
+      'margin %d, past the overflowing segment, scores raw %d and calibrated %d',
+      (margin, raw, calibrated) => {
+        expect(
+          predictTakeitScore(withOverflowingSpline(margin), [0, 0]),
+        ).toEqual({ prob_raw: raw, prob_calibrated: calibrated });
+      },
+    );
+  });
 
   it('propagates a categorical-split refusal from any tree', () => {
     const bundle = bundleWithModel('0.5', [

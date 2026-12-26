@@ -96,6 +96,27 @@ function malformedBundle(): TakeitBundle {
   };
 }
 
+/**
+ * A bundle the schema accepts whose calibration overflows float32 at the
+ * margin it scores: the leaf is -1000, so the raw probability is the clamped
+ * sigmoid's floor, 3.006635794144578e-39 (XGBoost 3.4.1), which is the
+ * spline's first knot; the second knot is 16 float32 subnormal steps above
+ * it, so the float32 slope of the first segment is Infinity and the transform
+ * at the first knot is Infinity * 0 = NaN (sklearn 1.8.0 gives NaN too).
+ */
+function overflowingCalibrationBundle(): TakeitBundle {
+  const bundle = malformedBundle();
+  const tree = bundle.xgb_model.learner.gradient_booster.model.trees[0];
+  if (!tree) throw new Error('malformedBundle has no tree');
+  tree.split_conditions = [-1000];
+  bundle.isotonic = {
+    x_thresholds: [3.006635794144578e-39, 3.006658214920007e-39, 1],
+    y_thresholds: [0, 0.5, 1],
+    out_of_bounds: 'clip',
+  };
+  return bundle;
+}
+
 /** Serve the manifest and `bundle` from the mocked Blob store. */
 function serveFromBlob(bundle: TakeitBundle): void {
   // The loader lists by exact path as the prefix: the manifest, then the
@@ -251,6 +272,54 @@ describe('a bundle with split_conditions: [] that skipped load-time validation',
       expect(err).toBeInstanceOf(BundleSchemaError);
       expect(err.name).toBe('BundleSchemaError');
       expect(err.message).toBe('logit not finite: NaN');
+      expect(vi.mocked(Sentry.captureException).mock.calls[0]?.[1]).toEqual({
+        extra: { alertType, where, option_chain_id: optionChainId },
+      });
+    },
+  );
+});
+
+describe('a bundle whose calibration overflows float32', () => {
+  // The bundle passes the schema, so it loads; the scorer's own guard on the
+  // calibrated probability throws inside the per-row try/catch, which captures
+  // it and returns a null probability instead of a NaN takeit_prob.
+  it.each([
+    [
+      'scoreLottery',
+      'lottery',
+      () =>
+        scoreLottery(
+          {
+            bundle: overflowingCalibrationBundle(),
+            ctx: emptySequentialContext,
+          },
+          lotteryRow,
+        ),
+      lotteryRow.option_chain_id,
+    ],
+    [
+      'scoreSilentBoom',
+      'silentboom',
+      () =>
+        scoreSilentBoom(
+          {
+            bundle: overflowingCalibrationBundle(),
+            ctx: emptySequentialContext,
+          },
+          silentBoomRow,
+        ),
+      silentBoomRow.option_chain_id,
+    ],
+  ])(
+    '%s returns prob: null and captures the BundleSchemaError, not NaN',
+    (where, alertType, score, optionChainId) => {
+      expect(score()).toEqual({ prob: null, version: null, features: null });
+
+      expect(Sentry.captureException).toHaveBeenCalledOnce();
+      const err = capturedError(0);
+      expect(err).toBeInstanceOf(BundleSchemaError);
+      expect(err.name).toBe('BundleSchemaError');
+      expect(err.message).toBe('prob_calibrated not finite: NaN');
       expect(vi.mocked(Sentry.captureException).mock.calls[0]?.[1]).toEqual({
         extra: { alertType, where, option_chain_id: optionChainId },
       });
