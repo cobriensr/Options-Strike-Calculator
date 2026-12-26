@@ -318,8 +318,10 @@ jobs:
               - '.github/workflows/e2e-nightly.yml'
             # The hook tests (.claude/hooks/tests/) and what they read or start
             # outside .claude/hooks/: settings.json (four test files read the
-            # hook wiring from it), .claude/scripts/watch-agent.mjs (the agent
-            # watch tests run it), .claude/scripts/weekly-review/lib/
+            # hook wiring from it), .claude/agents/implementer.md
+            # (claim-gate.test.mjs checks its deny text against the example
+            # bullet there), .claude/scripts/watch-agent.mjs (the agent watch
+            # tests run it), .claude/scripts/weekly-review/lib/
             # (pipe-exit-guard.mjs imports its matchers, and its test copies the
             # folder), scripts/_lib/sync-spawn.mjs (the main-ff-after-push test
             # starts it) and src/data/marketHours.ts (market-hours.sh reads the
@@ -327,6 +329,7 @@ jobs:
             hooks:
               - '.claude/hooks/**'
               - '.claude/settings.json'
+              - '.claude/agents/implementer.md'
               - '.claude/scripts/watch-agent.mjs'
               - '.claude/scripts/weekly-review/lib/**'
               - 'scripts/_lib/sync-spawn.mjs'
@@ -995,8 +998,9 @@ jobs:
           exit "$status"
 
   # The tests of the Claude Code hooks (.claude/hooks/tests/), run on Linux so
-  # a reviewer can see the hooks are tested. Not part of the Deploy Gate: its
-  # `needs` stay app and e2e, because hook tooling never ships to production.
+  # a reviewer can see the hooks are tested. Not part of the Deploy Gate: the
+  # Deploy Gate's `needs` stay changes, app and e2e, because hook tooling never
+  # ships to production.
   # A red run here shows on the commit and holds no deploy.
   # Every .test.mjs file found in that folder runs, one file at a time with
   # plain `node` and not in parallel: some files have 5 s and 8 s timing

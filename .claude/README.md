@@ -17,7 +17,7 @@ Run every command below from the repo root.
 
 ## What it needs
 
-- Windows with Git Bash. The hooks are bash and Node scripts, and the tests assume Windows paths and Git Bash. CI runs the files in `hooks/tests/` on Linux (see "Running the tests"). It runs no other test from this folder, and nothing here has been made portable to macOS.
+- Windows with Git Bash. The hooks are written for Windows with Git Bash, and they are bash and Node scripts. The tests run on Linux in CI, apart from three Windows-only cases (see "Running the tests"). CI runs no other test from this folder, and nothing here has been made portable to macOS.
 - bash 4.3 or later. The review-log library uses `local -n` and `${var,,}`.
 - Node 24 (`engines` in `package.json` says `24.x`).
 - `python3` on the PATH. Several hooks run it: `market-hours.sh` on every prompt, `env-shell-guard.sh` (with `env-shell-guard.py`), `botid-check.sh`, `cron-registration-check.sh`, the helpers in `_hook-lib.sh` and `readonly-agent-guard.mjs`. On Windows `market-hours.sh` also needs Python's `tzdata` package, since it keeps site-packages.
