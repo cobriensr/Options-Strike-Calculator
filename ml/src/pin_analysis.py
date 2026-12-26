@@ -90,6 +90,37 @@ SNAP_CASCADE = ("14:30", "14:00")
 # quoted "HH:MM" in this file that is not in this tuple.
 SNAPSHOT_TIMES = tuple(sorted({*CHECKPOINTS.values(), *SNAP_CASCADE}))
 
+# Section 1's seven gamma predictors, as (label, column of its distance table), in
+# the order it prints them at each checkpoint. It names a "Best" at every
+# checkpoint, so each checkpoint's seven are candidates the run declares.
+GRAVITY_PREDICTORS = (
+    ("Pos γ peak (pin)", "pos_peak_dist"),
+    ("Neg γ peak (repel)", "neg_peak_dist"),
+    ("Abs γ peak", "abs_peak_dist"),
+    ("All-γ centroid", "centroid_dist"),
+    ("Pos-γ centroid", "pos_centroid_dist"),
+    ("Prox-wt centroid", "prox_centroid_dist"),
+    ("Charm-wt centroid", "charm_centroid_dist"),
+)
+
+# The time of day section 3 reads a day's gamma asymmetry at.
+DIRECTION_CHECKPOINT = "13:00"
+
+# Section 6's three DTE modes, as (the key of its strike data, its label), in the
+# order it prints them, and the three predictors it scores each mode with, as
+# (label, key of the gamma profile). It names a "Best" mode for each predictor, so
+# each of the nine pairs is a candidate the run declares.
+DTE_COMPARISON_MODES = (
+    ("0dte", "0 DTE"),
+    ("1dte", "1 DTE"),
+    ("combined", "Combined"),
+)
+DTE_COMPARISON_PREDICTORS = (
+    ("Prox-wt centroid", "prox_centroid"),
+    ("All-gamma centroid", "gamma_centroid"),
+    ("Pos-gamma peak", "pos_peak_strike"),
+)
+
 # The one composite rule, in section 8 (its detail, summary, tiers and takeaway)
 # and in Plot 3's composite bar: a day whose 0 DTE gamma concentration
 # (gamma_concentration, the top-3 strike share) is below this uses the 1 DTE
@@ -1090,16 +1121,6 @@ def analyze_settlement_gravity(df: pd.DataFrame) -> None:
         dists = pd.DataFrame(rows)
         print(f"  n = {len(dists)} days\n")
 
-        predictors = [
-            ("Pos γ peak (pin)", "pos_peak_dist"),
-            ("Neg γ peak (repel)", "neg_peak_dist"),
-            ("Abs γ peak", "abs_peak_dist"),
-            ("All-γ centroid", "centroid_dist"),
-            ("Pos-γ centroid", "pos_centroid_dist"),
-            ("Prox-wt centroid", "prox_centroid_dist"),
-            ("Charm-wt centroid", "charm_centroid_dist"),
-        ]
-
         print(
             f"  {'Predictor':<22s} {'Avg':>7s} {'Med':>7s} "
             f"{'±10':>5s} {'±20':>5s} {'±30':>5s}"
@@ -1109,7 +1130,7 @@ def analyze_settlement_gravity(df: pd.DataFrame) -> None:
         best_name = ""
         best_avg = float("inf")
 
-        for name, col in predictors:
+        for name, col in GRAVITY_PREDICTORS:
             vals = dists[col]
             avg = vals.mean()
             med = vals.median()
@@ -1216,7 +1237,7 @@ def analyze_directional_bias(df: pd.DataFrame) -> None:
 
         # Use T-2hr snapshot (1 PM CT) — before close but
         # after enough intraday data accumulates
-        snapshot = find_nearest_snapshot(day_data, "13:00")
+        snapshot = find_nearest_snapshot(day_data, DIRECTION_CHECKPOINT)
         if snapshot is None:
             continue
         profile = compute_gamma_profile(snapshot)
@@ -1646,7 +1667,7 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
 
     # Load all three datasets (main has read 0 DTE already)
     datasets: dict[str, pd.DataFrame] = {}
-    for mode in ("0dte", "1dte", "combined"):
+    for mode, _label in DTE_COMPARISON_MODES:
         print(f"  Loading {mode} strike data ...")
         loaded = strike_data.get(mode)
         d = loaded.rows
@@ -1672,8 +1693,8 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
     days, left_out = shared_dte_days(datasets["0dte"], datasets["1dte"])
     print(f"\n  {left_out_line(left_out)}")
 
-    header_modes = ["0 DTE", "1 DTE", "Combined"]
-    mode_keys = ["0dte", "1dte", "combined"]
+    mode_keys = [mode for mode, _label in DTE_COMPARISON_MODES]
+    header_modes = [label for _mode, label in DTE_COMPARISON_MODES]
     combined = datasets["combined"]
     scored: list[tuple[float, dict[str, dict]]] = []  # (settlement, profiles)
     for day in days:
@@ -1696,11 +1717,7 @@ def analyze_dte_comparison(strike_data: StrikeDataByMode) -> None:
 
     print(f"  {len(scored)} common dates for comparison\n")
 
-    predictor_defs = [
-        ("Prox-wt centroid", "prox_centroid"),
-        ("All-gamma centroid", "gamma_centroid"),
-        ("Pos-gamma peak", "pos_peak_strike"),
-    ]
+    predictor_defs = DTE_COMPARISON_PREDICTORS
 
     # Collect distances: {mode: {predictor_name: [dists]}}
     mode_results: dict[str, dict[str, list[float]]] = {
@@ -3153,13 +3170,30 @@ def regime_rules() -> list[tuple[str, str, float | str]]:
 
 def declare_variants(run: Run) -> None:
     """Declare every candidate the analysis scores, before it scores any (owner
-    decisions D1 and D2, 2026-12-25, and the round-2 ruling), in the order the
-    sections take them: section 4's ten predictors and the snapshot-price baseline
-    they are compared against; section 7's eight compared features, sixteen
-    threshold rules and depth-1 cross-validated tree; then section 8's two
+    decisions D1 and D2, 2026-12-25, and the round-2 and round-3 rulings), in the
+    order the sections take them: section 1's seven predictors at each of four
+    checkpoints; section 3's direction rule; section 4's ten predictors and the
+    snapshot-price baseline they are compared against; section 6's three
+    predictors in each of three DTE modes; section 7's eight compared features,
+    sixteen threshold rules and depth-1 cross-validated tree; then section 8's two
     baselines, the sweep's thresholds and the composite. A candidate's own label is
     no variant name, so each is named `<kind>-<ordinal>`, with the label in its
-    params."""
+    params.
+
+    What no variant names is a breakdown of one rule's own results, with no rank,
+    verdict or rival: section 2 (peak gamma by checkpoint, the `gravity-<time>-3`
+    rule), section 5's day list, section 7's splits of the winner by net-gamma sign,
+    regime zone, Friday and OPEX, section 8's confidence tiers, and plots 1 and 2.
+    The key findings' "Best BWB anchor" and plot 3's bars rank candidates named
+    above (`gravity-1430-4`, `-6` and `-7`; `always-0dte`, `always-1dte` and
+    `composite`)."""
+    for checkpoint, clock in CHECKPOINTS.items():
+        for ordinal, (label, column) in enumerate(GRAVITY_PREDICTORS, start=1):
+            run.variant(
+                f"gravity-{clock.replace(':', '')}-{ordinal}",
+                params={"checkpoint": checkpoint, "label": label, "column": column},
+            )
+    run.variant("direction-asymmetry", params={"checkpoint": DIRECTION_CHECKPOINT})
     for ordinal, (label, column) in enumerate(_PREDICTORS, start=1):
         run.variant(f"predictor-{ordinal}", params={"label": label, "column": column})
     baseline_label, baseline_column = _BASELINE
@@ -3167,6 +3201,17 @@ def declare_variants(run: Run) -> None:
         "snapshot-price",
         params={"label": baseline_label, "column": baseline_column},
     )
+    for ordinal, (predictor, key) in enumerate(DTE_COMPARISON_PREDICTORS, start=1):
+        for mode, mode_label in DTE_COMPARISON_MODES:
+            run.variant(
+                f"dte-mode-{mode}-{ordinal}",
+                params={
+                    "mode": mode,
+                    "label": mode_label,
+                    "predictor": predictor,
+                    "key": key,
+                },
+            )
     for ordinal, (_label, column, _description) in enumerate(REGIME_FEATURES, start=1):
         run.variant(f"feature-{ordinal}", params={"feature": column})
     for ordinal, (feature, comparison, cutoff) in enumerate(regime_rules(), start=1):

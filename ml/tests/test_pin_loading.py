@@ -480,13 +480,40 @@ class TestStrikeDataByMode:
 PNGS = {"pin_settlement.png", "pin_time_decay.png", "pin_composite.png"}
 
 #: The candidates the run declares before it scores any (owner decisions D1 and D2,
-#: 2026-12-25 and the round-2 ruling), in the order sections 4, 7 and 8 take them:
-#: section 4's ten predictors and the snapshot-price baseline they are compared
-#: against; section 7's eight compared features, sixteen regime rules and depth-1
+#: 2026-12-25 and the round-2 and round-3 rulings), in the order the sections take
+#: them: section 1's seven predictors at each of four checkpoints; section 3's
+#: direction rule; section 4's ten predictors and the snapshot-price baseline they
+#: are compared against; section 6's three predictors in each of three DTE modes;
+#: section 7's eight compared features, sixteen regime rules and depth-1
 #: cross-validated tree; section 8's two baselines and nine concentration
 #: thresholds, then its composite. Written out here, not read from the module, so a
 #: change to one of its lists shows in this test.
 PIN_VARIANTS = [
+    {
+        "name": f"gravity-{clock.replace(':', '')}-{n}",
+        "params": {"checkpoint": checkpoint, "label": label, "column": column},
+    }
+    for checkpoint, clock in [
+        ("T-4hr (11:00 AM CT)", "11:00"),
+        ("T-2hr (1:00 PM CT)", "13:00"),
+        ("T-1hr (2:00 PM CT)", "14:00"),
+        ("T-30min (2:30 PM CT)", "14:30"),
+    ]
+    for n, (label, column) in enumerate(
+        [
+            ("Pos γ peak (pin)", "pos_peak_dist"),
+            ("Neg γ peak (repel)", "neg_peak_dist"),
+            ("Abs γ peak", "abs_peak_dist"),
+            ("All-γ centroid", "centroid_dist"),
+            ("Pos-γ centroid", "pos_centroid_dist"),
+            ("Prox-wt centroid", "prox_centroid_dist"),
+            ("Charm-wt centroid", "charm_centroid_dist"),
+        ],
+        start=1,
+    )
+]
+PIN_VARIANTS += [{"name": "direction-asymmetry", "params": {"checkpoint": "13:00"}}]
+PIN_VARIANTS += [
     {"name": f"predictor-{n}", "params": {"label": label, "column": column}}
     for n, (label, column) in enumerate(
         [
@@ -512,6 +539,30 @@ PIN_VARIANTS += [
             "column": "snapshot_price_dist",
         },
     }
+]
+PIN_VARIANTS += [
+    {
+        "name": f"dte-mode-{mode}-{n}",
+        "params": {
+            "mode": mode,
+            "label": mode_label,
+            "predictor": predictor,
+            "key": key,
+        },
+    }
+    for n, (predictor, key) in enumerate(
+        [
+            ("Prox-wt centroid", "prox_centroid"),
+            ("All-gamma centroid", "gamma_centroid"),
+            ("Pos-gamma peak", "pos_peak_strike"),
+        ],
+        start=1,
+    )
+    for mode, mode_label in [
+        ("0dte", "0 DTE"),
+        ("1dte", "1 DTE"),
+        ("combined", "Combined"),
+    ]
 ]
 PIN_VARIANTS += [
     {"name": f"feature-{n}", "params": {"feature": column}}
@@ -579,7 +630,7 @@ class TestMainReads:
 
         assert [read.mode for read in db.calls] == ["0dte", "1dte", "combined"]
         # The run it is recorded as: one `ok` run that observed no dates, with the
-        # 48 candidates it scored, the saved findings as metrics and, with --plot, the
+        # 86 candidates it scored, the saved findings as metrics and, with --plot, the
         # three plots.
         assert len(declared) == 1
         start, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
@@ -591,7 +642,7 @@ class TestMainReads:
         assert finish["error"] is None
         assert finish["observed_window"] is None
         assert finish["variants"] == PIN_VARIANTS
-        assert len(PIN_VARIANTS) == 48
+        assert len(PIN_VARIANTS) == 86
         [(_, saved)] = result["findings"]
         assert set(finish["metrics"]) == set(saved)
         assert {kept["name"] for kept in finish["attachments"]} == (
@@ -742,6 +793,63 @@ class TestMainRecordsItsRun:
         )
 
         assert reads == [name, name]
+
+    @pytest.mark.parametrize(
+        "name",
+        ["GRAVITY_PREDICTORS", "DTE_COMPARISON_MODES", "DTE_COMPARISON_PREDICTORS"],
+    )
+    def test_the_sections_that_loop_again_and_again_score_the_lists_too(
+        self, name, tmp_path, monkeypatch, ledger_store
+    ):
+        """A section reads these once per checkpoint, mode or day, so the number of
+        reads says nothing. The declaration reads each list, and a section reads it
+        after the declaration is done: a loop that went back to a list of its own
+        would read it never."""
+        reads: list[str] = []
+        read_by_declaration: list[int] = []
+        real_declare = pin_analysis.declare_variants
+
+        class Counting(tuple):
+            def __iter__(self):
+                reads.append(name)
+                return super().__iter__()
+
+        def declare(run):
+            real_declare(run)
+            read_by_declaration.append(len(reads))
+
+        monkeypatch.setattr(pin_analysis, name, Counting(getattr(pin_analysis, name)))
+        monkeypatch.setattr(pin_analysis, "declare_variants", declare)
+
+        run_main(
+            pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
+        )
+
+        assert read_by_declaration[0] > 0
+        assert len(reads) > read_by_declaration[0]
+
+    def test_section_3_reads_the_checkpoint_its_variant_names(
+        self, tmp_path, monkeypatch, ledger_store
+    ):
+        monkeypatch.setattr(pin_analysis, "DIRECTION_CHECKPOINT", "13:45")
+        targets: list[str] = []
+        real_lookup = pin_analysis.find_nearest_snapshot
+
+        def lookup(day_data, target):
+            targets.append(target)
+            return real_lookup(day_data, target)
+
+        monkeypatch.setattr(pin_analysis, "find_nearest_snapshot", lookup)
+
+        run_main(
+            pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
+        )
+
+        _, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert "13:45" in targets
+        assert {"name": "direction-asymmetry", "params": {"checkpoint": "13:45"}} in (
+            finish["variants"]
+        )
 
     def test_a_read_that_fails_is_recorded_with_its_error(self, tmp_path, ledger_store):
         with (
