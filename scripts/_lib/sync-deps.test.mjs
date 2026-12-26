@@ -56,6 +56,7 @@ import {
   gatePipeName,
   lanePipeName,
 } from './gate-lock.mjs';
+import { fastWaitCapPreload, lingerPreload } from './review-gate.fixtures.mjs';
 import {
   cleanEnv,
   git,
@@ -93,15 +94,6 @@ const RUN_TIMEOUT = 30_000;
  * so without the full RUN_TIMEOUT.
  */
 const NO_WAIT_TIMEOUT = 15_000;
-
-/**
- * What the wait cap is shortened to where a test makes the sync give up on the
- * small lane. The cap clock starts when the sync queues for the lane, and the
- * holder's line has to arrive and be read before it fires for the message to
- * name the holder; on a machine other sessions are loading that can take
- * seconds, so this is generous (as FAST_CAP_MS in review-gate.cli.test.mjs).
- */
-const FAST_CAP_MS = 5_000;
 
 /** The main lock's hold cap in minutes: what sync-deps runs under on both pipes. */
 const MAIN_CAP_MIN = HOLD_CAP_MS / 60_000;
@@ -467,8 +459,9 @@ async function until(predicate, what, ms = 60_000) {
 const heldLocks = [];
 
 /**
- * What lets a lingering sync (`lingerPreload`) leave, run after each test
- * whether it passed or failed, so no sync outlives its test.
+ * What lets a lingering sync (`lingerPreload`, review-gate.fixtures.mjs)
+ * leave, run after each test whether it passed or failed, so no sync outlives
+ * its test.
  */
 const lingerReleases = [];
 
@@ -538,58 +531,6 @@ function readHolderLine(pipeName) {
     });
     socket.on('error', () => finish(null));
   });
-}
-
-/**
- * A `--require` preload for the sync's own command line that keeps its process
- * up after its work is done, until `release()` (or the end of the test): it
- * turns `process.exit` into setting the exit code, and an interval holds the
- * event loop open. So while it lingers, a lock it still holds is one its code
- * never gave back; the OS would free it only at the exit. The same idea as
- * `gatePreload`'s PRELOAD_LINGER_UNTIL in review-gate.plan.cli.test.mjs.
- */
-function lingerPreload() {
-  const dir = makeTempDir('sync-deps-linger-');
-  const go = path.join(dir, 'go');
-  const preload = path.join(dir, 'linger.cjs');
-  writeFileSync(
-    preload,
-    [
-      "const fs = require('node:fs');",
-      `const go = ${JSON.stringify(go)};`,
-      'process.exit = (code) => {',
-      '  process.exitCode = code;',
-      '};',
-      'const waiting = setInterval(() => {',
-      '  if (fs.existsSync(go)) clearInterval(waiting);',
-      '}, 50);',
-    ].join('\n'),
-  );
-  const release = () => writeFileSync(go, 'go');
-  lingerReleases.push(release);
-  return { preload, release };
-}
-
-/**
- * A `--require` preload for the sync's own command line that cuts the lock
- * wait cap (WAIT_CAP_MS, 120 min) to FAST_CAP_MS, as the fail-closed test in
- * review-gate.cli.test.mjs does. It changes nothing else, and only setTimeout
- * calls of exactly the cap's length.
- */
-function fastWaitCapPreload() {
-  const preload = path.join(
-    makeTempDir('sync-deps-fast-cap-'),
-    'fast-wait-cap.cjs',
-  );
-  writeFileSync(
-    preload,
-    [
-      'const realSetTimeout = globalThis.setTimeout;',
-      'globalThis.setTimeout = (fn, ms, ...rest) =>',
-      `  realSetTimeout(fn, ms === ${WAIT_CAP_MS} ? ${FAST_CAP_MS} : ms, ...rest);`,
-    ].join('\n'),
-  );
-  return preload;
 }
 
 /** A line the script logged: timestamped and prefixed, as the hook's are. */
@@ -887,8 +828,9 @@ describe('the small lane', () => {
       'the sync to say it is waiting for the small lane',
     );
     expect(fx.calls()).toEqual([]);
-    // It took the gate lock first and keeps it while it waits: a full gate
-    // that queues now waits behind the sync, not behind the lane's holder.
+    // It took the gate lock first and keeps it while it waits: a gate that
+    // queues for the main lock now waits behind the sync, not behind the
+    // lane's holder.
     expect(await readHolderLine(fx.pipe)).toMatchObject({
       worktree: HOLDER(fx.root),
       holdCapMin: MAIN_CAP_MIN,
@@ -906,7 +848,7 @@ describe('the small lane', () => {
   it('gives up on the small lane after the wait cap, exits 1 and runs no npm', async () => {
     const fx = fixture({ lock: LOCK_B, installed: LOCK_A });
     await holdLock(fx, fx.lanePipe);
-    const linger = lingerPreload();
+    const linger = lingerPreload(lingerReleases);
 
     const run = startSync(fx, [], {
       nodeArgs: [
@@ -952,7 +894,7 @@ describe('the small lane', () => {
     'gives back both the gate lock and the small lane when the install %s, while its process is still up',
     async (_what, fake, expected, last) => {
       const fx = fixture({ lock: LOCK_B, installed: LOCK_A, fake });
-      const linger = lingerPreload();
+      const linger = lingerPreload(lingerReleases);
 
       const run = startSync(fx, [], {
         nodeArgs: ['--require', linger.preload],
