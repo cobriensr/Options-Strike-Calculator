@@ -8,8 +8,11 @@
  * filter by `ticker` and `expiry`.
  *
  * Per-ticker expiry policy:
- *   - SPX: today (0DTE) + the next trading day (1DTE). The 1DTE pull is
- *     preserved for the Periscope view and the build-features-gex 1DTE column.
+ *   - SPX: today (0DTE) + the next trading day (1DTE). The 1DTE rows are
+ *     kept for the pin research in ml/src/pin_analysis.py, which reads them
+ *     from the table. In api/, the greek-heatmap archive path reads
+ *     strike_exposures for whatever expiry its caller passes, and
+ *     build-features-gex reads only the 0DTE and all-expiry rows.
  *   - SPY/QQQ: today (0DTE). Both have daily expirations.
  *
  * Per-ticker ATM window (the stored range AND the requested

@@ -92,9 +92,11 @@ export interface FlowDataRow {
  * without it the "0DTE" profile and zero-gamma blended tomorrow's expiry
  * in, and a snapshot that only the next expiry had could become "latest".
  * Callers (analyze context, the get_strike_exposures Claude tool, the BWB
- * anchor) all want 0DTE. Nothing in api/ selects the next expiry's rows by
- * expiry; fetch-strike-exposure still writes them, and the pin research in
- * ml/ reads them from the table.
+ * anchor) all want 0DTE. No helper in this file reads the next expiry's rows
+ * for a date. fetch-strike-exposure still writes them; the pin research in
+ * ml/ reads them from the table, and the greek-heatmap archive path
+ * (getGreekHeatmapSnapshot) reads strike_exposures for whatever expiry its
+ * caller passes.
  */
 export async function getStrikeExposures(
   date: string,
