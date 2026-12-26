@@ -60,7 +60,7 @@ flowchart TD
 - **Similar analyses.** In entry mode, the three nearest past entry analyses by cosine distance (`findSimilarAnalyses`) go into the prompt.
 - **Lessons.** The end-of-day review returns `lessonsLearned`. Once a week (Saturday 03:00 UTC), `curate-lessons` embeds each new lesson, finds its five nearest active lessons, and asks Opus to ADD, SUPERSEDE or SKIP it. The rules forbid editing or merging a lesson, and say to add when in doubt. Each review's decisions are written in one transaction. Up to 20 recent active lessons, 500 characters each, go into every prompt.
 - **Analog days.** `day_embeddings` holds one embedding per trading day, and `findSimilarDays` searches only earlier dates. The analog-day and range-forecast blocks both start from a day summary served by the sidecar's archive, which ends at 2026-04-17 (see Known gaps).
-- **Win-rate hint.** `getHistoricalWinRate` counts how often lessons from similar conditions were marked correct, and tells the model to raise or lower its confidence.
+- **Win-rate hint.** `getHistoricalWinRate` counts how often lessons from similar conditions were marked correct by the review, and tells the model to raise or lower its confidence (see Known gaps).
 
 ## Evaluation
 
@@ -112,6 +112,7 @@ The repo is built with Claude Code, under rules that are enforced by hooks rathe
 ## Known gaps
 
 - Analyze verdicts are graded only by Claude itself. No code grader compares the calls with outcomes yet. The stored entry time, `prompt_hash` and the calculator's strikes would make one possible.
+- Those self-grades feed the model's confidence. Each review's `wasCorrect` is copied onto every lesson saved from it, and the win-rate hint counts those lessons, not days. It appears once 5 lessons match and, at 75% or more, says to raise confidence by one level. With 56 of 59 reviews graded correct, "raise" is close to the default. The system prompt asks for 10 or more samples first, but a sample is a lesson row, so two reviews can be enough.
 - Not every block is cut off at the entry time. Dark pool, OI change, max pain and IV term structure read the whole day, and the cross-asset regime, VIX divergence and UW-deltas blocks read today's date, whatever day is being analyzed. Live calls are unaffected, but a backtest can see later data, or another day's.
 - The lessons, similar-analyses and win-rate blocks have no date bound either, so a backtest can see later days' outcomes.
 - The analog-day and range-forecast blocks need a day summary from the sidecar's archive, which ends at 2026-04-17. For any later date they are empty and listed as unavailable.
