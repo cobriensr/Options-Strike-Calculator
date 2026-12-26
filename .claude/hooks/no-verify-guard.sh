@@ -204,8 +204,8 @@ shopt -s nocasematch
 # machine; a CI runner is several times slower). Only a payload that holds one of the
 # names pays for it, and only for the patterns of the names it holds: sets_override
 # leaves at once for a variable whose name is not in the payload, so a payload that
-# sets one variable does not also pay for the other's scan (250 KB of tabs after a
-# `;` took 8.9 s on the runner before that check).
+# sets one variable and does not name the other does not also pay for the other's
+# scan (250 KB of tabs after a `;` took 8.9 s on the runner before that check).
 LEAD='("command"[[:space:]]*:[[:space:]]*"|[;&|]|\\[nr])'
 SP='([[:space:]]|\\[tf]|\\u000[bB])'
 WORD='[[:alnum:]_]+=([^[:space:]\\]|\\["\\])*'
@@ -217,7 +217,11 @@ END='([^[:alnum:]_]|$)'
 sets_override() {
   local re
   # Each pattern below holds the name, so a payload without it cannot match; skip the
-  # scans. nocasematch (set above) folds case here as it does in the patterns.
+  # scans. nocasematch (set above) folds ASCII case here as it does in the patterns.
+  # In a UTF-8 locale the regexes also fold U+017F (long s) to s and U+0131 (dotless i)
+  # to i, which this test and the fast exit above it (the _PUSH_WINDOW_OK check) do not.
+  # No such spelling can name the real variable: bash cannot assign a non-ASCII name,
+  # and Node's process.env does not see one on Windows.
   [[ "$INPUT" == *"$1"* ]] || return 1
   re="${LEAD}${SP}*${PRE}$1="
   [[ "$INPUT" =~ $re ]] && return 0

@@ -1375,13 +1375,13 @@ for (const v of OVERRIDE_VARS) {
       reason.includes("the owner's go for this one push"),
   );
 }
-// Rule 3 runs a variable's patterns only on a payload that holds its name, so a payload that sets one variable does
-// not pay for the other's scan: on 250 KB of tabs the CI runner spent most of 8.9 s in the other variable's
-// patterns. A timing check can't pin that on a quick machine, so this reads `bash -x`, which prints every `[[ =~ ]]`
-// the hook runs: the payload, then ` =~ `, then the pattern, and a variable's patterns hold its name. Two payload
-// forms: one that sets the variable, and one that only names it. The hook checks NIGHTLY first and leaves at once
-// when it finds that one set, so only the UW_STREAM setter and the two names-only payloads (where NIGHTLY's scan
-// runs and finds nothing, then UW_STREAM's would) can tell a hook that skips from one that does not.
+// Rule 3 runs a variable's patterns only on a payload that holds its name, so a payload that sets one variable and
+// does not name the other does not pay for the other's scan: on 250 KB of tabs the CI runner spent most of 8.9 s in
+// the other variable's patterns. A timing check can't pin that on a quick machine, so this reads `bash -x`, which
+// prints every `[[ =~ ]]` the hook runs: the payload, then ` =~ `, then the pattern, and a variable's patterns hold
+// its name. Two payload forms: one that sets the variable, and one that only names it. The hook checks NIGHTLY first
+// and leaves at once when it finds that one set, so only the UW_STREAM setter and the two names-only payloads (where
+// NIGHTLY's scan runs and finds nothing, then UW_STREAM's would) can tell a hook that skips from one that does not.
 for (const [own, other] of [
   [NIGHTLY, UW_STREAM],
   [UW_STREAM, NIGHTLY],
