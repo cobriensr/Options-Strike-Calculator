@@ -39,7 +39,7 @@ six==1.17.0
 statsmodels==0.15.0
 threadpoolctl==3.6.0
 urllib3>=2.8.0
-# Exact pin, by the version rule: this version writes every Take-It classifier JSON, and the sidecar's xgboost must never be older. To move it, raise the sidecar's xgboost (the floor in sidecar/requirements.in, then recompile so the lock moves) and add a fixture (sidecar/tests/fixtures/takeit) in the same commit; api/__tests__/takeit-model-sync.test.ts fails otherwise.
+# Exact pin, by the version rule: this version writes every Take-It classifier JSON, and the sidecar's xgboost must never be older. To move it, raise the sidecar's xgboost (the floor in sidecar/requirements.in, then recompile so the lock moves), add a fixture (sidecar/tests/fixtures/takeit), and regenerate the CI parity model (from the repo root, rerun `ml/.venv/Scripts/python -m ml.src.takeit.generate_ci_parity_model`, then commit ml/tests/fixtures/takeit_ci_model.json and takeit_ci_parity_fixture.json), all in the same commit; api/__tests__/takeit-model-sync.test.ts fails otherwise.
 xgboost==3.4.1
 pytest-cov>=6.0
 # Exact pin: ruff's formatter output shifts between releases, and CI runs `ruff format --check`.

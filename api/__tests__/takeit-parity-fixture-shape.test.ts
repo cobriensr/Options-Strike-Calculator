@@ -3,8 +3,9 @@
  * Row rules for the Take-It parity fixture, checked from the tracked file alone.
  *
  * `takeit-score.parity.test.ts` scores the fixture with the trained bundles in
- * `ml/data/takeit/`, which are gitignored, so it skips in CI and in a fresh
- * clone. This file needs no bundle: it holds the fixture to the rules the
+ * `ml/data/takeit/`, which are gitignored, so that block skips in CI and in a
+ * fresh clone. (The test's other block, on the small CI model, runs
+ * everywhere.) This file needs no bundle: it holds the fixture to the rules the
  * parity test relies on, so a regenerated fixture that breaks one fails in the
  * gate and in CI.
  *

@@ -735,7 +735,9 @@ def _coverage_gaps(stats: dict[str, int]) -> list[str]:
     """What the fixture lacks of the coverage no test can check.
 
     These need the bundle, so only the generator sees them. Each is a hard
-    miss, not a thin spot: `main` writes the fixture, prints them and exits 1.
+    miss, not a thin spot. This module's `main` writes the fixture anyway,
+    prints the gaps and exits 1; `generate_ci_parity_model.main` also exits 1
+    but writes neither of its files.
     """
     gaps = []
     if not stats["first_knot_near"]:

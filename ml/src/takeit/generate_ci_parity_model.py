@@ -28,11 +28,18 @@ The files are written as compact JSON with LF line ends and one trailing
 newline. `export_bundle` writes `indent=2`, and on Windows CRLF, so it is not
 used.
 
-Exit status: 0, or 1 when the fixture rows fail one of `_coverage_gaps`' checks
-(an end knot, the clip region, the risers, a missing value sent left and one
-sent right). Unlike the production generator, a gap writes NEITHER file: the
-model and the fixture are a pair made in one run, and a model without an
-accepted fixture must not reach the tree. The gaps print on stderr.
+Exit status: 0, or 1 when the fixture rows fail one of `_coverage_gaps`' checks:
+no row near the first knot, none near the last, rows near fewer than half of the
+knots that got a target, no row below the first knot, none above the last, rows
+inside fewer than half of the risers that got a target, no row that sends a
+missing value left at a split, or none that sends it right. Unlike the
+production generator, a gap writes NEITHER file: the model and the fixture are
+a pair made in one run, and a model without an accepted fixture must not reach
+the tree. The gaps print on stderr.
+
+The row generator's printed lines and gap strings name this model by its
+`alert_type`, "lottery" (for example "[parity-fixture] lottery: 82 rows"), so
+they are not about the production lottery bundle.
 
 When the `xgboost==` pin in `ml/requirements.txt` moves, rerun this script in the
 same commit: `api/__tests__/takeit-model-sync.test.ts` fails while the committed

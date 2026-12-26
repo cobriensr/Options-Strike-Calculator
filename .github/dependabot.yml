@@ -45,8 +45,11 @@ updates:
       # xgboost==3.4.1: the version rule. This pin writes every Take-It classifier
       # JSON, so it moves by hand, in the same commit that raises the sidecar's
       # xgboost (the floor in sidecar/requirements.in, then a recompile so the
-      # lock moves) and adds a fixture; api/__tests__/takeit-model-sync.test.ts
-      # fails otherwise.
+      # lock moves), adds a fixture and regenerates the CI parity model (from the
+      # repo root, rerun ml/.venv/Scripts/python -m
+      # ml.src.takeit.generate_ci_parity_model, then commit
+      # ml/tests/fixtures/takeit_ci_model.json and takeit_ci_parity_fixture.json);
+      # api/__tests__/takeit-model-sync.test.ts fails otherwise.
       - dependency-name: 'xgboost'
         update-types:
           [
