@@ -206,14 +206,10 @@ describe('classifyMode — the tickers that get a strike lookup', () => {
     `${ticker} at DTE ${dte} classified as ${got}. The strike lookup in fetchMacroSnapshot (api/cron/detect-lottery-fires.ts) has no expiry filter and needs one before any of these tickers can fire on a non-0DTE expiry.`;
 
   it('reads exactly the six tickers out of the cron source', () => {
-    expect([...tickers].sort()).toEqual([
-      'NDX',
-      'NDXP',
-      'QQQ',
-      'SPX',
-      'SPXW',
-      'SPY',
-    ]);
+    expect(
+      [...tickers].sort(),
+      "TICKERS_WITH_GEX_STRIKE changed: confirm strike_exposures holds only 0DTE rows for any new ticker, or add an expiry filter to fetchMacroSnapshot's strike lookup, then update this list.",
+    ).toEqual(['NDX', 'NDXP', 'QQQ', 'SPX', 'SPXW', 'SPY']);
   });
 
   it('gives Mode B a chance to fire with these arguments (control)', () => {
