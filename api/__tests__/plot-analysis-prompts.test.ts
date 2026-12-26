@@ -2418,6 +2418,197 @@ describe('plot-analysis-prompts.ts', () => {
       return end === -1 ? rest : rest.slice(0, end);
     };
 
+    /**
+     * The dict whose `{` sits at `open`: from that brace to the first later
+     * line that starts with a `}` at the indent of the line holding the `{`
+     * (a nested dict closes deeper). Undefined when nothing closes it.
+     */
+    const pyDictFrom = (py: string, open: number): string | undefined => {
+      const head = py.slice(py.lastIndexOf('\n', open) + 1, open);
+      const indent = head.slice(0, head.length - head.trimStart().length);
+      const close = new RegExp(`\\n${indent}\\}`).exec(py.slice(open));
+      return close == null
+        ? undefined
+        : py.slice(open, open + close.index + close[0].length);
+    };
+
+    /**
+     * The dict main saves under "pin_analysis", whichever way it is written:
+     * inline, `save_section_findings("pin_analysis", { ... })`, or by name,
+     * `save_section_findings("pin_analysis", findings)` with the dict taken
+     * from the nearest `findings = { ... }` before that call in the same
+     * top-level function. The dict moved into a named variable when the pin
+     * study was wired to the research ledger, which reads the same dict.
+     * A call that passes anything else, or a name never assigned a dict
+     * literal in that function, finds nothing and fails the expect.
+     */
+    const storedPinFindings = (py: string): string => {
+      const inline = /save_section_findings\(\s*"pin_analysis",\s*\{/.exec(py);
+      if (inline != null) {
+        const dict = pyDictFrom(py, inline.index + inline[0].length - 1);
+        if (dict != null) return dict;
+      }
+
+      const named =
+        /save_section_findings\(\s*"pin_analysis",\s*([A-Za-z_]\w*)\s*,?\s*\)/.exec(
+          py,
+        );
+      if (named?.[1] != null) {
+        const before = py.slice(0, named.index);
+        const assignment = [
+          ...before.matchAll(
+            new RegExp(`^[ \\t]*${named[1]}\\s*=\\s*\\{`, 'gm'),
+          ),
+        ].at(-1);
+        if (
+          assignment != null &&
+          !/\n(?:async def |def |class )/.test(before.slice(assignment.index))
+        ) {
+          const dict = pyDictFrom(
+            py,
+            assignment.index + assignment[0].length - 1,
+          );
+          if (dict != null) return dict;
+        }
+      }
+
+      return expect.unreachable(
+        'no dict saved under "pin_analysis" in pin_analysis.py, inline or by a name assigned a dict literal in the same function',
+      );
+    };
+
+    // Made-up Python, not the real file: one row per way the save is written
+    // (and the exact dict each yields), then the shapes that find nothing.
+    it.each([
+      {
+        shape: 'a dict inline in the call',
+        py: `
+def main() -> None:
+    save_section_findings("pin_analysis", {
+        "pin_accuracy_by_method": acc,
+        "n_days": n,
+    })
+    print("done")
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+        "n_days": n,
+    }`,
+      },
+      {
+        shape: 'a named dict with a nested dict, a call and a comment in it',
+        py: `
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+        # a comment, not a closing brace
+        "extra": helper.as_findings(),
+        "nested": {
+            "k": 1,
+        },
+        "n_days": n,
+    }
+    save_section_findings("pin_analysis", findings)
+    run.metrics(findings)
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+        # a comment, not a closing brace
+        "extra": helper.as_findings(),
+        "nested": {
+            "k": 1,
+        },
+        "n_days": n,
+    }`,
+      },
+      {
+        shape: 'a named dict, the call split over lines with a trailing comma',
+        py: `
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    save_section_findings(
+        "pin_analysis",
+        findings,
+    )
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+    }`,
+      },
+      {
+        shape:
+          'a name another function also assigns: the one in the same function',
+        py: `
+def other() -> None:
+    findings = {
+        "other_study": 1,
+    }
+    save_section_findings("other", findings)
+
+
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    save_section_findings("pin_analysis", findings)
+`,
+        dict: `{
+        "pin_accuracy_by_method": acc,
+    }`,
+      },
+    ])('storedPinFindings reads $shape', ({ py, dict }) => {
+      expect(storedPinFindings(py)).toBe(dict);
+    });
+
+    it.each([
+      {
+        shape: 'a save under another section name only',
+        py: `
+def main() -> None:
+    save_section_findings("other", {
+        "pin_accuracy_by_method": acc,
+    })
+`,
+      },
+      {
+        shape: 'a named call whose name is never assigned a dict literal',
+        py: `
+def main() -> None:
+    findings = build_findings()
+    save_section_findings("pin_analysis", findings)
+`,
+      },
+      {
+        shape: 'a named call whose dict is assigned in another function',
+        py: `
+def other() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+
+
+def main() -> None:
+    save_section_findings("pin_analysis", findings)
+`,
+      },
+      {
+        shape: 'a call that passes an expression, not a name',
+        py: `
+def main() -> None:
+    findings = {
+        "pin_accuracy_by_method": acc,
+    }
+    save_section_findings("pin_analysis", dict(findings))
+`,
+      },
+    ])('storedPinFindings fails the expect for $shape', ({ py }) => {
+      expect(() => storedPinFindings(py)).toThrow(
+        'no dict saved under "pin_analysis"',
+      );
+    });
+
     // The sentence's cutoffs and its two ways into MEDIUM are what the chart
     // code does, and its "nothing printed or stored splits the count" clause
     // holds only while the legend prints a per-tier count and pin_analysis
@@ -2436,9 +2627,7 @@ describe('plot-analysis-prompts.ts', () => {
       );
       expect(py).toContain('label=f"{tier} ({len(subset)})"');
 
-      const stored = py.match(
-        /save_section_findings\(\s*"pin_analysis",\s*\{[\s\S]*?\n\s*\},?\s*\)/,
-      )?.[0];
+      const stored = storedPinFindings(py);
       expect(stored).toContain('"pin_accuracy_by_method"');
       expect(stored).not.toMatch(/confidence|tier|medium|disagree/i);
 
