@@ -479,10 +479,12 @@ class TestStrikeDataByMode:
 #: with 1DTE rows does.
 PNGS = {"pin_settlement.png", "pin_time_decay.png", "pin_composite.png"}
 
-#: The candidates the run declares before it scores any (owner decision D1 and D2,
-#: 2026-12-25), in the order sections 4, 7 and 8 take them: the ten predictors, the
-#: sixteen regime rules, the two baselines and nine concentration thresholds of
-#: section 8, then its composite. Written out here, not read from the module, so a
+#: The candidates the run declares before it scores any (owner decisions D1 and D2,
+#: 2026-12-25 and the round-2 ruling), in the order sections 4, 7 and 8 take them:
+#: section 4's ten predictors and the snapshot-price baseline they are compared
+#: against; section 7's eight compared features, sixteen regime rules and depth-1
+#: cross-validated tree; section 8's two baselines and nine concentration
+#: thresholds, then its composite. Written out here, not read from the module, so a
 #: change to one of its lists shows in this test.
 PIN_VARIANTS = [
     {"name": f"predictor-{n}", "params": {"label": label, "column": column}}
@@ -503,6 +505,31 @@ PIN_VARIANTS = [
     )
 ]
 PIN_VARIANTS += [
+    {
+        "name": "snapshot-price",
+        "params": {
+            "label": "Snapshot price (baseline)",
+            "column": "snapshot_price_dist",
+        },
+    }
+]
+PIN_VARIANTS += [
+    {"name": f"feature-{n}", "params": {"feature": column}}
+    for n, column in enumerate(
+        [
+            "conc_0dte",
+            "conc_1dte",
+            "spread_0dte",
+            "mag_ratio",
+            "peak_disagree",
+            "vix",
+            "agg_net_gamma",
+            "gamma_asymmetry",
+        ],
+        start=1,
+    )
+]
+PIN_VARIANTS += [
     {"name": f"rule-{n}", "params": {"feature": feature, "op": op, "threshold": cut}}
     for n, (feature, op, cut) in enumerate(
         [
@@ -515,6 +542,23 @@ PIN_VARIANTS += [
     )
 ]
 PIN_VARIANTS += [
+    {
+        "name": "cv-tree-depth-1",
+        "params": {
+            "max_depth": 1,
+            "columns": [
+                "conc_0dte",
+                "conc_1dte",
+                "spread_0dte",
+                "spread_1dte",
+                "mag_ratio",
+                "peak_disagree",
+                "vix",
+                "agg_net_gamma",
+                "gamma_asymmetry",
+            ],
+        },
+    },
     {"name": "always-0dte", "params": {}},
     {"name": "always-1dte", "params": {}},
     *(
@@ -535,7 +579,7 @@ class TestMainReads:
 
         assert [read.mode for read in db.calls] == ["0dte", "1dte", "combined"]
         # The run it is recorded as: one `ok` run that observed no dates, with the
-        # 38 candidates it scored, the saved findings as metrics and, with --plot, the
+        # 48 candidates it scored, the saved findings as metrics and, with --plot, the
         # three plots.
         assert len(declared) == 1
         start, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
@@ -547,7 +591,7 @@ class TestMainReads:
         assert finish["error"] is None
         assert finish["observed_window"] is None
         assert finish["variants"] == PIN_VARIANTS
-        assert len(PIN_VARIANTS) == 38
+        assert len(PIN_VARIANTS) == 48
         [(_, saved)] = result["findings"]
         assert set(finish["metrics"]) == set(saved)
         assert {kept["name"] for kept in finish["attachments"]} == (
@@ -675,6 +719,8 @@ class TestMainRecordsItsRun:
             "REGIME_MAG_RATIO_CUTOFFS",
             "REGIME_DISAGREE_CUTOFFS",
             "CONC_SWEEP_THRESHOLDS",
+            "REGIME_FEATURES",
+            "REGIME_TREE_COLUMNS",
         ],
     )
     def test_the_sections_score_the_lists_the_variants_are_declared_from(

@@ -108,6 +108,39 @@ REGIME_CONC_CUTOFFS = (0.10, 0.15, 0.20, 0.25, 0.30)  # conc_0dte below a cut-of
 REGIME_MAG_RATIO_CUTOFFS = (0.5, 1.0, 2.0, 5.0, 10.0)  # mag_ratio above a cut-off
 REGIME_DISAGREE_CUTOFFS = (10, 20, 30, 50, 75)  # peak_disagree above a cut-off
 
+# The numeric features section 7 compares between the days 0 DTE won and the days
+# 1 DTE won, as (label, column, description), in the order it prints them. Each is
+# labelled STRONG, moderate or weak under "Detected signals", so each is a candidate
+# the run declares.
+REGIME_FEATURES = (
+    ("0 DTE γ concentration", "conc_0dte", "Top-3 strike share of total |gamma|"),
+    ("1 DTE γ concentration", "conc_1dte", "Top-3 strike share of total |gamma|"),
+    ("0 DTE γ spread (std)", "spread_0dte", "Dispersion of gamma across strikes"),
+    ("1 DTE / 0 DTE peak ratio", "mag_ratio", "Relative strength of 1 DTE peak"),
+    (
+        "Peak disagreement (pts)",
+        "peak_disagree",
+        "Distance between 0 DTE and 1 DTE centroids",
+    ),
+    ("VIX", "vix", "Implied volatility level"),
+    ("Agg net gamma", "agg_net_gamma", "Market-wide net gamma (Rule 16)"),
+    ("Gamma asymmetry", "gamma_asymmetry", "Above-vs-below ATM gamma skew"),
+)
+
+# The columns section 7's depth-1 cross-validated tree may split on, in its order;
+# the tree keeps those present in the day table.
+REGIME_TREE_COLUMNS = (
+    "conc_0dte",
+    "conc_1dte",
+    "spread_0dte",
+    "spread_1dte",
+    "mag_ratio",
+    "peak_disagree",
+    "vix",
+    "agg_net_gamma",
+    "gamma_asymmetry",
+)
+
 # Section 8's sweep: the concentration thresholds it prints a row for, lowest first.
 CONC_SWEEP_THRESHOLDS = (0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
 
@@ -1971,26 +2004,11 @@ def analyze_dte_regime(
     # ── Feature comparison ──
     subsection("Feature comparison: 0 DTE wins vs 1 DTE wins")
 
-    numeric_features = [
-        ("0 DTE γ concentration", "conc_0dte", "Top-3 strike share of total |gamma|"),
-        ("1 DTE γ concentration", "conc_1dte", "Top-3 strike share of total |gamma|"),
-        ("0 DTE γ spread (std)", "spread_0dte", "Dispersion of gamma across strikes"),
-        ("1 DTE / 0 DTE peak ratio", "mag_ratio", "Relative strength of 1 DTE peak"),
-        (
-            "Peak disagreement (pts)",
-            "peak_disagree",
-            "Distance between 0 DTE and 1 DTE centroids",
-        ),
-        ("VIX", "vix", "Implied volatility level"),
-        ("Agg net gamma", "agg_net_gamma", "Market-wide net gamma (Rule 16)"),
-        ("Gamma asymmetry", "gamma_asymmetry", "Above-vs-below ATM gamma skew"),
-    ]
-
     print(f"  {'Feature':<28s} {'0DTE wins':>11s} {'1DTE wins':>11s} {'Signal?':>8s}")
     print(f"  {'─' * 28} {'─' * 11} {'─' * 11} {'─' * 8}")
 
     signals = []
-    for label, col, desc in numeric_features:
+    for label, col, desc in REGIME_FEATURES:
         if col not in results.columns:
             continue
         v0 = wins_0[col].dropna()
@@ -2213,21 +2231,7 @@ def _sklearn_regime_model(
     """
     subsection("Cross-validated decision tree (out-of-sample)")
 
-    feature_cols = [
-        c
-        for c in [
-            "conc_0dte",
-            "conc_1dte",
-            "spread_0dte",
-            "spread_1dte",
-            "mag_ratio",
-            "peak_disagree",
-            "vix",
-            "agg_net_gamma",
-            "gamma_asymmetry",
-        ]
-        if c in results.columns
-    ]
+    feature_cols = [c for c in REGIME_TREE_COLUMNS if c in results.columns]
 
     if len(feature_cols) < 2:
         print("  Insufficient features for sklearn model — skipping.")
@@ -3149,17 +3153,31 @@ def regime_rules() -> list[tuple[str, str, float | str]]:
 
 def declare_variants(run: Run) -> None:
     """Declare every candidate the analysis scores, before it scores any (owner
-    decisions D1 and D2, 2026-12-25), in the order the sections take them: section
-    4's ten predictors, section 7's rules, then section 8's two baselines, the
-    sweep's thresholds and the composite. A candidate's own label is no variant
-    name, so each is named `<kind>-<ordinal>`, with the label in its params."""
+    decisions D1 and D2, 2026-12-25, and the round-2 ruling), in the order the
+    sections take them: section 4's ten predictors and the snapshot-price baseline
+    they are compared against; section 7's eight compared features, sixteen
+    threshold rules and depth-1 cross-validated tree; then section 8's two
+    baselines, the sweep's thresholds and the composite. A candidate's own label is
+    no variant name, so each is named `<kind>-<ordinal>`, with the label in its
+    params."""
     for ordinal, (label, column) in enumerate(_PREDICTORS, start=1):
         run.variant(f"predictor-{ordinal}", params={"label": label, "column": column})
+    baseline_label, baseline_column = _BASELINE
+    run.variant(
+        "snapshot-price",
+        params={"label": baseline_label, "column": baseline_column},
+    )
+    for ordinal, (_label, column, _description) in enumerate(REGIME_FEATURES, start=1):
+        run.variant(f"feature-{ordinal}", params={"feature": column})
     for ordinal, (feature, comparison, cutoff) in enumerate(regime_rules(), start=1):
         run.variant(
             f"rule-{ordinal}",
             params={"feature": feature, "op": comparison, "threshold": cutoff},
         )
+    run.variant(
+        "cv-tree-depth-1",
+        params={"max_depth": 1, "columns": list(REGIME_TREE_COLUMNS)},
+    )
     run.variant("always-0dte")
     run.variant("always-1dte")
     for threshold in CONC_SWEEP_THRESHOLDS:
