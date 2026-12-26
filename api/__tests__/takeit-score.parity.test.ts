@@ -84,7 +84,8 @@ const BUNDLE_FIX =
   'the new fixture';
 // Both CI-model files are tracked, so a missing one was deleted.
 const CI_FIX =
-  'restore it with `git checkout -- ml/tests/fixtures/` or regenerate the pair ' +
+  'restore it with `git checkout -- ml/tests/fixtures/takeit_ci_model.json ' +
+  'ml/tests/fixtures/takeit_ci_parity_fixture.json` or regenerate the pair ' +
   `with ${VENV_PYTHON} -m ml.src.takeit.generate_ci_parity_model`;
 
 interface ParityRow {

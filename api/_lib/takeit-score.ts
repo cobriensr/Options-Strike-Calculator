@@ -282,7 +282,8 @@ export function applyIsotonic(spline: IsotonicSpline, x: number): number {
   }
   // sklearn IsotonicRegression stores X_thresholds_/y_thresholds_ as float32
   // and its transform() returns float32. Cast input + knots + output to single
-  // precision so the TS interp matches Python's float32 result bit-for-bit.
+  // precision and round each step, so this is the same float32 op-by-op chain.
+  // It can still differ from sklearn's result by about one float32 ulp.
   const xf = Math.fround(x);
   // NaN in, NaN out, as sklearn's transform() gives. Without this, NaN fails
   // both clip checks and the search below, and lands on segment 0.

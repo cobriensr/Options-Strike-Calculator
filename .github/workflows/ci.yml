@@ -91,6 +91,7 @@ jobs:
               # api/__tests__/takeit-score.parity.test.ts scores this fixture
               # with the trained bundles under ml/data/takeit/.
               - 'ml/tests/fixtures/takeit_parity_fixture.json'
+              # The committed CI model and its fixture, which the parity test's CI block scores.
               - 'ml/tests/fixtures/takeit_ci_parity_fixture.json'
               - 'ml/tests/fixtures/takeit_ci_model.json'
               - 'ml/data/takeit/**'
