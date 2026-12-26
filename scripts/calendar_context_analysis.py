@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import date, timedelta
 from http.client import HTTPException
@@ -249,6 +250,29 @@ SIGNED_EDGE = {
 HORIZONS = ('15m', '30m', '60m')
 
 
+def dte_bucket(d: object) -> str:
+    """The days-to-OPEX bucket a trade's `days_to_opex` falls in."""
+    if d is None or (isinstance(d, float) and pd.isna(d)):
+        return 'n/a'
+    d_int = int(d)
+    if d_int == 0:
+        return '0 (OPEX day)'
+    if d_int <= 4:
+        return '1-4'
+    if d_int <= 9:
+        return '5-9'
+    if d_int <= 14:
+        return '10-14'
+    if d_int <= 21:
+        return '15-21'
+    return '22+'
+
+
+def bucket_slug(label: str) -> str:
+    """A bucket label as a part of a variant name: a run of other characters becomes `-`."""
+    return re.sub(r'[^A-Za-z0-9+-]+', '-', label).strip('-')
+
+
 def cohort_stats(df: pd.DataFrame, flag_col: str, horizon: str, fn) -> dict[str, object]:
     """Compute n / mean edge / hit-rate inside vs outside a boolean flag column."""
     inside = df[df[flag_col]]
@@ -372,16 +396,29 @@ def analyse(run: Run) -> None:
         ('is_eoq', 'EoQ (2026-03-31)'),
     ]
 
-    # Every flag cell the tables below score (a trade type the file holds, a horizon, a flag) is
-    # a candidate for "amplifier" or "anti-filter": declared before the first is scored.
+    # Every cell the tables below score is a candidate for "amplifier" or "anti-filter": a trade
+    # type the file holds, at a horizon, under a flag, a day-of-month bucket or a days-to-OPEX
+    # bucket. All are declared before the first is scored, in the order the tables are scanned.
+    # The buckets are the ones the trade type's rows fall in, whatever the horizon.
     for trade_type in SIGNED_EDGE:
-        if not (trades['trade_type'] == trade_type).any():
+        held = trades[trades['trade_type'] == trade_type]
+        if held.empty:
             continue
+        dom_buckets = sorted(held['dom_bucket'].unique())
+        opex_buckets = sorted(held['days_to_opex'].apply(dte_bucket).unique())
         for horizon in HORIZONS:
+            cell = {'trade_type': trade_type, 'horizon': horizon}
             for col, _label in flags:
+                run.variant(f'{trade_type}-{horizon}-{col}', params={**cell, 'flag': col})
+            for bucket in dom_buckets:
                 run.variant(
-                    f'{trade_type}-{horizon}-{col}',
-                    params={'trade_type': trade_type, 'horizon': horizon, 'flag': col},
+                    f'{trade_type}-{horizon}-dom-{bucket}',
+                    params={**cell, 'table': 'dom', 'bucket': bucket},
+                )
+            for bucket in opex_buckets:
+                run.variant(
+                    f'{trade_type}-{horizon}-opex-{bucket_slug(bucket)}',
+                    params={**cell, 'table': 'days_to_opex', 'bucket': bucket},
                 )
 
     for trade_type, fn in SIGNED_EDGE.items():
@@ -420,22 +457,6 @@ def analyse(run: Run) -> None:
             lines.append('')
             lines.append('| DTE_to_OPEX | n | edge (pts) | hit |')
             lines.append('|---|---:|---:|---:|')
-
-            def dte_bucket(d: object) -> str:
-                if d is None or (isinstance(d, float) and pd.isna(d)):
-                    return 'n/a'
-                d_int = int(d)
-                if d_int == 0:
-                    return '0 (OPEX day)'
-                if d_int <= 4:
-                    return '1-4'
-                if d_int <= 9:
-                    return '5-9'
-                if d_int <= 14:
-                    return '10-14'
-                if d_int <= 21:
-                    return '15-21'
-                return '22+'
 
             sub2 = sub.copy()
             sub2['dte_bucket'] = sub2['days_to_opex'].apply(dte_bucket)

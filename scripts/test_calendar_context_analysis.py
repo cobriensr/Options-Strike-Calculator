@@ -46,6 +46,7 @@ if str(ML_SRC) not in sys.path:
 
 import calendar_context_analysis as cca  # noqa: E402
 from options_features.calendar import FOMC_DATES  # noqa: E402
+from research_ledger.constants import VARIANT_RE  # noqa: E402
 
 FAKE_KEY = 'fake-fred-key-0123456789abcdef'
 
@@ -407,24 +408,55 @@ TRADES_TEXT = (
     '2026-10-28T14:00:00Z,long_call_e1,1.5,0.5,1.5,0.5,1.5,0.5\n'
 )
 
-# The flag cells of the findings for TRADES_TEXT: its two trade types, three horizons and seven
-# flags, as each table lists them.
+FLAGS = (
+    'is_opex_week',
+    'is_opex_day',
+    'is_fomc_day',
+    'is_cpi_day',
+    'is_nfp_day',
+    'is_eom',
+    'is_eoq',
+)
+# The day-of-month and days-to-OPEX buckets each trade type's rows fall in, as the findings list
+# them (the dates are 10-02, 10-14 and 10-28 for the calls and 10-20 for the put; the October
+# OPEX is the 16th and the next one is 11-20).
+DOM_BUCKETS = {'long_call_e1': ['01-05', '11-15', '26-31'], 'long_put_e5': ['16-20']}
+OPEX_BUCKETS = {'long_call_e1': ['1-4', '10-14', '22+'], 'long_put_e5': ['22+']}
+
+
+def cells_of(trade_type: str, horizon: str) -> list[dict[str, Any]]:
+    """The candidates of one trade type at one horizon, in the order its tables are scanned:
+    the flags, then the day-of-month buckets, then the days-to-OPEX buckets."""
+    cell = {'trade_type': trade_type, 'horizon': horizon}
+    return [
+        *(
+            {'name': f'{trade_type}-{horizon}-{flag}', 'params': {**cell, 'flag': flag}}
+            for flag in FLAGS
+        ),
+        *(
+            {
+                'name': f'{trade_type}-{horizon}-dom-{bucket}',
+                'params': {**cell, 'table': 'dom', 'bucket': bucket},
+            }
+            for bucket in DOM_BUCKETS[trade_type]
+        ),
+        *(
+            {
+                'name': f'{trade_type}-{horizon}-opex-{bucket}',
+                'params': {**cell, 'table': 'days_to_opex', 'bucket': bucket},
+            }
+            for bucket in OPEX_BUCKETS[trade_type]
+        ),
+    ]
+
+
+# Every cell the findings of TRADES_TEXT score: its two trade types, at three horizons, under
+# seven flags, the day-of-month buckets and the days-to-OPEX buckets its rows fall in.
 EXPECTED_CELLS = [
-    {
-        'name': f'{trade_type}-{horizon}-{flag}',
-        'params': {'trade_type': trade_type, 'horizon': horizon, 'flag': flag},
-    }
+    cell
     for trade_type in ('long_call_e1', 'long_put_e5')
     for horizon in ('15m', '30m', '60m')
-    for flag in (
-        'is_opex_week',
-        'is_opex_day',
-        'is_fomc_day',
-        'is_cpi_day',
-        'is_nfp_day',
-        'is_eom',
-        'is_eoq',
-    )
+    for cell in cells_of(trade_type, horizon)
 ]
 
 
@@ -556,6 +588,54 @@ def test_a_scan_that_fails_leaves_every_cell_declared_in_the_run(
     assert finish['variants'] == EXPECTED_CELLS
     assert finish['attachments'] == []
     assert finish['metrics'] == {}
+
+
+def test_a_scan_that_fails_in_the_bucket_tables_leaves_every_cell_declared(
+    fred: FredStub, outputs: Path, ledger_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flag tables score nothing here (no flag has a trade inside it), so the first figure
+    to fail is a day-of-month bucket's: the days-to-OPEX buckets and the second trade type's
+    cells come after it and are in the record all the same."""
+    monkeypatch.setattr(cca, 'cohort_stats', lambda *args, **kwargs: {'in_n': 0})
+
+    def broken(row: object, horizon: str) -> float:
+        raise RuntimeError('the bucket scan broke')
+
+    monkeypatch.setitem(cca.SIGNED_EDGE, 'long_call_e1', broken)
+
+    with pytest.raises(RuntimeError, match='the bucket scan broke'):
+        cca.main()
+
+    _, finish = ledger_fakes.the_run(ledger_store, SLUG)
+    assert finish['status'] == 'error'
+    assert finish['variants'] == EXPECTED_CELLS
+
+
+@pytest.mark.parametrize(
+    ('days', 'label'),
+    [
+        (None, 'n/a'),
+        (float('nan'), 'n/a'),
+        (0, '0 (OPEX day)'),
+        (3, '1-4'),
+        (7, '5-9'),
+        (12, '10-14'),
+        (18, '15-21'),
+        (30, '22+'),
+    ],
+)
+def test_every_days_to_opex_bucket_is_named_in_the_variants_grammar(
+    days: object, label: str
+) -> None:
+    assert cca.dte_bucket(days) == label
+    name = f'long_call_e1-15m-opex-{cca.bucket_slug(label)}'
+    assert VARIANT_RE.fullmatch(name), name
+
+
+def test_two_buckets_never_share_a_variant_name() -> None:
+    labels = ['n/a', '0 (OPEX day)', '1-4', '5-9', '10-14', '15-21', '22+']
+
+    assert len({cca.bucket_slug(label) for label in labels}) == len(labels)
 
 
 def test_a_failed_findings_write_ends_the_run_in_error_and_keeps_nothing(
