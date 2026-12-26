@@ -2,7 +2,7 @@
 
 This is a single-owner tool for trading same-day-expiry (0DTE) S&P 500 index options, but much of its engineering is about LLMs. It has four parts:
 
-- a production Claude pipeline that reads chart screenshots and market data and returns a structured trading plan;
+- a production Claude pipeline that reads chart screenshots and market data and returns a structured trading plan (251 analyses from January to July 2026);
 - a retrieval and memory loop that feeds the model its own past reviews;
 - a code-only grader, run by hand, that scored an earlier LLM playbook writer (now retired) against what the market did;
 - the Claude Code agents and hooks the repo itself is built with.
