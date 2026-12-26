@@ -52,8 +52,9 @@ export function getNextTradingDay(today: string): string {
 }
 
 /**
- * Per-ticker expiry list. SPX keeps the dual-expiry (0DTE + 1DTE) pull
- * because Periscope and build-features-gex still depend on the 1DTE rows.
+ * Per-ticker expiry list. SPX keeps the dual-expiry (0DTE + 1DTE) pull for
+ * the pin research in ml/src/pin_analysis.py, which reads the 1DTE rows;
+ * nothing in api/ reads them (see fetch-strike-exposure's header).
  * Other tickers fetch only their primary (zero-gamma) expiry.
  */
 export function getExpiriesToFetch(

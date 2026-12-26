@@ -93,10 +93,8 @@ export interface FlowDataRow {
  * in, and a snapshot that only the next expiry had could become "latest".
  * Callers (analyze context, the get_strike_exposures Claude tool, the BWB
  * anchor) all want 0DTE. No helper in this file reads the next expiry's rows
- * for a date. fetch-strike-exposure still writes them; the pin research in
- * ml/ reads them from the table, and the greek-heatmap archive path
- * (getGreekHeatmapSnapshot) reads strike_exposures for whatever expiry its
- * caller passes.
+ * for a date. fetch-strike-exposure still writes them, under 'SPX', for the
+ * pin research in ml/; that cron's header lists who reads them.
  */
 export async function getStrikeExposures(
   date: string,

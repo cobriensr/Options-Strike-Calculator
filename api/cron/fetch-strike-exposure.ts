@@ -9,10 +9,11 @@
  *
  * Per-ticker expiry policy:
  *   - SPX: today (0DTE) + the next trading day (1DTE). The 1DTE rows are
- *     kept for the pin research in ml/src/pin_analysis.py, which reads them
- *     from the table. In api/, the greek-heatmap archive path reads
- *     strike_exposures for whatever expiry its caller passes, and
- *     build-features-gex reads only the 0DTE and all-expiry rows.
+ *     kept for the pin research (ml/src/pin_analysis.py,
+ *     load_strike_data('1dte')). Nothing in api/ reads them today: the 0DTE
+ *     readers filter on expiry = date or the all-expiry sentinel, the
+ *     greek-heatmap archive reads 'SPXW' rows, and detect-lottery-fires'
+ *     strike lookup, which has no expiry filter, never gets an 'SPX' fire.
  *   - SPY/QQQ: today (0DTE). Both have daily expirations.
  *
  * Per-ticker ATM window (the stored range AND the requested
