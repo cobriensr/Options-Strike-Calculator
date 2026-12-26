@@ -2,13 +2,13 @@
  * The review gate's locks, each one named pipe the OS holds, across every
  * worktree and session of this repo on the workstation:
  *
- * - the main lock (gatePipeName), which one gate whose plan is not small (and
- *   sync-deps) holds at a time. Spec:
+ * - the main lock (gatePipeName), which one gate that queued with a plan that
+ *   is not small (and sync-deps) holds at a time. Spec:
  *   docs/superpowers/specs/gate-lock-2026-11-21.md;
  * - the small lane beside it (lanePipeName), a one-slot lock that a small
  *   plan's gate holds instead of the main lock, so a gate of a few test files
- *   runs beside a full one and not behind it (sync-deps holds it too, with
- *   the main lock, while it replaces the shared install);
+ *   runs beside a gate on the main lock and not behind it (sync-deps holds it
+ *   too, with the main lock, while it replaces the shared install);
  * - a pipe per worktree (worktreePipeName, takeWorktreeLock), which a gate
  *   takes before it plans or queues for either of the other two: a second
  *   gate in that worktree is refused at once, never queued.

@@ -368,7 +368,9 @@ async function sync(root) {
   const lanePipe = lanePipeName(commonDir, root);
   // One holder on both pipes, with the cap the install runs under (runGate
   // below), so a gate waiting on either is told who holds it and how long
-  // that can last.
+  // that can last. On the main lock the hold also covers the sync's wait for
+  // the lane, before the install starts: every small gate queued ahead of it,
+  // each up to 5 min (SMALL_HOLD_CAP_MS).
   const holder = {
     worktree: `${root} (npm ci after a lockfile change)`,
     holdCapMin: HOLD_CAP_MS / 60_000,

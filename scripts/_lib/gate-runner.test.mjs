@@ -456,6 +456,8 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     ['negative', -1],
     ['NaN', Number.NaN],
     ['infinite', Number.POSITIVE_INFINITY],
+    // Node fires a longer timer after 1 ms, so the cap would kill at once.
+    ['past the longest timer Node keeps (2 ** 31 - 1 ms)', 2 ** 31],
     ['a string', String(HOLD_CAP_MS)],
   ])(
     'rejects a missing or bad holdCapMs before it spawns, and releases the lock: %s',

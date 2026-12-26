@@ -393,10 +393,11 @@ function runChain({
   onSpawn,
 }) {
   return new Promise((resolve, reject) => {
-    // The command is this repo's own `review:steps` script, run through the
-    // shell npm itself would use, exactly as `npm run` runs it. On Linux the
-    // chain leads a process group of its own, so the whole group can be
-    // signalled; the kill and the signal forwarding below match this.
+    // The command is the chain the caller gives (a plan's chain, or
+    // sync-deps' `--install` step), run through the shell the caller picks.
+    // On Linux the chain leads a process group of its own, so the whole
+    // group can be signalled; the kill and the signal forwarding below match
+    // this.
     // windowsHide: a gate started from a terminal already has a console, so
     // nothing changes there; one started from a detached process (the sync
     // after a push, scripts/sync-deps.mjs) has none, and a shell child would
@@ -484,15 +485,16 @@ function runChain({
  * required: HOLD_CAP_MS (75 min) for the main lock and for sync-deps,
  * SMALL_HOLD_CAP_MS (5 min) for the small lane. It is what keeps a hung chain
  * from holding every other session's gate for ever, so anything but a
- * positive finite number of ms rejects. The worst case of one hold is the cap
- * plus about 20 s: up to 10 s to read the process list (which feeds the cap
- * message and, on Windows, the kill), then the kill, which takes no time worth
- * counting (each process is stopped by a direct call), and the wait for the
- * chain's exit, up to 10 s (KILL_WAIT_MS). Even at the main lock's 75 min that
- * is well under the wait cap (120 min) a queued gate gives up at. A chain that
- * outlives the runner (a hard kill of the runner) is not stopped: that is the
- * known gap in the spec. `capHint` is what the cap line ends with, when the
- * caller has something to add to it.
+ * positive finite number of ms rejects, and so does one past the longest
+ * timer Node keeps (2 ** 31 - 1 ms), which would fire at once. The worst case
+ * of one hold is the cap plus about 20 s: up to 10 s to read the process list
+ * (which feeds the cap message and, on Windows, the kill), then the kill,
+ * which takes no time worth counting (each process is stopped by a direct
+ * call), and the wait for the chain's exit, up to 10 s (KILL_WAIT_MS). Even
+ * at the main lock's 75 min that is well under the wait cap (120 min) a
+ * queued gate gives up at. A chain that outlives the runner (a hard kill of
+ * the runner) is not stopped: that is the known gap in the spec. `capHint` is
+ * what the cap line ends with, when the caller has something to add to it.
  *
  * While the chain runs, SIGINT and SIGTERM do not end the runner. On Linux the
  * chain is a process group of its own, so the signal is forwarded to the group;
@@ -536,9 +538,16 @@ export async function runGate({
   try {
     // Inside the `try`, so a caller that passed no cap still gets its lock
     // back: a chain with no cap could hold it for ever, so none is started.
-    if (!Number.isFinite(holdCapMs) || holdCapMs <= 0) {
+    // Nor one with a cap past the longest timer Node keeps (2 ** 31 - 1 ms,
+    // about 24.8 days): Node fires a longer one after 1 ms, with a
+    // TimeoutOverflowWarning, so the chain would be killed at once.
+    if (
+      !Number.isFinite(holdCapMs) ||
+      holdCapMs <= 0 ||
+      holdCapMs > 2 ** 31 - 1
+    ) {
       throw new TypeError(
-        `runGate: holdCapMs must be a positive number of ms, not ${String(holdCapMs)}`,
+        `runGate: holdCapMs must be a positive number of ms, at most ${2 ** 31 - 1}, not ${String(holdCapMs)}`,
       );
     }
     return await runChain({
