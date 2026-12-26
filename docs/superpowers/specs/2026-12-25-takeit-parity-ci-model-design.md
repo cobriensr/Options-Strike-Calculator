@@ -2,6 +2,15 @@
 
 Status: approved by the owner 2026-12-25 ("Approve as written"), after two adversarial reviews (review 1: revise, ten findings; review 2: revise, nothing blocking, nine findings; all settled in this doc). Review 2's probe trained a model to this recipe and ran the real row picker on it: 82 rows, no coverage gaps, missing values sent left 593 times and right 592. Owner read on approval: every file under `ml/src/takeit/` is trade math (CLAUDE.md, "Owner reads").
 
+As built, 2026-12-25: both phases are on main, pushed `0c3ccbe2f..66b9f4694` at 21:07 CT. The owner approved Phase 1's diff of `generate_parity_fixture.py` ("Approve as is"), then Phase 2: `generate_ci_parity_model.py` and the one-line print fix (`→` to `->`) in `generate_parity_fixture.py`.
+
+- **Phase 1:** `generate_parity_fixture.py` builds a fixture from any bundle (`bundle_from_parts`, the new `generate_one`), checks that missing values go both ways, and checks its tree walk against XGBoost's own `pred_leaf` for every row and tree. The production fixture's bytes are unchanged (md5 `2c08d0ae6891a465d007de3bffde5e66`).
+- **Phase 2:** `ml/tests/fixtures/takeit_ci_model.json` (121,518 bytes) and `takeit_ci_parity_fixture.json` (82 rows) are committed. A rerun gives the same bytes. The rows reach 53 of the calibrator's 54 knots and 19 of its 26 risers. Three rows sit below the knot range and 4 above it. Missing values go left 969 times and right 1,235. Every line Phase 2 changes in `api/_lib/takeit-score.ts` is a comment.
+- **Acceptance item 3 changed, with the owner's yes:** 7 of the 8 mutations fail the CI-model block. The last, `Math.fround` dropped from `applyIsotonic`'s steps, moves a calibrated value by at most about 3e-7, under the 1e-5 tolerance, so no row check can see it. A bit-exact unit test in `api/__tests__/takeit-score.test.ts` catches it instead: 5 cases on two splines whose knots are not powers of two, with expected values from a numpy float32 oracle. 3 of the 5 fail under that mutation.
+- **Acceptance item 4:** CI run 51888201606 ran `takeit-score.parity.test.ts` in App Tests on Linux: 8 tests, 1 skipped (only the real-model block). The ML Quality Gate took 13 min 44 s.
+- **Two statements below turned out wrong:** `gate-plan.test.mjs` did need an edit, because it pins the `ml/requirements.txt` RULES row this spec extends. Phase 2 touched 15 files, not ten; the extra ones include `takeit-score.test.ts`, `gate-plan.test.mjs` and `ml/README.md`.
+- **Found on the way, left for the float-drift session:** `applyIsotonic` computes `(dx / range) * dy + y0`, and scipy's `interp1d`, which sklearn calls, computes `dy / range * dx + y0`. So a calibrated value can differ from sklearn's by a float32 ulp or two. Matching scipy's order is a change to trade math. If it's made, the unit test's 0.16 case flips on purpose.
+
 ## Goal
 
 Make `api/__tests__/takeit-score.parity.test.ts` check the TypeScript scorer against Python on every CI run and in every worktree. To do that, it gets a second model: a small one trained on random numbers and committed to git with its expected scores.
