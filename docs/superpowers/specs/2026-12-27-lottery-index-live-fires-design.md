@@ -308,7 +308,7 @@ No test touches R2 or Neon.
 
 ### Phase 4: owner decisions, no code unless chosen
 
-See "Open questions" 1–7. Phase 1 needs answers to 1, 3, 4, 6 and 7, and ships with their defaults if the owner takes them; Phase 3 waits on 2 and 5.
+See "Open questions" 1–7. The owner decided all seven on 2026-12-27, each on its default pick, so no code here.
 
 ## Data dependencies
 
@@ -362,30 +362,30 @@ Separately, live and Jan–Jun rows are built under different detector windows (
 
 ### The owner's to decide
 
-1. **Take-It on live index fires.**
+1. **Take-It on live index fires.** **Decided 2026-12-27: score as-is.**
    - Default: score them with the live bundle, as every other ticker is.
    - Alternative: leave `takeit_prob` NULL for SPXW and NDXP until a retrain that includes live index fires.
    - Why it's a question: two of SPXW's inputs come from the Jan–Jun backfilled rows, which were built under the wider detector window. Those are the bundle's `ticker_bucket_SPXW` and the live `prior_session_win_rate_same_ticker`.
-2. **How far back to rebuild.**
+2. **How far back to rebuild.** **Decided 2026-12-27: both from 06-11.**
    - Default: both tickers from 06-11 to the session before go-live.
    - Alternative: NDXP from the first day with NDX bars (late February), since NDXP has no history at all.
-3. **`lottery_ticker_stats` rows for SPXW and NDXP.**
+3. **`lottery_ticker_stats` rows for SPXW and NDXP.** **Decided 2026-12-27: none for now.**
    - Default: none, so they are never suppressed and get no inversion bonus.
    - Alternative: seed them in a follow-up refit.
-4. **NDXP on thin days.** `enrich-lottery-outcomes` leaves a fire unenriched as `tapeGap` when any 5-minute stretch after its entry has no prints for its ticker. That puts a Sentry warning out and marks the run `'error'`, retried on every run while the fire is in retention.
+4. **NDXP on thin days.** **Decided 2026-12-27: (a), NDXP ships with SPXW.** `enrich-lottery-outcomes` leaves a fire unenriched as `tapeGap` when any 5-minute stretch after its entry has no prints for its ticker. That puts a Sentry warning out and marks the run `'error'`, retried on every run while the fire is in retention.
    - Recon found such stretches for NDXP on 12-14 (19), 12-15 (8) and 12-16 (3), and none from 12-17 on. SPXW had none on any full day 12-14 to 12-23.
    - Options:
      - (a) ship NDXP with SPXW and accept a red run when it happens (default; the recent sessions are clean, and a red run is an honest gap flag);
      - (b) ship SPXW first and NDXP later;
      - (c) change the `tapeGap` rule for thin tickers first, which is its own change.
-5. **Phase 3's reach.** As written, the rebuilt rows feed Take-It's live prior win rate and its next training set, but not the lottery-weight refit, because their anchors are NULL.
+5. **Phase 3's reach.** **Decided 2026-12-27: (a), rebuild as written.** As written, the rebuilt rows feed Take-It's live prior win rate and its next training set, but not the lottery-weight refit, because their anchors are NULL.
    - Default (a): rebuild as written.
    - (b): also rebuild the anchor columns from the tape's trade code and `id`, so the 12-11 → go-live rows can reach the refit. This needs more script, and the anchor rule is an owner read of its own.
    - (c): skip Phase 3, and let live fires build the history.
-6. **Other tickers' inputs that count fires.** Once SPXW and NDXP fire, these move for other tickers: Take-It's `burst_storm_distinct_count` and `burst_storm_badge` on other lottery fires, SPY's and others' stored `cluster_bonus`, and Silent Boom's lottery co-fire features on SPXW alerts. See "What the live fires then go through". Phase 3's labeled rows change the same features in other tickers' 06-11 → go-live training rows.
+6. **Other tickers' inputs that count fires.** **Decided 2026-12-27: accept.** Once SPXW and NDXP fire, these move for other tickers: Take-It's `burst_storm_distinct_count` and `burst_storm_badge` on other lottery fires, SPY's and others' stored `cluster_bonus`, and Silent Boom's lottery co-fire features on SPXW alerts. See "What the live fires then go through". Phase 3's labeled rows change the same features in other tickers' 06-11 → go-live training rows.
    - Default: accept. These are what the features measure. Training already counts the Jan–Jun SPXW rows in them, so live moves closer to training.
    - Alternative: keep index fires out of these counts, which changes three featurizers and needs a retrain to stay consistent.
-7. **No age cap on the index price within a day.** This follows owner decision 4 of `2026-11-24-spx-candle-placeholder-repair.md` (2026-11-25), made for the Periscope lottery spot.
+7. **No age cap on the index price within a day.** **Decided 2026-12-27: same rule, no cap.** This follows owner decision 4 of `2026-11-24-spx-candle-placeholder-repair.md` (2026-11-25), made for the Periscope lottery spot.
    - Default: the same rule here. A lag is alarmed at 5 minutes per symbol, and fires keep being made on the latest same-day bar.
    - Alternative: a cap. It loses fires, not delays them, because a trigger keeps its full window for only about two runs.
    - The first draft of this spec had a 2-minute cap. The second review caught that it contradicted the decision.
