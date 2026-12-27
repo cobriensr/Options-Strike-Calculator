@@ -35,12 +35,30 @@ const asks = (name) => `push-window:${name}`;
 const SCAN_COMMAND =
   'f() { m="pre-push: the push scan could not be read from origin/main, push refused; run git fetch origin, then push again"; c="$(git --no-replace-objects rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" </dev/null)" && d="$(mktemp -d)" || { echo "$m" >&2; exit 1; }; if git --no-replace-objects cat-file blob "$c:.githooks/private-content-push.sh" </dev/null >"$d/private-content-push.sh"; then sh "$d/private-content-push.sh" --scan-commit "$c" "$@"; s=$?; else echo "$m" >&2; s=1; fi; rm "$d/private-content-push.sh"; rmdir "$d"; exit "$s"; }; f';
 const big = 'x'.repeat(1024 * 1024);
-// The hook's bash regexes read their character classes in the caller's locale. Pin the C locale so the table gives the
-// same answer from any shell (a mintty terminal often exports a UTF-8 LANG). The hook itself is left to the caller's
-// locale.
+// The hook pins the C locale itself, whatever its caller exports (a mintty terminal often exports a UTF-8 LANG). The
+// table runs it from the C locale, and the big cases run again from a UTF-8 locale (see `utf8Cases`): glibc's regex
+// search is quadratic in a UTF-8 locale, so a hook that read the caller's locale would run past its 30 s timeout on
+// the 1 MB `-c` case, and Claude Code lets the command through when a hook times out.
 const spawnEnv = { ...process.env, LC_ALL: 'C' };
+const utf8Env = { ...process.env, LC_ALL: 'C.UTF-8' };
+// The command of the 1 MB `-c` case (rule 2, a long run of spaces and backslashes where the key would be).
+const dashCCommand = `git -c ${' \\'.repeat(512 * 1024)}x push`;
+// Commands whose answer depends on how the hook reads a non-ASCII character. It reads bytes (the C locale), so every
+// byte of one is a non-word character and the option after it is an option. A UTF-8 reader would call the letter é a
+// word character and stay silent on the second.
+const nbspBeforeC = 'echo a -c core.hooksPath';
+const nonAsciiLetterBeforeC = 'echo café-c core.hooksPath';
+// The command that took 8.9 s on the CI runner: the payload names NIGHTLY, so that variable's patterns run and find
+// nothing, and it sets UW_STREAM after a long run of separators. `between` is the run: tab escapes, or the same number
+// of bytes of spaces.
+const namesOneSetsOther = (between) =>
+  `echo ${NIGHTLY};${between}${UW_STREAM}=1 git push`;
 // JSON.stringify writes a vertical tab as backslash + u000b (lower-case hex). Another serializer may write upper case.
 const upperHex = (text) => text.replaceAll('\\u000b', '\\u000B');
+// A rewrite that writes one JSON escape of the payload in another case (`from` and `to` are the escape's text).
+const upperEscape = (from, to) => (text) => text.replace(from, to);
+// A rewrite that writes the payload's `command` key in upper case.
+const upperCommandKey = (text) => text.replace('"command":', '"COMMAND":');
 // A rewrite that swaps the description field (the harness writes "test") and leaves the command alone.
 const withDescription = (text) => (payloadText) =>
   payloadText.replace(
@@ -168,6 +186,60 @@ function pushWindowCases(v) {
       'Bash',
       `export ${lower.replace(/^./, (c) => c.toUpperCase())}=1`,
       ask,
+    ],
+    // Every letter the patterns spell is case-blind, not only the name: Windows finds env.exe under any case, and the
+    // old patterns ran under nocasematch, so `EXPORT`, the `command` key and the escapes folded too. The upper-case
+    // escapes below are accepted false prompts, kept so that no answer changes: JSON never writes them, but a path
+    // such as C:\Nightly puts backslash + N in a command.
+    [tag('ask: env in upper case'), 'Bash', `ENV ${v}=1 git push`, ask],
+    [tag('ask: export in upper case'), 'Bash', `EXPORT ${v}`, ask],
+    [
+      tag('ask: export with no value, name in lower case'),
+      'Bash',
+      `export ${lower}`,
+      ask,
+    ],
+    [
+      tag('ask: the command key in upper case'),
+      'Bash',
+      `${v}=1 git push`,
+      ask,
+      upperCommandKey,
+    ],
+    [
+      tag('ask: backslash + upper-case N starts a command (false prompt)'),
+      'Bash',
+      `a\\N${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: backslash + upper-case R starts a command (false prompt)'),
+      'Bash',
+      `a\\R${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a tab escape with an upper-case T is whitespace'),
+      'Bash',
+      `a;\t${v}=1 git push`,
+      ask,
+      upperEscape('\\t', '\\T'),
+    ],
+    [
+      tag('ask: a form feed escape with an upper-case F is whitespace'),
+      'PowerShell',
+      `a;\f${v}=1 git push`,
+      ask,
+      upperEscape('\\f', '\\F'),
+    ],
+    [
+      tag(
+        'ask: a vertical tab escape with an upper-case U and hex is whitespace',
+      ),
+      'PowerShell',
+      `a;\v${v}=1 git push`,
+      ask,
+      upperEscape('\\u000b', '\\U000B'),
     ],
     [tag('ask: quoted value'), 'Bash', `${v}="1" git push`, ask],
     [tag('ask: empty value'), 'Bash', `${v}= git push`, ask],
@@ -392,11 +464,11 @@ function pushWindowCases(v) {
 }
 
 // Rule 3 on a large payload, for one variable (the patterns are the same for both, so one is enough). The hook
-// must stay fast whatever shape the payload has: the matcher is linear (about 15 microseconds a word on a
-// development machine), so each case is about 250 KB and takes about 1 s there. A CI runner is several times
-// slower (before the hook skipped the patterns of a variable the payload does not name, one case took 8.9 s on
-// it), which the 5 s limit has to cover. The name in each case makes the hook run that variable's patterns, and
-// only those; a payload without a name leaves at once.
+// must stay fast whatever shape the payload has: it is linear in the payload, so each case is about 250 KB and
+// takes about 1 s on a development machine under Git Bash, and about 0.1 s on Linux. A CI runner is several times
+// slower than the first (one case took 8.9 s on it while the hook was quadratic on tab escapes: see the same-size
+// comparison further down), which the 5 s limit has to cover. The name in each case makes the hook run that
+// variable's patterns, and only those; a payload without a name leaves at once.
 function pushWindowSizeCases(v) {
   const ask = asks(v);
   return [
@@ -949,6 +1021,30 @@ const cases = [
     'override',
   ],
   [
+    'GIT_CONFIG_PARAMETERS in lower case',
+    'Bash',
+    `git_config_parameters="'core.hookspath=/x'" git push`,
+    'override',
+  ],
+  [
+    'GIT_CONFIG_KEY_<n> in lower case',
+    'Bash',
+    'export git_config_key_0=core.hooksPath',
+    'override',
+  ],
+  [
+    'GIT_CONFIG_VALUE_<n> in mixed case',
+    'Bash',
+    'Git_Config_Value_3=/x git push',
+    'override',
+  ],
+  [
+    'GIT_CONFIG_NOSYSTEM in lower case',
+    'Bash',
+    'git_config_nosystem=1 git status',
+    'silent',
+  ],
+  [
     'GIT_CONFIG_PARAMETERS in mixed case, PowerShell',
     'PowerShell',
     "$env:Git_Config_Parameters = 'x'",
@@ -1033,6 +1129,18 @@ const cases = [
   ],
   ['-C with a folder named hook.d', 'Bash', 'git -C hook.d status', 'silent'],
   ['a word that ends in -c', 'Bash', 'echo build-c hook.x', 'silent'],
+  [
+    'a no-break space before -c is a separator',
+    'Bash',
+    nbspBeforeC,
+    'override',
+  ],
+  [
+    'a non-ASCII letter before -c is a separator (accepted false positive)',
+    'Bash',
+    nonAsciiLetterBeforeC,
+    'override',
+  ],
   [
     '-c on another program',
     'Bash',
@@ -1233,12 +1341,7 @@ const cases = [
     `cat <<'EOF' > notes.txt\n${big}\nEOF`,
     'silent',
   ],
-  [
-    '1 MB of spaces and backslashes after -c',
-    'Bash',
-    `git -c ${' \\'.repeat(512 * 1024)}x push`,
-    'silent',
-  ],
+  ['1 MB of spaces and backslashes after -c', 'Bash', dashCCommand, 'silent'],
   [
     '1 MB heredoc that ends in an override',
     'Bash',
@@ -1269,12 +1372,12 @@ function payload(tool, command) {
   return JSON.stringify(p);
 }
 
-function decide(hookPath, input) {
+function decide(hookPath, input, env = spawnEnv) {
   const r = spawnSync('bash', [hookPath], {
     input,
     encoding: 'utf8',
     timeout: 30_000,
-    env: spawnEnv,
+    env,
   });
   if (r.status !== 0) return `exit ${r.status}`;
   if (r.stderr.trim()) return 'stderr';
@@ -1311,13 +1414,19 @@ function decide(hookPath, input) {
 }
 
 let failed = 0;
+let checks = 0;
 const check = (name, want, got) => {
   const ok = got === want;
+  checks++;
   if (!ok) failed++;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}: want ${want}, got ${got}`);
 };
 
-for (const [name, tool, command, want, rewrite] of cases) {
+function runCase(
+  [name, tool, command, want, rewrite],
+  suffix = '',
+  env = spawnEnv,
+) {
   const started = Date.now();
   let input = payload(tool, command);
   if (rewrite) {
@@ -1330,15 +1439,95 @@ for (const [name, tool, command, want, rewrite] of cases) {
     }
     input = rewritten;
   }
-  check(name, want, decide(hook, input));
+  check(`${name}${suffix}`, want, decide(hook, input, env));
   const took = Date.now() - started;
   if (took > 5000) {
     failed++;
     console.log(
-      `FAIL ${name}: took ${took} ms, the hook must stay fast on a large payload`,
+      `FAIL ${name}${suffix}: took ${took} ms, the hook must stay fast on a large payload`,
     );
   }
 }
+
+for (const c of cases) runCase(c);
+
+// The cases that depend on the locale, again, from a caller that exports a UTF-8 one: two small ones whose answer a
+// UTF-8 reader would change, and the big ones. The hook sets the C locale itself before it reads anything, so it must
+// give the same answer in the same time. glibc's regex search is slow at every start position in a UTF-8 locale (the
+// 1 MB `-c` case took 59 s in the ubuntu:26.04 container before the hook pinned its locale, which is past the hook's
+// 30 s timeout, and the 250 KB tab case 1.4 s against 0.3 s in the C locale), and bash reads the locale from the
+// variable the moment the script assigns it.
+const utf8Cases = [
+  // Small: the answers a UTF-8 reader would change.
+  ['a no-break space before -c', 'Bash', nbspBeforeC, 'override'],
+  ['a non-ASCII letter before -c', 'Bash', nonAsciiLetterBeforeC, 'override'],
+  ['1 MB of spaces and backslashes after -c', 'Bash', dashCCommand, 'silent'],
+  [
+    '1 MB heredoc that ends in an override',
+    'Bash',
+    `cat <<'EOF' > notes.txt\n${big}\nEOF\ngit -c core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    '250 KB of tabs after ;, then it',
+    'Bash',
+    `echo hi;${'\t'.repeat(128 * 1024)}${UW_STREAM}=1 git push`,
+    asks(UW_STREAM),
+  ],
+  [
+    '250 KB of tabs, names one variable and sets the other',
+    'Bash',
+    namesOneSetsOther('\t'.repeat(128 * 1024)),
+    asks(UW_STREAM),
+  ],
+];
+for (const c of utf8Cases) runCase(c, ' [UTF-8 caller]', utf8Env);
+
+// The same-size comparison. Both payloads name one variable (NIGHTLY, whose patterns find nothing) and set the other
+// after a long run of separators: JSON tab escapes in one, spaces of the same size in the other. A linear matcher does
+// the same work on both. glibc's regex search made the tabs quadratic whenever the patterns ran under nocasematch (in
+// the ubuntu:26.04 container 1.0 s against 0.13 s at 512 KB, and the CI runner needed 8.9 s for 250 KB), and a
+// time limit can't pin that on a quick machine, so this compares the two: the tabs may take at most twice as long as
+// the spaces, plus 100 ms. Each is timed up to three times and the fastest counts, since noise only adds time; the
+// spaces run all three, the tabs stop once one is within the limit.
+const tabRun = 256 * 1024;
+const tabsInput = payload('Bash', namesOneSetsOther('\t'.repeat(tabRun)));
+const spacesInput = payload('Bash', namesOneSetsOther(' '.repeat(2 * tabRun)));
+check(
+  'the tabs and spaces payloads are the same size',
+  spacesInput.length,
+  tabsInput.length,
+);
+const timed = (input) => {
+  const started = performance.now();
+  const got = decide(hook, input);
+  return { ms: performance.now() - started, got };
+};
+const answers = [];
+let spacesMs = Infinity;
+for (let i = 0; i < 3; i++) {
+  const run = timed(spacesInput);
+  spacesMs = Math.min(spacesMs, run.ms);
+  answers.push(run.got);
+}
+const tabsLimitMs = 2 * spacesMs + 100;
+let tabsMs = Infinity;
+for (let i = 0; i < 3 && tabsMs > tabsLimitMs; i++) {
+  const run = timed(tabsInput);
+  tabsMs = Math.min(tabsMs, run.ms);
+  answers.push(run.got);
+}
+check(
+  'same-size comparison: every run asks about the variable it sets',
+  true,
+  answers.every((got) => got === asks(UW_STREAM)),
+);
+checks++;
+const tabsInTime = tabsMs <= tabsLimitMs;
+if (!tabsInTime) failed++;
+console.log(
+  `${tabsInTime ? 'ok  ' : 'FAIL'} same-size comparison: ${tabRun / 1024}K tab escapes took ${Math.round(tabsMs)} ms, the same size in spaces ${Math.round(spacesMs)} ms, limit ${Math.round(tabsLimitMs)} ms (twice the spaces plus 100)`,
+);
 
 // Rule 1's reason text is kept byte for byte: the guard's callers and the owner's habits read it.
 const r1 = spawnSync('bash', [hook], {
@@ -1379,9 +1568,15 @@ for (const v of OVERRIDE_VARS) {
 // does not name the other does not pay for the other's scan: on 250 KB of tabs the CI runner spent most of 8.9 s in
 // the other variable's patterns. A timing check can't pin that on a quick machine, so this reads `bash -x`, which
 // prints every `[[ =~ ]]` the hook runs: the payload, then ` =~ `, then the pattern, and a variable's patterns hold
-// its name. Two payload forms: one that sets the variable, and one that only names it. The hook checks NIGHTLY first
-// and leaves at once when it finds that one set, so only the UW_STREAM setter and the two names-only payloads (where
-// NIGHTLY's scan runs and finds nothing, then UW_STREAM's would) can tell a hook that skips from one that does not.
+// its name, each letter spelled as a bracket pair ([nN]) so that no pattern needs nocasematch; `unspell` turns the
+// pairs back into letters. Two payload forms: one that sets the variable, and one that only names it. The hook checks
+// NIGHTLY first and leaves at once when it finds that one set, so only the UW_STREAM setter and the two names-only
+// payloads (where NIGHTLY's scan runs and finds nothing, then UW_STREAM's would) can tell a hook that skips from one
+// that does not.
+const unspell = (pattern) =>
+  pattern.replace(/\[([A-Za-z])([A-Za-z])\]/g, (pair, a, b) =>
+    a !== b && a.toLowerCase() === b.toLowerCase() ? a.toUpperCase() : pair,
+  );
 for (const [own, other] of [
   [NIGHTLY, UW_STREAM],
   [UW_STREAM, NIGHTLY],
@@ -1398,7 +1593,7 @@ for (const [own, other] of [
     const patterns = trace
       .split('\n')
       .filter((line) => line.includes(' =~ '))
-      .map((line) => line.slice(line.indexOf(' =~ ')));
+      .map((line) => unspell(line.slice(line.indexOf(' =~ '))));
     check(
       `rule 3 runs ${own}'s patterns on a payload that ${form} ${own}`,
       true,
@@ -1423,7 +1618,5 @@ check(
   decide(hook, JSON.stringify({ tool_name: 'Bash', tool_input: {} })),
 );
 
-// Per variable: the reason check, then runs-own and skips-other for each of the two payload forms.
-const total = cases.length + 3 + 5 * OVERRIDE_VARS.length;
-console.log(failed ? `${failed} of ${total} failed` : `all ${total} passed`);
+console.log(failed ? `${failed} of ${checks} failed` : `all ${checks} passed`);
 process.exit(failed ? 1 : 0);

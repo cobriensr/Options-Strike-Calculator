@@ -51,10 +51,11 @@
 #     + n, t, r and f; a vertical tab as backslash + u000b (JSON.stringify writes
 #     lower-case hex, and the pattern takes either case). Exactly what is
 #     accepted:
-#       before the option: the start of the text; any character that is not a
-#         letter, digit, underscore or hyphen (a space, a quote, `;`, `(`, a
-#         multibyte character such as a no-break space); or one of the escapes
-#         above, so the option may start a line, after a backslash-newline, a
+#       before the option: the start of the text; any character that is not an
+#         ASCII letter, digit, underscore or hyphen (a space, a quote, `;`, `(`,
+#         and, because the hook reads bytes in the C locale, any multibyte
+#         character: a no-break space, but also a letter such as é); or one of the
+#         escapes above, so the option may start a line, after a backslash-newline, a
 #         CRLF or a PowerShell backtick-newline, and PowerShell's form feed and
 #         vertical tab (both count as whitespace there) work as separators.
 #       between the option and the key: one or more of a space (or a raw tab,
@@ -102,7 +103,13 @@
 # payload, and its patterns ignore case, because Windows environment names do (in
 # Git Bash a lower-case assignment keeps its lower-case key, but node's
 # process.env lookup ignores case on Windows, so the guard finds it under the
-# upper-case name; rule 2 matches GIT_CONFIG_* the same way).
+# upper-case name; rule 2 matches GIT_CONFIG_* the same way). They do it with
+# bracket pairs, `[nN]` for n (see `spell` below), not with `shopt -s nocasematch`:
+# the hook never turns that option on. Under it bash compiles every regex with
+# REG_ICASE, and glibc's search is then quadratic on rule 3's LEAD and SP pieces
+# over a long run of tab escapes (ubuntu:26.04 container: a payload that names one
+# variable and sets the other after 256K tab escapes took 1.0 s, against 0.13 s for
+# the same bytes in spaces; on the CI runner 250 KB of tab escapes took 8.9 s).
 # What counts as setting the variable:
 #   - an assignment `VAR=` at the start of the command, or right after `;`, `&`
 #     (so `&&` and a background `&`), `|` (so `||`) or a newline, with any
@@ -133,6 +140,19 @@
 # "Deny" = exit 0 with a static PreToolUse permissionDecision "deny" JSON on stdout;
 # "Ask" = the same with "ask".
 
+# The C locale, for the whole hook, set before the input is read. A bash regex test (`[[ =~ ]]`) hands the
+# pattern and the text to the C library, which reads them in the locale bash has at that moment, and bash takes
+# that from this assignment (it needs no `export`: nothing the hook starts reads a locale). glibc's regex search
+# is slow at every start position in a UTF-8 locale: on the 1 MB `-c` case of rule 2 (a long run of spaces and
+# backslashes after `-c`) it took 59 s in an ubuntu:26.04 container (bash 5.3.9, glibc 2.43) under C.UTF-8 and
+# 0.14 s under C, and the hook's timeout is 30 s, after which Claude Code lets the command through. With the
+# locale pinned, the hook gives the same answers at the same speed whatever its caller exports (a mintty
+# terminal often exports a UTF-8 LANG). The patterns below read bytes, so a character outside ASCII counts as
+# non-word characters, not as a letter: `é-c core.hooksPath` is denied. That is a false positive on a word that
+# ends in a non-ASCII letter and is followed by `-c` and a key; it is accepted like rule 2's other false
+# positives.
+LC_ALL=C
+
 INPUT=$(cat)
 
 # Rule 1.
@@ -140,6 +160,20 @@ if [[ "$INPUT" == *--no-verify* ]]; then
   printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no-verify-guard: --no-verify skips the commit gate (.githooks/pre-commit), and Claude may not skip it. Run `npm run review`, then commit normally. If the owner wants an unreviewed commit, they make it from their own terminal, which is not gated. If this command only mentions the flag (a message or a search), reword it without the literal flag."}}'
   exit 0
 fi
+
+# spell NAME TEXT sets the variable NAME to TEXT with every ASCII letter written as a bracket pair, so
+# `GIT_` becomes `[gG][iI][tT]_`, and a pattern built from it ignores case on its own. TEXT may hold other
+# characters and regex syntax (`(`, `|`, `[0-9]`, `\.`), which pass through, but no escape or class that
+# holds a letter (`\n`, `[[:alpha:]]`): those would be spelled too. It also builds the glob of the fast
+# exit below, where `[nN]` is a glob bracket. NAME is not one of spell's own locals (text, out, c, i).
+spell() {
+  local text=$2 out='' c i
+  for ((i = 0; i < ${#text}; i++)); do
+    c=${text:i:1}
+    if [[ $c == [[:alpha:]] ]]; then out+="[${c,,}${c^^}]"; else out+=$c; fi
+  done
+  printf -v "$1" '%s' "$out"
+}
 
 # Rule 2. The patterns are POSIX ERE for `[[ =~ ]]`, put together from pieces:
 #   BEFORE  the option starts a word: the start of the text, a character that is
@@ -151,8 +185,9 @@ fi
 #           and ANSI-C or locale quoting adds a dollar sign ($'...' or $"...")
 #   S       what separates an option from its value: whitespace, a comma, a
 #           PowerShell backtick, two backslashes, or those escapes (see the header)
-#   KEY     core.hooksPath or hook.<...>; the letters are bracket pairs because
-#           key names ignore case but -c does not, so nocasematch is not used here
+#   KEY     core.hooksPath or hook.<...>; key names ignore case but -c does not, so
+#           KEY spells its letters as bracket pairs and the pattern as a whole is
+#           left case-sensitive
 override_denied() {
   printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no-verify-guard: this command overrides the hook configuration of git for one run (the -c or --config-env option naming core.hooksPath or a hook.* key, or the GIT_CONFIG_* environment variables). That switches off the commit gate (.githooks/pre-commit) or the push scan, and Claude may not switch them off. Run the command without the override. To read the setting or set it for good, use `git config` (setup: scripts/README.md, Push scan setup). If the owner wants a push without the scan, they make it from their own terminal, which is not gated. If this command only mentions the override (a message or a search), reword it without the literal option."}}'
   exit 0
@@ -161,16 +196,15 @@ override_denied() {
 BEFORE='(^|[^[:alnum:]_-]|\\[nrtf]|\\u000[bB])'
 Q="[\\\"'\$]*"
 S='([[:space:],`]|\\\\|\\[nrtf]|\\u000[bB])+'
-KEY='([cC][oO][rR][eE]\.[hH][oO][oO][kK][sS][pP][aA][tT][hH]|[hH][oO][oO][kK]\.)'
+spell KEY '(core\.hooksPath|hook\.)'
 RE_C="${BEFORE}-c${Q}${S}${Q}${KEY}"
 RE_CONFIG_ENV="${BEFORE}--config-env${Q}(=|${S})${Q}${KEY}"
 if [[ "$INPUT" =~ $RE_C ]] || [[ "$INPUT" =~ $RE_CONFIG_ENV ]]; then
   override_denied
 fi
 
-# The environment names ignore case on Windows, so match them that way.
-RE_ENV='GIT_CONFIG_(PARAMETERS|COUNT|KEY_[0-9]|VALUE_[0-9])'
-shopt -s nocasematch
+# The environment names ignore case on Windows, so spell them that way.
+spell RE_ENV 'GIT_CONFIG_(PARAMETERS|COUNT|KEY_[0-9]|VALUE_[0-9])'
 if [[ "$INPUT" =~ $RE_ENV ]]; then
   override_denied
 fi
@@ -180,13 +214,18 @@ fi
 ASK_NIGHTLY='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"no-verify-guard: this command sets NIGHTLY_PUSH_WINDOW_OK, which skips the nightly push-window guard (.githooks/pre-push). Claude may set it only with the owner'\''s go for this one push, and a go to push is not a go to skip the guard. Approve only if you mean to skip the guard for this push. If this command only names the variable, put the name mid-line: a name that starts a command or a line counts as setting it."}}'
 ASK_UW_STREAM='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"no-verify-guard: this command sets UW_STREAM_PUSH_WINDOW_OK, which skips the uw-stream push-window guard (.githooks/pre-push). Claude may set it only with the owner'\''s go for this one push, and a go to push is not a go to skip the guard. Approve only if you mean to skip the guard for this push. If this command only names the variable, put the name mid-line: a name that starts a command or a line counts as setting it."}}'
 
-# Fast exit: a payload that holds neither name never meets the patterns below.
-# nocasematch (above, for rule 2) is set again so this rule does not depend on it.
-shopt -s nocasematch
-[[ "$INPUT" == *_PUSH_WINDOW_OK* ]] || exit 0
+# Fast exit: a payload that holds neither name never meets the patterns below. The glob
+# is spelled like the patterns, so it ignores case without nocasematch.
+spell PUSH_OK '_PUSH_WINDOW_OK'
+[[ "$INPUT" == *${PUSH_OK}* ]] || exit 0
 
 # The patterns are POSIX ERE for `[[ =~ ]]`, put together from pieces. Backslashes
 # are literal in the single-quoted values, so `\\` is one backslash for the regex.
+# Every letter in LEAD, SP and PRE is spelled as a bracket pair (`spell`, and by hand
+# for the JSON escape letters), so the patterns match exactly what they matched under
+# nocasematch: the `command` key and the escape letters too. JSON writes those in
+# lower case, but a path such as C:\Nightly puts backslash + N in a command, and the
+# tests pin both.
 #   LEAD  where a command starts: right after `"command":"`, after `;`, `&` or `|`,
 #         or after the JSON escape of a newline or CR (backslash + n or r)
 #   SP    whitespace: a space or raw tab, or the JSON escapes of a tab, form feed
@@ -198,36 +237,40 @@ shopt -s nocasematch
 #   PRE   what may stand between the command start and the variable: any number of
 #         assignment words, `env` and `export`, each followed by whitespace
 #   END   the end of a name: not a name character, or the end of the text
-# The matcher is linear in the payload, whatever the shape (probed with long runs
-# of assignment, env and export words, of lines that are assignments, of
-# separators and of whitespace: about 15 microseconds a word on a development
-# machine; a CI runner is several times slower). Only a payload that holds one of the
+# The matcher is linear in the payload, whatever the shape. Measured in an
+# ubuntu:26.04 container (bash 5.3.9, glibc 2.43, one CPU), under the C locale: a
+# payload that names one variable and sets the other after 256K tab escapes (512 KB)
+# takes 0.12 s, as long as the same bytes in spaces take (0.13 s); 128K tab escapes
+# take 0.07 s under C.UTF-8 too, and 1.5 MB of `-c` junk 0.14 s under either. Under
+# Git Bash on a development machine the 512 KB payloads take 2.4 s, tabs or spaces.
+# Probed with long runs of assignment, env and export words, of lines that are
+# assignments, of separators and of whitespace. Only a payload that holds one of the
 # names pays for it, and only for the patterns of the names it holds: sets_override
 # leaves at once for a variable whose name is not in the payload, so a payload that
 # sets one variable and does not name the other does not also pay for the other's
-# scan (250 KB of tabs after a `;` took 8.9 s on the runner before that check).
-LEAD='("command"[[:space:]]*:[[:space:]]*"|[;&|]|\\[nr])'
-SP='([[:space:]]|\\[tf]|\\u000[bB])'
+# scan.
+spell COMMAND command
+spell ENV env
+spell EXPORT export
+LEAD='("'"${COMMAND}"'"[[:space:]]*:[[:space:]]*"|[;&|]|\\[nNrR])'
+SP='([[:space:]]|\\[tTfF]|\\[uU]000[bB])'
 WORD='[[:alnum:]_]+=([^[:space:]\\]|\\["\\])*'
-PRE="((${WORD}|env|export)${SP}+)*"
+PRE="((${WORD}|${ENV}|${EXPORT})${SP}+)*"
 END='([^[:alnum:]_]|$)'
 
 # True when the payload sets the variable named in $1: an assignment, `export NAME`
 # with no value, or PowerShell `$env:NAME =` (also `${env:NAME} =`).
 sets_override() {
-  local re
+  local re name
+  spell name "$1"
   # Each pattern below holds the name, so a payload without it cannot match; skip the
-  # scans. nocasematch (set above) folds ASCII case here as it does in the patterns.
-  # In a UTF-8 locale the regexes also fold U+017F (long s) to s and U+0131 (dotless i)
-  # to i, which this test and the fast exit above it (the _PUSH_WINDOW_OK check) do not.
-  # No such spelling can name the real variable: bash cannot assign a non-ASCII name,
-  # and Node's process.env does not see one on Windows.
-  [[ "$INPUT" == *"$1"* ]] || return 1
-  re="${LEAD}${SP}*${PRE}$1="
+  # scans. The unquoted ${name} is a glob on purpose: it holds the bracket pairs.
+  [[ "$INPUT" == *${name}* ]] || return 1
+  re="${LEAD}${SP}*${PRE}${name}="
   [[ "$INPUT" =~ $re ]] && return 0
-  re="${LEAD}${SP}*${PRE}export${SP}+$1${END}"
+  re="${LEAD}${SP}*${PRE}${EXPORT}${SP}+${name}${END}"
   [[ "$INPUT" =~ $re ]] && return 0
-  re="[\$][{]?env:$1[}]?${SP}*="
+  re="[\$][{]?${ENV}:${name}[}]?${SP}*="
   [[ "$INPUT" =~ $re ]]
 }
 

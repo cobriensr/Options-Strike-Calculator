@@ -51,7 +51,7 @@ node .claude/hooks/tests/spec-review-reminder.test.mjs
 node .claude/hooks/tests/no-verify-guard.test.mjs
 ```
 
-When everything passes, a `node --test` command prints a summary with `fail 0` and exits 0. A plain script prints `all <N> passed` and exits 0; on a failure it prints a `FAIL` line per case, then `<n> of <N> failed`, and exits 1. On a quiet machine the combined hook command takes a couple of minutes, and `spec-review-gate.test.mjs` and `no-verify-guard.test.mjs` about half a minute each.
+When everything passes, a `node --test` command prints a summary with `fail 0` and exits 0. A plain script prints `all <N> passed` and exits 0; on a failure it prints a `FAIL` line per case, then `<n> of <N> failed`, and exits 1. On a quiet machine the combined hook command takes a couple of minutes, `spec-review-gate.test.mjs` about half a minute and `no-verify-guard.test.mjs` about a minute under Git Bash.
 
 In a worktree the weekly-review run has one failure and a set of skips, and both are expected:
 
