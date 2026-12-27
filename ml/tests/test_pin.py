@@ -3334,7 +3334,7 @@ class TestTheDaySetIsReadBeforeTheClose:
     ):
         """The 0-10 and 10-20 pt bands were green and orange, the HIGH and
         MEDIUM point colors, so a dot inside the band of its own color was hard
-        to see. Now both are gray, the nearer one darker."""
+        to see. Now both are gray, the nearer one brighter."""
         bands: list[tuple] = []
         points: list[dict] = []
         for name, sink in (("axhspan", bands), ("scatter", points)):

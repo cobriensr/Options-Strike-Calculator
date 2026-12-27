@@ -2106,7 +2106,7 @@ describe('plot-analysis-prompts.ts', () => {
         plot: 'pin_settlement',
         tag: 'analysis_guidance',
         old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
-        next: "what fraction of points fall within the darker gray +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
+        next: "what fraction of points fall within the brighter gray +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
       },
       {
         clause:
@@ -3048,7 +3048,7 @@ def main() -> None:
     // 2026-12-27: Plot 1 drew its 0-10 pt band in green and its 10-20 pt band
     // in orange, the HIGH and MEDIUM point colors, so a dot inside the band of
     // its own color was hard to see. Both bands are now gray (the 0-10 pt one
-    // darker) and the points keep their tier colors. The excerpt, the
+    // brighter) and the points keep their tier colors. The excerpt, the
     // description and guidance item (1) say so in the code's words.
     const BAND_CALL =
       /ax\.axhspan\(\s*(\d+),\s*(\d+),\s*color=(?:COLORS\[")?(\w+)(?:"\])?,\s*alpha=([\d.]+)/g;
@@ -3097,14 +3097,18 @@ def main() -> None:
       expect(bandsIn(excerpt)).toEqual(bandsIn(plot1Code()));
     });
 
-    it('the pin_settlement description calls the two bands gray, the darker one 0-10 pts, and no longer calls either green or orange', () => {
+    // The gray is a light one (COLORS["gray"], #95a5a6) over the dark axes
+    // face, so the higher alpha makes the 0-10 pt band the brighter of the two
+    // on the rendered chart. "Darker" and "lighter" read the other way.
+    it('the pin_settlement description calls the two bands gray, the brighter one 0-10 pts, and no longer calls either green or orange', () => {
       const description = tagText(
         plotBlock('pin_settlement'),
         'feature_context',
       );
 
+      expect(description).not.toMatch(/darker|lighter/i);
       expect(description).toContain(
-        'A darker gray band (0-10 pts) and a lighter gray band (10-20 pts) show target zones.',
+        'A brighter gray band (0-10 pts) and a fainter gray band (10-20 pts) show target zones.',
       );
       expect(description).toContain('gray band');
       expect(description).not.toMatch(/green band/i);
@@ -3115,11 +3119,12 @@ def main() -> None:
       }
     });
 
-    it('pin_settlement guidance item (1) asks for the fraction within the darker gray +/-10 pt band', () => {
+    it('pin_settlement guidance item (1) asks for the fraction within the brighter gray +/-10 pt band', () => {
       const g = guidance('pin_settlement');
 
+      expect(g).not.toMatch(/darker|lighter/i);
       expect(g).toContain(
-        '(1) what fraction of points fall within the darker gray +/-10 pt band;',
+        '(1) what fraction of points fall within the brighter gray +/-10 pt band;',
       );
       expect(g).not.toMatch(/green \+\/-10/);
     });
