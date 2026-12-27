@@ -2827,7 +2827,7 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> list[str]
             error = prox_pred - settlement
 
             # Determine confidence tier from centroid disagreement
-            conf = "MEDIUM"  # default when no 1DTE snapshot before the close
+            conf = "MEDIUM"  # default when no usable 1DTE snapshot before the close
             if date in dates_1 and len(df_1dte) > 0:
                 snap_1 = _snapshot_before_close(df_1dte[df_1dte["date"] == date])
                 if snap_1 is not None:
@@ -2875,9 +2875,9 @@ def generate_plots(df: pd.DataFrame, strike_data: StrikeDataByMode) -> list[str]
                 linewidths=0.3,
             )
 
-        # Reference bands
-        ax.axhspan(0, 10, color=COLORS["green"], alpha=0.08, label="Within +/-10 pts")
-        ax.axhspan(10, 20, color=COLORS["orange"], alpha=0.06, label="Within +/-20 pts")
+        # Reference bands, in gray so that no point sits in a band of its own color
+        ax.axhspan(0, 10, color=COLORS["gray"], alpha=0.16, label="Within +/-10 pts")
+        ax.axhspan(10, 20, color=COLORS["gray"], alpha=0.07, label="Within +/-20 pts")
 
         ax.axvline(0, color="#666", linewidth=0.8, linestyle="--")
 

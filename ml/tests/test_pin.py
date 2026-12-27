@@ -3329,6 +3329,33 @@ class TestTheDaySetIsReadBeforeTheClose:
         assert sorted(errors["MEDIUM"]) == pytest.approx([10.0, 10.0, 10.0, 20.0])
         assert "LOW" not in errors
 
+    def test_plot_1_draws_both_reference_bands_in_gray_not_in_a_tier_color(
+        self, strike_data, drawn, monkeypatch
+    ):
+        """The 0-10 and 10-20 pt bands were green and orange, the HIGH and
+        MEDIUM point colors, so a dot inside the band of its own color was hard
+        to see. Now both are gray, the nearer one darker."""
+        bands: list[tuple] = []
+        points: list[dict] = []
+        for name, sink in (("axhspan", bands), ("scatter", points)):
+            original = getattr(Axes, name)
+
+            def record(self, *args, _name=name, _sink=sink, _original=original, **kw):
+                _sink.append((args, kw) if _name == "axhspan" else kw)
+                return _original(self, *args, **kw)
+
+            monkeypatch.setattr(Axes, name, record)
+
+        generate_plots(strike_data.get("0dte").rows, strike_data)
+
+        gray = "#95a5a6"
+        assert [(args, kw["color"], kw["alpha"]) for args, kw in bands] == [
+            ((0, 10), gray, 0.16),
+            ((10, 20), gray, 0.07),
+        ]
+        # The points keep their tier colors: HIGH green, MEDIUM orange (no LOW day).
+        assert {kw["c"] for kw in points} == {"#2ecc71", "#f39c12"}
+
     def test_plot_2_labels_each_checkpoint_with_its_day_count(self, monkeypatch, drawn):
         """Each checkpoint has its own days, and a day with only a 3:10 PM CT
         snapshot (backfilled, priced at the close) is in none of them."""

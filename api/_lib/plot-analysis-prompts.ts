@@ -182,15 +182,32 @@ VOL_SURFACE_FEATURES (the SAME day's vol surface, read after the close, so no ML
 // (task 15 of the morning-features plan, 2026-12-04), the 10:00 CT features
 // (tasks 9 to 11, 2026-12-02) and the options-volume sync (phase 3a/3b,
 // 2026-11-26):
+//   - the pin_settlement chart draws its two reference bands in gray, the 0-10
+//     pt one darker (2026-12-27): they were green and orange, the HIGH and
+//     MEDIUM point colors, so a dot inside the band of its own color was hard to
+//     see. The two axhspan lines in SRC_PIN_SETTLEMENT carry the same colors and
+//     alphas as Plot 1 in pin_analysis.py (color=gray, alpha=0.16 and 0.07), and
+//     the description and item (1) call them the darker and the lighter gray
+//     band. Item (4) ends with one sentence: a tier with no points, such as no
+//     LOW day, only means that no day met its rule, so the write-up is not to
+//     call for an investigation of it (the 12-26 write-up said the missing LOW
+//     days warranted a pipeline investigation; a day is LOW only when the two
+//     centroids are more than 20 pts apart). The MEDIUM default reads "no
+//     usable 1DTE snapshot" everywhere (the description, the excerpt's default
+//     line and the comment above it, and PIN_READING_NOTE), as the code's rule
+//     is: none at 2:30 or 2:00 PM CT, or one whose gamma profile comes out
+//     empty. The description also gives MEDIUM as above 10 and at most 20 pts,
+//     with its lower bound. Tests read the axhspan lines and the default line
+//     in pin_analysis.py and in the excerpt;
 //   - the pin_settlement guidance item (2) says never to describe the MEDIUM tier
 //     by a points band alone (2026-12-25): the 12-25 write-up read "disagreement
 //     10-20 pts" where every MEDIUM day was one with no 1DTE snapshot. A test
 //     reads the tier cutoffs, the no-snapshot default and the legend and stored
 //     keys in pin_analysis.py, since the sentence says nothing printed or stored
 //     splits the MEDIUM count. SRC_PIN_SETTLEMENT also shows the line that makes
-//     MEDIUM the default for a day with no 1DTE snapshot and the three tier
-//     lines, as pin_analysis.py has them, in place of a comment that said only
-//     "MEDIUM: disagreement <= 20 pts"; a test reads those lines in both;
+//     MEDIUM the default for a day with no usable 1DTE snapshot and the three
+//     tier lines, as pin_analysis.py has them, in place of a comment that said
+//     only "MEDIUM: disagreement <= 20 pts"; a test reads those lines in both;
 //   - the pin_settlement description says which way the scatter's x-axis runs
 //     (2026-12-25, As run, step 3 of docs/superpowers/specs/
 //     2026-12-24-pin-composite-one-rule.md): x is the prox centroid minus the
@@ -657,15 +674,15 @@ const SRC_PIN_SETTLEMENT = `# Pin settlement plot generation:
                    label=f"{tier} ({len(subset)})")
 
     # Reference bands:
-    ax.axhspan(0, 10, color=green, alpha=0.08,
+    ax.axhspan(0, 10, color=gray, alpha=0.16,
                 label="Within +/-10 pts")
-    ax.axhspan(10, 20, color=orange, alpha=0.06,
+    ax.axhspan(10, 20, color=gray, alpha=0.07,
                 label="Within +/-20 pts")
     ax.axvline(0, color="#666", linewidth=0.8, linestyle="--")
 
-    # Each day's confidence tier: MEDIUM unless the day has a 1DTE snapshot,
+    # Each day's confidence tier: MEDIUM unless the day has a usable 1DTE snapshot,
     # then by the 0DTE-1DTE centroid disagreement:
-    conf = "MEDIUM"  # default when no 1DTE snapshot before the close
+    conf = "MEDIUM"  # default when no usable 1DTE snapshot before the close
     disagree = abs(prof_0["prox_centroid"] - prof_1["prox_centroid"])
     if disagree <= 10:
         conf = "HIGH"
@@ -860,7 +877,7 @@ const PIN_DAY_COUNTS_NOTE =
  *   the chart's points or a count the chart labels ("k of n"), never from an
  *   average or from two figures that print the same value (2026-12-24).
  * - The pin charts' HIGH / MEDIUM / LOW tiers come from 0DTE-1DTE disagreement,
- *   and MEDIUM also holds the days with no 1DTE snapshot, so they are not the
+ *   and MEDIUM also holds the days with no usable 1DTE snapshot, so they are not the
  *   shared rules' sizing tiers, and nothing drawn or stored gives an accuracy
  *   per tier.
  * - pin_analysis.py stores snapshot_price_baseline and
@@ -890,7 +907,7 @@ const PIN_DAY_COUNTS_NOTE =
  * statement for `no_better` advises neither keeping the centroid nor switching
  * to the price as the primary anchor.
  */
-const PIN_READING_NOTE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, a count the chart labels ("k of n"), or a stored rate: never infer one from an average, or from two figures that print the same value. The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them. pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (each a figure of the per-day difference d, the centroid's miss minus the price's miss, in pts: below 0 means the centroid was closer; mean_diff is the mean of d and ci95 its interval, and hl_estimate is the Hodges–Lehmann estimate of d, the median of the averages of every pair of days' d, each day also paired with itself, and not one median minus another), wilcoxon_p, tied_days, within_10_days (day counts, not rates), mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and, when the test ran, its wilcoxon_p. prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates (each with its own n_days, which can differ), says no stored test compares the two, and never takes the prox centroid's verdict for it. Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days, so centering on the price alone did as well, and advise neither keeping the centroid nor switching to the price as the primary anchor on these figures; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
+const PIN_READING_NOTE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, a count the chart labels ("k of n"), or a stored rate: never infer one from an average, or from two figures that print the same value. The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them. pin_analysis also holds snapshot_price_baseline (the miss of the SPX price in the 2:30 PM CT snapshot: avg_distance, median_distance, within_10, within_20 and n_days) and prox_centroid_vs_snapshot_price (a paired test of the 0DTE prox-centroid against that price over the same days: n_days, mean_diff, ci95 and hl_estimate (each a figure of the per-day difference d, the centroid's miss minus the price's miss, in pts: below 0 means the centroid was closer; mean_diff is the mean of d and ci95 its interval, and hl_estimate is the Hodges–Lehmann estimate of d, the median of the averages of every pair of days' d, each day also paired with itself, and not one median minus another), wilcoxon_p, tied_days, within_10_days (day counts, not rates), mcnemar_p and a verdict of beats, worse, mixed, no_better or untested). Set any claim that the centroid is the best anchor, and any advice to center on it, against prox_centroid_vs_snapshot_price, and quote its verdict and, when the test ran, its wilcoxon_p. prox_centroid_vs_snapshot_price tests the prox centroid alone: a claim that any other pin_accuracy_by_method entry is the best anchor sets its avg_distance, median_distance and within_10 beside snapshot_price_baseline's as rates (each with its own n_days, which can differ), says no stored test compares the two, and never takes the prox centroid's verdict for it. Report only what the verdict found: for beats, that the centroid beat the 2:30 PM CT price; for no_better, that it did no better than that price on these days, so centering on the price alone did as well, and advise neither keeping the centroid nor switching to the price as the primary anchor on these figures; for worse, that it missed by more than that price; for mixed, that it was typically closer than the price (hl_estimate below 0), typically farther (above 0) or level on the typical day (at 0), while mean_diff and ci95 do not back that up, and never write "most days" or any count of days for it; for untested, that the days are too few, or none differs, to compare. Both keys leave out a day with no snapshot price, so their n_days can be lower than pin_accuracy_by_method.prox_centroid.n_days: set the centroid against the price on the test's own figures, which cover the same days, and take the verdict as stored, not worked out again from a rounded p.`;
 
 // ── Assembled System Prompt ─────────────────────────────────
 
@@ -1055,8 +1072,8 @@ ${plotRefBlock(
 ${plotRefBlock(
   'pin_settlement',
   SRC_PIN_SETTLEMENT,
-  'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis: the prox centroid minus the settlement, in pts, so a point left of 0 is a day the centroid sat below settlement and a point right of 0 a day it sat above) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT), LOW (red, > 20 pts). Green band (0-10 pts) and orange band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
-  `Focus on: (1) what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis; never describe the MEDIUM tier by a points band alone (such as "disagreement 10-20 pts"): a MEDIUM day is either one whose 0DTE-1DTE centroid gap is above 10 pts, the HIGH cutoff, and at most 20 pts, or one with no usable 1DTE snapshot at 2:30 or 2:00 PM CT, and how many MEDIUM days fall under each rule may be said only from a figure the chart prints or the data stores, otherwise say that nothing printed or stored splits the MEDIUM count between the two, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
+  'Scatter plot of proximity-weighted gamma centroid prediction error (x-axis: the prox centroid minus the settlement, in pts, so a point left of 0 is a day the centroid sat below settlement and a point right of 0 a day it sat above) vs absolute prediction error (y-axis). Points colored by confidence tier: HIGH (green, centroid disagreement <= 10 pts between 0DTE and 1DTE), MEDIUM (orange, above 10 and at most 20 pts, and every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT), LOW (red, > 20 pts). A darker gray band (0-10 pts) and a lighter gray band (10-20 pts) show target zones. The prox-centroid weights gamma by |gamma| / distance_from_price^2, so nearby walls dominate.',
+  `Focus on: (1) what fraction of points fall within the darker gray +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance; the same goes for the +/-20 pt rate and every other band rate: each one places a butterfly on the pin, not a credit spread, so do not set it against the 9:1 break-even or 90%, or read it as a credit spread's short strikes holding, (2) whether HIGH confidence points cluster tighter than MEDIUM/LOW — if so, that suggests the disagreement-based confidence metric helps; say whether a test in the data checks it, and if none does, call it a hypothesis; never describe the MEDIUM tier by a points band alone (such as "disagreement 10-20 pts"): a MEDIUM day is either one whose 0DTE-1DTE centroid gap is above 10 pts, the HIGH cutoff, and at most 20 pts, or one with no usable 1DTE snapshot at 2:30 or 2:00 PM CT, and how many MEDIUM days fall under each rule may be said only from a figure the chart prints or the data stores, otherwise say that nothing printed or stored splits the MEDIUM count between the two, (3) the directional bias — are errors clustered left (centroid too low) or right (centroid too high)? A systematic bias means the centroid formula needs adjustment, (4) outliers in the LOW confidence tier — these represent days when 0DTE and 1DTE gamma profiles disagreed strongly AND the prediction was poor; a tier with no points, such as no LOW day, only means that no day met that tier's rule: it is not a fault in the data or the pipeline, so do not call for an investigation of it, (5) the overall distribution shape — normal distribution centered at 0 is ideal. ${PIN_DAY_COUNTS_NOTE} ${PIN_READING_NOTE} ${PIN_OI_PREDICTORS_NOTE}`,
 )}
 
 ${plotRefBlock(

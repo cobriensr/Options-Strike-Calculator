@@ -2095,18 +2095,18 @@ describe('plot-analysis-prompts.ts', () => {
     const T5_ROWS: VerdictRow[] = [
       {
         clause:
-          'MEDIUM tier holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT',
+          'MEDIUM tier holds every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT',
         plot: 'pin_settlement',
         tag: 'feature_context',
         old: 'MEDIUM (orange, <= 20 pts)',
-        next: 'MEDIUM (orange, <= 20 pts, and every day with no 1DTE snapshot at 2:30 or 2:00 PM CT)',
+        next: 'MEDIUM (orange, above 10 and at most 20 pts, and every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT)',
       },
       {
         clause: 'the hit rate for BWB sweet-spot placement',
         plot: 'pin_settlement',
         tag: 'analysis_guidance',
         old: 'what fraction of points fall within the green +/-10 pt band — this is the hit rate for BWB sweet-spot placement',
-        next: "what fraction of points fall within the green +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
+        next: "what fraction of points fall within the darker gray +/-10 pt band; the chart takes each day's T-30min (2:30 PM CT) snapshot, as the stored pin_accuracy_by_method rates do, but falls back to the 2:00 PM CT snapshot on a day without one, a day the stored rates leave out, so the two can differ by those days; no stored test or chance rate goes with the chart's own band rate, while the stored prox_centroid rate has one: snapshot_price_baseline holds how often the price in the 2:30 PM CT snapshot alone lands within 10 and within 20 pts of settlement, and prox_centroid_vs_snapshot_price tests the centroid against it, but both cover the stored rates' days (the 2:30 PM CT snapshot alone), less any day with no snapshot price, not the chart's (2:30 PM CT, else 2:00 PM CT), so do not set the chart's rate against them as if the two covered the same days; give the chart's rate as a rate: do not test it against 50% or call it better than chance",
       },
       {
         clause:
@@ -2742,7 +2742,9 @@ def main() -> None:
         'utf8',
       );
 
-      expect(py).toMatch(/conf = "MEDIUM"[^\n]*no 1DTE snapshot[^\n]*close/);
+      expect(py).toMatch(
+        /conf = "MEDIUM"[^\n]*no usable 1DTE snapshot[^\n]*close/,
+      );
       expect(py).toMatch(
         /if disagree <= 10:\s+conf = "HIGH"\s+elif disagree <= 20:\s+conf = "MEDIUM"\s+else:\s+conf = "LOW"/,
       );
@@ -2971,7 +2973,7 @@ def main() -> None:
     // gap. The excerpt now quotes that default and the three tier lines of the
     // scatter's tier loop, as pin_analysis.py has them.
     const PIN_SETTLEMENT_DEFAULT_LINE =
-      'conf = "MEDIUM"  # default when no 1DTE snapshot before the close';
+      'conf = "MEDIUM"  # default when no usable 1DTE snapshot before the close';
     const PIN_SETTLEMENT_TIER_LINES = [
       'if disagree <= 10:',
       'conf = "HIGH"',
@@ -3043,6 +3045,147 @@ def main() -> None:
       expect(excerpt).not.toContain('MEDIUM: disagreement <= 20 pts');
     });
 
+    // 2026-12-27: Plot 1 drew its 0-10 pt band in green and its 10-20 pt band
+    // in orange, the HIGH and MEDIUM point colors, so a dot inside the band of
+    // its own color was hard to see. Both bands are now gray (the 0-10 pt one
+    // darker) and the points keep their tier colors. The excerpt, the
+    // description and guidance item (1) say so in the code's words.
+    const BAND_CALL =
+      /ax\.axhspan\(\s*(\d+),\s*(\d+),\s*color=(?:COLORS\[")?(\w+)(?:"\])?,\s*alpha=([\d.]+)/g;
+    /** Each `axhspan` call in `text` as [lower, upper, color name, alpha]. */
+    const bandsIn = (text: string): string[][] =>
+      [...text.matchAll(BAND_CALL)].map((m) => m.slice(1, 5));
+    const GRAY_BANDS = [
+      ['0', '10', 'gray', '0.16'],
+      ['10', '20', 'gray', '0.07'],
+    ];
+
+    /** Plot 1's code in pin_analysis.py, up to the Plot 2 header. */
+    const plot1Code = (): string => {
+      const py = readFileSync(
+        resolve(process.cwd(), 'ml/src/pin_analysis.py'),
+        'utf8',
+      );
+      const start = py.indexOf('# ── Plot 1:');
+      const end = py.indexOf('# ── Plot 2:');
+
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      return py.slice(start, end);
+    };
+
+    it('pin_analysis.py draws Plot 1 two reference bands in COLORS["gray"], not in a tier color, and the points keep green, orange and red', () => {
+      const plot1 = plot1Code();
+      const calls = plot1.match(/ax\.axhspan\([^)]*\)/g) ?? [];
+
+      expect(calls).toHaveLength(2);
+      for (const call of calls) {
+        expect(call).toContain('color=COLORS["gray"]');
+        expect(call).not.toMatch(/COLORS\["(?:green|orange|red)"\]/);
+      }
+      expect(bandsIn(plot1)).toEqual(GRAY_BANDS);
+      expect(plot1).toMatch(
+        /"HIGH": COLORS\["green"\],\s*"MEDIUM": COLORS\["orange"\],\s*"LOW": COLORS\["red"\]/,
+      );
+    });
+
+    it('the pin_settlement excerpt draws the same two bands, with the same color names and alphas as pin_analysis.py', () => {
+      const excerpt = tagText(plotBlock('pin_settlement'), 'source_code');
+
+      expect(excerpt.match(/ax\.axhspan\(/g)).toHaveLength(2);
+      expect(bandsIn(excerpt)).toEqual(GRAY_BANDS);
+      expect(bandsIn(excerpt)).toEqual(bandsIn(plot1Code()));
+    });
+
+    it('the pin_settlement description calls the two bands gray, the darker one 0-10 pts, and no longer calls either green or orange', () => {
+      const description = tagText(
+        plotBlock('pin_settlement'),
+        'feature_context',
+      );
+
+      expect(description).toContain(
+        'A darker gray band (0-10 pts) and a lighter gray band (10-20 pts) show target zones.',
+      );
+      expect(description).toContain('gray band');
+      expect(description).not.toMatch(/green band/i);
+      expect(description).not.toMatch(/orange band/i);
+      // The points keep their tier colors.
+      for (const tier of ['HIGH (green, ', 'MEDIUM (orange, ', 'LOW (red, ']) {
+        expect(description, tier).toContain(tier);
+      }
+    });
+
+    it('pin_settlement guidance item (1) asks for the fraction within the darker gray +/-10 pt band', () => {
+      const g = guidance('pin_settlement');
+
+      expect(g).toContain(
+        '(1) what fraction of points fall within the darker gray +/-10 pt band;',
+      );
+      expect(g).not.toMatch(/green \+\/-10/);
+    });
+
+    it('no pin block calls a band green or orange', () => {
+      for (const plot of PIN_PLOTS) {
+        expect(plotBlock(plot), plot).not.toMatch(
+          /\b(?:green|orange) (?:\+\/-\d+ pt )?band\b/i,
+        );
+      }
+    });
+
+    // 2026-12-27: the 12-26 write-up said the absence of LOW days "warrants a
+    // pipeline investigation". It does not: a day is LOW only when the 0DTE and
+    // 1DTE centroids are more than 20 pts apart, and an empty tier means no day
+    // met its rule. One sentence ends item (4), on this write-up alone.
+    const EMPTY_TIER_SENTENCE =
+      "; a tier with no points, such as no LOW day, only means that no day met that tier's rule: it is not a fault in the data or the pipeline, so do not call for an investigation of it";
+
+    it('pin_settlement guidance says a tier with no points only means no day met its rule, once, at the end of item (4), before item (5)', () => {
+      const g = guidance('pin_settlement');
+
+      expect(g).toContain(
+        `AND the prediction was poor${EMPTY_TIER_SENTENCE}, (5) the overall distribution shape`,
+      );
+      expect(g.split(EMPTY_TIER_SENTENCE)).toHaveLength(2);
+    });
+
+    it.each(['pin_time_decay', 'pin_composite'])(
+      '%s guidance does not carry the empty-tier sentence',
+      (plot) => {
+        expect(guidance(plot)).not.toContain('a tier with no points');
+      },
+    );
+
+    // 2026-12-27: the code's rule is no USABLE 1DTE snapshot: none at 2:30 or
+    // 2:00 PM CT, or one whose gamma profile comes out empty. The text said
+    // "no 1DTE snapshot" in the description, the excerpt's default line and
+    // comment, and the reading note all three pin guidances carry.
+    it('the MEDIUM default reads "usable" in the pin_settlement description, its excerpt and the reading note', () => {
+      const block = plotBlock('pin_settlement');
+
+      expect(tagText(block, 'feature_context')).toContain(
+        'MEDIUM (orange, above 10 and at most 20 pts, and every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT)',
+      );
+      expect(tagText(block, 'source_code')).toContain(
+        'conf = "MEDIUM"  # default when no usable 1DTE snapshot before the close',
+      );
+      expect(sourceText('pin_settlement')).toContain(
+        'MEDIUM unless the day has a usable 1DTE snapshot, then by the 0DTE-1DTE centroid disagreement',
+      );
+      for (const plot of PIN_PLOTS) {
+        expect(guidance(plot), plot).toContain(
+          'MEDIUM also holds every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT',
+        );
+      }
+    });
+
+    it('no pin block says "no 1DTE snapshot" or "has a 1DTE snapshot" without "usable"', () => {
+      for (const plot of PIN_PLOTS) {
+        expect(plotBlock(plot), plot).not.toMatch(
+          /\bno 1DTE snapshot|has a 1DTE snapshot/,
+        );
+      }
+    });
+
     it('pin_composite guidance says equal printed values are equal at the printed precision only, in item (2)', () => {
       const g = guidance('pin_composite');
 
@@ -3105,7 +3248,7 @@ def main() -> None:
     // ("k of n"), which the composite bar's third line now is. It stays generic,
     // so the three guidances carry one sentence.
     const READING_NOTE_SHARE = `A share of days ("most days", "2 in 3 days") comes only from a rate the chart draws or labels, a count of the chart's own points, a count the chart labels ("k of n"), or a stored rate: never infer one from an average, or from two figures that print the same value.`;
-    const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
+    const READING_NOTE_TIERS = `The pin charts' HIGH / MEDIUM / LOW tiers come from the disagreement between the 0DTE and 1DTE centroids, and MEDIUM also holds every day with no usable 1DTE snapshot at 2:30 or 2:00 PM CT; they are not the shared rules' HIGH / MODERATE sizing tiers, and although the legend's per-tier counts may be quoted, nothing drawn or stored gives an accuracy per tier, so do not build a sizing rule on them.`;
     // 2026-12-24 (D5 of the pin composite one-rule spec): the parenthetical
     // defines mean_diff, ci95 and hl_estimate on the per-day difference d, and
     // says hl_estimate is not one median minus another.
