@@ -2,7 +2,8 @@
 
 **Status:** approved by the owner 2026-12-26 ("Approve as written"; Phase 2 kept as one
 phase). Adversarial spec review done the same day (verdict revise, nothing blocking; its
-fixes are in). Trade math: the owner reads the diff before it ships.
+fixes are in). Trade math: the owner reads the diff before it ships. Owner read approved and
+shipped 2026-12-27 (see "As built").
 
 **Goal:** make the live TypeScript Take-It scorer compute the same probability XGBoost and
 sklearn compute for the same model and row, by doing its arithmetic in float32 in the same
@@ -402,6 +403,29 @@ ML Quality Gate passes in CI; Strict review passes.
   as a parity failure in CI before Vercel promotes the build (the Deploy Gate). A subtler bug
   that the parity rows miss would bias new scores slightly; reverting the push restores
   today's scorer, and the rows scored in between keep their values (no backfill).
+
+## As built (2026-12-27)
+
+- 14 commits, 18c7c5ae2..035010b31: the spec and the plan; Phase 1, the scorer
+  (504667da0..b18b115c3); Phase 2, the generator, fixtures and parity check
+  (cb96731e7..d4ec409e5); then the final review's fixes (deb5f990d..035010b31). The owner read
+  covered the whole diff and was approved before the push.
+- Pushed to `main` Sunday 2026-12-27. CI run 52163051676 was green: App Tests (the parity file
+  on the CI model), the ML Quality Gate on Linux, and the Deploy Gate. The Vercel production
+  deploy completed at 14:16 CT.
+- Cut-over: the deploy, on a non-trading day. The first session scored by the new code is
+  Monday 2026-12-28. Fires scored before it keep the old scorer's values (no backfill, owner
+  decision).
+- Fixtures: 82 rows in each block (lottery, silent boom, and the CI model; silent boom had 83
+  before). On 200,082 rows checked per block (pool and fixture), the scorer's margin differs
+  from XGBoost's on 0. `takeit_ci_model.json` is byte-identical to before.
+- Beyond the design:
+  - `bundle_from_parts` compares knot-list lengths before `np.allclose`. Without the check,
+    lists of different lengths raised numpy's broadcast error, and a one-knot list passed
+    against many. This bug predates the change.
+  - `predictTakeitScore` throws `BundleSchemaError` on a calibrated probability that is not
+    finite, which gives a null score and a Sentry event. Today's bundles can't reach it.
+  - The generator lists a margin mismatch as its first gap and names the likely cause.
 
 ## Open questions (defaults in bold)
 
