@@ -618,6 +618,44 @@ worktree's first full run is a warm-up that isn't measured.
    setup).
    - Adopt it per file or globally only if those files pass unchanged.
    - If adopted, `happy-dom` becomes a devDependency.
+   - **Result (2026-12-26): not adopted** (owner decision, 2026-12-26). One
+     check run, not a timed comparison: `vitest run --coverage` with happy-dom
+     21.0.4 as the default environment (an uncommitted config in a worktree
+     with its own `npm ci`), 12:00 CT, `cpuBefore` 76%. 298 files switched;
+     the 20 that pin jsdom and the 598 node files kept theirs.
+     - 25 of the 298 files failed, 149 of their 9,145 tests; all of them pass
+       on main. Stubs that make storage throw don't take (8 files, such as
+       `licensed-client-caches`). `vi.spyOn` finds no reload function (3, such
+       as `handle-stale-chunk`). The stubbed `fetch` isn't the one the code
+       calls, or its errors read differently (5, such as `ChartAnalysis` with
+       50 failed tests and `useChartAnalysis` with 42). Hidden text counts in a
+       toggle button's accessible name, inline CSS variables read empty and a
+       label lookup finds nothing (7, such as `LotteryFinderTickerGroup`).
+       `navigator.locks` exists, and a form submit doesn't reach its handler
+       (2: `sw-update-tabs`, `Tracker/AddContractForm`).
+     - Browser setup per switched file: median 2.6 s under jsdom in the 12-05
+       run (`timing-app-base-1205.json`, `cpuBefore` 78%) against 1.4 s here;
+       summed over the 286 files in both runs, 981 s against 452 s. Paired, on
+       one worker, 11 files in the same hour: 1.4 s against 0.75 s. Moving the
+       273 files that pass would save about 30 s of a ~260 s run on a busy box
+       and about 12 s on an idle one. Those are estimates from these figures;
+       no timed comparison was run.
+     - A safety gap: happy-dom resolves a relative `fetch` against
+       `http://localhost:3000` and sends it (the log has 360 lines of refused
+       connections to `::1:3000` and `127.0.0.1:3000`). The network guard lets
+       loopback through by design (`src/__tests__/net-guard.ts`), and
+       `vercel dev` (`npm run dev:full`) listens on port 3000 by default and
+       reads `.env.local`, whose `DATABASE_URL` is production. Under jsdom,
+       Node's `fetch` rejects a relative URL before it connects.
+     - Why not adopted: about 30 s on a busy box doesn't pay for two DOM
+       engines (the 25 files would stay on jsdom), the loopback gap and a
+       looser accessible-name check.
+     - Data: `docs/tmp/test-speed/2026-12-26/` and
+       `docs/tmp/test-speed/timing-p4-hd-screen.json` in the main checkout.
+     - A similar gain that keeps jsdom: a `dom` project on `vmForks`, which
+       loads jsdom once per worker instead of once per file
+       (`docs/tmp/test-speed/2026-12-05/jsdom.md`, rank 1). It first needs the
+       network and database guards to bind per file. Not started.
 3. **`experimental.fsModuleCache`** (vitest 4.1: caches transformed modules on
    disk between runs).
    - Point `experimental.fsModuleCachePath` inside the worktree. Its default,
@@ -625,10 +663,30 @@ worktree's first full run is a warm-up that isn't measured.
      junction.
    - Measure two consecutive runs. Adopt only if import time drops and nothing
      goes stale after a source edit.
+   - **Result (2026-12-26): not adopted, not measured** (owner decision,
+     2026-12-26). The cache sits in vitest's `ModuleFetcher.fetch` on the main
+     process, where it swaps Vite's transform of a source module for a disk
+     read; externalized packages, which Node loads itself, gain nothing. The
+     most it can save is the summed transform time: 125 s in Phase 3's
+     measured run, about 8 s over 15 workers. Two runs of the same code took
+     290 s and 476 s on 12-05, so a timed comparison couldn't show it. It
+     would also add a way for a gate to pass against a stale cached module,
+     and CI's fresh runners start every run with an empty cache.
 4. **`main` project `maxWorkers`** on a busy box.
    - Compare the default (cores − 1 = 15) with 8 under similar `cpuBefore`.
    - Today's default doesn't look at load, so on a box already 69% busy it
      starts 15 workers on about 5 free cores.
+   - **Result (2026-12-26): not adopted, not measured** (owner decision,
+     2026-12-26). The OS shares CPU per runnable thread, so with about 11
+     cores of other load, 15 workers get about 9 cores and 8 workers about 7
+     (`docs/tmp/test-speed/2026-12-05/jsdom.md`, section 2.7): fewer workers
+     is slower. The only possible gain is fewer load-induced failures, and
+     those are fixed in the tests themselves (three timing tests made
+     load-proof on 2026-12-25). CI's 4-vCPU runners already run 3 workers. If
+     it is ever tried: `--maxWorkers=8` on the command line sets only the root
+     config, which `main` falls back to (`resolveMaxWorkers` in vitest
+     4.1.12), so `spawn` keeps its 6; `VITEST_MAX_WORKERS` sets every
+     project's width, `spawn`'s included.
 
 **Outside the phases (2026-12-21): one PGlite per file.** Eleven test files
 that booted a PGlite in `beforeEach` (ten in `api/__tests__/`, plus
@@ -653,7 +711,7 @@ and their PGlite boots from 91 to 12. Commits `877500d4d` to `d75443621`.
 ## Data dependencies
 
 No tables, migrations, env vars or outside services. `happy-dom` becomes a
-devDependency only if Phase 4.2 adopts it.
+devDependency only if Phase 4.2 adopts it; it did not (2026-12-26).
 
 ## Thresholds and constants
 
