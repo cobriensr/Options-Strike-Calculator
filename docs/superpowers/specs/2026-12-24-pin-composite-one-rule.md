@@ -158,6 +158,19 @@ Commits: Task 1 `9743b6e88` (`pin_analysis.py`, byte-identical to the owner-appr
   - The sign is now right throughout: "−78 pts (centroid ~78 pts below settlement)" and "right-side extremes (centroid above settlement) reach approximately 40 pts". The "skew toward anchoring too high" claim is gone.
   - One new factual slip, verifier-CONFIRMED. The re-run calls the 19 MEDIUM days "disagreement 10–20 pts". They are Plot 1's default MEDIUM, days with no usable 1DTE snapshot: the legend reads HIGH 125, MEDIUM 19, LOW 0, and the largest 0DTE-to-1DTE gap among days with both is 9.3 pts. Building on that, it calls the absence of LOW "a data quality flag warranting pipeline investigation" and guesses that MEDIUM days "may use a 2:00 PM CT snapshot". The guidance has said MEDIUM also holds every day with no 1DTE snapshot since `1cb26ee4d` (12-24), so this is a model slip, not missing guidance.
   - Fixed 12-26 (owner picked the fix and one re-run): `6ca009e12` adds one sentence to `pin_settlement`'s item (2), saying never to describe MEDIUM by a points band alone and to give the MEDIUM split between its two rules only from a printed or stored figure (none exists). `413cbadd0` corrects `SRC_PIN_SETTLEMENT`, whose tier comment read "MEDIUM: disagreement <= 20 pts" with no no-1DTE default. That comment was the likely cause, so "not missing guidance" above is only half right. The `pin_settlement` write-up re-runs once after the deploy.
+- **Items 1–4 (2026-12-27; the owner chose "Items 1–4 together (Recommended)"):**
+  - **What changed:**
+    - `25e5c8c9b` draws Plot 1's two bands in gray, at alpha 0.16 and 0.07. They were green and orange, the HIGH and MEDIUM point colors.
+    - The same commit adds to `pin_settlement` item (4) that an empty tier means no day met its rule, not a fault.
+    - It also gives the MEDIUM default as "no usable 1DTE snapshot" in the description, `SRC_PIN_SETTLEMENT` and `PIN_READING_NOTE`, and gives MEDIUM's lower bound ("above 10").
+    - `8c8a9544d` corrects "darker/lighter" to "brighter/fainter". The gray is light over the dark axes face, so the higher alpha is the brighter band.
+    - `e296da9b8` is the redraw (research-ledger run `20261227T202248619Z-4d135daa`). The findings are unchanged apart from `generated_at`, and `pin_time_decay` and `pin_composite` came out byte-identical.
+  - **The 7.3-pt figure:** the suspected mislabel was not one. The stored median miss is 7.3 pts for both the prox centroid and the 2:30 PM price.
+  - **Shipped:** pushed `86e260e42..e296da9b8`; Vercel production `dpl_Ap52y8FKun1bS6gsZwPchGLDVsjE`. The PNG was uploaded and its SHA-256 checked both ways. `pin_settlement` re-ran 14:40–14:46 CT (HTTP 200, 350 s).
+  - **The re-run** reads the empty LOW tier as "consistent with the data, not a pipeline gap", and gives MEDIUM by both rules. Its new slips are left for the owner:
+    - It says to "pull the date from the scatter's annotations", but the chart has none.
+    - It asks for a pipeline check because `charm_centroid` and `prox_centroid` share avg_distance 10.1. Their stored within_10 (0.639 vs 0.632) and medians (7.1 vs 7.3) differ.
+    - It says the 74 left-out days lacked "the 2:30 or 2:00 PM CT" snapshot, but the stored rates use 2:30 alone.
 
 ## Data dependencies
 
