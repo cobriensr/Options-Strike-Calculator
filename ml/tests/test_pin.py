@@ -3795,6 +3795,28 @@ def _days_averaging(averages: list[float]) -> dict:
     }
 
 
+def _profile_each_snapshot_once(monkeypatch) -> None:
+    """Let `generate_plots` profile each distinct snapshot once.
+
+    `_days_averaging` gives all 120 days the same snapshots, on different dates,
+    and compute_gamma_profile (about 6 ms a call, 720 calls to draw the plots,
+    most of what these tests cost) is a pure function of the frame it is given:
+    it works on a copy, and reads neither `date` nor `timestamp`. So the real one
+    runs for the first of each kind and its answer is handed back for the rest.
+    The key is the rest of the frame's text, so two snapshots that differ in any
+    other column are profiled apart."""
+    profile = pin_analysis.compute_gamma_profile
+    answers: dict[str, dict] = {}
+
+    def profile_once(snapshot):
+        key = snapshot.drop(columns=["date", "timestamp"]).to_csv(index=False)
+        if key not in answers:
+            answers[key] = profile(snapshot)
+        return dict(answers[key])
+
+    monkeypatch.setattr(pin_analysis, "compute_gamma_profile", profile_once)
+
+
 def _measure_plot_2(monkeypatch, tmp_path, days: dict) -> dict:
     """Draw the plots for `days` and measure Plot 2 as it is saved.
 
@@ -3807,6 +3829,7 @@ def _measure_plot_2(monkeypatch, tmp_path, days: dict) -> dict:
     the line and each label's `boxes`; the plotted `averages`; and each label's
     `texts` and `fonts` (the family resolved through font.sans-serif, as drawn).
     """
+    _profile_each_snapshot_once(monkeypatch)
     set_theme = seaborn.set_theme
 
     def set_theme_in_dejavu(*args, **kwargs):
