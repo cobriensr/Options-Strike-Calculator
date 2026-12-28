@@ -64,7 +64,9 @@ class DailyFileInvalid(LedgerError):
 
 
 class DailyIncomplete(LedgerError):
-    """A holdout session, or a variant the run recorded, is missing from the file."""
+    """The daily file does not cover what the plan names: a holdout session or a
+    variant is missing from it, or it holds a variant that is neither a candidate
+    nor a rival."""
 
 
 @dataclass(frozen=True)
@@ -83,9 +85,10 @@ class Day:
 def read_daily(body: bytes) -> dict[str, tuple[Day, ...]]:
     """The days of each variant in a daily file, dates ascending.
 
-    Accepts the file `ledger._daily_parquet` writes and nothing else: exactly the
-    columns date (date32), variant (string), n_trades (int64), sum_return_pct
-    (float64) and n_wins (int64), with no missing value. Each variant's rows then
+    Accepts the columns `ledger._daily_parquet` writes, with the columns and the
+    rows in any order, and nothing else: exactly date (date32), variant (string),
+    n_trades (int64), sum_return_pct (float64) and n_wins (int64), with no missing
+    value. Each variant's rows then
     pass `ledger._daily_table`, the check `Run.add_daily` applies, so a file written
     some other way cannot carry a row the writer refuses (a return that is not
     finite, a negative count, more wins than trades, a return on a day with no
@@ -246,6 +249,16 @@ def _whole(thresholds: Mapping[str, Any], key: str) -> int:
     return value
 
 
+def _first_repeat(names: Sequence[str]) -> str | None:
+    """The first name that appears a second time, or None."""
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
+            return name
+        seen.add(name)
+    return None
+
+
 def _by_date(days: Sequence[Day], variant: str) -> dict[dt.date, Day]:
     found: dict[dt.date, Day] = {}
     for day in days:
@@ -355,12 +368,13 @@ def _mean_return_above(
     p_value, enough_n, too_few = _bootstrap_outcome(
         series, min_mean, block_days, min_n, seed
     )
+    drawn = 0 if too_few else BOOTSTRAP_RESAMPLES  # none are drawn under the floor
     numbers: dict[str, Any] = {
         "n": len(series),
         "mean": float(series.mean()) if len(series) else None,
         "min_mean": min_mean,
         "block_days": block_days,
-        "resamples": BOOTSTRAP_RESAMPLES,
+        "resamples": drawn,
         "seed": seed,
     }
     if too_few:
@@ -379,7 +393,10 @@ def _beats_rival(
 ) -> RuleResult:
     rival = thresholds["rival"]
     if not isinstance(rival, str) or rival not in days:
-        raise LedgerError("the rival must be a variant in the daily file")
+        raise LedgerError(
+            f"rival {rival!r:.60} is not a variant in the days given "
+            "(in a verdict it must be one of the plan's rivals)"
+        )
     if rival == variant:
         raise LedgerError(f"variant {variant!r} cannot be its own rival")
     margin = _real(thresholds, "margin")
@@ -395,13 +412,14 @@ def _beats_rival(
     p_value, enough_n, too_few = _bootstrap_outcome(
         series, margin, block_days, min_n, seed
     )
+    drawn = 0 if too_few else BOOTSTRAP_RESAMPLES  # none are drawn under the floor
     numbers: dict[str, Any] = {
         "n": len(series),
         "mean_difference": float(series.mean()) if len(series) else None,
         "margin": margin,
         "rival": rival,
         "block_days": block_days,
-        "resamples": BOOTSTRAP_RESAMPLES,
+        "resamples": drawn,
         "seed": seed,
     }
     if too_few:
@@ -417,10 +435,17 @@ def _bootstrap_outcome(
     The series needs at least 2 x `block_days` points. Below that it has no p (1.0),
     is not enough, and nothing is drawn.
 
-    Why (a methodology call, for the owner's read): with one block as long as the
-    series, every resample is a rotation of the whole series, so every resample mean
-    equals `null_mean` exactly and p is 1/10001 for any mean above it.
-    `spread_regime/report_rules.py` sets the same floor (10 days for blocks of 5).
+    Why a floor (a methodology call, for the owner's read): with one block as long
+    as the series, every resample is a rotation of the whole series, so every
+    resample mean equals `null_mean` exactly and p is 1/10001 for any mean above it.
+
+    Why 2 x: when only a block or two fits in the series, a resample is mostly one
+    long arc of the same series, so the resample means vary less than the real mean
+    would and p comes out too small. With two blocks' worth of days a resample can be
+    made of separate pieces. On made-up series that shortfall eased gradually as the
+    series grew, with no sharp step at 2 x. So 2 x is a convention, the one
+    `spread_regime/report_rules.py` uses (`MIN_DAYS = 10` with `BLOCK_DAYS = 5`), not
+    a derived bound.
     """
     n = len(series)
     if n < 2 * block_days:
@@ -484,8 +509,9 @@ def _corrected(
     if method not in ("none", "bh", "bonferroni"):
         raise LedgerError(f"unknown correction {method!r}")
     names = [result.variant for result in results]
-    if len(set(names)) != len(names):
-        raise LedgerError("two results are for the same variant")
+    repeated = _first_repeat(names)
+    if repeated is not None:
+        raise LedgerError(f"two results are for the same variant {repeated!r}")
     if not results:
         return {}, frozenset()
     m = len(results)
@@ -567,8 +593,9 @@ def historical_verdict(
     Every holdout session needs a day for every candidate and every rival, or
     `DailyIncomplete` names the variant and the first session it lacks; no session
     is skipped. Rows outside the holdout are ignored. A variant in `days` that is
-    neither a candidate nor a rival is one the run did not record, and also raises
-    `DailyIncomplete`. Rivals are used only through `beats_rival` and are not in m.
+    neither a candidate nor a rival also raises `DailyIncomplete`: the plan gives it
+    no part, and a variant left out of the correction would lower m. Rivals are used
+    only through `beats_rival` and are not in m.
 
     The label is `pass` when a candidate survives, else `fail`; with `seen` (the
     holdout was read before the plan was locked) it is `capped-pass` or
@@ -582,17 +609,20 @@ def historical_verdict(
     if not candidates:
         raise DailyIncomplete("no candidate variant")
     named = [*candidates, *rivals]
-    if len(set(named)) != len(named):
-        raise LedgerError("a variant is named twice among the candidates and rivals")
+    repeated = _first_repeat(named)
+    if repeated is not None:
+        raise LedgerError(
+            f"variant {repeated!r} is named twice among the candidates and rivals"
+        )
     if correction.method == "none" and len(candidates) > 1:
         raise LedgerError(
             "more than one candidate needs the bh or bonferroni correction, not none"
         )
-    unrecorded = sorted(set(days) - set(named))
-    if unrecorded:
+    unnamed = sorted(set(days) - set(named))
+    if unnamed:
         raise DailyIncomplete(
-            f"the daily file holds variant {unrecorded[0]!r}, "
-            "a variant the run did not record"
+            f"the daily file holds variant {unnamed[0]!r}, "
+            "which is neither a candidate nor a rival"
         )
     holdout: dict[str, tuple[Day, ...]] = {}
     for name in named:

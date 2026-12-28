@@ -164,6 +164,8 @@ def test_no_observations_gives_p_one(rule: str) -> None:
     for key in ("rate", "wilson_low", "wilson_high", "mean", "mean_difference"):
         if key in found.numbers:
             assert found.numbers[key] is None
+    if RULES[rule].bootstrap:
+        assert found.numbers["resamples"] == 0  # nothing was drawn
 
 
 # ── the block bootstrap ─────────────────────────────────────────────────────
@@ -185,6 +187,7 @@ def test_too_few_observations_for_the_blocks_never_pass(
     )
     assert enough.enough_n is True
     assert "too_few_for_blocks" not in enough.numbers
+    assert enough.numbers["resamples"] == 10_000
     assert enough.p_value < 0.5
 
     def no_draw(*_args: Any, **_kwargs: Any) -> None:
@@ -202,12 +205,14 @@ def test_too_few_observations_for_the_blocks_never_pass(
         assert thin.p_value == 1.0
         assert thin.enough_n is False
         assert thin.numbers["too_few_for_blocks"] is True
+        assert thin.numbers["resamples"] == 0  # nothing was drawn
 
     five = {"a": series([1.0, -30.0, 25.0, -10.0, 15.0])}
     floor_five = run_rule(
         "mean_return_above", {"min_mean": 0.0, "min_n": 1, "block_days": 5}, five
     )
     assert floor_five.p_value == 1.0
+    assert floor_five.numbers["resamples"] == 0
     for correction in (BH, BONFERRONI, NONE):
         assert survivors([floor_five], correction) == frozenset()
 
@@ -224,6 +229,7 @@ def test_the_floor_applies_to_beats_rival_too() -> None:
     assert found.p_value == 1.0
     assert found.enough_n is False
     assert found.numbers["too_few_for_blocks"] is True
+    assert found.numbers["resamples"] == 0
 
 
 @pytest.mark.parametrize("rule", ["mean_return_above", "beats_rival"])
@@ -238,6 +244,7 @@ def test_above_the_floor_but_below_min_n_still_computes_p_and_is_not_enough(
     assert found.enough_n is False
     assert found.p_value < 1.0
     assert "too_few_for_blocks" not in found.numbers
+    assert found.numbers["resamples"] == 10_000
 
 
 @pytest.mark.parametrize("rule", ["mean_return_above", "beats_rival"])
@@ -391,7 +398,7 @@ def test_beats_rival_pairs_sessions_either_side_traded() -> None:
 def test_a_rival_must_be_a_recorded_variant_other_than_the_candidate() -> None:
     days = {"a": series([1.0] * 12), "b": series([0.0] * 12)}
 
-    with pytest.raises(LedgerError, match="rival"):
+    with pytest.raises(LedgerError, match="rival 'missing' is not a variant"):
         run_rule("beats_rival", {**RIVAL, "rival": "missing"}, days)
     with pytest.raises(LedgerError, match="own rival"):
         run_rule("beats_rival", {**RIVAL, "rival": "a"}, days)
@@ -531,8 +538,8 @@ def test_a_bh_q_outside_zero_to_one_is_refused(q: float) -> None:
 def test_an_unknown_correction_or_a_repeated_variant_is_refused() -> None:
     with pytest.raises(LedgerError, match="unknown correction"):
         survivors([], Correction("holm", None))  # type: ignore[arg-type]
-    with pytest.raises(LedgerError, match="same variant"):
-        survivors([result("v0", 0.01), result("v0", 0.02)], BH)
+    with pytest.raises(LedgerError, match="same variant 'v1'"):
+        survivors([result("v0", 0.01), result("v1", 0.01), result("v1", 0.02)], BH)
 
 
 def test_a_candidate_below_min_n_counts_in_m_but_never_survives() -> None:
@@ -667,7 +674,9 @@ def test_rows_outside_the_holdout_are_ignored() -> None:
 def test_an_unrecorded_variant_in_the_file_is_an_error() -> None:
     days = {"a": series(hits(29, 30)), "ghost": series(hits(29, 30))}
 
-    with pytest.raises(DailyIncomplete, match=r"'ghost'.*did not record"):
+    with pytest.raises(
+        DailyIncomplete, match=r"'ghost'.*neither a candidate nor a rival"
+    ):
         verdict_for(days)
 
 
@@ -735,7 +744,7 @@ def test_rivals_are_not_in_m() -> None:
     assert all(one.numbers["rival"] == "r" for one in found.results)
     assert all(one.n == 30 for one in found.results)
 
-    with pytest.raises(LedgerError, match="rival"):
+    with pytest.raises(LedgerError, match="rival 'b' is not a variant.*plan's rivals"):
         verdict_for(
             days,
             rule="beats_rival",
@@ -759,9 +768,9 @@ def test_no_candidates_is_an_error() -> None:
 def test_repeated_names_and_uncorrected_pairs_are_refused() -> None:
     days = {"a": series(hits(29, 30)), "b": series(hits(29, 30))}
 
-    with pytest.raises(LedgerError, match="named twice"):
+    with pytest.raises(LedgerError, match="variant 'b' is named twice"):
         verdict_for(days, candidates=["a", "b"], rivals=["b"])
-    with pytest.raises(LedgerError, match="named twice"):
+    with pytest.raises(LedgerError, match="variant 'a' is named twice"):
         verdict_for(days, candidates=["a", "a"])
     with pytest.raises(LedgerError, match="not none"):
         verdict_for(days, candidates=["a", "b"], correction=NONE)
@@ -910,43 +919,91 @@ def test_a_repeated_date_names_the_variant() -> None:
         read_daily(body)
 
 
-def imported_modules(path: Path) -> set[str]:
-    """Every module a file imports, at the top or inside a function. A relative
-    import counts as `.name`, and `from . import name` as `.name` too."""
+def imported_modules(source: str) -> set[str]:
+    """Every module `source` imports, at the top or inside a function.
+
+    A relative import keeps its dots (`from .store import x` gives `.store`). Each
+    name a from-import brings in also counts as a module under its base, because it
+    may be one: `from research_ledger import verdict` gives `research_ledger` and
+    `research_ledger.verdict`, and `from . import verdict` gives `.verdict`.
+    """
     found: set[str] = set()
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             base = "." * node.level + (node.module or "")
-            if node.module is None:
-                found.update(f"{base}{alias.name}" for alias in node.names)
-            else:
+            joiner = "" if node.module is None else "."
+            if node.module is not None:
                 found.add(base)
+            found.update(f"{base}{joiner}{alias.name}" for alias in node.names)
     return found
 
 
+def banned_in_the_image(source: str) -> set[str]:
+    """What `source` imports that a module of the nightly image must not: `verdict`,
+    or numpy, scipy or statsmodels (the image has none of them)."""
+    modules = imported_modules(source)
+    stats_stack = {
+        name
+        for name in modules
+        if name.split(".")[0] in {"numpy", "scipy", "statsmodels"}
+    }
+    return stats_stack | (modules & {".verdict", "research_ledger.verdict"})
+
+
+@pytest.mark.parametrize(
+    ("source", "banned"),
+    [
+        ("from research_ledger import verdict", True),
+        ("from research_ledger import verdict as v", True),
+        ("from research_ledger import ledger, verdict", True),
+        ("from research_ledger.verdict import Day", True),
+        ("import research_ledger.verdict", True),
+        ("from . import verdict", True),
+        ("from .verdict import Day", True),
+        ("def f():\n    from research_ledger import verdict\n", True),
+        ("import numpy as np", True),
+        ("from scipy.stats import binomtest", True),
+        ("from statsmodels.stats import multitest", True),
+        ("from research_ledger import ledger, store", False),
+        ("from . import constants, ledger", False),
+        ("from .store import LedgerError", False),
+        ("import json\nnumpy = None", False),
+    ],
+)
+def test_the_import_check_sees_every_way_to_reach_verdict(
+    source: str, banned: bool
+) -> None:
+    assert bool(banned_in_the_image(source)) is banned
+
+
+def image_package_files() -> list[Path]:
+    """The package files `nightly/Dockerfile` copies into the image: the sources of
+    its COPY instruction whose destination is `./ml/src/research_ledger/`."""
+    root = Path(verdict.__file__).resolve().parents[3]
+    dockerfile = (root / "nightly" / "Dockerfile").read_text(encoding="utf-8")
+    files: list[Path] = []
+    for line in dockerfile.replace("\\\n", " ").splitlines():
+        words = [word for word in line.split() if not word.startswith("--")]
+        if words[:1] == ["COPY"] and words[-1:] == ["./ml/src/research_ledger/"]:
+            files.extend(root / word for word in words[1:-1])
+    return files
+
+
 def test_no_module_the_nightly_image_runs_imports_verdict_or_the_stats_stack() -> None:
-    """The image copies seven files of the package. If one imported `verdict`, or
-    numpy, scipy or statsmodels, the image would need them."""
-    package = Path(verdict.__file__).parent
-    image = (
-        "__init__",
-        "constants",
-        "envfiles",
-        "store",
-        "redact",
-        "ledger",
-        "registry",
-    )
-    stats_stack = {"numpy", "scipy", "statsmodels"}
+    """The image copies some files of the package (the COPY lines of the Dockerfile
+    say which). If one imported `verdict`, or numpy, scipy or statsmodels, the image
+    would need them."""
+    files = image_package_files()
+    names = {file.name for file in files}
+    # A list that came out empty or wrong would pass the loop below for nothing.
+    assert {"__init__.py", "ledger.py", "store.py"} <= names
+    assert "verdict.py" not in names
 
-    for stem in image:
-        modules = imported_modules(package / f"{stem}.py")
-        absolute = {name.split(".")[0] for name in modules if not name.startswith(".")}
-        assert not absolute & stats_stack, stem
-        assert not modules & {".verdict", "research_ledger.verdict"}, stem
+    for file in files:
+        assert banned_in_the_image(file.read_text(encoding="utf-8")) == set(), file.name
 
-    # The checker sees both import forms `verdict.py` itself uses.
-    own = imported_modules(package / "verdict.py")
+    # The checker sees the import forms `verdict.py` itself uses.
+    own = imported_modules(Path(verdict.__file__).read_text(encoding="utf-8"))
     assert {".ledger", ".store", "numpy"} <= own
