@@ -9,7 +9,11 @@ pin_fixtures, patched in for pandas.read_sql_query; no database is reached.
 test_pin_golden.py shows the analyses print, save and plot the same as before.
 main() records each run in the research ledger (study pin-analysis), an
 in-memory one here: the run assertions are in TestMainReads and
-TestMainRecordsItsRun.
+TestMainRecordsItsRun. A run of main takes two seconds, so the tests that only
+read what a clean run did (the reads, the record, the order of the calls, when
+the combined rows go, how often each list was iterated) share two runs,
+`plain_run` and `plotted_run`; a test that changes what main reads or what it
+calls runs its own.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import gc
 import re
 import sys
 import weakref
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -620,20 +625,148 @@ PIN_VARIANTS += [
 ]
 
 
+#: The lists a section scores and the declaration of the variants reads too: the
+#: first six are read once by each, the three after them are read again and again.
+LISTS_READ_ONCE_BY_EACH = (
+    "REGIME_CONC_CUTOFFS",
+    "REGIME_MAG_RATIO_CUTOFFS",
+    "REGIME_DISAGREE_CUTOFFS",
+    "CONC_SWEEP_THRESHOLDS",
+    "REGIME_FEATURES",
+    "REGIME_TREE_COLUMNS",
+)
+LISTS_READ_MANY_TIMES = (
+    "GRAVITY_PREDICTORS",
+    "DTE_COMPARISON_MODES",
+    "DTE_COMPARISON_PREDICTORS",
+)
+
+
+@dataclass
+class MainRun:
+    """What one run of main left behind, for the tests that only read it.
+
+    `events`, `combined_rows_alive_at_section_7` and the two list-read tallies are
+    filled only by a run `_record_main` instruments.
+    """
+
+    db: FakeStrikeDb
+    result: dict
+    declared_all_history: list[str]
+    start: dict
+    finish: dict
+    events: list[str] = field(default_factory=list)
+    combined_rows_alive_at_section_7: list[bool] = field(default_factory=list)
+    list_reads: dict[str, int] = field(default_factory=dict)
+    list_reads_when_declared: list[dict[str, int]] = field(default_factory=list)
+
+
+def _tallying(values: tuple, tally: dict[str, int], name: str) -> tuple:
+    """`values` as a tuple that adds one to `tally[name]` each time it is iterated."""
+
+    class Tallying(tuple):
+        def __iter__(self):
+            tally[name] += 1
+            return super().__iter__()
+
+    return Tallying(values)
+
+
+def _instrument(patches: pytest.MonkeyPatch, record: MainRun) -> None:
+    """Wrap what main calls so that `record` learns, while the real code still runs:
+    the order of the observe-all-history call and the three loads; whether the
+    combined rows are still alive when section 7 starts; how many times each list a
+    section scores is iterated, and how many of those reads the declaration made."""
+    real_observe = Run.observe_all_history  # the spy: it runs the real one
+
+    def observe(self):
+        record.events.append("observe_all_history")
+        real_observe(self)
+
+    patches.setattr(Run, "observe_all_history", observe)
+
+    loaded: dict[str, weakref.ref] = {}
+    real_load = pin_analysis.load_strike_data
+    real_regime = pin_analysis.analyze_dte_regime
+
+    def load(mode):
+        record.events.append(f"load {mode}")
+        data = real_load(mode)
+        loaded[mode] = weakref.ref(data.rows)
+        return data
+
+    def regime(strike_data, **kwargs):
+        gc.collect()
+        record.combined_rows_alive_at_section_7.append(loaded["combined"]() is not None)
+        return real_regime(strike_data, **kwargs)
+
+    patches.setattr(pin_analysis, "load_strike_data", load)
+    patches.setattr(pin_analysis, "analyze_dte_regime", regime)
+
+    for name in (*LISTS_READ_ONCE_BY_EACH, *LISTS_READ_MANY_TIMES):
+        record.list_reads[name] = 0
+        counting = _tallying(getattr(pin_analysis, name), record.list_reads, name)
+        patches.setattr(pin_analysis, name, counting)
+
+    real_declare = pin_analysis.declare_variants
+
+    def declare(run):
+        real_declare(run)
+        record.list_reads_when_declared.append(dict(record.list_reads))
+
+    patches.setattr(pin_analysis, "declare_variants", declare)
+
+
+def _record_main(plot_dir: Path, *, plot: bool, instrumented: bool) -> MainRun:
+    """One run of main on the golden days, with the ledger it recorded in.
+
+    Built once for a module and read by many tests, so each of them does not run the
+    whole study. The run is the same one the tests read before they shared it: the
+    golden days served in chunks of at most 500 rows, an in-memory ledger of its
+    own (`ledger_fakes.own_ledger`) and no secrets in the environment.
+    """
+    db = FakeStrikeDb(golden_days(), chunk_rows=500)
+    with pytest.MonkeyPatch.context() as patches, ledger_fakes.own_ledger() as ledger:
+        patches.setattr("research_ledger.redact.secret_values", lambda: {})
+        record = MainRun(
+            db=db,
+            result={},
+            declared_all_history=ledger_fakes.spy_on_observe_all_history(patches),
+            start={},
+            finish={},
+        )
+        if instrumented:
+            _instrument(patches, record)
+        record.result = run_main(pin_analysis, db, plot=plot, plot_dir=plot_dir)
+        record.start, record.finish = ledger_fakes.the_run(ledger, "pin-analysis")
+    return record
+
+
+@pytest.fixture(scope="module")
+def plain_run(tmp_path_factory) -> MainRun:
+    """The run without --plot, instrumented, that most tests below read."""
+    return _record_main(tmp_path_factory.mktemp("plain"), plot=False, instrumented=True)
+
+
+@pytest.fixture(scope="module")
+def plotted_run(tmp_path_factory) -> MainRun:
+    """The run with --plot, which saves the three plots."""
+    return _record_main(
+        tmp_path_factory.mktemp("plotted"), plot=True, instrumented=False
+    )
+
+
 class TestMainReads:
     @pytest.mark.parametrize("plot", [False, True])
-    def test_reads_each_dte_mode_once(self, plot, tmp_path, monkeypatch, ledger_store):
-        db = FakeStrikeDb(golden_days(), chunk_rows=500)
-        declared = ledger_fakes.spy_on_observe_all_history(monkeypatch)
+    def test_reads_each_dte_mode_once(self, plot, plain_run, plotted_run):
+        run = plotted_run if plot else plain_run
 
-        result = run_main(pin_analysis, db, plot=plot, plot_dir=tmp_path)
-
-        assert [read.mode for read in db.calls] == ["0dte", "1dte", "combined"]
+        assert [read.mode for read in run.db.calls] == ["0dte", "1dte", "combined"]
         # The run it is recorded as: one `ok` run that observed no dates, with the
         # 86 candidates it scored, the saved findings as metrics and, with --plot, the
         # three plots.
-        assert len(declared) == 1
-        start, finish = ledger_fakes.the_run(ledger_store, "pin-analysis")
+        assert len(run.declared_all_history) == 1
+        start, finish = run.start, run.finish
         assert start["mode"] == "exploratory"
         assert start["params"] == {"plot": plot}
         assert start["seeds"] == [42, 20261223]
@@ -643,67 +776,24 @@ class TestMainReads:
         assert finish["observed_window"] is None
         assert finish["variants"] == PIN_VARIANTS
         assert len(PIN_VARIANTS) == 86
-        [(_, saved)] = result["findings"]
+        [(_, saved)] = run.result["findings"]
         assert set(finish["metrics"]) == set(saved)
         assert {kept["name"] for kept in finish["attachments"]} == (
             PNGS if plot else set()
         )
 
-    def test_lets_the_combined_rows_go_before_section_7(self, tmp_path):
+    def test_lets_the_combined_rows_go_before_section_7(self, plain_run):
         """Only section 6 reads the combined mode, the largest of the three."""
-        loaded: dict[str, weakref.ref] = {}
-        alive_at_section_7: list[bool] = []
-        real_load = pin_analysis.load_strike_data
-        real_regime = pin_analysis.analyze_dte_regime
-
-        def load(mode):
-            data = real_load(mode)
-            loaded[mode] = weakref.ref(data.rows)
-            return data
-
-        def regime(strike_data, **kwargs):
-            gc.collect()
-            alive_at_section_7.append(loaded["combined"]() is not None)
-            return real_regime(strike_data, **kwargs)
-
-        with (
-            patch.object(pin_analysis, "load_strike_data", side_effect=load),
-            patch.object(pin_analysis, "analyze_dte_regime", side_effect=regime),
-        ):
-            run_main(
-                pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
-            )
-
-        assert alive_at_section_7 == [False]
+        assert plain_run.combined_rows_alive_at_section_7 == [False]
 
 
 class TestMainRecordsItsRun:
     """What the research ledger holds for a run of main, beyond the clean run that
     test_reads_each_dte_mode_once checks."""
 
-    def test_says_it_read_all_history_once_before_its_first_read(
-        self, tmp_path, monkeypatch
-    ):
+    def test_says_it_read_all_history_once_before_its_first_read(self, plain_run):
         """Every load is undated, so the one call comes before the first of them."""
-        events: list[str] = []
-        real_observe = Run.observe_all_history
-        real_load = pin_analysis.load_strike_data
-
-        def observe(self):
-            events.append("observe_all_history")
-            real_observe(self)
-
-        def load(mode):
-            events.append(f"load {mode}")
-            return real_load(mode)
-
-        monkeypatch.setattr(Run, "observe_all_history", observe)
-        with patch.object(pin_analysis, "load_strike_data", side_effect=load):
-            run_main(
-                pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
-            )
-
-        assert events == [
+        assert plain_run.events == [
             "observe_all_history",
             "load 0dte",
             "load 1dte",
@@ -763,40 +853,17 @@ class TestMainRecordsItsRun:
         assert finish["variants"] == PIN_VARIANTS
         assert finish["metrics"] == {}
 
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "REGIME_CONC_CUTOFFS",
-            "REGIME_MAG_RATIO_CUTOFFS",
-            "REGIME_DISAGREE_CUTOFFS",
-            "CONC_SWEEP_THRESHOLDS",
-            "REGIME_FEATURES",
-            "REGIME_TREE_COLUMNS",
-        ],
-    )
+    @pytest.mark.parametrize("name", LISTS_READ_ONCE_BY_EACH)
     def test_the_sections_score_the_lists_the_variants_are_declared_from(
-        self, name, tmp_path, monkeypatch, ledger_store
+        self, name, plain_run
     ):
         """Each list is read twice in a run: by the declaration, and by the loop that
         scores it. A loop that went back to a list of its own would read it once."""
-        reads: list[str] = []
-
-        class Counting(tuple):
-            def __iter__(self):
-                reads.append(name)
-                return super().__iter__()
-
-        monkeypatch.setattr(pin_analysis, name, Counting(getattr(pin_analysis, name)))
-
-        run_main(
-            pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
-        )
-
-        assert reads == [name, name]
+        assert plain_run.list_reads[name] == 2
 
     @pytest.mark.parametrize(
         ("name", "by_declaration", "by_sections"),
-        [
+        [  # LISTS_READ_MANY_TIMES, in its order
             # one read for each of the four checkpoints, there and in section 1
             ("GRAVITY_PREDICTORS", 4, 4),
             # one for each of the three predictors there; in section 6 the loop that
@@ -809,34 +876,16 @@ class TestMainRecordsItsRun:
         ],
     )
     def test_the_sections_that_loop_again_and_again_score_the_lists_too(
-        self, name, by_declaration, by_sections, tmp_path, monkeypatch, ledger_store
+        self, name, by_declaration, by_sections, plain_run
     ):
         """The lists the declaration and a section read more than once each. For the
         golden day set the declaration reads each `by_declaration` times, then the
         sections `by_sections` times: a site that went back to a list of its own
         reads one time less."""
-        reads: list[str] = []
-        read_by_declaration: list[int] = []
-        real_declare = pin_analysis.declare_variants
+        [read_by_declaration] = plain_run.list_reads_when_declared
 
-        class Counting(tuple):
-            def __iter__(self):
-                reads.append(name)
-                return super().__iter__()
-
-        def declare(run):
-            real_declare(run)
-            read_by_declaration.append(len(reads))
-
-        monkeypatch.setattr(pin_analysis, name, Counting(getattr(pin_analysis, name)))
-        monkeypatch.setattr(pin_analysis, "declare_variants", declare)
-
-        run_main(
-            pin_analysis, FakeStrikeDb(golden_days()), plot=False, plot_dir=tmp_path
-        )
-
-        assert read_by_declaration == [by_declaration]
-        assert len(reads) - read_by_declaration[0] == by_sections
+        assert read_by_declaration[name] == by_declaration
+        assert plain_run.list_reads[name] - read_by_declaration[name] == by_sections
 
     def test_section_3_reads_the_checkpoint_its_variant_names(
         self, tmp_path, monkeypatch, ledger_store

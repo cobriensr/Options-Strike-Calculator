@@ -112,9 +112,23 @@ AFTER_CLOSE_DATE = "2026-03-23"
 
 @pytest.fixture(scope="module", params=list(GOLDEN_SCENARIOS))
 def scenario(request, tmp_path_factory) -> tuple[str, dict]:
-    """One run of main() per scenario, shared by the tests below."""
+    """One run of main() per scenario, shared by the tests below.
+
+    `set_title` is wrapped, so each title the run draws is recorded, and still reaches
+    matplotlib. The result carries them as `titles`, and the folder the plots went to
+    as `plot_dir`, for the test of Plot 2's title; the goldens compare neither.
+    """
     plot_dir = tmp_path_factory.mktemp(request.param)
-    return request.param, run_golden_scenario(pin_analysis, request.param, plot_dir)
+    titles: list[str] = []
+    original = Axes.set_title
+
+    def record(self, label, *args, **kwargs):
+        titles.append(label)
+        return original(self, label, *args, **kwargs)
+
+    with patch.object(Axes, "set_title", autospec=True, side_effect=record):
+        result = run_golden_scenario(pin_analysis, request.param, plot_dir)
+    return request.param, {**result, "titles": titles, "plot_dir": plot_dir}
 
 
 def test_the_goldens_cover_every_scenario():
@@ -176,27 +190,20 @@ def test_the_full_scenario_reaches_the_spxw_predictors():
     assert "snapshot_price" not in stored
 
 
-def test_the_time_decay_chart_is_titled_by_its_y_axis(tmp_path):
+@pytest.mark.parametrize("scenario", ["all_1dte_with_plots"], indirect=True)
+def test_the_time_decay_chart_is_titled_by_its_y_axis(scenario):
     """The goldens record plot data, not titles, so the retitle is checked here.
 
     The chart that saves pin_time_decay.png plotted "Settlement Prediction
     Improves Near Close", a title that said more than the line shows. It is now
-    titled by what its y axis measures. set_title is wrapped, so each title the
-    run draws is recorded and still reaches matplotlib.
+    titled by what its y axis measures. The titles are the ones the scenario's run
+    drew (see the fixture).
     """
-    titles: list[str] = []
-    original = Axes.set_title
+    _, result = scenario
 
-    def record(self, label, *args, **kwargs):
-        titles.append(label)
-        return original(self, label, *args, **kwargs)
-
-    with patch.object(Axes, "set_title", autospec=True, side_effect=record):
-        run_golden_scenario(pin_analysis, "all_1dte_with_plots", tmp_path)
-
-    assert "Avg Distance to Settlement by Checkpoint" in titles
-    assert "Settlement Prediction Improves Near Close" not in titles
-    assert (tmp_path / "pin_time_decay.png").exists()
+    assert "Avg Distance to Settlement by Checkpoint" in result["titles"]
+    assert "Settlement Prediction Improves Near Close" not in result["titles"]
+    assert (result["plot_dir"] / "pin_time_decay.png").exists()
 
 
 def test_the_after_close_day_is_only_on_the_left_out_line_of_sections_7_and_8():
