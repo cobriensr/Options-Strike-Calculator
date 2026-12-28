@@ -148,21 +148,20 @@ async function fetchCandidates(
 }
 
 /**
- * Fetch gex_target_features (mode='oi') for the given strike at-or-before ts,
- * from the fire's own ET trading session only and never from a zero row.
- * Returns null when the session has no such row.
+ * Fetch gex_target_features (mode='oi') for the given strike at-or-before ts:
+ * the latest row that is not a zero row, from any day. Returns null when the
+ * strike has no such row.
  *
- * Session: the row's `date` must be the ET date of ts, taken from the
- * timestamptz in SQL as the spot lookup does for index_price_at, so it does
- * not move with the session time zone. An earlier day's row is never read,
- * however recent.
+ * Any earlier row counts, as the thresholds were tuned: the table keeps only
+ * the top 10 strikes by |gex| per mode per ladder, so a strike outside that
+ * day's top 10 has its latest row on an earlier day, and that row answers.
  *
- * Zero: the table keeps only the top 10 strikes by |gex| per mode per ladder.
- * On a broken opening ladder (all or mostly zero gamma) the ties fall on the
- * lowest strikes with gex_dollars = 0 and call_ratio = 0, a ladder with no
- * reading. A zero passes both gates (call_ratio under the put gate's
- * CALL_RATIO_MAX, gex_dollars under the call gate's GEX_DOLLARS_MAX), so such
- * a row counts as missing: the latest non-zero row of the session answers.
+ * A zero row counts as missing: on a broken opening ladder (all or mostly
+ * zero gamma) the ties fall on the lowest strikes with gex_dollars = 0 and
+ * call_ratio = 0, a ladder with no reading. A zero passes both gates
+ * (call_ratio under the put gate's CALL_RATIO_MAX, gex_dollars under the call
+ * gate's GEX_DOLLARS_MAX), so the lookup skips it and the latest non-zero row
+ * at or before ts answers, however old.
  */
 async function fetchGexTarget(
   strike: number,
@@ -174,7 +173,6 @@ async function fetchGexTarget(
     FROM gex_target_features
     WHERE strike = ${strike}
       AND mode = 'oi'
-      AND date = (${ts}::timestamptz AT TIME ZONE 'America/New_York')::date
       AND timestamp <= ${ts}
       AND gex_dollars <> 0
     ORDER BY timestamp DESC

@@ -1,0 +1,478 @@
+// @vitest-environment node
+
+/**
+ * REAL-SQL tests for the Periscope lottery's GEX lookup (fetchGexTarget): the
+ * latest oi row for the strike at or before the fire, from any day (the rules
+ * were tuned on that lookup), but never a zero row.
+ *
+ * Why: gex_target_features keeps the top 10 strikes by |gex| per mode per
+ * ladder. On a broken opening ladder (all or mostly zero gamma) the ties land
+ * on the lowest strikes with gex_dollars = 0 and call_ratio = 0. A later fire
+ * at such a strike read that zero row. A zero call_ratio sits under the put
+ * gate's CALL_RATIO_MAX and a zero gex_dollars under the call gate's
+ * GEX_DOLLARS_MAX, so both gates passed on a ladder that carried no reading.
+ *
+ * The lookup now skips a row with gex_dollars = 0 as if it were missing, so
+ * the latest non-zero row at or before the fire answers, from any day, and a
+ * strike whose whole history is zero gives no row, so no fire. There is no
+ * same-session bound: a strike that was not in the day's top 10 reads an
+ * earlier day's row, as the thresholds were tuned.
+ *
+ * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
+ * Neon-shaped tagged template. gex_target_features, periscope_snapshots,
+ * index_candles_1m and index_price_at come from the real migrations; the three
+ * tables the other lookups read (ws_option_trades, market_snapshots,
+ * net_flow_per_ticker_history) are minimal fixtures, since those lookups are
+ * not under test.
+ */
+
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
+
+const holder = vi.hoisted(() => ({ sql: null as unknown }));
+
+vi.mock('@neondatabase/serverless', () => ({ neon: () => holder.sql }));
+
+import { _resetDb } from '../_lib/db.js';
+import {
+  detectCallLottery,
+  detectCallLotteryAllForDate,
+  detectPutLottery,
+  detectPutLotteryAllForDate,
+  fetchGexTarget,
+} from '../_lib/periscope-lottery-finder.js';
+import { applyMigration, neonOverPglite } from './pglite-migrations.js';
+
+const MINUTE = 60_000;
+const DAY_MS = 24 * 60 * MINUTE;
+
+const DAY = '2026-07-22';
+const FIRE_AT = '2026-07-22T15:00:00.000Z'; // 11:00 EDT
+const STRIKE = 7000;
+
+let pg: PGlite;
+const originalUrl = process.env.DATABASE_URL;
+
+beforeAll(async () => {
+  pg = await PGlite.create();
+  holder.sql = neonOverPglite(pg);
+  process.env.DATABASE_URL = 'postgres://pglite';
+  _resetDb();
+  // #51 creates gex_target_features, #55 adds two columns and #58 drops the
+  // scoring columns (the table as production has it). #52, #54, #112, #113
+  // and #114 build index_candles_1m, #140 periscope_snapshots, #218
+  // index_price_at (the spot lookup).
+  for (const id of [51, 52, 54, 55, 58, 112, 113, 114, 140, 218]) {
+    await applyMigration(pg, id);
+  }
+  await pg.exec(`
+    CREATE TABLE ws_option_trades (
+      ticker TEXT, expiry DATE, strike NUMERIC, option_type TEXT,
+      executed_at TIMESTAMPTZ, canceled BOOLEAN, price NUMERIC
+    );
+    CREATE TABLE market_snapshots (
+      date DATE, entry_time TEXT, created_at TIMESTAMPTZ, vix NUMERIC
+    );
+    CREATE TABLE net_flow_per_ticker_history (
+      ticker TEXT, ts TIMESTAMPTZ, net_call_prem NUMERIC, net_put_prem NUMERIC
+    );
+  `);
+}, 60_000);
+
+afterAll(async () => {
+  await pg.close();
+  process.env.DATABASE_URL = originalUrl;
+  _resetDb();
+});
+
+beforeEach(async () => {
+  await pg.exec(`
+    TRUNCATE periscope_snapshots, index_candles_1m, gex_target_features,
+             ws_option_trades, market_snapshots, net_flow_per_ticker_history;
+  `);
+});
+
+interface GexSeed {
+  /** When the ladder was captured. */
+  at: string;
+  gex: number;
+  callRatio?: number;
+  strike?: number;
+  mode?: 'oi' | 'vol' | 'dir';
+}
+
+/**
+ * One gex_target_features row, with the NOT NULL inputs the lookup ignores
+ * filled in. The row's `date` is the day of its timestamp: the lookup does not
+ * read it.
+ */
+async function gexRow({
+  at,
+  gex,
+  callRatio = 0.8,
+  strike = STRIKE,
+  mode = 'oi',
+}: GexSeed): Promise<void> {
+  await pg.query(
+    `INSERT INTO gex_target_features
+       (date, timestamp, mode, math_version, strike, gex_dollars, call_ratio,
+        dist_from_spot, spot_price, minutes_after_noon_ct)
+     VALUES ($1, $2, $3, 'v1', $4, $5, $6, 0, 7050, 0)`,
+    [at.slice(0, 10), at, mode, strike, gex, callRatio],
+  );
+}
+
+/** The time `offsetMin` minutes from `at`, as an ISO string. */
+const iso = (at: string, offsetMin: number): string =>
+  new Date(Date.parse(at) + offsetMin * MINUTE).toISOString();
+
+/** The same clock time `days` days before the fire. */
+const daysBeforeFire = (days: number, offsetMin = 0): string =>
+  new Date(
+    Date.parse(FIRE_AT) - days * DAY_MS + offsetMin * MINUTE,
+  ).toISOString();
+
+/** What the lookup returned, as numbers (the driver hands NUMERIC back as text). */
+async function lookup(): Promise<{ gex: number; callRatio: number } | null> {
+  const row = await fetchGexTarget(STRIKE, new Date(FIRE_AT));
+  return row
+    ? { gex: Number(row.gex_dollars), callRatio: Number(row.call_ratio) }
+    : null;
+}
+
+describe('fetchGexTarget — any earlier row counts, a zero row never does', () => {
+  it('returns null when the strike has no row at all', async () => {
+    expect(await lookup()).toBeNull();
+  });
+
+  it('returns the latest non-zero oi row at or before the fire', async () => {
+    await gexRow({ at: iso(FIRE_AT, -60), gex: 100 });
+    await gexRow({ at: iso(FIRE_AT, -30), gex: 200, callRatio: 0.7 });
+    // A row stamped exactly at the fire counts; one after it does not.
+    await gexRow({ at: FIRE_AT, gex: 300, callRatio: 0.6 });
+    await gexRow({ at: iso(FIRE_AT, 1), gex: 900 });
+
+    expect(await lookup()).toEqual({ gex: 300, callRatio: 0.6 });
+  });
+
+  it('lets the latest non-zero row win over older ones, whatever the insert order', async () => {
+    await gexRow({ at: iso(FIRE_AT, -10), gex: 500 });
+    await gexRow({ at: iso(FIRE_AT, -40), gex: 100, callRatio: 0.2 });
+    await gexRow({ at: iso(FIRE_AT, -20), gex: -250, callRatio: 0.4 });
+
+    expect(await lookup()).toEqual({ gex: 500, callRatio: 0.8 });
+  });
+
+  it('skips a zero row stamped after a non-zero row of the same day', async () => {
+    await gexRow({ at: iso(FIRE_AT, -30), gex: -400, callRatio: 0.9 });
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+
+    expect(await lookup()).toEqual({ gex: -400, callRatio: 0.9 });
+  });
+
+  it('returns null when the strike has only zero rows, on one day or several', async () => {
+    await gexRow({ at: daysBeforeFire(2), gex: 0, callRatio: 0 });
+    await gexRow({ at: daysBeforeFire(1), gex: 0, callRatio: 0 });
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+
+    expect(await lookup()).toBeNull();
+  });
+
+  it.each([
+    // The strike was not in that day's top 10, so its latest row is old.
+    [1, 'yesterday'],
+    [45, 'six weeks ago'],
+  ])(
+    'returns a non-zero row from %i days earlier (%s) when today has none',
+    async (days) => {
+      await gexRow({ at: daysBeforeFire(days), gex: 600, callRatio: 0.5 });
+
+      expect(await lookup()).toEqual({ gex: 600, callRatio: 0.5 });
+    },
+  );
+
+  it.each([
+    // A zero row after the real one, on the real row's day and on the fire's.
+    ['on the same earlier day', daysBeforeFire(3, 60)],
+    ['on the fire day', iso(FIRE_AT, -20)],
+  ])(
+    'answers with the earlier non-zero row when a later zero row follows it %s',
+    async (_when, zeroAt) => {
+      await gexRow({ at: daysBeforeFire(3), gex: 600, callRatio: 0.5 });
+      await gexRow({ at: zeroAt, gex: 0, callRatio: 0 });
+
+      // Neither the zero row nor null.
+      expect(await lookup()).toEqual({ gex: 600, callRatio: 0.5 });
+    },
+  );
+
+  it('keeps a negative gex row, and reads it beneath a later zero row', async () => {
+    await gexRow({ at: iso(FIRE_AT, -30), gex: -800, callRatio: 0.3 });
+    expect(await lookup()).toEqual({ gex: -800, callRatio: 0.3 });
+
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+    expect(await lookup()).toEqual({ gex: -800, callRatio: 0.3 });
+  });
+
+  it('ignores vol and dir rows', async () => {
+    await gexRow({ at: iso(FIRE_AT, -60), gex: 100 });
+    await gexRow({ at: iso(FIRE_AT, -10), gex: 800, mode: 'vol' });
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 900, mode: 'dir' });
+
+    expect(await lookup()).toEqual({ gex: 100, callRatio: 0.8 });
+  });
+
+  it('returns null when the strike has only vol and dir rows', async () => {
+    await gexRow({ at: iso(FIRE_AT, -10), gex: 800, mode: 'vol' });
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 900, mode: 'dir' });
+
+    expect(await lookup()).toBeNull();
+  });
+
+  it('ignores other strikes', async () => {
+    await gexRow({ at: iso(FIRE_AT, -60), gex: 100, strike: 7005 });
+
+    expect(await lookup()).toBeNull();
+  });
+});
+
+/**
+ * One SPX minute bar, a regular one, that has closed before the fire. The
+ * lookup under test is GEX; the spot only has to exist.
+ */
+async function spotBar(date: string, at: string, close: number): Promise<void> {
+  await pg.query(
+    `INSERT INTO index_candles_1m
+       (symbol, date, timestamp, open, high, low, close, volume, market_time)
+     VALUES ('SPX', $1, $2, $3, $3, $3, $3, 0, 'r')`,
+    [date, at, close],
+  );
+}
+
+/**
+ * One put-lottery candidate at FIRE_AT: charm at strike 7000 moves 1000 ->
+ * 3000, spot 7050, with a cheap 6950 put trading just after. Every later
+ * filter passes, so the GEX row alone decides the fire.
+ */
+async function seedPutEvent(): Promise<void> {
+  for (const [slot, value] of [
+    [iso(FIRE_AT, -10), 1000],
+    [FIRE_AT, 3000],
+  ] as const) {
+    await pg.query(
+      `INSERT INTO periscope_snapshots (captured_at, expiry, panel, strike, value)
+       VALUES ($1, $2, 'charm', 7000, $3)`,
+      [slot, DAY, value],
+    );
+  }
+  await pg.query(
+    `INSERT INTO ws_option_trades
+       (ticker, expiry, strike, option_type, executed_at, canceled, price)
+     VALUES ('SPXW', $1, 6950, 'P', $2, FALSE, 0.42)`,
+    [DAY, iso(FIRE_AT, 1)],
+  );
+  await spotBar(DAY, iso(FIRE_AT, -5), 7050);
+}
+
+/**
+ * One call-lottery candidate at FIRE_AT: gamma at strike 7100 moves -1000 ->
+ * -50000, spot 7050, with a cheap 7150 call trading just after. The call
+ * filter ranks candidates, so 201 positive-gamma filler strikes (rejected by
+ * the sign filter) fill the day's delta distribution; the target is the top
+ * of both ranks.
+ */
+async function seedCallEvent(): Promise<void> {
+  await pg.query(
+    `INSERT INTO periscope_snapshots (captured_at, expiry, panel, strike, value)
+     SELECT s.slot, $1::date, 'gamma', 6000 + i, 100 + i * s.mult
+     FROM generate_series(0, 200) AS i
+     CROSS JOIN (VALUES ($2::timestamptz, 1), ($3::timestamptz, 2)) AS s(slot, mult)`,
+    [DAY, iso(FIRE_AT, -10), FIRE_AT],
+  );
+  for (const [slot, value] of [
+    [iso(FIRE_AT, -10), -1000],
+    [FIRE_AT, -50000],
+  ] as const) {
+    await pg.query(
+      `INSERT INTO periscope_snapshots (captured_at, expiry, panel, strike, value)
+       VALUES ($1, $2, 'gamma', 7100, $3)`,
+      [slot, DAY, value],
+    );
+  }
+  await pg.query(
+    `INSERT INTO ws_option_trades
+       (ticker, expiry, strike, option_type, executed_at, canceled, price)
+     VALUES ('SPXW', $1, 7150, 'C', $2, FALSE, 0.1)`,
+    [DAY, iso(FIRE_AT, 1)],
+  );
+  await spotBar(DAY, iso(FIRE_AT, -5), 7050);
+}
+
+describe.each([
+  ['live detectPutLottery', () => detectPutLottery(DAY)],
+  [
+    'backfill detectPutLotteryAllForDate',
+    () => detectPutLotteryAllForDate(DAY, { includeGexbot: true }),
+  ],
+] as const)('%s — the put gate never reads a zero row', (_n, detect) => {
+  it('fires on a non-zero row (control)', async () => {
+    await seedPutEvent();
+    await gexRow({ at: iso(FIRE_AT, -1), gex: 500_000_000, callRatio: 0.8 });
+
+    const fires = await detect();
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.gexDollars).toBe(500_000_000);
+    expect(fires[0]!.callRatio).toBe(0.8);
+  });
+
+  it('rejects a strike whose only row is a zero row', async () => {
+    await seedPutEvent();
+    await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+
+    expect(await detect()).toEqual([]);
+  });
+
+  it('rejects a strike whose rows are all zero, across days', async () => {
+    await seedPutEvent();
+    await gexRow({ at: daysBeforeFire(1), gex: 0, callRatio: 0 });
+    await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+
+    expect(await detect()).toEqual([]);
+  });
+
+  it('fires with the earlier non-zero row when the latest row is zero', async () => {
+    await seedPutEvent();
+    await gexRow({
+      at: iso(FIRE_AT, -20),
+      gex: 400_000_000,
+      callRatio: 0.9,
+    });
+    await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+
+    const fires = await detect();
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.gexDollars).toBe(400_000_000);
+    expect(fires[0]!.callRatio).toBe(0.9);
+  });
+
+  it("fires with a prior day's non-zero row when the latest row is zero", async () => {
+    await seedPutEvent();
+    await gexRow({
+      at: daysBeforeFire(1),
+      gex: 500_000_000,
+      callRatio: 0.8,
+    });
+    await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+
+    const fires = await detect();
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.gexDollars).toBe(500_000_000);
+    expect(fires[0]!.callRatio).toBe(0.8);
+  });
+});
+
+describe.each([
+  ['live detectCallLottery', () => detectCallLottery(DAY)],
+  [
+    'backfill detectCallLotteryAllForDate',
+    () => detectCallLotteryAllForDate(DAY, { includeGexbot: true }),
+  ],
+] as const)('%s — the call gate never reads a zero row', (_n, detect) => {
+  const STRIKE_CALL = 7100;
+
+  it('fires on a non-zero row (control)', async () => {
+    await seedCallEvent();
+    await gexRow({
+      at: iso(FIRE_AT, -1),
+      gex: -500_000_000,
+      strike: STRIKE_CALL,
+    });
+
+    const fires = await detect();
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.eventStrike).toBe(STRIKE_CALL);
+    expect(fires[0]!.gexDollars).toBe(-500_000_000);
+  });
+
+  it('rejects a strike whose only row is a zero row', async () => {
+    await seedCallEvent();
+    await gexRow({
+      at: iso(FIRE_AT, -1),
+      gex: 0,
+      callRatio: 0,
+      strike: STRIKE_CALL,
+    });
+
+    expect(await detect()).toEqual([]);
+  });
+
+  it('rejects a strike whose rows are all zero, across days', async () => {
+    await seedCallEvent();
+    await gexRow({
+      at: daysBeforeFire(1),
+      gex: 0,
+      callRatio: 0,
+      strike: STRIKE_CALL,
+    });
+    await gexRow({
+      at: iso(FIRE_AT, -1),
+      gex: 0,
+      callRatio: 0,
+      strike: STRIKE_CALL,
+    });
+
+    expect(await detect()).toEqual([]);
+  });
+
+  it('fires with the earlier non-zero row when the latest row is zero', async () => {
+    await seedCallEvent();
+    await gexRow({
+      at: iso(FIRE_AT, -20),
+      gex: -300_000_000,
+      strike: STRIKE_CALL,
+    });
+    await gexRow({
+      at: iso(FIRE_AT, -1),
+      gex: 0,
+      callRatio: 0,
+      strike: STRIKE_CALL,
+    });
+
+    const fires = await detect();
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.gexDollars).toBe(-300_000_000);
+  });
+
+  it("fires with a prior day's non-zero row when the latest row is zero", async () => {
+    await seedCallEvent();
+    await gexRow({
+      at: daysBeforeFire(1),
+      gex: -300_000_000,
+      strike: STRIKE_CALL,
+    });
+    await gexRow({
+      at: iso(FIRE_AT, -1),
+      gex: 0,
+      callRatio: 0,
+      strike: STRIKE_CALL,
+    });
+
+    const fires = await detect();
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.gexDollars).toBe(-300_000_000);
+  });
+});

@@ -72,7 +72,7 @@ beforeAll(async () => {
   }
   await pg.exec(`
     CREATE TABLE gex_target_features (
-      date DATE, strike NUMERIC, mode TEXT, timestamp TIMESTAMPTZ,
+      strike NUMERIC, mode TEXT, timestamp TIMESTAMPTZ,
       gex_dollars NUMERIC, call_ratio NUMERIC
     );
     CREATE TABLE ws_option_trades (
@@ -118,12 +118,10 @@ async function seedEvent(eventAt: string, expiry: string): Promise<void> {
       [slot, expiry, value],
     );
   }
-  // The GEX lookup reads the fire's own ET session only, and `expiry` is that
-  // session's date in every case below (a 0DTE expiry).
   await pg.query(
-    `INSERT INTO gex_target_features (date, strike, mode, timestamp, gex_dollars, call_ratio)
-     VALUES ($2, 7000, 'oi', $1, 500000000, 0.8)`,
-    [iso(-1), expiry],
+    `INSERT INTO gex_target_features (strike, mode, timestamp, gex_dollars, call_ratio)
+     VALUES (7000, 'oi', $1, 500000000, 0.8)`,
+    [iso(-1)],
   );
   await pg.query(
     `INSERT INTO ws_option_trades

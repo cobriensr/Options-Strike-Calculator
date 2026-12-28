@@ -96,24 +96,24 @@ describe('fetchGexTarget', () => {
     expect(result).toBeNull();
   });
 
-  it("reads only the fire's own ET session and never a zero row", async () => {
-    // Text pin only: the SQL carries the session bound and the zero skip. The
-    // behavior (a prior-day row is not returned, a zero row is skipped to the
-    // latest non-zero row of the session, only zero rows give null) is proven
-    // on real SQL in periscope-lottery-gex-session-pglite.test.ts.
+  it('reads the latest oi row at or before the fire from any day, skipping zero rows', async () => {
+    // Text pin only: the SQL carries the zero skip and no date bound. The
+    // behavior (a zero row is skipped to the latest non-zero row, from any
+    // day; a strike with only zero rows gives null) is proven on real SQL in
+    // periscope-lottery-gex-zero-pglite.test.ts.
     mockSql.mockResolvedValueOnce([]);
     const fireAt = new Date('2026-05-18T18:43:12Z');
     await fetchGexTarget(7380, fireAt);
 
     const call = mockSql.mock.calls[0]!;
     const sqlText = (call[0] as string[]).join('?').replace(/\s+/g, ' ');
-    expect(sqlText).toContain(
-      "date = (?::timestamptz AT TIME ZONE 'America/New_York')::date",
-    );
     expect(sqlText).toContain('gex_dollars <> 0');
     expect(sqlText).toContain("mode = 'oi'");
-    // Strike, then the fire time for the session date and for the upper bound.
-    expect(call.slice(1)).toEqual([7380, fireAt, fireAt]);
+    expect(sqlText).toContain('timestamp <= ?');
+    expect(sqlText).toContain('ORDER BY timestamp DESC LIMIT 1');
+    // No same-session bound: the rules were tuned on the any-day lookup.
+    expect(sqlText).not.toMatch(/\bdate\b/);
+    expect(call.slice(1)).toEqual([7380, fireAt]);
   });
 
   it('surfaces a rejected query to the caller', async () => {
