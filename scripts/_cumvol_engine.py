@@ -1,0 +1,597 @@
+"""The day frame of the Lottery Finder volume-gate study: one session's prints as
+per-chain, time-sorted arrays, and the cron's scan minutes.
+
+Two sources fill the same frame:
+
+  - `load_tape_day`: one Full Tape day (Parquet, the S1+ layout: TIMESTAMPTZ
+    `executed_at`, brace `tags`, a DATE `expiry`). DuckDB applies the cut inside
+    the query, so a day never loads every underlying (a tape day is 1.1-1.7 GB
+    across all of them).
+  - `load_ws_jsonl_day`: one saved websocket tape (`replay-day.ts`'s jsonl.gz),
+    the source of the port-parity check.
+
+A print is kept when it is in the universe (`in_cut`), has a price above 0, is
+not canceled, has a size above 0, is the first row of its trade id, and falls on
+`day` in America/New_York. Pre-market prints are kept: `day_cum` counts them.
+The study keys a print on its OCC root (the chain id less its last 15
+characters), never on `underlying_symbol`: the websocket labels SPXW prints SPX.
+
+Counters on `DayFrame`:
+
+  rows_read     rows the source gave after its own cut (the query's WHERE, or
+                the websocket tape's lines)
+  rows_kept     rows in the frame's chains
+  bad_size_rows in the universe, not canceled, with a null or non-positive size
+  dup_id_rows   a repeat of a trade id already kept (the first stays)
+  off_date_rows kept so far, but not on `day` in New York
+  null_volume   kept rows whose UW `volume` is null
+
+A row is counted at the first stage that drops it, in the order canceled, size,
+duplicate id, date. A row the cut drops is not counted.
+
+Reads files and nothing else: the only state is the constants below.
+"""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+from array import array
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+import duckdb
+import numpy as np
+import pandas as pd
+from lottery_detector_py import LOTTERY_EXTENDED_TICKERS, LOTTERY_V3_TICKERS, SideLit
+
+ROOT = Path(__file__).resolve().parent.parent
+# The session's open and close live in uw-stream's calendar, which is standard library only and
+# is held to src/data/marketHours.ts by a parity test. Loaded by path, as
+# enrich_interval_ba_outcomes.py does; nothing else is taken from uw-stream.
+MARKET_CALENDAR_PATH = ROOT / 'uw-stream' / 'src' / 'market_calendar.py'
+
+INDEX_ROOTS = frozenset({'SPXW', 'NDXP'})
+EXCLUDED_ROOTS = frozenset({'RUTW'})
+# The cron reads the last 7 minutes of prints at each run.
+SCAN_WINDOW_MS = 420_000
+# A run's `now` sits this long after its minute (the offset Vercel was seen to start at).
+SCAN_OFFSET_MS = 16_000
+
+OCC_SUFFIX_LEN = 15  # YYMMDD + C|P + 8 digits of strike x 1000
+_MODE_B_EXCLUDED = frozenset({'SPY', 'IWM'})  # Mode A only (classify_mode)
+_MAX_DTE = 3
+_CRON_MARGIN_MS = 5 * 60_000  # the cron's isMarketHours(): open - 5 min through close + 5 min
+_MINUTE_MS = 60_000
+_TAPE_SPILL_DIR = '.duckdb-tmp'
+_WS_SLOTS = 14  # [ticker, chain, type, strike, expiry, execMs, price, size, und, side, iv, delta, gamma, oi]
+
+_ET = ZoneInfo('America/New_York')
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_NAN = float('nan')
+
+# uw-stream's _TAG_TO_SIDE.
+_TAG_TO_SIDE: dict[str, SideLit] = {'ask_side': 'ask', 'bid_side': 'bid', 'mid_side': 'mid'}
+_SIDES: tuple[SideLit, ...] = ('ask', 'bid', 'mid', 'no_side')
+_SIDE_CODE = {side: code for code, side in enumerate(_SIDES)}
+_NO_SIDE_CODE = _SIDE_CODE['no_side']
+
+
+def _load_session_bounds():
+    """`session_bounds` from uw-stream's market calendar."""
+    spec = importlib.util.spec_from_file_location('uw_stream_market_calendar', MARKET_CALENDAR_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'cannot load {MARKET_CALENDAR_PATH}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.session_bounds
+
+
+_session_bounds = _load_session_bounds()
+
+
+@dataclass
+class ChainDay:
+    """One contract's kept prints of a session, ascending in the replay's order."""
+
+    chain: str
+    root: str
+    option_type: Literal['C', 'P']
+    strike: float
+    expiry: date
+    dte: int
+    group: Literal['main', 'index']
+    t_ms: np.ndarray  # int64, live's millisecond time
+    price: np.ndarray  # float64
+    size: np.ndarray  # int64
+    spot: np.ndarray  # float64, NaN for null
+    iv: np.ndarray  # float64, NaN for null
+    delta: np.ndarray  # float64, NaN for null
+    oi: np.ndarray  # float64, NaN for null
+    side: np.ndarray  # object: 'ask' | 'bid' | 'mid' | 'no_side'
+    ask: np.ndarray  # float64 nbbo_ask, NaN for null (all NaN from a ws jsonl tape)
+    day_cum: np.ndarray  # int64 cumsum(size): the day's kept prints so far, pre-market included
+    uw_cum: np.ndarray  # float64 UW `volume`, forward-filled, 0 before the first non-null
+
+
+@dataclass
+class DayFrame:
+    day: date
+    chains: dict[str, ChainDay]
+    rows_read: int
+    rows_kept: int
+    null_volume: int
+    off_date_rows: int
+    bad_size_rows: int
+    dup_id_rows: int
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+
+def occ_root(chain_id: str) -> str:
+    """The OCC root of a contract id: the id less its 15-character suffix."""
+    return chain_id[:-OCC_SUFFIX_LEN]
+
+
+def side_from_tags(tags: str | None) -> SideLit:
+    """The aggressor side in a tape's `tags`, as uw-stream reads it.
+
+    `'{ask_side,bearish}'` gives `'ask'`; the pre-2026-05-04 bare list `'ask_side,bearish'`
+    gives it too. The first of ask_side, bid_side and mid_side wins; none gives `'no_side'`.
+    """
+    if not tags:
+        return 'no_side'
+    for tag in tags.strip().strip('{}').split(','):
+        side = _TAG_TO_SIDE.get(tag.strip())
+        if side is not None:
+            return side
+    return 'no_side'
+
+
+def ms_time(t_us: np.ndarray, mode: Literal['truncate', 'round']) -> np.ndarray:
+    """Epoch microseconds as live's epoch milliseconds: floored, or rounded to nearest (a tie goes up)."""
+    t = np.asarray(t_us, dtype=np.int64)
+    if mode == 'truncate':
+        return t // 1000
+    if mode == 'round':
+        return (t + 500) // 1000
+    raise ValueError(f'unknown ms mode: {mode!r}')
+
+
+def in_cut(root: str, dte: int, excluded: frozenset[str] = EXCLUDED_ROOTS) -> bool:
+    """Whether a print of `root` at `dte` can fire in Lottery Finder's universe.
+
+    Mode A: a V3 name at 0 DTE. Mode B: an extended name other than SPY and IWM at 1-3 DTE.
+    """
+    if root in excluded:
+        return False
+    if dte == 0:
+        return root in LOTTERY_V3_TICKERS
+    if 1 <= dte <= _MAX_DTE:
+        return root in LOTTERY_EXTENDED_TICKERS and root not in _MODE_B_EXCLUDED
+    return False
+
+
+# Every root `in_cut` can accept under the default exclusions, for the query's root list.
+_CUT_ROOTS = tuple(
+    sorted(
+        root
+        for root in LOTTERY_V3_TICKERS | LOTTERY_EXTENDED_TICKERS
+        if any(in_cut(root, dte) for dte in range(_MAX_DTE + 1))
+    )
+)
+
+
+def _epoch_ms(moment: datetime) -> int:
+    return (moment - _EPOCH) // timedelta(milliseconds=1)
+
+
+def _epoch_us(moment: datetime) -> int:
+    return (moment - _EPOCH) // timedelta(microseconds=1)
+
+
+def cron_scan_ends(day: date, offset_ms: int = SCAN_OFFSET_MS) -> list[int]:
+    """The `now` of each cron run on `day`, in epoch ms: one a minute from 5 minutes before
+    the open to 5 minutes after the close, inclusive, each `offset_ms` past its minute.
+
+    Empty on a weekend or a closure. The open and close come from uw-stream's calendar, so a
+    half day ends at 13:00 ET and daylight saving needs no handling here.
+    """
+    bounds = _session_bounds(day)
+    if bounds is None:
+        return []
+    opens, closes = bounds
+    first = _epoch_ms(opens) - _CRON_MARGIN_MS + offset_ms
+    last = _epoch_ms(closes) + _CRON_MARGIN_MS + offset_ms
+    return list(range(first, last + 1, _MINUTE_MS))
+
+
+def _eastern_day_bounds_us(day: date) -> tuple[int, int]:
+    """[start, end) of `day` in New York, in epoch microseconds: 23, 24 or 25 hours apart."""
+    start = datetime.combine(day, time(0), tzinfo=_ET)
+    end = datetime.combine(day + timedelta(days=1), time(0), tzinfo=_ET)
+    return _epoch_us(start), _epoch_us(end)
+
+
+def _forward_fill(volume: np.ndarray) -> np.ndarray:
+    """`volume` with each NaN replaced by the last non-NaN before it, 0 before the first."""
+    last_valid = np.where(np.isnan(volume), -1, np.arange(len(volume)))
+    np.maximum.accumulate(last_valid, out=last_valid)
+    return np.where(last_valid >= 0, volume[np.maximum(last_valid, 0)], 0.0)
+
+
+def _assemble(
+    day: date,
+    *,
+    codes: np.ndarray,
+    names: list[str],
+    root: list[str],
+    option_type: list[str],
+    strike: list[float],
+    dte: list[int],
+    tiebreak: list[np.ndarray],
+    t_ms: np.ndarray,
+    price: np.ndarray,
+    size: np.ndarray,
+    spot: np.ndarray,
+    iv: np.ndarray,
+    delta: np.ndarray,
+    oi: np.ndarray,
+    side: np.ndarray,
+    ask: np.ndarray,
+    volume: np.ndarray | None,
+) -> dict[str, ChainDay]:
+    """Group kept rows by chain and sort each chain by `tiebreak` (key arrays, the most
+    significant first; the sort is stable, so equal keys keep their input order).
+
+    The row arrays run one entry a row. `names`, `root`, `option_type`, `strike` and `dte` run one
+    entry a chain, indexed by `codes`. `volume` is the UW counter, or None for a source without
+    one. The chains come back in the order of their ids.
+    """
+    n = len(codes)
+    if n == 0:
+        return {}
+    rank_of_code = np.empty(len(names), dtype=np.int64)
+    rank_of_code[sorted(range(len(names)), key=names.__getitem__)] = np.arange(len(names))
+    chain_rank = rank_of_code[codes]
+    # np.lexsort's last key is the most significant.
+    order = np.lexsort((*reversed(tiebreak), chain_rank))
+    cuts = np.flatnonzero(chain_rank[order][1:] != chain_rank[order][:-1]) + 1
+    bounds = list(zip([0, *cuts.tolist()], [*cuts.tolist(), n], strict=True))
+
+    codes = codes[order]
+    t_ms, price, size, spot = t_ms[order], price[order], size[order], spot[order]
+    iv, delta, oi, side, ask = iv[order], delta[order], oi[order], side[order], ask[order]
+    volume = None if volume is None else volume[order]
+
+    chains: dict[str, ChainDay] = {}
+    for start, end in bounds:
+        code = int(codes[start])
+        rows = slice(start, end)
+        chain_root = root[code]
+        chains[names[code]] = ChainDay(
+            chain=names[code],
+            root=chain_root,
+            option_type=option_type[code],  # type: ignore[arg-type]
+            strike=float(strike[code]),
+            expiry=day + timedelta(days=dte[code]),
+            dte=int(dte[code]),
+            group='index' if chain_root in INDEX_ROOTS else 'main',
+            t_ms=t_ms[rows],
+            price=price[rows],
+            size=size[rows],
+            spot=spot[rows],
+            iv=iv[rows],
+            delta=delta[rows],
+            oi=oi[rows],
+            side=side[rows],
+            ask=ask[rows],
+            day_cum=np.cumsum(size[rows], dtype=np.int64),
+            uw_cum=np.zeros(end - start) if volume is None else _forward_fill(volume[rows]),
+        )
+    return chains
+
+
+# ── the Full Tape ────────────────────────────────────────────────────────────
+
+
+def _literal(text: str) -> str:
+    """`text` as a DuckDB string literal."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def tape_connection(temp_dir: Path) -> duckdb.DuckDBPyConnection:
+    """An in-memory DuckDB connection for one tape day: UTC, 4 threads, a 4 GB memory limit
+    and `temp_dir` to spill to (a 1.7 GB day must not take the machine's memory)."""
+    con = duckdb.connect()
+    try:
+        con.execute("SET TimeZone = 'UTC'")
+        con.execute('SET threads = 4')
+        con.execute("SET memory_limit = '4GB'")
+        con.execute(f'SET temp_directory = {_literal(str(temp_dir))}')
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
+# `left(x, length(x) - 15)` is the root. DuckDB's `x[:-15]` slice is inclusive and keeps one
+# character too many (`SPXW3`), so it would match no root. `canceled` is a BOOLEAN, or 't' / 'f'
+# text on some days; an empty or NULL one counts as not canceled.
+_ROOT_SQL = f'left(option_chain_id, length(option_chain_id) - {OCC_SUFFIX_LEN})'
+
+
+def _tape_sql(day: date) -> str:
+    dte = f"date_diff('day', DATE '{day.isoformat()}', CAST(expiry AS DATE))"
+    roots = ', '.join(_literal(root) for root in _CUT_ROOTS)
+    return f"""
+SELECT
+    id,
+    option_chain_id,
+    {dte} AS dte,
+    CAST(strike AS DOUBLE) AS strike,
+    option_type,
+    epoch_us(executed_at) AS t_us,
+    CAST(price AS DOUBLE) AS price,
+    CAST(size AS BIGINT) AS size,
+    CAST(underlying_price AS DOUBLE) AS spot,
+    tags,
+    CAST(implied_volatility AS DOUBLE) AS iv,
+    CAST(delta AS DOUBLE) AS delta,
+    CAST(open_interest AS DOUBLE) AS oi,
+    CAST(volume AS DOUBLE) AS volume,
+    CAST(nbbo_ask AS DOUBLE) AS ask,
+    coalesce(try_cast(canceled AS BOOLEAN), false) AS canceled,
+    file_row_number AS frn
+FROM read_parquet($tape, file_row_number = true)
+WHERE {_ROOT_SQL} IN ({roots})
+  AND {dte} BETWEEN 0 AND {_MAX_DTE}
+  AND price > 0
+ORDER BY frn
+"""
+
+
+def _plain(column: np.ndarray) -> np.ndarray:
+    """A fetched column as a plain array: a NULL becomes None in text, NaN in a float and 0 in
+    an integer. (`np.ma.filled` would put the dtype's default, '?' in text, where None is meant.)"""
+    if not isinstance(column, np.ma.MaskedArray):
+        return column
+    null = np.ma.getmaskarray(column)
+    data = np.ma.getdata(column).copy()
+    kind = data.dtype.kind
+    data[null] = None if kind == 'O' else np.nan if kind == 'f' else 0
+    return data
+
+
+def _fetch_tape(parquet: Path, day: date) -> dict[str, np.ndarray]:
+    """The query's rows as plain arrays in file order, a column each."""
+    con = tape_connection(parquet.parent / _TAPE_SPILL_DIR)
+    try:
+        fetched = con.execute(_tape_sql(day), {'tape': str(parquet)}).fetchnumpy()
+    finally:
+        con.close()
+    return {name: _plain(column) for name, column in fetched.items()}
+
+
+def load_tape_day(parquet: Path, day: date, *, ms_mode: Literal['truncate', 'round'], ids_match: bool) -> DayFrame:
+    """One Full Tape day as a `DayFrame`.
+
+    The query cuts to the root list, 0-3 DTE and a price above 0, and returns the rows in file
+    order; `in_cut` then applies the exact per-root DTE rule. A canceled row, a row with no size
+    above 0, a repeat of an `id` (the first in the file stays) and a row not on `day` in New York
+    are dropped (the module docstring has the counters).
+
+    A chain's prints sort by (millisecond, lower-case `id`, row in the file) when `ids_match`,
+    else by (millisecond, microsecond, UW `volume`, row in the file): the counter orders the
+    prints of one microsecond. A null `volume` sorts after a number.
+    """
+    cols = _fetch_tape(parquet, day)
+    rows_read = len(cols['frn'])
+
+    # The universe, decided once per chain.
+    chain_codes, chain_uniques = pd.factorize(cols['option_chain_id'])
+    names = [str(name) for name in chain_uniques]
+    first_row = np.unique(chain_codes, return_index=True)[1]  # codes run 0..k-1, so this indexes by code
+    chain_dte = cols['dte'][first_row].tolist()
+    chain_root = [occ_root(name) for name in names]
+    in_universe = np.array([in_cut(r, d) for r, d in zip(chain_root, chain_dte, strict=True)], dtype=bool)
+
+    alive = np.flatnonzero(in_universe[chain_codes] & ~cols['canceled'])
+
+    bad_size = cols['size'][alive] <= 0  # a NULL size reads as 0
+    bad_size_rows = int(bad_size.sum())
+    alive = alive[~bad_size]
+
+    ids = cols['id'][alive]
+    duplicate = pd.Series(ids).duplicated(keep='first').to_numpy() & ~pd.isna(ids)
+    dup_id_rows = int(duplicate.sum())
+    alive = alive[~duplicate]
+
+    day_start_us, day_end_us = _eastern_day_bounds_us(day)
+    t_us = cols['t_us'][alive]
+    off_date = (t_us < day_start_us) | (t_us >= day_end_us)
+    off_date_rows = int(off_date.sum())
+    alive = alive[~off_date]
+
+    frame = DayFrame(
+        day=day,
+        chains={},
+        rows_read=rows_read,
+        rows_kept=len(alive),
+        null_volume=0,
+        off_date_rows=off_date_rows,
+        bad_size_rows=bad_size_rows,
+        dup_id_rows=dup_id_rows,
+    )
+    if len(alive) == 0:
+        return frame
+
+    t_us = cols['t_us'][alive]
+    t_ms = ms_time(t_us, ms_mode)
+    volume = cols['volume'][alive]
+    # The rows are in file order and the sort is stable, so a full tie keeps the row in the file
+    # first: the last key of each order, the row in the file, needs no column.
+    if ids_match:
+        lowered = np.array([i.lower() if i else '' for i in cols['id'][alive]], dtype=object)
+        tiebreak = [t_ms, pd.factorize(lowered, sort=True)[0]]
+    else:
+        tiebreak = [t_ms, t_us, volume]
+
+    tag_codes, tag_uniques = pd.factorize(cols['tags'])  # a NULL gets code -1: the last entry
+    side_of_code = np.array([*(side_from_tags(str(tags)) for tags in tag_uniques), 'no_side'], dtype=object)
+
+    frame.chains = _assemble(
+        day,
+        codes=chain_codes[alive],
+        names=names,
+        root=chain_root,
+        option_type=['C' if option == 'call' else 'P' for option in cols['option_type'][first_row]],
+        strike=cols['strike'][first_row].tolist(),
+        dte=chain_dte,
+        tiebreak=tiebreak,
+        t_ms=t_ms,
+        price=cols['price'][alive],
+        size=cols['size'][alive],
+        spot=cols['spot'][alive],
+        iv=cols['iv'][alive],
+        delta=cols['delta'][alive],
+        oi=cols['oi'][alive],
+        side=side_of_code[tag_codes[alive]],
+        ask=cols['ask'][alive],
+        volume=volume,
+    )
+    frame.null_volume = int(np.isnan(volume).sum())
+    return frame
+
+
+# ── the websocket tape ───────────────────────────────────────────────────────
+
+
+def _as_numpy(buffer: array, dtype) -> np.ndarray:
+    """An `array.array` as a numpy array of `dtype` (empty-safe)."""
+    return np.frombuffer(buffer, dtype=dtype) if len(buffer) else np.empty(0, dtype=dtype)
+
+
+def load_ws_jsonl_day(path: Path, day: date) -> DayFrame:
+    """One saved websocket tape (`replay-day.ts`'s jsonl.gz) as a `DayFrame`: the port-parity source.
+
+    A line is one array, `[ticker, chain, type, strike, expiry, execMs, price, size, und, side,
+    iv, delta, gamma, oi]`; a JSON null in a numeric slot reads as NaN. The ticker is the root, and
+    the cut keeps every root, RUTW included (`excluded=frozenset()`), as the TS replay does. A
+    chain's prints sort by execMs with ties in file order, as the TS replay's stable sort leaves
+    them. `ask` is all NaN and `uw_cum` all 0: the websocket tape has neither.
+
+    The query that cut the tape already took canceled rows and prices at 0 or below; a price that
+    is null or not above 0 is dropped here too. A size that is null or not above 0 is dropped and
+    counted in `bad_size_rows`, a print not on `day` in New York in `off_date_rows`.
+    Raises ValueError, naming the line, for a line that is not a 14-slot JSON array.
+    """
+    day_start_us, day_end_us = _eastern_day_bounds_us(day)
+    day_start_ms, day_end_ms = day_start_us // 1000, day_end_us // 1000
+
+    # One entry a chain, in the order the chains first appear.
+    chain_code: dict[str, int] = {}
+    names: list[str] = []
+    root: list[str] = []
+    option_type: list[str] = []
+    strike: list[float] = []
+    chain_dte: list[int] = []
+    # Small caches, one entry per expiry text and per (ticker, dte).
+    dte_of_expiry: dict[str, int] = {}
+    cut_of: dict[tuple[str, int], bool] = {}
+
+    # One entry a kept row, in compact buffers: a day is millions of rows.
+    codes, t_ms, size = array('q'), array('q'), array('q')
+    price, spot, iv, delta, oi = array('d'), array('d'), array('d'), array('d'), array('d')
+    side = array('b')
+    rows_read = bad_size_rows = off_date_rows = 0
+
+    with gzip.open(path, 'rt', encoding='utf-8') as lines:
+        for line_no, line in enumerate(lines, start=1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                row = json.loads(text)
+            except ValueError:
+                raise ValueError(f'ws tape line {line_no}: not JSON') from None
+            if not isinstance(row, list) or len(row) != _WS_SLOTS:
+                raise ValueError(f'ws tape line {line_no}: expected {_WS_SLOTS} slots')
+            rows_read += 1
+            ticker, chain, cp, k, expiry_text, exec_ms, px, sz, und, side_text, row_iv, dlt, _gamma, open_int = row
+            if cp not in ('C', 'P') or exec_ms is None:
+                raise ValueError(f'ws tape line {line_no}: no option type or time')
+            dte = dte_of_expiry.get(expiry_text)
+            if dte is None:
+                try:
+                    dte = (date.fromisoformat(expiry_text) - day).days
+                except (TypeError, ValueError):
+                    raise ValueError(f'ws tape line {line_no}: bad expiry') from None
+                dte_of_expiry[expiry_text] = dte
+            cut = cut_of.get((ticker, dte))
+            if cut is None:
+                cut = cut_of[(ticker, dte)] = in_cut(ticker, dte, frozenset())
+            if not cut or px is None or not px > 0:
+                continue
+            if sz is None or not sz > 0:
+                bad_size_rows += 1
+                continue
+            exec_ms = int(exec_ms)
+            if not day_start_ms <= exec_ms < day_end_ms:
+                off_date_rows += 1
+                continue
+            code = chain_code.get(chain)
+            if code is None:
+                code = chain_code[chain] = len(names)
+                names.append(chain)
+                root.append(ticker)
+                option_type.append(cp)
+                strike.append(_NAN if k is None else float(k))
+                chain_dte.append(dte)
+            codes.append(code)
+            t_ms.append(exec_ms)
+            size.append(int(sz))
+            price.append(px)
+            spot.append(_NAN if und is None else und)
+            iv.append(_NAN if row_iv is None else row_iv)
+            delta.append(_NAN if dlt is None else dlt)
+            oi.append(_NAN if open_int is None else open_int)
+            side.append(_SIDE_CODE.get(side_text, _NO_SIDE_CODE))
+
+    kept = len(codes)
+    kept_t_ms = _as_numpy(t_ms, np.int64)
+    chains = _assemble(
+        day,
+        codes=_as_numpy(codes, np.int64),
+        names=names,
+        root=root,
+        option_type=option_type,
+        strike=strike,
+        dte=chain_dte,
+        tiebreak=[kept_t_ms],
+        t_ms=kept_t_ms,
+        price=_as_numpy(price, np.float64),
+        size=_as_numpy(size, np.int64),
+        spot=_as_numpy(spot, np.float64),
+        iv=_as_numpy(iv, np.float64),
+        delta=_as_numpy(delta, np.float64),
+        oi=_as_numpy(oi, np.float64),
+        side=np.array(_SIDES, dtype=object)[_as_numpy(side, np.int8)],
+        ask=np.full(kept, _NAN),
+        volume=None,
+    )
+    return DayFrame(
+        day=day,
+        chains=chains,
+        rows_read=rows_read,
+        rows_kept=kept,
+        null_volume=0,
+        off_date_rows=off_date_rows,
+        bad_size_rows=bad_size_rows,
+        dup_id_rows=0,
+    )
