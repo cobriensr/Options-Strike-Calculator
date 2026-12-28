@@ -80,7 +80,7 @@ CREATE TABLE interval_ba_alerts (
   bucket_start TIMESTAMPTZ NOT NULL,   -- 5-min boundary
   bucket_end TIMESTAMPTZ NOT NULL,
   fired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  ratio_pct NUMERIC(5,2) NOT NULL,     -- 71.23
+  ratio_pct NUMERIC(5,2) NOT NULL,     -- 68.37
   ask_premium NUMERIC(14,2) NOT NULL,  -- sum within bucket
   total_premium NUMERIC(14,2) NOT NULL,
   trade_count INTEGER NOT NULL,
