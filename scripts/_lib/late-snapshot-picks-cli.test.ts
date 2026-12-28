@@ -140,10 +140,9 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('repair-late-snapshot-picks CLI', () => {
-  // Each case imports the CLI afresh. This file runs 11 CLI imports. The usual
-  // ceiling is 10 (past 10 fresh imports in one file Node can warn about a
-  // listener leak); a run of this file shows no warning at 11, but fold the next
-  // case into an existing one rather than add a 12th.
+  // Each case imports the CLI afresh. The db.js stub above keeps the Sentry
+  // client out of every fresh import, so the number of cases adds no process
+  // 'beforeExit' listeners.
 
   it('is a dry run by default, forwarding --date, --backup-dir and --env-file: loads the env file, prints the database name and the report, never a credential, and sets exitCode instead of calling process.exit', async () => {
     expect(

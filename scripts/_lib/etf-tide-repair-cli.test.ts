@@ -159,7 +159,7 @@ async function runCli(...args: string[]): Promise<unknown> {
 const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
-/** The library as written, loaded once (a load is a module graph, and each adds an exit listener). */
+/** The library as written, loaded once (a load is a whole module graph). */
 let actual: typeof import('./etf-tide-repair.js');
 
 beforeAll(async () => {
@@ -177,9 +177,9 @@ function realRunsAt(instant: string): void {
 }
 
 describe('repair-etf-tide CLI', () => {
-  // Each case imports the CLI afresh, and a fresh import adds a process exit
-  // listener. Keep this file to 9 CLI imports (and the one load of the real
-  // library above): past 10 in one file Node warns about a listener leak.
+  // Each case imports the CLI afresh. The db.js stub above keeps the Sentry
+  // client out of every fresh import, so the number of cases adds no process
+  // 'beforeExit' listeners.
 
   it('is a dry run with --protected, --shortfalls and --plan-out: prints the database name and the report, never a credential', async () => {
     expect(

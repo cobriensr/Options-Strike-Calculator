@@ -163,9 +163,8 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
 
 describe('repair-flow-sign CLI', () => {
   // Each case imports the CLI afresh, and the warm-up in `beforeAll` imports it
-  // once more. Keep this file to 10 CLI imports or fewer in all (now 9 `runCli`
-  // calls in 8 cases, and the warm-up): past 10 fresh imports in one file Node
-  // warns about a listener leak.
+  // once more. The db.js stub above keeps the Sentry client out of every fresh
+  // import, so the number of cases adds no process 'beforeExit' listeners.
 
   it('is a dry run with only --until: prints the database name and the report, never a credential', async () => {
     expect(await runCli('--until', '2026-12-11')).toBe(0);
