@@ -178,6 +178,27 @@ describe('fetchGexTarget — any earlier row counts, a zero row never does', () 
     expect(await lookup()).toEqual({ gex: -400, callRatio: 0.9 });
   });
 
+  it('keeps a row whose call_ratio is zero but whose gex is not (no volume yet)', async () => {
+    // computeCallRatio gives 0 when call plus put gamma volume is 0, as early
+    // in a session: a real OI reading with a zero ratio. The skip keys on
+    // gex_dollars alone.
+    await gexRow({ at: iso(FIRE_AT, -30), gex: 700, callRatio: 0 });
+    expect(await lookup()).toEqual({ gex: 700, callRatio: 0 });
+
+    // A later all-zero row is skipped and the 700 / 0 row still answers.
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+    expect(await lookup()).toEqual({ gex: 700, callRatio: 0 });
+  });
+
+  it('skips a row whose gex is zero even when its call_ratio is not', async () => {
+    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0.6 });
+    expect(await lookup()).toBeNull();
+
+    // With an earlier real row, that one answers, not the 0 / 0.6 row.
+    await gexRow({ at: iso(FIRE_AT, -30), gex: 400, callRatio: 0.2 });
+    expect(await lookup()).toEqual({ gex: 400, callRatio: 0.2 });
+  });
+
   it('returns null when the strike has only zero rows, on one day or several', async () => {
     await gexRow({ at: daysBeforeFire(2), gex: 0, callRatio: 0 });
     await gexRow({ at: daysBeforeFire(1), gex: 0, callRatio: 0 });
