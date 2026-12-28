@@ -365,7 +365,7 @@ def _mean_return_above(
     min_n = _whole(thresholds, "min_n")
     block_days = _whole(thresholds, "block_days")
     series = np.asarray(returns, dtype=float)
-    p_value, enough_n, too_few = _bootstrap_outcome(
+    p_value, enough_n, too_few, scale = _bootstrap_outcome(
         series, min_mean, block_days, min_n, seed
     )
     drawn = 0 if too_few else BOOTSTRAP_RESAMPLES  # none are drawn under the floor
@@ -375,6 +375,7 @@ def _mean_return_above(
         "min_mean": min_mean,
         "block_days": block_days,
         "resamples": drawn,
+        "scale": scale,
         "seed": seed,
     }
     if too_few:
@@ -409,7 +410,7 @@ def _beats_rival(
     series = np.asarray(
         [own.get(date, 0.0) - theirs.get(date, 0.0) for date in sessions], dtype=float
     )
-    p_value, enough_n, too_few = _bootstrap_outcome(
+    p_value, enough_n, too_few, scale = _bootstrap_outcome(
         series, margin, block_days, min_n, seed
     )
     drawn = 0 if too_few else BOOTSTRAP_RESAMPLES  # none are drawn under the floor
@@ -420,6 +421,7 @@ def _beats_rival(
         "rival": rival,
         "block_days": block_days,
         "resamples": drawn,
+        "scale": scale,
         "seed": seed,
     }
     if too_few:
@@ -429,32 +431,35 @@ def _beats_rival(
 
 def _bootstrap_outcome(
     series: np.ndarray, null_mean: float, block_days: int, min_n: int, seed: int
-) -> tuple[float, bool, bool]:
-    """`(p_value, enough_n, too_few_for_blocks)` of a bootstrap rule.
+) -> tuple[float, bool, bool, float | None]:
+    """`(p_value, enough_n, too_few_for_blocks, scale)` of a bootstrap rule.
 
     The series needs at least 2 x `block_days` points. Below that it has no p (1.0),
-    is not enough, and nothing is drawn.
+    is not enough, nothing is drawn and the scale is None.
 
-    Why a floor (a methodology call, for the owner's read): with one block as long
-    as the series, every resample is a rotation of the whole series, so every
-    resample mean equals `null_mean` exactly and p is 1/10001 for any mean above it.
+    Why a floor (a methodology call, for the owner's read): when only one block fits,
+    every resample is a rotation of the whole series, so every resample mean equals
+    `null_mean` exactly and p is 1/10001 for any mean above it. The 2 x is a
+    convention, the one `spread_regime/report_rules.py` uses (`MIN_DAYS = 10` with
+    `BLOCK_DAYS = 5`), not a derived bound.
 
-    Why 2 x: when only a block or two fits in the series, a resample is mostly one
-    long arc of the same series, so the resample means vary less than the real mean
-    would and p comes out too small. With two blocks' worth of days a resample can be
-    made of separate pieces. On made-up series that shortfall eased gradually as the
-    series grew, with no sharp step at 2 x. So 2 x is a convention, the one
-    `spread_regime/report_rules.py` uses (`MIN_DAYS = 10` with `BLOCK_DAYS = 5`), not
-    a derived bound.
+    Why the scale (owner decision, 2026-12-28, plan decision P9): the block
+    bootstrap's variance of the mean runs about (1 - b/n) of the true one, for n
+    points and blocks of b days. So the code widens each resample mean's distance from
+    `null_mean` by sqrt(n / (n - b)). For independent days this puts the variance
+    back on average; days that move together keep some shortfall. The floor leaves
+    n - b at b or more, so the factor is at most sqrt(2).
     """
     n = len(series)
     if n < 2 * block_days:
-        return 1.0, False, True
-    return _block_bootstrap_p(series, null_mean, block_days, seed), n >= min_n, False
+        return 1.0, False, True, None
+    scale = math.sqrt(n / (n - block_days))
+    p_value = _block_bootstrap_p(series, null_mean, block_days, scale, seed)
+    return p_value, n >= min_n, False, scale
 
 
 def _block_bootstrap_p(
-    series: np.ndarray, null_mean: float, block_days: int, seed: int
+    series: np.ndarray, null_mean: float, block_days: int, scale: float, seed: int
 ) -> float:
     """One-sided p that the mean of `series` is above `null_mean`, by a circular
     moving-block bootstrap of the series in date order.
@@ -462,8 +467,10 @@ def _block_bootstrap_p(
     The series is moved so its mean is `null_mean`. Each resample draws
     ceil(n / block_days) block starts anywhere in 0 .. n-1; a block is `block_days`
     consecutive points and wraps from the last to the first. The blocks are joined
-    in draw order and cut to n points. p = (1 + resamples whose mean reaches the
-    series' own mean) / (resamples + 1).
+    in draw order and cut to n points. The resample's mean then moves from
+    `null_mean` by `scale` times its distance (why: `_bootstrap_outcome`).
+    p = (1 + resamples whose scaled mean reaches the series' own mean) /
+    (resamples + 1).
 
     Why circular (a methodology call, for the owner's read): with the wrap, every
     point is drawn equally often, so the resample mean is centred on `null_mean`.
@@ -484,7 +491,8 @@ def _block_bootstrap_p(
         chunk = starts[low : low + _CHUNK_ROWS]
         index = (chunk[:, :, None] + offsets) % n
         sample = shifted[index.reshape(len(chunk), -1)[:, :n]]
-        reached += int(np.count_nonzero(sample.mean(axis=1) >= observed - _MEAN_TIE))
+        scaled = null_mean + (sample.mean(axis=1) - null_mean) * scale
+        reached += int(np.count_nonzero(scaled >= observed - _MEAN_TIE))
     return (1 + reached) / (resamples + 1)
 
 

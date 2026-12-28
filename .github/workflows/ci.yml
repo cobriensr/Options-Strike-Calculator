@@ -142,6 +142,11 @@ jobs:
               # only nightly).
               - 'nightly/src/interval_ba_replay.py'
               - 'nightly/src/calendar_nyse.py'
+              # ml/tests/test_research_ledger_verdict.py reads the Dockerfile's
+              # COPY lines to see which research_ledger files the image carries,
+              # so an edit to it must run this job (nightly/** alone starts only
+              # nightly).
+              - 'nightly/Dockerfile'
               # scripts/enrich_interval_ba_outcomes.py loads the early-close days
               # (EARLY_CLOSE_DATES, which ends a half day's forward path at its
               # close) from this file by path, and scripts/test_enrich_interval_ba_outcomes.py

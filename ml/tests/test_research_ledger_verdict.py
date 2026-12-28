@@ -166,6 +166,7 @@ def test_no_observations_gives_p_one(rule: str) -> None:
             assert found.numbers[key] is None
     if RULES[rule].bootstrap:
         assert found.numbers["resamples"] == 0  # nothing was drawn
+        assert found.numbers["scale"] is None
 
 
 # ── the block bootstrap ─────────────────────────────────────────────────────
@@ -188,6 +189,7 @@ def test_too_few_observations_for_the_blocks_never_pass(
     assert enough.enough_n is True
     assert "too_few_for_blocks" not in enough.numbers
     assert enough.numbers["resamples"] == 10_000
+    assert enough.numbers["scale"] == pytest.approx(2**0.5)  # 40 points, blocks of 20
     assert enough.p_value < 0.5
 
     def no_draw(*_args: Any, **_kwargs: Any) -> None:
@@ -206,6 +208,7 @@ def test_too_few_observations_for_the_blocks_never_pass(
         assert thin.enough_n is False
         assert thin.numbers["too_few_for_blocks"] is True
         assert thin.numbers["resamples"] == 0  # nothing was drawn
+        assert thin.numbers["scale"] is None
 
     five = {"a": series([1.0, -30.0, 25.0, -10.0, 15.0])}
     floor_five = run_rule(
@@ -213,6 +216,7 @@ def test_too_few_observations_for_the_blocks_never_pass(
     )
     assert floor_five.p_value == 1.0
     assert floor_five.numbers["resamples"] == 0
+    assert floor_five.numbers["scale"] is None
     for correction in (BH, BONFERRONI, NONE):
         assert survivors([floor_five], correction) == frozenset()
 
@@ -230,6 +234,7 @@ def test_the_floor_applies_to_beats_rival_too() -> None:
     assert found.enough_n is False
     assert found.numbers["too_few_for_blocks"] is True
     assert found.numbers["resamples"] == 0
+    assert found.numbers["scale"] is None
 
 
 @pytest.mark.parametrize("rule", ["mean_return_above", "beats_rival"])
@@ -245,6 +250,7 @@ def test_above_the_floor_but_below_min_n_still_computes_p_and_is_not_enough(
     assert found.p_value < 1.0
     assert "too_few_for_blocks" not in found.numbers
     assert found.numbers["resamples"] == 10_000
+    assert found.numbers["scale"] == pytest.approx((12 / 7) ** 0.5)
 
 
 @pytest.mark.parametrize("rule", ["mean_return_above", "beats_rival"])
@@ -268,32 +274,70 @@ def test_the_bootstrap_is_pinned(rule: str, monkeypatch: pytest.MonkeyPatch) -> 
 
     n, block_days = len(values), 5
     mean = float(np.mean(values))
+    scale = math.sqrt(n / (n - block_days))
     shifted = [value - mean + null_mean for value in values]
     starts = np.random.default_rng(11).integers(
         0, n, size=(resamples, math.ceil(n / block_days))
     )
     reached = 0
+    reached_unscaled = 0
     for row in starts:
         sample = [shifted[(int(s) + j) % n] for s in row for j in range(block_days)]
-        if sum(sample[:n]) / n >= mean - 1e-12:
+        resample_mean = sum(sample[:n]) / n
+        if null_mean + (resample_mean - null_mean) * scale >= mean - 1e-12:
             reached += 1
+        if resample_mean >= mean - 1e-12:
+            reached_unscaled += 1
     assert found.p_value == (1 + reached) / (resamples + 1)
     assert 0 < reached < resamples  # the check can tell a wrong draw from the right one
+    assert reached != reached_unscaled  # and the scaled draw from the unscaled one
     assert found.numbers["resamples"] == resamples
+    assert found.numbers["scale"] == pytest.approx(scale)
     assert found.numbers["seed"] == 11
+
+
+@pytest.mark.parametrize("rule", ["mean_return_above", "beats_rival"])
+@pytest.mark.parametrize(
+    ("n", "block_days", "scale"),
+    [(20, 10, 2**0.5), (30, 5, 1.2**0.5), (40, 5, (40 / 35) ** 0.5)],
+)
+def test_the_scale_is_the_square_root_of_n_over_n_minus_b(
+    rule: str, n: int, block_days: int, scale: float
+) -> None:
+    """The block bootstrap's variance of the mean runs about (1 - b/n) of the true
+    one, so each resample's distance from the null is widened by sqrt(n / (n - b)).
+    At n = 2b that is the largest the floor allows, sqrt(2)."""
+    days = {"a": series(spread(n, 0.5)), "rival": series(spread(n, 0.0, seed=4))}
+    thresholds = {
+        "mean_return_above": {"min_mean": 0.0, "min_n": 5, "block_days": block_days},
+        "beats_rival": {
+            "rival": "rival",
+            "margin": 0.0,
+            "min_n": 5,
+            "block_days": block_days,
+        },
+    }[rule]
+
+    found = run_rule(rule, thresholds, days)
+
+    assert found.numbers["scale"] == pytest.approx(scale)
+    json.dumps(found.numbers, allow_nan=False)
 
 
 def test_bootstrap_extremes() -> None:
     every_return_five = run_rule("mean_return_above", MEAN, {"a": series([5.0] * 30)})
     assert every_return_five.p_value == 1 / 10001
 
-    # Float noise in the resample means stays inside the 1e-12 tolerance.
-    on_the_null = run_rule(
-        "mean_return_above",
-        {"min_mean": 0.1, "min_n": 20, "block_days": 5},
-        {"a": series([0.1] * 30)},
-    )
-    assert on_the_null.p_value == 1.0
+    # Float noise in the resample means stays inside the 1e-12 tolerance, also after
+    # the scale widens it (40 points with blocks of 20 is the largest scale, sqrt 2).
+    for value in (0.1, 250.7, -250.7, 500.123):
+        for n, block_days in ((30, 5), (40, 20)):
+            on_the_null = run_rule(
+                "mean_return_above",
+                {"min_mean": value, "min_n": 20, "block_days": block_days},
+                {"a": series([value] * n)},
+            )
+            assert on_the_null.p_value == 1.0, (value, n, block_days)
 
 
 def test_bootstrap_is_deterministic_and_order_free() -> None:
