@@ -10,14 +10,17 @@ made up. Run:
 
 from __future__ import annotations
 
+import functools
 import gzip
 import itertools
 import json
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -203,13 +206,21 @@ def _tape_rows(day: str) -> list[dict]:
     return rows
 
 
-def write_tape(folder: Path, day: str) -> Path:
+def write_tape_rows(folder: Path, day: str, rows: list[dict]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
-    rows = _tape_rows(day)
     table = pa.table({name: [r[name] for r in rows] for name, _ in _COLUMNS}, schema=pa.schema(list(_COLUMNS)))
     path = folder / f'{day}-fulltape.parquet'
     pq.write_table(table, path)
     return path
+
+
+def write_tape(folder: Path, day: str) -> Path:
+    return write_tape_rows(folder, day, _tape_rows(day))
+
+
+def _copy_into(template: Path, folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    return Path(shutil.copyfile(template, folder / template.name))
 
 
 # ── The pure helpers ────────────────────────────────────────────────────────
@@ -392,6 +403,12 @@ def test_read_days_ignores_the_stamp_of_a_day_outside_its_window(tmp_path):
         ),
         pytest.param(['replay', '--from', '2026-12-01'], id='a from with no to'),
         pytest.param(['replay'], id='no dates'),
+        pytest.param(['fidelity'], id='fidelity with no window'),
+        pytest.param(['fidelity', '--from', '2026-12-01'], id='fidelity with a from and no to'),
+        pytest.param(['fidelity', '--from', '2026-12-05', '--to', '2026-12-01'], id='fidelity from after to'),
+        pytest.param(['fidelity', '--from', '2026-12-01', '--to', '2026-12-25'], id='fidelity to after the window'),
+        pytest.param(['fidelity', '--dates', '2026-12-01'], id='fidelity takes no --dates'),
+        pytest.param(['ws-check', '--from', '2026-12-01'], id='ws-check takes no dates'),
     ],
 )
 def test_dates_outside_the_study_window_are_a_usage_error_with_no_run(argv, ledger_store, capsys):
@@ -448,6 +465,11 @@ def test_the_help_says_what_the_study_is_in_one_whole_sentence(capsys, ledger_st
             ('2026-12-01', '2026-12-24'),
             id='report',
         ),
+        pytest.param(
+            SimpleNamespace(command='fidelity', from_date='2026-12-01', to_date='2026-12-24'),
+            ('2026-12-01', '2026-12-24'),
+            id='fidelity',
+        ),
     ],
 )
 def test_each_command_declares_its_own_window(args, window):
@@ -465,12 +487,33 @@ def test_only_the_report_is_seeded(command, seed):
 # ── replay ──────────────────────────────────────────────────────────────────
 
 
+@pytest.fixture(scope='module')
+def tape_template(tmp_path_factory):
+    """Each made-up tape day, written once for the module: `tape_template(day)` is the path of a
+    file to copy, never to open for writing (a test that damages a tape damages its own copy)."""
+    folder = tmp_path_factory.mktemp('tape-templates')
+    written: dict[str, Path] = {}
+
+    def template(day: str) -> Path:
+        if day not in written:
+            written[day] = write_tape(folder, day)
+        return written[day]
+
+    return template
+
+
+GIT_SHA = 'f' * 40
+
+
 @pytest.fixture
-def replaying(monkeypatch, tmp_path, ledger_store):
+def replaying(monkeypatch, tmp_path, ledger_store, tape_template):
     """Everything `main([..., 'replay', ...])` reaches outside this file, replaced: the env file
-    (never read), the R2 listing and the downloads. The days `add_day` writes are the landed
-    days unless a test sets `plumbing.landed`. `run()` checks that each call was recorded."""
+    (never read), the R2 listing, the downloads and the `git` call that stamps a day's meta (a
+    process spawn per replay run; the two tests of `_git_sha` below run it for real). The days
+    `add_day` writes are the landed days unless a test sets `plumbing.landed`. `run()` checks
+    that each call was recorded."""
     helpers = study._load_helpers()
+    monkeypatch.setattr(study, '_git_sha', lambda: GIT_SHA)
     env_file = tmp_path / 'env.local'
     files: dict[date, Path] = {}
     reader = mock.create_autospec(TapeReader, instance=True)
@@ -499,7 +542,7 @@ def replaying(monkeypatch, tmp_path, ledger_store):
     monkeypatch.setattr(helpers, 'load_env_local', plumbing.load_env)
 
     def add_day(day: str) -> Path:
-        files[date.fromisoformat(day)] = write_tape(tmp_path / 'tapes', day)
+        files[date.fromisoformat(day)] = _copy_into(tape_template(day), tmp_path / 'tapes')
         return files[date.fromisoformat(day)]
 
     def write_ws_check(**fields) -> None:
@@ -612,13 +655,34 @@ def test_replay_writes_the_days_counters_and_settings_to_its_meta(replaying, cap
     assert meta['fires_by_version']['window7'] == 0
     assert meta['fires_by_version']['day-sum'] == 1
     assert isinstance(meta['secs'], float)
-    head = subprocess.run(
-        ['git', 'rev-parse', 'HEAD'], cwd=study.REPO_ROOT, capture_output=True, text=True, check=True
-    ).stdout.strip()
-    assert meta['git_sha'] == head
+    assert meta['git_sha'] == GIT_SHA
     line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith(DAY))
     assert 'replayed' in line
     assert f'secs={meta["secs"]}' in line
+
+
+def test_the_git_stamp_is_the_head_of_this_checkout():
+    head = subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=study.REPO_ROOT, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert study._git_sha() == head
+
+
+@pytest.mark.parametrize(
+    'answer',
+    [
+        OSError('no git'),
+        subprocess.CalledProcessError(128, 'git'),
+        subprocess.TimeoutExpired('git', 10),
+        SimpleNamespace(stdout='\n'),
+    ],
+    ids=['no git', 'not a repository', 'too slow', 'no answer'],
+)
+def test_the_git_stamp_is_none_when_git_cannot_say(monkeypatch, answer):
+    run = mock.Mock(return_value=answer) if isinstance(answer, SimpleNamespace) else mock.Mock(side_effect=answer)
+    monkeypatch.setattr(study.subprocess, 'run', run)
+
+    assert study._git_sha() is None
 
 
 def test_replay_skips_a_day_with_the_current_stamp_and_redoes_a_stale_one(replaying, capsys):
@@ -1377,3 +1441,1490 @@ def test_port_parity_refuses_when_a_tape_or_a_reference_is_missing(parity, capsy
     assert not (parity.out_dir / 'port_parity.json').exists()
     _, finish = _last_run(parity.ledger_store)
     assert finish['observed_window'] is None  # nothing was read
+
+
+# ── ws-check and fidelity: the Neon reads ───────────────────────────────────
+#
+# Neon is replaced at the boundary of ml/src's anchor_backfill_extract (`connect_neon`), as
+# test_lottery_exit_study.py's `neon` fixture does: a FakeNeon answers the SELECTs the two commands
+# send from rows held in memory, and records each one. The clock is `study._now_ct`. Every id, chain
+# and price below is made up.
+
+CT = ZoneInfo('America/Chicago')
+TEXT, INT4, BOOL, DATE_TYPE, NUMERIC, TSTZ = 25, 23, 16, 1082, 1700, 1184
+WS_COLUMNS = [
+    ('ws_trade_id', TEXT),
+    ('option_chain', TEXT),
+    ('executed_at', TSTZ),
+    ('price', NUMERIC),
+    ('size', INT4),
+    ('side', TEXT),
+    ('implied_volatility', NUMERIC),
+    ('delta', NUMERIC),
+    ('open_interest', INT4),
+    ('underlying_price', NUMERIC),
+    ('canceled', BOOL),
+    ('volume', TEXT),
+]
+FIRE_COLUMNS = [
+    ('date', DATE_TYPE),
+    ('option_chain_id', TEXT),
+    ('trigger_time_ct', TSTZ),
+    ('inserted_at', TSTZ),
+    ('entry_price', NUMERIC),
+]
+SESSION = date(2026, 12, 29)  # a Tuesday: the tape and websocket day ws-check samples
+WS_NOW = datetime(2026, 12, 30, 16, 0, tzinfo=CT)  # the Wednesday after it, 16:00 CT
+NUMERIC_FIELDS = ('price', 'size', 'iv', 'delta', 'oi', 'spot')
+MISMATCH_FIELDS = ('price', 'size', 'side', 'iv', 'delta', 'oi', 'spot')
+SECRET_TEXT = 'postgres://reader:hunter2@db.example.invalid/prod'  # what a driver error can hold
+
+
+def _us(moment: datetime) -> int:
+    return (moment - EPOCH) // timedelta(microseconds=1)
+
+
+def test_the_check_constants_are_the_briefs():
+    assert study.FIDELITY_BAR == 0.95
+    assert study.FIRE_KEY_TOLERANCE_MS == 1
+    assert study.FIRST_FIRE_TOLERANCE_MIN == 1
+    assert study.ENTRY_PRICE_TOLERANCE == 0.005
+    assert study.LIVE_MAX_LAG_MIN == 30
+    assert study.IDS_MATCH_MIN == 0.99
+    assert study.MISMATCH_TOLERANCE == 1e-4
+    assert study.WS_SAMPLE_ROOTS == ('SPY', 'QQQ')
+    assert study.WS_CHAINS_PER_ROOT == 10
+    assert study.WS_SAMPLE_MINUTES == 15
+    assert study.WS_MAX_PROBES == 3
+
+
+# ── the made-up Full Tape and websocket rows ────────────────────────────────
+
+SIDE_OF_TAGS = {'{ask_side,bullish}': 'ask', '{bid_side,bearish}': 'bid', '{mid_side}': 'mid', '{}': 'no_side'}
+SPY_COUNTS = tuple(range(12, 0, -1))  # 12 SPY chains: 12 prints in the busiest, 1 in the last
+QQQ_COUNTS = tuple(range(11, 0, -1))
+N_WS_ROWS = sum(SPY_COUNTS[:10]) + sum(QQQ_COUNTS[:10])  # the ten busiest chains of each: 75 + 65
+
+
+def _sample_chains(day: date) -> list[str]:
+    """The chains ws-check should pick on `day`: the ten busiest SPY, then the ten busiest QQQ."""
+    return [_occ('SPY', day, 'C', 600 + k) for k in range(10)] + [_occ('QQQ', day, 'C', 500 + k) for k in range(10)]
+
+
+@functools.cache
+def _sample_tape_rows(day: date) -> tuple[dict, ...]:
+    """A made-up Full Tape for `day`, the session ws-check samples. Between 10:00 and 10:15 ET the
+    busiest SPY and QQQ 0 DTE chains trade 12 and 11 times, down to once each. Prints ws-check must not
+    count are mixed in: 30 canceled and 5 zero-priced prints in the window on the last SPY chain (which
+    would put it in the top ten if counted), a 1 DTE SPY chain, a SPY chain trading after 10:30 and an
+    IWM chain. Each print has its own millisecond, plus 0.7 ms, so that truncating and rounding to the
+    millisecond give different times."""
+    ids = (f'2222abcd-ef00-4000-8000-{n:012d}' for n in itertools.count(1))  # with letters: case matters
+    ticks = itertools.count()
+    start = _et(day, 10)
+
+    def row(root, strike, expiry, *, at=None, price=None, canceled=False):
+        n = next(ticks)
+        when = start + timedelta(milliseconds=5_000 * n + 123, microseconds=700) if at is None else at
+        px = round(1.0 + 0.01 * (n % 50), 2) if price is None else price
+        return {
+            'id': next(ids),
+            'underlying_symbol': root,
+            'option_chain_id': _occ(root, expiry, 'C', strike),
+            'option_type': 'call',
+            'strike': float(strike),
+            'expiry': expiry,
+            'executed_at': when,
+            'price': px,
+            'size': 1 + n % 7,
+            'underlying_price': round(600 + 0.01 * n, 2),
+            'tags': list(SIDE_OF_TAGS)[n % 4],
+            'implied_volatility': round(0.2 + 0.001 * n, 4),
+            'delta': round(0.3 + 0.001 * n, 4),
+            'open_interest': 1000 + n,
+            'volume': 100 + 10 * n,
+            'nbbo_ask': round(px + 0.1, 2),
+            'canceled': canceled,
+        }
+
+    rows = []
+    for root, base, counts in (('SPY', 600, SPY_COUNTS), ('QQQ', 500, QQQ_COUNTS)):
+        for k, count in enumerate(counts):
+            rows += [row(root, base + k, day) for _ in range(count)]
+    inside = start + timedelta(minutes=1, microseconds=900)
+    last_spy = 600 + len(SPY_COUNTS) - 1
+    rows += [row('SPY', last_spy, day, at=inside + timedelta(milliseconds=7 * i), canceled=True) for i in range(30)]
+    rows += [row('SPY', last_spy, day, at=inside + timedelta(milliseconds=7 * i), price=0.0) for i in range(5)]
+    rows += [row('SPY', 650, day + timedelta(days=1), at=inside + timedelta(milliseconds=7 * i)) for i in range(15)]
+    rows += [row('SPY', 700, day, at=_et(day, 10, 30) + timedelta(milliseconds=7 * i)) for i in range(20)]
+    rows += [row('IWM', 200, day, at=inside + timedelta(milliseconds=7 * i)) for i in range(40)]
+    return tuple(rows)
+
+
+def _sampled(day: date) -> list[dict]:
+    """The tape rows the check should join: prints of the chosen chains in 10:00-10:15 ET that are not
+    canceled and have a price."""
+    start = _et(day, 10)
+    chains = set(_sample_chains(day))
+    return [
+        r
+        for r in _sample_tape_rows(day)
+        if r['option_chain_id'] in chains
+        and start <= r['executed_at'] < start + timedelta(minutes=15)
+        and not r['canceled']
+        and r['price'] > 0
+    ]
+
+
+def _ws_tuple(r: dict, *, mode: str = 'truncate', trade_id: str | None = None) -> tuple:
+    """The `ws_option_trades` row the websocket would have stored for a tape row, in WS_COLUMNS order, with
+    its time cut to the millisecond by `mode`."""
+    us = _us(r['executed_at'])
+    ms = us // 1000 if mode == 'truncate' else (us + 500) // 1000
+    return (
+        r['id'] if trade_id is None else trade_id,
+        r['option_chain_id'],
+        EPOCH + timedelta(milliseconds=ms),
+        Decimal(str(r['price'])),
+        r['size'],
+        SIDE_OF_TAGS[r['tags']],
+        Decimal(str(r['implied_volatility'])),
+        Decimal(str(r['delta'])),
+        r['open_interest'],
+        Decimal(str(r['underlying_price'])),
+        False,
+        str(r['volume']),
+    )
+
+
+def _ws_rows(day: date, **how) -> list[tuple]:
+    return [_ws_tuple(r, **how) for r in _sampled(day)]
+
+
+def _ws_frame(rows: list[tuple]) -> pd.DataFrame:
+    """The frame a cursor of the ws query gives."""
+    return study.frame_from_cursor(SimpleNamespace(description=WS_COLUMNS, fetchall=lambda: rows))
+
+
+def _tape_frame(rows: list[dict]) -> pd.DataFrame:
+    """The frame the study reads from the tape sample."""
+    return pd.DataFrame(
+        {
+            'id': [r['id'] for r in rows],
+            'chain': [r['option_chain_id'] for r in rows],
+            't_us': [_us(r['executed_at']) for r in rows],
+            'price': [float(r['price']) for r in rows],
+            'size': [float(r['size']) for r in rows],
+            'tags': [r['tags'] for r in rows],
+            'iv': [r['implied_volatility'] for r in rows],
+            'delta': [r['delta'] for r in rows],
+            'oi': [float(r['open_interest']) for r in rows],
+            'spot': [r['underlying_price'] for r in rows],
+            'volume': [float(r['volume']) for r in rows],
+        }
+    )
+
+
+def _measure(ws_rows: list[tuple] | None = None, tape_rows: list[dict] | None = None) -> dict:
+    ws_rows = _ws_rows(SESSION) if ws_rows is None else ws_rows
+    tape_rows = _sampled(SESSION) if tape_rows is None else tape_rows
+    return study.measure_ws_check(_ws_frame(ws_rows), _tape_frame(tape_rows))
+
+
+def _edit(rows: list[tuple], indices, column: str, change) -> list[tuple]:
+    """`rows` with `change(old)` put in the named WS_COLUMNS column of each row at `indices`."""
+    at = [name for name, _ in WS_COLUMNS].index(column)
+    out = list(rows)
+    for i in indices:
+        out[i] = (*out[i][:at], change(out[i][at]), *out[i][at + 1 :])
+    return out
+
+
+# ── the window, the session and the chains ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ('now', 'open_'),
+    [
+        pytest.param(datetime(2026, 12, 29, 15, 0, tzinfo=CT), True, id='Tuesday 15:00'),
+        pytest.param(datetime(2026, 12, 29, 14, 59, 59, tzinfo=CT), False, id='Tuesday 14:59:59'),
+        pytest.param(datetime(2026, 12, 29, 17, 59, 59, tzinfo=CT), True, id='Tuesday 17:59:59'),
+        pytest.param(datetime(2026, 12, 29, 18, 0, tzinfo=CT), False, id='Tuesday 18:00'),
+        pytest.param(datetime(2026, 12, 28, 16, 0, tzinfo=CT), False, id='Monday 16:00'),
+        pytest.param(datetime(2026, 12, 30, 16, 0, tzinfo=CT), True, id='Wednesday 16:00'),
+        pytest.param(datetime(2026, 12, 31, 16, 0, tzinfo=CT), True, id='Thursday 16:00'),
+        pytest.param(datetime(2027, 1, 1, 16, 0, tzinfo=CT), True, id='Friday 16:00'),
+        pytest.param(datetime(2027, 1, 2, 16, 0, tzinfo=CT), False, id='Saturday 16:00'),
+        pytest.param(datetime(2027, 1, 3, 16, 0, tzinfo=CT), False, id='Sunday 16:00'),
+        pytest.param(datetime(2026, 12, 29, 21, 0, tzinfo=UTC), True, id='21:00 UTC is 15:00 CT'),
+        pytest.param(datetime(2026, 12, 29, 20, 59, tzinfo=UTC), False, id='20:59 UTC is 14:59 CT'),
+    ],
+)
+def test_the_ws_check_window_is_tuesday_to_friday_1500_to_1800_ct(now, open_):
+    assert study._ws_check_open(now) is open_
+
+
+def test_the_clock_is_central_time_and_aware():
+    now = study._now_ct()
+
+    assert now.tzinfo is not None
+    assert now.utcoffset() == now.astimezone(CT).utcoffset()
+
+
+def test_probe_days_are_the_three_latest_landed_days_before_today_newest_first():
+    landed = {date(2026, 12, day) for day in (31, 30, 29, 28, 24)}
+
+    assert study._probe_days(landed, date(2026, 12, 30)) == [date(2026, 12, 29), date(2026, 12, 28), date(2026, 12, 24)]
+    assert study._probe_days(landed, date(2026, 12, 29)) == [date(2026, 12, 28), date(2026, 12, 24)]
+    assert study._probe_days({date(2026, 12, 30)}, date(2026, 12, 30)) == []  # today's tape has not landed
+    assert study._probe_days(set(), date(2026, 12, 30)) == []
+
+
+def test_pick_chains_takes_the_ten_busiest_of_each_root_in_the_window():
+    lo = _us(_et(SESSION, 10))
+    hi = lo + 15 * 60 * 1_000_000
+    spy = [_occ('SPY', SESSION, 'C', 600 + k) for k in range(12)]
+    counts = [3] * 5 + [2] * 6 + [1]  # chains 5-10 tie at 2 prints: the id breaks the tie
+    rows = [(chain, lo + 1_000_000) for chain, n in zip(spy, counts, strict=True) for _ in range(n)]
+    rows += [(spy[11], lo - 1)] * 4 + [(spy[11], hi)] * 4  # the last chain's other prints are outside
+    rows += [('IWM261229C00200000', lo + 5)] * 50  # a root that is not sampled
+    qqq = [_occ('QQQ', SESSION, 'C', 500 + k) for k in range(3)]
+    rows += [(chain, lo) for chain in qqq]  # a print at the window's first microsecond counts
+    rows.reverse()  # the contract id, not the order the prints arrive in, breaks a tie
+    frame = pd.DataFrame(rows, columns=['chain', 't_us'])
+
+    picked = study._pick_chains(frame, lo, hi)
+
+    assert picked == [*spy[:10], *qqq]
+    # The first microsecond is in the window and the last is out.
+    assert study._pick_chains(pd.DataFrame([(qqq[0], hi)], columns=['chain', 't_us']), lo, hi) == []
+    assert study._pick_chains(pd.DataFrame([(qqq[0], hi - 1)], columns=['chain', 't_us']), lo, hi) == [qqq[0]]
+    assert study._pick_chains(pd.DataFrame([], columns=['chain', 't_us']), lo, hi) == []
+
+
+def test_the_tape_sample_reaches_one_second_either_side_of_the_window(tmp_path):
+    # A websocket time cut to the millisecond can sit in the window while its tape print sits just outside.
+    base = _sample_tape_rows(SESSION)[0]
+    start, end = _et(SESSION, 10), _et(SESSION, 10, 15)
+    second, microsecond = timedelta(seconds=1), timedelta(microseconds=1)
+    edges = {
+        'before-out': start - second - microsecond,
+        'before-in': start - second,
+        'after-in': end + second - microsecond,
+        'after-out': end + second,
+    }
+    rows = [{**base, 'id': f'edge-{name}', 'executed_at': when} for name, when in edges.items()]
+
+    sample = study._read_tape_sample(write_tape_rows(tmp_path, SESSION.isoformat(), rows), SESSION)
+
+    assert sorted(sample['id']) == ['edge-after-in', 'edge-before-in']
+
+
+# ── measuring the websocket against the tape ────────────────────────────────
+
+
+def test_measure_joins_on_the_trade_id_and_finds_truncated_times():
+    result = _measure()
+
+    assert result == {
+        'n_ws_rows': N_WS_ROWS,
+        'n_joined': N_WS_ROWS,
+        'join': 'id',
+        'ids_match_share': 1.0,
+        'ids_match': True,
+        'volume_present_share': 1.0,
+        'volume_equal_share': 1.0,
+        'ms_trunc_share': 1.0,
+        'ms_round_share': 0.0,
+        'ms_mode': 'truncate',
+        'mismatch': dict.fromkeys(MISMATCH_FIELDS, 0.0),
+    }
+
+
+def test_measure_finds_rounded_times():
+    result = _measure(_ws_rows(SESSION, mode='round'))
+
+    assert (result['ms_trunc_share'], result['ms_round_share'], result['ms_mode']) == (0.0, 1.0, 'round')
+    assert result['join'] == 'id'
+
+
+def test_measure_calls_a_tie_between_the_modes_truncate():
+    # A time that is neither: no row's millisecond is the truncated or the rounded one.
+    shifted = _edit(_ws_rows(SESSION), range(N_WS_ROWS), 'executed_at', lambda t: t + timedelta(milliseconds=7))
+
+    result = _measure(shifted)
+
+    assert (result['ms_trunc_share'], result['ms_round_share']) == (0.0, 0.0)
+    assert result['ms_mode'] == 'truncate'
+
+
+def test_measure_counts_the_share_of_each_mode_over_the_joined_rows():
+    rows = _ws_rows(SESSION)
+    three_rounded = _edit(rows, range(3), 'executed_at', lambda t: t + timedelta(milliseconds=1))
+
+    result = _measure(three_rounded)
+
+    assert result['ms_trunc_share'] == pytest.approx(1 - 3 / N_WS_ROWS)
+    assert result['ms_round_share'] == pytest.approx(3 / N_WS_ROWS)
+    assert result['ms_mode'] == 'truncate'
+
+
+def test_measure_drops_canceled_and_unpriced_websocket_rows_as_the_cron_does():
+    rows = _ws_rows(SESSION)
+    canceled = _edit(rows, [0, 1], 'canceled', lambda _: True)
+    unpriced = _edit(canceled, [2], 'price', lambda _: Decimal('0'))
+    unpriced = _edit(unpriced, [3], 'price', lambda _: Decimal('-1'))
+
+    result = _measure(unpriced)
+
+    assert result['n_ws_rows'] == N_WS_ROWS - 4
+    assert result['n_joined'] == N_WS_ROWS - 4
+    assert result['ids_match_share'] == 1.0
+
+
+@pytest.mark.parametrize(
+    ('unknown', 'join', 'ids_match'),
+    [(0, 'id', True), (1, 'id', True), (2, 'fallback', False)],
+    ids=['all ids known', 'one id of 100 unknown: 0.99 is a match', 'two of 100 unknown: 0.98 is not'],
+)
+def test_measure_takes_ids_as_matching_from_99_percent(unknown, join, ids_match):
+    tape = _sampled(SESSION)[:100]
+    ws = _edit(_ws_rows(SESSION)[:100], range(unknown), 'ws_trade_id', lambda _: 'ffffffff-0000-4000-8000-000000000000')
+
+    result = _measure(ws, tape)
+
+    assert result['ids_match_share'] == (100 - unknown) / 100
+    assert result['join'] == join
+    assert result['ids_match'] is ids_match
+    assert result['n_ws_rows'] == 100
+    # A websocket row the tape does not hold is left out of the shares over the joined rows, and counted in
+    # those over the websocket rows: volume is there on every row, and equal on every joined one.
+    assert (result['volume_present_share'], result['volume_equal_share'], result['ms_trunc_share']) == (1.0, 1.0, 1.0)
+
+
+def test_measure_compares_ids_in_lower_case():
+    shouted = _edit(_ws_rows(SESSION), range(N_WS_ROWS), 'ws_trade_id', str.upper)
+
+    result = _measure(shouted)
+
+    assert result['join'] == 'id'
+    assert result['ids_match_share'] == 1.0
+
+
+def test_measure_compares_a_tape_id_in_upper_case_too():
+    shouted = [{**r, 'id': r['id'].upper()} for r in _sampled(SESSION)]
+
+    result = _measure(tape_rows=shouted)
+
+    assert (result['join'], result['ids_match_share'], result['n_joined']) == ('id', 1.0, N_WS_ROWS)
+
+
+def test_measure_joins_a_repeated_tape_id_to_its_first_print():
+    tape = _sampled(SESSION)
+    repeat = {**tape[0], 'price': tape[0]['price'] + 5, 'executed_at': tape[0]['executed_at'] + timedelta(seconds=1)}
+
+    result = _measure(tape_rows=[*tape, repeat])
+
+    assert result['n_joined'] == N_WS_ROWS
+    assert result['mismatch']['price'] == 0.0
+
+
+@pytest.mark.parametrize('mode', ['truncate', 'round'])
+def test_measure_falls_back_to_chain_time_price_and_size_when_ids_differ(mode):
+    strangers = [
+        _ws_tuple(r, mode=mode, trade_id=f'ffffffff-0000-4000-8000-{n:012d}') for n, r in enumerate(_sampled(SESSION))
+    ]
+
+    result = _measure(strangers)
+
+    assert result['join'] == 'fallback'
+    assert result['ids_match'] is False
+    assert result['ids_match_share'] == 0.0
+    assert result['n_joined'] == N_WS_ROWS
+    assert result['ms_mode'] == mode
+    # Under the fallback a mode's share is its unique matches over the websocket rows.
+    assert (result['ms_trunc_share'], result['ms_round_share']) == ((1.0, 0.0) if mode == 'truncate' else (0.0, 1.0))
+    assert result['mismatch'] == dict.fromkeys(MISMATCH_FIELDS, 0.0)
+
+
+def _twinned_tape() -> list[dict]:
+    """The sampled prints and a twin of the first: the same chain, price and size, 0.3 ms earlier. The first
+    is at .7 ms and the twin at .4: truncated, both are in the same millisecond and neither can be told from
+    the other; rounded, the first is in the next millisecond and each is the only print of its key."""
+    tape = _sampled(SESSION)
+    twin = {**tape[0], 'id': 'aaaaaaaa-0000-4000-8000-000000000001'}
+    twin['executed_at'] = tape[0]['executed_at'] - timedelta(microseconds=300)
+    return [*tape, twin]
+
+
+@pytest.mark.parametrize('mode', ['truncate', 'round'])
+def test_measure_fallback_keeps_unique_matches_only(mode):
+    rows = _twinned_tape()
+    strangers = [_ws_tuple(r, mode=mode, trade_id=f'ffffffff-0000-4000-8000-{n:012d}') for n, r in enumerate(rows)]
+
+    result = _measure(strangers, rows)
+
+    assert result['join'] == 'fallback'
+    assert result['n_ws_rows'] == len(rows)
+    if mode == 'truncate':
+        # Cut to the millisecond, the first print and its twin share a key on both sides: neither is paired.
+        assert (result['ms_trunc_share'], result['ms_round_share']) == ((len(rows) - 2) / len(rows), 0.0)
+        assert result['n_joined'] == len(rows) - 2
+    else:
+        # Rounded, each is the one print of its key.
+        assert (result['ms_trunc_share'], result['ms_round_share']) == (0.0, 1.0)
+        assert result['n_joined'] == len(rows)
+    assert result['ms_mode'] == mode
+
+
+@pytest.mark.parametrize('repeated_on', ['the websocket', 'the tape'])
+def test_measure_fallback_pairs_only_a_key_that_is_unique_on_both_sides(repeated_on):
+    # An exact repeat of the first print (the same chain, time, price and size) under another id.
+    tape = _sampled(SESSION)
+    first = _ws_tuple(tape[0], trade_id='ffffffff-0000-4000-8000-0000000000aa')
+    strangers = [_ws_tuple(r, trade_id=f'ffffffff-0000-4000-8000-{n:012d}') for n, r in enumerate(tape)]
+    if repeated_on == 'the websocket':
+        ws_rows, tape_rows = [*strangers, first], tape
+    else:
+        ws_rows, tape_rows = strangers, [*tape, {**tape[0], 'id': 'aaaaaaaa-0000-4000-8000-0000000000bb'}]
+
+    result = _measure(ws_rows, tape_rows)
+
+    assert result['join'] == 'fallback'
+    assert result['n_joined'] == N_WS_ROWS - 1  # the repeated print is unpaired, and so is its repeat
+    assert result['n_ws_rows'] == len(ws_rows)
+
+
+def test_measure_counts_a_numeric_difference_over_one_ten_thousandth_as_a_mismatch():
+    rows = _ws_rows(SESSION)
+    edited = _edit(rows, [0, 1, 2], 'price', lambda p: p + Decimal('0.0002'))  # over the tolerance
+    edited = _edit(edited, [3, 4], 'price', lambda p: p + Decimal('0.00005'))  # under it
+    edited = _edit(edited, [5, 6, 7, 8], 'size', lambda s: s + 1)
+    edited = _edit(edited, [9, 10], 'side', lambda s: 'bid' if s != 'bid' else 'ask')
+    edited = _edit(edited, [11], 'implied_volatility', lambda v: v + Decimal('0.0002'))
+    edited = _edit(edited, [12, 13, 14, 15, 16], 'delta', lambda _: None)  # a number on the tape, nothing here
+    edited = _edit(edited, [17], 'open_interest', lambda _: None)
+    edited = _edit(edited, range(18, 24), 'underlying_price', lambda s: s + Decimal('0.001'))
+
+    mismatch = _measure(edited)['mismatch']
+
+    assert mismatch == {
+        'price': 3 / N_WS_ROWS,
+        'size': 4 / N_WS_ROWS,
+        'side': 2 / N_WS_ROWS,
+        'iv': 1 / N_WS_ROWS,
+        'delta': 5 / N_WS_ROWS,
+        'oi': 1 / N_WS_ROWS,
+        'spot': 6 / N_WS_ROWS,
+    }
+
+
+def test_measure_counts_a_missing_value_on_both_sides_as_equal_and_on_one_as_different():
+    tape = _sampled(SESSION)
+    tape_frame = _tape_frame(tape)
+    tape_frame.loc[[0, 1], 'iv'] = float('nan')
+    ws = _edit(_ws_rows(SESSION), [0, 2], 'implied_volatility', lambda _: None)  # row 0: both missing; 2: ws only
+
+    result = study.measure_ws_check(_ws_frame(ws), tape_frame)
+
+    assert result['mismatch']['iv'] == 2 / N_WS_ROWS  # rows 1 (tape only) and 2 (ws only)
+
+
+def test_measure_reads_the_websocket_side_from_the_tags_the_tape_has():
+    # A tape side that is no_side, ask, bid or mid against live's own: only a different word is a mismatch.
+    tape = [dict(r, tags='{mid_side,bearish}') for r in _sampled(SESSION)]
+
+    mismatch = _measure(tape_rows=tape)['mismatch']
+
+    assert mismatch['side'] == sum(SIDE_OF_TAGS[r['tags']] != 'mid' for r in _sampled(SESSION)) / N_WS_ROWS
+
+
+def test_measure_reports_volume_absent_as_zero_shares():
+    without = [(*row[:-1], None) for row in _ws_rows(SESSION)]
+
+    result = _measure(without)
+
+    assert result['volume_present_share'] == 0.0
+    assert result['volume_equal_share'] == 0.0
+    assert result['join'] == 'id'  # nothing else changes
+
+
+def test_measure_counts_volume_present_over_websocket_rows_and_equal_over_joined_rows():
+    rows = _ws_rows(SESSION)
+    partial = _edit(rows, range(10), 'volume', lambda _: None)  # ten rows send no volume
+    partial = _edit(partial, range(10, 14), 'volume', lambda v: str(int(v) + 1))  # four send another
+    partial = _edit(partial, [14], 'volume', lambda v: str(int(v) + 0.00005))  # inside the tolerance
+
+    result = _measure(partial)
+
+    assert result['volume_present_share'] == (N_WS_ROWS - 10) / N_WS_ROWS
+    assert result['volume_equal_share'] == (N_WS_ROWS - 14) / N_WS_ROWS
+
+
+def test_measure_an_empty_sample_is_zero_rows_and_no_division():
+    result = study.measure_ws_check(_ws_frame([]), _tape_frame(_sampled(SESSION)))
+
+    assert result['n_ws_rows'] == 0
+    assert result['n_joined'] == 0
+    assert result['ids_match_share'] == 0.0
+    assert result['ms_mode'] == 'truncate'
+
+
+# ── the two commands' Neon and clock stand-ins ──────────────────────────────
+
+
+class FakeNeon:
+    """Answers the SELECTs the two commands send, from rows in memory, and records every statement.
+    Anything that is not a SELECT, or is not one of the three, fails the run."""
+
+    def __init__(self):
+        self.ws_rows: list[tuple] = []  # in WS_COLUMNS order
+        self.fires: dict[str, list[tuple]] = {}  # day -> rows in FIRE_COLUMNS order
+        self.statements: list[tuple[str, object]] = []
+        self.connections: list[SimpleNamespace] = []
+        self.connect_error: Exception | None = None
+        self.query_error: Exception | None = None
+        self.query_error_from = 0  # the statements that run before `query_error` is raised
+        self.day_errors: dict[str, Exception] = {}  # day -> raised reading its fires
+
+    def connect(self, _env_file):
+        if self.connect_error is not None:
+            print(f'the driver says: {self.connect_error}')  # what utils.get_connection prints to stdout
+            raise self.connect_error
+        conn = SimpleNamespace(closed=False)
+        conn.cursor = lambda: FakeCursor(self)
+        conn.close = lambda: setattr(conn, 'closed', True)
+        self.connections.append(conn)
+        return conn
+
+    def queries(self, table: str) -> list[object]:
+        return [params for sql, params in self.statements if f'FROM {table}' in sql]
+
+
+class FakeCursor:
+    def __init__(self, db: FakeNeon):
+        self.db = db
+        self.description = None
+        self._rows: list[tuple] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def execute(self, sql, params=None):
+        assert sql.lstrip().upper().startswith('SELECT'), f'the study only reads: {sql!r}'
+        self.db.statements.append((sql, params))
+        if self.db.query_error is not None and len(self.db.statements) > self.db.query_error_from:
+            raise self.db.query_error
+        if 'FROM ws_option_trades' in sql and 'LIMIT 1' in sql:
+            lo, hi = params
+            hit = any(lo <= row[2] < hi for row in self.db.ws_rows)
+            self.description, self._rows = [('present', INT4)], [(1,)] if hit else []
+        elif 'FROM ws_option_trades' in sql:
+            lo, hi, chains = params
+            self.description = WS_COLUMNS
+            self._rows = [r for r in self.db.ws_rows if lo <= r[2] < hi and r[1] in chains]
+        elif 'FROM lottery_finder_fires' in sql:
+            (day,) = params
+            if day in self.db.day_errors:
+                raise self.db.day_errors[day]
+            self.description, self._rows = FIRE_COLUMNS, list(self.db.fires.get(day, []))
+        else:
+            raise AssertionError(f'unexpected statement: {sql!r}')
+
+    def fetchall(self):
+        return self._rows
+
+
+@pytest.fixture(scope='module')
+def sample_tape_template(tmp_path_factory):
+    """Each made-up ws-check tape, written once for the module (see `tape_template`)."""
+    folder = tmp_path_factory.mktemp('sample-tape-templates')
+    written: dict[date, Path] = {}
+
+    def template(day: date) -> Path:
+        if day not in written:
+            written[day] = write_tape_rows(folder, day.isoformat(), list(_sample_tape_rows(day)))
+        return written[day]
+
+    return template
+
+
+@pytest.fixture
+def checking(monkeypatch, tmp_path, ledger_store, sample_tape_template):
+    """Everything `main([..., 'ws-check'])` and `main([..., 'fidelity', ...])` reach outside this file,
+    replaced: the clock (WS_NOW, a Wednesday afternoon, until a test sets `plumbing.now`), the env file
+    (never read), the R2 listing and downloads, and the Neon connection. It starts armed for a good
+    `ws-check`: the tape and the websocket rows of SESSION, and SESSION and the day before as the landed days.
+    `ws_run` and `fidelity_run` check that each call was recorded (see `_recorded`)."""
+    helpers = study._load_helpers()
+    env_file = tmp_path / 'env.local'
+    db = FakeNeon()
+    reader = mock.create_autospec(TapeReader, instance=True)
+    plumbing = SimpleNamespace(
+        ledger_store=ledger_store,
+        db=db,
+        reader=reader,
+        files={},
+        failures={},
+        landed={date(2026, 12, 28), SESSION},
+        now=WS_NOW,
+        stop_at=None,  # (statements run, the time the clock reads from then on)
+        out_dir=tmp_path / 'out',
+        env_file=env_file,
+        from_env=mock.Mock(return_value=reader),
+        resolve=mock.Mock(return_value=env_file),
+        load_env=mock.Mock(),
+    )
+
+    def fetch_day(day, deadline=None):
+        if day in plumbing.failures:
+            raise plumbing.failures[day]
+        return plumbing.files.get(day)
+
+    def clock():
+        if plumbing.stop_at is not None and len(db.statements) >= plumbing.stop_at[0]:
+            return plumbing.stop_at[1]
+        return plumbing.now
+
+    def add_session(day: date, **how) -> None:
+        plumbing.files[day] = _copy_into(sample_tape_template(day), tmp_path / 'tapes')
+        db.ws_rows += _ws_rows(day, **how)
+
+    reader.landed_days.side_effect = lambda: set(plumbing.landed)
+    reader.fetch_day.side_effect = fetch_day
+    monkeypatch.setattr(study, '_now_ct', clock)
+    monkeypatch.setattr(study.TapeReader, 'from_env', plumbing.from_env)
+    monkeypatch.setattr(helpers, 'resolve_env_file', plumbing.resolve)
+    monkeypatch.setattr(helpers, 'load_env_local', plumbing.load_env)
+    monkeypatch.setattr(helpers, 'connect_neon', db.connect)
+    plumbing.add_session = add_session
+    plumbing.fetched = lambda: [call.args[0] for call in reader.fetch_day.call_args_list]
+    plumbing.released = lambda: [call.args[0] for call in reader.release.call_args_list]
+    plumbing.ws_run = lambda *shared: _recorded(
+        ledger_store, ['--out-dir', str(plumbing.out_dir), *shared, 'ws-check']
+    )
+    plumbing.fidelity_run = lambda *args, shared=(): _recorded(
+        ledger_store, ['--out-dir', str(plumbing.out_dir), *shared, 'fidelity', *args]
+    )
+    plumbing.ws_result = lambda: json.loads((plumbing.out_dir / 'ws_check.json').read_text(encoding='utf-8'))
+    plumbing.fidelity_result = lambda: json.loads((plumbing.out_dir / 'fidelity.json').read_text(encoding='utf-8'))
+    add_session(SESSION)
+    return plumbing
+
+
+def _nothing_written(checking, *names: str) -> None:
+    for name in names:
+        assert not (checking.out_dir / name).exists(), name
+
+
+# ── ws-check ────────────────────────────────────────────────────────────────
+
+
+def test_ws_check_refuses_outside_its_window(checking, capsys):
+    checking.now = datetime(2026, 12, 28, 16, 0, tzinfo=CT)  # a Monday: `_ws_check_open` has the rest
+
+    assert checking.ws_run() == 2
+
+    err = capsys.readouterr().err
+    assert '15:00' in err
+    assert '18:00' in err
+    assert checking.db.statements == []
+    assert checking.db.connections == []
+    checking.resolve.assert_not_called()
+    checking.from_env.assert_not_called()
+    _nothing_written(checking, 'ws_check.json')
+
+
+def test_ws_check_refuses_when_no_session_has_ws_rows(checking, capsys):
+    checking.db.ws_rows.clear()
+
+    assert checking.ws_run() == 2
+
+    assert 'no landed tape day' in capsys.readouterr().err
+    checking.reader.fetch_day.assert_not_called()
+    checking.reader.close.assert_called_once_with()
+    assert all(conn.closed for conn in checking.db.connections)
+    _nothing_written(checking, 'ws_check.json')
+
+
+def test_ws_check_refuses_when_nothing_has_landed(checking, capsys):
+    checking.landed = set()
+
+    assert checking.ws_run() == 2
+
+    assert 'no landed tape day' in capsys.readouterr().err
+    assert checking.db.statements == []
+
+
+def test_ws_check_probes_the_three_latest_landed_days_before_today_newest_first(checking):
+    checking.db.ws_rows.clear()
+    checking.landed = {date(2026, 12, day) for day in (30, 29, 28, 24, 23)}  # the 30th is today
+    # The fourth day back has rows; websocket rows last about three days, so it is not looked at.
+    checking.db.ws_rows += _ws_rows(date(2026, 12, 23))
+
+    assert checking.ws_run() == 2
+
+    assert checking.db.queries('ws_option_trades') == [
+        (_et(date(2026, 12, day), 10), _et(date(2026, 12, day), 10, 1)) for day in (29, 28, 24)
+    ]
+
+
+def test_ws_check_takes_the_newest_landed_day_that_has_ws_rows(checking):
+    day = date(2026, 12, 28)
+    checking.db.ws_rows.clear()  # the 29th has none
+    checking.add_session(day)
+
+    assert checking.ws_run() == 0
+
+    assert checking.ws_result()['session'] == '2026-12-28'
+    assert checking.fetched() == [day]
+    # It stopped at the hit: the 28th's probe is the last probe.
+    probes = [params for sql, params in checking.db.statements if 'LIMIT 1' in sql]
+    assert [p[0].date() for p in probes] == [date(2026, 12, 29), date(2026, 12, 28)]
+
+
+def test_ws_check_writes_shares_and_picks_truncate(checking):
+    assert checking.ws_run() == 0
+
+    start, _ = _last_run(checking.ledger_store)
+    assert checking.ws_result() == {
+        'session': SESSION.isoformat(),
+        'chains': _sample_chains(SESSION),
+        'n_ws_rows': N_WS_ROWS,
+        'n_joined': N_WS_ROWS,
+        'join': 'id',
+        'ids_match_share': 1.0,
+        'ids_match': True,
+        'volume_present_share': 1.0,
+        'volume_equal_share': 1.0,
+        'ms_trunc_share': 1.0,
+        'ms_round_share': 0.0,
+        'ms_mode': 'truncate',
+        'mismatch': dict.fromkeys(MISMATCH_FIELDS, 0.0),
+        'run_id': start['run_id'],
+    }
+
+
+def test_ws_check_records_one_run_with_the_session_and_its_file(checking):
+    assert checking.ws_run() == 0
+
+    start, finish = _last_run(checking.ledger_store)
+    assert start['declared_window'] == {'start': None, 'end': None}
+    assert start['seeds'] is None
+    assert start['params'] == {'out_dir': str(checking.out_dir), 'env_file': None, 'command': 'ws-check'}
+    assert finish['observed_window'] == {'start': SESSION.isoformat(), 'end': SESSION.isoformat()}
+    assert finish['variants'] == []  # a check records no candidates
+    assert [item['name'] for item in finish['attachments']] == ['ws_check.json']
+    assert set(finish['metrics']) == {
+        'n_ws_rows', 'n_joined', 'ids_match_share', 'volume_present_share', 'volume_equal_share',
+        'ms_trunc_share', 'ms_round_share',
+    }  # fmt: skip
+    assert finish['metrics']['n_joined'] == N_WS_ROWS
+    # The sample is one bounded read: the 15 minutes from 10:00 ET, for the chosen chains.
+    sample = [
+        (sql, params) for sql, params in checking.db.statements if 'ws_option_trades' in sql and 'LIMIT 1' not in sql
+    ]
+    [(sql, params)] = sample
+    assert params == (_et(SESSION, 10), _et(SESSION, 10, 15), _sample_chains(SESSION))
+    assert ' '.join(sql.split()) == (
+        "SELECT ws_trade_id::text AS ws_trade_id, option_chain, executed_at, price, size, side, "
+        "implied_volatility, delta, open_interest, underlying_price, canceled, raw_payload->>'volume' AS volume "
+        'FROM ws_option_trades WHERE executed_at >= %s AND executed_at < %s AND option_chain = ANY(%s)'
+    )
+    probe = [sql for sql, _ in checking.db.statements if 'LIMIT 1' in sql]
+    assert ' '.join(probe[0].split()) == (
+        'SELECT 1 AS present FROM ws_option_trades WHERE executed_at >= %s AND executed_at < %s LIMIT 1'
+    )
+    # The tape day is fetched once and released, the reader built from the study folder and closed, and
+    # every connection closed.
+    checking.from_env.assert_called_once_with(checking.out_dir / 'tape-cache')
+    assert checking.fetched() == [SESSION]
+    assert checking.released() == [SESSION]
+    checking.reader.close.assert_called_once_with()
+    assert len(checking.db.connections) == 2
+    assert all(conn.closed for conn in checking.db.connections)
+    checking.resolve.assert_called_once_with(None)
+    checking.load_env.assert_called_once_with(checking.env_file)
+
+
+def test_ws_check_needs_an_env_file(checking, capsys):
+    checking.resolve.return_value = None
+
+    assert checking.ws_run() == 2
+
+    assert 'pass --env-file' in capsys.readouterr().err
+    checking.from_env.assert_not_called()
+    assert checking.db.statements == []
+
+
+@pytest.mark.parametrize(
+    ('where', 'error', 'code', 'said'),
+    [
+        pytest.param(
+            'from_env',
+            TapeReadError('R2 is not configured: missing R2_ENDPOINT_URL'),
+            2,
+            'R2 reader could not be built: TapeReadError',
+            id='R2 is not configured',
+        ),
+        pytest.param(
+            'landed_days',
+            TapeReadError('listing fulltape/ failed (made-up detail)'),
+            1,
+            'listing the landed tape days failed: TapeReadError',
+            id='the listing fails',
+        ),
+    ],
+)
+def test_ws_check_reports_a_reader_it_cannot_build_or_list_by_class(checking, capsys, where, error, code, said):
+    if where == 'from_env':
+        checking.from_env.side_effect = error
+    else:
+        checking.reader.landed_days.side_effect = error
+
+    assert checking.ws_run() == code
+
+    err = capsys.readouterr().err
+    assert said in err.splitlines()
+    assert 'R2_ENDPOINT_URL' not in err
+    assert 'made-up detail' not in err
+    assert checking.db.statements == []
+    _nothing_written(checking, 'ws_check.json')
+
+
+def test_ws_check_refuses_when_the_tape_has_no_spy_or_qqq_0dte_prints_in_the_window(checking, capsys):
+    # The tape served for the 28th holds contracts that expire on the 29th: one day out, no 0 DTE chain.
+    day = date(2026, 12, 28)
+    checking.landed = {day}
+    checking.files[day] = checking.files[SESSION]
+    checking.db.ws_rows[:] = _edit(
+        _ws_rows(SESSION), range(N_WS_ROWS), 'executed_at', lambda t: t - timedelta(days=1)
+    )  # so the probe finds the 28th's 10:00 ET minute
+
+    assert checking.ws_run() == 2
+
+    assert 'no SPY or QQQ 0 DTE prints' in capsys.readouterr().err
+    assert checking.released() == [day]
+    assert len(checking.db.queries('ws_option_trades')) == 1  # the probe; no sample was read
+    _nothing_written(checking, 'ws_check.json')
+
+
+def test_ws_check_refuses_when_the_sampled_chains_have_no_websocket_rows(checking, capsys):
+    # The probe finds a row in the 10:00 ET minute, but none for the chains the tape names.
+    other = ('ffffffff-0000-4000-8000-000000000001', 'ZZZ261229C00001000', *checking.db.ws_rows[0][2:])
+    checking.db.ws_rows[:] = [other]
+
+    assert checking.ws_run() == 2
+
+    assert 'no websocket rows' in capsys.readouterr().err
+    _nothing_written(checking, 'ws_check.json')
+
+
+def test_ws_check_fails_when_no_websocket_row_joins_the_tape(checking, capsys):
+    strangers = [
+        _ws_tuple(r, trade_id=f'ffffffff-0000-4000-8000-{n:012d}') for n, r in enumerate(_sampled(SESSION))
+    ]
+    checking.db.ws_rows[:] = _edit(strangers, range(N_WS_ROWS), 'price', lambda p: p + Decimal('7'))
+
+    assert checking.ws_run() == 1
+
+    assert 'joined nothing' in capsys.readouterr().err
+    _nothing_written(checking, 'ws_check.json')
+
+
+def _surfaced_by_class(checking, capsys, name: str, hidden: tuple[str, ...] = ()) -> None:
+    """The run said what failed by its class alone, nothing a connection string or a path could be in
+    (`hidden`), and left no result: the reader was closed and every connection it opened too."""
+    captured = capsys.readouterr()
+    assert name in captured.err
+    for text in ('hunter2', 'postgres://', *hidden):
+        assert text not in captured.err + captured.out
+    _nothing_written(checking, 'ws_check.json')
+    checking.reader.close.assert_called_once_with()
+    assert all(conn.closed for conn in checking.db.connections)
+
+
+def test_ws_check_neon_connect_failure(checking, capsys):
+    checking.db.connect_error = RuntimeError(f'could not connect to {SECRET_TEXT}')
+
+    assert checking.ws_run() == 1
+
+    _surfaced_by_class(checking, capsys, 'RuntimeError')
+    checking.reader.fetch_day.assert_not_called()
+
+
+@pytest.mark.parametrize('after', [0, 1], ids=['the probe fails', 'the sample read fails'])
+def test_ws_check_neon_query_failure(checking, capsys, after):
+    checking.db.query_error = ConnectionError(f'server closed the connection to {SECRET_TEXT}')
+    checking.db.query_error_from = after
+
+    assert checking.ws_run() == 1
+
+    _surfaced_by_class(checking, capsys, 'ConnectionError')
+    # The tape was fetched only when the probe passed, and released either way it ended.
+    assert checking.released() == ([SESSION] if after else [])
+
+
+def test_ws_check_tape_fetch_failure(checking, capsys):
+    checking.failures[SESSION] = TapeReadError('fulltape/2026-12-29-fulltape.parquet: R2 request failed (made-up)')
+
+    assert checking.ws_run() == 1
+
+    _surfaced_by_class(checking, capsys, 'TapeReadError', hidden=('fulltape/', 'made-up'))
+    assert checking.released() == [SESSION]
+    assert _last_run(checking.ledger_store)[1]['observed_window'] is None  # nothing was read
+
+
+def test_ws_check_reports_a_tape_it_cannot_read_by_class(checking, capsys):
+    corrupt = checking.files[SESSION]
+    corrupt.write_bytes(b'this is not a parquet file')
+    with pytest.raises(Exception) as caught:
+        study._read_tape_sample(corrupt, SESSION)
+    named = type(caught.value).__name__
+
+    assert checking.ws_run() == 1
+
+    _surfaced_by_class(checking, capsys, named, hidden=(str(corrupt),))
+    assert checking.released() == [SESSION]
+
+
+# ── fidelity: what each replayed day and each live day holds ────────────────
+
+DAY1, DAY2, DAY3 = '2026-12-01', '2026-12-02', '2026-12-03'  # a Tuesday to a Thursday
+WINDOW = ('--from', DAY1, '--to', DAY3)
+
+
+def _at(day: str, hour: int, minute: int, second: int = 0, millisecond: int = 0) -> int:
+    """Epoch milliseconds of an Eastern clock time on `day`."""
+    return _ms(_et(date.fromisoformat(day), hour, minute, second)) + millisecond
+
+
+def _instant(ms: int) -> datetime:
+    return EPOCH + timedelta(milliseconds=ms)
+
+
+def _c(tag: str) -> str:
+    """A made-up contract id."""
+    return f'T{tag}261201C00100000'
+
+
+def _fire(chain: str, trigger_ms: int, scan_end_ms: int, entry: float = 1.25, **columns) -> dict:
+    """One replayed fire, as `_replayed_day` takes it."""
+    return {'option_chain_id': chain, 'trigger_ms': trigger_ms, 'scan_end_ms': scan_end_ms, 'entry_price': entry, **columns}
+
+
+def _live(day: str, chain: str, trigger_ms: int, inserted_ms: int, entry: str = '1.2500') -> tuple:
+    """One `lottery_finder_fires` row in FIRE_COLUMNS order, as psycopg2 returns it."""
+    return (date.fromisoformat(day), chain, _instant(trigger_ms), _instant(inserted_ms), Decimal(entry))
+
+
+_DAY_PARQUETS: dict[str, bytes] = {}  # the Parquet bytes of each set of fires `_replayed_day` has written
+
+
+def _replayed_day(out_dir: Path, day: str, fires=(), *, stamp: str | None = 's1', run_id: str | None = 'run-a') -> None:
+    """What a replayed day leaves: a Parquet of window7 fires of the main group (unless a fire says
+    otherwise) and, last, its meta. The same fires are written once and copied after (a test speed-up)."""
+    rows = [
+        {**{col: _SAMPLE[kind] for col, kind in engine.FRAME_DTYPES.items()}, 'version': 'window7', 'group': 'main',
+         'date': day, **fire}
+        for fire in fires
+    ]  # fmt: skip
+    study.day_path(out_dir, day).parent.mkdir(parents=True, exist_ok=True)
+    if (key := repr(rows)) not in _DAY_PARQUETS:
+        frame = pd.DataFrame(rows, columns=list(engine.FRAME_DTYPES)).astype(engine.FRAME_DTYPES)
+        _DAY_PARQUETS[key] = bytes(frame.to_parquet(None, index=False))
+    study.day_path(out_dir, day).write_bytes(_DAY_PARQUETS[key])
+    meta = {'date': day, **({} if stamp is None else {'stamp': stamp}), **({} if run_id is None else {'run_id': run_id})}
+    study.meta_path(out_dir, day).write_text(json.dumps(meta), encoding='utf-8')
+
+
+def _matched(day: str, chain: str, minute: int = 0) -> tuple[dict, tuple]:
+    """A fire both sides have: triggered at 10:`minute`:07 ET, emitted by the run whose scan stands at
+    10:`minute`:16, and stored by live 5 s after that scan."""
+    trigger, scan_end = _at(day, 10, minute, 7), _at(day, 10, minute, 16)
+    return _fire(chain, trigger, scan_end), _live(day, chain, trigger, scan_end + 5_000)
+
+
+def _populate(checking, day: str, both='', replay_only='', live_only='', **meta) -> None:
+    """The replay's file and live's rows for `day`: one contract with a fire on each side for each tag in
+    `both`, one for the replay alone for each in `replay_only`, one for live alone for each in `live_only`
+    (each a string of tags or a list of them)."""
+    replay = [_matched(day, _c(tag))[0] for tag in [*both, *replay_only]]
+    checking.db.fires[day] = [_matched(day, _c(tag))[1] for tag in [*both, *live_only]]
+    _replayed_day(checking.out_dir, day, replay, **meta)
+
+
+def _bad_runs(tmp_path: Path, *days: str, text: str | None = None) -> Path:
+    path = tmp_path / 'bad-runs.csv'
+    body = 'date,reason\n' + ''.join(f'{day},a run timed out\n' for day in days)
+    path.write_text(body if text is None else text, encoding='utf-8')
+    return path
+
+
+# ── fidelity: refusals ──────────────────────────────────────────────────────
+
+
+def test_fidelity_refuses_from_1800_ct(checking, capsys):
+    checking.now = datetime(2026, 12, 28, 18, 0, tzinfo=CT)
+    _populate(checking, DAY1, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 2
+
+    assert 'Neon sleeps' in capsys.readouterr().err
+    assert checking.db.connections == []
+    checking.resolve.assert_not_called()
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+def test_fidelity_refuses_before_0500_ct(checking, capsys):
+    checking.now = datetime(2026, 12, 28, 4, 59, tzinfo=CT)
+    _populate(checking, DAY1, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 2
+
+    assert 'Neon sleeps' in capsys.readouterr().err
+    assert checking.db.connections == []
+
+
+def test_fidelity_runs_at_0500_ct(checking):
+    checking.now = datetime(2026, 12, 28, 5, 0, tzinfo=CT)
+    _populate(checking, DAY1, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 0
+
+
+def test_fidelity_refuses_with_a_missing_day_file(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    _populate(checking, DAY3, both='A')  # the 2nd has neither a day file nor a no-tape marker
+
+    assert checking.fidelity_run(*WINDOW) == 2
+
+    err = capsys.readouterr().err
+    assert DAY2 in err
+    assert 'neither' in err
+    assert checking.db.connections == []
+    checking.resolve.assert_not_called()
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+def test_fidelity_refuses_on_mixed_stamps(checking, capsys):
+    _populate(checking, DAY1, both='A', stamp='s1')
+    _populate(checking, DAY2, both='A', stamp='s2')
+    _populate(checking, DAY3, both='A', stamp='s1')
+
+    assert checking.fidelity_run(*WINDOW) == 2
+
+    assert 'stamps' in capsys.readouterr().err
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json')
+
+
+def test_fidelity_refuses_when_no_day_is_left_to_compare(checking, capsys, tmp_path):
+    study.no_tape_path(checking.out_dir, DAY1).parent.mkdir(parents=True)
+    study.no_tape_path(checking.out_dir, DAY1).write_text('{}', encoding='utf-8')
+    _populate(checking, DAY2, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY2, '--bad-runs', str(_bad_runs(tmp_path, DAY2))) == 2
+
+    assert 'no replayed day is left' in capsys.readouterr().err
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json')
+
+
+@pytest.mark.parametrize(
+    ('text', 'said'),
+    [
+        pytest.param(None, 'cannot be read', id='a file that is not there'),
+        pytest.param('day,reason\n2026-12-02,x\n', 'no "date" column', id='no date column'),
+        pytest.param('date,reason\n2026-12-2,x\n', 'line 2: not a date', id='a date not written yyyy-mm-dd'),
+        pytest.param('date,reason\n20261202,x\n', 'line 2: not a date', id='a compact date'),
+        pytest.param('date,reason\n2026-12-02,x\n,\n', 'line 3: not a date', id='an empty date'),
+        pytest.param('', 'no "date" column', id='an empty file'),
+    ],
+)
+def test_a_bad_runs_file_it_cannot_use_is_refused_by_what_is_wrong_with_it(tmp_path, text, said):
+    path = tmp_path / 'bad-runs.csv'
+    if text is not None:
+        path.write_text(text, encoding='utf-8')
+
+    with pytest.raises(study.BadRunsError) as refused:
+        study._read_bad_runs(path)
+
+    assert said in str(refused.value)
+    assert str(tmp_path) not in str(refused.value)  # no path of the machine
+
+
+def test_fidelity_refuses_a_bad_runs_file_it_cannot_use(checking, capsys, tmp_path):
+    _populate(checking, DAY1, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1, '--bad-runs', str(tmp_path / 'missing.csv')) == 2
+
+    err = capsys.readouterr().err
+    assert 'cannot be read' in err
+    assert str(tmp_path) not in err
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json')
+
+
+def test_the_bad_runs_file_takes_a_byte_order_mark_blank_lines_and_extra_columns(tmp_path):
+    path = tmp_path / 'bad-runs.csv'
+    path.write_bytes('﻿date,reason,note\n2026-12-02,timed out,x\n\n2026-12-03 ,missed,\n'.encode())
+
+    assert study._read_bad_runs(path) == {'2026-12-02', '2026-12-03'}
+
+
+def test_fidelity_needs_an_env_file(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    checking.resolve.return_value = None
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 2
+
+    assert 'pass --env-file' in capsys.readouterr().err
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json')
+
+
+# ── fidelity: the comparison ────────────────────────────────────────────────
+
+
+def test_fidelity_jaccard_and_pass_flag(checking, tmp_path):
+    _populate(checking, DAY1, both='ABC', replay_only='E', live_only='D', run_id='run-a')
+    _populate(checking, DAY2, both='AB', run_id='run-b')
+    _populate(checking, DAY3, replay_only='Z', live_only='A', run_id='run-c')  # a bad day
+    bad = _bad_runs(tmp_path, DAY3)
+
+    assert checking.fidelity_run(*WINDOW, '--bad-runs', str(bad)) == 0
+
+    result = checking.fidelity_result()
+    assert result['per_day'] == [
+        {'date': DAY1, 'jaccard': 0.6, 'live': 4, 'replay': 4, 'both': 3},
+        {'date': DAY2, 'jaccard': 1.0, 'live': 2, 'replay': 2, 'both': 2},
+    ]
+    # The overall figure pools the contract-days (5 of 7), not the days' mean (0.8).
+    assert result['contract_day_jaccard'] == pytest.approx(5 / 7)
+    assert result['passed'] is False
+    assert result['bad_days'] == [DAY3]
+    assert result['days'] == [DAY1, DAY2]
+    assert result['replay_run_ids'] == ['run-a', 'run-b']  # the bad day's file is not a source of the figure
+    # The bad day left the figure, but it was read, and so it is observed.
+    _, finish = _last_run(checking.ledger_store)
+    assert finish['observed_window'] == {'start': DAY1, 'end': DAY3}
+    assert [params for params in checking.db.queries('lottery_finder_fires')] == [(DAY1,), (DAY2,), (DAY3,)]
+
+
+@pytest.mark.parametrize(
+    ('both', 'live_only', 'replay_only', 'passed'),
+    [
+        pytest.param(19, 1, 0, True, id='19 of 20: exactly 0.95'),
+        pytest.param(19, 0, 1, True, id='19 of 20 the other way'),
+        pytest.param(18, 1, 1, False, id='18 of 20: 0.9'),
+        pytest.param(20, 0, 0, True, id='all'),
+        pytest.param(0, 2, 2, False, id='none'),
+    ],
+)
+def test_fidelity_passes_at_a_contract_day_jaccard_of_exactly_the_bar(both, live_only, replay_only, passed):
+    tags = [f'{n:02d}' for n in range(both + live_only + replay_only)]
+    live_rows = [_matched(DAY1, _c(tag))[1] for tag in tags[: both + live_only]]
+    replay_rows = [{'date': DAY1, **_matched(DAY1, _c(tag))[0]} for tag in [*tags[:both], *tags[both + live_only :]]]
+    live = study.frame_from_cursor(SimpleNamespace(description=FIRE_COLUMNS, fetchall=lambda: live_rows))
+
+    figures = study.compare_fidelity({DAY1: live}, pd.DataFrame(replay_rows), [DAY1])
+
+    assert figures['contract_day_jaccard'] == both / (both + live_only + replay_only)
+    assert figures['passed'] is passed
+
+
+def test_fidelity_of_a_day_with_no_fire_on_either_side_agrees_but_gives_no_pooled_figure():
+    live = study.frame_from_cursor(SimpleNamespace(description=FIRE_COLUMNS, fetchall=list))
+
+    figures = study.compare_fidelity({DAY1: live}, study._empty_fires(), [DAY1])
+
+    assert figures['per_day'] == [{'date': DAY1, 'jaccard': 1.0, 'live': 0, 'replay': 0, 'both': 0}]
+    # Nothing was compared, so the day does not pass by agreeing about nothing.
+    assert figures['contract_day_jaccard'] is None
+    assert figures['passed'] is False
+    assert figures['fire_key_jaccard'] is None
+
+
+def test_fidelity_counts_only_window7_fires_of_the_main_group_at_any_entry_price(checking):
+    day = DAY1
+    trigger, scan_end = _at(day, 10, 0, 7), _at(day, 10, 0, 16)
+    _replayed_day(
+        checking.out_dir,
+        day,
+        [
+            _fire(_c('A'), trigger, scan_end, entry=0.05),  # under the feed's 0.10 floor, yet a stored fire
+            _fire(_c('B'), trigger, scan_end, version='day-sum'),
+            _fire(_c('C'), trigger, scan_end, version='uw-volume'),
+            _fire(_c('D'), trigger, scan_end, version='streaming'),
+            _fire(_c('E'), trigger, scan_end, group='index'),
+        ],
+    )
+    checking.db.fires[day] = [_live(day, _c('A'), trigger, scan_end + 5_000, '0.0500')]
+
+    assert checking.fidelity_run('--from', day, '--to', day) == 0
+
+    result = checking.fidelity_result()
+    assert result['per_day'] == [{'date': day, 'jaccard': 1.0, 'live': 1, 'replay': 1, 'both': 1}]
+    assert result['passed'] is True
+
+
+def test_fidelity_key_match_tolerates_one_ms_not_two(checking):
+    day = DAY1
+    trigger, scan_end = _at(day, 10, 0, 7), _at(day, 10, 0, 16)
+    offsets = {'A': 0, 'B': 1, 'C': -1, 'D': 2, 'E': -2}  # live's trigger against the replay's, in ms
+    _replayed_day(checking.out_dir, day, [_fire(_c(tag), trigger, scan_end) for tag in offsets])
+    checking.db.fires[day] = [
+        # Live stored a matched fire 5 s after the run, and one it cannot match 100 s after.
+        _live(day, _c(tag), trigger + offset, scan_end + (5_000 if abs(offset) <= 1 else 100_000))
+        for tag, offset in offsets.items()
+    ]
+
+    assert checking.fidelity_run('--from', day, '--to', day) == 0
+
+    result = checking.fidelity_result()
+    assert result['contract_day_jaccard'] == 1.0
+    assert result['fire_key_jaccard'] == 3 / (5 + 5 - 3)
+    # The unmatched fires' 100 s are not in the quantiles.
+    assert result['inserted_minus_scan_end_s'] == {'p10': 5.0, 'median': 5.0, 'p90': 5.0}
+
+
+def test_match_keys_pairs_one_to_one_nearest_first_within_the_tolerance():
+    assert study._match_keys([100], [100]) == [(0, 0)]
+    assert study._match_keys([100], [101]) == [(0, 0)]
+    assert study._match_keys([100], [99]) == [(0, 0)]
+    assert study._match_keys([100], [102]) == []
+    assert study._match_keys([100], [98]) == []
+    assert study._match_keys([], [100]) == []
+    assert study._match_keys([100], []) == []
+    # A replay fire serves one live fire: the second has nothing left within 1 ms. The first live fire
+    # (in time order) takes it, being the nearest-first walk's first step.
+    assert study._match_keys([100, 101], [101]) == [(0, 0)]
+    # The nearest of two candidates wins; a tie goes to the earlier one.
+    assert study._match_keys([100], [99, 100]) == [(0, 1)]
+    assert study._match_keys([100], [99, 101]) == [(0, 0)]
+    # Each live fire takes the nearest replay fire still free.
+    assert study._match_keys([100, 101], [100, 102]) == [(0, 0), (1, 1)]
+
+
+def test_fidelity_first_fire_minute_and_entry_match_rates(checking):
+    day = DAY1
+    trigger = _at(day, 10, 0, 7)
+    late = _at(day, 10, 30, 7)
+    replay, live = [], []
+
+    def both(tag, replay_scan, live_inserted, replay_entry, live_entry):
+        replay.append(_fire(_c(tag), trigger, replay_scan, replay_entry))
+        live.append(_live(day, _c(tag), trigger, live_inserted, live_entry))
+
+    # live's minute is (inserted_at - 16 s) floored to the minute, the replay's is (scan_end - 16 s)'s
+    both('1', _at(day, 10, 0, 16), _at(day, 10, 0, 21), 1.25, '1.2500')  # 10:00 and 10:00: 0 apart
+    both('2', _at(day, 10, 0, 16), _at(day, 10, 2, 5), 1.255, '1.2500')  # 10:00 and 10:01 (a 16 s offset); entry 0.005 apart
+    both('3', _at(day, 10, 0, 16), _at(day, 10, 3, 10), 2.0051, '2.0000')  # 10:00 and 10:02: 2 apart; entry 0.0051 apart
+    both('4', _at(day, 10, 1, 16), _at(day, 10, 0, 21), 3.0, '3.0000')  # the replay a minute later: 1 apart
+    both('5', _at(day, 10, 3, 16), _at(day, 10, 0, 21), 4.0, '4.0000')  # the replay 3 minutes later
+    # A second fire on contract 1 whose timing is far apart: only each side's first fire counts.
+    replay.append(_fire(_c('1'), late, _at(day, 10, 30, 16), 1.0))
+    live.append(_live(day, _c('1'), late, _at(day, 10, 40, 21), '1.0000'))
+    # Contracts one side alone has take no part in the timing and the entry rates.
+    replay.append(_fire(_c('R'), trigger, _at(day, 10, 0, 16), 9.0))
+    live.append(_live(day, _c('L'), trigger, _at(day, 10, 0, 21), '9.0000'))
+    # Both sides hand the fires over latest first: a contract's first fire is its earliest trigger, not its first row.
+    _replayed_day(checking.out_dir, day, replay[::-1])
+    checking.db.fires[day] = live[::-1]
+
+    assert checking.fidelity_run('--from', day, '--to', day) == 0
+
+    result = checking.fidelity_result()
+    assert result['first_fire_within_1min_share'] == 3 / 5  # contracts 1, 2 and 4 of the five both have
+    assert result['entry_price_match_rate'] == 5 / 6  # six matched fires; the third is 0.0051 apart
+    # Live's insert against the replay's emitting scan, over the six matched fires, linearly interpolated.
+    assert result['inserted_minus_scan_end_s'] == pytest.approx({'p10': -115.0, 'median': 57.0, 'p90': 389.5})
+    assert result['fire_key_jaccard'] == 6 / (7 + 7 - 6)
+
+
+def test_fidelity_has_no_timing_or_entry_rate_when_no_fire_matches(checking):
+    day = DAY1
+    trigger, scan_end = _at(day, 10, 0, 7), _at(day, 10, 0, 16)
+    _replayed_day(checking.out_dir, day, [_fire(_c('A'), trigger, scan_end)])
+    checking.db.fires[day] = [_live(day, _c('B'), trigger, scan_end + 5_000)]
+
+    assert checking.fidelity_run('--from', day, '--to', day) == 0
+
+    result = checking.fidelity_result()
+    assert result['contract_day_jaccard'] == 0.0
+    assert result['passed'] is False
+    assert result['fire_key_jaccard'] == 0.0
+    assert result['first_fire_within_1min_share'] is None
+    assert result['entry_price_match_rate'] is None
+    assert result['inserted_minus_scan_end_s'] == {'p10': None, 'median': None, 'p90': None}
+
+
+def test_fidelity_leaves_out_a_no_tape_day(checking):
+    _populate(checking, DAY1, both='A')
+    _populate(checking, DAY2, both='A', replay_only='B')
+    study.no_tape_path(checking.out_dir, DAY3).write_text('{}', encoding='utf-8')
+    checking.db.fires[DAY3] = [_matched(DAY3, _c('Z'))[1]]  # live has fires on that day; nothing to compare
+
+    assert checking.fidelity_run(*WINDOW) == 0
+
+    result = checking.fidelity_result()
+    assert result['days'] == [DAY1, DAY2]
+    assert result['no_tape_days'] == [DAY3]
+    assert result['bad_days'] == []
+    assert result['contract_day_jaccard'] == pytest.approx(2 / 3)  # 1 of 1 on the 1st, 1 of 2 on the 2nd
+    assert checking.db.queries('lottery_finder_fires') == [(DAY1,), (DAY2,)]  # it was not read, so not observed
+    assert _last_run(checking.ledger_store)[1]['observed_window'] == {'start': DAY1, 'end': DAY2}
+
+
+def test_fidelity_ignores_a_bad_run_date_that_is_not_a_replayed_day_of_the_window(checking, tmp_path, capsys):
+    # Friday the 4th and Monday the 7th are replayed; the Saturday between them is not a trading day.
+    _populate(checking, '2026-12-04', both='A')
+    _populate(checking, '2026-12-07', both='A')
+    study.no_tape_path(checking.out_dir, '2026-12-07').unlink(missing_ok=True)
+    bad = _bad_runs(tmp_path, '2026-11-30', '2026-12-05', '2026-12-30')  # before the window, a Saturday, after
+
+    assert checking.fidelity_run('--from', '2026-12-04', '--to', '2026-12-07', '--bad-runs', str(bad)) == 0
+
+    result = checking.fidelity_result()
+    assert result['bad_days'] == []
+    assert result['days'] == ['2026-12-04', '2026-12-07']
+    assert '3 date(s) in the bad-runs file are not a replayed day of the window' in capsys.readouterr().out
+
+
+def test_fidelity_without_a_bad_runs_file_counts_every_replayed_day(checking, capsys):
+    _populate(checking, DAY1, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 0
+
+    assert checking.fidelity_result()['bad_days'] == []
+    assert 'no --bad-runs' in capsys.readouterr().out
+
+
+# ── fidelity: the run ───────────────────────────────────────────────────────
+
+
+def test_fidelity_reads_the_briefs_query_for_each_day(checking):
+    _populate(checking, DAY1, both='A')
+    _populate(checking, DAY2, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY2) == 0
+
+    sqls = [sql for sql, _ in checking.db.statements]
+    assert [' '.join(sql.split()) for sql in sqls] == [
+        'SELECT date, option_chain_id, trigger_time_ct, inserted_at, entry_price FROM lottery_finder_fires '
+        "WHERE date = %s AND inserted_at <= trigger_time_ct + INTERVAL '30 minutes' "
+        "AND underlying_symbol NOT IN ('SPXW', 'NDXP', 'RUTW') ORDER BY id"
+    ] * 2
+    assert [params for _, params in checking.db.statements] == [(DAY1,), (DAY2,)]
+    # The roots it leaves out are the engine's index and excluded roots.
+    assert {'SPXW', 'NDXP', 'RUTW'} == engine.INDEX_ROOTS | engine.EXCLUDED_ROOTS
+    assert all(conn.closed for conn in checking.db.connections)
+    assert len(checking.db.connections) == 2  # one a day
+
+
+def test_fidelity_records_one_run_with_its_window_files_and_figures(checking):
+    _populate(checking, DAY1, both='AB', live_only='C', run_id='run-a')
+    _populate(checking, DAY2, both='A', run_id='run-b')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY2) == 0
+
+    start, finish = _last_run(checking.ledger_store)
+    assert start['declared_window'] == {'start': DAY1, 'end': DAY2}
+    assert start['seeds'] is None
+    assert start['params'] == {
+        'out_dir': str(checking.out_dir),
+        'env_file': None,
+        'command': 'fidelity',
+        'from_date': DAY1,
+        'to_date': DAY2,
+        'bad_runs': None,
+    }
+    assert finish['observed_window'] == {'start': DAY1, 'end': DAY2}
+    assert finish['variants'] == []
+    assert [item['name'] for item in finish['attachments']] == ['fidelity.json', 'fidelity_days.csv']
+    result = checking.fidelity_result()
+    assert set(result) == {
+        'window', 'bad_days', 'days', 'stamp', 'replay_run_ids', 'contract_day_jaccard', 'passed', 'per_day',
+        'fire_key_jaccard', 'inserted_minus_scan_end_s', 'first_fire_within_1min_share', 'entry_price_match_rate',
+        'run_id', 'no_tape_days',
+    }  # fmt: skip
+    assert result['window'] == [DAY1, DAY2]
+    assert result['stamp'] == 's1'
+    assert result['replay_run_ids'] == ['run-a', 'run-b']
+    assert result['run_id'] == start['run_id']
+    assert result['contract_day_jaccard'] == pytest.approx(3 / 4)
+    assert result['passed'] is False
+    assert set(finish['metrics']) == {
+        'days_compared', 'contract_day_jaccard', 'fire_key_jaccard', 'first_fire_within_1min_share',
+        'entry_price_match_rate', 'passed',
+    }  # fmt: skip
+    assert finish['metrics']['days_compared'] == 2
+    assert finish['metrics']['passed'] is False
+    table = pd.read_csv(checking.out_dir / 'fidelity_days.csv')
+    assert list(table.columns) == ['date', 'jaccard', 'live', 'replay', 'both']
+    assert table.to_dict('records') == result['per_day']
+
+
+def test_fidelity_stopped_by_the_clock_part_way_writes_nothing(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    _populate(checking, DAY2, both='A')
+    # The clock reads 18:00 CT once the first day's query has run.
+    checking.stop_at = (1, datetime(2026, 12, 30, 18, 0, tzinfo=CT))
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY2) == 2
+
+    assert f'Neon sleeps from 18:00 CT: stopped before {DAY2}' in capsys.readouterr().err
+    assert checking.db.queries('lottery_finder_fires') == [(DAY1,)]
+    assert all(conn.closed for conn in checking.db.connections)
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+def test_fidelity_neon_query_failure_on_one_day(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    _populate(checking, DAY2, both='A')
+    _populate(checking, DAY3, both='A')
+    checking.db.day_errors[DAY2] = ConnectionError(f'server closed the connection to {SECRET_TEXT}')
+
+    assert checking.fidelity_run(*WINDOW) == 1
+
+    captured = capsys.readouterr()
+    assert f'{DAY2} FAILED: ConnectionError' in captured.err.splitlines()
+    assert 'hunter2' not in captured.err + captured.out
+    assert 'postgres://' not in captured.err + captured.out
+    assert checking.db.queries('lottery_finder_fires') == [(DAY1,), (DAY2,)]  # it stopped at the failure
+    assert all(conn.closed for conn in checking.db.connections)
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+    assert _last_run(checking.ledger_store)[1]['observed_window'] == {'start': DAY1, 'end': DAY1}
+
+
+def test_fidelity_neon_connect_failure(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    checking.db.connect_error = RuntimeError(f'could not connect to {SECRET_TEXT}')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
+
+    captured = capsys.readouterr()
+    assert f'{DAY1} FAILED: RuntimeError' in captured.err.splitlines()
+    assert 'hunter2' not in captured.err + captured.out  # not even the driver's own print
+    assert 'postgres://' not in captured.err + captured.out
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+def test_fidelity_reports_a_day_file_it_cannot_read_by_class(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    study.day_path(checking.out_dir, DAY1).write_bytes(b'this is not a parquet file')
+    with pytest.raises(Exception) as caught:
+        study.read_days(checking.out_dir, (DAY1, DAY1))
+    named = type(caught.value).__name__
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
+
+    err = capsys.readouterr().err
+    assert f'reading the replayed days failed: {named}' in err.splitlines()  # the class, not its text
+    assert str(checking.out_dir) not in err
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json')
