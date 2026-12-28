@@ -872,6 +872,8 @@ export interface MetricResult {
   state: MetricState;
   reason?: string;
   text?: string; // categorical rows (10.0): the value in words
+  label?: string; // a basis note MetricRow shows beside the value: "on history" (1.4); for a REIT, B8's "gains not
+  //   removed: …" on B8, 1.8, 1.11 and 4.10 (spec decision 45)
   inputs: MetricInput[];
   formulaId: string;
   figures?: MetricFigure[]; // rows that show several figures (3.1 with/without goodwill, 1.6 P/B and P/TBV): value = the headline
@@ -935,6 +937,8 @@ export type RefiledAnswer =
 export type FigureKey = string; // a row id (that row's value) or '{rowId}:{figure key}' (one of its figures); Phase 1c intro
 export interface OwnHistory {
   series: { date: string; value: number }[];
+  label: string; // the series' basis: "on restated figures", plus for a REIT's 1.8 B8's "gains not removed: …" when the
+  //   series reads ebitda.plain (Task 19; spec decision 45)
   pct5y: number | null; // 0–100, as PeerRank's percentile
   pct10y: number | null;
   min: number;
@@ -1010,6 +1014,8 @@ export interface PeerFigures {
   price: number;
   marketCap: number;
   values: Record<FigureKey, number | null>; // PEER_FIGURES → the figure when its row (or figure) is ok, else null
+  ebitdaPlain: boolean | null; // a REIT-typed peer: true when its B8 kept the gains (the plain figure), false when it
+  //   removed them; null for any other type or when B8 isn't ok (spec decision 45)
 }
 ```
 
@@ -2305,7 +2311,9 @@ export interface BuildingBlocks {
   netDebtExLongTermSecurities: NormValue;
   ev: NormValue;
   ebit: NormValue;
-  ebitda: NormValue; // for a REIT, EBITDAre from net income up (catalog B8)
+  ebitda: NormValue & { basis?: string; plain?: number }; // for a REIT, EBITDAre from net income up (catalog B8), less
+  //   property-sale gains and plus real-estate impairments from Phase 1 ("A REIT's EBITDAre" below; spec decision 45);
+  //   plain: a REIT's figure without those two terms, whenever its other terms are values
   taxRate: NormValue;
   nopat: NormValue;
   fcf: NormValue;
@@ -2349,6 +2357,14 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 - **A quarter that can't be worked out.** When a quarter of the window has an `ffo(quarter)` that isn't a value, the trailing figure is the newest fiscal year's `ffo(period)` when that is a value, with `basis` "fiscal {year}: the quarter to {date} can't be worked out ({reason})". Otherwise `missing` with the first such quarter's reason, so a `disputed: ` or `unavailable: ` prefix carries its state.
 - A past day's inputs (Task 19) keep the same `reitPostedThrough`, so a day whose newest quarter EDGAR hasn't posted runs through the same quarter as today.
 
+**A REIT's EBITDAre (B8; spec decision 45, owner, 2026-12-28).** Over the newest four quarters, as `ttm()` takes them: net income + interest + taxes + `cfDepreciationAndAmortization` − `propertySaleGains` + `realEstateImpairments`, each quarter's gain and impairment from Task 13d's `values`.
+
+- **A quarter whose gain or impairment isn't a value** (no gain tagged, disputed, EDGAR unavailable, not posted, or refused by Task 13e's check): the plain figure without those two terms, state `ok`, with `basis` "gains not removed: {the first such quarter's reason}". When the two values are absent, because `applyReitFlows` didn't run (a peer from the sector round or `stock-peers`, Task 23), the reason is "not read for this peer".
+- **`plain`.** For a REIT, `ebitda.plain` holds the plain figure whenever net income, interest, taxes and D&A are values, whichever figure `value` holds, so a series or a rank can stay on one basis (Task 19).
+- **The window.** It never takes `ffo()`'s older window or fiscal year: EV's balance sheet is the newest quarter's. A past day's inputs (Task 19) take the same rule over that day's four quarters, and Task 19 keeps 1.8's series on today's basis.
+- **The labels.** B8's own row carries the basis as its `label`. The rows built on it add it too: 1.8, 1.11 and 4.10 in their `label`, 3.14's 4.10 leg and 1.17's 1.8 in their `PeerRank.label`, and 1.16's 1.8 in its `OwnHistory.label`, as 10.19 adds `ffo()`'s.
+- For every other company type, B8 is as before.
+
 **Total debt (B4).** The sum of the period's `shortTermDebt`, `longTermDebt` and `financeLeaseLiability`. Its inputs list all three, the last with its `sources` entry, so the drawer shows the EDGAR tag and date.
 
 - **"No debt"** when all three are 0 and `interestExpense` is 0 or missing: `noDebt` is true and net debt is minus the cash (the spec's `statements.ts` rules).
@@ -2390,7 +2406,10 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
   - `PLD-shaped lag: reitPostedThrough 2026-03-31, newest quarter 2026-09-30 → ffo() sums the four quarters to 2026-03-31, FMP's net income and D&A included, with basis "through 2026-03-31: EDGAR hasn't posted the 10-Q for 2026-06-30 or the 10-Q for 2026-09-30 yet"; ffoPerShare() takes its preferred dividends and shares over the same quarters`; `reitPostedThrough 250 days before the newest quarter → missing "EDGAR's newest filing is for …"`; `reitRefused set, with reitPostedThrough 92 days earlier → missing "doesn't match the company's earlier filings", not the lag window`.
   - `HST-shaped: the newest quarter's gain missing, the newest fiscal year's FFO 700 → 700, basis "fiscal 2025: the quarter to 2026-09-30 can't be worked out (…)"`; `that year missing too → missing with the quarter's reason`; `CPT-shaped: a disputed quarter and a disputed year → missing with the "disputed: " reason`; `facts unavailable → missing "unavailable: EDGAR REIT gains EDGAR 503"`.
   - `B18: a REIT whose gains are unavailable, its leases and share counts compared → ok, "…not checked: REIT gains and impairments: unavailable: EDGAR REIT gains EDGAR 503"`.
-  - `a REIT's EBITDA is EBITDAre: net income + interest + taxes + cfDepreciationAndAmortization, and reads no operatingIncome` (catalog B8; owner, 2026-12-22).
+  - `a REIT's EBITDA is EBITDAre: net income + interest + taxes + cfDepreciationAndAmortization − propertySaleGains + realEstateImpairments, and reads no operatingIncome` (catalog B8; owner, 2026-12-22; spec decision 45).
+  - `a REIT with no propertySaleGains or realEstateImpairments key (a sector-round peer) → the plain figure, basis "gains not removed: not read for this peer"`; `ebitda.plain is the plain figure whether or not the gains were removed`.
+  - `a REIT's EBITDAre takes out the four quarters' gains (30 and 10) and adds their impairments (5): a plain 1,000 → 965` (spec decision 45).
+  - `one quarter's propertySaleGains missing "no property-sale gain tagged…" → 1,000, state ok, basis "gains not removed: no property-sale gain tagged…"`; `a disputed quarter → the plain figure, its basis carrying "disputed: …"`; `with reitPostedThrough one quarter before the newest → still the newest four quarters, the plain figure, its basis naming the unposted 10-Q`.
   - `B18 with no refiled figures → ok, value 0, text "None: the filings agree"`; `leases not checked, share counts compared → ok, "None among the figures checked; not checked: finance leases: unavailable: EDGAR finance leases EDGAR 503"`; `both parts not checked, one unavailable → unavailable with both reasons`; `BRK-B-shaped share counts with no lease facts → ok, "None among the figures checked; not checked: share counts: EDGAR's count mixes share classes"`; `B18 with two figures from one filing → value 2, "2 figures the filings disagree on, from 1 filing", inputs list each figure's picked (", used") then its other, each with "{form} filed {filed}, {accn}"`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/building-blocks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
@@ -2413,6 +2432,7 @@ export interface CatalogRow {
   group: string;
   tab: Tab;
   phase: Phase;
+  partPhases: Phase[]; // the phases later than `phase` that complete part of the row, oldest first; [] for most rows (spec decision 44)
   tier: 'core' | 'ext' | 'dropped' | 'deferred';
   formula: string;
   inputs: string; // the Inputs cell as plain text, which Task 15's reads check parses
@@ -2431,6 +2451,10 @@ export type Tab =
   | 'Data';
 export const CATALOG: readonly CatalogRow[];
 export function catalogRow(id: string): CatalogRow | undefined;
+export const SHIPPED_PHASE: Phase = 'P1'; // the newest phase shipped. computeAll's notBuilt rule and MetricRow's part label
+// read it, and each later phase's plan raises it, so 5.1's "part in P2" goes when P2 ships (spec decision 44). Phases
+// ship in order through P5; if a later one ships out of order (P6 follows the SPX IV spec's schedule), its plan
+// replaces the constant with the set of shipped phases
 export type MetricMap = Record<string, MetricResult>;
 export function computeAll(
   inputs: StockInputs,
@@ -2444,7 +2468,7 @@ export function answerChanges(a: MetricResult, b: MetricResult): string[]; // co
 **`catalog.json`:**
 
 - One entry per id in the metrics doc: 471 numbered rows plus B1–B18.
-- `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series") keeps the row's phase.
+- `phase` comes from each group's Phase line, with its exceptions. Every row the group lines leave out takes its group's phase. An exception naming part of a row ("5.5's stated organic figure", "5.1's and 5.2's dividends-per-share series", "the Claude half of 17.7") adds its phase to the row's `partPhases` when that phase is later than the row's (spec decision 44). An exception whose target isn't a phase ("13.19's portfolio share → deferred", "→ dropped", "→ not built until its paper is read") adds nothing, and so does a clause with no arrow ("7.20's FFO is computed from P1, … while the 7.20 row itself stays P2"), except group 16's code checks, whose Phase line says in words that its rows are P2 rows with their reading in P5. A part that ships before the row's group phase makes that earlier phase the row's, and the group's phase joins its `partPhases`: group 16's code checks ship in P2, so 16.4 is P2 with ['P5']. A clause that names no row after one that does ("10.0's XBRL statement tests → P2, and its tie-break by Claude … → P5"; "B18's check … → P2, and of the panel's filings → P7") is a part of the row the clause before it names. A part that is only Claude's commentary on an otherwise complete row adds nothing; the catalog names on its Phase lines only the parts that count. Group 10's rule, "every input marked F … arrives in P5", adds P5 to the `partPhases` of each row with an F input among others, and makes P5 the phase of a row whose inputs are all F (10.3, 10.6 and the rest it lists). A "needs universe" mention adds nothing: its Phase 7 part replaces the peer set, which the row already labels "vs N peers".
 - `tab` comes from "Groups by tab".
 - `formula` is the Formula cell as plain text.
 - `inputs` is the Inputs cell as plain text.
@@ -2454,7 +2478,7 @@ export function answerChanges(a: MetricResult, b: MetricResult): string[]; // co
 
 1. Build the blocks, and the traits with `buildTraits` (Task 14).
 2. For each catalog row that isn't dropped: apply `notApplicableReason`, then the reads rule, then the row's `needs`, then its computer. `10.0` is computed here: its `text` is the security's company type, with the label when SIC and FMP's sector disagree.
-3. A row whose phase is later than P1 returns `notBuilt(phase)`.
+3. A row whose phase is later than `SHIPPED_PHASE` (P1) returns `notBuilt(phase)`.
 4. Deferred rows return `notBuilt('deferred')`.
 5. **The recheck (B18; amended 2026-12-25, spec decision 41: one filing at a time, owner).** Entries of `inputs.statements.refiled.filings` whose substitutes are the same (each one's field, set, date and value; never its source, which names its filing) are merged into one rerun, their filings oldest first, and the merged substitute's source names each of them, oldest first. For each rerun: a copy of `inputs` whose statements carry its substitutes (`values[field]` and `sources[field]` of each period it names) and an empty `refiled`, and steps 1 to 4 again on it with the same `quote` and `settings`. Every row whose `RowDef.span` is `'one'`, and B1 to B17, each one period's figure, is compared with its first-run result by `answerChanges` (below). B18 describes the marks themselves, which a copy doesn't carry, so it isn't compared. A `'several'` row isn't compared either (owner, 2026-12-25: one-year rows only): one filing's years beside later filings' would mix two bases. J&J's 2022 revenue growth is +1.6% on the figures used and would read −14.7% with the February 2022 10-K's 2021 ($93,775M, before the Kenvue recast) beside the restated 2022 ($79,990M), a figure no filing reported. Its guard, if it has one, still goes through the rules below: 7.27 reads ten years.
    - **The copies are built once per `inputs` object**, in a module-level `WeakMap` keyed on it (R1: an entry goes with its inputs). A 60 s quote tick reuses them, so 1.16's per-inputs memo (Task 19) holds for each copy as it does for `inputs`, and a tick recomputes only today's points.
@@ -2496,6 +2520,15 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
       - If the count is off, check the test's reading before touching `catalog.json`. Never edit the catalog to match a count.
     - `9 rows are dropped and 8 deferred`.
     - `10.19's phase is P1 and 7.20's P2`: group 10's Phase line names 10.19 whole (spec decision 42), and group 7's says only that 7.20's FFO is computed from P1, so 7.20 keeps its group's phase.
+    - `partPhases (spec decision 44): 4.14 is P1 with ['P5']; 17.7 is P2 with ['P5']; 10.1 is P2 with ['P5']; 10.3 is P5 with []; 10.19 is P1 with ['P2', 'P3', 'P5']; B18 is P1 with ['P2', 'P7']; B17 is P1 with ['P2', 'P7']; 24.2 has []; 3.24 is P1 with ['P7']; 7.20 is P2 with ['P5']; 10.0 is P1 with ['P2', 'P5']; 12.9 is P4 with ['P6']; 16.4 is P2 with ['P5']; 13.19 is P4 with []; 15.3 is P1 with []`.
+    - `every phase a cell names after the row's own is in its partPhases, or exempt`: read every cell of the row (the raw table, not `inputs` alone) for `P<n>` and "Phase <n>". Exempt are a P7 inside a "needs universe" clause, an "untested" until P7 in any row (the flags, 7.14, 7.48, 10.44, 24.1: the label names the wait), and the entries in the test's own `PHASE_MENTION_EXEMPT` map, keyed by row and phase (`'17.46:P5'`), each with its reason. The map starts with:
+      - Claude's commentary on the row: 1.17:P5, 2.12:P5, 4.3:P5, 9.3:P5, 11.13:P5, 13.8:P5, 17.42:P5, 17.46:P5, 17.47:P5, 24.6:P5.
+      - A REIT's base value, `n/a` until P5: 2.15:P5, 13.4:P5.
+      - A wait the row's label names: 7.50:P5 ("Not rated yet"), 2.23:P4 (the interim floor before 10.12), and 24.5:P7 ("on restated figures"; B17 itself carries the P7 part).
+      - A peer set before P7, "vs N peers": 3.26:P7, 15.8:P7.
+      - An owner read's timing: 7.1:P4, 7.29:P4, 7.30:P4, 7.32:P4, 7.15:P3, 10.12:P3, 7.20:P3.
+      - A phase named for another row or a design spec section: B2:P4, B6:P3, B6:P9, 2.30:P8, 7.44:P3, 8.12:P4, 9.12:P7.
+      The second spec review's scan of all 489 rows found no other mention. A row it flags later gets its Phase line fixed, or an entry with its reason. On 2026-12-28 this would have caught 4.14, 4.15, 17.2, 17.25 and B18 in their Inputs, and B16, B17, 2.23, 3.24, 3.30, 10.0, 12.9, 17.46, 20.9 and 24.6 in other cells; their Phase lines now name them. When it fails, fix the Phase line or add a reasoned entry; never loosen the pattern.
     - `every row has a tab from Groups by tab`.
     - `every P1 row has a computer` (`it.todo` until Task 20).
   - In `compute.test.ts`, which mocks the registry with `vi.mock('../../utils/stocks/metrics/index.js', …)`. The factory gives fake `1.1` (needs `quote`, value = price ÷ 10), `1.16` (needs `priceHistory`) and `3.5` (needs nothing). This is a mock at the module boundary (R3), and the module exists from this task on:
@@ -2613,7 +2646,7 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
   - `10.19 for a REIT: price 60, ffoPerShare 4.00 → pffo 15 and ffoYield 6.67%; pAffo not_built "arrives in P2"`; `FFO per share −0.50 → pffo na "undefined: FFO is negative; see the FFO yield", ffoYield computes`; `ffo missing (no gain tagged) → every figure missing with that reason`; `ffo disputed → every figure disputed`; `ffo through EDGAR's lag → each figure's label carries the basis`; `each P1 figure's label carries the SEC-built note, with or without a basis`; `10.19 for a bank → na "n/a: a REIT's row"`; `7.20 for a REIT → not_built "arrives in P2"`.
   - `a bank's ey computes and its ebitEv is na; a REIT's ey is na "n/a for REITs: reads GAAP earnings", so its whole 1.13 is na` (1.13 declares `rows: ['B6']`, `legRows: ['B7']`, `legFigures: ['gaapEarnings']`, `definitions: ['1.1']`).
   - `a REIT's 1.14 and 1.24 are na, each reason naming what it reads`.
-  - `1.8 EV ÷ TTM EBITDA`.
+  - `1.8 EV ÷ TTM EBITDA`; `1.8 for a REIT whose B8 has the basis "gains not removed: …" adds it to its label` (spec decision 45).
   - `1.13 earnings yield is defined when earnings are negative, an unprofitable company's included`.
   - `1.14 with 6 years of EPS → missing "needs 7 years; has 6"`.
   - `1.14 deflates each year's EPS by CPIAUCSL`.
@@ -2641,7 +2674,7 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
 - [ ] **Step 1: Write the failing tests:**
   - `4.9 with interestExpense missing (the Apple case) → missing, with the reason naming finding 2`.
   - `4.9 EBIT 85 ÷ interest 10 → 8.5`.
-  - `4.10 net debt ÷ EBITDA; bank → na`.
+  - `4.10 net debt ÷ EBITDA; bank → na`; `4.10 for a REIT whose B8 has the basis "gains not removed: …" adds it to its label` (spec decision 45).
   - `4.13 a bank's current ratio → na`.
   - `4.14 burn from the last two quarters, annualized ÷ 12`.
   - `4.14 for a bank and for a REIT → na with figureNotApplicable's fcf reason` (4.14 declares `figures: ['fcf']`: its burn, CFO − capex, is FCF in any form, though its Inputs cell cites no B11).
@@ -2732,16 +2765,18 @@ export function peerPercentile(
 export function computePeerFigures(
   peer: PeerInputs,
   companyType: CompanyType,
-): Record<FigureKey, number | null>;
+): { values: Record<FigureKey, number | null>; ebitdaPlain: boolean | null }; // the two PeerFigures fields Task 23 fills
 // Runs on the server (Task 23). It builds the peer's StockInputs from its statements, its price as the quote,
 // sharesOutstanding = marketCap ÷ price, every block unavailable ("not fetched for peers") and statements.refiled
 // emptied, so a peer is never rechecked (B18 reruns the subject only: spec decision 41), runs computeAll,
-// and reads each PEER_FIGURES key with figureValue
+// and reads each PEER_FIGURES key with figureValue. ebitdaPlain reads the B8 row: for a REIT-typed peer whose B8 is ok,
+// true when it carries a label (the fallback's basis is the only label B8 carries) and false when not; else null
 ```
 
 **The rank rows.** Each carries its ranks in `ranks` (Task 7), keyed by figure:
 
 - **1.16** (needs `priceHistory`): one entry per `HISTORY_FIGURES` key that applies to the company type, with `own` from `ownHistory`. A key whose row has a type reason (Task 15's reads rule) is left out, so a bank ranks `1.6:ptbv` and `15.3:earnings`, never `1.9`. So is `10.19:pffo` for every type but a REIT (amended 2026-12-26): its `na` there comes from 10.19's own computer ("n/a: a REIT's row", Task 17), not from the reads rule. A row that is `na` for another reason, such as a P/E on negative earnings, keeps its key and ranks on the yield form. A `15.3` key with `macro` unavailable gets `own: null` and the reason, and the other keys still rank. Its `value` is the years of history the series spans.
+- **A REIT's EBITDA basis in the peer ranks (spec decision 45).** 1.17's `1.8` and 3.14's `4.10` rank every peer with a figure. When any peer's `ebitdaPlain` differs from the subject's, the label adds "{N} peers' EBITDA keeps property-sale gains" when the subject's removes them, or "{N} peers' EBITDA removes property-sale gains" when the subject's is the plain figure. N counts only the peers ranked on that key, so a peer whose EV is missing isn't in it. For a REIT subject every peer is normalized as a REIT (Task 23), so a null `ebitdaPlain` means its B8 isn't ok, and it has no figure to rank.
 - **1.17** (needs `peers`): the same keys, with `peers`. The subject's figure comes from `figureValue`, and each peer's from `values[key]`. A `15.3` key ranks through `PEER_RANK_BASIS`, and its label adds "ranked on FCF yield (the real 10-year is the same for every peer)", or "earnings yield" for `15.3:earnings`. Its `value` is N, the peer count.
 - **1.20** (needs `quote`): its figures `ebitEv` and `roc` compute for any company whose type supplies EBIT and current assets (not a bank, insurer, lender or broker, or REIT: Task 15's reads rule), a peer included. With the peers block ok, `ranks` holds their ranks. Without it, the figures stay and `ranks` gives the reason. Its `value` is `ebitEv`. The catalog marks 1.20 `unverified`, so the Phase 1c intro's check applies, and a 1.20 that ships as `notBuilt(id, 'paper')` leaves `1.20:roc` null for peers.
 - **3.14** (needs `peers`): the ranks of 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10 against the peers, as a table. Its `value` is the count of legs ranked.
@@ -2756,6 +2791,7 @@ export function computePeerFigures(
   - **The share count on a past day.** `thoseInputs.sharesOutstanding` is the period in force's `sharesPointInTime` (EDGAR's count, Task 13c, else that period's diluted weighted average), so a past market cap uses the count at that balance-sheet date.
   - **Today's point uses the same basis.** It takes today's count (Task 14) only when the newest period's `sharesOutstandingPit` is `ok`. Otherwise it takes the latest quarter's diluted weighted average, as the past points do, so one series never mixes the two bases: a multi-class filer's history stays on the weighted average throughout.
   - A day whose blocks give a figure `missing` or `unavailable` has no point for that figure. The series skips it; it never stands in a value without the missing term.
+  - **A REIT's EBITDA keeps one basis (spec decision 45).** 1.8's series follows today's B8. When today's `ebitda.basis` says the gains weren't removed, every point reads EV ÷ `ebitda.plain`. Otherwise a past day whose B8 fell back has no 1.8 point, as a missing term would leave none. The label names the basis. While EDGAR hasn't posted FMP's newest 10-Q, today's B8 is plain and the whole series reads plain. Once it posts, the series moves to the other basis and loses its fallen-back days, so the percentile can move between two lookups on one day. That is the rule working, not a bug.
   - **No point today** (amended 2026-12-26). When today's yield-form value for a key has no value (`missing`, `unavailable` or `disputed`: a REIT whose trailing FFO is `missing`), that key's `own` is null with today's reason: there is nothing to rank, and an older day's value never stands in. A key whose multiple is `na` today (a P/E on negative earnings) still has its yield-form point, and ranks.
 - The series is labeled "on restated figures".
 - 15.3's point subtracts that week's `DFII10` from `inputs.macro`.
@@ -2775,6 +2811,7 @@ export function computePeerFigures(
     - `10 years of daily history call buildBlocks once per trading day, shared by all 12 keys` (a spy counts the calls).
     - `a past day's 1.6:pb divides by the period in force's EDGAR count; today's point uses shares-float when the newest period's EDGAR count is ok, and the diluted weighted average when it is missing`.
     - `a past day's 1.8 uses that period's B4: on a WMT-shaped history, EV includes the period's EDGAR finance lease, and a period whose finance lease is missing leaves those days without a 1.8 point`.
+    - `a REIT whose gains are tagged through 2023 only: today's B8 is plain, so every 1.8 point uses ebitda.plain and its OwnHistory.label adds "gains not removed: …"; a REIT tagged today but not in 2022: the 2022 days have no 1.8 point` (spec decision 45).
     - `a Saturday acceptance joins Monday's close` (the first close on or after).
     - `percentile rank within 5 and 10 years on the yield form, a loss year included`.
     - `fewer than 8 quarters → null and the row shows missing`.
@@ -2792,11 +2829,13 @@ export function computePeerFigures(
     - `a REIT's 1.17 ranks 10.19:pffo against the peers that have one, and n leaves out a peer whose FFO is missing`.
     - `1.20 keeps ebitEv and roc when peers are unavailable, and its ranks give the reason`.
     - `3.14 ranks 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10`.
+    - `a REIT subject whose gains are removed: 1.17's 1.8 and 3.14's 4.10 count the 2 peers whose ebitdaPlain is true in their label; a plain subject counts the peers whose ebitdaPlain is false; a plain peer whose EV is missing isn't counted` (spec decision 45).
     - `3.26 outside the peers' top third by rdToSales → na; inside it → its slopes`.
     - `1.17's label carries "vs 12 peers" and "screened on FMP data only"`.
   - In `peer-figures.test.ts`:
     - `computePeerFigures returns every PEER_FIGURES key, and null for one whose row isn't ok`.
     - `a peer's figures use its price as the quote and marketCap ÷ price as its shares`.
+    - `a REIT-typed peer from the sector round → ebitdaPlain true; one whose gains were read → false; a general peer → null`.
     - `a peer whose statements carry refiled filings → computeAll runs once for it` (a spy on a fake row's computer).
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/history.test.ts src/__tests__/stocks/peer-rank.test.ts src/__tests__/stocks/peer-figures.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
@@ -3035,7 +3074,7 @@ export async function selectPeers(
   - `normalizeStatements` throws on a malformed recent record;
   - or its split adjustment comes back "unchecked". A peer carries figures only, with no label to warn of a wrong share basis, so a peer split nothing has been filed since is left out.
   - The labels gain `"{N} peers dropped: FMP data malformed or unavailable"` when N > 0. One bad peer never makes the whole block `unavailable`.
-- **Figures, not statements.** For each kept peer, `computePeerFigures(peer, subject.companyType)` (Task 19) runs here on the server, and the `PeerSet` carries only the resulting `PeerFigures`. A peer's statements would cost about 125 KB each in the response; its figures cost about 1 KB. The browser still computes each percentile from the peer set (spec: "computed in the browser from the peer set").
+- **Figures, not statements.** For each kept peer, `computePeerFigures(peer, subject.companyType)` (Task 19) runs here on the server, and the `PeerSet` carries only the resulting `PeerFigures`: its `values` and `ebitdaPlain` (spec decision 45) beside the peer's symbol, name, price and market cap. A peer's statements would cost about 125 KB each in the response; its figures cost about 1 KB. The browser still computes each percentile from the peer set (spec: "computed in the browser from the peer set").
 - **The figures peers rank on.** `PEER_FIGURES` (Task 19) lists only figures that 11 years and 8 quarters can compute. 3.6's 10-year stability and 3.7's 3- and 5-year sums are on it; a row needing more stays off.
 - **Labels.** Always `"screened on FMP data only"` in Phase 1.
 
@@ -3582,6 +3621,8 @@ export const lookupResponseSchema = z.discriminatedUnion('status', [
 // (toExtend, not toMatchTypeOf, which expect-type 1.2 deprecated; 1.4.0 is installed)
 // (amended 2026-12-25, B18) the ok branch's statements carry refiled (RefiledSet, Task 7): figures, filings and notChecked,
 //   each FilingRef with accn, form and filed, each substitute with its keys; the toExtend test fails without it
+// (amended 2026-12-28, spec decision 45) each peer's PeerFigures carries ebitdaPlain: z.boolean().nullable(); the
+//   toExtend test fails without it
 export function useStockLookup(symbol: string | null): {
   status: 'idle' | 'loading' | 'ok' | 'refused' | 'error';
   data: LookupResponse | null;
@@ -3901,7 +3942,7 @@ export function HistoryPanel(props: {
 
 **Behaviour:**
 
-- **`MetricRow`** shows the value formatted by its `unit`, or a state badge with its reason: `n/a`, `stale`, `missing`, `disputed`, `unavailable` with Retry, or `not built yet` with "arrives in P3". It is a button, and Enter or Space opens the drawer.
+- **`MetricRow`** shows the value formatted by its `unit` with its `label` beside it when set (spec decision 45), or a state badge with its reason: `n/a`, `stale`, `missing`, `disputed`, `unavailable` with Retry, or `not built yet` with "arrives in P3". A row adds "part in {its `catalogRow(id).partPhases` later than `SHIPPED_PHASE`, joined by ', '}" beside its value or badge when any are left, in every state but `not_built` and `na` (spec decision 44). It is a button, and Enter or Space opens the drawer.
   - **B18 (amended 2026-12-25, spec decision 41).** A row with `refiled` entries shows one line under its value for each, naming every filing in the entry as "the {form} filed {filed}":
     - `changed`: "On the {form} filed {filed}'s figures ({the figure labels}): {each item of moved}". `'state'`, `'text'` and `'value'` read as the entry's result, formatted as the row (once, however many of the three moved); `'figure:{key}'` as "{that figure's label} {its value}"; `'rank:{key}:{part}'` as "{the key's label}: {5-year | 10-year | peer} percentile {n}", "… median {value}", or "… {own history | peer} rank unavailable" for a null side.
     - `guard` with `heldOn: 'picked'`: "The fit holds on the figures used and fails on the {form} filed {filed}'s ({the figure labels})".
@@ -3925,6 +3966,7 @@ export function HistoryPanel(props: {
   - `ok value formats by unit`.
   - `each state renders its badge and reason`.
   - `not_built reads "arrives in P3"`.
+  - `a row whose partPhases is ['P5'] shows "part in P5" beside its value, and beside a missing badge; a not_built row with partPhases shows none; an na row (10.19 for a bank) shows none; with `SHIPPED_PHASE` mocked to 'P2', 5.1's ['P2'] shows none` (spec decision 44).
   - `Enter opens the drawer; Escape closes it and returns focus`.
   - `drawer lists inputs with sources and dates`.
   - `a changed entry shows the other answer under the row's value, naming the filing and its figures`.
@@ -3988,7 +4030,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - **B18 (amended 2026-12-25).** A Summary item drawn from a row with a `refiled` entry (for item 3, a `changed` entry on 1.16 or 1.17 whose `moved` names that rank key, or any `guard` entry) adds "Another filing's figures change this: see {row id}" under it, linking to the row, whose lines carry the other answer.
 - **`GroupTab`** renders the catalog rows for its tab with `MetricRow`. It serves Value, Business, Safety, Dividend, Options, Owners, Filings, Context and Models. Plan call: the spec's 1f names only the Summary and Data tabs, but the P1 rows in groups 1, 3, 4 and 5 live on Value, Business and Safety. One generic tab shows them, and every later row there reads `not built yet`.
 - **`DataTab`** shows:
-  - B1–B18, with each of B18's figures listing the value used and each value that differs, each with its form, filed date and accession number, and each part not checked with its reason;
+  - B1–B18, each through `MetricRow`, so B8's basis label and B16's to B18's "part in" show (spec decisions 44 and 45), with each of B18's figures listing the value used and each value that differs, each with its form, filed date and accession number, and each part not checked with its reason;
   - the universe verdict's labels;
   - each block's source and as-of date, with `unavailable` blocks named;
   - the notes;
@@ -4006,6 +4048,7 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
   - `Data tab names an unavailable block's source`.
   - `Data tab shows "on restated figures"`.
   - `Data tab lists a marked figure under B18 with the value used and the one that differs, each with its form, filed date and accession; with none, "None: the filings agree"; with leases unavailable, the not-checked reason`.
+  - `Data tab shows B8's "gains not removed: …" for a REIT whose gains fall back, and B18's "part in P2, P7"` (spec decisions 44 and 45).
   - `item 3 for a key whose 1.16 has a changed entry moving that key's pct5y shows "Another filing's figures change this: see 1.16"; a move on another key doesn't`.
 - [ ] **Step 2: Run it.** `npx vitest run src/__tests__/stocks/stocks-tabs.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement it.**
@@ -4124,7 +4167,7 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **Ranks work on figures, not rows** (Phase 1c intro, "Figure keys"). Summary item 3 ranks P/FCF after SBC and a bank's P/TBV, which are figures inside 1.7 and 1.6.
 - **15.3 is ranked against peers through FCF yield and earnings yield.** A peer has no rates, and the real 10-year is the same number for every company, so the ranks come out the same. The bar's label says so.
 - **Lenders and brokers take the bank's column in §19**, as §18's "As banks" implies: P/E and P/TBV in item 3, no interest coverage in item 6.
-- **Banks, insurers, lenders and brokers, and REITs never get FMP's gross profit, operating income or current assets and liabilities**, whatever FMP sends (catalog finding 3). For a REIT, B7's EBIT reads operating income, so interest coverage (4.9) is `na`; B8's EBITDA is EBITDAre built from net income up in Phase 1 (catalog B8, Task 14), so EV/EBITDA (1.8) and net debt ÷ EBITDA (4.10) compute (corrected 2026-12-27: this note said they waited for P2).
+- **Banks, insurers, lenders and brokers, and REITs never get FMP's gross profit, operating income or current assets and liabilities**, whatever FMP sends (catalog finding 3). For a REIT, B7's EBIT reads operating income, so interest coverage (4.9) is `na`; B8's EBITDA is EBITDAre built from net income up in Phase 1, less property-sale gains and plus real-estate impairments where EDGAR gives them (catalog B8, Task 14; spec decision 45), so EV/EBITDA (1.8) and net debt ÷ EBITDA (4.10) compute (corrected 2026-12-27: this note said they waited for P2).
 - **Right after a split, with no filing since and a share count dated before the split, the adjustment is "unchecked"**, not "already restated". The page shows the label rather than assume FMP restated.
 - **A young CIK is read in full** for the redomicile check, and the "reaches back" label is dropped. A successor that reuses an older CIK is missed outside the window.
 - **The lookup response carries the first quote**, so the header has a price before the first 60 s refresh.
