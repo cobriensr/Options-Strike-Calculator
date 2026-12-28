@@ -516,6 +516,62 @@ def test_a_null_return_on_an_unpriced_row_is_not_an_error():
     assert compare(x, w, "known_at", seed_key=1, n_boot=N_BOOT_TEST).diff == 2.0
 
 
+def test_a_priced_row_with_a_null_date_is_refused():
+    # groupby would drop it silently, taking a priced fire out of both means
+    x = pd.DataFrame([priced("2026-12-01", "B", 2.0), priced(None, "A", 5.0)])
+    w = days({"2026-12-01": [1.0]}, version="window7")
+    with pytest.raises(ValueError, match=r"null date.*'A'"):
+        compare(x, w, "known_at", seed_key=1, n_boot=N_BOOT_TEST)
+    with pytest.raises(ValueError, match=r"null date.*'A'"):
+        compare(w, x, "known_at", seed_key=1, n_boot=N_BOOT_TEST)
+
+
+def test_a_null_date_on_an_unpriced_row_is_not_an_error():
+    x = pd.DataFrame(
+        [priced("2026-12-01", "B", 3.0), unpriced(None, "A", "no_ask", ret=NAN)]
+    )
+    w = days({"2026-12-01": [1.0]}, version="window7")
+    assert compare(x, w, "known_at", seed_key=1, n_boot=N_BOOT_TEST).diff == 2.0
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # two versions' fires in one frame pool into the same day's mean
+        [
+            priced("2026-12-01", "A", 1.0, version="x"),
+            priced("2026-12-01", "A", 3.0, version="window7"),
+        ],
+        # a re-fire kept next to the first fire
+        [
+            priced("2026-12-01", "A", 1.0),
+            priced("2026-12-01", "A", 3.0, is_first=False, trigger_ms=2_000),
+        ],
+        # the repeat is unpriced: still not one row per contract-day
+        [
+            priced("2026-12-01", "A", 1.0),
+            unpriced("2026-12-01", "A", "no_ask", is_first=False, trigger_ms=2_000),
+        ],
+    ],
+    ids=["mixed-versions", "refire", "unpriced-repeat"],
+)
+def test_compare_refuses_a_repeated_contract_day(rows):
+    bad = pd.DataFrame(rows)
+    w = days({"2026-12-01": [1.0]}, version="window7")
+    with pytest.raises(ValueError, match="contract-day"):
+        compare(bad, w, "known_at", seed_key=1, n_boot=N_BOOT_TEST)
+    with pytest.raises(ValueError, match="contract-day"):
+        compare(w, bad, "known_at", seed_key=1, n_boot=N_BOOT_TEST)
+
+
+def test_the_same_chain_on_two_dates_is_not_a_repeat():
+    x = pd.DataFrame([priced("2026-12-01", "A", 5.0), priced("2026-12-02", "A", 7.0)])
+    w = days({"2026-12-01": [1.0], "2026-12-02": [3.0]}, version="window7")
+    result = compare(x, w, "known_at", seed_key=1, n_boot=N_BOOT_TEST)
+    assert result.n_days == 2
+    assert result.diff == 4.0
+
+
 def test_compare_does_not_change_its_inputs():
     x = days({"2026-12-01": [9.0, 1.0], "2026-12-02": [2.0]})
     w = days({"2026-12-01": [4.0], "2026-12-02": [3.0]}, version="window7")

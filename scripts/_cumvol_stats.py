@@ -83,10 +83,10 @@ def cohorts(
     added: X's own rows for contract-days W has no first fire on.
     dropped: W's own rows for contract-days X has no first fire on.
     """
+    _refuse_repeated_contract_day(x_first)
+    _refuse_repeated_contract_day(w_first)
     x_keys = pd.MultiIndex.from_frame(x_first[_KEY])
     w_keys = pd.MultiIndex.from_frame(w_first[_KEY])
-    if x_keys.has_duplicates or w_keys.has_duplicates:
-        raise ValueError("first fires must be one row per contract-day")
     kept = x_first.merge(w_first, on=_KEY, how="inner", suffixes=("_x", "_w"))
     added = x_first[~x_keys.isin(w_keys)]
     dropped = w_first[~w_keys.isin(x_keys)]
@@ -97,6 +97,16 @@ def cohorts(
     )
 
 
+def _refuse_repeated_contract_day(frame: pd.DataFrame) -> None:
+    # A frame of first fires holds one row per contract-day. A repeat means a
+    # re-fire or a second version slipped in, and would pool into the same
+    # day's mean (compare) or multiply rows in the merge (cohorts).
+    if frame.duplicated(subset=_KEY).any():
+        raise ValueError(
+            "first fires must be one row per contract-day: a (date, option_chain_id) repeats"
+        )
+
+
 def _is_priced(frame: pd.DataFrame, rule: str) -> pd.Series:
     # `.eq(...).fillna(False)`: a null status is not priced in any dtype (under
     # the nullable `string` dtype the comparison itself returns NA).
@@ -105,7 +115,13 @@ def _is_priced(frame: pd.DataFrame, rule: str) -> pd.Series:
 
 def _by_day(frame: pd.DataFrame, rule: str) -> pd.DataFrame:
     """Per date, the sum and count of the priced first fires' returns."""
+    _refuse_repeated_contract_day(frame)
     rows = frame[_is_priced(frame, rule)]
+    no_date = rows["date"].isna()
+    if no_date.any():
+        # groupby would drop the row without a trace
+        chain = rows.loc[no_date, "option_chain_id"].iloc[0]
+        raise ValueError(f"a priced row has a null date (option_chain_id {chain!r})")
     ret = rows[f"{rule}_ret_pct"].astype("float64")
     if not np.isfinite(ret).all():
         raise ValueError(f"a priced row has a non-finite {rule}_ret_pct")
@@ -143,6 +159,10 @@ def compare(
     their sample standard deviation (ddof = 1). The pooled interval comes from
     the same resampled day sets. No paired days gives `n_days = 0`, NaN
     everywhere and the reading `inconclusive`.
+
+    Raises ValueError for input that would otherwise be averaged in silently: a
+    repeated contract-day in either frame (a re-fire, or two versions mixed), a
+    priced row with a null date, or a priced row with a non-finite return.
     """
     x_day = _by_day(x, rule)
     w_day = _by_day(w, rule)
